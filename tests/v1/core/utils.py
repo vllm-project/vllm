@@ -107,6 +107,11 @@ def create_scheduler(
     encoder_cache_size: int | None = None,
     prefix_cache_retention_interval: int | None = None,
     enable_logging_iteration_details: bool = False,
+    prefix_match_unit: int | None = None,
+    enable_mamba_shared_prefix_checkpoint: bool = False,
+    hash_block_size: int | None = None,
+    scheduler_reserve_full_isl: bool = True,
+    collect_stats: bool = True,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -158,6 +163,7 @@ def create_scheduler(
         disable_chunked_mm_input=disable_chunked_mm_input,
         encoder_cache_size=encoder_cache_size,
         enable_chunked_prefill=enable_chunked_prefill,
+        scheduler_reserve_full_isl=scheduler_reserve_full_isl,
         async_scheduling=async_scheduling,
         is_encoder_decoder=model_config.is_encoder_decoder,
         cache_aware_admission_window=cache_aware_admission_window,
@@ -174,6 +180,8 @@ def create_scheduler(
         gpu_memory_utilization=0.9,
         cache_dtype="auto",
         enable_prefix_caching=enable_prefix_caching,
+        prefix_match_unit=prefix_match_unit,
+        enable_mamba_shared_prefix_checkpoint=enable_mamba_shared_prefix_checkpoint,
     )
     kv_transfer_config = None
     if isinstance(use_kv_connector, MockKVConfig):
@@ -273,7 +281,8 @@ def create_scheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         block_size=block_size,
-        collect_stats=True,
+        hash_block_size=hash_block_size,
+        collect_stats=collect_stats,
         structured_output_manager=StructuredOutputManager(vllm_config),
     )
     return scheduler

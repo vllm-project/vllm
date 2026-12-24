@@ -41,6 +41,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheLayerConfig,
     MambaSpec,
     is_mamba_prefill_checkpoint_valid,
 )
@@ -52,6 +53,7 @@ from .utils import (
     chunked_local_layer,
     create_requests,
     create_scheduler,
+    full_layer,
     mamba_layer,
     new_kv_cache_group,
     sliding_window_layer,
@@ -1340,78 +1342,41 @@ def test_aborted_waiting_sibling_does_not_stall_producer():
     assert chunks == [(0, 192), (192, 320), (320, 350)]
 
 
-def _sliding_window_fork_scheduler() -> Scheduler:
-    """A Mamba hybrid with a 256-token sliding-window group."""
-    model_config = ModelConfig(
-        model="facebook/opt-125m",
-        dtype="float16",
-        seed=42,
-        skip_tokenizer_init=True,
-        max_model_len=2048,
-    )
-    scheduler_config = SchedulerConfig(
+def _sparse_attention_fork_scheduler(
+    attention_layer: KVCacheLayerConfig, max_num_batched_tokens: int = 192
+) -> Scheduler:
+    """A Mamba hybrid with one sparse-attention group."""
+    return create_scheduler(
         max_num_seqs=4,
-        max_num_batched_tokens=192,
+        max_num_batched_tokens=max_num_batched_tokens,
         max_model_len=2048,
-        enable_chunked_prefill=True,
-        is_encoder_decoder=model_config.is_encoder_decoder,
-        watermark=0.0,
         scheduler_reserve_full_isl=False,
-    )
-    cache_config = CacheConfig(
-        block_size=64,
-        gpu_memory_utilization=0.9,
-        cache_dtype="auto",
-        enable_prefix_caching=True,
-        prefix_match_unit=64,
-    )
-    num_blocks = 512
-    cache_config.num_gpu_blocks = num_blocks
-    vllm_config = VllmConfig(
-        scheduler_config=scheduler_config,
-        model_config=model_config,
-        cache_config=cache_config,
-        parallel_config=ParallelConfig(),
-    )
-    vllm_config.num_hash_lookahead_tokens = 0
-    kv_cache_config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["swa"],
-                sliding_window_layer(
-                    AttentionSpec(
-                        block_size=64,
-                        num_kv_heads=1,
-                        head_size=1,
-                        dtype=torch.float32,
-                    ),
-                    sliding_window=256,
-                ),
-            ),
-            new_kv_cache_group(
-                ["mamba"],
-                MambaManager.layer_config(
-                    MambaSpec(
-                        block_size=64,
-                        shapes=((1, 1),),
-                        dtypes=(torch.float32,),
-                    ),
-                    enable_prefix_caching=True,
-                    num_speculative_blocks=0,
-                ),
-            ),
-        ],
-        prefix_cache_retention_interval=0,
-    )
-    kv_cache_config.cache_hit_alignment_tokens = 64
-    return Scheduler(
-        vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
+        skip_tokenizer_init=True,
         block_size=64,
         hash_block_size=64,
-        structured_output_manager=StructuredOutputManager(vllm_config),
+        num_blocks=512,
+        enable_prefix_caching=True,
+        prefix_match_unit=64,
+        collect_stats=False,
+        kv_cache_layer_config=attention_layer,
+        mamba_layer_config=mamba_layer(
+            MambaSpec(block_size=64, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+            num_speculative_blocks=0,
+        ),
+        prefix_cache_retention_interval=0,
+    )
+
+
+def _sliding_window_fork_scheduler() -> Scheduler:
+    """A Mamba hybrid with a 256-token sliding-window group."""
+    return _sparse_attention_fork_scheduler(
+        sliding_window_layer(
+            AttentionSpec(
+                block_size=64, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            sliding_window=256,
+        )
     )
 
 
@@ -1451,76 +1416,14 @@ def test_waiting_prefix_scan_skips_sliding_window_hybrids():
 
 def _chunked_local_fork_scheduler(max_num_batched_tokens: int = 192) -> Scheduler:
     """A Mamba hybrid with a 256-token chunked-local attention group."""
-    model_config = ModelConfig(
-        model="facebook/opt-125m",
-        dtype="float16",
-        seed=42,
-        skip_tokenizer_init=True,
-        max_model_len=2048,
-    )
-    scheduler_config = SchedulerConfig(
-        max_num_seqs=4,
-        max_num_batched_tokens=max_num_batched_tokens,
-        max_model_len=2048,
-        enable_chunked_prefill=True,
-        is_encoder_decoder=model_config.is_encoder_decoder,
-        watermark=0.0,
-        scheduler_reserve_full_isl=False,
-    )
-    cache_config = CacheConfig(
-        block_size=64,
-        gpu_memory_utilization=0.9,
-        cache_dtype="auto",
-        enable_prefix_caching=True,
-        prefix_match_unit=64,
-    )
-    num_blocks = 512
-    cache_config.num_gpu_blocks = num_blocks
-    vllm_config = VllmConfig(
-        scheduler_config=scheduler_config,
-        model_config=model_config,
-        cache_config=cache_config,
-        parallel_config=ParallelConfig(),
-    )
-    vllm_config.num_hash_lookahead_tokens = 0
-    kv_cache_config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["local"],
-                chunked_local_layer(
-                    AttentionSpec(
-                        block_size=64,
-                        num_kv_heads=1,
-                        head_size=1,
-                        dtype=torch.float32,
-                    ),
-                    attention_chunk_size=256,
-                ),
+    return _sparse_attention_fork_scheduler(
+        chunked_local_layer(
+            AttentionSpec(
+                block_size=64, num_kv_heads=1, head_size=1, dtype=torch.float32
             ),
-            new_kv_cache_group(
-                ["mamba"],
-                MambaManager.layer_config(
-                    MambaSpec(
-                        block_size=64,
-                        shapes=((1, 1),),
-                        dtypes=(torch.float32,),
-                    ),
-                    enable_prefix_caching=True,
-                    num_speculative_blocks=0,
-                ),
-            ),
-        ],
-        prefix_cache_retention_interval=0,
-    )
-    kv_cache_config.cache_hit_alignment_tokens = 64
-    return Scheduler(
-        vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
-        block_size=64,
-        hash_block_size=64,
-        structured_output_manager=StructuredOutputManager(vllm_config),
+            attention_chunk_size=256,
+        ),
+        max_num_batched_tokens,
     )
 
 
@@ -1562,75 +1465,32 @@ def _fine_grained_fork_scheduler(
     max_num_batched_tokens: int = 192, prefill_checkpoint_alignment: int = 16
 ) -> Scheduler:
     """64-token pages, 16-token hashes and internal checkpoints."""
-    model_config = ModelConfig(
-        model="facebook/opt-125m",
-        dtype="float16",
-        seed=42,
-        skip_tokenizer_init=True,
-        max_model_len=2048,
-    )
-    scheduler_config = SchedulerConfig(
+    return create_scheduler(
         max_num_seqs=4,
         max_num_batched_tokens=max_num_batched_tokens,
         max_model_len=2048,
-        enable_chunked_prefill=True,
-        is_encoder_decoder=model_config.is_encoder_decoder,
-        watermark=0.0,
         scheduler_reserve_full_isl=False,
-    )
-    cache_config = CacheConfig(
+        skip_tokenizer_init=True,
         block_size=64,
-        gpu_memory_utilization=0.9,
-        cache_dtype="auto",
+        hash_block_size=16,
+        num_blocks=512,
         enable_prefix_caching=True,
         prefix_match_unit=16,
         enable_mamba_shared_prefix_checkpoint=True,
-    )
-    num_blocks = 512
-    cache_config.num_gpu_blocks = num_blocks
-    vllm_config = VllmConfig(
-        scheduler_config=scheduler_config,
-        model_config=model_config,
-        cache_config=cache_config,
-        parallel_config=ParallelConfig(),
-    )
-    vllm_config.num_hash_lookahead_tokens = 0
-    kv_cache_config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["attn"],
-                AttentionSpec(
-                    block_size=16,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            ),
-            new_kv_cache_group(
-                ["mamba"],
-                MambaManager.layer_config(
-                    MambaSpec(
-                        block_size=64,
-                        shapes=((1, 1),),
-                        dtypes=(torch.float32,),
-                    ),
-                    enable_prefix_caching=True,
-                    num_speculative_blocks=0,
-                    num_prefill_checkpoint_blocks=1,
-                    prefill_checkpoint_alignment=prefill_checkpoint_alignment,
-                ),
-            ),
-        ],
+        collect_stats=False,
+        kv_cache_layer_config=full_layer(
+            AttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+            )
+        ),
+        mamba_layer_config=mamba_layer(
+            MambaSpec(block_size=64, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+            num_speculative_blocks=0,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=prefill_checkpoint_alignment,
+        ),
         prefix_cache_retention_interval=0,
-    )
-    return Scheduler(
-        vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
-        block_size=64,
-        hash_block_size=16,
-        structured_output_manager=StructuredOutputManager(vllm_config),
     )
 
 
