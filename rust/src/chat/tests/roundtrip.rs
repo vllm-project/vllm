@@ -27,7 +27,7 @@ use vllm_chat::{
     AssistantContentBlock, AssistantMessage, AssistantMessageExt as _, AssistantToolCall,
     ChatEvent, ChatMessage, ChatRequest, ChatRole, ChatTool, ChatToolChoice, FinishReason,
     GenerationPromptMode, LoadModelBackendsOptions, ModelRegistry, NewChatOutputProcessorOptions,
-    ParserSelection, RendererSelection, ToolStrictLevel, load_model_backends,
+    ParserSelection, Phase, RendererSelection, ToolStrictLevel, load_model_backends,
     register_builtin_models,
 };
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
@@ -166,7 +166,22 @@ enum ToolCallMixVariant {
     /// `auto` with a JSON schema, answered with tool calls only: builder
     /// grammars hold either schema-valid content or the calls.
     AutoSchemaCalls,
+    /// `auto` with a JSON schema and `parallel_tool_calls: false`, answered
+    /// with a single tool call.
+    AutoSchemaSingleCall,
+    /// `required` with a JSON schema, answered with tool calls only.
+    RequiredSchema,
+    /// `auto` with a JSON schema, answered with schema-valid content and then
+    /// tool calls: the content is a preamble, which the schema governs.
+    AutoSchemaContentThenCalls,
+    /// `auto` with a JSON schema on a route that labels commentary, answered
+    /// with commentary and then tool calls.
+    AutoSchemaCommentaryCalls,
 }
+
+/// The content of the `auto` variant, and the commentary of the variant that
+/// labels it.
+const CONTENT: &str = "I will call the tools.";
 
 /// The schema-valid content of the schema variants answered with content.
 const SCHEMA_CONTENT: &str = r#"{"answer":"sunny"}"#;
@@ -181,8 +196,13 @@ impl ToolCallMixVariant {
 
     fn tool_choice(self) -> ChatToolChoice {
         match self {
-            Self::Auto | Self::AutoSchemaContent | Self::AutoSchemaCalls => ChatToolChoice::Auto,
-            Self::Required => ChatToolChoice::Required,
+            Self::Auto
+            | Self::AutoSchemaContent
+            | Self::AutoSchemaCalls
+            | Self::AutoSchemaSingleCall
+            | Self::AutoSchemaContentThenCalls
+            | Self::AutoSchemaCommentaryCalls => ChatToolChoice::Auto,
+            Self::Required | Self::RequiredSchema => ChatToolChoice::Required,
             Self::Named => ChatToolChoice::Function {
                 name: "get_weather".to_string(),
             },
@@ -190,12 +210,16 @@ impl ToolCallMixVariant {
         }
     }
 
+    fn label_commentary(self) -> bool {
+        self == Self::AutoSchemaCommentaryCalls
+    }
+
+    fn parallel_tool_calls(self) -> bool {
+        self != Self::AutoSchemaSingleCall
+    }
+
     fn structured_outputs(self) -> Option<StructuredOutputsParams> {
-        matches!(
-            self,
-            Self::NoneSchema | Self::AutoSchemaContent | Self::AutoSchemaCalls
-        )
-        .then(|| {
+        (!matches!(self, Self::Auto | Self::Required | Self::Named)).then(|| {
             StructuredOutputsParams::json(serde_json::json!({
                 "type": "object",
                 "properties": { "answer": { "type": "string" } },
@@ -204,13 +228,15 @@ impl ToolCallMixVariant {
         })
     }
 
-    /// The expected text content and number of tool calls.
-    fn expected(self) -> (Option<&'static str>, usize) {
+    /// The expected text content, with its phase, and number of tool calls.
+    fn expected(self) -> (Option<(&'static str, Option<Phase>)>, usize) {
         match self {
-            Self::Auto => (Some("I will call the tools."), 2),
-            Self::Required | Self::AutoSchemaCalls => (None, 2),
-            Self::Named => (None, 1),
-            Self::NoneSchema | Self::AutoSchemaContent => (Some(SCHEMA_CONTENT), 0),
+            Self::Auto => (Some((CONTENT, None)), 2),
+            Self::Required | Self::AutoSchemaCalls | Self::RequiredSchema => (None, 2),
+            Self::Named | Self::AutoSchemaSingleCall => (None, 1),
+            Self::NoneSchema | Self::AutoSchemaContent => (Some((SCHEMA_CONTENT, None)), 0),
+            Self::AutoSchemaContentThenCalls => (Some((SCHEMA_CONTENT, None)), 2),
+            Self::AutoSchemaCommentaryCalls => (Some((CONTENT, Some(Phase::Commentary))), 2),
         }
     }
 }
@@ -449,9 +475,16 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::DisableReasoning { default: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The Muse parser builds no tool grammar, so `auto` with a schema
-            // is refused.
-            with_schema: &[ToolCallMixVariant::NoneSchema],
+            // Muse builds its own grammar, so the case runs every schema variant.
+            with_schema: &[
+                ToolCallMixVariant::NoneSchema,
+                ToolCallMixVariant::AutoSchemaContent,
+                ToolCallMixVariant::AutoSchemaCalls,
+                ToolCallMixVariant::AutoSchemaSingleCall,
+                ToolCallMixVariant::RequiredSchema,
+                ToolCallMixVariant::AutoSchemaContentThenCalls,
+                ToolCallMixVariant::AutoSchemaCommentaryCalls,
+            ],
         }
     }
 
@@ -468,8 +501,6 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The Muse parser builds no tool grammar, so `auto` with a schema
-            // is refused.
             with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
@@ -580,7 +611,14 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Compact,
             sort_json_keys: false,
-            with_schema: &[ToolCallMixVariant::AutoSchemaCalls],
+            // Harmony builds its own grammar, so the case also runs a single
+            // call, a forced call, and a schema-valid preamble before calls.
+            with_schema: &[
+                ToolCallMixVariant::AutoSchemaCalls,
+                ToolCallMixVariant::AutoSchemaSingleCall,
+                ToolCallMixVariant::RequiredSchema,
+                ToolCallMixVariant::AutoSchemaContentThenCalls,
+            ],
         }
     }
 
@@ -681,7 +719,8 @@ roundtrip_tests! {
     hy_v4 => [reasoning_and_content, continue_final_message, tool_call_mix],
     muse_spark => [reasoning_and_content, continue_final_message, tool_call_mix],
     muse_glimmer => [reasoning_and_content, continue_final_message], // Glimmer drops content on tool-call turns in history
-    gpt_oss => [tool_call_mix], // Harmony strips reasoning in history if there's no tool call
+    // Harmony strips reasoning in history if there's no tool call.
+    gpt_oss => [tool_call_mix, phased_commentary],
     inkling => [reasoning_and_content, tool_call_mix],
     ergo => [reasoning_and_content, continue_final_message, tool_call_mix],
     mistral_large4 => [reasoning_and_content, continue_final_message, tool_call_mix],
@@ -731,6 +770,7 @@ async fn run_roundtrip_reasoning_and_content_inner(
         }
         content.push(AssistantContentBlock::Text {
             text: expected_text.to_string(),
+            phase: None,
         });
         AssistantMessage { content }
     };
@@ -784,7 +824,7 @@ async fn run_roundtrip_continue_final_message_inner(
                 text: "Need compute 2 + 2 directly.".to_string(),
             });
         }
-        content.push(AssistantContentBlock::Text { text });
+        content.push(AssistantContentBlock::Text { text, phase: None });
         let mut request = roundtrip_request(
             "roundtrip-continue-final-message",
             vec![
@@ -833,6 +873,53 @@ async fn run_roundtrip_continue_final_message_inner(
     Ok(())
 }
 
+/// Run the fixed fixture of commentary before a tool call, labeled by phase,
+/// for a format whose message headers name it.
+async fn run_roundtrip_phased_commentary(
+    case: &RoundtripCase,
+    backends: &vllm_chat::LoadedModelBackends,
+) -> Result<()> {
+    let mut request = roundtrip_request(
+        "roundtrip-phased-commentary",
+        vec![ChatMessage::text(ChatRole::User, "Check Shanghai weather.")],
+        test_tools(),
+        Some(ChatToolChoice::Auto),
+        None,
+        case.thinking_behavior,
+    );
+    request.label_commentary = true;
+    let assistant = AssistantMessage {
+        content: vec![
+            AssistantContentBlock::Text {
+                text: "I will check the weather.\nCalling the tool now.".to_string(),
+                phase: Some(Phase::Commentary),
+            },
+            AssistantContentBlock::ToolCall(AssistantToolCall {
+                id: "functions.get_weather:0".to_string(),
+                name: "get_weather".to_string(),
+                arguments: r#"{"location":"Shanghai"}"#.to_string(),
+            }),
+        ],
+    };
+    let result = run_roundtrip(case, backends, &request, assistant.clone()).await?;
+
+    // The commentary renders and parses back with its phase.
+    assert_eq!(result.parsed_message.content[0], assistant.content[0]);
+    let tool_calls = result.parsed_message.tool_calls().collect::<Vec<_>>();
+    assert_eq!(
+        tool_calls.len(),
+        1,
+        "parsed message: {:#?}",
+        result.parsed_message
+    );
+    assert_eq!(tool_calls[0].arguments, r#"{"location":"Shanghai"}"#);
+    assert_eq!(
+        result.rerendered_closed_completion,
+        result.closed_completion
+    );
+    Ok(())
+}
+
 /// Run the fixed reasoning+multiple-tools fixture for one model/parser case,
 /// once per tool-choice variant.
 async fn run_roundtrip_tool_call_mix(
@@ -866,15 +953,20 @@ async fn run_roundtrip_tool_call_mix_inner(
         case.thinking_behavior,
     );
     request.sampling_params.structured_outputs = variant.structured_outputs();
+    request.tool_context.parallel_tool_calls = variant.parallel_tool_calls();
+    request.label_commentary = variant.label_commentary();
     let expected_reasoning = "Need call the weather and add tools.";
     let (expected_text, tool_call_count) = variant.expected();
 
     let mut content = vec![AssistantContentBlock::Reasoning {
         text: expected_reasoning.to_string(),
     }];
-    content.extend(expected_text.map(|text| AssistantContentBlock::Text {
-        text: text.to_string(),
-    }));
+    content.extend(
+        expected_text.map(|(text, phase)| AssistantContentBlock::Text {
+            text: text.to_string(),
+            phase,
+        }),
+    );
     let tool_calls = [
         AssistantContentBlock::ToolCall(AssistantToolCall {
             id: "functions.get_weather:0".to_string(),
@@ -901,7 +993,7 @@ async fn run_roundtrip_tool_call_mix_inner(
     );
     assert_eq!(
         result.parsed_message.text(),
-        expected_text.unwrap_or_default()
+        expected_text.map_or("", |(text, _)| text)
     );
 
     let tool_calls = result.parsed_message.tool_calls().collect::<Vec<_>>();

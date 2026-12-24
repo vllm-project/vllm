@@ -44,10 +44,20 @@ def _conv(
     null_block_id: tl.tensor,
     seq: tl.tensor,
     block: tl.tensor,
+    k_out_ptr: tl.tensor,
+    v_out_ptr: tl.tensor,
+    num_seqs: tl.tensor,
+    num_tokens: tl.tensor,
     DIM: tl.constexpr,
     BLOCK_C: tl.constexpr,
     IS_SPEC: tl.constexpr,
     LAUNCH_PDL: tl.constexpr,
+    SPLIT_KV: tl.constexpr,
+    K_HEADS: tl.constexpr,
+    K_HEAD_DIM: tl.constexpr,
+    V_HEADS: tl.constexpr,
+    V_HEAD_DIM: tl.constexpr,
+    UPDATES: tl.constexpr,
 ) -> None:
     c = block * BLOCK_C + tl.arange(0, BLOCK_C)
     m = c < DIM
@@ -89,8 +99,119 @@ def _conv(
             acc += s2 * w2
             acc += xv * w3
             acc = acc / (1 + tl.exp(-acc))
-            tl.store(xp, acc, m)
+            if SPLIT_KV:
+                _store_split_qkv(
+                    x_ptr, stride_x_tok, k_out_ptr, v_out_ptr, q_start + t, c, m,
+                    acc, K_HEADS, K_HEAD_DIM, V_HEADS, V_HEAD_DIM, UPDATES,
+                )  # fmt: skip
+            else:
+                tl.store(xp, acc, m)
             s0, s1, s2 = s1, s2, xv.to(s0.dtype)
+    elif SPLIT_KV:
+        # The tokens of windows without state keep their raw k and v, as in place.
+        _copy_split_kv(
+            x_ptr, stride_x_tok, k_out_ptr, v_out_ptr, q_start, q_start + seqlen, c,
+            m, K_HEADS, K_HEAD_DIM, V_HEADS, V_HEAD_DIM, UPDATES,
+        )  # fmt: skip
+    # Nested: a constexpr gate around a runtime test.
+    if SPLIT_KV:  # noqa: SIM102
+        # So do the CUDA-graph padding tokens after the last window's.
+        if seq == num_seqs - 1:
+            _copy_split_kv(
+                x_ptr, stride_x_tok, k_out_ptr, v_out_ptr, q_start + seqlen,
+                num_tokens, c, m, K_HEADS, K_HEAD_DIM, V_HEADS, V_HEAD_DIM, UPDATES,
+            )  # fmt: skip
+
+
+@triton.jit
+def _store_split_qkv(
+    x_ptr: tl.tensor,
+    stride_x_tok: tl.tensor,
+    k_out_ptr: tl.tensor,
+    v_out_ptr: tl.tensor,
+    tok: tl.tensor,
+    c: tl.tensor,
+    m: tl.tensor,
+    val: tl.tensor,
+    K_HEADS: tl.constexpr,
+    K_HEAD_DIM: tl.constexpr,
+    V_HEADS: tl.constexpr,
+    V_HEAD_DIM: tl.constexpr,
+    UPDATES: tl.constexpr,
+) -> None:
+    """Store a token's q channels in place and its head-major [heads, updates,
+    dim] k and v channels update-major into the dense [tokens, updates, heads,
+    dim] `k_out` and `v_out`, which Cake flattens without a copy."""
+    q_dim: tl.constexpr = K_HEADS * K_HEAD_DIM
+    k_dim: tl.constexpr = q_dim * UPDATES
+    v_dim: tl.constexpr = V_HEADS * UPDATES * V_HEAD_DIM
+    is_k = (c >= q_dim) & (c < q_dim + k_dim)
+    is_v = c >= q_dim + k_dim
+    kc = tl.where(is_k, c - q_dim, 0)
+    vc = tl.where(is_v, c - q_dim - k_dim, 0)
+    k_off = (
+        ((kc // K_HEAD_DIM) % UPDATES) * (K_HEADS * K_HEAD_DIM)
+        + (kc // (UPDATES * K_HEAD_DIM)) * K_HEAD_DIM
+        + kc % K_HEAD_DIM
+    )
+    v_off = (
+        ((vc // V_HEAD_DIM) % UPDATES) * (V_HEADS * V_HEAD_DIM)
+        + (vc // (UPDATES * V_HEAD_DIM)) * V_HEAD_DIM
+        + vc % V_HEAD_DIM
+    )
+    tl.store(x_ptr + tok * stride_x_tok + c, val, m & (c < q_dim))
+    tl.store(k_out_ptr + tok * k_dim + k_off, val, m & is_k)
+    tl.store(v_out_ptr + tok * v_dim + v_off, val, m & is_v)
+
+
+@triton.jit
+def _copy_split_kv(
+    x_ptr: tl.tensor,
+    stride_x_tok: tl.tensor,
+    k_out_ptr: tl.tensor,
+    v_out_ptr: tl.tensor,
+    start: tl.tensor,
+    end: tl.tensor,
+    c: tl.tensor,
+    m: tl.tensor,
+    K_HEADS: tl.constexpr,
+    K_HEAD_DIM: tl.constexpr,
+    V_HEADS: tl.constexpr,
+    V_HEAD_DIM: tl.constexpr,
+    UPDATES: tl.constexpr,
+) -> None:
+    """`_store_split_qkv` of tokens [start, end) unconvolved."""
+    for tok in tl.range(start, end):
+        xv = tl.load(x_ptr + tok * stride_x_tok + c, m, 0.0)
+        _store_split_qkv(
+            x_ptr, stride_x_tok, k_out_ptr, v_out_ptr, tok, c, m, xv, K_HEADS,
+            K_HEAD_DIM, V_HEADS, V_HEAD_DIM, UPDATES,
+        )  # fmt: skip
+
+
+@triton.jit
+def _out_offsets(
+    tokens: tl.tensor,
+    rows: tl.tensor,
+    num_tokens: tl.tensor,
+    HEADS: tl.constexpr,
+    UPDATES: tl.constexpr,
+    SPLIT_KV: tl.constexpr,
+) -> tl.tensor:
+    """Offsets of `rows` of `tokens` in the decay/beta output."""
+    if SPLIT_KV:
+        # All tokens' decays, then all tokens' update-major betas: a dense
+        # [tokens, updates, heads] that Cake flattens without a copy.
+        j = rows - HEADS
+        return tl.where(
+            rows < HEADS,
+            tokens * HEADS + rows,
+            num_tokens * HEADS
+            + tokens * (HEADS * UPDATES)
+            + (j % UPDATES) * HEADS
+            + j // UPDATES,
+        )
+    return tokens * (HEADS * (1 + UPDATES)) + _out_columns(rows, HEADS, UPDATES)
 
 
 @triton.jit
@@ -102,7 +223,7 @@ def _out_columns(
     return tl.where(rows < HEADS, rows, HEADS + (j % UPDATES) * HEADS + j // UPDATES)
 
 
-@triton.jit(do_not_specialize=("num_proj_programs",))
+@triton.jit(do_not_specialize=("num_seqs", "num_tokens", "num_proj_programs"))
 def _gdn_decode_prep_gemv_kernel(
     x_ptr: tl.tensor,
     stride_x_tok: tl.tensor,
@@ -120,6 +241,10 @@ def _gdn_decode_prep_gemv_kernel(
     weight_ptr: tl.tensor,
     stride_weight: tl.tensor,
     out_ptr: tl.tensor,
+    k_out_ptr: tl.tensor,
+    v_out_ptr: tl.tensor,
+    num_seqs: tl.tensor,
+    num_tokens: tl.tensor,
     null_block_id: tl.tensor,
     num_proj_programs: tl.tensor,
     DIM: tl.constexpr,
@@ -128,6 +253,10 @@ def _gdn_decode_prep_gemv_kernel(
     UPDATES: tl.constexpr,
     IS_SPEC: tl.constexpr,
     LAUNCH_PDL: tl.constexpr,
+    SPLIT_KV: tl.constexpr,
+    K_HEADS: tl.constexpr,
+    K_HEAD_DIM: tl.constexpr,
+    V_HEAD_DIM: tl.constexpr,
     BLOCK_C: tl.constexpr = _GEMV_BLOCK_C,
     BLOCK_K: tl.constexpr = _GEMV_BLOCK_K,
 ) -> None:
@@ -150,10 +279,20 @@ def _gdn_decode_prep_gemv_kernel(
             null_block_id,
             (conv_pid // num_conv_blocks).to(tl.int64),
             conv_pid % num_conv_blocks,
+            k_out_ptr,
+            v_out_ptr,
+            num_seqs,
+            num_tokens,
             DIM,
             BLOCK_C,
             IS_SPEC,
             LAUNCH_PDL,
+            SPLIT_KV=SPLIT_KV,
+            K_HEADS=K_HEADS,
+            K_HEAD_DIM=K_HEAD_DIM,
+            V_HEADS=HEADS,
+            V_HEAD_DIM=V_HEAD_DIM,
+            UPDATES=UPDATES,
         )
         return
     # `hidden_states` feeds `wqkv_gate`, which waits on the preceding norm via
@@ -173,12 +312,12 @@ def _gdn_decode_prep_gemv_kernel(
             h_base + ks, mask, 0.0
         ).to(tl.float32)
     tl.store(
-        out_ptr + b * num_rows + _out_columns(row, HEADS, UPDATES),
+        out_ptr + _out_offsets(b, row, num_tokens, HEADS, UPDATES, SPLIT_KV),
         tl.sum(acc, axis=0),
     )
 
 
-@triton.jit(do_not_specialize=("batch", "num_gemm_programs"))
+@triton.jit(do_not_specialize=("num_seqs", "batch", "num_gemm_programs"))
 def _gdn_decode_prep_gemm_kernel(
     x_ptr: tl.tensor,
     stride_x_tok: tl.tensor,
@@ -196,6 +335,9 @@ def _gdn_decode_prep_gemm_kernel(
     weight_ptr: tl.tensor,
     stride_weight: tl.tensor,
     out_ptr: tl.tensor,
+    k_out_ptr: tl.tensor,
+    v_out_ptr: tl.tensor,
+    num_seqs: tl.tensor,
     partials_ptr: tl.tensor,
     semaphores_ptr: tl.tensor,
     batch: tl.tensor,
@@ -213,6 +355,10 @@ def _gdn_decode_prep_gemm_kernel(
     EVEN_K: tl.constexpr,
     IS_SPEC: tl.constexpr,
     LAUNCH_PDL: tl.constexpr,
+    SPLIT_KV: tl.constexpr,
+    K_HEADS: tl.constexpr,
+    K_HEAD_DIM: tl.constexpr,
+    V_HEAD_DIM: tl.constexpr,
     BLOCK_K: tl.constexpr = _GEMM_BLOCK_K,
     NUM_STAGES: tl.constexpr = _GEMM_NUM_STAGES,
 ) -> None:
@@ -235,10 +381,20 @@ def _gdn_decode_prep_gemm_kernel(
             null_block_id,
             (conv_pid // num_conv_blocks).to(tl.int64),
             conv_pid % num_conv_blocks,
+            k_out_ptr,
+            v_out_ptr,
+            num_seqs,
+            batch,
             DIM,
             BLOCK_C,
             IS_SPEC,
             LAUNCH_PDL,
+            SPLIT_KV=SPLIT_KV,
+            K_HEADS=K_HEADS,
+            K_HEAD_DIM=K_HEAD_DIM,
+            V_HEADS=HEADS,
+            V_HEAD_DIM=V_HEAD_DIM,
+            UPDATES=UPDATES,
         )
         return
     num_rows: tl.constexpr = HEADS * (1 + UPDATES)
@@ -273,10 +429,8 @@ def _gdn_decode_prep_gemm_kernel(
     if LAUNCH_PDL:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
-    out_ptrs = (
-        out_ptr
-        + tokens[:, None].to(tl.int64) * num_rows
-        + _out_columns(rows[None, :], HEADS, UPDATES)
+    out_ptrs = out_ptr + _out_offsets(
+        tokens[:, None].to(tl.int64), rows[None, :], batch, HEADS, UPDATES, SPLIT_KV
     )
     out_mask = token_mask[:, None] & row_mask[None, :]
     if SPLIT_K == 1:
@@ -305,9 +459,17 @@ def _gdn_decode_prep_gemm_kernel(
 
 
 def _split_decay_beta(
-    decay_beta: torch.Tensor, num_heads: int, num_householder: int
+    decay_beta: torch.Tensor, num_heads: int, num_householder: int, split_kv: bool
 ) -> tuple[torch.Tensor, torch.Tensor]:
     batch = decay_beta.shape[0]
+    if split_kv:
+        flat = decay_beta.view(-1)
+        return (
+            flat[: batch * num_heads].view(batch, num_heads),
+            flat[batch * num_heads :]
+            .view(batch, num_householder, num_heads)
+            .transpose(1, 2),
+        )
     return (
         decay_beta[:, :num_heads],
         decay_beta[:, num_heads:]
@@ -329,10 +491,17 @@ def gdn_decode_prep(
     semaphores: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
     num_accepted_tokens: torch.Tensor | None = None,
+    kv_out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run width-4 silu `causal_conv1d_update` on `mixed_qkv` in place and
     project `hidden_states @ decay_beta_weight.T` into `(decay, beta)` views
     (beta with stride-1 heads for Cake).
+
+    With `kv_out`, verification windows' convolved k and v go update-major into
+    its dense [tokens, updates, heads, dim] k and v instead of `mixed_qkv`, and
+    beta is a dense [tokens, updates, heads] too, so Cake flattens all three
+    without copies. Tokens without state get their raw k and v there, as they
+    keep them in place.
 
     Supports one-token decodes (`query_start_loc=None`) and speculative
     verification windows (`query_start_loc` and `num_accepted_tokens` set).
@@ -381,9 +550,27 @@ def gdn_decode_prep(
             f"{conv_state.shape=}, {state_indices.shape=}"
         )
 
+    split_kv = kv_out is not None
+    k_heads = k_head_dim = v_head_dim = 0
+    k_out = v_out = mixed_qkv
+    if kv_out is not None:
+        k_out, v_out = kv_out
+        k_head_dim, v_head_dim = k_out.shape[3], v_out.shape[3]
+        k_heads = k_out.shape[2]
+        assert is_spec, "kv_out is for verification windows"
+        assert (
+            k_out.shape == (num_tokens, num_householder, k_heads, k_head_dim)
+            and v_out.shape == (num_tokens, num_householder, num_heads, v_head_dim)
+            and k_out.is_contiguous()
+            and v_out.is_contiguous()
+            and k_out.dtype == v_out.dtype == mixed_qkv.dtype
+            and dim
+            == k_heads * k_head_dim * (1 + num_householder)
+            + num_heads * num_householder * v_head_dim
+        ), f"Expected dense update-major k/v for {dim} channels, got {k_out.shape=}"
     out = hidden_states.new_empty(num_tokens, num_rows)
     if not num_tokens:
-        return _split_decay_beta(out, num_heads, num_householder)
+        return _split_decay_beta(out, num_heads, num_householder, split_kv)
     qsl = state_indices if query_start_loc is None else query_start_loc
     accepted = state_indices if num_accepted_tokens is None else num_accepted_tokens
     launch_pdl = current_platform.is_arch_support_pdl()
@@ -402,6 +589,9 @@ def gdn_decode_prep(
         decay_beta_weight,
         decay_beta_weight.stride(0),
         out,
+        k_out,
+        v_out,
+        num_seqs,
     )
     common_kw = {
         "DIM": dim,
@@ -410,6 +600,10 @@ def gdn_decode_prep(
         "UPDATES": num_householder,
         "IS_SPEC": is_spec,
         "LAUNCH_PDL": launch_pdl,
+        "SPLIT_KV": split_kv,
+        "K_HEADS": k_heads,
+        "K_HEAD_DIM": k_head_dim,
+        "V_HEAD_DIM": v_head_dim,
         "launch_pdl": launch_pdl,
     }
     if num_tokens <= _MAX_GEMV_BATCH:
@@ -417,13 +611,14 @@ def gdn_decode_prep(
         num_proj_programs = num_tokens * num_rows
         _gdn_decode_prep_gemv_kernel[(num_proj_programs + num_seqs * num_conv_blocks,)](
             *common_args,
+            num_tokens,
             null_block_id,
             num_proj_programs,
             num_warps=8,
             num_stages=2,
             **common_kw,
         )
-        return _split_decay_beta(out, num_heads, num_householder)
+        return _split_decay_beta(out, num_heads, num_householder, split_kv)
 
     block_m, split_k, block_c = (16, 16, 1024) if num_tokens <= 512 else (32, 5, 2048)
     num_conv_blocks = triton.cdiv(dim, block_c)
@@ -472,4 +667,4 @@ def gdn_decode_prep(
         maxnreg=_GEMM_MAX_REGISTERS,
         **common_kw,
     )
-    return _split_decay_beta(out, num_heads, num_householder)
+    return _split_decay_beta(out, num_heads, num_householder, split_kv)
