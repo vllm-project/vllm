@@ -27,6 +27,113 @@ VLLM_GRACEFUL_SHUTDOWN_TIMEOUT_S = 45.0
 VLLM_FORCE_SHUTDOWN_TIMEOUT_S = 45.0
 VLLM_PORT_RELEASE_TIMEOUT_S = 15.0
 GUIDELLM_TIMEOUT_BUFFER_S = 240
+REPO_ROOT = Path(__file__).resolve().parents[2]
+REVISION_SITECUSTOMIZE = """\
+import importlib.machinery
+import os
+import sys
+
+root = os.environ.get("VLLM_BENCH_PYTHONPATH")
+kept = []
+for finder in sys.meta_path:
+    module = getattr(finder, "__module__", "") or type(finder).__module__
+    if module.startswith("__editable__") and "vllm" in module:
+        continue
+    kept.append(finder)
+sys.meta_path[:] = kept
+sys.path[:] = [
+    path for path in sys.path if not str(path).startswith("__editable__.vllm-")
+]
+
+class _BenchRevisionFinder:
+    @classmethod
+    def find_spec(cls, fullname, path=None, target=None):
+        if root is None or fullname != "vllm":
+            return None
+        return importlib.machinery.PathFinder.find_spec(fullname, [root])
+
+if root is not None:
+    sys.meta_path.insert(0, _BenchRevisionFinder)
+"""
+
+
+def built_vllm_package() -> Path:
+    return REPO_ROOT / "vllm"
+
+
+def link_native_artifacts(target_root: Path, donor_pkg: Path | None = None) -> None:
+    """Expose built extensions to a source tree that has none of its own."""
+    donor_pkg = built_vllm_package() if donor_pkg is None else donor_pkg
+    target_pkg = target_root / "vllm"
+    if not target_pkg.is_dir():
+        raise RuntimeError(f"{target_root} is not a vLLM checkout")
+    if target_pkg.resolve() == donor_pkg.resolve():
+        return
+    for src in donor_pkg.rglob("*"):
+        if src.name != "vllm-rs" and src.suffix != ".so":
+            continue
+        dst = target_pkg / src.relative_to(donor_pkg)
+        if dst.exists():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.symlink_to(src)
+
+
+def revision_launch_env(
+    pythonpath: Path,
+    launch_dir: Path,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Return an env that imports `vllm` from `pythonpath`, including spawn."""
+    launch_dir.mkdir(parents=True, exist_ok=True)
+    (launch_dir / "sitecustomize.py").write_text(REVISION_SITECUSTOMIZE)
+    env = dict(os.environ if base_env is None else base_env)
+    env["VLLM_BENCH_PYTHONPATH"] = str(pythonpath)
+    paths = [str(launch_dir), str(pythonpath)]
+    existing = env.get("PYTHONPATH")
+    if existing:
+        paths.append(existing)
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    return env
+
+
+def cuda_native_module(pythonpath: Path) -> str | None:
+    cuda_py = pythonpath / "vllm" / "platforms" / "cuda.py"
+    if not cuda_py.is_file():
+        return None
+    for line in cuda_py.read_text().splitlines():
+        if line.startswith("import vllm._"):
+            return line.split()[1].removeprefix("vllm.")
+    return None
+
+
+def assert_native_module(pythonpath: Path) -> None:
+    """Fail before serve if the baseline needs an unbuilt CUDA extension."""
+    name = cuda_native_module(pythonpath)
+    if name is None:
+        return
+    package = pythonpath / "vllm"
+    if any(package.glob(f"{name}*.so")) or (package / f"{name}.py").is_file():
+        return
+    raise RuntimeError(
+        f"{pythonpath} requires vllm.{name}, which is not built in this "
+        "environment. Use a baseline compatible with the current native "
+        "modules, or build that revision separately."
+    )
+
+
+def assert_imports_from_revision(pythonpath: Path, env: dict[str, str]) -> None:
+    probe = subprocess.check_output(
+        [sys.executable, "-c", "import vllm; print(vllm.__file__)"],
+        cwd=REPO_ROOT,
+        env=env,
+        text=True,
+    ).strip()
+    imported = Path(probe).resolve()
+    if not imported.is_relative_to(pythonpath.resolve()):
+        raise RuntimeError(
+            f"vLLM imported from {imported}, expected a path under {pythonpath}"
+        )
 
 
 METRICS = [
@@ -255,13 +362,13 @@ class VLLMServer:
     def start(self) -> None:
         env = dict(os.environ, PYTHONHASHSEED="0")
         env.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "30")
-        if self.pythonpath is not None:
-            existing = env.get("PYTHONPATH")
-            env["PYTHONPATH"] = (
-                str(self.pythonpath)
-                if not existing
-                else f"{self.pythonpath}{os.pathsep}{existing}"
-            )
+        pythonpath = (
+            Path.cwd() if self.pythonpath is None else self.pythonpath.resolve()
+        )
+        link_native_artifacts(pythonpath)
+        assert_native_module(pythonpath)
+        env = revision_launch_env(pythonpath, self.log_path.parent / "launch", env)
+        assert_imports_from_revision(pythonpath, env)
         cmd = [
             sys.executable,
             "-m",
@@ -294,6 +401,7 @@ class VLLMServer:
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     env=env,
+                    cwd=pythonpath,
                     start_new_session=True,
                 )
             self.pgid = self.proc.pid
