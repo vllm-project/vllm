@@ -63,6 +63,12 @@ class SingleTypeKVCacheManager(ABC):
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
 
+    # Whether this manager can retain and reuse a
+    # `Request.shared_prefix_boundary` junction. Sparse local-attention
+    # managers drop or null blocks outside their window, so they cannot
+    # republish a sparse tail at the junction.
+    supports_shared_prefix_boundary: ClassVar[bool] = False
+
     # Whether worker-side KV cache zeroing applies to this manager's blocks.
     zeroes_new_blocks: ClassVar[bool] = True
 
@@ -881,6 +887,7 @@ class SingleTypeKVCacheManager(ABC):
 
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
+    supports_shared_prefix_boundary: ClassVar[bool] = True
 
     @classmethod
     def find_longest_cache_hit(
@@ -2061,6 +2068,7 @@ class MambaManager(SingleTypeKVCacheManager):
     """
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
+    supports_shared_prefix_boundary: ClassVar[bool] = True
     zeroes_new_blocks: ClassVar[bool] = False
 
     @property

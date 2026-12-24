@@ -32,7 +32,12 @@ from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -40,10 +45,17 @@ from vllm.v1.kv_cache_interface import (
     is_mamba_prefill_checkpoint_valid,
 )
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
-from .utils import create_requests, create_scheduler, mamba_layer, new_kv_cache_group
+from .utils import (
+    chunked_local_layer,
+    create_requests,
+    create_scheduler,
+    mamba_layer,
+    new_kv_cache_group,
+    sliding_window_layer,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -1096,6 +1108,554 @@ def test_waiting_sibling_reuses_cold_mamba_prefix(salt, length, split, hit):
     first_chunks, sibling_chunks = _prefill_chunks(scheduler, first, sibling)
     assert first_chunks[1] == (192, split)
     assert sibling_chunks[0][0] == hit
+
+
+def test_last_page_fork_is_skipped_when_internal_checkpoint_serves_sibling():
+    """Do not add a last-page stop when the internal checkpoint already serves."""
+    scheduler = _fine_grained_fork_scheduler()
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(16, sha256)
+    producer = Request(
+        "producer",
+        list(range(350)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    sibling = Request(
+        "sibling",
+        list(range(337)) + [9000 + j for j in range(13)],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    producer_chunks, sibling_chunks = _prefill_chunks(scheduler, producer, sibling)
+    assert producer_chunks == [(0, 192), (192, 350)]
+    assert sibling_chunks[0][0] == 336
+
+
+@pytest.mark.parametrize(
+    ("alignment", "expected_boundary"),
+    [(16, 0), (32, 320), (64, 320)],
+)
+def test_last_page_fork_checks_checkpoint_alignment(alignment, expected_boundary):
+    """An internal checkpoint off the alignment grid cannot skip the page stop."""
+    scheduler = _fine_grained_fork_scheduler(prefill_checkpoint_alignment=alignment)
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(16, sha256)
+    producer = Request(
+        "producer",
+        list(range(350)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    sibling = Request(
+        "sibling",
+        list(range(337)) + [9000 + j for j in range(13)],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    producer_chunks, sibling_chunks = _prefill_chunks(scheduler, producer, sibling)
+    assert producer.shared_prefix_boundary == expected_boundary
+    assert sibling_chunks[0][0] == 336
+
+
+def test_shared_prefix_boundary_capability_bits():
+    """Only dense-capable managers may receive a shared-prefix junction."""
+    assert FullAttentionManager.supports_shared_prefix_boundary
+    assert MambaManager.supports_shared_prefix_boundary
+    assert not SlidingWindowManager.supports_shared_prefix_boundary
+    assert not ChunkedLocalAttentionManager.supports_shared_prefix_boundary
+
+
+@pytest.mark.parametrize(
+    ("length", "expected_reuse", "expected_producer_chunks"),
+    [(322, 320, 3), (335, 320, 3), (336, 320, 3), (337, 336, 2)],
+)
+def test_last_page_fork_respects_peer_prompt_length(
+    length, expected_reuse, expected_producer_chunks
+):
+    """A peer too short for the internal checkpoint still reuses the page."""
+    scheduler = _fine_grained_fork_scheduler()
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(16, sha256)
+    producer = Request(
+        "producer",
+        list(range(350)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    sibling = Request(
+        "sibling",
+        list(range(length)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    producer_chunks, sibling_chunks = _prefill_chunks(scheduler, producer, sibling)
+    assert len(producer_chunks) == expected_producer_chunks
+    assert sibling_chunks[0][0] == expected_reuse
+
+
+def test_late_sibling_at_last_page_boundary_is_still_detected():
+    """When first == last, a late sibling can still publish the page state."""
+    scheduler = _fine_grained_fork_scheduler(max_num_batched_tokens=128)
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(16, sha256)
+    producer = Request(
+        "producer",
+        list(range(350)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    sibling = Request(
+        "sibling",
+        list(range(325)) + [9000 + j for j in range(25)],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    scheduler.add_request(producer)
+    chunks = {"producer": [], "sibling": []}
+    for _ in range(8):
+        if producer.num_computed_tokens >= 256:
+            break
+        out = scheduler.schedule()
+        ids = list(out.num_scheduled_tokens)
+        sampled = []
+        for rid, num_tokens in out.num_scheduled_tokens.items():
+            req = scheduler.requests[rid]
+            end = req.num_computed_tokens
+            if req.num_output_tokens == 0:
+                chunks[rid].append((end - num_tokens, end))
+            sampled.append([42] if end >= req.num_tokens else [])
+        scheduler.update_from_output(
+            out, ModelRunnerOutput(req_ids=ids, sampled_token_ids=sampled)
+        )
+    assert producer.num_computed_tokens == 256
+    scheduler.add_request(sibling)
+    for _ in range(20):
+        if sibling.num_output_tokens:
+            break
+        out = scheduler.schedule()
+        ids = list(out.num_scheduled_tokens)
+        sampled = []
+        for rid, num_tokens in out.num_scheduled_tokens.items():
+            req = scheduler.requests[rid]
+            end = req.num_computed_tokens
+            if req.num_output_tokens == 0:
+                chunks[rid].append((end - num_tokens, end))
+            sampled.append([42] if end >= req.num_tokens else [])
+        scheduler.update_from_output(
+            out, ModelRunnerOutput(req_ids=ids, sampled_token_ids=sampled)
+        )
+    assert chunks["producer"] == [(0, 128), (128, 256), (256, 320), (320, 350)]
+    assert chunks["sibling"][0][0] == 320
+
+
+def test_waiting_prefix_keeps_non_last_page_boundary_with_multiple_peers():
+    """A last-page candidate must not override another peer's page boundary."""
+    scheduler = _fine_grained_fork_scheduler()
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(16, sha256)
+    producer = Request(
+        "producer",
+        list(range(350)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    peer_last = Request(
+        "peer_last",
+        list(range(325)) + [9000 + j for j in range(25)],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    peer_short = Request(
+        "peer_short",
+        list(range(256)) + [8000 + j for j in range(350 - 256)],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    producer_chunks, last_chunks, short_chunks = _prefill_chunks(
+        scheduler, producer, peer_last, peer_short
+    )
+    assert producer_chunks == [(0, 192), (192, 256), (256, 350)]
+    assert last_chunks[0][0] == 256
+    assert short_chunks[0][0] == 256
+
+
+def test_aborted_waiting_sibling_does_not_stall_producer():
+    """Cancelling the waiting sibling leaves the producer progressing."""
+    scheduler = _fine_grained_fork_scheduler()
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(16, sha256)
+    producer = Request(
+        "producer",
+        list(range(350)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    sibling = Request(
+        "sibling",
+        list(range(325)) + [9000 + j for j in range(25)],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    chunks = []
+
+    def step() -> None:
+        out = scheduler.schedule()
+        ids = list(out.num_scheduled_tokens)
+        sampled = []
+        for rid, num_tokens in out.num_scheduled_tokens.items():
+            req = scheduler.requests[rid]
+            end = req.num_computed_tokens
+            if rid == "producer" and req.num_output_tokens == 0:
+                chunks.append((end - num_tokens, end))
+            sampled.append([42] if end >= req.num_tokens else [])
+        scheduler.update_from_output(
+            out, ModelRunnerOutput(req_ids=ids, sampled_token_ids=sampled)
+        )
+
+    scheduler.add_request(producer)
+    step()
+    scheduler.add_request(sibling)
+    step()
+    assert "sibling" not in scheduler.running
+    scheduler.finish_requests(sibling.request_id, RequestStatus.FINISHED_ABORTED)
+    for _ in range(10):
+        if producer.num_output_tokens:
+            break
+        step()
+    assert producer.num_output_tokens == 1
+    assert chunks == [(0, 192), (192, 320), (320, 350)]
+
+
+def _sliding_window_fork_scheduler() -> Scheduler:
+    """A Mamba hybrid with a 256-token sliding-window group."""
+    model_config = ModelConfig(
+        model="facebook/opt-125m",
+        dtype="float16",
+        seed=42,
+        skip_tokenizer_init=True,
+        max_model_len=2048,
+    )
+    scheduler_config = SchedulerConfig(
+        max_num_seqs=4,
+        max_num_batched_tokens=192,
+        max_model_len=2048,
+        enable_chunked_prefill=True,
+        is_encoder_decoder=model_config.is_encoder_decoder,
+        watermark=0.0,
+        scheduler_reserve_full_isl=False,
+    )
+    cache_config = CacheConfig(
+        block_size=64,
+        gpu_memory_utilization=0.9,
+        cache_dtype="auto",
+        enable_prefix_caching=True,
+        prefix_match_unit=64,
+    )
+    num_blocks = 512
+    cache_config.num_gpu_blocks = num_blocks
+    vllm_config = VllmConfig(
+        scheduler_config=scheduler_config,
+        model_config=model_config,
+        cache_config=cache_config,
+        parallel_config=ParallelConfig(),
+    )
+    vllm_config.num_hash_lookahead_tokens = 0
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["swa"],
+                sliding_window_layer(
+                    AttentionSpec(
+                        block_size=64,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float32,
+                    ),
+                    sliding_window=256,
+                ),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaManager.layer_config(
+                    MambaSpec(
+                        block_size=64,
+                        shapes=((1, 1),),
+                        dtypes=(torch.float32,),
+                    ),
+                    enable_prefix_caching=True,
+                    num_speculative_blocks=0,
+                ),
+            ),
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    kv_cache_config.cache_hit_alignment_tokens = 64
+    return Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        block_size=64,
+        hash_block_size=64,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+    )
+
+
+def test_waiting_prefix_scan_skips_sliding_window_hybrids():
+    """Sparse SWA tails cannot be republished after the boundary is found."""
+    scheduler = _sliding_window_fork_scheduler()
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(64, sha256)
+    producer = Request(
+        "producer",
+        list(range(576)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    sibling = Request(
+        "sibling",
+        list(range(337)) + [9000 + j for j in range(576 - 337)],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    scheduler.add_request(producer)
+    out = scheduler.schedule()
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=[producer.request_id],
+            sampled_token_ids=[[]],
+        ),
+    )
+    scheduler.add_request(sibling)
+    out = scheduler.schedule()
+    assert "producer" in out.num_scheduled_tokens
+    assert producer.shared_prefix_boundary == 0
+
+
+def _chunked_local_fork_scheduler(max_num_batched_tokens: int = 192) -> Scheduler:
+    """A Mamba hybrid with a 256-token chunked-local attention group."""
+    model_config = ModelConfig(
+        model="facebook/opt-125m",
+        dtype="float16",
+        seed=42,
+        skip_tokenizer_init=True,
+        max_model_len=2048,
+    )
+    scheduler_config = SchedulerConfig(
+        max_num_seqs=4,
+        max_num_batched_tokens=max_num_batched_tokens,
+        max_model_len=2048,
+        enable_chunked_prefill=True,
+        is_encoder_decoder=model_config.is_encoder_decoder,
+        watermark=0.0,
+        scheduler_reserve_full_isl=False,
+    )
+    cache_config = CacheConfig(
+        block_size=64,
+        gpu_memory_utilization=0.9,
+        cache_dtype="auto",
+        enable_prefix_caching=True,
+        prefix_match_unit=64,
+    )
+    num_blocks = 512
+    cache_config.num_gpu_blocks = num_blocks
+    vllm_config = VllmConfig(
+        scheduler_config=scheduler_config,
+        model_config=model_config,
+        cache_config=cache_config,
+        parallel_config=ParallelConfig(),
+    )
+    vllm_config.num_hash_lookahead_tokens = 0
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["local"],
+                chunked_local_layer(
+                    AttentionSpec(
+                        block_size=64,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float32,
+                    ),
+                    attention_chunk_size=256,
+                ),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaManager.layer_config(
+                    MambaSpec(
+                        block_size=64,
+                        shapes=((1, 1),),
+                        dtypes=(torch.float32,),
+                    ),
+                    enable_prefix_caching=True,
+                    num_speculative_blocks=0,
+                ),
+            ),
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    kv_cache_config.cache_hit_alignment_tokens = 64
+    return Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        block_size=64,
+        hash_block_size=64,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+    )
+
+
+def test_waiting_prefix_scan_skips_chunked_local_hybrids():
+    """Chunked local attention nulls window-external blocks like SWA."""
+    scheduler = _chunked_local_fork_scheduler(max_num_batched_tokens=64)
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(64, sha256)
+    producer = Request(
+        "producer",
+        list(range(224)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    sibling = Request(
+        "sibling",
+        list(range(128)) + [9000 + j for j in range(96)],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    scheduler.add_request(producer)
+    out = scheduler.schedule()
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=[producer.request_id],
+            sampled_token_ids=[[]],
+        ),
+    )
+    scheduler.add_request(sibling)
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens == {"producer": 64}
+    assert producer.shared_prefix_boundary == 0
+
+
+def _fine_grained_fork_scheduler(
+    max_num_batched_tokens: int = 192, prefill_checkpoint_alignment: int = 16
+) -> Scheduler:
+    """64-token pages, 16-token hashes and internal checkpoints."""
+    model_config = ModelConfig(
+        model="facebook/opt-125m",
+        dtype="float16",
+        seed=42,
+        skip_tokenizer_init=True,
+        max_model_len=2048,
+    )
+    scheduler_config = SchedulerConfig(
+        max_num_seqs=4,
+        max_num_batched_tokens=max_num_batched_tokens,
+        max_model_len=2048,
+        enable_chunked_prefill=True,
+        is_encoder_decoder=model_config.is_encoder_decoder,
+        watermark=0.0,
+        scheduler_reserve_full_isl=False,
+    )
+    cache_config = CacheConfig(
+        block_size=64,
+        gpu_memory_utilization=0.9,
+        cache_dtype="auto",
+        enable_prefix_caching=True,
+        prefix_match_unit=16,
+        enable_mamba_shared_prefix_checkpoint=True,
+    )
+    num_blocks = 512
+    cache_config.num_gpu_blocks = num_blocks
+    vllm_config = VllmConfig(
+        scheduler_config=scheduler_config,
+        model_config=model_config,
+        cache_config=cache_config,
+        parallel_config=ParallelConfig(),
+    )
+    vllm_config.num_hash_lookahead_tokens = 0
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["attn"],
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaManager.layer_config(
+                    MambaSpec(
+                        block_size=64,
+                        shapes=((1, 1),),
+                        dtypes=(torch.float32,),
+                    ),
+                    enable_prefix_caching=True,
+                    num_speculative_blocks=0,
+                    num_prefill_checkpoint_blocks=1,
+                    prefill_checkpoint_alignment=prefill_checkpoint_alignment,
+                ),
+            ),
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    return Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        block_size=64,
+        hash_block_size=16,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+    )
+
+
+def test_last_page_fork_survives_fine_grained_internal_checkpoint():
+    """A fork on the prompt's last full page must still publish its state."""
+    scheduler = _fine_grained_fork_scheduler()
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(16, sha256)
+    producer = Request(
+        "producer",
+        list(range(350)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    sibling = Request(
+        "sibling",
+        list(range(325)) + [9000 + j for j in range(25)],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    producer_chunks, sibling_chunks = _prefill_chunks(scheduler, producer, sibling)
+    assert producer_chunks == [(0, 192), (192, 320), (320, 350)]
+    assert sibling_chunks[0][0] == 320
 
 
 def test_encoder_cap_keeps_the_alignment():
