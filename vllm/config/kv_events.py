@@ -72,6 +72,10 @@ class _KVEventsToggle:
 class KVEventsConfig(PublisherConfig, _KVEventsToggle):
     """Configuration for KV event publishing."""
 
+    _frontend_endpoint: str | None = None
+    """Private address the Rust frontend reads events from, bound in addition
+    to `endpoint`. Set from the engine's startup handshake, not by users."""
+
     # Dataclasses collect base fields in reverse MRO, so the toggle stays first.
     @property
     def enable_events(self) -> bool:

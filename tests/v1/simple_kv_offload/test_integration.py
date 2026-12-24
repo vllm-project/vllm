@@ -195,6 +195,148 @@ def test_hybrid_cpu_hit_is_requeued_after_it_finishes(vllm_runner, tmp_path):
         assert cached_tokens(prompt(0, 8), params(1)) == [128]
 
 
+def test_lazy_offload_restores_hybrid_prompt_tail(vllm_runner, monkeypatch):
+    """Lazy offload reuses a CPU prompt tail that ends inside a Mamba block."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    envs.disable_envs_cache()
+    unit = 64
+    with vllm_runner(
+        "Qwen/Qwen3.5-0.8B",
+        max_model_len=4096,
+        max_num_seqs=1,
+        num_gpu_blocks_override=32,
+        enable_prefix_caching=True,
+        prefix_match_unit=unit,
+        enforce_eager=True,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="SimpleCPUOffloadConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "cpu_bytes_to_use": 2 << 30,
+                "lazy_offload": True,
+            },
+        ),
+    ) as runner:
+        llm = runner.get_llm()
+        block = llm.llm_engine.vllm_config.cache_config.mamba_block_size
+        assert block % unit == 0 and block > unit
+
+        def generate(tokens, max_tokens):
+            params = SamplingParams(
+                temperature=0, max_tokens=max_tokens, ignore_eos=True, logprobs=5
+            )
+            return llm.generate(
+                TokensPrompt(prompt_token_ids=tokens), params, use_tqdm=False
+            )[0]
+
+        def reset_prefix_cache(reset_connector):
+            deadline = time.monotonic() + 30
+            while not llm.reset_prefix_cache(reset_connector=reset_connector):
+                assert time.monotonic() < deadline, "CPU stores did not finish"
+                llm.llm_engine.step()
+
+        # The last prompt hash boundary falls inside the second Mamba block.
+        prompt = [100 + (7 * i) % 1000 for i in range(block + unit + 1)]
+        boundary = block + unit
+        first = generate(prompt, 8)
+        next_turn = prompt + list(first.outputs[0].token_ids) + [11, 12]
+        # Unique requests walk the first turn's blocks out of the GPU pool,
+        # and lazy offload copies them to CPU on the way.
+        for seed in range(6):
+            generate([2000 + seed] * (block + 1), 1)
+        reset_prefix_cache(reset_connector=False)
+
+        warm = generate(next_turn, 8)
+        assert warm.num_cached_tokens == boundary
+        reset_prefix_cache(reset_connector=True)
+        cold = generate(next_turn, 8)
+        assert cold.num_cached_tokens == 0
+        check_logprobs_close(
+            outputs_0_lst=[
+                (list(cold.outputs[0].token_ids), "", cold.outputs[0].logprobs)
+            ],
+            outputs_1_lst=[
+                (list(warm.outputs[0].token_ids), "", warm.outputs[0].logprobs)
+            ],
+            name_0="cold",
+            name_1="cpu",
+        )
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_finished_mamba_decode_checkpoint_reloads_from_cpu(
+    vllm_runner, monkeypatch, async_scheduling
+):
+    """The previous answer's retained state survives GPU cache eviction."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    envs.disable_envs_cache()
+    with vllm_runner(
+        "vllm-project/Qwen3.5-0.8B-text-only",
+        max_model_len=2048,
+        max_num_batched_tokens=1024,
+        kv_cache_memory_bytes=512 << 20,
+        enable_prefix_caching=True,
+        prefix_cache_retention_interval=0,
+        enable_chunked_prefill=True,
+        async_scheduling=async_scheduling,
+        enforce_eager=True,
+        enable_flashinfer_autotune=False,
+        gdn_prefill_backend="triton",
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="SimpleCPUOffloadConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"cpu_bytes_to_use": 64 << 20},
+        ),
+    ) as runner:
+        llm = runner.get_llm()
+        block = llm.llm_engine.vllm_config.cache_config.mamba_block_size
+        assert block is not None
+        tokenizer = llm.get_tokenizer()
+        text = "Write a list of numbers, one per line, starting at 1.\n"
+        prompt_ids = tokenizer.encode(text * (block // 10 + 1))[: block + 4]
+
+        def generate(ids, max_tokens):
+            return llm.generate(
+                TokensPrompt(prompt_token_ids=ids),
+                SamplingParams(
+                    max_tokens=max_tokens,
+                    temperature=0,
+                    ignore_eos=True,
+                    logprobs=5,
+                ),
+                use_tqdm=False,
+            )[0]
+
+        def reset_cache(reset_connector=False):
+            deadline = time.monotonic() + 30
+            while not llm.reset_prefix_cache(reset_connector=reset_connector):
+                assert time.monotonic() < deadline, "CPU stores did not finish"
+                llm.llm_engine.step()
+
+        producer = generate(prompt_ids, block + 8)
+        followup = (
+            prompt_ids
+            + list(producer.outputs[0].token_ids)
+            + tokenizer.encode("\nContinue the sequence.\n")
+        )
+        reset_cache()
+        cached = generate(followup, 8)
+        assert cached.num_cached_tokens == 2 * block
+        reset_cache(reset_connector=True)
+        cold = generate(followup, 8)
+        assert cold.num_cached_tokens == 0
+        check_logprobs_close(
+            outputs_0_lst=[
+                (list(cached.outputs[0].token_ids), "", cached.outputs[0].logprobs)
+            ],
+            outputs_1_lst=[
+                (list(cold.outputs[0].token_ids), "", cold.outputs[0].logprobs)
+            ],
+            name_0="CPU checkpoint replay",
+            name_1="cold",
+        )
+
+
 def _make_llm(model: str, lazy: bool, cpu_bytes_to_use: int, **llm_kwargs) -> LLM:
     kv_transfer_config = KVTransferConfig(
         kv_connector="SimpleCPUOffloadConnector",

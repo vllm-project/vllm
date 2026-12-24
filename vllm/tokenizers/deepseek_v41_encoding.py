@@ -18,6 +18,8 @@ import copy
 import json
 from typing import Any, Dict, List, Optional, Union
 
+from vllm.tokenizers.deepseek_v4_encoding import sort_tool_results_by_call_order
+
 bos_token: str = "<｜begin▁of▁sentence｜>"
 eos_token: str = "<｜end▁of▁sentence｜>"
 thinking_start_token: str = "<think>"
@@ -140,46 +142,6 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return merged
 
 
-def sort_tool_results_by_call_order(
-    messages: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
-    """
-    Sort tool_result blocks within user messages by the order of tool_calls
-    in the preceding assistant message.
-    """
-    last_tool_call_order: Dict[str, int] = {}
-
-    for msg in messages:
-        role = msg.get("role")
-        if role == "assistant" and msg.get("tool_calls"):
-            last_tool_call_order = {}
-            for idx, tc in enumerate(msg["tool_calls"]):
-                tc_id = tc.get("id") or tc.get("function", {}).get("id", "")
-                if tc_id:
-                    last_tool_call_order[tc_id] = idx
-
-        elif role == "user" and msg.get("content_blocks"):
-            tool_blocks = [
-                b for b in msg["content_blocks"] if b.get("type") == "tool_result"
-            ]
-            if len(tool_blocks) > 1 and last_tool_call_order:
-                sorted_blocks = sorted(
-                    tool_blocks,
-                    key=lambda b: last_tool_call_order.get(b.get("tool_use_id", ""), 0),
-                )
-                sorted_idx = 0
-                new_blocks = []
-                for block in msg["content_blocks"]:
-                    if block.get("type") == "tool_result":
-                        new_blocks.append(sorted_blocks[sorted_idx])
-                        sorted_idx += 1
-                    else:
-                        new_blocks.append(block)
-                msg["content_blocks"] = new_blocks
-
-    return messages
-
-
 SYSTEM_SP_TOKEN = "<｜System｜>"
 
 tool_calls_block_name: str = " calls"
@@ -268,6 +230,29 @@ def render_tools(tools: List[Dict[str, Union[str, Dict[str, Any]]]]) -> str:
     )
 
 
+def parse_tool_call_arguments(arguments: Any) -> Dict[str, Any]:
+    """Parse tool call arguments into the dict the encoder renders.
+
+    Tolerates JSON strings, including double-encoded ones, and wraps anything
+    that is not an object as {"arguments": <original value>}. The V4.1 tokenizer
+    escapes the keys and strings of the result before rendering, with this same
+    function.
+    """
+    parsed = arguments
+    if not isinstance(parsed, dict):
+        for _ in range(2):
+            if isinstance(parsed, str):
+                try:
+                    parsed = json.loads(parsed)
+                except Exception:
+                    break
+            else:
+                break
+        if not isinstance(parsed, dict):
+            parsed = {"arguments": arguments}
+    return parsed
+
+
 def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
     """Encode tool call arguments into V4.1 DSML parameter format."""
     p_dsml_template = (
@@ -276,19 +261,7 @@ def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
     )
     P_dsml_strs = []
 
-    arguments = tool_call["arguments"]
-    if not isinstance(arguments, dict):
-        # Tolerate JSON strings, including double-encoded ones.
-        for _ in range(2):
-            if isinstance(arguments, str):
-                try:
-                    arguments = json.loads(arguments)
-                except Exception:
-                    break
-            else:
-                break
-        if not isinstance(arguments, dict):
-            arguments = {"arguments": tool_call["arguments"]}
+    arguments = parse_tool_call_arguments(tool_call["arguments"])
 
     for k, v in arguments.items():
         P_dsml_strs.append(

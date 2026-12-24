@@ -29,10 +29,11 @@ from vllm.v1.simple_kv_offload.sizing import (
     num_offload_blocks,
     offload_capacity_blocks,
     rank_shared_layer_bytes,
+    rank_shared_segments,
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 
 logger = init_logger(__name__)
 
@@ -89,6 +90,9 @@ class SimpleCPUOffloadWorker:
 
         # Metadata for the current step
         self._connector_metadata: SimpleCPUOffloadMetadata | None = None
+        # Pending load event -> request IDs, from the latest metadata. Kept
+        # after the metadata is cleared, for get_finished() between steps.
+        self._load_event_to_reqs: dict[int, list[str]] = {}
 
         # Compute-done event recorded before each store; reused across steps
         # (get_finished runs once per step, copy queue is FIFO).
@@ -100,94 +104,43 @@ class SimpleCPUOffloadWorker:
         # Completed store events to report via build_connector_worker_meta
         self._completed_store_events: dict[int, int] = {}
 
-    def register_kv_caches(
-        self,
-        kv_caches: dict[str, torch.Tensor],
-    ) -> None:
+    def register_kv_caches(self, kv_caches: "KVCacheViews") -> None:
         """Register GPU KV caches and allocate pinned CPU tensors.
-        The worker will infer the underlying raw storage from the kv_caches.
 
         Args:
-            kv_caches: Per-layer GPU KV caches. Values are either a single
-                tensor (attention layers) or a list of tensors (Mamba layers
-                in hybrid models). All values are included for offloading
-                by resolving to their underlying raw storage.
+            kv_caches: Per-layer GPU KV caches, offloaded whole: every segment
+                of the device pool, whichever layers it holds.
 
         """
-        if not kv_caches:
+        memory = kv_caches.memory
+        if not memory.base_tensors:
             logger.warning("No KV caches to offload.")
             return
 
-        self.device = next(iter(kv_caches.values())).device
-
-        assert self.kv_cache_config is not None
-        num_blocks = self.kv_cache_config.num_blocks
-        assert self.kv_cache_config.kv_cache_tensors
+        self.device = memory.base_tensors[0].device
 
         # The DMA backend copies blocks as base + block_id * stride(0), so every
-        # region is a [num_blocks, block_bytes] view. Block bytes come from each
-        # tensor's placement -- layers in one allocation can differ in page size.
-        unique_gpu_caches: dict[str, torch.Tensor] = {}
-        seen: set[tuple[torch.device, int]] = set()
+        # entry is a [num_blocks, block_bytes] view of one segment.
+        assert self.kv_cache_config is not None
+        num_blocks = self.kv_cache_config.pool_num_blocks(0)
+        device_segments = [s for s in memory.segments if s.pool == 0]
+        unique_gpu_caches = {
+            str(index): memory.span_view(segment, num_blocks)
+            for index, segment in enumerate(device_segments)
+        }
         shared_layers = (
             rank_shared_layer_bytes(self.kv_cache_config, self.vllm_config)
             if self.share_replicated_regions
             else {}
         )
-        shared_names: list[str] = []
-        for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
-            name = next((n for n in kv_cache_tensor.layers if n in kv_caches), None)
-            if name is None:
-                continue
-            num_layers = len(kv_cache_tensor.layers)
-            block_bytes = kv_cache_tensor.block_stride
-            blocks_span = num_blocks * block_bytes
-            layer_outermost = kv_cache_tensor.layer_stride >= blocks_span
-            if layer_outermost:
-                # One region per layer, or per KV head group under LHBNC.
-                start = kv_cache_tensor.offset
-                span = num_layers * kv_cache_tensor.layer_stride
-                layer_names = kv_cache_tensor.layers
-            else:
-                start = 0
-                span = blocks_span
-                layer_names = kv_cache_tensor.layers[:1]
-
-            cache = kv_caches[name]
-            raw = torch.empty(0, dtype=torch.int8, device=cache.device).set_(
-                cache.untyped_storage()
-            )
-            assert raw.numel() >= start + span, (
-                f"KV cache {name!r} storage has {raw.numel()} bytes, smaller than "
-                f"the {span} bytes it places at offset {start}"
-            )
-            regions = raw[start : start + span].view(-1, num_blocks, block_bytes)
-            groups_per_layer, remainder = divmod(len(regions), len(layer_names))
-            assert remainder == 0, (
-                f"KV cache {name!r} places {len(layer_names)} layers in "
-                f"{len(regions)} block-strided regions"
-            )
-            for idx, region in enumerate(regions):
-                key = (region.device, region.data_ptr())
-                if key in seen:
-                    continue
-                seen.add(key)
-                layer_name = layer_names[idx // groups_per_layer]
-                key_name = (
-                    layer_name
-                    if groups_per_layer == 1
-                    else f"{layer_name}.{idx % groups_per_layer}"
-                )
-                unique_gpu_caches[key_name] = region
-                if layer_name in shared_layers:
-                    shared_names.append(key_name)
-
-        # Compute per-tensor bytes_per_block. Tensors may have different
-        # page_size_bytes (e.g., layers of one group with varying head_size).
-        per_tensor_bpb = [
-            t.stride(0) * t.element_size() for t in unique_gpu_caches.values()
+        shared_segments = rank_shared_segments(memory, shared_layers)
+        shared_names = [
+            name
+            for name, segment in zip(unique_gpu_caches, device_segments)
+            if segment in shared_segments
         ]
-        total_bytes_per_block = sum(per_tensor_bpb)
+
+        total_bytes_per_block = sum(s.block_stride for s in device_segments)
         shared_bytes_per_block = sum(shared_layers.values())
         world_size = self.vllm_config.parallel_config.world_size if shared_layers else 1
 
@@ -232,7 +185,6 @@ class SimpleCPUOffloadWorker:
             return num_offload_blocks(
                 self.kv_cache_config,
                 capacity_bytes,
-                bytes_per_block,
                 shared_bytes_per_block,
                 world_size,
             )
@@ -389,6 +341,7 @@ class SimpleCPUOffloadWorker:
             cpu_page_size=nbytes,
             barrier=lambda: get_tp_group().barrier(),
             populate_shard=(parallel_config.rank, parallel_config.world_size),
+            unlink_owner=parallel_config.rank == 0,
         )
         return self._shared_region.base_tensor
 
@@ -416,6 +369,7 @@ class SimpleCPUOffloadWorker:
 
     def bind_connector_metadata(self, metadata: SimpleCPUOffloadMetadata) -> None:
         self._connector_metadata = metadata
+        self._load_event_to_reqs = metadata.load_event_to_reqs
         if metadata.load_event >= 0:
             self._pending_load_event_indices.add(metadata.load_event)
         if metadata.store_event >= 0:
@@ -473,34 +427,30 @@ class SimpleCPUOffloadWorker:
         Loads are submitted in start_load_kv() and stores in wait_for_save().
 
         Returns:
-            tuple of (finished_sending, finished_recving).
-            - finished_sending: always None (stores use worker metadata).
-            - finished_recving: req_ids whose loads have completed.
+            `(finished_sending, finished_recving)`, where `finished_sending` is
+                always `None` (stores are reported by
+                `build_connector_worker_meta()`) and `finished_recving` holds the
+                req_ids whose loads have completed.
 
         """
-        metadata = self._connector_metadata
         finished_recving: set[str] = set()
 
         if self._pending_load_event_indices:
             load_wm = self._poll_stream_events(is_store=False)
             for j in [j for j in self._pending_load_event_indices if j <= load_wm]:
                 self._pending_load_event_indices.discard(j)
-                req_ids = (
-                    metadata.load_event_to_reqs.get(j) if metadata is not None else None
-                )
-                if req_ids:
+                if req_ids := self._load_event_to_reqs.get(j):
                     finished_recving.update(req_ids)
-
-        if self._pending_store_event_indices:
-            store_wm = self._poll_stream_events(is_store=True)
-            for j in [j for j in self._pending_store_event_indices if j <= store_wm]:
-                self._pending_store_event_indices.discard(j)
-                self._completed_store_events[j] = 1
 
         return None, finished_recving or None
 
     def build_connector_worker_meta(self) -> SimpleCPUOffloadWorkerMetadata | None:
         """Return completed store events since the last call."""
+        if self._pending_store_event_indices:
+            store_wm = self._poll_stream_events(is_store=True)
+            for j in [j for j in self._pending_store_event_indices if j <= store_wm]:
+                self._pending_store_event_indices.discard(j)
+                self._completed_store_events[j] = 1
         if not self._completed_store_events:
             return None
         meta = SimpleCPUOffloadWorkerMetadata(

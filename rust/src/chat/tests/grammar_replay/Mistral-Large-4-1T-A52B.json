@@ -29,10 +29,6 @@
         "none_schema": {
           "completion": "[THINK]Need call the weather and add tools.[/THINK]{\"answer\":\"sunny\"}",
           "generation_token_ids": [34, 60332, 4811, 1327, 29317, 1413, 2867, 12017, 1046, 35, 3745, 29916, 1951, 44915, 7167, 23665, 2]
-        },
-        "auto_schema_content": {
-          "completion": "[THINK]Need call the weather and add tools.[/THINK]{\"answer\":\"sunny\"}",
-          "generation_token_ids": [34, 60332, 4811, 1327, 29317, 1413, 2867, 12017, 1046, 35, 3745, 29916, 1951, 44915, 7167, 23665, 2]
         }
       }
     }

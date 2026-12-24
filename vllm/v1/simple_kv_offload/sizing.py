@@ -6,9 +6,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from vllm.utils.math_utils import round_up
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import (
+        KVCacheBlockSpan,
+        KVCacheConfig,
+        KVCacheMemory,
+    )
 
 
 def offload_capacity_blocks(
@@ -28,20 +34,18 @@ def offload_capacity_blocks(
 def num_offload_blocks(
     kv_cache_config: KVCacheConfig,
     capacity_bytes: int,
-    bytes_per_block: int,
     shared_bytes_per_block: int = 0,
     world_size: int = 1,
 ) -> int:
     """How many blocks of the pipeline stage with the largest blocks fit in
-    `capacity_bytes`; without `pipeline_stages`, blocks of `bytes_per_block`."""
-    largest = max(
-        (stage.bytes_per_block for stage in kv_cache_config.pipeline_stages),
-        default=bytes_per_block,
-    )
+    `capacity_bytes`."""
     return max(
         1,
         offload_capacity_blocks(
-            capacity_bytes, largest, shared_bytes_per_block, world_size
+            capacity_bytes,
+            kv_cache_config.max_stage_bytes_per_block,
+            shared_bytes_per_block,
+            world_size,
         ),
     )
 
@@ -52,12 +56,14 @@ def rank_shared_layer_bytes(
     """Bytes per block of each layer whose KV every rank holds identically.
 
     Applies to tensor parallelism alone on one node with the multiprocessing
-    executor. Cache groups can overlay each other in memory, so a layer is
-    shared only if its regions hold nothing but its own KV.
+    executor, a layer-outermost layout and one KV cache group, because cache
+    groups overlay each other in memory. The result comes from the specs, so
+    the scheduler, whose config places no tensors, matches the workers.
     """
     from vllm.v1.kv_cache_interface import AttentionSpec
 
     parallel_config = vllm_config.parallel_config
+    groups = kv_cache_config.kv_cache_groups
     if (
         parallel_config.tensor_parallel_size == 1
         or parallel_config.world_size != parallel_config.tensor_parallel_size
@@ -65,33 +71,35 @@ def rank_shared_layer_bytes(
         or parallel_config.decode_context_parallel_size > 1
         or parallel_config.distributed_executor_backend != "mp"
         or parallel_config.nnodes_within_dp != 1
+        or len(groups) != 1
+        or groups[0].host_resident
+        or vllm_config.cache_config.get_resolved_kv_cache_layout().is_block_outermost
     ):
         return {}
-    num_blocks = kv_cache_config.num_blocks
-    tensors = kv_cache_config.kv_cache_tensors
-    if any(
-        t.host_resident or t.layer_stride < num_blocks * t.block_stride for t in tensors
-    ):
-        return {}
-    replicated = {
-        name
-        for group in kv_cache_config.kv_cache_groups
-        for name, spec in group.kv_cache_specs.items()
+    return {
+        name: round_up(spec.page_size_bytes, spec.get_block_stride_alignment())
+        for name, spec in groups[0].kv_cache_specs.items()
         if isinstance(spec, AttentionSpec) and spec.max_tp_shards == 1
     }
-    spans = [(t.offset, t.offset + len(t.layers) * t.layer_stride) for t in tensors]
-    shared: dict[str, int] = {}
-    for tensor, (start, end) in zip(tensors, spans):
-        overlapping = sum(s < end and start < e for s, e in spans)
-        if overlapping == 1 and replicated.issuperset(tensor.layers):
-            shared.update(
-                dict.fromkeys(tensor.layers, tensor.layer_stride // num_blocks)
-            )
+
+
+def rank_shared_segments(
+    memory: KVCacheMemory, shared_layers: dict[str, int]
+) -> set[KVCacheBlockSpan]:
+    """The segments that hold `shared_layers`. Raises if another layer uses one
+    of them, or if they do not add up to the bytes per block that
+    `rank_shared_layer_bytes` counted."""
+    shared: set[KVCacheBlockSpan] = set()
+    private: set[KVCacheBlockSpan] = set()
+    for name, spans in memory.layer_spans.items():
+        (shared if name in shared_layers else private).update(
+            span._replace(length=span.block_stride) for span in spans
+        )
+    placed_bytes = sum(s.block_stride for s in memory.segments if s in shared)
+    if shared & private or placed_bytes != sum(shared_layers.values()):
+        raise ValueError(
+            "share_replicated_regions: the KV cache placement does not keep the "
+            f"replicated layers {list(shared_layers)} in regions of their own; "
+            "unset share_replicated_regions."
+        )
     return shared
-
-
-def gpu_total_bytes(gpu_config: KVCacheConfig) -> int:
-    assert len(gpu_config.kv_cache_tensors) > 0
-    # Every KVCacheTensor describes placement within the same backing allocation,
-    # so its size is the total GPU KV cache size.
-    return gpu_config.kv_cache_tensors[0].size

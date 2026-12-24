@@ -38,12 +38,10 @@ class InternS1VisionPatchEmbeddings(nn.Module):
         num_patches = (image_size[1] // patch_size[1]) * (
             image_size[0] // patch_size[0]
         )
-        patch_shape = (image_size[0] // patch_size[0], image_size[1] // patch_size[1])
         self.image_size = image_size
         self.patch_size = patch_size
         self.num_channels = num_channels
         self.num_patches = num_patches
-        self.patch_shape = patch_shape
 
         self.projection = Conv2dLayer(
             num_channels, hidden_size, kernel_size=patch_size, stride=patch_size
@@ -205,11 +203,13 @@ class InternSdpaAttention(nn.Module):
                 self.dummy_dim,
                 eps=config.layer_norm_eps,
                 var_hidden_size=self.embed_dim,
+                enforce_enable=True,
             )
             self.k_norm = RMSNorm(
                 self.dummy_dim,
                 eps=config.layer_norm_eps,
                 var_hidden_size=self.embed_dim,
+                enforce_enable=True,
             )
 
         self.projection_layer = nn.Linear(self.dummy_dim, self.embed_dim)

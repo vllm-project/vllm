@@ -137,7 +137,8 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> CompressorMetadata:
-        num_tokens = common_attn_metadata.slot_mapping.numel() // self.pcp_size
+        pcp_size = self.pcp_size if common_attn_metadata.pcp_partitioned else 1
+        num_tokens = common_attn_metadata.slot_mapping.numel() // pcp_size
         positions = common_attn_metadata.positions
         assert positions is not None
         token_to_req_indices = common_attn_metadata.token_to_req_indices(
@@ -161,7 +162,7 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
             query_start_loc=common_attn_metadata.query_start_loc,
             token_to_req_indices=token_to_req_indices,
         )
-        if self.pcp_size > 1:
+        if common_attn_metadata.pcp_partitioned:
             self._link_pcp_chunks(metadata, common_attn_metadata.num_reqs, positions)
         return metadata
 
@@ -285,6 +286,10 @@ class DeepseekCompressor(nn.Module):
     indexer K kernels, which the attention layer can schedule concurrently.
     """
 
+    # ROCm DeepSeek-V4.1 amd_kernels route `compressor` (amd/akr_attn), set at
+    # load
+    akr: Any = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -305,7 +310,6 @@ class DeepseekCompressor(nn.Module):
         self.compress_ratio = compress_ratio
         self.hidden_size = hidden_size
         self.head_dim = head_dim
-        self.rotate = rotate
         self.prefix = prefix
         self.k_cache_prefix = k_cache_prefix
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
@@ -369,12 +373,20 @@ class DeepseekCompressor(nn.Module):
         attn_metadata = get_forward_context().attn_metadata
         if not isinstance(attn_metadata, dict):
             return None
+        if self.akr is not None:
+            from vllm.models.deepseek_v41.amd import akr_attn
+
+            # amd_kernels route `compressor` (attention.compressor_insert): one
+            # launch saves the state and inserts the main and indexer keys
+            if akr_attn.compress_insert(self, kv_score, positions, attn_metadata):
+                return None
 
         prev_rows = prev_row_indices = ring_write_slots = None
         if self.state_cache is None:
             state_cache = query_start_loc = token_to_req_indices = None
-            slot_mapping = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
-            if self.pcp_size > 1:
+            cache_metadata = cast(Any, attn_metadata[self.k_cache_prefix])
+            slot_mapping = cache_metadata.slot_mapping
+            if cache_metadata.pcp_partitioned:
                 slot_mapping = slot_mapping.chunk(self.pcp_size)[self.pcp_rank]
         else:
             state_metadata = cast(
@@ -384,8 +396,7 @@ class DeepseekCompressor(nn.Module):
             slot_mapping = state_metadata.slot_mapping
             query_start_loc = state_metadata.query_start_loc
             token_to_req_indices = state_metadata.token_to_req_indices
-            if self.pcp_size > 1:
-                assert state_metadata.gather_tokens is not None
+            if state_metadata.gather_tokens is not None:
                 prev_rows = get_pcp_group().all_gather(
                     kv_score[state_metadata.gather_tokens], dim=0
                 )
@@ -393,12 +404,14 @@ class DeepseekCompressor(nn.Module):
                 ring_write_slots = state_metadata.ring_write_slots
 
         kv_cache = kv_slot_mapping = cos_sin_cache = None
-        if rotary_emb is not None and self.pcp_size == 1:
-            main_cache = self._static_forward_context[self.k_cache_prefix].kv_cache
-            main_slots = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
-            if main_cache.dtype == torch.uint8 and main_cache.shape[-1] == 584:
-                kv_cache, kv_slot_mapping = main_cache, main_slots
-                cos_sin_cache = rotary_emb.cos_sin_cache
+        if rotary_emb is not None:
+            cache_metadata = cast(Any, attn_metadata[self.k_cache_prefix])
+            if not cache_metadata.pcp_partitioned:
+                main_cache = self._static_forward_context[self.k_cache_prefix].kv_cache
+                main_slots = cache_metadata.slot_mapping
+                if main_cache.dtype == torch.uint8 and main_cache.shape[-1] == 584:
+                    kv_cache, kv_slot_mapping = main_cache, main_slots
+                    cos_sin_cache = rotary_emb.cos_sin_cache
 
         latent = torch.empty(
             kv_score.shape[0],

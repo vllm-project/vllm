@@ -4,11 +4,16 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
-from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    make_kv_cache_group,
+    make_kv_cache_group_from_specs,
+)
 from tests.v1.kv_connector.unit.test_multi_connector import _lookahead_connector_config
-from tests.v1.kv_connector.unit.utils import create_vllm_config
+from tests.v1.kv_connector.unit.utils import as_single_stage, create_vllm_config
 from tests.v1.simple_kv_offload.test_scheduler import (
     _BYTES_PER_BLOCK,
     BLOCK_SIZE,
@@ -16,21 +21,32 @@ from tests.v1.simple_kv_offload.test_scheduler import (
     HEAD_SIZE,
     NUM_KV_HEADS,
     _make_lookahead_config,
+    _make_vllm_config,
 )
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    kv_connector_may_load_foreign_kv,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (
     SimpleCPUOffloadConnector,
 )
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
+from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheMemory,
     KVCacheTensor,
     MLAAttentionSpec,
+)
+from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.simple_kv_offload.sizing import (
+    rank_shared_layer_bytes,
+    rank_shared_segments,
 )
 
 
@@ -52,11 +68,12 @@ def _make_kv_cache_config(num_blocks: int = 16) -> KVCacheConfig:
             block_stride=_BYTES_PER_BLOCK,
         )
     ]
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,
     )
+    return as_single_stage(kv_cache_config)
 
 
 def _make_connector(
@@ -129,6 +146,38 @@ def test_multi_cpu_coordinator_uses_parent_hash_protocol(supported):
     assert coord.block_pool.num_hash_lookahead_tokens == num_lookahead
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("extra_config", "may_load_foreign_kv"),
+    [
+        (None, True),
+        ({"canonical_kv": True}, False),
+        # Only a JSON true opts in; a string is not parsed.
+        ({"canonical_kv": "true"}, True),
+        # The disk backend is not claimed.
+        ({"canonical_kv": True, "kv_offload_backend": "disk"}, True),
+    ],
+)
+@pytest.mark.parametrize("multi", [False, True])
+def test_canonical_kv_is_opt_in(extra_config, may_load_foreign_kv, multi):
+    """Backends keep foreign-KV-unsafe fast paths only when the operator opts in,
+    also as a MultiConnector child."""
+    config = _make_vllm_config()
+    child = {
+        "kv_connector": "SimpleCPUOffloadConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": extra_config or {},
+    }
+    if multi:
+        child = {
+            "kv_connector": "MultiConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {"connectors": [child]},
+        }
+    config.kv_transfer_config = KVTransferConfig(**child)
+    assert kv_connector_may_load_foreign_kv(config) is may_load_foreign_kv
+
+
 def test_disk_mode_rejects_non_positive_capacity() -> None:
     """Disk mode with disk_capacity_bytes <= 0 raises ValueError.
 
@@ -157,7 +206,7 @@ def _make_ring_kv_cache_config(num_blocks: int = 16) -> KVCacheConfig:
     ring = AttentionSpec(
         block_size=6, num_kv_heads=1, head_size=32, head_size_v=0, dtype=DTYPE
     )
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -178,6 +227,7 @@ def _make_ring_kv_cache_config(num_blocks: int = 16) -> KVCacheConfig:
             make_kv_cache_group(["ring"], ring, CircularBufferManager),
         ],
     )
+    return as_single_stage(kv_cache_config)
 
 
 def test_ring_scratch_group_is_accepted_and_never_offloaded() -> None:
@@ -210,45 +260,71 @@ def test_ring_scratch_group_is_accepted_and_never_offloaded() -> None:
     [(False, False, 64), (True, False, 76), (True, True, 64)],
 )
 def test_share_replicated_regions_sizes_cpu_pool(share, aliased, expected_blocks):
+    """The scheduler's config places no tensors, so the shared bytes come from
+    the specs, and only a single cache group shares any."""
     world_size, num_blocks = 2, 4
+    attn = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+    )
+    # A group of its own overlays the attention group from byte 0, which a
+    # layer-outer layout allows only for equal pages.
     index = MLAAttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=1,
-        head_size=HEAD_SIZE,
+        head_size=HEAD_SIZE * (2 if aliased else 1),
         dtype=DTYPE,
         max_tp_shards=1,
     )
-    index_bytes = index.page_size_bytes
-    kv_cache_config = _make_kv_cache_config(num_blocks)
-    attn_tensor = kv_cache_config.kv_cache_tensors[0]
-    attn_bytes = attn_tensor.size
-    attn_tensor.size += index_bytes * num_blocks
-    kv_cache_config.kv_cache_tensors.append(
-        KVCacheTensor(
-            size=attn_tensor.size,
-            layers=["index"],
-            layer_stride=index_bytes * num_blocks,
-            block_stride=index_bytes,
-            offset=0 if aliased else attn_bytes,
-        )
-    )
-    kv_cache_config.kv_cache_groups[0].kv_cache_specs["index"] = index
+    if aliased:
+        groups = [
+            make_kv_cache_group(["layer0"], attn),
+            make_kv_cache_group(["index"], index),
+        ]
+    else:
+        groups = [make_kv_cache_group_from_specs({"layer0": attn, "index": index})]
 
     vllm_config = create_vllm_config(
         kv_connector="SimpleCPUOffloadConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={
-            "cpu_bytes_to_use": world_size * 64 * (_BYTES_PER_BLOCK + index_bytes),
-            "share_replicated_regions": share,
-        },
+        kv_connector_extra_config={"share_replicated_regions": share},
     )
+    vllm_config.cache_config.kv_cache_layout = KVCacheLayout.LBNHC.name
     parallel_config = vllm_config.parallel_config
     parallel_config.tensor_parallel_size = parallel_config.world_size = world_size
     parallel_config.distributed_executor_backend = "mp"
+    worker_config = as_single_stage(
+        get_kv_cache_config_from_groups(vllm_config, groups, num_blocks)
+    )
+    assert vllm_config.kv_transfer_config is not None
+    vllm_config.kv_transfer_config.kv_connector_extra_config["cpu_bytes_to_use"] = (
+        world_size * 64 * worker_config.max_stage_bytes_per_block
+    )
 
     connector = SimpleCPUOffloadConnector(
-        vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
+        vllm_config,
+        KVConnectorRole.SCHEDULER,
+        replace(worker_config, kv_cache_tensors=[]),
     )
     # Shared: 2 ranks * 98304 B // (2 * 1024 B private + 512 B stored once).
     assert connector.scheduler_manager is not None
     assert connector.scheduler_manager.num_cpu_blocks == expected_blocks
+
+    shared = rank_shared_layer_bytes(worker_config, vllm_config)
+    layout = KVCacheLayout.LBNHC
+    memory = KVCacheMemory(
+        base_tensors=(),
+        registration_tensors=(),
+        segments=worker_config.segments(layout),
+        layer_spans=worker_config.layer_spans(layout),
+    )
+    index_spans = memory.layer_spans["index"]
+    assert rank_shared_segments(memory, shared) == (
+        set(index_spans) if shared else set()
+    )
+    if shared:
+        overlaid = dict.fromkeys(memory.layer_spans, index_spans)
+        with pytest.raises(ValueError, match="regions of their own"):
+            rank_shared_segments(replace(memory, layer_spans=overlaid), shared)

@@ -571,11 +571,16 @@ class TestLoadWeightsExpertMapping:
         quant_method="tensor",
         layer_name="model.layers.0.mlp.experts",
         is_gated=True,
+        num_redundant_experts=0,
     ):
         experts = torch.nn.Module()
         experts.layer_name = layer_name
         experts.shared_expert_online_loader = None
-        experts.moe_config = SimpleNamespace(is_act_and_mul=is_gated)
+        experts.moe_config = SimpleNamespace(
+            is_act_and_mul=is_gated,
+            num_experts=16 + num_redundant_experts,
+            num_logical_experts=16,
+        )
         experts.get_expert_mapping = lambda **_: mapping
         experts.is_fused_checkpoint_transposed = transposed
         experts._orient_fused_weight = RoutedExperts._orient_fused_weight
@@ -620,7 +625,6 @@ class TestLoadWeightsExpertMapping:
         mapping = self._mapping(
             projs,
             num_redundant_experts=4,
-            lora_base_layer_prefix=lora_prefix,
             is_gated=projs[2] is not None,
         )
         for logical_id, physical_ids in [(1, (1, 17)), (10, (10,))]:
@@ -650,9 +654,7 @@ class TestLoadWeightsExpertMapping:
     def test_per_expert_fused_gate_up_keeps_both_halves(
         self, projs, fused_name, lora_prefix
     ):
-        mapping = self._mapping(
-            projs, num_redundant_experts=4, lora_base_layer_prefix=lora_prefix
-        )
+        mapping = self._mapping(projs, num_redundant_experts=4)
         weight = torch.arange(12).reshape(4, 3)
         calls = self._load(mapping, [(f"1.{fused_name}.{lora_prefix}weight", weight)])
         assert [call[:3] for call in calls] == [
@@ -702,6 +704,21 @@ class TestLoadWeightsExpertMapping:
             *(("w2_weight", "w2", expert) for expert in range(16)),
         ]
         for call, expected in zip(calls, [*up_proj, *down_proj]):
+            torch.testing.assert_close(call[3], expected, rtol=0, atol=0)
+
+    def test_stacked_tensors_fill_redundant_experts(self):
+        """Redundant physical experts 16, 17 replicate logical experts 0, 1."""
+        mapping = self._mapping(
+            ("up_proj", "down_proj", None), num_redundant_experts=2, is_gated=False
+        )
+        up_proj = torch.arange(16 * 4 * 3).reshape(16, 4, 3)
+        calls = self._load(
+            mapping, [("up_proj", up_proj)], is_gated=False, num_redundant_experts=2
+        )
+        assert [call[:3] for call in calls] == [
+            ("w13_weight", "w1", expert) for expert in range(18)
+        ]
+        for call, expected in zip(calls, [*up_proj, *up_proj[:2]]):
             torch.testing.assert_close(call[3], expected, rtol=0, atol=0)
 
     @pytest.mark.parametrize(

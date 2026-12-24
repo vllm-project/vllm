@@ -241,11 +241,11 @@ class MiMoVisionAttention(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: torch.Tensor,
     ) -> torch.Tensor:
-        """Window attention with the per-head sink applied to key 0.
+        """Window attention with the per-head sink as a null softmax logit.
 
-        The reference adds `sinks[h]` to the logit of each sequence's first
-        key, which the Triton prefill kernel supports directly, so the softmax
-        normalizes over the biased scores in one pass.
+        The sink only enlarges the softmax denominator and carries no value.
+        Biasing the first key instead makes every patch of a flat-colour image
+        produce the same output, so the language model loses the image.
         """
         from vllm.v1.attention.ops.triton_prefill_attention import (
             context_attention_fwd,
@@ -272,7 +272,7 @@ class MiMoVisionAttention(nn.Module):
             sliding_window_q=w,
             sliding_window_k=w,
             sinks=sinks,
-            sinks_bias_key0=True,
+            sinks_bias_key0=False,
         )
         return output
 
@@ -374,8 +374,8 @@ class MiMoVisionBlock(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        self.norm1 = RMSNorm(dim, eps=norm_eps)
-        self.norm2 = RMSNorm(dim, eps=norm_eps)
+        self.norm1 = RMSNorm(dim, eps=norm_eps, enforce_enable=True)
+        self.norm2 = RMSNorm(dim, eps=norm_eps, enforce_enable=True)
         self.attn = MiMoVisionAttention(
             embed_dim=dim,
             num_heads=num_heads,
@@ -455,7 +455,7 @@ class MiMoVisionTransformer(nn.Module):
             hidden_size=vision_cfg.hidden_size,
         )
 
-        norm_layer = partial(RMSNorm, eps=norm_eps)
+        norm_layer = partial(RMSNorm, eps=norm_eps, enforce_enable=True)
 
         # Rotary embedding for 2D positions.
         # With partial_rotary_factor=0.5 and head_size=qk_channels:
@@ -1267,6 +1267,8 @@ class MiMoV2OmniForCausalLM(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsQuant, SupportsEagle3
 ):
     supports_encoder_tp_data = True
+
+    packed_modules_mapping = MiMoV2FlashForCausalLM.packed_modules_mapping
 
     # To ensure correct weight loading and mapping.
     hf_to_vllm_mapper = WeightsMapper(

@@ -4,18 +4,21 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use expect_test::{ExpectFile, expect_file};
+use expect_test::{ExpectFile, expect, expect_file};
 use serde_json::json;
 use thiserror_ext::AsReport;
-use vllm_text::tokenizer::Tokenizer;
+use vllm_text::tokenizer::{AddedTokens, Tokenizer};
 
 use crate::EffortValue;
-use crate::renderer::test_utils::{FixtureRequestOptions, fixture_chat_request};
+use crate::renderer::test_utils::{
+    FixtureRequestOptions, fixture_chat_request, tool_search_request,
+};
 
 use super::{
-    AUDIO_END, CONTENT_AUDIO_INPUT, CONTENT_IMAGE, CONTENT_INVOKE_TOOL_JSON, CONTENT_TEXT,
-    CONTENT_THINKING, CONTENT_XML, END_MESSAGE, InklingChatRenderer, MESSAGE_MODEL, MESSAGE_SYSTEM,
-    MESSAGE_TOOL, MESSAGE_USER,
+    AUDIO_END, AUDIO_SOFT_PLACEHOLDER, CONTENT_AUDIO_INPUT, CONTENT_IMAGE,
+    CONTENT_INVOKE_TOOL_JSON, CONTENT_TEXT, CONTENT_THINKING, CONTENT_XML, END_MESSAGE,
+    IMAGE_SOFT_PLACEHOLDER, InklingChatRenderer, MESSAGE_MODEL, MESSAGE_SYSTEM, MESSAGE_TOOL,
+    MESSAGE_USER,
 };
 use crate::event::{AssistantContentBlock, AssistantToolCall};
 use crate::request::{ChatContentPart, ChatMessage, ChatRequest, GenerationPromptMode};
@@ -24,16 +27,13 @@ use crate::{ChatRenderer, Error};
 pub(super) struct FixtureTokenizer;
 
 impl Tokenizer for FixtureTokenizer {
-    fn encode(
+    fn encode_with(
         &self,
         text: &str,
         _add_special_tokens: bool,
+        _added_tokens: AddedTokens,
     ) -> vllm_text::tokenizer::Result<Vec<u32>> {
         Ok(text.bytes().map(u32::from).collect())
-    }
-
-    fn encode_ordinary(&self, text: &str) -> vllm_tokenizer::Result<Vec<u32>> {
-        self.encode(text, false)
     }
 
     fn decode(
@@ -62,6 +62,8 @@ impl Tokenizer for FixtureTokenizer {
             CONTENT_XML => Some(200024),
             "<|audio_end|>" => Some(200043),
             "<|content_invoke_tool_json|>" => Some(200049),
+            AUDIO_SOFT_PLACEHOLDER => Some(200053),
+            IMAGE_SOFT_PLACEHOLDER => Some(200054),
             _ => None,
         }
     }
@@ -81,6 +83,8 @@ impl Tokenizer for FixtureTokenizer {
             200024 => CONTENT_XML,
             200043 => "<|audio_end|>",
             200049 => "<|content_invoke_tool_json|>",
+            200053 => AUDIO_SOFT_PLACEHOLDER,
+            200054 => IMAGE_SOFT_PLACEHOLDER,
             _ => return None,
         };
         Some(token.to_string())
@@ -154,7 +158,7 @@ fn flush_text_bytes(out: &mut String, text_bytes: &mut Vec<u8>) {
     text_bytes.clear();
 }
 
-fn symbolic_tokens() -> [(&'static str, u32); 13] {
+fn symbolic_tokens() -> [(&'static str, u32); 15] {
     [
         (MESSAGE_USER, 200000),
         (MESSAGE_MODEL, 200001),
@@ -169,6 +173,8 @@ fn symbolic_tokens() -> [(&'static str, u32); 13] {
         (CONTENT_XML, 200024),
         (AUDIO_END, 200043),
         (CONTENT_INVOKE_TOOL_JSON, 200049),
+        (AUDIO_SOFT_PLACEHOLDER, 200053),
+        (IMAGE_SOFT_PLACEHOLDER, 200054),
     ]
 }
 
@@ -181,7 +187,7 @@ fn renders_text_and_image_as_inkling_tokens() {
 }
 
 #[test]
-fn renders_audio_marker_only_blocks() {
+fn renders_audio_blocks_with_soft_placeholder() {
     assert_fixture(
         "text_audio_input.json",
         expect_file!["fixtures/text_audio_output.txt"],
@@ -460,4 +466,19 @@ fn coerces_tool_call_arguments_that_are_not_an_object_to_empty() {
         assert_eq!(render_arguments(arguments), empty, "{arguments:?}");
     }
     assert_ne!(render_arguments(r#"{"city":"Paris"}"#), empty);
+}
+
+/// Inkling has no form of a tool reference: a tool search result is one text
+/// block of the referenced tools' schema lines.
+#[test]
+fn tool_references_render_as_schema_lines() {
+    let prompt = render_symbolic_tokens(&render_token_ids(&tool_search_request(&[
+        "get_weather",
+        "get_time",
+    ])));
+    let result = prompt.split_once(MESSAGE_TOOL).unwrap().1;
+    let result = result.split_once(END_MESSAGE).unwrap().0;
+    expect![[r#"
+        tool_search<|content_text|>{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+        {"name": "get_time", "parameters": {"type": "object"}, "type": "function", "description": "Time"}"#]].assert_eq(result);
 }

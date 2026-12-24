@@ -19,9 +19,12 @@
 import os
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import replace
 from functools import cached_property
 from itertools import chain
 from operator import attrgetter
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import regex as re
@@ -37,6 +40,7 @@ from transformers.conversion_mapping import (
     get_checkpoint_conversion_mapping,
     get_model_conversion_mapping,
 )
+from transformers.core_model_loading import rename_source_key
 
 from vllm.compilation.decorators import DynamicArgDims, support_torch_compile
 from vllm.config.utils import getattr_iter
@@ -51,7 +55,17 @@ from vllm.model_executor.layers.attention import (
 )
 from vllm.model_executor.layers.attention.mla_attention import get_mla_dims
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.model_executor.layers.fused_moe import MoERunner
+from vllm.model_executor.layers.fused_moe import MoERunner, UnquantizedFusedMoEMethod
+from vllm.model_executor.layers.linear import (
+    LinearBase,
+    MergedColumnParallelLinear,
+    QKVParallelLinear,
+    UnquantizedLinearMethod,
+    adjust_block_scale_shard,
+)
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
+)
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     SupportsEagle,
@@ -72,6 +86,7 @@ from vllm.model_executor.models.transformers.utils import (
     can_enable_torch_compile,
     decoder_mutates_inputs_embeds,
     get_feature_request_tip,
+    get_tp_style,
     has_bidirectional_attention,
     infer_dynamic_arg_dims,
     init_on_device_without_buffers,
@@ -87,6 +102,7 @@ from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
     ShardId,
+    ShardIds,
     WeightsMapper,
     WeightsTransformFn,
     is_pp_missing_parameter,
@@ -95,6 +111,10 @@ from vllm.model_executor.models.utils import (
     spec_decode_needs_target_embed,
 )
 from vllm.model_executor.offloader import BaseOffloader, NoopOffloader, get_offloader
+from vllm.model_executor.parameter import (
+    BlockQuantScaleParameter,
+    PerTensorScaleParameter,
+)
 from vllm.sequence import IntermediateTensors
 
 if TYPE_CHECKING:
@@ -104,68 +124,12 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-
-class SplitWeights:
-    """Apply a Transformers conversion that only splits a checkpoint tensor (e.g. a
-    fused `query_key_value` into `q_proj`, `k_proj` and `v_proj`) to the weights.
-
-    `Split` sizes each piece like its target parameter, which vLLM may replace (e.g.
-    by fusing the projections), so the shapes are recorded on construction."""
-
-    def __init__(
-        self,
-        converter: WeightConverter,
-        mapper: WeightsMapper,
-        model: nn.Module,
-    ):
-        self.converter = converter
-        self.mapper = mapper
-        self.model = model
-        self.config = model.config
-        tensors = chain(model.named_parameters(), model.named_buffers())
-        self.shapes = {name: t.shape for name, t in tensors}
-
-    def get_parameter(self, name: str) -> torch.Tensor:
-        """Stand in for the model whose parameters `Split` reads the sizes of."""
-        return torch.empty(self.shapes[name], device="meta")
-
-    def __call__(
-        self, weights: Iterable[tuple[str, torch.Tensor]]
-    ) -> Iterable[tuple[str, torch.Tensor]]:
-        converter = self.converter
-        sources, targets = converter.source_patterns, converter.target_patterns
-        for name, tensor in weights:
-            # Match like Transformers does (whole names, scoped, first occurrence)
-            first, source = converter.rename_source_key(name)
-            if source is None:
-                yield name, tensor
-                continue
-            full_layer_name = self.mapper.map_name(first)
-            # The loader drops the weights of modules not on this rank or stage
-            if full_layer_name is None or is_pp_missing_parameter(
-                full_layer_name, self.model
-            ):
-                yield name, tensor
-                continue
-            if full_layer_name not in self.shapes:
-                raise ValueError(
-                    f"Cannot split {name!r} into {targets}: {full_layer_name!r} is "
-                    "not a tensor of the model. Splitting quantized tensors is not "
-                    "supported."
-                )
-            pieces = {source: tensor}
-            for op in converter.operations:
-                pieces = op.convert(
-                    pieces,
-                    sources,
-                    targets,
-                    full_layer_name=full_layer_name,
-                    model=self,
-                    config=self.config,
-                )
-            for target, piece in pieces.items():
-                yield first.replace(targets[0], target), piece
-
+UNQUANTIZED_METHODS = (
+    type(None),
+    UnquantizedLinearMethod,
+    UnquantizedEmbeddingMethod,
+    UnquantizedFusedMoEMethod,
+)
 
 VLLM_ATTN_ATTR = "attn"
 """Attribute in which to store the vLLM `Attention` instance that serves a Transformers
@@ -275,7 +239,8 @@ class Base(
         if self.model_config.uses_mrope:
             # CUDA graphs replay their capture-time input addresses, see `forward`
             max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-            mrope_positions = torch.zeros(3 * max_tokens, dtype=torch.long)
+            num_dims = self.model_config.mrope_num_dims
+            mrope_positions = torch.zeros(num_dims * max_tokens, dtype=torch.long)
             self.register_buffer("mrope_positions", mrope_positions, persistent=False)
 
         self._patch_config()
@@ -287,24 +252,28 @@ class Base(
         ):
             self.model: PreTrainedModel = self._create_model()
 
+        # Before the pipeline parallel split, which may remove their parent modules
+        self._input_embeddings = set(self.model.get_input_embeddings().modules())
         # LoRA matches embeddings by the last part of their name, which varies by model
-        input_embeddings = set(self.model.get_input_embeddings().modules())
+        vocab_embeddings = self._vocab_embeddings()
         embedding_modules = {
             name.rpartition(".")[2]: "input_embeddings"
             for name, module in self.model.named_modules()
-            if module in input_embeddings and isinstance(module, nn.Embedding)
+            if module in vocab_embeddings
         }
         self.embedding_modules = self.embedding_modules | embedding_modules
 
         # Create weight name to module qualname mapper
         self._create_hf_to_vllm_mapper()
+        # Apply mapping to quantization config if needed
+        self._maybe_apply_model_mapping()
         # Remove layers not on this pipeline parallel rank
         self.start_layer, self.end_layer = self._pp_indices()
         self.pipeline_parallel()
         # Skip the device sync of rope updates where `inv_freq` can be fixed
         maybe_disable_dynamic_rope_update(self.model.get_decoder(), vllm_config)
         # Substitute remaining layers with vLLM's layers as needed
-        self.recursive_replace()
+        self.replace_modules()
         # Create attention instances for KV cache allocation
         self._create_attention_instances(prefix)
 
@@ -325,7 +294,7 @@ class Base(
                     self.model,
                     layers[self.start_layer],
                     hidden_size,
-                    self.model_config.uses_mrope,
+                    self.model_config.mrope_num_dims,
                 )
             if mutates:
                 max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
@@ -352,9 +321,15 @@ class Base(
         `_create_attention_instances` are used
         - Sets the dtype to the default torch dtype set by vLLM because Transformers
         uses the config dtype when creating the model
+        - Sets `tie_word_embeddings` on both configs, the top-level value wins
         """
         self.text_config._attn_implementation = VLLM_ATTN_IMPL
         self.config.dtype = torch.get_default_dtype()
+        if not hasattr(self.config, "tie_word_embeddings"):
+            self.config.tie_word_embeddings = getattr(
+                self.text_config, "tie_word_embeddings", False
+            )
+        self.text_config.tie_word_embeddings = self.config.tie_word_embeddings
 
     @contextmanager
     def _mark_model_components(self, vllm_config: "VllmConfig"):
@@ -446,7 +421,7 @@ class Base(
         dynamic_arg_dims.update(
             input_ids=1,  # shape: [1, seq_len]
             inputs_embeds=1,  # shape: [1, seq_len, hidden_size]
-            position_ids=-1,  # shape: [1, seq_len] or [3, 1, seq_len] for mrope
+            position_ids=-1,  # shape: [1, seq_len] or [dims, 1, seq_len] for mrope
         )
         self._decorate_cls_for_torch_compile(
             cls=decoder_cls,
@@ -463,22 +438,24 @@ class Base(
         - Transformers weight renaming from `WeightRenaming`
         - Checkpoints saved with a base model prefix that is not `model`
         - Checkpoints saved with no base model prefix
-        - Any quantization config specific mappings
         """
         orig_to_new_renaming: list[WeightRenaming] = []
         orig_to_new_regex: dict[re.Pattern, str | None] = {}
-        weight_converters: list[WeightConverter] = []
+        self.weight_converters: list[WeightConverter] = []
 
         for mapping in self._weight_conversions():
             # Handle weights which have been renamed in Transformers
             if isinstance(mapping, WeightRenaming):
                 orig_to_new_renaming.append(mapping)
-            # Handle weights which Transformers splits into several
-            # TODO: Use `isinstance` once the minimum Transformers version is >= 5.22
+            # Handle weights which Transformers splits or concatenates, except into
+            # or from a number of tensors read from the config
+            # TODO: Use `isinstance` once the minimum Transformers version is >= 5.20
             elif isinstance(mapping, WeightConverter) and all(
-                type(op).__name__ in ("Chunk", "Split") for op in mapping.operations
+                type(op).__name__ in ("Chunk", "Split", "Concatenate")
+                and getattr(op, "num_shards_attribute", None) is None
+                for op in mapping.operations
             ):
-                weight_converters.append(mapping)
+                self.weight_converters.append(mapping)
 
         # Standardise base model prefix
         bmp = self.model.base_model_prefix
@@ -500,10 +477,11 @@ class Base(
         unexpected_bmp_pattern = re.compile(rf"^(model\.)((?!{model_children}).+)")
         orig_to_new_regex[unexpected_bmp_pattern] = r"\2"
         # Handle lm_head which was saved inside the base model
-        nested_lm_head_pattern = re.compile(r"^model\.(.+\.)*(lm_head.+)")
+        nested_lm_head_pattern = re.compile(r"^model\.(.+\.)?(lm_head.+)")
         orig_to_new_regex[nested_lm_head_pattern] = r"\2"
 
-        weights_transforms: list[WeightsTransformFn] = []
+        # Before the other transforms, which expect Transformers' names
+        weights_transforms: list[WeightsTransformFn] = [self._apply_conversion_mapping]
         if self.model._keys_to_ignore_on_load_unexpected:
             weights_transforms.append(self._drop_ignored_unexpected)
 
@@ -512,15 +490,6 @@ class Base(
             orig_to_new_renaming=orig_to_new_renaming,
             orig_to_new_regex=orig_to_new_regex,
         )
-        # `Split` looks targets up by their names before vLLM's fusions are mapped
-        mapper = self.hf_to_vllm_mapper
-        split_weights: list[WeightsTransformFn] = [
-            SplitWeights(c, mapper, self) for c in weight_converters
-        ]
-        self.hf_to_vllm_mapper |= WeightsMapper(weights_transforms=split_weights)
-
-        # Apply mapping to quantization config if needed
-        self._maybe_apply_model_mapping()
 
     def _weight_conversions(self) -> list[WeightTransform]:
         """The Transformers weight conversions that apply to `self.model`."""
@@ -535,13 +504,6 @@ class Base(
     def _tp_plan(self) -> dict:
         """The tensor parallel plan of `self.model`, relative to `self.model`."""
         return self.model.tp_plan or {}
-
-    def _get_tie_word_embeddings(self):
-        """Check if the model has tied word embeddings."""
-        # Models created with Transformers v4 and v5 will store this in different places
-        tie_word_embeddings_v4 = getattr(self.text_config, "tie_word_embeddings", False)
-        tie_word_embeddings_v5 = getattr(self.config, "tie_word_embeddings", False)
-        return tie_word_embeddings_v4 or tie_word_embeddings_v5
 
     def pipeline_parallel(self):
         """Apply the model's pipeline parallelization plan."""
@@ -571,15 +533,14 @@ class Base(
         )
 
         # Layers before module list
-        input_embeddings = set(self.model.get_input_embeddings().modules())
         keep_input_embeddings = (
-            self._get_tie_word_embeddings() and self.pp_group.is_last_rank
+            self.config.tie_word_embeddings and self.pp_group.is_last_rank
         ) or spec_decode_needs_target_embed(self.vllm_config)
         for name in names[:module_list_idx]:
             if self.pp_group.is_first_rank:
                 break
             child = attrgetter(name)(module)
-            is_input_embedding = not input_embeddings.isdisjoint(child.modules())
+            is_input_embedding = not self._input_embeddings.isdisjoint(child.modules())
             if is_input_embedding and keep_input_embeddings:
                 continue
             missing = (
@@ -664,13 +625,8 @@ class Base(
                     yield value
 
         sizes = set(vocab_sizes(self.config))
-        # `get_input_embeddings` may return a module which composes the `nn.Embedding`,
-        # or a `PPMissingLayer` if the embeddings are not on this pipeline stage
-        embeddings = {
-            module
-            for module in self.model.get_input_embeddings().modules()
-            if isinstance(module, nn.Embedding)
-        }
+        # `get_input_embeddings` may return a module which composes the `nn.Embedding`
+        embeddings = {m for m in self._input_embeddings if isinstance(m, nn.Embedding)}
         embeddings.update(
             module
             for module in self.model.modules()
@@ -678,8 +634,12 @@ class Base(
         )
         return embeddings
 
-    def recursive_replace(self):
-        """Recursively replace modules in the model as needed.
+    def replace_modules(self):
+        """Replace modules in `self.model` as needed (see `recursive_replace`)."""
+        self.recursive_replace(self.model, prefix="model")
+
+    def recursive_replace(self, root: nn.Module, prefix: str):
+        """Recursively replace modules in `root`, at `prefix`, as needed.
 
         Currently, this replaces:
 
@@ -718,7 +678,7 @@ class Base(
 
             if (
                 isinstance(fuser, AttentionFuser)
-                and (index := fuser.layer_index(module)) is not None
+                and (index := fuser.layer_index(module, prefix)) is not None
             ):
                 if index in self.attention_fusers:
                     other, _ = self.attention_fusers[index]
@@ -728,6 +688,15 @@ class Base(
                         "layer cannot serve."
                     )
                 self.attention_fusers[index] = (prefix, fuser)
+                arch_config = self.model_config.model_arch_config
+                layer_types = getattr(self.text_config, "layer_types", None)
+                layers_differ = arch_config.per_layer_overrides or layer_types
+                if layers_differ and not hasattr(module, "layer_idx"):
+                    logger.warning_once(
+                        "%s does not declare `layer_idx`, so the layer each one "
+                        "is configured as is inferred from its name.",
+                        type(module).__name__,
+                    )
 
             orig_to_new_stacked.update(fuser.orig_to_new_stacked(prefix))
 
@@ -746,7 +715,7 @@ class Base(
                 type(self.model).__name__,
             )
         # Decoder layers are detected as they are built, after their pre-replace hook
-        fusers = Fusers(self.model, self.vllm_config, skip=decoder_layers)
+        fusers = Fusers(root, self.vllm_config, skip=decoder_layers)
 
         def _materialise(module: nn.Module, prefix: str) -> nn.Module:
             """Initialise `module` as `__init__` would, so it can be offloaded early."""
@@ -806,14 +775,11 @@ class Base(
             qual_name = maybe_prefix(prefix, child_name)
             # Replace modules as needed
             if isinstance(child_module, nn.Linear):
-                generator = (p for p in tp_plan if re.match(p, qual_name))
-                pattern = next(generator, None)
-                # Some weight loaders expect all linear layers to inherit
-                # LinearBase, so we set a default style which causes any
-                # unspecified layers to be replaced with ReplicatedLinear
-                style = tp_plan.get(pattern, "replicate")
                 new_module = replace_linear_class(
-                    child_module, style, self.quant_config, prefix=qual_name
+                    child_module,
+                    get_tp_style(tp_plan, qual_name),
+                    self.quant_config,
+                    prefix=qual_name,
                 )
             elif isinstance(child_module, (nn.Conv2d, nn.Conv3d)):
                 new_module = replace_conv_class(child_module)
@@ -826,7 +792,9 @@ class Base(
             elif child_module_fusers := fusers[child_module]:
                 for fuser in child_module_fusers:
                     register_fusion(fuser, qual_name, child_module)
-                    new_module = fuser.fuse(new_module, qual_name, self.vllm_config)
+                    new_module = fuser.fuse(
+                        new_module, qual_name, self.vllm_config, tp_plan=tp_plan
+                    )
                     logger.info_once(fuser.info(child_name))
                 _recursive_replace(new_module, prefix=qual_name)
             elif not isinstance(child_module, MoERunner):
@@ -838,7 +806,7 @@ class Base(
                 setattr(module, child_name, new_module)
                 log_replacement(qual_name, child_module, new_module)
 
-        _recursive_replace(self.model, prefix="model")
+        _recursive_replace(root, prefix=prefix)
 
         self.hf_to_vllm_mapper |= WeightsMapper(orig_to_new_stacked=orig_to_new_stacked)
 
@@ -1054,9 +1022,9 @@ class Base(
             # [seq_len] -> [1, seq_len]
             positions = positions[None, ...]
         elif self.model_config.uses_mrope:
-            # [3, seq_len] -> [3, 1, seq_len], contiguous and at a fixed address
-            mrope_positions = self.mrope_positions[: positions.numel()].view(3, 1, -1)
-            positions = mrope_positions.copy_(positions[:, None])
+            # [dims, seq_len] -> [dims, 1, seq_len], contiguous and at a fixed address
+            buffer = self.mrope_positions[: positions.numel()]
+            positions = buffer.view(len(positions), 1, -1).copy_(positions[:, None])
 
         # Transformers models expect either input_ids or inputs_embeds, but not both
         if input_ids is not None and inputs_embeds is not None:
@@ -1096,7 +1064,130 @@ class Base(
             ignore_unexpected_prefixes=self.ignore_unexpected_prefixes,
             ignore_unexpected_suffixes=self.ignore_unexpected_suffixes,
         )
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        # `_apply_conversion_mapping` has already applied the renamings
+        mapper = replace(self.hf_to_vllm_mapper, orig_to_new_renaming=[])
+        return loader.load_weights(weights, mapper=mapper)
+
+    def _apply_conversion_mapping(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> Iterable[tuple[str, torch.Tensor]]:
+        """Apply the supported Transformers renamings and conversions to the weights."""
+        renamings = self.hf_to_vllm_mapper.orig_to_new_renaming
+        converters = self.weight_converters
+        mapper = replace(self.hf_to_vllm_mapper, orig_to_new_renaming=[])
+        pattern_to_converter = {p: c for c in converters for p in c.source_patterns}
+
+        def loaded_by(name: str) -> tuple[nn.Module, ShardIds | None] | None:
+            if (result := mapper._map_name_with_shard(name)) is None:
+                return None
+            fused, shard_id = result
+            if is_pp_missing_parameter(fused, self):
+                return None
+            try:
+                module = self.get_submodule(fused.rpartition(".")[0])
+            except AttributeError:
+                return None
+            return module, shard_id
+
+        def get_parameter(name: str) -> torch.Tensor:
+            """A tensor with the full output size of the linear that loads `name`,
+            which `Split` reads. vLLM's linears keep it when sharded or fused."""
+            module, shard_id = loaded_by(name) or (None, None)
+            if isinstance(module, LinearBase) and shard_id is None:
+                size = module.output_size
+            elif isinstance(module, QKVParallelLinear) and isinstance(shard_id, str):
+                kv_heads = module.total_num_kv_heads
+                size = {
+                    "q": module.total_num_heads * module.head_size,
+                    "k": kv_heads * module.head_size,
+                    "v": kv_heads * module.v_head_size,
+                }[shard_id]
+            elif isinstance(module, MergedColumnParallelLinear) and isinstance(
+                shard_id, int
+            ):
+                size = module.output_sizes[shard_id]
+            else:
+                raise ValueError(f"Cannot size {name!r} for `Split` from {module}")
+            return torch.empty(size, device="meta")
+
+        def split_like_weight(
+            name: str, tensor: torch.Tensor
+        ) -> dict[str, torch.Tensor] | None:
+            """Split another tensor of a module whose weight a converter splits (e.g. a
+            quantized checkpoint's `weight_scale`) like the weight, as the vLLM
+            parameter it loads into lays it out, or copy it to every piece if that
+            parameter has no output dim (e.g. a per-tensor scale). `None` if `name` is
+            no such tensor."""
+            module, _, param_name = name.rpartition(".")
+            if param_name == "weight":
+                return None
+            weight, pattern = rename_source_key(
+                f"{module}.weight", renamings, converters
+            )
+            if pattern is None or (loader := loaded_by(weight)) is None:
+                return None
+            targets = pattern_to_converter[pattern].target_patterns
+            if len(targets) < 2:
+                return None
+            if (param := getattr(loader[0], param_name, None)) is None:
+                return None
+            weight_names = [weight.replace(targets[0], t) for t in targets]
+            names = [w.removesuffix("weight") + param_name for w in weight_names]
+            dim = getattr(param, "output_dim", None)
+            if dim is None or isinstance(param, PerTensorScaleParameter):
+                return dict.fromkeys(names, tensor)
+            sizes = [get_parameter(w).shape[0] for w in weight_names]
+            if isinstance(param, BlockQuantScaleParameter):
+                block_size = loader[0].weight_block_size
+                sizes = [adjust_block_scale_shard(block_size, s, 0)[0] for s in sizes]
+            elif getattr(param, "packed_dim", None) == dim:
+                sizes = [param.adjust_shard_indexes_for_packing(s, 0)[0] for s in sizes]
+            if sum(sizes) != tensor.shape[dim]:
+                raise ValueError(
+                    f"Cannot split {name!r} of shape {tuple(tensor.shape)} like its "
+                    f"weight, into {sizes} along dim {dim}."
+                )
+            return dict(zip(names, tensor.split(sizes, dim)))
+
+        # Stands in for the model whose parameters `Split` reads the sizes of
+        unfused = SimpleNamespace(get_parameter=get_parameter)
+        # Each target collects its sources in its own converter copy, as in Transformers
+        pending: dict[str, WeightConverter] = {}
+        for name, tensor in weights:
+            if (split := split_like_weight(name, tensor)) is not None:
+                yield from split.items()
+                continue
+            renamed, converter_pattern = rename_source_key(name, renamings, converters)
+            # Left for the loader to drop or report if no module here loads it
+            if converter_pattern is None or (loader := loaded_by(renamed)) is None:
+                yield renamed, tensor
+                continue
+            converter = pattern_to_converter[converter_pattern]
+            quant_method = getattr(loader[0], "quant_method", None)
+            # Online quantization loads unquantized weights and quantizes them after
+            online = getattr(quant_method, "uses_meta_device", False)
+            if not isinstance(quant_method, UNQUANTIZED_METHODS) and not online:
+                # Unlike a split's (above), a join's other tensors aren't converted
+                if len(converter.target_patterns) < 2:
+                    raise ValueError(
+                        f"Cannot convert {name!r} into {converter.target_patterns}: "
+                        "converting quantized tensors is not supported."
+                    )
+                # A tensor in another dtype isn't quantized like the module (e.g. one
+                # the quantization config ignores by its checkpoint name)
+                dtype = getattr(getattr(loader[0], "weight", None), "dtype", None)
+                if tensor.dtype != dtype:
+                    raise ValueError(
+                        f"Cannot convert {name!r} ({tensor.dtype}) into "
+                        f"{converter.target_patterns}: a quantized module only takes "
+                        "a split of a tensor stored like its weight "
+                        f"({dtype or 'packed'})."
+                    )
+            target = pending.setdefault(renamed, deepcopy(converter))
+            target.add_tensor(renamed, name, converter_pattern, tensor)
+            if len(target.collected_tensors) == len(converter.source_patterns):
+                converted = pending.pop(renamed).convert(renamed, unfused, self.config)
+                yield from converted.items()
 
     def _drop_ignored_unexpected(
         self, weights: Iterable[tuple[str, torch.Tensor]]
@@ -1109,11 +1200,9 @@ class Base(
         renamed or removed them."""
         pattern = re.compile("|".join(self.model._keys_to_ignore_on_load_unexpected))
         expected = {name for name, _ in named_state(self)}
-        mapper = self.hf_to_vllm_mapper
-        renamer = WeightsMapper(orig_to_new_renaming=mapper.orig_to_new_renaming)
+        mapper = replace(self.hf_to_vllm_mapper, orig_to_new_renaming=[])
         for name, weight in weights:
-            renamed = renamer.map_name(name) or name
-            if not pattern.search(renamed) or mapper.map_name(name) in expected:
+            if not pattern.search(name) or mapper.map_name(name) in expected:
                 yield name, weight
 
     @staticmethod
@@ -1146,7 +1235,8 @@ class Base(
 
     def _record_layer_output(self, module, args, output) -> None:
         hidden_states = output[0] if isinstance(output, tuple) else output
-        self._aux_hidden_states.append(hidden_states)
+        # Later fused layers can update the same storage in place.
+        self._aux_hidden_states.append(hidden_states.clone())
 
     def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
         num_layers = self.text_config.num_hidden_layers

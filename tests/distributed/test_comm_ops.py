@@ -26,10 +26,11 @@ from vllm.distributed.device_communicators.cuda_communicator import CudaCommunic
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
     TensorMetadata,
+    _RetainedHandle,
     single_pp_stage,
 )
+from vllm.distributed.pp_transport import AsyncIntermediateTensors
 from vllm.platforms import current_platform
-from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
 
 from ..utils import (
     init_test_distributed_environment,
@@ -94,6 +95,52 @@ def reduce_scatter_test_worker(
     t = all_tensors[index]
     t = tensor_model_parallel_reduce_scatter(t, 0)
     torch.testing.assert_close(t, expected)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def reduce_scatter_batch_invariant_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size: int,
+    pp_size: int,
+    rank: int,
+    distributed_init_port: str,
+):
+    from vllm.distributed import get_tp_group
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    device = torch.device(f"cuda:{rank}")
+    torch.accelerator.set_device_index(device)
+    init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+    group = get_tp_group()
+    contributions = torch.randn(
+        tp_size, 128, generator=torch.Generator().manual_seed(0)
+    )
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        row = contributions[rank].to(device=device, dtype=dtype)
+        ref = None
+        for dim, batch in ((0, 1), (0, 3), (0, 129), (1, 1), (1, 32)):
+            inp = row.expand(tp_size * batch, -1).contiguous()
+            inp = inp.T if dim == 1 else inp
+            out = group.reduce_scatter(inp, dim=dim)
+            if ref is None:
+                ref = out[0].clone()
+                torch.distributed.broadcast(ref, src=0, group=group.device_group)
+            expected = ref.expand(batch, -1)
+            expected = expected.T if dim == 1 else expected
+            assert torch.equal(out, expected), f"rank={rank}, batch={batch}, dim={dim}"
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = group.reduce_scatter(inp, dim=dim)
+        graph.replay()
+        torch.accelerator.synchronize()
+        assert torch.equal(captured, expected)
+
+
+@multi_gpu_test(num_gpus=4)
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-specific dispatch")
+def test_reduce_scatter_batch_invariant_across_owners(monkeypatch):
+    multi_process_parallel(monkeypatch, 4, 1, reduce_scatter_batch_invariant_worker)
 
 
 @ray.remote(num_gpus=1, max_calls=1)
@@ -202,6 +249,7 @@ def send_recv_tensor_dict_test_worker(
         get_pp_group().send_tensor_dict(test_dict)
 
     if not get_pp_group().is_first_rank:
+        assert recv_dict is not None
         assert len(recv_dict) == len(test_dict)
         torch.testing.assert_close(recv_dict["a"], test_dict["a"])
         torch.testing.assert_close(recv_dict["b"], test_dict["b"])
@@ -222,7 +270,7 @@ def single_pp_stage_test_worker(
     """A model built in `single_pp_stage()`, such as a draft model, sees this
     rank alone as the PP group, and its PP communication stays on this rank."""
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    device = torch.device(f"cuda:{rank}")
+    device = torch.device(f"{current_platform.device_type}:{rank}")
     torch.accelerator.set_device_index(device)
     init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
 
@@ -289,7 +337,7 @@ def test_irecv_tensor_dict_send_allgather_postprocess_binds_keys(
         ("a", TensorMetadata("cpu", torch.int32, torch.Size([4]))),
         ("b", TensorMetadata("cpu", torch.int32, torch.Size([4]))),
     ]
-    g.recv_object = lambda src=None: metadata_list  # type: ignore[method-assign]
+    g.recv_object = lambda src=None: metadata_list  # type: ignore[method-assign,misc]
 
     ag = _DummyAllGatherGroup(world_size=2, rank_in_group=0)
     td, handles, postprocess = g.irecv_tensor_dict(all_gather_group=ag)
@@ -316,52 +364,16 @@ def test_irecv_tensor_dict_send_allgather_postprocess_binds_keys(
     torch.testing.assert_close(td["b"], torch.ones(4, dtype=torch.int32))
 
 
-@pytest.mark.parametrize("aliased", [False, True])
-def test_cuda_communicator_checkpoints_flashinfer_workspaces(
-    monkeypatch: pytest.MonkeyPatch,
-    aliased: bool,
-) -> None:
-    group = object()
-    normal_workspace = Mock()
-    quant_workspace = normal_workspace if aliased else Mock()
-    unique_workspaces = (
-        [normal_workspace] if aliased else [normal_workspace, quant_workspace]
-    )
-
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspace", normal_workspace)
-    monkeypatch.setattr(
-        flashinfer_all_reduce, "_fi_ar_quant_workspace", quant_workspace
-    )
-    monkeypatch.setattr(
-        flashinfer_all_reduce,
-        "_fi_ar_workspace_groups",
-        {id(workspace): group for workspace in unique_workspaces},
-    )
-    monkeypatch.setattr(
-        flashinfer_all_reduce, "TorchDistBackend", lambda group: group, raising=False
-    )
-
-    communicator = CudaCommunicator.__new__(CudaCommunicator)
-    communicator.cpu_group = group
-    communicator.fi_ar_comm = None
-    communicator.all2all_manager = None
-    communicator.checkpoint_prepare()
-    communicator.checkpoint_restore()
-
-    for workspace in unique_workspaces:
-        workspace.checkpoint_prepare.assert_called_once_with()
-        workspace.checkpoint_restore.assert_called_once_with(group)
-
-
 def _fi_ar_communicator(
-    monkeypatch: pytest.MonkeyPatch, group: object, normal: Mock, quant: Mock
+    monkeypatch: pytest.MonkeyPatch, group: object, *workspaces: Mock
 ) -> CudaCommunicator:
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspace", normal)
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_quant_workspace", quant)
+    monkeypatch.setattr(
+        flashinfer_all_reduce, "_fi_ar_workspaces", dict(enumerate(workspaces))
+    )
     monkeypatch.setattr(
         flashinfer_all_reduce,
         "_fi_ar_workspace_groups",
-        {id(normal): group, id(quant): group},
+        {id(workspace): group for workspace in workspaces},
     )
     monkeypatch.setattr(
         flashinfer_all_reduce, "TorchDistBackend", lambda group: group, raising=False
@@ -394,8 +406,25 @@ def test_cuda_communicator_suspend_detaches_flashinfer_workspaces(
     for workspace in workspaces:
         workspace.checkpoint_prepare.assert_called_once_with()
         workspace.checkpoint_restore.assert_called_once_with(group)
-    communicator.pynccl_comm.suspend.assert_called_once_with()
-    communicator.pynccl_comm.resume.assert_called_once_with()
+    pynccl_comm = communicator.pynccl_comm
+    assert isinstance(pynccl_comm, Mock)
+    pynccl_comm.suspend.assert_called_once_with()
+    pynccl_comm.resume.assert_called_once_with()
+
+
+def test_cuda_communicator_checkpoints_flashinfer_workspaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    group = object()
+    workspaces = (Mock(), Mock())
+    communicator = _fi_ar_communicator(monkeypatch, group, *workspaces)
+    communicator.fi_ar_comm = None
+    communicator.checkpoint_prepare()
+    communicator.checkpoint_restore()
+
+    for workspace in workspaces:
+        workspace.checkpoint_prepare.assert_called_once_with()
+        workspace.checkpoint_restore.assert_called_once_with(group)
 
 
 def test_cuda_communicator_checkpoint_rejects_symm_mem_workspace(
@@ -536,21 +565,14 @@ def test_create_workspace_joins_collective_vote_when_local_probe_raises(
     fake_comm.create_allreduce_fusion_workspace.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "getter_name", ["get_fi_ar_workspace", "get_fi_ar_quant_workspace"]
-)
 def test_flashinfer_workspace_failure_does_not_repeat_mnnvl_vote(
     monkeypatch: pytest.MonkeyPatch,
-    getter_name: str,
 ) -> None:
-    # The public getters latch failures, keeping probes out of the per-layer path.
+    # The public getter latches failures, keeping probes out of the per-layer path.
     fake_comm, vote = _patch_fi_ar_module(
         monkeypatch, node_count=2, fabric_supported=lambda device: False
     )
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspace", None)
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_quant_workspace", None)
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspace_failed", False)
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_quant_workspace_failed", False)
+    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspaces", {})
     monkeypatch.setattr(
         flashinfer_all_reduce,
         "_resolve_fi_ar_backend",
@@ -559,7 +581,7 @@ def test_flashinfer_workspace_failure_does_not_repeat_mnnvl_vote(
     monkeypatch.setattr(
         flashinfer_all_reduce, "_get_tuned_standalone_max_size", Mock(return_value=None)
     )
-    get_workspace = getattr(flashinfer_all_reduce, getter_name)
+    get_workspace = flashinfer_all_reduce.get_fi_ar_workspace
     args = (4, 0, 128, 64, torch.bfloat16, object())
 
     assert get_workspace(*args) is None
@@ -617,8 +639,7 @@ def test_flashinfer_standalone_workspace_size(
     monkeypatch.setattr(
         flashinfer_all_reduce.envs, "VLLM_ALLREDUCE_USE_FLASHINFER", enabled
     )
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspace", None)
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_quant_workspace", None)
+    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspaces", {})
     monkeypatch.setattr(
         flashinfer_all_reduce,
         "_resolve_fi_ar_backend",
@@ -671,9 +692,7 @@ def test_flashinfer_workspace_failure_is_not_retried(
 ) -> None:
     """Creation is collective; retrying it per all-reduce desyncs ranks."""
     create_workspace = Mock(return_value=None)
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspace", None)
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_quant_workspace", None)
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspace_failed", False)
+    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspaces", {})
     monkeypatch.setattr(
         flashinfer_all_reduce,
         "_resolve_fi_ar_backend",
@@ -778,10 +797,11 @@ def test_rocm_tp_all_gather_uses_aiter(
 
     aiter_comm = Mock()
     aiter_comm.should_custom_ag.side_effect = lambda inp: inp.nbytes <= 1 << 20
-    aiter_comm.all_gather_unreg.side_effect = gather
+    aiter_comm.custom_all_gather.side_effect = gather
     communicator = CudaCommunicator.__new__(CudaCommunicator)
     communicator.world_size = world_size
     communicator.use_aiter_tp_all_gather = enabled
+    communicator._all_gather_via_symm_mem = False
     communicator.aiter_ar_comm = aiter_comm
     communicator.pynccl_comm = Mock(disabled=False)
     module = "vllm.distributed.device_communicators"
@@ -798,9 +818,9 @@ def test_rocm_tp_all_gather_uses_aiter(
         inp = inp.t()
     assert torch.equal(communicator.all_gather(inp, dim), gather(inp, dim))
     if aiter_args is None:
-        aiter_comm.all_gather_unreg.assert_not_called()
+        aiter_comm.custom_all_gather.assert_not_called()
     else:
-        (aiter_inp,), kwargs = aiter_comm.all_gather_unreg.call_args
+        (aiter_inp,), kwargs = aiter_comm.custom_all_gather.call_args
         assert (aiter_inp.shape, kwargs["dim"]) == aiter_args
 
 
@@ -827,6 +847,7 @@ def test_isend_object_posts_size_then_object_and_releases_on_wait(
     assert posted[1][0].dtype == torch.uint8
 
     # retain holds both source tensors until wait.
+    assert isinstance(handle, _RetainedHandle)
     assert handle._retained == (posted[0][0], posted[1][0])
 
     handle.wait()
@@ -870,6 +891,7 @@ def test_isend_tensor_dict_includes_metadata_handle(
 
     for handle in handles:
         handle.wait()
+    assert isinstance(handles[0], _RetainedHandle)
     assert handles[0]._retained == ()
 
 
@@ -912,6 +934,7 @@ def test_isend_tensor_dict_self_retains_for_fire_and_forget(
     g.isend_tensor_dict(td, dst=1)
     assert len(g._pending_isends) == 1
     # reaped entries had their metadata handles waited as a backstop.
+    assert isinstance(handles0[0], _RetainedHandle)
     assert handles0[0]._retained == ()
 
 

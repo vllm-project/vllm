@@ -25,8 +25,6 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
-from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
-from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
     get_target_lm_head,
     maybe_share_target_embed,
@@ -123,11 +121,15 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 "omit speculative_config.kv_cache_dtype to inherit the target"
             )
         kv_transfer = vllm_config.kv_transfer_config
-        if (
-            kv_transfer is not None
-            and kv_transfer.kv_connector != "DecodeBenchConnector"
+        if kv_transfer is not None and kv_transfer.kv_connector not in (
+            "DecodeBenchConnector",
+            "NixlConnector",
+            "MooncakeConnector",
         ):
-            raise ValueError("DFly does not support PD disaggregation")
+            raise ValueError(
+                "DFly supports PD disaggregation only with NixlConnector or "
+                "MooncakeConnector"
+            )
         if (
             vllm_config.lora_config is not None
             or vllm_config.parallel_config.use_ubatching
@@ -338,7 +340,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         self.reuse.validate_storage()
 
         def create_forward_fn(
-            desc: BatchExecutionDescriptor, warmup: bool
+            desc: BatchExecutionDescriptor,
         ) -> Callable[[CUDAGraphMode], None]:
             count = desc.num_tokens
             batch = count // self.num_query_per_req
@@ -444,23 +446,17 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
 
     def _sample_step(self, step: int, hidden: torch.Tensor) -> torch.Tensor:
         """The draft tokens at query offset `step + 1` of every row."""
-        if self.draft_logits is None:
-            return greedy_argmax(self.model.compute_logits(hidden))
         batch = hidden.shape[0]
         # Draws are keyed by the position before the predicted token.
         pos = self.anchors[:batch] + step
-        return gumbel_sample(
-            self.model.compute_logits(hidden),
+        return self.sample_draft(
+            hidden,
+            pos,
             self.idx_mapping[:batch],
             self.temperature,
             self.seeds,
-            pos,
-            apply_temperature=True,
-            is_drafting=True,
-            logits_cache=self.draft_logits.values,
-            logits_cache_col=self._step_cols[step],
-            use_fp64=self.use_fp64_gumbel,
-            logits_cache_row_mapping=self.draft_logits.row_mapping,
+            self._step_cols[step],
+            self.draft_logits,
         )
 
     def _query_attention_state(
