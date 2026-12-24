@@ -1259,7 +1259,7 @@ class TestRequestCitationsReachRenderedPrompt:
 
 @pytest.mark.parametrize("fmt", ["cmd3", "cmd4"])
 def test_v2_response_format_reaches_rendered_prompt(fmt):
-    """``response_format`` on a ``/cohere/v2/chat`` request reaches melody's
+    """`response_format` on a `/cohere/v2/chat` request reaches melody's
     JSON-mode and JSON-schema prompt slots, not only constrained decoding."""
     pytest.importorskip("cohere")
     melody = pytest.importorskip("cohere_melody")
