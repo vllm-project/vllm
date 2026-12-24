@@ -804,6 +804,21 @@ def test_autotune_cache_key_normalizes_kv_init_fields(tmp_path, model_family):
 
 
 @pytest.mark.parametrize("model_family", ["minimax", "qwen3.5"])
+def test_autotune_cache_key_normalizes_enable_prefix_caching(tmp_path, model_family):
+    """Prefix caching splits the compile key, not the autotune table key."""
+    from vllm.config import VllmConfig
+
+    enabled = VllmConfig(
+        model_config=_autotune_model_config(tmp_path / "model", model_family)
+    )
+    disabled = deepcopy(enabled)
+    disabled.cache_config.enable_prefix_caching = False
+
+    assert enabled.compile_factors() != disabled.compile_factors()
+    assert _autotune_cache_hash(enabled) == _autotune_cache_hash(disabled)
+
+
+@pytest.mark.parametrize("model_family", ["minimax", "qwen3.5"])
 def test_autotune_cache_key_keeps_sliding_window_cache_dtype(tmp_path, model_family):
     """KV-init layout resolution must not drop the recipe's FP8 SWA dtype."""
     from vllm.config import CacheConfig, VllmConfig

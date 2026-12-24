@@ -128,6 +128,8 @@ def _normalize_config_factors_for_hash(
     cache_factors = cast(dict[str, object], factors["cache"])
     cache_factors["mamba_block_size"] = None
     cache_factors["kv_cache_layout"] = None
+    # Prefix caching does not change the autotuned kernel space.
+    cache_factors.pop("enable_prefix_caching", None)
     if vllm_config.model_config is not None:
         model_factors = cast(dict[str, object], factors["model"])
         for name in (
