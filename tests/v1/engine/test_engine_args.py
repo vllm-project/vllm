@@ -414,10 +414,17 @@ def test_all_reduce_int(monkeypatch):
     assert seen == [(dist.ReduceOp.MIN, group), (dist.ReduceOp.MAX, group)]
 
 
+@pytest.mark.parametrize(
+    "elastic_ep,dcp_gather,match",
+    [(True, False, "elastic EP"), (False, True, "symmetric memory")],
+)
 @pytest.mark.parametrize("requested", [None, True])
-def test_extensible_kv_cache_off_with_elastic_ep(monkeypatch, requested):
+def test_extensible_kv_cache_off_with_elastic_ep(
+    monkeypatch, requested, elastic_ep, dcp_gather, match
+):
     """Elastic EP scale-up skips warmup and reuses the profiled KV cache size,
-    so nothing would measure an extensible cache: it stays off by default and an
+    so nothing would measure an extensible cache; `--dcp-gather` allocates the
+    cache from symmetric memory. Either way it stays off by default and an
     explicit request is an error."""
     import vllm.platforms
     from vllm.config.vllm import VllmConfig
@@ -434,11 +441,13 @@ def test_extensible_kv_cache_off_with_elastic_ep(monkeypatch, requested):
             num_gpu_blocks_override=None,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(enable_elastic_ep=True),
+        parallel_config=SimpleNamespace(
+            enable_elastic_ep=elastic_ep, dcp_gather=dcp_gather
+        ),
         kv_transfer_config=None,
     )
     if requested:
-        with pytest.raises(ValueError, match="elastic EP"):
+        with pytest.raises(ValueError, match=match):
             VllmConfig._resolve_extensible_kv_cache(config)
     else:
         VllmConfig._resolve_extensible_kv_cache(config)
@@ -621,7 +630,7 @@ def _nixl_config_for_extensible_kv_cache(
             num_gpu_blocks_override=None,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(enable_elastic_ep=False),
+        parallel_config=SimpleNamespace(enable_elastic_ep=False, dcp_gather=False),
         kv_transfer_config=transfer,
     )
 
@@ -733,7 +742,7 @@ def test_extensible_kv_cache_off_with_lmcache_mp(monkeypatch, multi, requested):
             num_gpu_blocks_override=None,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(enable_elastic_ep=False),
+        parallel_config=SimpleNamespace(enable_elastic_ep=False, dcp_gather=False),
         kv_transfer_config=transfer,
     )
     if requested:
