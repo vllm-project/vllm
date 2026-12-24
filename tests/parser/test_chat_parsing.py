@@ -677,6 +677,46 @@ class ChatResponseTemplateParserTest(unittest.TestCase):
             {"role": "assistant", "metadata": {"name": "alice", "age": "30"}},
         )
 
+    def test_json_content_parser_rejects_non_rfc8259_constants(self):
+        template_spec = {
+            "defaults": {"role": "assistant"},
+            "start_anchor": "<|assistant|>",
+            "fields": {
+                "args": {
+                    "open": "<args>",
+                    "close": "</args>",
+                    "content": "json",
+                },
+            },
+        }
+        self.assertEqual(
+            parse_response('<args>{"x": 1}</args>', template_spec, prefix=""),
+            {"role": "assistant", "args": {"x": 1}},
+        )
+        for body in ('{"x": NaN}', '{"x": Infinity}', '{"x": -Infinity}'):
+            with self.assertRaises(ValueError):
+                parse_response(f"<args>{body}</args>", template_spec, prefix="")
+
+    def test_json_content_parser_non_json_fallback_keeps_constant_text(self):
+        template_spec = {
+            "defaults": {"role": "assistant"},
+            "start_anchor": "<|assistant|>",
+            "fields": {
+                "args": {
+                    "open": "<args>",
+                    "close": "</args>",
+                    "content": "json",
+                    "content_args": {"allow_non_json": True},
+                },
+            },
+        }
+        # NaN is not JSON, so with allow_non_json the raw text is kept rather than
+        # parsed into a float that re-serializes to invalid JSON.
+        self.assertEqual(
+            parse_response('<args>{"x": NaN}</args>', template_spec, prefix=""),
+            {"role": "assistant", "args": '{"x": NaN}'},
+        )
+
     def test_unknown_content_parser_rejected(self):
         bad_template = {
             "defaults": {"role": "assistant"},
