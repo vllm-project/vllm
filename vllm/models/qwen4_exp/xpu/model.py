@@ -496,18 +496,22 @@ class Qwen4ExpDecoderLayer(nn.Module):
             # MoE consumes local tokens and returns complete local outputs.
             mlp_out = self.mlp(block_input, already_sequence_parallel=True)
         else:
-            assert isinstance(self.mlp, Qwen4ExpSparseMoeBlock)
-            reduce_output = self.mlp.experts.moe_config.skip_final_all_reduce
+            # With HC-SP the MoE skips its final all-reduce so SP batches can
+            # reduce-scatter partial sums directly. Small batches run without
+            # SP and must all-reduce here. EP/all2all or a replicated shared
+            # expert already reduce inside the MoE.
+            output_is_partial = self.mlp.experts.moe_config.skip_final_all_reduce
             if is_hc_sp_active():
                 block_input = sp_all_gather(block_input)[: positions.shape[-1]]
                 mlp_out = self.mlp(block_input)
-                # Only sum partial outputs. Reduced outputs already include all ranks.
                 mlp_out = (
-                    sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
+                    sp_reduce_scatter(mlp_out)
+                    if output_is_partial
+                    else sp_shard(mlp_out)
                 )
             else:
                 mlp_out = self.mlp(block_input)
-                if reduce_output:
+                if output_is_partial:
                     mlp_out = tensor_model_parallel_all_reduce(mlp_out)
         return hidden_states, mlp_out, injection
 
