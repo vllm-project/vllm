@@ -340,9 +340,9 @@ class SingleTypeKVCacheManager(ABC):
             num_tokens_main_model: The number of tokens for the main model (aka target
                 model in spec decode). w/o spec decode, it is num_tokens;
                 with spec decode, it is num_tokens - num_lookahead_tokens.
-            apply_admission_cap: If True, clamp by `num_required_blocks` by
-                `max_admission_blocks_per_request`for recycling-aware specs
-                (SWA, chunked-local).
+            apply_admission_cap: If True, bound the estimate for recycling-aware
+                specs (SWA, chunked-local) by `max_admission_blocks_per_request`
+                less the blocks the request will recycle.
             prefill_end: The token index the request's prefill ends at, the
                 same value the scheduler splits chunks against. Mamba uses it
                 to exclude decode/spec-verify steps from prefill checkpoint
@@ -353,19 +353,25 @@ class SingleTypeKVCacheManager(ABC):
             The number of blocks to allocate.
 
         """
-        num_required_blocks = cdiv(num_tokens, self.block_size)
-        if apply_admission_cap and self.max_admission_blocks_per_request is not None:
-            # Recycling-aware specs (SWA, chunked-local) cap the per-request
-            # reservation here so admission matches the startup pool sizer
-            # (`max_admission_blocks`). `remove_skipped_blocks` runs from
-            # `allocate_slots` before each chunk's `get_num_blocks_to_allocate`,
-            # so per-request peak real-held blocks <= this cap, which keeps
-            # `sum(reservations) <= pool` <=> `sum(peak_real_held) <= pool`.
-            # Drift between the two would re-introduce the deadlock from
-            # issue #39734 or, worse, mid-prefill OOM.
-            num_required_blocks = min(
-                num_required_blocks, self.max_admission_blocks_per_request
+        cap = self.max_admission_blocks_per_request
+        if apply_admission_cap and cap is not None:
+            # `remove_skipped_blocks` keeps a request's real-held blocks within
+            # the cap (the startup pool sizer's bound), so it draws at most the
+            # cap less the blocks it will recycle. Skipped blocks are null.
+            held = self.req_to_blocks.get(request_id, ())
+            return min(
+                self.get_num_blocks_to_allocate(
+                    request_id,
+                    num_tokens,
+                    new_computed_blocks,
+                    total_computed_tokens,
+                    num_local_computed_tokens,
+                    num_tokens_main_model,
+                    prefill_end=prefill_end,
+                ),
+                max(cap - self._num_recyclable_blocks(held), 0),
             )
+        num_required_blocks = cdiv(num_tokens, self.block_size)
         num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
         num_unbacked_blocks = self._num_unbacked_leading_blocks(num_tokens_main_model)
 
@@ -409,6 +415,25 @@ class SingleTypeKVCacheManager(ABC):
             # partial-hit CoW redirect.
             num_new_blocks += 1
         return num_new_blocks + num_evictable_blocks
+
+    def num_recyclable_hit_blocks(
+        self, new_computed_blocks: Sequence[KVCacheBlock]
+    ) -> int:
+        """Hit blocks another request will recycle. Sharing them raises its
+        capped estimate by as many."""
+        if self.max_admission_blocks_per_request is None:
+            return 0
+        return self._num_recyclable_blocks(new_computed_blocks)
+
+    @staticmethod
+    def _num_recyclable_blocks(blocks: Sequence[KVCacheBlock]) -> int:
+        """Live (non-null suffix) blocks that one request holds alone."""
+        num_blocks = 0
+        for block in reversed(blocks):
+            if block.is_null:
+                break
+            num_blocks += block.ref_cnt == 1
+        return num_blocks
 
     def add_local_computed_blocks(
         self,
@@ -3234,7 +3259,6 @@ class HiSparseHostManager(FullAttentionManager):
         assert self.coordinator is not None
         available = self.block_pool.get_num_free_blocks()
         if apply_admission_cap and total_computed_tokens > num_local_computed_tokens:
-            num_tokens += self.coordinator.import_step_tokens
             available -= self.coordinator.reserved_import_pages
             self.coordinator.size_import(request_id, cdiv(num_tokens, self.block_size))
         required = super().get_num_blocks_to_allocate(

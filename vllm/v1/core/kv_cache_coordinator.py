@@ -805,6 +805,15 @@ class KVCacheCoordinator(ABC):
                 del blocks[gid][hit // size :]
         return tuple(blocks), hit, shared - hit
 
+    def num_recyclable_hit_blocks(
+        self, new_computed_blocks: tuple[Sequence[KVCacheBlock], ...]
+    ) -> int:
+        """Hit blocks other requests will recycle, summed over groups."""
+        return sum(
+            manager.num_recyclable_hit_blocks(blocks)
+            for manager, blocks in zip(self.single_type_managers, new_computed_blocks)
+        )
+
     def has_unmaterialized_hit(
         self,
         new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],

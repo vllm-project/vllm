@@ -1012,16 +1012,9 @@ class BlockPool:
             count += 1
         return count
 
-    @property
-    def max_snapshot_tokens(self) -> int:
-        """The block cache evicts individual blocks."""
-        return 0
-
-    def get_offload_candidates(self, target: int) -> list[KVCacheBlock]:
-        """Return cached blocks near eviction. Empty blocks count toward target."""
-        return [
-            b for b in islice(self.free_block_queue, target) if b.block_hash is not None
-        ]
+    def get_blocks_near_eviction(self, limit: int) -> list[KVCacheBlock]:
+        """Return up to `limit` free blocks in allocation order."""
+        return list(islice(self.free_block_queue, limit))
 
     def get_usage(self) -> float:
         """Get the KV cache usage.

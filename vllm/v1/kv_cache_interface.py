@@ -167,6 +167,14 @@ class KVCacheSpecKind(StrEnum):
     UNKNOWN = "unknown"
 
 
+class KVHeadSlotLayout(StrEnum):
+    """How a backend packs KV heads into custom head slots."""
+
+    OPAQUE = "opaque"  # The slots transfer together.
+    HEAD_MAJOR = "head_major"  # [head, slot, N, C]
+    SLOT_MAJOR = "slot_major"  # [slot, head, N, C]
+
+
 class SparseCacheRole(StrEnum):
     SPARSE = "sparse"
     INDEXER = "indexer"
@@ -607,10 +615,7 @@ class AttentionSpec(KVCacheSpec):
     """
     state_content_bytes: int | None = None
     """C in bytes when packed; None means dense K/V content."""
-    kv_head_major_slots: bool = False
-    """Whether `num_head_slots` slots are grouped by KV head (`H2ND`: head
-    `h`'s K and V slots are adjacent), so every KV head is one contiguous run
-    of the page and the page re-shards across TP by byte offset."""
+    head_slot_layout: KVHeadSlotLayout = KVHeadSlotLayout.OPAQUE
     tokens_per_state: int | Fraction = 1
     cache_role: SparseCacheRole | None = None
     """Role in a sparse-attention index group; None for dense attention."""
@@ -632,15 +637,17 @@ class AttentionSpec(KVCacheSpec):
     # NOTE: KV-head placement across TP belongs to a GQA spec subclass; it
     # moves there (or goes away) with the spec split of RFC #42449 (#61452).
     def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
-        """`cache` itself: its dim 1, the KV heads, is what TP shards.
+        """Expose KV heads on dim 1. Custom slots become [B, H, N, slots, C]."""
+        if self.num_head_slots is None:
+            return {"": cache}
 
-        `cache` is this rank's `[B, H, N, C]` (or head-slot) layer view. Head
-        slots (custom `num_head_slots`) are viewed `[B, H, N, slots, C]`: cut
-        by KV head if grouped by it (`kv_head_major_slots`), else not cut,
-        with an `H` of one.
-        """
-        if cache.shape[_LAYER_DIM_H] != self.num_kv_heads:
-            heads = self.num_kv_heads if self.kv_head_major_slots else 1
+        if self.head_slot_layout == KVHeadSlotLayout.SLOT_MAJOR:
+            blocks, slots, states, _ = cache.shape
+            cache = cache.view(blocks, slots, self.num_kv_heads, states, -1)
+            cache = cache.movedim(_LAYER_DIM_H, _LAYER_DIM_C)
+        else:
+            by_head = self.head_slot_layout == KVHeadSlotLayout.HEAD_MAJOR
+            heads = self.num_kv_heads if by_head else 1
             cache = cache.unflatten(_LAYER_DIM_H, (heads, -1))
             cache = cache.movedim(_LAYER_DIM_N, _LAYER_DIM_C)
         return {"": cache}

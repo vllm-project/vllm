@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
-// Declarations of the ROCm ops, all built on the LibTorch stable ABI into
-// _C_stable_libtorch.
+// ROCm ops built into _C with the LibTorch stable ABI.
 #pragma once
 
 #include <torch/csrc/stable/tensor.h>

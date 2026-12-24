@@ -982,11 +982,14 @@ class DeepseekV4MoE(nn.Module):
         x_quant: QuantizedActivation | None = None,
     ) -> torch.Tensor:
         topk = None
+        placed = False
         if self.akr_router is not None:
             from vllm.models.deepseek_v41.amd import akr_moe
 
             # amd_kernels route `router` / `draft_router` (moe.router_topk)
-            topk = akr_moe.router_topk(self, hidden_states)
+            routed = akr_moe.router_topk(self, hidden_states)
+            if routed is not None:
+                topk, placed = routed[:2], routed[2]
         if topk is None:
             router_logits, _ = self.gate(hidden_states)
             topk = fused_topk_bias(
@@ -1004,8 +1007,10 @@ class DeepseekV4MoE(nn.Module):
             )
         topk_weights, topk_ids = topk
         if x_quant is None:
-            return self.experts(hidden_states, topk_weights, topk_ids)
-        return self.experts(hidden_states, topk_weights, topk_ids, x_quant)
+            return self.experts(hidden_states, topk_weights, topk_ids, placed=placed)
+        return self.experts(
+            hidden_states, topk_weights, topk_ids, x_quant, placed=placed
+        )
 
 
 # Hidden sizes supported by AITER mhc_pre_big_fuse_rmsnorm.

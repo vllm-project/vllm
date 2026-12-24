@@ -30,11 +30,6 @@ class SnapshotBlockPool(BlockPool):
     use_block_based_apc = False
     snapshot_cache: SnapshotCache | None = None
 
-    @property
-    def max_snapshot_tokens(self) -> int:
-        """Largest prefix seen since the snapshot index was last empty."""
-        return self.snapshot_cache.max_tokens if self.snapshot_cache is not None else 0
-
     def _insert_block_hash(
         self,
         block_hash_with_group_id: BlockHashWithGroupId,
@@ -110,30 +105,30 @@ class SnapshotBlockPool(BlockPool):
             self.snapshot_cache.clear()
         return super().reset_prefix_cache()
 
-    def get_offload_candidates(self, target: int) -> list[KVCacheBlock]:
-        """Estimate which idle blocks will be evicted. Empty blocks count too."""
-        target = min(target, self.get_num_free_blocks())
-        candidates = super().get_offload_candidates(target)
-        remaining = target - self.free_block_queue.num_free_blocks
-        if remaining <= 0:
-            return candidates
+    def get_blocks_near_eviction(self, limit: int) -> list[KVCacheBlock]:
+        """Continue with an estimate of the blocks that eviction will release."""
+        limit = min(limit, self.get_num_free_blocks())
+        blocks = super().get_blocks_near_eviction(limit)
+        remaining = limit - len(blocks)
+        if not remaining:
+            return blocks
 
         # Active readers and shared prefixes can take several visits to free a block.
         assert self.snapshot_cache is not None
-        limit = 8 * target - len(candidates)
-        preview = self.snapshot_cache.preview_evictions(limit)
+        num_visits = 8 * limit - len(blocks)
+        preview = self.snapshot_cache.preview_evictions(num_visits)
         refs: dict[int, int] = {}
-        for block in islice(preview, limit):
+        for block in islice(preview, num_visits):
             if block.pool is not self._weak_self or block.ref_cnt:
                 continue
             bid = block.block_id
             refs[bid] = refs.get(bid, block.cache_ref_cnt) - 1
             if refs[bid] == 0:
-                candidates.append(block)
+                blocks.append(block)
                 remaining -= 1
                 if not remaining:
                     break
-        return candidates
+        return blocks
 
 
 class SnapshotSharedEventQueueBlockPool(SharedEventQueueBlockPool, SnapshotBlockPool):
