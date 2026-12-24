@@ -43,6 +43,11 @@ from vllm.model_executor.layers.attention import (
     MMEncoderAttention,
 )
 from vllm.model_executor.layers.conv import Conv2dLayer
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    FusedMMInputNorm,
+    IdentityInputNorm,
+    build_mm_input_norm,
+)
 from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -412,8 +417,13 @@ class PaddleOCRImagePixelInputs(TensorSchema):
 
 
 class SiglipVisionEmbeddings(nn.Module):
-    def __init__(self, config: PreTrainedConfig):
+    def __init__(
+        self,
+        config: PreTrainedConfig,
+        input_norm: FusedMMInputNorm | IdentityInputNorm | None = None,
+    ):
         super().__init__()
+        self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
         self.config = config
         self.embed_dim = config.hidden_size
         self.image_size = config.image_size
@@ -486,7 +496,7 @@ class SiglipVisionEmbeddings(nn.Module):
                 f" {pixel_values.dim()}. Expected 4 or 5."
             )
         target_dtype = self.patch_embedding.weight.dtype
-        patch_embeds = self.patch_embedding(pixel_values.to(dtype=target_dtype))
+        patch_embeds = self.patch_embedding(self.input_norm(pixel_values, target_dtype))
         embeddings = patch_embeds.flatten(-2).squeeze(-1)
         return (embeddings + pos_embeds).unsqueeze(0)
 
@@ -755,12 +765,13 @@ class SiglipVisionTransformer(nn.Module):
         config: PreTrainedConfig,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        input_norm: FusedMMInputNorm | IdentityInputNorm | None = None,
     ):
         super().__init__()
         self.config = config
         embed_dim = config.hidden_size
 
-        self.embeddings = SiglipVisionEmbeddings(config)
+        self.embeddings = SiglipVisionEmbeddings(config, input_norm=input_norm)
         self.encoder = SiglipEncoder(
             config,
             quant_config=quant_config,
@@ -901,6 +912,7 @@ class SiglipVisionModel(nn.Module):
         config,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        input_norm: FusedMMInputNorm | IdentityInputNorm | None = None,
     ):
         super().__init__()
 
@@ -908,6 +920,7 @@ class SiglipVisionModel(nn.Module):
             config,
             quant_config=quant_config,
             prefix=maybe_prefix(prefix, "vision_model"),
+            input_norm=input_norm,
         )
         self.quant_config = quant_config
 
@@ -978,6 +991,7 @@ class PaddleOCRVLForConditionalGeneration(
     }
 
     supports_tower_connector_lora = True
+    supports_mm_device_do_normalize = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -998,6 +1012,7 @@ class PaddleOCRVLForConditionalGeneration(
                 config=config.vision_config,
                 quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "visual"),
+                input_norm=build_mm_input_norm(vllm_config.model_config, layout="bchw"),
             )
             self.mlp_AR = Projector(
                 config.text_config,
@@ -1274,7 +1289,7 @@ class PaddleOCRVLForConditionalGeneration(
             vision_cfg.patch_size,
             vision_cfg.patch_size,
             device=device,
-            dtype=dtype,
+            dtype=self.visual.vision_model.embeddings.input_norm.input_dtype or dtype,
         )
         metadata = self.visual.vision_model.prepare_encoder_metadata(
             grid_config,
@@ -1303,9 +1318,8 @@ class PaddleOCRVLForConditionalGeneration(
             device=self.visual.device,
             dtype=self.visual.dtype,
         )
-        pixel_values = mm_kwargs["pixel_values"].type(self.visual.dtype)
         return EncoderCudaGraphReplayBuffers(
-            values=metadata | {"pixel_values": pixel_values}
+            values=metadata | {"pixel_values": mm_kwargs["pixel_values"]}
         )
 
     def encoder_cudagraph_forward(
