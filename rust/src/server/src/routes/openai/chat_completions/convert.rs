@@ -393,6 +393,22 @@ pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, A
     }
 }
 
+/// Check that a part without media has a `uuid` to find it in the cache by.
+fn media_or_cached<T>(
+    media: Option<T>,
+    uuid: &Option<String>,
+    part: &str,
+    field: &str,
+) -> Result<Option<T>, ApiError> {
+    if media.is_none() && uuid.is_none() {
+        bail_invalid_request!(
+            param = "messages",
+            "missing field `{field}` in `{part}`, which is optional only with a `uuid`"
+        );
+    }
+    Ok(media)
+}
+
 /// Convert the given OpenAI message content value into the internal format in
 /// `vllm-chat`.
 fn convert_content(content: MessageContent) -> Result<ChatContent, ApiError> {
@@ -405,24 +421,37 @@ fn convert_content(content: MessageContent) -> Result<ChatContent, ApiError> {
                 ContentPart::Refusal { .. } => bail_invalid_request!(
                     "Only assistant messages can have a 'refusal' content type."
                 ),
-                ContentPart::ImageUrl { image_url, uuid } => Ok(ChatContentPart::ImageUrl {
-                    image_url: image_url.url,
-                    detail: image_url.detail.map(Into::into),
-                    uuid,
-                }),
-                ContentPart::VideoUrl { video_url, uuid } => Ok(ChatContentPart::VideoUrl {
-                    video_url: video_url.url,
-                    uuid,
-                }),
-                ContentPart::AudioUrl { audio_url, uuid } => Ok(ChatContentPart::AudioUrl {
-                    audio_url: audio_url.url,
-                    uuid,
-                }),
-                ContentPart::InputAudio { input_audio, uuid } => Ok(ChatContentPart::InputAudio {
-                    data: input_audio.data,
-                    format: Some(input_audio.format),
-                    uuid,
-                }),
+                ContentPart::ImageUrl { image_url, uuid } => {
+                    let image_url = media_or_cached(image_url, &uuid, "image_url", "url")?;
+                    let (image_url, detail) =
+                        image_url.map(|image| (image.url, image.detail)).unwrap_or_default();
+                    Ok(ChatContentPart::ImageUrl {
+                        image_url,
+                        detail: detail.map(Into::into),
+                        uuid,
+                    })
+                }
+                ContentPart::VideoUrl { video_url, uuid } => {
+                    let video_url = media_or_cached(video_url, &uuid, "video_url", "url")?;
+                    Ok(ChatContentPart::VideoUrl {
+                        video_url: video_url.map(|video| video.url).unwrap_or_default(),
+                        uuid,
+                    })
+                }
+                ContentPart::AudioUrl { audio_url, uuid } => {
+                    let audio_url = media_or_cached(audio_url, &uuid, "audio_url", "url")?;
+                    Ok(ChatContentPart::AudioUrl {
+                        audio_url: audio_url.map(|audio| audio.url).unwrap_or_default(),
+                        uuid,
+                    })
+                }
+                ContentPart::InputAudio { input_audio, uuid } => {
+                    let input_audio = media_or_cached(input_audio, &uuid, "input_audio", "data")?;
+                    let (data, format) = input_audio
+                        .map(|audio| (audio.data, Some(audio.format)))
+                        .unwrap_or_default();
+                    Ok(ChatContentPart::InputAudio { data, format, uuid })
+                }
                 ContentPart::ToolReference { name } => Ok(ChatContentPart::ToolReference { name }),
             })
             .try_collect()
@@ -547,7 +576,7 @@ mod tests {
     use serde_json::{Value, json};
     use thiserror_ext::AsReport as _;
     use vllm_chat::{
-        AllowedToolsMode, AssistantContentBlock, AssistantToolCall, ChatContentPart,
+        AllowedToolsMode, AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart,
         ChatMessage as VllmChatMessage, ChatRenderer, ChatTool as VllmChatTool, ChatToolChoice,
         GenerationPromptMode, InputAudioFormat, KimiK3ChatRenderer, KimiK3Variant, OperatorRole,
         SamplingParams as VllmSamplingParams,
@@ -557,7 +586,7 @@ mod tests {
     };
     use vllm_tokenizer::{Tokenizer, test_utils::TestTokenizer};
 
-    use super::prepare_chat_request;
+    use super::{convert_content, prepare_chat_request};
     use crate::lora::LoraModelResolution;
     use crate::model_names::ServedModelNames;
     use crate::routes::openai::chat_completions::types::{
@@ -1476,10 +1505,10 @@ mod tests {
                         text: "describe ".to_string(),
                     },
                     ContentPart::ImageUrl {
-                        image_url: ImageUrl {
+                        image_url: Some(ImageUrl {
                             url: "https://example.com/image.png".to_string(),
                             detail: Some(ImageDetail::Original),
-                        },
+                        }),
                         uuid: Some("image-1".to_string()),
                     },
                     ContentPart::Text {
@@ -1517,10 +1546,10 @@ mod tests {
         let request = ChatCompletionRequest {
             messages: vec![ChatMessage::Developer {
                 content: MessageContent::Parts(vec![ContentPart::ImageUrl {
-                    image_url: ImageUrl {
+                    image_url: Some(ImageUrl {
                         url: "https://example.com/image.png".to_string(),
                         detail: None,
-                    },
+                    }),
                     uuid: None,
                 }]),
                 tools: None,
@@ -1549,9 +1578,9 @@ mod tests {
         let request = ChatCompletionRequest {
             messages: vec![ChatMessage::User {
                 content: MessageContent::Parts(vec![ContentPart::VideoUrl {
-                    video_url: VideoUrl {
+                    video_url: Some(VideoUrl {
                         url: "https://example.com/video.mp4".to_string(),
-                    },
+                    }),
                     uuid: Some("video-uuid".to_string()),
                 }]),
                 name: None,
@@ -1582,16 +1611,16 @@ mod tests {
             messages: vec![ChatMessage::User {
                 content: MessageContent::Parts(vec![
                     ContentPart::InputAudio {
-                        input_audio: InputAudio {
+                        input_audio: Some(InputAudio {
                             data: "dGVzdA==".to_string(),
                             format: InputAudioFormat::Wav,
-                        },
+                        }),
                         uuid: Some("audio-1".to_string()),
                     },
                     ContentPart::AudioUrl {
-                        audio_url: AudioUrl {
+                        audio_url: Some(AudioUrl {
                             url: "https://example.com/audio.mp3".to_string(),
-                        },
+                        }),
                         uuid: None,
                     },
                 ]),
@@ -1621,14 +1650,74 @@ mod tests {
     }
 
     #[test]
+    fn convert_content_accepts_empty_media_only_with_a_uuid() {
+        let convert = |part: &serde_json::Value| {
+            convert_content(serde_json::from_value(json!([part])).expect("part deserializes"))
+        };
+        let uuid = Some("id".to_string());
+        for (field, inner, expected) in [
+            (
+                "image_url",
+                "url",
+                ChatContentPart::ImageUrl {
+                    image_url: String::new(),
+                    detail: None,
+                    uuid: uuid.clone(),
+                },
+            ),
+            (
+                "video_url",
+                "url",
+                ChatContentPart::VideoUrl {
+                    video_url: String::new(),
+                    uuid: uuid.clone(),
+                },
+            ),
+            (
+                "audio_url",
+                "url",
+                ChatContentPart::AudioUrl {
+                    audio_url: String::new(),
+                    uuid: uuid.clone(),
+                },
+            ),
+            (
+                "input_audio",
+                "data",
+                ChatContentPart::InputAudio {
+                    data: String::new(),
+                    format: None,
+                    uuid: uuid.clone(),
+                },
+            ),
+        ] {
+            for empty in [json!(null), json!({})] {
+                let mut part = json!({"type": field, "uuid": "id"});
+                part[field] = empty;
+                assert_eq!(
+                    convert(&part).unwrap(),
+                    ChatContent::Parts(vec![expected.clone()]),
+                    "{part}"
+                );
+
+                part.as_object_mut().unwrap().remove("uuid");
+                let error = convert(&part).unwrap_err().to_error_response().error;
+                assert_eq!(error.param.as_deref(), Some("messages"), "{part}");
+                let expected = format!("missing field `{inner}` in `{field}`");
+                assert!(error.message.contains(&expected), "{}", error.message);
+            }
+        }
+    }
+
+    #[test]
     fn prepare_chat_request_rejects_assistant_image_url_content_parts() {
         let request = ChatCompletionRequest {
             messages: vec![ChatMessage::Assistant {
                 content: Some(MessageContent::Parts(vec![ContentPart::ImageUrl {
-                    image_url: ImageUrl {
+                    image_url: Some(ImageUrl {
                         url: "https://example.com/image.png".to_string(),
                         detail: None,
-                    },
+                    }),
                     uuid: None,
                 }])),
                 refusal: None,
