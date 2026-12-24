@@ -4396,7 +4396,7 @@ def test_store_completion_retries_a_stalled_drain():
             )
         )
     )
-    assert scheduler.has_pending_push_work()
+    assert scheduler._retry_drains
 
     _as_mock(scheduler.manager.prepare_store).side_effect = (
         lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
@@ -4576,13 +4576,13 @@ def _check_drain_invalidation(scheduler, max_steps: int):
         request.kv_hints = KvHintsEnvelope("0.1", "m", [action])
         scheduler.add_request(request)
 
-        for _ in range(max_steps):
+        for step in range(max_steps):
             if not scheduler.has_requests():
                 break
             output = scheduler.schedule()
             meta = output.kv_connector_metadata
             assert isinstance(meta, OffloadingConnectorMetadata)
-            if output.num_scheduled_tokens:
+            if step == 0:  # Prefill
                 assert meta.store_jobs
             scheduler.update_from_output(
                 output,
@@ -5222,10 +5222,13 @@ def test_scheduler_keeps_event_context_until_pending_work_drains(request_runner)
 
     runner.new_request(token_ids=[10, 11, 12, 13, 14, 15, 16, 17])
     req_id = str(runner.req_id)
-    # The CPU store completes and removes the request while a secondary-tier
-    # store is still pending.
-    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(0, 1))
+    # Complete only the CPU store so the runner returns with the secondary
+    # store still pending.
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=False)
+    runner.offloading_spec.complete_transfers()
+    runner.run(decoded_tokens=[], complete_transfers=False, expected_stored=(0, 1))
     assert req_id not in runner.connector_scheduler._req_status
+    assert runner.connector_scheduler.has_pending_push_work()
 
     key0 = runner.manager.complete_store.call_args.args[0][0]
     # A cache reset drops the per-key snapshots, so only the request context

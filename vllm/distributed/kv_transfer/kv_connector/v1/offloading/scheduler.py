@@ -384,8 +384,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._reset_fence_since = 0.0
         self._reset_store_fatal = False
         self._job_statuses: dict[int, TransferJobStatus] = {}
-        # Whether a transfer completed while a drain was pending, so one more
-        # idle step may advance it.
+        # Track completions during a pending drain so the store sink can
+        # report transfers_completed on the next pass.
         self._retry_drains = False
         # The finished requests a handler still offers each step, refreshed
         # after every store pass. Zeroing reads the previous step's set, since
@@ -2208,7 +2208,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         workers and their reports come back before on_reset_flushed().
 
         A drain needs a final pass even if the manager goes idle without
-        a worker completion. The drain itself cannot free room.
+        a worker completion. may_free_room excludes drains because a stalled
+        drain cannot free its own space and would otherwise wait forever.
         """
         return bool(self._draining_req_ids) or self._has_pending_work()
 
