@@ -111,6 +111,7 @@ class RequestState:
     req_context: ReqContext
     pending_primary_store_keys: int = 0
     is_finished: bool = False
+    finish_exclude_tier_idx: int | None = None
     request_level_tiers: set[int] | None = None
     skip_cascade_tiers: set[int] | None = None
     pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
@@ -580,6 +581,8 @@ class TieringOffloadingManager(OffloadingManager):
 
         # set of keys being promoted
         self._inflight_promotion_keys: set[OffloadKey] = set()
+        # Finished source requests still serving a live plan.
+        self._shared_sources: set[str] = set()
         # Keys of in-flight promotions that have not claimed a primary slot.
         self._unallocated_promotion_keys: set[OffloadKey] = set()
         # Requests whose promotion failed to allocate primary slots
@@ -910,6 +913,8 @@ class TieringOffloadingManager(OffloadingManager):
                     # secondary→primary transfer (promotion) completed.
                     # Make chunks available in primary tier.
                     self._complete_promotion(job_metadata, completed_job)
+                    if transfer_job.req_context.req_id in self._shared_sources:
+                        self._maybe_finalize_request(transfer_job.req_context.req_id)
                 else:
                     # primary→secondary transfer completed.
                     # Decrement ref_cnt on primary chunks.
@@ -1168,11 +1173,14 @@ class TieringOffloadingManager(OffloadingManager):
         if not wanted or len(wanted) > self.primary_tier._num_chunks:
             self._release_plan(req_id)
             return None
-        for key in [k for k in state.plan_sources if k not in wanted]:
+        dropped = [k for k in state.plan_sources if k not in wanted]
+        for key in dropped:
             del state.plan_sources[key]
         # A key the re-commit dropped needs no protection or promotion.
         self._unpin(state, [k for k in state.commit_pins if k not in wanted])
         self._drop_unshared_queued_promotions(req_id, keep=wanted)
+        if dropped and self._shared_sources:
+            self._release_unused_sources()
         # Keys added to a plan compete with the promotions it waits on, which
         # another request may have queued.
         adds_keys_among_pending_promotions = len(state.plan_sources) < len(
@@ -1263,9 +1271,22 @@ class TieringOffloadingManager(OffloadingManager):
         """Drop a request's committed plan, releasing everything it took."""
         state = self._req_state.get(req_id)
         if state is not None:
+            had_plan = bool(state.plan_sources)
             self._unpin(state, list(state.commit_pins))
             state.plan_sources.clear()
+            if had_plan and self._shared_sources:
+                self._release_unused_sources()
+            if state.is_finished:
+                return
         self._drop_unshared_queued_promotions(req_id)
+        if state is not None:
+            for job_id in state.promotion_job_ids:
+                job = self._jobs[job_id].transfer_job
+                if job.is_cancelled:
+                    continue
+                keys = job.keys if job.is_materialized() else job.requested_keys
+                if self._first_waiting_plan(keys) is None:
+                    self._maybe_cancel_promotion(job_id)
 
     def _promotion_req_state(
         self,
@@ -1293,6 +1314,12 @@ class TieringOffloadingManager(OffloadingManager):
         request's readable plan keys so the allocation cannot evict them.
         If the allocation fails, the request keeps no pins."""
         self._unallocated_promotion_keys.difference_update(offload_keys)
+        if req_context.req_id in self._shared_sources:
+            # Charge a live plan for the CPU slots while keeping the original peer.
+            plan = self._first_waiting_plan(offload_keys)
+            if plan is None:
+                return None
+            req_context = plan.req_context
         # A job submitted for a plan since replaced leaves the new plan's pins.
         state = self._promotion_req_state(req_context.req_id, offload_keys)
         if state is not None:
@@ -1450,9 +1477,8 @@ class TieringOffloadingManager(OffloadingManager):
 
     def _drop_unshared_queued_promotions(
         self, req_id: str, keep: Collection[OffloadKey] = ()
-    ) -> None:
-        """Drop the request's promotions not submitted yet, except those in
-        `keep` and those another request's plan waits on."""
+    ) -> bool:
+        """Drop unused queued promotions and report whether any are shared."""
         queued = [
             key
             for pending_by_ctx in self._pending_load_submissions.values()
@@ -1460,13 +1486,11 @@ class TieringOffloadingManager(OffloadingManager):
             for key in pending_by_ctx[req_id].keys
             if key not in keep
         ]
-        shared = {
-            key
-            for state, keys in self._plans_containing(queued)
-            if state.req_context.req_id != req_id
-            for key in keys
-        }
+        if not queued:
+            return False
+        shared = {key for state, keys in self._plans_containing(queued) for key in keys}
         self._drop_queued_promotions(req_id, keep={*keep, *shared})
+        return bool(shared)
 
     def _drop_queued_promotions(
         self, req_id: str, keep: Collection[OffloadKey] = ()
@@ -1488,6 +1512,13 @@ class TieringOffloadingManager(OffloadingManager):
                     del pending_by_ctx[req_id]
             if not pending_by_ctx:
                 del self._pending_load_submissions[tier_idx]
+
+    def _first_waiting_plan(self, keys: Collection[OffloadKey]) -> RequestState | None:
+        """Find one interested plan without collecting every matching key."""
+        for state in self._req_state.values():
+            if state.plan_sources and not state.plan_sources.keys().isdisjoint(keys):
+                return state
+        return None
 
     def _forget_promotions(self, keys: Collection[OffloadKey]) -> None:
         """Stop tracking promotions of `keys` that finished or never ran."""
@@ -1655,6 +1686,8 @@ class TieringOffloadingManager(OffloadingManager):
                     self._pending_load_submissions.setdefault(retry_tier_idx, {})[
                         retry_entry.req_context.req_id
                     ] = retry_entry
+                if entry.req_context.req_id in self._shared_sources:
+                    self._maybe_finalize_request(entry.req_context.req_id)
                 raise
             submitted.add(entry.req_context.req_id)
         return submitted
@@ -2114,10 +2147,10 @@ class TieringOffloadingManager(OffloadingManager):
         self.primary_tier.on_request_finished(req_context)
         state = self._get_req_state(req_context)
         state.is_finished = True
+        state.finish_exclude_tier_idx = exclude_tier_idx
         # A plan that never reached prepare_load gives its pins back now.
         self._release_plan(req_context.req_id)
-        self._cancel_request_promotions(req_context.req_id)
-        self._maybe_finalize_request(req_context.req_id, exclude_tier_idx)
+        self._maybe_finalize_request(req_context.req_id)
 
     def _maybe_cancel_promotion(self, job_id: JobId) -> None:
         job_meta = self._jobs[job_id]
@@ -2130,40 +2163,40 @@ class TieringOffloadingManager(OffloadingManager):
             self._forget_promotions(transfer_job.requested_keys)
             self._maybe_update_plan_sources(job_meta, transfer_job.requested_keys)
 
-    def _cancel_request_promotions(self, req_id: str) -> None:
-        """Stop a finished request's promotions before they materialize.
+    def _release_unused_sources(self) -> None:
+        for req_id in tuple(self._shared_sources):
+            self._maybe_finalize_request(req_id)
 
-        Drops queued (not yet submitted) promotions and cancels
-        unmaterialized in-flight promotion jobs.
-        """
-        self._drop_queued_promotions(req_id)
-
-        # Cancel submitted promotions, that are still unmaterialized
-        # for the request.
-        state = self._req_state[req_id]
-        for job_id in state.promotion_job_ids:
-            self._maybe_cancel_promotion(job_id)
-
-    def _maybe_finalize_request(
-        self,
-        req_id: str,
-        exclude_tier_idx: int | None = None,
-    ) -> None:
-        """Finalize secondary tiers once no more cascades can be submitted.
-
-        Their finalization is delayed until pending GPU->primary stores
-        finish, since those callbacks may still submit secondary stores.
+    def _maybe_finalize_request(self, req_id: str) -> None:
+        """Cancel unused promotions and finish the request on secondary tiers
+        once no plan waits on its promotions and no store or cascade is pending.
         """
         state = self._req_state[req_id]
         if not state.is_finished:
             return
+
+        shared = self._drop_unshared_queued_promotions(req_id)
+        for job_id in state.promotion_job_ids:
+            job = self._jobs[job_id].transfer_job
+            if job.is_cancelled:
+                continue
+            keys = job.keys if job.is_materialized() else job.requested_keys
+            if self._first_waiting_plan(keys) is None:
+                self._maybe_cancel_promotion(job_id)
+            else:
+                shared = True
+
+        if shared:
+            self._shared_sources.add(req_id)
+            return
+        self._shared_sources.discard(req_id)
         if state.pending_primary_store_keys != 0:
             return
         if state.pending_cascade_keys:
             return
 
         for tier_idx, tier in enumerate(self.secondary_tiers):
-            if tier_idx == exclude_tier_idx:
+            if tier_idx == state.finish_exclude_tier_idx:
                 continue
             tier.on_request_finished(state.req_context)
         self._metrics.on_request_finished(state.req_context)
@@ -2338,6 +2371,7 @@ class TieringOffloadingManager(OffloadingManager):
         # reset below invalidates; their submit_load() has not yet been
         # called so no tier I/O is touching that memory.
         self._pending_load_submissions.clear()
+        self._shared_sources.clear()
         self._ready_lookups.clear()
         self._issued_lookups.clear()
         for state in self._req_state.values():
@@ -2353,8 +2387,9 @@ class TieringOffloadingManager(OffloadingManager):
             state.pending_cascade_positions.clear()
             if not state.is_finished:
                 continue
-            for tier in self.secondary_tiers:
-                tier.on_request_finished(state.req_context)
+            for tier_idx, tier in enumerate(self.secondary_tiers):
+                if tier_idx != state.finish_exclude_tier_idx:
+                    tier.on_request_finished(state.req_context)
             self._metrics.on_request_finished(state.req_context)
             finished_req_ids.append(req_id)
 
