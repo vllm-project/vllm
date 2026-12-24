@@ -253,3 +253,15 @@ def test_non_text_chat_output_requires_done(output_field: str, complete: bool):
         assert "[DONE]" in output.error
     assert output.generated_text == ""
     assert output.ttft > 0
+
+
+def test_chat_logprob_token_is_not_a_stream_terminator():
+    alt = {"token": "[DONE]", "logprob": -2.0}
+    item = {"token": "Hi", "logprob": -0.1, "top_logprobs": [alt]}
+    choice = dict(index=0, delta={"content": "Hi"}, finish_reason="stop")
+    stream = _sse({"choices": [dict(choice, logprobs={"content": [item]})]})
+    result = asyncio.run(_request("openai-chat", stream))
+    assert not result.success and "[DONE]" in result.error
+    assert result.generated_text == "Hi"
+    complete = asyncio.run(_request("openai-chat", stream + DONE))
+    assert complete.success, complete.error
