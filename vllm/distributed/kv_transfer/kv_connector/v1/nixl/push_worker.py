@@ -5,40 +5,33 @@
 A dedicated `nixl-push-writer` thread owns all push-related NIXL ops:
 calls `get_new_notifs` (routing PUSH_REG internally; HB / completion
 notifs are forwarded to the engine main thread), sends PUSH_REG via
-`send_notif`, matches D registrations with P finished blocks, and
-issues WRITE transfers via `make_prepped_xfer` / `transfer`.
+`send_notif`, matches D registrations with P requests, and issues WRITE
+transfers via `make_prepped_xfer` / `transfer`.
 
-The engine main thread feeds the writer through queues:
-`_reg_send_inbox` (D-side regs to send), `_finished_blocks_inbox`
-(P-side blocks from metadata) and `_pending_completion_notifs`
-(non-PUSH_REG notifs forwarded back for HB / completion accounting).
-The handshake-completion callback feeds `_deferred_push_inbox` with
-matched pushes whose P→D handshake has finished so the writer can
-(re-)issue the WRITE without ever blocking on the network.
+The engine queues ready chunks (gated by a device event) and finished block
+lists. The writer matches each request with D's registration, waits for its
+handshake and writes the newly ready blocks. Chunk WRITEs carry no notification:
+D is notified after the final blocks are processed and all WRITEs succeed.
+A whole-request WRITE carries its own notification. Cancellation discards
+progress, not outstanding handles.
 
-Wake model: the writer self-polls every
-`_PUSH_WRITER_POLL_INTERVAL_MS` only while it has unmatched
-`_push_finished_blocks` (i.e. P-side blocks waiting for a D PUSH_REG
-notif that has no other wake source). All other progress is
-event-driven: the engine main thread sets `_push_writer_wake` from
-`start_load_kv` (when handing it new work) and from `get_finished`
-(so each engine step gives the writer a chance to drain NIXL notifs);
-the handshake-completion callback sets the same event after a deferred
-PUSH_REG send or a deferred push WRITE has been queued. When a request's
-lease expires (the base worker reports it via `done_sending`) or the WRITE completes,
-`get_finished` enqueues an eviction onto `_evict_finished_inbox` so
-the writer drops any leftover `_push_finished_blocks` and stops
-self-polling.
+Each request's state lives in one generator: the writer sends a round's ready
+items in and reads back whether the request needs polling. It stops a request
+by throwing `_PushAborted`. A failed push parks until the scheduler has finished
+or released the request, and only then reports.
 """
 
+import contextlib
 import queue
 import threading
 import time
-from collections import defaultdict
+from collections import deque
+from collections.abc import Generator, Iterator, Mapping
 from concurrent.futures import Future
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import msgspec
+import torch
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -51,15 +44,20 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     HB_NOTIF_PREFIX,
     KV_CHECKSUM_NOTIF_PREFIX,
+    PUSH_FAIL_NOTIF_PREFIX,
     PUSH_REG_NOTIF_PREFIX,
     NixlConnectorMetadata,
-    RemoteMeta,
+    PushChunkMeta,
+    PushFinishedMeta,
     ReqId,
-    ReqMeta,
     TransferHandle,
     TransferId,
 )
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroupRole
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -69,11 +67,36 @@ logger = init_logger(__name__)
 
 # Writer-thread poll cadence while there is in-flight push state. When
 # fully idle, the writer blocks on a wake event signalled by the engine
-# main thread (start_load_kv / get_finished). Smaller -> lower latency
+# main thread (start_load_kv / get_transfer_results). Smaller -> lower latency
 # while active, slightly more CPU.
 _PUSH_WRITER_POLL_INTERVAL_MS = 1.0
 # Interval (s) between warnings about expired leases held for in-flight WRITEs.
 _HELD_LEASE_WARNING_INTERVAL_S = 30.0
+
+
+_T = TypeVar("_T")
+
+
+def _drain_queue(pending: queue.Queue[_T]) -> Iterator[_T]:
+    while True:
+        try:
+            item = pending.get_nowait()
+        except queue.Empty:
+            return
+        yield item
+
+
+class _PushAborted(Exception):
+    """Ends a push's submission; its in-flight WRITEs still have to drain."""
+
+
+# What one writer round hands a push: the chunks that became ready, or the
+# request's finished block table (always behind its chunks).
+_PushItem = PushChunkMeta | PushFinishedMeta
+
+# One push: takes each round's ready items and yields whether it must be polled
+# again. The writer stops a submission by throwing `_PushAborted`.
+_PushGenerator = Generator[bool, list[_PushItem], None]
 
 
 class NixlPushConnectorWorker(NixlBaseConnectorWorker):
@@ -106,26 +129,17 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._hb_handshake_notif_only = True
 
         # Push-specific state.
-        # P-side: outgoing WRITE handles awaiting completion, keyed by
-        # request_id. Mutated by writer (submit) and main thread
-        # (``_pop_done_transfers``); guarded by
-        # ``_sending_transfers_lock``.
-        self._sending_transfers = defaultdict[ReqId, list[TransferHandle]](list)
-        self._send_failures: set[ReqId] = set()
+        # The writer owns all handles. Only terminal request IDs cross back.
+        self._finished_pushes: set[ReqId] = set()
         self._sending_transfers_lock = threading.Lock()
 
-        # Writer-thread owned matching state.
-        # P-side: finished request blocks (and their transfer_id) received from
-        # scheduler metadata that have not yet been matched with an incoming D
-        # registration.
-        self._push_finished_blocks: dict[ReqId, tuple[BlockIds, TransferId]] = {}
-        # P-side: KV checksums of finished requests, sent on their WRITE
-        # completion notifs; kept until the request is evicted.
-        self._push_kv_checksums: dict[ReqId, bytes] = {}
+        # Writer-thread owned state.
         # P-side: D registrations received via NIXL notification that have
-        # not yet been matched with a finished P request. Keyed by transfer_id
-        # since D request ids can repeat across D instances.
+        # not yet been matched with a P request. Keyed by transfer_id since D
+        # request ids can repeat across D instances.
         self._pending_d_registrations: dict[TransferId, dict[str, Any]] = {}
+        # P-side: the live push of each request being pushed.
+        self._push_generators: dict[ReqId, _PushGenerator] = {}
         # Requests being submitted or with WRITEs in flight -> destination
         # engine. Guarded by ``_sending_transfers_lock``.
         self._inflight_pushes: dict[ReqId, EngineId] = {}
@@ -133,28 +147,85 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         # Cross-thread channels.
         self._reg_send_inbox: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
-        self._finished_blocks_inbox = queue.Queue[
-            tuple[str, BlockIds, TransferId, bytes | None]
-        ]()
-        self._pending_completion_notifs: queue.Queue[bytes] = queue.Queue()
+        self._pending_format_notifs: queue.Queue[bytes] = queue.Queue()
+        # D-side: requests a P rank reported as failed; they fail once every
+        # producer rank has reported (main thread only).
+        self._push_failed_recvs: set[ReqId] = set()
         # D-side, main thread: KV checksums received on completion notifs,
         # reported by the get_transfer_results that drains the notifs.
         self._received_kv_checksums: dict[ReqId, bytes] = {}
-        # Main thread → writer: req_ids whose lease has expired or whose
-        # WRITE has completed. Writer drops them from
-        # ``_push_finished_blocks`` so an unmatched entry doesn't keep the
+        # Main thread -> writer, in order: one device event (or None) and the
+        # batch's per-request chunks or finished blocks. The writer takes the
+        # head batch only once its event is done, so finished blocks follow
+        # their chunks.
+        self._queued_push_items: deque[
+            tuple[
+                torch.Event | None,
+                Mapping[ReqId, _PushItem],
+            ]
+        ] = deque()
+        # Main thread → writer: cancellations, and req_ids whose lease has
+        # expired or whose WRITE has completed. Writer drops them from
+        # ``_push_generators`` so an unmatched entry doesn't keep the
         # writer busy-polling forever.
         self._evict_finished_inbox: queue.Queue[str] = queue.Queue()
-        # Handshakes that have just completed and are ready for the WRITE on wthread
-        self._deferred_push_inbox = queue.Queue[tuple[str, BlockIds, dict[str, Any]]]()
 
-        # Wake signal from engine main thread (start_load_kv / get_finished).
+        # Wake signal from engine main thread (start_load_kv / get_transfer_results).
         # Writer self-polls at _PUSH_WRITER_POLL_INTERVAL_MS while it has
         # active in-flight state; otherwise it blocks until signalled.
         self._push_writer_wake = threading.Event()
 
         self._push_writer_stop = threading.Event()
         self._push_writer_thread: threading.Thread | None = None
+
+        self._chunk_group_block_sizes = self._get_chunk_group_block_sizes(
+            vllm_config, kv_cache_config
+        )
+        if self._chunk_group_block_sizes:
+            logger.info(
+                "NIXL chunk-wise push enabled for KV cache groups %s",
+                tuple(self._chunk_group_block_sizes),
+            )
+
+    def _get_chunk_group_block_sizes(
+        self, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+    ) -> dict[int, int]:
+        """Select groups whose finalized blocks can be pushed chunk by chunk."""
+        assert vllm_config.kv_transfer_config is not None
+        kv_transfer_config = vllm_config.kv_transfer_config
+        if not kv_transfer_config.get_from_extra_config("chunk_wise_push", False):
+            return {}
+
+        reason = None
+        if kv_transfer_config.kv_buffer_device == "cpu":
+            reason = "kv_buffer_device='cpu' is not supported"
+        elif vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            reason = "prefill context parallelism is not supported"
+        if reason is not None:
+            logger.warning_once("Disabling NIXL chunk-wise push: %s.", reason)
+            return {}
+
+        # Ring buffers overwrite one block in place and must be pushed whole
+        # at finish. Compressed states must not straddle a block boundary.
+        block_sizes = {
+            group_id: group.block_size
+            for group_id, group in enumerate(kv_cache_config.transfer_groups)
+            if group.role is KVCacheGroupRole.DEFAULT
+            and not group.host_resident
+            and group.manager_cls is FullAttentionManager
+            and all(
+                isinstance(spec, AttentionSpec)
+                and spec.tokens_per_state >= 1
+                and group.block_size % spec.tokens_per_state == 0
+                for spec in group.kv_cache_specs.values()
+            )
+        }
+        if not block_sizes:
+            logger.warning_once(
+                "Disabling NIXL chunk-wise push: "
+                "no full-attention (or compressed) KV cache group."
+            )
+        return block_sizes
 
     # --- Lifecycle ----------------------------------------------------- #
 
@@ -179,14 +250,17 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._push_writer_wake.set()
         if self._push_writer_thread is not None:
             self._push_writer_thread.join(timeout=2)
-            self._push_writer_thread = None
         with self._sending_transfers_lock:
-            for handles in self._sending_transfers.values():
-                for handle in handles:
-                    self.nixl_wrapper.release_xfer_handle(handle)
-            self._sending_transfers.clear()
-            self._send_failures.clear()
+            self._finished_pushes.clear()
             self._inflight_pushes.clear()
+        if self._push_writer_thread is not None and self._push_writer_thread.is_alive():
+            # Still inside a NIXL call: its handles are not ours to release yet.
+            logger.warning("nixl-push-writer did not stop; leaking its handles")
+        else:
+            self._push_writer_thread = None
+            for push in self._push_generators.values():
+                push.close()  # releases whatever WRITEs it still holds
+            self._push_generators.clear()
         super().shutdown()
 
     # --- Engine-main-thread entry point -------------------------------- #
@@ -232,9 +306,16 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # Batch + lease tracking (same as pull).
         for req_id in metadata.reqs_in_batch:
             self._reqs_to_process.add(req_id)
+        # Aborted P requests: drop their push state. Chunks still waiting for
+        # their event are dropped by the writer once the request is released.
         for req_id in metadata.reqs_not_processed:
             self._reqs_to_process.discard(req_id)
             assert req_id not in self._reqs_to_send
+            self._evict_finished_inbox.put(req_id)
+        for req_id in metadata.push_cancelled_reqs:
+            self._evict_finished_inbox.put(req_id)
+        if metadata.reqs_not_processed or metadata.push_cancelled_reqs:
+            self._push_writer_wake.set()
         # Rebase scheduler-clock deadlines onto this worker's clock — see the
         # equivalent block in pull_worker.start_load_kv for the rationale.
         now_local = time.perf_counter()
@@ -249,17 +330,24 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # Heartbeats still leave from the main thread (base worker behaviour).
         self._send_heartbeats(metadata)
 
-        # --- P-side: newly finished blocks awaiting a D registration match ---
+        # --- P-side: newly finished blocks, behind the request's chunks ---
         # After lease tracking, so the writer can tell a released request.
         if metadata.push_finished_blocks:
-            for req_id, (blocks, transfer_id) in metadata.push_finished_blocks.items():
-                checksums = metadata.push_finished_kv_checksums.get(req_id)
-                self._finished_blocks_inbox.put(
-                    (req_id, blocks, transfer_id, checksums)
-                )
+            self._queued_push_items.append((None, metadata.push_finished_blocks))
             self._push_writer_wake.set()
 
         self._step_housekeeping()
+
+    def wait_for_save(self, metadata: NixlConnectorMetadata) -> None:
+        """Queue this step's chunks behind one event, recorded after both forwards."""
+        if not metadata.push_chunks or not self._chunk_group_block_sizes:
+            return
+        event = None
+        if current_platform.device_type != "cpu":
+            event = torch.Event()  # On the device's current stream, the forward's
+            event.record()
+        self._queued_push_items.append((event, metadata.push_chunks.copy()))
+        self._push_writer_wake.set()
 
     # --- Writer thread ------------------------------------------------- #
 
@@ -268,63 +356,72 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         while not self._push_writer_stop.is_set():
             try:
-                # 1. D registrations to send.
-                while True:
-                    try:
-                        rid, rd = self._reg_send_inbox.get_nowait()
-                    except queue.Empty:
-                        break
-                    self._send_registration_to_p(rid, rd)
-
-                # 2. Deferred P→D pushes whose handshake just completed; do xfer now
-                while True:
-                    try:
-                        rid, blocks, rd = self._deferred_push_inbox.get_nowait()
-                    except queue.Empty:
-                        break
-                    self._do_start_push_kv(rid, blocks, rd)
-
-                # 3. P-side finished blocks; match against pending regs.
-                while True:
-                    try:
-                        rid, blocks, transfer_id, checksums = (
-                            self._finished_blocks_inbox.get_nowait()
-                        )
-                    except queue.Empty:
-                        break
-                    if checksums is not None:
-                        self._push_kv_checksums[rid] = checksums
-                    self._handle_finished_blocks(rid, blocks, transfer_id)
-
-                # 3b. Evict finished blocks for requests that have either
-                # completed (WRITE acknowledged) or whose lease expired
-                # without a D registration.
-                while True:
-                    try:
-                        rid = self._evict_finished_inbox.get_nowait()
-                    except queue.Empty:
-                        break
-                    self._push_finished_blocks.pop(rid, None)
-                    self._push_kv_checksums.pop(rid, None)
-
-                # 4. NIXL notifs: route PUSH_REG; forward the rest.
-                for notifs in self.nixl_wrapper.get_new_notifs().values():
-                    for notif in notifs:
-                        if notif.startswith(PUSH_REG_NOTIF_PREFIX):
-                            self._handle_push_reg_notif(notif)
-                        else:
-                            self._pending_completion_notifs.put(notif)
+                needs_poll = self._push_writer_step()
             except Exception:
                 logger.exception("nixl-push-writer error; continuing")
+                needs_poll = True
+            timeout = sleep_s if needs_poll else None
+            self._push_writer_wake.wait(timeout=timeout)
+            self._push_writer_wake.clear()
 
-            # Self-poll only while there is no other wake source: P-side
-            # finished blocks waiting for a D PUSH_REG match. All other
-            # progress is event-driven (see module docstring).
-            if self._push_finished_blocks:
-                self._push_writer_stop.wait(timeout=sleep_s)
-            else:
-                self._push_writer_wake.wait()
-                self._push_writer_wake.clear()
+    def _push_writer_step(self) -> bool:
+        """Run one writer step; return whether the writer must poll again."""
+        chunks: dict[ReqId, list[_PushItem]] = {}
+        aborted: set[ReqId] = set()
+        while self._queued_push_items:
+            event, batch_items = self._queued_push_items[0]
+            try:
+                if event is not None and not event.query():
+                    break  # Blocks must not overtake an unready chunk.
+            except Exception:
+                logger.exception("Failed to query the chunk-wise push event")
+                self._queued_push_items.popleft()
+                aborted.update(batch_items)
+                continue
+            self._queued_push_items.popleft()
+            for rid, item in batch_items.items():
+                chunks.setdefault(rid, []).append(item)
+
+        for rid, rd in _drain_queue(self._reg_send_inbox):
+            self._send_registration_to_p(rid, rd)
+
+        for rid in _drain_queue(self._evict_finished_inbox):
+            if rid in self._reqs_to_process:
+                # The scheduler is holding this cancelled request's blocks.
+                # Let the usual reaper acknowledge them once no WRITE is in
+                # flight, instead of giving the push a second terminal path.
+                with self._sending_transfers_lock:
+                    self._reqs_to_send[rid] = time.perf_counter()
+                aborted.add(rid)
+
+        for notifs in self.nixl_wrapper.get_new_notifs().values():
+            for notif in notifs:
+                if notif.startswith(PUSH_REG_NOTIF_PREFIX):
+                    self._handle_push_reg_notif(notif)
+                else:
+                    self._pending_format_notifs.put(notif)
+
+        needs_poll = False
+        for rid in self._push_generators.keys() | chunks.keys() | aborted:
+            push_generator = self._push_generators.get(rid)
+            if push_generator is None:
+                if rid in self._finished_pushes or (
+                    rid not in self._reqs_to_process and rid not in self._reqs_to_send
+                ):
+                    continue  # already reported or released, or never pushed here
+                round_items = chunks.get(rid) or []
+                transfer_id = round_items[0].transfer_id if round_items else None
+                push_generator = self._run_push_for_request(rid, transfer_id)
+                next(push_generator)  # Park until the first writer round.
+                self._push_generators[rid] = push_generator
+            try:
+                if rid in aborted:
+                    needs_poll |= push_generator.throw(_PushAborted)
+                else:
+                    needs_poll |= push_generator.send(chunks.get(rid, []))
+            except StopIteration:  # reported, or killed by a bug
+                self._push_generators.pop(rid, None)
+        return needs_poll or bool(self._queued_push_items)
 
     def _handle_push_reg_notif(self, notif: bytes) -> None:
         try:
@@ -340,22 +437,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         if not isinstance(transfer_id, str):
             logger.warning("PUSH_REG notif for %s missing transfer_id; dropping", rid)
             return
-
-        match = self._pop_matching_finished_blocks(transfer_id)
-        if match is not None:
-            fin_id, blocks = match
-            self._do_start_push_kv(fin_id, blocks, reg_data)
-        else:
-            self._pending_d_registrations[transfer_id] = reg_data
-
-    def _handle_finished_blocks(
-        self, request_id: str, blocks: BlockIds, transfer_id: TransferId
-    ) -> None:
-        matched = self._pending_d_registrations.pop(transfer_id, None)
-        if matched is not None:
-            self._do_start_push_kv(request_id, blocks, matched)
-            return
-        self._push_finished_blocks[request_id] = (blocks, transfer_id)
+        self._pending_d_registrations[transfer_id] = reg_data
 
     # --- D-side registration send (writer thread) ---------------------- #
 
@@ -438,17 +520,275 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             "Sent PUSH_REG for %s to engine %s (%dB)", req_id, engine_id, len(notif_msg)
         )
 
-    # --- Matching helpers --------------------------------------------- #
+    # --- Push state machine (writer thread) --------------------------- #
 
-    def _pop_matching_finished_blocks(
-        self, transfer_id: TransferId
-    ) -> tuple[str, BlockIds] | None:
-        """Pop the P-side finished blocks with the same *transfer_id*."""
-        for fin_id, (blocks, fin_transfer_id) in self._push_finished_blocks.items():
-            if fin_transfer_id == transfer_id:
-                del self._push_finished_blocks[fin_id]
-                return fin_id, blocks
-        return None
+    def _run_push_for_request(
+        self, rid: ReqId, transfer_id: TransferId | None
+    ) -> _PushGenerator:
+        """Push one request: one writer round per resume, state in this frame.
+
+        Each `send()` carries the round's ready items, and the value yielded
+        back says whether the request has to be polled again. The writer stops
+        a submission by throwing `_PushAborted`. A failed push parks until the
+        scheduler has finished or released the request; both then report and end.
+        """
+        # Source tables and per-group chunk progress. `chunk_block_ids` becomes
+        # None for a whole-table WRITE (the community path or preemption fallback).
+        written_blocks = [0] * len(self._group_spec_types)
+        chunk_block_ids: list[list[int]] | None = [[] for _ in written_blocks]
+        final_block_table: BlockIds | None = None  # the scheduler's finished table
+        checksums: bytes | None = None
+        computed_tokens = prompt_tokens = 0  # prompt tokens P has computed, in total
+        ever_scheduled = False  # a second scheduled_new_reqs entry means a restart
+
+        # D's registration and the handshake needed to WRITE to it.
+        d_registration: dict[str, Any] | None = None
+        handshake_future: Future[Any] | None = None
+
+        # WRITE lifetime and terminal result.
+        write_handles: list[TransferHandle] = []
+        terminal_notif_sent = False  # riding the request's last WRITE
+        succeeded = True  # unless submission or any WRITE fails
+
+        # --- Steps, one writer round each -------------------------------- #
+        def sends_whole_table() -> bool:
+            """Whether the request goes out in one WRITE, which carries D's
+            completion notif itself. Chunk WRITEs never do."""
+            return chunk_block_ids is None or not ever_scheduled
+
+        def format_notif() -> bytes:
+            assert d_registration is not None
+            remote_request_id = d_registration["request_id"]
+            notif = f"{remote_request_id}:{self.world_size}".encode()
+            if not succeeded:
+                return PUSH_FAIL_NOTIF_PREFIX + notif
+            if checksums is not None:
+                return KV_CHECKSUM_NOTIF_PREFIX + msgspec.msgpack.encode(
+                    (remote_request_id, self.world_size, checksums)
+                )
+            return notif
+
+        def next_blocks_to_write(
+            registration: dict[str, Any],
+        ) -> tuple[BlockIds, BlockIds]:
+            """Blocks to WRITE next: P's local IDs and D's, as registered."""
+            remote_groups = self._as_grouped_block_ids(registration["local_block_ids"])
+            if sends_whole_table():
+                # D's registration already covers the whole table.
+                assert final_block_table is not None
+                return final_block_table, remote_groups
+            if final_block_table is None:
+                assert chunk_block_ids is not None
+                source_table: BlockIds = chunk_block_ids
+                local_ids: list[list[int]] = [[] for _ in remote_groups]
+                remote_ids = [[] for _ in remote_groups]
+            else:
+                # At finish the scheduler's table is authoritative, including
+                # for the groups that are not pushed chunk by chunk.
+                source_table = final_block_table
+                local_ids, remote_ids = list(final_block_table), list(remote_groups)
+            for group, block_size in self._chunk_group_block_sizes.items():
+                offset = registration["local_block_offsets"][group]
+                begin = max(written_blocks[group], offset)
+                source_ids = source_table[group]
+                end = min(
+                    offset + len(remote_groups[group]),
+                    cdiv(prompt_tokens, block_size),
+                )
+                if final_block_table is None and computed_tokens < prompt_tokens:
+                    # A chunk only covers the blocks P has fully computed.
+                    end = min(end, computed_tokens // block_size)
+                assert end <= begin or end <= len(source_ids)
+                end = max(begin, end)
+                local_ids[group] = source_ids[begin:end]
+                # D registered only the uncached suffix; its zero is P's offset.
+                remote_ids[group] = remote_groups[group][begin - offset : end - offset]
+                written_blocks[group] = end
+            return local_ids, remote_ids
+
+        def reap_finished_writes() -> None:
+            """Release the finished WRITEs; a failed one ends the push."""
+            pending = {rid: write_handles}
+            _, failed = self._pop_done_transfers(pending)
+            write_handles[:] = pending.get(rid, [])
+            if not write_handles:
+                with self._sending_transfers_lock:
+                    self._inflight_pushes.pop(rid, None)
+            if failed:
+                raise _PushAborted
+
+        def check_handshake_ready(registration: dict[str, Any]) -> bool:
+            nonlocal handshake_future
+            if handshake_future is not None:
+                if not handshake_future.done():
+                    return False
+                try:
+                    handshake_future.result()
+                except Exception as error:
+                    self._log_failure(
+                        failure_type="push_handshake_failed",
+                        req_id=rid,
+                        error=error,
+                    )
+                    raise _PushAborted from error
+            handshake_future = self._ensure_handshake(
+                registration["decode_engine_id"],
+                registration["decode_host"],
+                registration["decode_port"],
+                registration["decode_tp_size"],
+                # A push needs the remote's DCP size to be ours.
+                dcp_size=self.dcp_size,
+            )
+            if handshake_future is None:
+                return True
+            handshake_future.add_done_callback(lambda _: self._push_writer_wake.set())
+            return False
+
+        def submit_ready_items(items: list[_PushItem]) -> bool:
+            """Submit what this round unlocked.
+
+            Returns:
+                Whether the final block table has been processed.
+
+            Raises:
+                _PushAborted: the push cannot be submitted any further.
+
+            """
+            nonlocal chunk_block_ids, final_block_table, prompt_tokens
+            nonlocal ever_scheduled, computed_tokens, checksums
+            nonlocal terminal_notif_sent
+            # Reap during submission so preemption-era WRITEs can drain and a
+            # failed WRITE stops later chunks.
+            reap_finished_writes()
+            # A released request may still be waiting for registration or a
+            # handshake; _submit_blocks_for_req only guards actual WRITEs.
+            if rid not in self._reqs_to_process and rid not in self._reqs_to_send:
+                raise _PushAborted
+            for item in items:
+                if isinstance(item, PushFinishedMeta):
+                    final_block_table = item.block_id
+                    checksums = item.checksums
+                    continue
+                if item.just_scheduled:
+                    if ever_scheduled:
+                        # Preemption may reuse source blocks before old WRITEs
+                        # drain, so the old cursor cannot prove D's data is valid.
+                        # Discard it and repair every block from the final table.
+                        chunk_block_ids, computed_tokens, prompt_tokens = None, 0, 0
+                    ever_scheduled = True
+                if chunk_block_ids is None:
+                    continue  # whole-table mode: nothing to accumulate
+                if item.new_block_ids is not None:
+                    for group in self._chunk_group_block_sizes:
+                        chunk_block_ids[group].extend(item.new_block_ids[group])
+                computed_tokens = item.num_computed_tokens
+                prompt_tokens = item.num_prompt_tokens
+
+            if d_registration is None:
+                return False
+            if final_block_table is None and not computed_tokens:
+                return False  # nothing WRITE-able yet
+            # NIXL handles are unordered: old WRITEs may carry reused source
+            # data and must not land after the whole-table repair.
+            if sends_whole_table() and write_handles:
+                return False
+            if not check_handshake_ready(d_registration):
+                return False
+
+            local_blocks, remote_blocks = next_blocks_to_write(d_registration)
+            computed_tokens = 0  # Idle until the next chunk arrives.
+            terminal_notif_sent = any(local_blocks) and sends_whole_table()
+            if not any(local_blocks):
+                return final_block_table is not None
+            notif = format_notif() if terminal_notif_sent else b""
+            self._submit_blocks_for_req(
+                rid,
+                d_registration,
+                local_blocks,
+                remote_blocks,
+                write_handles,
+                notif,
+            )
+            return final_block_table is not None
+
+        try:
+            try:
+                while True:
+                    new_items = yield d_registration is None or bool(write_handles)
+                    if d_registration is None and transfer_id is not None:
+                        # D may have registered since last round.
+                        d_registration = self._pending_d_registrations.pop(
+                            transfer_id, None
+                        )
+                    if submit_ready_items(new_items):
+                        break
+            except Exception as error:
+                succeeded = False
+                # E.g., refused by the transfer setup
+                if not isinstance(error, _PushAborted):
+                    self._log_failure(
+                        failure_type="push_write_failed", req_id=rid, error=error
+                    )
+
+            # D may reuse its blocks once told, so no WRITE may be in flight by then.
+            while write_handles:
+                try:
+                    yield True
+                    reap_finished_writes()
+                except _PushAborted:
+                    succeeded = False
+        finally:
+            for handle in write_handles:
+                self.nixl_wrapper.release_xfer_handle(handle)
+        with self._sending_transfers_lock:
+            self._inflight_pushes.pop(rid, None)
+
+        if d_registration is not None and not terminal_notif_sent:
+            try:
+                self._send_notif(
+                    rid, d_registration["decode_engine_id"], format_notif()
+                )
+            except _PushAborted:
+                succeeded = False
+        # Reporting frees the source blocks, which the scheduler only allows once
+        # it has finished (lease set) or released the request: a push that failed
+        # mid-prefill waits for that.
+        if not succeeded:
+            # A lease means the scheduler has finished the request. Only a
+            # request still in prefill has an active entry without a lease.
+            while rid in self._reqs_to_process and rid not in self._reqs_to_send:
+                # Late chunks and event failures are dropped meanwhile.
+                with contextlib.suppress(_PushAborted):
+                    yield False
+            if rid not in self._reqs_to_process and rid not in self._reqs_to_send:
+                return  # Another terminal path already released the request.
+        with self._sending_transfers_lock:
+            self._finished_pushes.add(rid)
+
+    def _send_notif(self, req_id: str, engine_id: EngineId, notif: bytes):
+        """Send D's completion notif to every rank that expects it."""
+        with self._handshake_lock:
+            agents = dict(self._remote_agents.get(engine_id) or {})
+        if not agents:
+            raise _PushAborted  # Not handshaked: D cannot be reached.
+        # Same notif (and receivers) as the WRITEs of a whole-request push.
+        pp_rank = self._single_remote_stage(engine_id).pp_rank
+        n_error = 0
+        for rank in self._push_write_target_ranks(engine_id):
+            try:
+                self.nixl_wrapper.send_notif(agents[(pp_rank, rank)], notif_msg=notif)
+            except Exception as e:
+                self._log_failure(
+                    failure_type="push_notif_failed",
+                    req_id=req_id,
+                    error=e,
+                    dst_engine_id=engine_id,
+                    remote_rank=rank,
+                )
+                self.xfer_stats.record_failed_notification()
+                n_error += 1
+        if n_error:
+            raise _PushAborted
 
     # --- WRITE transfer logic (writer thread) ------------------------- #
 
@@ -486,113 +826,6 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         busy = super()._engines_with_inflight_transfers()
         return busy | set(self._inflight_pushes.values())
 
-    def _do_start_push_kv(
-        self,
-        request_id: str,
-        local_block_ids: BlockIds,
-        registration_data: dict[str, Any],
-    ) -> None:
-        with self._sending_transfers_lock:
-            # Released requests have left both; their blocks may be reused.
-            if (
-                request_id not in self._reqs_to_send
-                and request_id not in self._reqs_to_process
-            ):
-                logger.warning("Not pushing KV for %s: already released.", request_id)
-                return
-            self._inflight_pushes[request_id] = registration_data["decode_engine_id"]
-        try:
-            self._start_push_kv(request_id, local_block_ids, registration_data)
-        finally:
-            with self._sending_transfers_lock:
-                if not self._sending_transfers.get(request_id):
-                    self._inflight_pushes.pop(request_id, None)
-
-    def _start_push_kv(
-        self,
-        request_id: str,
-        local_block_ids: BlockIds,
-        registration_data: dict[str, Any],
-    ) -> None:
-        """Start push-based KV transfer from P worker to D node.
-
-        The P→D handshake runs on the base worker's background executor.
-        If it isn't ready yet we register a completion callback, defer the
-        WRITE, and re-drive this request via `_deferred_push_inbox` once
-        the handshake resolves -- so the writer thread never blocks on the
-        network (mirrors `_send_registration_to_p`).
-        """
-        if not local_block_ids:
-            logger.warning("No local blocks to push for request %s", request_id)
-            return
-
-        # ``local_block_ids`` are P's logical block IDs; ``remote_block_ids``
-        # (D's, from the PUSH_REG notif) are also logical.
-        decode_engine_id = registration_data["decode_engine_id"]
-        remote_block_ids = registration_data["local_block_ids"]
-        decode_request_id = registration_data["request_id"]
-
-        # Runs on the background executor; defer the WRITE until it's ready.
-        fut = self._ensure_handshake(
-            decode_engine_id,
-            registration_data["decode_host"],
-            registration_data["decode_port"],
-            registration_data["decode_tp_size"],
-            # A push needs the remote's DCP size to be ours.
-            dcp_size=self.dcp_size,
-        )
-        if fut is not None:
-
-            def _on_handshake(
-                f: Future[tuple[dict[tuple[int, int], str], float]],
-                rid: str = request_id,
-                blocks: BlockIds = local_block_ids,
-                rd: dict[str, Any] = registration_data,
-            ) -> None:
-                if (e := f.exception()) is not None:
-                    # The engine reclaims the blocks via the TTL so we dont free here
-                    self._log_failure(
-                        failure_type="push_handshake_failed", req_id=rid, error=e
-                    )
-                    return
-                self._deferred_push_inbox.put((rid, blocks, rd))
-                self._push_writer_wake.set()
-
-            fut.add_done_callback(_on_handshake)
-            return
-        # Keep the engine alive while it is actively receiving pushes, mirroring
-        # how pull-mode transfers touch _engine_last_active in start_load_kv.
-        self._engine_last_active[decode_engine_id] = time.perf_counter()
-
-        logical_local = self._as_grouped_block_ids(local_block_ids)
-        logical_remote = self._as_grouped_block_ids(remote_block_ids)
-        physical_local = self._logical_to_kernel_block_ids(
-            logical_local, self._physical_blocks_per_group
-        )
-
-        push_meta = ReqMeta(
-            local_block_ids=logical_local,
-            local_physical_block_ids=physical_local,
-            tp_size=self.world_size,
-            remote=RemoteMeta(
-                block_ids=logical_remote,
-                host="",
-                port=0,
-                engine_id=decode_engine_id,
-                request_id=decode_request_id,
-            ),
-        )
-
-        t0 = time.perf_counter()
-        self._xfer_blocks_for_req(req_id=request_id, meta=push_meta)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        if elapsed_ms > 200.0:
-            logger.warning(
-                "_do_start_push_kv for %s took %.1fms (slow NIXL submission)",
-                request_id,
-                elapsed_ms,
-            )
-
     @staticmethod
     def _as_grouped_block_ids(block_ids: BlockIds) -> BlockIds:
         """Normalise a sequence of block IDs to a tuple-of-groups shape.
@@ -605,24 +838,61 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             return (list(block_ids),)
         return block_ids
 
-    def _xfer_blocks_for_req(self, req_id: str, meta: ReqMeta):
-        """Issue WRITE transfers to one or more remote TP ranks."""
-        assert meta.remote is not None and self.transfer_topo is not None
-        engine_id = meta.remote.engine_id
-        source_ranks = self.source_ranks[engine_id]
+    def _push_write_target_ranks(self, engine_id: EngineId) -> list[int]:
+        """D's TP ranks this rank WRITEs to, each expecting its notif."""
+        # Each D rank takes the byte ranges the specs slice for it, so KV that
+        # D's ranks replicate (e.g. MLA's latent) reaches every one.
+        return sorted(set().union(*self.source_ranks[engine_id]))
 
-        # Expand D's logical IDs using the ratio learned during the
-        # NIXL handshake. ``meta`` is freshly built by
-        # ``_do_start_push_kv`` so mutating it here is safe.
-        meta.remote.block_ids = self._logical_to_kernel_block_ids(
-            meta.remote.block_ids, self._remote_physical_blocks_per_group[engine_id]
-        )
+    def _submit_blocks_for_req(
+        self,
+        req_id: str,
+        registration: dict[str, Any],
+        local_ids: BlockIds,
+        remote_ids: BlockIds,
+        out_handles: list[TransferHandle],
+        notif: bytes = b"",
+    ) -> None:
+        """Reserve P's blocks and issue WRITEs to the remote TP ranks.
+
+        Each handle is appended to `out_handles` as soon as it is submitted.
+        A non-empty `notif` rides each WRITE as D's completion notif.
+
+        Raises:
+            _PushAborted: the request was released, its lease expired, or a
+                remote rank refused its WRITE.
+
+        """
+        assert self.transfer_topo is not None
+        engine_id = registration["decode_engine_id"]
+        with self._sending_transfers_lock:
+            expires = self._reqs_to_send.get(req_id)
+            if expires is None and req_id not in self._reqs_to_process:
+                logger.warning("Not pushing KV for %s: already released.", req_id)
+                raise _PushAborted
+            if expires is not None and time.perf_counter() >= expires:
+                logger.warning("Not pushing KV for %s: its lease expired.", req_id)
+                raise _PushAborted
+            self._inflight_pushes[req_id] = engine_id
+        # Keep the engine alive while it is actively receiving pushes, mirroring
+        # how pull-mode transfers touch _engine_last_active in start_load_kv.
+        self._engine_last_active[engine_id] = time.perf_counter()
+
         stage = self._single_remote_stage(engine_id)
         if not self._groups_match(engine_id):
             raise NotImplementedError(
                 "NixlPushConnector does not support different producer and "
                 "consumer cache-group layouts"
             )
+        # Logical IDs of both sides, expanded to the kernel blocks they span.
+        local_physical = self._logical_to_kernel_block_ids(
+            self._as_grouped_block_ids(local_ids), self._physical_blocks_per_group
+        )
+        remote_physical = self._logical_to_kernel_block_ids(
+            self._as_grouped_block_ids(remote_ids),
+            self._remote_physical_blocks_per_group[engine_id],
+        )
+        source_ranks = self.source_ranks[engine_id]
 
         def group_ids(block_ids: BlockIds, rank: int) -> BlockIds:
             return [
@@ -630,11 +900,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 for g, group in enumerate(block_ids)
             ]
 
-        # Each D rank takes the byte ranges the specs slice for it, so KV that
-        # D's ranks replicate (e.g. MLA's latent) is written to every one.
-        ranks = sorted(set().union(*source_ranks))
-        handles: list[int] = []
-        for rank in ranks:
+        for rank in self._push_write_target_ranks(engine_id):
             logger.debug(
                 "Remote agent %s available, calling _xfer_blocks on remote rank %s "
                 "for req %s",
@@ -642,25 +908,16 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 rank,
                 req_id,
             )
-            handle = self._xfer_blocks(
+            self._xfer_blocks(
                 remote_rank=rank,
-                local_block_ids=group_ids(meta.local_physical_block_ids, rank),
-                remote_block_ids=group_ids(meta.remote.block_ids, rank),
+                local_block_ids=group_ids(local_physical, rank),
+                remote_block_ids=group_ids(remote_physical, rank),
                 request_id=req_id,
                 dst_engine_id=engine_id,
-                remote_request_id=meta.remote.request_id,
                 stage=stage,
+                out_handles=out_handles,
+                notif=notif,
             )
-            if handle is not None:
-                handles.append(handle)
-
-        # Publish all the request's WRITE handles in one locked update: a
-        # partial set would let ``_pop_done_transfers`` finish the request
-        # early, then double-report it as the remaining writes land. A rank
-        # whose KV other ranks write (a replica) has nothing to write: done.
-        if handles or not ranks:
-            with self._sending_transfers_lock:
-                self._sending_transfers[req_id].extend(handles)
 
     def _xfer_blocks(
         self,
@@ -669,28 +926,17 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         remote_block_ids: BlockIds,
         dst_engine_id: str,
         request_id: str,
-        remote_request_id: str,
         stage: _RemoteStage,
-    ) -> int | None:
-        """Post a WRITE point-to-point xfer request.
+        out_handles: list[TransferHandle],
+        notif: bytes = b"",
+    ) -> None:
+        """Post a WRITE and append its handle to `out_handles`.
 
-        Returns the in-flight transfer handle (so the caller can track all of
-        a request's handles atomically), or `None` if nothing was submitted.
+        A failed submission raises `_PushAborted`. A handle that cannot be
+        released is appended as well so the generator can drain it.
         """
         assert self.transfer_topo is not None
         remote_info = self.transfer_topo.get_engine_info(dst_engine_id)
-        # The notif D receives when the WRITE completes, with the request's KV
-        # checksums if the scheduler sent any.
-        if (checksums := self._push_kv_checksums.get(request_id)) is not None:
-            notif_id = KV_CHECKSUM_NOTIF_PREFIX + msgspec.msgpack.encode(
-                (remote_request_id, self.world_size, checksums)
-            )
-        else:
-            notif_id = f"{remote_request_id}:{self.world_size}".encode()
-
-        if len(local_block_ids) == 0:
-            logger.warning("No blocks to push for request %s", request_id)
-            return None
 
         # Prefix caching: D allocated only uncached blocks, so on a partial hit it
         # sends fewer than P's. End-trim P's blocks to that same suffix so we WRITE only
@@ -704,6 +950,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         local_block_ids = list(local_block_ids)
         remote_block_ids = list(remote_block_ids)
+        if not notif and not any(local_block_ids):
+            # A chunk with nothing for this rank; only the WRITE carrying D's
+            # notif must reach every rank.
+            return
         assert len(local_block_ids) == len(remote_block_ids), (
             f"push group-count mismatch for {request_id}: {len(local_block_ids)} "
             f"local vs {len(remote_block_ids)} remote groups"
@@ -729,12 +979,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 local_block_descs_ids,
                 stage.xfer_side_handles[remote_rank],
                 remote_block_descs_ids,
-                notif_msg=notif_id,
+                notif_msg=notif,
             )
             self.nixl_wrapper.transfer(handle)
-            # Caller tracks the handle (atomically with the request's other
-            # writes) so P can free blocks once all of them are done.
-            return handle
+            out_handles.append(handle)
         except Exception as e:
             self._log_failure(
                 failure_type="transfer_setup_failed",
@@ -744,15 +992,13 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 dst_engine_id=dst_engine_id,
                 remote_rank=remote_rank,
             )
-            # On the P side this WRITE failure is purely outbound; we
-            # don't have a ``_recving_metadata`` entry to invalidate, so
-            # we just release the handle and let the engine reschedule
-            # via the lease / watchdog.
-            with self._sending_transfers_lock:
-                self._send_failures.add(request_id)
+            # On the P side this WRITE failure is purely outbound; we don't
+            # have a _recving_metadata entry to invalidate, so we just release
+            # the handle and end the push.
             if not self._handle_failed_transfer(request_id, handle):
-                return handle
-            return None
+                assert handle is not None
+                out_handles.append(handle)
+            raise _PushAborted from e
 
     # --- Notification handling on engine main thread ------------------ #
 
@@ -763,12 +1009,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         notifs are handled there. P learns of finished pushes from its WRITE
         handles, so this never reports finished sends.
         """
-        while True:
-            try:
-                notif = self._pending_completion_notifs.get_nowait()
-            except queue.Empty:
-                break
-
+        for notif in _drain_queue(self._pending_format_notifs):
             if notif.startswith(KV_CHECKSUM_NOTIF_PREFIX):
                 try:
                     req_id, _tp_size, checksums = msgspec.msgpack.decode(
@@ -785,7 +1026,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 if msg.startswith(HB_NOTIF_PREFIX):
                     self._handle_heartbeat(msg[len(HB_NOTIF_PREFIX) :])
                     continue
-
+                # A failed push counts like a completed one: the receive ends
+                # once every producer rank has reported.
+                if notif.startswith(PUSH_FAIL_NOTIF_PREFIX):
+                    msg = msg[len(PUSH_FAIL_NOTIF_PREFIX) :]
                 req_id = msg.rsplit(":", 1)[0]
 
             if (meta := self._recving_metadata.get(req_id)) is None:
@@ -797,11 +1041,17 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 continue
             # One notif per producer rank writing here, in every PP stage.
             assert meta.remote is not None
+            if notif.startswith(PUSH_FAIL_NOTIF_PREFIX):
+                self._push_failed_recvs.add(req_id)
             expected_notifs = sum(self._push_senders[meta.remote.engine_id].values())
             self.consumer_notification_counts_by_req[req_id] += 1
             if self.consumer_notification_counts_by_req[req_id] < expected_notifs:
                 continue
             del self.consumer_notification_counts_by_req[req_id]
+            if req_id in self._push_failed_recvs:
+                self._push_failed_recvs.discard(req_id)
+                self._failed_recv_reqs.put(req_id)
+                continue
             # P drove the transfer (we own no NIXL handle), so
             # materialise an empty ``_recving_transfers`` entry for
             # ``_pop_done_transfers`` to report done.
@@ -815,30 +1065,17 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._push_writer_wake.set()
 
         results = super().get_transfer_results()
+        # A receive may end before every producer has reported; do not retain
+        # its failure marker after the base worker has reclaimed its metadata.
+        self._push_failed_recvs.intersection_update(self._recving_metadata)
         done_sending = results.finished_sending
-
-        # ``_pop_done_transfers`` mutates ``_sending_transfers``; the
-        # writer thread also appends to it, so guard the pop.
         with self._sending_transfers_lock:
-            done_pushing, failed_pushing = self._pop_done_transfers(
-                self._sending_transfers
-            )
+            done_pushing, self._finished_pushes = self._finished_pushes, set()
             for req_id in done_pushing:
-                self._inflight_pushes.pop(req_id, None)
-            # Remember failures until the final sibling WRITE completes.
-            self._send_failures.update(failed_pushing)
-            successful = {
-                req_id
-                for req_id in done_pushing - self._send_failures
-                if req_id in self._reqs_to_send or req_id in self._reqs_to_process
-            }
-            self._send_failures.difference_update(done_pushing | done_sending)
-        # Expired requests were already reported, even if their WRITEs finish later.
-        done_pushing = successful
-        for req_id in done_pushing:
-            self._reqs_to_send.pop(req_id, None)
-            self._reqs_to_process.discard(req_id)
-            done_sending.add(req_id)
+                if req_id in self._reqs_to_process or req_id in self._reqs_to_send:
+                    self._reqs_to_send.pop(req_id, None)
+                    self._reqs_to_process.discard(req_id)
+                    done_sending.add(req_id)
 
         # Tell the writer to drop any state it still holds for any
         # request that just finished (push completed) or expired

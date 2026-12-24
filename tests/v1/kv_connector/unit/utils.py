@@ -967,6 +967,7 @@ def make_nixl_push_scheduler(
     vllm_config = MagicMock()
     vllm_config.parallel_config.tensor_parallel_size = 1
     vllm_config.parallel_config.decode_context_parallel_size = 1
+    vllm_config.parallel_config.prefill_context_parallel_size = 1
     vllm_config.cache_config = CacheConfig(block_size=16)
     vllm_config.num_prefill_lookahead_tokens = 0
     vllm_config.num_reprefillable_tokens = 0
@@ -976,8 +977,10 @@ def make_nixl_push_scheduler(
     # Push-specific state.
     sched._push_pending_registrations = {}
     sched._push_registration_deadlines = {}
-    sched._finished_request_blocks = {}
+    sched._pending_push_reqs = set()
+    sched._chunk_push_reqs = {}
     sched._newly_finished_push_blocks = {}
+    sched._newly_cancelled_push_reqs = set()
     sched._push_registration_timeout = (
         push_registration_timeout
         if push_registration_timeout is not None

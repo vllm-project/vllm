@@ -551,7 +551,6 @@ def _register_overlaid_mla_worker(*, push_pp: bool = False, tail_bytes: int = 0)
         worker._push_writer_wake = Event()
         worker._push_writer_thread = MagicMock()
         worker._sending_transfers_lock = Lock()
-        worker._sending_transfers = defaultdict(list)
     worker.tp_rank = 0
     worker.world_size = 1
     worker.transfer_tp_rank = 0

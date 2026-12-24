@@ -388,7 +388,8 @@ def _prefill(producer: _Engine, request: Request) -> _Transfer:
         params = engine_output.kv_transfer_params
         assert params is not None
         assert KV_TRANSFER_PARAMS_KEY in params
-        sent = getattr(meta, "push_finished_kv_checksums", {}).get(request.request_id)
+        finished = getattr(meta, "push_finished_blocks", {}).get(request.request_id)
+        sent = finished.checksums if finished is not None else None
         assert (sent is not None) == (producer.connector == "NixlPushConnector")
         if sent is not None:
             # In push mode the proxy sends the consumer's request without the
