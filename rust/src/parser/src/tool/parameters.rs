@@ -145,6 +145,19 @@ impl ToolSchemas {
         let tool_schema = self.tools.get(function_name).unwrap_or(ToolSchema::empty());
         tool_schema.param_type(name) == Some(JsonParamType::String)
     }
+
+    /// Whether the schema of the named parameter admits an array, also by not
+    /// constraining its type.
+    pub(crate) fn admits_array(&self, function_name: &str, name: &str) -> bool {
+        let tool_schema = self.tools.get(function_name).unwrap_or(ToolSchema::empty());
+        match tool_schema.param_type(name) {
+            None | Some(JsonParamType::Array(_)) => true,
+            Some(JsonParamType::OneOf(types)) => {
+                types.iter().any(|param_type| matches!(param_type, JsonParamType::Array(_)))
+            }
+            Some(_) => false,
+        }
+    }
 }
 
 impl ToolSchema {
