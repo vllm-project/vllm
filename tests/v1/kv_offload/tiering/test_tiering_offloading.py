@@ -2483,6 +2483,108 @@ class TestTieringOffloadingManager:
         assert not self.manager._pending_load_submissions
         assert self.manager._req_state[_CTX.req_id].commit_pins == set()
 
+    @pytest.mark.parametrize("submitted", [False, True])
+    def test_commit_counts_other_plans_unpinned_residents(
+        self, manager_setup, monkeypatch, submitted
+    ):
+        """A second promoting commit must count evictable residents of earlier
+        plans whose promotions have not claimed primary slots yet (whether
+        still queued or submitted but not materialized), so it does not
+        over-commit the primary tier."""
+        residents_a = to_keys(range(86, 89))
+        residents_b = to_keys(range(89, 91))
+        secondary_a, secondary_b = to_keys([91, 92])
+        ctx_a = ReqContext(req_id="req-a")
+        ctx_b = ReqContext(req_id="req-b")
+        self._start_request(ctx_a)
+        self._start_request(ctx_b)
+        self._write_primary(residents_a, ctx_a)
+        self._write_primary(residents_b, ctx_b)
+        self.secondary_tier1.chunks[secondary_a] = True
+        self.secondary_tier1.chunks[secondary_b] = True
+
+        held_jobs: list[TransferJob] = []
+        if submitted:
+            monkeypatch.setattr(self.secondary_tier1, "submit_load", held_jobs.append)
+
+        # Primary holds 5 chunks (3 + 2). Request A needs 3 residents + 1
+        # promotion = 4 <= 5, leaving its residents unpinned until materialize.
+        plan_a = [*residents_a, secondary_a]
+        assert (
+            self.manager.commit_hits(plan_a, positions_for(plan_a), ctx_a) is not None
+        )
+        if submitted:
+            self._simulate_on_schedule_end()
+            assert not self.manager._pending_load_submissions
+            [job_meta] = self.manager._jobs.values()
+            assert not job_meta.transfer_job.is_materialized()
+        assert self.manager._req_state[ctx_a.req_id].commit_pins == set()
+
+        # Request B needs 2 distinct residents + 1 promotion. Together A and B
+        # would require 3 + 1 + 2 + 1 = 7 > 5 slots, so B must not be admitted.
+        plan_b = [*residents_b, secondary_b]
+        assert self.manager.commit_hits(plan_b, positions_for(plan_b), ctx_b) is None
+        assert self.manager._req_state[ctx_b.req_id].commit_pins == set()
+        assert secondary_b not in self.manager._inflight_promotion_keys
+
+        # Sharing A's residents does not double-count them: 3 shared residents
+        # + 2 promotions (secondary_a, secondary_b) = 5 <= 5 fits.
+        shared_plan_b = [*residents_a, secondary_b]
+        assert (
+            self.manager.commit_hits(shared_plan_b, positions_for(shared_plan_b), ctx_b)
+            is not None
+        )
+        self._simulate_on_schedule_end()
+        if submitted:
+            assert len(held_jobs) == 2
+            for job in held_jobs:
+                assert job.materialize()
+        assert self.manager._req_state[ctx_a.req_id].commit_pins == set(residents_a)
+        assert self.manager._req_state[ctx_b.req_id].commit_pins == set(residents_a)
+        for key in residents_a:
+            assert self.primary_tier.lookup(key, ctx_a) is LookupResult.HIT
+
+    def test_admit_ignores_unscheduled_host_plan_residents(self, manager_setup):
+        """Guards against over-counting (passes without the fix): an
+        unscheduled pure-HOST plan whose pins were released at step end has no
+        pending promotion, so another request promoting a shared key must not
+        count its stale residents."""
+        host_only = to_keys(range(100, 103))
+        shared, extra1, extra2 = to_keys([103, 104, 105])
+        evictor = to_keys([106, 107])
+        ctx_u = ReqContext(req_id="req-unscheduled")
+        ctx_a = ReqContext(req_id="req-a")
+        ctx_b = ReqContext(req_id="req-b")
+        for ctx in (ctx_u, ctx_a, ctx_b):
+            self._start_request(ctx)
+        self._write_primary([shared, *host_only], ctx_u)
+        self.secondary_tier1.chunks[shared] = True
+        self.secondary_tier1.chunks[extra1] = True
+        self.secondary_tier1.chunks[extra2] = True
+
+        # Unscheduled pure-HOST plan keeps plan_sources after step end drops pins.
+        plan_u = [shared, *host_only]
+        assert (
+            self.manager.commit_hits(plan_u, positions_for(plan_u), ctx_u) is not None
+        )
+        self.manager.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
+            )
+        )
+        assert self.manager._req_state[ctx_u.req_id].commit_pins == set()
+
+        # Evict `shared` from primary so req_a promotes it; host_only stays in
+        # primary (3 evictable chunks) alongside the 2 evictor chunks.
+        self._write_primary(evictor, ctx_a)
+        assert self.primary_tier.lookup(shared, ctx_a) is LookupResult.MISS
+        assert self.manager.commit_hits([shared], [16], ctx_a) is not None
+
+        # Primary has 5 available chunks; req_a needs 1 (shared) and req_b needs
+        # 2 (extra1, extra2) = 3 <= 5. Stale host_only (3 chunks) belongs to
+        # ctx_u, which has no pending promotion; counting it would make 6 > 5.
+        assert self.manager.commit_hits([extra1, extra2], [16, 32], ctx_b) is not None
+
     def test_superseded_promotion_keeps_the_new_plans_pins(
         self, manager_setup, monkeypatch
     ):
@@ -2910,6 +3012,39 @@ class TestTieringOffloadingManager:
 
         assert claim.pending_keys == [first]
         assert claim.rejected_keys == [second]
+
+    def test_claim_counts_pending_plan_residents_once(self, manager_setup, monkeypatch):
+        """A multi-key claim counts other plans' unpinned residents once per
+        claim rather than rescanning per promoted key."""
+        residents_a = to_keys(range(86, 89))
+        secondary_a, first, second = to_keys([91, 92, 93])
+        ctx_a = ReqContext(req_id="req-a")
+        ctx_b = ReqContext(req_id="req-b")
+        self._start_request(ctx_a)
+        self._start_request(ctx_b)
+        self._write_primary(residents_a, ctx_a)
+        self.secondary_tier1.chunks[secondary_a] = True
+        self.secondary_tier2.chunks[first] = True
+        self.secondary_tier2.chunks[second] = True
+
+        # Request A reserves 3 unpinned residents + 1 promotion = 4/5 chunks,
+        # leaving room for only one promoted key in B's claim.
+        plan_a = [*residents_a, secondary_a]
+        assert (
+            self.manager.commit_hits(plan_a, positions_for(plan_a), ctx_a) is not None
+        )
+        count_residents = MagicMock(
+            wraps=self.manager._count_pending_evictable_residents
+        )
+        monkeypatch.setattr(
+            self.manager, "_count_pending_evictable_residents", count_residents
+        )
+
+        claim = self.manager._claim([first, second], {}, ctx_b, 0, kind=JobKind.SERVE)
+
+        assert claim.pending_keys == [first]
+        assert claim.rejected_keys == [second]
+        assert count_residents.call_count == 1
 
     def test_claim_with_promote_false_reports_missing(self, manager_setup, monkeypatch):
         chunk = to_keys([43])[0]
