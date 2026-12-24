@@ -1708,10 +1708,10 @@ def test_v41_pcp_ring_links_match_request_positions(
     )
     manager = PCPManager(pcp_size, 0, torch.device("cpu"), shard_decode_requests=True)
     query_start = np.array([0, *np.cumsum(lengths)], dtype=np.int32)
-    partition = manager._build_batch_partition(
-        np.array(lengths), np.array(prefilling), query_start
+    partition, counts = manager._build_batch_layout(
+        np.array(lengths), np.array(starts), np.array(prefilling), query_start
     )
-    width = int(partition.token_counts.max())
+    width = max(counts)
     capacity = 8
     blocks = [1, (1 << 20) + 2]
     max_num_segments = (
@@ -1918,11 +1918,10 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
         ranks = []
         for rank in range(pcp_size):
             manager = PCPManager(pcp_size, rank, device, shard_decode_requests=True)
-            partition = manager._build_batch_partition(
-                lengths, np.array(prefilling), query_start
+            partition, counts = manager._build_batch_layout(
+                lengths, starts[request_order], np.array(prefilling), query_start
             )
-            counts = partition.token_counts
-            width = int(counts.max())
+            width = max(counts)
             assert manager._padded_gather_idx is not None
             local_indices = manager._padded_gather_idx[
                 rank * width : (rank + 1) * width
@@ -1936,7 +1935,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
                 query_start_loc_cpu=local_qsl,
                 seq_lens=torch.zeros(len(local_reqs), dtype=torch.int32, device=device),
                 num_reqs=len(local_reqs),
-                num_actual_tokens=int(counts[rank]),
+                num_actual_tokens=counts[rank],
                 max_query_len=max(local_lengths),
                 max_seq_len=int(max(starts[request_order] + lengths)),
                 block_table_tensor=torch.tensor(
