@@ -103,6 +103,10 @@ class GlmLoopForConditionalGeneration(
         ):
             setattr(self, name, getattr(self.language_model, name))
 
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        # The decoder is not an EagleModelMixin; its causal LM sets the layers.
+        self.language_model.set_aux_hidden_state_layers(layers)
+
     def get_encoder_cudagraph_config(self):
         config = super().get_encoder_cudagraph_config()
         config.buffer_keys.remove("pos_embeds")

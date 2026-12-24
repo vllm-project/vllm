@@ -235,7 +235,8 @@ def compute_glm_loop_damp_beta(
     """Per-token `beta = sigmoid(gate(norm(x)))`.
 
     The RMSNorm is parameter-free and, matching the Megatron training
-    reference, passes no explicit eps (PyTorch's dtype default applies).
+    reference, passes no explicit eps: PyTorch then adds FP32's eps, also for
+    BF16 input (not BF16's).
     """
     gate_input = torch.nn.functional.rms_norm(cycle_input, (cycle_input.size(-1),))
     if envs.VLLM_BATCH_INVARIANT:

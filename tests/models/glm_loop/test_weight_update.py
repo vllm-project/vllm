@@ -249,7 +249,7 @@ def _mega_mx(monkeypatch, w13_sf, w2_sf, bias):
     )
     monkeypatch.setattr(mega_moe_mx, "_weight_map", lambda w: torch.zeros(1))
     monkeypatch.setattr(
-        mega_moe_mx, "_token_maps", lambda w, counts: torch.zeros(1, 128)
+        mega_moe_mx, "_token_maps", lambda w, counts: torch.zeros(len(counts), 128)
     )
     w13 = torch.zeros(2, 8, dtype=torch.uint8)
     w2 = torch.zeros(2, 8, dtype=torch.uint8)
@@ -281,6 +281,41 @@ def test_mega_mx_rederive_keeps_addresses(monkeypatch):
     mega.w13 = torch.zeros_like(mega.w13)
     with pytest.raises(RuntimeError, match="moved"):
         mega.process_weights_after_loading()
+
+
+def test_mega_mx_warmup_under_the_loaders_default_dtype(monkeypatch):
+    """The model loader runs the post-load hooks, which build and warm up
+    MegaMx, under the model's default dtype (BF16). The warmup must still
+    hand `__call__` FP32 logits at every token count (its input checks run;
+    the kernels are stubbed)."""
+    from vllm.models.glm_loop.nvidia.ops import mega_moe_mx
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    experts = mega_moe_mx.EXPERTS
+    mega = _mega_mx(
+        monkeypatch,
+        torch.zeros(4, 3, dtype=torch.uint8),
+        torch.zeros(4, 3, dtype=torch.uint8),
+        torch.zeros(experts, dtype=torch.bfloat16),
+    )
+    launched = []
+
+    class _Compiled(dict):
+        def __contains__(self, key):
+            return True
+
+        def __getitem__(self, key):
+            return lambda *args: launched.append((key, args[-7].dtype))
+
+    monkeypatch.setattr(mega_moe_mx, "_compiled", _Compiled())
+    monkeypatch.setattr(mega_moe_mx, "to_cute", lambda t, align: t)
+    monkeypatch.setattr(mega_moe_mx, "stream", lambda device: None)
+    with set_default_torch_dtype(torch.bfloat16):
+        mega.warmup()
+    assert [key for key, _ in launched] == [
+        mega._key(t) for t in range(1, mega.MAX_TOKENS + 1)
+    ]
+    assert {dtype for _, dtype in launched} == {torch.float32}
 
 
 def _moe():
