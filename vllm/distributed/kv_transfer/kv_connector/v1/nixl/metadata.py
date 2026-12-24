@@ -32,6 +32,10 @@ GET_META_MSG = b"get_meta_msg"
 # Sent worker-to-worker over NIXL: D worker -> P worker, encoded as
 # PUSH_REG_NOTIF_PREFIX + msgpack(registration_data).
 PUSH_REG_NOTIF_PREFIX = b"PUSH_REG:"
+# Push-mode cancel, D worker -> P worker, for a D request that finished before
+# its KV arrived: PUSH_CANCEL_NOTIF_PREFIX + msgpack(registration_data). P drops
+# the registration and answers with the WRITE completion notif instead.
+PUSH_CANCEL_NOTIF_PREFIX = b"PUSH_CANCEL:"
 
 # Lease renewal notification, D worker -> P worker: HB_NOTIF_PREFIX + "req1,req2".
 HB_NOTIF_PREFIX = "HB:"
@@ -78,8 +82,9 @@ KV_CHECKSUM_NOTIF_PREFIX = b"KV_CHECKSUM:"
 #      slice_for_tp_transfer views
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
 #  20: Push WRITE completion notifs can carry KV checksums
+#  21: Push-mode D sends PUSH_CANCEL for a request it finished before the WRITE
 #
-NIXL_CONNECTOR_VERSION: int = 20
+NIXL_CONNECTOR_VERSION: int = 21
 
 
 @dataclass(slots=True)
@@ -346,6 +351,9 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (D side): registration data the D worker should send to
         # P workers via NIXL notification on this step.
         self.push_registrations: dict[ReqId, dict[str, Any]] = {}
+        # Push mode (D side): registrations of requests that finished before
+        # their KV arrived; the D worker sends PUSH_CANCEL for them.
+        self.push_cancels: dict[ReqId, dict[str, Any]] = {}
         # Push mode (P side): newly finished request blocks (and their
         # transfer_id) to be matched against pending D registrations on the
         # P worker.
