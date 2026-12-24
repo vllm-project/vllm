@@ -16,6 +16,7 @@ from vllm.distributed.device_communicators.shm_broadcast import (
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_constants import GiB_bytes
+from vllm.utils.numa_utils import bind_memory_to_cpus
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     OffloadingCounterMetadata,
@@ -70,14 +71,15 @@ def _all_workers_barrier() -> None:
 
 
 @contextlib.contextmanager
-def _run_on(cpus: frozenset[int]) -> Generator[None]:
-    """Run this thread on some of `cpus`, so pages it touches first are local to
-    them. No effect where none of them is allowed."""
+def _run_on(cpus: frozenset[int], num_bytes: int) -> Generator[None]:
+    """Run this thread on some of `cpus`, so the `num_bytes` it and its peers
+    touch first are local to them. No effect where none of them is allowed."""
     allowed = os.sched_getaffinity(0)
     if cpus & allowed:
         os.sched_setaffinity(0, cpus & allowed)
     try:
-        yield
+        with bind_memory_to_cpus(cpus, num_bytes):
+            yield
     finally:
         os.sched_setaffinity(0, allowed)
 
@@ -499,7 +501,14 @@ class CPUOffloadingSpec(OffloadingSpec):
                 engine_id += f"_copy{copy}"
                 if socket_cpus := runtime.device_socket_cpus():
                     device = self.config.parallel.first_device_index + self.worker_rank
-                    placement = _run_on(socket_cpus[device])
+                    # Other DP engines may fill copies on this socket as well.
+                    num_engines = max(
+                        self.config.parallel.data_parallel_size,
+                        self.config.parallel.node_data_parallel_size,
+                    )
+                    placement = _run_on(
+                        socket_cpus[device], num_engines * self.num_chunks * row_bytes
+                    )
 
             with placement:
                 mmap_region = SharedOffloadRegion(

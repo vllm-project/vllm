@@ -11,12 +11,14 @@ import logging
 import multiprocessing
 import os
 import subprocess
+from collections.abc import Collection, Generator
 from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import psutil
+import regex as re
 
 from vllm import envs
 
@@ -27,6 +29,13 @@ logger = logging.getLogger(__name__)
 _NUMACTL_ARGS_ENV = "_VLLM_INTERNAL_NUMACTL_ARGS"
 _NUMACTL_PYTHON_EXECUTABLE_ENV = "_VLLM_INTERNAL_NUMACTL_PYTHON_EXECUTABLE"
 _MPOL_DEFAULT = 0
+_MPOL_BIND = 2
+# Default, preferred, local and preferred-many fall back to other nodes.
+_SOFT_MPOLS = (_MPOL_DEFAULT, 1, 4, 5)
+_MPOL_F_MEMS_ALLOWED = 4
+_LONG_BITS = 8 * ctypes.sizeof(ctypes.c_ulong)
+_NodeMask = ctypes.c_ulong * (1024 // _LONG_BITS)  # the kernel's largest node count
+_MAX_NODE = ctypes.c_ulong(1024 + 1)  # the kernel ignores the last bit
 
 
 @cache
@@ -55,6 +64,67 @@ def _get_mempolicy() -> int | None:
         return mode.value if ret == 0 else None
     except Exception:
         return None
+
+
+def _reclaimable_bytes(node: Path) -> int:
+    """Free memory plus file cache, which excludes /dev/shm."""
+    fields = re.findall(
+        r"(?:MemFree|Active\(file\)|Inactive\(file\)):\s+(\d+) kB",
+        (node / "meminfo").read_text(),
+    )
+    return sum(map(int, fields)) * 1024
+
+
+def _query_mempolicy(flags: int = 0) -> tuple[int, Any]:
+    """Return this thread's memory-policy mode and node mask."""
+    mode, mask = ctypes.c_int(), _NodeMask()
+    libnuma = get_libnuma()
+    if libnuma is None or libnuma.get_mempolicy(
+        ctypes.byref(mode), mask, _MAX_NODE, None, ctypes.c_ulong(flags)
+    ):
+        raise OSError("no permission to use NUMA memory policies")
+    return mode.value, mask
+
+
+def _bind_memory(cpus: Collection[int], num_bytes: int) -> tuple[int, Any]:
+    """Bind this thread's memory to the nodes of `cpus` and return its old policy."""
+    old_policy = _query_mempolicy()
+    if old_policy[0] not in _SOFT_MPOLS:
+        raise OSError("a strict NUMA memory policy is already set")
+    _, allowed = _query_mempolicy(_MPOL_F_MEMS_ALLOWED)
+    mask, spare = _NodeMask(), 0
+    for node in Path("/sys/devices/system/node").glob("node[0-9]*"):
+        word, bit = divmod(int(node.name.removeprefix("node")), _LONG_BITS)
+        if allowed[word] >> bit & 1 and any(
+            (node / f"cpu{cpu}").exists() for cpu in cpus
+        ):
+            mask[word] |= 1 << bit
+            spare += _reclaimable_bytes(node)
+    if spare < 2 * num_bytes:
+        raise OSError(f"only {spare} bytes to spare, less than twice {num_bytes}")
+    if get_libnuma().set_mempolicy(_MPOL_BIND, mask, _MAX_NODE):
+        raise OSError("set_mempolicy failed")
+    return old_policy
+
+
+@contextmanager
+def bind_memory_to_cpus(cpus: Collection[int], num_bytes: int) -> Generator[None]:
+    """Allocate this thread's new pages only on the NUMA nodes of `cpus`.
+
+    By default, and with a preferred node, the kernel uses a remote node before it
+    drops local file cache, such as model weights just read. Running out of memory on
+    bound nodes kills a process, so they need twice `num_bytes` to spare."""
+    old_policy = None
+    try:
+        old_policy = _bind_memory(cpus, num_bytes)
+    except OSError as e:
+        logger.info("Host memory may land on a remote NUMA node: %s", e)
+    try:
+        yield
+    finally:
+        if old_policy is not None:
+            mode, mask = old_policy
+            get_libnuma().set_mempolicy(mode, mask, _MAX_NODE)
 
 
 def _is_auto_numa_available(

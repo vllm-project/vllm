@@ -1152,3 +1152,87 @@ def test_unavailable_auto_numa_keeps_concurrent_worker_start(monkeypatch):
 
     assert numa_bind is False
     assert concurrent
+
+
+@pytest.mark.parametrize(
+    ("cpus", "policy", "free_gib", "set_rc", "expected", "reason"),
+    [
+        ({0}, 0, 1, 0, {0}, None),
+        # numactl --preferred, which the automatic NUMA binding uses.
+        ({0}, 1, 1, 0, {0}, None),
+        # A socket can hold several nodes, whose memory counts together. The
+        # container may not use node 2.
+        ({1, 2, 70}, 0, 0.5, 0, {1, 70}, None),
+        ({1, 2}, 0, 0.5, 0, None, "less than twice"),
+        ({0}, 2, 1, 0, None, "strict"),
+        ({0}, None, 1, 0, None, "permission"),
+        ({0}, 0, 1, -1, None, "set_mempolicy failed"),
+    ],
+)
+def test_bind_memory_to_cpus(
+    monkeypatch, tmp_path, cpus, policy, free_gib, set_rc, expected, reason
+):
+    for node in (0, 1, 2, 70):
+        (tmp_path / f"node{node}" / f"cpu{node}").mkdir(parents=True)
+        kib = int(free_gib * 2**20)
+        (tmp_path / f"node{node}" / "meminfo").write_text(
+            f"Node {node} MemFree: {kib // 2} kB\n"
+            f"Node {node} Active: 999999999 kB\n"
+            f"Node {node} Active(file): {kib // 4} kB\n"
+            f"Node {node} Inactive(file): {kib // 4} kB\n"
+            f"Node {node} Shmem: 999999999 kB\n"
+        )
+    current: list[Any] = [policy, {3}]
+
+    def get_mempolicy(mode, mask, max_node, addr, flags):
+        if policy is None:
+            return -1
+        mode._obj.value = current[0]
+        for node in {0, 1, 70} if flags.value else current[1]:
+            mask[node // 64] |= 1 << node % 64
+        return 0
+
+    def set_mempolicy(mode, mask, max_node):
+        if set_rc == 0:
+            nodes = {n for n in range(1024) if mask[n // 64] >> n % 64 & 1}
+            current[:] = [mode, nodes]
+        return set_rc
+
+    messages: list[str] = []
+    libnuma = SimpleNamespace(get_mempolicy=get_mempolicy, set_mempolicy=set_mempolicy)
+    monkeypatch.setattr(numa_utils, "Path", lambda _: tmp_path)
+    monkeypatch.setattr(numa_utils, "get_libnuma", lambda: libnuma)
+    monkeypatch.setattr(
+        numa_utils.logger, "info", lambda msg, *args: messages.append(msg % args)
+    )
+
+    with pytest.raises(KeyError), numa_utils.bind_memory_to_cpus(cpus, 2**29):
+        assert current == ([2, expected] if expected else [policy, {3}])
+        raise KeyError
+    assert current == [policy, {3}]
+    assert len(messages) == (reason is not None)
+    assert reason is None or reason in messages[0]
+
+
+def test_bind_memory_to_cpus_sets_the_kernel_policy():
+    try:
+        mode, mask = numa_utils._query_mempolicy()
+        _, allowed = numa_utils._query_mempolicy(numa_utils._MPOL_F_MEMS_ALLOWED)
+    except OSError as e:
+        pytest.skip(str(e))
+    if mode != 0 or not allowed[0] & 1:
+        pytest.skip("needs the default NUMA memory policy and node 0")
+    cpus = range(os.cpu_count() or 1)
+    with numa_utils.bind_memory_to_cpus(cpus, 0):
+        assert numa_utils._query_mempolicy()[0] == 2
+    # The automatic NUMA binding's soft policy comes back as it was.
+    libnuma = numa_utils.get_libnuma()
+    mask[0] = 1
+    assert libnuma.set_mempolicy(1, mask, numa_utils._MAX_NODE) == 0
+    try:
+        with numa_utils.bind_memory_to_cpus(cpus, 0):
+            assert numa_utils._query_mempolicy()[0] == 2
+        restored_mode, restored = numa_utils._query_mempolicy()
+        assert (restored_mode, restored[0]) == (1, 1)
+    finally:
+        libnuma.set_mempolicy(0, None, 0)

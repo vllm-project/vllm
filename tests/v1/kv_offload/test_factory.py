@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for native offloading specs and their factory."""
 
+import contextlib
 import logging
 import os
 import uuid
@@ -922,9 +923,21 @@ def test_rocm_workers_share_a_region_per_copy(monkeypatch, tmp_path):
         cpu_spec_module.os, "sched_setaffinity", lambda _, cpus: affinity.append(cpus)
     )
 
+    bound: list[tuple[frozenset[int], int]] = []
+
+    @contextlib.contextmanager
+    def bind_memory(*args):
+        bound.append(args)
+        yield
+        bound.pop()
+
+    monkeypatch.setattr(cpu_spec_module, "bind_memory_to_cpus", bind_memory)
+
     def region_ctor(**kwargs):
-        # The pages are first touched on the socket of the worker's device.
+        # The pages are first touched on, and bound to, the socket of the worker's
+        # device, which also has to hold the other engine's copy.
         assert affinity[-1] == _SOCKETS[rank % 2]
+        assert bound == [(_SOCKETS[rank % 2], 2 * block * 8)]
         path = str(tmp_path / kwargs["engine_id"])
         shards[rank] = kwargs["populate_shard"]
         regions[rank] = SharedOffloadRegion(**kwargs, mmap_path=path)
@@ -948,6 +961,7 @@ def test_rocm_workers_share_a_region_per_copy(monkeypatch, tmp_path):
         spec = _create_spec(
             rank=rank,
             world_size=3,
+            data_parallel_size=2,
             cpu_bytes_to_use=block * 16,
             worker_kv_bytes_per_block=block,
             replicated_layout=True,
