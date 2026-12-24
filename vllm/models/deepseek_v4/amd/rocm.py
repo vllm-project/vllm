@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import functools
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, ClassVar, cast
 
@@ -63,6 +64,7 @@ from vllm.v1.attention.backends.mla.sparse_swa import (
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     build_prefill_topk_ragged_indices,
     build_ragged_indices_from_dense,
+    get_aiter_mla_sparse_decode,
     rocm_inv_rope_einsum,
     rocm_inverse_rope_rows_,
     rocm_sparse_attn_decode,
@@ -964,6 +966,9 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
         self._use_aiter_sparse_mla_decode = _aiter_sparse_mla_enabled(
             self._has_foreign_kv_writer
         )
+        # Resolved by the first decode, once the KV caches are bound.
+        self._aiter_decode_resolved = False
+        self._aiter_decode: Callable[..., torch.Tensor] | None = None
         self._plain_fp8_kv = self.kv_cache_torch_dtype == torch.float8_e4m3fn
         self._use_aiter_sparse_mla_prefill = _aiter_sparse_mla_prefill_enabled(
             self.n_local_heads, self._has_foreign_kv_writer, self._plain_fp8_kv
@@ -1675,6 +1680,17 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
             )
             return 0 if positions is None else q.shape[0]
 
+        if not self._aiter_decode_resolved:
+            self._aiter_decode = get_aiter_mla_sparse_decode(
+                q,
+                self.swa_cache_layer.kv_cache,
+                None if swa_only else kv_cache,
+                self.attn_sink,
+                positions,
+                output,
+            )
+            self._aiter_decode_resolved = True
+
         return rocm_sparse_attn_decode(
             q=q,
             kv_cache=kv_cache,
@@ -1702,6 +1718,7 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
                 self._has_foreign_kv_writer,
                 not swa_only and kv_cache is not None,
             ),
+            aiter_decode=self._aiter_decode,
         )
 
     def _forward_prefill(

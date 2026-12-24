@@ -48,6 +48,10 @@ requires_gfx950 = pytest.mark.skipif(
     not _on_gfx950(),
     reason="optimized sparse decode partial is gfx950-only",
 )
+requires_gfx942 = pytest.mark.skipif(
+    not _on_split_decode_arch() or _on_gfx950(),
+    reason="the AITER sparse decode needs an AMD gfx942",
+)
 
 NOPE_HEAD_DIM = 448
 ROPE_HEAD_DIM = 64
@@ -1928,6 +1932,291 @@ def test_sparse_attn_decode_gfx950_graph_replay(monkeypatch) -> None:
     graph.replay()
     torch.accelerator.synchronize()
     torch.testing.assert_close(out, expected_long, atol=2e-2, rtol=2e-2)
+
+
+def _aiter_sparse_decode_inputs(
+    num_queries: int, num_heads: int, extra_len: int, block_sizes=(256, 64)
+) -> dict:
+    device = torch.device("cuda")
+    torch.manual_seed(23)
+    cache_rows = 2048
+
+    def cache(block_size: int, use_fnuz: bool) -> torch.Tensor:
+        kv = torch.randn(cache_rows, HEAD_DIM, dtype=torch.bfloat16, device=device)
+        return _pack_fp8_ds_mla_cache(kv, block_size, use_fnuz)
+
+    def rows(max_len: int) -> tuple[torch.Tensor, torch.Tensor]:
+        lens = torch.randint(max_len * 3 // 4, max_len + 1, (num_queries,)).tolist()
+        return _ragged_from_rows(
+            [torch.randint(cache_rows, (n,)).tolist() for n in lens], device
+        )
+
+    main_indices, main_indptr = rows(128)
+    extra = {}
+    if extra_len:
+        extra_indices, extra_indptr = rows(extra_len)
+        extra = {
+            "extra_cache": cache(block_sizes[1], use_fnuz=False),
+            "extra_indices": extra_indices,
+            "extra_indptr": extra_indptr,
+        }
+    return {
+        "q": torch.randn(
+            num_queries, num_heads, HEAD_DIM, dtype=torch.bfloat16, device=device
+        ),
+        "main_cache": cache(block_sizes[0], current_platform.is_fp8_fnuz()),
+        "main_indices": main_indices,
+        "main_indptr": main_indptr,
+        "scale": HEAD_DIM**-0.5,
+        "attn_sink": torch.randn(num_heads, device=device),
+        "nope_head_dim": NOPE_HEAD_DIM,
+        "rope_head_dim": ROPE_HEAD_DIM,
+        "inv_rope_positions": torch.randint(4096, (num_queries,), device=device),
+        "inv_rope_cos_sin_cache": _random_cos_sin_cache(4096, device),
+        **extra,
+    }
+
+
+@pytest.fixture
+def resolve_aiter_decode(enable_aiter_mqa):
+    """Return a spy on the AITER decode, or None if it does not cover the inputs."""
+    from unittest.mock import Mock
+
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
+
+    pytest.importorskip("aiter.ops.asm.mla_sparse_decode")
+
+    def resolve(inputs: dict) -> Mock | None:
+        decode = mod.get_aiter_mla_sparse_decode(
+            inputs["q"],
+            inputs["main_cache"],
+            inputs.get("extra_cache"),
+            inputs["attn_sink"],
+            inputs["inv_rope_positions"],
+            torch.empty_like(inputs["q"]),
+        )
+        return None if decode is None else Mock(side_effect=decode)
+
+    return resolve
+
+
+@requires_gfx942
+@pytest.mark.parametrize(
+    ("num_queries", "extra_len"),
+    [(1, 0), (1, 512), (16, 512), (64, 1024), (256, 0), (256, 512)],
+)
+@pytest.mark.parametrize("num_heads", [8, 16, 32, 64, 128])
+@torch.inference_mode()
+def test_sparse_attn_decode_aiter_matches_triton(
+    resolve_aiter_decode, num_heads: int, num_queries: int, extra_len: int
+) -> None:
+    """The AITER kernels give the same bits as the Triton kernels."""
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
+
+    decode = mod._rocm_sparse_attn_decode_ragged_triton
+    inputs = _aiter_sparse_decode_inputs(num_queries, num_heads, extra_len)
+    aiter_decode = resolve_aiter_decode(inputs)
+    actual = decode(**inputs, aiter_decode=aiter_decode)
+    aiter_decode.assert_called_once()
+    expected = decode(**inputs)
+    assert torch.equal(actual, expected)
+    inputs["q"] = inputs["q"].flip(1)
+    assert not torch.equal(actual, decode(**inputs))
+
+
+@requires_gfx942
+@pytest.mark.parametrize("block_sizes", [(256, 2), (64, 32), (128, 64)])
+@torch.inference_mode()
+def test_sparse_attn_decode_aiter_block_sizes(
+    resolve_aiter_decode, block_sizes
+) -> None:
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
+
+    decode = mod._rocm_sparse_attn_decode_ragged_triton
+    inputs = _aiter_sparse_decode_inputs(16, 32, 512, block_sizes)
+    aiter_decode = resolve_aiter_decode(inputs)
+    actual = decode(**inputs, aiter_decode=aiter_decode)
+    aiter_decode.assert_called_once()
+    assert torch.equal(actual, decode(**inputs))
+
+
+@requires_gfx942
+@pytest.mark.parametrize(
+    ("num_heads", "drop", "expect_aiter"),
+    [
+        (16, (), True),
+        (64, (), True),
+        (24, (), False),
+        (16, ("attn_sink",), False),
+        (16, ("inv_rope_positions",), False),
+    ],
+)
+@pytest.mark.parametrize("extra_len", [0, 64])
+def test_sparse_attn_decode_aiter_resolve(
+    resolve_aiter_decode, num_heads, drop, expect_aiter, extra_len
+) -> None:
+    inputs = _aiter_sparse_decode_inputs(4, num_heads, extra_len)
+    for name in drop:
+        inputs[name] = None
+    assert (resolve_aiter_decode(inputs) is not None) is expect_aiter
+
+
+@requires_gfx942
+def test_sparse_attn_decode_aiter_needs_mla_enabled(
+    monkeypatch, resolve_aiter_decode
+) -> None:
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    inputs = _aiter_sparse_decode_inputs(4, 16, 64)
+    monkeypatch.setattr(rocm_aiter_ops, "is_mla_enabled", lambda: False)
+    assert resolve_aiter_decode(inputs) is None
+
+
+@requires_gfx942
+@pytest.mark.parametrize("name", ["main_cache", "extra_cache"])
+def test_sparse_attn_decode_aiter_too_many_blocks(resolve_aiter_decode, name) -> None:
+    inputs = _aiter_sparse_decode_inputs(4, 16, 64)
+    inputs[name] = inputs[name][:1].expand(1 << 24, -1, -1)
+    assert resolve_aiter_decode(inputs) is not None
+    inputs[name] = inputs[name][:1].expand((1 << 24) + 1, -1, -1)
+    assert resolve_aiter_decode(inputs) is None
+
+
+@requires_gfx942
+@pytest.mark.parametrize("extra_len", [0, 512])
+@torch.inference_mode()
+def test_sparse_attn_decode_aiter_writes_output(
+    monkeypatch, resolve_aiter_decode, extra_len
+) -> None:
+    from unittest.mock import Mock
+
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
+
+    inputs = _aiter_sparse_decode_inputs(4, 32, extra_len)
+    aiter_decode = resolve_aiter_decode(inputs)
+    inner = Mock(side_effect=mod._rocm_sparse_attn_decode_triton)
+    monkeypatch.setattr(mod, "_rocm_sparse_attn_decode_triton", inner)
+
+    def run(aiter_decode) -> torch.Tensor:
+        output = torch.full_like(inputs["q"], float("nan"))
+        rotated = mod.rocm_sparse_attn_decode(
+            q=inputs["q"],
+            kv_cache=inputs.get("extra_cache"),
+            swa_k_cache=inputs["main_cache"],
+            swa_only=not extra_len,
+            topk_indices=None,
+            topk_lens=None,
+            swa_indices=inputs["main_indices"],
+            swa_lens=inputs["main_indptr"].diff(),
+            swa_ragged_indices=inputs["main_indices"],
+            swa_ragged_indptr=inputs["main_indptr"],
+            topk_ragged_indices=inputs.get("extra_indices"),
+            topk_ragged_indptr=inputs.get("extra_indptr"),
+            attn_sink=inputs["attn_sink"],
+            scale=inputs["scale"],
+            head_dim=HEAD_DIM,
+            nope_head_dim=NOPE_HEAD_DIM,
+            rope_head_dim=ROPE_HEAD_DIM,
+            output=output,
+            inv_rope_positions=inputs["inv_rope_positions"],
+            inv_rope_cos_sin_cache=inputs["inv_rope_cos_sin_cache"],
+            aiter_decode=aiter_decode,
+        )
+        assert rotated == 4
+        return output
+
+    actual = run(aiter_decode)
+    aiter_decode.assert_called_once()
+    assert inner.call_args.kwargs["out"] is actual
+    assert aiter_decode.call_args.args[-1].data_ptr() == actual.data_ptr()
+    expected = run(None)
+    assert inner.call_args.kwargs["out"] is None
+    assert torch.equal(actual, expected)
+    inputs["q"] = inputs["q"].flip(1)
+    assert not torch.equal(actual, run(None))
+
+
+@requires_gfx942
+@torch.inference_mode()
+def test_zero_indptr_not_cached_in_graph_capture() -> None:
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
+
+    device = torch.device("cuda:0")
+    mod._cached_zero_indptr.cache_clear()
+    with torch.cuda.graph(torch.cuda.CUDAGraph()):
+        mod._zero_indptr(17, device)
+    assert mod._cached_zero_indptr.cache_info().currsize == 0
+    indptr = mod._zero_indptr(17, device)
+    assert indptr.shape == (17,) and not indptr.any()
+    assert mod._zero_indptr(17, device) is indptr
+
+
+@requires_gfx942
+@torch.inference_mode()
+def test_sparse_attn_decode_aiter_graph_replay(resolve_aiter_decode) -> None:
+    """A captured graph follows indices and lengths that change in place."""
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
+
+    decode = mod._rocm_sparse_attn_decode_ragged_triton
+    inputs = _aiter_sparse_decode_inputs(16, 64, 1024)
+    inputs["out"] = torch.empty_like(inputs["q"])
+    aiter_decode = resolve_aiter_decode(inputs)
+    decode(**inputs, aiter_decode=aiter_decode)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        decode(**inputs, aiter_decode=aiter_decode)
+    assert aiter_decode.call_count == 2
+
+    inputs["extra_indptr"] //= 2
+    inputs["main_indices"].copy_(inputs["main_indices"].flip(0))
+    inputs["q"].copy_(inputs["q"].flip(0))
+    graph.replay()
+    torch.accelerator.synchronize()
+    replayed = inputs["out"].clone()
+    assert torch.equal(replayed, decode(**inputs))
+
+
+@pytest.mark.parametrize("version", ["v4", "v41"])
+@pytest.mark.parametrize("found", [None, object()])
+def test_sparse_attn_decode_aiter_resolved_once(monkeypatch, version, found) -> None:
+    import importlib
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    mod = importlib.import_module(f"vllm.models.deepseek_{version}.amd.rocm")
+    cls = {
+        "v4": "DeepseekV4ROCMAiterMLAAttention",
+        "v41": "DeepseekV41ROCMAiterMLAAttention",
+    }[version]
+    resolve, decode = Mock(return_value=found), Mock(return_value=2)
+    monkeypatch.setattr(mod, "get_aiter_mla_sparse_decode", resolve)
+    monkeypatch.setattr(mod, "rocm_sparse_attn_decode", decode)
+    layer = Mock()
+    layer._use_aiter_sparse_mla = layer._use_aiter_sparse_mla_decode = False
+    layer._aiter_decode_resolved, layer._aiter_decode = False, None
+    q = torch.zeros(2, 8, HEAD_DIM)
+    kwargs = {"adaptive_splits": False} if version == "v4" else {}
+    for _ in range(3):
+        getattr(mod, cls)._forward_decode(
+            layer,
+            q=q,
+            positions=torch.zeros(2),
+            kv_cache=None,
+            swa_metadata=SimpleNamespace(
+                num_decodes=2,
+                num_decode_tokens=2,
+                decode_swa_indices=None,
+                decode_swa_lens=None,
+                decode_swa_ragged_indices=None,
+                decode_swa_ragged_indptr=None,
+            ),
+            attn_metadata=None,
+            swa_only=True,
+            output=q,
+            **kwargs,
+        )
+    resolve.assert_called_once()
+    assert [c.kwargs["aiter_decode"] for c in decode.call_args_list] == [found] * 3
 
 
 @requires_gfx950
