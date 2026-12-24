@@ -8350,6 +8350,23 @@ def test_sparse_prefill_shares_prefix_within_window():
     assert manager.get_computed_blocks(other)[1] == 32
 
 
+def test_per_group_hits_with_dcp_sharded_attention():
+    config = _make_hybrid_kv_cache_config(16, 20, ["full", "sliding_window"])
+    groups = config.kv_cache_groups
+    groups[0] = replace(groups[0], dcp_sharded=True)
+    _replace_group(config, 1, block_size=32)
+    groups[1] = replace(groups[1], dcp_sharded=False)
+    manager = make_kv_cache_manager(
+        config, max_model_len=8192, hash_block_size=16, dcp_world_size=2
+    )
+    request = make_request("first", list(range(97)), 16, sha256)
+    _run_finished_request(manager, request, [96, 97])
+
+    probe = make_request("probe", list(range(97)), 16, sha256)
+    assert manager.get_computed_blocks(probe)[1] == 96
+    assert manager.get_num_cached_tokens_per_group(probe) == (96, 96)
+
+
 def test_live_common_prefix_requires_entire_window():
     manager = _make_hybrid_manager(["full", "sliding_window", "mamba"])
     request = make_request("live", list(range(65)), 16, sha256)
@@ -8711,12 +8728,12 @@ def test_invalidate_shared_prefix(group_id, child_hit):
 @pytest.mark.parametrize("group", ["sliding_window", "dflash"])
 @pytest.mark.parametrize(
     "enable_snapshot_cache,computed,expected",
-    [(False, 48, 16), (False, 49, 16), (True, 48, 32), (True, 49, 48)],
+    [(False, 48, 16), (False, 49, 16), (True, 47, 32), (True, 48, 48)],
 )
-def test_deferred_free_only_caches_completed_window(
+def test_deferred_free_caches_decode_window(
     group, enable_snapshot_cache, computed, expected
 ):
-    """Opt-out retains the prompt only. Snapshots include completed decode blocks."""
+    """Opt-out retains the prompt only. Snapshots include scheduled decode blocks."""
     manager = _make_hybrid_manager(
         ["full", group],
         retention_interval=0,

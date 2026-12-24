@@ -716,7 +716,7 @@ class MockKVConnectorMetadata(KVConnectorMetadata):
         self.requests: list = []
 
 
-class MockKVConnector(KVConnectorBase_V1):
+class MockKVConnector(KVConnectorBase_V1, SupportsHMA):
     """Mock KV connector for scheduler tests, supporting both sync and async mode."""
 
     def __init__(
@@ -754,6 +754,11 @@ class MockKVConnector(KVConnectorBase_V1):
             self._defers_left[request.request_id] -= 1
             return (None, False)
         return (self.config.matched_tokens, self.config.is_async)
+
+    def request_finished_all_groups(
+        self, request: Request, block_ids: tuple[list[int], ...]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        return False, None
 
     def update_state_after_alloc(
         self,

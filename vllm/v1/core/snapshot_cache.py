@@ -10,11 +10,14 @@ from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
+from vllm.v1.core.prefix_cache_lookup import find_cached_suffix
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
 if TYPE_CHECKING:
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
     from vllm.v1.kv_cache_interface import PrefixLookupGroup
+    from vllm.v1.request import Request
 
 
 @dataclass(slots=True, eq=False)
@@ -29,6 +32,8 @@ class SnapshotNode:
     block_hashes: Sequence[BlockHash] = ()
     children: list[SnapshotNode] = field(default_factory=list)
     completed_prompt: bool = False
+    # Attention KV without recurrent state, for a connector to complete.
+    kv_only: bool = False
 
 
 class SnapshotCache:
@@ -37,10 +42,13 @@ class SnapshotCache:
     def __init__(
         self,
         hash_block_size: int,
+        hit_granularity: int,
         groups: Sequence[PrefixLookupGroup],
         block_pools: list[BlockPool],
     ) -> None:
         self.hash_block_size = hash_block_size
+        # Snapshots end at multiples of this many tokens.
+        self.hit_granularity = hit_granularity
         self.block_pools = block_pools
         self.nodes: dict[BlockHash, SnapshotNode] = {}
         self.root = SnapshotNode(
@@ -63,22 +71,25 @@ class SnapshotCache:
         self,
         block_hashes: Sequence[BlockHash],
         max_length: int,
-        hit_granularity: int,
+        include_kv_only: bool = False,
     ) -> SnapshotNode:
-        """Snapshots and max_length are multiples of hit_granularity."""
-        hash_size = self.hash_block_size
+        """Find the longest snapshot within max_length, a hit_granularity multiple."""
         end = min(max_length, self.max_tokens)
         node, children = self.root, iter(self.root.children)
         while node.num_tokens < end:
             # Alternate with a backward search to bound the cost of many siblings.
-            if exact := self.nodes.get(block_hashes[end // hash_size - 1]):
-                return exact
-            end -= hit_granularity
+            if exact := self.nodes.get(block_hashes[end // self.hash_block_size - 1]):
+                node = exact
+                break
+            end -= self.hit_granularity
             if (child := next(children, None)) is None:
                 break
             n = child.num_tokens
-            if n <= end and block_hashes[n // hash_size - 1] == child.key:
+            if n <= end and block_hashes[n // self.hash_block_size - 1] == child.key:
                 node, children = child, iter(child.children)
+        while node.kv_only and not include_kv_only:
+            assert node.parent is not None
+            node = node.parent
         return node
 
     def get_snapshot_blocks(
@@ -148,32 +159,71 @@ class SnapshotCache:
         elif key in self._evict_first:
             self.lru[key] = self._evict_first.pop(key)
 
-    def insert(self, node: SnapshotNode, num_prompt_tokens: int) -> None:
-        self.nodes[node.key] = node
-        self.max_tokens = max(self.max_tokens, node.num_tokens)
+    def insert(self, request: Request, pos: int, kv_only: bool = False) -> None:
+        """Index the prefix ending at `pos` if its blocks are cached."""
+        idx = pos // self.hash_block_size - 1
+        key = request.block_hashes[idx]
+        saved = self.nodes.get(key)
+        if saved is not None and saved.kv_only == kv_only:
+            return
+
+        # Collect the blocks beyond the longest prefix we already store.
+        parent = self.find_snapshot(
+            request.block_hashes, pos - self.hit_granularity, include_kv_only=True
+        )
+        first_block = [0] * len(self.block_pools)
+        blocks: list[list[KVCacheBlock]] = [[] for _ in self.block_pools]
+        for group in (*self.fixed_context_groups, *self.optional_context_groups):
+            first, end = group.get_required_context_block_range(pos, pos)
+            if kv_only and issubclass(group.manager_cls, MambaManager):
+                first = end
+            # Only complete blocks can be inherited from the parent.
+            start = max(first, parent.num_tokens // group.block_size)
+            pool = self.block_pools[group.group_ids[0]]
+            cached = find_cached_suffix(group, pool, request.block_hashes, start, pos)
+            if len(cached) < end - start:
+                if not group.manager_cls.can_refill_context:
+                    return
+                # Start the window after the gap.
+                first = end - len(cached)
+            for i, gid in enumerate(group.group_ids):
+                first_block[gid] = max(first, parent.first_block[gid])
+                blocks[gid] = [matches[i] for matches in cached]
+        # Chunked local attention needs no blocks at a chunk boundary.
+        if not any(blocks):
+            return
+
+        if saved is not None:
+            self.remove(key)
+        node = SnapshotNode(
+            key, parent, pos, first_block, blocks, request.block_hashes, kv_only=kv_only
+        )
+        self.nodes[key] = node
+        self.max_tokens = max(self.max_tokens, pos)
         # A snapshot holds one reference to each block it stores.
-        for pool, blocks in zip(self.block_pools, node.blocks):
-            pool.retain_cache_blocks(blocks)
+        for pool, group_blocks in zip(self.block_pools, blocks):
+            pool.retain_cache_blocks(group_blocks)
 
         # A -> B becomes A -> X -> B.
-        parent = node.parent
-        assert parent is not None
-        end = node.num_tokens // self.hash_block_size
         for child in tuple(parent.children):
-            if (
-                child.num_tokens > node.num_tokens
-                and child.block_hashes[end - 1] == node.key
-            ):
+            if child.num_tokens > pos and child.block_hashes[idx] == key:
                 self._reparent(child, node)
                 self._drop_inherited_blocks(node, child)
         parent.children.append(node)
 
-        decode = node.num_tokens > num_prompt_tokens
-        queue = self._evict_first if decode else self.lru
-        queue[node.key] = None
-        if decode and parent.num_tokens <= num_prompt_tokens:
+        if parent.kv_only and len(parent.children) == 1:
+            # The new snapshot holds the same KV.
+            self.remove(parent.key)
+            parent = node.parent or self.root
+
+        # Evict decode snapshots first, but keep KV that the next turn extends.
+        if pos <= request.num_prompt_tokens or kv_only:
+            self.lru[key] = None
+            return
+        self._evict_first[key] = None
+        if parent.num_tokens <= request.num_prompt_tokens:
             self.touch(parent.key)
-        elif decode:
+        else:
             self._deprioritize(parent.key)
 
     def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
@@ -235,9 +285,12 @@ class SnapshotCache:
                         first = node.num_tokens // group.block_size - len(blocks)
                     node.first_block[gid] = max(first, node.parent.first_block[gid])
             if any(b.block_hash is None for b in chain.from_iterable(node.blocks)):
-                self.lru.pop(key, None)
-                self._evict_first.pop(key, None)
-                self._evict(key)
+                self.remove(key)
+
+    def remove(self, key: BlockHash) -> None:
+        self.lru.pop(key, None)
+        self._evict_first.pop(key, None)
+        self._evict(key)
 
     def _evict(self, prefix_hash: BlockHash) -> None:
         node = self.nodes.pop(prefix_hash)

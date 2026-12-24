@@ -273,15 +273,14 @@ class BlockPool:
             [] if self.enable_kv_cache_events and not self.use_block_based_apc else None
         )
         start = num_cached_blocks
-        skip_cached = materialized and not self.use_block_based_apc
         # Appended per block below: much cheaper than packing the group id each time.
         group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
         for idx, blk in enumerate(new_full_blocks, num_cached_blocks):
-            # A completed window can overlap a previous one or a connector hit.
-            if (
-                blk.is_null
-                or (skip_cached and blk.block_hash is not None)
-                or (block_mask is not None and not block_mask[idx - num_cached_blocks])
+            # Some blocks may be null or masked out when enabling sparse attention
+            # like sliding window attention, or Mamba models with prefix caching.
+            # We skip null blocks here.
+            if blk.is_null or (
+                block_mask is not None and not block_mask[idx - num_cached_blocks]
             ):
                 if event_ranges is not None and start < idx:
                     event_ranges.append(range(start, idx))

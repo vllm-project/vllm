@@ -540,6 +540,9 @@ class KVCacheManager:
             # Per-group lookups do not detect an uncached shared prefix (boundary 0).
             return blocks, num_local, 0, min(per_group_hits) < num_local
 
+        params = request.kv_transfer_params
+        if params and params.get("do_remote_prefill"):
+            request.has_remote_recurrent_state = True
         diverged = False
         for group in coordinator.attention_groups:
             hit = per_group_hits[group.group_ids[0]]

@@ -18,7 +18,6 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.prefix_cache_lookup import (
     extend_full_context_hit,
-    find_cached_suffix,
     find_shared_prefix,
     lookup_limited_context,
 )
@@ -31,7 +30,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     create_single_type_manager,
 )
 from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
-from vllm.v1.core.snapshot_cache import SnapshotCache, SnapshotNode
+from vllm.v1.core.snapshot_cache import SnapshotCache
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     get_reusable_prefix_length,
@@ -178,6 +177,11 @@ class KVCacheCoordinator(ABC):
         managers = self.single_type_managers
         self.group_block_sizes = tuple(m.block_size for m in managers)
 
+        # Include DCP scaling.
+        lookups = [
+            g._replace(block_size=self.group_block_sizes[g.group_ids[0]])
+            for g in lookups
+        ]
         full = [g for g in lookups if g.manager_cls.requires_full_context]
         limited = [g for g in lookups if not g.manager_cls.requires_full_context]
         if index_snapshots:
@@ -194,14 +198,9 @@ class KVCacheCoordinator(ABC):
         self.snapshot_cache: SnapshotCache | None = None
         if index_snapshots:
             assert isinstance(self.block_pool, SnapshotBlockPool)
-            # Block lookup applies DCP scaling in the managers.
-            if dcp_world_size > 1:
-                full = [
-                    g._replace(block_size=self.group_block_sizes[g.group_ids[0]])
-                    for g in full
-                ]
             self.snapshot_cache = SnapshotCache(
                 hash_block_size,
+                scheduler_block_size,
                 limited + full,
                 [weakref.proxy(m.block_pool) for m in managers],
             )
@@ -263,6 +262,8 @@ class KVCacheCoordinator(ABC):
         )
         if self.enable_partial_hash_hits:
             self._cache_hit_alignment_tokens = hash_block_size
+            if self.snapshot_cache is not None:
+                self.snapshot_cache.hit_granularity = hash_block_size
             for manager in managers:
                 manager.cache_hit_alignment_tokens = hash_block_size
 
@@ -388,8 +389,7 @@ class KVCacheCoordinator(ABC):
             assert all(len(blocks) == 0 for blocks in new_computed_blocks)
             return
 
-        if self.snapshot_cache is not None:
-            self._snapshot_cursor[request_id] = num_local_computed_tokens
+        self._snapshot_cursor[request_id] = num_local_computed_tokens
 
         # Two-phase allocation (issue #33775): first touch every group's local
         # cache-hit blocks, then allocate external blocks for every group. This
@@ -490,142 +490,64 @@ class KVCacheCoordinator(ABC):
         """
         if not self.block_pool.enable_caching:
             return
-        boundaries = self.get_replay_boundaries(request)
-        num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
-        previous = self._snapshot_cursor.get(request.request_id)
+        tokens = self.get_num_cacheable_tokens(num_computed_tokens)
+        previous = self._snapshot_cursor.get(request.request_id, 0)
+        # Recheck optimistic prompt hits on completion in case a duplicate
+        # was invalidated between scheduling and execution.
+        start = previous if scheduled_from is None else scheduled_from
+        boundaries = self._get_retained_boundaries(request, start, tokens)
         # A resumed request may need to publish its own partial prompt hashes.
-        if previous != num_cacheable_tokens or request.status != RequestStatus.RUNNING:
+        if tokens != previous or request.status != RequestStatus.RUNNING:
             for manager in self.single_type_managers:
                 manager.cache_blocks(
                     request,
-                    num_cacheable_tokens,
+                    tokens,
                     retention_interval=self.retention_interval,
                     replay_boundaries=boundaries,
                 )
 
-        cache = self.snapshot_cache
-        if cache is None:
-            return
-
-        hit_granularity = self._cache_hit_alignment_tokens
-        hash_size = self.hash_block_size
-        end = min(num_cacheable_tokens, len(request.block_hashes) * hash_size)
-        interval = self.retention_interval
+        end = min(tokens, len(request.block_hashes) * self.hash_block_size)
         if scheduled_from is not None:
-            # Recheck optimistic prompt hits on completion in case a duplicate
-            # was invalidated between scheduling and execution.
-            start = scheduled_from
             end = min(end, request.num_prompt_tokens)
         else:
-            start = previous or 0
             self._snapshot_cursor[request.request_id] = end
-            if interval is not None:
+            if self.snapshot_cache is not None and self.retention_interval is not None:
                 # Refresh the shared prefix or the resend boundary while in use.
+                hit_granularity = self._cache_hit_alignment_tokens
                 pos = round_down(request.shared_prefix_boundary, hit_granularity)
                 pos = pos or round_down(boundaries[0], hit_granularity)
                 if 0 < pos <= end:
-                    cache.touch(request.block_hashes[pos // hash_size - 1])
-
-        first = round_down(start, hit_granularity) + hit_granularity
-        if first > end:
-            return
-
-        if interval is None:
-            self.cache_snapshots(request, start, end)
-            return
-
-        # The sparse mask retains replay positions and optional periodic windows.
-        if first <= request.num_prompt_tokens or interval:
-            positions = {round_down(n, hit_granularity) for n in boundaries}
-            if self.enable_partial_hash_hits:
-                # A prefill chunk can leave a full block before a partial snapshot.
-                positions.update(
-                    round_down(n, self.scheduler_block_size) for n in boundaries
-                )
-            if interval:
-                periodic_start = round_down(start, interval) + interval
-                positions.update(range(periodic_start, end + 1, interval))
-            for pos in sorted(positions):
-                if start < pos <= end:
-                    self._cache_snapshot(request, pos)
-
-        if interval == 0 and end > request.num_prompt_tokens:
-            size = self.scheduler_block_size
-            first_decode = (
-                round_down(max(start, request.num_prompt_tokens), size) + size
-            )
-            for pos in range(first_decode, end + 1, size):
-                self._cache_window(request, pos)
+                    self.snapshot_cache.touch(
+                        request.block_hashes[pos // self.hash_block_size - 1]
+                    )
+        self.cache_snapshots(request, start, end)
 
     def cache_snapshots(self, request: Request, start: int, end: int) -> None:
-        """Index complete boundaries, including delayed host write-backs."""
-        if self.snapshot_cache is not None:
-            hit_granularity = self._cache_hit_alignment_tokens
-            first = round_down(start, hit_granularity) + hit_granularity
-            for pos in range(first, end + 1, hit_granularity):
-                self._cache_snapshot(request, pos)
-
-    def _cache_window(self, request: Request, pos: int) -> None:
-        # The last window may include blocks skipped by sparse retention.
-        for group in self.attention_groups:
-            if group.manager_cls.requires_full_context:
-                continue
-            first, end = group.get_required_context_block_range(pos, pos)
-            for gid in group.group_ids:
-                manager = self.single_type_managers[gid]
-                if manager.can_cache_block(request.request_id, end - 1):
-                    manager.block_pool.cache_full_blocks(
-                        request,
-                        manager.req_to_blocks[request.request_id],
-                        first,
-                        end,
-                        group.block_size,
-                        gid,
-                        materialized=True,
-                    )
-        if self.snapshot_cache is not None:
-            self._cache_snapshot(request, pos)
-
-    def _cache_snapshot(self, request: Request, pos: int) -> None:
-        """Index the prefix unless it is already saved."""
+        """Index the retained prefixes that end after `start`, up to `end`."""
         cache = self.snapshot_cache
-        assert cache is not None
-        hit_granularity = self._cache_hit_alignment_tokens
-        hashes = request.block_hashes
-        key = hashes[pos // self.hash_block_size - 1]
-        if key in cache.nodes:
+        if cache is None or round_down(end, cache.hit_granularity) <= start:
             return
-        parent = cache.find_snapshot(hashes, pos - hit_granularity, hit_granularity)
-        if node := self._build_snapshot(hashes, pos, parent):
-            cache.insert(node, request.num_prompt_tokens)
+        boundaries = self._get_retained_boundaries(request, start, end)
+        # A prefill chunk can leave a full block before a partial snapshot.
+        sizes = (cache.hit_granularity, self.scheduler_block_size)
+        for pos in sorted({round_down(n, size) for n in boundaries for size in sizes}):
+            if start < pos <= end:
+                cache.insert(request, pos)
 
-    def _build_snapshot(
-        self, hashes: list[BlockHash], pos: int, parent: SnapshotNode
-    ) -> SnapshotNode | None:
-        managers = self.single_type_managers
-        cache = self.snapshot_cache
-        assert cache is not None
-        first_block = [0] * len(managers)
-        blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in managers]
-        for group in (*cache.fixed_context_groups, *cache.optional_context_groups):
-            first, end = group.get_required_context_block_range(pos, pos)
-            # Only complete blocks can be inherited from the parent.
-            start = max(first, parent.num_tokens // group.block_size)
-            pool = managers[group.group_ids[0]].block_pool
-            cached = find_cached_suffix(group, pool, hashes, start, pos)
-            if len(cached) < end - start:
-                if not group.manager_cls.can_refill_context:
-                    return None
-                # Start the window after the gap.
-                first = end - len(cached)
-            for i, gid in enumerate(group.group_ids):
-                first_block[gid] = max(first, parent.first_block[gid])
-                blocks_by_group[gid] = [blocks[i] for blocks in cached]
-        # Chunked local attention needs no blocks at a chunk boundary.
-        if not any(blocks_by_group):
-            return None
-        key = hashes[pos // self.hash_block_size - 1]
-        return SnapshotNode(key, parent, pos, first_block, blocks_by_group, hashes)
+    def _get_retained_boundaries(
+        self, request: Request, start: int, end: int
+    ) -> tuple[int, ...]:
+        """Positions to resume from, through the first periodic one past `end`."""
+        boundaries = self.get_replay_boundaries(request)
+        if self.block_pool.use_block_based_apc:
+            return boundaries
+        if self.retention_interval == 0:
+            # Keep each window completed during decode.
+            step = self.scheduler_block_size
+            start = max(start, request.num_prompt_tokens)
+        else:
+            step = self.retention_interval or self._cache_hit_alignment_tokens
+        return (*boundaries, *range(round_down(start, step), end + step, step))
 
     def emit_cached_block_events(
         self,
@@ -681,37 +603,6 @@ class KVCacheCoordinator(ABC):
                 manager.reset_prefix_cache()
         return True
 
-    def _cache_prefix_on_free(self, request: Request) -> None:
-        self._snapshot_cursor.pop(request.request_id, None)
-        if not self.block_pool.enable_caching:
-            return
-        cache = self.snapshot_cache
-        if self.retention_interval is None and (cache is None or not cache.nodes):
-            return
-
-        processed = min(
-            request.num_computed_tokens - request.num_in_flight_tokens,
-            len(request.block_hashes) * self.hash_block_size,
-        )
-        if self.retention_interval is not None:
-            # Save the last complete window before releasing its blocks.
-            boundary = round_down(processed, self.scheduler_block_size)
-            if boundary > request.num_prompt_tokens:
-                self._cache_window(request, boundary)
-
-        # Only count completed requests that extended the shared prefix.
-        if cache is not None and request.status in (
-            RequestStatus.FINISHED_STOPPED,
-            RequestStatus.FINISHED_LENGTH_CAPPED,
-            RequestStatus.FINISHED_REPETITION,
-        ):
-            prompt = min(request.num_prompt_tokens, processed)
-            pos = round_down(prompt, self._cache_hit_alignment_tokens)
-            if pos > request.shared_prefix_boundary:
-                cache.finish_request(
-                    request.block_hashes[pos // self.hash_block_size - 1]
-                )
-
     def evict_uncomputed_blocks(
         self, request_id: str, num_computed_tokens: int
     ) -> None:
@@ -748,8 +639,34 @@ class KVCacheCoordinator(ABC):
 
         Pass the result to `block_pool.free_blocks` in the returned order.
         """
-        if not self.block_pool.use_block_based_apc:
-            self._cache_prefix_on_free(request)
+        self._snapshot_cursor.pop(request.request_id, None)
+        if self.snapshot_cache is not None:
+            processed = min(
+                request.num_computed_tokens - request.num_in_flight_tokens,
+                len(request.block_hashes) * self.hash_block_size,
+            )
+            if (
+                self.retention_interval is not None
+                and request.has_remote_recurrent_state
+                and request.is_finished()
+            ):
+                # Expect the next turn to receive its recurrent state too.
+                pos = round_down(processed, self.scheduler_block_size)
+                if pos:
+                    self.snapshot_cache.insert(request, pos, kv_only=True)
+
+            # Only count completed requests that extended the shared prefix.
+            prompt = min(request.num_prompt_tokens, processed)
+            pos = round_down(prompt, self._cache_hit_alignment_tokens)
+            if pos > request.shared_prefix_boundary and request.status in (
+                RequestStatus.FINISHED_STOPPED,
+                RequestStatus.FINISHED_LENGTH_CAPPED,
+                RequestStatus.FINISHED_REPETITION,
+            ):
+                self.snapshot_cache.finish_request(
+                    request.block_hashes[pos // self.hash_block_size - 1]
+                )
+
         tables = []
         for manager in self.single_type_managers:
             if self.block_pool.use_block_based_apc:
@@ -842,21 +759,47 @@ class KVCacheCoordinator(ABC):
                     num_request_tokens,
                     blocks,
                 )
-        node = cache.find_snapshot(block_hashes, limit, hit_granularity)
-        indexed = node.num_tokens
+        node = cache.find_snapshot(block_hashes, limit)
+        hit = cache.get_snapshot_blocks(node, blocks, self.block_pool.null_block)
 
-        shared = indexed
-        if self._detect_shared_prefix and indexed < end:
+        shared = hit
+        if self._detect_shared_prefix and hit < end:
             full = self.attention_groups[0]
             shared = find_shared_prefix(
-                full, self.block_pool, block_hashes, indexed, end, hit_granularity
+                full, self.block_pool, block_hashes, hit, end, hit_granularity
             )
             # A sibling can resume inside a retained window without a new index entry.
             boundary = min(shared, limit)
-            if boundary > indexed and self.retention_interval is not None:
-                node = self._build_snapshot(block_hashes, boundary, node) or node
+            if boundary > hit and self.retention_interval is not None:
+                extended = [group.copy() for group in blocks]
+                for group in self.attention_groups:
+                    pool = self.single_type_managers[group.group_ids[0]].block_pool
+                    if group.manager_cls.requires_full_context:
+                        end = extend_full_context_hit(
+                            group,
+                            pool,
+                            block_hashes,
+                            hit,
+                            boundary,
+                            hit_granularity,
+                            extended,
+                        )
+                    else:
+                        end = lookup_limited_context(
+                            group,
+                            pool,
+                            block_hashes,
+                            0 if group.manager_cls.can_refill_context else hit,
+                            boundary,
+                            hit_granularity,
+                            num_request_tokens,
+                            extended,
+                        )
+                    if end < boundary:
+                        break
+                else:
+                    blocks, hit = extended, boundary
 
-        hit = cache.get_snapshot_blocks(node, blocks, self.block_pool.null_block)
         for _, size, gids in cache.optional_context_groups:
             for gid in gids:
                 del blocks[gid][hit // size :]
@@ -1056,9 +999,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                     block_size=block_size,
                     manager_config=manager_config,
                     alignment_tokens=self._cache_hit_alignment_tokens,
-                    dcp_world_size=self.single_type_managers[
-                        first_group_id
-                    ].dcp_world_size,
                     num_request_tokens=num_request_tokens,
                 )
                 curr_hit_length = _new_hit_length
@@ -1129,10 +1069,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         """
         if num_request_tokens is None:
             num_request_tokens = max_cache_hit_length + 1
-        if self.snapshot_cache is not None:
-            return self._find_snapshot_hits_per_group(
-                block_hashes, max_cache_hit_length, num_request_tokens
-            )
         num_groups = len(self.kv_cache_config.kv_cache_groups)
         hit_blocks: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
         hit_lengths: list[int] = [0] * num_groups
@@ -1148,7 +1084,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 block_size=block_size,
                 manager_config=manager_config,
                 alignment_tokens=self._cache_hit_alignment_tokens,
-                dcp_world_size=manager.dcp_world_size,
                 num_request_tokens=num_request_tokens,
             )
             for gid, blks in zip(group_ids, blocks):
@@ -1156,57 +1091,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 hit_lengths[gid] = group_hit
 
         return tuple(hit_blocks), tuple(hit_lengths)
-
-    def _find_snapshot_hits_per_group(
-        self,
-        block_hashes: list[BlockHash],
-        max_cache_hit_length: int,
-        num_request_tokens: int,
-    ) -> tuple[tuple[list[KVCacheBlock], ...], tuple[int, ...]]:
-        """Find how much of each group a connector can skip transferring.
-
-        All groups can reuse the matching snapshot. Beyond it, keep each
-        group's longest hit so the connector can supply missing state.
-        The longest of these hits may be unsafe to resume from locally.
-
-        Returns:
-            Blocks and hit lengths in tokens, both indexed by KV cache group
-            ID. Groups that opt out of prefix caching have no blocks and a
-            hit length of zero.
-
-        """
-        cache = self.snapshot_cache
-        assert cache is not None
-        hit_granularity = self._cache_hit_alignment_tokens
-        end = round_down(
-            min(max_cache_hit_length, len(block_hashes) * self.hash_block_size),
-            hit_granularity,
-        )
-        managers = self.single_type_managers
-        blocks: list[list[KVCacheBlock]] = [[] for _ in managers]
-        node = cache.find_snapshot(block_hashes, end, hit_granularity)
-        start = cache.get_snapshot_blocks(node, blocks, self.block_pool.null_block)
-        hit_lengths = [0] * len(managers)
-        for group in self.attention_groups:
-            pool = managers[group.group_ids[0]].block_pool
-            if group.manager_cls.requires_full_context:
-                hit = extend_full_context_hit(
-                    group, pool, block_hashes, start, end, hit_granularity, blocks
-                )
-            else:
-                hit = lookup_limited_context(
-                    group,
-                    pool,
-                    block_hashes,
-                    0 if group.manager_cls.can_refill_context else start,
-                    end,
-                    hit_granularity,
-                    num_request_tokens,
-                    blocks,
-                )
-            for gid in group.group_ids:
-                hit_lengths[gid] = hit
-        return tuple(blocks), tuple(hit_lengths)
 
 
 def get_kv_cache_coordinator(

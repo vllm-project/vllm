@@ -592,10 +592,6 @@ class SingleTypeKVCacheManager(ABC):
         self._pending_cow_copies = []
         return pending_copies
 
-    def can_cache_block(self, request_id: str, index: int) -> bool:
-        """Allow skipped, computed blocks but exclude pending connector loads."""
-        return index < self.num_cached_block.get(request_id, 0)
-
     def estimate_cached_tokens(self, request_id: str) -> int:
         """Estimate the longest hashed token prefix for `request_id`."""
         for block in reversed(self.req_to_blocks.get(request_id, ())):
@@ -2338,7 +2334,7 @@ class MambaManager(SingleTypeKVCacheManager):
         any cross-request shared-prefix junction, Marconi-style APC); their
         boundary state is always kept so sparse retention does not defeat reuse.
         The block cache handles decode states in `cache_blocks_on_free`.
-        Snapshots cache each completed decode window directly.
+        Snapshots also pass the boundary of each decode window.
         """
         if retention_interval not in (0, None):
             raise ValueError(
@@ -2860,35 +2856,12 @@ class MambaManager(SingleTypeKVCacheManager):
                     # carry no hash.
                     if block.is_null or block.block_hash is None:
                         continue
-                    self._record_cached_boundary(request.request_id, block)
-
-    def can_cache_block(self, request_id: str, index: int) -> bool:
-        # A resumed prefill can skip the block end and leave its input state here.
-        return super().can_cache_block(request_id, index) and (
-            index not in self._mid_block_states.get(request_id, ())
-        )
-
-    def _acquire_retained_state(self, request: Request) -> None:
-        # Decode may have released the last complete snapshot from the table.
-        boundary = round_down(
-            request.num_computed_tokens - request.num_in_flight_tokens,
-            self.scheduler_block_size,
-        )
-        hashed = len(request.block_hashes) * self.block_pool.hash_block_size
-        if not request.num_prompt_tokens < boundary <= hashed:
-            return
-
-        blocks = self.req_to_blocks.get(request.request_id, [])
-        idx = boundary // self.block_size - 1
-        if idx >= len(blocks) or not blocks[idx].is_null:
-            return
-
-        key = request.block_hashes[boundary // self.block_pool.hash_block_size - 1]
-        cached = self.block_pool.get_cached_block(key, [self.kv_cache_group_id])
-        if cached and not self.has_unmaterialized_hit(cached, boundary):
-            # Keep the state alive through delayed transfers until request cleanup.
-            self.block_pool.touch(cached)
-            blocks[idx] = cached[0]
+                    # Sparse retention hands off only prompt states.
+                    if (
+                        retention_interval is None
+                        or (idx + 1) * self.block_size <= request.num_prompt_tokens
+                    ):
+                        self._record_cached_boundary(request.request_id, block)
 
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
@@ -2909,8 +2882,28 @@ class MambaManager(SingleTypeKVCacheManager):
     def cache_retained_blocks(self, request: Request) -> None:
         """Make the latest complete decode state available for transfer."""
         if not self.block_pool.use_block_based_apc:
-            if self.prefix_caching and self.retention_interval == 0:
-                self._acquire_retained_state(request)
+            boundary = round_down(
+                request.num_computed_tokens - request.num_in_flight_tokens,
+                self.scheduler_block_size,
+            )
+            hashed = len(request.block_hashes) * self.block_pool.hash_block_size
+            if (
+                not self.prefix_caching
+                or self.retention_interval != 0
+                or not request.num_prompt_tokens < boundary <= hashed
+            ):
+                return
+            blocks = self.req_to_blocks.get(request.request_id, [])
+            idx = boundary // self.block_size - 1
+            if idx >= len(blocks) or not blocks[idx].is_null:
+                return
+            # Decode may have released the last complete state from the table.
+            key = request.block_hashes[boundary // self.block_pool.hash_block_size - 1]
+            cached = self.block_pool.get_cached_block(key, [self.kv_cache_group_id])
+            if cached and not self.has_unmaterialized_hit(cached, boundary):
+                # Keep the state alive through delayed transfers until cleanup.
+                self.block_pool.touch(cached)
+                blocks[idx] = cached[0]
             return
         if self.keep_decode_resume_state:
             blocks = self.req_to_blocks.get(request.request_id, [])
