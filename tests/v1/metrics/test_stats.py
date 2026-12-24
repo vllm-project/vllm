@@ -365,6 +365,31 @@ def test_prefill_kv_computed_edge_cases():
     assert finished_req2.request_id == "test-req-004"
 
 
+def test_finished_request_reports_max_itl():
+    """max_itl is the longest gap anywhere in decode, not the first or last one."""
+    iteration_stats = IterationStats()
+    req_stats = RequestStateStats(arrival_time=0.0)
+    for step, timestamp in enumerate([10.0, 10.25, 11.0, 11.25]):
+        iteration_stats.update_from_output(
+            EngineCoreOutput(request_id="r", new_token_ids=[1]),
+            engine_core_timestamp=timestamp,
+            is_prefilling=step == 0,
+            req_stats=req_stats,
+            lora_states=LoRARequestStates(),
+            lora_name=None,
+        )
+    iteration_stats.update_from_finished_request(
+        finish_reason=FinishReason.STOP,
+        request_id="r",
+        num_prompt_tokens=8,
+        max_tokens_param=4,
+        req_stats=req_stats,
+    )
+
+    (finished,) = iteration_stats.finished_requests
+    assert finished.max_itl == 0.75
+
+
 def test_prompt_token_stats_all_computed():
     """Test all tokens computed locally, no caching."""
     stats = PromptTokenStats()
