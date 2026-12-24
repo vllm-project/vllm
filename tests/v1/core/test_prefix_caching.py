@@ -3178,6 +3178,7 @@ def _make_hybrid_kv_cache_config(
             - "sliding_window": sliding window with window=2*block_size
             - "sliding_window_large": sliding window with window=4*block_size
             - "dflash": draft window with two speculative tokens
+            - "dflash_large": the same with window=4*block_size
             - "mamba": MambaSpec in prefix-caching ("align") mode
 
     """
@@ -3204,6 +3205,14 @@ def _make_hybrid_kv_cache_config(
         ),
         "dflash": lambda: _dflash_layer(
             sliding_window=2 * block_size,
+            num_speculative_tokens=2,
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+        ),
+        "dflash_large": lambda: _dflash_layer(
+            sliding_window=4 * block_size,
             num_speculative_tokens=2,
             block_size=block_size,
             num_kv_heads=1,
@@ -8918,6 +8927,30 @@ def test_invalidate_shared_prefix(group_id, child_hit):
 
     # All non-null blocks remain reclaimable.
     pool = manager.block_pool
+    pool.free_blocks(pool.get_new_blocks(pool.num_gpu_blocks - 1))
+
+
+def test_insert_snapshot_after_losing_draft_block():
+    """A child stops inheriting a draft block that its evicted parent lost."""
+    manager = _make_hybrid_manager(
+        ["full", "mamba", "dflash_large"], retention_interval=0
+    )
+    pool = manager.block_pool
+    parent = make_request("parent", list(range(32)), 16, sha256)
+    child = make_request("child", list(range(64)), 16, sha256)
+    _run_finished_request(manager, parent, [32])
+    assert _run_finished_request(manager, child, [64]) == 32
+
+    blocks, hit, _ = manager.get_computed_blocks(child)
+    assert hit == 32
+    _, [*_, state], [*_, draft] = blocks.blocks
+    manager.evict_blocks({state.block_id, draft.block_id})
+
+    # Recompute the shared prefix with a snapshot between the two.
+    middle = make_request("middle", list(range(48)), 16, sha256)
+    assert _run_finished_request(manager, middle, [48]) == 0
+    probe = make_request("probe", list(range(65)), 16, sha256)
+    assert manager.get_computed_blocks(probe)[1] == 64
     pool.free_blocks(pool.get_new_blocks(pool.num_gpu_blocks - 1))
 
 

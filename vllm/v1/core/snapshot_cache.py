@@ -310,6 +310,8 @@ class SnapshotCache:
         # A -> X -> B becomes A -> B.
         for child in tuple(node.children):
             self._reparent(child, parent)
+            # Invalidation can drop blocks from the start of a draft window.
+            child.first_block = list(map(max, child.first_block, node.first_block))
             self._take_inherited_blocks(node, child)
         for pool, blocks in zip(self.block_pools, node.blocks):
             pool.release_cache_blocks(blocks)
