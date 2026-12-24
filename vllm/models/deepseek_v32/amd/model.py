@@ -95,10 +95,16 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
             )
             moe_cfg = self.mlp.experts.moe_config
             pc = moe_cfg.moe_parallel_config
-            # Validated on MoRI only. DeepEP, pplx and the other combines
-            # keep the previous always-skip behavior.
-            if pc.use_mori_epv1_kernels or pc.use_mori_epv2_kernels:
-                # Combine is already all-reduced; the next fused norm sums TP.
+            # Validated on MoRI only. Without sequence parallelism, DeepEP, pplx
+            # and the other combines keep the previous always-skip behavior.
+            if (
+                pc.is_sequence_parallel
+                or pc.use_mori_epv1_kernels
+                or pc.use_mori_epv2_kernels
+            ):
+                # Every TP rank already holds the full output, from the all-gather
+                # after a sequence-parallel MoE or from an all-reduced combine; the
+                # next fused norm sums TP.
                 self.zero_mlp_output = get_tensor_model_parallel_rank() > 0
             else:
                 moe_cfg.skip_final_all_reduce = True
