@@ -263,16 +263,18 @@ def _warmup_expert_gemms(
     output = torch.zeros(output_shape, device=device, dtype=act_dtype)
 
     for num_tokens in m_values:
-        # Quantize exactly like the prepare step would, so the activation
-        # dtype and scale layout reaching the kernel match serving.
-        a1q, a1q_scale = moe_kernel_quantize_input(
-            hidden_states[:num_tokens],
-            quant_config.a1_scale,
-            quant_config.quant_dtype,
-            quant_config.per_act_token_quant,
-            quant_config.block_shape,
-            quantization_emulation=experts.quantization_emulation,
-        )
+        # Match prepare(): some experts (e.g. NVFP4 emulation) quantize in apply().
+        if experts.expects_unquantized_inputs:
+            a1q, a1q_scale = hidden_states[:num_tokens], None
+        else:
+            a1q, a1q_scale = moe_kernel_quantize_input(
+                hidden_states[:num_tokens],
+                quant_config.a1_scale,
+                quant_config.quant_dtype,
+                quant_config.per_act_token_quant,
+                quant_config.block_shape,
+                quantization_emulation=experts.quantization_emulation,
+            )
         experts.apply(
             output=output[:num_tokens],
             hidden_states=a1q,
