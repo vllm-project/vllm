@@ -39,6 +39,7 @@ def case_to_test(pp_size: int, tp_size: int) -> ArgsTest:
         pipeline_parallel_size=pp_size,
         target_tensor_parallel_size=tp_size,
         max_num_seqs=8,  # force multiple PP batches
+        enforce_eager=True,
         gpu_memory_utilization=0.8,
         engine_kwargs={
             # The handoff race only exists with deferred (async) sampling.

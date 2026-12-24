@@ -43,7 +43,7 @@ EXTRA_ENGINE_KWARGS: dict = (
 # FIXME(zhuohan): The test can not pass if we:
 #   1. Increase max_tokens to 256.
 #   2. Increase beam_width to 8.
-#   3. Use the model "vllm-project/llama-7b".
+#   3. Use the model "vllm/llama-7b".
 MAX_TOKENS = [64]
 BEAM_WIDTHS = [4]
 MM_BEAM_WIDTHS = [2]
@@ -87,6 +87,43 @@ def test_beam_search_stops_at_context_limit_per_prompt(vllm_runner, model: str) 
                         for token_id, logprobs in zip(generated_ids, beam.logprobs)
                     )
                 )
+
+
+def test_beam_search_copies_only_retained_histories(monkeypatch):
+    class CountingTokens(list):
+        copies = 0
+
+        def __add__(self, other):
+            CountingTokens.copies += 1
+            return CountingTokens(super().__add__(other))
+
+    logprobs = {token: Logprob(-0.25) for token in (11, 12, 13, 14)}
+
+    def run_requests(prompts, **kwargs):
+        return [
+            SimpleNamespace(
+                outputs=[SimpleNamespace(logprobs=[logprobs], finish_reason="length")]
+            )
+            for _ in prompts
+        ]
+
+    llm = LLM.__new__(LLM)
+    llm.llm_engine = Mock()
+    llm.llm_engine.input_processor.generation_config_fields = {}
+    llm.model_config = Mock(max_model_len=32)
+    llm.renderer = Mock()
+    llm.renderer.get_tokenizer.return_value = SimpleNamespace(
+        eos_token_id=0, decode=lambda tokens, **kwargs: str(tokens)
+    )
+    monkeypatch.setattr(llm, "_preprocess_cmpl", lambda prompts: prompts)
+    monkeypatch.setattr(llm, "_render_and_run_requests", run_requests)
+    prompt = TokensInput(type="token", prompt_token_ids=CountingTokens([1]))
+    (output,) = llm.beam_search([prompt], BeamSearchParams(beam_width=2, max_tokens=2))
+
+    # Tied scores keep insertion order across parents. Only the two winners
+    # of each step need a copy of their token histories.
+    assert [beam.tokens for beam in output.sequences] == [[1, 11, 11], [1, 11, 12]]
+    assert CountingTokens.copies == 4
 
 
 @pytest.mark.parametrize(("abort_after", "prompt_token"), [(0, 1), (1, 1), (0, 0)])
@@ -303,7 +340,9 @@ def test_beam_search_passes_multimodal_data(
             audios=audios,
         )
 
-    with vllm_runner(model, dtype=dtype, **EXTRA_ENGINE_KWARGS) as vllm_model:
+    with vllm_runner(
+        model, dtype=dtype, max_model_len=2048, **EXTRA_ENGINE_KWARGS
+    ) as vllm_model:
         vllm_outputs = vllm_model.generate_beam_search(
             prompts,
             beam_width=beam_width,
@@ -402,3 +441,40 @@ def test_beam_search_structured_output(
             print(f"Generated JSON: {generated!r}")
             parsed = json.loads(generated)
             jsonschema.validate(instance=parsed, schema=json_schema)
+
+
+@pytest.mark.parametrize("later_wins", [False, True])
+def test_beam_search_bounds_finished_histories(monkeypatch, later_wins):
+    llm = LLM.__new__(LLM)
+    llm.llm_engine = Mock()
+    llm.model_config = Mock(max_model_len=32)
+    llm.llm_engine.input_processor.generation_config_fields = {"eos_token_id": [1, 2]}
+    llm.renderer = Mock(get_tokenizer=Mock(return_value=Mock(eos_token_id=1)))
+    monkeypatch.setattr(llm, "_preprocess_cmpl", lambda prompts: prompts)
+
+    def render(prompts, **kwargs):
+        outputs = []
+        for prompt in prompts:
+            depth = len(prompt["prompt_token_ids"])
+            eos_score = -0.25 if later_wins and depth == 2 else -1.0
+            scores = {t: Logprob(eos_score) for t in (1, 2)}
+            scores.update({t: Logprob(-1.0) for t in (9, 10)})
+            completion = SimpleNamespace(logprobs=[scores], finish_reason="length")
+            outputs.append(SimpleNamespace(outputs=[completion]))
+        return outputs
+
+    monkeypatch.setattr(llm, "_render_and_run_requests", render)
+    production_step = llm._beam_search_step
+
+    def checked_step(**kwargs):
+        assert all(len(i.completed) <= 2 for i in kwargs["instances_batch"])
+        return production_step(**kwargs)
+
+    monkeypatch.setattr(llm, "_beam_search_step", checked_step)
+    prompts: list[TokensInput] = [
+        {"type": "token", "prompt_token_ids": [token]} for token in (3, 4)
+    ]
+    results = llm.beam_search(prompts, BeamSearchParams(beam_width=2, max_tokens=5))
+    for prompt, result in zip(prompts, results):
+        winner = prompt["prompt_token_ids"] + ([9] if later_wins else [])
+        assert [b.tokens for b in result.sequences] == [winner + [1], winner + [2]]

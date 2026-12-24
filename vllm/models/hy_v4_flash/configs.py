@@ -6,7 +6,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 from huggingface_hub.dataclasses import strict
-from transformers.configuration_utils import ALLOWED_LAYER_TYPES, PreTrainedConfig
+from transformers.configuration_utils import PreTrainedConfig
 
 from vllm.transformers_utils.configs.hy_v4 import (
     HYV4Config,
@@ -17,11 +17,7 @@ from vllm.transformers_utils.configs.hy_v4 import (
 if TYPE_CHECKING:
     from vllm.config import ParallelConfig
 
-SPARSE_ATTENTION = (
-    "indexed_attention"
-    if "indexed_attention" in ALLOWED_LAYER_TYPES
-    else "deepseek_sparse_attention"
-)
+SPARSE_ATTENTION = "indexed_attention"
 SLIDING_ATTENTION = "sliding_attention"
 _SPARSE_ALIASES = {
     "sparse",
@@ -257,14 +253,20 @@ class HYV4FlashConfig(HYV4Config):
 
     def verify_parallel_config(self, parallel: "ParallelConfig") -> None:
         for name in (
-            "pipeline_parallel_size",
             "prefill_context_parallel_size",
             "decode_context_parallel_size",
         ):
             if getattr(parallel, name) != 1:
                 raise ValueError(f"HYV4 Flash requires {name}=1")
-        if parallel.enable_eplb or parallel.enable_dbo:
-            raise ValueError("HYV4 Flash does not support EPLB or dual batch overlap")
+        if parallel.enable_dbo:
+            raise ValueError("HYV4 Flash does not support dual batch overlap")
+        if parallel.enable_eplb and (
+            parallel.enable_elastic_ep
+            or parallel.eplb_config.initial_placement is not None
+        ):
+            raise ValueError(
+                "HYV4 Flash EPLB requires fixed ranks and default expert placement"
+            )
         tp, dp = parallel.tensor_parallel_size, parallel.data_parallel_size
         for name in ("num_attention_heads", "swa_num_attention_heads"):
             if getattr(self, name) % tp:

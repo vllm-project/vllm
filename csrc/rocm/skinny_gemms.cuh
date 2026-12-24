@@ -7,22 +7,25 @@
 
 #pragma once
 
-// <torch/all.h> is not needed here: it also pulls in autograd, nn and jit,
-// which is several seconds of frontend for every skinny GEMM translation unit.
-#include <torch/types.h>            // torch::Tensor, torch::empty, AT_DISPATCH
-#include <ATen/cuda/CUDAContext.h>  // at::cuda::getCurrentCUDAStream
-#include <c10/cuda/CUDAGuard.h>     // at::cuda::OptionalCUDAGuard
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/headeronly/util/Exception.h>
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <utility>
 
 #include "core/cuda_compat.h"
 #include "core/utils.hpp"
+#include "../dispatch_utils.h"
+#include "torch_utils.h"
 
 // TODO(rasmith): The kernels in this file are susceptible to integer overflow
 // issues, do not take strides, and are unable to handle PyTorch tensors that
@@ -76,7 +79,7 @@
 // instead of one per translation unit, which is what the callers want.
 inline int get_lds_size() {
   static const int result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    const auto* dprops = get_device_prop();
     const std::string device_arch = dprops->gcnArchName;
     return device_arch.find("gfx95") == std::string::npos ? 64 * 1024
                                                           : 160 * 1024;
@@ -86,7 +89,7 @@ inline int get_lds_size() {
 
 inline bool on_gfx1x() {
   static const bool result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    const auto* dprops = get_device_prop();
     const std::string device_arch = dprops->gcnArchName;
     return device_arch.find("gfx11") != std::string::npos ||
            device_arch.find("gfx12") != std::string::npos;
@@ -96,7 +99,7 @@ inline bool on_gfx1x() {
 
 inline bool on_gfx12() {
   static const bool result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    const auto* dprops = get_device_prop();
     const std::string device_arch = dprops->gcnArchName;
     return device_arch.find("gfx12") != std::string::npos;
   }();
@@ -105,7 +108,7 @@ inline bool on_gfx12() {
 
 inline bool on_gfx117x() {
   static const bool result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    const auto* dprops = get_device_prop();
     const std::string device_arch = dprops->gcnArchName;
     return device_arch.find("gfx1170") != std::string::npos ||
            device_arch.find("gfx1171") != std::string::npos;
@@ -115,7 +118,7 @@ inline bool on_gfx117x() {
 
 inline bool on_gfx120x() {
   static const bool result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    const auto* dprops = get_device_prop();
     const std::string device_arch = dprops->gcnArchName;
     return device_arch.find("gfx1200") != std::string::npos ||
            device_arch.find("gfx1201") != std::string::npos;
@@ -125,7 +128,7 @@ inline bool on_gfx120x() {
 
 inline bool on_gfx1151() {
   static const bool result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    const auto* dprops = get_device_prop();
     const std::string device_arch = dprops->gcnArchName;
     return device_arch.find("gfx1151") != std::string::npos;
   }();
@@ -135,11 +138,20 @@ inline bool on_gfx1151() {
 // gfx1150, gfx1152 and gfx1153: 1024 VGPRs a lane and a 128-bit memory bus.
 inline bool on_gfx1150_class() {
   static const bool result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    const auto* dprops = get_device_prop();
     const std::string device_arch = dprops->gcnArchName;
     return device_arch.find("gfx1150") != std::string::npos ||
            device_arch.find("gfx1152") != std::string::npos ||
            device_arch.find("gfx1153") != std::string::npos;
+  }();
+  return result;
+}
+
+inline bool on_gfx950() {
+  static const bool result = [] {
+    const auto* dprops = get_device_prop();
+    const std::string device_arch = dprops->gcnArchName;
+    return device_arch.find("gfx950") != std::string::npos;
   }();
   return result;
 }
@@ -324,7 +336,15 @@ __global__ void LLGemm1_kernel(const scalar_t* in_a, const scalar_t* in_b,
   }
 }
 
-#if defined(__HIP__GFX9__) && !defined(__HIP__GFX1X__)
+#if defined(__HIP__GFX1X__) || defined(__gfx950__)
+  // VOP3-P dots; gfx942/gfx90a have no packed bf16 form and widen it below.
+  #define DOT2C(V0, V2, V3)                                                \
+    if constexpr (std::is_same_v<scalar_t, half>) {                        \
+      asm("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3));  \
+    } else if constexpr (std::is_same_v<scalar_t, __hip_bfloat16>) {       \
+      asm("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3)); \
+    }
+#elif defined(__HIP__GFX9__)
   #define DOT2C(V0, V2, V3)                                          \
     if constexpr (std::is_same_v<scalar_t, half>) {                  \
       asm("v_dot2c_f32_f16 %0, %2, %3"                               \
@@ -334,15 +354,6 @@ __global__ void LLGemm1_kernel(const scalar_t* in_a, const scalar_t* in_b,
       float2 s = __bfloat1622float2(*((__hip_bfloat162*)(&(V2)))) *  \
                  __bfloat1622float2(*((__hip_bfloat162*)(&(V3))));   \
       V0 += (s.x + s.y);                                             \
-    }
-#elif defined(__HIP__GFX1X__)
-  // gfx1x: v_dot2_f32_f16 and v_dot2_f32_bf16 (VOP3-P, gfx11 and gfx12). The
-  // bf16 dot keeps the weights packed instead of widening them to f32.
-  #define DOT2C(V0, V2, V3)                                                \
-    if constexpr (std::is_same_v<scalar_t, half>) {                        \
-      asm("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3));  \
-    } else if constexpr (std::is_same_v<scalar_t, __hip_bfloat16>) {       \
-      asm("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3)); \
     }
 #endif
 
@@ -1005,7 +1016,9 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
                      const scalar_t* __restrict__ BIAS, scalar_t* C,
                      const int _WvPrGrp, const int CuCount) {
   constexpr int max_lds_len = LDS_SIZE / 2;
-  #if defined(__HIP__MI3XX__)
+  // MI350 uses the packed bf16 dot instead; the MFMA path's floatx4
+  // accumulators spill at YTILE 3/4.
+  #if defined(__gfx942__)
   constexpr bool use_mfma = (std::is_same_v<scalar_t, __hip_bfloat16>);
   #else
   constexpr bool use_mfma = false;
@@ -1241,7 +1254,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
                  const scalar_t* __restrict__ BIAS, scalar_t* C,
                  const int _WvPrGrp, const int CuCount) {
   constexpr int max_lds_len = LDS_SIZE / 2;
-  #if defined(__HIP__MI3XX__)
+  #if defined(__gfx942__)
   constexpr bool use_mfma = (std::is_same_v<scalar_t, __hip_bfloat16>);
   #else
   constexpr bool use_mfma = false;
@@ -1475,7 +1488,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
                      const scalar_t* __restrict__ BIAS, scalar_t* C,
                      const int _WvPrGrp, const int CuCount) {
   constexpr int max_lds_len = LDS_SIZE / 2;
-  #if defined(__HIP__MI3XX__)
+  #if defined(__gfx942__)
   constexpr bool use_mfma = (std::is_same_v<scalar_t, __hip_bfloat16>);
   #else
   constexpr bool use_mfma = false;
@@ -1946,15 +1959,15 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
           int nindx_ = (0 + (threadIdx.x / 16) * 4) + 0 * NTILE +
                        (N / GrpsShrB) * (threadIdx.y % GrpsShrB);
           int adr_ = mindx + M * nindx_ / 4;
-          __hip_atomic_store(&cntr[adr_], 0, __ATOMIC_RELAXED,
-                             __HIP_MEMORY_SCOPE_AGENT);
+          __scoped_atomic_store_n(&cntr[adr_], 0, __ATOMIC_RELAXED,
+                                  __MEMORY_SCOPE_DEVICE);
           for (uint32_t nt = 0; nt < N / NTILE / GrpsShrB; nt++) {
             for (uint32_t j = 0; j < 4; j++) {
               int nindx = (j + (threadIdx.x / 16) * 4) + nt * NTILE +
                           (N / GrpsShrB) * (threadIdx.y % GrpsShrB);
               int adr = mindx + M * nindx;
-              __hip_atomic_store(&glbl[adr], 0, __ATOMIC_RELAXED,
-                                 __HIP_MEMORY_SCOPE_AGENT);
+              __scoped_atomic_store_n(&glbl[adr], 0, __ATOMIC_RELAXED,
+                                      __MEMORY_SCOPE_DEVICE);
             }
           }
         }
@@ -1988,15 +2001,15 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
             int nindx_ = (0 + (threadIdx.x / 16) * 4) + 0 * NTILE +
                          (N / GrpsShrB) * (threadIdx.y % GrpsShrB);
             int adr_ = mindx + M * nindx_ / 4;
-            __hip_atomic_store(&cntr[adr_], 0, __ATOMIC_RELAXED,
-                               __HIP_MEMORY_SCOPE_AGENT);
+            __scoped_atomic_store_n(&cntr[adr_], 0, __ATOMIC_RELAXED,
+                                    __MEMORY_SCOPE_DEVICE);
             for (uint32_t nt = 0; nt < N / NTILE / GrpsShrB; nt++) {
               for (uint32_t j = 0; j < 4; j++) {
                 int nindx = (j + (threadIdx.x / 16) * 4) + nt * NTILE +
                             (N / GrpsShrB) * (threadIdx.y % GrpsShrB);
                 int adr = mindx + M * nindx;
-                __hip_atomic_store(&glbl[adr], 0, __ATOMIC_RELAXED,
-                                   __HIP_MEMORY_SCOPE_AGENT);
+                __scoped_atomic_store_n(&glbl[adr], 0, __ATOMIC_RELAXED,
+                                        __MEMORY_SCOPE_DEVICE);
               }
             }
           }
@@ -2164,12 +2177,12 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
       int g_adr = g_mindx * 4 + 0 + M * g_nindx * 4;
       if (DTRMNSTC) {
         flt4 flt4_ = {.s8 = sum4[nt][0]};
-        __hip_atomic_store((float2*)&glbl[g_adr + M * N * (m0 / Mmod)],
-                           flt4_.f2[0], __ATOMIC_RELAXED,
-                           __HIP_MEMORY_SCOPE_AGENT);
-        __hip_atomic_store((float2*)&glbl[g_adr + 2 + M * N * (m0 / Mmod)],
-                           flt4_.f2[1], __ATOMIC_RELAXED,
-                           __HIP_MEMORY_SCOPE_AGENT);
+        __scoped_atomic_store((float2*)&glbl[g_adr + M * N * (m0 / Mmod)],
+                              &flt4_.f2[0], __ATOMIC_RELAXED,
+                              __MEMORY_SCOPE_DEVICE);
+        __scoped_atomic_store((float2*)&glbl[g_adr + 2 + M * N * (m0 / Mmod)],
+                              &flt4_.f2[1], __ATOMIC_RELAXED,
+                              __MEMORY_SCOPE_DEVICE);
       } else {
         for (uint32_t j = 0; j < 4; j++)
           atomicAdd((&glbl[g_adr + j]), sum4[nt][0][j]);

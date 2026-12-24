@@ -17,6 +17,8 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.model_loader import get_model_loader_cls
+from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.hy_v4_flash.common.engram_ops import (
@@ -98,6 +100,11 @@ def head_range(sizes, tp, rank):
         boundaries.append(min(candidates, key=lambda i: abs(prefix[i] - target)))
     boundaries.append(len(sizes))
     return boundaries[rank], boundaries[rank + 1]
+
+
+def loads_dummy_weights(vllm_config) -> bool:
+    """Whether the weights are random rather than read from the checkpoint."""
+    return issubclass(get_model_loader_cls(vllm_config.load_config), DummyModelLoader)
 
 
 class FlashNgramHashState(nn.Module):
@@ -323,7 +330,14 @@ class FlashEngram(nn.Module):
         ("unified_pre_gamma", ""): "unified_pre_gamma",
     }
 
-    def __init__(self, vllm_config, layout, layer_id, prefix):
+    def __init__(
+        self,
+        vllm_config,
+        layout,
+        layer_id,
+        prefix,
+        prefetch_stream: torch.cuda.Stream | None = None,
+    ):
         super().__init__()
         config = vllm_config.model_config.hf_text_config
         index = layout.layer_ids.index(layer_id)
@@ -339,7 +353,7 @@ class FlashEngram(nn.Module):
                 "DP sharing, cross-DP sharding and disk offload are unsupported"
             )
         dtype = None
-        if vllm_config.load_config.load_format == "dummy":
+        if loads_dummy_weights(vllm_config):
             dtype = (
                 torch.float8_e4m3fn if config.engram_fp8_embedding else torch.bfloat16
             )
@@ -353,6 +367,19 @@ class FlashEngram(nn.Module):
         self.start = local.head_start * layout.head_dim
         self.stop = local.head_end * layout.head_dim
         self.rank = get_tensor_model_parallel_rank()
+        self._prefetch_stream = prefetch_stream
+        self._prefetch_done: torch.cuda.Event | None = None
+        self.register_buffer("_prefetched_lookup", None, persistent=False)
+        self._prefetched_tokens = -1
+        if prefetch_stream is not None:
+            max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+            self._prefetched_lookup = torch.empty(
+                max_tokens,
+                self.stop - self.start,
+                dtype=vllm_config.model_config.dtype,
+                device=vllm_config.device_config.device,
+            )
+            self._prefetch_done = torch.cuda.Event()
         shapes = {
             "proj_weight": (self.hc_mult + 1, self.hidden_size, self.stop - self.start),
             "proj_bias": (self.hc_mult + 1, self.hidden_size),
@@ -421,18 +448,63 @@ class FlashEngram(nn.Module):
         parameter.copy_(value)
         return target, index
 
-    def forward(self, hidden, hashes):
+    def prepare_lookup(self, hashes: torch.Tensor, dtype: torch.dtype) -> None:
+        """Prefetch lookup rows on a side stream for CPU-offloaded tables."""
+        if self._prefetch_stream is None:
+            return
+        assert self._prefetched_lookup is not None
+        assert self._prefetch_done is not None
+        num_tokens = hashes.shape[0]
+        if (
+            num_tokens > self._prefetched_lookup.shape[0]
+            or dtype != self._prefetched_lookup.dtype
+            or hashes.device != self._prefetched_lookup.device
+        ):
+            self._prefetched_tokens = -1
+            return
         local = self.multi_head_embedding
         table, scales = local.tables()
-        x = lookup_norm(
-            table,
-            scales,
-            hashes[:, local.head_start : local.head_end],
-            local.vocab_start,
-            local.vocab_end,
-            self.lookup_norm_weight,
-            hidden.dtype,
-        )
+        stream = self._prefetch_stream
+        hashes.record_stream(stream)
+        with torch.cuda.stream(stream):
+            lookup_norm(
+                table,
+                scales,
+                hashes[:, local.head_start : local.head_end],
+                local.vocab_start,
+                local.vocab_end,
+                self.lookup_norm_weight,
+                dtype,
+                out=self._prefetched_lookup[:num_tokens],
+            )
+        self._prefetch_done.record(stream)
+        self._prefetched_tokens = num_tokens
+
+    @eager_break_during_capture
+    def _wait_for_lookup(self, num_tokens: int) -> torch.Tensor:
+        assert self._prefetch_done is not None
+        assert self._prefetched_lookup is not None
+        current = torch.cuda.current_stream(self._prefetched_lookup.device)
+        current.wait_event(self._prefetch_done)
+        output = self._prefetched_lookup[:num_tokens]
+        self._prefetched_tokens = -1
+        return output
+
+    def forward(self, hidden, hashes):
+        local = self.multi_head_embedding
+        if self._prefetch_stream is None or self._prefetched_tokens != hashes.shape[0]:
+            table, scales = local.tables()
+            x = lookup_norm(
+                table,
+                scales,
+                hashes[:, local.head_start : local.head_end],
+                local.vocab_start,
+                local.vocab_end,
+                self.lookup_norm_weight,
+                hidden.dtype,
+            )
+        else:
+            x = self._wait_for_lookup(hashes.shape[0])
         proj = F.linear(x, self.proj_weight.flatten(0, 1), self.proj_bias.flatten())
         if local.tp_size > 1:
             proj = tensor_model_parallel_all_reduce(proj)
