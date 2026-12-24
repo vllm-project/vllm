@@ -224,14 +224,17 @@ async def finish_weight_update(
     raw_request: Request,
     weight_version: Annotated[str | None, Body(embed=True)] = None,
     baseline: Annotated[dict[str, str] | None, Body(embed=True)] = None,
+    model: Annotated[WeightCheckerModel, Body(embed=True)] = "target",
 ):
     """Finish the weight update; with a baseline, also compare the weights."""
     client = engine_client(raw_request)
+    if baseline is not None:
+        await _check_weight_checker_conflict(client, model)
     with weight_operation_metrics().record("finish"):
         await client.finish_weight_update(weight_version)
     content: dict[str, Any] = {"message": "Weight update finished"}
     if baseline is not None:
-        content |= _compare(await _weight_checksums(client), baseline)
+        content |= _compare(await _weight_checksums(client, model), baseline)
     return JSONResponse(content=content)
 
 
@@ -264,14 +267,7 @@ async def weight_checker(
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail="action='compare' requires a 'baseline' object",
         )
-    if model != "target":
-        # Check every worker before any of them changes its weights.
-        reset = action == "reset"
-        conflicts = await client.collective_rpc(
-            "weight_checker_conflict", args=(model, reset)
-        )
-        if conflict := next(filter(None, conflicts), None):
-            raise HTTPException(status_code=HTTPStatus.CONFLICT.value, detail=conflict)
+    await _check_weight_checker_conflict(client, model, reset=action == "reset")
     if action == "reset":
         await client.collective_rpc("reset_weights", args=(model,))
         return JSONResponse(content={"status": "reset"})
@@ -281,6 +277,19 @@ async def weight_checker(
         return JSONResponse(content={"checksums": checksums})
     assert baseline is not None
     return JSONResponse(content=_compare(checksums, baseline))
+
+
+async def _check_weight_checker_conflict(
+    client: EngineClient, model: WeightCheckerModel, *, reset: bool = False
+) -> None:
+    if model == "target":
+        return
+    # Check every worker before any of them changes its weights.
+    conflicts = await client.collective_rpc(
+        "weight_checker_conflict", args=(model, reset)
+    )
+    if conflict := next(filter(None, conflicts), None):
+        raise HTTPException(status_code=HTTPStatus.CONFLICT.value, detail=conflict)
 
 
 async def _weight_checksums(
