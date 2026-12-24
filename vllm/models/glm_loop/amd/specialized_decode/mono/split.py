@@ -449,16 +449,18 @@ def stage_split_early(
         e_has = e_tt < N_SPLIT_TILES
         e_tt = fx.min(e_tt, N_SPLIT_TILES - 1)
 
-        def e_rsrc(addr):
-            """A CTA without a split tile loads nothing (no round trip to wait)."""
+        def e_rsrc(addr, live=None):
+            """A CTA without a split tile loads nothing (no round trip to wait), nor
+            does a tile without keys from its key list."""
+            ok = e_has if live is None else e_has & live
             return bo.create_buffer_resource_from_addr(
                 addr,
-                num_records_bytes=e_has.select(fx.Int64(0xFFFFFFFF), fx.Int64(0)),
+                num_records_bytes=ok.select(fx.Int64(0xFFFFFFFF), fx.Int64(0)),
             )
 
         # lane j < KPW: key j of this wave
         e_idx, e_base, e_keys, e_sparse, e_t, e_window = split_tile_keys(
-            e_tt % N_SPLIT, e_tt // ((H // WAVES) * N_SPLIT), e_rsrc
+            e_tt % N_SPLIT, e_tt // ((H // WAVES) * N_SPLIT), e_rsrc, keyed=True
         )
         e_pos = e_t * SPLIT_KEYS + wave * KPW + fx.min(lane, KPW - 1)
         e_cl = (e_pos < e_keys).select(e_pos, 0)
@@ -510,24 +512,29 @@ def split_plan(
         end = fx.Int32(bo.buffer_load(rs, s + 1, vec_width=1, dtype=T.i32))
         return begin, end - begin, end > begin
 
-    def split_tile_keys(t, s, mk=None):
+    def split_tile_keys(t, s, mk=None, keyed=False):
         """(resource, first index, keys, whether there are any, the tile's place in
         its bank, in the window) of split tile t of sample s. `mk` makes the
-        resources."""
+        resources; `keyed`: `mk(address, live)`, and the key list's resource holds
+        nothing for a tile without keys, so a load at its first index reads 0 rather
+        than the entry past the list's end."""
         begin, nkeys, some = split_bounds(
             s, None if mk is None else mk(sparse_kv_indptr)
         )
         mk = mk or _rsrc
         if const_expr(not window):
-            return mk(indices), begin, nkeys, some, t, None
+            keys = mk(indices, some) if keyed else mk(indices)
+            return keys, begin, nkeys, some, t, None
         in_window = t >= N_PREFIX
         row = s * (window + 1)
         count = fx.Int32(
             bo.buffer_load(mk(out_indices), row + window, vec_width=1, dtype=T.i32)
         )
         nkeys = in_window.select(count, nkeys)
+        keys = in_window.select(out_indices, indices)
+        keys = mk(keys, nkeys > 0) if keyed else mk(keys)
         return (
-            mk(in_window.select(out_indices, indices)),
+            keys,
             in_window.select(row, begin),
             nkeys,
             nkeys > 0,

@@ -18,8 +18,6 @@ Q_B_TILE = 16
 UK_TILE = 128
 UV_TILE = 64
 ROW_TILE = 32
-ROUTER_TILE = 8
-UG_TILE = 16
 NEG = -1.0e30
 
 # nontemporal: lines streamed once a launch

@@ -10,23 +10,17 @@ from vllm.models.deepseek_v4.amd.mono.common.plan import BLOCKS, WAVES
 
 from .config import (
     HIDDEN,
-    INTER,
     KV_LORA,
-    MOE_SLOTS,
-    N_EXPERTS,
     NOPE_DIM,
     PE_DIM,
     Q_LORA,
     QKV_A_ROWS,
-    TOP_K,
     V_DIM,
 )
 from .tiles import (
     Q_B_TILE,
     QKV_A_TILE,
-    ROUTER_TILE,
     ROW_TILE,
-    UG_TILE,
     UK_TILE,
     UV_TILE,
 )
@@ -100,24 +94,11 @@ N_QKV_A = QKV_A_ROWS // QKV_A_TILE
 FRONT_K_BIG = 4096
 FRONT_SMALL_CTAS = BLOCKS - N_QKV_A
 N_ROW_TILES = HIDDEN // ROW_TILE
-N_ROUTER = N_EXPERTS // ROUTER_TILE
-XQ_BLOCKS = HIDDEN // 128
-XQ_WAVES = (XQ_BLOCKS + N_ROUTER - 1) // N_ROUTER
-assert XQ_WAVES * 4 <= WAVES
-
-
-def dn_tile(samples: int) -> int:
-    """Return rows per expert-down/FFN-reduce task for the tuned schedule."""
-    return HIDDEN // BLOCKS
 
 
 def sparse_keys_per_task(samples: int, heads: int = WAVES) -> int:
     """Use narrower sparse tiles when samples or attention heads fill LDS."""
     return 32 if heads > 2 * WAVES else 64
-
-
-def down_x_words(samples: int, inter: int) -> int:
-    return samples * MOE_SLOTS * inter // 4
 
 
 def dcp_local_uv_tile(tile, output_heads):
@@ -131,16 +112,12 @@ def _align(size: int, alignment: int = 256) -> int:
 def layout(
     samples: int,
     heads: int,
-    npes: int,
     sparse_attention_topk: int,
     with_indexer: bool = False,
     index_max_seq: int = 4096,
-    inter: int = INTER,
 ):
-    """Return byte offsets for per-rank scratch and symmetric peer buffers.
-
-    The MoE items and the `ffn` region are the layer kernel's; the attention
-    launch keeps them so its offsets stay those of the measured build."""
+    """Return byte offsets for the launch's scratch and its peer buffer (the guard's
+    error flags)."""
     from vllm.models.glm_loop.amd.specialized_decode.mono.common.guard import FLAG_BYTES
 
     split_count = sparse_attention_topk // sparse_keys_per_task(samples, heads)
@@ -160,25 +137,6 @@ def layout(
         ("sp_m", samples * split_count * heads * pair_bytes),
         ("sp_l", samples * split_count * heads * pair_bytes),
         ("o", samples * heads * V_DIM * pair_bytes),
-        ("a", samples * HIDDEN * pair_bytes),
-        ("scores", samples * N_EXPERTS * pair_bytes),
-        ("xq", samples * HIDDEN // 4 * pair_bytes),
-        (
-            "xqs",
-            samples * XQ_BLOCKS * pair_bytes,
-        ),
-        ("sel", samples * MOE_SLOTS * pair_bytes),
-        ("prob", samples * MOE_SLOTS * pair_bytes),
-        ("mid", samples * MOE_SLOTS * inter * pair_bytes),
-        # mid's FP8 blocks (four values a pair) and their scales; MXFP4: eight
-        # values a pair, an E8M0 code a 32
-        ("midq", samples * MOE_SLOTS * inter // 4 * pair_bytes),
-        (
-            "midqs",
-            samples * MOE_SLOTS * inter // 128 * pair_bytes,
-        ),
-        ("ugp", BLOCKS * samples * 2 * UG_TILE * pair_bytes),
-        ("xqd", samples * HIDDEN * 4),
     ]
     if with_indexer:
         items += [
@@ -208,16 +166,8 @@ def layout(
         offset += _align(size)
     scratch["_bytes"] = offset
 
-    part = npes * samples * HIDDEN * pair_bytes
-    region = 2 * part
-    symmetric = {
-        "attn": 0,
-        "ffn": region,
-        # the guard's error flags: rank r writes word r of every rank's flags
-        "flags": 2 * region,
-        "_part_stride": part,
-        "_bytes": 2 * region + FLAG_BYTES,
-    }
+    # the guard's error flags: rank r writes word r of every rank's flags
+    symmetric = {"flags": 0, "_bytes": FLAG_BYTES}
     return scratch, symmetric
 
 
@@ -226,8 +176,6 @@ def stage_tasks(
     heads: int,
     sparse_attention_topk: int,
     with_indexer: bool = False,
-    index_max_seq: int = 4096,
-    inter: int = INTER,
 ):
     """Return `(stage name, task count)` pairs in execution order."""
     tasks = [
@@ -264,24 +212,6 @@ def stage_tasks(
         ),
         ("uv", samples * (heads * V_DIM // UV_TILE)),
         ("o", N_ROW_TILES),
-        ("router", samples * N_ROUTER),
-        (
-            "ug",
-            (
-                samples
-                * max(
-                    BLOCKS,
-                    ((MOE_SLOTS * inter // UG_TILE + BLOCKS - 1) // BLOCKS) * BLOCKS,
-                )
-                if samples <= 4
-                # above 4 rows: rounds of 8-intermediate tiles of the shared expert
-                # and of up to every row's routed experts
-                else ((samples * TOP_K + 1) * (inter // 8) + BLOCKS - 1)
-                // BLOCKS
-                * BLOCKS
-            ),
-        ),
-        ("down", HIDDEN // dn_tile(samples)),
     ]
     return tasks
 
@@ -291,21 +221,10 @@ def stage_bases(
     heads: int,
     sparse_attention_topk: int,
     with_indexer: bool = False,
-    index_max_seq: int = 4096,
-    inter: int = INTER,
 ):
     """Return `{stage name: base CTA}`: task `t` of a stage runs on CTA
     `(base + t) % BLOCKS`."""
-    tasks = dict(
-        stage_tasks(
-            samples,
-            heads,
-            sparse_attention_topk,
-            with_indexer,
-            index_max_seq,
-            inter=inter,
-        )
-    )
+    tasks = dict(stage_tasks(samples, heads, sparse_attention_topk, with_indexer))
     base, acc = {}, 0
     # the front takes every CTA (a tile's K head, or two tiles' K rests); q_norm (with
     # each row's cache task) and q_b follow on the first CTAs, split past q_b's (its
@@ -318,12 +237,6 @@ def stage_bases(
     # o from split's first CTA: its tasks fill the split CTAs, free once the
     # attention ends
     base["o"] = base["split"]
-    # the MoE stages keep the CTAs of a front of whole tiles
-    acc = N_QKV_A + ((INDEX_DIM + INDEX_HEADS) // QKV_A_TILE if with_indexer else 0)
-    for name in ("q_norm", "q_b", "split", "uk", "uv", "o", "router", "ug", "down"):
-        if name in ("router", "ug", "down"):
-            base[name] = acc % BLOCKS
-        acc += tasks[name] + (1 if name == "split" else 0)
     if with_indexer:
         # q_b occupies exactly half the grid.  Put the second half of index-Q on
         # the complementary CTAs while q_b CTAs reuse their normalized q_lora

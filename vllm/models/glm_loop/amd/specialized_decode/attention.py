@@ -366,9 +366,8 @@ class AttentionLaunch:
         for b in self.builds:
             index = b.kind == INDEX
             local, mail = layout(
-                b.rows, self.heads, self.config.tp_size,
-                TOPK + (WINDOW if b.kind == DUAL else 0), index,
-                INDEX_MAX_SEQ if index else 0, inter=256,
+                b.rows, self.heads, TOPK + (WINDOW if b.kind == DUAL else 0), index,
+                INDEX_MAX_SEQ if index else 0,
             )  # fmt: skip
             pair = [UncachedBuffer(x["_bytes"]) for x in (local, mail)]
             self._buffers += pair

@@ -16,11 +16,7 @@ prepared sparse indices::
       -> index K/Q/W projection -> index K norm/RoPE/Hadamard/cache
       -> index score -> exact radix top-2048
       -> absorbed q (W_UK) -> sparse MLA split softmax -> merge -> W_UV -> W_o
-      -> attention TP peer reduce + residual                      (sym_attn)
-      -> post-attention RMSNorm -> router sigmoid + activation FP8 quant
-      -> top-8 -> 1 shared + 8 routed expert up/gate/SiLU
-      -> mid FP8 quant -> expert down + route weighting
-      -> MoE TP peer reduce + residual -> x_out                   (sym_ffn)
+      -> this rank's unreduced o_proj rows -> x_out
 
 Scheduling: every stage is a list of tasks; task `t` of a stage runs on CTA
 `(stage_base + t) % 256` and every CTA walks the stages in order.  There is
@@ -71,12 +67,9 @@ from vllm.models.glm_loop.amd.specialized_decode.mono.common.plan import (
 
 from .config import (
     HIDDEN,
-    INTER,
     KV_LORA,
-    MOE_SLOTS,
     NOPE_DIM,
     PE_DIM,
-    TOP_K,
     V_DIM,
 )
 from .front import stage_qkv_a
@@ -94,14 +87,10 @@ from .layout import (
     INDEX_SEL_ITEMS,
     INDEX_SEL_SLICES,
     INDEX_TILE,
-    N_ROUTER,
     Q_B_TILE,
     ROW_TILE,
-    UG_TILE,
     UK_TILE,
     UV_TILE,
-    XQ_BLOCKS,
-    down_x_words,
     layout,
     paged_select_lds,
     sparse_keys_per_task,
@@ -221,17 +210,8 @@ def build_glm5_monokernel(
     ]
     H = heads
     W = npes
-    expert_inter = INTER
     G = BLOCKS
-    SC, SY = layout(
-        S,
-        H,
-        W,
-        keys_per_row,
-        with_indexer,
-        index_max_seq,
-        inter=expert_inter,
-    )
+    SC, SY = layout(S, H, keys_per_row, with_indexer, index_max_seq)
     # split tiles a row and head group: the top-k's, then the window's
     N_SPLIT = keys_per_row // SPLIT_KEYS
     N_PREFIX = topk // SPLIT_KEYS
@@ -263,14 +243,10 @@ def build_glm5_monokernel(
     SAMPLE_TILE = min(S, 8)
     NORM_ROWS = 4
     RED_WORDS = WAVES * 64 * 4
-    LDS_KEYS = max(
-        (288 if with_indexer else 264) if with_indexer else 0,
-        SPLIT_KEYS,
-        S * MOE_SLOTS,
-    )
+    LDS_KEYS = max(288 if with_indexer else 0, SPLIT_KEYS)
 
     # one phase-overlaid LDS arena, not the sum of every stage's needs.
-    # The largest X users are the four-sample input projection, all-sample MoE FP8
+    # The largest X users are the four-sample input projection, the rows' FP8
     # activations, and sparse attention.  Metadata, reductions, and outputs live
     # after that common X region because they are simultaneously live in GEMVs.
     SPLIT_X_WORDS = PT_OFF + SPLIT_KEYS * PS
@@ -281,25 +257,7 @@ def build_glm5_monokernel(
         # the paged top-k selection's keys, bins and list (with 32 heads a rank the
         # attention's tiles no longer cover it)
         paged_select_lds(index_max_seq, 64, THREADS)[3] + topk if with_indexer else 0,
-        down_x_words(S, expert_inter),
     )
-    # Expert jobs (S > 1, X region words): down's FP8 mid, then its products a
-    # (row group, row, unit); up/gate writes its expert groups past both and its
-    # activations: [0] the group count, [1 + g] group g's expert, then each
-    # (group, row)'s slot of it (-1: the row does not use it).
-    MOE_GROUPS = S * TOP_K + 1
-    # LDS words of a row's FP8 activation, a (row, slot)'s FP8 mid, a (row group,
-    # row)'s down products; above 4 rows, where MFMA columns read different rows,
-    # 4 words longer than their data, so those rows sit in different banks
-    XQ_STRIDE = HIDDEN // 4 + (4 if S > 4 else 0)
-    MID_STRIDE = expert_inter // 4 + 4
-    DN_KU = expert_inter // 128  # down's 128-k units a (row, slot)
-    DN_PROD_STRIDE = MOE_SLOTS * DN_KU * 16 + 4
-    DN_PROD_OFF = S * MOE_SLOTS * MID_STRIDE
-    DN_PROD_WORDS = 2 * S * DN_PROD_STRIDE
-    JOB_OFF = max(S * XQ_STRIDE, DN_PROD_OFF + DN_PROD_WORDS)
-    JOB_SLOT_OFF = JOB_OFF + 1 + MOE_GROUPS
-    assert JOB_SLOT_OFF + MOE_GROUPS * S <= X_WORDS
     # Paged top-k: a 4096-bin histogram, then (key, position) candidates of
     # the threshold bin, both in the X region of the selecting CTA.
     SEL_ITEMS = INDEX_SEL_ITEMS
@@ -310,30 +268,16 @@ def build_glm5_monokernel(
     # a row selects on up to SEL_SLICES CTAs, whole rows a round of the grid
     SEL_SLICES = INDEX_SEL_SLICES
     assert not with_indexer or (SEL_CAP <= INDEX_CAND_STAGE_CAP and G % SEL_SLICES == 0)
-    # At 4 rows with one up/gate task round (TP8) a CTA's up/gate jobs are one row's
-    # and its first job goes out after that row's first picks (not in the NextN
-    # indexer launch: there its first job's weights next to the rest of the rounds
-    # add VGPR spills). Its routing scratch sits at the X region's end, past the
-    # rows' FP8 activations: a routing wave's picks and a word a lane, then the
-    # wave's round state (10 words a lane).
-    EARLY_ISSUE = S == 4 and expert_inter == G and S * N_ROUTER < G
-    ROUTE_WORDS = TOP_K + 64
-    STASH_WORDS = 10 * 64
-    ROUTE_OFF = X_WORDS - (WAVES * ROUTE_WORDS + S * STASH_WORDS if EARLY_ISSUE else 0)
-    assert ROUTE_OFF >= S * HIDDEN // 4
     MISC_OFF = X_WORDS
-    MISC_WORDS = max(
-        8 + S * (XQ_BLOCKS),
-        S * MOE_SLOTS * (expert_inter // (128)),
-        N_SPLIT + 2 + (0),
-    )
+    # split's per-wave flags, then uv's per-split weights and the row's max and sum
+    MISC_WORDS = max(WAVES, N_SPLIT + 2)
     KEYS_OFF = MISC_OFF + MISC_WORDS
-    DNW_OFF = KEYS_OFF + LDS_KEYS
-    RED_OFF = DNW_OFF + S * MOE_SLOTS
+    # 16-byte aligned: split stages the launch's new rows here (with the indexer)
+    RED_OFF = (KEYS_OFF + LDS_KEYS + 3) // 4 * 4
     OUT_OFF = RED_OFF + RED_WORDS
     # UK writes its 128-row result straight from the reduction tile to q_lat;
     # all remaining stages need at most these compact output tiles.
-    OUT_WORDS = max(S * ROW_TILE, S * 2 * UG_TILE, UV_TILE)
+    OUT_WORDS = max(S * ROW_TILE, UV_TILE)
     # with the indexer the launch's new rows are staged from RED_OFF on
     if with_indexer and S > 8:
         OUT_WORDS = max(OUT_WORDS, S * (QK_DIM // 2) - RED_WORDS + 4)
@@ -349,14 +293,7 @@ def build_glm5_monokernel(
         "keep static LDS below the MI355X per-workgroup budget"
     )
 
-    base = stage_bases(
-        S,
-        H,
-        keys_per_row,
-        with_indexer,
-        index_max_seq,
-        inter=expert_inter,
-    )
+    base = stage_bases(S, H, keys_per_row, with_indexer)
 
     # the build's names, which the stage functions read with the kernel's own
     _build = dict(locals())
@@ -454,15 +391,6 @@ def build_glm5_monokernel(
         # makes it unique per layer within the step.
         step_value = _uniform(bo.buffer_load(_rsrc(step), 0, vec_width=1, dtype=T.i32))
         tag = step_value * launches_per_step + layer + 1
-        # The wave's peer address (unused here, as the attention half reduces nothing
-        # across ranks); its uniform reads stay so the code object matches the
-        # measured build.
-        pv = fx.Vector(
-            bo.buffer_load(
-                _rsrc(peers), fx.min(wave, W - 1) * 2, vec_width=2, dtype=T.i32
-            )
-        )
-        _ = (fx.Int64(_uniform(pv[1])) << 32) | fx.Int64(fx.Uint32(_uniform(pv[0])))
 
         # ------------------------------------------------------------ helpers
         def ld_f32(r, i):
@@ -793,10 +721,7 @@ def build_glm5_monokernel(
             return block_reduce(vs, wave_sum, lambda a, b: a + b)
 
         # ------------------------------------------------ MFMA GEMV machinery
-        # Weights read once a launch load nontemporal: at 2 and 8 rows the attention
-        # weights and the experts; at 4 rows the up/gate tiles when a job streams each
-        # expert once for every row (EARLY_ISSUE). Down's 4-row tiles re-read the
-        # shared expert's and repeated experts' lines per row.
+        # Weights read once a launch load nontemporal, except at 4 rows (`AT_CM`).
         (
             AT_CM,
             attention_b_word,
