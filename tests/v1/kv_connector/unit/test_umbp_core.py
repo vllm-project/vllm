@@ -1408,9 +1408,11 @@ def test_kv_consumer_never_stores(kv_role):
     assert bool(metadata.store_requests) == (kv_role != "kv_consumer")
 
 
-@pytest.mark.parametrize("resident", [False, True])
-def test_restored_prefix_skips_resident_blocks(resident):
-    """A restored block that is still in the pool is not stored again."""
+@pytest.mark.parametrize("local_hit", [False, True])
+@pytest.mark.parametrize("resident", [False, True, None])
+def test_prefix_hit_skips_resident_blocks(resident, local_hit):
+    """A prefix-hit block, local or restored, that is still in the pool is not
+    stored again; one the pool lost, or whose lookup failed, is."""
     codec = BlockIdentityCodec(UMBPNamespace("restored-residency"))
     handle = _SchedulerHandle({})
     scheduler = UMBPStoreConnectorScheduler(
@@ -1419,22 +1421,27 @@ def test_restored_prefix_skips_resident_blocks(resident):
     request = make_request(
         "req",
         num_tokens=49,
+        num_computed_tokens=32 if local_hit else 0,
         block_hashes=[b"a", b"b", b"c"],
         block_ids=([1, 2, 3],),
     )
     scheduler.update_state_after_alloc(
         request, SimpleNamespace(get_block_ids=lambda group_ids: request.block_ids), 0
     )
-    scheduler._request_trackers["req"].load_spec = LoadSpec(0, 32)
-    handle.hits = {codec.key(h, 0): resident for h in (b"a", b"b")}
+    if not local_hit:
+        scheduler._request_trackers["req"].load_spec = LoadSpec(0, 32)
+    hit_keys = [codec.key(h, 0) for h in (b"a", b"b")]
+    handle.hits = dict.fromkeys(hit_keys, resident)
+    scheduled_tokens = {"req": 48 - request.num_computed_tokens}
     meta = scheduler.build_connector_meta(
-        make_scheduler_output(new_reqs=[request], scheduled_tokens={"req": 48})
+        make_scheduler_output(new_reqs=[request], scheduled_tokens=scheduled_tokens)
     )
 
     stored = [b"c"] if resident else [b"a", b"b", b"c"]
     assert [plan.key for plan in meta.iter_store_plans()] == [
         codec.key(h, 0) for h in stored
     ]
+    assert handle.queries == [hit_keys]
     scheduler.close()
 
 

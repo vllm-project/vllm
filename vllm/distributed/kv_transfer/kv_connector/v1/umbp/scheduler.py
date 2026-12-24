@@ -940,6 +940,7 @@ class UMBPStoreConnectorScheduler:
                         total_tokens,
                         block_ids_override=selected_block_ids,
                         skip_keys=reserved_store_keys,
+                        hit_tokens=request.num_computed_tokens,
                     )
                 )
                 logger.debug(
@@ -1581,8 +1582,13 @@ class UMBPStoreConnectorScheduler:
         token_count: int,
         block_ids_override: tuple[list[int], ...] | None = None,
         skip_keys: set[str] | None = None,
+        hit_tokens: int = 0,
     ) -> BlockStoreBatch:
-        """Describe full blocks produced by a scheduled prefill."""
+        """Describe full blocks produced by a scheduled prefill.
+
+        Blocks of the first `hit_tokens` (the admitted prefix hit, local or
+        external) are stored only if the pool no longer holds them.
+        """
         request_id = getattr(request, "request_id", None) or request.req_id
         if self.codec is None:
             return BlockStoreBatch([], [], [], [], [], [], [], request_id)
@@ -1623,11 +1629,11 @@ class UMBPStoreConnectorScheduler:
             for group_id, indices in candidate_ranges.items()
             for mask in (self._store_mask(request, group_id, indices),)
         }
+        if tracker.load_spec is not None:
+            hit_tokens = max(hit_tokens, tracker.load_spec.external_tokens)
         resident_blocks = (
-            self._restored_store_blocks(
-                request, block_ranges, tracker.load_spec.external_tokens, block_groups
-            )
-            if tracker.load_spec is not None
+            self._restored_store_blocks(request, block_ranges, hit_tokens, block_groups)
+            if hit_tokens
             else {}
         )
         for group_id, block_ids in zip(group_ids, block_groups):
@@ -1679,10 +1685,10 @@ class UMBPStoreConnectorScheduler:
         self,
         request: Any,
         block_ranges: Mapping[int, Sequence[int]],
-        restored_tokens: int,
+        hit_tokens: int,
         block_groups: tuple[list[int], ...],
     ) -> dict[int, set[int]]:
-        """Query residency before constructing plans for restored blocks."""
+        """Query residency before constructing plans for prefix-hit blocks."""
         assert self.runtime is not None and self.codec is not None
         # block_ranges covers only positionally stored groups; block_groups
         # follows prefix_cacheable_group_ids.
@@ -1697,7 +1703,7 @@ class UMBPStoreConnectorScheduler:
             group_id: [
                 index
                 for index in indices
-                if index < restored_tokens // self.group_block_sizes[group_id]
+                if index < hit_tokens // self.group_block_sizes[group_id]
                 if blocks_of[group_id][index] != NULL_BLOCK_ID
             ]
             for group_id, indices in block_ranges.items()
