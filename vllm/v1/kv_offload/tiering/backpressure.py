@@ -286,6 +286,24 @@ class EMABackpressureDetector(BackpressureDetector):
         policy: BackpressurePolicy | None = None,
     ):
         super().__init__(policy=policy)
+        # bool is an int subclass, so it is rejected explicitly.
+        for name, value in (
+            ("high_water_s", high_water_s),
+            ("low_water_s", low_water_s),
+            ("alpha", alpha),
+            ("decay_half_life_s", decay_half_life_s),
+            ("cooldown_s", cooldown_s),
+        ):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{name} must be a number, got {value!r}")
+        if type(warmup_completions) is not int:
+            raise ValueError(
+                f"warmup_completions must be an integer, got {warmup_completions!r}"
+            )
+        if failure_threshold is not None and type(failure_threshold) is not int:
+            raise ValueError(
+                f"failure_threshold must be an integer, got {failure_threshold!r}"
+            )
         if not (0 < alpha <= 1):
             raise ValueError(f"alpha must be in (0, 1], got {alpha}")
         # The comparisons below also reject NaN.

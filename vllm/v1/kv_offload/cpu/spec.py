@@ -219,7 +219,13 @@ class CPUOffloadingSpec(OffloadingSpec):
         if not 0 <= self.async_init_pin_pace < float("inf"):
             raise ValueError("async_init_pin_pace must be a finite number >= 0")
 
-        cpu_bytes_to_use = int(self.extra_config.get("cpu_bytes_to_use") or 0)
+        cpu_bytes = self.extra_config.get("cpu_bytes_to_use") or 0
+        try:
+            cpu_bytes_to_use = int(cpu_bytes)
+        except (TypeError, ValueError, OverflowError) as e:
+            raise ValueError(
+                f"cpu_bytes_to_use must be a number of bytes, got {cpu_bytes!r}"
+            ) from e
         if cpu_bytes_to_use < 0:
             raise ValueError(f"cpu_bytes_to_use must be >= 0, got {cpu_bytes_to_use}")
         if not cpu_bytes_to_use and config.default_num_blocks is None:

@@ -195,6 +195,25 @@ class TestDefaultConfig:
         assert cfg.get("failure_threshold") == expected
 
 
+@pytest.mark.parametrize(
+    "option",
+    ["high_water_s", "low_water_s", "alpha", "decay_half_life_s", "cooldown_s"],
+)
+@pytest.mark.parametrize("value", ["0.01", None, True, False])
+def test_ema_detector_float_options_must_be_numbers(option, value):
+    options = {"high_water_s": 0.010, "low_water_s": 0.002, option: value}
+    with pytest.raises(ValueError, match=f"{option} must be a number, got {value!r}"):
+        EMABackpressureDetector(**options)
+
+
+@pytest.mark.parametrize("option", ["warmup_completions", "failure_threshold"])
+@pytest.mark.parametrize("value", ["3", True, 2.5])
+def test_ema_detector_count_options_must_be_integers(option, value):
+    options = {"high_water_s": 0.010, "low_water_s": 0.002, option: value}
+    with pytest.raises(ValueError, match=f"{option} must be an integer, got {value!r}"):
+        EMABackpressureDetector(**options)
+
+
 @pytest.mark.parametrize("option", ["high_water_s", "low_water_s"])
 @pytest.mark.parametrize("value", [0.0, -1.0, float("nan"), float("inf")])
 def test_ema_detector_water_marks_must_be_positive_and_finite(option, value):

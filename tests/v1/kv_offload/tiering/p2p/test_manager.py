@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import regex as re
 
 from tests.v1.kv_offload.conftest import (
     elapse_p2p_retention_window,
@@ -2999,15 +3000,22 @@ class TestBindHostPortDefaults:
         mgr = self._construct(monkeypatch, dp_index=1, host="192.0.2.5", port=6000)
         assert mgr._local_id == "192.0.2.5:6001"
 
+    @pytest.mark.parametrize("dp_index", [0, 1])
     @pytest.mark.parametrize(
-        ("port", "dp_index"),
-        [(0, 0), (0, 1), (-1, 0), (65536, 0), (65535, 1), (True, 0), (1.5, 0)],
+        "port",
+        [0, -1, 65536, True, 6000.5, "6000", "+6000", " 6000 ", "6_000", [6000]],
     )
     def test_invalid_port_rejected(self, monkeypatch, port, dp_index):
-        with pytest.raises(ValueError, match="port must be an integer in 1-65535"):
+        message = f"port must be an integer in 1-65535, got {port!r}"
+        with pytest.raises(ValueError, match=re.escape(message)):
             self._construct(monkeypatch, dp_index=dp_index, port=port)
 
-    @pytest.mark.parametrize(("port", "dp_index"), [("65535", 0), (65534, 1)])
+    def test_port_with_dp_offset_out_of_range_rejected(self, monkeypatch):
+        message = "port + data_parallel_index must be in 1-65535, got 65535 + 1"
+        with pytest.raises(ValueError, match=re.escape(message)):
+            self._construct(monkeypatch, dp_index=1, port=65535)
+
+    @pytest.mark.parametrize(("port", "dp_index"), [(65535, 0), (65534, 1)])
     def test_highest_port_accepted(self, monkeypatch, port, dp_index):
         mgr = self._construct(monkeypatch, dp_index=dp_index, port=port)
         assert mgr._local_id.endswith(":65535")

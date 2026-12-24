@@ -1501,17 +1501,34 @@ def test_fs_index_size_must_be_an_integer(tmp_path, fs_index_size):
 
 
 @pytest.mark.parametrize(
-    "tier_poll_interval_s", ["nan", "inf", threading.TIMEOUT_MAX * 2, 10**400]
+    "tier_poll_interval_s",
+    [
+        "nan",
+        "inf",
+        threading.TIMEOUT_MAX * 2,
+        10**400,
+        None,
+        "abc",
+        [],
+    ],
 )
 def test_tier_poll_interval_rejects_unwaitable_values(tier_poll_interval_s):
     with pytest.raises(
         ValueError, match="tier_poll_interval_s must be a finite number"
-    ):
+    ) as exc_info:
         _create_connector_spec(
             spec_name="TieringOffloadingSpec",
             cpu_bytes_to_use=1 << 20,
             tier_poll_interval_s=tier_poll_interval_s,
         )
+    assert str(exc_info.value).endswith(f"got {tier_poll_interval_s!r}")
+
+
+@pytest.mark.parametrize("value", ["10GB", float("nan"), float("inf"), [1]])
+def test_cpu_bytes_to_use_must_be_a_number(value):
+    with pytest.raises(ValueError, match="must be a number of bytes") as exc_info:
+        _create_connector_spec(cpu_bytes_to_use=value)
+    assert str(exc_info.value).endswith(f"got {value!r}")
 
 
 def test_cpu_bytes_to_use_must_not_be_negative():

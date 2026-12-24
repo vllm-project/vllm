@@ -373,17 +373,15 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         # data-parallel index so replicas on a host don't collide (mirrors
         # NIXL). For DP=1 the index is 0, leaving the base port unchanged.
         dp_index = offloading_spec.config.parallel.data_parallel_index
-        try:
-            # Through str, so bools and fractions are rejected, not truncated.
-            base_port = int(str(port))
-        except ValueError:
-            base_port = 0
-        if not 1 <= base_port <= 65535 - dp_index:
+        # bool is an int subclass, so compare the exact type.
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError(f"port must be an integer in 1-65535, got {port!r}")
+        if port + dp_index > 65535:
             raise ValueError(
-                "port must be an integer in 1-65535, including the "
-                f"data_parallel_index offset ({dp_index}), got {port!r}"
+                "port + data_parallel_index must be in 1-65535, got "
+                f"{port} + {dp_index}"
             )
-        port = base_port + dp_index
+        port += dp_index
         # Two decoupled identities:
         #   _local_id (``host:port``): the ZMQ control identity that peers
         #     dial back, used verbatim (the socket binds this host/port and

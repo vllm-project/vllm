@@ -416,7 +416,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         )
         try:
             self.tier_poll_interval_s = float(tier_poll_interval_s)
-        except OverflowError:
+        except (TypeError, ValueError, OverflowError):
             self.tier_poll_interval_s = float("nan")  # rejected below
         if not self.tier_poll_interval_s <= threading.TIMEOUT_MAX:
             raise ValueError(
