@@ -415,7 +415,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             connector.bind_kv_cache_manager(kv_cache_manager)
 
     def bind_admission_limits(
-        self, get_admission_limits: Callable[["Request", bool], AdmissionLimits]
+        self, get_admission_limits: Callable[["Request", int, bool], AdmissionLimits]
     ) -> None:
         for connector in self._connectors:
             connector.bind_admission_limits(get_admission_limits)

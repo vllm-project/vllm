@@ -211,12 +211,12 @@ class KVConnectorWorkerMetadata(ABC):
 
 
 class AdmissionLimits(NamedTuple):
-    """What the scheduler's admission check allows a waiting request."""
+    """What the scheduler's admission check asks of a waiting request."""
 
+    # Blocks the request must take.
+    num_required_blocks: int
     # Free blocks the request may take.
     num_available_blocks: int
-    # Tokens its full sequence must fit, with the first decode step's slots.
-    num_full_sequence_tokens: int
 
 
 class KVConnectorBase_V1(ABC):
@@ -337,7 +337,7 @@ class KVConnectorBase_V1(ABC):
         self._kv_cache_config = kv_cache_config
         self._kv_cache_manager: KVCacheManager | None = None
         self._get_admission_limits: (
-            Callable[[Request, bool], AdmissionLimits] | None
+            Callable[[Request, int, bool], AdmissionLimits] | None
         ) = None
         self._role = role
 
@@ -633,10 +633,10 @@ class KVConnectorBase_V1(ABC):
         self.bind_gpu_block_pool(kv_cache_manager.block_pool)
 
     def bind_admission_limits(
-        self, get_admission_limits: Callable[["Request", bool], AdmissionLimits]
+        self, get_admission_limits: Callable[["Request", int, bool], AdmissionLimits]
     ) -> None:
         """Bind the scheduler's admission limits for a waiting request, given
-        whether its KV loads asynchronously."""
+        its external hit tokens and whether its KV loads asynchronously."""
         self._get_admission_limits = get_admission_limits
 
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:

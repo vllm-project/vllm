@@ -59,7 +59,6 @@ from vllm.config import (
     KVEventsConfig,
     KVTransferConfig,
     ParallelConfig,
-    SchedulerConfig,
     SpeculativeConfig,
 )
 from vllm.distributed.aux_output_connector.connector import (
@@ -348,7 +347,6 @@ def test_swa_offload_window_covers_unaligned_hit(
     )
     config = SimpleNamespace(
         num_hash_lookahead_tokens=0,
-        scheduler_config=SchedulerConfig.default_factory(),
         speculative_config=None,
         kv_transfer_config=None,
         cache_config=SimpleNamespace(
