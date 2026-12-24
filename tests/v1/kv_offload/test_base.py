@@ -21,11 +21,13 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
     ScheduleEndContext,
     StepEndContext,
+    StepResult,
     StoreTrigger,
     TierFilter,
     TierMatcher,
     make_offload_key,
 )
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 _KEYS = [make_offload_key(bytes([i]) * 32, group_idx=i) for i in range(2)]
@@ -35,6 +37,10 @@ _REQ_CONTEXT = ReqContext(
     load_tier_filter=TierFilter((TierMatcher(Medium.CPU, Locality.LOCAL),)),
     num_computed_tokens=32,
 )
+_STATS = OffloadingStats()
+_STATS.increase_counter("counter", 2, labelvalues=("a", "b"))
+_STATS.set_gauge("gauge", 1)
+_STATS.observe_histogram("histogram", 0.5)
 
 
 @pytest.mark.parametrize(
@@ -68,6 +74,19 @@ _REQ_CONTEXT = ReqContext(
                 ),
             ]
         ),
+        StepResult(
+            pending=True,
+            events=[
+                OffloadingEvent(
+                    keys=_KEYS,
+                    medium=Medium.CPU,
+                    removed=False,
+                    req_id="req",
+                    positions=[16, 32],
+                )
+            ],
+            stats=_STATS,
+        ),
     ],
     ids=lambda value: type(value).__name__,
 )
@@ -99,6 +118,7 @@ def _non_native_types(info: msgspec.inspect.Type) -> Iterator[type]:
         StepEndContext,
         ReqContext,
         OffloadingEvent,
+        StepResult,
     ],
     ids=lambda boundary_type: boundary_type.__name__,
 )

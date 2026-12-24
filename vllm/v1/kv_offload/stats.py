@@ -21,9 +21,6 @@ class StatsKey:
     TYPES = "types"
     # Maps metric name -> {label values tuple -> observed value (number or list)}
     DATA = "data"
-    # One mapping of info metric label name -> label value for each series.
-    # None until a manager reports it, and one empty mapping for no fact.
-    INFO = "info"
 
 
 @dataclass
@@ -35,7 +32,6 @@ class OffloadingStats:
         {
             StatsKey.TYPES: {name: MetricType.*, ...},
             StatsKey.DATA:  {name: {labelvalues: value, ...}, ...},
-            StatsKey.INFO:  [{labelname: labelvalue, ...}, ...] | None,
         }
 
     This structure is self-describing: it survives IPC serialization
@@ -46,12 +42,6 @@ class OffloadingStats:
     use the latest snapshot per-label-tuple, and histogram values are lists of
     observed samples per-label-tuple. Unlabeled metrics use `()` as their
     labelvalues tuple.
-
-    `INFO` holds the static config facts of one series each, which the
-    scheduler sends once per process. It stays out of `DATA`, because its
-    label names are known only when the payload arrives. It holds label names,
-    not metric names, so a manager that accesses its own metrics walks
-    `metric_sections()`.
     """
 
     data: dict[str, Any] = field(default_factory=dict)
@@ -64,7 +54,6 @@ class OffloadingStats:
         self.data = {
             StatsKey.TYPES: {},
             StatsKey.DATA: {},
-            StatsKey.INFO: None,
         }
 
     @property
@@ -86,14 +75,6 @@ class OffloadingStats:
     def aggregate(self, other: "OffloadingStats") -> Self:
         if other.is_empty():
             return self
-        # The scheduler payload merges into the worker payload
-        # (v1/core/sched/scheduler.py), so the info must survive the merge in
-        # this direction to reach the Prometheus frontend. reduce() drops it, so
-        # it never reaches a log line. The scheduler sends it once, so a later
-        # payload with no info must not clear it.
-        other_info = other.data.get(StatsKey.INFO)
-        if other_info is not None:
-            self.data[StatsKey.INFO] = [dict(series_info) for series_info in other_info]
         other_types = other._types
         other_values = other._values
         for key, other_label_values in other_values.items():
@@ -124,36 +105,8 @@ class OffloadingStats:
                     )
         return self
 
-    def reduce(self) -> dict[str, int | float]:
-        """Reduce the observations collected during a time interval to one or
-        more representative values (eg avg/median/sum of the series).
-        This is meant to be called by the logger to produce a summary of the
-        stats for the last time interval.
-        """
-        return_dict: dict[str, int | float] = {}
-        for key, label_value_map in self._values.items():
-            type_str = self._types.get(key)
-            if type_str is None:
-                raise AssertionError(f"Unknown offloading stats key: {key}")
-            for labelvalues, value in label_value_map.items():
-                key_with_labels = f"{key}:{labelvalues}" if labelvalues else key
-                if type_str == MetricType.HISTOGRAM:
-                    assert isinstance(value, list)
-                    return_dict[f"{key_with_labels}_count"] = len(value)
-                    return_dict[f"{key_with_labels}_sum"] = sum(value)
-                elif type_str in (MetricType.COUNTER, MetricType.GAUGE):
-                    assert isinstance(value, int | float)
-                    return_dict[key_with_labels] = value
-                else:
-                    raise AssertionError(
-                        f"Unknown metric type '{type_str}' for key: {key}"
-                    )
-        return return_dict
-
     def is_empty(self) -> bool:
-        # An info-only payload is not empty. It carries no observation, but the
-        # caller drops an empty payload, and the info must reach the frontend.
-        return not self.data.get(StatsKey.DATA) and self.data.get(StatsKey.INFO) is None
+        return not self.data.get(StatsKey.DATA)
 
     def increase_counter(
         self,

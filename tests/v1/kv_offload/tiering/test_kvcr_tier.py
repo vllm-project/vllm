@@ -28,9 +28,7 @@ from kvcr.types import (
     QueryStatus,
 )
 
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-    OffloadingConnectorStats,
-)
+from tests.v1.kv_offload.conftest import flatten_stats
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     LookupResult,
@@ -40,6 +38,7 @@ from vllm.v1.kv_offload.base import (
     ScheduleEndContext,
     make_offload_key,
 )
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
     ClaimResult,
@@ -93,7 +92,7 @@ class RecordingKVCR:
         self.framework_control: _StubControlChannel | None = None
         self.inventory_sink = None
         self.query_status = QueryStatus.MISS
-        self.stats: OffloadingConnectorStats | None = None
+        self.stats: OffloadingStats | None = None
         self.submit_hint_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.discard_hint_calls: list[str] = []
         self.align_sequence_calls: list[tuple[list[BlockKey], bool]] = []
@@ -163,7 +162,7 @@ class RecordingKVCR:
         self.completed = []
         return completed
 
-    def get_stats(self) -> OffloadingConnectorStats | None:
+    def get_stats(self) -> OffloadingStats | None:
         stats = self.stats
         self.stats = None
         return stats
@@ -682,7 +681,7 @@ def test_kvcr_telemetry_is_opt_in_and_namespaced_at_vllm_boundary(
     returned = tier.get_stats()
 
     assert returned is stats
-    assert returned.reduce() == {f"{namespaced_name}:{labels}": value}
+    assert flatten_stats(returned) == {f"{namespaced_name}:{labels}": value}
 
 
 @pytest.mark.parametrize(

@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from tests.v1.kv_offload.conftest import positions_for
+from tests.v1.kv_offload.conftest import flatten_stats, positions_for
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -357,7 +357,7 @@ class TestBackpressure:
 
         stats = self.manager.get_stats()
         assert stats is not None
-        reduced = stats.reduce()
+        reduced = flatten_stats(stats)
         stores_key = TieringOffloadingMetrics.BACKPRESSURE_STORES_DROPPED
         blocks_key = TieringOffloadingMetrics.BACKPRESSURE_BLOCKS_DROPPED
         assert reduced[f"{stores_key}:('1:delayed',)"] == 6
@@ -600,7 +600,7 @@ class TestBackpressure:
 
         stats = self.manager.get_stats()
         assert stats is not None
-        reduced = stats.reduce()
+        reduced = flatten_stats(stats)
 
         ema_key = TieringOffloadingMetrics.BACKPRESSURE_STORE_LATENCY_EMA
         stores_key = TieringOffloadingMetrics.BACKPRESSURE_STORES_DROPPED

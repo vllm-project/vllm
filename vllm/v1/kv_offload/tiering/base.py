@@ -24,6 +24,7 @@ from vllm.v1.kv_offload.base import (
     ScheduleEndContext,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering.backpressure import (
     BackpressureDetector,
 )
@@ -31,7 +32,6 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import OffloadingSpec
-    from vllm.v1.kv_offload.stats import OffloadingStats
 
 
 # Type alias for job IDs used in async transfer tracking.
@@ -632,7 +632,7 @@ class SecondaryTierManager(ABC):
         """
         return {}
 
-    def get_stats(self) -> "OffloadingStats | None":
+    def get_stats(self) -> OffloadingStats | None:
         """Return and reset metric observations collected by this tier.
 
         TieringOffloadingManager adds the TIER_LABEL value as the first label

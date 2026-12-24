@@ -4,7 +4,6 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-import msgspec
 import pytest
 from prometheus_client import Counter, Gauge, Histogram
 
@@ -13,6 +12,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingWorkerMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
+    INFO_KEY,
     KV_OFFLOAD_CONFIG_INFO,
     OffloadingConnectorStats,
     OffloadPromMetrics,
@@ -24,16 +24,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.v1.kv_offload.base import (
-    Medium,
     OffloadingCounterMetadata,
-    OffloadingEvent,
     OffloadingGaugeMetadata,
     OffloadingHistogramMetadata,
-    StepResult,
-    make_offload_key,
 )
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
-from vllm.v1.kv_offload.stats import MetricType, OffloadingStats, StatsKey
+from vllm.v1.kv_offload.stats import MetricType, StatsKey
 from vllm.v1.kv_offload.tiering.base import TieringOffloadingMetrics
 from vllm.v1.outputs import KVConnectorOutput
 
@@ -495,29 +491,6 @@ def test_reset():
     assert offload_connector_stats.is_empty()
 
 
-def test_step_result_round_trips_through_msgpack():
-    stats = OffloadingStats()
-    stats.increase_counter(MY_COUNTER, 2, labelvalues=("a", "b"))
-    stats.set_gauge(READY, 1)
-    stats.observe_histogram(LOOKUP_LATENCY, 0.5)
-    result = StepResult(
-        pending=True,
-        events=[
-            OffloadingEvent(
-                keys=[make_offload_key(b"\x01" * 32, group_idx=0)],
-                medium=Medium.CPU,
-                removed=False,
-                req_id="req",
-                positions=[16],
-            )
-        ],
-        stats=stats,
-    )
-
-    encoded = msgspec.msgpack.encode(result)
-    assert msgspec.msgpack.decode(encoded, type=StepResult) == result
-
-
 def test_prom_metrics_observes_manager_counter():
     prom_metrics = OffloadPromMetrics(
         vllm_config=_FakeVllmConfig(),
@@ -899,9 +872,7 @@ def test_prom_metrics_declares_the_info_gauge_from_the_spec_keys():
     # that never reports exposes no series.
     assert gauge_def.children == []
 
-    prom_metrics.observe(
-        {StatsKey.INFO: [{"cpu_num_chunks": 512, "root_dir_name": "a"}]}
-    )
+    prom_metrics.observe({INFO_KEY: [{"cpu_num_chunks": 512, "root_dir_name": "a"}]})
 
     # Every value renders as a label value, and the metric itself is pinned
     # to 1.
@@ -915,7 +886,7 @@ def test_prom_metrics_reads_the_info_payload_by_label_name():
     order, so the frontend must key on the name rather than on the position."""
     prom_metrics = _prom_metrics(info_keys=("first", "second"))
 
-    prom_metrics.observe({StatsKey.INFO: [{"second": 2, "first": 1}]})
+    prom_metrics.observe({INFO_KEY: [{"second": 2, "first": 1}]})
 
     gauge_def = prom_metrics._offloading_metric_defs[KV_OFFLOAD_CONFIG_INFO]
     (gauge,) = gauge_def.children
@@ -930,7 +901,7 @@ def test_prom_metrics_reports_one_info_series_for_each_mapping():
 
     prom_metrics.observe(
         {
-            StatsKey.INFO: [
+            INFO_KEY: [
                 {"source": "1", "root_dir_name": "a"},
                 {"source": "2", "root_dir_name": "b"},
             ]
@@ -964,7 +935,7 @@ def test_prom_metrics_reports_the_info_gauge_without_manager_labels():
     alone answers whether offloading runs."""
     prom_metrics = _prom_metrics()
 
-    prom_metrics.observe({StatsKey.INFO: [{}]})
+    prom_metrics.observe({INFO_KEY: [{}]})
 
     gauge_def = prom_metrics._offloading_metric_defs[KV_OFFLOAD_CONFIG_INFO]
     assert gauge_def.kwargs["labelnames"] == ["model_name", "engine"]
@@ -985,7 +956,7 @@ def test_prom_metrics_empties_a_declared_info_label_no_manager_fills():
     with patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics.logger"
     ) as mock_logger:
-        prom_metrics.observe({StatsKey.INFO: [{"filled": 512}]})
+        prom_metrics.observe({INFO_KEY: [{"filled": 512}]})
 
     assert mock_logger.warning_once.call_count == 1
     gauge_def = prom_metrics._offloading_metric_defs[KV_OFFLOAD_CONFIG_INFO]
@@ -1008,7 +979,7 @@ def test_prom_metrics_keeps_quiet_when_a_name_belongs_to_another_series():
     ) as mock_logger:
         prom_metrics.observe(
             {
-                StatsKey.INFO: [
+                INFO_KEY: [
                     {"source": "1", "root_dir_name": "kv_a"},
                     {"source": "2", "bucket": "kv_bucket"},
                 ]
@@ -1031,7 +1002,7 @@ def test_prom_metrics_drops_an_info_label_the_spec_did_not_declare():
     with patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics.logger"
     ) as mock_logger:
-        prom_metrics.observe({StatsKey.INFO: [{"declared": 512, "undeclared": 1}]})
+        prom_metrics.observe({INFO_KEY: [{"declared": 512, "undeclared": 1}]})
 
     assert mock_logger.warning_once.call_count == 1
     gauge_def = prom_metrics._offloading_metric_defs[KV_OFFLOAD_CONFIG_INFO]
@@ -1045,8 +1016,8 @@ def test_prom_metrics_reports_the_info_of_every_engine():
     the gauge and differ by the engine label alone."""
     prom_metrics = _prom_metrics(info_keys=("cpu_num_chunks",))
 
-    prom_metrics.observe({StatsKey.INFO: [{"cpu_num_chunks": 512}]}, engine_idx=0)
-    prom_metrics.observe({StatsKey.INFO: [{"cpu_num_chunks": 512}]}, engine_idx=1)
+    prom_metrics.observe({INFO_KEY: [{"cpu_num_chunks": 512}]}, engine_idx=0)
+    prom_metrics.observe({INFO_KEY: [{"cpu_num_chunks": 512}]}, engine_idx=1)
 
     gauge_def = prom_metrics._offloading_metric_defs[KV_OFFLOAD_CONFIG_INFO]
     assert [child.labelvalues for child in gauge_def.children] == [
@@ -1078,7 +1049,7 @@ def test_aggregate_keeps_the_config_info_of_the_other_payload():
 
     worker_stats.aggregate(scheduler_stats)
 
-    assert worker_stats.data[StatsKey.INFO] == [{"cpu_num_chunks": "512"}]
+    assert worker_stats.data[INFO_KEY] == [{"cpu_num_chunks": "512"}]
     assert worker_stats.data[StatsKey.DATA][LOAD_BYTES] == {(): 100}
 
 
@@ -1092,23 +1063,7 @@ def test_aggregate_keeps_the_config_info_of_a_later_payload():
 
     stats.aggregate(later_stats)
 
-    assert stats.data[StatsKey.INFO] == [{"cpu_num_chunks": "512"}]
-
-
-def test_metric_sections_leave_out_the_config_info():
-    """A manager accesses its own metrics by a walk over the metric sections, as
-    KVCRSecondaryTierManager does in v1/kv_offload/tiering/kvcr/manager.py. The
-    info section holds label names, not metric names, so it stays out of that
-    walk."""
-    stats = OffloadingConnectorStats()
-    stats.increase_counter(MY_COUNTER, 2, ("remote_deliver",))
-    stats.set_info([{"info_label": "local"}])
-
-    info = stats.data[StatsKey.INFO]
-    sections = stats.metric_sections()
-
-    assert not any(section is info for section in sections)
-    assert sections == (stats.data[StatsKey.TYPES], stats.data[StatsKey.DATA])
+    assert stats.data[INFO_KEY] == [{"cpu_num_chunks": "512"}]
 
 
 def test_logging_writes_no_line_for_an_info_only_payload():
@@ -1145,10 +1100,10 @@ def test_scheduler_sends_the_config_info_once(request_runner):
     stats = runner.connector_scheduler.get_stats()
 
     assert stats is not None
-    assert stats.data[StatsKey.INFO] == [{}]
+    assert stats.data[INFO_KEY] == [{}]
     stats = runner.connector_scheduler.get_stats()
     assert stats is not None
-    assert stats.data.get(StatsKey.INFO) is None
+    assert stats.data.get(INFO_KEY) is None
 
 
 def test_scheduler_reports_ready_on_every_payload_without_async_init(
