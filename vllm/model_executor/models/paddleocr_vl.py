@@ -232,13 +232,34 @@ class PaddleOCRVLProcessingInfo(BaseProcessingInfo):
         else:
             # Defined in Transformers library (requires v5.0 or above)
             max_pixels = image_processor.size.longest_edge
-        max_num_tokens = max_pixels // (factor**2)
-        # Find factors of max_num_tokens close to its square root
-        # to create a dummy image with a reasonable aspect ratio.
-        h_patches = int(math.sqrt(max_num_tokens))
-        max_num_tokens -= max_num_tokens % h_patches
-        w_patches = max_num_tokens // h_patches
-        return ImageSize(height=h_patches * factor, width=w_patches * factor)
+        options = self._merge_and_resolve_mm_processor_kwargs({})
+        kwargs = options.get("images_kwargs", {})
+        size = kwargs.get("size") or {}
+        max_pixels = kwargs.get("max_pixels") or size.get("longest_edge") or max_pixels
+        budget = max(1, max_pixels // factor**2)
+        resize = kwargs.get("do_resize", image_processor.do_resize)
+        to_grid = round if resize else math.floor
+        hints = self.ctx.get_mm_config().limit_per_prompt.get("image")
+        width = (hints and hints.width) or budget * factor
+        height = (hints and hints.height) or budget * factor
+        short, long = sorted((width, height))
+
+        # Maximize grid area, preferring the most square grid on ties.
+        best = (0, 0, 0)
+        max_rows = min(math.isqrt(budget), max(1, to_grid(short / factor)))
+        for rows in range(1, max_rows + 1):
+            # The 200:1 check precedes rounding, which breaks ties to even.
+            extra = (factor - rows % 2) // 2 if resize else 0
+            max_h = min(short, rows * factor + extra)
+            w = min(long, budget // rows * factor, 200 * max_h)
+            cols = to_grid(w / factor)
+            best = max(best, (rows * cols, rows, min(w, max(1, cols) * factor)))
+
+        _, rows, w = best
+        h = max(rows * factor, math.ceil(w / 200))
+        if width < height:
+            h, w = w, h
+        return ImageSize(height=h, width=w)
 
 
 class PaddleOCRVLDummyInputsBuilder(BaseDummyInputsBuilder[PaddleOCRVLProcessingInfo]):
