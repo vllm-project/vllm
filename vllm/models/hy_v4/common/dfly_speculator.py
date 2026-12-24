@@ -620,6 +620,9 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             else:
                 self.query_model(**model_inputs)
 
+    def num_confidence_steps(self, num_speculative_tokens: int) -> int:
+        return self.num_speculative_steps if num_speculative_tokens > 0 else 0
+
     @torch.inference_mode()
     def propose(
         self,

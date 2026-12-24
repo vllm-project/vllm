@@ -14,7 +14,9 @@ import torch.multiprocessing as mp
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import parallel_state
+from vllm.models.hy_v4.common.dfly_speculator import HYV4DFlySpeculator
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
+from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.gpu.async_utils import StepTimingSample
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification as adaptive_module
 from vllm.v1.worker.gpu.spec_decode import draft_early_exit as early_exit_module
@@ -26,6 +28,14 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
+from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
+    MultiModuleMTPSpeculator,
+)
+from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
+from vllm.v1.worker.gpu.spec_decode.suffix.speculator import SuffixSpeculator
 
 
 def make_manager(
@@ -316,7 +326,7 @@ def test_budgets_read_confidences_of_oldest_in_flight_step() -> None:
 
     def record_and_read(step: int) -> list[float]:
         probs = torch.full((2, 1), step / 10, dtype=torch.float32, device=device)
-        manager.record_confidences(probs, batch)
+        manager.record_confidences(probs, batch, 1)
         return manager._stale_confidences[manager._stale_idx].np[:, 0].tolist()
 
     assert record_and_read(1) == [1.0, 1.0]
@@ -329,6 +339,167 @@ def test_budgets_read_confidences_of_oldest_in_flight_step() -> None:
     assert record_and_read(6) == pytest.approx([0.4, 1.0])
     # Copied after the add: the new request's own confidences.
     assert record_and_read(7) == pytest.approx([0.5, 0.5])
+
+
+def _cpu_confidence_manager(
+    monkeypatch: pytest.MonkeyPatch, num_reqs: int, num_steps: int
+) -> AdaptiveVerificationManager:
+    """A single-slot manager with inert stream and event handles, so
+    `record_confidences` can be exercised on CPU tensors. The real constructor
+    needs an accelerator for its D2H stream and events."""
+    manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    manager.num_speculative_steps = num_steps
+    manager.req_states = SimpleNamespace(
+        device=torch.device("cpu"),
+        num_computed_tokens_np=np.ones(num_reqs, dtype=np.int32),
+        prefill_len=SimpleNamespace(np=np.ones(num_reqs, dtype=np.int32)),
+    )
+    manager._confidence_probs = torch.zeros(num_reqs, num_steps)
+    manager._stale_confidences = [
+        CpuGpuBuffer(
+            num_reqs, num_steps, dtype=torch.float32, device=torch.device("cpu")
+        )
+    ]
+    manager._stale_idx = 0
+    manager._pending_resets = [[]]
+    manager._undrafted = None
+    manager._early_exit = None
+    manager._copy_events = [
+        SimpleNamespace(synchronize=lambda: None, record=lambda: None)
+    ]
+    manager._copy_stream = SimpleNamespace(wait_stream=lambda stream: None)
+    monkeypatch.setattr(adaptive_module, "stream", lambda *args: nullcontext())
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda device: None)
+    return manager
+
+
+@pytest.mark.parametrize(
+    ("filled", "expected"),
+    [
+        (
+            2,
+            [[0.7, 0.6, 1.0, 1.0], [0.4, 0.4, 0.4, 0.4], [0.9, 0.8, 1.0, 1.0]],
+        ),
+        (
+            0,
+            [[1.0, 1.0, 1.0, 1.0], [0.4, 0.4, 0.4, 0.4], [1.0, 1.0, 1.0, 1.0]],
+        ),
+    ],
+)
+def test_record_confidences_neutralizes_unfilled_columns(
+    monkeypatch: pytest.MonkeyPatch, filled: int, expected: list[list[float]]
+) -> None:
+    """Dynamic K can draft fewer positions than the confidence buffer is wide.
+    Positions the drafter did not write this step hold no observation, so they
+    must not keep an earlier proposal's values."""
+    manager = _cpu_confidence_manager(monkeypatch, num_reqs=3, num_steps=4)
+    manager._confidence_probs[1].fill_(0.4)
+    batch = SimpleNamespace(
+        num_reqs=2,
+        idx_mapping=torch.tensor([2, 0]),
+        idx_mapping_np=np.array([2, 0]),
+    )
+    probs = torch.tensor([[0.9, 0.8, 0.1, 0.05], [0.7, 0.6, 0.2, 0.3]])
+    manager.record_confidences(probs, batch, filled)  # type: ignore[arg-type]
+
+    expected_tensor = torch.tensor(expected)
+    assert torch.equal(manager._confidence_probs, expected_tensor)
+    assert manager._stale_confidences[0].np.tolist() == expected_tensor.tolist()
+
+
+def test_record_confidences_keeps_a_fully_filled_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _cpu_confidence_manager(monkeypatch, num_reqs=3, num_steps=4)
+    manager._confidence_probs[1].fill_(0.4)
+    batch = SimpleNamespace(
+        num_reqs=2,
+        idx_mapping=torch.tensor([2, 0]),
+        idx_mapping_np=np.array([2, 0]),
+    )
+    probs = torch.tensor([[0.9, 0.8, 0.1, 0.05], [0.7, 0.6, 0.2, 0.3]])
+    manager.record_confidences(probs, batch, 4)  # type: ignore[arg-type]
+
+    expected = torch.tensor(
+        [
+            [0.7, 0.6, 0.2, 0.3],
+            [0.4, 0.4, 0.4, 0.4],
+            [0.9, 0.8, 0.1, 0.05],
+        ]
+    )
+    assert torch.equal(manager._confidence_probs, expected)
+    assert manager._stale_confidences[0].np.tolist() == expected.tolist()
+
+
+def test_fixed_width_speculator_keeps_predictions_past_requested_k(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    speculator: Any = object.__new__(DFlashSpeculator)
+    speculator.num_speculative_steps = 4
+    manager = _cpu_confidence_manager(monkeypatch, num_reqs=1, num_steps=4)
+    batch = SimpleNamespace(
+        num_reqs=1, idx_mapping=torch.arange(1), idx_mapping_np=np.arange(1)
+    )
+    probs = torch.tensor([[0.9, 0.8, 0.7, 0.6]])
+    num_steps = speculator.num_confidence_steps(2)
+    manager.record_confidences(probs, batch, num_steps)  # type: ignore[arg-type]
+
+    assert torch.equal(manager._confidence_probs, probs)
+
+
+@pytest.mark.parametrize(
+    ("speculator_cls", "num_speculative_tokens", "expected"),
+    [
+        (EagleSpeculator, 0, 0),
+        (EagleSpeculator, 1, 1),
+        (EagleSpeculator, 2, 2),
+        (EagleSpeculator, 8, 8),
+        (HYV4DFlySpeculator, 0, 0),
+        (HYV4DFlySpeculator, 1, 8),
+        (HYV4DFlySpeculator, 2, 8),
+        (HYV4DFlySpeculator, 8, 8),
+        (DFlashSpeculator, 0, 0),
+        (DFlashSpeculator, 1, 8),
+        (DFlashSpeculator, 2, 8),
+        (DFlashSpeculator, 8, 8),
+        (DSparkSpeculator, 0, 0),
+        (DSparkSpeculator, 2, 8),
+        (DSparkSpeculator, 8, 8),
+        (MultiModuleMTPSpeculator, 0, 8),
+        (MultiModuleMTPSpeculator, 2, 8),
+        (SuffixSpeculator, 0, 8),
+        (SuffixSpeculator, 2, 8),
+    ],
+)
+def test_speculators_report_filled_confidence_steps(
+    speculator_cls: type[BaseSpeculator],
+    num_speculative_tokens: int,
+    expected: int,
+) -> None:
+    speculator: Any = object.__new__(speculator_cls)
+    speculator.num_speculative_steps = 8
+
+    assert speculator.num_confidence_steps(num_speculative_tokens) == expected
+
+
+def test_budget_ignores_confidence_past_the_filled_columns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later step can verify draft slots past the positions a proposal wrote
+    confidences for. Leftover values there must not set the budget."""
+    manager = _cpu_confidence_manager(monkeypatch, num_reqs=1, num_steps=4)
+    batch = SimpleNamespace(
+        num_reqs=1, idx_mapping=torch.arange(1), idx_mapping_np=np.arange(1)
+    )
+    manager.record_confidences(torch.tensor([[0.9, 0.8, 0.1, 0.05]]), batch, 2)  # type: ignore[arg-type]
+    manager.cost_tables = (np.zeros(2), np.array([0.0, 1.0, 1.1, 1.5, 1.95, 2.3]))
+    manager.kv_cost_ms_per_token = 0.0
+    manager._max_total_logits = 1 << 30
+    manager.num_bonus_tokens = 1
+
+    num_tokens = manager.get_num_tokens(np.array([5]), np.array([4]), np.array([0]))
+
+    assert num_tokens == 5
 
 
 def test_budget_stops_where_marginal_drafts_stop_paying_for_themselves():
@@ -459,7 +630,7 @@ def test_undrafted_estimates_fold_the_oldest_step_drafted_positions() -> None:
     )
     probs = torch.tensor([[0.8, 0.0], [0.6, 0.4]], device=device)
     for _ in range(3):
-        manager.record_confidences(probs, batch)  # type: ignore[arg-type]
+        manager.record_confidences(probs, batch, 2)  # type: ignore[arg-type]
 
     assert manager._undrafted is not None
     assert manager._undrafted.counts.tolist() == [[1, 0], [1, 1]]

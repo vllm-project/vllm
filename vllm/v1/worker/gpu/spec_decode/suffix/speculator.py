@@ -605,6 +605,9 @@ class SuffixSpeculator(BaseSpeculator):
         if self.enable_adaptive_verification:
             self.new_slots.append(req_index)
 
+    def num_confidence_steps(self, num_speculative_tokens: int) -> int:
+        return self.num_speculative_steps
+
     def reset_state(self) -> None:
         """Forget everything learned so far (used after the warmup requests)."""
         self.corpus.fill_(-1)

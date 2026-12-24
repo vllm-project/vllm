@@ -150,6 +150,9 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         # Every draft logits write goes through sample_draft.
         return True
 
+    def num_confidence_steps(self, num_speculative_tokens: int) -> int:
+        return self.num_speculative_steps
+
     @torch.inference_mode()
     def propose(
         self,

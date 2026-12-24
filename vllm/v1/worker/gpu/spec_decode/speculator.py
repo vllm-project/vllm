@@ -128,6 +128,15 @@ class BaseSpeculator(ABC):
     ) -> torch.Tensor:
         pass
 
+    def num_confidence_steps(self, num_speculative_tokens: int) -> int:
+        """Leading confidence columns valid for this step's proposal.
+
+        The default matches drafters that stop at the requested token count.
+        Speculators that always fill the full row override this; return 0 when
+        the step proposes no drafts so the whole row is neutralized.
+        """
+        return num_speculative_tokens
+
     def prepare_watermarking(
         self, sampler: "GPUWatermarkSampler", idx_mapping: torch.Tensor
     ) -> None:

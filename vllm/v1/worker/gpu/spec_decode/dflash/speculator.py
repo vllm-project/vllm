@@ -533,6 +533,9 @@ class DFlashSpeculator(DraftModelSpeculator):
         # PCPManager.sync_drafts indexes draft logits by request slot.
         return not self._has_target_pcp
 
+    def num_confidence_steps(self, num_speculative_tokens: int) -> int:
+        return self.num_speculative_steps if num_speculative_tokens > 0 else 0
+
     @torch.inference_mode()
     def propose(
         self,
