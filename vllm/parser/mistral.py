@@ -564,17 +564,19 @@ class MistralParser(ParserEngine):
         content: str | None = None
         if self.bot_token in model_output:
             # pre-v11: content[BOT] [{tool_call1},{tool_call2}]
-            # Repeated BOT tokens with nothing between them count as one, and
-            # output after a later BOT token is trailing text, as in streaming.
-            content, *segments = model_output.split(self.bot_token)
-            stringified_tool_calls = next(
-                (segment.strip() for segment in segments if segment.strip()), ""
-            )
+            # Repeated BOT tokens with nothing between them count as one. A BOT
+            # token inside the JSON is part of it; if it doesn't parse, only the
+            # text up to the next BOT token is used.
+            content, _, json_text = model_output.partition(self.bot_token)
+            json_text = json_text.strip()
+            while json_text.startswith(self.bot_token):
+                json_text = json_text[len(self.bot_token) :].strip()
+            stringified_tool_calls = json_text.split(self.bot_token)[0].strip()
         elif tool_choice == "required" or isinstance(
             tool_choice, ChatCompletionNamedToolChoiceParam
         ):
             # Guided bare-array output (no [TOOL_CALLS] marker).
-            stringified_tool_calls = model_output.strip()
+            stringified_tool_calls = json_text = model_output.strip()
         else:
             return ExtractedToolCallInformation(
                 tools_called=False, tool_calls=[], content=model_output
@@ -584,7 +586,7 @@ class MistralParser(ParserEngine):
             # Use raw_decode to parse the first valid JSON value,
             # ignoring trailing tokens the model may emit after
             # the tool call array.
-            parsed, _ = json.JSONDecoder().raw_decode(stringified_tool_calls)
+            parsed, _ = json.JSONDecoder().raw_decode(json_text)
         except json.JSONDecodeError:
             try:
                 raw_tool_call = self.tool_call_regex.findall(stringified_tool_calls)[0]
