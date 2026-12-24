@@ -428,6 +428,30 @@ def as_fp32_logits(logits: torch.Tensor, row_ends: torch.Tensor) -> torch.Tensor
     return out
 
 
+def _prefill_bf16_topk_policy(
+    selector,
+    logits: torch.Tensor,
+    topk_tokens: int,
+    dcp_world_size: int,
+    *,
+    candidate_filtered: bool,
+) -> tuple[bool, bool]:
+    """Return (use_deep_select, use_bf16_topk) for a prefill chunk.
+
+    Candidate-filtered logits stay FP32: DeepSelect and the BF16-native
+    per-row kernel are enabled only on the dense path.
+    """
+    if candidate_filtered:
+        return False, False
+    use_deep_select = selector.prefill_takes_bf16_logits(
+        logits, topk_tokens, dcp_world_size
+    )
+    use_bf16_topk = use_deep_select or selector.prefill_per_row_takes_bf16_logits(
+        logits, topk_tokens, dcp_world_size
+    )
+    return use_deep_select, use_bf16_topk
+
+
 def _decode_chunk_ranges(
     rows: int, width: int, budget: int, itemsize: int
 ) -> list[tuple[int, int]]:
@@ -494,7 +518,9 @@ def _varlen_decode_rows(
     )
     row_ends = seq_lens.view(-1)
     selector = get_indexer_topk(topk_backend)
-    if not selector.takes_bf16_logits(logits, topk_tokens, end - start):
+    if candidate_blocks is not None or not selector.takes_bf16_logits(
+        logits, topk_tokens, end - start
+    ):
         logits = as_fp32_logits(logits, row_ends)
     if candidate_blocks is not None:
         candidates = candidate_blocks[start:end]
@@ -508,7 +534,9 @@ def _varlen_decode_rows(
                 candidates,
                 1,
                 score_dtype=(
-                    torch.float32 if topk_backend in ("auto", "persistent") else None
+                    torch.float32
+                    if topk_backend in ("auto", "cooperative", "persistent")
+                    else None
                 ),
             )
         else:
@@ -1097,18 +1125,15 @@ def sparse_attn_indexer(
                             logits_dtype=logits_dtype,
                         )
                         # DeepSelect and the BF16-native per-row kernel rank
-                        # bf16 logits in place of their exact fp32 copy. Keep
-                        # candidate-filtered logits FP32 for now: candidate
-                        # masking/selection runs on the dense path and is
-                        # validated separately.
-                        use_deep_select = selector.prefill_takes_bf16_logits(
-                            logits, topk_tokens, prefill_dcp_world_size
-                        )
-                        use_bf16_topk = use_deep_select or (
-                            candidate_blocks is None
-                            and selector.prefill_per_row_takes_bf16_logits(
-                                logits, topk_tokens, prefill_dcp_world_size
-                            )
+                        # bf16 logits in place of their exact fp32 copy.
+                        # Candidate-filtered logits stay FP32 because candidate
+                        # masking/selection runs on the dense path.
+                        use_deep_select, use_bf16_topk = _prefill_bf16_topk_policy(
+                            selector,
+                            logits,
+                            topk_tokens,
+                            prefill_dcp_world_size,
+                            candidate_filtered=candidate_blocks is not None,
                         )
                         if not use_bf16_topk:
                             logits = as_fp32_logits(logits, row_ends)
@@ -1363,9 +1388,13 @@ def sparse_attn_indexer(
             )
             # Keeping bf16 halves top-k/candidate reads. SM100 decode is varlen:
             # one context length per row.
-            if dcp_world_size != 1 or not get_indexer_topk(
-                topk_backend
-            ).takes_bf16_logits(logits, topk_tokens, logits.shape[0]):
+            if (
+                candidate_blocks is not None
+                or dcp_world_size != 1
+                or not get_indexer_topk(topk_backend).takes_bf16_logits(
+                    logits, topk_tokens, logits.shape[0]
+                )
+            ):
                 logits = as_fp32_logits(logits, seq_lens.view(-1))
         num_rows = logits.shape[0]
         if candidate_blocks is not None:

@@ -265,7 +265,7 @@ steps:
     - pytest -v -s tests/kernels/moe/test_deep_gemm_mega_moe.py
     - pytest -v -s tests/models/test_deepseek_v4_mega_moe.py
     # DeepSeek V4.1 sparse MQA logits (MXFP4 and FP8 indexer cache); SM100 only.
-    - pytest -v -s tests/model_executor/layers/test_mla_short_prefill_indexer.py -k "sparse_mqa_logits or prefill_top_k_backend or bounds_nan_rows"
+    - pytest -v -s tests/model_executor/layers/test_mla_short_prefill_indexer.py -k "sparse_mqa_logits or prefill_top_k_backend or bounds_nan_rows or prefill_per_row_bf16_logits or varlen_decode_candidate_blocks_force_fp32 or prefill_bf16_topk_policy_candidate_filtered"
   mirror:
     amd:
       automatic_shard: true

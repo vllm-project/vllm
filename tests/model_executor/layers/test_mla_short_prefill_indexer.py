@@ -943,6 +943,153 @@ def test_prefill_per_row_bf16_logits():
     assert not selector.prefill_per_row_takes_bf16_logits(bf16, 512, 1)
 
 
+def test_varlen_decode_candidate_blocks_force_fp32(monkeypatch):
+    """Candidate-filtered decode logits are upcast to FP32 before selection
+    and ranking, while the dense BF16 path remains enabled."""
+    from vllm.model_executor.layers import sparse_attn_indexer as si
+
+    rows, width, topk = 4, 32, 8
+    q = torch.zeros(rows, 1)
+    weights = torch.zeros(rows, 1)
+    kv_cache = torch.zeros(1, 16, 1)
+    decode = SimpleNamespace(
+        indices=torch.arange(rows, dtype=torch.int32),
+        seq_lens=torch.full((rows,), 16, dtype=torch.int32),
+        schedule_metadata=torch.zeros(1, dtype=torch.int32),
+        block_table=torch.zeros(rows, 1, dtype=torch.int32),
+    )
+    bf16_logits = torch.randn(rows, width, dtype=torch.bfloat16)
+    monkeypatch.setattr(si, "fp8_fp4_paged_mqa_logits", lambda *a, **k: bf16_logits)
+    monkeypatch.setattr(si, "as_fp32_logits", lambda x, ends: x.float())
+
+    seen: dict[str, object] = {}
+
+    class Selector:
+        def takes_bf16_logits(self, logits, topk_tokens, num_rows):
+            return True
+
+        def __call__(self, logits, seq_lens, next_n, out, topk_tokens, max_len):
+            seen["selector_dtype"] = logits.dtype
+            seen["out"] = out
+
+    selector = Selector()
+    monkeypatch.setattr(si, "get_indexer_topk", lambda backend: selector)
+
+    def fake_select(logits, starts, ends, k, block, out, repeat=1, score_dtype=None):
+        seen["select_dtype"] = logits.dtype
+        seen["score_dtype"] = score_dtype
+
+    def fake_mask(logits, starts, ends, candidates, blocksize, repeat=1):
+        seen["mask_dtype"] = logits.dtype
+
+    monkeypatch.setattr(si, "_select_candidate_blocks", fake_select)
+    monkeypatch.setattr(si, "_apply_candidate_mask", fake_mask)
+
+    topk_indices = torch.full((rows, topk), -1, dtype=torch.int32)
+    candidates = torch.zeros(rows, 4, dtype=torch.int32)
+    si._varlen_decode_rows(
+        q,
+        None,
+        weights,
+        kv_cache,
+        decode,
+        128,
+        128,
+        "cooperative",
+        topk,
+        topk_indices,
+        candidates,
+        16,
+        True,
+        torch.bfloat16,
+        0,
+        rows,
+    )
+    assert seen["select_dtype"] == torch.float32
+    assert seen["score_dtype"] == torch.float32
+    assert seen["selector_dtype"] == torch.float32
+
+    seen.clear()
+    si._varlen_decode_rows(
+        q,
+        None,
+        weights,
+        kv_cache,
+        decode,
+        128,
+        128,
+        "deep_select",
+        topk,
+        topk_indices,
+        candidates,
+        16,
+        False,
+        torch.bfloat16,
+        0,
+        rows,
+    )
+    assert seen["mask_dtype"] == torch.float32
+    assert seen["selector_dtype"] == torch.float32
+
+    seen.clear()
+    si._varlen_decode_rows(
+        q,
+        None,
+        weights,
+        kv_cache,
+        decode,
+        128,
+        128,
+        "deep_select",
+        topk,
+        topk_indices,
+        None,
+        16,
+        False,
+        torch.bfloat16,
+        0,
+        rows,
+    )
+    assert seen["selector_dtype"] == torch.bfloat16
+
+
+def test_prefill_bf16_topk_policy_candidate_filtered():
+    """Candidate-filtered prefill logits stay FP32 even when DeepSelect is
+    available; dense prefill retains both BF16-native paths."""
+
+    class Selector:
+        def __init__(self, deep: bool, per_row: bool):
+            self.deep = deep
+            self.per_row = per_row
+
+        def prefill_takes_bf16_logits(self, logits, topk_tokens, dcp_world_size):
+            return self.deep
+
+        def prefill_per_row_takes_bf16_logits(
+            self, logits, topk_tokens, dcp_world_size
+        ):
+            return self.per_row
+
+    logits = torch.zeros(2, 16, dtype=torch.bfloat16)
+    policy = sparse_indexer._prefill_bf16_topk_policy
+    assert policy(Selector(True, True), logits, 8, 1, candidate_filtered=False) == (
+        True,
+        True,
+    )
+    assert policy(Selector(False, True), logits, 8, 1, candidate_filtered=False) == (
+        False,
+        True,
+    )
+    assert policy(Selector(False, False), logits, 8, 1, candidate_filtered=False) == (
+        False,
+        False,
+    )
+    assert policy(Selector(True, True), logits, 8, 1, candidate_filtered=True) == (
+        False,
+        False,
+    )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_sparse_topk_remap_bounds_nan_rows():
     """DeepSelect writes an out-of-range sentinel to slot 0 of NaN rows (the
