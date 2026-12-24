@@ -2219,7 +2219,7 @@ def test_wait_for_save_retires_preempted_attempt_before_queueing():
     meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), {"req-a"})
     meta.add_request(live)
 
-    with patch.object(torch.cuda, "Event"):
+    with patch.object(torch, "Event"):
         w.wait_for_save(meta)
     w.get_finished(set(), meta)
 
@@ -5904,7 +5904,7 @@ def test_putting_consumer_queues_decode_save():
     meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
     meta.add_request(req)
 
-    with patch.object(torch.cuda, "Event") as event_cls:
+    with patch.object(torch, "Event") as event_cls:
         event = event_cls.return_value
         w.wait_for_save(meta)
 
