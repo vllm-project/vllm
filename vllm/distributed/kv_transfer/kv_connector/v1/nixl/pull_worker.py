@@ -22,6 +22,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import _is_attention_spec
 from vllm.logger import init_logger
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -290,6 +291,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     remote_info.remote_physical_blocks_per_logical
                 ),
                 prefill_group_ids=remote_group_ids,
+                load_start_token=meta.load_start_token,
+                load_end_token=meta.load_end_token,
             )
             reads = {
                 rank: (
@@ -301,7 +304,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         else:
             # DCP and different block sizes pair blocks by their position in
             # the request (`_pair_blocks`).
-            transfer_group_ids = self.kv_cache_config.transfer_group_ids
             covered = [range(0)] * num_groups
             # The blocks past the last token are only left out when the
             # receive post-process zeroes them.
@@ -334,6 +336,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 # DCP shares out a request's blocks from its first, so the
                 # blocks in our prefix cache have to be counted.
                 counts_from_first_token = dcp_active and not replicated
+                windowed = meta.load_end_token > meta.load_start_token and issubclass(
+                    self.kv_cache_config.transfer_groups[group].manager_cls,
+                    FullAttentionManager,
+                )
                 local, remote, covered[group] = self._pair_blocks(
                     engine_id,
                     rank,
@@ -342,17 +348,17 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     remote_group,
                     remote,
                     num_computed_blocks=(
-                        meta.local_num_computed_blocks[transfer_group_ids[group]]
-                        if counts_from_first_token
+                        meta.local_num_computed_blocks[group]
+                        if counts_from_first_token or windowed
                         else None
                     ),
-                    num_tokens=num_tokens,
+                    num_tokens=meta.load_end_token if windowed else num_tokens,
                 )
                 # Only a DCP-replicated group is read whole. Otherwise the
                 # remote rank may lack blocks we hold: a DCP rank allocates
                 # past the last token, and with different block sizes the
                 # receive post-process zeroes what no read covers.
-                if covered[group].start and replicated:
+                if covered[group].start and (replicated or windowed):
                     raise ValueError("Remote KV pages do not cover the requested range")
                 return local, remote
 
