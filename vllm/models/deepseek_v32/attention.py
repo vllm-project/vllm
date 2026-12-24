@@ -315,6 +315,10 @@ class DeepseekV32Attention(MLAAttention):
             prefix=f"{prefix}.fused_qkv_a_proj",
         )
         self.q_a_layernorm = RMSNorm(q_lora_rank, eps=config.rms_norm_eps)
+        # The ROCm forward projects only this TP rank's heads.
+        q_group = get_tp_group(
+            ParallelGroup.Q_PROJ if current_platform.is_cuda() else None
+        )
         q_proj = _ReplicatedQProjection if self.use_sp_shardq else ColumnParallelLinear
         self.q_b_proj = q_proj(
             q_lora_rank,
@@ -323,6 +327,11 @@ class DeepseekV32Attention(MLAAttention):
             quant_config=quant_config,
             prefix=f"{prefix}.q_b_proj",
             disable_tp=self.use_sp_shardq,
+            tp_rank=q_group.rank_in_group,
+            tp_size=q_group.world_size,
+        )
+        self.dcp_q_replicate = (
+            self.impl.dcp_world_size > 1 and self.q_b_proj.tp_size < tp_size
         )
         self.kv_a_layernorm = RMSNorm(kv_lora_rank, eps=config.rms_norm_eps)
 
@@ -360,6 +369,13 @@ class DeepseekV32Attention(MLAAttention):
             or cudagraph_runtime_mode == CUDAGraphMode.FULL
             or torch.cuda.is_current_stream_capturing()
         )
+
+    def _local_query_heads(self, q: torch.Tensor) -> torch.Tensor:
+        """This TP rank's heads of a query that may hold its DCP group's."""
+        if q.shape[1] == self.num_local_heads:
+            return q
+        start = self.impl.dcp_rank * self.num_local_heads
+        return q[:, start : start + self.num_local_heads].contiguous()
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
@@ -534,9 +550,15 @@ class DeepseekV32Attention(MLAAttention):
         else:
             q = self.q_b_proj(q_c)[0]
         q = q.unflatten(-1, (-1, self.qk_head_dim))
+        weight = self.W_UK_T_sp if sequence_parallel else self.W_UK_T
+        if self.dcp_q_replicate:
+            # The prefill token exchange only takes this TP rank's heads.
+            if getattr(layer_attn_metadata, "prefill_batch", None) is not None:
+                q = self._local_query_heads(q)
+            else:
+                weight = self.W_UK_T_dcp_qrep
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         if prepare_mqa_query:
-            weight = self.W_UK_T_sp if sequence_parallel else self.W_UK_T
             ql_nope = torch.bmm(q_nope.transpose(0, 1), weight).transpose(0, 1)
         else:
             ql_nope = q_nope
@@ -686,6 +708,8 @@ class DeepseekV32Attention(MLAAttention):
                 else mqa_q
             )
             mha_q = torch.cat((q_nope, mha_q_pe), dim=-1)
+            if self.dcp_q_replicate:
+                mha_q = self._local_query_heads(mha_q)
             self.forward_impl(
                 mha_q,
                 kv_c,
@@ -699,6 +723,11 @@ class DeepseekV32Attention(MLAAttention):
         if self._fp8_kv_needs_view:
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
         num_query_tokens = local_tokens if local_tokens is not None else num_actual
+        query_gathered = self.dcp_q_replicate and attn_metadata.prefill_batch is None
+        if self.dcp_q_replicate and not query_gathered:
+            # A captured projection holds the DCP group's heads for every batch.
+            ql_nope = self._local_query_heads(ql_nope)
+            mqa_q = self._local_query_heads(mqa_q)
         q = mqa_q[:num_query_tokens]
         self._forward_mqa(
             q if self._fp8_query else (ql_nope[:num_query_tokens], q),
@@ -707,6 +736,7 @@ class DeepseekV32Attention(MLAAttention):
             output[:num_actual],
             kv_c=kv_c,
             k_pe=k_pe,
+            query_gathered=query_gathered,
         )
         if self.use_pcp and num_actual < output.shape[0]:
             output[num_actual:].zero_()

@@ -176,6 +176,38 @@ def _query_tp_size(worker):
     return worker.model_runner.model.model.layers[0].self_attn.q_b_proj.tp_size
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA sparse MLA path")
+def test_dcp_replicated_queries_match_gather(
+    vllm_runner, shardq_checkpoint, monkeypatch
+):
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    outputs = []
+    for q_tp in (2, 1):
+        with vllm_runner(
+            shardq_checkpoint,
+            tensor_parallel_size=2,
+            tensor_parallel_group_sizes={"q_proj": q_tp},
+            decode_context_parallel_size=2,
+            dcp_comm_backend="a2a",
+            block_size=64,
+            skip_tokenizer_init=True,
+            enforce_eager=True,
+            max_model_len=1024,
+            max_num_seqs=2,
+            gpu_memory_utilization=0.1,
+            kv_cache_memory_bytes=1 << 30,
+            attention_config={"backend": "FLASHMLA_SPARSE"},
+        ) as runner:
+            assert runner.llm.collective_rpc(_query_tp_size) == [q_tp] * 2
+            outputs.append(_generate(runner.llm, (769, 17)))
+    check_logprobs_close(
+        outputs_0_lst=outputs[0],
+        outputs_1_lst=outputs[1],
+        name_0="DCP query gather",
+        name_1="DCP replicated queries",
+    )
+
+
 def _check_layout(worker, *, sequence_parallel, use_shardq, cudagraph_mode):
     model = worker.model_runner.model.model
     layer = model.layers[0]

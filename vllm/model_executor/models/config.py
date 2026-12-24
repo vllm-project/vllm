@@ -201,8 +201,11 @@ class GlmMoeDsaForCausalLM(VerifyAndUpdateConfig):
             cache_config.cache_dtype = "fp8_e4m3"
             logger.info_once("Using fp8 kv-cache for GlmMoeDsaForCausalLM on SM10x")
 
-        # For Glm-Moe-DSA, a2a is better than the default ag-rs in most cases.
-        vllm_config.parallel_config.set_dcp_defaults(comm_backend="a2a")
+        # For Glm-Moe-DSA, qrep + a2a is better than the default all-gather + ag-rs
+        # in most cases. The ROCm implementation does not replicate the query.
+        vllm_config.parallel_config.set_dcp_defaults(
+            comm_backend="a2a", q_replicate=current_platform.is_cuda()
+        )
 
 
 class Glm5NextModelConfig(VerifyAndUpdateConfig):
