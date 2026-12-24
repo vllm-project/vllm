@@ -26,7 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (
     SchedulerOffloadConfig,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (

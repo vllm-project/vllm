@@ -9,10 +9,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     CachedBlockIds,
     ReqId,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.events import (
     OffloadingEventsTracker,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (
     RequestOffloadState,
     SchedulerOffloadConfig,
 )

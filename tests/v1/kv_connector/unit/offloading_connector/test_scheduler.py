@@ -63,12 +63,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
     MultiKVConnectorMetadata,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
-    scheduler as scheduler_module,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
-    state as state_module,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
@@ -83,19 +77,25 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     _ConnectorMetricName,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+    scheduler as scheduler_module,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+    state as state_module,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.scheduler import (  # noqa: E501
     OffloadingConnectorScheduler,
     _create_req_context,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (  # noqa: E501
     KeyBatch,
     RequestOffloadState,
     SchedulerOffloadConfig,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers import (  # noqa: E501
     OnComputeStoreHandler,
     OnHandoffStoreHandler,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.on_compute import (  # noqa: E501
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.on_compute import (  # noqa: E501
     _MAX_DRAIN_DECLINES,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
