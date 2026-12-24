@@ -33,8 +33,8 @@ def is_hc_sequence_parallel_enabled(vllm_config: VllmConfig) -> bool:
 
 
 def get_hc_sp_min_tokens(vllm_config: VllmConfig) -> int:
-    # Keep SP off up to the largest graph capture size so captured graphs
-    # never see a sharded stream.
+    # Keep SP inactive up to the largest graph capture size so captured graphs
+    # never use AG-GEMM/GEMM-RS (nor, without MoE SP, a sharded stream).
     compilation_config = vllm_config.compilation_config
     max_graph_tokens = (
         compilation_config.max_cudagraph_capture_size or 0
@@ -45,19 +45,27 @@ def get_hc_sp_min_tokens(vllm_config: VllmConfig) -> int:
 
 
 def update_hc_sp_state(
-    always_active: bool, enabled: bool, full_num_tokens: int, min_tokens: int
+    always_sharded: bool, enabled: bool, full_num_tokens: int, min_tokens: int
 ) -> bool:
-    active = always_active or is_sequence_parallel_active(
-        enabled, full_num_tokens, min_tokens
-    )
+    """Publish this step's SP state and return whether the stream is sharded.
+
+    MoE SP always shards the stream, but only batches above the threshold use
+    the AG-GEMM/GEMM-RS projections (`is_hc_sp_active`).
+    """
+    active = is_sequence_parallel_active(enabled, full_num_tokens, min_tokens)
+    sharded = always_sharded or active
     get_forward_context().additional_kwargs.update(
-        hc_sp_active=active, full_num_tokens=full_num_tokens
+        hc_sp_active=active, hc_sp_sharded=sharded, full_num_tokens=full_num_tokens
     )
-    return active
+    return sharded
 
 
 def is_hc_sp_active() -> bool:
     return get_forward_context().additional_kwargs.get("hc_sp_active", False)
+
+
+def is_hc_sp_sharded() -> bool:
+    return get_forward_context().additional_kwargs.get("hc_sp_sharded", False)
 
 
 def get_full_num_tokens() -> int:

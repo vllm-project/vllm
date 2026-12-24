@@ -74,6 +74,7 @@ from vllm.model_executor.models.utils import (
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
+    sp_reduce_scatter,
     sp_shard,
 )
 from vllm.models.common.ops.xpu.ag_gemm import get_ag_gemm
@@ -92,17 +93,18 @@ from .hyperconnection import (
     GatedSharedMoEOutput,
     HyperConnectionConfig,
 )
-from .ple_layer import Qwen4ExpPLELayer
-from .qsa import Qwen4ExpQSAAttention
-from .sequence_parallel import (
+from .ops.sequence_parallel import (
     get_full_num_tokens,
     get_hc_sp_min_tokens,
     is_hc_sequence_parallel_enabled,
     is_hc_sp_active,
+    is_hc_sp_sharded,
     sp_combine,
     sp_gather,
     update_hc_sp_state,
 )
+from .ple_layer import Qwen4ExpPLELayer
+from .qsa import Qwen4ExpQSAAttention
 
 
 def without_modelopt_fp4(
@@ -341,9 +343,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 use_sequence_parallel=self.use_hc_sequence_parallel,
             )
 
-        # Under MoE SP, attention always uses GemmRs; under standalone HC-SP,
-        # small batches fall back to linear's own all-reduce while GemmRs skips
-        # it via quant_method.apply.
+        # Under MoE SP, attention leaves partial sums for GemmRs or the
+        # reduce-scatter in forward(); under standalone HC-SP, small batches use
+        # linear's own all-reduce while GemmRs skips it via quant_method.apply.
         attn_reduce_results = not self.use_sequence_parallel
         if layer_type == "linear_attention":
             self.linear_attn = Qwen4ExpGatedDeltaNetAttention(
@@ -443,6 +445,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
         else:
             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
 
+        # MoE SP keeps small batches sharded without AG-GEMM/GEMM-RS.
+        gather_attn = self.use_sequence_parallel and not is_hc_sp_active()
+        if gather_attn:
+            block_input = sp_all_gather(block_input)[: positions.shape[-1]]
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(hidden_states=block_input)
         elif self.layer_type == "indexed_attention":
@@ -452,6 +458,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
         else:
             raise ValueError("Invalid layer_type")
+        if gather_attn:
+            attn_out = sp_reduce_scatter(attn_out)
 
         mlp_hc = self.mlp_hyper_connection
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
@@ -464,9 +472,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
             # With HC-SP the MoE skips its final all-reduce and returns partial
             # sums, unless EP/all2all or a replicated shared expert reduce inside.
             output_is_partial = self.mlp.experts.moe_config.skip_final_all_reduce
-            sp_active = is_hc_sp_active()
-            block_input = sp_gather(block_input, sp_active, positions.shape[-1])
-            mlp_out = sp_combine(self.mlp(block_input), output_is_partial, sp_active)
+            sp_sharded = is_hc_sp_sharded()
+            block_input = sp_gather(block_input, sp_sharded, positions.shape[-1])
+            mlp_out = sp_combine(self.mlp(block_input), output_is_partial, sp_sharded)
         return hidden_states, mlp_out, injection
 
 
@@ -666,7 +674,7 @@ class Qwen4ExpModel(nn.Module):
         deepstack_input_embeds: IntermediateTensors | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         full_num_tokens = positions.shape[-1]
-        hc_sp_active = update_hc_sp_state(
+        sp_sharded = update_hc_sp_state(
             self.use_sequence_parallel,
             self.use_hc_sequence_parallel,
             full_num_tokens,
@@ -679,7 +687,7 @@ class Qwen4ExpModel(nn.Module):
                 if input_ids is None:
                     raise ValueError("input_ids or inputs_embeds is required")
                 hidden_states = self.embed_input_ids(input_ids)
-            if hc_sp_active:
+            if sp_sharded:
                 if (
                     self.use_sequence_parallel
                     and envs.VLLM_MOE_SKIP_PADDING
@@ -734,7 +742,7 @@ class Qwen4ExpModel(nn.Module):
                 deepstack_embed = deepstack_input_embeds[
                     f"deepstack_input_embeds_{layer_idx}"
                 ]
-                if hc_sp_active:
+                if sp_sharded:
                     deepstack_embed = sp_shard(deepstack_embed)
                 deepstack_embed = (
                     deepstack_embed.unsqueeze(-2)
@@ -770,7 +778,7 @@ class Qwen4ExpModel(nn.Module):
         multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
             hidden_states, block_output, injection
         )
-        if hc_sp_active:
+        if sp_sharded:
             if self._mtp_hidden_buffer is not None:
                 # Gather LM-head and MTP states together when both are needed.
                 hidden_size = self.config.hidden_size
