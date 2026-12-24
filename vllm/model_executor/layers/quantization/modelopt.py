@@ -2662,8 +2662,9 @@ class KNvfp4Static(QuantKeyScheme):
             n = shapes.input_size_per_partition
             name = getattr(layer, "prefix", "") or "<unnamed layer>"
             full = getattr(layer, "input_size", n)
+            ranks = getattr(layer, "tp_size", "several")
             split = (
-                f" ({full} split across {layer.tp_size} tensor-parallel ranks)"
+                f" ({full} split across {ranks} tensor-parallel ranks)"
                 if full != n
                 else ""
             )
