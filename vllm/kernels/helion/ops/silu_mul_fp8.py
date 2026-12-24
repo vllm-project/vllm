@@ -8,7 +8,6 @@ from typing import Any
 import torch
 
 from vllm.kernels.helion.case_key import CaseKey
-from vllm.logger import init_logger
 from vllm.utils.import_utils import has_helion
 
 if not has_helion():
@@ -20,8 +19,6 @@ if not has_helion():
 import helion.language as hl
 
 from vllm.kernels.helion.register import register_kernel
-
-logger = init_logger(__name__)
 
 
 def generate_silu_mul_fp8_inputs() -> dict[CaseKey, tuple[Any, ...]]:

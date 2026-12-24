@@ -106,6 +106,11 @@ from vllm.utils.math_utils import cdiv, round_up
 from ..nvidia.specialized_decode.runtime import specialized_decode_config
 from .attention import Glm5NextMLAAttention
 from .kda import Glm5NextLinearAttention
+from .modelopt_dequant import (
+    BF16TargetDequantizer,
+    is_modelopt_mixed,
+    stacked_bf16_target_fn,
+)
 from .multimodal import (
     Glm5NextProcessingInfo,
     Glm5NextProfilingInputsBuilder,
@@ -134,10 +139,6 @@ def get_sparse_topk_buffer_width(config: Glm5NextTextConfig) -> int:
     assert kpool is not None
     return round_up(topk + kpool - 1, 128)
 
-
-_MHC_TAU = 0.05
-"""mHC routing temperature. A GLM-5.3-Flash trained value that neither the
-checkpoint nor `Glm5NextTextConfig` carries."""
 
 _MHC_POST_MULT_VALUE = 2.0
 """mHC post-multiplier. A GLM-5.3-Flash trained value that neither the
@@ -294,9 +295,6 @@ class Glm5NextMoE(nn.Module):
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
 
         self.physical_expert_start = self.ep_rank * self.n_local_physical_experts
-        self.physical_expert_end = (
-            self.physical_expert_start + self.n_local_physical_experts
-        )
 
         swiglu_limit = config.swiglu_limit
         vllm_config = get_current_vllm_config()
@@ -529,8 +527,9 @@ class Glm5NextDecoderLayer(nn.Module):
                 topk_indices_buffer=topk_indices_buffer,
                 skip_rope=config.mla_use_nope,
                 # MTP draft steps reuse each token slot's top-k, which
-                # ShardQ's compact per-rank layout would break.
-                shardq_eligible=not is_mtp_layer,
+                # ShardQ's compact per-rank layout would break. The ROCm kpool
+                # indexer ignores shardq_gather_indices and scores every token.
+                shardq_eligible=not is_mtp_layer and not current_platform.is_rocm(),
             )
 
         # MTP layers sit past the base model's hidden layers (layer_idx >=
@@ -580,8 +579,6 @@ class Glm5NextDecoderLayer(nn.Module):
         self.hc_ffn_fn_split: torch.Tensor | None = None
         if self.mhc and not is_mtp_layer:
             # mhc config
-            self.mhc_num_residual_streams = config.hc_mult
-            self.mhc_tau = _MHC_TAU
             self.hc_eps = config.hc_eps
             self.mhc_sinkhorn_iterations = config.hc_sinkhorn_iters
             self.mhc_post_mult_value = _MHC_POST_MULT_VALUE
@@ -897,6 +894,12 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         config = vllm_config.model_config.hf_text_config
         _validate_supported_config(config)
         self.config = config
+        self.quant_config = vllm_config.quant_config
+        # ModelOpt mixed-precision checkpoints (e.g. FP4-Local) quantize the
+        # KDA / MLA / indexer projections, which this model holds in BF16.
+        self.modelopt_dequantizer = (
+            BF16TargetDequantizer() if is_modelopt_mixed(self.quant_config) else None
+        )
         self.use_mega_moe = (
             vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
         )
@@ -1053,6 +1056,10 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             return hidden_states, aux_hidden_states
         return hidden_states
 
+    def process_weights_after_loading(self) -> None:
+        if self.modelopt_dequantizer is not None:
+            self.modelopt_dequantizer.finish()
+
     def split_mhc_fns(self) -> None:
         for layer in self._active_layers:
             if isinstance(layer, Glm5NextDecoderLayer):
@@ -1117,6 +1124,11 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         if self.config.mla_use_nope and self.config.qk_rope_head_dim > 0:
             kv_a_pad_size = self.config.qk_rope_head_dim
 
+        if self.modelopt_dequantizer is not None:
+            weights = self.modelopt_dequantizer(
+                weights, stacked_bf16_target_fn(params_dict, stacked_params_mapping)
+            )
+
         for args in weights:
             name, loaded_weight = args[:2]
             kwargs: dict = args[2] if len(args) > 2 else {}
@@ -1160,10 +1172,6 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 if ("mlp.experts." in name) and name not in params_dict:
                     continue
                 name_mapped = name.replace(weight_name, param_name)
-                if name_mapped not in params_dict:
-                    wrapped = _lora_base_layer_name(name_mapped)
-                    if wrapped in params_dict:
-                        name_mapped = wrapped
                 # QKV fusion: skip if fused module doesn't exist in model
                 if param_name == ".fused_qkv_a_proj" and name_mapped not in params_dict:
                     continue
@@ -1217,12 +1225,8 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                         and not _is_linear_attn(self.config)
                     ):  # noqa: E501
                         continue
-                    if name not in params_dict:
-                        wrapped = _lora_base_layer_name(name)
-                        if wrapped in params_dict:
-                            name = wrapped
                     # Remapping the name of FP8 kv-scale.
-                    remapped_name = maybe_remap_kv_scale_name(name, params_dict)
+                    remapped_name = _remap_glm5next_kv_scale_name(name, params_dict)
                     if remapped_name is None:
                         continue
                     name = remapped_name
@@ -1479,6 +1483,9 @@ class Glm5NextForConditionalGeneration(
                 quant_config=None,
                 input_norm=build_mm_input_norm(self.model_config),
                 prefix=maybe_prefix(prefix, "visual"),
+                dequantize_quantized_weights=is_modelopt_mixed(
+                    vllm_config.quant_config
+                ),
             )
 
         with self._mark_language_model(vllm_config):
@@ -1636,20 +1643,33 @@ def _fused_shared_expert_name(name: str, n_routed_experts: int) -> str:
     return name.replace("mlp.shared_experts.", f"mlp.experts.{n_routed_experts}.", 1)
 
 
-def _lora_base_layer_name(name: str) -> str:
-    """Where a LoRA wrapper keeps parameter `name`: on its `base_layer`."""
-    module, _, leaf = name.rpartition(".")
-    return f"{module}.base_layer.{leaf}"
+def _remap_glm5next_kv_scale_name(name: str, params_dict: dict) -> str | None:
+    """Map GLM5Next checkpoint cache scales to its nested MLA parameters.
+
+    GLM checkpoints use `self_attn.attn` (or bare `self_attn`) scale
+    names, while vLLM registers them under `self_attn.mla_attn.mla_attn`.
+    Keep this format-specific mapping here so other models using the shared
+    KV-scale remapper retain their existing naming behavior.
+    """
+    for scale in ("q", "k", "v"):
+        mla_suffix = f".self_attn.mla_attn.mla_attn.{scale}_scale"
+        for checkpoint_suffix in (
+            f".self_attn.attn.{scale}_scale",
+            f".self_attn.{scale}_scale",
+        ):
+            if name.endswith(checkpoint_suffix):
+                mla_name = name[: -len(checkpoint_suffix)] + mla_suffix
+                if mla_name in params_dict:
+                    return mla_name
+
+    return maybe_remap_kv_scale_name(name, params_dict)
 
 
 def _find_unique_weight_name(params_dict, name):
-    """Resolve a checkpoint weight by exact suffix through LoRA wrappers."""
-    names = (name, _lora_base_layer_name(name))
-    for candidate in names:
-        if candidate in params_dict:
-            return candidate
-    suffixes = tuple(f".{candidate}" for candidate in names)
-    matches = [candidate for candidate in params_dict if candidate.endswith(suffixes)]
+    """Resolve a checkpoint weight by exact suffix."""
+    if name in params_dict:
+        return name
+    matches = [candidate for candidate in params_dict if candidate.endswith(f".{name}")]
     return matches[0] if len(matches) == 1 else None
 
 

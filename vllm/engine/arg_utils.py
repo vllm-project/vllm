@@ -41,6 +41,7 @@ from vllm.config import (
     ConfigType,
     DeviceConfig,
     DiffusionConfig,
+    ECEventsConfig,
     ECTransferConfig,
     EncoderCacheManagerConfig,
     EngramConfig,
@@ -54,6 +55,7 @@ from vllm.config import (
     LoRAConfig,
     MambaConfig,
     ModelConfig,
+    ModelShareConfig,
     MultiModalConfig,
     ObservabilityConfig,
     OffloadConfig,
@@ -75,6 +77,7 @@ from vllm.config.cache import (
     CacheDType,
     KVOffloadingBackend,
     MambaDType,
+    MambaSSMDType,
     PrefixCachingHashAlgo,
 )
 from vllm.config.device import Device
@@ -105,6 +108,7 @@ from vllm.config.multimodal import (
     MMTensorIPC,
 )
 from vllm.config.observability import DetailedTraceModules
+from vllm.config.offload import OffloadBackend
 from vllm.config.parallel import (
     All2AllBackend,
     DataParallelBackend,
@@ -114,7 +118,7 @@ from vllm.config.parallel import (
     ExpertPlacementStrategy,
 )
 from vllm.config.scheduler import SchedulerPolicy
-from vllm.config.utils import get_field, replace
+from vllm.config.utils import get_field, is_runtime_default, replace
 from vllm.config.vllm import OptimizationLevel, PerformanceMode
 from vllm.config.watermarking import WatermarkConfig
 from vllm.logger import configure_logging_if_needed, init_logger, suppress_logging
@@ -252,10 +256,13 @@ def collection_to_kwargs(type_hints: set[TypeHint], type: TypeHint) -> dict[str,
         )
         elem_type = str
 
-    return {
+    kwargs = {
         "type": elem_type,
         "nargs": "+" if type is not tuple or Ellipsis in types else len(types),
     }
+    if get_origin(elem_type) is Literal:
+        kwargs.update(literal_to_kwargs({elem_type}))
+    return kwargs
 
 
 def is_not_builtin(type_hint: TypeHint) -> bool:
@@ -322,7 +329,7 @@ def _expand_json_human_readable_numbers(val: str) -> str:
 def _compute_kwargs(cls: ConfigType) -> dict[str, dict[str, Any]]:
     # Save time only getting attr docs if we're generating help text
     cls_docs = get_attr_docs(cls) if NEEDS_HELP else {}
-    kwargs = {}
+    kwargs: dict[str, dict[str, Any]] = {}
     for field in fields(cls):
         # Get the set of possible types for the field
         type_hints: set[TypeHint] = get_type_hints(field.type)
@@ -347,6 +354,8 @@ def _compute_kwargs(cls: ConfigType) -> dict[str, dict[str, Any]]:
                         default = default.default_factory()  # type: ignore[call-arg]
         elif field.default_factory is not MISSING:
             default = field.default_factory()
+        if is_runtime_default(default):
+            default = None
 
         # Get the help text for the field
         name = field.name
@@ -530,6 +539,9 @@ class EngineArgs:
     data_parallel_size_local: int | None = None
     data_parallel_address: str | None = None
     data_parallel_rpc_port: int | None = None
+    data_parallel_coordinator_startup_timeout_seconds: int = (
+        ParallelConfig.data_parallel_coordinator_startup_timeout_seconds
+    )
     data_parallel_hybrid_lb: bool = False
     data_parallel_external_lb: bool = False
     data_parallel_multi_port_external_lb: bool = False
@@ -546,6 +558,7 @@ class EngineArgs:
         KernelConfig.sparse_indexer_topk_backend
     )
     all2all_backend: All2AllBackend = ParallelConfig.all2all_backend
+    all2all_timeout_seconds: int | None = ParallelConfig.all2all_timeout_seconds
     enable_elastic_ep: bool = ParallelConfig.enable_elastic_ep
     elastic_ep_max_dp_size: int = ParallelConfig.elastic_ep_max_dp_size
     enable_dbo: bool = ParallelConfig.enable_dbo
@@ -576,7 +589,7 @@ class EngineArgs:
         CacheConfig, "prefix_cache_retention_interval"
     )
     disable_sliding_window: bool = ModelConfig.disable_sliding_window
-    offload_backend: str = OffloadConfig.offload_backend
+    offload_backend: OffloadBackend = OffloadConfig.offload_backend
     cpu_offload_gb: float = UVAOffloadConfig.cpu_offload_gb
     cpu_offload_params: set[str] = get_field(UVAOffloadConfig, "cpu_offload_params")
     offload_group_size: int = PrefetchOffloadConfig.offload_group_size
@@ -586,12 +599,15 @@ class EngineArgs:
     gpu_memory_utilization: float | None = CacheConfig.gpu_memory_utilization
     kv_cache_memory_bytes: int | None = CacheConfig.kv_cache_memory_bytes
     enable_extensible_kv_cache: bool | None = CacheConfig.enable_extensible_kv_cache
+    kv_cache_host_pinned: bool = CacheConfig.kv_cache_host_pinned
     max_num_batched_tokens: int | None = None
     max_num_scheduled_tokens: int | None = None
     long_prefill_token_threshold: int = SchedulerConfig.long_prefill_token_threshold
     long_prefill_token_threshold_adaptive: bool = (
         SchedulerConfig.long_prefill_token_threshold_adaptive
     )
+    pp_microbatch_min_tokens: int = SchedulerConfig.pp_microbatch_min_tokens
+    enable_prefill_progress: bool = SchedulerConfig.enable_prefill_progress
     max_num_seqs: int | None = None
     max_num_active_seqs: int | None = SchedulerConfig.max_num_active_seqs
     max_num_inflight_kv_loads: int | None = SchedulerConfig.max_num_inflight_kv_loads
@@ -661,8 +677,11 @@ class EngineArgs:
     mm_encoder_fp8_scale_save_margin: float = (
         MultiModalConfig.mm_encoder_fp8_scale_save_margin
     )
+    mm_encoder_fp8_scale_save_every_wrap: bool = (
+        MultiModalConfig.mm_encoder_fp8_scale_save_every_wrap
+    )
     io_processor_plugin: str | None = None
-    renderer_num_workers: int = 1
+    renderer_num_workers: int | None = None
     skip_mm_profiling: bool = MultiModalConfig.skip_mm_profiling
     video_pruning_rate: float | None = MultiModalConfig.video_pruning_rate
     video_pruning_method: str = MultiModalConfig.video_pruning_method
@@ -671,14 +690,17 @@ class EngineArgs:
     mm_ipc_gpu_memory_gb: float = MultiModalConfig.mm_ipc_gpu_memory_gb
     mm_device_do_normalize: bool | None = MultiModalConfig.mm_device_do_normalize
     # LoRA fields
-    enable_lora: bool = False
+    enable_lora: bool | None = None
     max_loras: int = LoRAConfig.max_loras
     max_lora_rank: MaxLoRARanks = LoRAConfig.max_lora_rank
+    max_expert_lora_rank: int | None = get_field(LoRAConfig, "max_expert_lora_rank")
     default_mm_loras: dict[str, str] | None = LoRAConfig.default_mm_loras
     fully_sharded_loras: bool = LoRAConfig.fully_sharded_loras
+    lora_split_k_reduction: Literal["atomic", "kernel"] = LoRAConfig.split_k_reduction
     max_cpu_loras: int | None = LoRAConfig.max_cpu_loras
     lora_dtype: str | torch.dtype | None = LoRAConfig.lora_dtype
     lora_target_modules: list[str] | None = LoRAConfig.target_modules
+    enable_lora_embedding_modules: bool = LoRAConfig.enable_embedding_modules
     enable_tower_connector_lora: bool = LoRAConfig.enable_tower_connector_lora
     specialize_active_lora: bool = LoRAConfig.specialize_active_lora
     enable_mixed_moe_lora_format: bool = LoRAConfig.enable_mixed_moe_lora_format
@@ -696,6 +718,9 @@ class EngineArgs:
 
     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
+    enable_prefill_hold: bool = SchedulerConfig.enable_prefill_hold
+    prefill_hold_ttft_weight: float = SchedulerConfig.prefill_hold_ttft_weight
+    prefill_hold_max_wait: float = SchedulerConfig.prefill_hold_max_wait
     cache_aware_admission_window: int = SchedulerConfig.cache_aware_admission_window
     cache_aware_admission_threshold: float = (
         SchedulerConfig.cache_aware_admission_threshold
@@ -758,8 +783,11 @@ class EngineArgs:
     engram_config: EngramConfig | None = VllmConfig.engram_config
     mamba_config: MambaConfig = get_field(VllmConfig, "mamba_config")
     kernel_config: KernelConfig = get_field(VllmConfig, "kernel_config")
-    enable_flashinfer_autotune: bool = get_field(
+    enable_flashinfer_autotune: bool | None = get_field(
         KernelConfig, "enable_flashinfer_autotune"
+    )
+    enable_triton_autotune: bool | None = get_field(
+        KernelConfig, "enable_triton_autotune"
     )
     monokernel: bool = get_field(KernelConfig, "monokernel")
     worker_cls: str = ParallelConfig.worker_cls
@@ -773,6 +801,7 @@ class EngineArgs:
     kv_transfer_config: KVTransferConfig | None = None
     kv_events_config: KVEventsConfig | None = None
 
+    ec_events_config: ECEventsConfig | None = None
     ec_transfer_config: ECTransferConfig | None = None
     ec_manager_config: EncoderCacheManagerConfig = get_field(
         VllmConfig, "ec_manager_config"
@@ -786,6 +815,7 @@ class EngineArgs:
     sleep_preserve_parameter_names: list[str] = get_field(
         ModelConfig, "sleep_preserve_parameter_names"
     )
+    masked_token_ids: list[int] | None = ModelConfig.masked_token_ids
     enable_cumem_allocator: bool = ModelConfig.enable_cumem_allocator
     enable_nccl_comm_suspend: bool = ModelConfig.enable_nccl_comm_suspend
     checkpoint_prepare_on_startup: bool = ModelConfig.checkpoint_prepare_on_startup
@@ -799,7 +829,7 @@ class EngineArgs:
         CacheConfig, "kv_cache_dtype_skip_layers"
     )
     mamba_cache_dtype: MambaDType = CacheConfig.mamba_cache_dtype
-    mamba_ssm_cache_dtype: MambaDType = CacheConfig.mamba_ssm_cache_dtype
+    mamba_ssm_cache_dtype: MambaSSMDType = CacheConfig.mamba_ssm_cache_dtype
     mamba_block_size: int | None = get_field(CacheConfig, "mamba_block_size")
     prefix_match_unit: int | None = get_field(CacheConfig, "prefix_match_unit")
     enable_mamba_shared_prefix_checkpoint: bool = (
@@ -819,6 +849,7 @@ class EngineArgs:
     additional_config: dict[str, Any] = get_field(VllmConfig, "additional_config")
 
     use_tqdm_on_load: bool = LoadConfig.use_tqdm_on_load
+    release_weight_page_cache: bool = LoadConfig.release_weight_page_cache
     pt_load_map_location: str | dict[str, str] = LoadConfig.pt_load_map_location
     shuffle_safetensors_files: bool = LoadConfig.shuffle_safetensors_files
 
@@ -850,6 +881,11 @@ class EngineArgs:
 
     watchdog_config: WatchdogConfig = get_field(VllmConfig, "watchdog_config")
 
+    model_share_config: ModelShareConfig | None = get_field(
+        VllmConfig,
+        "model_share_config",
+    )
+
     weight_transfer_config: WeightTransferConfig | None = get_field(
         VllmConfig,
         "weight_transfer_config",
@@ -865,6 +901,13 @@ class EngineArgs:
     kda_decode_backend: Literal["auto", "native", "flashinfer", "triton"] | None = None
 
     def __post_init__(self):
+        if self.enable_lora is None:
+            self.enable_lora = self.enable_tower_connector_lora
+        elif not self.enable_lora and self.enable_tower_connector_lora:
+            raise ValueError(
+                "enable_tower_connector_lora=True conflicts with enable_lora=False."
+            )
+
         # support `EngineArgs(compilation_config={...})`
         # without having to manually construct a
         # CompilationConfig object
@@ -890,6 +933,10 @@ class EngineArgs:
             self.weight_transfer_config = WeightTransferConfig(
                 **self.weight_transfer_config
             )
+        if isinstance(self.logging_config, dict):
+            self.logging_config = LoggingConfig(**self.logging_config)
+        if isinstance(self.model_share_config, dict):
+            self.model_share_config = ModelShareConfig(**self.model_share_config)
         if isinstance(self.fault_tolerance_config, dict):
             if not self.enable_fault_tolerance:
                 logger.warning(
@@ -1039,6 +1086,9 @@ class EngineArgs:
             **model_kwargs["sleep_preserve_parameter_names"],
         )
         model_group.add_argument(
+            "--masked-token-ids", **model_kwargs["masked_token_ids"]
+        )
+        model_group.add_argument(
             "--enable-cumem-allocator", **model_kwargs["enable_cumem_allocator"]
         )
         model_group.add_argument(
@@ -1085,6 +1135,10 @@ class EngineArgs:
         )
         load_group.add_argument("--ignore-patterns", **load_kwargs["ignore_patterns"])
         load_group.add_argument("--use-tqdm-on-load", **load_kwargs["use_tqdm_on_load"])
+        load_group.add_argument(
+            "--release-weight-page-cache",
+            **load_kwargs["release_weight_page_cache"],
+        )
         load_group.add_argument(
             "--pt-load-map-location", **load_kwargs["pt_load_map_location"]
         )
@@ -1267,6 +1321,10 @@ class EngineArgs:
             "must use the same port.",
         )
         parallel_group.add_argument(
+            "--data-parallel-coordinator-startup-timeout-seconds",
+            **parallel_kwargs["data_parallel_coordinator_startup_timeout_seconds"],
+        )
+        parallel_group.add_argument(
             "--data-parallel-backend",
             "-dpb",
             type=str,
@@ -1308,6 +1366,9 @@ class EngineArgs:
         )
         parallel_group.add_argument(
             "--all2all-backend", **parallel_kwargs["all2all_backend"]
+        )
+        parallel_group.add_argument(
+            "--all2all-timeout-seconds", **parallel_kwargs["all2all_timeout_seconds"]
         )
         parallel_group.add_argument("--enable-dbo", **parallel_kwargs["enable_dbo"])
         parallel_group.add_argument(
@@ -1390,6 +1451,9 @@ class EngineArgs:
         cache_group.add_argument(
             "--enable-extensible-kv-cache",
             **cache_kwargs["enable_extensible_kv_cache"],
+        )
+        cache_group.add_argument(
+            "--kv-cache-host-pinned", **cache_kwargs["kv_cache_host_pinned"]
         )
         cache_group.add_argument("--kv-cache-dtype", **cache_kwargs["cache_dtype"])
         cache_group.add_argument(
@@ -1541,6 +1605,10 @@ class EngineArgs:
             **multimodal_kwargs["mm_encoder_fp8_scale_save_margin"],
         )
         multimodal_group.add_argument(
+            "--mm-encoder-fp8-scale-save-every-wrap",
+            **multimodal_kwargs["mm_encoder_fp8_scale_save_every_wrap"],
+        )
+        multimodal_group.add_argument(
             "--interleave-mm-strings", **multimodal_kwargs["interleave_mm_strings"]
         )
         multimodal_group.add_argument(
@@ -1607,6 +1675,12 @@ class EngineArgs:
         lora_group.add_argument("--max-loras", **lora_kwargs["max_loras"])
         lora_group.add_argument("--max-lora-rank", **lora_kwargs["max_lora_rank"])
         lora_group.add_argument(
+            "--max-expert-lora-rank", **lora_kwargs["max_expert_lora_rank"]
+        )
+        lora_group.add_argument(
+            "--lora-split-k-reduction", **lora_kwargs["split_k_reduction"]
+        )
+        lora_group.add_argument(
             "--lora-dtype",
             **lora_kwargs["lora_dtype"],
         )
@@ -1620,6 +1694,10 @@ class EngineArgs:
         )
         lora_group.add_argument(
             "--lora-target-modules", **lora_kwargs["target_modules"]
+        )
+        lora_group.add_argument(
+            "--enable-lora-embedding-modules",
+            **lora_kwargs["enable_embedding_modules"],
         )
         lora_group.add_argument("--default-mm-loras", **lora_kwargs["default_mm_loras"])
         lora_group.add_argument(
@@ -1767,6 +1845,14 @@ class EngineArgs:
             "--long-prefill-token-threshold-adaptive",
             **scheduler_kwargs["long_prefill_token_threshold_adaptive"],
         )
+        scheduler_group.add_argument(
+            "--pp-microbatch-min-tokens",
+            **scheduler_kwargs["pp_microbatch_min_tokens"],
+        )
+        scheduler_group.add_argument(
+            "--enable-prefill-progress",
+            **scheduler_kwargs["enable_prefill_progress"],
+        )
         # multi-step scheduling has been removed; corresponding arguments
         # are no longer supported.
         scheduler_group.add_argument(
@@ -1796,6 +1882,18 @@ class EngineArgs:
         scheduler_group.add_argument(
             "--prefill-schedule-interval",
             **scheduler_kwargs["prefill_schedule_interval"],
+        )
+        scheduler_group.add_argument(
+            "--enable-prefill-hold",
+            **scheduler_kwargs["enable_prefill_hold"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-hold-ttft-weight",
+            **scheduler_kwargs["prefill_hold_ttft_weight"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-hold-max-wait",
+            **scheduler_kwargs["prefill_hold_max_wait"],
         )
         scheduler_group.add_argument(
             "--cache-aware-admission-window",
@@ -1844,6 +1942,10 @@ class EngineArgs:
             "--enable-flashinfer-autotune",
             **kernel_kwargs["enable_flashinfer_autotune"],
         )
+        kernel_group.add_argument(
+            "--enable-triton-autotune",
+            **kernel_kwargs["enable_triton_autotune"],
+        )
         kernel_group.add_argument("--monokernel", **kernel_kwargs["monokernel"])
         moe_backend_kwargs = kernel_kwargs["moe_backend"]
         moe_backend_kwargs["type"] = lambda s: s.lower().replace("-", "_")
@@ -1886,6 +1988,7 @@ class EngineArgs:
             "--kv-transfer-config", **vllm_kwargs["kv_transfer_config"]
         )
         vllm_group.add_argument("--kv-events-config", **vllm_kwargs["kv_events_config"])
+        vllm_group.add_argument("--ec-events-config", **vllm_kwargs["ec_events_config"])
         vllm_group.add_argument(
             "--ec-transfer-config", **vllm_kwargs["ec_transfer_config"]
         )
@@ -1917,6 +2020,9 @@ class EngineArgs:
         )
         vllm_group.add_argument("--performance-mode", **vllm_kwargs["performance_mode"])
         vllm_group.add_argument(
+            "--model-share-config", **vllm_kwargs["model_share_config"]
+        )
+        vllm_group.add_argument(
             "--weight-transfer-config", **vllm_kwargs["weight_transfer_config"]
         )
 
@@ -1946,7 +2052,8 @@ class EngineArgs:
             "--shutdown-timeout",
             type=int,
             default=0,
-            help="Shutdown timeout in seconds. 0 = abort, >0 = wait.",
+            help="Shutdown timeout in seconds. 0 = abort in-flight requests, "
+            ">0 = wait up to this long for them, then abort the rest.",
         )
 
         parser.add_argument(
@@ -1985,6 +2092,19 @@ class EngineArgs:
         return engine_args
 
     def create_model_config(self) -> ModelConfig:
+        from vllm.config.quantization import QuantizationConfigArgs
+
+        quantization_config = self.quantization_config
+        if (
+            isinstance(quantization_config, QuantizationConfigArgs)
+            and quantization_config.draft_lm_head is not None
+        ):
+            # A drafter setting: `create_speculative_config` passes it on.
+            quantization_config = dataclasses.replace(
+                quantization_config, draft_lm_head=None
+            )
+            if quantization_config == QuantizationConfigArgs():
+                quantization_config = None
         if not envs.VLLM_ENABLE_V1_MULTIPROCESSING:
             logger.warning(
                 "The global random seed is set to %d. Since "
@@ -2015,7 +2135,7 @@ class EngineArgs:
             tokenizer_revision=self.tokenizer_revision,
             max_model_len=self.max_model_len,
             quantization=self.quantization,
-            quantization_config=self.quantization_config,
+            quantization_config=quantization_config,
             allow_deprecated_quantization=self.allow_deprecated_quantization,
             enforce_eager=self.enforce_eager,
             return_sampling_mask=self.return_sampling_mask,
@@ -2047,6 +2167,9 @@ class EngineArgs:
             mm_encoder_fp8_scale_path=self.mm_encoder_fp8_scale_path,
             mm_encoder_fp8_scale_save_path=self.mm_encoder_fp8_scale_save_path,
             mm_encoder_fp8_scale_save_margin=self.mm_encoder_fp8_scale_save_margin,
+            mm_encoder_fp8_scale_save_every_wrap=(
+                self.mm_encoder_fp8_scale_save_every_wrap
+            ),
             pooler_config=self.pooler_config,
             generation_config=self.generation_config,
             override_generation_config=self.override_generation_config,
@@ -2054,6 +2177,7 @@ class EngineArgs:
             sleep_mode_backend=self.sleep_mode_backend,
             sleep_mode_offload_cudagraph=self.sleep_mode_offload_cudagraph,
             sleep_preserve_parameter_names=self.sleep_preserve_parameter_names,
+            masked_token_ids=self.masked_token_ids,
             enable_cumem_allocator=self.enable_cumem_allocator,
             enable_nccl_comm_suspend=self.enable_nccl_comm_suspend,
             checkpoint_prepare_on_startup=self.checkpoint_prepare_on_startup,
@@ -2099,6 +2223,7 @@ class EngineArgs:
             model_loader_extra_config=self.model_loader_extra_config,
             ignore_patterns=self.ignore_patterns,
             use_tqdm_on_load=self.use_tqdm_on_load,
+            release_weight_page_cache=self.release_weight_page_cache,
             pt_load_map_location=self.pt_load_map_location,
             shuffle_safetensors_files=self.shuffle_safetensors_files,
         )
@@ -2126,12 +2251,25 @@ class EngineArgs:
                 )
             self.speculative_config[key] = value
 
+        draft_lm_head = getattr(self.quantization_config, "draft_lm_head", None)
         if self.speculative_config is None:
+            if draft_lm_head is not None:
+                raise ValueError(
+                    "quantization_config.draft_lm_head requires --speculative-config"
+                )
             return None
 
         self.speculative_config = {
             k.replace("-", "_"): v for k, v in self.speculative_config.items()
         }
+        if draft_lm_head is not None:
+            key = "draft_lm_head_quantization"
+            if self.speculative_config.get(key) not in (None, draft_lm_head):
+                raise ValueError(
+                    "quantization_config.draft_lm_head and "
+                    f"--speculative-config['{key}'] are mutually exclusive"
+                )
+            self.speculative_config[key] = draft_lm_head
 
         # Note(Shangming): These parameters are not obtained from the cli arg
         # '--speculative-config' and must be passed in when creating the engine
@@ -2143,6 +2281,18 @@ class EngineArgs:
             }
         )
         return SpeculativeConfig(**self.speculative_config)
+
+    def _resolve_visible_device_ids(self) -> list[int] | None:
+        """Positions of --device-ids in the device-control env var, if known."""
+        visible = os.environ.get(current_platform.device_control_env_var)
+        if not self.device_ids or not visible:
+            return None
+        visible_ids = visible.split(",")
+        if all(i in visible_ids for i in self.device_ids):
+            return [visible_ids.index(cast(str, i)) for i in self.device_ids]
+        if all(isinstance(i, int) for i in self.device_ids):
+            return cast(list[int], self.device_ids)
+        return None
 
     def _resolve_device_ids(self) -> list[int] | None:
         if not self.device_ids:
@@ -2156,6 +2306,17 @@ class EngineArgs:
         if len(set(ids)) != len(ids):
             raise ValueError(f"--device-ids must not contain duplicates: {ids}")
         if all(isinstance(i, str) for i in ids):
+            env_var = current_platform.device_control_env_var
+            if (
+                any(cast(str, i).startswith("MIG-") for i in ids)
+                and not os.environ.get(env_var)
+                and current_platform.device_count() > 1
+            ):
+                # The slot of a MIG device does not tell which GPU it is on.
+                raise ValueError(
+                    f"Set {env_var} to select MIG devices by UUID on a machine "
+                    "with several GPUs."
+                )
             return [
                 current_platform.device_control_id_to_physical_device_id(i)
                 for i in cast(list[str], ids)
@@ -2309,6 +2470,7 @@ class EngineArgs:
             gpu_memory_utilization=self.gpu_memory_utilization,
             kv_cache_memory_bytes=self.kv_cache_memory_bytes,
             enable_extensible_kv_cache=self.enable_extensible_kv_cache,  # type: ignore[arg-type]
+            kv_cache_host_pinned=self.kv_cache_host_pinned,
             cache_dtype=resolved_cache_dtype,  # type: ignore[arg-type]
             is_attention_free=model_config.is_attention_free,
             num_gpu_blocks_override=self.num_gpu_blocks_override,
@@ -2583,6 +2745,9 @@ class EngineArgs:
             cpu_distributed_timeout_seconds=self.cpu_distributed_timeout_seconds,
             data_parallel_master_ip=data_parallel_address,
             data_parallel_rpc_port=data_parallel_rpc_port,
+            data_parallel_coordinator_startup_timeout_seconds=(
+                self.data_parallel_coordinator_startup_timeout_seconds
+            ),
             data_parallel_backend=self.data_parallel_backend,
             data_parallel_hybrid_lb=self.data_parallel_hybrid_lb,
             is_moe_model=model_config.is_moe,
@@ -2591,6 +2756,7 @@ class EngineArgs:
             enable_batch_sharded_sampling=self.enable_batch_sharded_sampling,
             enable_ep_weight_filter=self.enable_ep_weight_filter,
             all2all_backend=self.all2all_backend,
+            all2all_timeout_seconds=self.all2all_timeout_seconds,
             enable_elastic_ep=self.enable_elastic_ep,
             elastic_ep_max_dp_size=self.elastic_ep_max_dp_size,
             enable_dbo=self.enable_dbo,
@@ -2627,6 +2793,7 @@ class EngineArgs:
             _api_process_count=self._api_process_count,
             _api_process_rank=self._api_process_rank,
             assigned_physical_gpu_ids=self._resolve_device_ids(),
+            assigned_visible_device_ids=self._resolve_visible_device_ids(),
             enable_fault_tolerance=self.enable_fault_tolerance,
             fault_tolerance_config=self.fault_tolerance_config,
             numa_bind=self.numa_bind,
@@ -2687,9 +2854,14 @@ class EngineArgs:
             long_prefill_token_threshold_adaptive=(
                 self.long_prefill_token_threshold_adaptive
             ),
+            pp_microbatch_min_tokens=self.pp_microbatch_min_tokens,
+            enable_prefill_progress=self.enable_prefill_progress,
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
             prefill_schedule_interval=self.prefill_schedule_interval,
+            enable_prefill_hold=self.enable_prefill_hold,
+            prefill_hold_ttft_weight=self.prefill_hold_ttft_weight,
+            prefill_hold_max_wait=self.prefill_hold_max_wait,
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
@@ -2707,11 +2879,14 @@ class EngineArgs:
         lora_config = (
             LoRAConfig(
                 max_lora_rank=self.max_lora_rank,
+                max_expert_lora_rank=self.max_expert_lora_rank,
                 max_loras=self.max_loras,
                 default_mm_loras=self.default_mm_loras,
                 fully_sharded_loras=self.fully_sharded_loras,
+                split_k_reduction=self.lora_split_k_reduction,
                 lora_dtype=self.lora_dtype,
                 target_modules=self.lora_target_modules,
+                enable_embedding_modules=self.enable_lora_embedding_modules,
                 enable_tower_connector_lora=self.enable_tower_connector_lora,
                 specialize_active_lora=self.specialize_active_lora,
                 enable_mixed_moe_lora_format=self.enable_mixed_moe_lora_format,
@@ -2724,20 +2899,6 @@ class EngineArgs:
             if self.enable_lora
             else None
         )
-
-        if (
-            lora_config is not None
-            and speculative_config is not None
-            and scheduler_config.max_num_batched_tokens
-            < (
-                scheduler_config.max_num_seqs
-                * (speculative_config.num_speculative_tokens + 1)
-            )
-        ):
-            raise ValueError(
-                "Consider increasing max_num_batched_tokens or "
-                "decreasing num_speculative_tokens"
-            )
 
         # Attention config overrides
         attention_config = copy.deepcopy(self.attention_config)
@@ -2810,13 +2971,21 @@ class EngineArgs:
         # Kernel config overrides
         kernel_config = copy.deepcopy(self.kernel_config)
         if self.enable_flashinfer_autotune is not None:
-            if kernel_config.enable_flashinfer_autotune is not None:
+            if not is_runtime_default(kernel_config.enable_flashinfer_autotune):
                 raise ValueError(
                     "enable_flashinfer_autotune and "
                     "kernel_config.enable_flashinfer_autotune "
                     "are mutually exclusive"
                 )
             kernel_config.enable_flashinfer_autotune = self.enable_flashinfer_autotune
+        if self.enable_triton_autotune is not None:
+            if not is_runtime_default(kernel_config.enable_triton_autotune):
+                raise ValueError(
+                    "enable_triton_autotune and "
+                    "kernel_config.enable_triton_autotune "
+                    "are mutually exclusive"
+                )
+            kernel_config.enable_triton_autotune = self.enable_triton_autotune
         if self.monokernel:
             kernel_config.monokernel = True
         if self.moe_backend != "auto":
@@ -2925,6 +3094,7 @@ class EngineArgs:
             compilation_config=compilation_config,
             kv_transfer_config=self.kv_transfer_config,
             kv_events_config=self.kv_events_config,
+            ec_events_config=self.ec_events_config,
             ec_transfer_config=self.ec_transfer_config,
             ec_manager_config=self.ec_manager_config,
             reasoning_config=self.reasoning_config,
@@ -2932,6 +3102,7 @@ class EngineArgs:
             additional_config=self.additional_config,
             optimization_level=self.optimization_level,
             performance_mode=self.performance_mode,
+            model_share_config=self.model_share_config,
             weight_transfer_config=self.weight_transfer_config,
             watchdog_config=self.watchdog_config,
             shutdown_timeout=self.shutdown_timeout,

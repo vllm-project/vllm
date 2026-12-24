@@ -4,6 +4,7 @@
 import asyncio
 import atexit
 import contextlib
+import errno
 import hashlib
 import os
 import tempfile
@@ -25,8 +26,11 @@ import vllm.envs as envs
 from vllm.connections import (
     HTTPConnection,
     MediaDownloadSizeExceededError,
+    MediaFetchDeadlineExceededError,
     MediaRequestDownloadBudget,
     MediaRequestDownloadSizeExceededError,
+    _is_retryable,
+    extract_http_status_code,
     global_http_connection,
 )
 from vllm.exceptions import VLLMUnprocessableEntityError, VLLMValidationError
@@ -57,52 +61,84 @@ MODALITY_IO_MAP: dict[str, type[MediaIO]] = {
 }
 
 
+# Errnos meaning this server ran out of a local resource while fetching,
+# rather than the media host being unreachable.
+_LOCAL_RESOURCE_ERRNOS = frozenset(
+    {errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.ENOBUFS, errno.ENOSPC}
+)
+
+
+def _is_local_resource_error(exc: BaseException) -> bool:
+    """Return True if `exc` or an error it wraps is local resource exhaustion.
+
+    aiohttp's `ClientConnectorError` keeps the underlying `OSError` in
+    `os_error`; other wrappers chain it through `__cause__`/`__context__`.
+    """
+    seen: set[int] = set()
+    stack: list[BaseException | None] = [exc]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, OSError) and cur.errno in _LOCAL_RESOURCE_ERRNOS:
+            return True
+        stack.extend([getattr(cur, "os_error", None), cur.__cause__, cur.__context__])
+    return False
+
+
+def _unreachable_reason(exc: Exception) -> str:
+    """Describe an unreachable media host without echoing hosts or addresses."""
+    if isinstance(
+        exc,
+        (
+            TimeoutError,
+            asyncio.TimeoutError,
+            requests.exceptions.Timeout,
+            aiohttp.ServerTimeoutError,
+        ),
+    ):
+        return "Request timed out"
+    return "Could not connect to host"
+
+
 def _wrap_media_fetch_error(
-    url: str, exc: Exception
+    url: str, exc: Exception, *, request_field: str = "image_url"
 ) -> VLLMUnprocessableEntityError | Exception:
     """Convert media fetch exceptions to VLLMUnprocessableEntityError.
 
-    This handles HTTP errors that indicate the media resource is invalid
-    (4xx responses except 408/429, malformed URLs) and converts them to a
-    422 Unprocessable Entity error instead of 500.
+    HTTP error responses (4xx/5xx), malformed URLs, and exceeded media fetch
+    deadlines or size limits produce a 422 Unprocessable Entity error.
 
-    Transient errors (5xx, 408, 429, DNS failures, connection errors,
-    timeouts) are returned as-is to allow retry logic to handle them
-    appropriately.
+    Transient errors (5xx, DNS failures, connection errors, socket timeouts)
+    are retried inside `HTTPConnection.get_bytes`/`async_get_bytes`. When
+    they reach this function the retries are exhausted, so they are also
+    converted to 422: the media host named by the request could not be
+    reached. Local resource exhaustion (e.g. EMFILE) is returned as-is.
 
     Returns:
-        VLLMUnprocessableEntityError for permanent client errors (4xx except
-            408/429, invalid URL)
-        Original exception for transient errors (5xx, 408, 429, network blips)
-            or other exceptions
+        VLLMUnprocessableEntityError for HTTP error responses, invalid URLs,
+            exceeded deadlines/size limits, and transient errors whose retries
+            are exhausted
+        Original exception for local resource exhaustion or other exceptions
 
     """
     if isinstance(exc, VLLMValidationError):
         return exc
 
-    if isinstance(exc, aiohttp.ClientResponseError):
-        if exc.status in (408, 429):
-            return exc
-        if exc.status < 500:
-            return VLLMUnprocessableEntityError(
-                f"Failed to fetch media from URL: HTTP {exc.status} error",
-                parameter="image_url",
-                value=url,
-            )
-        return exc
+    if (status_code := extract_http_status_code(exc)) is not None:
+        return VLLMUnprocessableEntityError(
+            f"Failed to fetch media from URL: HTTP {status_code} error",
+            parameter=request_field,
+            value=url,
+        )
 
-    if isinstance(exc, requests.exceptions.HTTPError):
-        if exc.response is not None:
-            status_code = exc.response.status_code
-            if status_code in (408, 429):
-                return exc
-            if status_code < 500:
-                return VLLMUnprocessableEntityError(
-                    f"Failed to fetch media from URL: HTTP {status_code} error",
-                    parameter="image_url",
-                    value=url,
-                )
-        return exc
+    if _is_retryable(exc) and not _is_local_resource_error(exc):
+        return VLLMUnprocessableEntityError(
+            f"Failed to fetch media from URL: {_unreachable_reason(exc)}",
+            parameter=request_field,
+            value=url,
+        )
 
     if isinstance(exc, requests.exceptions.InvalidURL):
         return VLLMUnprocessableEntityError(
@@ -117,6 +153,13 @@ def _wrap_media_fetch_error(
         return VLLMUnprocessableEntityError(
             f"Failed to fetch media from URL: {exc}",
             parameter="image_url",
+            value=url,
+        )
+
+    if isinstance(exc, MediaFetchDeadlineExceededError):
+        return VLLMUnprocessableEntityError(
+            f"Failed to fetch media from URL: {exc}",
+            parameter=request_field,
             value=url,
         )
 
@@ -408,12 +451,25 @@ class MediaConnector:
                 data = connection.get_bytes(
                     url_spec.url,
                     timeout=fetch_timeout,
+                    deadline=(
+                        time.monotonic() + 2 * fetch_timeout
+                        if fetch_timeout is not None
+                        else None
+                    ),
                     allow_redirects=envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS,
                     max_bytes=max_bytes,
                     **budget_kwargs,
                 )
             except Exception as e:
-                wrapped = _wrap_media_fetch_error(url, e)
+                request_field = next(
+                    (
+                        f"{modality}_url"
+                        for modality, io_type in MODALITY_IO_MAP.items()
+                        if isinstance(media_io, io_type)
+                    ),
+                    "image_url",
+                )
+                wrapped = _wrap_media_fetch_error(url, e, request_field=request_field)
                 if isinstance(wrapped, VLLMUnprocessableEntityError):
                     raise wrapped from e
                 raise
@@ -467,6 +523,11 @@ class MediaConnector:
                 data = await connection.async_get_bytes(
                     url_spec.url,
                     timeout=fetch_timeout,
+                    deadline=(
+                        time.monotonic() + 2 * fetch_timeout
+                        if fetch_timeout is not None
+                        else None
+                    ),
                     allow_redirects=envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS,
                     max_bytes=max_bytes,
                     **budget_kwargs,
@@ -575,10 +636,14 @@ class MediaConnector:
         *,
         image_mode: str | None = "RGB",
         video_processor: str | None = None,
+        video_io_defaults: dict[str, Any] | None = None,
     ) -> MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]:
         """Load video from an HTTP or base64 data URL."""
         image_io = self._image_io(image_mode)
-        video_io_kwargs = dict(self.media_io_kwargs.get("video", {}))
+        video_io_kwargs: dict[str, Any] = {
+            **(video_io_defaults or {}),
+            **self.media_io_kwargs.get("video", {}),
+        }
         if "video_backend" not in video_io_kwargs and (
             video_backend := get_video_loader_backend_for_processor(video_processor)
         ):
@@ -597,6 +662,7 @@ class MediaConnector:
         *,
         image_mode: str | None = "RGB",
         video_processor: str | None = None,
+        video_io_defaults: dict[str, Any] | None = None,
     ) -> MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]:
         """Asynchronously load video from an HTTP or base64 data URL.
 
@@ -605,7 +671,10 @@ class MediaConnector:
         original image mode (e.g. preserving the alpha channel).
         """
         image_io = self._image_io(image_mode)
-        video_io_kwargs = dict(self.media_io_kwargs.get("video", {}))
+        video_io_kwargs: dict[str, Any] = {
+            **(video_io_defaults or {}),
+            **self.media_io_kwargs.get("video", {}),
+        }
         if "video_backend" not in video_io_kwargs and (
             video_backend := get_video_loader_backend_for_processor(video_processor)
         ):

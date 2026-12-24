@@ -482,6 +482,25 @@ def test_gate_linear_bf16_out_matches_linear(monkeypatch, M, mode):
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-3)
 
 
+@pytest.mark.parametrize("layout", ["batched", "strided_input", "strided_weight"])
+def test_gate_linear_bf16_unsupported_layout_falls_back(monkeypatch, layout):
+    gate = _make_gate_linear(monkeypatch, params_dtype=torch.bfloat16, out_dtype=None)
+    assert gate.allow_ll_bf16_gemm
+    torch.manual_seed(0)
+    with torch.no_grad():
+        if layout == "strided_weight":
+            gate.weight.set_(gate.weight.new_empty((128, 2048))[::2])
+        gate.weight.normal_(std=0.02)
+    x = torch.randn(8, 2048, dtype=torch.bfloat16, device="cuda")
+    if layout == "batched":
+        x = x.view(2, 4, 2048)
+    elif layout == "strided_input":
+        x = x[::2]
+    out, bias = gate(x)
+    assert bias is None
+    torch.testing.assert_close(out, F.linear(x, gate.weight), rtol=0, atol=0)
+
+
 def test_gate_linear_fp32_weight_falls_back(monkeypatch):
     gate = _make_gate_linear(monkeypatch, params_dtype=torch.float32)
     assert not gate.allow_ll_bf16_gemm
@@ -540,9 +559,15 @@ def test_gate_linear_k_not_multiple_of_8_disables_ll_bf16(monkeypatch):
 
 
 def test_gate_linear_fp16_out_dtype_disables_ll_bf16(monkeypatch):
+    from vllm.model_executor.warmup.kernel_warmup import (
+        _ll_bf16_router_shapes_from_model,
+    )
+
     gate = _make_gate_linear(monkeypatch, params_dtype=torch.bfloat16, out_dtype=None)
+    assert _ll_bf16_router_shapes_from_model(gate) == {torch.bfloat16: ((2048, 64),)}
     gate.set_out_dtype(torch.float16)
     assert not gate.allow_ll_bf16_gemm
+    assert _ll_bf16_router_shapes_from_model(gate) == {}
 
 
 def test_gate_linear_m_gt_16_falls_back(monkeypatch):
