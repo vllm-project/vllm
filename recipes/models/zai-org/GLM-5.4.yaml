@@ -6,15 +6,20 @@ meta:
   provider: "GLM (Z-AI)"
   description: "GLM-5.4: a GLM-5 series MoE with a looped middle block (26 prelude, 28 looped twice, 24 coda layers), DSA sparse attention, a vision encoder and an MTP head; MXFP8 weights by default."
   date_added: 2026-12-22
-  date_updated: 2026-12-23
+  date_updated: 2026-12-24
   tasks:
     - multimodal
   related_recipes:
     - "zai-org/GLM-5.3"
   default_hardware: gb300
+  default_variant:
+    m890: mxfp4
+    810e: int8
   hardware:
     gb300: verified
     mi350x: verified
+    m890: supported
+    810e: supported
 
 model:
   model_id: "zai-org/GLM-5.4"
@@ -47,6 +52,9 @@ features:
     args:
       - "--reasoning-parser"
       - "glm47"
+    hardware_overrides:
+      ppu:
+        args: ["--reasoning-parser", "glm45"]
   spec_decoding:
     description: "Speculative decoding: pick the native MTP head or the external DFlash2 drafter."
     default_mode: mtp
@@ -64,8 +72,13 @@ features:
             args:
               - "--speculative-config"
               - '{"method":"mtp","num_speculative_tokens":3,"use_local_argmax_reduction":false}'
+          ppu:
+            args:
+              - "--speculative-config"
+              - '{"method":"mtp","num_speculative_tokens":2,"index_share_for_mtp_iteration":true}'
       dflash:
         label: "DFlash2"
+        variants: [default]
         description: "External DFlash2 drafter (Inferact/GLM-5.4-DFlash2-NVFP4) with 5 draft tokens, replicated on every TP rank. Drafts are sampled and verified with lossless block verification."
         args:
           - "--speculative-config"
@@ -95,6 +108,51 @@ variants:
     # 780 GB of MXFP8 weights (1x32 blocks, UE8M0 scales) x 1.2.
     vram_minimum_gb: 936
     description: "MXFP8 checkpoint: linear weights in E4M3 with one UE8M0 scale per 32 values, loaded as stored (no requantization). Blackwell GPUs, or AMD Instinct MI350X / MI355X (gfx950) with AITER MXFP8 kernels."
+  mxfp4:
+    model_id: "Inferact/GLM-5.4-MXFP4-FP8"
+    precision: mxfp4
+    label: "MXFP4-FP8"
+    description: "MXFP4 routed experts and FP8 dense projections for text generation on Zhenwu M890."
+    supported_hardware: [m890]
+    supported_frontends: [python]
+    supported_features: [tool_calling, reasoning, spec_decoding]
+    # 412.498 GB of safetensors × 1.2.
+    vram_minimum_gb: 495
+    extra_env:
+      CUDA_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
+    extra_args: ["--safetensors-load-strategy", "lazy"]
+    hardware_overrides: &ppu_runtime
+      ppu:
+        docker_image: "vllm/vllm-ppu:glm54"
+        docker_entrypoint: "/opt/vllm/.venv/bin/vllm"
+        docker_serve_command: "serve"
+        install:
+          pip: false
+          docker:
+            note: "This PPU image bundles vLLM 0.36.0rc1.dev466+g6404946911 with the GLM Loop build of vLLM-SAIL."
+  int8:
+    model_id: "Inferact/GLM-5.4-INT8"
+    precision: int8
+    description: "W8A8 with per-channel INT8 weights and dynamic per-token activations on Zhenwu 810E."
+    supported_hardware: [810e]
+    supported_frontends: [python]
+    supported_features: [tool_calling, reasoning, spec_decoding]
+    # 757.563 GB of safetensors × 1.2.
+    vram_minimum_gb: 910
+    extra_env:
+      CUDA_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
+    extra_args:
+      - "--max-model-len"
+      - "auto"
+      - "--max-num-batched-tokens"
+      - "4096"
+      - "--safetensors-load-strategy"
+      - "prefetch"
+      - "--safetensors-prefetch-num-threads"
+      - "1"
+      - "--gpu-memory-utilization"
+      - "0.90"
+    hardware_overrides: *ppu_runtime
 
 compatible_strategies:
   - single_node_tp
@@ -102,6 +160,12 @@ compatible_strategies:
   - multi_node_tp
   - multi_node_dep
   - pd_cluster
+
+strategy_hardware:
+  single_node_dep: { 810e: unsupported }
+  multi_node_tp: { ppu: unsupported }
+  multi_node_dep: { ppu: unsupported }
+  pd_cluster: { ppu: unsupported }
 
 hardware_overrides:
   blackwell:
@@ -125,8 +189,45 @@ hardware_overrides:
       - "ROCM_AITER_MLA_SPARSE"
       - "--kv-cache-dtype"
       - "fp8"
+  ppu:
+    extra_env:
+      OMP_NUM_THREADS: "2"
+      VLLM_USE_BREAKABLE_CUDAGRAPH: "1"
+      VLLM_ENGINE_READY_TIMEOUT_S: "2400"
+    extra_args:
+      - "--host"
+      - "127.0.0.1"
+      - "--dtype"
+      - "bfloat16"
+      - "--kv-cache-dtype"
+      - "bfloat16"
+      - "--max-num-seqs"
+      - "64"
+      - "--attention-config"
+      - '{"sparse_mla_shard_q":false,"sparse_mla_force_mqa":true}'
 
-strategy_overrides: {}
+strategy_overrides:
+  single_node_tp:
+    hardware_overrides:
+      m890:
+        extra_args: ["--max-model-len", "65536", "--max-num-batched-tokens", "4096"]
+  single_node_dep:
+    hardware_overrides:
+      m890:
+        # Keep the scheduler budget within the DeepEP buffer on each rank.
+        extra_env:
+          VLLM_SAIL_DEEPEP_LL_MAX_TOKENS: "256"
+        extra_args:
+          - "--max-model-len"
+          - "auto"
+          - "--max-num-batched-tokens"
+          - "256"
+          - "--all2all-backend"
+          - "deepep_low_latency"
+          - "--distributed-timeout-seconds"
+          - "3600"
+          - "--cpu-distributed-timeout-seconds"
+          - "3600"
 
 # The GB300 AgentX layouts: a TP decode runs the specialized decode
 # (no EP), a DEP decode the stock decode. Prefill instances are one tray each,
@@ -274,6 +375,68 @@ presets:
         json_args: *pd_decode_kv
     runbook: *pd_runbook
 
+  m890_tp8:
+    label: "TP8 + MTP2"
+    hardware: m890
+    strategy: single_node_tp
+    variants: [mxfp4]
+    default: true
+    description: "Generate with two draft tokens and a 65,536-token context on eight M890 PPUs."
+    source: &m890_source
+      href: "https://huggingface.co/Inferact/GLM-5.4-MXFP4-FP8"
+      key: "TP8 with MTP2"
+      revision: "2c3a081fb2d8281bbb5549aa27c7a7d2fca0de70"
+    select: { features: { spec_decoding: mtp } }
+  m890_prefill:
+    label: "TP4 prefill"
+    hardware: m890
+    strategy: single_node_tp
+    variants: [mxfp4]
+    description: "Use four M890 PPUs without speculative decoding and size the context from available memory."
+    source:
+      <<: *m890_source
+      key: "TP4 prefill"
+    tp: 4
+    select: { features: { spec_decoding: false } }
+    env: { CUDA_VISIBLE_DEVICES: "0,1,2,3" }
+    args: ["--max-model-len", "auto"]
+  m890_dep8:
+    label: "DP8 + EP8 + MTP2"
+    hardware: m890
+    strategy: single_node_dep
+    variants: [mxfp4]
+    default: true
+    tp: 1
+    dp: 8
+    description: "Serve concurrent requests with one attention worker per M890 PPU and shared experts."
+    source:
+      <<: *m890_source
+      key: "DP8 + EP8 with MTP2"
+    select: { features: { spec_decoding: mtp } }
+  810e_tp16:
+    label: "TP16 + MTP2"
+    hardware: 810e
+    strategy: single_node_tp
+    variants: [int8]
+    default: true
+    description: "Generate with two draft tokens and 90% memory utilization on sixteen 810E PPUs."
+    source: &int8_source
+      href: "https://huggingface.co/Inferact/GLM-5.4-INT8"
+      key: "TP16 with MTP2"
+      revision: "2a5daae5894cf8d58817987e9b59aee5242c03b2"
+    select: { features: { spec_decoding: mtp } }
+  810e_prefill:
+    label: "TP16 prefill"
+    hardware: 810e
+    strategy: single_node_tp
+    variants: [int8]
+    description: "Disable speculative decoding and reserve 95% of device memory for the engine."
+    source:
+      <<: *int8_source
+      key: "TP16 prefill"
+    select: { features: { spec_decoding: false } }
+    args: ["--gpu-memory-utilization", "0.95"]
+
 guide: |
   ## Overview
 
@@ -325,6 +488,32 @@ guide: |
   - Each DP rank holds about 2.0M KV tokens (FP8) at the default
     `--gpu-memory-utilization`, about 1.9 concurrent 1M-token contexts.
 
+  ## Zhenwu PPUs
+
+  Use `vllm/vllm-ppu:glm54`, which includes the GLM Loop plugin. Allow 384.18 GiB
+  for MXFP4-FP8 or 705.55 GiB for INT8 in the Hugging Face cache.
+
+  These single-node, text-only presets use the Python frontend, BF16 compute and
+  KV cache, and sparse MQA. For generation, the MTP head drafts two tokens and
+  reuses the sparse index across both steps.
+
+  | Checkpoint | PPU memory per device | Generation | Prefill only |
+  | --- | --- | --- | --- |
+  | [MXFP4-FP8](https://huggingface.co/Inferact/GLM-5.4-MXFP4-FP8) | M890, 144 GiB | TP8, 65,536 tokens | TP4, MTP off |
+  | [INT8](https://huggingface.co/Inferact/GLM-5.4-INT8) | 810E, 96 GiB | TP16, 90% memory utilization | TP16, 95% memory utilization, MTP off |
+
+  For concurrent requests on eight M890 PPUs, DP8 + EP8 shares the experts across
+  workers. Each worker uses a 256-token scheduling budget to match the DeepEP
+  low-latency buffer.
+
+  Only the M890 TP8 configuration sets a fixed context limit. The other PPU
+  configurations size it from available memory. Check `max_model_len` in
+  `/v1/models` before sending long requests.
+
+  In the client example, replace `zai-org/GLM-5.4` with the Inferact checkpoint ID
+  returned by `/v1/models`. For M890 DP8 + EP8, port 8000 reaches vLLM Router.
+  Use port 8100 to query the engine directly on the same host.
+
   ## Reasoning modes
 
   Thinking is always on. The chat template takes a `reasoning_effort` of `low`, `high` or
@@ -349,3 +538,5 @@ guide: |
   ## References
 
   - [Model card](https://huggingface.co/zai-org/GLM-5.4)
+  - [Inferact MXFP4-FP8 on Zhenwu M890](https://huggingface.co/Inferact/GLM-5.4-MXFP4-FP8)
+  - [Inferact INT8 on Zhenwu 810E](https://huggingface.co/Inferact/GLM-5.4-INT8)
