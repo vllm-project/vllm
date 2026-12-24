@@ -6,7 +6,7 @@ from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from math import lcm
-from typing import Any, cast
+from typing import Any
 
 from vllm import envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
@@ -389,36 +389,27 @@ class Scheduler(SchedulerInterface):
         if hash_block_size is None:
             hash_block_size = block_size
         self.hash_block_size = hash_block_size
-        kv_cache_manager_factory: Any = KVCacheManager
-        if envs.VLLM_USE_RUST_KV_CACHE_MANAGER is not False:
-            from vllm.v1.core.rust_kv_cache_manager import (
-                RustKVCacheManager,
-                create_rust_kv_cache_manager,
-            )
+        if envs.VLLM_USE_RUST_KV_CACHE_MANAGER is False:
+            kv_cache_manager_factory = KVCacheManager
+        else:
+            from vllm.v1.core.rust_kv_cache_manager import create_kv_cache_manager
 
-            kv_cache_manager_factory = (
-                RustKVCacheManager
-                if envs.VLLM_USE_RUST_KV_CACHE_MANAGER
-                else create_rust_kv_cache_manager
-            )
-        self.kv_cache_manager: KVCacheManager = cast(
-            KVCacheManager,
-            kv_cache_manager_factory(
-                kv_cache_config=kv_cache_config,
-                max_model_len=self.max_model_len,
-                max_in_flight_tokens=vllm_config.max_in_flight_tokens,
-                enable_caching=self.cache_config.enable_prefix_caching,
-                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
-                collect_stats=self.collect_stats,
-                enable_kv_cache_events=self.enable_kv_cache_events,
-                dcp_world_size=self.dcp_world_size,
-                scheduler_block_size=self.block_size,
-                hash_block_size=hash_block_size,
-                metrics_collector=self.kv_metrics_collector,
-                watermark=self.scheduler_config.watermark,
-                enable_mamba_shared_prefix_checkpoint=(
-                    self.cache_config.enable_mamba_shared_prefix_checkpoint
-                ),
+            kv_cache_manager_factory = create_kv_cache_manager
+        self.kv_cache_manager = kv_cache_manager_factory(
+            kv_cache_config=kv_cache_config,
+            max_model_len=self.max_model_len,
+            max_in_flight_tokens=vllm_config.max_in_flight_tokens,
+            enable_caching=self.cache_config.enable_prefix_caching,
+            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+            collect_stats=self.collect_stats,
+            enable_kv_cache_events=self.enable_kv_cache_events,
+            dcp_world_size=self.dcp_world_size,
+            scheduler_block_size=self.block_size,
+            hash_block_size=hash_block_size,
+            metrics_collector=self.kv_metrics_collector,
+            watermark=self.scheduler_config.watermark,
+            enable_mamba_shared_prefix_checkpoint=(
+                self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
         )
         # Slots the first decode step adds past a request's full sequence.

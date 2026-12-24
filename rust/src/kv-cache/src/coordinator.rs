@@ -7,7 +7,7 @@
 //! reconciliation and two-phase block adoption without touching any policy's
 //! private per-request state.
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::block_pool::BlockPool;
 use crate::block_table::{
@@ -76,6 +76,7 @@ impl KVCacheCoordinator {
         track_events: bool,
         retention_interval: Option<usize>,
         manager_configs: Vec<ManagerConfig>,
+        lookup_group_ids: Option<Vec<Option<usize>>>,
     ) -> Result<Self> {
         if scheduler_block_size == 0
             || hash_block_size == 0
@@ -119,20 +120,65 @@ impl KVCacheCoordinator {
         };
 
         let mut lookup_groups: Vec<LookupGroup> = Vec::new();
-        for (gid, mgr) in managers.iter().enumerate() {
-            let Some(key) = mgr.as_prefix_cache().and_then(PrefixCacheManager::lookup_key) else {
-                continue;
-            };
-            if let Some(group) = lookup_groups.iter_mut().find(|g| g.key == key) {
-                group.group_ids.push(gid);
-            } else {
-                lookup_groups.push(LookupGroup {
-                    key,
-                    representative_gid: gid,
-                    is_full_attention_family: matches!(key, LookupKey::FullAttention(_)),
-                    block_size: mgr.block_size(),
-                    group_ids: vec![gid],
-                });
+        if let Some(partition_ids) = lookup_group_ids {
+            if partition_ids.len() != group_count {
+                bail_invalid_config!(
+                    "lookup_group_ids length {} does not match group count {group_count}",
+                    partition_ids.len()
+                );
+            }
+            let mut partition_to_slot: FxHashMap<usize, usize> = FxHashMap::default();
+            for (gid, (mgr, part_opt)) in managers.iter().zip(partition_ids).enumerate() {
+                let key_opt = mgr.as_prefix_cache().and_then(PrefixCacheManager::lookup_key);
+                match (key_opt, part_opt) {
+                    (Some(key), Some(part_id)) => {
+                        if let Some(&slot) = partition_to_slot.get(&part_id) {
+                            if lookup_groups[slot].key != key {
+                                bail_invalid_config!(
+                                    "incompatible lookup policies in lookup partition {part_id}"
+                                );
+                            }
+                            lookup_groups[slot].group_ids.push(gid);
+                        } else {
+                            let slot = lookup_groups.len();
+                            partition_to_slot.insert(part_id, slot);
+                            lookup_groups.push(LookupGroup {
+                                key,
+                                representative_gid: gid,
+                                is_full_attention_family: matches!(
+                                    key,
+                                    LookupKey::FullAttention(_)
+                                ),
+                                block_size: mgr.block_size(),
+                                group_ids: vec![gid],
+                            });
+                        }
+                    }
+                    (None, None) => {}
+                    _ => {
+                        bail_invalid_config!(
+                            "lookup_group_ids[{gid}] cacheability does not match manager policy"
+                        );
+                    }
+                }
+            }
+        } else {
+            for (gid, mgr) in managers.iter().enumerate() {
+                let Some(key) = mgr.as_prefix_cache().and_then(PrefixCacheManager::lookup_key)
+                else {
+                    continue;
+                };
+                if let Some(group) = lookup_groups.iter_mut().find(|g| g.key == key) {
+                    group.group_ids.push(gid);
+                } else {
+                    lookup_groups.push(LookupGroup {
+                        key,
+                        representative_gid: gid,
+                        is_full_attention_family: matches!(key, LookupKey::FullAttention(_)),
+                        block_size: mgr.block_size(),
+                        group_ids: vec![gid],
+                    });
+                }
             }
         }
         // Full-attention classes first: downward-closed left-to-right scan bounds
@@ -763,11 +809,14 @@ impl KVCacheCoordinator {
             req_num_computed_tokens,
             reachable_boundaries: &boundaries_buf[..boundaries_len],
         };
+        let event_checkpoint = self.pool.raw_events_len();
         for mgr in &mut self.managers {
             if let Some(pc) = mgr.as_prefix_cache_mut()
                 && pc.is_prefix_cache_enabled()
+                && let Err(err) = pc.cache_blocks(&mut self.pool, outputs, &self.config, &ctx)
             {
-                pc.cache_blocks(&mut self.pool, outputs, &self.config, &ctx)?;
+                self.pool.drop_stored_events_since(event_checkpoint);
+                return Err(err);
             }
         }
         Ok(())
@@ -957,9 +1006,14 @@ impl KVCacheCoordinator {
             shared_prefix_boundary,
             is_finished_normally,
         )?;
+        let event_checkpoint = self.pool.raw_events_len();
         let mut tables = Vec::with_capacity(self.managers.len());
         for mgr in &mut self.managers {
-            mgr.cache_blocks_on_free(&mut self.pool, outputs, &self.config, &ctx)?;
+            if let Err(err) = mgr.cache_blocks_on_free(&mut self.pool, outputs, &self.config, &ctx)
+            {
+                self.pool.drop_stored_events_since(event_checkpoint);
+                return Err(err);
+            }
             tables.push(mgr.pop_blocks_for_free(req_id));
         }
         // Only unmap and recycle ReqId after all managers have succeeded.
@@ -968,18 +1022,57 @@ impl KVCacheCoordinator {
         Ok(self.order_blocks_for_free(&tables))
     }
 
-    pub fn request_block_slices(&self, request_id: &str) -> Option<Vec<&[u32]>> {
-        let req_id = self.req_ids.get(request_id)?;
+    pub fn request_block_slices(
+        &self,
+        request_id: &str,
+        expected_generation: Option<u64>,
+    ) -> Option<Vec<&[u32]>> {
+        let req_id = self.req_ids.get_checked(request_id, expected_generation)?;
         Some(self.managers.iter().map(|mgr| mgr.request_block_slice(req_id)).collect())
     }
 
-    pub fn get_block_ids(&self, request_id: &str) -> Vec<Vec<u32>> {
-        let Some(req_id) = self.req_ids.get(request_id) else {
+    pub fn get_block_ids(
+        &self,
+        request_id: &str,
+        expected_generation: Option<u64>,
+    ) -> Vec<Vec<u32>> {
+        let Some(req_id) = self.req_ids.get_checked(request_id, expected_generation) else {
             return (0..self.managers.len()).map(|_| Vec::new()).collect();
         };
         self.managers
             .iter()
             .map(|mgr| mgr.request_block_slice(req_id).to_vec())
+            .collect()
+    }
+
+    pub fn request_unhashed_block_ids(
+        &self,
+        request_id: &str,
+        include_nulls: bool,
+        expected_generation: Option<u64>,
+    ) -> Vec<Vec<u32>> {
+        let Some(req_id) = self.req_ids.get_checked(request_id, expected_generation) else {
+            return (0..self.managers.len()).map(|_| Vec::new()).collect();
+        };
+        self.managers
+            .iter()
+            .map(|mgr| {
+                self.pool.filter_unhashed_blocks(mgr.request_block_slice(req_id), include_nulls)
+            })
+            .collect()
+    }
+
+    pub fn request_hashed_block_counts(
+        &self,
+        request_id: &str,
+        expected_generation: Option<u64>,
+    ) -> Vec<usize> {
+        let Some(req_id) = self.req_ids.get_checked(request_id, expected_generation) else {
+            return vec![0; self.managers.len()];
+        };
+        self.managers
+            .iter()
+            .map(|mgr| self.pool.count_hashed_blocks(mgr.request_block_slice(req_id)))
             .collect()
     }
 
@@ -1040,8 +1133,13 @@ impl KVCacheCoordinator {
         first_token.map(|token| self.get_block_ids_from_token(request_id, token))
     }
 
-    pub fn get_group_block_ids(&self, request_id: &str, group_id: usize) -> Option<Vec<u32>> {
-        let req_id = self.req_ids.get(request_id)?;
+    pub fn get_group_block_ids(
+        &self,
+        request_id: &str,
+        group_id: usize,
+        expected_generation: Option<u64>,
+    ) -> Option<Vec<u32>> {
+        let req_id = self.req_ids.get_checked(request_id, expected_generation)?;
         self.managers.get(group_id).map(|mgr| mgr.request_block_slice(req_id).to_vec())
     }
 

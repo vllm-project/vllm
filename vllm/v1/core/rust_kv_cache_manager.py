@@ -6,8 +6,9 @@ from __future__ import annotations
 
 from array import array
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, overload
 
+from vllm import envs
 from vllm.distributed.kv_events import (
     MEDIUM_GPU,
     AllBlocksCleared,
@@ -56,6 +57,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     get_reusable_prefix_length,
+    prefix_lookup_groups,
 )
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
@@ -175,7 +177,19 @@ def _select_groups(
     group_ids: Sequence[int] | None,
     allow_none: bool,
 ) -> tuple[Any, ...] | None:
-    selected = groups if group_ids is None else tuple(groups[gid] for gid in group_ids)
+    if group_ids is None:
+        selected = groups
+    else:
+        seen: set[int] = set()
+        picked: list[Any] = []
+        for gid in group_ids:
+            g = groups[gid]
+            if gid in seen:
+                g = array("i", g) if isinstance(g, array) else list(g)
+            else:
+                seen.add(gid)
+            picked.append(g)
+        selected = tuple(picked)
     if allow_none:
         for group in selected:
             if len(group):
@@ -418,15 +432,6 @@ class _NumCachedBlockProxy:
         return self._manager._core.num_cached_entries(self._group_id)
 
 
-class _PendingCowCopiesProxy:
-    def __init__(self, manager: RustKVCacheManager) -> None:
-        self._manager = manager
-
-    def append(self, pair: tuple[KVCacheBlock, KVCacheBlock]) -> None:
-        src_block, dst_block = pair
-        self._manager._core.add_pending_cow_copy(src_block.block_id, dst_block.block_id)
-
-
 class _FreeBlockQueueProxy:
     def __init__(self, manager: RustKVCacheManager) -> None:
         self._manager = manager
@@ -477,42 +482,33 @@ class _SecondaryBlockHashesProxy:
         )
 
 
-def _init_group_descriptor(
-    self: Any,
-    *,
-    manager: RustKVCacheManager,
-    group: KVCacheGroup,
-    group_id: int,
-    effective_block_size: int,
-    group_dcp_world_size: int,
-    cache_hit_alignment_tokens: int,
-    prefix_caching: bool = False,
-) -> None:
-    self.manager_config = group.manager_config
-    self.block_size = effective_block_size
-    self.group_block_size = group.block_size
-    self.dcp_world_size = group_dcp_world_size
-    self.kv_cache_group_id = group_id
-    self.enable_caching = manager.enable_caching
-    self.cache_hit_alignment_tokens = cache_hit_alignment_tokens
-    self.block_pool = manager.block_pool
-    self._null_block = manager.block_pool.null_block
-    self.retains_longer_hit = False
-    self.req_to_blocks = _ReqToBlocksProxy(manager, group_id)
-    self.num_cached_block = _NumCachedBlockProxy(manager, group_id)
-    self._pending_cow_copies = _PendingCowCopiesProxy(manager)
-    if isinstance(self, MambaManager):
-        self.prefix_caching = prefix_caching
+class _GroupDescriptor:
+    """Read-only group metadata exposed on `_CoordinatorFacade.single_type_managers`."""
 
-
-_DESCRIPTOR_CLASSES: dict[type[SingleTypeKVCacheManager], type[Any]] = {
-    base_cls: type(
-        f"_{base_cls.__name__}Descriptor",
-        (base_cls,),
-        {"__init__": _init_group_descriptor},
-    )
-    for base_cls in _SUPPORTED_MANAGER_CLASSES
-}
+    def __init__(
+        self,
+        *,
+        manager: RustKVCacheManager,
+        group: KVCacheGroup,
+        group_id: int,
+        effective_block_size: int,
+        group_dcp_world_size: int,
+        cache_hit_alignment_tokens: int,
+        prefix_caching: bool = False,
+    ) -> None:
+        self.manager_config = group.manager_config
+        self.block_size = effective_block_size
+        self.dcp_world_size = group_dcp_world_size
+        self.kv_cache_group_id = group_id
+        self.enable_caching = manager.enable_caching
+        self.cache_hit_alignment_tokens = cache_hit_alignment_tokens
+        self.block_pool = manager.block_pool
+        self._null_block = manager.block_pool.null_block
+        self.retains_longer_hit = False
+        self.req_to_blocks = _ReqToBlocksProxy(manager, group_id)
+        self.num_cached_block = _NumCachedBlockProxy(manager, group_id)
+        if group.manager_cls is MambaManager:
+            self.prefix_caching = prefix_caching
 
 
 class _NativeKVCacheBlock(KVCacheBlock):
@@ -610,8 +606,8 @@ class _CoordinatorFacade:
         self.group_block_sizes = tuple(effective_block_sizes)
         self.block_pool = manager.block_pool
         self.full_attention_group_id: int | None = manager._core.full_attention_group_id
-        self.single_type_managers: tuple[Any, ...] = tuple(
-            _DESCRIPTOR_CLASSES[group.manager_cls](
+        self.single_type_managers: tuple[_GroupDescriptor, ...] = tuple(
+            _GroupDescriptor(
                 manager=manager,
                 group=group,
                 group_id=idx,
@@ -1051,17 +1047,19 @@ class _NativeKVCacheBlocks(KVCacheBlockIds):
 
 
 class _LiveGroupBlockSequence(Sequence[KVCacheBlock]):
-    """Live per-group block sequence refreshed only when block tables mutate."""
+    """Live per-group block sequence bound to a single request generation."""
 
     def __init__(
         self,
         core: _NativeKVCacheManagerCore,
         request_id: str,
+        generation: int,
         group_id: int,
         block_lookup: Sequence[KVCacheBlock],
     ) -> None:
         self._core = core
         self._request_id = request_id
+        self._generation = generation
         self._group_id = group_id
         self._block_lookup = block_lookup
         self._cached_version = -1
@@ -1071,7 +1069,10 @@ class _LiveGroupBlockSequence(Sequence[KVCacheBlock]):
         ver = self._core.block_table_version
         if ver != self._cached_version:
             self._cached_ids = (
-                self._core.get_group_block_ids(self._request_id, self._group_id) or []
+                self._core.get_group_block_ids(
+                    self._request_id, self._group_id, self._generation
+                )
+                or []
             )
             self._cached_version = ver
         return self._cached_ids
@@ -1098,21 +1099,23 @@ class _LiveGroupBlockSequence(Sequence[KVCacheBlock]):
 
 
 class _LiveRequestKVCacheBlocks(KVCacheBlockIds):
-    """Live view over a request's block tables in the Rust coordinator."""
+    """Live view over a request's block tables bound to its admission generation."""
 
     def __init__(
         self,
         core: _NativeKVCacheManagerCore,
         request_id: str,
+        generation: int,
         num_groups: int,
         block_lookup: Sequence[KVCacheBlock],
     ) -> None:
         self._core = core
         self._request_id = request_id
+        self._generation = generation
         self._num_groups = num_groups
         self._block_lookup = block_lookup
         self._blocks_view: tuple[Sequence[KVCacheBlock], ...] | None = tuple(
-            _LiveGroupBlockSequence(core, request_id, gid, block_lookup)
+            _LiveGroupBlockSequence(core, request_id, generation, gid, block_lookup)
             for gid in range(num_groups)
         )
 
@@ -1169,31 +1172,30 @@ class _LiveRequestKVCacheBlocks(KVCacheBlockIds):
         packed: bool = False,
     ) -> tuple[list[int], ...] | tuple[array[int], ...] | None:
         if packed:
-            raw, lens = self._core.export_request_blocks(self._request_id)
+            raw, lens = self._core.export_request_blocks(
+                self._request_id, self._generation
+            )
             if allow_none and not raw:
                 return None
             return _select_groups(_unpack_to_arrays(raw, lens), group_ids, allow_none)
-        groups = tuple(self._core.get_block_ids(self._request_id))
+        groups = tuple(self._core.get_block_ids(self._request_id, self._generation))
         return _select_groups(groups, group_ids, allow_none)
 
     def get_unhashed_block_ids(self) -> list[int]:
         assert self._num_groups == 1, "Only one group is supported"
-        raw, lens = self._core.export_request_blocks(self._request_id)
-        if not raw:
-            return []
-        return self._core.filter_unhashed_packed(raw, lens, True)[0]
+        return self._core.request_unhashed_block_ids(
+            self._request_id, True, self._generation
+        )[0]
 
     def get_unhashed_block_ids_all_groups(self) -> list[list[int]]:
-        raw, lens = self._core.export_request_blocks(self._request_id)
-        if not raw:
-            return [[] for _ in range(self._num_groups)]
-        return self._core.filter_unhashed_packed(raw, lens, False)
+        return self._core.request_unhashed_block_ids(
+            self._request_id, False, self._generation
+        )
 
     def get_num_hashed_blocks_per_group(self) -> tuple[int, ...]:
-        raw, lens = self._core.export_request_blocks(self._request_id)
-        if not raw:
-            return (0,) * self._num_groups
-        return tuple(self._core.count_hashed_packed(raw, lens))
+        return tuple(
+            self._core.request_hashed_block_counts(self._request_id, self._generation)
+        )
 
     def new_empty(self) -> KVCacheBlocks:
         return KVCacheBlockIds(
@@ -1202,21 +1204,89 @@ class _LiveRequestKVCacheBlocks(KVCacheBlockIds):
         )
 
 
+class KVCacheManagerProtocol(Protocol):
+    """Top-level `KVCacheManager` contract shared by Python and Rust backends."""
+
+    @property
+    def usage(self) -> float: ...
+    @property
+    def hash_block_size(self) -> int: ...
+    @property
+    def enable_partial_hash_hits(self) -> bool: ...
+    def get_num_free_blocks(self) -> int: ...
+    def get_request_remaining_blocks(
+        self, request: Request, num_extra_tokens: int = 0
+    ) -> int: ...
+    def num_recyclable_hit_blocks(self, new_computed_blocks: KVCacheBlocks) -> int: ...
+    def get_cached_block_id(
+        self, block_hash: BlockHash, group_id: int
+    ) -> int | None: ...
+    def is_block_unmaterialized(self, block_id: int) -> bool: ...
+    def has_cached_block(self, block_hash: BlockHash, group_id: int) -> bool: ...
+    def get_block_hash_info(self, block_id: int) -> BlockHashInfo: ...
+    def iter_free_block_hashes(self, max_blocks: int) -> Iterator[BlockHashInfo]: ...
+    def get_computed_blocks(
+        self, request: Request
+    ) -> tuple[KVCacheBlocks, int, int]: ...
+    def allocate_slots(
+        self,
+        request: Request,
+        num_new_tokens: int,
+        num_new_computed_tokens: int = 0,
+        new_computed_blocks: KVCacheBlocks | None = None,
+        num_lookahead_tokens: int = 0,
+        num_external_computed_tokens: int = 0,
+        delay_cache_blocks: bool = False,
+        num_encoder_tokens: int = 0,
+        full_sequence_must_fit: bool = False,
+        reserved_blocks: int = 0,
+        has_scheduled_reqs: bool = True,
+        skip_zeroing_group_ids: tuple[int, ...] = (),
+        num_decode_step_tokens: int = 0,
+    ) -> KVCacheBlocks | None: ...
+    def free(self, request: Request) -> None: ...
+    def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]: ...
+    def free_blocks(self, blocks: Iterable[KVCacheBlock]) -> None: ...
+    def touch_block_ids(self, block_ids: Iterable[int]) -> None: ...
+    def free_block_ids(self, block_ids: Iterable[int]) -> None: ...
+    def deprioritize_block_ids(self, block_ids: Iterable[int]) -> None: ...
+    def get_blocks(self, request_id: str) -> KVCacheBlocks: ...
+    def get_block_ids(self, request_id: str) -> tuple[list[int], ...]: ...
+    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None: ...
+    def evict_blocks(self, block_ids: set[int]) -> None: ...
+    def evict_uncomputed_blocks(
+        self, request_id: str, num_computed_tokens: int
+    ) -> None: ...
+    def reset_prefix_cache(self) -> bool: ...
+    def take_events(self) -> list[KVCacheEvent]: ...
+    def new_step_starts(self) -> None: ...
+
+
 class RustKVCacheManager:
     """Unified native KV cache manager for all standard vLLM model layouts."""
 
     @staticmethod
-    def is_supported(
-        kv_cache_config: KVCacheConfig, *, enable_kv_cache_events: bool = False
-    ) -> bool:
-        """Whether this config is supported natively without Python fallback."""
-        del enable_kv_cache_events
+    def unsupported_reason(kv_cache_config: KVCacheConfig) -> str | None:
+        """Return why `kv_cache_config` cannot use the Rust backend, or None."""
         if _RUST_IMPORT_ERROR is not None:
-            return False
-        groups = kv_cache_config.kv_cache_groups
-        return not any(g.host_resident for g in groups) and all(
-            g.manager_cls in _SUPPORTED_MANAGER_CLASSES for g in groups
+            return "vllm._rust_kv_cache extension is unavailable"
+        reasons = sorted(
+            {
+                (
+                    f"{g.manager_cls.__name__}(host-resident)"
+                    if g.host_resident
+                    else g.manager_cls.__name__
+                )
+                for g in kv_cache_config.kv_cache_groups
+                if g.host_resident or g.manager_cls not in _SUPPORTED_MANAGER_CLASSES
+            }
         )
+        return ", ".join(reasons) if reasons else None
+
+    @classmethod
+    def is_supported(cls, kv_cache_config: KVCacheConfig) -> bool:
+        """Whether this config is supported natively without Python fallback."""
+        return cls.unsupported_reason(kv_cache_config) is None
 
     def __init__(
         self,
@@ -1245,11 +1315,12 @@ class RustKVCacheManager:
         groups = kv_cache_config.kv_cache_groups
         (
             group_configs,
+            lookup_group_ids,
             effective_block_sizes,
             group_dcp_world_sizes,
             enable_partial_hash_hits,
             mamba_shared_prefix_checkpoint,
-        ) = self._build_group_configs(
+        ) = self._compile_native_layout(
             kv_cache_config=kv_cache_config,
             max_model_len=max_model_len,
             max_in_flight_tokens=max_in_flight_tokens,
@@ -1327,6 +1398,7 @@ class RustKVCacheManager:
             enable_kv_cache_events,
             kv_cache_config.prefix_cache_retention_interval,
             group_configs,
+            lookup_group_ids,
         )
         self.block_pool = _BlockPoolFacade(
             self,
@@ -1349,8 +1421,9 @@ class RustKVCacheManager:
         )
         logger.info_once("Using Rust KV cache manager.")
 
-    @staticmethod
-    def _build_group_configs(
+    @classmethod
+    def _compile_native_layout(
+        cls,
         *,
         kv_cache_config: KVCacheConfig,
         max_model_len: int,
@@ -1360,18 +1433,17 @@ class RustKVCacheManager:
         enable_caching: bool,
         dcp_world_size: int,
         enable_mamba_shared_prefix_checkpoint: bool,
-    ) -> tuple[list[_NativeManagerConfig], list[int], list[int], bool, bool]:
+    ) -> tuple[
+        list[_NativeManagerConfig],
+        list[int | None],
+        list[int],
+        list[int],
+        bool,
+        bool,
+    ]:
         groups = kv_cache_config.kv_cache_groups
-        if any(g.host_resident for g in groups):
-            raise ValueError(
-                "The Rust KV cache manager does not support host-resident KV cache "
-                "groups."
-            )
-        if any(g.manager_cls not in _SUPPORTED_MANAGER_CLASSES for g in groups):
-            names = ", ".join(g.manager_cls.__name__ for g in groups)
-            raise ValueError(
-                f"Unsupported KV cache manager group(s) for Rust engine: {names}."
-            )
+        if (reason := cls.unsupported_reason(kv_cache_config)) is not None:
+            raise ValueError(f"Unsupported KV cache layout for Rust engine: {reason}.")
         assert scheduler_block_size % hash_block_size == 0 and all(
             scheduler_block_size % g.block_size == 0 for g in groups
         ), (
@@ -1491,12 +1563,20 @@ class RustKVCacheManager:
                 cfg = _NativeManagerConfig.rswa(
                     eff_bs, params.rswa_window, max_admission_blocks=cap
                 )
-            else:
-                if mgr_cls is SinkFullAttentionManager:
-                    assert isinstance(params, SinkFullAttentionManager.Params)
-                    assert params.sink_len > 0 and params.sink_len % eff_bs == 0
+            elif mgr_cls is SinkFullAttentionManager:
+                assert isinstance(params, SinkFullAttentionManager.Params)
+                assert params.sink_len > 0 and params.sink_len % eff_bs == 0
                 cfg = _NativeManagerConfig.full_attention(
                     eff_bs, max_admission_blocks=cap
+                )
+            elif mgr_cls is FullAttentionManager:
+                cfg = _NativeManagerConfig.full_attention(
+                    eff_bs, max_admission_blocks=cap
+                )
+            else:
+                raise ValueError(
+                    f"Unsupported KV cache manager class for Rust engine: "
+                    f"{mgr_cls.__name__}."
                 )
             manager_configs.append(cfg)
 
@@ -1505,8 +1585,19 @@ class RustKVCacheManager:
                 "Single-group prefix caching assumes hash_block_size == block_size"
             )
 
+        lookup_group_ids: list[int | None] = [None] * len(groups)
+        for part_id, lookup_group in enumerate(prefix_lookup_groups(groups)):
+            if issubclass(lookup_group.manager_cls, CrossAttentionManager) or (
+                isinstance(lookup_group.manager_config.params, MambaManager.Params)
+                and not lookup_group.manager_config.params.enable_prefix_caching
+            ):
+                continue
+            for gid in lookup_group.group_ids:
+                lookup_group_ids[gid] = part_id
+
         return (
             manager_configs,
+            lookup_group_ids,
             effective_block_sizes,
             group_dcp_world_sizes,
             enable_partial_hash_hits,
@@ -1557,8 +1648,10 @@ class RustKVCacheManager:
                         group_idx=group_id,
                     )
                 )
-            else:
+            elif ev[0] == 3:
                 queue.append(AllBlocksCleared())
+            else:
+                raise RuntimeError(f"Unknown raw KV cache event tag: {ev[0]!r}")
 
     def _flush_post_hooks(self, request: Request | None = None) -> None:
         if not self._has_post_hooks:
@@ -1884,10 +1977,11 @@ class RustKVCacheManager:
         )
 
     def get_blocks(self, request_id: str) -> KVCacheBlocks:
-        if not self._core.has_request(request_id):
+        gen = self._core.request_generation(request_id)
+        if gen is None:
             return self.empty_kv_cache_blocks
         return _LiveRequestKVCacheBlocks(
-            self._core, request_id, self._num_groups, self.block_pool.blocks
+            self._core, request_id, gen, self._num_groups, self.block_pool.blocks
         )
 
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
@@ -2122,32 +2216,26 @@ def create_rust_kv_cache_manager(
 ) -> RustKVCacheManager | KVCacheManager:
     """Construct the unified native KV cache manager, falling back cleanly to
     Python `KVCacheManager` when the Rust extension or layout is unsupported."""
-    if _RUST_IMPORT_ERROR is not None:
-        logger.warning_once(
-            "VLLM_USE_RUST_KV_CACHE_MANAGER=auto falling back to Python "
-            "KVCacheManager (vllm._rust_kv_cache extension is unavailable)."
-        )
-        return KVCacheManager(**kwargs)
     kv_cache_config: KVCacheConfig = kwargs["kv_cache_config"]
-    enable_kv_cache_events = bool(kwargs.get("enable_kv_cache_events", False))
-    if not RustKVCacheManager.is_supported(
-        kv_cache_config, enable_kv_cache_events=enable_kv_cache_events
-    ):
-        reasons = sorted(
-            {
-                (
-                    f"{g.manager_cls.__name__}(host_resident)"
-                    if g.host_resident
-                    else g.manager_cls.__name__
-                )
-                for g in kv_cache_config.kv_cache_groups
-                if g.host_resident or g.manager_cls not in _SUPPORTED_MANAGER_CLASSES
-            }
-        )
+    if (reason := RustKVCacheManager.unsupported_reason(kv_cache_config)) is not None:
         logger.warning_once(
             "VLLM_USE_RUST_KV_CACHE_MANAGER=auto falling back to Python "
             "KVCacheManager (%s).",
-            ", ".join(reasons),
+            reason,
         )
         return KVCacheManager(**kwargs)
     return RustKVCacheManager(**kwargs)
+
+
+def create_kv_cache_manager(**kwargs: Any) -> KVCacheManager:
+    """Select the Python or Rust KV cache manager from
+    `VLLM_USE_RUST_KV_CACHE_MANAGER`."""
+    mode = envs.VLLM_USE_RUST_KV_CACHE_MANAGER
+    manager: KVCacheManagerProtocol
+    if mode is False:
+        manager = KVCacheManager(**kwargs)
+    elif mode is True:
+        manager = RustKVCacheManager(**kwargs)
+    else:
+        manager = create_rust_kv_cache_manager(**kwargs)
+    return cast(KVCacheManager, manager)

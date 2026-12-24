@@ -324,6 +324,9 @@ impl BlockPool {
     }
 
     pub(crate) fn allocate_into(&mut self, count: usize, out: &mut Vec<u32>) -> Result<()> {
+        if count > self.num_free_blocks {
+            return Err(KVCacheError::no_free_blocks());
+        }
         let start = out.len();
         out.reserve(count);
         for _ in 0..count {
@@ -343,11 +346,15 @@ impl BlockPool {
 
     pub fn touch(&mut self, block_ids: &[u32]) -> Result<()> {
         for &block_id in block_ids {
+            if block_id != 0 {
+                self.state(block_id)?;
+            }
+        }
+        for &block_id in block_ids {
             if block_id == 0 {
                 continue;
             }
-            let state = self.state(block_id)?;
-            if state.ref_count == 0 {
+            if self.blocks[block_id as usize].ref_count == 0 {
                 self.remove_free(block_id)?;
             }
             self.blocks[block_id as usize].ref_count += 1;
@@ -409,18 +416,31 @@ impl BlockPool {
     where
         I: Iterator<Item = u32>,
     {
+        let mut decremented = Vec::new();
         let mut reuse_first = Vec::new();
         let mut reuse_last = Vec::new();
+        let enable_caching = self.enable_caching;
         for block_id in block_ids {
             if block_id == 0 {
                 continue;
             }
-            let enable_caching = self.enable_caching;
-            let state = self.state_mut(block_id)?;
-            if state.ref_count == 0 {
-                bail_invariant!("cannot free unreferenced block {block_id}");
-            }
+            let state = match self.state_mut(block_id) {
+                Ok(s) if s.ref_count > 0 => s,
+                Ok(_) => {
+                    for prev in decremented {
+                        self.blocks[prev as usize].ref_count += 1;
+                    }
+                    bail_invariant!("cannot free unreferenced block {block_id}");
+                }
+                Err(err) => {
+                    for prev in decremented {
+                        self.blocks[prev as usize].ref_count += 1;
+                    }
+                    return Err(err);
+                }
+            };
             state.ref_count -= 1;
+            decremented.push(block_id);
             if state.ref_count == 0 {
                 if enable_caching && state.cache_key.is_some() {
                     reuse_last.push(block_id);
@@ -435,27 +455,42 @@ impl BlockPool {
     }
 
     pub fn unpin(&mut self, block_ids: &[u32]) -> Result<()> {
+        let mut decremented = Vec::with_capacity(block_ids.len());
         let mut released = Vec::new();
         for &block_id in block_ids {
             if block_id == 0 {
+                for prev in decremented {
+                    self.blocks[prev as usize].ref_count += 1;
+                }
                 bail_invariant!("cannot unpin null block");
             }
-            let new_ref = {
-                let state = self.state_mut(block_id)?;
-                if state.ref_count == 0 {
+            let state = match self.state_mut(block_id) {
+                Ok(s) if s.ref_count > 0 => s,
+                Ok(_) => {
+                    for prev in decremented {
+                        self.blocks[prev as usize].ref_count += 1;
+                    }
                     bail_invariant!("cannot unpin unreferenced block {block_id}");
                 }
-                state.ref_count -= 1;
-                state.ref_count
+                Err(err) => {
+                    for prev in decremented {
+                        self.blocks[prev as usize].ref_count += 1;
+                    }
+                    return Err(err);
+                }
             };
+            state.ref_count -= 1;
+            decremented.push(block_id);
+            if state.ref_count == 0 {
+                released.push(block_id);
+            }
+        }
+        for &block_id in &decremented {
             self.reuse_watchers.entry(block_id).or_insert_with(|| {
                 let seq = self.next_reuse_watcher_seq;
                 self.next_reuse_watcher_seq += 1;
                 seq
             });
-            if new_ref == 0 {
-                released.push(block_id);
-            }
         }
         self.append_free(&released);
         Ok(())
@@ -470,12 +505,17 @@ impl BlockPool {
     }
 
     fn deprioritize_impl(&mut self, block_ids: &[u32], cached_only: bool) -> Result<()> {
+        for &block_id in block_ids {
+            if block_id != 0 {
+                self.state(block_id)?;
+            }
+        }
         let mut moved = Vec::new();
         for &block_id in block_ids {
             if block_id == 0 {
                 continue;
             }
-            let state = self.state(block_id)?;
+            let state = &self.blocks[block_id as usize];
             if state.ref_count == 0
                 && state.in_free_queue
                 && (!cached_only || state.cache_key.is_some())
@@ -657,11 +697,25 @@ impl BlockPool {
     }
 
     pub fn evict(&mut self, block_ids: Vec<u32>) -> Result<()> {
-        for block_id in block_ids {
+        for &block_id in &block_ids {
             self.state(block_id)?;
+        }
+        for block_id in block_ids {
             self.maybe_evict_cached_block(block_id);
         }
         Ok(())
+    }
+
+    pub fn filter_unhashed_blocks(&self, blocks: &[u32], include_nulls: bool) -> Vec<u32> {
+        blocks
+            .iter()
+            .copied()
+            .filter(|&bid| (include_nulls || bid != 0) && self.cache_key(bid).is_none())
+            .collect()
+    }
+
+    pub fn count_hashed_blocks(&self, blocks: &[u32]) -> usize {
+        blocks.iter().filter(|&&bid| bid != 0 && self.cache_key(bid).is_some()).count()
     }
 
     pub(crate) fn reset_prefix_cache(&mut self) -> bool {
@@ -742,6 +796,30 @@ impl BlockPool {
 
     pub fn take_metrics_ops(&mut self) -> Vec<(u8, u32)> {
         std::mem::take(&mut self.metrics_ops)
+    }
+
+    pub(crate) fn raw_events_len(&self) -> usize {
+        self.raw_events.len()
+    }
+
+    /// Drop uncommitted `FullStored`/`PartialStored` events added at or after
+    /// `checkpoint` when an operation fails mid-way, preventing cross-request
+    /// event misattribution on the next successful call.
+    pub(crate) fn drop_stored_events_since(&mut self, checkpoint: usize) {
+        if checkpoint >= self.raw_events.len() {
+            return;
+        }
+        let mut idx = checkpoint;
+        while idx < self.raw_events.len() {
+            if matches!(
+                self.raw_events[idx],
+                RawKVCacheEvent::FullStored { .. } | RawKVCacheEvent::PartialStored { .. }
+            ) {
+                self.raw_events.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
     }
 
     pub fn take_raw_events(&mut self) -> Vec<RawKVCacheEvent> {
@@ -849,5 +927,53 @@ mod tests {
         assert_eq!(secondaries.len(), 1);
         assert_eq!(secondaries[0].block_hash.as_ref(), b"h2_alias");
         assert_eq!(num_tokens, 16);
+    }
+
+    #[test]
+    fn release_is_atomic_on_invalid_or_duplicate_id() {
+        let mut pool = pool(5);
+        let blocks = pool.allocate_n(2).unwrap();
+        let (b1, b2) = (blocks[0], blocks[1]);
+        let before_fq = pool.free_queue_block_ids();
+
+        // Out-of-range ID mid-batch must roll back b1's refcount and leave free queue untouched.
+        assert!(pool.release([b1, 900].into_iter()).is_err());
+        assert_eq!(pool.ref_count(b1), 1);
+        assert_eq!(pool.free_queue_block_ids(), before_fq);
+
+        // Duplicate ID exceeding refcount must roll back completely as well.
+        assert!(pool.release([b1, b1].into_iter()).is_err());
+        assert_eq!(pool.ref_count(b1), 1);
+        assert_eq!(pool.ref_count(b2), 1);
+        assert_eq!(pool.free_queue_block_ids(), before_fq);
+    }
+
+    #[test]
+    fn unpin_is_atomic_on_invalid_id() {
+        let mut pool = pool(4);
+        let b1 = pool.allocate().unwrap();
+        let before_fq = pool.free_queue_block_ids();
+
+        assert!(pool.unpin(&[b1, 0]).is_err());
+        assert_eq!(pool.ref_count(b1), 1);
+        assert_eq!(pool.free_queue_block_ids(), before_fq);
+        assert!(pool.reuse_watchers.is_empty());
+    }
+
+    #[test]
+    fn drop_stored_events_since_retains_removed_events() {
+        let mut pool = BlockPool::new(3, 1, true, false, true).unwrap();
+        let b1 = pool.allocate().unwrap();
+        pool.cache(b1, CacheKey::new(0, b"h1".as_slice().into()), 16, false).unwrap();
+        pool.record_full_blocks_stored(0, 16, 0, 1, vec![0]);
+        let checkpoint = pool.raw_events_len();
+        pool.record_full_blocks_stored(0, 16, 1, 2, vec![1]);
+        pool.evict(vec![b1]).unwrap();
+        pool.drop_stored_events_since(checkpoint);
+
+        let events = pool.take_raw_events();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], RawKVCacheEvent::FullStored { .. }));
+        assert!(matches!(events[1], RawKVCacheEvent::Removed { .. }));
     }
 }

@@ -109,6 +109,7 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+    - export VLLM_REQUIRE_RUST_KV_CACHE=1
     - pytest -v -s -m 'not cpu_test' tests/v1/core
   mirror:
     amd:

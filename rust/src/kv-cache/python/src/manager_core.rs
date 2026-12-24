@@ -9,7 +9,6 @@
 
 use std::cell::OnceCell;
 
-use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
@@ -484,6 +483,22 @@ impl KVCacheManagerCore {
 #[pymethods]
 impl KVCacheManagerCore {
     #[new]
+    #[pyo3(signature = (
+        num_blocks,
+        max_model_len,
+        scheduler_block_size,
+        hash_block_size,
+        num_hash_lookahead_tokens,
+        enable_caching,
+        enable_partial_hash_hits,
+        needs_kv_cache_zeroing,
+        track_metrics,
+        track_events,
+        retention_interval,
+        manager_configs,
+        lookup_group_ids=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         num_blocks: usize,
         max_model_len: usize,
@@ -497,6 +512,7 @@ impl KVCacheManagerCore {
         track_events: bool,
         retention_interval: Option<usize>,
         manager_configs: Vec<PyManagerConfig>,
+        lookup_group_ids: Option<Vec<Option<usize>>>,
     ) -> Result<Self> {
         let coordinator = KVCacheCoordinator::new(
             num_blocks,
@@ -511,6 +527,7 @@ impl KVCacheManagerCore {
             track_events,
             retention_interval,
             manager_configs.into_iter().map(|c| c.0).collect(),
+            lookup_group_ids,
         )?;
         let num_groups = coordinator.num_groups();
         Ok(Self {
@@ -810,12 +827,15 @@ impl KVCacheManagerCore {
         self.coordinator.pool.free_queue_block_ids()
     }
 
+    #[pyo3(signature = (request_id, expected_generation=None))]
     fn export_request_blocks<'py>(
         &self,
         py: Python<'py>,
         request_id: &str,
+        expected_generation: Option<u64>,
     ) -> Result<(Bound<'py, PyBytes>, Vec<usize>)> {
-        let Some(slices) = self.coordinator.request_block_slices(request_id) else {
+        let Some(slices) = self.coordinator.request_block_slices(request_id, expected_generation)
+        else {
             return Ok((
                 PyBytes::new(py, &[]),
                 vec![0; self.coordinator.num_groups()],
@@ -824,53 +844,24 @@ impl KVCacheManagerCore {
         pack_slices_to_pybytes(py, &slices)
     }
 
-    fn filter_unhashed_packed(
+    #[pyo3(signature = (request_id, include_nulls, expected_generation=None))]
+    fn request_unhashed_block_ids(
         &self,
-        raw: &[u8],
-        lens: Vec<usize>,
+        request_id: &str,
         include_nulls: bool,
-    ) -> Result<Vec<Vec<u32>>> {
-        let total_elems: usize = lens.iter().sum();
-        if total_elems.checked_mul(4) != Some(raw.len()) {
-            return Err(PyValueError::new_err("packed block buffer size mismatch").into());
-        }
-        let mut out = Vec::with_capacity(lens.len());
-        let mut offset = 0usize;
-        for len in lens {
-            let end = offset + len * 4;
-            let mut group = Vec::new();
-            for chunk in raw[offset..end].chunks_exact(4) {
-                let bid = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                if (include_nulls || bid != 0) && self.coordinator.pool.cache_key(bid).is_none() {
-                    group.push(bid);
-                }
-            }
-            out.push(group);
-            offset = end;
-        }
-        Ok(out)
+        expected_generation: Option<u64>,
+    ) -> Vec<Vec<u32>> {
+        self.coordinator
+            .request_unhashed_block_ids(request_id, include_nulls, expected_generation)
     }
 
-    fn count_hashed_packed(&self, raw: &[u8], lens: Vec<usize>) -> Result<Vec<usize>> {
-        let total_elems: usize = lens.iter().sum();
-        if total_elems.checked_mul(4) != Some(raw.len()) {
-            return Err(PyValueError::new_err("packed block buffer size mismatch").into());
-        }
-        let mut out = Vec::with_capacity(lens.len());
-        let mut offset = 0usize;
-        for len in lens {
-            let end = offset + len * 4;
-            let count = raw[offset..end]
-                .chunks_exact(4)
-                .filter(|chunk| {
-                    let bid = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                    bid != 0 && self.coordinator.pool.cache_key(bid).is_some()
-                })
-                .count();
-            out.push(count);
-            offset = end;
-        }
-        Ok(out)
+    #[pyo3(signature = (request_id, expected_generation=None))]
+    fn request_hashed_block_counts(
+        &self,
+        request_id: &str,
+        expected_generation: Option<u64>,
+    ) -> Vec<usize> {
+        self.coordinator.request_hashed_block_counts(request_id, expected_generation)
     }
 
     fn filter_unhashed_view(&self, view: &NativeBlockView, include_nulls: bool) -> Vec<Vec<u32>> {
@@ -882,14 +873,7 @@ impl KVCacheManagerCore {
                 } else {
                     tbl.live_slice()
                 };
-                slice
-                    .iter()
-                    .copied()
-                    .filter(|&bid| {
-                        (include_nulls || bid != 0)
-                            && self.coordinator.pool.cache_key(bid).is_none()
-                    })
-                    .collect()
+                self.coordinator.pool.filter_unhashed_blocks(slice, include_nulls)
             })
             .collect()
     }
@@ -897,17 +881,13 @@ impl KVCacheManagerCore {
     fn count_hashed_view(&self, view: &NativeBlockView) -> Vec<usize> {
         view.groups
             .iter()
-            .map(|tbl| {
-                tbl.live_slice()
-                    .iter()
-                    .filter(|&&bid| bid != 0 && self.coordinator.pool.cache_key(bid).is_some())
-                    .count()
-            })
+            .map(|tbl| self.coordinator.pool.count_hashed_blocks(tbl.live_slice()))
             .collect()
     }
 
-    fn get_block_ids(&self, request_id: &str) -> Vec<Vec<u32>> {
-        self.coordinator.get_block_ids(request_id)
+    #[pyo3(signature = (request_id, expected_generation=None))]
+    fn get_block_ids(&self, request_id: &str, expected_generation: Option<u64>) -> Vec<Vec<u32>> {
+        self.coordinator.get_block_ids(request_id, expected_generation)
     }
 
     fn get_block_ids_from_token(&self, request_id: &str, start_token: usize) -> Vec<Vec<u32>> {
@@ -922,8 +902,18 @@ impl KVCacheManagerCore {
         self.coordinator.get_block_ids_from_first_of(request_id, &block_ids)
     }
 
-    fn get_group_block_ids(&self, request_id: &str, group_id: usize) -> Option<Vec<u32>> {
-        self.coordinator.get_group_block_ids(request_id, group_id)
+    #[pyo3(signature = (request_id, group_id, expected_generation=None))]
+    fn get_group_block_ids(
+        &self,
+        request_id: &str,
+        group_id: usize,
+        expected_generation: Option<u64>,
+    ) -> Option<Vec<u32>> {
+        self.coordinator.get_group_block_ids(request_id, group_id, expected_generation)
+    }
+
+    fn request_generation(&self, request_id: &str) -> Option<u64> {
+        self.coordinator.req_ids().generation(request_id)
     }
 
     fn has_request(&self, request_id: &str) -> bool {
@@ -947,17 +937,7 @@ impl KVCacheManagerCore {
     }
 
     fn allocate_raw_blocks(&mut self, count: usize) -> Result<Vec<u32>> {
-        if count > self.coordinator.pool.num_free_blocks() {
-            return Err(PyValueError::new_err(format!(
-                "Cannot get {count} free blocks from the pool"
-            ))
-            .into());
-        }
         Ok(self.coordinator.pool.allocate_n(count)?)
-    }
-
-    fn add_pending_cow_copy(&mut self, src_block_id: u32, dst_block_id: u32) {
-        self.outputs.push_cow_copy(0, src_block_id, dst_block_id);
     }
 
     fn get_block_metadata(&self, py: Python<'_>, block_id: u32) -> BlockMetadata {

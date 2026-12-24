@@ -204,53 +204,63 @@ impl KVCacheCoordinator {
             return Ok(outcome);
         }
 
-        if self.has_mamba_prefix_cached && num_tokens_main_model > unclamped_total + 1 {
-            let block_hashes = if self.config.enable_caching {
-                Some(request.block_hashes()?)
-            } else {
-                None
-            };
-            self.prepare_prefill_checkpoints(
-                outputs,
-                req_id,
-                request_id,
-                block_hashes,
-                unclamped_total,
-                num_tokens_main_model,
-                prefill_end,
-                num_prompt_tokens,
-            )?;
-        }
-
-        if self.config.enable_caching
-            && self.needs_caching(
-                req_id,
-                num_tokens_main_model,
-                processed_computed_tokens,
-                num_prompt_tokens,
-            )
-        {
-            let num_tokens_to_cache = num_tokens_main_model.min(request.num_tokens()?);
-            if num_tokens_to_cache > 0 {
-                let shared_prefix_boundary = if let Some(shared) = cached_shared_boundary {
-                    shared
-                } else if self.has_mamba_prefix_cached || self.config.retention_interval.is_some() {
-                    request.shared_prefix_boundary()?
+        let event_checkpoint = self.pool.raw_events_len();
+        let cache_res: Result<()> = (|| {
+            if self.has_mamba_prefix_cached && num_tokens_main_model > unclamped_total + 1 {
+                let block_hashes = if self.config.enable_caching {
+                    Some(request.block_hashes()?)
                 } else {
-                    0
+                    None
                 };
-                let block_hashes = request.block_hashes()?;
-                self.cache_blocks_by_id(
+                self.prepare_prefill_checkpoints(
                     outputs,
                     req_id,
                     request_id,
                     block_hashes,
-                    num_tokens_to_cache,
+                    unclamped_total,
+                    num_tokens_main_model,
+                    prefill_end,
                     num_prompt_tokens,
-                    shared_prefix_boundary,
-                    num_computed_tokens,
                 )?;
             }
+
+            if self.config.enable_caching
+                && self.needs_caching(
+                    req_id,
+                    num_tokens_main_model,
+                    processed_computed_tokens,
+                    num_prompt_tokens,
+                )
+            {
+                let num_tokens_to_cache = num_tokens_main_model.min(request.num_tokens()?);
+                if num_tokens_to_cache > 0 {
+                    let shared_prefix_boundary = if let Some(shared) = cached_shared_boundary {
+                        shared
+                    } else if self.has_mamba_prefix_cached
+                        || self.config.retention_interval.is_some()
+                    {
+                        request.shared_prefix_boundary()?
+                    } else {
+                        0
+                    };
+                    let block_hashes = request.block_hashes()?;
+                    self.cache_blocks_by_id(
+                        outputs,
+                        req_id,
+                        request_id,
+                        block_hashes,
+                        num_tokens_to_cache,
+                        num_prompt_tokens,
+                        shared_prefix_boundary,
+                        num_computed_tokens,
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = cache_res {
+            self.pool.drop_stored_events_since(event_checkpoint);
+            return Err(err);
         }
         Ok(outcome)
     }
@@ -370,6 +380,7 @@ mod tests {
             false,
             None,
             vec![full],
+            None,
         )
         .unwrap()
     }

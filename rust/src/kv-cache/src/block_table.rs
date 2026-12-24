@@ -17,18 +17,31 @@ pub struct ReqId(pub(crate) u32);
 
 #[derive(Default)]
 pub struct ReqIdInterner {
-    str_to_id: FxHashMap<String, ReqId>,
+    str_to_id: FxHashMap<String, (ReqId, u64)>,
     free_ids: Vec<u32>,
     next_id: u32,
+    next_generation: u64,
 }
 
 impl ReqIdInterner {
     pub fn get(&self, request_id: &str) -> Option<ReqId> {
-        self.str_to_id.get(request_id).copied()
+        self.str_to_id.get(request_id).map(|&(id, _)| id)
+    }
+
+    pub fn generation(&self, request_id: &str) -> Option<u64> {
+        self.str_to_id.get(request_id).map(|&(_, generation)| generation)
+    }
+
+    pub fn get_checked(&self, request_id: &str, expected_generation: Option<u64>) -> Option<ReqId> {
+        let &(id, generation) = self.str_to_id.get(request_id)?;
+        if expected_generation.is_some_and(|expected| expected != generation) {
+            return None;
+        }
+        Some(id)
     }
 
     pub(crate) fn intern(&mut self, request_id: &str) -> ReqId {
-        if let Some(&id) = self.str_to_id.get(request_id) {
+        if let Some(&(id, _)) = self.str_to_id.get(request_id) {
             return id;
         }
         let raw = self.free_ids.pop().unwrap_or_else(|| {
@@ -36,13 +49,14 @@ impl ReqIdInterner {
             self.next_id = self.next_id.checked_add(1).expect("ReqId overflow");
             id
         });
+        self.next_generation = self.next_generation.wrapping_add(1);
         let id = ReqId(raw);
-        self.str_to_id.insert(request_id.to_owned(), id);
+        self.str_to_id.insert(request_id.to_owned(), (id, self.next_generation));
         id
     }
 
     pub(crate) fn remove(&mut self, request_id: &str) -> Option<ReqId> {
-        let id = self.str_to_id.remove(request_id)?;
+        let (id, _) = self.str_to_id.remove(request_id)?;
         self.free_ids.push(id.0);
         Some(id)
     }
