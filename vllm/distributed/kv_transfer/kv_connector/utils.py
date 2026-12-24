@@ -944,11 +944,7 @@ class TransferTopology:
 
     @property
     def dcp_rank(self) -> int:
-        """This rank's DCP coverage rank.
-
-        with `dcp_size in (1, tp_size)` enforced at the connector boundary, a
-        rank's DCP identity is always exactly `tp_rank % dcp_size`.
-        """
+        """This rank's DCP rank: DCP groups are contiguous TP ranks."""
         return self.tp_rank % self.dcp_size
 
     # ============================================================

@@ -1900,25 +1900,18 @@ class VllmConfig:
         self._verify_trace_replay_config()
         self._verify_prefill_hold()
 
-        # A NIXL side is either fully replicated or fully DCP-sharded; MLA only.
         if (
             self.kv_transfer_config is not None
             and self.kv_transfer_config.has_connector("NixlPullConnector")
+            and self.model_config is not None
         ):
-            dcp_size = self.parallel_config.decode_context_parallel_size
-            transfer_tp_size = max(
-                self.parallel_config.tensor_parallel_size,
-                self.parallel_config.prefill_context_parallel_size,
+            assert (
+                self.model_config.use_mla
+                or self.parallel_config.decode_context_parallel_size == 1
+            ), (
+                "PD with decode_context_parallel_size > 1 is only "
+                "supported for MLA models."
             )
-            assert dcp_size in (1, transfer_tp_size), (
-                f"decode_context_parallel_size={dcp_size} must be 1 or equal "
-                f"to the NIXL transfer parallel size={transfer_tp_size}."
-            )
-            if self.model_config is not None:
-                assert self.model_config.use_mla or dcp_size == 1, (
-                    "PD with decode_context_parallel_size > 1 is only "
-                    "supported for MLA models."
-                )
         if self.lora_config is not None:
             self.lora_config.verify_with_parallel_config(self.parallel_config)
             self.lora_config.verify_with_kernel_config(self.kernel_config)
