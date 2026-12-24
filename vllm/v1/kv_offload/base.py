@@ -24,7 +24,6 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
         OffloadingConnectorStats,
     )
-    from vllm.v1.kv_offload.pointer_utils import DevicePointerTable
 
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.config import (
@@ -819,9 +818,6 @@ class CanonicalKVCaches:
     # Per-KV-cache-group list of data references that map each layer
     # in the group to the appropriate entry in the tensors list.
     group_data_refs: list[list[CanonicalKVCacheRef]]
-    pointer_table: "DevicePointerTable | None" = field(
-        default=None, init=False, repr=False, compare=False
-    )
 
 
 @dataclass(slots=True)

@@ -36,10 +36,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     StoreTrigger,
 )
-from vllm.v1.kv_offload.pointer_utils import (
-    DevicePointerTable,
-    resolve_device_pointers,
-)
+from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 
 class _StoreJob(NamedTuple):
@@ -106,14 +103,8 @@ class OffloadingConnectorWorker:
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
-        kv_caches.pointer_table = DevicePointerTable(kv_caches)
         self.worker = self.spec.get_worker(kv_caches)
         self.worker.start_deferred_setup()
-
-    def restore_kv_caches(self) -> None:
-        # Wake-up can change the backing storage without re-registration.
-        if self.worker is not None:
-            self._kv_caches.pointer_table = DevicePointerTable(self._kv_caches)
 
     def register_kv_caches(self, kv_caches: KVCacheViews):
         kv_cache_config = self.kv_cache_config

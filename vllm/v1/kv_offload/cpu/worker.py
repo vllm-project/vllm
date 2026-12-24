@@ -20,7 +20,6 @@ from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
     BlockIDsLoadStoreSpec,
     CanonicalKVCacheRef,
-    CanonicalPageMapping,
     DevicePointers,
     LoadStoreSpec,
     OffloadingWorker,
@@ -41,56 +40,6 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-def compute_sub_block_ptrs(
-    block_ids: np.ndarray,
-    blocks_per_chunk: int,
-    output: np.ndarray,
-    rows: TensorRows,
-    skip_count: int = 0,
-):
-    """Compute byte pointers for sub-blocks of the given block IDs.
-
-    Each block in block_ids contains blocks_per_chunk sub-blocks.
-    The pointer for sub-block j of block b is:
-        base_ptr + b * row_stride + j * block_page_size
-
-    where block_page_size = rows.size // blocks_per_chunk (device page size).
-
-    This handles tensors where row_stride != blocks_per_chunk * block_page_size
-    (e.g. non-contiguous CPU tensors).
-
-    Args:
-        block_ids: array of block IDs at the tensor's native granularity.
-        blocks_per_chunk: number of sub-blocks per block.
-        output: pre-allocated pointer array to write pointers into.
-        rows: the rows of the source or destination tensor.
-        skip_count: sub-blocks to skip in the first block.
-
-    """
-    assert skip_count < blocks_per_chunk
-
-    num_sub_blocks = len(output)
-    base_ptr = rows.base
-    row_stride = rows.stride
-
-    if blocks_per_chunk == 1:
-        # Fast path: 1:1 mapping, no sub-block expansion needed.
-        output[:] = base_ptr + block_ids.astype(np.uint64)[:num_sub_blocks] * row_stride
-        return
-
-    # Vectorized expansion for blocks_per_chunk > 1.
-    assert rows.size % blocks_per_chunk == 0
-    block_page_size = rows.size // blocks_per_chunk
-    sub_offsets = np.arange(blocks_per_chunk, dtype=np.uint64) * block_page_size
-    # (num_blocks, 1) + (1, blocks_per_chunk) -> (num_blocks, blocks_per_chunk)
-    all_ptrs = (
-        base_ptr + block_ids.astype(np.uint64)[:, np.newaxis] * row_stride
-    ) + sub_offsets[np.newaxis, :]
-    # Flatten and apply skip_count / truncation
-    flat = all_ptrs.ravel()
-    output[:] = flat[skip_count : skip_count + num_sub_blocks]
-
-
 class CopyPlan(NamedTuple):
     """Precomputed fragment-copy template for one data ref under the canonical
     CPU layout, unrolled from the ref's mapped runs. Offsets are relative to
@@ -99,7 +48,6 @@ class CopyPlan(NamedTuple):
     frag_offsets_src: np.ndarray
     frag_offsets_dst: np.ndarray
     frag_sizes: np.ndarray
-    total_bytes: int
 
     @property
     def num_frags(self) -> int:
@@ -123,22 +71,7 @@ def _build_copy_plan(ref: CanonicalKVCacheRef, device_to_cpu: bool) -> CopyPlan:
         frag_offsets_src=np.asarray(src, dtype=np.uint64),
         frag_offsets_dst=np.asarray(dst, dtype=np.uint64),
         frag_sizes=np.asarray(sizes, dtype=np.int64),
-        total_bytes=sum(sizes),
     )
-
-
-def _canonical_page_ids(
-    block_ids: np.ndarray, blocks_per_chunk: int, count: int, skip_count: int
-) -> np.ndarray:
-    """Global canonical page ids matching compute_sub_block_ptrs' enumeration.
-    These identify canonical pages consistently across ranks, so they key
-    CanonicalPageMapping.is_writer rotation."""
-    if blocks_per_chunk == 1:
-        return block_ids[:count]
-    flat = (
-        block_ids[:, np.newaxis] * blocks_per_chunk + np.arange(blocks_per_chunk)
-    ).ravel()
-    return flat[skip_count : skip_count + count]
 
 
 @dataclass(slots=True)
@@ -177,11 +110,20 @@ class CopyPlanner:
         """
         assert len(cpu_rows) > 0
 
-        self.cpu_rows = cpu_rows
         self.device_to_cpu: bool = device_to_cpu
         self.layer_refs_per_group = layer_refs_per_group
         self.blocks_per_chunk = blocks_per_chunk
 
+        assert all(r.size % blocks_per_chunk == 0 for r in cpu_rows)
+        rows = np.array(
+            [(r.base, r.stride, r.size // blocks_per_chunk) for r in cpu_rows],
+            dtype=np.uint64,
+        )
+        # Per group: address, row stride and page size, each of shape (refs, 1)
+        self._cpu_columns = [
+            rows[[ref.tensor_idx for ref in layer_refs]].T[:, :, None]
+            for layer_refs in layer_refs_per_group
+        ]
         # Per (group, ref) static copy plans for the canonical layout
         self._canonical_copy_plans: list[list[CopyPlan]] | None = (
             [
@@ -191,13 +133,6 @@ class CopyPlanner:
             if canonical_layout
             else None
         )
-        self._fill_group_ops = (
-            self._fill_canonical_ops if canonical_layout else self._fill_direct_ops
-        )
-        # Reusable per-block base-pointer scratch for the canonical fill,
-        # sized to the largest possible group (grown on demand)
-        num_scratch_blocks = cpu_rows[0].num_rows if canonical_layout else 0
-        self._scratch_bases_cpu = np.empty(num_scratch_blocks, dtype=np.uint64)
 
     def _estimate_max_copy_ops(self, group_sizes: Sequence[int]) -> int:
         """Upper bound on the number of copy descriptors for a transfer.
@@ -216,113 +151,43 @@ class CopyPlanner:
                 )
         return num_copy_ops
 
-    def _fill_direct_ops(
-        self,
-        g_idx: int,
-        device_ptrs: DevicePointers,
-        dev_ptr_offset: int,
-        cpu_block_ids: np.ndarray,
-        group_size: int,
-        cpu_skip_count: int,
-        all_src: np.ndarray,
-        all_dst: np.ndarray,
-        all_sizes: np.ndarray,
-        op_idx: int,
-    ) -> tuple[int, int]:
-        """Fill one group's copy descriptors for the direct (worker-private)
-        layout: one whole-page copy per (block, ref).
-
-        Returns (op_idx past the filled descriptors, bytes added)."""
-        num_bytes = 0
-        for d, data_ref in enumerate(self.layer_refs_per_group[g_idx]):
-            t_idx = data_ref.tensor_idx
-            end_idx = op_idx + group_size
-
-            ptr_start = dev_ptr_offset + d * group_size
-            dev_ptrs = device_ptrs.ptrs[ptr_start : ptr_start + group_size]
-            dev_out, cpu_out = (
-                (all_src, all_dst) if self.device_to_cpu else (all_dst, all_src)
-            )
-            dev_out[op_idx:end_idx] = dev_ptrs
-            compute_sub_block_ptrs(
-                cpu_block_ids,
-                self.blocks_per_chunk,
-                cpu_out[op_idx:end_idx],
-                self.cpu_rows[t_idx],
-                skip_count=cpu_skip_count,
-            )
-            all_sizes[op_idx:end_idx] = data_ref.page_size_bytes
-            num_bytes += group_size * data_ref.page_size_bytes
-            op_idx = end_idx
-        return op_idx, num_bytes
-
     def _fill_canonical_ops(
         self,
         g_idx: int,
-        device_ptrs: DevicePointers,
-        dev_ptr_offset: int,
-        cpu_block_ids: np.ndarray,
-        group_size: int,
-        cpu_skip_count: int,
+        src_ptrs: np.ndarray,
+        dst_ptrs: np.ndarray,
+        page_ids: np.ndarray,
         all_src: np.ndarray,
         all_dst: np.ndarray,
         all_sizes: np.ndarray,
         op_idx: int,
-    ) -> tuple[int, int]:
+    ) -> int:
         """Fill one group's copy descriptors for the canonical layout:
         scatter each block through the ref's precomputed CopyPlan, keeping
         only the blocks this rank writes.
 
-        Returns (op_idx past the filled descriptors, bytes added)."""
+        Returns op_idx past the filled descriptors."""
         assert self._canonical_copy_plans is not None
-        if group_size > len(self._scratch_bases_cpu):
-            self._scratch_bases_cpu = np.empty(group_size, dtype=np.uint64)
 
-        num_bytes = 0
-        for d, (plan, data_ref) in enumerate(
-            zip(
-                self._canonical_copy_plans[g_idx],
-                self.layer_refs_per_group[g_idx],
-            )
+        for plan, data_ref, block_bases_src, block_bases_dst in zip(
+            self._canonical_copy_plans[g_idx],
+            self.layer_refs_per_group[g_idx],
+            src_ptrs,
+            dst_ptrs,
         ):
             if plan.num_frags == 0:
                 continue
-            t_idx = data_ref.tensor_idx
 
-            # 1. Base byte pointer of every block on each side
-            ptr_start = dev_ptr_offset + d * group_size
-            dev_bases = device_ptrs.ptrs[ptr_start : ptr_start + group_size]
-            cpu_bases = self._scratch_bases_cpu[:group_size]
-            compute_sub_block_ptrs(
-                cpu_block_ids,
-                self.blocks_per_chunk,
-                cpu_bases,
-                self.cpu_rows[t_idx],
-                skip_count=cpu_skip_count,
-            )
-
-            if self.device_to_cpu:
-                block_bases_src = dev_bases
-                block_bases_dst = cpu_bases
-            else:
-                block_bases_src = cpu_bases
-                block_bases_dst = dev_bases
-
-            # 2. On store, keep only the blocks this rank is elected to write
+            # 1. On store, keep only the blocks this rank is elected to write
             mapping = data_ref.mapping
             assert mapping is not None
             if self.device_to_cpu and mapping.num_writers > 1:
-                block_bases_src, block_bases_dst = self._filter_writer_blocks(
-                    block_bases_src,
-                    block_bases_dst,
-                    mapping,
-                    cpu_block_ids,
-                    group_size,
-                    cpu_skip_count,
-                )
+                writer_mask = mapping.is_writer(page_ids)
+                block_bases_src = block_bases_src[writer_mask]
+                block_bases_dst = block_bases_dst[writer_mask]
             num_active_blocks = len(block_bases_src)
 
-            # 3. Expand (block base + fragment offset) into one descriptor
+            # 2. Expand (block base + fragment offset) into one descriptor
             #    per (block, fragment), writing straight into the descriptor
             #    buffers: reshaping a contiguous 1D slice is a view, so the
             #    broadcasts below allocate nothing
@@ -340,30 +205,8 @@ class CopyPlanner:
             all_sizes[op_idx:end_idx].reshape(num_active_blocks, plan.num_frags)[:] = (
                 plan.frag_sizes
             )
-            num_bytes += num_active_blocks * plan.total_bytes
             op_idx = end_idx
-        return op_idx, num_bytes
-
-    def _filter_writer_blocks(
-        self,
-        block_bases_src: np.ndarray,
-        block_bases_dst: np.ndarray,
-        mapping: CanonicalPageMapping,
-        cpu_block_ids: np.ndarray,
-        group_size: int,
-        cpu_skip_count: int,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Keep only the blocks this rank writes: replicated ranks take turns
-        writing shared canonical pages, keyed by the rank-consistent CPU-side
-        canonical page id."""
-        cpu_page_ids = _canonical_page_ids(
-            cpu_block_ids,
-            self.blocks_per_chunk,
-            group_size,
-            cpu_skip_count,
-        )
-        writer_mask = mapping.is_writer(cpu_page_ids)
-        return block_bases_src[writer_mask], block_bases_dst[writer_mask]
+        return op_idx
 
     def _fill_ops(
         self,
@@ -376,35 +219,46 @@ class CopyPlanner:
         """Fill the copy descriptors of one transfer.
 
         Returns (number of descriptors filled, bytes they copy)."""
-        cpu_blocks = cpu_spec.block_ids
+        cpu_blocks = cpu_spec.block_ids.astype(np.uint64)
         assert cpu_blocks.ndim == 1
         num_cpu_blocks = len(cpu_blocks)
 
         cpu_offset = 0
         op_idx = 0
-        num_transfer_bytes = 0
         for g in iter_pointer_groups(device_ptrs, self.blocks_per_chunk):
             cpu_end_offset = cpu_offset + g.n_chunks
             assert cpu_end_offset <= num_cpu_blocks
 
-            op_idx, group_bytes = self._fill_group_ops(
-                g.group_idx,
-                device_ptrs=device_ptrs,
-                dev_ptr_offset=g.dev_ptr_offset,
-                cpu_block_ids=cpu_blocks[cpu_offset:cpu_end_offset],
-                group_size=g.group_size,
-                cpu_skip_count=g.skip,
-                all_src=all_src,
-                all_dst=all_dst,
-                all_sizes=all_sizes,
-                op_idx=op_idx,
+            # CPU chunk of each block, and the block's page within that chunk
+            blocks = np.arange(g.skip, g.skip + g.group_size, dtype=np.uint64)
+            chunk_idxs, pages = np.divmod(blocks, self.blocks_per_chunk)
+            chunk_ids = cpu_blocks[cpu_offset:cpu_end_offset][chunk_idxs]
+
+            # Pointers have one row per ref and one column per block
+            base, stride, page_size = self._cpu_columns[g.group_idx]
+            cpu_ptrs = base + chunk_ids * stride + pages * page_size
+            ops = slice(g.dev_ptr_offset, g.dev_ptr_offset + cpu_ptrs.size)
+            dev_ptrs = device_ptrs.ptrs[ops].reshape(cpu_ptrs.shape)
+            src, dst = (
+                (dev_ptrs, cpu_ptrs) if self.device_to_cpu else (cpu_ptrs, dev_ptrs)
             )
-            num_transfer_bytes += group_bytes
+            if self._canonical_copy_plans is None:
+                # Direct (worker-private) layout: one whole-page copy per pointer
+                all_src[ops] = src.ravel()
+                all_dst[ops] = dst.ravel()
+                all_sizes[ops] = device_ptrs.sizes[ops]
+                op_idx = ops.stop
+            else:
+                # Page ids agree across ranks, so replicas take turns writing by id
+                page_ids = chunk_ids * self.blocks_per_chunk + pages
+                op_idx = self._fill_canonical_ops(
+                    g.group_idx, src, dst, page_ids, all_src, all_dst, all_sizes, op_idx
+                )
             cpu_offset = cpu_end_offset
 
         assert cpu_offset == num_cpu_blocks
         assert op_idx <= len(all_sizes)
-        return op_idx, num_transfer_bytes
+        return op_idx, int(all_sizes[:op_idx].sum())
 
 
 class SingleDirectionOffloadingHandler(CopyPlanner):

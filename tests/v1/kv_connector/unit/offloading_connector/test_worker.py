@@ -130,17 +130,17 @@ def _make_worker(
         vllm_config=_single_rank_vllm_config(NUM_KV_HEADS),
         kv_cache_config=kv_cache_config,
     )
+    worker.worker = MagicMock()
 
     page_size = 128
     tensor = torch.zeros(NUM_BLOCKS, page_size, dtype=torch.int8, device=DEVICE_TYPE)
-    kv_caches = CanonicalKVCaches(
+    worker._kv_caches = CanonicalKVCaches(
         tensors=[CanonicalKVCacheTensor(tensor=tensor, page_size_bytes=page_size)],
         group_data_refs=[
             [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_size)]
         ],
     )
 
-    worker._init_worker(kv_caches)
     return worker, spec
 
 
@@ -261,23 +261,6 @@ def test_prepare_store_kv_writer_submits_store(rank, canonical_layout):
 
     assert worker.worker is not None
     worker.worker.submit_store.assert_called_once()
-
-
-def test_restore_kv_caches_refreshes_pointers():
-    worker, _ = _make_worker(_kv_cache_config(1))
-    view = worker._kv_caches.tensors[0].tensor
-    # Simulate a wake-up with a new base address and row stride.
-    replacement = view.new_empty((NUM_BLOCKS, 2 * view.shape[1]))
-    view.set_(replacement[:, : view.shape[1]])
-    worker.restore_kv_caches()
-
-    worker.prepare_store_kv(_store_metadata(1, src_block_id=3))
-    worker.start_kv_transfers(_load_metadata(2))
-    assert worker.worker is not None
-    store = worker.worker.submit_store.call_args.args[1]
-    load = worker.worker.submit_load.call_args.args[2]
-    assert store.ptrs.tolist() == [replacement[3].data_ptr()]
-    assert load.ptrs.tolist() == [replacement[0].data_ptr()]
 
 
 def test_prepare_store_kv_non_replicated_rank_gt_zero_queues_store():

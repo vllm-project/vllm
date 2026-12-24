@@ -356,10 +356,8 @@ def _bare_handler(device_to_cpu: bool = True):
 def _submittable_handler(copy_fn=None, device_to_cpu: bool = True):
     """Bare handler wired up far enough to run transfer_async off-device."""
     handler = _bare_handler(device_to_cpu)
-    handler.layer_refs_per_group = [MagicMock()]
-    handler.blocks_per_chunk = 1
     handler._estimate_max_copy_ops = lambda group_sizes: 4
-    handler._fill_group_ops = lambda g_idx, **kwargs: (1, 128)
+    handler._fill_ops = lambda *args: (1, 128)
     handler._engine = FakeCopyEngine(copy_fn)
     return handler
 
