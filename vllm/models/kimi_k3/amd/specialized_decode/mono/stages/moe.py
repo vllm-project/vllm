@@ -1094,8 +1094,29 @@ def ug_loads(c, task):
     return av + sw
 
 
+def ug_latent(c, ugp):
+    """Load the first ugp-2 fixed (token, K) operands for reuse by this lane."""
+    if ugp <= 2 or c["S"] > 8:
+        return ()
+    lane, wave = c["lane"], c["wave"]
+    t = fx.min(lane % 16, c["S"] - 1)
+    h0 = (wave // 4) * (W13_STEPS // 2)
+    kb = lane // 16
+    qa = c["latq"] + (t * lq_row(c) + h0 * 16 + kb * 4)
+    sq = c["latsc"] + (t * ls_row(c) + h0 * 4 + kb)
+    return tuple(
+        (
+            fx.Vector(
+                fx.ptr_load(qa + 16 * i, result_type=fx.Vector.make_type(4, fx.Int32))
+            ),
+            fx.ptr_load(sq + 4 * i),
+        )
+        for i in range(min(ugp - 2, W13_STEPS // 2))
+    )
+
+
 @traced
-def stage_ug(c, task, ops):
+def stage_ug(c, task, ops, latent=()):
     """Pick tile task / 12, 32-column group task % 12: gate rows 32 g .. and up
     rows 384 + 32 g .. of the tile's expert (``ops``: ``ug_loads``) against its
     picks' MXFP4 latent rows (a lane's column a pick); SiTUv2; MXFP4 a 32-column
@@ -1138,6 +1159,11 @@ def stage_ug(c, task, ops):
             sq = c["latsc"] + (t * (LAT // 128) + h0)
     for i in range_constexpr(len(steps)):
         st = steps[i]
+        if const_expr(i < len(latent)):
+            bw, sb = latent[i]
+            sa = (sw[i // 2] >> ((st % 2) * 16 + (rg % 2) * 8)) & 0xFF
+            acc = mfma_scaled(av[i], bw, acc, sa, sb, FP4, FP4, 0, 0)
+            continue
         if const_expr(ugp):
             bw = fx.Vector(
                 fx.ptr_load(qa + 16 * i, result_type=fx.Vector.make_type(4, fx.Int32))

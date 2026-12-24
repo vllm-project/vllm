@@ -431,6 +431,8 @@ class RunBuild:
     # ug's LDS operand addresses: 1 one base a region + a constant a step, 2
     # the base also made inside the task (``moe.stage_ug``); 0 as written for
     # the standalone K2 (there the compiler gets to the same form by itself)
+    # 3..16 retain the first ugp-2 latent tiles and scales per thread
+    # across tasks at S <= 8. The default reads those operands from LDS.
     ugp: int = 1
     # a thread's indices rebuilt behind a fresh read of the row's opaque zero:
     # 1 where K2 starts, 2 also in front of and behind the routed experts' ug
@@ -1052,6 +1054,7 @@ def k2_body(c, key):
     else:
         k2b.load_latq(c)
     stamp(on, tls, tid, 12)
+    latent = k2b.ug_latent(c, key.ugp)
     nt = k2b.load_route(c)
     stamp(on, tls, tid, 11)
     total = nt * k2b.UG_GROUPS
@@ -1064,14 +1067,14 @@ def k2_body(c, key):
         while task + BLOCKS < total:
             nxt = task + BLOCKS
             ops_n = k2b.ug_loads(c, nxt)
-            k2b.stage_ug(c, task, ops)
+            k2b.stage_ug(c, task, ops, latent)
             if const_expr(on):
                 if task < 3 * BLOCKS:
                     stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
             task = nxt
             ops = ops_n
         if task < total:
-            k2b.stage_ug(c, task, ops)
+            k2b.stage_ug(c, task, ops, latent)
             if const_expr(on):
                 if task < 3 * BLOCKS:
                     stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
@@ -1079,7 +1082,7 @@ def k2_body(c, key):
         while task < total:
             nxt = task + BLOCKS
             ops_n = k2b.ug_loads(c, fx.min(nxt, last))
-            k2b.stage_ug(c, task, ops)
+            k2b.stage_ug(c, task, ops, latent)
             if const_expr(on):
                 # (timeline builds) the CTA's first three ug tasks' ends: 14, 17, 20
                 if task < 3 * BLOCKS:

@@ -1283,7 +1283,7 @@ def _kda_run_opt_worker(
     m = _k2_inputs(rank, device)
     table = torch.zeros(run.MAX_LAYERS, run.ROW_WORDS, dtype=torch.int64, device=device)
 
-    def launch(opt, kfast):
+    def launch(opt, kfast, ugp=1):
         # Regenerate the same seeded, strided states for each in-place update.
         w = _kda_inputs(nb=4, nacc=4, dim_first=False, S=8, L=8)
         out = torch.empty_like(w["prefix"])
@@ -1307,6 +1307,7 @@ def _kda_run_opt_worker(
             stream_states=True,
             opt=opt,
             kfast=kfast,
+            ugp=ugp,
         )
         k1s = torch.zeros(run.k1s_bytes(key), dtype=torch.uint8, device=device)
         compile_run(run, key)
@@ -1326,7 +1327,7 @@ def _kda_run_opt_worker(
 
     base = layer.K2_OPT | layer.K2_OPT_MORE
     want = launch(base, kfast=0)
-    got = launch(base | layer.K2_OPT_EXPERIMENTAL, kfast=3)
+    got = launch(base | layer.K2_OPT_EXPERIMENTAL, kfast=3, ugp=6)
     for name, a, b in zip(("out", "prefix", "conv", "recurrent"), got, want):
         assert torch.equal(a, b), name
 
