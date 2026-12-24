@@ -584,13 +584,53 @@ class BaseRenderer(ABC, Generic[_T]):
                 f"Token id {max_input_id} is out of vocabulary", parameter=parameter
             )
 
+    @cached_property
+    def _dec_start_token_id(self) -> int | None:
+        model_config = self.model_config
+
+        override_gen_config = getattr(model_config, "override_generation_config", None)
+        if override_gen_config:
+            dec_start_token_id = override_gen_config.get("decoder_start_token_id")
+            if dec_start_token_id is not None:
+                return dec_start_token_id
+
+        dec_start_token_id = getattr(
+            model_config.hf_config, "decoder_start_token_id", None
+        )
+        if dec_start_token_id is not None:
+            return dec_start_token_id
+
+        dec_start_token_id = getattr(
+            getattr(model_config, "hf_text_config", None),
+            "decoder_start_token_id",
+            None,
+        )
+        if dec_start_token_id is not None:
+            return dec_start_token_id
+
+        try_get_gen_config = getattr(model_config, "try_get_generation_config", None)
+        if callable(try_get_gen_config):
+            gen_config = try_get_gen_config()
+            if gen_config:
+                dec_start_token_id = gen_config.get("decoder_start_token_id")
+                if dec_start_token_id is not None:
+                    return dec_start_token_id
+
+        return None
+
     def get_dec_start_token_id(self) -> int:
         """Obtain the decoder start token id employed by an encoder/decoder model,
         raising an error if it is not available.
+
+        Resolution order:
+        1. ``model_config.override_generation_config["decoder_start_token_id"]``
+        2. ``model_config.hf_config.decoder_start_token_id``
+        3. ``model_config.hf_text_config.decoder_start_token_id``
+        4. ``decoder_start_token_id`` from Hugging Face ``generation_config.json``
+           (via ``model_config.try_get_generation_config()``)
+        5. ``self.get_bos_token_id()`` (with a warning)
         """
-        dec_start_token_id = getattr(
-            self.model_config.hf_config, "decoder_start_token_id", None
-        )
+        dec_start_token_id = self._dec_start_token_id
 
         if dec_start_token_id is None:
             logger.warning_once(
