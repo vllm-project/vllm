@@ -1152,17 +1152,23 @@ def test_skip_masked_vocab_blocks_is_bitwise_identical(
     torch.testing.assert_close(sampled[valid], ref_sampled[valid], rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("reduced", [False, True])
 @pytest.mark.parametrize("use_fp64", [False, True])
-def test_dice_reduced_vocab_draws_match_dense_target(use_fp64: bool):
-    """Proposal noise follows the target ID even across vocabulary blocks."""
+def test_dice_dspark_draws_match_dense_target(reduced: bool, use_fp64: bool):
+    """The sampler returns target IDs directly, including for a partial last block."""
     torch.manual_seed(7)
     device = DEVICE
     rows, vocab = 64, 4099
-    ids = torch.randperm(vocab, device=device)[:1027]
-    logits = torch.randn(rows, len(ids), device=device)
+    ids = torch.randperm(vocab, device=device)[:1027] if reduced else None
+    width = len(ids) if ids is not None else vocab
+    logits = torch.randn(rows, width, device=device)
     bias = torch.randn_like(logits)
-    dense = logits.new_full((rows, vocab), -torch.inf)
-    dense[:, ids] = logits + bias
+    logits[0, :-1] = -torch.inf
+    if ids is None:
+        dense = logits + bias
+    else:
+        dense = logits.new_full((rows, vocab), -torch.inf)
+        dense[:, ids] = logits + bias
     mapping = torch.randperm(rows, device=device)
     pos = torch.arange(rows, device=device) + 15
     temp = torch.tensor([0.0, 0.5, 1.0, 1.5], device=device).repeat(rows // 4)
@@ -1175,7 +1181,8 @@ def test_dice_reduced_vocab_draws_match_dense_target(use_fp64: bool):
     drafter.acceptance_estimator = None
     drafter._step_cols = torch.arange(1, device=device)
     drafter._d2t_scatter_index = ids
-    drafter.model = SimpleNamespace(map_draft_to_target=lambda x: ids[x])
+    # A second mapping in DSpark would add work and corrupt the target IDs.
+    drafter.model = SimpleNamespace()
     drafter.temperature = temp
     drafter.seeds = seeds
     actual = drafter._sample_logits(logits, mapping, pos + 1, 0, bias)

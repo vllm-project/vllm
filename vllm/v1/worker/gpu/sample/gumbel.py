@@ -333,8 +333,8 @@ def _gumbel_sample_kernel(
         logits = (logits.to(tl.float32) + bias.to(tl.float32)).to(logits.dtype)
     logits = logits.to(tl.float32)
 
-    # A reduced draft vocabulary shares draws by target ID. The returned
-    # index still addresses the local row. This path never writes a cache.
+    # Key the noise by target ID, but keep local indices until the final
+    # reduction so ties are resolved in draft vocabulary order.
     keys = block
     if noise_token_ids_ptr is not None:
         keys = tl.load(noise_token_ids_ptr + block, mask=mask, other=0).to(tl.int32)
@@ -374,6 +374,7 @@ def _gumbel_combine_kernel(
     sampled_ptr,
     num_blocks,
     PADDED_NUM_BLOCKS: tl.constexpr,
+    output_token_ids_ptr=None,
 ):
     row = tl.program_id(0).to(tl.int64)
     block = tl.arange(0, PADDED_NUM_BLOCKS)
@@ -393,6 +394,8 @@ def _gumbel_combine_kernel(
             tl.where(mask & (values == maximum), block, PADDED_NUM_BLOCKS), axis=0
         )
     sampled = tl.load(local_argmax_ptr + row * local_argmax_stride + winner)
+    if output_token_ids_ptr is not None:
+        sampled = tl.load(output_token_ids_ptr + sampled)
     tl.store(sampled_ptr + row, sampled)
 
 
@@ -412,6 +415,7 @@ def gumbel_sample(
     bias: torch.Tensor | None = None,  # [num_tokens, vocab_size]
     noise_token_ids: torch.Tensor | None = None,  # [vocab_size]
 ) -> torch.Tensor:
+    """Use noise_token_ids, when provided, for both Gumbel draws and output IDs."""
     # Enforce contiguity on non-strided input tensors
     expanded_idx_mapping = expanded_idx_mapping.contiguous()
     pos = pos.contiguous()
@@ -497,5 +501,6 @@ def gumbel_sample(
         sampled,
         num_blocks,
         PADDED_NUM_BLOCKS=triton.next_power_of_2(num_blocks),
+        output_token_ids_ptr=noise_token_ids,
     )
     return sampled

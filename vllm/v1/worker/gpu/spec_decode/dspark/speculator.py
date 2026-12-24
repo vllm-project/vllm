@@ -206,7 +206,7 @@ class DSparkSpeculator(DFlashSpeculator):
         kernel adds it."""
         self._maybe_predict_acceptance(logits, idx_map, self._step_cols[step])
         if self.use_dice:
-            draft_ids = sample_dice_draft(
+            sampled = sample_dice_draft(
                 logits,
                 idx_map,
                 self.temperature,
@@ -216,7 +216,11 @@ class DSparkSpeculator(DFlashSpeculator):
                 noise_token_ids=self._d2t_scatter_index,
                 bias=bias,
             )
-            return self.model.map_draft_to_target(draft_ids)
+            if self._d2t_scatter_index is not None and not getattr(
+                sample_dice_draft, "returns_target_ids", False
+            ):
+                return self.model.map_draft_to_target(sampled)
+            return sampled
         if self.draft_logits is None:
             draft_ids = greedy_argmax(logits)
             return self.model.map_draft_to_target(draft_ids)

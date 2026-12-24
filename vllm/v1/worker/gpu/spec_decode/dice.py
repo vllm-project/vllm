@@ -23,6 +23,8 @@ def sample_dice_draft(
 
     With draft temperature T/alpha this selects argmax(alpha * logits + T * G).
     The tree score's common positive denominator cannot affect a single argmax.
+    With a reduced vocabulary, noise_token_ids maps columns to target IDs for
+    both the shared draw and the returned token.
     """
     return gumbel_sample(
         logits,
@@ -36,6 +38,10 @@ def sample_dice_draft(
         noise_token_ids=noise_token_ids,
         bias=bias,
     )
+
+
+# Platform overrides may still return draft-vocabulary indices.
+sample_dice_draft.returns_target_ids = True  # type: ignore[attr-defined]
 
 
 @triton.jit
