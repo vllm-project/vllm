@@ -55,7 +55,7 @@ from vllm.v1.attention.ops.flashmla import (
     get_mla_metadata,
     get_sparse_decode_padded_heads,
 )
-from vllm.v1.attention.ops.shardq import shardq_rank_tokens
+from vllm.v1.attention.ops.shardq import gather_full_sinks_, shardq_rank_tokens
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, is_quantized_kv_cache
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -235,6 +235,10 @@ class FlashMLASparseBackend(AttentionBackend):
 
     @classmethod
     def is_sparse(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_sink(cls) -> bool:
         return True
 
     @classmethod
@@ -841,6 +845,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         # MLA Specific Arguments
         topk_indices_buffer: torch.Tensor | None = None,
         indexer: "Indexer | None" = None,
+        sinks: torch.Tensor | None = None,
         **mla_args,
     ) -> None:
         super().__init__(
@@ -858,6 +863,17 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             topk_indices_buffer=topk_indices_buffer,
             **mla_args,
         )
+        if sinks is not None:
+            if sinks.dtype != torch.float32 or sinks.shape != (num_heads,):
+                raise ValueError(
+                    f"FLASHMLA_SPARSE sinks must be float32 of shape ({num_heads},), "
+                    f"got {sinks.dtype} {tuple(sinks.shape)}."
+                )
+            # Each rank would add the sink mass before the DCP merge.
+            if self.dcp_world_size > 1:
+                raise ValueError("DCP not supported with attention sinks")
+        self.sinks = sinks
+        self._sinks_full: torch.Tensor | None = None
         self.softmax_scale = scale
         # Keep padded workspaces for kernels without small-head support.
         self.prefill_padding = 64
@@ -1541,6 +1557,29 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         # DCP combines (reduce_scatter, direct A2A) need packed heads.
         return out.contiguous(), lse
 
+    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+        super().process_weights_after_loading(act_dtype)
+        if self.sinks is not None and self.use_shardq:
+            self._sinks_full = gather_full_sinks_(self.sinks, self._sinks_full)
+
+    def _sinks_for_query(
+        self, query_heads: int, kernel_heads: int
+    ) -> torch.Tensor | None:
+        """The sinks of the query's heads (every TP rank's under ShardQ), padded to
+        `kernel_heads` with `-inf`, a no-op sink."""
+        if self.sinks is None:
+            return None
+        sinks = self.sinks if query_heads == self.sinks.shape[0] else self._sinks_full
+        if sinks is None or sinks.shape[0] != query_heads:
+            raise ValueError(
+                "The attention sink head count must match the query: got "
+                f"{self.sinks.shape[0]} sinks for {query_heads} heads."
+            )
+        if kernel_heads == query_heads:
+            return sinks
+        # Pad per call: the weights load after construction.
+        return F.pad(sinks, (0, kernel_heads - query_heads), value=-float("inf"))
+
     def _fp8_flash_mla_kernel(
         self,
         q: torch.Tensor,
@@ -1552,6 +1591,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         # q shape: (batch, seq_len, num_heads, head_dim)
         actual_num_heads = q.size(2)
         padded_num_heads = self._compute_fp8_decode_padded_heads(actual_num_heads)
+        attn_sink = self._sinks_for_query(actual_num_heads, padded_num_heads)
 
         if actual_num_heads < padded_num_heads:
             logger.warning_once(
@@ -1578,6 +1618,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             is_fp8_kvcache=True,
             indices=topk_indices,
             softmax_scale=self.softmax_scale,
+            attn_sink=attn_sink,
             topk_length=topk_length,
         )
 
@@ -1649,7 +1690,10 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             // self.prefill_padding
             * self.prefill_padding
         )
-        if self._should_use_bf16_small_head_kernel(actual_num_heads):
+        use_small_heads = self._should_use_bf16_small_head_kernel(actual_num_heads)
+        kernel_heads = actual_num_heads if use_small_heads else padded_num_heads
+        attn_sink = self._sinks_for_query(actual_num_heads, kernel_heads)
+        if use_small_heads:
             q = q[:, :actual_num_heads]
             if out is not None:
                 out = out[:, :actual_num_heads]
@@ -1658,8 +1702,9 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 f"Padding num_heads from {actual_num_heads} to "
                 f"{padded_num_heads} for BF16 sparse prefill kernel"
             )
+            # NaNs in the padding would leak into the real heads.
             if out is None:
-                q_padded = q.new_empty((q.shape[0], padded_num_heads, q.shape[2]))
+                q_padded = q.new_zeros((q.shape[0], padded_num_heads, q.shape[2]))
             else:
                 *_, q_padded, _, _ = current_workspace_manager().get_simultaneous(
                     *self.workspace_specs
@@ -1677,6 +1722,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             kv_c_and_k_pe_cache,
             topk_indices,
             self.softmax_scale,
+            attn_sink=attn_sink,
             topk_length=topk_length,
             out=out,
         )

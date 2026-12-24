@@ -10,6 +10,7 @@ longer needs an empty-span masking pass).
 
 import warnings
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -102,6 +103,52 @@ def test_sparse_context_lengths_do_not_force_gpu_sync(monkeypatch):
     assert metadata.context_lens.tolist() == [2048, 320]
 
 
+def _sparse_builder(
+    vllm_config: VllmConfig, *prefill_backends: MagicMock | None
+) -> SparseMLACommonMetadataBuilder[SparseMLACommonMetadata]:
+    """A builder for one layer per entry of `prefill_backends`."""
+    vllm_config.model_config = SimpleNamespace(  # type: ignore[assignment]
+        dtype=torch.bfloat16,
+        max_model_len=256,
+        hf_text_config=SimpleNamespace(
+            index_topk=128,
+            kv_lora_rank=16,
+            qk_nope_head_dim=16,
+            qk_rope_head_dim=8,
+            v_head_dim=16,
+        ),
+        model_arch_config=SimpleNamespace(total_num_attention_heads=4),
+    )
+    layers = {
+        f"layer{i}": SimpleNamespace(
+            prefill_backend=prefill_backend,
+            kv_cache_dtype="auto",
+            impl=SimpleNamespace(masked_mha_available=False),
+            get_attn_backend=lambda: SimpleNamespace(
+                get_name=lambda: "FLASHMLA_SPARSE"
+            ),
+            use_shardq=False,
+        )
+        for i, prefill_backend in enumerate(prefill_backends)
+    }
+    vllm_config.compilation_config.static_forward_context.update(layers)
+    kv_cache_spec = MLAAttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=24,
+        dtype=torch.bfloat16,
+    )
+    return SparseMLACommonMetadataBuilder(
+        kv_cache_spec, list(layers), vllm_config, torch.device("cpu")
+    )
+
+
+def test_layer_without_dense_prefill_keeps_its_group_on_mqa():
+    """A step has one prefill route for all layers of the group."""
+    vllm_config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    assert _sparse_builder(vllm_config, MagicMock(), None)._prefill_backend is None
+
+
 @pytest.mark.parametrize("pcp_world_size", [1, 2, 4])
 def test_sparse_context_lengths_pcp_preallocation(pcp_world_size: int):
     """Zigzag PCP preallocates _context_lens_cpu to 2 * max_num_seqs in __init__."""
@@ -120,40 +167,7 @@ def test_sparse_context_lengths_pcp_preallocation(pcp_world_size: int):
             is_encoder_decoder=False,
         ),
     )
-    vllm_config.model_config = SimpleNamespace(  # type: ignore[assignment]
-        dtype=torch.bfloat16,
-        max_model_len=256,
-        hf_text_config=SimpleNamespace(
-            index_topk=128,
-            kv_lora_rank=16,
-            qk_nope_head_dim=16,
-            qk_rope_head_dim=8,
-            v_head_dim=16,
-        ),
-        model_arch_config=SimpleNamespace(total_num_attention_heads=4),
-    )
-    vllm_config.compilation_config.static_forward_context["layer"] = SimpleNamespace(  # type: ignore[assignment]
-        prefill_backend=None,
-        kv_cache_dtype="auto",
-        impl=SimpleNamespace(masked_mha_available=False),
-        get_attn_backend=lambda: SimpleNamespace(get_name=lambda: "FLASHMLA_SPARSE"),
-        use_shardq=False,
-    )
-    kv_cache_spec = MLAAttentionSpec(
-        block_size=BLOCK_SIZE,
-        num_kv_heads=1,
-        head_size=24,
-        dtype=torch.bfloat16,
-    )
-
-    builder: SparseMLACommonMetadataBuilder[SparseMLACommonMetadata] = (
-        SparseMLACommonMetadataBuilder(
-            kv_cache_spec,
-            ["layer"],
-            vllm_config,
-            torch.device("cpu"),
-        )
-    )
+    builder = _sparse_builder(vllm_config, None)
 
     expected_capacity = max_num_seqs if pcp_world_size == 1 else 2 * max_num_seqs
     assert builder._context_lens_cpu.shape == (expected_capacity,)

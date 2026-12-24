@@ -257,13 +257,7 @@ class HYV4DFlyModel(nn.Module):
             ]
         )
         for layer in self.layers:
-            attn = layer.self_attn
-            if (
-                attn.learnable_sink
-                and not attn.mla_attn.get_attn_backend().supports_sink()
-            ):
-                raise ValueError("DFly requires a backend that applies learnable sinks")
-            attn.use_hpc_gated_mla = False
+            layer.self_attn.use_hpc_gated_mla = False
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.mtp_fusion = HYV4DFlyFusion(
             config, f"{prefix}.mtp_fusion", quant_config=quant_config

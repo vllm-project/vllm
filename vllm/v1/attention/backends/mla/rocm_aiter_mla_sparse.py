@@ -1416,9 +1416,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 raise ValueError(_PCP_DCP_FP8_DS_MLA_REASON)
         # Dense-MHA prefill gathers cache rows into a bf16 workspace and would
         # misread packed mxfp4_mla rows.
-        self.supports_dense_mha_prefill = (  # type: ignore[misc]
-            sinks is None and kv_cache_dtype != "mxfp4_mla"
-        )
+        self.supports_dense_mha_prefill = kv_cache_dtype != "mxfp4_mla"  # type: ignore[misc]
         self.masked_mha_available = False
 
         vllm_config = get_current_vllm_config()

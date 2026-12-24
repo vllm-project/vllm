@@ -45,9 +45,9 @@ from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
 
 from ..common.dfly_target_reuse import target_kv_layer_names
 from ..common.mrope import set_token_rope
+from ..nvidia.attention import HYV4MLAAttention
 from ..nvidia.moe import HYV4FeedForward
 from .aiter_mla_sparse import HYV4AiterMLASparseBackend
-from .attention import HYV4MLAAttention
 from .model import HYV4DecoderLayer
 
 
@@ -193,15 +193,12 @@ class HYV4DFlyAttention(HYV4MLAAttention):
     requires.
     """
 
-    def _resolve_sink_backend(
-        self, kv_cache_dtype: str
-    ) -> type[AttentionBackend] | None:
+    def _resolve_sink_backend(self, kv_cache_dtype: str) -> type[AttentionBackend]:
         backend = super()._resolve_sink_backend(kv_cache_dtype)
-        if backend is None or not issubclass(backend, ROCMAiterMLASparseBackend):
-            name = backend.get_name() if backend is not None else None
+        if not issubclass(backend, ROCMAiterMLASparseBackend):
             raise NotImplementedError(
                 "HYV4 DFly on ROCm requires the ROCM_AITER_MLA_SPARSE draft "
-                f"backend, got {name}"
+                f"backend, got {backend.get_name()}"
             )
         return HYV4AiterMLASparseBackend
 

@@ -534,6 +534,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.sliding_window = sliding_window
         self.num_kv_heads = 1
         self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+        self.has_sink = extra_impl_args.get("sinks") is not None
 
         if cache_config is not None:
             kv_cache_dtype: CacheDType | str = cache_config.cache_dtype
@@ -569,9 +570,14 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 dtype,
                 kv_cache_dtype,
                 use_mla=True,
+                has_sink=self.has_sink,
                 use_sparse=use_sparse,
                 num_heads=self.num_heads,
                 has_sliding_window=sliding_window is not None,
+            )
+        if self.has_sink and not self.attn_backend.supports_sink():
+            raise ValueError(
+                f"{self.attn_backend.get_name()} does not support attention sinks."
             )
 
         normalized_kv_cache_dtype = _canonicalize_sparse_mla_kv_cache_dtype(
@@ -722,7 +728,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
 
         self.prefill_backend: MLAPrefillBackend | None
         if self.impl.is_sparse and not (
-            self.impl.supports_dense_mha_prefill and self.supports_dense_mha_prefill
+            self.impl.supports_dense_mha_prefill
+            and self.supports_dense_mha_prefill
+            # Dense-MHA prefill cannot apply sinks.
+            and not self.has_sink
         ):
             logger.warning_once(
                 "Sparse MLA layer has no dense-MHA prefill path; using the top-k "

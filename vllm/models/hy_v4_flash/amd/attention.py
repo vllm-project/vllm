@@ -18,7 +18,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.model_loader.weight_utils import make_attention_sink
-from vllm.models.hy_v4.amd.attention import HYV4MLAAttention
+from vllm.models.hy_v4.nvidia.attention import HYV4MLAAttention
 from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
 
 from .compressed_indexer import FlashCompressedIndexer
@@ -72,7 +72,6 @@ class HYV4FlashAttention(HYV4MLAAttention):
         self.skip_topk = self.external_topk = False
         self.topk_snapshot = None
         self.gated_mla = config.gated_mla
-        self.learnable_sink = config.learnable_sink
         from vllm.platforms.rocm import on_gfx950
 
         if not on_gfx950():
@@ -166,7 +165,6 @@ class HYV4FlashAttention(HYV4MLAAttention):
         self.learnable_sink_param = make_attention_sink(
             self.num_local_heads, torch.float32
         )
-        self._force_sparse_mqa()
         self.mla_attn = HYV4FlashMLAAttention(
             num_heads=self.num_local_heads,
             scale=self.scaling,

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -26,9 +27,11 @@ from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.models.hy_v4.nvidia.attention import HYV4MLAAttention
 from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseImpl
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.torch_utils import set_default_torch_dtype
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
 _SINK_CASES = [(1, 64, False), (2, 32, True), (8, 64, False)]
@@ -131,18 +134,16 @@ def _rocm_sink_check(layer, rank, world, device):
 
 
 def _check_sinks(rank, world, num_heads, offload, port, model_path):
-    attention_cls = HYV4MLAAttention
-    if current_platform.is_rocm():
-        from vllm.models.hy_v4.amd.attention import HYV4MLAAttention as AMDAttention
-
-        attention_cls = AMDAttention
     torch.accelerator.set_device_index(rank)
     device = torch.device("cuda", rank)
     config = VllmConfig(
         model_config=ModelConfig(
             model=model_path, dtype="bfloat16", skip_tokenizer_init=True
         ),
-        cache_config=CacheConfig(cache_dtype="fp8_ds_mla"),
+        cache_config=CacheConfig(
+            # FLASHMLA_SPARSE stores fp8_e4m3 as fp8_ds_mla.
+            cache_dtype="fp8_ds_mla" if current_platform.is_rocm() else "fp8_e4m3"
+        ),
         attention_config=AttentionConfig(sparse_mla_shard_q=True),
         parallel_config=ParallelConfig(tensor_parallel_size=world),
         scheduler_config=SchedulerConfig(
@@ -164,7 +165,7 @@ def _check_sinks(rank, world, num_heads, offload, port, model_path):
         init_workspace_manager(device)
         heads = num_heads // world
         with set_default_torch_dtype(torch.bfloat16), torch.device(device):
-            layer = attention_cls(
+            layer = HYV4MLAAttention(
                 vllm_config=config,
                 config=config.model_config.hf_text_config,
                 hidden_size=256,
@@ -187,8 +188,6 @@ def _check_sinks(rank, world, num_heads, offload, port, model_path):
         if current_platform.is_rocm() and not gated:
             with torch.device(device):
                 rocm_check = _rocm_sink_check(layer, rank, world, device)
-        local_query = torch.zeros(2, 1, heads, 576, device=device)
-        full_query = torch.zeros(2, 1, num_heads, 576, device=device)
         graph = None
         for offset in () if gated else (0, 2):
             if offload:
@@ -201,20 +200,20 @@ def _check_sinks(rank, world, num_heads, offload, port, model_path):
                 rocm_check(checkpoint_sinks)
                 continue
             assert isinstance(impl, HYV4FlashMLASparseImpl)
-            local = impl._sinks_for_query(local_query, 2, 64)
+            local = impl._sinks_for_query(heads, 64)
             assert local is not None
             torch.testing.assert_close(
                 local[:heads], checkpoint_sinks[rank * heads : (rank + 1) * heads]
             )
             assert torch.isneginf(local[heads:]).all()
-            full = impl._sinks_for_query(full_query, 2, 64)
+            full = impl._sinks_for_query(num_heads, 64)
             assert full is not None
             torch.testing.assert_close(full[:num_heads], checkpoint_sinks)
             assert torch.isneginf(full[num_heads:]).all()
             if graph is None:
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
-                    graph_sinks = impl._sinks_for_query(full_query, 2, 64)
+                    graph_sinks = impl._sinks_for_query(num_heads, 64)
                     assert graph_sinks is not None
                     captured_sinks = graph_sinks.clone()
             graph.replay()
@@ -223,7 +222,7 @@ def _check_sinks(rank, world, num_heads, offload, port, model_path):
         if not current_platform.is_rocm():
             assert isinstance(impl, HYV4FlashMLASparseImpl)
             with pytest.raises(ValueError, match="head count must match"):
-                impl._sinks_for_query(full_query[:, :, :3], 2, 64)
+                impl._sinks_for_query(3, 64)
         reset_workspace_manager()
         destroy_model_parallel()
         destroy_distributed_environment()
@@ -259,3 +258,23 @@ def test_local_and_shardq_sinks_follow_checkpoint_reload(
         args=(world, num_heads, offload, get_open_port(), str(tmp_path)),
         nprocs=world,
     )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA backend selection")
+def test_sinks_need_a_backend_that_applies_them():
+    backend = AttentionBackendEnum.FLASHINFER_MLA_SPARSE
+    config = VllmConfig(attention_config=AttentionConfig(backend=backend))
+    layer = SimpleNamespace(
+        kv_lora_rank=512, qk_rope_head_dim=64, is_sparse=True, num_local_heads=64
+    )
+    with (
+        set_current_vllm_config(config),
+        set_default_torch_dtype(torch.float16),
+        patch.object(
+            type(current_platform),
+            "get_device_capability",
+            return_value=DeviceCapability(10, 0),
+        ),
+        pytest.raises(ValueError, match="attention sinks not supported"),
+    ):
+        HYV4MLAAttention._resolve_sink_backend(layer, "auto")
