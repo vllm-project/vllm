@@ -529,6 +529,7 @@ exported when NixlConnector is active:
 | `vllm:nixl_num_declined_expired_reads` | Counter | Remote reads the consumer declined because the producer's lease had run out before the read reached it (the blocks may have been recycled); each one is a request that follows `kv_load_failure_policy`. Tracked on the reading instance; the producer-side view is `vllm:nixl_num_kv_expired_reqs`. |
 | `vllm:nixl_pinned_requests` | Gauge | Finished requests whose KV blocks are held for a remote read, until it completes or the lease expires. Tracked on the instance that is read from or pushes: P, and D in bidirectional mode. |
 | `vllm:nixl_pinned_blocks` | Gauge | GPU blocks that those requests hold. A block that several of them share counts once, so the value compares with the size of the KV cache in blocks. If it grows together with `vllm:num_requests_waiting` on P, decoders are not picking up their KV fast enough. |
+| `vllm:nixl_pinned_blocks_top_decoder` | Gauge | Blocks in `vllm:nixl_pinned_blocks` that wait for the decoder that holds the most. If the two are close, a single decoder is backing up this prefiller. A request counts for a decoder from that decoder's first heartbeat on. |
 
 !!! tip
     High `vllm:nixl_num_kv_expired_reqs` indicates that the prefiller's lease

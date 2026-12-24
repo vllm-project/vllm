@@ -28,6 +28,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     GET_META_MSG,
     HeartbeatInfo,
     NixlConnectorMetadata,
+    NixlConnectorWorkerMetadata,
     NixlHandshakePayload,
     ReqId,
 )
@@ -698,6 +699,10 @@ class NixlBaseConnectorScheduler:
         """Stop heartbeating for requests whose KV transfer completed."""
         for req_id in connector_output.finished_recving or ():
             self._stop_heartbeat(req_id)
+        if (meta := connector_output.kv_connector_worker_meta) is not None:
+            assert isinstance(meta, NixlConnectorWorkerMetadata)
+            for req_id, decoder in meta.decoders.items():
+                self._pinned_blocks.set_decoder(req_id, decoder)
         # Sent, or the lease expired.
         for req_id in connector_output.finished_sending or ():
             self._pinned_blocks.remove(req_id)

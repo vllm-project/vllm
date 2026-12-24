@@ -4,6 +4,9 @@ import copy
 
 import pytest
 
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    NixlConnectorWorkerMetadata,
+)
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput
 from vllm.v1.request import FinishReason, RequestStatus
 
@@ -297,6 +300,61 @@ def test_blocks_held_for_remote_reads_are_reported(kv_connector):
     assert step([]) is None  # nothing changed
     assert step([], {requests[0].request_id}) == ([1], [3])
     assert step([], {requests[1].request_id}) == ([0], [0])
+    assert_scheduler_empty(scheduler)
+
+
+def test_held_blocks_are_split_by_decoder():
+    """The producer counts what its finished requests hold per decoder, by the
+    sender of their heartbeats, and reports the largest share."""
+    vllm_config = create_vllm_config(
+        kv_connector="NixlConnector",
+        kv_role="kv_producer",
+        max_num_batched_tokens=1024,
+    )
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    requests = [
+        create_request(
+            request_id=i,
+            block_size=block_size,
+            num_tokens=3 * block_size,
+            common_prefix_len=2 * block_size,
+            do_remote_decode=True,
+        )
+        for i in range(4)
+    ]
+    for request in requests:
+        scheduler.add_request(request)
+    ids = [request.request_id for request in requests]
+
+    def step(reqs=(), decoders=None, finished_sending=None):
+        """Run one step; return the pinned blocks it reports, in total and for
+        the decoder that holds the most."""
+        meta = decoders and NixlConnectorWorkerMetadata(decoders)
+        outputs = scheduler.update_from_output(
+            scheduler.schedule(),
+            create_model_runner_output(
+                reqs, finished_sending=finished_sending, kv_connector_worker_meta=meta
+            ),
+        )
+        stats = outputs[0].scheduler_stats.kv_connector_stats
+        return stats and (
+            stats["pinned_blocks"][0],
+            stats["pinned_blocks_top_decoder"][0],
+        )
+
+    # Two shared prefix blocks and one of its own per request.
+    assert step(requests) == (6, 0)
+    assert step(decoders={ids[0]: "d1", ids[1]: "d1", ids[2]: "d2"}) == (6, 4)
+    # The next heartbeats come from the same decoders: nothing changed.
+    assert step(decoders={ids[0]: "d1", ids[2]: "d2"}) is None
+    # Another rank of d1, with a smaller name, is heard for one request first.
+    assert step(decoders={ids[0]: "d0"}) == (6, 3)
+    assert step(decoders={ids[1]: "d0", ids[3]: "d0"}) == (6, 5)
+    assert step(finished_sending=set(ids[1:])) == (3, 3)
+    assert step(finished_sending={ids[0]}) == (0, 0)
+    # A heartbeat that crosses with the end of the read.
+    assert step(decoders={ids[0]: "d0"}) is None
     assert_scheduler_empty(scheduler)
 
 

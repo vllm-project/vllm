@@ -7,6 +7,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    NixlConnectorWorkerMetadata,
+)
 from vllm.v1.outputs import KVConnectorOutput
 
 from .utils import create_request, make_nixl_scheduler
@@ -29,6 +32,7 @@ def _worker_stub():
 
     w = object.__new__(NixlConnectorWorker)
     w._reqs_to_send = {}
+    w._heartbeat_senders = NixlConnectorWorkerMetadata()
     w._lease_extension = 20
     w._reqs_to_process = set()
     w.consumer_notification_counts_by_req = {}
@@ -191,6 +195,30 @@ def test_handle_heartbeat():
     assert w._reqs_to_send["req-b"] >= far_future
     # req-unknown: not added.
     assert "req-unknown" not in w._reqs_to_send
+
+
+def test_heartbeat_senders_are_reported_once_per_decoder():
+    """Each rank of a decoder heartbeats under its own agent name. The producer's
+    workers agree on the smallest one that any of them heard for a request."""
+    metas = []
+    for notifs in (
+        {"d1-rank1": [b"HB:req-a,req-b,req-unknown"], "d2-rank0": [b"HB:req-c"]},
+        {"d1-rank0": [b"HB:req-a,req-b"]},
+    ):
+        w = _worker_stub()
+        w._reqs_to_send = {"req-a": 0.0, "req-b": 0.0, "req-c": 0.0}
+        w.transfer_topo = MagicMock()
+        w.nixl_wrapper = MagicMock()
+        w.nixl_wrapper.get_new_notifs.return_value = notifs
+        assert w._get_new_notifs() == set()
+        metas.append(w.build_connector_worker_meta())
+        assert w.build_connector_worker_meta() is None  # reported already
+
+    assert metas[0].aggregate(metas[1]).decoders == {
+        "req-a": "d1-rank0",
+        "req-b": "d1-rank0",
+        "req-c": "d2-rank0",
+    }
 
 
 def test_reaper_reclaims_expired_leases_behind_heartbeated_head(monkeypatch):

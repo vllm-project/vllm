@@ -2208,19 +2208,20 @@ def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
 def test_nixl_pinned_gauges_hold_the_last_snapshot():
     prom, gauge_value = _make_nixl_prom_metrics()
 
-    def gauges() -> tuple[float, float]:
+    def gauges() -> tuple[float, float, float]:
         return (
             gauge_value("vllm:nixl_pinned_requests"),
             gauge_value("vllm:nixl_pinned_blocks"),
+            gauge_value("vllm:nixl_pinned_blocks_top_decoder"),
         )
 
     stats = NixlKVConnectorStats()
-    stats.set_pinned(num_requests=5, num_blocks=40)
+    stats.set_pinned(num_requests=5, num_blocks=40, num_top_decoder=24)
     newer = NixlKVConnectorStats()
-    newer.set_pinned(num_requests=2, num_blocks=16)
+    newer.set_pinned(num_requests=2, num_blocks=16, num_top_decoder=8)
     stats.aggregate(newer)
     prom.observe(stats.data, engine_idx=0)
-    assert gauges() == (2.0, 16.0)
+    assert gauges() == (2.0, 16.0, 8.0)
     # The interval log reports events, not gauges.
     assert stats.reduce() == {}
 
@@ -2228,7 +2229,7 @@ def test_nixl_pinned_gauges_hold_the_last_snapshot():
     events = NixlKVConnectorStats()
     events.record_failed_transfer()
     prom.observe(events.data, engine_idx=0)
-    assert gauges() == (2.0, 16.0)
+    assert gauges() == (2.0, 16.0, 8.0)
 
 
 @patch(

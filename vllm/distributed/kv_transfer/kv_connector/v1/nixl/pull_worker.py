@@ -622,13 +622,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         """
         assert self.transfer_topo is not None
         notified_req_ids: set[str] = set()
-        for notifs in self.nixl_wrapper.get_new_notifs().values():
+        for sender, notifs in self.nixl_wrapper.get_new_notifs().items():
             for notif in notifs:
                 msg = notif.decode("utf-8")
 
                 # Handle heartbeat messages from D-side.
                 if msg.startswith(HB_NOTIF_PREFIX):
-                    self._handle_heartbeat(msg[len(HB_NOTIF_PREFIX) :])
+                    self._handle_heartbeat(msg[len(HB_NOTIF_PREFIX) :], sender)
                     continue
 
                 req_id, expected_consumers = msg.rsplit(":", 1)

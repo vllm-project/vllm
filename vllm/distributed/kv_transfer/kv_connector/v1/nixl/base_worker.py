@@ -54,6 +54,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     HB_NOTIF_PREFIX,
     NixlAgentMetadata,
     NixlConnectorMetadata,
+    NixlConnectorWorkerMetadata,
     NixlHandshakePayload,
     ReqId,
     ReqMeta,
@@ -952,6 +953,8 @@ class NixlBaseConnectorWorker:
         self._recving_transfers = defaultdict[ReqId, list[TransferHandle]](list)
         # Track the expiration time of requests that are waiting to be sent.
         self._reqs_to_send: dict[ReqId, float] = {}
+        # Senders of the heartbeats for them since the last report.
+        self._heartbeat_senders = NixlConnectorWorkerMetadata()
         # Replicated-KV PCP ranks > 0 never transfer; requests they are asked
         # to send are reported finished immediately (see get_finished).
         self._replicated_pcp_done_sending: set[ReqId] = set()
@@ -2674,12 +2677,13 @@ class NixlBaseConnectorWorker:
         """Whether this worker is still sending the request's KV blocks."""
         return False
 
-    def _handle_heartbeat(self, payload: str) -> None:
+    def _handle_heartbeat(self, payload: str, sender: str | None = None) -> None:
         """Extend leases for requests referenced in a heartbeat.
 
         Args:
             payload: comma-separated P-side request IDs, e.g.
                      "req_abc,req_def".
+            sender: NIXL agent name of the decode worker that sent it, if known.
 
         """
         new_expiry = time.perf_counter() + self._lease_extension
@@ -2687,6 +2691,8 @@ class NixlBaseConnectorWorker:
             if req_id in self._reqs_to_send:
                 old = self._reqs_to_send[req_id]
                 self._reqs_to_send[req_id] = max(old, new_expiry)
+                if sender is not None:
+                    self._heartbeat_senders.add(req_id, sender)
                 logger.debug(
                     "Heartbeat extended lease for request %s "
                     "by %ds (old_expiry=%.1f, new_expiry=%.1f)",
@@ -2695,6 +2701,14 @@ class NixlBaseConnectorWorker:
                     old,
                     new_expiry,
                 )
+
+    def build_connector_worker_meta(self) -> NixlConnectorWorkerMetadata | None:
+        """Report who sent heartbeats since the last call."""
+        if not self._heartbeat_senders.decoders:
+            return None
+        senders = self._heartbeat_senders
+        self._heartbeat_senders = NixlConnectorWorkerMetadata()
+        return senders
 
     def _pop_done_transfers(
         self, transfers: dict[str, list[int]]
