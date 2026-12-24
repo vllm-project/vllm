@@ -674,6 +674,69 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         )
                         self.xfer_stats.record_failed_notification()
 
+    def _gather_direct_items(
+        self,
+        group: int,
+        local_group: list[int],
+        remote_group: list[int],
+        start: int,
+        num_tokens: int | None,
+    ) -> list[tuple[int, int, int]]:
+        """(local block, sub-block, prefill block) of a non-DCP group.
+
+        A prefill block holds `dcp_size` local blocks. Both block lists end at
+        the block of the request's last token, but they need not start at the
+        first token: a sliding-window group exchanges only its in-window tail
+        (`get_exchange_clipped_blocks`) and a local prefix hit drops the local
+        head. So pair the lists from that last token, as
+        `_pair_blocks_by_last_token` does for the regular read: counting from
+        the front maps a long prompt's window onto the wrong prefill blocks,
+        often the null block 0, whose bytes belong to other cache groups.
+        """
+        dcp = self.dcp_size
+        if num_tokens is None:
+            if len(remote_group) * dcp < start + len(local_group):
+                logger.warning_once(
+                    "DCP gather: no remote_num_tokens; pairing the non-DCP "
+                    "group %d from the first token",
+                    group,
+                )
+            items = []
+            for i, local_block in enumerate(local_group):
+                prefill_index, sub_block = divmod(start + i, dcp)
+                if prefill_index >= len(remote_group):
+                    break
+                if local_block != 0:
+                    items.append((local_block, sub_block, remote_group[prefill_index]))
+            return items
+        block_size = self.kv_cache_config.transfer_groups[group].block_size
+        last_local = -(-num_tokens // block_size) - 1
+        last_remote = -(-num_tokens // (block_size * dcp)) - 1
+        first_local = last_local - (len(local_group) - 1)
+        first_remote = last_remote - (len(remote_group) - 1)
+        items = []
+        for i, local_block in enumerate(local_group):
+            if local_block == 0:
+                # The null block of a sliding window group holds nothing.
+                continue
+            prefill_block, sub_block = divmod(first_local + i, dcp)
+            m = prefill_block - first_remote
+            if not 0 <= m < len(remote_group) or remote_group[m] == 0:
+                logger.warning_once(
+                    "DCP gather: local block %d of group %d (block %d of the "
+                    "request) has no prefill block (%d tokens, %d local and %d "
+                    "remote blocks); it stays unwritten.",
+                    local_block,
+                    group,
+                    first_local + i,
+                    num_tokens,
+                    len(local_group),
+                    len(remote_group),
+                )
+                continue
+            items.append((local_block, sub_block, remote_group[m]))
+        return items
+
     def _read_blocks_for_req_gather(
         self, req_id: str, meta: ReqMeta, plan: TPMapping
     ) -> None:
@@ -701,16 +764,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             start = computed[g] if computed else 0
             if not self.kv_cache_config.transfer_groups[g].dcp_sharded:
                 # A prefill block holds DCP local blocks of this group.
-                direct = []
-                for i, local_block in enumerate(local_ids[g]):
-                    prefill_index, sub_block = divmod(start + i, self.dcp_size)
-                    if prefill_index >= len(remote_ids[g]):
-                        break
-                    if local_block != 0:
-                        direct.append(
-                            (local_block, sub_block, remote_ids[g][prefill_index])
-                        )
-                direct_by_group[g] = direct
+                direct_by_group[g] = self._gather_direct_items(
+                    g, local_ids[g], remote_ids[g], start, meta.remote.num_tokens
+                )
                 local_ids[g] = []
                 remote_ids[g] = []
                 continue
