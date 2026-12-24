@@ -394,6 +394,7 @@ class Scheduler(SchedulerInterface):
             self.dynamic_sd_prefill_lookup = build_dynamic_prefill_schedule_lookup(
                 speculative_config.num_speculative_tokens_per_prefill_tokens,
                 vllm_num_speculative_tokens=self.num_spec_tokens,
+                max_num_batched_tokens=self.max_num_scheduled_tokens,
             )
 
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens

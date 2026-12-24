@@ -2505,14 +2505,26 @@ def validate_and_normalize_dynamic_prefill_schedule(
 def build_dynamic_prefill_schedule_lookup(
     num_speculative_tokens_per_prefill_tokens: object,
     vllm_num_speculative_tokens: int,
+    max_num_batched_tokens: int | None = None,
 ) -> DynamicPrefillScheduleLookup:
-    """Build a compact lookup table for prefill-token-aware Dynamic SD."""
+    """Build a compact lookup table for prefill-token-aware Dynamic SD.
+
+    When `max_num_batched_tokens` is provided, tiers whose `range_start`
+    exceeds the per-step token budget are dropped after validation so graph
+    planners do not capture unreachable `K` widths.
+    """
     if vllm_num_speculative_tokens <= 0:
         raise ValueError("vllm_num_speculative_tokens must be > 0.")
+    if max_num_batched_tokens is not None and max_num_batched_tokens <= 0:
+        raise ValueError("max_num_batched_tokens must be > 0.")
 
     parsed_schedule = validate_and_normalize_dynamic_prefill_schedule(
         num_speculative_tokens_per_prefill_tokens
     )
+    if max_num_batched_tokens is not None:
+        parsed_schedule = [
+            entry for entry in parsed_schedule if entry[0] <= max_num_batched_tokens
+        ]
     starts = tuple(entry[0] for entry in parsed_schedule)
     caps = tuple(
         min(vllm_num_speculative_tokens, entry[2]) for entry in parsed_schedule
@@ -2536,6 +2548,7 @@ def get_dynamic_sd_k_to_max_batch_size(
     num_speculative_tokens_per_prefill_tokens: object,
     vllm_max_batch_size: int,
     vllm_num_speculative_tokens: int,
+    max_num_batched_tokens: int | None = None,
 ) -> dict[int, int]:
     """Compute `{k: max_batch_size}` across all configured Dynamic SD schedules.
 
@@ -2562,6 +2575,7 @@ def get_dynamic_sd_k_to_max_batch_size(
             build_dynamic_prefill_schedule_lookup(
                 num_speculative_tokens_per_prefill_tokens,
                 vllm_num_speculative_tokens=vllm_num_speculative_tokens,
+                max_num_batched_tokens=max_num_batched_tokens,
             ).caps
         )
     else:

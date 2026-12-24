@@ -855,6 +855,11 @@ class VllmConfig:
             or num_new_sampled_tokens <= 0
         ):
             return {decode_query_len: max_num_seqs}
+        max_num_batched_tokens = (
+            self.scheduler_config.max_num_scheduled_tokens
+            if self.scheduler_config.max_num_scheduled_tokens is not None
+            else self.scheduler_config.max_num_batched_tokens
+        )
         k_to_max_batch_size = get_dynamic_sd_k_to_max_batch_size(
             num_speculative_tokens_per_batch_size=(
                 speculative_config.num_speculative_tokens_per_batch_size
@@ -864,6 +869,7 @@ class VllmConfig:
             ),
             vllm_max_batch_size=max_num_seqs,
             vllm_num_speculative_tokens=self.num_speculative_tokens,
+            max_num_batched_tokens=max_num_batched_tokens,
         )
         return {
             k + num_new_sampled_tokens: max_batch_size

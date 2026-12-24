@@ -75,10 +75,17 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 batch_schedule = [0] + [max_k] * self.max_num_reqs
 
             if speculative_config.num_speculative_tokens_per_prefill_tokens is not None:
+                scheduler_config = self.vllm_config.scheduler_config
+                max_num_batched_tokens = (
+                    scheduler_config.max_num_scheduled_tokens
+                    if scheduler_config.max_num_scheduled_tokens is not None
+                    else scheduler_config.max_num_batched_tokens
+                )
                 prefill_caps = set(
                     build_dynamic_prefill_schedule_lookup(
                         speculative_config.num_speculative_tokens_per_prefill_tokens,
                         vllm_num_speculative_tokens=max_k,
+                        max_num_batched_tokens=max_num_batched_tokens,
                     ).caps
                 )
             else:
