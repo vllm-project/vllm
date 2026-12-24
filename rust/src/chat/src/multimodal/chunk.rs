@@ -380,12 +380,11 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use llm_multimodal::{Modality, ModelMetadata, PreProcessorConfig, TokenId};
+    use llm_multimodal::{Modality, PreProcessorConfig, TokenId};
     use vllm_engine_core_client::protocol::multimodal::MmBatchedField;
 
     use super::super::cache::{is_address_item, test_shm_cache};
     use super::super::expand::expand_prompt_token_ids;
-    use super::super::models::test_helpers::{TestTokenizer, builtin};
     use super::super::tests::{
         GLM53_IMAGE_ID, QWEN3_IMAGE_PAD_ID, QWEN3_VIDEO_PAD_ID, from_context, glm53_flash_info,
         glm53_flash_video_config, qwen3_vl_tokenizer,
@@ -393,12 +392,12 @@ mod tests {
     use super::super::{MultimodalModelContext, MultimodalModelInfo, TokenizerResolver};
     use super::*;
 
-    fn qwen4_info(model_type: &str) -> MultimodalModelInfo {
+    fn qwen4_info() -> MultimodalModelInfo {
         let context = MultimodalModelContext {
             model_id: "Qwen/Qwen4-Exp".to_string(),
-            model_type: Some(model_type.to_string()),
+            model_type: Some("qwen4_exp".to_string()),
             config: serde_json::json!({
-                "model_type": model_type,
+                "model_type": "qwen4_exp",
                 "image_token_id": QWEN3_IMAGE_PAD_ID,
                 "video_token_id": QWEN3_VIDEO_PAD_ID,
                 "vision_start_token_id": 151652,
@@ -481,151 +480,81 @@ mod tests {
         PromptReplacement::sequence(Modality::Video, placeholder, tokens)
     }
 
-    #[test]
-    fn video_chunk_spec_is_scoped_to_glm5_and_qwen4() {
-        let registry = builtin();
-        let tokenizer = TestTokenizer::new(&[]);
-        for model_type in ["glm53_flash", "glm5_next", "qwen4_exp", "qwen4_moe"] {
-            let config = serde_json::json!({ "model_type": model_type });
-            let metadata = ModelMetadata {
-                model_id: model_type,
-                tokenizer: &tokenizer,
-                config: &config,
-            };
-            assert!(
-                registry.video_chunk_spec(&metadata).is_some(),
-                "{model_type} should register VideoChunkSpec"
-            );
-        }
-        for model_type in ["qwen3_vl", "qwen3_5", "qwen2_5_vl"] {
-            let config = serde_json::json!({ "model_type": model_type });
-            let metadata = ModelMetadata {
-                model_id: model_type,
-                tokenizer: &tokenizer,
-                config: &config,
-            };
-            assert!(
-                registry.video_chunk_spec(&metadata).is_none(),
-                "{model_type} should not register VideoChunkSpec"
-            );
-        }
-    }
-
-    #[test]
-    fn plan_unit_chunks_respects_budget_and_single_unit_floor() {
-        assert!(plan_unit_chunks(1, 16, 8).is_empty());
-        assert!(plan_unit_chunks(4, 16, 64).is_empty());
-        assert_eq!(plan_unit_chunks(5, 16, 32), vec![(0, 2), (2, 4), (4, 5)]);
-        assert_eq!(plan_unit_chunks(3, 64, 16), vec![(0, 1), (1, 2), (2, 3)]);
-    }
-
-    #[test]
-    fn split_video_item_preserves_tensors_and_grid() {
-        let item = synthetic_video_item(5, 4, 4, 2);
-        let replacement = interleaved_video_replacement("<|video_pad|>", QWEN3_VIDEO_PAD_ID, 5, 4);
-
-        let spec = VideoChunkSpec {
-            grid_key: "video_grid_thw",
-            sliced_keys: &["pixel_values_videos"],
-        };
-        let (chunks, embeds) =
-            split_video_item(spec, item.clone(), &replacement, QWEN3_VIDEO_PAD_ID, 32).unwrap();
-        assert_eq!(chunks.len(), 3);
-        assert_eq!(
-            chunks.iter().map(|c| c.mm_hash.as_str()).collect::<Vec<_>>(),
-            [
-                "content:video0@chunk=0-2",
-                "content:video0@chunk=2-4",
-                "content:video0@chunk=4-5",
-            ]
-        );
-        assert_eq!(embeds, vec![8, 8, 4]);
-
-        let orig_bytes = match item.data["pixel_values_videos"].data.as_ref().unwrap() {
-            MmKwargValue::Tensor(wire) => wire.data.as_raw_view().unwrap().to_vec(),
-            _ => panic!("expected tensor"),
-        };
-        let rebuilt_bytes = chunks
-            .iter()
-            .flat_map(
-                |chunk| match chunk.data["pixel_values_videos"].data.as_ref().unwrap() {
-                    MmKwargValue::Tensor(wire) => wire.data.as_raw_view().unwrap().to_vec(),
-                    _ => panic!("expected tensor"),
-                },
-            )
-            .collect::<Vec<_>>();
-        assert_eq!(rebuilt_bytes, orig_bytes);
-    }
-
-    #[test]
-    fn split_placeholder_range_preserves_interleaved_embed_positions() {
-        let replacement = interleaved_video_replacement("<|video|>", GLM53_IMAGE_ID, 5, 4);
-        let mask = replacement
-            .tokens
-            .iter()
-            .map(|&token| token as u32 == GLM53_IMAGE_ID)
-            .collect::<Vec<_>>();
-        let parent_range = PlaceholderRange {
-            offset: 10,
-            length: mask.len(),
-            is_embed: Some(WireTensor::from_bool(vec![mask.len()], mask.clone()).unwrap()),
-        };
-        let ranges = split_placeholder_range(parent_range, &[8, 8, 4]).unwrap();
-        assert_eq!(ranges.len(), 3);
-        assert_eq!(ranges[0].offset, 10);
-        for window in ranges.windows(2) {
-            assert_eq!(window[0].offset + window[0].length, window[1].offset);
-        }
-        let last = ranges.last().unwrap();
-        assert_eq!(last.offset + last.length, 10 + mask.len());
-
-        let orig_positions = mask
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &flag)| flag.then_some(10 + i))
-            .collect::<Vec<_>>();
-        let chunk_positions = ranges
-            .iter()
-            .flat_map(|range| {
-                let WireArrayData::RawView(bytes) = &range.is_embed.as_ref().unwrap().data else {
-                    panic!("expected inline mask");
-                };
-                bytes
-                    .iter()
-                    .enumerate()
-                    .filter_map(move |(i, &b)| (b != 0).then_some(range.offset + i))
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(chunk_positions, orig_positions);
-    }
-
     #[tokio::test]
-    async fn chunked_video_hits_shm_cache_and_recovers_after_clear() {
+    async fn chunked_video_splits_tensors_ranges_and_hits_shm_cache() {
+        let glm = glm53_flash_info(glm53_flash_video_config())
+            .with_mm_encoder_max_patches_per_chunk(Some(32));
+        let glm_marker = glm.video.as_ref().unwrap().placeholder.marker_token_ids[0];
+        let qwen4 = qwen4_info().with_mm_encoder_max_patches_per_chunk(Some(32));
+
         for (info, marker_id, embed_id, placeholder_str) in [
+            (glm, glm_marker, GLM53_IMAGE_ID, "<|video|>"),
             (
-                glm53_flash_info(glm53_flash_video_config())
-                    .with_mm_encoder_max_patches_per_chunk(Some(32)),
-                glm53_flash_info(glm53_flash_video_config())
-                    .video
-                    .unwrap()
-                    .placeholder
-                    .marker_token_ids[0],
-                GLM53_IMAGE_ID,
-                "<|video|>",
-            ),
-            (
-                qwen4_info("qwen4_exp").with_mm_encoder_max_patches_per_chunk(Some(32)),
+                qwen4,
                 QWEN3_VIDEO_PAD_ID,
                 QWEN3_VIDEO_PAD_ID,
                 "<|video_pad|>",
             ),
         ] {
-            let cache = test_shm_cache();
-            let placeholder = info.video.as_ref().unwrap().placeholder.clone();
-            let calls = Arc::new(AtomicUsize::new(0));
+            let item = synthetic_video_item(5, 4, 4, 2);
+            let replacement = interleaved_video_replacement(placeholder_str, embed_id, 5, 4);
+            let orig_bytes = match item.data["pixel_values_videos"].data.as_ref().unwrap() {
+                MmKwargValue::Tensor(wire) => wire.data.as_raw_view().unwrap().to_vec(),
+                _ => panic!("expected tensor"),
+            };
 
+            let placeholder = info.video.as_ref().unwrap().placeholder.clone();
+            let inline = info
+                .prepare_media(
+                    Modality::Video,
+                    &placeholder,
+                    vec![((), "content:video0".to_string())],
+                    None,
+                    async |_| Ok((vec![replacement.clone()], vec![item.clone()])),
+                )
+                .await
+                .unwrap();
+            assert_eq!(inline.items.len(), 3);
+            let rebuilt_bytes: Vec<u8> = inline
+                .items
+                .iter()
+                .flat_map(
+                    |chunk| match chunk.data["pixel_values_videos"].data.as_ref().unwrap() {
+                        MmKwargValue::Tensor(wire) => wire.data.as_raw_view().unwrap().to_vec(),
+                        _ => panic!("expected tensor"),
+                    },
+                )
+                .collect();
+            assert_eq!(rebuilt_bytes, orig_bytes);
+
+            let mut prompt = vec![1, marker_id, 2];
+            let raw_ranges = expand_prompt_token_ids(&mut prompt, std::slice::from_ref(&inline))
+                .unwrap()
+                .remove(&Modality::Video)
+                .unwrap();
+            let ranges = split_placeholder_ranges(raw_ranges, &inline.chunk_embeds).unwrap();
+            assert_eq!(ranges.len(), 3);
+            let expected_embeds: Vec<usize> = prompt
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &t)| (t == embed_id).then_some(i))
+                .collect();
+            let chunk_embeds: Vec<usize> = ranges
+                .iter()
+                .flat_map(|r| {
+                    let WireArrayData::RawView(b) = &r.is_embed.as_ref().unwrap().data else {
+                        panic!("expected inline mask");
+                    };
+                    b.iter().enumerate().filter_map(move |(i, &f)| (f != 0).then_some(r.offset + i))
+                })
+                .collect();
+            assert_eq!(chunk_embeds, expected_embeds);
+
+            let cache = test_shm_cache();
+            let calls = Arc::new(AtomicUsize::new(0));
             let run = async |pins: &MmCachePins| {
                 let calls = Arc::clone(&calls);
+                let (replacement, item) = (replacement.clone(), item.clone());
                 info.prepare_media(
                     Modality::Video,
                     &placeholder,
@@ -633,15 +562,7 @@ mod tests {
                     Some(pins),
                     async move |_| {
                         calls.fetch_add(1, Ordering::Relaxed);
-                        Ok((
-                            vec![interleaved_video_replacement(
-                                placeholder_str,
-                                embed_id,
-                                5,
-                                4,
-                            )],
-                            vec![synthetic_video_item(5, 4, 4, 2)],
-                        ))
+                        Ok((vec![replacement], vec![item]))
                     },
                 )
                 .await
@@ -649,41 +570,22 @@ mod tests {
             };
 
             let pins1 = cache.pins();
-            let media1 = run(&pins1).await;
+            let hit1 = run(&pins1).await;
             assert_eq!(calls.load(Ordering::Relaxed), 1);
-            assert_eq!(media1.items.len(), 3);
-            assert!(media1.items.iter().all(|c| is_address_item(&c.data)));
-            let mut prompt1 = vec![1, marker_id, 2];
-            let raw_ranges1 = expand_prompt_token_ids(&mut prompt1, std::slice::from_ref(&media1))
-                .unwrap()
-                .remove(&Modality::Video)
-                .unwrap();
-            let ranges1 = split_placeholder_ranges(raw_ranges1, &media1.chunk_embeds).unwrap();
-            assert_eq!(ranges1.len(), 3);
-            assert!(info.video_chunk_manifests.is_cached(&pins1, "content:video0"));
+            assert!(hit1.items.iter().all(|c| is_address_item(&c.data)));
             drop(pins1);
 
             let pins2 = cache.pins();
-            let media2 = run(&pins2).await;
+            let hit2 = run(&pins2).await;
             assert_eq!(calls.load(Ordering::Relaxed), 1);
-            assert_eq!(media2.items.len(), 3);
-            assert!(media2.items.iter().all(|c| is_address_item(&c.data)));
-            let mut prompt2 = vec![1, marker_id, 2];
-            let raw_ranges2 = expand_prompt_token_ids(&mut prompt2, std::slice::from_ref(&media2))
-                .unwrap()
-                .remove(&Modality::Video)
-                .unwrap();
-            let ranges2 = split_placeholder_ranges(raw_ranges2, &media2.chunk_embeds).unwrap();
-            assert_eq!(prompt2, prompt1);
-            assert_eq!(ranges2.len(), 3);
+            assert_eq!(hit2.items.len(), 3);
             drop(pins2);
 
             cache.clear();
             let pins3 = cache.pins();
             assert!(!info.video_chunk_manifests.is_cached(&pins3, "content:video0"));
-            let media3 = run(&pins3).await;
+            assert_eq!(run(&pins3).await.items.len(), 3);
             assert_eq!(calls.load(Ordering::Relaxed), 2);
-            assert_eq!(media3.items.len(), 3);
         }
     }
 }

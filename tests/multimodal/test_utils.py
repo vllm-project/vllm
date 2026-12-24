@@ -315,13 +315,8 @@ def test_group_and_batch_mm_items_split_by_shared_data():
 def test_group_and_batch_mm_kwargs_token_and_item_budgets():
     field = MultiModalBatchedField(keep_on_cpu=True)
     items = [
-        (
-            modality,
-            MultiModalKwargsItem(
-                {"size": MultiModalFieldElem(torch.tensor(size), field)}
-            ),
-        )
-        for modality, size in [
+        (m, MultiModalKwargsItem({"size": MultiModalFieldElem(torch.tensor(s), field)}))
+        for m, s in [
             ("video", 6),
             ("video", 4),
             ("video", 15),
@@ -335,22 +330,17 @@ def test_group_and_batch_mm_kwargs_token_and_item_budgets():
     batches = group_and_batch_mm_kwargs(
         items,
         max_tokens_per_batch=10,
-        item_size_fn=lambda modality, item: int(item["size"].data.item()),
+        item_size_fn=lambda _, item: int(item["size"].data.item()),
         max_items_per_batch=2,
     )
-    assert [(modality, num_items) for modality, num_items, _ in batches] == [
+    assert [(m, n) for m, n, _ in batches] == [
         ("video", 2),
         ("video", 1),
         ("video", 2),
         ("image", 2),
         ("image", 1),
     ]
-    unsplit_batches = group_and_batch_mm_kwargs(
-        items,
-        max_tokens_per_batch=10,
-        item_size_fn=lambda modality, item: None,
+    unsplit = group_and_batch_mm_kwargs(
+        items, max_tokens_per_batch=10, item_size_fn=lambda *_: None
     )
-    assert [(modality, num_items) for modality, num_items, _ in unsplit_batches] == [
-        ("video", 5),
-        ("image", 3),
-    ]
+    assert [(m, n) for m, n, _ in unsplit] == [("video", 5), ("image", 3)]

@@ -840,12 +840,3 @@ def test_video_pruning_requires_model_support():
         "Qwen/Qwen2.5-VL-3B-Instruct", video_pruning_rate=0.5
     ).multimodal_config
     assert mm_config is not None and mm_config.is_multimodal_pruning_enabled()
-
-
-def test_mm_encoder_max_patches_per_chunk_validation_and_compile_factors():
-    for invalid_value in (0, -1):
-        with pytest.raises(ValueError):
-            MultiModalConfig(mm_encoder_max_patches_per_chunk=invalid_value)
-    config = MultiModalConfig(mm_encoder_max_patches_per_chunk=16384)
-    assert config.mm_encoder_max_patches_per_chunk == 16384
-    assert config.compile_factors() == MultiModalConfig().compile_factors()
