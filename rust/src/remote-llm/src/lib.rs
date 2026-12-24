@@ -4,6 +4,7 @@
 //! [`Llm`] over a remote `vllm.Inference` gRPC endpoint.
 
 mod convert;
+mod status;
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -34,6 +35,8 @@ use vllm_proto as pb;
 
 use self::pb::control_client::ControlClient;
 use self::pb::inference_client::InferenceClient;
+pub use self::status::engine_error_to_status;
+use self::status::{engine_error_from_status, status_to_llm_error};
 
 /// How long `GrpcLlm` waits for the worker's `ModelInfo` when it turns serving.
 const MODEL_INFO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -191,9 +194,8 @@ impl Llm for GrpcLlm {
         let mut client = InferenceClient::new(self.channel.clone())
             .max_decoding_message_size(MAX_RESPONSE_MESSAGE_BYTES);
         let response = client.generate_stream(grpc_request).await.map_err(status_to_llm_error)?;
-        let frames = response.into_inner().map_err(status_to_llm_error);
         Ok(vec![
-            generate_outputs_from_proto(external_request_id, frames).boxed(),
+            generate_outputs_from_proto(external_request_id, response.into_inner()).boxed(),
         ])
     }
 
@@ -246,7 +248,7 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
 #[try_stream]
 async fn generate_outputs_from_proto(
     request_id: String,
-    frames: impl Stream<Item = Result<pb::GenerateResponse>> + Send,
+    frames: impl Stream<Item = std::result::Result<pb::GenerateResponse, Status>> + Send,
     mut y: TryYielder<GenerateOutput, Error>,
 ) -> Result<()> {
     // Prefill progress is for a router pricing the worker; this client does
@@ -258,7 +260,11 @@ async fn generate_outputs_from_proto(
         std::future::ready(!progress_only)
     });
     futures::pin_mut!(frames);
-    let first = frames.try_next().await?.ok_or_else(|| remote_error("missing prompt frame"))?;
+    let first = frames
+        .try_next()
+        .await
+        .map_err(status_to_llm_error)?
+        .ok_or_else(|| remote_error("missing prompt frame"))?;
     let prompt = first.prompt_info.ok_or_else(|| remote_error("missing prompt info"))?;
     if first.outputs.is_some() || prompt.token_ids.len() != prompt.num_prompt_tokens as usize {
         return Err(remote_error("invalid prompt frame"));
@@ -285,7 +291,23 @@ async fn generate_outputs_from_proto(
         prompt_token_id_logprobs: None,
     }));
     let mut output_tokens = 0u64;
-    while let Some(frame) = frames.try_next().await? {
+    loop {
+        let (frame, engine_error) = match frames.try_next().await {
+            Ok(Some(frame)) => (frame, None),
+            Ok(None) => return Err(remote_error("generation ended without finish info")),
+            // The engine failed the request: finish it as a local engine does,
+            // with an empty output that repeats the counts.
+            Err(status) => match engine_error_from_status(&status) {
+                Some(finish_reason) => {
+                    let frame = pb::GenerateResponse {
+                        outputs: Some(pb::SequenceOutput::default()),
+                        ..Default::default()
+                    };
+                    (frame, Some(finish_reason))
+                }
+                None => return Err(status_to_llm_error(status)),
+            },
+        };
         let out = frame.outputs.ok_or_else(|| remote_error("missing sequence output"))?;
         if frame.prompt_info.is_some()
             || out.index != 0
@@ -301,10 +323,11 @@ async fn generate_outputs_from_proto(
         )?;
         output_tokens += u64::from(out.num_tokens);
         let terminal = out.finish_info.as_ref();
-        let finish_reason = terminal.map(finish_reason_from_proto).transpose()?;
+        let finish_reason = engine_error.or(terminal.map(finish_reason_from_proto).transpose()?);
+        let finished = finish_reason.is_some();
         // A worker can send a terminal message followed by a non-OK RPC status.
         if let Some(info) = terminal {
-            if frames.try_next().await?.is_some() {
+            if frames.try_next().await.map_err(status_to_llm_error)?.is_some() {
                 return Err(remote_error("output after finish"));
             }
             if u64::from(info.num_output_tokens) != output_tokens {
@@ -345,11 +368,10 @@ async fn generate_outputs_from_proto(
             timestamps: Default::default(),
         })
         .await;
-        if terminal.is_some() {
+        if finished {
             return Ok(());
         }
     }
-    Err(remote_error("generation ended without finish info"))
 }
 
 fn transfer_params_from_json(field: &str, json: Option<&str>) -> Result<Option<Box<Value>>> {
@@ -401,17 +423,6 @@ fn tokenizer_from_model_info(
     }
 }
 
-fn status_to_llm_error(status: Status) -> Error {
-    let message = status.to_report_string();
-    match status.code() {
-        Code::InvalidArgument | Code::OutOfRange | Code::FailedPrecondition => {
-            Error::RemoteInvalidRequest { message }
-        }
-        Code::Unavailable | Code::ResourceExhausted => Error::Unavailable { message },
-        _ => remote_error(message),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use tonic_health::server::HealthReporter;
@@ -445,7 +456,9 @@ mod tests {
         }
     }
 
-    fn terminal_frames(num_output_tokens: u32) -> [Result<pb::GenerateResponse>; 2] {
+    fn terminal_frames(
+        num_output_tokens: u32,
+    ) -> [std::result::Result<pb::GenerateResponse, Status>; 2] {
         [
             Ok(pb::GenerateResponse {
                 prompt_info: Some(pb::PromptInfo::default()),
@@ -669,9 +682,11 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_frame_requires_successful_rpc_status() {
-        let frames = futures::stream::iter(terminal_frames(1).into_iter().chain([Err(
-            status_to_llm_error(Status::unavailable("worker stopped")),
-        )]));
+        let frames = futures::stream::iter(
+            terminal_frames(1)
+                .into_iter()
+                .chain([Err(Status::unavailable("worker stopped"))]),
+        );
         let mut decoded = generate_outputs_from_proto("test".into(), frames).boxed();
         let error = decoded
             .next()
