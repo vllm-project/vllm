@@ -17,7 +17,7 @@ from vllm.utils.math_utils import round_up
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
 
-    from vllm.config import CacheConfig, ModelConfig, VllmConfig
+    from vllm.config import CacheConfig, CompilationConfig, ModelConfig, VllmConfig
     from vllm.config.cache import MambaDType
     from vllm.sampling_params import SamplingParams
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -125,6 +125,21 @@ def _parse_diffusion_model_options(
         )
     diffusion_config.model_options = options
     return options
+
+
+def _cudagraph_sizes_unset(compilation_config: "CompilationConfig") -> bool:
+    """Whether the user left every CUDA graph capture size at its default."""
+    return all(
+        getattr(compilation_config, name) is None
+        for name in (
+            "cudagraph_capture_sizes",
+            "max_cudagraph_capture_size",
+            "prefill_cudagraph_capture_token_sizes",
+            "max_prefill_cudagraph_capture_tokens",
+            "decode_cudagraph_capture_request_sizes",
+            "max_decode_cudagraph_capture_requests",
+        )
+    )
 
 
 def _require_fa4(vllm_config: "VllmConfig", model: str) -> None:
@@ -1121,6 +1136,15 @@ class BasilForBlockDiffusionConfig(VerifyAndUpdateConfig):
         compilation_config = vllm_config.compilation_config
         if compilation_config.compile_sizes is None and not lossless:
             compilation_config.compile_sizes = [width]
+        # The platform's 512-token cap holds 15 requests. Past 64 the GPU is the
+        # limit with or without graphs. SM100 defaults are already wider.
+        if (
+            not lossless
+            and _cudagraph_sizes_unset(compilation_config)
+            and not current_platform.is_device_capability_family(100)
+        ):
+            compilation_config.max_decode_cudagraph_capture_requests = 64
+            compilation_config.max_prefill_cudagraph_capture_tokens = 4096
 
         attention_config = vllm_config.attention_config
         if lossless:
@@ -1384,16 +1408,8 @@ class GptOssForCausalLMConfig(VerifyAndUpdateConfig):
         compilation_config = vllm_config.compilation_config
         # Only override when the user has not set any capture size, and not on
         # SM100, whose defaults are already wider.
-        if all(
-            getattr(compilation_config, name) is None
-            for name in (
-                "cudagraph_capture_sizes",
-                "max_cudagraph_capture_size",
-                "prefill_cudagraph_capture_token_sizes",
-                "max_prefill_cudagraph_capture_tokens",
-                "decode_cudagraph_capture_request_sizes",
-                "max_decode_cudagraph_capture_requests",
-            )
+        if _cudagraph_sizes_unset(
+            compilation_config
         ) and not current_platform.is_device_capability_family(100):
             # Cover every target decode query length as the legacy 1024-token cap
             # does. Data parallelism turns dynamic speculative decoding off later.
@@ -2495,17 +2511,7 @@ class ZayaForCausalLMConfig(VerifyAndUpdateConfig):
         ):
             # The ROCm canvas and joint kernels run inside the decode graphs.
             compilation.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
-        if all(
-            getattr(compilation, name) is None
-            for name in (
-                "cudagraph_capture_sizes",
-                "max_cudagraph_capture_size",
-                "prefill_cudagraph_capture_token_sizes",
-                "max_prefill_cudagraph_capture_tokens",
-                "decode_cudagraph_capture_request_sizes",
-                "max_decode_cudagraph_capture_requests",
-            )
-        ):
+        if _cudagraph_sizes_unset(compilation):
             # Graphs for every scheduled step size: steps past the platform's
             # prefill cap (8,192 or 512 tokens) run eagerly, far slower here.
             compilation.max_prefill_cudagraph_capture_tokens = (

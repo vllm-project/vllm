@@ -447,6 +447,31 @@ def test_lossless_mode_config(mode, backend, max_num_seqs):
     assert compile_sizes == ([] if mode == "lossless" else [32])
 
 
+@pytest.mark.parametrize(
+    "mode,compilation,covered",
+    [
+        ("stepwise", {}, True),
+        ("eb_t030", {}, True),
+        ("lossless", {}, False),
+        ("stepwise", {"max_cudagraph_capture_size": 256}, False),
+    ],
+)
+def test_cuda_graphs_cover_64_requests(mode, compilation, covered):
+    """The one-canvas modes capture decode graphs for batches of up to 64
+    requests, unless the user sized the graphs."""
+    from vllm.config import CompilationConfig, ModelConfig, SchedulerConfig, VllmConfig
+    from vllm.config.diffusion import DiffusionConfig
+
+    config = VllmConfig(
+        model_config=ModelConfig(MODEL, max_model_len=1024),
+        diffusion_config=DiffusionConfig(model_options={"mode": mode}),
+        scheduler_config=SchedulerConfig.default_factory(max_num_batched_tokens=4096),
+        compilation_config=CompilationConfig(**compilation),
+    )
+    max_requests = config.compilation_config.max_decode_cudagraph_capture_requests
+    assert (max_requests == 64) == covered
+
+
 def _preprocess(prompt_token_ids, **params):
     """A request as the engine prepares it, whichever frontend sent it."""
     from vllm.config import ModelConfig, VllmConfig
