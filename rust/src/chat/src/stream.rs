@@ -76,9 +76,9 @@ impl ChatEventStream {
     }
 
     /// Return the prompt text rendered from the chat template, when requested
-    /// with [`ChatRequest::return_prompt_text`](crate::ChatRequest::return_prompt_text)
-    /// and the renderer produced text rather than token IDs. With multimodal
-    /// content, placeholders are not expanded yet.
+    /// with [`ChatRequest::return_prompt_text`](crate::ChatRequest::return_prompt_text).
+    /// It is decoded from the token IDs when the renderer produced those. With
+    /// multimodal content, placeholders are not expanded yet.
     pub fn prompt_text(&self) -> Option<&str> {
         self.prompt_text.as_deref()
     }
