@@ -260,17 +260,24 @@ class SageNCPVLConfig(PretrainedConfig):
                     "NCP-VL uses input-layer fusion and requires "
                     "projector_config.deepstack_visual_indexes to be empty"
                 )
-        if not 0 <= self.image_token_id < text.vocab_size or (
-            self.image_token_id
-            in (
-                getattr(text, "pad_token_id", None),
-                getattr(text, "eos_token_id", None),
-            )
+        reserved = (
+            getattr(text, "pad_token_id", None),
+            getattr(text, "eos_token_id", None),
+        )
+        for field_name in (
+            "image_token_id",
+            "video_token_id",
+            "vision_start_token_id",
+            "vision_end_token_id",
         ):
-            raise ValueError(
-                f"invalid image_token_id {self.image_token_id} for "
-                f"vocab_size {text.vocab_size}"
-            )
+            tok_id = getattr(self, field_name, None)
+            if tok_id is None:
+                continue
+            if not 0 <= tok_id < text.vocab_size or tok_id in reserved:
+                raise ValueError(
+                    f"invalid {field_name} {tok_id} for "
+                    f"vocab_size {text.vocab_size}"
+                )
 
     def get_text_config(self, decoder: bool = False) -> SageNCPConfig:
         del decoder

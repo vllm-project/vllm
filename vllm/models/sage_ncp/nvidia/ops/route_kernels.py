@@ -156,6 +156,8 @@ def norm_scale_add(
         )
     if out.stride(-1) != 1:
         raise ValueError("output hidden dimension must be contiguous")
+    if rows == 0:
+        return out
     _norm_scale_add_kernel[(rows * streams,)](
         out,
         x,
