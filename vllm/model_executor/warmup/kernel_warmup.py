@@ -28,6 +28,7 @@ from vllm.model_executor.warmup.flashinfer_autotune_cache import (
     flashinfer_autotune_skip_ops,
     get_flashinfer_mm_encoder_autotune_config,
     joins_flashinfer_autotune,
+    linear_kernels,
     resolve_flashinfer_autotune_v2_root,
     resolve_rank_flashinfer_autotune_file,
     use_flashinfer_autotune_v2,
@@ -649,6 +650,7 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
         get_tp_group,
         get_world_group,
     )
+    from vllm.model_executor.kernels.linear import FlashInferCutedslMxfp8LinearKernel
 
     world = get_world_group()
     pp_size = get_pp_group().world_size
@@ -709,6 +711,16 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
                 _run_flashinfer_autotune_mm_encoder(runner)
             replayssm_autotune_warmup(runner)
             _autotune_kimi_k3_kda_qkvg(runner.get_model())
+            if "mxfp8_gemm" not in (skip_ops or ()):
+                # Tune FlashInfer's low-latency MXFP8 GEMM for M <= 8 so the
+                # CuTe-DSL linear can use it in decode. The drafter is outside
+                # the target's module tree, so it is tuned separately.
+                for model in (runner.get_model(), runner.get_draft_model()):
+                    if model is None:
+                        continue
+                    for layer, kernel in linear_kernels(model):
+                        if isinstance(kernel, FlashInferCutedslMxfp8LinearKernel):
+                            kernel.autotune_small_m(layer)
     finally:
         set_autotune_process_group(None)
 
