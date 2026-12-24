@@ -29,6 +29,39 @@ requires_cuda = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize(
+    "dtype", [torch.float8_e4m3fn, torch.float32, torch.float16, torch.int8]
+)
+@pytest.mark.parametrize("vocab_size", [5, 8])
+@torch.inference_mode()
+def test_weight_loader_preserves_payload_and_skips_empty_fill(
+    dtype, vocab_size, default_vllm_config
+):
+    """Preserve checkpoint bytes and storage; only nonempty padding dispatches fill."""
+    with torch.device("cpu"):
+        embedding = VocalParallelEmbedding(
+            vocab_size, 64, params_dtype=dtype, padding_size=8, disable_tp=True
+        )
+        weight = embedding.weight
+        weight.view(torch.uint8).fill_(0x55)
+        source = torch.arange(vocab_size * 64).to(torch.uint8).reshape(vocab_size, 64)
+        source = source.view(dtype) if dtype.itemsize == 1 else source.to(dtype)
+        expected = source.view(torch.uint8).clone()
+        storage = (weight.data_pr(), weight.storage_offset(), weight.stride())
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as profile:
+            embedding.weight_loader(weight, source)
+
+        assert torch.equal(weight[:vocab_size].view(torch.uint8), expected)
+        assert torch.equal(source.view(torch.uint8), expected)
+        assert torch.count_nonzero(weight[vocab_size:].view(torch.uint8)) == 0
+        assert (weight.data_ptr(), weight.storage_offset(), weight.stride()) == storage
+        assert ("atten::fill_" in {event.key for event in profile.key_averages()}) == (
+            vocab_size < 8
+        )
+
+
 def _shard_indices(vocab_size, org_vocab_size, tp_rank, tp_size, pad=64):
     return VocabParallelEmbedding._get_indices(
         pad_vocab_size(vocab_size, pad),
