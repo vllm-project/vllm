@@ -36,9 +36,24 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     RoutedScaleMode,
 )
+from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
+    UnquantizedFusedMoEMethod,
+)
 from vllm.model_executor.layers.fused_moe.utils import (
     resolve_layer_fused_shared_expert,
 )
+from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
+from vllm.model_executor.layers.quantization.mxfp4 import (
+    GptOssMxfp4MoEMethod,
+    Mxfp4MoEMethod,
+)
+from vllm.model_executor.layers.quantization.online.fp8 import (
+    Fp8PerBlockOnlineMoEMethod,
+    Fp8PerTensorOnlineMoEMethod,
+)
+from vllm.model_executor.layers.quantization.online.mxfp4 import Mxfp4OnlineMoEMethod
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.model_executor.models.transformers.fuser import get_fuser
 from vllm.model_executor.models.transformers.fusers.glu import GLUFuser
@@ -118,7 +133,7 @@ def _transformers_moe_forward(
     forward_context: ForwardContext = get_forward_context()
     self = forward_context.no_compile_layers[layer_name]
     self._moe_state.topk_ids = topk_ids
-    # Kernels that pad hidden_size (e.g. Marlin MXFP4) return a strided view
+    # MoERunner trims padded hidden_size with a view, but the fake is contiguous
     return self._forward_super(hidden_states, topk_weights).contiguous()
 
 
@@ -199,9 +214,35 @@ def _fusable_shared_expert(
     return gate.weight.shape[0] == intermediate_size * num_shared_experts
 
 
+def _check_interleaved_quant_method(layer: RoutedExperts) -> None:
+    """Refuse weight conversions that can reorder interleaved rows again."""
+    method = layer.quant_method
+    if isinstance(method, (UnquantizedFusedMoEMethod, GptOssMxfp4MoEMethod)):
+        return
+    if getattr(method, "requantization_source", None) is None:
+        fp8 = (Fp8PerTensorOnlineMoEMethod, Fp8PerBlockOnlineMoEMethod)
+        if getattr(layer, "quantizes_on_load", False):  # VLLM_RELOAD_MODE=direct
+            fp8 += (Fp8MoEMethod,)
+        if isinstance(method, fp8) and method.fp8_backend != Fp8MoeBackend.MARLIN:
+            return
+        mxfp4 = (Mxfp4MoEMethod, Mxfp4OnlineMoEMethod)
+        if isinstance(method, mxfp4) and method.mxfp4_backend == Mxfp4MoeBackend.MARLIN:
+            return
+    raise NotImplementedError(
+        f"{type(method).__name__} does not support interleaved experts on this MoE "
+        "backend. Load the BF16 or MXFP4 checkpoint, or quantize the BF16 one online: "
+        "mxfp4 with --moe-backend marlin, fp8_per_tensor or fp8_per_block with others."
+    )
+
+
 class TransformersRoutedExperts(RoutedExperts):
     _is_mixtral_format: bool | None = None
     """Does the checkpoint use Mixtral style naming. `None` until weights are loaded."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.is_fused_checkpoint_interleaved:
+            _check_interleaved_quant_method(self)
 
     def get_expert_mapping(
         self,
@@ -362,11 +403,8 @@ class MoEMixin(MixtureOfExperts, Base):
             topk_group=topk_group,
         )
 
-        # MoE activation function
-        activation = "silu"
-        wrapped_arch = self.config.architectures[0].lower()
-        if "gptoss" in wrapped_arch:
-            activation = "swigluoai"
+        # Transformers configs parameterize the clamped SwiGLU with `swiglu_alpha`
+        swiglu_alpha = getattr(text_config, "swiglu_alpha", None)
 
         # Expert parallel load balancing kwargs
         enable_eplb = self.parallel_config.enable_eplb
@@ -401,12 +439,12 @@ class MoEMixin(MixtureOfExperts, Base):
                 # Packed implementations will have experts as 3D tensors of shapes like:
                 # gate_up_proj = (num_experts, 2 * intermediate_size, hidden_size)
                 # down_proj = (num_experts, intermediate_size, hidden_size)
-                # Interleaved experts (gpt-oss) also have 2D biases.
+                # Biases are 2D (`<proj>_bias`).
                 is_interleaved = not getattr(child_module, "is_concatenated", True)
                 params = [
                     p
                     for n, p in child_module.named_parameters()
-                    if not (is_interleaved and n.endswith("_bias"))
+                    if not n.endswith("_bias")
                 ]
                 is_3d = len(params) > 0 and all(p.ndim == 3 for p in params)
                 if child_name == experts_name and (is_modulelist or is_3d):
@@ -425,6 +463,19 @@ class MoEMixin(MixtureOfExperts, Base):
                     # Whether the expert weights are stored in transposed format.
                     # Comes from Transformers `use_experts_implementation` decorator.
                     is_transposed = getattr(experts, "is_transposed", False)
+                    activation_kwargs: dict[str, Any] = dict(activation="silu")
+                    if is_interleaved:
+                        # Interleaved configs carry `swiglu_alpha` since 5.19
+                        self.check_version("5.19.0", "interleaved experts")
+                    if swiglu_alpha is not None and is_interleaved:
+                        activation_kwargs = dict(activation="swigluoai")
+                    elif swiglu_alpha is not None:
+                        activation_kwargs = dict(
+                            activation="swigluoai_uninterleave",
+                            swiglu_alpha=swiglu_alpha,
+                            swiglu_limit=text_config.swiglu_limit,
+                            swiglu_beta=1.0,
+                        )
                     # If the config does not specify num_shared_experts, but
                     # the model has shared experts, we assume there is one.
                     if self.num_shared_experts == 0:
@@ -454,7 +505,7 @@ class MoEMixin(MixtureOfExperts, Base):
                         renormalize=layer_renormalize,
                         quant_config=self.quant_config,
                         prefix=qual_name,
-                        activation=activation,
+                        **activation_kwargs,
                         enable_eplb=enable_eplb,
                         num_redundant_experts=num_redundant_experts,
                         has_bias=has_bias,

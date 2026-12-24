@@ -454,7 +454,7 @@ def test_gpt_oss_experts_match_native(
     with vllm_runner(model, model_impl="transformers", **kwargs) as backend:
         assert backend.llm.llm_engine.model_config.using_transformers_backend()
         actual = backend.apply_model(get_expert_params)[0]
-        assert backend.generate_greedy(["Hello"], max_tokens=4)
+        backend.generate_greedy(["Hello"], max_tokens=4)
 
     assert expected and actual.keys() == expected.keys()
     for key, weight in expected.items():

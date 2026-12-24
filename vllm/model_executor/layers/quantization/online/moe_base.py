@@ -274,10 +274,15 @@ class OnlineMoEMethodBase(OnlineRequantizationMixin, FusedMoEMethodBase):
         hidden_size = layer.moe_config.hidden_dim_unpadded
         intermediate_size = layer.moe_config.intermediate_size_per_partition_unpadded
 
-        w13_shard = w13_weight.shape[1] // self.moe.w13_num_shards
-        if w13_shard > intermediate_size:
-            for shard in range(self.moe.w13_num_shards):
-                start = shard * w13_shard + intermediate_size
+        num_shards, shard_size = self.moe.w13_num_shards, intermediate_size
+        if layer.is_fused_checkpoint_interleaved:
+            # interleaved gate and up rows share one padding at the end
+            num_shards, shard_size = 1, num_shards * intermediate_size
+
+        w13_shard = w13_weight.shape[1] // num_shards
+        if w13_shard > shard_size:
+            for shard in range(num_shards):
+                start = shard * w13_shard + shard_size
                 w13_weight[:, start : (shard + 1) * w13_shard, :] = 0
         if w13_weight.shape[2] > hidden_size:
             w13_weight[:, :, hidden_size:] = 0
@@ -288,10 +293,10 @@ class OnlineMoEMethodBase(OnlineRequantizationMixin, FusedMoEMethodBase):
             w2_weight[:, :, intermediate_size:] = 0
 
         if getattr(layer, "w13_bias", None) is not None:
-            w13_bias_shard = layer.w13_bias.shape[1] // self.moe.w13_num_shards
-            if w13_bias_shard > intermediate_size:
-                for shard in range(self.moe.w13_num_shards):
-                    start = shard * w13_bias_shard + intermediate_size
+            w13_bias_shard = layer.w13_bias.shape[1] // num_shards
+            if w13_bias_shard > shard_size:
+                for shard in range(num_shards):
+                    start = shard * w13_bias_shard + shard_size
                     layer.w13_bias[:, start : (shard + 1) * w13_bias_shard] = 0
 
         if (

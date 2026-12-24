@@ -9,11 +9,16 @@ have the original unpadded size. These tests verify that weight loading
 correctly handles this mismatch.
 """
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers import AutoConfig, AutoModel
 
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
     UnquantizedMoeBackend,
 )
@@ -21,6 +26,19 @@ from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_wna16 import (  # noqa: E501
+    CompressedTensorsWNA16MoEMethod,
+)
+from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
+from vllm.model_executor.layers.quantization.mxfp4 import GptOssMxfp4MoEMethod
+from vllm.model_executor.layers.quantization.online.fp8 import (
+    Fp8PerBlockOnlineMoEMethod,
+)
+from vllm.model_executor.layers.quantization.online.moe_base import (
+    OnlineMoEMethodBase,
+)
+from vllm.model_executor.layers.quantization.online.mxfp4 import Mxfp4OnlineMoEMethod
+from vllm.model_executor.models.transformers.moe import TransformersRoutedExperts
 
 from .utils import make_dummy_moe_config
 
@@ -285,6 +303,7 @@ class TestWeightLoadingWithPaddedHiddenSize:
 
         experts = object.__new__(RoutedExperts)
         torch.nn.Module.__init__(experts)
+        experts.quant_method = None
         experts.moe_config = make_dummy_moe_config()
         experts.moe_config.moe_parallel_config.tp_size = 2
 
@@ -528,22 +547,13 @@ class TestLoadWeightsExpertBias:
         with pytest.raises(AttributeError, match="w2_new_scale"):
             list(RoutedExperts.load_weights(experts, weights))
 
-    @pytest.mark.parametrize(
-        "expert_name,param_name",
-        [
-            # Pre-fused checkpoints name biases `<proj>_bias` (gpt-oss) or
-            # `<proj>.bias` (quark), neither of which rewrites to a real param.
-            # Skipping them would silently drop a bias the layer does have, so
-            # they must raise; models rename them via WeightsMapper instead.
-            ("down_proj_bias", "w2_weight_bias"),
-            ("gate_up_proj_bias", "w13_weight_bias"),
-            ("down_proj.bias", "w2_weight.bias"),
-        ],
-    )
-    def test_fused_bias_names_are_not_skipped(self, expert_name, param_name):
+    def test_fused_bias_names_are_not_skipped(self):
+        # Pre-fused quark checkpoints name biases `<proj>.bias`, which doesn't
+        # rewrite to a real param. Skipping them would silently drop a bias the
+        # layer does have; models rename them via WeightsMapper instead.
         experts = self._make_experts(has_bias=True)
-        weights = [(expert_name, torch.zeros(self.NUM_EXPERTS, 1))]
-        with pytest.raises(AttributeError, match=param_name.replace(".", r"\.")):
+        weights = [("down_proj.bias", torch.zeros(self.NUM_EXPERTS, 1))]
+        with pytest.raises(AttributeError, match=r"w2_weight\.bias"):
             list(RoutedExperts.load_weights(experts, weights))
 
 
@@ -575,6 +585,7 @@ class TestLoadWeightsExpertMapping:
     ):
         experts = torch.nn.Module()
         experts.layer_name = layer_name
+        experts.quant_method = None
         experts.shared_expert_online_loader = None
         experts.moe_config = SimpleNamespace(
             is_act_and_mul=is_gated,
@@ -583,6 +594,7 @@ class TestLoadWeightsExpertMapping:
         )
         experts.get_expert_mapping = lambda **_: mapping
         experts.is_fused_checkpoint_transposed = transposed
+        experts.is_fused_checkpoint_interleaved = False
         experts._orient_fused_weight = RoutedExperts._orient_fused_weight
         calls = []
 
@@ -825,3 +837,233 @@ class TestPerTensorScaleCoercion:
         # numel > 1 must fail loudly instead of silently picking an element.
         with pytest.raises(RuntimeError):
             RoutedExperts._to_scalar(torch.tensor([0.1, 0.2]))
+
+
+def _load_tp_rank(weights, shapes, tp_rank, tp_size, *, dtype=torch.float32, **attrs):
+    """Load stacked Transformers `weights` into one rank's `shapes`."""
+    experts = object.__new__(RoutedExperts)
+    torch.nn.Module.__init__(experts)
+    for name, value in attrs.items():
+        setattr(experts, name, value)
+    parallel_config = experts.moe_config.moe_parallel_config
+    parallel_config.tp_size, parallel_config.tp_rank = tp_size, tp_rank
+    experts.layer_name = "experts"
+    experts.quant_config = None
+    experts.shared_expert_online_loader = None
+    experts._loaded_expert_biases = set()
+    experts.ckpt_gate_proj_name = "gate_proj"
+    experts.ckpt_down_proj_name = "down_proj"
+    experts.ckpt_up_proj_name = "up_proj"
+    experts.is_fused_checkpoint_transposed = True
+    experts.expert_map_manager = SimpleNamespace(
+        map_global_to_local=lambda e: e, num_fused_shared_experts=0
+    )
+    for name, shape in shapes.items():
+        param = torch.nn.Parameter(torch.zeros(shape, dtype=dtype), requires_grad=False)
+        param.weight_loader, param.quant_method = experts.weight_loader, "block"
+        experts.register_parameter(name, param)
+    list(experts.load_weights(weights))
+    return experts
+
+
+@pytest.mark.parametrize("tp_size", [1, 3])
+@pytest.mark.parametrize("model_type", ["gpt_oss", "openai_privacy_filter"])
+def test_transformers_experts_match_their_forward(model_type, tp_size):
+    """Interleaved and concatenated Transformers experts load with their biases."""
+    num_experts, hidden, intermediate = 4, 8, 12
+    config = AutoConfig.for_model(
+        model_type,
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        num_local_experts=num_experts,
+        num_hidden_layers=1,
+    )
+    model = AutoModel.from_config(config, dtype=torch.float32)
+    hf_experts = next(m for m in model.modules() if hasattr(m, "is_concatenated"))
+    for param in hf_experts.parameters():
+        torch.nn.init.normal_(param)
+
+    x = torch.randn(num_experts, hidden)
+    out = torch.zeros_like(x)
+    width = intermediate // tp_size + 2  # padded
+    for tp_rank in range(tp_size):
+        experts = _load_tp_rank(
+            hf_experts.named_parameters(),
+            {
+                "w13_weight": (num_experts, 2 * width, hidden),
+                "w13_bias": (num_experts, 2 * width),
+                "w2_weight": (num_experts, hidden, width),
+                "w2_bias": (num_experts, hidden),
+            },
+            tp_rank,
+            tp_size,
+            quant_method=None,
+            is_fused_checkpoint_interleaved=not hf_experts.is_concatenated,
+            moe_config=make_dummy_moe_config(
+                num_experts=num_experts,
+                intermediate_size=intermediate,
+                activation=MoEActivation.SWIGLUOAI_UNINTERLEAVE
+                if hf_experts.is_concatenated
+                else MoEActivation.SWIGLUOAI,
+            ),
+        )
+        for i in range(num_experts):  # token i goes to expert i
+            gate_up = experts.w13_weight[i] @ x[i] + experts.w13_bias[i]
+            hidden_states = hf_experts._apply_gate(gate_up)
+            out[i] += experts.w2_weight[i] @ hidden_states + experts.w2_bias[i]
+
+    ids = torch.arange(num_experts).unsqueeze(-1)
+    expected = hf_experts(x, ids, torch.ones(num_experts, 1))
+    torch.testing.assert_close(out, expected, rtol=0, atol=1e-3)
+
+
+@pytest.mark.parametrize(
+    "name,checkpoint_shape,param_name,rank_shape,dim",
+    [
+        ("gate_up_proj_blocks", (192, 1, 16), "w13_weight", (128, 16), 1),
+        ("gate_up_proj_scales", (192, 1), "w13_weight_scale", (128, 1), 1),
+        ("down_proj_blocks", (32, 3, 16), "w2_weight", (32, 32), 2),
+        ("down_proj_scales", (32, 3), "w2_weight_scale", (32, 2), 2),
+    ],
+)
+def test_transformers_mxfp4_experts_split_in_whole_blocks(
+    name, checkpoint_shape, param_name, rank_shape, dim
+):
+    """TP=2 splits 3 blocks as 2 + 1 and pads the last rank."""
+    weight = torch.randint(1, 256, (2, *checkpoint_shape), dtype=torch.uint8)
+    ranks = [
+        _load_tp_rank(
+            [(name, weight)],
+            {param_name: (2, *rank_shape)},
+            tp_rank,
+            2,
+            dtype=torch.uint8,
+            quant_method=SimpleNamespace(weight_dtype="gpt_oss_mxfp4"),
+            is_fused_checkpoint_interleaved=True,
+            moe_config=make_dummy_moe_config(
+                num_experts=2, intermediate_size=96, activation=MoEActivation.SWIGLUOAI
+            ),
+        )
+        for tp_rank in range(2)
+    ]
+    loaded = torch.cat([getattr(experts, param_name) for experts in ranks], dim)
+    expected = weight.reshape(2, checkpoint_shape[0], -1)
+    size = expected.shape[dim]
+    assert torch.equal(loaded.narrow(dim, 0, size), expected)
+    assert not loaded.narrow(dim, size, loaded.shape[dim] - size).any()
+
+
+def test_online_quantization_only_zeros_the_padding():
+    """Interleaved experts keep the padding of both w13 halves at the end."""
+    hidden, intermediate, width = 8, 12, 16
+    moe_config = make_dummy_moe_config(
+        num_experts=2,
+        hidden_dim=hidden,
+        intermediate_size=intermediate,
+        activation=MoEActivation.SWIGLUOAI,
+    )
+    moe_config.hidden_dim_unpadded = hidden
+    moe_config.intermediate_size_per_partition_unpadded = intermediate
+    experts = _load_tp_rank(
+        [
+            ("gate_up_proj", torch.rand(2, hidden, 2 * intermediate)),
+            ("gate_up_proj_bias", torch.rand(2, 2 * intermediate)),
+        ],
+        {"w13_weight": (2, 2 * width, hidden), "w13_bias": (2, 2 * width)},
+        tp_rank=0,
+        tp_size=1,
+        quant_method=None,
+        is_fused_checkpoint_interleaved=True,
+        moe_config=moe_config,
+    )
+    loaded = {name: p.clone() for name, p in experts.named_parameters()}
+    for param in experts.parameters():
+        param[param == 0] = torch.nan  # fresh allocations hold garbage
+
+    OnlineMoEMethodBase._zero_padding(
+        SimpleNamespace(moe=moe_config), experts, w2_weight=torch.empty(2, hidden, 0)
+    )
+    for name, param in experts.named_parameters():
+        assert torch.equal(param, loaded[name]), name
+
+
+@pytest.mark.parametrize("is_interleaved", [False, True])
+def test_only_interleaved_checkpoints_change_the_w13_rows(is_interleaved):
+    """Native gpt-oss loads separate experts as [gate | up] halves."""
+    gate, up = torch.full((2, 4), 1.0), torch.full((2, 4), 2.0)
+    experts = _load_tp_rank(
+        [("0.gate_proj.weight", gate), ("0.up_proj.weight", up)],
+        {"w13_weight": (1, 4, 4)},
+        tp_rank=0,
+        tp_size=1,
+        quant_method=None,
+        is_fused_checkpoint_interleaved=is_interleaved,
+        moe_config=make_dummy_moe_config(
+            num_experts=1, intermediate_size=2, activation=MoEActivation.SWIGLUOAI
+        ),
+    )
+    rows = [1, 2, 1, 2] if is_interleaved else [1, 1, 2, 2]
+    assert experts.w13_weight[0, :, 0].tolist() == rows
+    # fused rows load as one shard, else direct FP8 updates get two sets of scales
+    shard_ids = {shard_id for *_, shard_id in experts.get_expert_mapping()}
+    fused_shard_ids = {
+        shard_id for *_, shard_id in experts.get_expert_mapping(include_fused=True)
+    }
+    assert fused_shard_ids - shard_ids == ({"w13"} if is_interleaved else set())
+
+
+def test_online_mxfp4_transposes_bf16_experts():
+    """With VLLM_RELOAD_MODE=direct, the MXFP4 method loads BF16 tensors."""
+    weight = torch.rand(2, 4, 64)
+    experts = _load_tp_rank(
+        [("gate_up_proj", weight)],
+        {"w13_weight": (2, 64, 4)},
+        tp_rank=0,
+        tp_size=1,
+        quant_method=SimpleNamespace(weight_dtype="mxfp4"),
+        is_fused_checkpoint_interleaved=False,
+        moe_config=make_dummy_moe_config(num_experts=2, intermediate_size=32),
+    )
+    assert torch.equal(experts.w13_weight, weight.mT)
+
+
+@pytest.mark.parametrize(
+    "method_cls,attrs,on_load,supported",
+    [
+        (UnquantizedFusedMoEMethod, {}, False, True),
+        (GptOssMxfp4MoEMethod, {}, False, True),
+        (
+            Fp8PerBlockOnlineMoEMethod,
+            {"fp8_backend": Fp8MoeBackend.TRITON},
+            False,
+            True,
+        ),
+        (
+            Fp8PerBlockOnlineMoEMethod,
+            {"fp8_backend": Fp8MoeBackend.MARLIN},
+            False,
+            False,
+        ),
+        (Fp8MoEMethod, {"fp8_backend": Fp8MoeBackend.TRITON}, True, True),
+        (Fp8MoEMethod, {"fp8_backend": Fp8MoeBackend.TRITON}, False, False),
+        (Mxfp4OnlineMoEMethod, {"mxfp4_backend": Mxfp4MoeBackend.MARLIN}, False, True),
+        (Mxfp4OnlineMoEMethod, {"mxfp4_backend": Mxfp4MoeBackend.TRITON}, False, False),
+        (CompressedTensorsWNA16MoEMethod, {}, False, False),
+    ],
+)
+def test_interleaved_experts_refuse_conversions_that_reorder_rows(
+    monkeypatch, method_cls, attrs, on_load, supported
+):
+    method = object.__new__(method_cls)
+    for name, value in attrs.items():
+        setattr(method, name, value)
+
+    def init(self):
+        torch.nn.Module.__init__(self)
+        self.is_fused_checkpoint_interleaved = True
+        self.quant_method = method
+        self.quantizes_on_load = on_load
+
+    monkeypatch.setattr(RoutedExperts, "__init__", init)
+    with nullcontext() if supported else pytest.raises(NotImplementedError):
+        TransformersRoutedExperts()

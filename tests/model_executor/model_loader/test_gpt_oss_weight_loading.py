@@ -5,14 +5,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.models.gpt_oss import (
     GptOssForCausalLM,
     GptOssModel,
+    GptOssRoutedExperts,
 )
 
 
-class _TestExperts(RoutedExperts):
+class _TestExperts(GptOssRoutedExperts):
     def __init__(
         self,
         param_name: str,
@@ -72,7 +72,7 @@ def test_streamed_expert_resolves_fused_parameter() -> None:
     assert GptOssModel._get_streamed_expert_info(mapped_name, params_dict) == (
         7,
         fused_name,
-        "interleaved_w13",
+        "gpt_oss_w13",
     )
     assert GptOssModel._try_load_streamed_expert(
         mapped_name, loaded_weight, params_dict, loaded_params
@@ -85,7 +85,7 @@ def test_streamed_expert_resolves_fused_parameter() -> None:
 def test_streamed_expert_skips_non_local_expert() -> None:
     experts = _TestExperts("w2_bias", (2, 3))
 
-    assert not _load(experts, "w2_bias", torch.ones(3), "interleaved_w2", expert_id=6)
+    assert not _load(experts, "w2_bias", torch.ones(3), "gpt_oss_w2", expert_id=6)
     assert torch.count_nonzero(experts.w2_bias) == 0
 
 
@@ -94,12 +94,12 @@ def test_streamed_unquantized_expert_tp_slice(param_name: str) -> None:
     if param_name == "w13_weight":
         experts = _TestExperts(param_name, (2, 4, 3), tp_rank=1)
         loaded_weight = torch.arange(24, dtype=torch.float32).reshape(3, 8)
-        shard_id = "interleaved_w13"
+        shard_id = "gpt_oss_w13"
         expected = loaded_weight[:, 4:].t()
     else:
         experts = _TestExperts(param_name, (2, 3, 2), tp_rank=1)
         loaded_weight = torch.arange(12, dtype=torch.float32).reshape(4, 3)
-        shard_id = "interleaved_w2"
+        shard_id = "gpt_oss_w2"
         expected = loaded_weight[2:].t()
 
     assert _load(experts, param_name, loaded_weight, shard_id)
@@ -111,7 +111,7 @@ def test_streamed_down_bias_owned_by_tp_rank_zero(tp_rank: int) -> None:
     experts = _TestExperts("w2_bias", (2, 3), tp_rank=tp_rank)
     loaded_weight = torch.arange(1, 4, dtype=torch.float32)
 
-    assert _load(experts, "w2_bias", loaded_weight, "interleaved_w2")
+    assert _load(experts, "w2_bias", loaded_weight, "gpt_oss_w2")
     expected = loaded_weight if tp_rank == 0 else torch.zeros_like(loaded_weight)
     assert torch.equal(experts.w2_bias[0], expected)
 
@@ -120,7 +120,7 @@ def test_streamed_gate_up_bias_tp_slice() -> None:
     experts = _TestExperts("w13_bias", (2, 4), tp_rank=1)
     loaded_weight = torch.arange(8, dtype=torch.float32)
 
-    assert _load(experts, "w13_bias", loaded_weight, "interleaved_w13")
+    assert _load(experts, "w13_bias", loaded_weight, "gpt_oss_w13")
     assert torch.equal(experts.w13_bias[0], loaded_weight[4:])
 
 
@@ -134,7 +134,7 @@ def test_streamed_nvfp4_expert_layout() -> None:
     )
     loaded_weight = torch.arange(16, dtype=torch.uint8).reshape(8, 2)
 
-    assert _load(experts, "w13_weight", loaded_weight, "interleaved_w13")
+    assert _load(experts, "w13_weight", loaded_weight, "gpt_oss_w13")
     assert torch.equal(experts.w13_weight[0], loaded_weight[4:])
 
 
@@ -170,7 +170,7 @@ def test_streamed_mxfp4_expert_splits_like_the_checkpoint_loader(shard: str) -> 
         expected = loaded_weight.reshape(4, 48)[:, 32:]  # block 2
         written, padding = experts.w2_weight[0, :, :16], experts.w2_weight[:, :, 16:]
 
-    assert _load(experts, f"{shard}_weight", loaded_weight, f"interleaved_{shard}")
+    assert _load(experts, f"{shard}_weight", loaded_weight, f"gpt_oss_{shard}")
     assert torch.equal(written, expected)
     assert torch.count_nonzero(padding) == 0
 
@@ -188,61 +188,5 @@ def test_streamed_channelwise_w2_scale_is_not_split(tp_rank: int) -> None:
     )
     loaded_weight = torch.arange(1.0, 5.0).reshape(4, 1)
 
-    assert _load(experts, "w2_weight_scale", loaded_weight, "interleaved_w2")
+    assert _load(experts, "w2_weight_scale", loaded_weight, "gpt_oss_w2")
     assert torch.equal(experts.w2_weight_scale[0], loaded_weight)
-
-
-@pytest.mark.parametrize("tp_rank", [0, 1])
-@pytest.mark.parametrize(
-    "name,ckpt_shape,param_name,param_shape,dim,rows",
-    [
-        ("gate_up_proj_blocks", (192, 1, 16), "w13_weight", (128, 16), 0, 2),
-        ("gate_up_proj_scales", (192, 1), "w13_weight_scale", (128, 1), 0, 2),
-        ("gate_up_proj_bias", (192,), "w13_bias", (128,), 0, 2),
-        ("down_proj_blocks", (4, 3, 16), "w2_weight", (4, 32), 1, 0.5),
-        ("down_proj_scales", (4, 3), "w2_weight_scale", (4, 2), 1, 1 / 32),
-        ("gate_up_proj", (4, 192), "w13_weight", (128, 4), 0, 2),
-        ("down_proj", (96, 4), "w2_weight", (4, 64), 1, 1),
-    ],
-)
-def test_stacked_interleaved_experts_tp_slice(
-    name, ckpt_shape, param_name, param_shape, dim, rows, tp_rank
-) -> None:
-    """Stacked HF tensors keep gate/up pairs together on each rank, with padding
-    last. `rows` is the extent of `dim` per unit of intermediate size."""
-    unquantized = name.endswith("_proj")
-    experts = _TestExperts(
-        param_name,
-        (2, *param_shape),
-        tp_rank=tp_rank,
-        intermediate_size=96,
-        weight_dtype="" if unquantized else "gpt_oss_mxfp4",
-    )
-    experts.layer_name = "model.layers.0.mlp.experts"
-    experts.shared_expert_online_loader = None
-    experts.moe_config.num_experts = experts.moe_config.num_logical_experts = 8
-    mapping = RoutedExperts.build_expert_params_mapping(
-        "gate_proj",
-        "down_proj",
-        "up_proj",
-        num_experts=8,
-        routed_experts_prefix="",
-        include_fused=True,
-        is_interleaved=True,
-    )
-    experts.get_expert_mapping = lambda **_: mapping
-    weight = torch.rand(8, *ckpt_shape)
-
-    assert list(experts.load_weights([(name, weight)])) == [param_name] * 2
-    # bf16 splits evenly; MXFP4 splits 3 blocks as 2 + 1
-    split = 48 if unquantized else 64
-    start, end = (0, split) if tp_rank == 0 else (split, 96)
-    start, end = int(start * rows), int(end * rows)
-    expected = weight[3].t() if unquantized else weight[3].reshape(ckpt_shape[0], -1)
-    if len(param_shape) == 1:
-        expected = expected.flatten()
-    param = getattr(experts, param_name)[0]
-    written = param.narrow(dim, 0, end - start)
-    assert torch.equal(written, expected.narrow(dim, start, end - start))
-    padding = param.narrow(dim, end - start, param.shape[dim] - (end - start))
-    assert torch.count_nonzero(padding) == 0

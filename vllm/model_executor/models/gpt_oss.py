@@ -26,6 +26,7 @@ from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
@@ -71,15 +72,18 @@ from .utils import (
 )
 
 _GPT_OSS_STREAMED_EXPERT_SUFFIX_TO_SHARD = {
-    "w13_weight": "interleaved_w13",
-    "w2_weight": "interleaved_w2",
-    "w13_bias": "interleaved_w13",
-    "w2_bias": "interleaved_w2",
-    "w13_weight_scale": "interleaved_w13",
-    "w2_weight_scale": "interleaved_w2",
-    "w13_weight_packed": "interleaved_w13",
-    "w2_weight_packed": "interleaved_w2",
+    "w13_weight": "gpt_oss_w13",
+    "w2_weight": "gpt_oss_w2",
+    "w13_bias": "gpt_oss_w13",
+    "w2_bias": "gpt_oss_w2",
+    "w13_weight_scale": "gpt_oss_w13",
+    "w2_weight_scale": "gpt_oss_w2",
+    "w13_weight_packed": "gpt_oss_w13",
+    "w2_weight_packed": "gpt_oss_w2",
 }
+
+
+_MXFP4_WEIGHT_DTYPES = ("gpt_oss_mxfp4", "mxfp4")
 
 
 def _get_weight_loader(param: torch.Tensor) -> Callable[..., object]:
@@ -197,6 +201,146 @@ class OAIAttention(nn.Module):
         return output
 
 
+class GptOssRoutedExperts(RoutedExperts):
+    """Load one GPT-OSS expert at a time without assembling the global stack."""
+
+    def _narrow_for_rank(self, loaded_weight: torch.Tensor, dim: int) -> torch.Tensor:
+        """This rank's slice of dim `dim`, as the full-checkpoint loader splits it."""
+        length = loaded_weight.shape[dim]
+        if length == 1:  # not partitioned (e.g. a channelwise w2 scale)
+            return loaded_weight
+        moe = self.moe_config
+        tp_size = moe.moe_parallel_config.tp_size
+        tp_rank = moe.moe_parallel_config.tp_rank
+        # biases of MXFP4 experts are split in whole blocks too
+        mx = getattr(self.quant_method, "weight_dtype", "") in _MXFP4_WEIGHT_DTYPES
+        blocks = moe.intermediate_size // (OCP_MX_BLOCK_SIZE if mx else 1)
+        per_rank = cdiv(blocks, tp_size)
+        start = min(tp_rank * per_rank, blocks) * length // blocks
+        end = min((tp_rank + 1) * per_rank, blocks) * length // blocks
+        return loaded_weight.narrow(dim, start, end - start)
+
+    @staticmethod
+    def _copy_to_expert(expert_data: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+        if expert_data.numel() == loaded_weight.numel() == 1:
+            expert_data.copy_(loaded_weight.reshape(()))
+            return
+        while loaded_weight.ndim > expert_data.ndim and loaded_weight.shape[-1] == 1:
+            loaded_weight = loaded_weight.squeeze(-1)
+        slices = tuple(slice(0, size) for size in loaded_weight.shape)
+        expert_data[slices].copy_(loaded_weight)
+
+    def _load_expert_bias(
+        self,
+        expert_data: torch.Tensor,
+        loaded_weight: torch.Tensor,
+        shard_id: str,
+    ) -> None:
+        tp_rank = self.moe_config.moe_parallel_config.tp_rank
+        if shard_id == "gpt_oss_w13":
+            loaded_weight = self._narrow_for_rank(loaded_weight, 0)
+        elif tp_rank != 0:
+            loaded_weight = torch.zeros_like(loaded_weight)
+        self._copy_to_expert(expert_data, loaded_weight)
+
+    def _load_unquantized_expert(
+        self,
+        expert_data: torch.Tensor,
+        loaded_weight: torch.Tensor,
+        shard_id: str,
+    ) -> None:
+        if shard_id == "gpt_oss_w13":
+            loaded_weight = self._narrow_for_rank(loaded_weight, 1)
+        else:
+            loaded_weight = self._narrow_for_rank(loaded_weight, 0)
+        loaded_weight = loaded_weight.t().contiguous()
+        self._copy_to_expert(expert_data, loaded_weight)
+
+    def _load_packed_expert(
+        self,
+        expert_data: torch.Tensor,
+        loaded_weight: torch.Tensor,
+        weight_name: str,
+        shard_id: str,
+    ) -> None:
+        if weight_name.endswith(("_weight", "_weight_packed")):
+            loaded_weight = loaded_weight.reshape(loaded_weight.shape[0], -1)
+        dim = 0 if shard_id == "gpt_oss_w13" else -1
+        loaded_weight = self._narrow_for_rank(loaded_weight, dim)
+        self._copy_to_expert(expert_data, loaded_weight)
+
+    @typing.overload
+    def weight_loader(
+        self,
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        weight_name: str,
+        shard_id: str,
+        expert_id: int,
+        return_success: typing.Literal[False],
+    ) -> None: ...
+
+    @typing.overload
+    def weight_loader(
+        self,
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        weight_name: str,
+        shard_id: str,
+        expert_id: int,
+        return_success: typing.Literal[True],
+    ) -> bool: ...
+
+    def weight_loader(
+        self,
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        weight_name: str,
+        shard_id: str,
+        expert_id: int,
+        return_success: bool = False,
+    ) -> bool | None:
+        if shard_id not in ("gpt_oss_w13", "gpt_oss_w2"):
+            if return_success:
+                return super().weight_loader(
+                    param,
+                    loaded_weight,
+                    weight_name,
+                    shard_id,
+                    expert_id,
+                    True,
+                )
+            super().weight_loader(
+                param,
+                loaded_weight,
+                weight_name,
+                shard_id,
+                expert_id,
+                False,
+            )
+            return None
+
+        expert_id = self._map_global_expert_id_to_local_expert_id(expert_id)
+        if expert_id == -1:
+            return False if return_success else None
+
+        expert_data = param.data[expert_id]
+        weight_dtype = getattr(self.quant_method, "weight_dtype", "")
+        quant_method_name = self.quant_method.__class__.__name__
+
+        if weight_name.endswith("_bias"):
+            self._load_expert_bias(expert_data, loaded_weight, shard_id)
+        elif weight_dtype in _MXFP4_WEIGHT_DTYPES or quant_method_name in (
+            "CompressedTensorsW4A4Nvfp4MoEMethod",
+            "Nvfp4OnlineMoEMethod",
+            "CompressedTensorsWNA16MoEMethod",
+        ):
+            self._load_packed_expert(expert_data, loaded_weight, weight_name, shard_id)
+        else:
+            self._load_unquantized_expert(expert_data, loaded_weight, shard_id)
+        return True if return_success else None
+
+
 class MLPBlock(torch.nn.Module):
     def __init__(
         self,
@@ -240,6 +384,7 @@ class MLPBlock(torch.nn.Module):
             has_bias=True,
             activation="swigluoai",
             is_sequence_parallel=self.is_sequence_parallel,
+            routed_experts_cls=GptOssRoutedExperts,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

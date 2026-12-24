@@ -1898,6 +1898,8 @@ def test_online_requantized_moe_reload(
             is_act_and_mul=True,
             moe_parallel_config=SimpleNamespace(tp_size=1),
         )
+        layer.is_fused_checkpoint_interleaved = False
+        layer._tp_shard = RoutedExperts._tp_shard.__get__(layer)
         layer._get_hidden_dim = RoutedExperts._get_hidden_dim
         layer._narrow_expert_data_for_padding = (
             RoutedExperts._narrow_expert_data_for_padding
