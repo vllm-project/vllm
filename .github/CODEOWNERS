@@ -158,10 +158,12 @@
 /vllm/v1/worker/gpu/spec_decode @WoosukKwon @njhill @yewentao256 @TheEpicDolphin
 
 # CI & building
-/.buildkite @Harry-Chen @khluu
+/.buildkite @khluu
+/.buildkite/scripts/generate-nightly-index.py @Harry-Chen @khluu
+/.buildkite/scripts/generate-and-upload-nightly-index.sh @Harry-Chen @khluu
 /docker/Dockerfile @Harry-Chen @khluu
 /pyproject.toml @khluu
-/setup.py @khluu
+/setup.py @khluu @Harry-Chen
 
 # Test ownership
 /.buildkite/lm-eval-harness @mgoin

@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 import time
 from collections import OrderedDict
+from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
@@ -363,12 +364,31 @@ class ECMooncakeScheduler:
         )
 
     @staticmethod
-    def _request_transfer_id(request: Any, index: int) -> str | None:
+    def _media_indices(request: Any) -> Iterator[tuple[int, int]]:
+        # ec_items lists only media. Prefix-based IDs use the full feature index.
+        media_index = 0
+        for index, feature in enumerate(request.mm_features):
+            if feature.modality != "prompt_embeds":
+                yield index, media_index
+                media_index += 1
+
+    @staticmethod
+    def _request_transfer_id(
+        request: Any, index: int, media_index: int | None = None
+    ) -> str | None:
         params = getattr(request, "ec_transfer_params", None) or {}
         items = params.get("ec_items") or []
         mm_hash = request.mm_features[index].identifier
-        if index < len(items):
-            item = items[index]
+        if media_index is None:
+            # Single-feature allocation/free callbacks only know the full index.
+            media_index = index
+            if items and len(items) != len(request.mm_features):
+                media_index = sum(
+                    request.mm_features[i].modality != "prompt_embeds"
+                    for i in range(index)
+                )
+        if media_index < len(items):
+            item = items[media_index]
             if item.get("mm_hash") in (None, mm_hash) and item.get("transfer_id"):
                 return str(item["transfer_id"])
         for item in items:
@@ -383,10 +403,11 @@ class ECMooncakeScheduler:
     def on_new_request(self, request: Any) -> None:
         if self._is_producer:
             return
-        for index, feature in enumerate(request.mm_features):
+        for index, media_index in self._media_indices(request):
+            feature = request.mm_features[index]
             users = self._request_users.setdefault(feature.identifier, {})
             users[request.request_id] = request
-            transfer_id = self._request_transfer_id(request, index)
+            transfer_id = self._request_transfer_id(request, index, media_index)
             if transfer_id is not None:
                 position = feature.mm_position
                 self._push_users.setdefault((transfer_id, feature.identifier), {})[
@@ -403,12 +424,13 @@ class ECMooncakeScheduler:
 
     def ensure_cache_available(self, request: Any, num_computed_tokens: int) -> bool:
         if self._is_producer:
-            for index, feature in enumerate(request.mm_features):
+            for index, media_index in self._media_indices(request):
+                feature = request.mm_features[index]
                 if (
                     feature.mm_position.offset + feature.mm_position.length
                     > num_computed_tokens
                 ):
-                    self._prepare_push_spec(request, index)
+                    self._prepare_push_spec(request, index, media_index)
         if not self._is_consumer:
             return True
 
@@ -422,7 +444,8 @@ class ECMooncakeScheduler:
         track_streaming_inputs = not self._is_producer and getattr(
             request, "resumable", False
         )
-        for index, feature in enumerate(request.mm_features):
+        for index, media_index in self._media_indices(request):
+            feature = request.mm_features[index]
             mm_hash = feature.identifier
             if track_streaming_inputs:
                 users = self._request_users.setdefault(mm_hash, {})
@@ -434,7 +457,7 @@ class ECMooncakeScheduler:
                 continue
             self._needed_by.setdefault(mm_hash, set()).add(request.request_id)
             self._needs.setdefault(request.request_id, set()).add(mm_hash)
-            transfer_id = self._request_transfer_id(request, index)
+            transfer_id = self._request_transfer_id(request, index, media_index)
             if transfer_id is not None:
                 self._transfers.touch_available(
                     transfer_id, now + _RESERVATION_TTL_SECONDS
@@ -478,11 +501,13 @@ class ECMooncakeScheduler:
                 self._scheduler_pending_work = True
         return all_ready
 
-    def _prepare_push_spec(self, request: Any, index: int) -> None:
+    def _prepare_push_spec(
+        self, request: Any, index: int, media_index: int | None = None
+    ) -> None:
         params = getattr(request, "ec_transfer_params", None) or {}
         consumer_zmq = params.get("consumer_zmq")
         mm_hash = request.mm_features[index].identifier
-        transfer_id = self._request_transfer_id(request, index)
+        transfer_id = self._request_transfer_id(request, index, media_index)
         if transfer_id is None:
             # Still push: after the proxy has rewritten the item to embeds the
             # consumer has no media left to fall back on, so a nameless push
@@ -517,7 +542,7 @@ class ECMooncakeScheduler:
 
     def update_state_after_alloc(self, request: Any, index: int) -> None:
         self._local_cache.add(request.mm_features[index].identifier)
-        if self._is_producer:
+        if self._is_producer and request.mm_features[index].modality != "prompt_embeds":
             self._prepare_push_spec(request, index)
             if (
                 self._cross_encoder_cache
@@ -563,11 +588,14 @@ class ECMooncakeScheduler:
     def update_state_after_free(self, request: Any, index: int) -> None:
         if not self._is_consumer or not getattr(request, "ec_transfer_params", None):
             return
+        feature = request.mm_features[index]
+        if feature.modality == "prompt_embeds":
+            return
         transfer_id = self._request_transfer_id(request, index)
         if transfer_id is None:
             self._warn_unresolved_transfer_id(request, index, "encoder-cache free")
             return
-        mm_hash = request.mm_features[index].identifier
+        mm_hash = feature.identifier
         if not self._is_push_awaited(transfer_id, mm_hash):
             self._queue_cancel(
                 transfer_id, mm_hash=mm_hash, request_id=request.request_id
@@ -648,8 +676,8 @@ class ECMooncakeScheduler:
     def request_finished(self, request: Any) -> tuple[bool, dict[str, Any] | None]:
         unneeded = self._unneeded_loads(request) if self._is_consumer else []
         if self._is_consumer and getattr(request, "ec_transfer_params", None):
-            for index in range(len(request.mm_features)):
-                transfer_id = self._request_transfer_id(request, index)
+            for index, media_index in self._media_indices(request):
+                transfer_id = self._request_transfer_id(request, index, media_index)
                 if transfer_id is None:
                     self._warn_unresolved_transfer_id(request, index, "request finish")
                     continue
@@ -666,15 +694,9 @@ class ECMooncakeScheduler:
         for mm_hash in unneeded:
             self._transfers.expire_loaded(mm_hash, now)
         self._dropped.extend(unneeded)
-        if self._is_producer and self._prepared_push_transfer_ids:
-            for index in range(len(request.mm_features)):
-                transfer_id = self._request_transfer_id(request, index)
-                if transfer_id is None:
-                    transfer_id = f"{request.request_id}:{index}"
-                self._prepared_push_transfer_ids.discard(transfer_id)
         if not self._is_producer:
-            for feature in request.mm_features:
-                mm_hash = feature.identifier
+            for index, _ in self._media_indices(request):
+                mm_hash = request.mm_features[index].identifier
                 if (users := self._request_users.get(mm_hash)) is not None:
                     users.pop(request.request_id, None)
                     if not users:
@@ -683,10 +705,14 @@ class ECMooncakeScheduler:
             return False, None
 
         items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)
-        for index, feature in enumerate(request.mm_features):
-            transfer_id = self._request_transfer_id(request, index)
+        for index, media_index in self._media_indices(request):
+            transfer_id = self._request_transfer_id(request, index, media_index)
+            self._prepared_push_transfer_ids.discard(
+                transfer_id or f"{request.request_id}:{index}"
+            )
             if transfer_id is not None:
-                items[feature.identifier]["transfer_id"] = transfer_id
+                mm_hash = request.mm_features[index].identifier
+                items[mm_hash]["transfer_id"] = transfer_id
 
         if not items:
             return False, None
