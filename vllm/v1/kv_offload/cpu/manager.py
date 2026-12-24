@@ -332,6 +332,11 @@ class CPUOffloadingManager(OffloadingManager):
         chunk = self._policy.get(key)
         return chunk is not None and chunk.invalidated
 
+    def _get_hit_chunk(self, key: OffloadKey) -> ChunkStatus | None:
+        """The chunk a lookup of the key hits, ready or not."""
+        chunk = self._policy.get(key)
+        return None if chunk is None or chunk.invalidated else chunk
+
     # --- OffloadingManager interface ---
 
     @override
@@ -355,8 +360,8 @@ class CPUOffloadingManager(OffloadingManager):
         *,
         record_sync: bool = True,
     ) -> LookupResult:
-        chunk = self._policy.get(key)
-        if chunk is None or chunk.invalidated:
+        chunk = self._get_hit_chunk(key)
+        if chunk is None:
             return LookupResult.MISS
         if not chunk.is_ready:
             return LookupResult.HIT_PENDING
@@ -376,9 +381,8 @@ class CPUOffloadingManager(OffloadingManager):
         sources = dict.fromkeys(keys, CacheHitSource.HOST)
         ready: dict[OffloadKey, ChunkStatus] = {}
         for key in sources:
-            # The same rule as lookup(); change the two together.
-            chunk = self._policy.get(key)
-            if chunk is None or chunk.invalidated:
+            chunk = self._get_hit_chunk(key)
+            if chunk is None:
                 self._release_commit_pins(req_context.req_id)
                 return None
             if chunk.is_ready:

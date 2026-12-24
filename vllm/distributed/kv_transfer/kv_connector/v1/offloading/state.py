@@ -656,8 +656,10 @@ class RequestOffloadState:
                     )
         num_reported = self.num_reported_boundary_keys
         if len(self.boundary_keys) > num_reported:
-            tails = dict(islice(self.boundary_keys.items(), num_reported, None))
-            batches.append(KeyBatch(list(tails), list(tails.values())))
+            tails = list(islice(self.boundary_keys.items(), num_reported, None))
+            batches.append(
+                KeyBatch([key for key, _ in tails], [pos for _, pos in tails])
+            )
             self.num_reported_boundary_keys = len(self.boundary_keys)
         return batches
 
