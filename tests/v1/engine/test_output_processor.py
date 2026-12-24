@@ -4,6 +4,7 @@
 import gc
 import math
 import time
+from copy import copy
 from unittest.mock import MagicMock, Mock
 
 import numpy as np
@@ -20,7 +21,7 @@ from tests.v1.engine.utils import (
 )
 from vllm import PoolingParams
 from vllm.config.watermarking import WatermarkConfig
-from vllm.exceptions import RetryableRequestError, VLLMValidationError
+from vllm.exceptions import GenerationError, RetryableRequestError, VLLMValidationError
 from vllm.logprobs import FlatLogprobs, Logprob, PromptLogprobs, SampleLogprobs
 from vllm.lora.request import LoRARequest
 from vllm.outputs import (
@@ -33,6 +34,7 @@ from vllm.outputs import (
 )
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.tokenizers import TokenizerLike
+from vllm.tracing import SpanAttributes
 from vllm.v1.engine import (
     EngineCoreEvent,
     EngineCoreEventType,
@@ -1851,8 +1853,17 @@ def test_streaming_input_stop_is_chunk_boundary():
     assert req_state.prompt_token_ids[-2:] == [7, 8]
 
 
-@pytest.mark.parametrize("finish_reason", [FinishReason.ABORT, FinishReason.ERROR])
-def test_streaming_input_abort_error_is_terminal(finish_reason: FinishReason):
+@pytest.mark.parametrize(
+    "finish_reason,error",
+    [
+        (FinishReason.ABORT, None),
+        (FinishReason.ERROR, None),
+        (FinishReason.ERROR, RequestError.from_cache_errors({"KV_LOAD_FAILED"})),
+    ],
+)
+def test_streaming_input_abort_error_is_terminal(
+    finish_reason: FinishReason, error: RequestError | None
+):
     """ABORT/ERROR is terminal, not a chunk boundary: finished stays True,
     the state is freed, and an abort is routed back to the engine core."""
     processor = OutputProcessor(None, collect_stats=False)
@@ -1864,6 +1875,7 @@ def test_streaming_input_abort_error_is_terminal(finish_reason: FinishReason):
                 request_id="stream-req",
                 new_token_ids=[],
                 finish_reason=finish_reason,
+                error=error,
             )
         ]
     )
@@ -1926,6 +1938,12 @@ def test_abort_requests(runner: str, abort_by: str, dummy_test_vectors):
             RetryableRequestError,
         ),
         (
+            RequestError(
+                code="engine_shutting_down", message="shutting down", retryable=True
+            ),
+            RetryableRequestError,
+        ),
+        (
             RequestError(code="validation_error", message="incompatible backend"),
             VLLMValidationError,
         ),
@@ -1969,6 +1987,244 @@ def test_request_rejected_by_engine(runner: str, error, exception_type):
     assert not iteration_stats.time_to_first_tokens_iter
     with pytest.raises(exception_type, match=error.message):
         queue.get_nowait()
+
+
+@pytest.mark.parametrize("failure_first", [True, False])
+def test_cache_failure_preserves_parallel_samples(failure_first: bool):
+    processor = OutputProcessor(None, collect_stats=True)
+    request = EngineCoreRequest(
+        request_id="parent",
+        external_req_id="external",
+        prompt_token_ids=[1, 2, 3],
+        sampling_params=SamplingParams(
+            n=2,
+            detokenize=False,
+            output_kind=RequestOutputKind.FINAL_ONLY,
+            extra_args={
+                "kv_transfer_params": {
+                    "do_remote_prefill": True,
+                    "remote_prefill_cached_tokens": 2,
+                }
+            },
+        ),
+        pooling_params=None,
+        mm_features=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+    parent = ParentRequest(request)
+    queue = RequestOutputCollector(RequestOutputKind.FINAL_ONLY, request.request_id)
+    children = []
+    for i in range(2):
+        child = copy(request)
+        child.request_id, child.sampling_params = parent.get_child_info(i)
+        processor.add_request(child, None, parent, i, queue)
+        children.append(child.request_id)
+
+    failure = EngineCoreOutput(
+        children[1],
+        [],
+        finish_reason=FinishReason.ERROR,
+        error=RequestError.from_cache_errors({"KV_LOAD_FAILED"}),
+    )
+    success = EngineCoreOutput(children[0], [4], finish_reason=FinishReason.STOP)
+    stats = IterationStats()
+    outputs = [failure, success] if failure_first else [success, failure]
+    for output in outputs:
+        processor.process_outputs([output], 1.0, stats)
+
+    result = queue.get_nowait()
+    assert isinstance(result, RequestOutput) and result.finished
+    assert [sample.finish_reason for sample in result.outputs] == ["stop", "error"]
+    assert [r.num_cached_tokens for r in stats.finished_requests] == [2, 2]
+    assert processor.get_num_unfinished_requests() == 0
+
+
+@pytest.mark.parametrize(
+    "error,exception_type",
+    [
+        (RequestError.from_cache_errors({"KV_LOAD_FAILED"}), None),
+        (
+            RequestError(code="execution_error", message="execution failed"),
+            GenerationError,
+        ),
+    ],
+    ids=["cache_error", "other_error"],
+)
+@pytest.mark.skip_global_cleanup
+def test_execution_failure_finishes_running_lora_request(
+    error: RequestError, exception_type: type[GenerationError] | None
+):
+    processor = OutputProcessor(tokenizer=None, collect_stats=True)
+    request = EngineCoreRequest(
+        request_id="request-0",
+        external_req_id="external-0",
+        prompt_token_ids=[1, 2],
+        mm_features=None,
+        arrival_time=time.time(),
+        lora_request=LoRARequest("adapter", 1, "/adapter"),
+        cache_salt=None,
+        data_parallel_rank=None,
+        sampling_params=SamplingParams(
+            detokenize=False, output_kind=RequestOutputKind.FINAL_ONLY
+        ),
+        pooling_params=None,
+    )
+    queue = RequestOutputCollector(RequestOutputKind.FINAL_ONLY, request.request_id)
+    processor.add_request(request, None, queue=queue)
+    prefill = EngineCoreOutput(
+        request.request_id,
+        [3],
+        events=[
+            EngineCoreEvent.new_event(EngineCoreEventType.QUEUED, 1.0),
+            EngineCoreEvent.new_event(EngineCoreEventType.SCHEDULED, 2.0),
+        ],
+    )
+    processor.process_outputs([prefill], 3.0, IterationStats())
+    scheduler_stats = SchedulerStats()
+    processor.update_scheduler_stats(scheduler_stats)
+    assert scheduler_stats.running_lora_adapters == {"adapter": 1}
+
+    failure = EngineCoreOutput(
+        request.request_id,
+        [],
+        finish_reason=FinishReason.ERROR,
+        error=error,
+    )
+    iteration_stats = IterationStats()
+    processor.process_outputs([failure], 4.0, iteration_stats)
+
+    if exception_type is None:
+        result = queue.get_nowait()
+        assert isinstance(result, RequestOutput) and result.finished
+        assert result.outputs[0].finish_reason == "error"
+        assert result.outputs[0].token_ids == [3]
+    else:
+        with pytest.raises(exception_type, match=error.message):
+            queue.get_nowait()
+    assert not processor.has_request(request.request_id)
+    assert len(iteration_stats.finished_requests) == 1
+    finished = iteration_stats.finished_requests[0]
+    assert finished.finish_reason == FinishReason.ERROR
+    assert finished.num_generation_tokens == 1
+    assert finished.queued_time == 1.0
+    assert finished.inference_time == 1.0
+    assert not iteration_stats.inter_token_latencies_iter
+    scheduler_stats = SchedulerStats()
+    processor.update_scheduler_stats(scheduler_stats)
+    assert not scheduler_stats.running_lora_adapters
+
+
+@pytest.mark.parametrize(
+    "produced_token, queued_ts, scheduled_ts, expected_queue",
+    [
+        (False, 100.0, 107.0, 7.0),
+        (False, 100.0, None, 0.0),
+        (False, None, 107.0, 0.0),
+        (False, None, None, 0.0),
+        (True, 100.0, 107.0, 7.0),
+    ],
+    ids=["before_token", "queued_only", "scheduled_only", "no_events", "after_token"],
+)
+def test_cache_failure_trace_first_token_latency(
+    produced_token: bool,
+    queued_ts: float | None,
+    scheduled_ts: float | None,
+    expected_queue: float,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
+
+    processor = OutputProcessor(
+        tokenizer=None, collect_stats=True, tracing_enabled=True
+    )
+    request = EngineCoreRequest(
+        request_id="request-0",
+        external_req_id="external-0",
+        prompt_token_ids=[1],
+        sampling_params=SamplingParams(detokenize=False),
+        pooling_params=None,
+        mm_features=None,
+        arrival_time=1.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+    queue = RequestOutputCollector(RequestOutputKind.DELTA, request.request_id)
+    processor.add_request(request, None, queue=queue)
+    events = []
+    if queued_ts is not None:
+        events.append(EngineCoreEvent(EngineCoreEventType.QUEUED, queued_ts))
+    if scheduled_ts is not None:
+        events.append(EngineCoreEvent(EngineCoreEventType.SCHEDULED, scheduled_ts))
+    if produced_token:
+        stats = IterationStats()
+        stats.iteration_timestamp = 11.0
+        processor.process_outputs(
+            [EngineCoreOutput(request.request_id, [2], events=events)], 109.0, stats
+        )
+        processor.process_outputs(
+            [EngineCoreOutput(request.request_id, [3])], 112.0, IterationStats()
+        )
+        events = [EngineCoreEvent(EngineCoreEventType.PREEMPTED, 113.0)]
+
+    failure = EngineCoreOutput(
+        request.request_id,
+        [],
+        finish_reason=FinishReason.ERROR,
+        error=RequestError.from_cache_errors({"KV_LOAD_FAILED"}),
+        events=events or None,
+    )
+    stats = IterationStats()
+    stats.iteration_timestamp = 17.0
+    processor.process_outputs([failure], 115.0, stats)
+
+    (finished,) = stats.finished_requests
+    (span,) = exporter.get_finished_spans()
+    assert span.name == "llm_request"
+    attrs = span.attributes
+    assert attrs is not None
+    assert not stats.time_to_first_tokens_iter
+    assert not stats.inter_token_latencies_iter
+    assert finished.num_preemptions == (1 if produced_token else 0)
+    assert finished.e2e_latency == attrs[SpanAttributes.GEN_AI_LATENCY_E2E] == 16.0
+    assert (
+        finished.queued_time
+        == attrs[SpanAttributes.GEN_AI_LATENCY_TIME_IN_QUEUE]
+        == expected_queue
+    )
+    assert (
+        finished.prefill_time
+        == attrs[SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_PREFILL]
+        == (2.0 if produced_token else 0.0)
+    )
+    assert (
+        finished.decode_time
+        == attrs[SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_DECODE]
+        == (3.0 if produced_token else 0.0)
+    )
+    assert (
+        finished.inference_time
+        == attrs[SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_INFERENCE]
+        == (5.0 if produced_token else 0.0)
+    )
+    latency = SpanAttributes.GEN_AI_LATENCY_TIME_TO_FIRST_TOKEN
+    if produced_token:
+        assert attrs[latency] == 10.0
+    else:
+        assert latency not in attrs
 
 
 @pytest.mark.parametrize("output_kind", list(RequestOutputKind))

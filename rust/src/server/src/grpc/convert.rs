@@ -9,9 +9,10 @@ use std::num::NonZeroU32;
 use serde::de::DeserializeOwned;
 use thiserror_ext::AsReport;
 use tonic::Status;
+use tonic_types::{ErrorDetails, StatusExt};
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
-use vllm_engine_core_client::protocol::output::StopReason;
+use vllm_engine_core_client::protocol::output::{RequestError, StopReason};
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
@@ -413,6 +414,39 @@ pub fn to_sequence_output(
     })
 }
 
+pub(super) fn request_error_to_status(error: &RequestError) -> Status {
+    let code = if error.is_validation_error() {
+        tonic::Code::InvalidArgument
+    } else if error.retryable {
+        tonic::Code::Unavailable
+    } else {
+        tonic::Code::Internal
+    };
+
+    let message = if code == tonic::Code::Internal {
+        "engine failed during generation"
+    } else {
+        error.message.as_str()
+    };
+
+    if error.code == RequestError::CACHE_LOAD_FAILED && !error.reasons.is_empty() {
+        Status::with_error_details(
+            code,
+            message,
+            ErrorDetails::with_error_info(
+                "CACHE_LOAD_FAILED",
+                "vllm.ai",
+                [(
+                    "reasons".into(),
+                    serde_json::to_string(&error.reasons).unwrap(),
+                )],
+            ),
+        )
+    } else {
+        Status::new(code, message)
+    }
+}
+
 fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishInfo, Status> {
     use pb::finish_info::{FinishReason as PbFinishReason, StopReason as PbStopReason};
 
@@ -420,13 +454,10 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
         FinishReason::Stop(_) => PbFinishReason::Stop,
         FinishReason::Repetition(_) => PbFinishReason::Repetition,
         FinishReason::Length => PbFinishReason::Length,
-        FinishReason::Error(Some(error)) if error.is_validation_error() => {
-            return Err(Status::invalid_argument(error.message.clone()));
+        FinishReason::Error(Some(error)) => return Err(request_error_to_status(error)),
+        FinishReason::Error(None) => {
+            return Err(Status::internal("engine failed during generation"));
         }
-        FinishReason::Error(Some(error)) if error.retryable => {
-            return Err(Status::unavailable(error.message.clone()));
-        }
-        FinishReason::Error(_) => return Err(Status::internal("engine failed during generation")),
         FinishReason::Abort => PbFinishReason::Aborted,
     };
     let stop_reason = match finished.finish_reason.as_stop_reason() {
@@ -1433,19 +1464,23 @@ mod tests {
             code: "engine_paused".to_string(),
             message: "Generation is paused.".to_string(),
             retryable: true,
+            reasons: vec![],
         };
         let fin = finished(FinishReason::Error(Some(Box::new(error))));
         let status = to_finish_info(&fin, &[]).expect_err("retryable error");
         assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(status.details().is_empty());
 
         let error = RequestError {
             code: RequestError::VALIDATION_ERROR.to_string(),
             message: "Invalid structured outputs: Grammar error: bad".to_string(),
             retryable: false,
+            reasons: vec![],
         };
         let fin = finished(FinishReason::Error(Some(Box::new(error))));
         let status = to_finish_info(&fin, &[]).expect_err("invalid request");
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.details().is_empty());
         assert_eq!(
             status.message(),
             "Invalid structured outputs: Grammar error: bad"
@@ -1454,6 +1489,38 @@ mod tests {
         let fin = finished(FinishReason::Error(None));
         let status = to_finish_info(&fin, &[]).expect_err("internal error");
         assert_eq!(status.code(), tonic::Code::Internal);
+    }
+
+    #[test]
+    fn validation_error_with_cache_reasons_has_no_details() {
+        let error = RequestError {
+            code: RequestError::VALIDATION_ERROR.into(),
+            message: "Invalid structured outputs.".into(),
+            retryable: false,
+            // Cache reasons alone must not trigger CACHE_LOAD_FAILED details.
+            reasons: vec!["KV_LOAD_FAILED".into()],
+        };
+        let fin = finished(FinishReason::Error(Some(Box::new(error))));
+        let status = to_finish_info(&fin, &[]).expect_err("validation error");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(
+            status.details().is_empty(),
+            "unexpected cache details: {status:?}"
+        );
+    }
+
+    #[test]
+    fn cache_error_without_reasons_has_no_details() {
+        let error = RequestError {
+            code: RequestError::CACHE_LOAD_FAILED.into(),
+            message: "Cache dependency failed.".into(),
+            retryable: false,
+            reasons: vec![],
+        };
+        let fin = finished(FinishReason::Error(Some(Box::new(error))));
+        let status = to_finish_info(&fin, &[]).expect_err("cache error");
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert!(status.details().is_empty());
     }
 
     #[test]

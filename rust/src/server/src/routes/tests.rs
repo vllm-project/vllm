@@ -10478,10 +10478,7 @@ async fn invalid_terminal_finish_reason_is_returned_as_openai_error_sse() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn engine_request_errors_map_to_http_status() {
-    // A retryable engine error (e.g. a paused engine's rejection) is a 503 and
-    // a validation error (e.g. a constraint the structured-output backend
-    // cannot compile) a 400 on every route when it arrives before the response
-    // starts, an SSE error after.
+    // Cache failures remain generic HTTP errors even when gRPC can retry them.
     let model = "Qwen/Qwen1.5-0.5B-Chat";
     let messages = json!([{"role": "user", "content": "hello"}]);
     let raw = |stream: bool| {
@@ -10492,13 +10489,26 @@ async fn engine_request_errors_map_to_http_status() {
         code: "engine_paused".to_string(),
         message: "Generation is paused.".to_string(),
         retryable: true,
+        reasons: vec![],
     };
     let invalid = RequestError {
         code: RequestError::VALIDATION_ERROR.to_string(),
         message: "Invalid structured outputs: Grammar error: bad".to_string(),
         retryable: false,
+        reasons: vec![],
     };
     for (error, status, openai_error_type, anthropic_error_type) in [
+        (
+            RequestError {
+                code: RequestError::CACHE_LOAD_FAILED.into(),
+                message: "Cache dependency failed: KV_LOAD_FAILED".into(),
+                retryable: true,
+                reasons: vec!["KV_LOAD_FAILED".into()],
+            },
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalServerError",
+            "api_error",
+        ),
         (
             paused,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -10512,6 +10522,11 @@ async fn engine_request_errors_map_to_http_status() {
             "invalid_request_error",
         ),
     ] {
+        let message = if status == StatusCode::INTERNAL_SERVER_ERROR {
+            "Internal server error"
+        } else {
+            &error.message
+        };
         let cases = [
             (
                 "/v1/messages",
@@ -10540,6 +10555,11 @@ async fn engine_request_errors_map_to_http_status() {
                 status,
             ),
             ("/inference/v1/generate", raw(true), StatusCode::OK),
+            (
+                "/v1/chat/completions",
+                json!({"model": model, "messages": messages, "stream": true}),
+                StatusCode::OK,
+            ),
             // Plain, echoed and prompt only completion streams that request
             // logprobs report the engine's error.
             (
@@ -10621,13 +10641,13 @@ async fn engine_request_errors_map_to_http_status() {
                 let body: serde_json::Value = serde_json::from_str(&text).unwrap();
                 assert_eq!(
                     body,
-                    json!({"type": "error", "error": {"type": anthropic_error_type, "message": error.message}})
+                    json!({"type": "error", "error": {"type": anthropic_error_type, "message": message}})
                 );
             } else {
                 assert!(
                     text.contains(&format!("\"type\":\"{openai_error_type}\""))
                         && text.contains(&format!("\"code\":{}", status.as_u16()))
-                        && text.contains(&error.message),
+                        && text.contains(message),
                     "{uri} {request}: {text}"
                 );
             }

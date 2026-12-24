@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use vllm_engine_core_client::protocol::output::{
-    EngineCoreEvent, EngineCoreEventType, EngineCoreOutput,
+    EngineCoreEvent, EngineCoreEventType, EngineCoreOutput, RequestError,
 };
 use vllm_engine_core_client::protocol::stats::PrefillStats;
 use vllm_metrics::{
@@ -359,7 +359,19 @@ impl RequestMetricsTracker {
     ///
     /// Original Python finished-request stats:
     /// <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/v1/metrics/stats.py#L222-L237>
-    pub(crate) fn record_finished(&self, received_at: f64, finish_reason: FinishReason) {
+    pub(crate) fn record_finished(&self, received_at: f64, finish_reason: &FinishReason) {
+        // Cache loads can fail before the first token. Only skip pre-execution rejections.
+        if let FinishReason::Error(Some(error)) = finish_reason
+            && matches!(
+                error.code.as_str(),
+                RequestError::ENGINE_PAUSED
+                    | RequestError::ENGINE_SHUTTING_DOWN
+                    | RequestError::VALIDATION_ERROR
+            )
+        {
+            return;
+        }
+
         let prefill_kv_computed_tokens =
             self.prompt_len.saturating_sub(self.latest_num_cached_tokens);
         let e2e_latency_seconds = received_at - self.arrival_time;
@@ -371,7 +383,7 @@ impl RequestMetricsTracker {
             0.0
         };
 
-        self.handles.request_success.get(&finish_reason).inc();
+        self.handles.request_success.get(finish_reason).inc();
         if self.is_corrupted {
             self.handles.corrupted_requests.inc();
         }
@@ -576,7 +588,9 @@ pub fn current_unix_timestamp_secs() -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use vllm_engine_core_client::protocol::output::{EngineCoreEvent, EngineCoreEventType};
+    use vllm_engine_core_client::protocol::output::{
+        EngineCoreEvent, EngineCoreEventType, RequestError,
+    };
     use vllm_engine_core_client::protocol::stats::PrefillStats;
     use vllm_metrics::METRICS;
 
@@ -585,6 +599,35 @@ mod tests {
     use super::{
         RequestMetricsTracker, RequestTimestamps, diff_or_zero, resolve_request_metric_handles,
     };
+
+    use crate::FinishReason;
+
+    #[test]
+    fn completion_metrics_count_cache_failures_but_exclude_rejections() {
+        METRICS.request.set_max_model_len(4096);
+        let handles = Arc::new(resolve_request_metric_handles("failed-requests", 0, true));
+        let cache_failure = RequestError::CACHE_LOAD_FAILED;
+        for (code, retryable, reason, expected) in [
+            (RequestError::ENGINE_PAUSED, true, None, 0),
+            ("engine_shutting_down", true, None, 0),
+            (RequestError::VALIDATION_ERROR, false, None, 0),
+            (cache_failure, true, Some("KV_LOAD_FAILED"), 1),
+            (cache_failure, false, Some("ENCODER_CACHE_SIZE_MISMATCH"), 1),
+            ("execution_error", false, None, 1),
+        ] {
+            let tracker = RequestMetricsTracker::new(handles.clone(), 100.0, 64, None, None, false);
+            let error = RequestError {
+                code: code.into(),
+                message: String::new(),
+                retryable,
+                reasons: reason.into_iter().map(String::from).collect(),
+            };
+            let before = handles.request_success.error.get();
+            tracker.record_finished(101.0, &FinishReason::Error(Some(Box::new(error))));
+            let delta = handles.request_success.error.get() - before;
+            assert_eq!(delta, expected, "{code} {reason:?}");
+        }
+    }
 
     #[test]
     fn tracker_updates_timing_state_across_prefill_decode_and_finish() {

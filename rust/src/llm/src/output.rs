@@ -445,14 +445,10 @@ impl GenerateOutputStream {
                 .map_or(0, |stats| stats.num_cache_creation_tokens as usize),
         };
 
-        // An engine error means the request was rejected before it ran.
-        let rejected = raw.error.is_some();
         let finish_reason =
             finish_reason_from_engine(raw.finish_reason, raw.stop_reason, raw.error);
-        if let Some(finish_reason) = finish_reason.as_ref()
-            && !rejected
-        {
-            self.request_metrics.record_finished(received_at, finish_reason.clone());
+        if let Some(finish_reason) = &finish_reason {
+            self.request_metrics.record_finished(received_at, finish_reason);
         }
         let output = GenerateOutput {
             request_id: raw.request_id,
@@ -517,7 +513,7 @@ impl Drop for GenerateOutputStream {
         };
 
         self.request_metrics
-            .record_finished(current_unix_timestamp_secs(), finish_reason);
+            .record_finished(current_unix_timestamp_secs(), &finish_reason);
     }
 }
 

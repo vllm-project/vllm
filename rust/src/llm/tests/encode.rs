@@ -63,14 +63,20 @@ async fn send_outputs(push: &mut PushSocket, outputs: EngineCoreOutputs) {
 /// Finish `request_id` with the validation error engine-core reports for a
 /// pooling task the model does not support.
 async fn send_validation_error(push: &mut PushSocket, request_id: String) {
+    let error = RequestError {
+        code: RequestError::VALIDATION_ERROR.to_string(),
+        message: "Unsupported task: 'embed'".to_string(),
+        retryable: false,
+        reasons: vec![],
+    };
+    send_request_error(push, request_id, error).await;
+}
+
+async fn send_request_error(push: &mut PushSocket, request_id: String, error: RequestError) {
     let output = EngineCoreOutput {
         request_id: request_id.clone(),
         finish_reason: Some(EngineCoreFinishReason::Error),
-        error: Some(Box::new(RequestError {
-            code: RequestError::VALIDATION_ERROR.to_string(),
-            message: "Unsupported task: 'embed'".to_string(),
-            retryable: false,
-        })),
+        error: Some(Box::new(error)),
         ..Default::default()
     };
     let outputs = RequestBatchOutputs {
@@ -182,6 +188,49 @@ async fn encode_returns_engine_validation_error() {
         vllm:e2e_request_latency_seconds_count{model_name="<model>",engine="0"} 0
         vllm:request_success_total{model_name="<model>",engine="0",finished_reason="abort"} 0
         vllm:request_success_total{model_name="<model>",engine="0",finished_reason="error"} 0
+        vllm:request_success_total{model_name="<model>",engine="0",finished_reason="length"} 0
+        vllm:request_success_total{model_name="<model>",engine="0",finished_reason="repetition"} 0
+        vllm:request_success_total{model_name="<model>",engine="0",finished_reason="stop"} 0"#]]
+    .assert_eq(&finished_request_series(&model_name));
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    llm.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encode_counts_cache_failure_and_returns_its_details() {
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        EngineId::from_engine_index(0),
+        |dealer, push| {
+            Box::pin(async move {
+                let request = recv_engine_request(dealer).await;
+                let error = RequestError {
+                    code: RequestError::CACHE_LOAD_FAILED.into(),
+                    message: "Cache dependency failed: KV_LOAD_FAILED".into(),
+                    retryable: true,
+                    reasons: vec!["KV_LOAD_FAILED".into()],
+                };
+                send_request_error(push, request.request_id, error).await;
+            })
+        },
+    );
+
+    let model_name = unique_model_name("encode-cache-failure");
+    let llm = connect_llm(handshake_address, &model_name, &ipc).await;
+    let error = llm.encode(sample_request()).await.unwrap_err();
+    assert!(matches!(
+        error,
+        Error::EngineRequestFailed { error: Some(error), .. }
+            if error.retryable && error.reasons == ["KV_LOAD_FAILED"]
+    ));
+    expect_test::expect![[r#"
+        vllm:e2e_request_latency_seconds_count{model_name="<model>",engine="0"} 1
+        vllm:request_success_total{model_name="<model>",engine="0",finished_reason="abort"} 0
+        vllm:request_success_total{model_name="<model>",engine="0",finished_reason="error"} 1
         vllm:request_success_total{model_name="<model>",engine="0",finished_reason="length"} 0
         vllm:request_success_total{model_name="<model>",engine="0",finished_reason="repetition"} 0
         vllm:request_success_total{model_name="<model>",engine="0",finished_reason="stop"} 0"#]]

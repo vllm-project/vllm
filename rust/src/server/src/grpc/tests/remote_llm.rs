@@ -1201,6 +1201,41 @@ fn h_then_engine_error<'a>(
     })
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_cache_failure_keeps_http_internal_error() {
+    for stream in [false, true] {
+        let error = RequestError {
+            code: RequestError::CACHE_LOAD_FAILED.into(),
+            message: "Cache dependency failed: KV_LOAD_FAILED".into(),
+            retryable: true,
+            reasons: vec!["KV_LOAD_FAILED".into()],
+        };
+        let (app, server, engine) =
+            remote_llm_app(FakeTextBackend::default(), fail_request(error)).await;
+        let (status, body) = post_json(
+            app,
+            "/v1/chat/completions",
+            &json!({
+                "model": "test-model", "messages": chat_messages(), "stream": stream,
+            }),
+        )
+        .await;
+        finish_engine(engine).await;
+        server.abort();
+        let error = if stream {
+            assert_eq!(status, StatusCode::OK);
+            &body[0]["error"]
+        } else {
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            &body["error"]
+        };
+        assert_eq!(error["code"], 500);
+        assert_eq!(error["type"], "InternalServerError");
+        assert!(error["message"].as_str().unwrap().contains("engine failed during generation"));
+    }
+}
+
 /// An engine error after the first token is a 500 for a non-streaming request
 /// and an error event after the first chunk for a streaming one, as with a
 /// local engine.

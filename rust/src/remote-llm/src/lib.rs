@@ -22,8 +22,9 @@ use tonic::{Code, Status};
 use tonic_health::ServingStatus;
 use tonic_health::pb::HealthCheckRequest;
 use tonic_health::pb::health_client::HealthClient;
+use tonic_types::StatusExt as _;
 use uuid::Uuid;
-use vllm_engine_core_client::protocol::output::StopReason;
+use vllm_engine_core_client::protocol::output::{RequestError, StopReason};
 use vllm_llm::{
     BoxGenerateOutputStream, Error, FinishReason, GenerateOutput, GeneratePromptInfo,
     GenerateRequest, GenerationTask, Llm, LlmInfo, NotReady, PromptCacheUsage, Result,
@@ -401,9 +402,37 @@ fn tokenizer_from_model_info(
     }
 }
 
-/// Map a worker's gRPC status to an [`Error`] that carries the worker's
-/// error chain as is. Redacting it for clients is up to the HTTP layer.
+fn cache_error_from_status(status: &Status) -> Option<RequestError> {
+    let retryable = match status.code() {
+        Code::Unavailable => true,
+        Code::Internal => false,
+        _ => return None,
+    };
+    let info = status.get_details_error_info()?;
+    if info.domain != "vllm.ai" || info.reason != "CACHE_LOAD_FAILED" {
+        return None;
+    }
+    let reasons: Vec<String> = serde_json::from_str(info.metadata.get("reasons")?).ok()?;
+    if reasons.is_empty() || reasons.iter().any(String::is_empty) {
+        return None;
+    }
+    Some(RequestError {
+        code: RequestError::CACHE_LOAD_FAILED.into(),
+        message: status.message().into(),
+        retryable,
+        reasons,
+    })
+}
+
+/// Preserve the worker's error chain except for structured cache failures.
 fn status_to_llm_error(status: Status) -> Error {
+    if let Some(error) = cache_error_from_status(&status) {
+        // Keep the generic worker failure in HTTP error reports.
+        return Error::RemoteCache {
+            message: "Internal: engine failed during generation".into(),
+            error: Box::new(error),
+        };
+    }
     let code = status.code();
     let message = StatusChain(&status).to_report_string();
     match code {
@@ -693,6 +722,30 @@ mod tests {
                 cache_creation_token_count: 0,
             }
         );
+    }
+
+    #[test]
+    fn unrelated_or_malformed_details_leave_unavailable_unchanged() {
+        for (domain, reason, reasons) in [
+            ("other", "CACHE_LOAD_FAILED", r#"["KV_LOAD_FAILED"]"#),
+            ("vllm.ai", "OTHER", r#"["KV_LOAD_FAILED"]"#),
+            ("vllm.ai", "CACHE_LOAD_FAILED", "invalid"),
+            ("vllm.ai", "CACHE_LOAD_FAILED", "[]"),
+        ] {
+            let status = Status::with_error_details(
+                Code::Unavailable,
+                "worker unavailable",
+                tonic_types::ErrorDetails::with_error_info(
+                    reason,
+                    domain,
+                    [("reasons".into(), reasons.into())],
+                ),
+            );
+            assert!(matches!(
+                status_to_llm_error(status),
+                Error::Unavailable { .. }
+            ));
+        }
     }
 
     /// The worker's message passes through without tonic's framing, after

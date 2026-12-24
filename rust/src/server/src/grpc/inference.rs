@@ -15,7 +15,8 @@ use vllm_chat::multimodal::MmCachePins;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_llm::current_unix_timestamp_secs;
 use vllm_text::{
-    DecodedTextEvent, Prompt, SampledDelta, TextOutputStream, TextOutputStreamExt as _, TextRequest,
+    DecodedTextEvent, FinishReason, Prompt, SampledDelta, TextOutputStream,
+    TextOutputStreamExt as _, TextRequest,
 };
 
 use super::convert::{self, ResponseOpts};
@@ -313,6 +314,9 @@ async fn generate_stream_responses(
     mut y: TryYielder<pb::GenerateResponse, Status>,
 ) -> Result<(), Status> {
     pin_mut!(stream);
+    // Even a prompt-only frame commits the gateway's response and prevents retries.
+    // Wait for the first delta to rule out a zero-token engine error.
+    let mut pending_prompt = None;
     // The terminal output carries the whole request's rows.
     let mut sampling_mask: Option<SamplingMask> = None;
 
@@ -325,18 +329,14 @@ async fn generate_stream_responses(
                 prompt_logprobs,
                 ..
             }) => {
-                let prompt_info = convert::to_prompt_info(
+                pending_prompt = Some(convert::to_prompt_info(
                     &prompt_token_ids,
                     prompt_logprobs.as_ref(),
                     prompt_cache_usage,
                     std::mem::take(&mut prompt_media),
                     &response_opts,
-                );
-                Ok(pb::GenerateResponse {
-                    prompt_info: Some(prompt_info),
-                    outputs: None,
-                    prefill_progress: None,
-                })
+                ));
+                continue;
             }
             Ok(DecodedTextEvent::PrefillProgress(progress)) => Ok(pb::GenerateResponse {
                 prompt_info: None,
@@ -356,6 +356,21 @@ async fn generate_stream_responses(
                     },
                 finished,
             }) => {
+                let failed_before_first_token = finished.as_ref().is_some_and(|f| {
+                    f.usage.output_token_count == 0
+                        && matches!(f.finish_reason, FinishReason::Error(_))
+                });
+
+                if let Some(prompt_info) = pending_prompt.take()
+                    && !failed_before_first_token
+                {
+                    y.yield_ok(pb::GenerateResponse {
+                        prompt_info: Some(prompt_info),
+                        outputs: None,
+                        prefill_progress: None,
+                    })
+                    .await;
+                }
                 if let Some(mut mask) = delta_sampling_mask {
                     sampling_mask.get_or_insert_default().rows.append(&mut mask.rows);
                 }
@@ -385,6 +400,9 @@ async fn generate_stream_responses(
 }
 
 pub(super) fn text_error_to_status(error: vllm_text::Error) -> Status {
+    if let vllm_text::Error::Llm(vllm_llm::Error::RemoteCache { error, .. }) = &error {
+        return convert::request_error_to_status(error);
+    }
     kind_to_status(error.kind(), error.to_report_string())
 }
 
@@ -425,7 +443,7 @@ fn log_text_error(
 #[cfg(test)]
 mod tests {
     use futures::{TryStreamExt as _, stream};
-    use vllm_text::{DecodedText, FinishReason, Finished};
+    use vllm_text::{DecodedText, Finished};
 
     use super::*;
 

@@ -135,6 +135,41 @@ When the prefill and decode stages use the [Generate API](../serving/online_serv
 
 A decode instance that returns text needs a tokenizer, so start it with `--enable-scale-out` and without `--tokens-only`. Prefill instances can keep `--tokens-only`.
 
+## Cache failure reporting over gRPC
+
+When a request fails because a cache dependency is unavailable or incompatible, `vllm.Inference.Generate` and `GenerateStream` return structured failure reasons alongside the gRPC status code.
+
+To read the reasons from a gRPC error:
+
+1. Decode `grpc-status-details-bin`, the binary error-details entry in the response's trailing metadata, as a `google.rpc.Status` message.
+2. Find its `google.rpc.ErrorInfo` detail with `domain` set to `vllm.ai` and `reason` set to `CACHE_LOAD_FAILED`.
+3. Parse that detail's `metadata["reasons"]` value as a JSON array, for example `["EC_LOAD_FAILED","KV_LOAD_FAILED"]`.
+
+| Reason | Meaning | Retryable |
+| --- | --- | --- |
+| `EC_LOAD_FAILED` | The required encoder cache (EC) data could not be obtained. | Yes |
+| `KV_LOAD_FAILED` | Key/value (KV) cache loading failed with `kv_load_failure_policy="fail"`. | Yes |
+| `ENCODER_INPUT_UNAVAILABLE` | Neither cache supplies the data needed for an input, and the original input is unavailable for local encoding. | Yes |
+| `ENCODER_CACHE_SIZE_MISMATCH` | The scheduler found a different number of cached embeddings than the request expects. | No |
+
+A request can have several failure reasons. A cache error is retryable (`UNAVAILABLE`) only if all reported failures are retryable. If the scheduler reports `ENCODER_CACHE_SIZE_MISMATCH`, the entire request fails with `INTERNAL`. Retrying may require the gateway to regenerate encoder outputs or KV data and supply fresh transfer information.
+
+The scheduler can only report the causes it sees. For example, if a producer advertises three embedding rows for an input that needs four, `ECCPUConnector` can reject the transfer. When no local input is available, the connector reports only the request ID. The scheduler reports `EC_LOAD_FAILED` in this case. Reusing the same transfer information may fail again.
+
+The list contains only the failures detected before the request ended. Clients should accept missing details from older servers and additional reason names from newer servers. Check for `CACHE_LOAD_FAILED` before rebuilding cache data because a paused engine can also return `UNAVAILABLE`.
+
+On the first engine update, `GenerateStream` checks for a zero-token error before sending the prompt. In that case it sends no prompt or token message. A gateway can wait for the first message before committing its response. The client may already have received initial gRPC metadata, so automatic retries are not guaranteed.
+
+## Cache failure reporting over HTTP
+
+For generation requests, the Python and Rust servers return HTTP 500 (Internal Server Error) if a cache failure occurs before the response starts. HTTP 500 alone cannot distinguish a retryable cache failure from a scheduler-detected size mismatch or another server error.
+
+With `stream: true`, `/v1/completions`, `/v1/chat/completions` and `/inference/v1/generate` can return HTTP 200 even if the request fails before generating a token. If a cache failure occurs after the response starts, the status remains 200 and a server-sent event (SSE) reports `error.code` as `500`. Gateways should check for errors throughout the stream.
+
+The Python embeddings endpoint uses a separate pooling path. A retryable cache failure on `/v1/embeddings` returns HTTP 503.
+
+When using `--remote-generation-url`, upgrade the Rust frontend before its workers. An older frontend can discard cache failure details and translate a newer worker's `UNAVAILABLE` into HTTP 503.
+
 ## KV cache checksums
 
 Set `"enable_kv_checksum": true` in `--kv-transfer-config` to verify transferred KV blocks across prefill and decode instances.
