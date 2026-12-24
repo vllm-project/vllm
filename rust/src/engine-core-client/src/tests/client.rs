@@ -50,7 +50,7 @@ use crate::test_utils::{
     setup_hybrid_mock_engine_sockets, setup_mock_engine_sockets, setup_mock_engine_with_init,
     spawn_mock_engine_task, spawn_mock_engine_task_with_ready,
 };
-use crate::transport::ConnectedEngine;
+use crate::transport::{ConnectedEngine, connect_handshake};
 use crate::{
     CoordinatorMode, ENGINE_CORE_DEAD_SENTINEL, EngineCoreClient, EngineCoreClientConfig, EngineId,
     Error, TransportMode,
@@ -2272,24 +2272,21 @@ async fn dispatcher_failure_propagates_to_waiting_utility_calls() {
     client.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Runs the handshake on the test's own single-threaded runtime, where the clock
+// can be paused; `EngineCoreClient::connect` would run it on the ZMQ runtime.
+#[tokio::test]
 async fn connect_times_out_without_ready_message() {
     init_tracing();
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
-    let engine_handshake = handshake_address.clone();
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    // The engine sends HELLO as soon as the handshake socket accepts
-    // connections, so the client reaches the READY stage well within its
-    // timeout. It never sends READY and keeps its socket open until the client
-    // has given up, without depending on receiving INIT before then.
-    let engine_task = tokio::spawn(async move {
-        wait_for_endpoint(&engine_handshake, Duration::from_secs(5)).await.unwrap();
+
+    let engine = async {
+        wait_for_endpoint(&handshake_address, Duration::from_secs(5)).await.unwrap();
 
         let mut options = SocketOptions::default();
         options.peer_identity(PeerIdentity::try_from(b"engine-timeout".to_vec()).unwrap());
         let mut handshake = DealerSocket::with_options(options);
-        handshake.connect(&engine_handshake).await.unwrap();
+        handshake.connect(&handshake_address).await.unwrap();
         handshake
             .send(ZmqMessage::from(
                 rmp_serde::to_vec_named(&ready_message("HELLO")).unwrap(),
@@ -2297,21 +2294,31 @@ async fn connect_times_out_without_ready_message() {
             .await
             .unwrap();
 
-        let _ = shutdown_rx.await;
-    });
+        // INIT means the client is past the HELLO stage. From here on only the
+        // READY timeout is pending, so the paused clock jumps straight to it.
+        let _ = handshake.recv().await.unwrap();
+        tokio::time::pause();
+        // Keep the socket open until the client has given up.
+        std::future::pending::<()>().await;
+    };
 
-    let result = EngineCoreClient::connect(
-        handshake_test_config(
-            handshake_address,
-            1,
-            "test-model",
-            Duration::from_millis(100),
-            0,
-            None,
-        )
-        .with_local_input_output_addresses(Some(ipc.input_endpoint()), Some(ipc.output_endpoint())),
-    )
-    .await;
+    let (input_address, output_address) = (ipc.input_endpoint(), ipc.output_endpoint());
+    let client = connect_handshake(
+        &handshake_address,
+        0,
+        1,
+        1,
+        "127.0.0.1",
+        Some(&input_address),
+        Some(&output_address),
+        false,
+        false,
+        Some(Duration::from_secs(10)),
+    );
+    let result = tokio::select! {
+        result = client => result,
+        () = engine => unreachable!("the engine never finishes"),
+    };
 
     let error = match result {
         Ok(_) => panic!("expected ready timeout"),
@@ -2321,8 +2328,6 @@ async fn connect_times_out_without_ready_message() {
     let message = error.to_report_string();
     assert!(message.contains("timed out"), "{message}");
     assert!(message.contains("READY"), "{message}");
-    let _ = shutdown_tx.send(());
-    engine_task.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4257,6 +4262,9 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
                                 },
                             ],
                         ),
+                        remaining_prefill_tokens: Some(
+                            4,
+                        ),
                     },
                 ],
                 scheduler_stats: None,
@@ -4880,6 +4888,51 @@ async fn bootstrapped_rejects_unexpected_engine_id_for_start_index() {
         error
             .to_string()
             .contains("received input registration for unexpected engine id")
+    );
+}
+
+/// The startup error of a handshake-owning client whose sockets bind the given
+/// endpoints, with the `held` TCP address replaced by `<held>`.
+async fn handshake_bind_error(
+    handshake: &str,
+    input: Option<&str>,
+    output: Option<&str>,
+    held: &str,
+) -> String {
+    let config = EngineCoreClientConfig::new_single(handshake)
+        .with_local_input_output_addresses(input.map(Into::into), output.map(Into::into));
+    let Err(error) = EngineCoreClient::connect(config).await else {
+        panic!("connect should fail to bind");
+    };
+    error.to_report_string().replace(held, "<held>").replace(
+        &std::io::Error::from_raw_os_error(libc::EADDRINUSE).to_string(),
+        "<EADDRINUSE>",
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handshake_bind_failure_names_socket_and_endpoint() {
+    init_tracing();
+    let missing = "ipc:///nonexistent-vllm-test-dir/socket";
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let held = format!("tcp://{}", listener.local_addr().unwrap());
+    let free = "tcp://127.0.0.1:0";
+
+    expect_test::expect![[r#"
+        failed to bind input socket at ipc:///nonexistent-vllm-test-dir/socket: Network Error: No such file or directory (os error 2)
+        failed to bind output socket at ipc:///nonexistent-vllm-test-dir/socket: Network Error: No such file or directory (os error 2)
+        failed to bind handshake socket at ipc:///nonexistent-vllm-test-dir/socket: Network Error: No such file or directory (os error 2)
+        failed to bind input socket at <held>: Network Error: <EADDRINUSE>
+    "#]]
+    .assert_eq(
+        &[
+            handshake_bind_error(free, Some(missing), None, &held).await,
+            handshake_bind_error(free, None, Some(missing), &held).await,
+            handshake_bind_error(missing, None, None, &held).await,
+            handshake_bind_error(free, Some(&held), None, &held).await,
+        ]
+        .map(|error| error + "\n")
+        .concat(),
     );
 }
 

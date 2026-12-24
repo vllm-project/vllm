@@ -83,6 +83,7 @@ def _eplb_place_experts_kernel(
     num_unpadded_tokens,
     shared_expert_id,
     TOPK: tl.constexpr,
+    TOPK_P2: tl.constexpr,
     ROUTED_PER_RANK: tl.constexpr,
     FUSE_SHARED: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -90,39 +91,43 @@ def _eplb_place_experts_kernel(
     """EPLB replica mapping and load recording, plus the shared-expert route
     of `_append_shared_expert_kernel` when `FUSE_SHARED`, in one launch."""
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
-    mask = rows < num_tokens
+    ks = tl.arange(0, TOPK_P2)
+    row_mask = rows < num_tokens
+    mask = row_mask[:, None] & (ks[None, :] < TOPK)
     out_k = TOPK + FUSE_SHARED
-    for k in tl.static_range(TOPK):
-        e = tl.load(topk_ids_ptr + rows * TOPK + k, mask=mask, other=-1)
-        p = eplb_map_and_record(
-            e,
-            rows,
-            mask,
-            logical_to_physical,
-            replica_count,
-            num_logical,
-            map_stride,
-            expert_load,
-            num_physical,
-            record_enabled,
-            num_unpadded_tokens,
-        )
-        if FUSE_SHARED:
-            p = tl.where(p >= 0, p + p // ROUTED_PER_RANK, p)
-            w = tl.load(topk_weights_ptr + rows * TOPK + k, mask=mask, other=0.0)
-            tl.store(out_weights_ptr + rows * out_k + k, w, mask=mask)
-        tl.store(out_ids_ptr + rows * out_k + k, p, mask=mask)
+    # Map all routes of a row in one [BLOCK_M, TOPK_P2] tile so their dependent
+    # loads (id -> replica count -> map) overlap; decode has few row blocks.
+    e = tl.load(topk_ids_ptr + rows[:, None] * TOPK + ks[None, :], mask=mask, other=-1)
+    p = eplb_map_and_record(
+        e,
+        rows[:, None],
+        mask,
+        logical_to_physical,
+        replica_count,
+        num_logical,
+        map_stride,
+        expert_load,
+        num_physical,
+        record_enabled,
+        num_unpadded_tokens,
+    )
     if FUSE_SHARED:
+        p = tl.where(p >= 0, p + p // ROUTED_PER_RANK, p)
+        w = tl.load(
+            topk_weights_ptr + rows[:, None] * TOPK + ks[None, :], mask=mask, other=0.0
+        )
+        tl.store(out_weights_ptr + rows[:, None] * out_k + ks[None, :], w, mask=mask)
         tl.store(
             out_ids_ptr + rows * out_k + TOPK,
             tl.zeros_like(rows) + shared_expert_id,
-            mask=mask,
+            mask=row_mask,
         )
         tl.store(
             out_weights_ptr + rows * out_k + TOPK,
             tl.full([BLOCK_M], 1.0, tl.float32),
-            mask=mask,
+            mask=row_mask,
         )
+    tl.store(out_ids_ptr + rows[:, None] * out_k + ks[None, :], p, mask=mask)
 
 
 # AITER's tuned MegaMoE profile for DeepSeek-V4.1-Flash on EP8 is keyed on 48
@@ -526,6 +531,7 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
                 None if unpadded is None else unpadded[dbo_current_ubatch_id()],
                 self.shared_expert_id,
                 TOPK=self.routed_top_k,
+                TOPK_P2=triton.next_power_of_2(self.routed_top_k),
                 ROUTED_PER_RANK=self.num_routed_local_experts,
                 FUSE_SHARED=int(self.fuse_shared_expert),
                 BLOCK_M=block_m,
@@ -572,20 +578,44 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
             )
         return out_weights, out_ids
 
+    def router_eplb_args(self) -> tuple | None:
+        """The EPLB tables for a router that maps its routes to physical
+        replicas and records their load itself, or None when `place_experts`
+        has to (no EPLB, a fused shared expert slot, or logical-id counting)."""
+        state = self.eplb_state
+        if (
+            state.logical_to_physical_map is None
+            or self.fuse_shared_expert
+            or self._count_experts
+        ):
+            return None
+        unpadded = state.num_unpadded_tokens_tensors
+        return (
+            state.logical_to_physical_map,
+            state.logical_replica_count,
+            state.expert_load_view,
+            state.should_record_tensor,
+            None if unpadded is None else unpadded[dbo_current_ubatch_id()],
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         x_quant: QuantizedActivation | None = None,
+        placed: bool = False,
     ) -> torch.Tensor:
+        """`placed`: `topk_ids` are already EPLB physical slots (the router
+        applied `router_eplb_args`)."""
         assert self._capacities, "finalize_weights() must run before forward()"
         if self._count_experts:
             from vllm.models.deepseek_v41.amd import expert_counts
 
             expert_counts.count(self.prefix, self.num_logical_experts, topk_ids)
         if self.eplb_state.logical_to_physical_map is not None:
-            topk_weights, topk_ids = self.place_experts(topk_weights, topk_ids)
+            if not placed:
+                topk_weights, topk_ids = self.place_experts(topk_weights, topk_ids)
         elif self.fuse_shared_expert:
             topk_weights, topk_ids = self.append_shared_expert(topk_weights, topk_ids)
         if self.akr is not None:

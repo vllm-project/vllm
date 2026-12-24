@@ -65,7 +65,7 @@ from vllm.renderers.inputs.preprocess import (
 )
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import (
-    ChatParams,
+    RawChatParams,
     TokenizeParams,
     apply_max_tokenize_tokens,
     resolve_max_tokenize_tokens,
@@ -275,10 +275,6 @@ class AnthropicServingMessages(OpenAIServingChat):
         online_renderer: "OnlineRenderer",
         request_logger: RequestLogger | None,
         return_tokens_as_token_ids: bool = False,
-        reasoning_parser: str = "",
-        enable_auto_tools: bool = False,
-        tool_parser: str | None = None,
-        tool_strict_level: str | None = None,
         enable_prompt_tokens_details: bool = False,
         enable_force_include_usage: bool = False,
         enable_log_outputs: bool = False,
@@ -293,10 +289,6 @@ class AnthropicServingMessages(OpenAIServingChat):
             online_renderer=online_renderer,
             request_logger=request_logger,
             return_tokens_as_token_ids=return_tokens_as_token_ids,
-            reasoning_parser=reasoning_parser,
-            enable_auto_tools=enable_auto_tools,
-            tool_strict_level=tool_strict_level,
-            tool_parser=tool_parser,
             enable_prompt_tokens_details=enable_prompt_tokens_details,
             enable_force_include_usage=enable_force_include_usage,
             enable_log_outputs=enable_log_outputs,
@@ -391,8 +383,8 @@ class AnthropicServingMessages(OpenAIServingChat):
         ]
         renderer = online_renderer.renderer
         # Always probe a new assistant turn, regardless of template defaults.
-        params = renderer.resolve_chat_params(
-            ChatParams(
+        probe_chat_params = renderer.resolve_chat_params(
+            RawChatParams(
                 chat_template_kwargs={
                     "add_generation_prompt": True,
                     "continue_final_message": False,
@@ -401,7 +393,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         )
 
         def render(msgs: list[Any]) -> str:
-            _, prompt = renderer.render_messages(msgs, params)
+            _, prompt = renderer.render_messages(msgs, probe_chat_params)
             text, token_ids, _ = extract_prompt_components(
                 renderer.model_config, parse_dec_only_prompt(prompt)
             )

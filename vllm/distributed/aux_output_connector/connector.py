@@ -268,8 +268,8 @@ class AuxOutputSchedulerConnector(ABC):
 
     def flush_metadata(self) -> AuxOutputConnectorMetadata | None:
         """Metadata that hands the worker the writes due when the engine
-        pauses, which no step would send before it resumes. Nothing waits
-        for them. `None` for inline rows."""
+        pauses, which no step would send before it resumes. `None` for inline
+        rows."""
         return None
 
     @abstractmethod

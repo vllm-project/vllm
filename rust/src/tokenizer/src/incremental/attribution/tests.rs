@@ -112,7 +112,13 @@ fn decoded(text: &str, token_ids: &[u32], anchors: &[TokenAnchor]) -> DecodedTex
             .iter()
             .copied()
             .zip(anchors.iter().copied())
-            .map(|(token_id, anchor)| TokenAttribution { token_id, anchor })
+            // The token ID doubles as the position, so a test can follow each
+            // record through splits and appends.
+            .map(|(token_id, anchor)| TokenAttribution {
+                token_id,
+                position: token_id,
+                anchor,
+            })
             .collect(),
     }
 }
@@ -286,6 +292,42 @@ fn decoded_text_drain_prefix_preserves_order_across_anchor_kinds() {
     assert_eq!(dt, decoded("b", &[3, 4], &[visible(0), zero_width(1)]));
 }
 
+/// `prefix`, `append_prefix` and `discard_prefix` split as `drain_prefix`
+/// does.
+#[test]
+fn decoded_text_copied_and_discarded_prefixes_match_drain_prefix() {
+    let original = decoded(
+        "a你b",
+        &[1, 2, 3, 4, 5, 6, 7],
+        &[
+            visible(0),
+            visible(1),
+            visible(1),
+            visible(1),
+            zero_width(4),
+            visible(4),
+            zero_width(5),
+        ],
+    );
+    let receiver = decoded("x", &[9], &[visible(0)]);
+
+    for len in [0, 1, 4, 5] {
+        let mut drained = original.clone();
+        let prefix = drained.drain_prefix(len);
+        assert_eq!(original.prefix(len), prefix, "{len}");
+
+        let mut appended = receiver.clone();
+        appended.append_prefix(&original, len);
+        let mut expected = receiver.clone();
+        expected.append(prefix);
+        assert_eq!(appended, expected, "{len}");
+
+        let mut discarded = original.clone();
+        discarded.discard_prefix(len);
+        assert_eq!(discarded, drained, "{len}");
+    }
+}
+
 #[test]
 fn decoded_text_drain_prefix_then_append_reconstructs_original() {
     // ASCII, a byte-fallback group, and mid and trailing zero-width tokens.
@@ -312,7 +354,7 @@ fn decoded_text_drain_prefix_then_append_reconstructs_original() {
 }
 
 #[test]
-#[should_panic(expected = "is_char_boundary")]
+#[should_panic(expected = "not a char boundary")]
 fn decoded_text_drain_prefix_panics_off_char_boundary() {
     let mut dt = decoded("a你", &[1, 2], &[visible(0), visible(1)]);
 
@@ -355,8 +397,22 @@ fn check_attribution(case: &AttributionCase<'_>, decoder: &mut dyn IncrementalDe
         chunks.push(remaining);
     }
 
-    assert_eq!(chunks, case.expected_chunks, "chunks");
-    assert_eq!(full, case.expected_full, "full output");
+    // Positions count the pushed tokens across chunks.
+    let mut expected_chunks = case.expected_chunks.clone();
+    let mut expected_full = case.expected_full.clone();
+    for attributions in [
+        expected_chunks
+            .iter_mut()
+            .flat_map(|chunk| &mut chunk.attributions)
+            .collect::<Vec<_>>(),
+        expected_full.attributions.iter_mut().collect(),
+    ] {
+        for (attribution, position) in attributions.into_iter().zip(0..) {
+            attribution.position = position;
+        }
+    }
+    assert_eq!(chunks, expected_chunks, "chunks");
+    assert_eq!(full, expected_full, "full output");
     assert_eq!(
         full.attributions.len(),
         case.token_ids.len(),
@@ -378,8 +434,8 @@ fn check_attribution(case: &AttributionCase<'_>, decoder: &mut dyn IncrementalDe
         reconstructed_text.push_str(&chunk.text);
         reconstructed_attributions.extend(chunk.attributions.iter().map(|attribution| {
             TokenAttribution {
-                token_id: attribution.token_id,
                 anchor: attribution.anchor.offset_by(i64::from(chunk_start)),
+                ..*attribution
             }
         }));
     }
