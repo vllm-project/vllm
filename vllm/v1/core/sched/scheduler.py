@@ -841,6 +841,7 @@ class Scheduler(SchedulerInterface):
         # Encoder-related.
         scheduled_encoder_inputs: dict[str, list[int]] = {}
         running_encoder_evictions: dict[str, list[tuple[str, int]]] = {}
+        prefer_recomputable_victim = self._prefer_recomputable_preemption_victim()
         num_scheduled_encoder_inputs = 0
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
@@ -1012,7 +1013,9 @@ class Scheduler(SchedulerInterface):
 
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
-                    preempted_req = self._select_preemption_victim()
+                    preempted_req = self._select_preemption_victim(
+                        prefer_recomputable=prefer_recomputable_victim
+                    )
 
                     if not self._request_blocks_can_be_freed(
                         preempted_req
@@ -1153,7 +1156,7 @@ class Scheduler(SchedulerInterface):
                 )
                 if evictions and (
                     self.policy == SchedulingPolicy.PRIORITY
-                    or self._prefer_recomputable_preemption_victim()
+                    or prefer_recomputable_victim
                 ):
                     running_encoder_evictions[request_id] = evictions
 
@@ -2121,8 +2124,11 @@ class Scheduler(SchedulerInterface):
             and self.ec_connector is None
         )
 
-    def _select_preemption_victim(self) -> Request:
-        prefer_recomputable = self._prefer_recomputable_preemption_victim()
+    def _select_preemption_victim(
+        self, *, prefer_recomputable: bool | None = None
+    ) -> Request:
+        if prefer_recomputable is None:
+            prefer_recomputable = self._prefer_recomputable_preemption_victim()
         if self.policy == SchedulingPolicy.PRIORITY:
             if prefer_recomputable:
                 return max(
