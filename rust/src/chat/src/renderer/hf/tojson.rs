@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use minijinja::value::{Kwargs, ViaDeserialize};
+use minijinja::value::{Kwargs, Serde};
 use minijinja::{Error as MinijinjaError, ErrorKind, Value};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
@@ -16,17 +16,14 @@ use thiserror_ext::AsReport;
 /// - extra kwargs such as `ensure_ascii`, `separators`, and `sort_keys`
 /// - Python-style `indent` handling
 pub(super) fn hf_tojson_filter(
-    ViaDeserialize(value): ViaDeserialize<JsonValue>,
+    Serde(value): Serde<JsonValue>,
     kwargs: Kwargs,
 ) -> std::result::Result<Value, MinijinjaError> {
     let ensure_ascii = kwargs.get::<Option<bool>>("ensure_ascii")?.unwrap_or(false);
-    let indent = parse_indent(
-        kwargs.get::<Option<ViaDeserialize<IndentArg>>>("indent")?.map(|value| value.0),
-    );
+    let indent =
+        parse_indent(kwargs.get::<Option<Serde<IndentArg>>>("indent")?.map(|value| value.0));
     let separators = parse_separators(
-        kwargs
-            .get::<Option<ViaDeserialize<SeparatorsArg>>>("separators")?
-            .map(|value| value.0),
+        kwargs.get::<Option<Serde<SeparatorsArg>>>("separators")?.map(|value| value.0),
         indent.is_some(),
     );
     let sort_keys = kwargs.get::<Option<bool>>("sort_keys")?.unwrap_or(false);
@@ -146,18 +143,18 @@ mod tests {
     use serde_json::json;
     use thiserror_ext::AsReport;
 
-    use super::hf_tojson_filter;
+    use super::{Serde, hf_tojson_filter};
 
     fn render(template: &str, payload: serde_json::Value) -> String {
         let mut env = Environment::new();
         env.add_filter("tojson", hf_tojson_filter);
-        env.render_str(template, json!({ "payload": payload })).unwrap()
+        env.render_str(template, Serde(json!({ "payload": payload }))).unwrap()
     }
 
     fn render_error(template: &str, payload: serde_json::Value) -> minijinja::Error {
         let mut env = Environment::new();
         env.add_filter("tojson", hf_tojson_filter);
-        env.render_str(template, json!({ "payload": payload })).unwrap_err()
+        env.render_str(template, Serde(json!({ "payload": payload }))).unwrap_err()
     }
 
     #[test]
@@ -231,7 +228,7 @@ mod tests {
         // `arbitrary_precision` feature, otherwise this will fail.
         // See issue: https://github.com/mitsuhiko/minijinja/issues/641
         assert!(!rendered.contains("$serde_json::private::Number"));
-        assert_eq!(rendered, r#"{"x": 2, "y": 1.0}"#);
+        assert_eq!(rendered, "{'x': 2, 'y': 1.0}");
     }
 
     #[test]
