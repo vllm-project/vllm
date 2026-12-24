@@ -1150,6 +1150,29 @@ def test_skip_masked_vocab_blocks_is_bitwise_identical(
     torch.testing.assert_close(sampled[valid], ref_sampled[valid], rtol=0, atol=0)
 
 
+def _assert_block_verification_matches_unskipped(
+    inputs: dict, num_speculative_steps: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # -1e4 underflows exp() to 0.0 in fp32 without triggering block_target_max == -inf.
+    ref_inputs = {**inputs, "target_logits": inputs["target_logits"].clamp_min(-1e4)}
+    ref_sampled, ref_num_sampled = _rejection_sample(
+        **ref_inputs,
+        num_speculative_steps=num_speculative_steps,
+        use_block_verification=True,
+    )
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=num_speculative_steps,
+        use_block_verification=True,
+    )
+    torch.testing.assert_close(num_sampled, ref_num_sampled, rtol=0, atol=0)
+    valid = torch.arange(
+        num_speculative_steps + 1, device=num_sampled.device
+    ) < num_sampled.unsqueeze(1)
+    torch.testing.assert_close(sampled[valid], ref_sampled[valid], rtol=0, atol=0)
+    return sampled, num_sampled
+
+
 @pytest.mark.parametrize(
     ("vocab_size", "draft_vocab_size"),
     [(4 * 8192, 4 * 8192), (3 * 8192 + 500, 2 * 8192 + 123)],
@@ -1161,12 +1184,11 @@ def test_block_verification_skip_masked_vocab_blocks(
     computation and matches the unskipped path bitwise.
     """
     torch.manual_seed(0)
-    device = DEVICE
     K = 3
-    target_logits_1d = torch.randn(vocab_size, device=device)
+    target_logits_1d = torch.randn(vocab_size, device=DEVICE)
     target_logits_1d[8192 : 2 * 8192] = float("-inf")
     target_logits_1d[2 * 8192 + 100 :] = float("-inf")
-    draft_logits_1d = torch.randn(vocab_size, device=device)
+    draft_logits_1d = torch.randn(vocab_size, device=DEVICE)
     draft_logits_1d[draft_vocab_size:] = float("-inf")
     inputs = _build_rejection_sample_inputs(
         target_logits_1d, draft_logits_1d, K, temperature=1.0, num_trials=64
@@ -1174,19 +1196,34 @@ def test_block_verification_skip_masked_vocab_blocks(
     inputs["draft_logits"] = inputs["draft_logits"][
         :, :, :draft_vocab_size
     ].contiguous()
+    _assert_block_verification_matches_unskipped(inputs, K)
 
-    # -1e4 underflows exp() to 0.0 in fp32 without triggering block_target_max == -inf.
-    ref_inputs = dict(inputs)
-    ref_inputs["target_logits"] = inputs["target_logits"].clamp_min(-1e4)
-    ref_sampled, ref_num_sampled = _rejection_sample(
-        **ref_inputs, num_speculative_steps=K, use_block_verification=True
+
+def test_block_verification_skip_masked_varies_across_steps():
+    """Step 0 masks the last block (p_1=0.5); step 1 puts the only live target
+    token there outside draft_vocab_size (residual mass=0.5).
+    """
+    torch.manual_seed(0)
+    K, num_trials = 2, 64
+    vocab_size, draft_vocab_size = 2 * 8192 + 500, 8192 + 123
+    live_token = vocab_size - 1
+    target_logits_1d = torch.full((vocab_size,), float("-inf"), device=DEVICE)
+    target_logits_1d[:2] = 0.0
+    draft_logits_1d = torch.full((vocab_size,), float("-inf"), device=DEVICE)
+    draft_logits_1d[0] = 0.0
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d, draft_logits_1d, K, temperature=1.0, num_trials=num_trials
     )
-    sampled, num_sampled = _rejection_sample(
-        **inputs, num_speculative_steps=K, use_block_verification=True
-    )
-    torch.testing.assert_close(num_sampled, ref_num_sampled, rtol=0, atol=0)
-    valid = torch.arange(K + 1, device=device) < num_sampled.unsqueeze(1)
-    torch.testing.assert_close(sampled[valid], ref_sampled[valid], rtol=0, atol=0)
+    inputs["draft_logits"] = inputs["draft_logits"][
+        :, :, :draft_vocab_size
+    ].contiguous()
+    target_logits_3d = inputs["target_logits"].view(num_trials, K + 1, vocab_size)
+    target_logits_3d[:, 1, :] = float("-inf")
+    target_logits_3d[:, 1, live_token] = 0.0
+
+    sampled, num_sampled = _assert_block_verification_matches_unskipped(inputs, K)
+    assert (num_sampled == 2).any()
+    assert (sampled[num_sampled == 2, 1] == live_token).all()
 
 
 def test_block_verification_zero_prefix_residual_mass():
@@ -1194,33 +1231,21 @@ def test_block_verification_zero_prefix_residual_mass():
     becomes -inf so later steps skip residual mass calculation and match bitwise.
     """
     torch.manual_seed(0)
-    device = DEVICE
-    K = 3
-    num_trials = 64
-    vocab_size = 2 * 8192
-    target_logits_1d = torch.randn(vocab_size, device=device)
-    draft_logits_1d = target_logits_1d + 0.25 * torch.randn(vocab_size, device=device)
+    K, num_trials, vocab_size = 3, 64, 2 * 8192
+    target_logits_1d = torch.randn(vocab_size, device=DEVICE)
+    draft_logits_1d = target_logits_1d + 0.25 * torch.randn(vocab_size, device=DEVICE)
     inputs = _build_rejection_sample_inputs(
         target_logits_1d, draft_logits_1d, K, temperature=1.0, num_trials=num_trials
     )
     target_logits_3d = inputs["target_logits"].view(num_trials, K + 1, vocab_size)
     step1_draft = inputs["draft_sampled"].view(num_trials, K + 1)[:, 2]
-    rows = torch.arange(num_trials, device=device)
-    target_logits_3d[rows, 1, step1_draft] = float("-inf")
+    target_logits_3d[torch.arange(num_trials, device=DEVICE), 1, step1_draft] = float(
+        "-inf"
+    )
 
-    ref_inputs = dict(inputs)
-    ref_inputs["target_logits"] = inputs["target_logits"].clamp_min(-1e4)
-    ref_sampled, ref_num_sampled = _rejection_sample(
-        **ref_inputs, num_speculative_steps=K, use_block_verification=True
-    )
-    sampled, num_sampled = _rejection_sample(
-        **inputs, num_speculative_steps=K, use_block_verification=True
-    )
+    _, num_sampled = _assert_block_verification_matches_unskipped(inputs, K)
     assert (num_sampled <= 2).all()
     assert (num_sampled == 2).any()
-    torch.testing.assert_close(num_sampled, ref_num_sampled, rtol=0, atol=0)
-    valid = torch.arange(K + 1, device=device) < num_sampled.unsqueeze(1)
-    torch.testing.assert_close(sampled[valid], ref_sampled[valid], rtol=0, atol=0)
 
 
 def test_placeholder_draft_token_rejected():
