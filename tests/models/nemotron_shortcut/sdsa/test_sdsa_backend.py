@@ -249,8 +249,9 @@ class SdsaFixture:
         )
         keys, scales = prefill.indexer_pages(k_cache, self.sdsa.indexer_dtype)
         page, offset = slots // PAGE, slots % PAGE  # the page views are not flat
-        if scales is None:  # BF16 keys, as they are
-            keys[page, offset] = index_key
+        if scales is None:  # BF16 or FP8 keys (index_put_ lacks float8)
+            key_bytes = index_key.to(keys.dtype).view(torch.uint8)
+            keys.view(torch.uint8)[page, offset] = key_bytes
             return
         one = torch.ones(1, device="cuda")  # NVFP4 keys, through vLLM's quantizer
         values, block_scales = ops.scaled_fp4_quant(
@@ -334,6 +335,17 @@ class SdsaFixture:
         assert torch.equal(selected >= 0, valid)
         ordered = selected.sort(1).values
         assert not ((ordered[:, 1:] == ordered[:, :-1]) & (ordered[:, 1:] >= 0)).any()
+        index_query = inputs[0][:rows].float()
+        if self.sdsa.indexer_dtype == "fp8":
+            scale = prefill.E4M3_MAX / index_query.abs().amax(-1, keepdim=True).clamp(
+                min=prefill.E4M3_SCALE_EPS
+            )
+            index_query = (
+                (index_query * scale)
+                .clamp(-prefill.E4M3_MAX, prefill.E4M3_MAX)
+                .to(E4M3)
+                .float()
+            )
         keys = self.history[..., :128].flatten(0, 1).float()
         keys_values = self.history[..., 128:].flatten(0, 1).float()
         query = inputs[2][:rows].float()
@@ -353,7 +365,7 @@ class SdsaFixture:
         for start in range(0, rows, 512):
             chunk = slice(start, start + 512)
             request, end = self.request[chunk, None], self.position[chunk, None] + 1
-            scores = inputs[0][chunk].float() @ keys.T
+            scores = index_query[chunk] @ keys.T
             scores.masked_fill_((owner != request) | (key_position >= end), -torch.inf)
             columns = request * self.length + selected[chunk].clamp(min=0)
             chosen = scores.gather(1, columns).masked_fill(~valid[chunk], -torch.inf)
@@ -398,15 +410,26 @@ class SdsaFixture:
         return selected
 
 
-@pytest.mark.parametrize("top_k", [2048, 512])
-@pytest.mark.parametrize("spec", SHAPES, ids=[spec.name for spec in SHAPES])
 @pytest.mark.parametrize(
-    ("indexer_dtype", "prefill_core"),
-    [("nvfp4", "union"), ("nvfp4", "token"), ("bf16", "union")],
+    ("indexer_dtype", "prefill_core", "top_k", "spec"),
+    [
+        *[("nvfp4", "union", 2048, s) for s in SHAPES],
+        ("nvfp4", "union", 512, SHAPES[2]),
+        ("nvfp4", "union", 512, SHAPES[4]),
+        ("nvfp4", "token", 2048, SHAPES[2]),
+        ("nvfp4", "token", 512, SHAPES[4]),
+        ("bf16", "union", 2048, SHAPES[2]),
+        ("bf16", "union", 512, SHAPES[4]),
+        ("fp8", "token", 2048, SHAPES[2]),
+        ("fp8", "token", 2048, SHAPES[3]),
+        ("fp8", "token", 512, SHAPES[4]),
+        ("fp8", "union", 2048, SHAPES[5]),
+    ],
+    ids=lambda x: x.name if isinstance(x, BatchSpec) else str(x),
 )
 @torch.inference_mode()
 def test_sdsa_matches_reference(
-    spec, indexer_dtype, prefill_core, top_k, monkeypatch, workspace_init
+    indexer_dtype, prefill_core, top_k, spec, monkeypatch, workspace_init
 ) -> None:
     """One step of each shape matches the reference, and its metadata builds do
     not sync with the host. A row with at most K keys attends to all of them."""
@@ -415,6 +438,11 @@ def test_sdsa_matches_reference(
     )
     worker = worker_config(112, 16384, max(spec.compute_num_tokens(), 1))
     fixture = SdsaFixture(worker, config)
+    if indexer_dtype in ("bf16", "fp8"):
+        # Interleave another layer's pages so flattening the cache would copy it.
+        cache = fixture.layer.indexer_cache
+        pages, rows, width = cache.kv_cache.shape
+        cache.kv_cache = cache.kv_cache.new_zeros(2 * pages, rows, width)[::2]
     fixture.step(spec)  # warms the pinned host pool, which syncs once
     monkeypatch.setattr(gsd, "_SYNC_CHECK_MODE", "error")
     monkeypatch.setattr(gsd, "_sync_check_enabled", True)
@@ -646,18 +674,24 @@ def test_dense_decode_chunks_of_at_most_chunk_requests(
     fixture.run(steps)
 
 
-@pytest.mark.parametrize("top_k", [2048, 512])
 @pytest.mark.parametrize(
-    ("heads", "drafts", "route"),
-    [(20, 0, "dense"), (112, 0, "fused"), (112, 3, "split")],
-)
-@pytest.mark.parametrize(
-    ("indexer_dtype", "kv_cache_dtype"),
-    [("nvfp4", "auto"), ("nvfp4", "fp8"), ("nvfp4", "nvfp4"), ("bf16", "auto")],
+    ("top_k", "heads", "drafts", "route", "indexer_dtype", "kv_cache_dtype"),
+    [
+        (2048, 20, 0, "dense", "nvfp4", "auto"),
+        (2048, 112, 0, "fused", "nvfp4", "fp8"),
+        (2048, 112, 3, "split", "nvfp4", "fp8"),
+        (512, 20, 0, "dense", "nvfp4", "fp8"),
+        (2048, 20, 0, "dense", "nvfp4", "nvfp4"),
+        (2048, 112, 0, "fused", "nvfp4", "nvfp4"),
+        (512, 112, 3, "split", "nvfp4", "nvfp4"),
+        (512, 112, 3, "split", "bf16", "auto"),
+        (2048, 112, 3, "split", "fp8", "fp8"),
+        (512, 20, 0, "dense", "fp8", "fp8"),
+    ],
 )
 @torch.inference_mode()
 def test_decode_cudagraph_replays_changed_metadata(
-    heads, drafts, route, indexer_dtype, kv_cache_dtype, top_k, workspace_init
+    top_k, heads, drafts, route, indexer_dtype, kv_cache_dtype, workspace_init
 ) -> None:
     """Decode steps of new lengths replay one full CUDA graph and match the
     reference; padding requests (length 0) select nothing. 20 heads take the
@@ -872,6 +906,8 @@ def test_builder_slots_address_its_kernel_pages(dcp_rank, expected) -> None:
         slot_mapping=torch.full((8,), -1, device="cuda"),  # 6 tokens, 2 padding
         num_actual_tokens=6,
         num_reqs=3,
+        max_query_len=3,
+        query_start_loc_cpu=torch.tensor([0, 3, 4, 6], dtype=torch.int32),
         query_start_loc=torch.tensor([0, 3, 4, 6], dtype=torch.int32, device="cuda"),
         seq_lens=torch.tensor([66, 1, 0], dtype=torch.int32, device="cuda"),
         block_table_tensor=torch.tensor(
@@ -879,6 +915,44 @@ def test_builder_slots_address_its_kernel_pages(dcp_rank, expected) -> None:
         ),
     )
     assert builder.kernel_page_slots(common).tolist() == expected
+
+
+@torch.inference_mode()
+def test_uniform_slots_skip_missing_positions_and_padding() -> None:
+    rows = 300
+    slots = torch.full((2 * rows + 2,), -1, device="cuda")
+    config = worker_config(20, 8192, len(slots))
+    spec = AttentionSpec(
+        block_size=PAGE, num_kv_heads=1, head_size=HEAD, dtype=torch.bfloat16
+    )
+    builder = backend.SdsaPagesMetadataBuilder(spec, ["core"], config, slots.device)
+    starts = torch.arange(3, dtype=torch.int32) * rows
+    common = CommonAttentionMetadata(
+        query_start_loc=starts.cuda(),
+        query_start_loc_cpu=starts,
+        seq_lens=torch.tensor([1, rows], dtype=torch.int32, device="cuda"),
+        num_reqs=2,
+        num_actual_tokens=len(slots),
+        max_query_len=rows,
+        max_seq_len=rows,
+        block_table_tensor=torch.arange(10, dtype=torch.int32, device="cuda").view(
+            2, 5
+        ),
+        slot_mapping=slots,
+    )
+    expected = slots.clone()
+    expected[rows - 1] = 0
+    expected[rows : 2 * rows] = 5 * PAGE + torch.arange(rows, device="cuda")
+    assert torch.equal(builder.build(0, common).slot_mapping, expected)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        mapped = builder.kernel_page_slots(common)
+    # A shorter replay can advance the padded row's length between draft steps.
+    common.query_start_loc[-1] = rows
+    graph.replay()
+    expected[rows:] = -1
+    assert torch.equal(mapped, expected)
 
 
 @pytest.mark.parametrize("top_k", [512, 2048])
@@ -1202,3 +1276,31 @@ def test_nvfp4_native_decode_matches_fp8_path(rows, with_lengths) -> None:
     assert error <= 1.5 * fp8_path_error, (error, fp8_path_error)
     expected_lse = logits.logsumexp(-1) / math.log(2)
     torch.testing.assert_close(lse[live], expected_lse, atol=1e-4, rtol=0)
+
+
+@torch.inference_mode()
+def test_write_index_qk_fp8_scaling_and_edge_cases() -> None:
+    """FP8 write saturates keys, scales queries by E4M3_MAX / amax, and avoids
+    NaN on zero, tiny or inf rows."""
+    key = torch.zeros(2, 128, dtype=torch.bfloat16, device="cuda")
+    key[0, :3] = torch.tensor([600.0, -500.0, 1.5])
+    key[1] = 10.0
+    keys = torch.zeros(1, PAGE, 128, dtype=E4M3, device="cuda")
+    query = torch.zeros(5, 128, dtype=torch.bfloat16, device="cuda")
+    query[0, :2] = torch.tensor([2.0, -0.5])
+    query[1, :2] = torch.tensor([896.0, -224.0])
+    query[2, 0], query[3, 0] = 2.0**-120, float("inf")
+    packed_query = torch.empty(5, 128, dtype=E4M3, device="cuda")
+    prefill.write_index_qk(
+        key,
+        torch.tensor([1, -1], device="cuda"),
+        keys,
+        query,
+        torch.arange(5, device="cuda"),
+        packed_query,
+    )
+    assert keys[0, 1, :3].float().tolist() == [prefill.E4M3_MAX, -prefill.E4M3_MAX, 1.5]
+    assert bool((keys[0, 0].float() == 0).all())
+    assert packed_query[:2, :2].float().tolist() == [[prefill.E4M3_MAX, -112.0]] * 2
+    assert not bool(packed_query.isnan().any())
+    assert packed_query[2:5, 0].float().tolist() == [0.0, prefill.E4M3_MAX, 0.0]
