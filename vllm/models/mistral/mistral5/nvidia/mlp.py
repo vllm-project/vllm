@@ -42,7 +42,16 @@ def _clamped_relu2(hidden_states: torch.Tensor, clamp_scale: float) -> torch.Ten
     num_elements = hidden_states.numel()
     if num_elements == 0:
         return out
-    block_size = 1024
+    # On SM103, BLOCK_SIZE=4096 with 2 pipeline stages speeds up large prefill
+    # activations (1.14x-1.53x), while small decode batches keep BLOCK_SIZE=1024
+    # to maintain full SM occupancy (>= 1024 CTAs at 4M elements).
+    use_large_tile = (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability(103)
+        and num_elements >= 4_194_304
+    )
+    block_size = 4096 if use_large_tile else 1024
+    launch_kwargs: dict[str, int] = {"num_stages": 2} if use_large_tile else {}
     _clamped_relu2_kernel[(triton.cdiv(num_elements, block_size),)](
         hidden_states,
         out,
@@ -52,6 +61,7 @@ def _clamped_relu2(hidden_states: torch.Tensor, clamp_scale: float) -> torch.Ten
         BLOCK_SIZE=block_size,
         launch_pdl=current_platform.is_arch_support_pdl(),
         num_warps=4,
+        **launch_kwargs,
     )
     return out
 
