@@ -491,6 +491,24 @@ class HummingLinearMethod(LinearMethodBase):
             if block_size is not None:
                 layer.weight_block_size = block_size
 
+        if (
+            isinstance(self.weight_schema, _hm.HummingWeightSchema)
+            and self.weight_schema.weight_scale_type == _hm.WeightScaleType.BLOCK
+        ):
+            block_n = self.weight_schema.weight_scale_group_size_n
+            block_k = self.weight_schema.weight_scale_group_size
+            # Merged layers place each shard's scales by whole blocks.
+            if len(output_partition_sizes) > 1 and any(
+                size % block_n for size in output_partition_sizes
+            ):
+                raise ValueError(
+                    f"Humming block scales with group_size_n={block_n} need every "
+                    "merged projection to be a multiple of it, got output sizes "
+                    f"{output_partition_sizes}. Skip this layer or use another "
+                    "weight_scale_type."
+                )
+            layer.weight_block_size = (block_n, block_k or input_size_per_partition)
+
         weight_tensor_attrs = self.weight_schema.get_tensors_attrs(
             shape_n=layer.output_partition_sizes_sum,
             shape_k=layer.input_size_per_partition,
