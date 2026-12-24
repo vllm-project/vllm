@@ -1036,7 +1036,10 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "Idefics3ForConditionalGeneration": _HfExamplesInfo(
         "HuggingFaceM4/Idefics3-8B-Llama3",
-        extras={"tiny": "HuggingFaceTB/SmolVLM-256M-Instruct"},
+        extras={
+            "tiny": "HuggingFaceTB/SmolVLM-256M-Instruct",
+            "2b": "HuggingFaceTB/SmolVLM-Instruct",
+        },
     ),
     "InklingForConditionalGeneration": _HfExamplesInfo(
         "thinkingmachines/Inkling-NVFP4", tokenizer_mode="inkling", max_model_len=4096
