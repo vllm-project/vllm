@@ -152,8 +152,7 @@ async fn report(
             ..Default::default()
         },
         !run.buffered,
-    )
-    .map_err(crate::Error::from);
+    );
     let parsed = unified_event_stream(decoded, parser(&tokenizer), run.attach, false);
     let events: Vec<ChatEvent> =
         structured_chat_event_stream(parsed, None).try_collect().await.unwrap();

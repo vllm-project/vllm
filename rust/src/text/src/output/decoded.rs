@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::VecDeque;
+use std::mem::take;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
-use asynk_strim_attr::{TryYielder, try_stream};
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, trace};
 use vllm_engine_core_client::AbortCause;
@@ -12,8 +15,8 @@ use vllm_engine_core_client::protocol::output::{AuxObject, RequestSpecDecodeMetr
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::{
-    AuxOutputRows, FinishReason, GenerateOutput, PromptCacheUsage, RequestTimestamps, TokenUsage,
-    WeightVersionSpan, WeightVersions,
+    AuxOutputRows, BoxGenerateOutputStream, FinishReason, GenerateOutput, PromptCacheUsage,
+    RequestTimestamps, TokenUsage, WeightVersionSpan, WeightVersions,
 };
 use vllm_tokenizer::{DecodedText, DynTokenizer, IncrementalDecoder};
 
@@ -115,6 +118,37 @@ pub struct Finished {
     pub timestamps: RequestTimestamps,
 }
 
+impl Finished {
+    /// End the request at its `output_token_count`-th token, which completed
+    /// `stop_str`, dropping what describes the tokens after it.
+    pub fn cut_at_stop_string(
+        &mut self,
+        output_token_count: usize,
+        stop_str: String,
+    ) -> crate::Result<()> {
+        let num_cut = self.usage.output_token_count - output_token_count;
+        self.usage.output_token_count = output_token_count;
+        self.finish_reason = FinishReason::Stop(Some(StopReason::Text(stop_str)));
+        if let Some(spans) = &mut self.weight_versions {
+            spans.retain(|span| span.start < output_token_count);
+            if let Some(last) = spans.last_mut() {
+                last.end = last.end.min(output_token_count);
+            } else {
+                // No token left has a label.
+                self.weight_versions = None;
+            }
+        }
+        if let Some(rows) = &mut self.routed_experts {
+            // Like Python's `_trim_surplus_tokens`, drop the routed-expert
+            // rows of the cut tokens from the end.
+            let row_count = rows.shape.first().copied().unwrap_or(0);
+            rows.truncate_rows(row_count.saturating_sub(num_cut))
+                .map_err(vllm_llm::Error::from)?;
+        }
+        Ok(())
+    }
+}
+
 /// Sample metadata emitted by one engine output update.
 ///
 /// Token IDs, logprobs and sampling-mask rows share the engine-update clock and
@@ -131,6 +165,38 @@ pub struct SampledDelta {
     pub logprobs: Option<DecodedLogprobs>,
     /// Sampling support sets aligned with `token_ids`, when requested.
     pub sampling_mask: Option<SamplingMask>,
+}
+
+impl SampledDelta {
+    /// Append the samples of a later engine output.
+    fn append(&mut self, later: Self) {
+        if self.token_ids.is_empty() {
+            *self = later;
+            return;
+        }
+        self.timestamp = later.timestamp;
+        self.token_ids.extend(later.token_ids);
+        if let Some(later) = later.logprobs {
+            self.logprobs
+                .get_or_insert_with(|| DecodedLogprobs { positions: vec![] })
+                .positions
+                .extend(later.positions);
+        }
+        if let Some(later) = later.sampling_mask {
+            self.sampling_mask.get_or_insert_default().rows.extend(later.rows);
+        }
+    }
+
+    /// Keep the first `num_tokens` samples.
+    pub fn truncate(&mut self, num_tokens: usize) {
+        self.token_ids.truncate(num_tokens);
+        if let Some(logprobs) = &mut self.logprobs {
+            logprobs.positions.truncate(num_tokens);
+        }
+        if let Some(mask) = &mut self.sampling_mask {
+            mask.rows.truncate(num_tokens);
+        }
+    }
 }
 
 /// Internal decoded-text event emitted before higher-level assistant
@@ -199,72 +265,164 @@ impl IncrementalDecoder for TokenOnlyDecoder {
     }
 }
 
-/// Convert the output token stream from the `vllm_llm` layer into incrementally
-/// decoded text.
-#[try_stream]
-pub async fn decoded_text_event_stream(
+/// Decoded text of one request, as a stream of [`DecodedTextEvent`].
+///
+/// A consumer that finds the end of the output itself can [`finish`] it.
+///
+/// [`finish`]: Self::finish
+pub struct DecodedTextStream {
+    /// The engine's outputs, `None` once the request has ended.
+    raw_stream: Option<BoxGenerateOutputStream>,
     request_id: String,
     tokenizer: DynTokenizer,
-    mut raw_stream: impl Stream<Item = vllm_llm::Result<GenerateOutput>> + Unpin,
+    decode_options: TextDecodeOptions,
+    /// Whether to return one update per engine output rather than a single
+    /// final one.
+    intermediate: bool,
+    /// Created at the first output, which carries the prompt.
+    decoder: Option<Box<dyn IncrementalDecoder>>,
+    stop_matcher: Option<StopStringMatcher>,
+    /// What the last engine output gave and is not returned yet.
+    events: VecDeque<crate::Result<DecodedTextEvent>>,
+    /// Text and samples not in an event yet.
+    decoded: DecodedText,
+    sampled: SampledDelta,
+    /// Length of all released text.
+    output_text_len: usize,
+    totals: OutputTotals,
+}
+
+/// Convert the output token stream from the `vllm_llm` layer into incrementally
+/// decoded text.
+pub fn decoded_text_event_stream(
+    request_id: String,
+    tokenizer: DynTokenizer,
+    raw_stream: impl Stream<Item = vllm_llm::Result<GenerateOutput>> + Send + 'static,
     mut decode_options: TextDecodeOptions,
     intermediate: bool,
-    mut y: TryYielder<DecodedTextEvent, Error>,
-) -> crate::Result<()> {
-    let mut decoder: Option<Box<dyn IncrementalDecoder>> = None;
-    let mut prompt_token_count = 0_usize;
-    let mut prompt_cache_usage = PromptCacheUsage::default();
-    let mut sampled_token_ids = Vec::new();
-    let mut output_token_count: usize = 0;
-    let mut sampled_logprobs: Option<DecodedLogprobs> = None;
-    let mut weight_versions = WeightVersions::default();
-    let mut sampled_sampling_mask: Option<SamplingMask> = None;
-    // Rows received so far, checked against the token count at the end.
-    let mut sampling_mask_row_count: Option<usize> = None;
-    let mut routed_experts = AuxOutputRows::default();
-    let text_tokenizer = decode_options.detokenize.then_some(&tokenizer);
-    let mut stop_matcher = decode_options
+) -> DecodedTextStream {
+    let stop_matcher = decode_options
         .stop_strings
         .take()
         .filter(|stops| !stops.is_empty())
         .map(|stops| StopStringMatcher::new(stops, decode_options.include_stop_str_in_output));
-    // Released text not emitted yet, and the length of all released text.
-    let mut decoded = DecodedText::default();
-    let mut output_text_len = 0_usize;
+    DecodedTextStream {
+        raw_stream: Some(raw_stream.boxed()),
+        request_id,
+        tokenizer,
+        decode_options,
+        intermediate,
+        decoder: None,
+        stop_matcher,
+        events: VecDeque::new(),
+        decoded: DecodedText::default(),
+        sampled: SampledDelta::default(),
+        output_text_len: 0,
+        totals: OutputTotals::default(),
+    }
+}
 
-    while let Some(next) = raw_stream.next().await {
-        let mut output = next?;
-        prompt_cache_usage.merge(output.prompt_cache_usage);
+impl Stream for DecodedTextStream {
+    type Item = crate::Result<DecodedTextEvent>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            if let Some(event) = this.events.pop_front() {
+                return Poll::Ready(Some(event));
+            }
+            let Some(raw_stream) = &mut this.raw_stream else {
+                return Poll::Ready(None);
+            };
+            let result = match ready!(raw_stream.poll_next_unpin(cx)) {
+                Some(Ok(output)) => this.decode(output),
+                Some(Err(error)) => Err(error.into()),
+                None => Err(Error::StreamClosedBeforeTerminalOutput {
+                    request_id: this.request_id.clone(),
+                }),
+            };
+            if let Err(error) = result {
+                this.raw_stream = None;
+                this.events.push_back(Err(error));
+            }
+        }
+    }
+}
+
+impl DecodedTextStream {
+    /// A stream of hand-built events for tests, with no request behind it.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn for_test(events: impl IntoIterator<Item = DecodedTextEvent>) -> Self {
+        Self {
+            raw_stream: None,
+            events: events.into_iter().map(Ok).collect(),
+            ..decoded_text_event_stream(
+                "test".to_string(),
+                Arc::new(vllm_tokenizer::UnavailableTokenizer::new(0)),
+                futures::stream::empty(),
+                TextDecodeOptions::default(),
+                true,
+            )
+        }
+    }
+
+    /// End the request after the updates returned so far, as a normal finish,
+    /// and return its terminal metadata.
+    ///
+    /// For a request with intermediate updates whose final update has not been
+    /// returned. To end inside the last returned update, cut the result, or the
+    /// metadata the final update already carries, with
+    /// [`Finished::cut_at_stop_string`].
+    pub fn finish(&mut self) -> crate::Result<Box<Finished>> {
+        self.stop_engine();
+        self.finished(FinishReason::Stop(None))
+    }
+
+    /// Intentionally drop the stream with explicit cause, so that the engine core
+    /// can distinguish between such normal completion vs an unexpected
+    /// early drop.
+    fn stop_engine(&mut self) {
+        AbortCause::CallerFinished.drop_as(self.raw_stream.take());
+    }
+
+    fn finished(&mut self, finish_reason: FinishReason) -> crate::Result<Box<Finished>> {
+        take(&mut self.totals).finished(&self.request_id, finish_reason)
+    }
+
+    /// Decode one engine output into the events it gives.
+    fn decode(&mut self, mut output: GenerateOutput) -> crate::Result<()> {
+        self.totals.usage.prompt_cache_usage.merge(output.prompt_cache_usage);
 
         let progress_only = output.is_progress_only();
         if let Some(remaining) = output.remaining_prefill_tokens.take() {
-            y.yield_ok(DecodedTextEvent::PrefillProgress(remaining)).await;
+            self.events.push_back(Ok(DecodedTextEvent::PrefillProgress(remaining)));
             if progress_only {
-                continue;
+                return Ok(());
             }
         }
 
+        let text_tokenizer = self.decode_options.detokenize.then_some(&self.tokenizer);
         // If it's the first output, init states and yield `Start` event.
-        if decoder.is_none() {
+        if self.decoder.is_none() {
             let prompt_token_id_logprobs = output
                 .prompt_info
                 .as_mut()
                 .and_then(|info| info.prompt_token_id_logprobs.take());
             let prompt_token_ids =
                 output.prompt_token_ids().expect("first llm output must carry prompt token ids");
-            prompt_token_count = prompt_token_ids.len();
+            self.totals.usage.prompt_token_count = prompt_token_ids.len();
 
-            let dec = match text_tokenizer {
+            self.decoder = Some(match text_tokenizer {
                 Some(tokenizer) => tokenizer.clone().create_decode_stream(
                     prompt_token_ids,
-                    decode_options.skip_special_tokens.unwrap_or(true),
+                    self.decode_options.skip_special_tokens.unwrap_or(true),
                 ),
                 None => Box::new(TokenOnlyDecoder),
-            };
-            decoder = Some(dec);
+            });
 
-            y.yield_ok(DecodedTextEvent::Start {
+            self.events.push_back(Ok(DecodedTextEvent::Start {
                 prompt_token_ids: prompt_token_ids.clone(),
-                prompt_cache_usage,
+                prompt_cache_usage: self.totals.usage.prompt_cache_usage,
                 prompt_logprobs: output
                     .prompt_logprobs()
                     .map(|logprobs| {
@@ -272,24 +430,17 @@ pub async fn decoded_text_event_stream(
                     })
                     .transpose()?,
                 prompt_token_id_logprobs,
-            })
-            .await;
-        };
-        let decoder = decoder.as_mut().unwrap();
+            }));
+        }
+        let decoder = &mut **self.decoder.as_mut().unwrap();
 
-        let kv_transfer_params = output.kv_transfer_params;
-        let ec_transfer_params = output.ec_transfer_params;
-        let spec_decode_metrics = output.spec_decode_metrics.map(|metrics| *metrics);
-        let aux_objects = output.aux_objects;
-        let mut finish_reason = output.finish_reason;
-        let mut stop_str_matched = false;
         // A backend that matched a stop string itself, such as a remote server
         // given the stop strings, ends on the token that completes the string,
         // which stays decodable so that the match below finds it too.
         let suppress_terminal_stop_token = matches!(
-            finish_reason,
+            output.finish_reason,
             Some(FinishReason::Stop(None | Some(StopReason::TokenId(_))))
-        ) && !decode_options.include_stop_str_in_output;
+        ) && !self.decode_options.include_stop_str_in_output;
         let decodable_token_ids = if suppress_terminal_stop_token {
             // Match Python V1 token-stop detokenization by keeping the stop token
             // in metadata while excluding it from user-visible text.
@@ -298,30 +449,25 @@ pub async fn decoded_text_event_stream(
             &output.token_ids
         };
 
-        let mut truncate_tokens_to = None;
+        let previous_token_count = self.totals.usage.output_token_count;
+        let mut stop = None;
         let raw_positions = output.logprobs.as_ref().map(|logprobs| &logprobs.positions[..]);
         let mut positions = Vec::new();
         for (tok_idx, &token_id) in decodable_token_ids.iter().enumerate() {
             // Candidates are previewed on the history before this token.
             if let Some(position) = raw_positions.and_then(|positions| positions.get(tok_idx)) {
-                positions.push(decode_position_logprobs(
-                    text_tokenizer,
-                    &mut **decoder,
-                    position,
-                )?);
+                positions.push(decode_position_logprobs(text_tokenizer, decoder, position)?);
             }
             decoder.push_token(token_id)?;
-            if let Some(matcher) = &mut stop_matcher
+            if let Some(matcher) = &mut self.stop_matcher
                 && let Some(chunk) = decoder.next_chunk()
             {
                 let can_match =
-                    output_token_count + tok_idx + 1 > decode_options.min_tokens as usize;
+                    previous_token_count + tok_idx + 1 > self.decode_options.min_tokens as usize;
                 let (released, matched) = matcher.push(chunk, can_match);
-                decoded.append(released);
+                self.decoded.append(released);
                 if let Some(stop_str) = matched {
-                    finish_reason = Some(FinishReason::Stop(Some(StopReason::Text(stop_str))));
-                    truncate_tokens_to = Some(tok_idx + 1);
-                    stop_str_matched = true;
+                    stop = Some((tok_idx + 1, stop_str));
 
                     break;
                 }
@@ -329,159 +475,141 @@ pub async fn decoded_text_event_stream(
         }
         // A suppressed terminal stop token adds no text: its candidates are
         // previewed on the final history.
-        if !stop_str_matched && let Some(raw_positions) = raw_positions {
-            for position in &raw_positions[positions.len()..] {
-                positions.push(decode_position_logprobs(
-                    text_tokenizer,
-                    &mut **decoder,
-                    position,
-                )?);
-            }
-        }
-
-        // Coalesce output per nonterminal engine update; terminal updates flush below.
-        if intermediate
-            && finish_reason.is_none()
-            && let Some(chunk) = decoder.next_chunk()
+        if stop.is_none()
+            && let Some(raw_positions) = raw_positions
         {
-            decoded.append(chunk);
-        }
-
-        let mut new_token_ids = output.token_ids;
-        // At a stop-string match, `positions` already ends at the matching token.
-        let mut decoded_logprobs =
-            output.logprobs.is_some().then_some(DecodedLogprobs { positions });
-        let mut new_sampling_mask = output.sampling_mask;
-        let mut new_weight_versions = output.weight_versions;
-        let mut new_routed_experts = output.routed_experts;
-
-        // Trim tokens and logprobs if we matched stop string.
-        if let Some(num_tokens) = truncate_tokens_to {
-            // Like Python's `_trim_surplus_tokens`, drop the routed-expert
-            // rows of the cut tokens from the end of this output's rows.
-            new_routed_experts.drop_trailing(new_token_ids.len() - num_tokens)?;
-            new_weight_versions.drop_trailing(new_token_ids.len() - num_tokens);
-            new_token_ids.truncate(num_tokens);
-            if let Some(mask) = &mut new_sampling_mask {
-                mask.rows.truncate(num_tokens);
+            for position in &raw_positions[positions.len()..] {
+                positions.push(decode_position_logprobs(text_tokenizer, decoder, position)?);
             }
         }
 
-        output_token_count += new_token_ids.len();
-        weight_versions.append(new_weight_versions);
-        routed_experts.append(new_routed_experts);
-        if let Some(mask) = &new_sampling_mask {
-            *sampling_mask_row_count.get_or_insert_default() += mask.rows.len();
-        }
-
-        if !intermediate {
-            sampled_token_ids.extend(&new_token_ids);
-            if let Some(dlp) = decoded_logprobs.take() {
-                sampled_logprobs
-                    .get_or_insert_with(|| DecodedLogprobs { positions: vec![] })
-                    .positions
-                    .extend(dlp.positions);
-            }
-            if let Some(mut mask) = new_sampling_mask.take() {
-                sampled_sampling_mask.get_or_insert_default().rows.append(&mut mask.rows);
-            }
-        }
-
-        if let Some(reason) = finish_reason {
-            if let Some(row_count) = sampling_mask_row_count
-                && row_count != output_token_count
-            {
-                return Err(vllm_llm::Error::SamplingMaskTokenCountMismatch {
-                    request_id,
-                    token_count: output_token_count,
-                    row_count,
-                }
-                .into());
-            }
-            let weight_versions = std::mem::take(&mut weight_versions).spans();
-            let routed_experts = std::mem::take(&mut routed_experts).concat()?;
+        let ended = stop.is_some() || output.finished();
+        if ended {
             // Flush any remaining buffered text.
             let (last_chunk, full_decoded) = decoder.flush()?;
-            if let Some(matcher) = &mut stop_matcher {
-                decoded.append(matcher.flush());
+            if let Some(matcher) = &mut self.stop_matcher {
+                self.decoded.append(matcher.flush());
             }
             if let Some(mut chunk) = last_chunk {
                 // Past the cut, only the token records are kept.
-                if stop_str_matched {
+                if stop.is_some() {
                     chunk.truncate(0);
                 }
-                decoded.append(chunk);
+                self.decoded.append(chunk);
             }
-            output_text_len += decoded.text.len();
-            if intermediate {
-                sampled_token_ids = new_token_ids;
-                sampled_logprobs = decoded_logprobs;
-                sampled_sampling_mask = new_sampling_mask;
-            }
-
-            debug!(
-                finish_reason = ?reason,
-                text_length_bytes = output_text_len,
-                output_token_count = output_token_count,
-                "request finished with terminal output"
-            );
+            let text_len = self.output_text_len + self.decoded.text.len();
             trace!(
-                full_text = &full_decoded.text[..output_text_len],
+                full_text = &full_decoded.text[..text_len],
                 "request finished with terminal decoded text"
             );
+        } else if self.intermediate
+            && let Some(chunk) = decoder.next_chunk()
+        {
+            // Coalesce output per nonterminal engine update; terminal updates flush above.
+            self.decoded.append(chunk);
+        }
 
-            // Intentionally drop the stream with explicit cause, so that the engine core
-            // can distinguish between such normal completion vs an unexpected
-            // early drop.
-            if stop_str_matched {
-                AbortCause::StopStringMatched.drop_as(raw_stream);
+        let mut sampled = SampledDelta {
+            timestamp: output.timestamps.last_token_ts,
+            token_ids: take(&mut output.token_ids),
+            // At a stop-string match, `positions` already ends at the matching token.
+            logprobs: output.logprobs.is_some().then_some(DecodedLogprobs { positions }),
+            sampling_mask: output.sampling_mask.take(),
+        };
+        let finish_reason = output.finish_reason.take();
+        self.totals.append(output, &sampled);
+        let finished = match stop {
+            Some((num_tokens, stop_str)) => {
+                self.stop_engine();
+                sampled.truncate(num_tokens);
+                let mut finished = self.finished(FinishReason::Stop(None))?;
+                finished.cut_at_stop_string(previous_token_count + num_tokens, stop_str)?;
+                Some(finished)
             }
+            None => finish_reason.map(|reason| self.finished(reason)).transpose()?,
+        };
+        self.sampled.append(sampled);
 
-            y.yield_ok(DecodedTextEvent::TextDelta {
-                decoded,
-                sampled: SampledDelta {
-                    timestamp: output.timestamps.last_token_ts,
-                    token_ids: sampled_token_ids,
-                    logprobs: sampled_logprobs,
-                    sampling_mask: sampled_sampling_mask,
-                },
-                finished: Some(Box::new(Finished {
-                    usage: TokenUsage {
-                        prompt_token_count,
-                        output_token_count,
-                        prompt_cache_usage,
-                    },
-                    finish_reason: reason,
-                    kv_transfer_params,
-                    ec_transfer_params,
-                    spec_decode_metrics,
-                    weight_versions,
-                    routed_experts: routed_experts.map(Box::new),
-                    aux_objects,
-                    timestamps: output.timestamps,
-                })),
-            })
-            .await;
-            return Ok(());
+        if self.intermediate || ended {
+            self.output_text_len += self.decoded.text.len();
+            if let Some(finished) = &finished {
+                debug!(
+                    finish_reason = ?finished.finish_reason,
+                    text_length_bytes = self.output_text_len,
+                    output_token_count = finished.usage.output_token_count,
+                    "request finished with terminal output"
+                );
+                self.raw_stream = None;
+            }
+            self.events.push_back(Ok(DecodedTextEvent::TextDelta {
+                decoded: take(&mut self.decoded),
+                sampled: take(&mut self.sampled),
+                finished,
+            }));
         }
+        Ok(())
+    }
+}
 
-        if intermediate {
-            output_text_len += decoded.text.len();
-            y.yield_ok(DecodedTextEvent::TextDelta {
-                decoded: decoded.take(),
-                sampled: SampledDelta {
-                    timestamp: output.timestamps.last_token_ts,
-                    token_ids: new_token_ids,
-                    logprobs: decoded_logprobs,
-                    sampling_mask: new_sampling_mask,
-                },
-                finished: None,
-            })
-            .await;
+/// What the engine outputs of a request report about it, for its [`Finished`].
+#[derive(Default)]
+struct OutputTotals {
+    usage: TokenUsage,
+    weight_versions: WeightVersions,
+    routed_experts: AuxOutputRows,
+    /// Rows received so far, checked against the token count at the end.
+    sampling_mask_row_count: Option<usize>,
+    // From the last output alone.
+    kv_transfer_params: Option<Box<serde_json::Value>>,
+    ec_transfer_params: Option<Box<serde_json::Value>>,
+    spec_decode_metrics: Option<Box<RequestSpecDecodeMetrics>>,
+    aux_objects: Option<Vec<AuxObject>>,
+    timestamps: RequestTimestamps,
+}
+
+impl OutputTotals {
+    /// Add one output, whose samples are already taken into `sampled`.
+    fn append(&mut self, output: GenerateOutput, sampled: &SampledDelta) {
+        self.usage.output_token_count += sampled.token_ids.len();
+        self.weight_versions.append(output.weight_versions);
+        self.routed_experts.append(output.routed_experts);
+        if let Some(mask) = &sampled.sampling_mask {
+            *self.sampling_mask_row_count.get_or_insert_default() += mask.rows.len();
         }
+        self.kv_transfer_params = output.kv_transfer_params;
+        self.ec_transfer_params = output.ec_transfer_params;
+        self.spec_decode_metrics = output.spec_decode_metrics;
+        self.aux_objects = output.aux_objects;
+        self.timestamps = output.timestamps;
     }
 
-    Err(Error::StreamClosedBeforeTerminalOutput { request_id })
+    fn finished(
+        self,
+        request_id: &str,
+        finish_reason: FinishReason,
+    ) -> crate::Result<Box<Finished>> {
+        if let Some(row_count) = self.sampling_mask_row_count
+            && row_count != self.usage.output_token_count
+        {
+            return Err(vllm_llm::Error::SamplingMaskTokenCountMismatch {
+                request_id: request_id.to_owned(),
+                token_count: self.usage.output_token_count,
+                row_count,
+            }
+            .into());
+        }
+        Ok(Box::new(Finished {
+            usage: self.usage,
+            finish_reason,
+            kv_transfer_params: self.kv_transfer_params,
+            ec_transfer_params: self.ec_transfer_params,
+            spec_decode_metrics: self.spec_decode_metrics.map(|metrics| *metrics),
+            weight_versions: self.weight_versions.spans(),
+            routed_experts: self.routed_experts.concat()?.map(Box::new),
+            aux_objects: self.aux_objects,
+            timestamps: self.timestamps,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -1216,7 +1344,7 @@ mod tests {
         assert_eq!(output.timestamps, timestamps);
         assert_eq!(
             *dropped_cause.lock().unwrap(),
-            Some(AbortCause::StopStringMatched)
+            Some(AbortCause::CallerFinished)
         );
     }
 

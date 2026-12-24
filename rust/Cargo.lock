@@ -5727,7 +5727,6 @@ name = "vllm-text"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "asynk-strim-attr",
  "easy-ext",
  "enum-as-inner",
  "expect-test",

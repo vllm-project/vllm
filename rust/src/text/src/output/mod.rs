@@ -4,7 +4,8 @@
 //! Output processing helpers shared by text and chat layers.
 
 pub use decoded::{
-    DecodedTextEvent, Finished, SampledDelta, TextDecodeOptions, decoded_text_event_stream,
+    DecodedTextEvent, DecodedTextStream, Finished, SampledDelta, TextDecodeOptions,
+    decoded_text_event_stream,
 };
 pub use logprobs::{
     DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, DecodedTokenLogprob,

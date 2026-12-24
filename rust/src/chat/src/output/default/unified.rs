@@ -9,17 +9,19 @@
 //! assistant events.
 
 use asynk_strim_attr::{TryYielder, try_stream};
-use futures::{StreamExt as _, pin_mut};
+use futures::StreamExt as _;
 use thiserror_ext::AsReport;
 use tracing::warn;
 use vllm_parser::unified::{Phase, UnifiedParser, UnifiedParserEvent, UnifiedParserOutput};
-use vllm_text::output::{DecodedLogprobs, DecodedText, DecodedTextEvent, SampledDelta};
+use vllm_text::output::{
+    DecodedLogprobs, DecodedText, DecodedTextEvent, DecodedTextStream, SampledDelta,
+};
 
 use crate::Result;
 use crate::error::Error;
 use crate::event::{AssistantBlockKind, ChatTokenUsage};
 use crate::output::pending_logprobs::PendingLogprobs;
-use crate::output::{AssistantEvent, DecodedTextEventStream, generate_tool_call_id};
+use crate::output::{AssistantEvent, generate_tool_call_id};
 
 /// Per-stream unified parsing state.
 struct UnifiedParserState {
@@ -307,14 +309,12 @@ impl UnifiedParserState {
 /// Wrap one decoded-text stream into the internal unified assistant stream.
 #[try_stream]
 pub(crate) async fn unified_event_stream(
-    decoded_stream: impl DecodedTextEventStream,
+    mut decoded_stream: DecodedTextStream,
     parser: Box<dyn UnifiedParser>,
     attach_logprobs: bool,
     label_commentary: bool,
     mut y: TryYielder<AssistantEvent, Error>,
 ) -> Result<()> {
-    pin_mut!(decoded_stream);
-
     let mut state = UnifiedParserState::new(parser, attach_logprobs, label_commentary);
     let mut first_content_token_ts = None;
 
@@ -389,13 +389,13 @@ mod tests {
     use std::sync::Arc;
 
     use expect_test::expect;
-    use futures::{StreamExt as _, stream};
+    use futures::StreamExt as _;
     use vllm_parser::reasoning::ReasoningError;
     use vllm_parser::tool::{Tool, ToolCallDelta};
     use vllm_parser::unified::{
         Gemma4UnifiedParser, Phase, UnifiedParserError, UnifiedParserOutput,
     };
-    use vllm_text::{DecodedText, DecodedTextEvent};
+    use vllm_text::{DecodedText, DecodedTextEvent, DecodedTextStream};
     use vllm_tokenizer::test_utils::TestTokenizer;
     use vllm_tokenizer::{TokenAnchor, TokenAttribution};
 
@@ -518,7 +518,7 @@ mod tests {
         parser: ScriptedParser,
         events: Vec<vllm_text::output::DecodedTextEvent>,
     ) -> Vec<AssistantEvent> {
-        let stream = stream::iter(events.into_iter().map(Ok));
+        let stream = DecodedTextStream::for_test(events);
         unified_event_stream(stream, Box::new(parser), false, false)
             .collect::<Vec<_>>()
             .await
@@ -690,7 +690,7 @@ mod tests {
             "#]],
             ),
         ] {
-            let stream = stream::iter(updates().into_iter().map(Ok));
+            let stream = DecodedTextStream::for_test(updates());
             let parser = ScriptedParser::new(steps());
             let parsed = unified_event_stream(stream, Box::new(parser), false, label_commentary);
             let events = structured_chat_event_stream(parsed, None)
@@ -717,7 +717,7 @@ mod tests {
                 vec![decoded_delta(prefix), finished_delta(suffix)],
                 vec![finished_delta(&format!("{prefix}{suffix}"))],
             ] {
-                let stream = stream::iter(chunks.into_iter().map(Ok));
+                let stream = DecodedTextStream::for_test(chunks);
                 let parsed = unified_event_stream(stream, Box::new(hermes_parser()), false, false);
                 let events = structured_chat_event_stream(parsed, None)
                     .collect::<Vec<_>>()
@@ -762,7 +762,7 @@ mod tests {
             r#"<tool_call>{"name":"get_time","arguments":{"tz":"UTC"}}</tool_call>"#,
         );
 
-        let stream = stream::iter(vec![d1, d2].into_iter().map(Ok));
+        let stream = DecodedTextStream::for_test(vec![d1, d2]);
         let events = unified_event_stream(stream, Box::new(parser), false, false)
             .collect::<Vec<_>>()
             .await
@@ -1232,7 +1232,7 @@ mod tests {
                 decoded_delta("content:<|\"|>hello "),
                 finished_delta("world<|\"|>"),
             ];
-            let stream = stream::iter(events.into_iter().map(Ok));
+            let stream = DecodedTextStream::for_test(events);
             let events = unified_event_stream(stream, Box::new(parser), false, false)
                 .collect::<Vec<_>>()
                 .await
@@ -1284,15 +1284,20 @@ mod tests {
             let (last, rest) = deltas.split_last().unwrap();
             let events: Vec<_> = rest
                 .iter()
-                .map(|delta| Ok(decoded_delta(delta)))
-                .chain([Ok(finished_delta(last))])
+                .map(|delta| decoded_delta(delta))
+                .chain([finished_delta(last)])
                 .collect();
-            let events = unified_event_stream(stream::iter(events), Box::new(parser), false, false)
-                .collect::<Vec<_>>()
-                .await
-                .into_iter()
-                .collect::<crate::Result<Vec<_>>>()
-                .unwrap();
+            let events = unified_event_stream(
+                DecodedTextStream::for_test(events),
+                Box::new(parser),
+                false,
+                false,
+            )
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<crate::Result<Vec<_>>>()
+            .unwrap();
 
             let text: String = events
                 .iter()

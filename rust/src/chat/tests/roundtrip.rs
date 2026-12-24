@@ -16,11 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use futures::{Stream, StreamExt as _, stream};
+use futures::StreamExt as _;
 use serde::Serialize;
 use serde_json_fmt::JsonFormat as JsonFmt;
 use vllm_chat::{
@@ -33,7 +32,7 @@ use vllm_chat::{
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_parser::output_grammar::BuiltOutputGrammar;
 use vllm_parser::tool::JsonStyle;
-use vllm_text::{DecodedTextEvent, Finished, Prompt};
+use vllm_text::{DecodedTextEvent, DecodedTextStream, Finished, Prompt};
 use vllm_tokenizer::DynTokenizer;
 
 const TEXT_COMPLETION_CHUNK_CHARS: usize = 7;
@@ -1307,7 +1306,7 @@ fn decoded_completion_stream(
     prompt_token_ids: Vec<u32>,
     completion: &Prompt,
     assistant_stop_suffix: &str,
-) -> Result<Pin<Box<dyn Stream<Item = vllm_chat::Result<DecodedTextEvent>> + Send>>> {
+) -> Result<DecodedTextStream> {
     let mut events = vec![DecodedTextEvent::Start {
         prompt_token_ids: Arc::from(prompt_token_ids.clone().into_boxed_slice()),
         prompt_cache_usage: Default::default(),
@@ -1397,7 +1396,7 @@ fn decoded_completion_stream(
         }
     }
 
-    Ok(stream::iter(events).map(Ok).boxed())
+    Ok(DecodedTextStream::for_test(events))
 }
 
 /// Generated part of a closed assistant completion, without the rendered stop

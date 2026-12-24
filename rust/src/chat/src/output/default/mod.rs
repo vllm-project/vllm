@@ -9,6 +9,7 @@ mod unified;
 use futures::StreamExt as _;
 use vllm_parser::output_grammar::{BuiltOutputGrammar, OutputGrammarContext};
 use vllm_parser::unified::{CombinedParser, UnifiedParser};
+use vllm_text::DecodedTextStream;
 use xgrammar_structural_tag::ToolChoice;
 use xgrammar_structural_tag::format::Format;
 
@@ -17,7 +18,7 @@ use self::unified::unified_event_stream;
 use super::structural_tag::answer_format;
 use super::structured::structured_chat_event_stream;
 use crate::error::Result;
-use crate::output::{ChatOutputProcessor, DynChatEventStream, DynDecodedTextEventStream};
+use crate::output::{ChatOutputProcessor, DynChatEventStream};
 use crate::parser::ToolStrictLevel;
 use crate::request::{ChatRequest, ChatTool};
 use crate::{Error, Result as ChatResult};
@@ -143,7 +144,7 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
     ///
     /// 1. [`unified_event_stream`] — reasoning and tool-call parsing
     /// 2. [`structured_chat_event_stream`] — final block assembly
-    fn process(self: Box<Self>, decoded: DynDecodedTextEventStream) -> Result<DynChatEventStream> {
+    fn process(self: Box<Self>, decoded: DecodedTextStream) -> Result<DynChatEventStream> {
         let parsed = unified_event_stream(
             decoded,
             self.parser,
@@ -160,11 +161,11 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
 mod tests {
     use std::sync::Arc;
 
-    use futures::{StreamExt as _, stream};
+    use futures::StreamExt as _;
     use thiserror_ext::AsReport as _;
     use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
     use vllm_parser::output_grammar::BuiltOutputGrammar;
-    use vllm_text::output::{DecodedTextEvent, Finished};
+    use vllm_text::output::{DecodedTextEvent, DecodedTextStream, Finished};
     use vllm_text::tokenizer::DynTokenizer;
     use vllm_text::{DecodedText, SampledDelta};
     use vllm_tokenizer::test_utils::TestTokenizer;
@@ -378,7 +379,7 @@ mod tests {
             )
             .unwrap();
             processor.initialize(&[]).unwrap();
-            let decoded = stream::iter([Ok(DecodedTextEvent::TextDelta {
+            let decoded = DecodedTextStream::for_test([DecodedTextEvent::TextDelta {
                 decoded: DecodedText::unattributed(text),
                 sampled: SampledDelta::default(),
                 finished: Some(Box::new(Finished {
@@ -392,9 +393,8 @@ mod tests {
                     aux_objects: None,
                     timestamps: Default::default(),
                 })),
-            })]);
-            let events =
-                Box::new(processor).process(decoded.boxed()).unwrap().collect::<Vec<_>>().await;
+            }]);
+            let events = Box::new(processor).process(decoded).unwrap().collect::<Vec<_>>().await;
             let Some(Ok(ChatEvent::Done { message, .. })) = events.last() else {
                 panic!("expected done");
             };
