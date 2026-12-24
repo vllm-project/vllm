@@ -767,16 +767,24 @@ class TieringOffloadingManager(OffloadingManager):
         self._process_finished_jobs()
 
     def _maybe_update_plan_sources(
-        self, job_metadata: JobMetadata, failed_keys: Collection[OffloadKey]
+        self,
+        job_metadata: JobMetadata,
+        failed_keys: Collection[OffloadKey],
+        skipped_keys: Collection[OffloadKey] = (),
     ):
-        """Update request load sources for failed keys of a transfer job"""
+        """Update request load sources for the keys a transfer job failed to
+        deliver, or skipped because another store had taken their slots."""
         transfer_job = job_metadata.transfer_job
         state = self._req_state.get(transfer_job.req_context.req_id)
         if state is not None:
             source = self.secondary_tiers[job_metadata.tier_idx].cache_hit_source
-            for key in failed_keys:
+            for key in (*failed_keys, *skipped_keys):
                 if state.plan_sources.get(key) == source:
-                    del state.plan_sources[key]
+                    if key in skipped_keys or key in state.commit_pins:
+                        # A host hit: another store lands it in the primary tier.
+                        state.plan_sources[key] = CacheHitSource.HOST
+                    else:
+                        del state.plan_sources[key]
 
     def _complete_promotion(
         self, job_metadata: JobMetadata, completed_job: JobResult
@@ -809,11 +817,10 @@ class TieringOffloadingManager(OffloadingManager):
             )
         failed_keys = set(transfer_job.keys) - set(successful_keys)
 
-        # Keys the promotion skipped because they were already in the
-        # primary and were not fetched from the tier for this request; drop
-        # their entries so they are reported as host hits.
-        already_in_primary = set(transfer_job.requested_keys) - set(transfer_job.keys)
-        self._maybe_update_plan_sources(job_metadata, failed_keys | already_in_primary)
+        # Keys the promotion skipped because another store had taken their
+        # slots were not fetched from the tier for this request: host hits.
+        skipped_keys = set(transfer_job.requested_keys) - set(transfer_job.keys)
+        self._maybe_update_plan_sources(job_metadata, failed_keys, skipped_keys)
 
         if successful_keys:
             self.primary_tier.complete_write(
