@@ -718,22 +718,19 @@ def _make_partial_tail_request(
     kv_transfer_params: dict[str, Any] | None = None,
     request_id: str = "req",
     num_tokens: int = 30,
-) -> MagicMock:
-    request = MagicMock()
-    request.request_id = request_id
-    request.kv_transfer_params = kv_transfer_params
-    request.kv_hints = None
-    request.num_prompt_tokens = num_tokens
-    request.num_tokens = num_tokens
-    request.block_hashes = [BlockHash(f"h{i}".encode()) for i in range(num_tokens // 4)]
-    request.all_token_ids = list(range(num_tokens))
-    request.lora_request = None
-    request.mm_features = []
-    request.cache_salt = None
-    request.prompt_embeds = None
-    request._prompt_embeds_per_block_hashes = {}
-    request.skip_reading_external_kv = False
-    request.is_finished.return_value = False
+) -> Request:
+    request = Request(
+        request_id=request_id,
+        prompt_token_ids=list(range(num_tokens)),
+        sampling_params=SamplingParams(
+            max_tokens=16, extra_args={"kv_transfer_params": kv_transfer_params}
+        ),
+        pooling_params=None,
+        block_hashes=[
+            BlockHash(f"h{i}".encode())
+            for i in range(num_tokens // scheduler.config.tokens_per_hash)
+        ],
+    )
     scheduler.on_new_request(request)
     return request
 
@@ -1861,7 +1858,6 @@ def test_sync_load_budget_is_shared_per_step():
 def test_lookup_cap_stops_at_authoritative_prefix_boundary():
     scheduler = _make_partial_tail_scheduler()
     request = _make_partial_tail_request(scheduler)
-    request.skip_reading_external_kv = False
     _as_mock(scheduler.manager.lookup).side_effect = _lookup_all(LookupResult.HIT)
 
     tokens, load_async = scheduler.get_num_new_matched_tokens(
@@ -2219,21 +2215,7 @@ def test_recurrent_group_unhashed_block_does_not_truncate_load_boundary():
     """
     scheduler = _make_partial_tail_scheduler()
 
-    request = MagicMock()
-    request.request_id = "req"
-    request.kv_transfer_params = None
-    request.num_prompt_tokens = 64
-    request.num_tokens = 64
-    request.block_hashes = [BlockHash(f"b{i}".encode()) for i in range(16)]
-    request.all_token_ids = list(range(64))
-    request.lora_request = None
-    request.mm_features = []
-    request.cache_salt = None
-    request.prompt_embeds = None
-    request._prompt_embeds_per_block_hashes = {}
-    request.is_finished.return_value = False
-    scheduler.on_new_request(request)
-
+    request = _make_partial_tail_request(scheduler, num_tokens=64)
     req_status = scheduler._req_status["req"]
     req_status.num_locally_computed_tokens = 16
 
@@ -2426,10 +2408,7 @@ def test_external_cache_hit_sources_range_boundaries(ranges, expected):
 @pytest.mark.parametrize("source", ["host", "disk", "p2p", "external_unspecified"])
 def test_external_cache_hit_sources_recurrent_only_state(source):
     scheduler = _make_partial_tail_scheduler(recurrent_only=True)
-    request = _make_partial_tail_request(scheduler)
-    request.num_prompt_tokens = request.num_tokens = 64
-    request.block_hashes[:] = [BlockHash(f"h{i}".encode()) for i in range(4)]
-    request.all_token_ids = list(range(64))
+    request = _make_partial_tail_request(scheduler, num_tokens=64)
     state = scheduler._req_status[request.request_id]
     _as_mock(scheduler.manager.lookup).side_effect = _lookup_all(LookupResult.HIT)
     assert scheduler._lookup(state, probe=scheduler_module._LookupProbe()) == 48
@@ -2958,7 +2937,7 @@ def test_skip_reading_after_deferred_commit_releases_commit():
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
     assert req_status.load_sources
 
-    request.skip_reading_external_kv = True
+    request.has_failed_kv_load = True
     req_status.partial_tail_boundary = 10
     _as_mock(manager.commit_hits).reset_mock()
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
@@ -3416,8 +3395,8 @@ def test_streaming_turn_reports_new_and_rewritten_keys():
     assert scheduler.get_num_new_matched_tokens(request, 0) == (28, True)
     events.clear()
 
-    request.num_tokens = request.num_prompt_tokens = 46
-    request.all_token_ids = list(range(46))
+    request.append_output_token_ids(list(range(30, 46)))
+    request.num_prompt_tokens = 46
     request.block_hashes += [BlockHash(f"h{i}".encode()) for i in range(7, 11)]
     assert scheduler.get_num_new_matched_tokens(request, 0) == (44, True)
     assert events == [
@@ -3437,8 +3416,7 @@ def test_streaming_turn_reports_new_and_rewritten_keys():
     events.clear()
 
     # A rewrite can also leave fewer hashes than were reported.
-    request.num_tokens = request.num_prompt_tokens = 30
-    request.all_token_ids = list(range(30))
+    request.num_prompt_tokens = 30
     request.block_hashes[3:] = [BlockHash(f"cut{i}".encode()) for i in range(3, 7)]
     assert scheduler.get_num_new_matched_tokens(request, 0) == (28, True)
     assert events == [
@@ -3522,10 +3500,7 @@ def test_partial_lookup_keeps_tail_below_longer_attention_prefix(
 def test_partial_lookup_after_recurrent_group_tightens_hit():
     """A recurrent miss tightens the complete hit before partial-tail lookup."""
     scheduler = _make_partial_tail_scheduler()
-    request = _make_partial_tail_request(scheduler)
-    request.num_prompt_tokens = request.num_tokens = 62
-    request.block_hashes[:] = [BlockHash(f"h{i}".encode()) for i in range(15)]
-    request.all_token_ids = list(range(62))
+    request = _make_partial_tail_request(scheduler, num_tokens=62)
     req_status = scheduler._req_status["req"]
     req_status.num_locally_computed_tokens = 0
     lookups = []
@@ -3614,7 +3589,7 @@ def test_partial_tail_round_trip_serves_mamba_checkpoint(cow_on_completion_step)
         run_step({"req": 30})
         producer.num_computed_tokens = 30
         run_step({"req": 1}, handoffs={"req": [(1, 99, 28)]})
-    producer.is_finished.return_value = True
+    producer.status = RequestStatus.FINISHED_STOPPED
     scheduler.request_finished(producer, ([],))
     run_step({}, finished={"req"})
 
@@ -4407,7 +4382,6 @@ def _finish_drain_request(
     )
     request.num_computed_tokens = num_tokens
     request.status = RequestStatus.FINISHED_STOPPED
-    request.is_finished.return_value = True
     req_status = scheduler._req_status[request_id]
     req_status.group_states[0].block_ids[:] = list(
         range(first_block_id, first_block_id + num_chunks * blocks_per_chunk)
@@ -4696,7 +4670,6 @@ def test_handoff_partial_tail_skips_a_zeroed_source():
     request = _make_partial_tail_request(scheduler)
     request.num_computed_tokens = 30
     request.status = RequestStatus.FINISHED_STOPPED
-    request.is_finished.return_value = True
     req_status = scheduler._req_status["req"]
     req_status.group_states[0].block_ids[:] = [11, 12]
     req_status.group_states[1].block_ids[:] = [0, 21]
@@ -10712,23 +10685,8 @@ class TestEagle:
             tensor_parallel_size=2, decode_context_parallel_size=2
         )
 
-        request = MagicMock()
-        request.request_id = "req"
-        request.kv_transfer_params = None
-        request.num_prompt_tokens = 1200
-        request.num_tokens = 1200
-        request.num_computed_tokens = 0
-        request.block_hashes = [BlockHash(f"h{i}".encode()) for i in range(150)]
-        request.all_token_ids = list(range(1200))
-        request.lora_request = None
-        request.mm_features = []
-        request.cache_salt = None
-        request.prompt_embeds = None
-        request._prompt_embeds_per_block_hashes = {}
-        request.shared_prefix_boundary = 0
+        request = _make_partial_tail_request(scheduler, num_tokens=1200)
         request.status = RequestStatus.RUNNING
-        request.is_finished.return_value = False
-        scheduler.on_new_request(request)
 
         full_block_ids = list(range(1, 15))
         swa_block_ids = list(range(1001, 1126))
@@ -10755,7 +10713,6 @@ class TestEagle:
 
         request.num_computed_tokens = 1000
         request.status = RequestStatus.FINISHED_ABORTED
-        request.is_finished.return_value = True
         abort_output = SchedulerOutput.make_empty()
         abort_output.finished_req_ids = {"req"}
         abort_meta = scheduler.build_connector_meta(abort_output)
@@ -11559,26 +11516,9 @@ class TestMambaHybridOffloadServing:
                 )
 
         def make_request(req_id):
-            request = MagicMock()
-            request.request_id = req_id
-            request.kv_transfer_params = None
-            request.num_prompt_tokens = self.PROMPT_TOKENS
-            request.num_tokens = self.PROMPT_TOKENS
-            request.num_computed_tokens = 0
-            request.block_hashes = [
-                BlockHash(f"h{i}".encode())
-                for i in range(self.PROMPT_TOKENS // self.BLOCK)
-            ]
-            request.all_token_ids = list(range(self.PROMPT_TOKENS))
-            request.lora_request = None
-            request.mm_features = []
-            request.cache_salt = None
-            request.prompt_embeds = None
-            request._prompt_embeds_per_block_hashes = {}
-            request.is_finished.return_value = False
-            request.status = None
-            scheduler.on_new_request(request)
-            return request
+            return _make_partial_tail_request(
+                scheduler, request_id=req_id, num_tokens=self.PROMPT_TOKENS
+            )
 
         req = make_request("A")
         req_status = scheduler._req_status["A"]
@@ -11606,8 +11546,8 @@ class TestMambaHybridOffloadServing:
         complete_all_jobs()
 
         req.num_computed_tokens = self.PROMPT_TOKENS
-        req.num_tokens = self.PROMPT_TOKENS + 1
-        req.is_finished.return_value = True
+        req.append_output_token_ids(0)
+        req.status = RequestStatus.FINISHED_STOPPED
         scheduler.request_finished(req, ([],))
         out2 = SimpleNamespace(num_scheduled_tokens={}, finished_req_ids={"A"})
         _store_jobs(scheduler, out2)
