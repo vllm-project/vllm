@@ -30,7 +30,7 @@ model:
   min_vllm_version: "0.37.0"
   nightly_required: true
   docker_image:
-    nvidia: "vllm/vllm-openai:glm54-1224"
+    nvidia: "vllm/vllm-openai:glm54"
     amd: "vllm/vllm-openai-rocm:glm54"
   install:
     docker:
@@ -534,8 +534,9 @@ guide: |
 
   ## Prerequisites
 
-  - The `vllm/vllm-openai:glm54-1224` image (NVIDIA) or `vllm/vllm-openai-rocm:glm54` (AMD):
-    no vLLM release supports GLM-5.4 yet.
+  - The `vllm/vllm-openai:glm54` image (NVIDIA) or `vllm/vllm-openai-rocm:glm54` (AMD):
+    no vLLM release supports GLM-5.4 yet. The FP8 and NVFP4 checkpoints need the NVIDIA
+    image published on 2026-12-24 or later; run `docker pull` again if yours is older.
   - **GPU:** Blackwell, AMD Instinct MI350X / MI355X, or 8× H200 (141 GB each). One
     4-GPU GB300 tray (288 GB each), two GB200 trays (4 × 192 GB each), one 8-GPU B300
     node, one 8-GPU MI350X / MI355X node, or one 8-GPU H200 node for the 780 GB of MXFP8
@@ -583,7 +584,7 @@ guide: |
   routed experts of the 75 MoE layers in NVFP4 (FP4 weights, one E4M3 scale per 16
   values, GPTQ-calibrated against the MXFP8 checkpoint) and keeps every other weight
   exactly as in `zai-org/GLM-5.4`: 441 GB instead of 780 GB, which leaves more HBM for
-  KV cache. It needs Blackwell (SM100) and the `glm54-1224` image, and serves with the
+  KV cache. It needs Blackwell (SM100) and a current `glm54` image, and serves with the
   same flags as the MXFP8 checkpoint: select the NVFP4 variant above.
 
   ## NVIDIA H200
