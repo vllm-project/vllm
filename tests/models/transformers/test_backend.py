@@ -22,12 +22,15 @@ from transformers import (
     AutoModel,
     AutoModelForCausalLM,
     AutoModelForMultimodalLM,
+    GPTBigCodeConfig,
+    Phi3Config,
     PreTrainedConfig,
     core_model_loading,
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
 from transformers.utils.generic import is_flash_attention_requested
 
+from vllm import SamplingParams
 from vllm.config import (
     ModelConfig,
     ParallelConfig,
@@ -274,6 +277,71 @@ def test_output_head_lora(
     check_logprobs_close(
         outputs_0_lst=hf_outputs, outputs_1_lst=vllm_outputs, name_0="hf", name_1="vllm"
     )
+
+
+PACKED_QKV_KWARGS = dict(
+    hidden_size=128,
+    num_hidden_layers=2,
+    num_attention_heads=4,
+    vocab_size=1000,
+    pad_token_id=0,
+    bos_token_id=1,
+    eos_token_id=2,
+    # Large enough for the adapter to change the output
+    initializer_range=0.1,
+)
+
+
+@pytest.mark.parametrize(
+    "config, target",
+    [
+        # Sliced into q, k and v
+        (
+            Phi3Config(
+                num_key_value_heads=2, intermediate_size=128, **PACKED_QKV_KWARGS
+            ),
+            "qkv_proj",
+        ),
+        # Split into q, k and v
+        (GPTBigCodeConfig(**PACKED_QKV_KWARGS), "c_attn"),
+    ],
+    ids=["phi3", "gpt_bigcode"],
+)
+def test_packed_qkv_lora(
+    vllm_runner: type[VllmRunner], tmp_path, config: PreTrainedConfig, target: str
+) -> None:
+    """An adapter on a projection that already packs q, k and v applies as in PEFT."""
+    from peft import LoraConfig, get_peft_model
+
+    # With this seed the top token leads by about 1 logit, so bfloat16 can't flip it
+    torch.manual_seed(352)
+    model = AutoModelForCausalLM.from_config(config, dtype=torch.float32).eval()
+    model.save_pretrained(tmp_path / "base")
+    prompt = list(range(10, 34))
+    inputs = torch.tensor([prompt])
+    with torch.no_grad():
+        base_token = model(inputs).logits[0, -1].argmax().item()
+        lora_config = LoraConfig(target_modules=[target], init_lora_weights=False)
+        peft_model = get_peft_model(model, lora_config).eval()
+        peft_token = peft_model(inputs).logits[0, -1].argmax().item()
+    assert peft_token != base_token
+    peft_model.save_pretrained(tmp_path / "lora")
+
+    with vllm_runner(
+        str(tmp_path / "base"),
+        model_impl="transformers",
+        dtype="bfloat16",
+        max_model_len=64,
+        enable_lora=True,
+        kv_cache_memory_bytes=2**26,
+        skip_tokenizer_init=True,
+    ) as vllm_model:
+        outputs = vllm_model.llm.generate(
+            {"prompt_token_ids": prompt},
+            SamplingParams(temperature=0, max_tokens=1, detokenize=False),
+            lora_request=LoRARequest(target, 1, str(tmp_path / "lora")),
+        )
+    assert list(outputs[0].outputs[0].token_ids) == [peft_token]
 
 
 @create_new_process_for_each_test("spawn")

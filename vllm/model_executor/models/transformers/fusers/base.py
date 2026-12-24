@@ -72,8 +72,8 @@ class BaseFuser(ABC):
 
     @property
     def packed_modules_mapping(self) -> dict[str, list[str]]:
-        """`packed_modules_mapping` entries this fuser contributes (none unless
-        it stacks weights)."""
+        """`packed_modules_mapping` entries this fuser contributes (none by
+        default)."""
         return {}
 
 

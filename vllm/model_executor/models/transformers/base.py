@@ -705,7 +705,15 @@ class Base(
             packed_modules_mapping = fuser.packed_modules_mapping
             self.packed_modules_mapping.update(packed_modules_mapping)
             if self.quant_config is not None:
-                self.quant_config.packed_modules_mapping.update(packed_modules_mapping)
+                # Only LoRA needs an entry for a projection that maps to itself. Quark
+                # would ignore the projection's own config because of it.
+                self.quant_config.packed_modules_mapping.update(
+                    {
+                        name: parts
+                        for name, parts in packed_modules_mapping.items()
+                        if parts != [name]
+                    }
+                )
 
         offloader = self._offloader()
         if (decoder_layers := self._decoder_layers) is None and not isinstance(
