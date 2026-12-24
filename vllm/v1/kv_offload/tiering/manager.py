@@ -106,7 +106,7 @@ class PendingPromotion:
 
 class _PendingCommit(NamedTuple):
     keys: tuple[OffloadKey, ...]
-    pending: tuple[OffloadKey, ...]
+    unlanded: tuple[OffloadKey, ...]
     invalidation_epoch: int
 
 
@@ -801,6 +801,7 @@ class TieringOffloadingManager(OffloadingManager):
             source = self.secondary_tiers[job_metadata.tier_idx].cache_hit_source
             for key in (*failed_keys, *skipped_keys):
                 if state.plan_sources.get(key) == source:
+                    state.pending_commit = None
                     if key in skipped_keys or key in state.commit_pins:
                         # A host hit: another store lands it in the primary tier.
                         state.plan_sources[key] = CacheHitSource.HOST
@@ -1155,6 +1156,8 @@ class TieringOffloadingManager(OffloadingManager):
         blocks are allocated; an unscheduled request's pins are released at
         the end of the step. A repeat call reconciles the plan, promotes a key
         evicted since, or else re-pins readable keys; an empty set releases it.
+        A repeat call for a set that waits only on pending stores checks just
+        those stores and returns the recorded plan.
 
         Args:
             keys: Every key the load will read.
@@ -1172,12 +1175,13 @@ class TieringOffloadingManager(OffloadingManager):
         waiting = state.pending_commit
         if (
             waiting is not None
-            and keys is waiting.keys
+            and len(state.plan_sources) == len(waiting.keys)
             and self.primary_tier.invalidation_epoch == waiting.invalidation_epoch
+            and tuple(keys) == waiting.keys
             and all(
                 self._locate(key, req_context, promote=False)[0]
                 is LookupResult.HIT_PENDING
-                for key in waiting.pending
+                for key in waiting.unlanded
             )
         ):
             return CommittedHits(state.plan_sources.copy(), readable=False)
@@ -1231,9 +1235,9 @@ class TieringOffloadingManager(OffloadingManager):
             state.plan_sources.setdefault(key, CacheHitSource.HOST)
         if not to_promote:
             self._pin_readable(state, wanted)
-            if len(state.commit_pins) < len(wanted) and isinstance(keys, tuple):
+            if len(state.commit_pins) < len(wanted):
                 state.pending_commit = _PendingCommit(
-                    keys,
+                    tuple(keys),
                     tuple(key for key in wanted if key not in state.commit_pins),
                     self.primary_tier.invalidation_epoch,
                 )
@@ -1292,6 +1296,7 @@ class TieringOffloadingManager(OffloadingManager):
         if state is not None:
             self._unpin(state, list(state.commit_pins))
             state.plan_sources.clear()
+            state.pending_commit = None
         self._drop_unshared_queued_promotions(req_id)
 
     def _promotion_req_state(

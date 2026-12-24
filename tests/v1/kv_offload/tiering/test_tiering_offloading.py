@@ -3223,6 +3223,30 @@ class TestTieringOffloadingManager:
         ready = self.manager.commit_hits([key], [16], _CTX)
         assert ready is not None and ready.readable
 
+    def test_recommit_after_failed_promotion_reports_requeued_key(self, manager_setup):
+        key = to_keys([0])[0]
+        residents = to_keys(range(1, 6))
+        reader = ReqContext(req_id="reader")
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(reader)
+        self._start_request(other)
+        self._write_primary(residents, reader)
+        self.secondary_tier1.chunks[key] = True
+
+        self._commit_promotion([key])
+        waiting = self.manager.commit_hits([key], [16], _CTX)
+        assert waiting is not None and not waiting.readable
+        positions = positions_for(residents)
+        assert self.manager.commit_hits(residents, positions, reader) is not None
+        self.manager.prepare_load(residents, positions, reader)
+        self._simulate_on_schedule_end()
+        self.manager.complete_load(residents, reader)
+
+        self._commit_promotion([key], other)
+        pending = self.manager.commit_hits([key], [16], _CTX)
+        assert pending is not None and list(pending.sources) == [key]
+
     def test_commit_promotes_all_or_nothing(self, manager_setup):
         """When the primary tier cannot fit every promotion a commit needs,
         the commit is refused whole: nothing is queued and nothing is pinned,
@@ -5097,8 +5121,24 @@ def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():
     assert sec.submitted_stores == []
 
 
-@pytest.mark.parametrize("outcome", ["ready", "failed", "invalidated"])
-def test_recommit_checks_only_pending_writes(outcome):
+def _commit_waiting_plan(primary):
+    mgr = TieringOffloadingManager(lock=threading.Lock(), primary_tier=primary)
+    head = _invalidate_request_ctx("head")
+    tail = ReqContext("tail")
+    for ctx in (head, tail, _CTX):
+        mgr.on_new_request(ctx)
+    trigger = StoreTrigger.ON_COMPUTE
+    keys = to_keys([1, 2, 3])
+    positions = [16, 32, 48]
+    assert mgr.prepare_store(keys[:1], positions[:1], head, trigger=trigger)
+    mgr.complete_store(keys[:1], positions[:1], head, trigger=trigger)
+    assert mgr.prepare_store(keys[1:], positions[1:], tail, trigger=trigger)
+    plan = mgr.commit_hits(keys, positions, _CTX)
+    assert plan is not None and not plan.readable
+    return mgr, head, tail, keys, positions, plan
+
+
+def test_recommit_checks_only_pending_writes():
     class RecordingPrimary(CPUPrimaryTierOffloadingManager):
         def lookup(self, key, req_context, *, record_sync=True):
             checked.append(key)
@@ -5106,23 +5146,19 @@ def test_recommit_checks_only_pending_writes(outcome):
 
     checked = []
     primary = RecordingPrimary(num_chunks=3, mmap_region=None)
-    mgr = TieringOffloadingManager(lock=threading.Lock(), primary_tier=primary)
-    head = _invalidate_request_ctx("head")
-    tail = ReqContext("tail")
-    for ctx in (head, tail, _CTX):
-        mgr.on_new_request(ctx)
-    trigger = StoreTrigger.ON_COMPUTE
-    keys = tuple(to_keys([1, 2, 3]))
-    positions = (16, 32, 48)
-    assert mgr.prepare_store(keys[:1], positions[:1], head, trigger=trigger)
-    mgr.complete_store(keys[:1], positions[:1], head, trigger=trigger)
-    assert mgr.prepare_store(keys[1:], positions[1:], tail, trigger=trigger)
-    plan = mgr.commit_hits(keys, positions, _CTX)
-    assert plan is not None and not plan.readable
+    mgr, _, _, keys, positions, plan = _commit_waiting_plan(primary)
 
     checked.clear()
-    assert mgr.commit_hits(keys, positions, _CTX) == plan
-    assert checked == list(keys[1:])
+    assert mgr.commit_hits(list(keys), positions, _CTX) == plan
+    assert checked == keys[1:]
+
+
+@pytest.mark.parametrize("outcome", ["ready", "failed", "invalidated"])
+def test_recommit_follows_pending_write_outcome(outcome):
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=3, mmap_region=None)
+    mgr, head, tail, keys, positions, plan = _commit_waiting_plan(primary)
+    trigger = StoreTrigger.ON_COMPUTE
+
     mgr.complete_store(keys[1:2], positions[1:2], tail, trigger=trigger)
     assert mgr.commit_hits(keys, positions, _CTX) == plan
     ready = mgr.commit_hits(keys[:2], positions[:2], _CTX)
