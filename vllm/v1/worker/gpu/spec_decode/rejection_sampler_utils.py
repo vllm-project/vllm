@@ -1095,6 +1095,8 @@ def _insert_resampled_kernel(
     resample_num_blocks,
     # [num_reqs + 1]
     cu_num_logits_ptr,
+    # [num_logits]
+    draft_sampled_ptr,
     # [num_reqs]
     expanded_idx_mapping_ptr,
     # [max_num_reqs]
@@ -1135,11 +1137,21 @@ def _insert_resampled_kernel(
         resampled_local_max,
     )
     resampled_max_block_idx = tl.argmax(resampled_local_max, axis=0)
-    resampled = tl.load(
-        resampled_local_argmax_ptr
-        + req_idx * resampled_local_argmax_stride
-        + resampled_max_block_idx,
-    )
+    if tl.max(resampled_local_max, axis=0) == float("-inf"):
+        # Every position was masked, which only synthetic acceptance can cause:
+        # it rejects a draft that the target distribution puts all of its mass
+        # on. Nothing is left to resample, so keep the rejected draft token.
+        resampled = tl.load(
+            draft_sampled_ptr + resample_token_idx + 1,
+            mask=not is_bonus,
+            other=0,
+        ).to(tl.int64)
+    else:
+        resampled = tl.load(
+            resampled_local_argmax_ptr
+            + req_idx * resampled_local_argmax_stride
+            + resampled_max_block_idx,
+        )
     tl.store(
         sampled_ptr + req_idx * sampled_stride + num_sampled,
         resampled,
@@ -1493,6 +1505,7 @@ def rejection_sample(
         resampled_local_max.stride(0),
         resample_num_blocks,
         cu_num_logits,
+        draft_sampled,
         expanded_idx_mapping,
         temperature,
         PADDED_RESAMPLE_NUM_BLOCKS=padded_resample_num_blocks,
