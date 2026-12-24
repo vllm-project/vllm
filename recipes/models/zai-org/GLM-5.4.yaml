@@ -320,21 +320,15 @@ guide: |
   ## NVIDIA GB200
 
   One GB200 tray (768 GB) cannot hold the 780 GB of MXFP8 weights, so the recipe runs TP8
-  over two trays. Without expert parallelism the engine decodes on the specialized decode
-  kernels. Each GPU holds 102.8 GiB of weights, which leaves about 1.68M NVFP4 KV tokens,
-  1.6 concurrent 1M-token contexts. The GB200 override sets `VLLM_ENGINE_READY_TIMEOUT_S`
-  to 3600: loading the weights and compiling the kernels took 24 minutes, longer than the
-  default 600 s the frontend waits for the engine.
+  over two trays, on the specialized decode kernels.
 
-  Outside Docker, for example under Slurm with enroot, automatic NUMA binding is active,
-  and the `glm54` image can fail to start a node's workers with `Executable was changed
-  during NUMA binding context`. Pass `--numa-bind` there. Docker without
-  `--cap-add SYS_NICE` skips automatic binding, and `--numa-bind` fails in it.
-
-  With MTP the GB200 recipe caps `--max-num-seqs` at 16. At the default, the MTP head,
-  CUDA graphs (41 GiB per GPU) and activations leave no memory for the KV cache, and
-  startup fails, sometimes as `CUDA error: unspecified launch failure`. DFlash2 is not
-  verified on GB200.
+  - The KV cache holds about 1.68M NVFP4 tokens, about 1.6 concurrent 1M-token contexts.
+  - Loading and compiling take about 24 minutes, so the recipe raises
+    `VLLM_ENGINE_READY_TIMEOUT_S` to 3600.
+  - With MTP the recipe caps `--max-num-seqs` at 16; at the default, startup runs out of
+    memory for the KV cache. DFlash2 is not verified on GB200.
+  - Outside Docker (e.g. Slurm with enroot), pass `--numa-bind` if workers fail with
+    `Executable was changed during NUMA binding context`.
 
   ## AMD Instinct MI350X / MI355X
 
