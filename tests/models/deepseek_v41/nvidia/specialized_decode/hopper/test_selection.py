@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DeepSeek-V4.1 keeps the FlashMLA layer on SM90, and what this package's
-SM90 layer changes in it: query padding and the decode tile scheduler."""
+"""DeepSeek-V4.1 attention selection, query padding and Hopper tile scheduling."""
 
 from types import SimpleNamespace
 
@@ -13,7 +12,6 @@ from vllm.models.deepseek_v41.nvidia.flashmla import (
     DeepseekV4FlashMLAAttention,
 )
 from vllm.models.deepseek_v41.nvidia.specialized_decode.hopper.attention import (
-    DeepseekV41HopperAttention,
     HopperSWAMetadataBuilder,
 )
 from vllm.platforms.interface import DeviceCapability
@@ -56,11 +54,35 @@ def test_sm90_keeps_the_flashmla_layer(sm90, config):
     assert model._select_dsv4_attn_cls(config) is DeepseekV4FlashMLAAttention
 
 
-@pytest.mark.parametrize("heads", [8, 16, 32, 20, 64, 128])
-def test_query_padding(heads):
-    stock = DeepseekV4FlashMLAAttention.get_padded_num_q_heads(heads)
-    got = DeepseekV41HopperAttention.get_padded_num_q_heads(heads)
-    assert got == (heads if heads in (8, 16, 32) else stock)
+@pytest.mark.parametrize(
+    ("arch", "heads", "expected"),
+    [
+        (90, 1, 8),
+        (90, 4, 8),
+        (90, 8, 8),
+        (90, 12, 16),
+        (90, 16, 16),
+        (90, 20, 32),
+        (90, 24, 32),
+        (90, 32, 32),
+        (90, 33, 64),
+        (90, 64, 64),
+        (90, 65, 128),
+        (90, 128, 128),
+        (100, 8, 64),
+        (100, 16, 64),
+        (100, 32, 64),
+        (100, 64, 64),
+        (100, 128, 128),
+    ],
+)
+def test_query_padding(monkeypatch, arch, heads, expected):
+    monkeypatch.setattr(
+        model.current_platform,
+        "is_device_capability",
+        lambda capability: capability == arch,
+    )
+    assert DeepseekV4FlashMLAAttention.get_padded_num_q_heads(heads) == expected
 
 
 def test_no_decode_tile_scheduler(monkeypatch):

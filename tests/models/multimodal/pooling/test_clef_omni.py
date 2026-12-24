@@ -88,7 +88,8 @@ def pooler():
         layers=2,
         heads=4,
         feedforward=48,
-    ).eval()
+        dropout=0.1,
+    )
     with torch.no_grad():
         for p in head.parameters():
             p.add_(torch.randn_like(p) * 0.2)
