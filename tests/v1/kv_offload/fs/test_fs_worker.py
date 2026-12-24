@@ -63,7 +63,10 @@ class RecordingFSWorker(FSOffloadingWorker):
             group_data_refs=[[], [CanonicalKVCacheRef(*ref) for ref in refs]],
         )
         super().__init__(
-            file_mapper=mapper, blocks_per_file=blocks_per_file, kv_caches=kv_caches
+            file_mapper=mapper,
+            blocks_per_file=blocks_per_file,
+            min_file_size=0,
+            kv_caches=kv_caches,
         )
         self.recorded: list[tuple[str, list[FileOp]]] = []
 
@@ -171,6 +174,7 @@ class PosixFSWorker(ThreadPoolFSWorker):
         super().__init__(
             file_mapper=MagicMock(),
             blocks_per_file=2,
+            min_file_size=0,
             kv_caches=CanonicalKVCaches(tensors=[], group_data_refs=[]),
             max_io_threads=1,
         )

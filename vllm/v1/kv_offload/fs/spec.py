@@ -8,6 +8,7 @@ from typing import Any
 
 from typing_extensions import override
 
+from vllm.utils.math_utils import round_up
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     KVCacheAccess,
@@ -18,6 +19,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig, get_bool_option
+from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.factory import resolve_enable_kv_events
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.factory import FSWorkerFactory
@@ -69,8 +71,17 @@ class FSOffloadingSpec(OffloadingSpec):
         self.enable_kv_events = get_bool_option(
             self.extra_config, "enable_kv_events", False
         )
-        # Same naming as the FS secondary tier, so direct FS can read its files
-        # (with one rank, or KV replicated across ranks).
+        # The FS tier reads whole CPU rows and deletes shorter files. Only a file
+        # with all KV of a chunk is padded to the row: the tier must not load a
+        # file with one rank's part.
+        self.min_file_size = 0
+        if config.replicated_layout or config.parallel.world_size == 1:
+            self.min_file_size = round_up(
+                config.worker_kv_bytes_per_block * self.blocks_per_chunk,
+                SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+            )
+        # Same naming as the FS secondary tier, so either can read the other's
+        # files (with one rank, or KV replicated across ranks).
         self.file_mapper = FileMapper.from_offloading_spec(
             root_dir=root_dir,
             offloading_spec=self,
@@ -105,6 +116,7 @@ class FSOffloadingSpec(OffloadingSpec):
                 self.extra_config,
                 file_mapper=self.file_mapper,
                 blocks_per_file=self.blocks_per_chunk,
+                min_file_size=self.min_file_size,
                 device=kv_caches.tensors[0].tensor.device,
                 kv_caches=kv_caches,
                 root_dir=self.root_dir,

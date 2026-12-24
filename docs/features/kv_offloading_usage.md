@@ -167,6 +167,14 @@ vllm serve <model> \
 
 Files are named by block content hash, so blocks written by an earlier run or by another instance with the same model and parallel configuration are found by an asynchronous on-disk lookup. Set `access_mode` to `read` for an instance that only loads files written elsewhere and never writes; the default, `readwrite`, also stores the blocks it computes. Keys found on disk are remembered in an in-memory LRU index of `fs_index_size` entries so later requests skip the disk lookup; dropping a key from the index does not delete its file.
 
+`FSOffloadingSpec` and the [`fs` secondary tier](#filesystem-fs) of `TieringOffloadingSpec` can load each other's files from the same `root_dir` if their engines:
+
+- use the same configuration, without `canonical_layout`
+- run on hosts with the same memory page size
+- have a world size of 1, or use only MLA layers and run on one host with the `mp` executor and tensor parallelism only, so that all workers hold the same KV
+
+If one of the last two points doesn't hold, give the two specs separate `root_dir`s. If the workers hold different KV, `FSOffloadingSpec` writes one file per worker, while a file of the `fs` tier holds the KV of all workers. A load could then return another worker's KV.
+
 For direct storage, `llm.reset_prefix_cache(reset_connector=True)` clears the in-memory index and ignores results from file lookups started before the reset, even for requests that continue afterward. Files remain on disk and can be found again.
 
 Use a separate `root_dir` for each weight version or give each version a distinct request `cache_salt`. Changing the salt for new requests does not update requests retained with `mode="keep"`. If you rely on the salt for isolation, finish or abort those requests before switching weights and submit any retries with the new salt.
@@ -543,7 +551,7 @@ Inside that subdirectory, blocks are sharded across hash-prefix subdirectories t
         <hash_hex>.bin        # full block hash (in hex)
 ```
 
-`config.json` records the run (block size, number of KV groups, etc.) and is written on first start. Each rank writes blocks under its own `_r<rank>` sibling directory, so multiple ranks can safely share the same `root_dir`.
+`config.json` records the run (block size, number of KV groups, etc.) and is written on first start. A block file holds the KV of all workers. `<rank>` is 0 unless each rank runs its own scheduler (`external_launcher`). `FSOffloadingSpec` uses the same naming scheme but writes one file per worker, except in the MLA setup listed in [Direct Storage Setup](#direct-storage-setup).
 
 #### Cross-Process Sharing
 

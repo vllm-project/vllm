@@ -198,6 +198,7 @@ def _make_worker(backend, mapper, kv_caches, root_dir) -> DirectIOFSWorker:
     return backend.worker_cls(
         file_mapper=mapper,
         blocks_per_file=2,
+        min_file_size=3 * _PAGE_SIZE,
         device=kv_caches.tensors[0].tensor.device,
         kv_caches=kv_caches,
         root_dir=str(root_dir),
@@ -318,8 +319,8 @@ def test_driver_setup_failure_does_not_close_unopened_driver(
 
 
 def test_write_block_publishes_ops_at_their_offsets(worker, tmp_path):
-    """Each op is written at its file offset into a temp file that is renamed
-    into place, so only the final file remains."""
+    """Each op is written at its file offset into a temp file that is padded and
+    renamed into place, so only the final file remains."""
     path = str(tmp_path / "kv" / "block.bin")
     ops = [
         FileOp(device_ptr=0x11, size_bytes=_PAGE_SIZE, file_offset=_PAGE_SIZE),
@@ -329,8 +330,14 @@ def test_write_block_publishes_ops_at_their_offsets(worker, tmp_path):
     worker.write_block(path, ops)
 
     with open(path, "rb") as f:
-        assert f.read() == b"\x22" * _PAGE_SIZE + b"\x11" * _PAGE_SIZE
+        data = f.read()
+    assert data == b"\x22" * _PAGE_SIZE + b"\x11" * _PAGE_SIZE + bytes(_PAGE_SIZE)
     assert _files_under(tmp_path) == [os.path.join("kv", "block.bin")]
+
+    # A file that is longer than the minimum is not cut.
+    path = str(tmp_path / "kv" / "long.bin")
+    worker.write_block(path, [FileOp(0x33, _PAGE_SIZE, 3 * _PAGE_SIZE)])
+    assert os.path.getsize(path) == 4 * _PAGE_SIZE
 
 
 def test_write_block_skips_existing_file(worker, fake, tmp_path):
