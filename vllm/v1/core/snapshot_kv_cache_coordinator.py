@@ -92,7 +92,7 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             tail_groups=tail_groups,
         )
         self.snapshot_cache = SnapshotCache(self.layout)
-        # How far each running request has looked for windows.
+        # How far each running request has looked for snapshots to commit.
         self._checked_windows: dict[str, int] = {}
         self.connect_pools()
 
@@ -186,12 +186,11 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
                 * self.group_block_sizes[gid]
                 for gid in layout.kv_group_ids
             )
-            if layout.composable:
-                checked = self._checked_windows.pop(rid, 0)
-                # On free, windows borrowed from a sibling can appear behind it.
-                if final_length is None:
-                    start = max(start, round_down(min(checked, end), layout.alignment))
-                    self._checked_windows[rid] = end
+            checked = self._checked_windows.pop(rid, 0)
+            # On free, windows borrowed from a sibling can appear behind it.
+            if final_length is None:
+                start = max(start, round_down(min(checked, end), layout.alignment))
+                self._checked_windows[rid] = end
             positions = range(start + layout.alignment, end + 1, layout.alignment)
 
         if tables is None:

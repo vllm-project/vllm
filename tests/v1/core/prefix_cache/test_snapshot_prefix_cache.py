@@ -345,6 +345,18 @@ def test_unused_answers_do_not_evict_prompts():
     assert _hit(scheduler, idle) == 64
 
 
+@pytest.mark.parametrize("layout", ["fa", "swa"])
+def test_decoding_inside_a_block_commits_nothing(layout: str, monkeypatch):
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=64)
+    request = _request(list(range(97)), max_tokens=40)
+    scheduler.add_request(request)
+    while request.num_computed_tokens <= 112:
+        _step(scheduler)
+    monkeypatch.setattr(SnapshotKVCacheCoordinator, "_commit_snapshots", None)
+    while request.num_computed_tokens < 127:
+        _step(scheduler)
+
+
 def _pop_uncached(scheduler: Scheduler) -> list:
     """Hand out every uncached free block, so the next pop needs a victim."""
     pool = scheduler.kv_cache_manager.block_pool
