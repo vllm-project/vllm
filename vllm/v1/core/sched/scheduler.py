@@ -1212,6 +1212,13 @@ class Scheduler(SchedulerInterface):
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
             scan_budget = float("inf")  # Set at the first throttle-deferred prefill.
+            # Blocks the prefills this step deferred still need. They are ahead
+            # in the queue, so what this step admits past them has to leave their
+            # room free, the way an in-flight prefill's reservation does.
+            deferred_prefill_blocks = 0
+            # Those of them that hold no KV blocks yet and so are not already
+            # counted by `step_skipped_kv_holding`.
+            num_deferred_prefills = 0
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
@@ -1481,11 +1488,23 @@ class Scheduler(SchedulerInterface):
                 # has arrived (_update_waiting_for_remote_kv).
                 num_replay_tokens = 0
 
+                # Slots a release step fills before it reaches the prefills this
+                # step deferred: they are queued ahead, but a load started past
+                # them lands in kv_holding_waiting, which is drained first.
+                slots_ahead_of_deferred = (
+                    num_running
+                    + len(step_skipped_kv_holding)
+                    + num_async_kv_loads
+                    + num_deferred_prefills
+                    if num_deferred_prefills
+                    else 0
+                )
                 if (
                     load_kv_async
                     and (
                         num_async_kv_loads >= max_async_kv_loads
                         or not self._admits_inflight_kv_load()
+                        or slots_ahead_of_deferred >= self.max_num_active_reqs
                     )
                 ) or (loads_only and not load_kv_async):
                     # Past an async KV load limit, or needs a running slot while none
@@ -1510,6 +1529,9 @@ class Scheduler(SchedulerInterface):
                     # Keep scanning for connector lookups and async KV loads.
                     # This request waits only for capacity, so is not deferred.
                     scan_budget = min(scan_budget, THROTTLED_SCAN_LIMIT)
+                    deferred_prefill_blocks += self._request_remaining_blocks(request)
+                    if request_queue is not self.kv_holding_waiting:
+                        num_deferred_prefills += 1
                     skip_request(request_queue)
                     self.deferred_waiting.discard(request)
                     continue
@@ -1665,11 +1687,11 @@ class Scheduler(SchedulerInterface):
                 num_recyclable_hit_blocks = (
                     self.kv_cache_manager.num_recyclable_hit_blocks(new_computed_blocks)
                 )
-                reserved_blocks = 0
+                reserved_blocks = deferred_prefill_blocks
                 if load_kv_async:
                     # An async load can't be preempted, so its full sequence
                     # must fit beside the other in-flight prefills' reservations.
-                    reserved_blocks = (
+                    reserved_blocks += (
                         self._inflight_prefill_reserved_blocks()
                         + num_recyclable_hit_blocks
                     )

@@ -2153,6 +2153,86 @@ def test_throttled_scan_past_deferred_prefill_is_bounded():
     assert len(output.scheduled_new_reqs) > THROTTLED_SCAN_LIMIT + 1
 
 
+def _steps_until_scheduled(
+    scheduler: Scheduler,
+    req_id: str,
+    loading: list[Request],
+    interval: int = 4,
+    max_steps: int = 200,
+) -> int | None:
+    """Throttle every step that `--prefill-schedule-interval interval` would, and
+    return the step that first schedules `req_id`. The KV loads of `loading`
+    complete on the step after they start."""
+    from tests.v1.kv_connector.unit.utils import create_model_runner_output
+
+    for step in range(1, max_steps):
+        output = scheduler.schedule(throttle_prefills=step % interval != 0)
+        if req_id in output.num_scheduled_tokens:
+            return step
+        arrived = {
+            request.request_id
+            for request in loading
+            if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        } - scheduler.finished_recving_kv_req_ids
+        scheduler.update_from_output(
+            output,
+            create_model_runner_output(
+                [scheduler.requests[i] for i in output.num_scheduled_tokens],
+                finished_recving=arrived or None,
+            ),
+        )
+    return None
+
+
+def _throttled_queue_behind_a_deferred_prefill(scheduler: Scheduler):
+    """One running decode, then a prompt needing local prefill followed by two
+    requests the connector can load asynchronously."""
+    from tests.v1.kv_connector.unit.utils import create_model_runner_output
+
+    (dec,) = create_requests(1, num_tokens=16, max_tokens=1000, req_ids=["dec"])
+    (cold,) = create_requests(1, num_tokens=320, req_ids=["cold"])
+    hits = create_requests(2, num_tokens=160, max_tokens=64, req_ids=["h0", "h1"])
+    hit_set = set(hits)
+    assert scheduler.connector is not None
+    scheduler.connector.get_num_new_matched_tokens = (  # type: ignore[method-assign]
+        lambda r, _: (144, True) if r in hit_set else (0, False)
+    )
+    scheduler.add_request(dec)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, create_model_runner_output([dec]))
+    for request in (cold, *hits):
+        scheduler.add_request(request)
+    return hits
+
+
+def test_throttled_loads_leave_room_for_a_deferred_prefill():
+    """A throttled step scans past a deferred prefill, so the loads it starts
+    behind that prefill have to leave the KV blocks it still needs: a release step
+    drains `kv_holding_waiting` before `waiting`, so blocks given to a load behind
+    it are taken first and it waits for that request to finish."""
+    # `cold` needs 20 of the 39 free blocks, and the hits 10 each.
+    scheduler = create_scheduler(num_blocks=41, use_kv_connector=mock_kv(0, False))
+    hits = _throttled_queue_behind_a_deferred_prefill(scheduler)
+
+    assert _steps_until_scheduled(scheduler, "cold", hits) == 4  # first release step
+    # The room it leaves is one load's worth, not the whole scan: the load that
+    # fits beside `cold` still started on a throttled step and is running too.
+    assert hits[0] in scheduler.running
+    assert hits[1] not in scheduler.running
+
+
+def test_throttled_loads_leave_a_running_slot_for_a_deferred_prefill():
+    """The same for `max_num_seqs`: a load that fits in the KV cache but takes the
+    last running slot delays the deferred prefill just as a block does, because it
+    is drained from `kv_holding_waiting` first."""
+    scheduler = create_scheduler(max_num_seqs=3, use_kv_connector=mock_kv(0, False))
+    hits = _throttled_queue_behind_a_deferred_prefill(scheduler)
+
+    assert _steps_until_scheduled(scheduler, "cold", hits) == 4  # first release step
+    assert hits[0] in scheduler.running
+    assert hits[1] not in scheduler.running
+
+
 def test_same_step_duplicate_encoder_input_stays_cached():
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
