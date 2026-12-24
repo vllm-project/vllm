@@ -37,7 +37,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_cache_hit_alignment_tokens,
     resolve_kv_cache_block_sizes,
 )
-from vllm.v1.core.prefix_cache_eviction import SnapshotLRU, SupersededLRU
+from vllm.v1.core.prefix_cache_eviction import SnapshotLRU
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -393,7 +393,7 @@ def _turn(scheduler: Scheduler, tokens: list[int]) -> Snapshot:
     return _cache(scheduler).nodes[request.block_hashes[full_blocks - 1]]
 
 
-def test_batch_eviction_skips_active_blocks_and_stops_at_budget():
+def test_eviction_skips_active_blocks_and_stops_at_budget():
     scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=48)
     roots = [_turn(scheduler, [i] * 17) for i in range(4)]
     cache = _cache(scheduler)
@@ -401,7 +401,7 @@ def test_batch_eviction_skips_active_blocks_and_stops_at_budget():
     # The oldest snapshot cannot free anything until its reader is done.
     readers = list(roots[0].iter_blocks())
     pool.touch(readers)
-    assert cache.selector.select(cache.eviction, 3) == roots[1:3]
+    assert cache.selector.select(cache.eviction) == roots[1:2]
     pool.release_cache_held(cache.evict(3))
     assert list(cache.nodes.values()) == [roots[0], roots[3]]
     pool.free_blocks(readers)
@@ -433,7 +433,7 @@ def test_shared_window_eviction_avoids_repeated_scans():
             prefix_hash=key,
             position=i * BS,
             block_tables=(fa, swa),
-            state_blocks=swa[max(0, i - width) : i],
+            state_blocks=[swa[max(0, i - width) : i]],
         )
     pool.release_cache_held(cache.finish_request(req.request_id))
     pool.free_blocks([*fa, *swa])
@@ -459,13 +459,13 @@ def test_shared_window_eviction_avoids_repeated_scans():
     check_cache(cache, quiescent=True)
 
 
-def _without_parking(scheduler: Scheduler) -> Scheduler:
-    """The same cache scanning every snapshot, as before parking existed."""
-    _cache(scheduler).selector._child_holds_window = lambda node: False
+def _with_full_scans(scheduler: Scheduler) -> Scheduler:
+    """The same cache reading every snapshot's blocks on every eviction."""
+    _cache(scheduler).selector._is_covered = lambda node: False
     return scheduler
 
 
-def _window_chain(scheduler: Scheduler, n: int, scan_pinned: bool = False) -> Request:
+def _window_chain(scheduler: Scheduler, n: int) -> Request:
     """One request's chain of `n` snapshots whose windows all start at the
     first block, so each is held whole by its child."""
     cache = _cache(scheduler)
@@ -480,18 +480,12 @@ def _window_chain(scheduler: Scheduler, n: int, scan_pinned: bool = False) -> Re
             prefix_hash=key,
             position=i * BS,
             block_tables=(fa, swa),
-            state_blocks=swa[:i],
+            state_blocks=[swa[:i]],
         )
-    if scan_pinned:
-        cache.selector.select(cache.eviction, 1)
     released = cache.finish_request(req.request_id, sparse_prompt_end=n * BS)
     pool.release_cache_held(released)
     pool.free_blocks([*fa, *swa])
     return req
-
-
-def _order(scheduler: Scheduler) -> list[int]:
-    return [node.position for node in _cache(scheduler).eviction.iter_all()]
 
 
 def _event(scheduler: Scheduler, req: Request, event: str) -> list:
@@ -503,10 +497,10 @@ def _event(scheduler: Scheduler, req: Request, event: str) -> list:
         pool.release_cache_held(cache.evict(1))
     elif event == "cover_loses_state":
         # The block enters every window from the third snapshot on.
-        scheduler.kv_cache_manager.evict_blocks({nodes[2].state[2].block_id})
+        scheduler.kv_cache_manager.evict_blocks({nodes[2].state[0][2].block_id})
     elif event == "replace_window_block":
         # Only the leaf, which holds its parent's window, holds its last block.
-        block = nodes[-1].state[-1]
+        block = nodes[-1].state[0][-1]
         pool.touch([block])
         (copy,) = pool.get_new_blocks(1)
         pool.move_block_hashes(block, copy)
@@ -517,23 +511,19 @@ def _event(scheduler: Scheduler, req: Request, event: str) -> list:
         reader = [b for group in blocks for b in group if not b.is_null]
         pool.touch(reader)
         cache.acquire("reader", node, length)
-        assert check_cache(cache) is None and _order(scheduler)
+        check_cache(cache)
         pool.release_cache_held(cache.finish_request("reader"))
         pool.free_blocks(reader)
     elif event == "nothing_frees":
-        # Only shared blocks stay idle: the fallback reads the parked windows.
+        # Only shared blocks stay idle: the fallback reads the covered windows.
         leaf = nodes[-1]
-        busy = [*(b for group in leaf.blocks for b in group), leaf.state[-1]]
+        busy = [*(b for group in leaf.blocks for b in group), leaf.state[0][-1]]
         pool.touch(busy)
         released = cache.evict(2)
         seen = [b.block_id for group in released for b in group]
         seen += [(n.position, n.alive, n.state is not None) for n in nodes]
         pool.release_cache_held(released)
         pool.free_blocks(busy)
-    elif event == "offload":
-        held = _pop_uncached(scheduler)
-        seen = [[b.block_id for b in pool.iter_idle_blocks(k)] for k in (1, 3, 8, 20)]
-        pool.free_blocks(held)
     elif event == "replay":
         _run(scheduler, _request(list(range(len(nodes) * BS))))
     elif event == "second_child":
@@ -552,86 +542,68 @@ def _event(scheduler: Scheduler, req: Request, event: str) -> list:
         "replace_window_block",
         "hit",
         "nothing_frees",
-        "offload",
         "replay",
         "second_child",
         "reset",
     ],
 )
-def test_parked_snapshots_keep_their_order(event: str):
+def test_covered_snapshots_do_not_change_eviction(event: str):
     """A snapshot whose window a child holds whole frees nothing, so eviction
-    skips it until that changes. Every event must leave the same order and
-    the same victims as scanning every snapshot."""
+    skips it until that changes. After every event, the victims must be the same
+    as when scanning every snapshot."""
     runs = []
-    for parking in (True, False):
+    for skip in (True, False):
         scheduler = _scheduler([_fa_group(), _swa_group(8 * BS)], num_blocks=40)
-        if not parking:
-            _without_parking(scheduler)
+        if not skip:
+            _with_full_scans(scheduler)
         cache = _cache(scheduler)
         req = _window_chain(scheduler, 6)
-        (leaf,) = cache.selector.select(cache.eviction, 1)
+        (leaf,) = cache.selector.select(cache.eviction)
         assert leaf.position == 6 * BS
-        parked = sorted(node.position for node in cache.eviction.parked)
-        assert parked == ([BS * i for i in range(1, 6)] if parking else [])
+        covered = sorted(n.position for n in cache.nodes.values() if n.covered)
+        assert covered == ([BS * i for i in range(1, 6)] if skip else [])
         seen = _event(scheduler, req, event)
-        order = _order(scheduler)
         drops = _eviction_order(
             scheduler, {node: str(node.position) for node in cache.nodes.values()}
         )
         positions = sorted(node.position for node in cache.nodes.values())
-        runs.append((seen, order, drops, positions))
+        runs.append((seen, drops, positions))
         check_cache(cache, quiescent=True)
         if event == "reset":
-            assert not cache.eviction.parked and not order
+            assert not cache.nodes
     assert runs[0] == runs[1]
-
-
-def test_parked_parent_still_serves_exact_replay():
-    """Pressure can park the parent while its tip is pinned. Finishing the
-    request must still move the parent behind the tip."""
-    orders = []
-    for parking in (True, False):
-        scheduler = _scheduler([_fa_group(), _swa_group(8 * BS)], num_blocks=40)
-        if not parking:
-            _without_parking(scheduler)
-        cache = _cache(scheduler)
-        _window_chain(scheduler, 2, scan_pinned=True)
-        assert len(cache.eviction.parked) == parking
-        orders.append(_order(scheduler))
-        check_cache(cache, quiescent=True)
-    assert orders[0] == orders[1] == [2 * BS, BS]
 
 
 @pytest.mark.parametrize(
     "layout", ["swa", "chunked", "conv", "sparse-swa", "swa+mamba"]
 )
-def test_parking_matches_full_scans_under_pressure(layout: str):
+def test_skipping_covered_snapshots_matches_full_scans(layout: str):
     """Commits, victims and hits of a pressure trace with forks, aborts and
-    connector evictions do not depend on parking."""
+    connector evictions do not depend on the skipped reads."""
     runs = []
-    for parking in (True, False):
+    for skip in (True, False):
         trace = _pressure_trace(layout, 1, None)
         scheduler = next(trace)
-        if not parking:
-            _without_parking(scheduler)
+        if not skip:
+            _with_full_scans(scheduler)
         cache = _cache(scheduler)
         log: list = []
         select = cache.selector.select
 
-        def record(order, num_blocks: int, select=select, log=log) -> list[Snapshot]:
-            batch = select(order, num_blocks)
+        def record(order, select=select, log=log) -> list[Snapshot]:
+            batch = select(order)
             log.append([node.key for node in batch])
             return batch
 
         cache.selector.select = record
-        parks = 0
+        skipped = 0
         for scheduler in trace:
             log.append(sorted(cache.nodes))
             log.append([r.num_computed_tokens for r in scheduler.running])
-            parks = max(parks, len(cache.eviction.parked))
+            skipped += any(node.covered for node in cache.nodes.values())
         runs.append(log)
-        if parking and layout in ("swa", "chunked"):
-            assert parks
+        if skip and layout in ("swa", "chunked"):
+            assert skipped
     assert runs[0] == runs[1]
 
 
@@ -644,9 +616,9 @@ def test_lazy_offload_sees_superseded_state_before_older_idle_blocks():
     pool = scheduler.kv_cache_manager.block_pool
     held = _pop_uncached(scheduler)
     assert first.state
-    assert list(pool.iter_idle_blocks(1)) == [first.state[0]]
+    assert list(pool.iter_idle_blocks(1)) == first.state[0]
     candidates = list(pool.iter_idle_blocks(pool.get_num_free_blocks()))
-    assert candidates[0] is first.state[0]
+    assert candidates[0] is first.state[0][0]
     assert len({b.block_id for b in candidates}) == len(candidates)
     assert len(candidates) == pool.get_num_free_blocks()
     (victim,) = pool.get_new_blocks(1)
@@ -656,19 +628,14 @@ def test_lazy_offload_sees_superseded_state_before_older_idle_blocks():
 
 
 @pytest.mark.parametrize("layout", ["mamba", "fa2", "swa"])
-@pytest.mark.parametrize("supersede", [False, True])
-def test_turn_eviction_order(layout: str, supersede: bool):
+def test_turn_eviction_order(layout: str):
     scheduler = _scheduler(LAYOUTS[layout](), num_blocks=48)
-    cache = _cache(scheduler)
-    assert type(cache.eviction) is SupersededLRU
-    if not supersede:
-        cache.eviction = SnapshotLRU()
     labels = {_turn(scheduler, list(range(5000, 5037))): "b"}
     for name, base in (("a", 0), ("c", 1000)):
         for turn, end in enumerate((37, 53, 69)):
             node = _turn(scheduler, list(range(base, base + end)))
             labels[node] = f"{name}{turn + 1}"
-    if layout == "mamba" and supersede:
+    if layout == "mamba":
         expected = ["a1", "c1", "b", "a2", "a3", "c2", "c3"]
     elif layout == "mamba":
         expected = ["b", "a1", "a2", "a3", "c1", "c2", "c3"]
@@ -710,7 +677,7 @@ def test_last_resort_waits_for_partial_keys_to_be_trimmed():
             prefix_hash=request.block_hashes[position // BS - 1],
             position=position,
             block_tables=([attention], []),
-            state_blocks=[state],
+            state_blocks=[[state]],
             cache_partial_block=partial(pool.cache_partial_block, request),
         )
     pool.free_blocks(states)
@@ -1074,9 +1041,8 @@ def _load_scheduler(
     )
 
 
-@pytest.mark.parametrize("policy", [SnapshotLRU, SupersededLRU])
 @pytest.mark.parametrize("layout,first_end", [("mamba", 112), ("mamba32", 96)])
-def test_pd_decode_extends_only_kv(policy, layout, first_end):
+def test_pd_decode_extends_only_kv(layout, first_end):
     scheduler = _load_scheduler(
         True,
         "snapshot",
@@ -1085,7 +1051,6 @@ def test_pd_decode_extends_only_kv(policy, layout, first_end):
         groups=LAYOUTS[layout](),
     )
     cache = _cache(scheduler)
-    cache.eviction = policy()
     assert scheduler.connector is not None
     hits = []
 
@@ -1166,7 +1131,7 @@ def test_full_report_uses_only_the_adopted_prefix(load: bool):
         _run(scheduler, _request(tokens[:n]))
     node = next(n for n in _cache(scheduler).nodes.values() if n.position == 96)
     assert node.state
-    manager.evict_blocks({node.state[0].block_id})
+    manager.evict_blocks({node.state[0][0].block_id})
     manager.enable_kv_cache_events = manager.block_pool.enable_kv_cache_events = True
     request = _request(tokens)
     request.kv_cache_report_mode = "full"
@@ -1283,7 +1248,7 @@ def test_rejected_commit_adds_no_key():
         prefix_hash=cache.layout.key(request.block_hashes, 24),
         position=24,
         block_tables=([held, tail], []),
-        state_blocks=[state],
+        state_blocks=[[state]],
     )
     pool.release_cache_held(released)
     assert not cache.reqs[request.request_id].committing
@@ -1490,7 +1455,7 @@ def test_remote_state_cannot_replace_missing_window():
     _run(scheduler, _request(tokens[:72]))
     node = next(n for n in _cache(scheduler).nodes.values() if n.position == 64)
     assert node.state
-    manager.evict_blocks({node.state[0].block_id})
+    manager.evict_blocks({node.state[0][0].block_id})
     req = _request(tokens)
     req.kv_transfer_params = {"do_remote_prefill": True}
     _, length, _, diverged = manager.get_computed_blocks_for_connector(req)

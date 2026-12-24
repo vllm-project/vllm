@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Blocks and group requirements for resuming a cached prefix."""
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 from math import lcm
 
@@ -34,7 +34,7 @@ class Snapshot:
         "pins",
         "alive",
         "last_use",
-        "seq",
+        "covered",
     )
 
     def __init__(
@@ -43,7 +43,7 @@ class Snapshot:
         parent: "Snapshot | None",
         position: int,
         blocks: tuple[list[KVCacheBlock], ...],
-        state: list[KVCacheBlock] | None,
+        state: list[list[KVCacheBlock]] | None,
     ) -> None:
         self.key = key
         self.parent = parent
@@ -54,15 +54,15 @@ class Snapshot:
         for group in blocks:
             gc_untrack(group)
         self.blocks = gc_untrack(blocks)
-        # Hybrid: the window blocks ending at `position`, in group order.
+        # Hybrid: each state group's window ending at `position`.
         self.state = state
         self.children: list[BlockHash] = untracked_list()
         self.pins = 0
         self.alive = True
         # Clock value of the last release through it or unpin.
         self.last_use = 0
-        # Place in the eviction order.
-        self.seq = 0
+        # Left the eviction order, as a child holds this whole window too.
+        self.covered = False
         gc_untrack(self)
 
     @classmethod
@@ -74,7 +74,7 @@ class Snapshot:
         prefix_hash: BlockHash,
         position: int,
         block_tables: Sequence[list[KVCacheBlock]],
-        state_blocks: list[KVCacheBlock] | None,
+        state_blocks: list[list[KVCacheBlock]] | None,
         local_hit_length: int,
     ) -> "Snapshot | None":
         """Borrow the tables and keep only the KV beyond the parent."""
@@ -146,22 +146,9 @@ class Snapshot:
     def group_blocks(
         self, layout: "SnapshotLayout", gid: int
     ) -> list[KVCacheBlock] | None:
-        return self.state if gid in layout.state_groups else self.blocks[gid]
-
-    def uses_prefix_key(
-        self, layout: "SnapshotLayout", gid: int, block: KVCacheBlock
-    ) -> bool:
-        """Whether this snapshot needs `block` under the key at its own position: a
-        Mamba state, or a full-attention tail ending inside its block. Other
-        blocks it needs under their full-block key."""
-        if gid in layout.pending_group_ids:
-            return True
-        return (
-            gid in layout.kv_group_ids
-            and self.position % layout.block_sizes[gid] != 0
-            and (not layout.pending_group_ids or self.state is not None)
-            and self.blocks[gid][-1] is block
-        )
+        if gid not in layout.state_groups:
+            return self.blocks[gid]
+        return self.state and self.state[[*layout.state_groups].index(gid)]
 
     def chain(self) -> list["Snapshot"]:
         nodes: list[Snapshot] = []
@@ -173,7 +160,14 @@ class Snapshot:
         return nodes
 
     def iter_blocks(self) -> Iterator[KVCacheBlock]:
-        return chain.from_iterable((*self.blocks, self.state or ()))
+        return chain.from_iterable((*self.blocks, *(self.state or ())))
+
+    def own_blocks(self) -> Iterable[KVCacheBlock]:
+        """The holds that evicting this snapshot drops. A branch can lose its
+        state, but its children still need its KV."""
+        if not self.children:
+            return self.iter_blocks()
+        return chain.from_iterable(self.state or ())
 
     def restore(
         self,
@@ -197,15 +191,9 @@ class Snapshot:
                     blocks = blocks[:-1]
                 out.extend(blocks)
 
-        if self.state is not None:
-            offset = 0
-            for gid, group in layout.state_groups.items():
-                start, end = group.get_required_context_block_range(position, position)
-                size = end - start
-                hit_blocks[gid] = [null_block] * start + self.state[
-                    offset : offset + size
-                ]
-                offset += size
+        for (gid, group), window in zip(layout.state_groups.items(), self.state or ()):
+            start, _ = group.get_required_context_block_range(position, position)
+            hit_blocks[gid] = [null_block] * start + window
 
     def add_draft_blocks(
         self, layout: "SnapshotLayout", tables: Sequence[Sequence[KVCacheBlock]]
@@ -247,10 +235,11 @@ class Snapshot:
         self.blocks = parent.blocks
         self.parent = parent.parent
 
-    def attach_state(self, window: list[KVCacheBlock]) -> None:
-        self.state = gc_untrack(window)
-        for block in window:
-            block.cache_ref_cnt += 1
+    def attach_state(self, windows: list[list[KVCacheBlock]]) -> None:
+        self.state = gc_untrack(windows)
+        for window in windows:
+            for block in gc_untrack(window):
+                block.cache_ref_cnt += 1
 
 
 class SnapshotLayout:

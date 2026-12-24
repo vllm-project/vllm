@@ -10,27 +10,17 @@ from vllm.v1.core.kv_cache_utils import (
     get_group_id,
     make_block_hash_with_group_id,
 )
-from vllm.v1.core.prefix_cache_eviction import SnapshotLRU, SupersededLRU
 from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
 
 
 def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
     """Check ownership, including reusable free blocks that still have a hash."""
-    eviction = cache.eviction
-    assert isinstance(eviction, SnapshotLRU)
-    candidates = Counter(eviction.iter_all())
-    orders = [eviction.lru]
-    if isinstance(eviction, SupersededLRU):
-        orders.append(eviction.deprioritized)
-    if cache.hybrid:
-        for order in orders:
-            seqs = [node.seq for node in order]
-            assert seqs == sorted(set(seqs)), "order out of seq"
-    for node, order in eviction.parked.items():
-        assert node not in order and any(order is o for o in orders)
-        assert cache.selector._child_holds_window(node), (
-            "a parked snapshot can free blocks"
-        )
+    candidates = Counter(cache.eviction)
+    for node in cache.nodes.values():
+        if node.covered and node not in candidates:
+            assert cache.selector._is_covered(node)
+            if not node.pins:
+                candidates[node] = 1
     holds: Counter[int] = Counter()
     g = cache.alignment
     for key, node in cache.nodes.items():
@@ -73,24 +63,20 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
                 assert block.block_hash_num_tokens is not None
                 assert start < block.block_hash_num_tokens <= node.position
         if node.state is not None:
-            offset = 0
-            for gid, group in cache.layout.state_groups.items():
+            groups = cache.layout.state_groups.items()
+            for (gid, group), window in zip(groups, node.state, strict=True):
                 first, stop = group.get_required_context_block_range(
                     node.position, node.position
                 )
-                window = node.state[offset : offset + stop - first]
-                offset += stop - first
+                assert len(window) == stop - first
                 for block in window:
                     holds[block.block_id] += 1
                     assert block.block_hash is not None
                     assert get_group_id(block.block_hash) == gid
-                if gid in cache.layout.pending_group_ids:
-                    assert len(window) == 1
                 if window:
                     assert window[-1].block_hash == make_block_hash_with_group_id(
                         node.key, gid
                     )
-            assert offset == len(node.state)
         assert candidates[node] == (
             not node.pins
             and (not node.children or (cache.hybrid and node.state is not None))
@@ -112,10 +98,10 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         if not queued:
             idle.add(block.block_id)
     assert idle == set(idle_ids) and len(idle) == len(idle_ids)
-    if isinstance(cache.eviction, SupersededLRU) and not cache.layout.pending_group_ids:
+    if not cache.layout.pending_group_ids:
         assert not cache.eviction.deprioritized and not cache.eviction.tips
     assert all(node.alive and count == 1 for node, count in candidates.items())
-    uses = [node.last_use for node in eviction._with_parked(eviction.lru)]
+    uses = [node.last_use for node in cache.eviction.lru]
     assert uses == sorted(uses), "LRU out of recency order"
     pins = Counter(
         rs.current_snapshot
@@ -126,7 +112,6 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         assert node.pins == pins[node]
     if quiescent:
         assert not cache.reqs
-        assert all(node.alive for node in eviction.parked)
         for block in blocks:
             if block.block_hash is not None and block.cache_ref_cnt and cache.sub_block:
                 keep = cache.kept_keys(block)

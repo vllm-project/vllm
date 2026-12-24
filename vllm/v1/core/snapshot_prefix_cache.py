@@ -12,7 +12,7 @@ its subtree.
 """
 
 import itertools
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
 
 from vllm.utils.math_utils import round_down
 from vllm.v1.core.block_pool import BlockPool, Released
@@ -24,11 +24,7 @@ from vllm.v1.core.kv_cache_utils import (
     get_group_id,
     make_block_hash_with_group_id,
 )
-from vllm.v1.core.prefix_cache_eviction import (
-    SnapshotLRU,
-    SupersededLRU,
-    VictimSelector,
-)
+from vllm.v1.core.prefix_cache_eviction import SnapshotLRU, VictimSelector
 from vllm.v1.core.snapshot import CachePartialBlock, Snapshot, SnapshotLayout
 
 
@@ -56,7 +52,7 @@ class SnapshotCache:
         layout: SnapshotLayout,
         pool: BlockPool,
         *,
-        eviction: type[SnapshotLRU] = SupersededLRU,
+        eviction: type[SnapshotLRU] = SnapshotLRU,
         selector: type[VictimSelector] = VictimSelector,
     ) -> None:
         self.layout = layout
@@ -194,40 +190,36 @@ class SnapshotCache:
         position: int,
         tables: Sequence[list[KVCacheBlock]],
         states: Mapping[int, KVCacheBlock] | None = None,
-    ) -> tuple[list[KVCacheBlock] | None, int]:
+    ) -> tuple[list[list[KVCacheBlock]] | None, int]:
         """Return the window or the next position worth trying. Probe the edge
         that rules out the most windows."""
         layout = self.layout
-        out: list[KVCacheBlock] = []
+        out: list[list[KVCacheBlock]] = []
         for gid, group in layout.state_groups.items():
             if gid in layout.pending_group_ids:
                 if states is None or (state := states.get(gid)) is None:
                     return None, 0
-                out.append(state)
+                out.append([state])
                 continue
             start, end = group.get_required_context_block_range(position, position)
             table = tables[gid]
             if end > len(table):
                 return None, 0
             bs = layout.block_sizes[gid]
-            window = out if len(layout.state_groups) == 1 else []
+            window = []
             for i in range(end - 1, start - 1, -1):
-                key = make_block_hash_with_group_id(
-                    layout.key(hashes, (i + 1) * bs), gid
-                )
-                local = table[i]
-                block: KVCacheBlock | None = local
-                if local.block_hash is None:
+                boundary = (i + 1) * bs
+                block: KVCacheBlock | None = table[i]
+                if block.block_hash_num_tokens != boundary:
+                    prefix_hash = layout.key(hashes, boundary)
+                    key = make_block_hash_with_group_id(prefix_hash, gid)
                     block = self.held_block(key)
-                elif local.block_hash != key:
-                    block = None
                 if block is None:
                     reach = layout.window_reach[gid]
-                    return None, (i + 1) * bs + reach if reach else 0
+                    return None, boundary + reach if reach else 0
                 window.append(block)
             window.reverse()
-            if window is not out:
-                out.extend(window)
+            out.append(window)
         return out, 0
 
     def extend_hit(
@@ -357,7 +349,7 @@ class SnapshotCache:
         prefix_hash: BlockHash,
         position: int,
         block_tables: Sequence[list[KVCacheBlock]],
-        state_blocks: list[KVCacheBlock] | None,
+        state_blocks: list[list[KVCacheBlock]] | None,
         cache_partial_block: CachePartialBlock | None = None,
     ) -> Released:
         """Advance this request to the snapshot ending at `position`. A KV-only
@@ -482,9 +474,8 @@ class SnapshotCache:
         candidates as children disappear or the last shared reference drops.
         """
         # Bound work even when earlier candidates are all active or shared.
-        candidates = self.selector.candidates(self.eviction.iter_all())
-        candidates = itertools.islice(candidates, limit)
-        blocks = itertools.chain.from_iterable(group for _, group in candidates)
+        candidates = itertools.islice(self.eviction, limit)
+        blocks = itertools.chain.from_iterable(n.own_blocks() for n in candidates)
         seen = set()
         for block in itertools.islice(blocks, limit):
             if not block.ref_cnt and block.cache_ref_cnt == 1:
@@ -500,13 +491,7 @@ class SnapshotCache:
         none is left. The caller returns them to the pool, and calls again if
         that is not enough."""
         while num_blocks > 0:
-            victims = self.selector.select(self.eviction, num_blocks)
-            if not victims:
-                # The pool trims partial keys of the blocks released so far.
-                # That must come before their last holds go.
-                if not self._released and not self._trims:
-                    self._last_resort(num_blocks)
-                break
+            victims = self.selector.select(self.eviction)
             for victim in victims:
                 if victim.children:
                     num_blocks -= self._drop_state(victim)
@@ -514,16 +499,18 @@ class SnapshotCache:
                     num_blocks -= self._remove(victim)
                 if num_blocks <= 0:
                     break
+            if not victims:
+                # The pool trims partial keys of the blocks released so far.
+                # That must come before their last holds go.
+                if not self._released and not self._trims:
+                    self._last_resort(num_blocks)
+                break
         return self._take_released()
 
     def _last_resort(self, num_blocks: int) -> None:
         """Invalidate snapshots holding the oldest idle blocks."""
         held = (b for b in self.pool.iter_cached_idle_blocks() if b.cache_ref_cnt)
-        lost = {}
-        for block in itertools.islice(held, num_blocks):
-            assert block.block_hash is not None
-            lost[block.block_id] = (block, block.block_hash)
-        self._invalidate(lost)
+        self._invalidate({b.block_id for b in itertools.islice(held, num_blocks)})
 
     def _take_released(self) -> Released:
         released, self._released = self._released, []
@@ -553,8 +540,9 @@ class SnapshotCache:
         assert node.state is not None
         state, node.state = node.state, None
         self.eviction.discard(node)
-        self._unpark_parent(node)
-        moved = self._reclaim(state)
+        node.covered = False
+        self._uncover_parent(node)
+        moved = self._reclaim(itertools.chain.from_iterable(state))
         if not node.children and not node.pins:
             moved += self._remove(node)
         elif self.sub_block and self.layout.pending_group_ids:
@@ -591,23 +579,15 @@ class SnapshotCache:
         node.alive = False
         del self.nodes[node.key]
         self.eviction.discard(node)
-        self._unpark_parent(node)
+        self._uncover_parent(node)
         return self._reclaim(node.iter_blocks())
 
-    def _unpark_parent(self, node: Snapshot) -> None:
+    def _uncover_parent(self, node: Snapshot) -> None:
         """`node` no longer holds its window, so its parent may free blocks."""
-        if node.parent is not None:
-            self.eviction.unpark(node.parent)
-
-    def _replace_block(
-        self, group: list[KVCacheBlock], block: KVCacheBlock, copy: KVCacheBlock
-    ) -> None:
-        """Transfer one direct hold without releasing any other keys."""
-        group[group.index(block)] = copy
-        copy.cache_ref_cnt += 1
-        block.cache_ref_cnt -= 1
-        if not block.cache_ref_cnt and not block.ref_cnt:
-            self._released.append([block])
+        parent = node.parent
+        if parent is not None and parent.alive and parent.covered:
+            parent.covered = False
+            self.eviction.restore_order(parent)
 
     def rehome(self, block: KVCacheBlock, copy: KVCacheBlock) -> None:
         """Move the cache holds to a copy. The request keeps the source."""
@@ -615,66 +595,38 @@ class SnapshotCache:
         gid = get_group_id(block.block_hash)
         for key in self.pool.block_keys(block):
             node = self.nodes.get(get_block_hash(key))
-            if node is not None:
-                group = node.group_blocks(self.layout, gid)
-                if group and block in group:
-                    self._replace_block(group, block, copy)
+            group = node.group_blocks(self.layout, gid) if node is not None else None
+            if group and block in group:
+                group[group.index(block)] = copy
+                copy.cache_ref_cnt += 1
+                block.cache_ref_cnt -= 1
         assert block.cache_ref_cnt == 0
 
-    def on_uncached(
-        self, lost: Mapping[int, tuple[KVCacheBlock, BlockHashWithGroupId]]
-    ) -> Released:
-        """Invalidate snapshots after external block losses."""
-        self._invalidate(lost, ordered=True)
+    def on_uncached(self, lost: Set[int]) -> Released:
+        """Invalidate snapshots after external losses of these block IDs."""
+        self._invalidate(lost)
         return self._take_released()
 
-    def _invalidate(
-        self,
-        lost: Mapping[int, tuple[KVCacheBlock, BlockHashWithGroupId]],
-        ordered: bool = False,
-    ) -> None:
-        """Only forced eviction needs to find owners. Scan once for the batch.
-        `ordered` handles the losses in the order of `lost`, as if each came
-        alone."""
-        affected: dict[tuple[int, BlockHashWithGroupId], list[Snapshot]] = {}
-        remaining = sum(block.cache_ref_cnt for block, _ in lost.values())
-        for node in self.nodes.values():
-            for block in node.iter_blocks():
-                if block.block_id not in lost:
-                    continue
-                _, key = lost[block.block_id]
-                gid = get_group_id(key)
-                if node.uses_prefix_key(self.layout, gid, block):
-                    key = make_block_hash_with_group_id(node.key, gid)
-                affected.setdefault((block.block_id, key), []).append(node)
-                remaining -= 1
-            if not remaining:
-                break
+    def _invalidate(self, lost: Set[int]) -> None:
+        """Drop what needs a lost block. Only this needs to find owners, so scan
+        for them once."""
 
-        items = list(affected.items())
-        if ordered and len(lost) > 1:
-            rank = {block_id: i for i, block_id in enumerate(lost)}
-            items.sort(key=lambda item: rank[item[0][0]])
-        for (block_id, key), nodes in items:
-            gid = get_group_id(key)
-            block, _ = lost[block_id]
-            if not block.cache_ref_cnt:
+        def lose(blocks: Iterable[KVCacheBlock]) -> list[KVCacheBlock]:
+            return [b for b in blocks if b.block_id in lost]
+
+        layout = self.layout
+        for node in tuple(self.nodes.values()):
+            if not node.alive or not lose(node.iter_blocks()):
                 continue
-            for node in nodes:
-                if not node.alive:
-                    continue
-                group = node.group_blocks(self.layout, gid)
-                if group is None or (
-                    self.sub_block and node.state is None and block not in group
-                ):
-                    continue
-                if gid in self.layout.tail_groups:
-                    group.remove(block)
+            for gid in layout.tail_groups:
+                for block in lose(node.blocks[gid]):
+                    node.blocks[gid].remove(block)
                     self._reclaim((block,))
-                elif gid in self.layout.state_groups:
-                    self._drop_state(node)
-                else:
-                    self._remove(node)
+            # The state goes with its own partial KV, which no child needs.
+            if any(map(lose, node.state or ())):
+                self._drop_state(node)
+            if node.alive and any(lose(node.blocks[g]) for g in layout.kv_group_ids):
+                self._remove(node)
 
     def clear(self) -> None:
         for node in self.nodes.values():

@@ -556,7 +556,7 @@ class BlockPool:
         self,
         block: KVCacheBlock,
         rekey: bool = False,
-        lost: dict[int, tuple[KVCacheBlock, BlockHashWithGroupId]] | None = None,
+        lost: set[int] | None = None,
     ) -> list[BlockHashWithGroupId]:
         primary = block.block_hash
         if primary is None:
@@ -581,12 +581,10 @@ class BlockPool:
             self.cached_block_hashes_by_block[block.block_id] = set(keep)
         elif block.cache_ref_cnt:
             if lost is not None:
-                lost[block.block_id] = (block, primary)
+                lost.add(block.block_id)
             else:
                 assert cache is not None
-                self.release_cache_held(
-                    cache.on_uncached({block.block_id: (block, primary)})
-                )
+                self.release_cache_held(cache.on_uncached({block.block_id}))
         return removed
 
     def retain_block_hashes(
@@ -825,7 +823,7 @@ class BlockPool:
     def _maybe_evict_cached_block(
         self,
         block: KVCacheBlock,
-        lost: dict[int, tuple[KVCacheBlock, BlockHashWithGroupId]] | None = None,
+        lost: set[int] | None = None,
     ) -> bool:
         """If a block is cached in `cached_block_hash_to_block`, we reset its hash
         metadata and evict it from the cache.
@@ -930,7 +928,7 @@ class BlockPool:
             block_ids: Set of block IDs to evict from cache.
 
         """
-        lost: dict[int, tuple[KVCacheBlock, BlockHashWithGroupId]] = {}
+        lost: set[int] = set()
         for block_id in block_ids:
             assert block_id < len(self.blocks), (
                 f"Invalid block_id {block_id} >= {len(self.blocks)}. "
