@@ -1771,6 +1771,36 @@ def test_refused_load_keeps_the_local_hit(mode: str, is_async: bool, hit: int):
     assert not states[(hit - 1) // BS].is_null
 
 
+@pytest.mark.parametrize("nesting", [0, 1, 2])
+@pytest.mark.parametrize("lazy", [False, True])
+def test_free_queue_walker_uses_block_mode(lazy: bool, nesting: int):
+    """LMCache's lazy offload stores the blocks it finds in the pool's free
+    queue. A snapshot's idle blocks are not there, so it would store nothing."""
+    transfer = {
+        "kv_connector": _HybridMockKVConnector.__name__,
+        "kv_connector_module_path": __name__,
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"lmcache.mp.lazy_offload": lazy},
+    }
+    for _ in range(nesting):
+        transfer = {
+            "kv_connector": "MultiConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {"connectors": [transfer]},
+        }
+    config = pd_utils.create_vllm_config(
+        kv_connector=None, disable_hybrid_kv_cache_manager=False
+    )
+    config.kv_transfer_config = KVTransferConfig(**transfer)
+    config.cache_config.prefix_caching_mode = "auto"
+    config._verify_prefix_caching_mode()
+    assert config.cache_config.prefix_caching_mode == ("block" if lazy else "auto")
+    if lazy:
+        config.cache_config.prefix_caching_mode = "snapshot"
+        with pytest.raises(ValueError, match="lmcache.mp.lazy_offload"):
+            config._verify_prefix_caching_mode()
+
+
 @pytest.mark.parametrize("layout,first_end", [("mamba", 112), ("mamba32", 96)])
 def test_pd_decode_extends_only_kv(layout, first_end):
     scheduler = _load_scheduler(

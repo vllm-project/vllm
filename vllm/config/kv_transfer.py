@@ -3,6 +3,7 @@
 
 import enum
 import uuid
+from collections.abc import Iterator
 from dataclasses import field
 from typing import Any, Literal, get_args
 
@@ -182,13 +183,28 @@ class KVTransferConfig:
     def uses_custom_mem_pool(self) -> bool:
         """Whether a connector allocates the KV cache from its own memory pool
         (custom_mem_pool), directly or in MultiConnector."""
-        configs = [self.kv_connector_extra_config]
-        if self.kv_connector == "MultiConnector":
-            configs += [
-                child.get("kv_connector_extra_config", {})
-                for child in self.kv_connector_extra_config.get("connectors", [])
-            ]
-        return any(config.get("custom_mem_pool") for config in configs)
+        return any(config.get("custom_mem_pool") for config in self._extra_configs())
+
+    def walks_free_queue(self) -> bool:
+        """Whether a connector finds the blocks to store by walking
+        `BlockPool.free_block_queue`, directly or in MultiConnector. Snapshot
+        mode keeps idle cached blocks elsewhere; only
+        `KVCacheManager.iter_free_block_hashes` offers them."""
+        # TODO: drop once lmcache reads free blocks through `KVCacheManager` and
+        # sets `BlockPool.keep_evicted_keys`.
+        return any(
+            config.get("lmcache.mp.lazy_offload") for config in self._extra_configs()
+        )
+
+    def _extra_configs(self) -> Iterator[dict[str, Any]]:
+        """The extra config of each connector, also nested in MultiConnector."""
+
+        def walk(extra: dict[str, Any]) -> Iterator[dict[str, Any]]:
+            yield extra
+            for child in extra.get("connectors", []):
+                yield from walk(child.get("kv_connector_extra_config", {}))
+
+        return walk(self.kv_connector_extra_config)
 
     def _connector_children(self) -> list[dict[str, Any]]:
         if self.kv_connector == "MultiConnector":

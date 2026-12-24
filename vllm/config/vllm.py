@@ -1572,13 +1572,16 @@ class VllmConfig:
                 KVConnectorFactory,
             )
 
-            if (
+            if transfer.walks_free_queue():
+                unsupported = "lmcache.mp.lazy_offload"
+            elif (
                 self.speculative_config is None
                 and self.parallel_config.decode_context_parallel_size == 1
                 and KVConnectorFactory.supports_hma_config(transfer)
             ):
                 return
-            unsupported = f"KV connectors ({transfer.kv_connector})"
+            else:
+                unsupported = f"KV connectors ({transfer.kv_connector})"
         else:
             return
         if cache.prefix_caching_mode == "snapshot":
