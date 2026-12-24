@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import replace
 from typing import Any
@@ -325,7 +326,7 @@ class OfflineInferenceMixin:
         tokenization_kwargs: dict[str, Any] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
     ):
-        self._add_completion_requests(
+        request_ids = self._add_completion_requests(
             prompts=prompts,
             params=params,
             use_tqdm=use_tqdm,
@@ -334,7 +335,8 @@ class OfflineInferenceMixin:
             tokenization_kwargs=tokenization_kwargs,
             mm_processor_kwargs=mm_processor_kwargs,
         )
-        return self._run_engine(use_tqdm=use_tqdm, output_type=output_type)
+        with self._abort_on_error(request_ids):
+            return self._run_engine(use_tqdm=use_tqdm, output_type=output_type)
 
     def _run_chat(
         self,
@@ -357,7 +359,7 @@ class OfflineInferenceMixin:
         tokenization_kwargs: dict[str, Any] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
     ):
-        self._add_chat_requests(
+        request_ids = self._add_chat_requests(
             messages=messages,
             params=params,
             use_tqdm=use_tqdm,
@@ -372,7 +374,8 @@ class OfflineInferenceMixin:
             tokenization_kwargs=tokenization_kwargs,
             mm_processor_kwargs=mm_processor_kwargs,
         )
-        return self._run_engine(output_type=output_type, use_tqdm=use_tqdm)
+        with self._abort_on_error(request_ids):
+            return self._run_engine(output_type=output_type, use_tqdm=use_tqdm)
 
     def _add_chat_requests(
         self,
@@ -506,14 +509,25 @@ class OfflineInferenceMixin:
                 "the next prompt."
             )
 
-        self._render_and_add_requests(
+        request_ids = self._render_and_add_requests(
             prompts=prompts,
             params=params,
             lora_requests=lora_requests,
             priorities=priorities,
         )
 
-        return self._run_engine(output_type, use_tqdm=use_tqdm)
+        with self._abort_on_error(request_ids):
+            return self._run_engine(output_type, use_tqdm=use_tqdm)
+
+    @contextmanager
+    def _abort_on_error(self, request_ids: list[str]) -> Generator[None]:
+        """Abort `request_ids` if the body raises, `KeyboardInterrupt` included, so
+        that the next call does not return their outputs."""
+        try:
+            yield
+        except BaseException:
+            self.llm_engine.abort_request(request_ids, internal=True)
+            raise
 
     def _render_and_add_requests(
         self,
@@ -525,7 +539,7 @@ class OfflineInferenceMixin:
     ) -> list[str]:
         added_request_ids: list[str] = []
 
-        try:
+        with self._abort_on_error(added_request_ids):
             for i, prompt in enumerate(prompts):
                 request_id = self._add_request(
                     prompt,
@@ -537,10 +551,6 @@ class OfflineInferenceMixin:
                     priority=0 if priorities is None else priorities[i],
                 )
                 added_request_ids.append(request_id)
-        except Exception as e:
-            if added_request_ids:
-                self.llm_engine.abort_request(added_request_ids, internal=True)
-            raise e
 
         return added_request_ids
 
