@@ -8,7 +8,9 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from PIL import Image
 
+from vllm.config import ModelConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.openai.chat_completion.protocol import (
     BatchChatCompletionRequest,
@@ -20,12 +22,14 @@ from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.scale_out.render.serving import ServingRender
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.exceptions import GenerationError, VLLMValidationError
+from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import MultiModalRequestPolicy
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.metrics.stats import CachingMetrics
 
 MODEL_NAME = "openai-community/gpt2"
 MODEL_NAME_SHORT = "gpt2"
@@ -199,6 +203,65 @@ async def test_openai_chat_keeps_mm_cache_for_engine_execution(
     preprocess_chat = serving_chat.online_renderer.preprocess_chat
     assert isinstance(preprocess_chat, AsyncMock)
     assert preprocess_chat.call_args.kwargs["skip_mm_cache"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache_type", ["lru", "shm"])
+async def test_beam_search_renders_reusable_media(cache_type):
+    model = ModelConfig(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=2048,
+        mm_processor_cache_type=cache_type,
+        mm_processor_cache_gb=0.02,
+    )
+    renderer = HfRenderer(
+        VllmConfig(model_config=model), cached_tokenizer_from_config(model)
+    )
+    online = OnlineRenderer(model, renderer, request_logger=None)
+
+    async def render(image_url, beam=True):
+        image = {"type": "image_url", "image_url": image_url, "uuid": "photo"}
+        request = ChatCompletionRequest(
+            messages=[{"role": "user", "content": [image]}],
+            use_beam_search=beam,
+            max_completion_tokens=2,
+        )
+        result = await online.render_chat(request)
+        assert isinstance(result, tuple)
+        return result[1][0]
+
+    try:
+        url = encode_image_url(Image.new("RGB", (32, 32), "red"))
+        ordinary = await render({"url": url}, beam=False)
+        assert not ordinary.get("skip_mm_cache")
+        await render({}, beam=False)
+        metrics = CachingMetrics(max_recent_requests=2)
+        stats = renderer.stat_mm_cache()
+        assert stats is not None
+        metrics.observe(stats)
+        assert metrics.hit_rate == 0.5
+
+        with pytest.raises(ValueError, match="Cache miss for image"):
+            await render({})
+        first = await render({"url": url})
+        cached = await render({})
+        for prompt in (first, cached):
+            assert prompt["type"] == "multimodal"
+            assert prompt.get("skip_mm_cache")
+            item = prompt["mm_kwargs"]["image"][0]
+            assert item is not None and "pixel_values" in item
+
+        # Renders outside the IPC cache must not displace real observations.
+        stats = renderer.stat_mm_cache()
+        assert stats is not None
+        metrics.observe(stats)
+        assert metrics.hit_rate == 0.5
+
+        await renderer.clear_mm_cache_async()
+        with pytest.raises(ValueError, match="Cache miss for image"):
+            await render({})
+    finally:
+        renderer.shutdown()
 
 
 def _build_serving_render(

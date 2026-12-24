@@ -208,9 +208,8 @@ class BaseRenderer(ABC, Generic[_T]):
         self._pending_mm_cache_invalidations: set[str] = set()
         self._mm_cache_invalidation_lock = Lock()
 
-        # A second processor with its own processor-only cache.
-        # Used by the tokenize endpoint so that tokenize-only
-        # requests don't pollute the sender cache.
+        # Renders with zero or multiple engine submissions (e.g. tokenization
+        # and beam search) need full media without updating the IPC cache.
         self._mm_processor_only_cache: BaseMultiModalProcessorCache | None = None
 
         self._mm_cache_stats: MultiModalCacheStats | None = None
@@ -338,6 +337,8 @@ class BaseRenderer(ABC, Generic[_T]):
         mm_processor_cache = self._mm_processor_cache
         if mm_processor_cache is not None:
             mm_processor_cache.clear_cache()
+        if self._mm_processor_only_cache is not None:
+            self._mm_processor_only_cache.clear_cache()
 
         if self._mm_cache_stats is not None:
             self._mm_cache_stats.reset = True
@@ -1229,8 +1230,8 @@ class BaseRenderer(ABC, Generic[_T]):
 
         if skip_mm_cache:
             mm_inputs["skip_mm_cache"] = True
-
-        self.update_mm_cache_stats()
+        else:
+            self.update_mm_cache_stats()
 
         return mm_inputs
 

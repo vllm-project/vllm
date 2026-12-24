@@ -115,7 +115,9 @@ def test_beam_search_copies_only_retained_histories(monkeypatch):
     llm.renderer.get_tokenizer.return_value = SimpleNamespace(
         eos_token_id=0, decode=lambda tokens, **kwargs: str(tokens)
     )
-    monkeypatch.setattr(llm, "_preprocess_cmpl", lambda prompts: prompts)
+    monkeypatch.setattr(
+        llm, "_preprocess_cmpl", lambda prompts, *, skip_mm_cache: prompts
+    )
     monkeypatch.setattr(llm, "_render_and_run_requests", run_requests)
     prompt = TokensInput(type="token", prompt_token_ids=CountingTokens([1]))
     (output,) = llm.beam_search([prompt], BeamSearchParams(beam_width=2, max_tokens=2))
@@ -184,7 +186,9 @@ def test_beam_search_abort_returns_partial_outputs_and_continues_other_prompts(
         ),
     )
     llm.renderer = Mock(get_tokenizer=Mock(return_value=tokenizer))
-    monkeypatch.setattr(llm, "_preprocess_cmpl", lambda prompts: prompts)
+    monkeypatch.setattr(
+        llm, "_preprocess_cmpl", lambda prompts, *, skip_mm_cache: prompts
+    )
     monkeypatch.setattr(llm, "_render_and_run_requests", run_requests)
     # Engine inputs, since _preprocess_cmpl is patched to the identity
     prompts: list[TokensInput] = [
@@ -450,7 +454,9 @@ def test_beam_search_bounds_finished_histories(monkeypatch, later_wins):
     llm.model_config = Mock(max_model_len=32)
     llm.llm_engine.input_processor.generation_config_fields = {"eos_token_id": [1, 2]}
     llm.renderer = Mock(get_tokenizer=Mock(return_value=Mock(eos_token_id=1)))
-    monkeypatch.setattr(llm, "_preprocess_cmpl", lambda prompts: prompts)
+    monkeypatch.setattr(
+        llm, "_preprocess_cmpl", lambda prompts, *, skip_mm_cache: prompts
+    )
 
     def render(prompts, **kwargs):
         outputs = []

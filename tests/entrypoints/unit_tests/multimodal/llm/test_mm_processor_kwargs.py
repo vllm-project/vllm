@@ -227,6 +227,7 @@ def test_preprocess_cmpl_applies_mm_processor_kwargs_to_renderer(
         [prompt],
         "tok-params",
         prompt_extras={"mm_processor_kwargs": mm_processor_kwargs},
+        skip_mm_cache=False,
     )
 
 
@@ -258,6 +259,7 @@ def test_preprocess_cmpl_keeps_prompt_mm_processor_kwargs_when_no_override(
         [prompt],
         "tok-params",
         prompt_extras=None,
+        skip_mm_cache=False,
     )
 
 

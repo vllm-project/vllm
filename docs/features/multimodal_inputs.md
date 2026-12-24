@@ -632,6 +632,8 @@ When using multi-modal inputs, vLLM normally hashes each media item by content t
 
 Using UUIDs, you can also skip sending media data entirely if you expect cache hits for respective items. Note that the request will fail if the skipped media doesn't have a corresponding UUID, or if the UUID fails to hit the cache. If several skipped items miss the cache, the error names all of them by modality and index.
 
+Python beam search uses a separate processor-only cache so each beam step can reuse the full media. When switching between ordinary generation and beam search, send the media with its UUID again. A UUID-only request succeeds only if the cache used by that request still holds the media.
+
 ??? code
 
     ```python

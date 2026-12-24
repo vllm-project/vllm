@@ -333,7 +333,9 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
             parsed_prompts.append(parsed_prompt)
 
-        engine_inputs = await self.renderer.render_cmpl_async(parsed_prompts)
+        engine_inputs = await self.renderer.render_cmpl_async(
+            parsed_prompts, skip_mm_cache=request.use_beam_search
+        )
 
         return engine_inputs, duration, chunk_start_offsets
 

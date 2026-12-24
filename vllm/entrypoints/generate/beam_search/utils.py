@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from vllm.inputs import (
-    DecoderOnlyEngineInput,
     EncoderDecoderInput,
     MultiModalInput,
     TokensInput,
@@ -50,46 +49,8 @@ class BeamSearchSequence:
 
     def get_prompt(self):
         prompt = self.orig_prompt
-
-        if prompt["type"] == "enc_dec":
-            return self._build_encoder_decoder_inputs(prompt)
-
-        # Handle decoder-only inputs
-        prompt_text = prompt.get("prompt")
-        cache_salt = prompt.get("cache_salt")
-
-        if prompt["type"] == "token":
-            return tokens_input(
-                self.tokens,
-                prompt=prompt_text,
-                cache_salt=cache_salt,
-            )
-
-        return mm_input(
-            prompt_token_ids=self.tokens,
-            mm_kwargs=prompt["mm_kwargs"],
-            mm_hashes=prompt["mm_hashes"],
-            mm_placeholders=prompt["mm_placeholders"],
-            prompt=prompt_text,
-            cache_salt=cache_salt,
-        )
-
-    def _build_encoder_decoder_inputs(
-        self, prompt: EncoderDecoderInput
-    ) -> EncoderDecoderInput:
-        """Rebuild the encoder-decoder inputs with the current beam search
-        sequence's tokens.
-
-        FIXME (alex) - the encoder multimodal cache is not properly wired up
-        yet, which means that currently we are running the encoder on every
-        new beam because num_computed_tokens is 0 on each new request. This
-        will be fixed once the cache is correctly implemented.
-        """
-        dec_prompt = prompt["decoder_prompt"]
-
-        # Rebuild decoder prompt with updated tokens,
-        # but keep everything else the same.
-        new_dec_prompt: DecoderOnlyEngineInput
+        dec_prompt = prompt["decoder_prompt"] if prompt["type"] == "enc_dec" else prompt
+        new_dec_prompt: TokensInput | MultiModalInput
         if dec_prompt["type"] == "multimodal":
             new_dec_prompt = mm_input(
                 self.tokens,
@@ -99,12 +60,17 @@ class BeamSearchSequence:
                 prompt=dec_prompt.get("prompt"),
                 cache_salt=dec_prompt.get("cache_salt"),
             )
+            if dec_prompt.get("skip_mm_cache"):
+                new_dec_prompt["skip_mm_cache"] = True
         else:
             new_dec_prompt = tokens_input(
                 self.tokens,
                 prompt=dec_prompt.get("prompt"),
                 cache_salt=dec_prompt.get("cache_salt"),
             )
+
+        if prompt["type"] != "enc_dec":
+            return new_dec_prompt
 
         return EncoderDecoderInput(
             type="enc_dec",

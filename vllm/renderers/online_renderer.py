@@ -379,7 +379,9 @@ class OnlineRenderer:
                 request,
                 request.messages,
                 tool_dicts=tool_dicts,
-                skip_mm_cache=skip_mm_cache,
+                # Each beam step resubmits the media. IPC entries account
+                # for just one engine submission per render.
+                skip_mm_cache=skip_mm_cache or request.use_beam_search,
                 tok_params=tok_params,
             )
         else:

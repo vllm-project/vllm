@@ -124,6 +124,8 @@ class OfflineInferenceMixin:
         prompts: Sequence[PromptType],
         tokenization_kwargs: dict[str, Any] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
+        *,
+        skip_mm_cache: bool = False,
     ) -> Sequence[EngineInput]:
         """Convert prompt inputs from LLM APIs (other than [LLM.chat][]) into
         a format that can be passed to `_add_request`.
@@ -153,6 +155,7 @@ class OfflineInferenceMixin:
             parsed_prompts,
             tok_params,
             prompt_extras=prompt_extras,
+            skip_mm_cache=skip_mm_cache,
         )
 
     def _preprocess_cmpl_one(
