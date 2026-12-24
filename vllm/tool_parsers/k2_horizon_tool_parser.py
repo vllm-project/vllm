@@ -56,10 +56,6 @@ class K2HorizonToolParser(ToolParser):
     _ARG_VALUE_START = "<ifm|arg_value>"
     _ARG_VALUE_END = "</ifm|arg_value>"
 
-    _TOOL_CALL_RE = re.compile(
-        re.escape(_TOOL_CALL_START) + r"(.*?)" + re.escape(_TOOL_CALL_END),
-        re.DOTALL,
-    )
     _ARG_RE = re.compile(
         re.escape(_ARG_KEY_START)
         + r"(.*?)"
@@ -82,6 +78,100 @@ class K2HorizonToolParser(ToolParser):
         _ARG_VALUE_START,
         _ARG_VALUE_END,
     )
+
+    @classmethod
+    def _literal_regions(
+        cls,
+        text: str,
+        start: int,
+        tool_format: str,
+    ) -> list[tuple[int, int]]:
+        """Return [start, end) spans of argument text where tags are literal.
+
+        For the XML formats a literal region is the inside of an arg_value
+        element. For the JSON format it is the inside of a JSON string,
+        honouring backslash escapes. Unclosed regions extend to the end of
+        the text.
+        """
+        regions: list[tuple[int, int]] = []
+        if tool_format == "json":
+            i = start
+            n = len(text)
+            while i < n:
+                if text[i] == '"':
+                    j = i + 1
+                    while j < n:
+                        if text[j] == "\\":
+                            j += 2
+                            continue
+                        if text[j] == '"':
+                            break
+                        j += 1
+                    regions.append((i + 1, min(j, n)))
+                    i = j + 1
+                else:
+                    i += 1
+            return regions
+
+        i = start
+        while True:
+            value_start = text.find(cls._ARG_VALUE_START, i)
+            if value_start == -1:
+                break
+            value_start += len(cls._ARG_VALUE_START)
+            value_end = text.find(cls._ARG_VALUE_END, value_start)
+            if value_end == -1:
+                regions.append((value_start, len(text)))
+                break
+            regions.append((value_start, value_end))
+            i = value_end + len(cls._ARG_VALUE_END)
+        return regions
+
+    @classmethod
+    def _find_structural(
+        cls,
+        text: str,
+        marker: str,
+        start: int,
+        tool_format: str,
+    ) -> int:
+        """Find marker at or after start, ignoring literal argument text."""
+        regions = cls._literal_regions(text, start, tool_format)
+        pos = start
+        while True:
+            idx = text.find(marker, pos)
+            if idx == -1:
+                return -1
+            if not any(lo <= idx < hi for lo, hi in regions):
+                return idx
+            pos = idx + 1
+
+    @classmethod
+    def _split_tool_calls(
+        cls,
+        group_body: str,
+        tool_format: str,
+    ) -> list[str] | None:
+        """Split a tool-call group into call bodies, or None if malformed."""
+        bodies: list[str] = []
+        pos = 0
+        n = len(group_body)
+        while True:
+            while pos < n and group_body[pos].isspace():
+                pos += 1
+            if pos == n:
+                break
+            if not group_body.startswith(cls._TOOL_CALL_START, pos):
+                return None
+            body_start = pos + len(cls._TOOL_CALL_START)
+            end = cls._find_structural(
+                group_body, cls._TOOL_CALL_END, body_start, tool_format
+            )
+            if end == -1:
+                return None
+            bodies.append(group_body[body_start:end])
+            pos = end + len(cls._TOOL_CALL_END)
+        return bodies or None
 
     def __init__(
         self,
@@ -300,22 +390,22 @@ class K2HorizonToolParser(ToolParser):
             return self._no_tool_calls(model_output)
 
         body_start = group_start + len(self._TOOL_CALLS_START)
-        group_end = model_output.find(self._TOOL_CALLS_END, body_start)
+        group_end = self._find_structural(
+            model_output, self._TOOL_CALLS_END, body_start, tool_format
+        )
         if group_end == -1:
             return self._no_tool_calls(model_output)
 
         group_body = model_output[body_start:group_end]
-        matches = list(self._TOOL_CALL_RE.finditer(group_body))
-        if not matches or self._TOOL_CALL_RE.sub("", group_body).strip():
+        bodies = self._split_tool_calls(group_body, tool_format)
+        if bodies is None:
             logger.warning("Malformed K2 Horizon IFM tool-call group.")
             return self._no_tool_calls(model_output)
 
         try:
             tool_calls = [
-                self._make_tool_call(
-                    *self._parse_call(match.group(1), request, tool_format)
-                )
-                for match in matches
+                self._make_tool_call(*self._parse_call(body, request, tool_format))
+                for body in bodies
             ]
         except (json.JSONDecodeError, TypeError, ValueError):
             logger.warning("Failed to parse K2 Horizon IFM tool calls.", exc_info=True)
@@ -427,7 +517,12 @@ class K2HorizonToolParser(ToolParser):
 
         group_start = self._stream_group_start
         body_start = group_start + len(self._TOOL_CALLS_START)
-        group_end = self._stream_text.find(self._TOOL_CALLS_END, body_start)
+        group_end = self._find_structural(
+            self._stream_text,
+            self._TOOL_CALLS_END,
+            body_start,
+            self._request_tool_format(request),
+        )
         if group_end == -1:
             return DeltaMessage(content=content) if content is not None else None
 

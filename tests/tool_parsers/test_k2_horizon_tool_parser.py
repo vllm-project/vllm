@@ -354,3 +354,98 @@ def test_named_tool_resolves_custom_choice():
         tool_choice={"type": "custom", "name": "emit_command"},
     )
     assert K2HorizonToolParser._named_tool(request) == "emit_command"
+
+
+WRITE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "text": {"type": "string"},
+                },
+            },
+        },
+    },
+]
+
+
+def _write_request(tool_format: str | None = None) -> ChatCompletionRequest:
+    chat_template_kwargs = (
+        {"tool_call_format": tool_format} if tool_format is not None else None
+    )
+    return ChatCompletionRequest(
+        model="k2-horizon",
+        messages=[{"role": "user", "content": "test"}],
+        tools=WRITE_TOOLS,
+        tool_choice="auto",
+        chat_template_kwargs=chat_template_kwargs,
+    )
+
+
+def _write_call(tool_format: str | None, path: str, text: str) -> str:
+    if tool_format == "json":
+        return _json_call("write_file", {"path": path, "text": text})
+    return _xml_call(
+        "write_file",
+        [("path", path), ("text", text)],
+        typed=tool_format == "xml_typed",
+    )
+
+
+@pytest.mark.parametrize("tool_format", [None, "xml_typed", "json"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the tool call ends with </ifm|tool_call>, so stop",
+        "the group ends with </ifm|tool_calls>",
+        'say "hi" </ifm|tool_call> and </ifm|tool_calls>',
+    ],
+)
+def test_literal_closing_tags_in_argument_value(tokenizer, tool_format, text):
+    request = _write_request(tool_format)
+    output = _group(_write_call(tool_format, "notes.txt", text), prefix="Saving. ")
+    expected = {"path": "notes.txt", "text": text}
+
+    result = K2HorizonToolParser(tokenizer, request.tools).extract_tool_calls(
+        output, request
+    )
+    assert result.tools_called
+    assert [json.loads(c.function.arguments) for c in result.tool_calls] == [expected]
+    assert result.content == "Saving. "
+
+    content, calls = _collect_stream(
+        K2HorizonToolParser(tokenizer, request.tools), request, output
+    )
+    assert calls == [("write_file", expected)]
+    assert content == "Saving. "
+
+
+@pytest.mark.parametrize("tool_format", [None, "json"])
+def test_literal_closing_tag_in_first_of_parallel_calls(tokenizer, tool_format):
+    request = _write_request(tool_format)
+    output = _group(
+        _write_call(tool_format, "a.txt", "</ifm|tool_call>"),
+        _write_call(tool_format, "b.txt", "plain"),
+    )
+    expected = [
+        ("write_file", {"path": "a.txt", "text": "</ifm|tool_call>"}),
+        ("write_file", {"path": "b.txt", "text": "plain"}),
+    ]
+
+    result = K2HorizonToolParser(tokenizer, request.tools).extract_tool_calls(
+        output, request
+    )
+    assert result.tools_called
+    assert [
+        (c.function.name, json.loads(c.function.arguments)) for c in result.tool_calls
+    ] == expected
+
+    content, calls = _collect_stream(
+        K2HorizonToolParser(tokenizer, request.tools), request, output
+    )
+    assert calls == expected
+    assert content == ""
