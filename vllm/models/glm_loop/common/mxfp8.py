@@ -11,14 +11,16 @@ from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 
 
 def use_mxfp8_weights(quant_config: QuantizationConfig | None) -> None:
-    """Keep the checkpoint's UE8M0 scales as stored. FP8 GLM Loop weights
-    must be MXFP8 (E4M3 with one scale per 1x32)."""
+    """Keep an MXFP8 checkpoint's UE8M0 scales (E4M3 with one scale per 1x32)
+    as stored. A 128x128 block-FP8 checkpoint loads as standard block FP8."""
     if not isinstance(quant_config, Fp8Config):
+        return
+    if quant_config.weight_block_size == [128, 128]:
         return
     if quant_config.weight_block_size != [1, 32]:
         raise ValueError(
-            "GLM Loop needs an MXFP8 checkpoint (E4M3 weights, UE8M0 scales per "
-            f"1x32); got FP8 weight blocks {quant_config.weight_block_size}."
+            "GLM Loop needs an MXFP8 (1x32) or block-FP8 (128x128) checkpoint; "
+            f"got FP8 weight blocks {quant_config.weight_block_size}."
         )
     quant_config.is_scale_e8m0 = True  # type: ignore[attr-defined]
     # DeepGEMM takes per-128 activation groups against the 1x32 weight scales.
