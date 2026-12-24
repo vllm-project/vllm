@@ -911,7 +911,8 @@ def test_core_scheduler_loads_only_this_steps_images(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "outcome", ["hit", "lookup-miss", "miss", "cancel", "shared-cancel", "unsafe"]
+    "outcome",
+    ["hit", "lookup-miss", "miss", "cancel", "shared-cancel", "unsafe", "mixed-size"],
 )
 def test_demand_read_preserves_reservations_until_completion(
     store_admission_scheduler, outcome
@@ -944,9 +945,17 @@ def test_demand_read_preserves_reservations_until_completion(
     scheduler, manager = store_admission_scheduler
     request, shared_request = create_requests(
         num_requests=2,
-        num_tokens=4,
-        mm_hashes_list=[["a"], ["a"]],
-        mm_positions=[[PlaceholderRange(offset=0, length=2)] for _ in range(2)],
+        num_tokens=12,
+        mm_hashes_list=[
+            ["oversized", "a"] if outcome == "mixed-size" else ["a"],
+            ["a"],
+        ],
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=8), PlaceholderRange(offset=8, length=2)]
+            if outcome == "mixed-size"
+            else [PlaceholderRange(offset=0, length=2)],
+            [PlaceholderRange(offset=0, length=2)],
+        ],
         req_ids=["R", "S"],
     )
     value = torch.arange(4, dtype=torch.float32).reshape(2, 2)
@@ -963,8 +972,10 @@ def test_demand_read_preserves_reservations_until_completion(
             scheduler.request_finished(request)
             manager.free(request)
             return
-        if outcome in {"hit", "cancel", "shared-cancel"}:
+        if outcome in {"hit", "cancel", "shared-cancel", "mixed-size"}:
             client.put_tensor(make_embedding_key(KEY, "a"), value)
+        if outcome == "mixed-size":
+            client.put_tensor(make_embedding_key(KEY, "oversized"), torch.ones(8, 2))
         assert not scheduler.prepare_encoder_inputs(
             request, list(range(len(request.mm_features)))
         )
@@ -974,6 +985,7 @@ def test_demand_read_preserves_reservations_until_completion(
             assert not scheduler.prepare_encoder_inputs(survivor, [0])
             assert manager.num_free_slots == 14
         loads = scheduler.build_connector_meta(SchedulerOutput.make_empty()).store_loads
+        assert [spec.identifier for spec in loads.values()] == ["a"]
         for load_id, spec in loads.items():
             loader.submit(load_id, spec, "cpu")
         assert entered.wait(5)
@@ -1009,7 +1021,7 @@ def test_demand_read_preserves_reservations_until_completion(
                 )
             )
         )
-        if outcome in {"hit", "cancel", "shared-cancel"}:
+        if outcome in {"hit", "cancel", "shared-cancel", "mixed-size"}:
             assert torch.equal(cache["a"], value)
         else:
             assert not cache
@@ -1024,6 +1036,12 @@ def test_demand_read_preserves_reservations_until_completion(
             assert scheduler.prepare_encoder_inputs(
                 request, list(range(len(request.mm_features)))
             )
+            if outcome == "mixed-size":
+                assert "oversized" not in cache
+                assert manager.get_cached_num_encoder_embeds(request, 1) == 2
+                assert manager.can_allocate(request, 0, 8, 0)
+                manager.allocate(request, 0)
+                assert manager.num_free_slots == 6
             scheduler.request_finished(request)
             manager.free(request)
         assert manager.num_freeable_slots == 16
