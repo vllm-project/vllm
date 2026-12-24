@@ -18,8 +18,7 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
-
-from ..common.hyperconnection import (
+from vllm.models.qwen4_exp.common.hyperconnection import (
     is_hc_sequence_parallel_enabled as is_common_hc_sp_enabled,
 )
 
