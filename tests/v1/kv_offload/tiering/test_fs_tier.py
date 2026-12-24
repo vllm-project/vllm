@@ -842,6 +842,30 @@ def test_finished_at_is_each_jobs_last_task():
     assert finished[2].finished_at < gate_opened_at < finished[1].finished_at
 
 
+@pytest.mark.parametrize(
+    ("n_read_threads", "n_write_threads"),
+    [(0, 0), (-1, 2), (2, -1)],
+)
+def test_fs_tier_rejects_invalid_thread_counts(
+    tmp_path, n_read_threads, n_write_threads
+):
+    tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    mock_view = memoryview(tensor.numpy())
+    with pytest.raises(
+        ValueError,
+        match=f"n_read_threads={n_read_threads}, n_write_threads={n_write_threads}",
+    ):
+        FileSystemTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(mock_view),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            n_read_threads=n_read_threads,
+            n_write_threads=n_write_threads,
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_batch_lookup_c_extension(tmp_path):
     """Validates batch_lookup_C: empty, single, all-existing, all-missing,
     mixed ordering, and input type validation."""

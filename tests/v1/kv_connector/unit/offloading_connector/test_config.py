@@ -1475,6 +1475,28 @@ def test_fs_spec_boolean_option_rejects_a_string(tmp_path):
         )
 
 
+@pytest.mark.parametrize("fs_index_size", [0, -1])
+def test_fs_index_size_must_be_positive(tmp_path, fs_index_size):
+    with pytest.raises(
+        ValueError, match=f"fs_index_size must be > 0, got {fs_index_size}"
+    ):
+        _create_connector_spec(
+            spec_name="FSOffloadingSpec",
+            root_dir=str(tmp_path),
+            fs_index_size=fs_index_size,
+        )
+
+
+@pytest.mark.parametrize("tier_poll_interval_s", ["nan", "inf"])
+def test_tier_poll_interval_rejects_nan_and_inf(tier_poll_interval_s):
+    with pytest.raises(ValueError, match="tier_poll_interval_s must be < inf"):
+        _create_connector_spec(
+            spec_name="TieringOffloadingSpec",
+            cpu_bytes_to_use=1 << 20,
+            tier_poll_interval_s=tier_poll_interval_s,
+        )
+
+
 def test_cpu_bytes_to_use_must_not_be_negative():
     with pytest.raises(ValueError, match="cpu_bytes_to_use must be >= 0, got -1"):
         _create_connector_spec(cpu_bytes_to_use=-1)

@@ -414,6 +414,10 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         self.tier_poll_interval_s = float(
             self.extra_config.get("tier_poll_interval_s", DEFAULT_TIER_POLL_INTERVAL_S)
         )
+        if not self.tier_poll_interval_s < float("inf"):
+            raise ValueError(
+                f"tier_poll_interval_s must be < inf, got {self.tier_poll_interval_s}"
+            )
 
         # Backpressure config is merged field-by-field in priority order
         # (highest first):

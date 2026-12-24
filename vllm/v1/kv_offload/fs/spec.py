@@ -64,6 +64,8 @@ class FSOffloadingSpec(OffloadingSpec):
         self.index_size = int(
             self.extra_config.get("fs_index_size", DEFAULT_INDEX_SIZE)
         )
+        if self.index_size <= 0:
+            raise ValueError(f"fs_index_size must be > 0, got {self.index_size}")
         locality = self.extra_config.get("locality")
         self.locality = Locality(locality) if locality is not None else None
         self.enable_kv_events = get_bool_option(
