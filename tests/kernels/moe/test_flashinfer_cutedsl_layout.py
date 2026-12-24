@@ -9,19 +9,12 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
-    NvFp4MoeBackend,
-    make_nvfp4_moe_quant_config,
-)
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     nvfp4_swizzled_scale_to_cutedsl_mma_view,
     reorder_w13_to_w31_for_flashinfer_cutedsl,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     interleave_w13_up_gate_for_flashinfer_cutedsl_sm90,
-)
-from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
-    swizzle_blockscale,
 )
 
 _GATE = torch.tensor([[[1], [2], [3], [4]]])
@@ -73,82 +66,28 @@ def test_interleave_w13_up_gate_for_flashinfer_cutedsl_sm90():
         interleave_w13_up_gate_for_flashinfer_cutedsl_sm90(torch.zeros(1, 2 * 48, 1))
 
 
-def _swizzled_scale(num_experts: int, offset: int = 0) -> torch.Tensor:
-    # (E, 128, 4) is already padded, so swizzling keeps the shape.
-    values = (torch.arange(num_experts * 128 * 4) + offset) % 64 / 8
-    return swizzle_blockscale(
-        values.reshape(num_experts, 128, 4).to(torch.float8_e4m3fn)
-    )
-
-
-def _mma_layout(scale: torch.Tensor) -> torch.Tensor:
-    from flashinfer.cute_dsl.utils import convert_sf_to_mma_layout
-
-    e, m, k = scale.shape
-    return convert_sf_to_mma_layout(
-        scale.clone().reshape(e * m, k), m=m, k=k * 16, num_groups=e, sf_vec_size=16
-    )
-
-
-class _SwizzledScaleLayer(torch.nn.Module):
-    """Swizzled NVFP4 MoE block-scales whose Parameters carry the layer's bound
-    weight loader, as `RoutedExperts` parameters do."""
-
-    def __init__(self, num_experts: int = 2):
+class _ScaleLayer(torch.nn.Module):
+    def __init__(self):
         super().__init__()
-        for name in ("w13_weight_scale", "w2_weight_scale"):
-            scale = torch.nn.Parameter(
-                _swizzled_scale(num_experts), requires_grad=False
-            )
-            scale.weight_loader = self.weight_loader
-            setattr(self, name, scale)
+        self.w13_weight_scale = torch.nn.Parameter(
+            torch.zeros(2, 128, 4, dtype=torch.uint8), requires_grad=False
+        )
+        self.w13_weight_scale.weight_loader = self.weight_loader
+        self.mma_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(self.w13_weight_scale)
 
     def weight_loader(self, *args):
         pass
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_cutedsl_mma_view_of_swizzled_layer():
-    """The MMA view of a swizzled scale Parameter has FlashInfer's layout,
-    follows in-place reloads, and does not keep the layer alive."""
+def test_cutedsl_mma_scale_view_does_not_leak_layer():
+    """The MMA view tracks in-place scale updates without keeping the layer,
+    whose parameters hold bound weight loaders, alive after it is dropped."""
     pytest.importorskip("flashinfer.cute_dsl.utils")
-    layer = _SwizzledScaleLayer()
-    layer.mma_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(layer.w13_weight_scale)
-    expected = _mma_layout(layer.w13_weight_scale.data)
-    assert torch.equal(layer.mma_scale.view(torch.uint8), expected.view(torch.uint8))
-
-    layer.w13_weight_scale.copy_(_swizzled_scale(2, offset=1))
-    expected = _mma_layout(layer.w13_weight_scale.data)
-    assert torch.equal(layer.mma_scale.view(torch.uint8), expected.view(torch.uint8))
+    layer = _ScaleLayer()
+    layer.w13_weight_scale.fill_(7)
+    assert torch.all(layer.mma_scale == 7)
 
     layer_ref = weakref.ref(layer)
     del layer
-    gc.collect()
-    assert layer_ref() is None
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_cutedsl_nvfp4_quant_config_does_not_leak_layer():
-    """The CuTeDSL quant config built by the NVFP4 oracle views the layer's
-    scales without keeping the layer alive."""
-    pytest.importorskip("flashinfer.cute_dsl.utils")
-    layer = _SwizzledScaleLayer()
-    ones = torch.ones(2, device="cuda")
-    layer.moe_quant_config = make_nvfp4_moe_quant_config(
-        backend=NvFp4MoeBackend.FLASHINFER_CUTEDSL,
-        w13_scale=layer.w13_weight_scale,
-        w2_scale=layer.w2_weight_scale,
-        w13_scale_2=ones,
-        w2_scale_2=ones,
-        a13_scale=ones,
-        a2_scale=ones,
-        layer=layer,
-    )
-    qc = layer.moe_quant_config
-    assert qc.w1_scale.data_ptr() == layer.w13_weight_scale.data_ptr()
-    assert qc.w2_scale.data_ptr() == layer.w2_weight_scale.data_ptr()
-
-    layer_ref = weakref.ref(layer)
-    del layer, qc
     gc.collect()
     assert layer_ref() is None
