@@ -3068,7 +3068,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         if use_cp:
             # A fresh sequence reads its own slot: zero it first (the others
-            # zero the unused null slot).
+            # zero the null slot).
             ssm_state.index_fill_(
                 0,
                 torch.where(has_initial_state, NULL_BLOCK_ID, state_indices).long(),
@@ -3076,9 +3076,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             read_indices, write_indices = state_indices, None
         else:
-            # A fresh sequence reads row -1, the zero state.
+            # A fresh sequence reads row -1, the zero state. Dummy rows point at
+            # the null block, which must stay clean: they write row -1, i.e.
+            # nothing.
             read_indices = torch.where(has_initial_state, state_indices, -1)
-            write_indices = state_indices
+            write_indices = state_indices.masked_fill(
+                state_indices == NULL_BLOCK_ID, -1
+            )
         state_checkpoints = None
         if plan is not None:
             (state_checkpoints,) = current_workspace_manager().get_simultaneous(
@@ -3104,6 +3108,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             state_indices=read_indices,
             output_state_indices=write_indices,
         )
+        if use_cp:
+            # The CP route writes every row in place, dummy rows included.
+            ssm_state[NULL_BLOCK_ID].zero_()
         if plan is None:
             return core_out
         assert attn_metadata.checkpoint is not None

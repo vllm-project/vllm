@@ -138,6 +138,11 @@ Producer and consumer must use the same `mooncake_protocol`.
 | `WITH_NVIDIA_PEERMEM` | process environment | `1` | Read by Mooncake. Set `0` on hosts without `nvidia-peermem` (DMA-BUF path). |
 | `--ec-consumer-zmq-addrs` | proxy | empty | `tcp://<ec_ip>:<ec_port>` for each PD replica. Required for Mooncake EC. |
 
+Caller-supplied `prompt_embeds` stay local. When sending `ec_items` without
+`mm_hash`, list only media in prompt order. For example, a prompt embedding
+followed by one image needs just one entry for the image. Token-level EPD
+still uses the full feature index for `transfer_id_prefix` (index 1 here).
+
 ## 1E + 1P + 1D
 
 The filesystem example is `examples/disaggregated/disaggregated_encoder/disagg_1e1p1d_example.sh`
