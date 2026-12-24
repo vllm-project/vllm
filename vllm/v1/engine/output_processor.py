@@ -805,8 +805,10 @@ class OutputProcessor:
 
             error = engine_core_output.error
             if error is not None and req_state.queue is not None:
-                # Rejected on arrival, e.g. by a paused engine; nothing was run.
+                # Rejected on arrival or re-entry (e.g. paused engine or KV
+                # admission limit); finish without running further work.
                 req_state.queue.put(error.to_exception())
+                self.lora_states.request_finished(req_id, req_state.lora_name)
                 self._finish_request(req_state)
                 if req_state.streaming_input:
                     # Input chunks sent since may re-create the session.
@@ -853,6 +855,9 @@ class OutputProcessor:
                     message="Multi-modal processor cache miss.",
                     retryable=True,
                 )
+                pooling_output = EMPTY_CPU_TENSOR
+            elif req_state.detokenizer is None and error is not None:
+                request_error = error
                 pooling_output = EMPTY_CPU_TENSOR
 
             if pooling_output is None:

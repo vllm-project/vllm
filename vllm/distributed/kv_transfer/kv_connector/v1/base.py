@@ -646,6 +646,34 @@ class KVConnectorBase_V1(ABC):
         """Groups restored at the adopted endpoint, before block allocation."""
         return self.get_loaded_kv_cache_group_ids(request)
 
+    def get_max_recompute_tokens(self, request: "Request") -> int | None:
+        """Maximum tokens the scheduler may compute locally for `request`, or
+        `None` for no limit.
+
+        Checked after external prefix lookup settles (not pending) and before
+        block allocation, and again if a failed asynchronous KV load leaves a
+        partial prefix. The scheduler compares `request.num_tokens -
+        effective_computed_tokens` against this bound (accounting for local
+        and external hits, any sliding-window replay rewind, and partial
+        async-load failure truncation) and fails the request at admission when
+        it is exceeded.
+
+        Notes:
+            Local and synchronous external hits always leave at least one token
+            to compute for logits (and block alignment may leave a partial
+            tail), while a full-prompt asynchronous P/D handoff has 0 tokens
+            left to compute at admission (its single-token logit rewind runs
+            after the transfer completes and does not re-trigger this check).
+            Return `0` only for full-prompt async handoffs, `1` to allow
+            last-token replay, or the tail size (e.g., `block_size`) when a
+            partial tail block is recomputed locally. This hook may be called
+            multiple times for a request (for example, on post-preemption
+            re-entry or partial async load failure) and should be cheap and
+            side-effect free.
+
+        """
+        return None
+
     def get_loadable_window_group_ids(
         self, request: "Request", end_token: int
     ) -> tuple[int, ...]:
@@ -1005,3 +1033,18 @@ class KVConnectorBase_V1(ABC):
         )
 
         return None
+
+
+def resolve_max_recompute_tokens(
+    connector: KVConnectorBase_V1, request: "Request"
+) -> int | None:
+    """Resolve and validate a connector's per-request recompute limit."""
+    limit = connector.get_max_recompute_tokens(request)
+    if limit is None:
+        return None
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError(
+            f"{type(connector).__name__}.get_max_recompute_tokens() must return "
+            f"a non-negative int or None, got {limit!r}."
+        )
+    return limit

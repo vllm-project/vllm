@@ -2207,3 +2207,95 @@ def test_aux_objects_reach_the_final_output(output_kind: RequestOutputKind):
     assert isinstance(final.outputs, list)
     assert final.outputs[0].token_ids == [10, 11]
     assert final.outputs[0].aux_objects == listing
+
+
+def test_output_processor_offline_pooling_error_returns_pooling_output():
+    """Offline pooling requests (queue=None) emit PoolingRequestOutput with error."""
+    op = OutputProcessor(tokenizer=None, collect_stats=False)
+    pool_req = EngineCoreRequest(
+        request_id="pool-0",
+        external_req_id="pool-ext-0",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        sampling_params=None,
+        pooling_params=PoolingParams(task="embed"),
+    )
+    op.add_request(pool_req, prompt=None, queue=None)
+    err = RequestError(
+        code="kv_recompute_limit_exceeded",
+        message="limit exceeded",
+        retryable=True,
+    )
+    processed = op.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="pool-0",
+                new_token_ids=[],
+                finish_reason=FinishReason.ERROR,
+                error=err,
+            )
+        ]
+    )
+    assert len(processed.request_outputs) == 1
+    out = processed.request_outputs[0]
+    assert isinstance(out, PoolingRequestOutput)
+    assert out.error == err
+    assert not op.has_unfinished_requests()
+
+
+def test_output_processor_preempted_lora_error_cleans_lora_states():
+    """Error termination after scheduling releases LoRARequestStates."""
+    op = OutputProcessor(tokenizer=None, collect_stats=True)
+    lora_req = EngineCoreRequest(
+        request_id="lora-0",
+        external_req_id="lora-ext-0",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=None,
+        arrival_time=0.0,
+        lora_request=LoRARequest("adapter_a", 1, "/dummy/path"),
+        cache_salt=None,
+        data_parallel_rank=None,
+        sampling_params=SamplingParams(
+            detokenize=False, output_kind=RequestOutputKind.DELTA
+        ),
+        pooling_params=None,
+    )
+    queue = RequestOutputCollector(
+        output_kind=RequestOutputKind.DELTA, request_id="lora-0"
+    )
+    op.add_request(lora_req, prompt=None, queue=queue)
+    op.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="lora-0",
+                new_token_ids=[42],
+                events=[EngineCoreEvent(EngineCoreEventType.SCHEDULED, 1.0)],
+            )
+        ],
+        engine_core_timestamp=1.0,
+        iteration_stats=IterationStats(),
+    )
+    assert "lora-0" in op.lora_states.requests["adapter_a"].running
+    err = RequestError(
+        code="kv_recompute_limit_exceeded",
+        message="limit exceeded",
+        retryable=True,
+    )
+    op.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="lora-0",
+                new_token_ids=[],
+                finish_reason=FinishReason.ERROR,
+                error=err,
+            )
+        ]
+    )
+    with pytest.raises(RetryableRequestError):
+        queue.get_nowait()
+    assert not op.has_unfinished_requests()
+    assert not op.lora_states.requests

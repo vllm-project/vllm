@@ -32,7 +32,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
     KVConnectorRole,
     SupportsHMA,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorMetadata,
+    resolve_max_recompute_tokens,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
@@ -299,6 +302,7 @@ class Scheduler(SchedulerInterface):
         # Grammar compilation failures to finish as per-request errors in
         # update_from_output.
         self.grammar_compile_error_reqs: dict[str, RequestError] = {}
+        self._kv_admission_error_reqs: dict[str, RequestError] = {}
         self.encoder_cache_mismatch_reqs: set[str] = set()
         self._ec_metadata_resolver: PlaceholderMetadataResolver | None = None
 
@@ -1238,6 +1242,13 @@ class Scheduler(SchedulerInterface):
                 request = request_queue.peek_request()
                 request_id = request.request_id
 
+                if (
+                    self._kv_admission_error_reqs
+                    and request_id in self._kv_admission_error_reqs
+                ):
+                    skip_request(request_queue)
+                    continue
+
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
                     skip_request(request_queue)
@@ -1425,6 +1436,17 @@ class Scheduler(SchedulerInterface):
                         effective_computed_tokens = max(
                             0, num_computed_tokens - self.prefix_replay_tokens
                         )
+                    if (
+                        self.connector is not None
+                        and not any(
+                            self.kv_cache_manager.get_blocks(request.request_id).blocks
+                        )
+                        and self._reject_if_exceeds_max_recompute(
+                            request, effective_computed_tokens
+                        )
+                    ):
+                        skip_request(request_queue)
+                        continue
                     if (
                         num_new_local_computed_tokens > 0
                         and self.kv_cache_manager.defers_hit(new_computed_blocks)
@@ -3043,6 +3065,9 @@ class Scheduler(SchedulerInterface):
 
         request_errors = self.grammar_compile_error_reqs
         self.grammar_compile_error_reqs = {}
+        if self._kv_admission_error_reqs:
+            request_errors.update(self._kv_admission_error_reqs)
+            self._kv_admission_error_reqs.clear()
         error_req_ids = set(request_errors)
         error_req_ids.update(self.encoder_cache_mismatch_reqs)
         self.encoder_cache_mismatch_reqs.clear()
@@ -3647,6 +3672,8 @@ class Scheduler(SchedulerInterface):
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
+        if self._kv_admission_error_reqs:
+            self._kv_admission_error_reqs.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
@@ -4184,9 +4211,41 @@ class Scheduler(SchedulerInterface):
             request.num_computed_tokens = request.num_tokens - 1
         self.finished_recving_kv_req_ids.remove(request.request_id)
 
+    def _reject_if_exceeds_max_recompute(
+        self, request: Request, effective_computed_tokens: int
+    ) -> bool:
+        """Fail a request at admission when remaining local compute exceeds the
+        connector's per-request recompute limit."""
+        assert self.connector is not None
+        max_recompute_tokens = resolve_max_recompute_tokens(self.connector, request)
+        if max_recompute_tokens is None:
+            return False
+        num_recompute_tokens = request.num_tokens - effective_computed_tokens
+        if num_recompute_tokens <= max_recompute_tokens:
+            return False
+        message = (
+            f"Request {request.request_id} requires recomputing "
+            f"{num_recompute_tokens} tokens, exceeding max recompute "
+            f"limit {max_recompute_tokens}."
+        )
+        logger.warning(message)
+        self._kv_admission_error_reqs[request.request_id] = RequestError(
+            code="kv_recompute_limit_exceeded",
+            message=message,
+            retryable=True,
+        )
+        self._inflight_prefills.discard(request)
+        self._unreserve_parked(request)
+        return True
+
     def _can_start_waiting(self, request: Request) -> bool:
         """Whether `_handle_blocked_waiting_request` and the stale-output guard
         would let `request` proceed, without promoting it."""
+        if (
+            self._kv_admission_error_reqs
+            and request.request_id in self._kv_admission_error_reqs
+        ):
+            return False
         if request.num_stale_output_tokens and not request.drop_stale_output:
             return False
         if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
@@ -4206,13 +4265,23 @@ class Scheduler(SchedulerInterface):
             if request_id not in self.finished_recving_kv_req_ids:
                 logger.debug("%s is still in WAITING_FOR_REMOTE_KVS state.", request_id)
                 return False
+            load_failed = request_id in self.failed_recving_kv_req_ids
             # Promote request to waiting or preempted.
             self._update_waiting_for_remote_kv(request)
-            self._reserve_parked(request)
             if request.num_preemptions:
                 request.status = RequestStatus.PREEMPTED
             else:
                 request.status = RequestStatus.WAITING
+            if (
+                load_failed
+                and any(self.kv_cache_manager.get_blocks(request.request_id).blocks)
+                and self._reject_if_exceeds_max_recompute(
+                    request, request.num_computed_tokens
+                )
+            ):
+                self._refresh_queued_workload(request)
+                return False
+            self._reserve_parked(request)
             self._refresh_queued_workload(request)
 
         elif request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
