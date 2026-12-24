@@ -1413,6 +1413,24 @@ def test_match_equals_block_mode_finder(
             assert (hit, junction) == (expected, expected_junction)
 
 
+@pytest.mark.parametrize(("lengths", "expected"), [((65, 17), 16), ((17, 65), 48)])
+def test_lookup_does_not_combine_windows_of_two_requests(
+    lengths: tuple[int, int], expected: int
+):
+    """At 48, block mode combines the window blocks of both requests. Snapshot
+    mode needs a request that had all of them, but recomputes them only once."""
+    scheduler = _scheduler([_fa_group(), _swa_group(40)], num_blocks=64)
+    tokens = list(range(65))
+    for length in lengths:
+        _run(scheduler, _request(tokens[:length]))
+    request = _request(tokens[:49])
+    oracle = _oracle(scheduler)
+    assert oracle.find_longest_cache_hit(request.block_hashes, 48, 49)[1] == 48
+    assert _hit(scheduler, tokens[:49]) == expected
+    _run(scheduler, request)
+    assert _hit(scheduler, tokens[:49]) == 48
+
+
 # With attention blocks of 32 tokens, the second lost block ends inside one.
 @pytest.mark.parametrize(("block_size", "lost_index"), [(BS, 47), (2 * BS, 46)])
 def test_lookup_skips_positions_that_need_a_missing_draft_block(
