@@ -133,7 +133,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             num_speculative_tokens = self.num_speculative_steps
         num_tokens = input_batch.num_tokens
         num_tokens_padded = input_batch.num_tokens_after_padding
-        max_query_len = int(input_batch.num_scheduled_tokens.max())
+        max_query_len = input_batch.num_scheduled_tokens.max()
         max_seq_len = input_batch.seq_lens_cpu_upper_bound[:num_reqs].max().item()
         self.draft_max_seq_len = min(
             max_seq_len + num_speculative_tokens, self.max_model_len
@@ -200,7 +200,9 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             uniform_token_count,
             dp_size=self.dp_size,
             dp_rank=self.dp_rank,
-            max_query_len=max_query_len if input_batch.decode_graph_eligible else None,
+            max_query_len=(
+                int(max_query_len) if input_batch.decode_graph_eligible else None
+            ),
             need_eager=is_profile,
             dp_sync_state=dp_sync_state,
             parallel_config=self.vllm_config.parallel_config,

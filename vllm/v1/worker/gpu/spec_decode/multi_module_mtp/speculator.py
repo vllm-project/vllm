@@ -193,7 +193,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         )
 
         num_tokens = input_batch.num_tokens
-        max_query_len = int(input_batch.num_scheduled_tokens.max())
+        max_query_len = input_batch.num_scheduled_tokens.max()
         self.input_buffers.query_start_loc[: num_reqs + 1].copy_(
             input_batch.query_start_loc[: num_reqs + 1]
         )
