@@ -14967,11 +14967,25 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn finish_weight_update_compares_weights_against_baseline() {
+    let conflict = "Weight checker requires a resident speculative draft model.";
     let (mut app, engine_task) = admin_app_with_utility_replies(vec![
         (json!(["finish_weight_update", null, [], {}]), json!([null])),
         (
             json!(["compute_weight_checksums", null, ["target"], {}]),
             json!([{"tp0:a": "1"}]),
+        ),
+        (
+            json!(["weight_checker_conflict", null, ["draft", false], {}]),
+            json!([null]),
+        ),
+        (json!(["finish_weight_update", null, [], {}]), json!([null])),
+        (
+            json!(["compute_weight_checksums", null, ["draft"], {}]),
+            json!([{"draft:tp0:a": "2"}]),
+        ),
+        (
+            json!(["weight_checker_conflict", null, ["both", false], {}]),
+            json!([null, conflict]),
         ),
     ])
     .await;
@@ -14987,6 +15001,27 @@ async fn finish_weight_update_compares_weights_against_baseline() {
         body,
         json!({"message": "Weight update finished", "match": false, "mismatches": ["tp0:a"]})
     );
+
+    let (status, body) = post_json(
+        &mut app,
+        "/finish_weight_update",
+        json!({"model": "draft", "baseline": {"draft:tp0:a": "2"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"message": "Weight update finished", "match": true, "mismatches": []})
+    );
+
+    let (status, body) = post_json(
+        &mut app,
+        "/finish_weight_update",
+        json!({"model": "both", "baseline": {"tp0:a": "1"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["message"], conflict);
     engine_task.abort_and_join().await;
 }
 
@@ -16467,6 +16502,8 @@ async fn weight_transfer_routes_reject_invalid_payloads_before_engine_calls() {
         ("/update_weights", r#"{"update_info":[{},null]}"#),
         ("/finish_weight_update", "{"),
         ("/finish_weight_update", r#"{"weight_version":1}"#),
+        ("/finish_weight_update", r#"{"model":"invalid"}"#),
+        ("/finish_weight_update", r#"{"model":null}"#),
         ("/update_weight_version", "{}"),
         ("/update_weight_version", r#"{"new_version":null}"#),
     ] {
