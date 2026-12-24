@@ -1121,6 +1121,17 @@ def test_read_leases_rejects_expired_renew_and_report():
     assert leases.report("xfer-live", reader, timeout=1.0, now=10.5)
 
 
+def test_read_leases_keep_expired_reader_during_drain():
+    """Drain must keep an expired reader until the remote READ reports done."""
+    leases = ReadLeases()
+    reader = ("d-engine", 0, 0)
+    assert leases.hand_out("xfer", reader, now=10.0)
+    assert not leases.renew("xfer", reader, timeout=1.0, now=12.0, keep_expired=True)
+    assert leases.holders("xfer") == [reader]
+    assert not leases.report("xfer", reader, timeout=1.0, now=12.1)
+    assert not leases.holders("xfer")
+
+
 @pytest.mark.parametrize("producer_lease", [0.2], indirect=True)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kv_checksums", [None, b"cs-stale"])
@@ -1222,6 +1233,134 @@ async def test_pull_delivers_kv_checksums_across_waves(pair):
     assert pair.decoder_kv[11].tolist() == [4] * pair.decoder_block_bytes
     await wait_for(lambda: producer.finished_sending_reqs >= {"p-req-1", "p-req-2"})
     assert finished_sent(producer) == {"p-req-1", "p-req-2"}
+
+
+@pytest.mark.asyncio
+async def test_decoder_sleep_rejects_new_pull(pair):
+    """A decoder that already slept must fail the pull without reading KV."""
+    decoder = pair.decoder
+    pair.fill()
+    pair.ready("xfer-sleep", "p-req-sleep", [[2]])
+    decoder.unregister_kv_caches()
+    before = pair.decoder_kv[10].clone()
+    pair.read({"d-req-sleep": ("xfer-sleep", [[10]])})
+
+    assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-sleep"}
+    assert decoder.get_block_ids_with_load_errors() == {10}
+    assert pair.engine.reads == []
+    assert torch.equal(pair.decoder_kv[10], before)
+
+
+@pytest.mark.asyncio
+async def test_producer_sleep_rejects_new_pull_and_restores(pair):
+    """Reject reads while asleep, then admit them after registration on wake."""
+    producer, decoder = pair.producer, pair.decoder
+    pair.fill()
+    pair.ready("xfer-sleep", "p-req-sleep", [[2]])
+    producer.unregister_kv_caches()
+    pair.read({"d-req-sleep": ("xfer-sleep", [[10]])})
+    assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-sleep"}
+    assert decoder.get_block_ids_with_load_errors() == {10}
+    assert pair.engine.reads == []
+
+    producer.restore_kv_caches()
+    pair.ready("xfer-wake", "p-req-wake", [[3]])
+    pair.read({"d-req-wake": ("xfer-wake", [[11]])})
+    assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-wake"}
+    assert pair.decoder_kv[11].tolist() == [4] * pair.decoder_block_bytes
+
+
+@pytest.mark.asyncio
+async def test_pending_pull_cannot_cross_sleep_and_wake(pair):
+    """A pull waiting for blocks must not start after sleep and wake."""
+    producer, decoder = pair.producer, pair.decoder
+    pair.fill()
+    pair.read({"d-req-pending": ("xfer-pending", [[10]])})
+    await wait_for(lambda: "xfer-pending" in producer.reqs_need_send)
+
+    producer.unregister_kv_caches()
+    producer.restore_kv_caches()
+    await run_on(
+        producer.sender_loop,
+        producer.record_send_reqs(
+            send_metadata("p-req-pending", "xfer-pending", [[2]])
+        ),
+    )
+    assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-pending"}
+    assert decoder.get_block_ids_with_load_errors() == {10}
+    assert pair.engine.reads == []
+
+
+@pytest.mark.asyncio
+async def test_producer_unregister_waits_for_remote_read(pair):
+    """The prefiller must keep its registration until the remote reader finishes."""
+    producer, decoder = pair.producer, pair.decoder
+    gate = threading.Event()
+    pair.engine.read_gates = [gate]
+    pair.fill()
+    pair.ready("xfer-drain", "p-req-drain", [[2]])
+    pair.read({"d-req-drain": ("xfer-drain", [[10]])})
+    await wait_read_start(pair.engine, 0)
+
+    sleep = asyncio.create_task(asyncio.to_thread(producer.unregister_kv_caches))
+    try:
+        done, _ = await asyncio.wait({sleep}, timeout=0.5)
+        assert not done
+        assert transfer_engine(producer).registered
+        pair.ready("xfer-late", "p-req-late", [[3]])
+        pair.read({"d-req-late": ("xfer-late", [[11]])})
+        assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-late"}
+        assert decoder.get_block_ids_with_load_errors() == {11}
+        assert len(pair.engine.reads) == 1
+        assert transfer_engine(producer).registered
+        assert not sleep.done()
+    finally:
+        gate.set()
+        await asyncio.wait_for(sleep, timeout=10)
+
+    assert not transfer_engine(producer).registered
+    assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-drain"}
+    assert decoder.get_block_ids_with_load_errors() == set()
+    assert pair.decoder_kv[10].tolist() == [3] * pair.decoder_block_bytes
+
+
+@pytest.mark.asyncio
+async def test_decoder_unregister_waits_for_inflight_read(pair):
+    """Sleep must not unregister decoder KV while a pull read is still copying."""
+    decoder = pair.decoder
+    gate = threading.Event()
+    pair.engine.read_gates = [gate]
+    pair.fill()
+    pair.ready("xfer-drain", "p-req-drain", [[2]])
+    pair.read({"d-req-drain": ("xfer-drain", [[10]])})
+    await wait_read_start(pair.engine, 0)
+
+    unregistered = threading.Event()
+    original_unregister = decoder.transfer_backend.unregister_regions
+
+    def unregister_regions(regions):
+        unregistered.set()
+        original_unregister(regions)
+
+    decoder.transfer_backend.unregister_regions = (  # type: ignore[method-assign]
+        unregister_regions
+    )
+    sleep = threading.Thread(target=decoder.unregister_kv_caches)
+    sleep.start()
+    try:
+        assert not await asyncio.to_thread(unregistered.wait, 0.5)
+        assert sleep.is_alive()
+        gate.set()
+        await asyncio.to_thread(sleep.join, 10)
+        assert unregistered.is_set()
+        assert not sleep.is_alive()
+        assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-drain"}
+        assert decoder.get_block_ids_with_load_errors() == set()
+    finally:
+        gate.set()
+        decoder.transfer_backend.unregister_regions = (  # type: ignore[method-assign]
+            original_unregister
+        )
 
 
 @pytest.mark.asyncio

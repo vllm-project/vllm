@@ -79,6 +79,9 @@ class ReadLeases:
     def __bool__(self) -> bool:
         return bool(self._held or self._reported)
 
+    def has_readers(self) -> bool:
+        return any(self._held.values())
+
     def hand_out(
         self, transfer_id: TransferId, reader: ReaderKey, now: float | None = None
     ) -> bool:
@@ -96,6 +99,8 @@ class ReadLeases:
         reader: ReaderKey,
         timeout: float | None = None,
         now: float | None = None,
+        *,
+        keep_expired: bool = False,
     ) -> bool:
         """Extend the lease of a reader that is still reading this transfer."""
         readers = self._held.get(transfer_id)
@@ -103,7 +108,8 @@ class ReadLeases:
             return False
         ts = time.perf_counter() if now is None else now
         if timeout is not None and ts - readers[reader] > timeout:
-            readers.pop(reader, None)
+            if not keep_expired:
+                readers.pop(reader, None)
             return False
         readers[reader] = ts
         return True
@@ -293,7 +299,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         self._pull_message_decoder = msgspec.msgpack.Decoder(PullMessage)
         self._done_ack_decoder = msgspec.msgpack.Decoder(MooncakePullDoneAck)
 
-        # Prefiller side: the leases of the readers that were handed block ids.
+        # Prefiller leases are mutated under _kv_sleep_cv for the sleep drain.
         self._leases = ReadLeases()
         # Decoder side: peer worker address -> the layout it reported once.
         self._peer_layouts: dict[str, _PeerLayout] = {}
@@ -357,21 +363,32 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
     def _mark_reader_done(
         self, send_meta: SendBlockMeta, readers_key: ReaderKey
     ) -> bool:
-        held = self._leases.report(
-            send_meta.transfer_id, readers_key, timeout=self._read_lease_timeout()
-        )
+        with self._kv_sleep_cv:
+            held = self._leases.report(
+                send_meta.transfer_id, readers_key, timeout=self._read_lease_timeout()
+            )
+            self._kv_sleep_cv.notify_all()
         self._complete_transfer_if_read_by_all(send_meta)
         return held
 
     def _on_transfer_dropped(self, transfer_id: TransferId) -> None:
-        self._leases.forget(transfer_id)
+        with self._kv_sleep_cv:
+            self._leases.forget(transfer_id)
+            self._kv_sleep_cv.notify_all()
+
+    def _has_active_kv_xfers(self) -> bool:
+        return super()._has_active_kv_xfers() or self._leases.has_readers()
 
     def _read_lease_timeout(self) -> float:
         return self.worker_config.kv_retention_timeout
 
     def _send_idle(self, transfer_id: TransferId) -> bool:
         """Whether the blocks of a transfer are free to be released."""
-        return self._leases.may_release(transfer_id, self._read_lease_timeout())
+        with self._kv_sleep_cv:
+            # A timed-out lease cannot prove that RDMA has stopped.
+            if self._kv_xfers_blocked and self._leases.holders(transfer_id):
+                return False
+            return self._leases.may_release(transfer_id, self._read_lease_timeout())
 
     async def record_send_reqs(self, metadata: MooncakeConnectorMetadata) -> None:
         """Register finished requests, then re-check completions reported early."""
@@ -434,7 +451,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         return d_req_id, send_meta
 
     def _admit_pull_transfer(
-        self, send_meta: SendBlockMeta, readers_key: ReaderKey
+        self, send_meta: SendBlockMeta, readers_key: ReaderKey, kv_epoch: int
     ) -> tuple[list[list[int]] | None, str | None]:
         """Hand a transfer's blocks to a reader, or say why it cannot."""
         if (
@@ -445,8 +462,11 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                 None,
                 "The prefiller released this request before handing out its blocks.",
             )
-        if not self._leases.hand_out(send_meta.transfer_id, readers_key):
-            return None, "This reader already reported the transfer."
+        with self._kv_sleep_cv:
+            if self._kv_xfer_blocked(kv_epoch):
+                return None, self._KV_SLEEP_ERR
+            if not self._leases.hand_out(send_meta.transfer_id, readers_key):
+                return None, "This reader already reported the transfer."
         return send_meta.local_block_ids, None
 
     async def _handle_pull_request(
@@ -455,6 +475,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         sock: zmq.asyncio.Socket,
         request: MooncakePullRequest,
     ) -> None:
+        kv_epoch = self._kv_xfer_epoch
         readers_key: ReaderKey = (request.engine_id, request.tp_rank, request.pp_rank)
 
         remote_tp_ranks = self.transfer_topo.handshake_target_ranks(request.tp_size)
@@ -478,6 +499,11 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
 
         try:
             for d_req_id, (transfer_id, needs_data) in request.reqs.items():
+                if needs_data and self._kv_xfer_blocked(kv_epoch):
+                    err_reqs.append(d_req_id)
+                    if err_msg is None:
+                        err_msg = self._KV_SLEEP_ERR
+                    continue
                 send_meta = self.reqs_need_send.get(transfer_id)
                 if send_meta is None:
                     if transfer_id in self._expired_transfer_ids:
@@ -519,7 +545,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                     continue
                 if send_meta.ready.is_set() or send_meta.aborted.is_set():
                     block_ids, admit_err = self._admit_pull_transfer(
-                        send_meta, readers_key
+                        send_meta, readers_key, kv_epoch
                     )
                     if admit_err is not None:
                         err_reqs.append(d_req_id)
@@ -593,7 +619,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                 for task in done:
                     d_req_id, send_meta = waiters.pop(task)
                     block_ids, admit_err = self._admit_pull_transfer(
-                        send_meta, readers_key
+                        send_meta, readers_key, kv_epoch
                     )
                     if admit_err is not None:
                         err_reqs.append(d_req_id)
@@ -612,8 +638,14 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         """Extend the lease of transfers this reader is still reading."""
         readers_key: ReaderKey = (message.engine_id, message.tp_rank, message.pp_rank)
         timeout = self._read_lease_timeout()
-        for transfer_id in message.transfer_ids:
-            self._leases.renew(transfer_id, readers_key, timeout=timeout)
+        with self._kv_sleep_cv:
+            for transfer_id in message.transfer_ids:
+                self._leases.renew(
+                    transfer_id,
+                    readers_key,
+                    timeout=timeout,
+                    keep_expired=self._kv_xfers_blocked,
+                )
 
     async def _handle_read_done(
         self,
@@ -648,6 +680,10 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         The engine call cannot be cancelled, so a cancelled caller defers
         settling to the read itself and never frees blocks still being written.
         """
+        if not self._try_begin_kv_xfer():
+            self._fail_requests(pull_metas, set(pull_metas), self._KV_SLEEP_ERR)
+            self._settle_batch(pull_metas)
+            return
         work = asyncio.create_task(self._read_from_peer(worker_addr, pull_metas))
         deferred = False
         try:
@@ -661,15 +697,21 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             raise
         finally:
             if not deferred:
-                self._settle_batch(pull_metas)
+                try:
+                    self._settle_batch(pull_metas)
+                finally:
+                    self._end_kv_xfer()
 
     def _settle_deferred(
         self, pull_metas: dict[ReqId, PullReqMeta], task: asyncio.Task
     ) -> None:
         """Settle a batch whose read outlived the coroutine that started it."""
-        if not task.cancelled():
-            task.exception()
-        self._settle_batch(pull_metas)
+        try:
+            if not task.cancelled():
+                task.exception()
+            self._settle_batch(pull_metas)
+        finally:
+            self._end_kv_xfer()
 
     def _settle_batch(self, pull_metas: dict[ReqId, PullReqMeta]) -> None:
         for pull_meta in pull_metas.values():
