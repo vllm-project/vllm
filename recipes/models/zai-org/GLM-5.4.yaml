@@ -25,7 +25,7 @@ model:
   min_vllm_version: "0.37.0"
   nightly_required: true
   docker_image:
-    nvidia: "vllm/vllm-openai:glm54"
+    nvidia: "vllm/vllm-openai:glm54-1224"
     amd: "vllm/vllm-openai-rocm:glm54"
   install:
     docker:
@@ -140,6 +140,16 @@ variants:
         extra_args:
           - "--max-model-len"
           - "196608"
+  nvfp4:
+    precision: nvfp4
+    model_id: "Inferact/GLM-5.4-NVFP4"
+    supported_hardware:
+      - "arch:sm100"
+      - "arch:sm103"
+    # 441 GB: NVFP4 routed experts, every other weight as in the MXFP8
+    # checkpoint; x 1.2.
+    vram_minimum_gb: 529
+    description: "Routed experts of the 75 MoE layers in NVFP4 (GPTQ-calibrated against the MXFP8 checkpoint), every other weight MXFP8 as in zai-org/GLM-5.4. 441 GB instead of 780 GB; Blackwell (SM100) only."
 
 compatible_strategies:
   - single_node_tp
@@ -334,7 +344,9 @@ guide: |
   MI350X / MI355X (gfx950). On Hopper the recipe defaults to the block-FP8 checkpoint
   [`zai-org/GLM-5.4-FP8`](https://huggingface.co/zai-org/GLM-5.4-FP8); the MXFP8
   checkpoint also runs there through the ModelOpt MXFP8 loader and Humming W8A16
-  kernels, but more slowly. One 4-GPU GB300 tray (TP4) holds the weights with room for
+  kernels, but more slowly. On Blackwell the **NVFP4** checkpoint
+  [`Inferact/GLM-5.4-NVFP4`](https://huggingface.co/Inferact/GLM-5.4-NVFP4) is a smaller
+  alternative (see below). One 4-GPU GB300 tray (TP4) holds the weights with room for
   KV cache; an 8-GPU B300 node runs TP8; an 8-GPU MI350X node runs DP8 + EP8; an 8-GPU
   H200 node runs TP8 with BF16 KV cache and a 192K context cap.
 
@@ -345,7 +357,7 @@ guide: |
 
   ## Prerequisites
 
-  - The `vllm/vllm-openai:glm54` image (NVIDIA) or `vllm/vllm-openai-rocm:glm54` (AMD):
+  - The `vllm/vllm-openai:glm54-1224` image (NVIDIA) or `vllm/vllm-openai-rocm:glm54` (AMD):
     no vLLM release supports GLM-5.4 yet.
   - **GPU:** Blackwell, AMD Instinct MI350X / MI355X, or 8× H200 (141 GB each). One
     4-GPU GB300 tray (288 GB each), one 8-GPU B300 node, one 8-GPU MI350X / MI355X node,
@@ -373,6 +385,15 @@ guide: |
     implement it yet.
   - Each DP rank holds about 2.0M KV tokens (FP8) at the default
     `--gpu-memory-utilization`, about 1.9 concurrent 1M-token contexts.
+
+  ## NVFP4 checkpoint (Blackwell)
+
+  [`Inferact/GLM-5.4-NVFP4`](https://huggingface.co/Inferact/GLM-5.4-NVFP4) stores the
+  routed experts of the 75 MoE layers in NVFP4 (FP4 weights, one E4M3 scale per 16
+  values, GPTQ-calibrated against the MXFP8 checkpoint) and keeps every other weight
+  exactly as in `zai-org/GLM-5.4`: 441 GB instead of 780 GB, which leaves more HBM for
+  KV cache. It needs Blackwell (SM100) and the `glm54-1224` image, and serves with the
+  same flags as the MXFP8 checkpoint: select the NVFP4 variant above.
 
   ## NVIDIA H200
 
@@ -426,6 +447,9 @@ guide: |
 
   ## Client usage
 
+  For the default checkpoint; the FP8 and NVFP4 variants serve under their own model
+  ids (`zai-org/GLM-5.4-FP8`, `Inferact/GLM-5.4-NVFP4`).
+
   ```python
   from openai import OpenAI
 
@@ -443,3 +467,5 @@ guide: |
   ## References
 
   - [Model card](https://huggingface.co/zai-org/GLM-5.4)
+  - [FP8 checkpoint](https://huggingface.co/zai-org/GLM-5.4-FP8)
+  - [NVFP4 checkpoint](https://huggingface.co/Inferact/GLM-5.4-NVFP4)
