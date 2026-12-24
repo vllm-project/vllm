@@ -77,7 +77,7 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
 )
-from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec, run_on_rank0
 from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
@@ -391,6 +391,13 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         super().__init__(config)
         # Redeclare for mypy: parent sets this but `--follow-imports skip` hides it
         self._manager: OffloadingManager | None = None
+        if self.enable_load_path_autotune and self.config.canonical_layout:
+            # Canonical loads copy per fragment, which is not what is measured.
+            logger.warning(
+                "enable_load_path_autotune is not supported with "
+                "canonical_layout yet; keeping the default load path cutoff"
+            )
+            self.enable_load_path_autotune = False
 
         # Parse secondary tier configurations
         self.secondary_tier_configs = self.extra_config.get("secondary_tiers", [])
@@ -665,6 +672,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             defer_host_setup=self.async_init,
             prefault_shard=prefault_shard,
             pin_pace=self.async_init_pin_pace,
+            enable_load_path_autotune=self.enable_load_path_autotune,
+            run_autotune=run_on_rank0,
             runtime=runtime,
         )
         try:

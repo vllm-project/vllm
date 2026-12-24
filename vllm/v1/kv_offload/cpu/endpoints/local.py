@@ -153,11 +153,22 @@ class LocalCPUEndpoint(CPUEndpoint):
         defer_host_setup: bool = False,
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
+        enable_load_path_autotune: bool = False,
+        run_autotune: Callable[[Callable[[], dict]], dict] | None = None,
         runtime: DeviceRuntime | None = None,
     ):
         """defer_host_setup leaves pre-faulting and pinning mmap_region to
         start(); prefault_shard is then the share this worker pre-faults first,
-        and pin_pace paces its pinning (see pin_mmap_region)."""
+        and pin_pace paces its pinning (see pin_mmap_region).
+
+        enable_load_path_autotune measures the DMA/Triton load cutoff on this
+        GPU instead of using the tuned constants. It reads the pinned host
+        region, so it cannot be combined with defer_host_setup or
+        canonical_layout. run_autotune runs the measurement on one worker and
+        returns its result on every worker, so ranks sharing a PCIe link don't
+        measure at the same time; None measures on this worker. Every worker
+        calls it, and one whose copy sizes differ from the measured ones keeps
+        the default cutoff."""
         self._mmap_region = mmap_region
         self._blocks_per_chunk = blocks_per_chunk
         self._layer_refs = kv_caches.group_data_refs
@@ -174,6 +185,9 @@ class LocalCPUEndpoint(CPUEndpoint):
         self._cpu_rows: list[TensorRows] = []
         try:
             assert not canonical_layout or mmap_region is not None
+            assert not enable_load_path_autotune or not (
+                defer_host_setup or canonical_layout
+            )
             self._runtime = runtime if runtime is not None else get_device_runtime()
             if self._defer_host_setup:
                 self._device = torch.accelerator.current_device_index()
@@ -231,6 +245,11 @@ class LocalCPUEndpoint(CPUEndpoint):
             self._page_sizes = [
                 r.page_size_bytes for refs in kv_caches.group_data_refs for r in refs
             ]
+            self._load_autotune = (
+                self._tune_load_path(kv_caches.tensors[0].tensor.device, run_autotune)
+                if enable_load_path_autotune
+                else None
+            )
         except Exception:
             self.abort_startup_cleanup()
             raise
@@ -256,7 +275,49 @@ class LocalCPUEndpoint(CPUEndpoint):
             device_to_cpu=device_to_cpu,
             host_memory_is_pinned=self._host_memory_is_pinned,
             page_sizes=self._page_sizes,
+            autotune=self._load_autotune,
         )
+
+    def _tune_load_path(
+        self,
+        device: torch.device,
+        run_autotune: Callable[[Callable[[], dict]], dict] | None,
+    ) -> Callable[[list[int], int], int | None] | None:
+        copy_sizes = tuple(sorted(set(self._page_sizes)))
+        tuned: dict[tuple[int, ...], int | None] = {}
+
+        def autotune(sizes: list[int], bytes_per_chunk: int) -> int | None:
+            # Imported on use: it loads the CUDA runtime module.
+            from vllm.v1.kv_offload.cpu.load_path_autotune import (
+                autotune_load_min_n,
+            )
+
+            tuned[copy_sizes] = autotune_load_min_n(
+                sizes,
+                bytes_per_chunk,
+                max(self._cpu_tensors, key=torch.Tensor.numel),
+                device,
+            )
+            return tuned[copy_sizes]
+
+        def tune() -> dict[tuple[int, ...], int | None]:
+            # The runtime calls autotune only where Triton can serve loads.
+            self._runtime.create_copy_engine(
+                device_to_cpu=False,
+                host_memory_is_pinned=self._host_memory_is_pinned,
+                page_sizes=self._page_sizes,
+                autotune=autotune,
+            )
+            return tuned
+
+        # Every rank enters run_autotune, also one that can't use Triton,
+        # so no rank is left waiting in the collective.
+        measured = run_autotune(tune) if run_autotune else tune()
+        # The measured cutoff holds only for the measured copy sizes; other
+        # sizes keep the default.
+        if copy_sizes not in measured:
+            return None
+        return lambda *_: measured[copy_sizes]
 
     def start(self) -> None:
         if self._defer_host_setup and self._setup_thread is None:

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from typing_extensions import override
 
@@ -32,13 +32,18 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
 )
 from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 
+if TYPE_CHECKING:
+    from vllm.distributed.parallel_state import GroupCoordinator
+
 logger = init_logger(__name__)
 
 _CHUNK_AGE_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 14400, 86400)
 
+T = TypeVar("T")
 
-def _all_workers_barrier() -> None:
-    """Wait for the workers sharing an offload region during startup."""
+
+def _startup_groups() -> "list[GroupCoordinator]":
+    """Groups that together cover the workers starting up with this one."""
     from vllm.distributed.parallel_state import (
         get_inner_dp_world_group,
         get_pcp_group,
@@ -47,18 +52,41 @@ def _all_workers_barrier() -> None:
     )
 
     if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
-        # Serving replicas never enter this barrier. With PP=1, TP x PCP
+        # Serving replicas never enter these collectives. With PP=1, TP x PCP
         # covers every worker in the joining replica.
-        for group in (get_tp_group(), get_pcp_group()):
-            if group.world_size > 1:
-                group.barrier()
-        return
+        return [g for g in (get_tp_group(), get_pcp_group()) if g.world_size > 1]
 
     try:
-        group = get_inner_dp_world_group()
+        return [get_inner_dp_world_group()]
     except AssertionError:
-        group = get_world_group()
-    group.barrier()
+        return [get_world_group()]
+
+
+def _all_workers_barrier() -> None:
+    """Wait for the workers sharing an offload region during startup."""
+    for group in _startup_groups():
+        group.barrier()
+
+
+def run_on_rank0(fn: Callable[[], T]) -> T:
+    """Run `fn` on rank 0 while the other workers wait, and return its
+    result on every worker. If it raises, every worker raises."""
+    groups = _startup_groups()
+    result: Any = None
+    error: Exception | None = None
+    failure: str | None = None
+    if all(group.rank_in_group == 0 for group in groups):
+        try:
+            result = fn()
+        except Exception as e:
+            error, failure = e, repr(e)
+    for group in groups:
+        result, failure = group.broadcast_object((result, failure))
+    if error is not None:
+        raise error
+    if failure is not None:
+        raise RuntimeError(f"Startup work failed on rank 0: {failure}")
+    return result
 
 
 class CPUOffloadingSpec(OffloadingSpec):
@@ -74,6 +102,7 @@ class CPUOffloadingSpec(OffloadingSpec):
         "async_init_pin_pace",
         "cache_policy_module_path",
         "cpu_bytes_to_use",
+        "enable_load_path_autotune",
         "eviction_policy",
         "max_tracker_size",
         "store_threshold",
@@ -218,6 +247,19 @@ class CPUOffloadingSpec(OffloadingSpec):
         )
         if not 0 <= self.async_init_pin_pace < float("inf"):
             raise ValueError("async_init_pin_pace must be a finite number >= 0")
+
+        # Measure the DMA/Triton load cutoff on this GPU at worker init.
+        self.enable_load_path_autotune = get_bool_option(
+            self.extra_config, "enable_load_path_autotune", False
+        )
+        if self.enable_load_path_autotune and self.async_init:
+            # Autotuning reads the pinned region, which async_init pins only
+            # after the engine has started serving.
+            logger.warning(
+                "enable_load_path_autotune is not supported with async_init "
+                "yet; keeping the default load path cutoff"
+            )
+            self.enable_load_path_autotune = False
 
         cpu_bytes_to_use = int(self.extra_config.get("cpu_bytes_to_use") or 0)
         if cpu_bytes_to_use < 0:
@@ -412,6 +454,8 @@ class CPUOffloadingSpec(OffloadingSpec):
             defer_host_setup=self.async_init,
             prefault_shard=prefault_shard,
             pin_pace=self.async_init_pin_pace,
+            enable_load_path_autotune=self.enable_load_path_autotune,
+            run_autotune=run_on_rank0,
             runtime=runtime,
         )
         try:

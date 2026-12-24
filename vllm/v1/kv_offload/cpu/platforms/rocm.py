@@ -26,5 +26,6 @@ class RocmRuntime(CudaRuntime):
         device_to_cpu: bool,
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
+        autotune: Callable[[list[int], int], int | None] | None = None,
     ) -> Callable[..., None]:
         return ops.swap_blocks_batch

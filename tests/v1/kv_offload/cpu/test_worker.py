@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import functools
 import logging
 import random
 import time
@@ -13,6 +14,7 @@ import pytest
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.distributed import parallel_state
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import set_random_seed
@@ -24,6 +26,7 @@ from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     TransferResult,
 )
+from vllm.v1.kv_offload.cpu import spec as cpu_spec
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.engines.base import (
@@ -33,7 +36,9 @@ from vllm.v1.kv_offload.cpu.engines.base import (
     CopyStream,
 )
 from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine, TorchEngineConfig
+from vllm.v1.kv_offload.cpu.load_path_autotune import LoadPathAutotuneError
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.platforms.rocm import RocmRuntime
@@ -155,6 +160,243 @@ def test_unpinned_cpu_to_device_uses_dma() -> None:
     )
     assert isinstance(engine, TorchCopyEngine)
     assert engine.config.copy_fn is ops.swap_blocks_batch
+
+
+@pytest.mark.skipif(not cuda_module.HAS_TRITON, reason="Requires Triton")
+def test_autotuned_min_n_replaces_the_default_cutoff() -> None:
+    """With autotuning, the measured batch size decides, also for pages above
+    the default Triton threshold; None keeps loads on DMA."""
+    page = 32 * 1024
+    assert page >= cuda_module.THRESHOLD_BYTES
+    asked: list[tuple[list[int], int]] = []
+
+    def autotune(copy_sizes: list[int], bytes_per_chunk: int) -> int | None:
+        asked.append((copy_sizes, bytes_per_chunk))
+        return 64
+
+    select = functools.partial(
+        CudaRuntime()._select_copy_fn,
+        device_to_cpu=False,
+        host_memory_is_pinned=True,
+        page_sizes=[page, 4096],
+    )
+    assert select() is ops.swap_blocks_batch
+    fn = select(autotune=autotune)
+    assert isinstance(fn, functools.partial)
+    assert fn.keywords == {"bytes_per_chunk": 8192, "min_n": 64}
+    assert asked == [([4096, page], 8192)]
+
+    assert select(autotune=lambda sizes, chunk: None) is ops.swap_blocks_batch
+    # Not asked where Triton can't serve the loads.
+    assert select(device_to_cpu=True, autotune=autotune) is ops.swap_blocks_batch
+    assert (
+        select(host_memory_is_pinned=False, autotune=autotune) is ops.swap_blocks_batch
+    )
+    assert len(asked) == 1
+
+
+class _FakeGroup:
+    """One rank's side of a broadcast group; src has to run first."""
+
+    world_size = 2
+
+    def __init__(self, rank: int, sent: list[object]):
+        self.rank_in_group = rank
+        self._sent = sent
+
+    def broadcast_object(self, obj=None, src=0):
+        if self.rank_in_group == src:
+            self._sent.append(obj)
+            return obj
+        assert self._sent, "rank 0 never entered the broadcast"
+        return self._sent[0]
+
+
+def test_autotune_runs_on_rank0_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rank 0 measures while the others wait, so ranks sharing a PCIe link
+    don't measure at the same time, and every rank gets rank 0's result."""
+    sent: list[object] = []
+    measured_on: list[int] = []
+
+    def measure(rank: int) -> int:
+        measured_on.append(rank)
+        return 128
+
+    for rank in (0, 1):
+        groups = [_FakeGroup(rank, sent)]
+        monkeypatch.setattr(cpu_spec, "_startup_groups", lambda g=groups: g)
+        assert cpu_spec.run_on_rank0(functools.partial(measure, rank)) == 128
+
+    assert measured_on == [0]
+
+
+def test_autotune_failure_on_rank0_reaches_every_rank(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rank 0 broadcasts its failure before raising it, so the other ranks fail
+    too instead of waiting in the collective."""
+    sent: list[object] = []
+
+    def fail() -> int:
+        raise LoadPathAutotuneError("copies still in flight")
+
+    for rank, error in ((0, LoadPathAutotuneError), (1, RuntimeError)):
+        groups = [_FakeGroup(rank, sent)]
+        monkeypatch.setattr(cpu_spec, "_startup_groups", lambda g=groups: g)
+        with pytest.raises(error, match="copies still in flight"):
+            cpu_spec.run_on_rank0(fail)
+
+
+def test_autotune_stays_within_a_joining_elastic_replica(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Serving replicas don't enter a joining replica's collectives, so its
+    TP and PCP groups carry the result instead of the world group."""
+    monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", "1")
+    tp_sent: list[list[object]] = [[], []]
+    pcp_sent: list[list[object]] = [[], []]
+    measured_on: list[tuple[int, int]] = []
+
+    def measure(rank: tuple[int, int]) -> int:
+        measured_on.append(rank)
+        return 128
+
+    for pcp, tp in ((0, 0), (0, 1), (1, 0), (1, 1)):
+        tp_group = _FakeGroup(tp, tp_sent[pcp])
+        pcp_group = _FakeGroup(pcp, pcp_sent[tp])
+        monkeypatch.setattr(parallel_state, "get_tp_group", lambda g=tp_group: g)
+        monkeypatch.setattr(parallel_state, "get_pcp_group", lambda g=pcp_group: g)
+        assert cpu_spec.run_on_rank0(functools.partial(measure, (pcp, tp))) == 128
+
+    assert measured_on == [(0, 0)]
+
+
+def _single_page_kv_caches(page: int) -> CanonicalKVCaches:
+    return CanonicalKVCaches(
+        tensors=[
+            CanonicalKVCacheTensor(
+                tensor=torch.zeros((64, page), dtype=torch.int8, device="cuda"),
+                page_size_bytes=page,
+            )
+        ],
+        group_data_refs=[[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page)]],
+    )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Triton swap fast path requires CUDA"
+)
+def test_worker_autotunes_its_load_handlers() -> None:
+    """With enable_load_path_autotune, the worker measures once and both load
+    handlers use the result; the store handler is untouched."""
+    page = 4096
+    results: list[dict] = []
+
+    def run_autotune(tune):
+        results.append(tune())
+        return results[-1]
+
+    endpoint = LocalCPUEndpoint(
+        kv_caches=_single_page_kv_caches(page),
+        blocks_per_chunk=1,
+        num_cpu_chunks=512,
+        enable_load_path_autotune=True,
+        run_autotune=run_autotune,
+    )
+    worker = CPUOffloadingWorker(endpoint=endpoint)
+
+    assert len(results) == 1
+    min_n = results[0][(page,)]
+    store_engine = worker._store_handler._engine
+    assert isinstance(store_engine, TorchCopyEngine)
+    assert store_engine.config.copy_fn is ops.swap_blocks_batch
+    for handler in (worker._load_handler, worker._expedited_load_handler):
+        engine = handler._engine
+        assert isinstance(engine, TorchCopyEngine)
+        fn = engine.config.copy_fn
+        if min_n is None:
+            assert fn is ops.swap_blocks_batch
+        else:
+            assert isinstance(fn, functools.partial)
+            assert fn.keywords["min_n"] == min_n
+    worker.shutdown()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Triton swap fast path requires CUDA"
+)
+@pytest.mark.parametrize("rank", [0, 1])
+def test_autotune_is_entered_when_host_registration_fails(rank: int) -> None:
+    """A rank whose host registration failed loads over DMA but still enters
+    run_autotune, so the other ranks don't wait for it in the collective."""
+    page = 4096
+    registrar = MagicMock(spec=DeviceRuntime)
+    registrar.register_host.return_value = False
+    cpu_page_size = round_up(page, SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT)
+    region = SharedOffloadRegion(
+        engine_id=str(uuid.uuid4()),
+        num_chunks=512,
+        rank=0,
+        unlink_owner=True,
+        kv_bytes_per_chunk=cpu_page_size,
+        cpu_page_size=cpu_page_size,
+        registrar=registrar,
+    )
+    entered: list[int] = []
+
+    def run_autotune(tune):
+        entered.append(rank)
+        return tune() if rank == 0 else {}
+
+    endpoint = LocalCPUEndpoint(
+        kv_caches=_single_page_kv_caches(page),
+        blocks_per_chunk=1,
+        num_cpu_chunks=512,
+        mmap_region=region,
+        enable_load_path_autotune=True,
+        run_autotune=run_autotune,
+    )
+    worker = CPUOffloadingWorker(endpoint=endpoint)
+
+    assert not region.is_pinned
+    assert entered == [rank]
+    engine = worker._load_handler._engine
+    assert isinstance(engine, TorchCopyEngine)
+    assert engine.config.copy_fn is ops.swap_blocks_batch
+    worker.shutdown()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not cuda_module.HAS_TRITON,
+    reason="Triton swap fast path requires CUDA",
+)
+@pytest.mark.parametrize(
+    "measured, reused",
+    [({(4096,): 37}, True), ({(8192,): 37}, False), ({}, False)],
+    ids=["same_copy_sizes", "other_copy_sizes", "nothing_measured"],
+)
+def test_measured_cutoff_is_reused_only_for_the_same_copy_sizes(
+    measured: dict, reused: bool
+) -> None:
+    """A rank reuses the measured cutoff only if its copy sizes are the measured
+    ones (PP stages may differ); otherwise it keeps the default."""
+    endpoint = LocalCPUEndpoint(
+        kv_caches=_single_page_kv_caches(4096),
+        blocks_per_chunk=1,
+        num_cpu_chunks=512,
+        enable_load_path_autotune=True,
+        run_autotune=lambda tune: measured,
+    )
+    worker = CPUOffloadingWorker(endpoint=endpoint)
+
+    default = {"bytes_per_chunk": 4096}
+    for handler in (worker._load_handler, worker._expedited_load_handler):
+        engine = handler._engine
+        assert isinstance(engine, TorchCopyEngine)
+        fn = engine.config.copy_fn
+        assert isinstance(fn, functools.partial)
+        assert fn.keywords == ({**default, "min_n": 37} if reused else default)
+    worker.shutdown()
 
 
 @pytest.mark.parametrize("confidential", [False, True])
