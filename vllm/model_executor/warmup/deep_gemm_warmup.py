@@ -17,8 +17,8 @@ from vllm.distributed.parallel_state import (
     is_global_first_rank,
 )
 from vllm.forward_context import ForwardContext, override_forward_context
-from vllm.model_executor.kernels.linear.scaled_mm.deep_gemm import (
-    DeepGemmFp8BlockScaledMMKernel,
+from vllm.model_executor.kernels.linear.fp8.deep_gemm import (
+    DeepGemmFp8BlockLinearKernel,
 )
 from vllm.model_executor.layers.fused_moe import MoERunner
 from vllm.model_executor.layers.fused_moe.deep_gemm_utils import (
@@ -45,12 +45,18 @@ from vllm.v1.worker.workspace import current_workspace_manager
 if TYPE_CHECKING:
     from vllm.models.deepseek_v4.nvidia.model import DeepseekV4MoE
     from vllm.models.glm5next.common.model import Glm5NextMoE
+    from vllm.models.inkling2.nvidia.moe import Inkling2MoE
     from vllm.models.kimi_k3.nvidia.model import KimiMoE
     from vllm.models.minimax_m3.nvidia.model import MiniMaxM3MoE
     from vllm.models.qwen4_exp.nvidia.mega_moe import Qwen4ExpMegaMoeBlock
 
     MegaMoEModule: TypeAlias = (
-        DeepseekV4MoE | KimiMoE | MiniMaxM3MoE | Qwen4ExpMegaMoeBlock | Glm5NextMoE
+        DeepseekV4MoE
+        | KimiMoE
+        | MiniMaxM3MoE
+        | Qwen4ExpMegaMoeBlock
+        | Glm5NextMoE
+        | Inkling2MoE
     )
 
 
@@ -136,7 +142,7 @@ def _deep_gemm_linear_data(
     `deep_gemm_warmup_provider` in `process_weights_after_loading`, else None.
     """
     provider = getattr(module, "deep_gemm_warmup_provider", None)
-    if not isinstance(provider, DeepGemmFp8BlockScaledMMKernel):
+    if not isinstance(provider, DeepGemmFp8BlockLinearKernel):
         return None
     if module.weight_block_size != get_mk_alignment_for_contiguous_layout():
         return None
@@ -186,10 +192,12 @@ def _mega_moe_may_use_deep_gemm(
     kimi = sys.modules.get("vllm.models.kimi_k3.nvidia.model")
     minimax = sys.modules.get("vllm.models.minimax_m3.nvidia.model")
     glm = sys.modules.get("vllm.models.glm5next.common.model")
+    inkling2 = sys.modules.get("vllm.models.inkling2.nvidia.moe")
     return (
         (kimi is not None and isinstance(module, kimi.KimiMoE))
         or (minimax is not None and isinstance(module, minimax.MiniMaxM3MoE))
         or (glm is not None and isinstance(module, glm.Glm5NextMoE))
+        or (inkling2 is not None and isinstance(module, inkling2.Inkling2MoE))
     ) and module.use_mega_moe
 
 
@@ -507,15 +515,16 @@ FP8_FP4_MEGA_MOE_WARMUP_CACHE: set[tuple] = set()
 
 def _get_fp8_fp4_mega_moe_warmup_key(module: "MegaMoEModule") -> tuple:
     gate = module.gate
+    experts = getattr(module.experts, "mega", None) or module.experts
     return (
         gate.output_size,
         getattr(gate, "tid2eid", None) is not None,
         # MiniMax M3 keeps its routing bias on the MoE, outside the gate.
         getattr(gate, "e_score_correction_bias", None) is not None,
         getattr(module, "image_sentinel_lo", 0),
-        module.experts.has_fused_shared_experts,
+        experts.has_fused_shared_experts,
         # quantization_config ignore/targets can mix MXFP8 and MXFP4 layers.
-        module.experts.weight_format.name,
+        experts.weight_format.name,
     )
 
 
@@ -525,7 +534,7 @@ def _get_fp8_fp4_mega_moe_m_values(
     """Get the M values that reach every MegaMoE kernel and, where used,
     bf16_mega_gate config."""
     dg = _import_deep_gemm()
-    gate, experts = module.gate, module.experts
+    gate, experts = module.gate, getattr(module.experts, "mega", None) or module.experts
     uses_mega_gate = _mega_moe_uses_mega_gate(module) and module.use_mega_gate
     if module.use_sequence_parallel:
         max_tokens = cdiv(max_tokens, module.tp_size)
@@ -562,7 +571,8 @@ def _deepgemm_fp8_fp4_mega_moe_warmup(
     m_values = _get_fp8_fp4_mega_moe_m_values(module, max_tokens)
     max_m = m_values[-1]  # sorted
 
-    device = module.experts.get_symm_buffer().x.device
+    experts = getattr(module.experts, "mega", None) or module.experts
+    device = experts.get_symm_buffer().x.device
     input_ids = torch.zeros(max_m, device=device, dtype=torch.int64)
     hidden_states = torch.zeros(
         (max_m, module.gate.input_size), device=device, dtype=torch.bfloat16

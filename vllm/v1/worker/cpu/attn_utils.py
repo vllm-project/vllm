@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -16,13 +16,11 @@ from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.attention.backends.utils import (
-    create_fast_prefill_custom_backend,
-)
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayerConfig,
     KVCacheSpec,
+    KVCacheViews,
     MambaSpec,
 )
 from vllm.v1.worker.utils import (
@@ -165,9 +163,7 @@ def init_attn_backend(
                     f"{attn_backend.get_name()}."
                 )
             if layer_name in fast_prefill_eligible_layers:
-                attn_backend = create_fast_prefill_custom_backend(
-                    "FastPrefill", attn_backend
-                )
+                attn_backend = attn_backend.get_fast_prefill_backend_cls()
 
             layer_kv_cache_spec = kv_cache_group_spec.kv_cache_specs[layer_name]
 
@@ -214,7 +210,7 @@ def init_kv_cache(
     kv_cache_allocation_context: AbstractContextManager | None = None,
     *,
     attn_groups: Iterable[AttentionGroup] = (),
-) -> dict[str, Any]:
+) -> KVCacheViews:
     allocation_context = kv_cache_allocation_context or nullcontext()
     with allocation_context:
         kv_caches = allocate_kv_cache(
@@ -265,6 +261,7 @@ def build_attn_metadata(
     rswa_prefix_lens: torch.Tensor | None = None,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
+    mamba_prefill_checkpoints: Mapping[int, dict[int, tuple[int, int]]] | None = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if seq_lens_cpu_upper_bound is not None:
@@ -273,7 +270,8 @@ def build_attn_metadata(
     attn_metadata: dict[str, Any] = {}
     token_to_req_indices: torch.Tensor | None = None
     # Mamba groups with the same spec and builder differ only in their state
-    # indices, so later groups re-gather those from the first group's metadata.
+    # indices (when no detached prefill checkpoints are attached), so later
+    # groups re-gather those from the first group's metadata.
     cached_metadata: dict[tuple[KVCacheSpec, type], Any] = {}
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
@@ -297,6 +295,11 @@ def build_attn_metadata(
                 num_logits_indices=fast_prefill.num_logits_indices,
                 max_logits_per_req=fast_prefill.max_logits_per_req,
             )
+        group_checkpoints = (
+            mamba_prefill_checkpoints.get(i)
+            if mamba_prefill_checkpoints is not None
+            else None
+        )
         common_attn_metadata = CommonAttentionMetadata(
             query_start_loc=query_start_loc,
             query_start_loc_cpu=query_start_loc,
@@ -314,6 +317,7 @@ def build_attn_metadata(
             mm_req_doc_ranges=mm_req_doc_ranges,
             rswa_prefix_lens=rswa_prefix_lens,
             req_idx=req_idx,
+            mamba_prefill_checkpoints=group_checkpoints,
             _token_to_req_indices_cache=token_to_req_indices,
             **common_attn_metadata_extra_kwargs,
         )
@@ -321,8 +325,10 @@ def build_attn_metadata(
         for attn_group in attn_groups[i]:
             attn_metadata_builder = attn_group.get_metadata_builder()
             reuse_key = None
-            if attn_metadata_builder.supports_update_block_table and isinstance(
-                attn_group.kv_cache_spec, MambaSpec
+            if (
+                attn_metadata_builder.supports_update_block_table
+                and isinstance(attn_group.kv_cache_spec, MambaSpec)
+                and group_checkpoints is None
             ):
                 reuse_key = (attn_group.kv_cache_spec, type(attn_metadata_builder))
             if reuse_key in cached_metadata:

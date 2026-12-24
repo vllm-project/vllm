@@ -3,7 +3,7 @@
 
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, cast
+from typing import TYPE_CHECKING, Annotated, cast
 
 import torch
 import torch.nn.functional as F
@@ -23,6 +23,7 @@ from vllm.model_executor.layers.activation import _ACTIVATION_REGISTRY
 from vllm.model_executor.layers.attention.mm_encoder_attention import (
     MMEncoderAttention,
 )
+from vllm.model_executor.layers.layernorm import LayerNorm as FusedLayerNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -54,7 +55,6 @@ from vllm.multimodal.processing.processor import (
     MultiModalProcessingResult,
 )
 from vllm.transformers_utils.processor import cached_processor_from_config
-from vllm.transformers_utils.processors.funasr import FunASRFeatureExtractor
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
@@ -70,6 +70,9 @@ from .utils import (
     _merge_multimodal_embeddings,
     maybe_prefix,
 )
+
+if TYPE_CHECKING:
+    from vllm.transformers_utils.processors.funasr import FunASRFeatureExtractor
 
 logger = init_logger(__name__)
 
@@ -103,7 +106,6 @@ class EncoderLayerSANM(nn.Module):
         size: int,
         self_attn: nn.Module,
         feed_forward: nn.Module,
-        normalize_before=True,
     ):
         super().__init__()
         self.self_attn = self_attn
@@ -112,7 +114,6 @@ class EncoderLayerSANM(nn.Module):
         self.norm2 = LayerNorm(size)
         self.in_size = in_size
         self.size = size
-        self.normalize_before = normalize_before
 
     def forward(
         self,
@@ -305,7 +306,6 @@ class SenseVoiceEncoderSmall(nn.Module):
         num_blocks: int = 6,
         tp_blocks: int = 0,
         attention_dropout_rate: float = 0.0,
-        normalize_before: bool = True,
         kernel_size: int = 11,
         sanm_shift: int = 0,
         **kwargs,
@@ -313,8 +313,6 @@ class SenseVoiceEncoderSmall(nn.Module):
         super().__init__()
         self._output_size = output_size
         self.embed = SinusoidalPositionEncoder()
-
-        self.normalize_before = normalize_before
 
         positionwise_layer = PositionwiseFeedForward
         positionwise_layer_args = (
@@ -446,18 +444,28 @@ class EncoderLayer(nn.Module):
         super().__init__()
         self.self_attn = self_attn
         self.feed_forward = feed_forward
-        self.norm1 = LayerNorm(size)
-        self.norm2 = LayerNorm(size)
+        self.norm1 = FusedLayerNorm(size, eps=1e-12, enforce_enable=True)
+        self.norm2 = FusedLayerNorm(size, eps=1e-12, enforce_enable=True)
 
-    def forward(self, hidden_states: torch.Tensor):
-        residual = hidden_states
-        hidden_states = self.norm1(hidden_states)
-        hidden_states = residual + self.self_attn(hidden_states, None, None)
-        residual = hidden_states
-        hidden_states = self.norm2(hidden_states)
-        hidden_states = residual + self.feed_forward(hidden_states)
-
-        return hidden_states
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: torch.Tensor | None = None,
+        sequence_lengths: torch.Tensor | None = None,
+        residual: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.norm1(hidden_states)
+        else:
+            hidden_states, residual = self.norm1(hidden_states, residual=residual)
+        hidden_states = self.self_attn(
+            hidden_states, cu_seqlens, max_seqlen, sequence_lengths
+        )
+        hidden_states, residual = self.norm2(hidden_states, residual=residual)
+        hidden_states = self.feed_forward(hidden_states)
+        return hidden_states, residual
 
 
 class FunASRAudioAttention(nn.Module):
@@ -507,8 +515,9 @@ class FunASRAudioAttention(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        cu_seqlens: torch.Tensor,
+        cu_seqlens: torch.Tensor | None,
         max_seqlen: torch.Tensor | None,
+        sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bs, seq_length, _ = hidden_states.size()
         qkv, _ = self.qkv(hidden_states)
@@ -523,6 +532,7 @@ class FunASRAudioAttention(nn.Module):
             value=v,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
+            sequence_lengths=sequence_lengths,
         )
 
         attn_output = attn_output.view(bs, seq_length, -1)
@@ -578,7 +588,18 @@ class Transformer(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor, ilens: torch.Tensor):
         max_len = ilens.max()
-        hidden_states = hidden_states[:, :max_len, :]
+        hidden_states = self.downsample(hidden_states[:, :max_len, :])
+        olens = (ilens - 1) // self.k + 1
+
+        if self.blocks is not None:
+            residual: torch.Tensor | None = None
+            for block in self.blocks:
+                hidden_states, residual = block(hidden_states, residual=residual)
+            assert residual is not None
+            hidden_states = hidden_states + residual
+        return hidden_states, olens
+
+    def downsample(self, hidden_states: torch.Tensor) -> torch.Tensor:
         batch_size, seq_len, dim = hidden_states.size()
         chunk_num = (seq_len - 1) // self.k + 1
         pad_num = chunk_num * self.k - seq_len
@@ -590,14 +611,7 @@ class Transformer(nn.Module):
         hidden_states, _ = self.linear1(hidden_states)
         hidden_states = self.relu(hidden_states)
         hidden_states, _ = self.linear2(hidden_states)
-
-        olens = None
-        olens = (ilens - 1) // self.k + 1
-
-        if self.blocks is not None:
-            for block in self.blocks:
-                hidden_states = block(hidden_states)
-        return hidden_states, olens
+        return hidden_states
 
 
 class FunASRAudioInputs(TensorSchema):
@@ -707,9 +721,12 @@ class FunASRProcessingInfo(BaseProcessingInfo):
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"audio": 1}
 
-    def get_feature_extractor(self, **kwargs: object) -> FunASRFeatureExtractor:
+    def get_feature_extractor(self, **kwargs: object) -> "FunASRFeatureExtractor":
+        # Imports torchaudio, which models reusing these layers should not need.
+        from vllm.transformers_utils.processors.funasr import FunASRFeatureExtractor
+
         hf_processor = self.get_hf_processor(**kwargs)
-        feature_extractor = hf_processor.feature_extractor  # type: ignore
+        feature_extractor = hf_processor.feature_extractor
         assert isinstance(feature_extractor, FunASRFeatureExtractor)
         return feature_extractor
 

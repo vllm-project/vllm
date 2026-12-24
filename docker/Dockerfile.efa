@@ -28,7 +28,7 @@ ENV NCCL_NET_PLUGIN=ofi \
 # whose deepep_v2 backend carries EP traffic over EFA through NCCL GIN.
 ARG DEEPEP_REPO="https://github.com/amazon-contributing/DeepEP.git"
 ARG DEEPEP_REF="36c055c4e98e1ce5d4b0a7180ac4e852e85ce5a2"
-ARG DEEPEP_CUDA_ARCH_LIST="9.0a;10.0a;10.3a"
+ARG DEEPEP_CUDA_ARCH_LIST
 
 # Headers and git for DeepEP's nvcc build. `reinstall` also installs packages
 # that are absent.
@@ -59,6 +59,12 @@ print(os.path.dirname(s.origin or s.submodule_search_locations[0]))")/nccl"; \
     export LIBRARY_PATH="${NCCL_ROOT}/lib:/usr/local/cuda/lib64/stubs:\
 /usr/local/cuda/targets/x86_64-linux/lib/stubs:${LIBRARY_PATH:-}"; \
     export DISABLE_AGGRESSIVE_PTX_INSTRS=1; \
+    if [ -z "${DEEPEP_CUDA_ARCH_LIST:-}" ]; then \
+        DEEPEP_CUDA_ARCH_LIST="9.0a;10.0a;10.3a"; \
+        if nvcc --list-gpu-code | grep -Fx 'sm_107a' >/dev/null; then \
+            DEEPEP_CUDA_ARCH_LIST="${DEEPEP_CUDA_ARCH_LIST};10.7a"; \
+        fi; \
+    fi; \
     export TORCH_CUDA_ARCH_LIST="${DEEPEP_CUDA_ARCH_LIST}"; \
     uv pip install --system --no-deps -vv --no-build-isolation .; \
     cd /; \

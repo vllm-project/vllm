@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import contextlib
+import os
 import queue
 import threading
 import time
@@ -331,6 +333,8 @@ class ZmqEventPublisher(EventPublisher):
         hwm: ZeroMQ high-water-mark for PUB socket.
         max_queue_size: Maximum number of events to buffer in memory.
         topic: Topic to publish events to.
+        frontend_endpoint: Private address bound in addition to `endpoint`,
+            for the Rust frontend.
 
     """
 
@@ -347,6 +351,7 @@ class ZmqEventPublisher(EventPublisher):
         max_queue_size: int = 100_000,
         topic: str = "",
         config: PublisherConfig | None = None,
+        frontend_endpoint: str | None = None,
     ) -> None:
         # Storage
         super().__init__(data_parallel_rank, config)
@@ -364,6 +369,7 @@ class ZmqEventPublisher(EventPublisher):
             replay_endpoint, self._dp_rank
         )
         assert self._endpoint is not None
+        self._frontend_endpoint = frontend_endpoint
         self._hwm = hwm
         # ZMQ acks reads only every HWM/2 messages, so the sender can see up to
         # HWM/2 stale messages; 2x lets a full replay plus marker always fit.
@@ -371,14 +377,8 @@ class ZmqEventPublisher(EventPublisher):
         self._socket_setup()
         # Keep the caller's config type (KVEventsConfig / ECEventsConfig) but
         # report the DP-offset endpoints consumers actually need to connect to.
-        self._publisher_config = (
-            replace(
-                config,
-                endpoint=self._endpoint,
-                replay_endpoint=self._replay_endpoint,
-            )
-            if config is not None
-            else KVEventsConfig(
+        if config is None:
+            self._publisher_config = KVEventsConfig(
                 enable_kv_cache_events=True,
                 publisher="zmq",
                 endpoint=self._endpoint,
@@ -387,8 +387,21 @@ class ZmqEventPublisher(EventPublisher):
                 hwm=hwm,
                 max_queue_size=max_queue_size,
                 topic=topic,
+                _frontend_endpoint=self._frontend_endpoint,
             )
-        )
+        elif isinstance(config, KVEventsConfig):
+            self._publisher_config = replace(
+                config,
+                endpoint=self._endpoint,
+                replay_endpoint=self._replay_endpoint,
+                _frontend_endpoint=self._frontend_endpoint,
+            )
+        else:
+            self._publisher_config = replace(
+                config,
+                endpoint=self._endpoint,
+                replay_endpoint=self._replay_endpoint,
+            )
 
         # Payload
         self._seq_gen = count()
@@ -444,6 +457,11 @@ class ZmqEventPublisher(EventPublisher):
                 self._replay.close(linger=0)
         finally:
             pass  # Do not terminate context; other sockets may use it
+        # Nobody else removes the socket file of the frontend's address.
+        endpoint = self._frontend_endpoint
+        if endpoint is not None and endpoint.startswith("ipc://"):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(endpoint.removeprefix("ipc://"))
 
     def _socket_setup(self) -> None:
         """Initialize sockets
@@ -467,6 +485,9 @@ class ZmqEventPublisher(EventPublisher):
             # Queue a full replay plus its end marker for slow subscribers.
             self._replay.setsockopt(zmq.SNDHWM, self._replay_hwm)
             self._replay_endpoint = self._bind(self._replay, self._replay_endpoint)
+
+        if self._frontend_endpoint is not None:
+            self._frontend_endpoint = self._bind(self._pub, self._frontend_endpoint)
 
     @staticmethod
     def _is_bind_endpoint(endpoint: str) -> bool:
@@ -624,6 +645,8 @@ class EventPublisherFactory:
 
         if kind == "zmq":
             kwargs = {name: getattr(config, name) for name in cls._TRANSPORT_FIELDS}
+            if isinstance(config, KVEventsConfig):
+                kwargs["frontend_endpoint"] = config._frontend_endpoint
             return constructor(
                 data_parallel_rank=data_parallel_rank, config=config, **kwargs
             )
@@ -634,6 +657,7 @@ class EventPublisherFactory:
         kwargs.pop("publisher")
         if isinstance(config, KVEventsConfig):
             kwargs.pop("enable_kv_cache_events")
+            kwargs.pop("_frontend_endpoint", None)
         elif isinstance(config, ECEventsConfig):
             kwargs.pop("enable_ec_cache_events")
         return constructor(data_parallel_rank=data_parallel_rank, **kwargs)

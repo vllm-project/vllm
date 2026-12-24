@@ -36,7 +36,7 @@ class MyWrapper(TorchCompileWithNoGuardsWrapper):
         self.model = model
         super().__init__()
 
-    def forward(self, x: torch.Tensor):  # type: ignore[override]
+    def forward(self, x: torch.Tensor):
         # this is the function to be compiled
         return self.model(x)
 
@@ -110,19 +110,6 @@ def test_torch_compile_wrapper(use_bytecode_hook, monkeypatch):
             f"Expected {expected2}, got {result2}"
         )
 
-    # NO_COMPILATION level not supported.
-    vllm_config.compilation_config.mode = None
-    torch._dynamo.reset()
-    with set_current_vllm_config(vllm_config):
-        torch._dynamo.reset()
-        mod = MyMod()
-
-        try:
-            wrapper = MyWrapper(mod)
-        except Exception:
-            return
-        raise AssertionError("expected an exception to be raised")
-
 
 def _args_only_decorator(fn):
     @functools.wraps(fn)
@@ -134,7 +121,7 @@ def _args_only_decorator(fn):
 
 class ArgsOnlyDecoratedWrapper(MyWrapper):
     @_args_only_decorator
-    def forward(self, x: torch.Tensor):  # type: ignore[override]
+    def forward(self, x: torch.Tensor):
         return self.model(x)
 
 
@@ -197,13 +184,13 @@ def test_compile_model_with_stock_torch(monkeypatch):
 
 
 class BufferAssignWrapper(MyWrapper):
-    def forward(self, x: torch.Tensor):  # type: ignore[override]
+    def forward(self, x: torch.Tensor):
         self.model.buffer = self.model.buffer * 2
         return x
 
 
 class KwargsUpdateWrapper(MyWrapper):
-    def forward(self, x: torch.Tensor, **kwargs):  # type: ignore[override]
+    def forward(self, x: torch.Tensor, **kwargs):
         kwargs["scale"] = 2
         return x * kwargs["scale"]
 

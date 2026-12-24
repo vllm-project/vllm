@@ -11,12 +11,13 @@ from typing import Any, cast
 
 import pytest
 from tokenizers import AddedToken, Tokenizer, models
-from transformers import TokenizersBackend
+from transformers import GPT2Config, TokenizersBackend
 
 from tests.tokenizers_.test_deepseek_v4 import FakeHfTokenizer
+from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.renderers.chat_utils import BaseMultiModalItemTracker
-from vllm.renderers.deepseek_v4 import DeepseekV4Renderer
+from vllm.renderers.deepseek_v4 import DeepseekV4Renderer, DeepseekV41Renderer
 from vllm.renderers.params import ChatParams
 from vllm.renderers.registry import RENDERER_REGISTRY
 from vllm.tokenizers.deepseek_v41 import (
@@ -227,14 +228,83 @@ def test_mid_system_gets_its_own_marker_and_generation_header():
     )
 
 
-def test_top_level_effort_overrides_template_effort():
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        (
+            {"thinking": False},
+            (
+                "<｜begin▁of▁sentence｜><｜System｜>You are helpful."
+                "<｜Assistant｜></think>"
+            ),
+        ),
+        (
+            {"thinking": True, "reasoning_effort": "low"},
+            (
+                "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 "
+                "(range 1-100, the higher the value, "
+                "the more thorough the reasoning)\n\n"
+                "You are helpful.<｜Assistant｜><think>"
+            ),
+        ),
+        (
+            {"thinking": False, "add_generation_prompt": False},
+            "<｜begin▁of▁sentence｜><｜System｜>You are helpful.",
+        ),
+    ],
+)
+def test_system_only_request_generation_header(kwargs, expected):
+    assert render([{"role": "system", "content": "You are helpful."}], **kwargs) == (
+        expected
+    )
+
+
+def test_leading_system_before_assistant_gets_assistant_header():
+    messages = [
+        {"role": "system", "content": "policy"},
+        {"role": "assistant", "content": "hello"},
+    ]
+    assert render(messages, thinking=False, add_generation_prompt=False) == (
+        "<｜begin▁of▁sentence｜><｜System｜>policy"
+        "<｜Assistant｜></think>hello<｜end▁of▁sentence｜>"
+    )
+    assert render(messages, thinking=False) == (
+        "<｜begin▁of▁sentence｜><｜System｜>policy"
+        "<｜Assistant｜></think>hello<｜end▁of▁sentence｜>"
+        "<｜Assistant｜></think>"
+    )
+    assert render(
+        [*messages, {"role": "user", "content": "question"}],
+        thinking=True,
+    ) == (
+        "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 "
+        "(range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+        "policy<｜Assistant｜></think>hello<｜end▁of▁sentence｜>"
+        "<｜User｜>question<｜Assistant｜><think>"
+    )
+
+
+@pytest.fixture
+def renderer(tmp_path: Path):
+    GPT2Config(architectures=["GPT2LMHeadModel"]).save_pretrained(tmp_path)
+    model_config = ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
+    config = VllmConfig(model_config=model_config)
+    renderer = DeepseekV41Renderer(config, tokenizer=None)
+    try:
+        yield renderer
+    finally:
+        renderer.shutdown()
+
+
+def test_top_level_effort_overrides_template_effort(renderer):
     request = ChatCompletionRequest(
         model="deepseek-ai/DeepSeek-V4.1-Flash",
         messages=[{"role": "user", "content": "question"}],
         reasoning_effort="low",
         chat_template_kwargs={"reasoning_effort": 100},
     )
-    kwargs = request.build_chat_params(None, "auto").get_apply_chat_template_kwargs()
+    params = renderer.resolve_chat_params(request.build_chat_params())
+    kwargs = params.get_apply_chat_template_kwargs()
     assert "Reasoning Effort: 50 " in render(request.messages, **kwargs)
 
 
@@ -507,7 +577,7 @@ def test_continue_final_message_preserves_historical_eos(thinking):
     assert messages == original
 
 
-def test_continue_final_message_through_chat_request():
+def test_continue_final_message_through_chat_request(renderer):
     request = ChatCompletionRequest(
         model="deepseek-ai/DeepSeek-V4.1-Flash",
         messages=[
@@ -516,7 +586,8 @@ def test_continue_final_message_through_chat_request():
         ],
         continue_final_message=True,
     )
-    kwargs = request.build_chat_params(None, "auto").get_apply_chat_template_kwargs()
+    params = renderer.resolve_chat_params(request.build_chat_params())
+    kwargs = params.get_apply_chat_template_kwargs()
     assert render(request.messages, **kwargs).endswith("The answer is ")
 
 
@@ -706,6 +777,11 @@ _FIELDS = {
     ),
     "arguments": lambda v: (_tool_turn(tool_call("f", json.dumps({"x": v}))), None),
     "arguments_key": lambda v: (_tool_turn(tool_call("f", json.dumps({v: 1}))), None),
+    # A non-string value is rendered as JSON, with its strings inside.
+    "arguments_json": lambda v: (
+        _tool_turn(tool_call("f", json.dumps({"x": [v]}))),
+        None,
+    ),
     "double_encoded": lambda v: (
         _tool_turn(tool_call("f", json.dumps(json.dumps({"x": v})))),
         None,
@@ -729,8 +805,17 @@ _FIELDS = {
 @pytest.mark.parametrize("token", [IMAGE_PLACEHOLDER, "</think>", REF])
 def test_reserved_tokens_in_text_are_plain_text(field, token):
     """As in deepseek-recipe, a reserved token in any client text is plain text;
-    only the grounding tokens in assistant content and reasoning stay special."""
-    special = token == REF and field in ("assistant", "reasoning_content")
+    only the grounding tokens in assistant content, reasoning, and (as in V4.1's
+    reference encoding, unlike deepseek-recipe) tool call arguments stay
+    special."""
+    special = token == REF and field in (
+        "assistant",
+        "reasoning_content",
+        "arguments",
+        "arguments_key",
+        "arguments_json",
+        "double_encoded",
+    )
 
     def render(value, tokenize):
         messages, tools = _FIELDS[field](value)

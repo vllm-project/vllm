@@ -87,10 +87,35 @@ def tensorizer_kwargs_arg(value):
 
 
 class MetaTensorMode(TorchDispatchMode):
+    """Build the model skeleton without allocating storage for its weights."""
+
+    _FACTORY_OPS = {
+        torch.ops.aten.empty,
+        torch.ops.aten.zeros,
+        torch.ops.aten.ones,
+        torch.ops.aten.full,
+        torch.ops.aten.rand,
+        torch.ops.aten.randn,
+        torch.ops.aten.empty_like,
+        torch.ops.aten.zeros_like,
+        torch.ops.aten.ones_like,
+        torch.ops.aten.full_like,
+        torch.ops.aten.rand_like,
+        torch.ops.aten.randn_like,
+        torch.ops.aten.empty_strided,
+        torch.ops.aten.new_empty,
+        torch.ops.aten.new_zeros,
+        torch.ops.aten.new_ones,
+        torch.ops.aten.new_full,
+        torch.ops.aten.new_empty_strided,
+    }
+
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
 
-        if func._schema.name == "aten::empty" and "device" not in kwargs:
+        # The loader's torch.device context supplies a device even for empty().
+        # The out= overloads write to existing storage and take no device.
+        if func.overloadpacket in self._FACTORY_OPS and "out" not in kwargs:
             kwargs["device"] = "meta"
 
         return func(*args, **kwargs)
@@ -281,7 +306,7 @@ class TensorizerConfig(MutableMapping):
         return tc_dict
 
     def _construct_tensorizer_args(self) -> "TensorizerArgs":
-        return TensorizerArgs(self)  # type: ignore
+        return TensorizerArgs(self)
 
     def verify_with_parallel_config(
         self,

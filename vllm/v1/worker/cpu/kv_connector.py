@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import TYPE_CHECKING, Any
 
-import torch
-
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer import (
     get_kv_transfer_group,
@@ -16,6 +14,7 @@ from vllm.forward_context import (
     is_forward_context_available,
     set_forward_context,
 )
+from vllm.v1.kv_cache_interface import KVCacheViews
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     KVConnectorOutput,
@@ -47,14 +46,15 @@ class KVConnector:
     def no_forward(self, scheduler_output: "SchedulerOutput") -> ModelRunnerOutput:
         return EMPTY_MODEL_RUNNER_OUTPUT
 
+    def next_poll_time(self) -> float | None:
+        return None
+
     def set_disabled(self, disabled: bool) -> None:
         pass
 
 
 class ActiveKVConnector(KVConnector):
-    def __init__(
-        self, vllm_config: VllmConfig, kv_caches_dict: dict[str, torch.Tensor]
-    ):
+    def __init__(self, vllm_config: VllmConfig, kv_caches_dict: KVCacheViews):
         self.vllm_config = vllm_config
         self.kv_connector = get_kv_transfer_group()
         # Register kv caches with KV Connector if applicable.
@@ -135,6 +135,7 @@ class ActiveKVConnector(KVConnector):
         output.finished_sending = transfer_results.finished_sending or None
         output.finished_recving = transfer_results.finished_recving or None
         output.failed_recving = transfer_results.failed_recving
+        output.failed_sync_recving = transfer_results.failed_sync_recving
         output.invalid_block_ids = self.kv_connector.get_block_ids_with_load_errors()
         output.kv_connector_stats = self.kv_connector.get_kv_connector_stats()
         output.kv_cache_events = self.kv_connector.get_kv_connector_kv_cache_events()
@@ -164,7 +165,7 @@ NO_OP_KV_CONNECTOR = KVConnector()
 
 
 def get_kv_connector(
-    vllm_config: VllmConfig, kv_caches_dict: dict[str, torch.Tensor]
+    vllm_config: VllmConfig, kv_caches_dict: KVCacheViews
 ) -> KVConnector:
     if not has_kv_transfer_group():
         # No-op connector.

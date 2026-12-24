@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import cutlass
 import torch
 from cutlass import (
     BFloat16,
@@ -41,6 +42,16 @@ _CUTE_TO_PTX_DTYPE = {
 EVICT_NORMAL = Int64(0x1000000000000000)
 EVICT_FIRST = Int64(0x12F0000000000000)
 EVICT_LAST = Int64(0x14F0000000000000)
+
+
+@cute.jit
+def warp_scan_inclusive_i32(val: Int32, lane: Int32) -> Int32:
+    for i in cutlass.range_constexpr(cute.arch.WARP_SIZE.bit_length() - 1):
+        offset = 1 << i
+        partial = cute.arch.shuffle_sync_up(val, offset=offset, mask_and_clamp=0)
+        if lane >= offset:
+            val += partial
+    return val
 
 
 @dsl_user_op
