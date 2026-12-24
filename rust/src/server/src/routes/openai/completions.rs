@@ -882,6 +882,7 @@ mod tests {
                 token_ids,
                 logprobs,
                 sampling_mask: None,
+                weight_versions: Default::default(),
             },
             finished: finished.map(Box::new),
         }

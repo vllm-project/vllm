@@ -454,7 +454,7 @@ async fn check_merged_stream_outputs(server_interval: u32, request_interval: Opt
     let labels = |runs: &[(&str, usize)]| {
         let mut labels = WeightVersions::default();
         for &(version, num_tokens) in runs {
-            labels.append(WeightVersions::new(Some(version.into()), num_tokens));
+            labels.append(&WeightVersions::new(Some(version.into()), num_tokens));
         }
         labels
     };
@@ -469,7 +469,7 @@ async fn check_merged_stream_outputs(server_interval: u32, request_interval: Opt
         ]
     );
     let mut all = WeightVersions::default();
-    for labels in weight_versions {
+    for labels in &weight_versions {
         all.append(labels);
     }
     assert_eq!(

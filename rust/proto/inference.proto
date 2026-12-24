@@ -285,6 +285,9 @@ message SequenceOutput {
   optional FinishInfo finish_info = 8;
   // Only present in final output when sampling-mask capture is enabled.
   repeated TokenIds sampling_mask = 10;
+  // On GenerateStream, weight labels for this chunk only, with offsets
+  // relative to its first token. FinishInfo still covers the whole sequence.
+  optional WeightVersionSpans weight_versions = 11;
 }
 
 // Prompt info, returned in the first response

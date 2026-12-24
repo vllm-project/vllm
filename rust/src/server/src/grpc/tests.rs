@@ -893,11 +893,11 @@ async fn weight_versions_cover_the_whole_output_for_unary_and_streaming() {
                     EngineCoreFinishReason::Abort,
                 ] {
                     let request = decode_add_request(&recv_engine_message(dealer).await);
-                    for (label, tokens, reason) in
-                        [("v7", vec![65, 66], None), ("v8", vec![67], Some(finish))]
+                    for (label, token, reason) in
+                        [("v7", 65, None), ("v7", 66, None), ("v8", 67, Some(finish))]
                     {
                         let batch = RequestBatchOutputs {
-                            outputs: vec![request_output(&request.request_id, tokens, reason)],
+                            outputs: vec![request_output(&request.request_id, vec![token], reason)],
                             weight_version: Some(label.into()),
                             ..Default::default()
                         };
@@ -913,6 +913,8 @@ async fn weight_versions_cover_the_whole_output_for_unary_and_streaming() {
     let mut client = InferenceClient::new(channel);
     let request = pb::GenerateRequest {
         prompt: Some(pb::generate_request::Prompt::Text("hello".into())),
+        // Merge the last two tokens, which have different labels, into one chunk.
+        stream_interval: Some(2),
         ..Default::default()
     };
     let unary = client.generate(request.clone()).await.unwrap().into_inner();
@@ -921,17 +923,21 @@ async fn weight_versions_cover_the_whole_output_for_unary_and_streaming() {
     while let Some(response) = stream.message().await.unwrap() {
         streamed.extend(response.outputs);
     }
-    let last = streamed.pop().expect("terminal output");
-    assert!(!streamed.is_empty());
-    assert!(streamed.iter().all(|delta| delta.finish_info.is_none()));
-    for output in [unary.outputs.unwrap(), last] {
-        let versions = output.finish_info.unwrap().weight_versions.expect("weight versions");
-        let spans: Vec<_> = versions
-            .spans
-            .iter()
-            .map(|span| (span.version.as_str(), span.start, span.end))
-            .collect();
-        assert_eq!(spans, [("v7", 0, 2), ("v8", 2, 3)]);
+    let [first, last]: [_; 2] = streamed.try_into().expect("two chunks");
+    let span = |version: &str, start, end| pb::WeightVersionSpan {
+        version: version.into(),
+        start,
+        end,
+    };
+    assert!(first.finish_info.is_none());
+    assert_eq!(first.weight_versions.unwrap().spans, [span("v7", 0, 1)]);
+    assert_eq!(
+        last.weight_versions.unwrap().spans,
+        [span("v7", 0, 1), span("v8", 1, 2)]
+    );
+    for finish in [unary.outputs.unwrap().finish_info, last.finish_info] {
+        let versions = finish.unwrap().weight_versions.expect("weight versions");
+        assert_eq!(versions.spans, [span("v7", 0, 2), span("v8", 2, 3)]);
     }
     engine_task.await.unwrap();
     server_task.abort();

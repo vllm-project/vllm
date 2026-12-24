@@ -292,7 +292,7 @@ impl GenerateOutput {
         self.kv_transfer_params = next.kv_transfer_params;
         self.ec_transfer_params = next.ec_transfer_params;
         self.spec_decode_metrics = next.spec_decode_metrics;
-        self.weight_versions.append(next.weight_versions);
+        self.weight_versions.append(&next.weight_versions);
         self.routed_experts.append(next.routed_experts);
         self.aux_objects = next.aux_objects;
         if next.remaining_prefill_tokens.is_some() {
@@ -540,7 +540,7 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
 
             while let Some(output) = stream.next().await.transpose()? {
                 prompt_cache_usage.merge(output.prompt_cache_usage);
-                weight_versions.append(output.weight_versions);
+                weight_versions.append(&output.weight_versions);
                 routed_experts.append(output.routed_experts);
                 let sampling_mask = output.sampling_mask;
                 if let Some(info) = output.prompt_info {

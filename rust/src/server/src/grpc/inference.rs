@@ -238,6 +238,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             collected.logprobs.as_ref(),
             Some(&finish_info),
             collected.sampling_mask.as_ref(),
+            None,
             &response_opts,
         )?;
         info!(
@@ -352,6 +353,7 @@ async fn generate_stream_responses(
                         token_ids,
                         logprobs,
                         sampling_mask: delta_sampling_mask,
+                        weight_versions,
                         ..
                     },
                 finished,
@@ -365,6 +367,7 @@ async fn generate_stream_responses(
                     logprobs.as_ref(),
                     finished.as_deref(),
                     sampling_mask.as_ref().filter(|_| finished.is_some()),
+                    weight_versions.spans().as_deref(),
                     &response_opts,
                 )
                 .map(|outputs| pb::GenerateResponse {
@@ -454,6 +457,7 @@ mod tests {
             sampled: SampledDelta {
                 timestamp: 0.0,
                 token_ids: vec![token_id],
+                weight_versions: Default::default(),
                 logprobs: None,
                 sampling_mask: Some(SamplingMask {
                     rows: vec![vec![token_id]],
