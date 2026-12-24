@@ -16,7 +16,9 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
-from vllm.config import VllmConfig
+from vllm import envs
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import CommonAttentionMetadata, max_decode_query_len
@@ -374,6 +376,9 @@ def _cap_kv_len(
     return metadata
 
 
+_FUSED = envs.VLLM_QSA_FUSE_RESOLVE
+
+
 def run_hisparse_qsa_attention(
     impl: "Qwen4ExpQSAImpl",
     group: HiSparseMLAIndexGroup,
@@ -403,29 +408,81 @@ def run_hisparse_qsa_attention(
         return
     compress_ratio = layer.indexer.compress_ratio
     if num_decode_tokens:
-        decode = rows[:num_decode_tokens]
         logical_units = group.logical_topk_indices[:num_decode_tokens]
         assert metadata.seq_lens is not None
         decode_rows = metadata.decode_rows
-        relabel_qsa_decode_rows(
-            decode.block_indices,
-            decode.positions,
-            decode.token_to_req,
-            metadata.seq_lens,
-            compress_ratio,
-            logical_units,
-            decode_rows,
+        fused_decode = (
+            _FUSED
+            and num_tokens == num_decode_tokens == metadata.num_reqs
+            and compress_ratio == runtime.rows_per_unit == 4
+            and rows.block_indices.shape[1] == 512
+            and runtime.is_group_leader
+            and not runtime.index_group.followers
+            and not cache.forward.microbatch
+            and not cache.forward.dummy_batch
+            and not cache.draft_layer
+            and not cache.forward.token_offset
+            and not cache.forward.request_offset
+            and rows.query.dtype == torch.bfloat16
+            and impl.kv_cache_dtype in ("auto", "bfloat16", "bf16")
+            and not impl.is_nvfp4
+            and cache.block_table is not None
+            and cache.host_block_table is not None
+            and cache.view is not None
+            and runtime.request_state_indices is not None
+            and runtime.residency_hot.block_size == metadata.block_size // 4
+            and cache.view.block_size == metadata.block_size
+            and rows.positions.dtype == torch.int64
+            and rows.positions.is_contiguous()
+            and metadata.seq_lens.is_contiguous()
+            and metadata.num_decodes == num_tokens
+            and metadata.req_id_per_token.is_contiguous()
+            and rows.block_indices.shape[0] == num_tokens
+            and metadata.seq_lens.numel() >= num_tokens
+            and num_tokens == metadata.num_actual_tokens
+            and num_tokens <= runtime.max_swap_rows
+            and is_forward_context_available()
+            and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
         )
-        group.set_logical_topk_ready(0)
-        assert num_decode_tokens <= runtime.max_swap_rows
-        assert cache.host_block_table is not None
-        hot_units = cache.resolve_residency(
-            metadata.req_id_per_token,
-            cache.host_block_table,
-            logical_units,
-            block_size=metadata.block_size,
-            num_valid_rows=metadata.query_start_loc[-1:],
-        )
+        if fused_decode:
+            decode = rows
+            assert cache.host_block_table is not None
+            hot_units = runtime.resolve_residency(
+                device_handle=cache,
+                req_id_per_token=metadata.req_id_per_token,
+                block_table=cache.host_block_table,
+                logical_topk_indices=rows.block_indices,
+                block_size=metadata.block_size,
+                num_valid_rows=metadata.query_start_loc[-1:],
+                qsa_relabel=(
+                    rows.positions,
+                    metadata.seq_lens,
+                    decode_rows.block_indices,
+                    decode_rows.positions,
+                    decode_rows.seq_lens,
+                ),
+            )
+        else:
+            decode = rows[:num_decode_tokens]
+            relabel_qsa_decode_rows(
+                decode.block_indices,
+                decode.positions,
+                decode.token_to_req,
+                metadata.seq_lens,
+                compress_ratio,
+                logical_units,
+                decode_rows,
+            )
+            group.set_logical_topk_ready(0)
+            assert num_decode_tokens <= runtime.max_swap_rows
+            assert cache.host_block_table is not None
+            hot_units = cache.resolve_residency(
+                metadata.req_id_per_token,
+                cache.host_block_table,
+                logical_units,
+                block_size=metadata.block_size,
+                num_valid_rows=metadata.query_start_loc[-1:],
+            )
         assert isinstance(hot_units, torch.Tensor)
         impl.attend_paged(
             layer,
@@ -438,7 +495,11 @@ def run_hisparse_qsa_attention(
                 decode.output_gate,
             ),
             hisparse_decode_paged_cache(layer)[0],
-            replace(
+            # BF16 split-K only requires the decode length and the explicit
+            # block table. Preserve the normal paged attention entry point.
+            metadata
+            if fused_decode
+            else replace(
                 metadata,
                 block_table=hot_units,
                 seq_lens=decode_rows.seq_lens[:num_decode_tokens],
@@ -448,6 +509,7 @@ def run_hisparse_qsa_attention(
                 nvfp4_primts=metadata.decode_nvfp4_primts,
             ),
             use_prefill_config=False,
+            block_table=hot_units if fused_decode else None,
         )
     if num_decode_tokens == num_tokens:
         return

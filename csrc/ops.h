@@ -839,7 +839,12 @@ void hisparse_resolve_residency(
     std::optional<torch::stable::Tensor> const& swap_counts,
     std::optional<torch::stable::Tensor> const& device_block_table,
     int64_t device_block_size,
-    std::optional<torch::stable::Tensor> const& num_valid_rows);
+    std::optional<torch::stable::Tensor> const& num_valid_rows,
+    std::optional<torch::stable::Tensor> const& qsa_positions,
+    std::optional<torch::stable::Tensor> const& qsa_seq_lens,
+    std::optional<torch::stable::Tensor> const& virtual_blocks,
+    std::optional<torch::stable::Tensor> const& virtual_positions,
+    std::optional<torch::stable::Tensor> const& virtual_seq_lens);
 
 void hisparse_invalidate_written_slots(
     torch::stable::Tensor const& device_global_indices_ptrs,

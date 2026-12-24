@@ -1016,6 +1016,7 @@ class HiSparseRuntime:
         first_request: int = 0,
         attention_indices_out: torch.Tensor | None = None,
         valid_counts_out: torch.Tensor | None = None,
+        qsa_relabel: tuple[torch.Tensor, ...] = (),
     ) -> None:
         """Resolve logical top-k positions and compact rows requiring swaps.
 
@@ -1076,6 +1077,7 @@ class HiSparseRuntime:
             if device_handle is not None and device_handle.view is not None
             else 0,
             num_valid_rows,
+            *qsa_relabel,
         )
 
     def _swap_rows(self, shared_rows: slice) -> None:
@@ -1162,6 +1164,7 @@ class HiSparseRuntime:
         return_valid_counts: bool = False,
         attention_indices_out: torch.Tensor | None = None,
         valid_counts_out: torch.Tensor | None = None,
+        qsa_relabel: tuple[torch.Tensor, ...] = (),
     ) -> HiSparseTopKResult:
         """Resolve once per group and ensure this layer's rows are available."""
         num_tokens = logical_topk_indices.shape[0]
@@ -1173,6 +1176,24 @@ class HiSparseRuntime:
             self.residency_hot.attention_block_stride
             == group.leader.residency_hot.attention_block_stride
         )
+
+        if qsa_relabel:
+            # A single consumer can resolve and gather on its compute stream.
+            # No logical buffer or readiness event is shared with another layer.
+            assert self.is_group_leader and not group.followers
+            assert not return_valid_counts and attention_indices_out is None
+            self._launch_residency_kernel(
+                device_handle=device_handle,
+                req_id_per_token=req_id_per_token,
+                num_valid_rows=num_valid_rows,
+                block_table=block_table,
+                topk_indices=logical_topk_indices,
+                block_size=block_size,
+                shared_rows=shared_rows,
+                qsa_relabel=qsa_relabel,
+            )
+            self._swap_rows(shared_rows)
+            return group.shared_topk.physical_topk_indices[shared_rows]
 
         if self.is_group_leader:
             self._resolve_and_stage_group(
