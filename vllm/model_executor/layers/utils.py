@@ -501,9 +501,11 @@ def _gfx12_prefill_mm_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr,
-    EVEN_K: tl.constexpr,
 ):
-    """C[M, N] = A[M, K] @ B[N, K]^T, bf16/fp16 in, fp32 accumulate (WMMA)."""
+    """C[M, N] = A[M, K] @ B[N, K]^T, bf16/fp16 in, fp32 accumulate (WMMA).
+
+    K must be a multiple of BLOCK_K: masked loads make this kernel many times slower.
+    """
     pid = tl.program_id(0)
     num_pid_m = tl.cdiv(M, BLOCK_M)
     num_pid_n = tl.cdiv(N, BLOCK_N)
@@ -522,14 +524,9 @@ def _gfx12_prefill_mm_kernel(
     a_ptrs = a_ptr + rm[:, None] * stride_am + rk[None, :]
     b_ptrs = b_ptr + rn[None, :] * stride_bn + rk[:, None]
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k in range(0, tl.cdiv(K, BLOCK_K)):
-        if EVEN_K:
-            a = tl.load(a_ptrs)
-            b = tl.load(b_ptrs)
-        else:
-            k_left = K - k * BLOCK_K
-            a = tl.load(a_ptrs, mask=rk[None, :] < k_left, other=0.0)
-            b = tl.load(b_ptrs, mask=rk[:, None] < k_left, other=0.0)
+    for _ in range(0, K // BLOCK_K):
+        a = tl.load(a_ptrs)
+        b = tl.load(b_ptrs)
         acc += tl.dot(a, b)
         a_ptrs += BLOCK_K
         b_ptrs += BLOCK_K
@@ -546,9 +543,9 @@ def _use_gfx12_prefill_mm(
 ) -> bool:
     """Compute-bound medium-batch prefill GEMMs on gfx1201.
 
-    For 256 < n <= 512 tokens with narrow outputs (m <= 8192) or 256 < n <= 384
-    with wide outputs (m <= 32768), the 128x128 WMMA Triton kernel avoids
-    suboptimal hipBLASLt heuristic picks on gfx1201.
+    Limited to the shapes where the 128x128 WMMA Triton kernel beat F.linear in
+    every measured case. F.linear wins for narrower outputs or inputs, and when K
+    is a multiple of 8192.
     """
     from vllm.platforms.rocm import on_gfx1201
 
@@ -562,10 +559,11 @@ def _use_gfx12_prefill_mm(
         and x.shape[1] == weight.shape[1]
         and x.stride(1) == 1
         and weight.stride(1) == 1
-        and 256 < n <= 512
-        and m >= 1024
-        and (m <= 8192 or (n <= 384 and m <= 32768))
-        and weight.shape[1] >= 1024
+        and 256 < n <= 384
+        and 5120 <= m <= 32768
+        and weight.shape[1] >= 3584
+        and weight.shape[1] % 64 == 0
+        and weight.shape[1] % 8192 != 0
         and max(n, m) * max(weight.stride(0), x.stride(0)) < 1 << 31
     )
 
@@ -590,7 +588,6 @@ def _gfx12_prefill_mm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         BLOCK_N=BLOCK_N,
         BLOCK_K=BLOCK_K,
         GROUP_M=8,
-        EVEN_K=(K % BLOCK_K == 0),
         num_warps=4,
         num_stages=1,
         waves_per_eu=2,

@@ -445,10 +445,9 @@ def test_rocm_unquantized_gemm_gfx950_wvsplitkrc_fits_reported_cus(
 @pytest.mark.parametrize(
     ("m", "n", "k"),
     [
-        (300, 1024, 1024),
-        (384, 4096, 4096),
-        (512, 6144, 4096),
-        (320, 1100, 1056),  # non-multiple of BLOCK_N=128 and BLOCK_K=64
+        (257, 5120, 3584),
+        (384, 6144, 4096),
+        (320, 5200, 3648),  # non-multiple of BLOCK_M=128 and BLOCK_N=128
     ],
 )
 def test_gfx12_prefill_mm_parity(dtype: torch.dtype, m: int, n: int, k: int) -> None:
@@ -484,8 +483,8 @@ def test_rocm_unquantized_gemm_dispatches_gfx12_prefill_mm(
     monkeypatch.setattr(utils, "_gfx12_prefill_mm", spy_mm)
 
     torch.manual_seed(0)
-    x = torch.randn((320, 1056), device="cuda", dtype=torch.bfloat16) * 0.25
-    w = torch.randn((1100, 1056), device="cuda", dtype=torch.bfloat16) * 0.05
+    x = torch.randn((320, 3648), device="cuda", dtype=torch.bfloat16) * 0.25
+    w = torch.randn((5200, 3648), device="cuda", dtype=torch.bfloat16) * 0.05
     out = utils.rocm_unquantized_gemm_impl(x, w, None)
     ref = torch.nn.functional.linear(x, w)
 
@@ -497,27 +496,26 @@ def test_use_gfx12_prefill_mm_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(utils.envs, "VLLM_ROCM_USE_SKINNY_GEMM", True)
     monkeypatch.setattr("vllm.platforms.rocm.on_gfx1201", lambda: True)
 
-    x_ok = torch.empty((384, 4096), dtype=torch.bfloat16)
-    w_narrow = torch.empty((4096, 4096), dtype=torch.bfloat16)
-    w_wide = torch.empty((28672, 4096), dtype=torch.bfloat16)
-    bias = torch.empty((4096,), dtype=torch.bfloat16)
+    def takes(m, n, k, *, x_k=None, bias=None) -> bool:
+        x = torch.empty((m, x_k or k), dtype=torch.bfloat16, device="meta")
+        w = torch.empty((n, k), dtype=torch.bfloat16, device="meta")
+        return utils._use_gfx12_prefill_mm(x, w, bias, m, n)
 
-    assert utils._use_gfx12_prefill_mm(x_ok, w_narrow, None, 384, 4096)
-    assert utils._use_gfx12_prefill_mm(x_ok, w_wide, None, 384, 28672)
-    assert not utils._use_gfx12_prefill_mm(x_ok, w_narrow, bias, 384, 4096)
-    assert not utils._use_gfx12_prefill_mm(
-        torch.empty((384, 2048), dtype=torch.bfloat16), w_narrow, None, 384, 4096
-    )
-    assert not utils._use_gfx12_prefill_mm(
-        torch.empty((256, 4096), dtype=torch.bfloat16), w_narrow, None, 256, 4096
-    )
-    assert not utils._use_gfx12_prefill_mm(
-        torch.empty((512, 4096), dtype=torch.bfloat16), w_wide, None, 512, 28672
-    )
+    assert takes(257, 5120, 3584)
+    assert takes(384, 32768, 4096)
+    assert not takes(256, 6144, 4096)
+    assert not takes(385, 6144, 4096)
+    assert not takes(384, 5119, 4096)
+    assert not takes(384, 32769, 4096)
+    assert not takes(384, 6144, 3520)
+    assert not takes(384, 6144, 4100)
+    assert not takes(384, 6144, 8192)
+    assert not takes(384, 6144, 4096, x_k=2048)
+    assert not takes(384, 6144, 4096, bias=torch.empty(6144, device="meta"))
 
     monkeypatch.setattr(utils.envs, "VLLM_ROCM_USE_SKINNY_GEMM", False)
-    assert not utils._use_gfx12_prefill_mm(x_ok, w_narrow, None, 384, 4096)
+    assert not takes(384, 6144, 4096)
 
     monkeypatch.setattr(utils.envs, "VLLM_ROCM_USE_SKINNY_GEMM", True)
     monkeypatch.setattr("vllm.platforms.rocm.on_gfx1201", lambda: False)
-    assert not utils._use_gfx12_prefill_mm(x_ok, w_narrow, None, 384, 4096)
+    assert not takes(384, 6144, 4096)
