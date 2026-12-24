@@ -5,6 +5,8 @@ import contextlib
 import json
 import math
 import multiprocessing
+import os
+import signal
 import sys
 import threading
 import time
@@ -268,6 +270,13 @@ class APIServerProcessManager:
             self.processes,
             listeners,
         )
+
+    def start_draining(self) -> None:
+        """Tell the live API servers that the engines will drain (SIGUSR1)."""
+        for proc in self.processes:
+            if proc.pid is not None and proc.is_alive():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(proc.pid, signal.SIGUSR1)
 
     def shutdown(self, timeout: float | None = None) -> None:
         """Shutdown API server processes with configurable timeout"""
@@ -659,6 +668,9 @@ def run_api_server_worker_proc(
     # Set process title and process-specific log metadata.
     set_process_title("APIServer", str(server_index))
     decorate_logs()
+
+    # Ignore the launcher's drain signal until serve_http handles it.
+    signal.signal(signal.SIGUSR1, signal.SIG_IGN)
 
     uvloop.run(
         run_server_worker(listen_address, sock, args, client_config, **uvicorn_kwargs)
