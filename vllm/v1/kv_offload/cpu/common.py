@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -17,6 +18,8 @@ class CPUOffloadingMetrics:
     CPU_CACHE_READ_USAGE_PERC = "vllm:kv_offload_cpu_cache_read_usage_perc"
     CPU_CACHE_RETAINED_PERC = "vllm:kv_offload_cpu_cache_retained_perc"
     CPU_CACHE_RESIDENT_PERC = "vllm:kv_offload_cpu_cache_resident_perc"
+    HINT_ACTIONS = "vllm:kv_offload_hint_actions"
+    HINT_KEYS = "vllm:kv_offload_hint_keys"
     CPU_CHUNK_IDLE_BEFORE_EVICT = "vllm:kv_offload_cpu_chunk_idle_before_evict_seconds"
     CPU_CHUNK_LIFETIME = "vllm:kv_offload_cpu_chunk_lifetime_seconds"
     CPU_CHUNK_EVICTIONS = "vllm:kv_offload_cpu_chunk_evictions"
@@ -36,6 +39,9 @@ class CPULoadStoreSpec(BlockIDsLoadStoreSpec):
     @property
     def chunk_ids(self) -> np.ndarray:
         return self.block_ids
+
+    def select_chunks(self, indices: Sequence[int]) -> "CPULoadStoreSpec":
+        return CPULoadStoreSpec(self.chunk_ids[list(indices)].tolist())
 
 
 @dataclass(frozen=True, slots=True)

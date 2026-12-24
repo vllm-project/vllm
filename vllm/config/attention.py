@@ -32,6 +32,14 @@ class HiSparseConfig:
     stay on the GPU until their page is written back. Prefill rows are always
     mirrored during the forward."""
 
+    auto_total_host_mem_gib: float | None = Field(default=None, gt=0)
+    """Enable HiSparse with this host memory budget. vLLM adds
+    `HiSparseConnector` and, when prefix caching is enabled, an
+    `OffloadingConnector` for the indexer cache, and splits the budget so both
+    hold the same tokens: a prefix hit needs both. Any connector in
+    `--kv-transfer-config` (e.g. NIXL for P/D) is kept as written and composed
+    with them through `MultiConnector`."""
+
 
 @config
 class AttentionConfig:
@@ -160,12 +168,12 @@ class AttentionConfig:
     the DCP group equal to the TP group), each rank attends a gathered copy of
     its tokens' context instead of the DCP-local cache. A mixed step's decode
     tokens stay sharded by head in the default mode (on the DCP path under
-    DCP). On ROCm, models that opt in (currently HY4) shard on
-    `ROCM_AITER_MLA_SPARSE` with an `fp8_ds_mla` KV cache or
-    `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1`, and only with fewer than 16
-    local heads (e.g. HY4 at TP8). DeepSeek-V4.1 on ROCm shards only its
-    indexer prefill this way and all-gathers the top-k back, with its
-    attention sharded by head."""
+    DCP). On ROCm, models that opt in (HY4, DeepSeek-V3.2 and GLM-5, Kimi-K3
+    DSA, Mistral Large 4) shard on `ROCM_AITER_MLA_SPARSE` with an
+    `fp8_ds_mla` KV cache or `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1` (both
+    gfx950 only), and only with fewer than 16 local heads (e.g. HY4 at TP8).
+    DeepSeek-V4.1 on ROCm shards only its indexer prefill this way and
+    all-gathers the top-k back, with its attention sharded by head."""
 
     sparse_mla_shard_q_mode: Literal["default", "fuse_sp"] = "default"
     """ShardQ projection and communication mode. "default" uses head-sharded
@@ -186,6 +194,13 @@ class AttentionConfig:
     `max_decode_query_len` tokens) for `sparse_mla_shard_q` to apply. Below
     it the all-to-all exchanges can cost more than they save."""
 
+    sparse_mla_shard_q_min_avg_context: int | None = Field(default=None, ge=1)
+    """Threshold the mean context length of a step's tokens after its decodes
+    (sequence length, weighted by query tokens) must exceed for
+    `sparse_mla_shard_q` to apply. Batches of short prefills save too little
+    attention work to amortize the all-to-all exchanges. None skips the check.
+    Defaults to 4096 on ROCm and None elsewhere."""
+
     minimax_m3_indexer_cp: bool = False
     """MiniMax M3 on ROCm with tensor_parallel_size > 1: score the sparse
     indexer context-parallel at decode. Each rank reads 1/TP of the index
@@ -198,9 +213,10 @@ class AttentionConfig:
 
     hisparse_config: HiSparseConfig | None = None
     """HiSparse host-resident KV configuration. Setting this enables experimental
-    Model Runner V2-only HiSparse DSA and QSA decode hot-buffering. It is inferred
-    with defaults when HiSparseConnector is configured (directly or via
-    MultiConnector); set it explicitly only to tune its fields."""
+    Model Runner V2-only HiSparse DSA and QSA decode hot-buffering. Set its
+    `auto_total_host_mem_gib` to have vLLM configure HiSparse's KV connectors. It is
+    inferred with defaults when HiSparseConnector is configured (directly or via
+    MultiConnector)."""
 
     use_non_causal: bool = False
     """Whether to use non-causal (bidirectional) attention."""

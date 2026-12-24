@@ -6,7 +6,7 @@ Implements fused int4/int8-weight dequantization + fp16 GEMM in a single kernel,
 using GPTQ sequential packing (8 int4 values per int32, shifts [0,4,...,28], or
 4 int8 values per int32, shifts [0,8,16,24]).
 Plugs into the MPLinearKernel selection system and is preferred over
-MarlinLinearKernel/ExllamaLinearKernel on ROCm.
+ConchLinearKernel on ROCm.
 
 Weight layout expected by this kernel (post-process_weights_after_loading):
   qweight: [K, N//8]  int32  — rows=K (input), cols=N//8 (N is packed)
@@ -31,7 +31,6 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
 
-TRITON_W4A16_SUPPORTED_GROUP_SIZES = [-1, 16, 32, 64, 128, 256]
 TRITON_W4A16_SUPPORTED_QUANT_TYPES = [
     scalar_types.uint4b8,  # symmetric GPTQ (bias=8)
     scalar_types.uint4,  # asymmetric with explicit zeros
@@ -411,13 +410,16 @@ def triton_w4a16_gemm(
 
 
 class TritonW4A16LinearKernel(MPLinearKernel):
-    """Triton-based W4A16 GEMM kernel for ROCm (MI300 and newer).
+    """Triton-based W4A16 GEMM kernel for ROCm (MI300 and newer) and XPU.
 
     Supports GPTQ-format int4 weights (uint4b8 symmetric, uint4 asymmetric)
-    and, on ROCm, symmetric int8 weights (uint8b128) with grouped quantization.
+    and, on ROCm and XPU, symmetric int8 weights (uint8b128) with grouped
+    quantization.
     Weight tensors are transposed from the compressed-tensors checkpoint layout
     to the kernel's [K, N//pack] layout.
     """
+
+    backend = "triton"
 
     SUPPORTED_QUANT_TYPES = TRITON_W4A16_SUPPORTED_QUANT_TYPES
 
@@ -428,8 +430,8 @@ class TritonW4A16LinearKernel(MPLinearKernel):
 
     @classmethod
     def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
-        if not (current_platform.is_rocm() or current_platform.is_cuda()):
-            return False, "TritonW4A16LinearKernel requires CUDA or ROCm"
+        if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+            return False, "TritonW4A16LinearKernel requires CUDA, ROCm or XPU"
 
         if c.weight_type not in cls.SUPPORTED_QUANT_TYPES:
             return (
@@ -440,10 +442,10 @@ class TritonW4A16LinearKernel(MPLinearKernel):
                 ),
             )
 
-        if not current_platform.is_rocm() and (
+        if current_platform.is_cuda() and (
             c.weight_type.size_bits == 8 or c.group_size == 16
         ):
-            return False, "8-bit weights and group size 16 are ROCm-only"
+            return False, "8-bit weights and group size 16 are ROCm/XPU-only"
 
         if c.act_type not in (torch.float16, torch.bfloat16):
             return False, "Only float16/bfloat16 activations are supported"
@@ -460,20 +462,18 @@ class TritonW4A16LinearKernel(MPLinearKernel):
             )
 
         gs = c.group_size
-        if (
-            gs not in TRITON_W4A16_SUPPORTED_GROUP_SIZES
-            and gs != c.full_weight_shape[0]
-        ):
+        if gs not in (-1, c.full_weight_shape[0]) and (gs < 16 or gs & (gs - 1)):
             return (
                 False,
                 (
-                    f"Group size {gs} not supported; "
-                    f"supported: {TRITON_W4A16_SUPPORTED_GROUP_SIZES} "
-                    f"or full K ({c.full_weight_shape[0]})"
+                    f"Group size {gs} not supported; must be a power of two "
+                    f">= 16, -1 or full K ({c.full_weight_shape[0]})"
                 ),
             )
 
         K = c.partition_weight_shape[0]
+        if K % pack != 0:
+            return False, f"Input features ({K}) must be divisible by {pack}"
         eff_gs = gs if gs != -1 else K
         if K % eff_gs != 0:
             return (False, f"Input features {K} not divisible by group size {eff_gs}")

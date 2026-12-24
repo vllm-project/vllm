@@ -520,6 +520,31 @@ def batched_fused_marlin_moe(
 
 
 class MarlinExpertsBase(mk.FusedMoEExpertsModular):
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
+            prepare_moe_mxfp4_layer_for_marlin,
+        )
+
+        return prepare_moe_mxfp4_layer_for_marlin(
+            layer,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+        )
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -545,6 +570,10 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
         # Round the inputs of both GEMMs to MXFP8 values when the experts were
         # trained against MXFP8 activations.
         self.emulate_mxfp8_activations = moe_config.qat_activation_key == kMxfp8Dynamic
+
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
 
     @staticmethod
     def _supports_current_device() -> bool:
@@ -829,8 +858,6 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 topk_ids=topk_ids,
                 topk_weights=topk_weights,
                 expert_map=expert_map,
-                w1=w1,
-                w2=w2,
                 num_tokens=M,
                 top_k_num=top_k_num,
             )
@@ -868,8 +895,6 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 num_tokens_post_padded_lora=lora_state["npad"],
                 token_lora_mapping=lora_state["tlm"],
                 num_tokens=M,
-                w1=w1,
-                w2=w2,
                 top_k_num=top_k_num,
             )
             self.moe_sum(moe_out, out, topk_ids, expert_map)

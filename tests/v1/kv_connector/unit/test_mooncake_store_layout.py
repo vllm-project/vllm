@@ -5,27 +5,22 @@
 import ctypes
 import os
 import random
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 
 import pytest
 import torch
 
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
-    ChunkedTokenDatabase,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
     AttentionStoreLayout,
     HeadMajorStoreLayout,
     KeyMetadata,
     LayerRangeObjects,
-    LayerRangeStoreLayout,
     MambaStoreLayout,
     RankLocalStoreLayout,
     TokenMajorStoreLayout,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
-from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -243,139 +238,6 @@ def test_gdn_store_shard_segments_preserve_projection_boundaries(
     assert [addr - cache.data_ptr() for addr in shard1_addrs] == shard1_offsets
 
 
-def _rank_local_layout(num_regions: int, num_block_lens: int) -> RankLocalStoreLayout:
-    metadata = KeyMetadata("test-model", 1, 0, 0, (0, 1))
-    layout = RankLocalStoreLayout(metadata, BLOCK_SIZE, BLOCK_SIZE)
-    layout.set_kv_caches_base_addr(
-        [0x7F00_0000_0000 + i * (1 << 30) for i in range(num_regions)]
-    )
-    layout.set_block_len([30_208 + 512 * i for i in range(num_block_lens)])
-    return layout
-
-
-def _rank_local_reference(
-    layout: RankLocalStoreLayout, start: int, end: int, block_ids: list[int]
-) -> tuple[list[int], list[int], int]:
-    block_id = block_ids[start // layout.block_size]
-    length = len(layout.block_stride)
-    addrs = [
-        base_addr + block_id * layout.block_stride[index % length]
-        for index, base_addr in enumerate(layout.kv_caches_base_addr)
-    ]
-    sizes = [
-        layout.block_len[index % length] * cdiv(end - start, layout.block_size)
-        for index in range(len(layout.kv_caches_base_addr))
-    ]
-    return addrs, sizes, block_id
-
-
-@pytest.mark.parametrize("num_regions,num_block_lens", [(96, 96), (96, 2), (1, 1)])
-def test_rank_local_descriptors_match_reference(num_regions: int, num_block_lens: int):
-    layout = _rank_local_layout(num_regions, num_block_lens)
-    rng = random.Random(0)
-    block_ids = [rng.randrange(0, 1 << 20) for _ in range(300)]
-    chunks = []
-    block = 0
-    while block < len(block_ids) - 4:
-        span = rng.choice([1, 1, 1, 2, 4])
-        chunks.append((block * BLOCK_SIZE, (block + span) * BLOCK_SIZE))
-        block += span + rng.choice([0, 1])
-
-    addrs, sizes, selected_blocks = layout.prepare_values(
-        chunks, block_ids, [0] * len(chunks)
-    )
-
-    for chunk, chunk_addrs, chunk_sizes, block_id in zip(
-        chunks, addrs, sizes, selected_blocks, strict=True
-    ):
-        assert (chunk_addrs, chunk_sizes, block_id) == _rank_local_reference(
-            layout, *chunk, block_ids
-        )
-        assert all(type(addr) is int for addr in chunk_addrs)
-        assert type(block_id) is int
-
-
-def test_rank_local_descriptors_handle_empty_and_invalid_chunks():
-    layout = _rank_local_layout(4, 4)
-    assert layout.prepare_values([], [1, 2, 3], []) == ([], [], [])
-    with pytest.raises(AssertionError):
-        layout.prepare_values([(0, BLOCK_SIZE + 1)], [0, 1], [0])
-
-
-def test_rank_local_registers_padded_kernel_blocks_as_one_region():
-    # Merged DSA cache (Kimi K3.1): 64-token kernel blocks of 64 x 788 B, each
-    # padded to 50512 B, 17 per manager block, grouped to manager blocks.
-    num_blocks, ratio, unit, padded = 4, 17, 64 * 788, 50_512
-    raw = torch.zeros(num_blocks * ratio * padded, dtype=torch.uint8)
-    cache = raw.as_strided((num_blocks * ratio, 1, 64, 788), (padded, unit, 788, 1))
-    layout = RankLocalStoreLayout(
-        KeyMetadata("test-model", 0, 0, 0, (0, 1)), 1088, 1088
-    )
-
-    layout.register_kv_caches([cache], num_blocks)
-
-    # One region of whole manager blocks, so a block's put never spills into
-    # the next block.
-    assert layout.kv_caches_base_addr == [raw.data_ptr()]
-    assert layout.block_stride == [ratio * padded]
-    # Stored up to the last kernel block's data, skipping its tail padding.
-    assert layout.block_len == [(ratio - 1) * padded + unit]
-    addrs, sizes, _ = layout.prepare_values([(0, 1088)], [num_blocks - 1], [0])
-    assert addrs[0][0] + sizes[0][0] == raw.data_ptr() + raw.numel() - (padded - unit)
-
-
-def test_rank_local_splits_interleaved_blocks_per_head():
-    # K and V of all blocks in separate planes: a block is not stride-compact.
-    num_blocks = 4
-    kv = torch.zeros(2, num_blocks, BLOCK_SIZE, 64, dtype=torch.uint8)
-    layout = RankLocalStoreLayout(
-        KeyMetadata("test-model", 0, 0, 0, (0, 1)), BLOCK_SIZE, BLOCK_SIZE
-    )
-
-    layout.register_kv_caches([kv.permute(1, 0, 2, 3)], num_blocks)
-
-    assert layout.kv_caches_base_addr == [kv[0].data_ptr(), kv[1].data_ptr()]
-    assert layout.block_len == [BLOCK_SIZE * 64] * 2
-
-
-def test_rank_local_layout_skips_block_padding():
-    """A state padded up to a larger page, like a Mamba state padded to the
-    attention page size, is stored without the padding."""
-    num_layers, num_blocks, page, state = 2, 3, 64, 40
-    # Layer-outermost buffer; each layer views its state at the start of
-    # every page.
-    raw = torch.zeros(num_layers * num_blocks * page, dtype=torch.int8)
-    views = [
-        torch.as_strided(
-            raw,
-            (num_blocks, 1, 1, state),
-            (page, state, state, 1),
-            layer * num_blocks * page,
-        )
-        for layer in range(num_layers)
-    ]
-    layout = RankLocalStoreLayout(
-        KeyMetadata("test-model", 0, 0, 0, (0, 1)), BLOCK_SIZE, BLOCK_SIZE
-    )
-    layout.register_kv_caches(views, num_blocks)
-
-    assert layout.kv_caches_base_addr == [view.data_ptr() for view in views]
-    assert layout.block_stride == [page] * num_layers
-    assert layout.block_len == [state] * num_layers
-    addrs, sizes, _ = layout.prepare_values(
-        [(0, BLOCK_SIZE), (BLOCK_SIZE, 3 * BLOCK_SIZE)], [2, 0, 1], [0, 0]
-    )
-    assert addrs == [
-        [view.data_ptr() + 2 * page for view in views],
-        [view.data_ptr() for view in views],
-    ]
-    # A two-block chunk copies the padding between its blocks.
-    assert sizes == [[state] * num_layers, [page + state] * num_layers]
-    addrs, sizes, _ = layout.prepare_values([(0, BLOCK_SIZE)], [1], [0])
-    assert addrs == [[view.data_ptr() + page for view in views]]
-    assert sizes == [[state] * num_layers]
-
-
 def _layer_names(layers: Iterable[int]) -> list[str]:
     return [f"model.layers.{layer}.self_attn.attn" for layer in layers]
 
@@ -394,6 +256,117 @@ def _range_objects(
             for position, (name, range_index) in enumerate(layer_range_of.items())
         },
     )
+
+
+def _rank_local_layout(
+    caches: Sequence[torch.Tensor],
+    num_blocks: int,
+    *,
+    metadata: KeyMetadata | None = None,
+    block_size: int = BLOCK_SIZE,
+    hash_block_size: int | None = None,
+    layer_ranges: tuple[tuple[int, int], ...] | None = None,
+) -> RankLocalStoreLayout:
+    """A rank-local layout with `caches[i]` registered as layer `i`: one object
+    per range of `layer_ranges`, by default one object keyed by `metadata`."""
+    metadata = metadata or KeyMetadata("test-model", 0, 0, 0, (0, len(caches)))
+    ranges = layer_ranges or (metadata.layer_range,)
+    names = _layer_names(range(len(caches)))
+    range_of = {
+        name: next(r for r, (start, end) in enumerate(ranges) if start <= layer < end)
+        for layer, name in enumerate(names)
+    }
+    layout = RankLocalStoreLayout(
+        block_size,
+        hash_block_size or block_size,
+        _range_objects(metadata, ranges, range_of),
+    )
+    layout.register_kv_caches(caches, num_blocks, layer_names=names)
+    return layout
+
+
+def test_rank_local_descriptors_match_reference():
+    num_blocks, layer_ranges = 64, ((0, 2), (2, 3), (3, 6))
+    caches = [
+        torch.zeros(num_blocks, 1, BLOCK_SIZE, 8 + layer, dtype=torch.uint8)
+        for layer in range(6)
+    ]
+    layout = _rank_local_layout(caches, num_blocks, layer_ranges=layer_ranges)
+    rng = random.Random(0)
+    block_ids = [rng.randrange(num_blocks) for _ in range(300)]
+    chunks = [(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE) for i in range(len(block_ids))]
+    shard_ids = [rng.randrange(len(layer_ranges)) for _ in chunks]
+
+    addrs, sizes, selected_blocks = layout.prepare_values(chunks, block_ids, shard_ids)
+
+    for row, (shard_id, block_id) in enumerate(zip(shard_ids, block_ids)):
+        layers = caches[slice(*layer_ranges[shard_id])]
+        assert addrs[row] == [cache[block_id].data_ptr() for cache in layers]
+        assert sizes[row] == [cache[block_id].nbytes for cache in layers]
+        assert all(type(addr) is int for addr in addrs[row])
+    assert selected_blocks == block_ids
+
+
+def test_rank_local_descriptors_handle_empty_and_invalid_chunks():
+    cache = torch.zeros(4, 1, BLOCK_SIZE, 8, dtype=torch.uint8)
+    layout = _rank_local_layout([cache], 4)
+    assert layout.prepare_values([], [1, 2, 3], []) == ([], [], [])
+    with pytest.raises(AssertionError):
+        layout.prepare_values([(0, BLOCK_SIZE + 1)], [0, 1], [0])
+
+
+def test_rank_local_registers_padded_kernel_blocks_as_one_segment():
+    # Merged DSA cache (Kimi K3.1): 64-token kernel blocks of 64 x 788 B, each
+    # padded to 50512 B, 17 per manager block, grouped to manager blocks.
+    num_blocks, ratio, unit, padded = 4, 17, 64 * 788, 50_512
+    raw = torch.zeros(num_blocks * ratio * padded, dtype=torch.uint8)
+    cache = raw.as_strided((num_blocks * ratio, 1, 64, 788), (padded, unit, 788, 1))
+    layout = _rank_local_layout([cache], num_blocks, block_size=1088)
+
+    # One segment of whole manager blocks, stored up to the last kernel
+    # block's data, so a block's put never spills into the next block.
+    addrs, sizes, _ = layout.prepare_values([(0, 1088)], [num_blocks - 1], [0])
+    assert addrs == [[raw.data_ptr() + (num_blocks - 1) * ratio * padded]]
+    assert sizes == [[(ratio - 1) * padded + unit]]
+
+
+def test_rank_local_splits_interleaved_blocks_per_head():
+    # K and V of all blocks in separate planes: a block is not stride-compact.
+    num_blocks = 4
+    kv = torch.zeros(2, num_blocks, BLOCK_SIZE, 64, dtype=torch.uint8)
+    layout = _rank_local_layout([kv.permute(1, 0, 2, 3)], num_blocks)
+
+    addrs, sizes, _ = layout.prepare_values([(0, BLOCK_SIZE)], [1], [0])
+    assert addrs == [[kv[0, 1].data_ptr(), kv[1, 1].data_ptr()]]
+    assert sizes == [[BLOCK_SIZE * 64] * 2]
+
+
+def test_rank_local_layout_skips_block_padding():
+    """A state padded up to a larger page, like a Mamba state padded to the
+    attention page size, is stored without the padding."""
+    num_layers, num_blocks, page, state = 2, 3, 64, 40
+    # Layer-outermost buffer; each layer views its state at the start of
+    # every page.
+    raw = torch.zeros(num_layers * num_blocks * page, dtype=torch.int8)
+    views = [
+        torch.as_strided(
+            raw,
+            (num_blocks, 1, 1, state),
+            (page, state, state, 1),
+            layer * num_blocks * page,
+        )
+        for layer in range(num_layers)
+    ]
+    layout = _rank_local_layout(views, num_blocks)
+
+    addrs, sizes, _ = layout.prepare_values(
+        [(0, BLOCK_SIZE), (BLOCK_SIZE, 2 * BLOCK_SIZE)], [2, 0], [0, 0]
+    )
+    assert addrs == [
+        [view.data_ptr() + 2 * page for view in views],
+        [view.data_ptr() for view in views],
+    ]
+    assert sizes == [[state] * num_layers] * 2
 
 
 @pytest.mark.parametrize(
@@ -437,15 +410,9 @@ def test_rank_local_layer_ranges_split_a_block_outermost_buffer(
         views.append((outer, inner))
 
     def objects(caches: list[torch.Tensor]) -> list[list[bytes]]:
-        metadata = KeyMetadata("test-model", 0, 0, 0, (0, 1))
-        names = _layer_names(range(num_layers))
-        layout = LayerRangeStoreLayout(
-            metadata,
-            16,
-            16,
-            _range_objects(metadata, ((0, 2), (2, 4)), dict(zip(names, [0, 0, 1, 1]))),
+        layout = _rank_local_layout(
+            caches, num_blocks, block_size=16, layer_ranges=((0, 2), (2, 4))
         )
-        layout.register_kv_caches(caches, num_blocks, layer_names=names)
         addrs, sizes, _ = layout.prepare_values([(0, 16), (0, 16)], [1], [0, 1])
         return [
             [ctypes.string_at(a, s) for a, s in zip(row_addrs, row_sizes)]
@@ -457,23 +424,6 @@ def test_rank_local_layer_ranges_split_a_block_outermost_buffer(
 
     assert [len(segs) for segs in split] == [segments, segments]
     assert [b"".join(segs) for segs in split] == [b"".join(s) for s in expected]
-
-
-def test_rank_local_database_api_rejects_tp_shared_layout():
-    metadata = KeyMetadata("test-model", 0, 0, 0, (0, 1))
-    layout = HeadMajorStoreLayout(
-        metadata,
-        block_size=16,
-        hash_block_size=16,
-        local_tp_size=2,
-        store_tp_size=4,
-        tp_rank=0,
-        layer_specs=_attention_specs(1, 16, 4),
-    )
-    database = ChunkedTokenDatabase(metadata, 16, store_layout=layout)
-
-    with pytest.raises(RuntimeError, match="rank-local"):
-        database.set_block_len([256])
 
 
 _SHARED_LAYOUTS = [
@@ -835,7 +785,7 @@ def test_chunk_descriptors_preserve_order_across_kernel_blocks(layout_cls, chunk
 
 
 def test_tp_shared_layout_handles_kernel_blocked_compressed_states():
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, group_kernel_blocks
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
     spec = MLAAttentionSpec(
         block_size=16,
@@ -846,7 +796,6 @@ def test_tp_shared_layout_handles_kernel_blocked_compressed_states():
         model_version="deepseek_v4",
     )
     cache = torch.arange(2 * 4 * 8, dtype=torch.uint8).view(8, 1, 1, 8)
-    cache = group_kernel_blocks(cache, num_blocks=2)
     metadata = KeyMetadata("test-model", 0, 0, 0, (0, 1))
     layout = HeadMajorStoreLayout(
         metadata,

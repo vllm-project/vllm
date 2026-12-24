@@ -196,7 +196,9 @@ def megakernel_host(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """A vLLM config without DBO/EPLB/weight transfer, on a supported device."""
     config = SimpleNamespace(
         weight_transfer_config=None,
-        parallel_config=SimpleNamespace(enable_dbo=False, enable_eplb=False),
+        parallel_config=SimpleNamespace(
+            enable_dbo=False, enable_eplb=False, enable_elastic_ep=False
+        ),
     )
     monkeypatch.setattr(fi_ep, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(
@@ -277,16 +279,22 @@ def test_sm107_admits_cutedsl_and_refuses_deep_gemm(monkeypatch, megakernel_host
     assert _is_supported(deep_gemm, kMxfp4Static, None) == (True, "")
 
 
-def test_sm107_refuses_eplb(monkeypatch, megakernel_host):
-    megakernel_host.parallel_config.enable_eplb = True
+def test_sm107_eplb_requires_fixed_ep(monkeypatch, megakernel_host):
+    parallel_config = megakernel_host.parallel_config
+    parallel_config.enable_eplb = True
     moe = _megakernel_moe(FLASHINFER_MOE_EP_CUTEDSL)
 
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 7))
-    _, reason = _is_supported(moe, kNvfp4Static, kNvfp4Dynamic)
-    assert reason.endswith("EPLB on SM107")
-    _, reason = _is_supported(moe, kMxfp4Static, None)
-    assert reason.endswith("EPLB on SM107")
+    assert _is_supported(moe, kNvfp4Static, kNvfp4Dynamic) == (True, "")
+    assert _is_supported(moe, kMxfp4Static, None) == (True, "")
 
+    parallel_config.enable_elastic_ep = True
+    supported, reason = _is_supported(moe, kNvfp4Static, kNvfp4Dynamic)
+    assert not supported and reason.endswith("Elastic EP on SM107")
+    supported, reason = _is_supported(moe, kMxfp4Static, None)
+    assert not supported and reason.endswith("Elastic EP on SM107")
+
+    parallel_config.enable_elastic_ep = False
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 0))
     assert _is_supported(moe, kNvfp4Static, kNvfp4Dynamic) == (True, "")
 
@@ -552,9 +560,16 @@ def test_mxfp4_kernel_format_passes_megakernel_weights_through_on_sm107(monkeypa
     w13_scale[0, 0, 0] = 128
     tensors = (w13, w2, w13_scale, w2_scale)
 
+    layer = torch.nn.Module()
+    layer.moe_config = make_dummy_moe_config()
+    layer.moe_config.moe_backend = FLASHINFER_MOE_EP_CUTEDSL
+
     def convert():
         return convert_weight_to_mxfp4_moe_kernel_format(
-            Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, torch.nn.Module(), *tensors
+            Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+            FlashInferMoeEpExperts,
+            layer,
+            *tensors,
         )
 
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 7))

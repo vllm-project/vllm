@@ -21,8 +21,10 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
 )
 from vllm.model_executor.layers.indexer_topk import get_indexer_topk
 from vllm.model_executor.layers.sparse_attn_indexer import (
+    _gather_workspace_shapes,
     _merge_dcp_topk_global,
     as_fp32_logits,
+    kv_cache_as_quant_view,
 )
 from vllm.models.glm5next.common.sparse_indexer import (
     RADIX_TOPK_WORKSPACE_SIZE,
@@ -31,8 +33,6 @@ from vllm.models.glm5next.common.sparse_indexer import (
     _fill_causal_indices,
     _fill_short_decode_causal_indices,
     _gather_decode_tokens_by_request,
-    _gather_workspace_shapes,
-    kv_cache_as_quant_view,
 )
 from vllm.models.glm5next.nvidia.ops import kpool_compress as kpool_ops
 from vllm.platforms import current_platform
