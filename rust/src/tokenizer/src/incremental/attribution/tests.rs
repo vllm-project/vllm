@@ -272,6 +272,36 @@ fn decoded_text_drain_prefix_shared_anchor_group_moves_together() {
     assert_eq!(dt, decoded("", &[], &[]));
 }
 
+/// The tokens of one character stay together, with the skipped token between
+/// them. The other skipped tokens are on their own, also right after the
+/// character or at the start.
+#[test]
+fn decoded_text_token_pieces_split_all_other_tokens() {
+    let text = decoded(
+        "~你b",
+        &[1, 2, 3, 4, 5, 6],
+        &[
+            zero_width(1),
+            visible(1),
+            zero_width(1),
+            visible(1),
+            zero_width(4),
+            visible(4),
+        ],
+    );
+
+    assert_eq!(
+        text.token_pieces().collect::<Vec<_>>(),
+        [
+            decoded("~", &[], &[]),
+            decoded("", &[1], &[zero_width(0)]),
+            decoded("你", &[2, 3, 4], &[visible(0), zero_width(0), visible(0)]),
+            decoded("", &[5], &[zero_width(0)]),
+            decoded("b", &[6], &[visible(0)]),
+        ]
+    );
+}
+
 #[test]
 fn decoded_text_drain_prefix_zero_drains_leading_zero_width() {
     let mut dt = decoded("ab", &[1, 2], &[zero_width(0), visible(0)]);

@@ -866,7 +866,9 @@ pub struct ChatRequest {
     pub chat_options: ChatOptions,
     /// Resolved request-level and message-scoped tool behavior.
     pub tool_context: ResolvedToolContext,
-    /// Text decode options for incremental detokenization.
+    /// Text decode options for incremental detokenization. With a parser that
+    /// separates reasoning or tool calls from the content, the stop strings
+    /// match only the content.
     pub decode_options: TextDecodeOptions,
     /// Whether to emit intermediate northbound content deltas before the
     /// terminal result.

@@ -393,6 +393,10 @@ impl ChatRequestProcessor {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
+        if output_processors[0].matches_stop_strings() {
+            request.decode_options.stop_strings = None;
+            request.intermediate = true;
+        }
         let prompt_text_tokenizer = request.return_prompt_text.then(|| text_processor.tokenizer());
         let (mut text_request, prompt_text) =
             self.prepare_text_request(request, mm_cache, prompt_text_tokenizer).await?;

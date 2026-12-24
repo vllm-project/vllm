@@ -14,7 +14,7 @@ use xgrammar_structural_tag::ToolChoice;
 use xgrammar_structural_tag::format::Format;
 
 pub use self::parsers::ResolvedParsers;
-use self::unified::unified_event_stream;
+use self::unified::{ContentStop, unified_event_stream};
 use super::structural_tag::answer_format;
 use super::structured::structured_chat_event_stream;
 use crate::error::Result;
@@ -36,6 +36,9 @@ pub struct DefaultChatOutputProcessor {
     attach_logprobs: bool,
     /// Whether visible text keeps its phase, in blocks of its own.
     label_commentary: bool,
+    /// The request's stop strings, when a parser tells the content they match
+    /// apart from the rest of the output.
+    content_stop: Option<ContentStop>,
     /// Request facts the initialized parser needs to build its output grammar.
     /// Absent for the plain-text-only processor, which never builds one.
     grammar_inputs: Option<GrammarInputs>,
@@ -83,6 +86,10 @@ impl DefaultChatOutputProcessor {
             max_tool_calls: request.max_tool_calls(),
             attach_logprobs: request.attach_logprobs_to_blocks,
             label_commentary: request.label_commentary,
+            content_stop: parsers
+                .separates_content(request)
+                .then(|| ContentStop::new(&request.decode_options))
+                .flatten(),
             grammar_inputs: Some(GrammarInputs {
                 tools: request.callable_tools().to_vec(),
                 tool_choice: request.tool_choice().into(),
@@ -106,6 +113,7 @@ impl DefaultChatOutputProcessor {
             max_tool_calls: None,
             attach_logprobs: false,
             label_commentary: false,
+            content_stop: None,
             grammar_inputs: None,
         }
     }
@@ -138,6 +146,10 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
             })
     }
 
+    fn matches_stop_strings(&self) -> bool {
+        self.content_stop.is_some()
+    }
+
     /// Transforms a raw generate-output token stream into structured chat
     /// events through two sequential stages once text decoding has
     /// already happened:
@@ -150,6 +162,7 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
             self.parser,
             self.attach_logprobs,
             self.label_commentary,
+            self.content_stop,
         );
         let structured = structured_chat_event_stream(parsed, self.max_tool_calls);
 

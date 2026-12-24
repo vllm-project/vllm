@@ -115,6 +115,13 @@ pub trait ChatOutputProcessor: Send {
         Ok(None)
     }
 
+    /// Whether the processor matches the request's stop strings itself, on the
+    /// content it extracts. The text layer then gets none, and the processor
+    /// needs every update to end the request early.
+    fn matches_stop_strings(&self) -> bool {
+        false
+    }
+
     /// Consume decoded text stream and return the structured chat-event stream.
     fn process(self: Box<Self>, decoded: DecodedTextStream) -> Result<DynChatEventStream>;
 }
