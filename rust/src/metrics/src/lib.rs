@@ -15,6 +15,7 @@ use crate::buckets::BucketConfig;
 
 mod api_server;
 mod buckets;
+mod caching;
 mod histogram;
 mod mm_cache;
 #[cfg(target_os = "linux")]
@@ -25,6 +26,7 @@ mod scheduler;
 
 pub use api_server::*;
 pub use buckets::{BucketFamily, CustomHistogramBuckets, FamilyHistogram};
+pub use caching::CachingMetrics;
 pub use histogram::Histogram;
 pub use mm_cache::*;
 pub use renderer::*;

@@ -27,7 +27,7 @@ from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 from .attention.front import FRONT_POINTS
 from .attention.plan import HEAD_DIM, HIDDEN, KEYS, PLAIN_ROW, Q_RANK, WINDOW, Dims
-from .common.arch import GFX942
+from .common.arch import GFX942, k2_ctas
 from .common.numa import numa_k
 from .common.plan import BLOCKS
 from .layer import (
@@ -42,11 +42,14 @@ from .layer import (
     build_mono_k1,
     build_mono_k2,
     build_mono_k2k1,
+    dense_err_offset,
+    has_err_word,
     peer_alloc_bytes,
     scratch_bytes,
 )
 from .stages.dims import Dims as MoeDims
 from .stages.moe_shape import EXPERTS, TOPK
+from .weights942 import check_fold_bases, folded
 
 __all__ = ["BLOCKS", "MAX_TOKENS", "AttnWeights", "DSV41MonoLayer", "MonoLayerWeights"]
 
@@ -184,6 +187,8 @@ class MonoLayerWeights:
     sgu_s: torch.Tensor  # [2 inter / 32, 160] E8M0
     sw2: torch.Tensor  # shared down [5120, inter] e4m3
     sw2_s: torch.Tensor
+    # gfx942: the fold bases of a folded w13 (`weights942.fold_copy`)
+    w13_bases: torch.Tensor | None = None
 
     def check(self, tp: int, experts: int = EXPERTS) -> None:
         """The MoE's tensors: `experts` routed experts (384; the DSpark draft's
@@ -213,9 +218,12 @@ class MonoLayerWeights:
         """The MoE's tensors on gfx942, at TP4 or TP8, which are the copies that
         `weights942` makes. The routed experts have their real intermediate
         width without the loader's padding, as FP4 bytes in `fp4_tile_major`
-        order and E8M0 codes a row each. The shared expert is FNUZ bytes from
-        `linear_copy`, with K padded to a multiple of 128. `experts` is 384
-        for the target layers and 128 for the DSpark draft layers."""
+        order and E8M0 codes a row each. A whole layer's folded w13
+        (`weights942.folded`) has its fold bases right past its codes, where
+        K2 reads them; no other layer has any. The shared expert is FNUZ
+        bytes from `linear_copy`, with K padded to a multiple of 128.
+        `experts` is 384 for the target layers and 128 for the DSpark draft
+        layers."""
         d, u8 = MoeDims(tp), torch.uint8
         inter, kp = d.inter_real, -(-d.sh_inter // 128) * 128
         want = {
@@ -230,7 +238,14 @@ class MonoLayerWeights:
             "sw2": ((HIDDEN, kp), u8),
             "sw2_s": ((HIDDEN // 32, kp // 32), u8),
         }
+        # K2 reads the fold encoding; an FFN launch's layer keeps the plain copy
+        if self.attn is not None and folded(inter):
+            assert self.w13_bases is not None, "MoE w13: K2 reads the folded copy"
+        else:
+            assert self.w13_bases is None, "MoE w13: a folded copy, want the plain one"
         _check_tensors(self, "MoE", want)
+        if self.w13_bases is not None:
+            check_fold_bases(self.w13_s, self.w13_bases)
 
 
 class DSV41MonoLayer:
@@ -253,7 +268,7 @@ class DSV41MonoLayer:
         merge_widths: tuple[int, ...] = (),
     ):
         _ensure_writable_flydsl_cache()
-        from .common.peer_memory import PeerBuffer
+        from .common.peer_memory import MonoUnsupported, PeerBuffer, tp_agree
 
         self.tp, self.rank = tp, rank
         # A timeline runner builds K1 and K2 with clock stamps. Each CTA
@@ -262,7 +277,29 @@ class DSV41MonoLayer:
         # a profiling script reads them after a step.
         self.timeline = timeline
         self.tl1 = torch.zeros(BLOCKS, FRONT_POINTS, dtype=torch.int64, device=device)
-        self.tl2 = torch.zeros(BLOCKS, K2_POINTS, dtype=torch.int64, device=device)
+        # a record a CTA of K2 (`arch.k2_ctas`)
+        ctas = k2_ctas(tp)
+        # K2's grid follows this rank's GPUs (`plan.one_cta_a_cu`: every one
+        # it is given an MI300X), and the fast build's attention all-reduce
+        # is its own: every rank has it or none. Ranks given the same GPUs
+        # agree; this refuses a group whose ranks are given different ones.
+        fast = ctas != BLOCKS
+        if (
+            GFX942
+            and tp == 8
+            and not (tp_agree(fast, group) or tp_agree(not fast, group))
+        ):
+            raise MonoUnsupported(
+                "the TP ranks' GPUs differ: K2's one-CTA-a-CU build needs "
+                "an MI300X on every rank or on none"
+            )
+        if ctas != BLOCKS:
+            logger.info_once(
+                "DSv4.1 mono decode: K2 on %d CTAs, one a CU (the gfx942 TP8 "
+                "fast build)",
+                ctas,
+            )
+        self.tl2 = torch.zeros(ctas, K2_POINTS, dtype=torch.int64, device=device)
         # The FFN launch uses K2's record layout from the seam point on, plus
         # its own start at point 0.
         self.tl3 = torch.zeros(BLOCKS, K2_POINTS, dtype=torch.int64, device=device)
@@ -279,7 +316,7 @@ class DSV41MonoLayer:
         self.plain_fp8_kv = plain_fp8_kv
         self.d = Dims(tp)
         dev = self.device = torch.device(device)
-        self._scratch: dict[tuple[int, bool, bool, int], torch.Tensor] = {}
+        self._scratch: dict[tuple[int, bool, bool, int, int], torch.Tensor] = {}
         # [epoch, -, -, -, a mark per CTA, the MoE's counters]
         self.epoch = torch.zeros(EPOCH_WORDS, dtype=torch.int32, device=dev)
         # K1's rotated q, K2's input: bf16 rows, or with plain_fp8_kv e4m3 rows of
@@ -306,6 +343,19 @@ class DSV41MonoLayer:
         self.post_a = torch.zeros(MAX_TOKENS, HC, dtype=torch.float32, device=dev)
         self.comb_a = torch.zeros(MAX_TOKENS, HC, HC, dtype=torch.float32, device=dev)
         self.pre_a = torch.zeros(MAX_TOKENS, HC, dtype=torch.float32, device=dev)
+        # an index source's in-K1 indexer projections (`stages.ixp`): flat
+        # outputs, viewed [rows, kv rows] f32 / [rows, w rows] bf16 a layer
+        self.ixp_kv_out = torch.zeros(
+            MAX_TOKENS * 1024, dtype=torch.float32, device=dev
+        )
+        self.ixp_w_out = torch.zeros(MAX_TOKENS * 64, dtype=torch.bfloat16, device=dev)
+        self._ixp_blocks: dict[tuple, torch.Tensor] = {}
+        from .stages.ixp import mailbox_pairs
+
+        self.ixp_mbox = torch.zeros(2 * mailbox_pairs(), dtype=torch.int32, device=dev)
+        # the layer this runner launches first (`_check_waits`): the target's
+        # layer 0, the DSpark draft's first layer
+        self._first_layer: MonoLayerWeights | None = None
         self.merge_widths = frozenset(merge_widths)
         self._pending: dict | None = None
         self._arg_blocks: dict[tuple, torch.Tensor] = {}
@@ -389,14 +439,17 @@ class DSV41MonoLayer:
         tuned: bool = False,
         front: bool = False,
         ug_groups: int | None = None,
+        ctas: int = 0,
     ) -> torch.Tensor:
         """Step width `tokens`'s scratch: a width's layout has memory of its own
         (`layer.scratch_layout`), and so has a tuned build's. Allocated at the
         width's first step, which is eager: vLLM runs every graph's batch
         eagerly before capturing it. `ug_groups`: the build's FP4 groups an ug
-        task (its layout's; default the width's)."""
+        task (its layout's; default the width's). `ctas`: the build's
+        (`MonoBuild.ctas`; default K2's)."""
         ug = self.ug_of(tokens) if ug_groups is None else ug_groups
-        key = (tokens, tuned, front, ug)
+        ctas = ctas or k2_ctas(self.tp)
+        key = (tokens, tuned, front, ug, ctas)
         buf = self._scratch.get(key)
         if buf is None:
             if torch.cuda.is_current_stream_capturing():
@@ -405,7 +458,7 @@ class DSV41MonoLayer:
                     "a CUDA graph capture"
                 )
             n = scratch_bytes(
-                tokens, self.tp, self.experts, self.topk, ug, tuned, front
+                tokens, self.tp, self.experts, self.topk, ug, tuned, front, ctas
             )
             buf = torch.zeros(n + DUAL_EXTRA, dtype=torch.uint8, device=self.device)
             _calibrate_numa(buf, n)
@@ -428,6 +481,61 @@ class DSV41MonoLayer:
             )
             self._qx_views[key] = views
         return views
+
+    def _ixp_block(self, w_kv, w_w) -> torch.Tensor:
+        """The device block of `stages.ixp`'s four pointers (allocated at the
+        layer's first, eager step: vLLM runs every graph's batch eagerly first)."""
+        key = (0 if w_kv is None else w_kv.data_ptr(), w_w.data_ptr())
+        blk = self._ixp_blocks.get(key)
+        if blk is None:
+            assert not torch.cuda.is_current_stream_capturing()
+            for w in (w_kv, w_w):
+                assert w is None or (
+                    w.dtype == torch.bfloat16
+                    and w.is_contiguous()
+                    and w.shape[1] == HIDDEN
+                )
+            assert w_w.shape[0] <= 64 and (w_kv is None or w_kv.shape[0] <= 1024)
+            words = torch.tensor(
+                [
+                    key[0],
+                    key[1],
+                    self.ixp_kv_out.data_ptr(),
+                    self.ixp_w_out.data_ptr(),
+                    self.ixp_mbox.data_ptr(),
+                    self.err_word().data_ptr(),
+                ],
+                dtype=torch.int64,
+            )
+            blk = words.to(self.device)
+            self._ixp_blocks[key] = blk
+        return blk
+
+    def err_word(self) -> torch.Tensor:
+        """This rank's sticky error word ([1] int32 in its peer buffer, TP4 /
+        TP8 on gfx950, `layer.has_err_word`): set by a tag-free wait
+        (`common.sync.dense_poll`) or K1's index projections' part wait
+        (`stages.ixp`) that gave up."""
+        assert has_err_word(self.tp) and self.peer.bytes is not None, self.tp
+        off = dense_err_offset(self.tp)
+        return self.peer.bytes[off : off + 4].view(torch.int32)
+
+    def _check_waits(self, w: MonoLayerWeights) -> None:
+        """Once a step, at this runner's first layer (the DSpark draft's runner
+        has its own peer buffer and layer ids): a bounded wait that gave up
+        fails the step instead of passing stale words on."""
+        if not has_err_word(self.tp):
+            return
+        if self._first_layer is None:
+            self._first_layer = w
+        if w is self._first_layer:
+            torch._assert_async(self.err_word()[0] == 0)
+
+    def ixp_outs(self, M: int, kv_rows: int, w_rows: int):
+        """K1's indexer projections of an index source: kv_score [M, kv_rows]
+        f32 (None without a compressor) and the weights [M, w_rows] bf16."""
+        kv = self.ixp_kv_out[: M * kv_rows].view(M, kv_rows) if kv_rows else None
+        return kv, self.ixp_w_out[: M * w_rows].view(M, w_rows)
 
     def first_pre_mix(self, tokens: int) -> torch.Tensor:
         return self._first_pre[:tokens]
@@ -452,8 +560,15 @@ class DSV41MonoLayer:
             )
         return self._builds[key]
 
-    def kernels(self, tokens: int, ratio: int, fold: bool = True, index: bool = False):
-        key = (tokens, ratio, fold, index)
+    def kernels(
+        self,
+        tokens: int,
+        ratio: int,
+        fold: bool = True,
+        index: bool = False,
+        ixp: tuple[int, int] = (0, 0),
+    ):
+        key = (tokens, ratio, fold, index, ixp)
         if key not in self._kernels:
             b = MonoBuild(
                 tokens,
@@ -468,6 +583,8 @@ class DSV41MonoLayer:
                 swa_width=self.swa_width,
                 generic=self.generic,
                 plain_fp8_kv=self.plain_fp8_kv,
+                ixp_kv=ixp[0],
+                ixp_w=ixp[1],
             )
             # On gfx942, keylist.launch writes an index source's keys between
             # vLLM's indexer and K2 (forward), so its K2 is the one without
@@ -538,6 +655,7 @@ class DSV41MonoLayer:
         fold: bool = True,
         select: Callable[..., None] | None = None,
         defer: bool = False,
+        ixp: tuple | None = None,
     ):
         """-> (out, residual, post_mix, res_mix, pre_mix): the layer's outputs
         (`outs`: buffers to write them into). `select(normed, qr, qx)`: an index
@@ -547,6 +665,7 @@ class DSV41MonoLayer:
         assert self.supports(M), M
         a = w.attn
         assert a is not None
+        self._check_waits(w)
         merges = self.merges(M)
         assert not defer or merges
         par = a.layer_id & 1 if merges else 0
@@ -554,7 +673,17 @@ class DSV41MonoLayer:
         ratio = a.ratio
         index = select is not None
         assert not index or ratio
-        k1, k2, b = self.kernels(M, ratio, fold, index)
+        # ixp: (kv_score weight or None, weights_proj weight): the index
+        # source's indexer projections in K1 -> `ixp_outs(M, b)`
+        ixk = (0, 0)
+        ixblk = 0
+        if ixp is not None:
+            assert index and self.plain_fp8_kv and not GFX942
+            w_kv, w_w = ixp
+            kv_rows = 0 if w_kv is None else w_kv.shape[0]
+            ixk = (kv_rows, w_w.shape[0])
+            ixblk = self._ixp_block(w_kv, w_w).data_ptr()
+        k1, k2, b = self.kernels(M, ratio, fold, index, ixk)
         scratch = self.scratch(M, b.tuned, b.tuned_front)
         st = torch.cuda.current_stream()
         if outs is None:
@@ -630,6 +759,7 @@ class DSV41MonoLayer:
             kb["qr"].data_ptr(),
             kv_scale.data_ptr(),
             q_scale_inv.data_ptr(),
+            ixblk,
             self.tl1.data_ptr() if self.timeline else 0,
         )
         pend, self._pending = self._pending, None
@@ -778,6 +908,7 @@ class DSV41MonoLayer:
         M = part.shape[0]
         assert self.supports(M), M
         self.flush()
+        self._check_waits(w)
         for t_ in (part, residual, post_mix, res_mix, pre_mix):
             assert t_.is_contiguous()
         assert part.dtype == residual.dtype == torch.bfloat16
@@ -810,7 +941,7 @@ class DSV41MonoLayer:
             w.sw2.data_ptr(),
             w.sw2_s.data_ptr(),
             out.data_ptr(),
-            self.scratch(M, ug_groups=2).data_ptr(),
+            self.scratch(M, ug_groups=2, ctas=BLOCKS).data_ptr(),
             self.peer.local,
             self.peer.addresses.data_ptr(),
             self.rank,

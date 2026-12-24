@@ -694,8 +694,8 @@ async def test_online_renderer_adjusts_harmony_tool_choice(
     monkeypatch: pytest.MonkeyPatch,
 ):
     class StubParser:
-        def __init__(self, tokenizer, tools, *, model_config):
-            pass
+        def __init__(self, tokenizer, tools, *, model_config, chat_template_kwargs):
+            assert chat_template_kwargs == {}
 
         def adjust_request(self, request):
             request.cache_salt = "adjusted"
@@ -991,7 +991,9 @@ class TestInitializeToolSessions:
         instance = OpenAIServingResponses(
             engine_client=engine_client,
             models=models,
-            online_renderer=MagicMock(),
+            online_renderer=OnlineRenderer(
+                model_config, engine_client.renderer, request_logger=None
+            ),
             request_logger=None,
             tool_server=tool_server,
         )
@@ -1012,9 +1014,7 @@ class TestInitializeToolSessions:
         serving._preflight = MagicMock()
         serving._maybe_get_adapters = MagicMock(return_value=None)
         serving._validate_generator_input = MagicMock(return_value=None)
-        serving._make_response_parser = MagicMock(return_value=None)
         serving._get_trace_headers = AsyncMock(return_value=None)
-        serving.online_renderer.validate_chat_template.return_value = None
         serving._render_resolved_response_inputs = AsyncMock(
             return_value=SimpleNamespace(messages=[], engine_input=tokens_input([1, 2]))
         )
@@ -1055,7 +1055,7 @@ class TestInitializeToolSessions:
         self,
         serving_responses_instance,
     ):
-        serving_responses_instance.use_harmony = True
+        serving_responses_instance.online_renderer.use_harmony = True
         serving_responses_instance.online_renderer.render_responses = AsyncMock(
             return_value=SimpleNamespace(
                 messages=[],
@@ -1162,9 +1162,6 @@ class TestInitializeToolSessions:
         )
         online_renderer = serving_responses_instance.online_renderer
         online_renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
-        serving_responses_instance.online_renderer.render_responses_harmony_messages = (
-            OnlineRenderer.render_responses_harmony_messages.__get__(online_renderer)
-        )
         serving_responses_instance._extract_prompt_len = MagicMock(return_value=2)
 
         async for _ in serving_responses_instance._generate_with_builtin_tools(
@@ -1368,7 +1365,9 @@ class TestValidateGeneratorInput:
         instance = OpenAIServingResponses(
             engine_client=engine_client,
             models=models,
-            online_renderer=MagicMock(),
+            online_renderer=OnlineRenderer(
+                model_config, engine_client.renderer, request_logger=None
+            ),
             request_logger=None,
         )
 
@@ -1426,9 +1425,13 @@ def _make_qwen3_serving() -> tuple[OpenAIServingResponses, _Qwen3FakeTokenizer]:
     serving = OpenAIServingResponses(
         engine_client=engine_client,
         models=MagicMock(),
-        online_renderer=MagicMock(),
+        online_renderer=OnlineRenderer(
+            model_config,
+            engine_client.renderer,
+            request_logger=None,
+            reasoning_parser="qwen3",
+        ),
         request_logger=None,
-        reasoning_parser="qwen3",
     )
     return serving, tokenizer
 
@@ -1479,11 +1482,8 @@ async def test_reasoning_tokens_counted_for_text_reasoning_model(monkeypatch):
 
     serving, tokenizer = _make_qwen3_serving()
     request = ResponsesRequest(input="hi", tools=[], stream=False)
-    response_parser = serving._make_response_parser(
-        request,
-        tokenizer,
-        serving._effective_chat_template_kwargs(request),
-    )
+    response_parser, _ = serving.online_renderer.prepare_parser(request)
+    assert response_parser is not None
 
     # Build a SimpleContext with thinking tokens in the output.
     context = SimpleContext(response_parser=response_parser)
@@ -1796,6 +1796,7 @@ def _make_simple_context_with_output(
 
 def _make_serving_instance(
     *,
+    model_type: str = "test",
     reasoning_parser: str = "",
     tool_parser: str | None = None,
     enable_per_request_metrics: bool = False,
@@ -1803,7 +1804,7 @@ def _make_serving_instance(
     engine_client = MagicMock()
     model_config = MagicMock()
     model_config.max_model_len = 100
-    model_config.hf_config.model_type = "test"
+    model_config.hf_config.model_type = model_type
     model_config.hf_text_config = MagicMock()
     model_config.get_diff_sampling_param.return_value = {}
     engine_client.model_config = model_config
@@ -1813,11 +1814,15 @@ def _make_serving_instance(
     return OpenAIServingResponses(
         engine_client=engine_client,
         models=MagicMock(),
-        online_renderer=MagicMock(),
+        online_renderer=OnlineRenderer(
+            model_config,
+            engine_client.renderer,
+            request_logger=None,
+            reasoning_parser=reasoning_parser,
+            enable_auto_tools=tool_parser is not None,
+            tool_parser=tool_parser,
+        ),
         request_logger=None,
-        reasoning_parser=reasoning_parser,
-        enable_auto_tools=tool_parser is not None,
-        tool_parser=tool_parser,
         enable_per_request_metrics=enable_per_request_metrics,
     )
 
@@ -2000,7 +2005,7 @@ def _identity_increment(event):
 
 
 def _mock_parser_with_reasoning(serving, delta_sequence: list[DeltaMessage]):
-    """Set up serving.parser so that it returns a mock parser instance
+    """Set up the renderer to return a mock parser instance
     with a reasoning parser that returns the given delta_sequence.
 
     The mock has reasoning_parser set (truthy) but tool_parser as None,
@@ -2021,7 +2026,7 @@ def _mock_parser_with_reasoning(serving, delta_sequence: list[DeltaMessage]):
     mock_parser_instance.tool_parser = None
     mock_parser_instance.parse_delta = mock_parse_delta
     mock_parser_instance.is_reasoning_end = MagicMock(return_value=False)
-    serving.parser = MagicMock(return_value=mock_parser_instance)
+    serving.online_renderer.parser = MagicMock(return_value=mock_parser_instance)
     return mock_parser_instance
 
 
@@ -2565,9 +2570,8 @@ async def _harmony_stream_events(
     segment_chunks: list[list[Segment]], *, enable_per_request_metrics: bool = False
 ):
     serving = _make_serving_instance(
-        enable_per_request_metrics=enable_per_request_metrics
+        model_type="gpt_oss", enable_per_request_metrics=enable_per_request_metrics
     )
-    serving.use_harmony = True
     parser = MagicMock(spec=HarmonyParser)
     parser.process_chunk.side_effect = [
         ChunkResult(segments=segments, reasoning_token_count=0)
@@ -2669,7 +2673,7 @@ async def test_streaming_parallel_tool_calls(
         stream=True,
     )
     context = SimpleContext(
-        response_parser=serving._make_response_parser(request, MagicMock(), {})
+        response_parser=serving.online_renderer.make_parser(request, {})
     )
     args = [f'{{"city": "{city}"}}' for city in ("Paris", "Berlin", "Tokyo")]
 
