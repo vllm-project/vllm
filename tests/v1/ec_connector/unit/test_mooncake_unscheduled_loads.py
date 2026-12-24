@@ -590,6 +590,26 @@ def test_request_preempted_before_reaching_its_image(engine, own_push):
     engine.run(req)
 
 
+def test_request_preempted_within_an_image_gives_back_its_slot(engine):
+    engine.push("t1", "h1")
+    engine.scheduler.max_num_scheduled_tokens = 6
+    engine.add("r1", ("h1", "t1"))
+    req = engine.add("r2", ("h1", "t2"))
+    while not req.num_computed_tokens:
+        engine.step()
+    engine.scheduler.max_num_scheduled_tokens = 1
+    engine.step(2)
+    assert 0 < req.num_computed_tokens < SHAPE[0]
+
+    engine.scheduler.max_num_active_reqs = 0
+    assert engine.scheduler.reset_prefix_cache(reset_running_requests=True)
+    engine.step(2)
+    assert engine.ec.reuse_free_slots() == 2
+    engine.scheduler.max_num_active_reqs = 1
+    engine.push("t2", "h1")
+    engine.run(req)
+
+
 @pytest.mark.parametrize("last_id", ["t1", "t2"])
 def test_image_repeated_in_a_request_is_kept_for_its_last_use(engine, last_id):
     engine.push("t0", "h1")

@@ -534,9 +534,10 @@ class ECMooncakeScheduler:
                 for record in loaded
             ):
                 continue
-            del self._released[mm_hash]
             if self._transfers.has_state(mm_hash, (SchedulerTransferState.READY,)):
                 evictable.append(mm_hash)
+            else:
+                del self._released[mm_hash]
         return evictable
 
     def update_state_after_free(self, request: Any, index: int) -> None:
