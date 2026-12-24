@@ -922,6 +922,15 @@ core file, but it no longer grows with `cpu_bytes_to_use`. The exception is the
 single-tier `OffloadingConnector` on platforms other than CUDA and XPU, where
 the CPU tier is a plain pinned tensor.
 
+## Piecewise loading with `MultiConnector`
+
+`OffloadingConnector` supports `MultiConnector` with `"load_policy": "range_aware"`
+for full-attention models when all KV cache groups are offloaded, allowing it to
+load a cached prefix (or suffix) alongside a P/D or peer connector. Inter-source
+boundaries align to the block size (`lcm` across groups), and hits load
+asynchronously even if `sync_load_budget_bytes` is set. `OffloadingConnector`
+opts out of piecewise loading for hybrid SWA/Mamba and HiSparse configurations.
+
 ## Further Reading
 
 - [vLLM blog: KV Offloading Connector](https://vllm.ai/blog/2026-01-08-kv-offloading-connector) — motivation, architecture (DMA-based async transfer), and benchmarks (TTFT and throughput).

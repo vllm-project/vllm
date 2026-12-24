@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
 from collections.abc import Iterable
 from functools import cached_property
 from typing import Any
@@ -17,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorTransferResults,
+    KVLoadRange,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorPromMetrics,
@@ -48,6 +50,7 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -221,12 +224,44 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             request, num_external_tokens
         )
 
+    @cached_property
+    def supports_load_range(self) -> bool:
+        if self.connector_scheduler is None:
+            return False
+        groups = self.connector_scheduler.config.kv_group_configs
+        return len(groups) == len(self._kv_cache_config.kv_cache_groups) and all(
+            issubclass(g.manager_cls, FullAttentionManager) for g in groups
+        )
+
+    @cached_property
+    def load_range_alignment(self) -> int | None:
+        if not self.supports_load_range:
+            return None
+        assert self.connector_scheduler is not None
+        return math.lcm(
+            *(
+                group.tokens_per_block
+                for group in self.connector_scheduler.config.kv_group_configs
+            )
+        )
+
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.update_state_after_alloc(
             request, blocks, num_external_tokens
+        )
+
+    def update_state_after_alloc_for_range(
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks",
+        load_range: KVLoadRange,
+    ) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.update_state_after_alloc_for_range(
+            request, blocks, load_range
         )
 
     def build_connector_meta(

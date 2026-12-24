@@ -1458,6 +1458,7 @@ def test_block_size_must_be_positive(block_size):
         "async_init",
         "canonical_layout",
         "offload_prompt_only",
+        "range_aware_load",
         "self_describing_kv_events",
     ],
 )
@@ -1568,6 +1569,7 @@ def test_builtin_spec_accepts_shared_extra_config(spec_name):
         blocks_per_chunk=2,
         canonical_layout=False,
         offload_prompt_only=False,
+        range_aware_load=True,
         self_describing_kv_events=True,
         store_trigger="on_compute",
         sync_load_budget_bytes=1024,
@@ -1641,6 +1643,7 @@ def test_fs_spec_accepts_gds_options(tmp_path):
         root_dir=str(tmp_path),
         fs_index_size=128,
         gds_max_io_threads=4,
+        range_aware_load=True,
     )
     assert isinstance(spec, FSOffloadingSpec)
     assert spec.index_size == 128

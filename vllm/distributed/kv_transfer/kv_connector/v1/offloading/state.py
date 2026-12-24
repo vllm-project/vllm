@@ -37,6 +37,7 @@ from vllm.v1.kv_offload.base import (
     TierMatcher,
     make_offload_key,
 )
+from vllm.v1.kv_offload.config import get_bool_option
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.request import Request
 
@@ -288,6 +289,16 @@ class SchedulerOffloadConfig(NamedTuple):
                 sync_load_budget_bytes,
             )
             sync_load_budget_bytes = 0
+        range_aware_load = get_bool_option(spec.extra_config, "range_aware_load", False)
+        if sync_load_budget_bytes and range_aware_load:
+            # Sync range loads cannot compose with async siblings and would
+            # queue same-step stores of unverified sibling-loaded blocks.
+            logger.warning_once(
+                "sync_load_budget_bytes=%d is not supported with "
+                "range_aware_load; loading CPU hits asynchronously instead.",
+                sync_load_budget_bytes,
+            )
+            sync_load_budget_bytes = 0
 
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
@@ -461,6 +472,8 @@ class RequestOffloadState:
     max_offload_tokens: int | None = None
     # number of hits in the GPU cache
     num_locally_computed_tokens: int = 0
+    # Start token override for range loads; None uses num_locally_computed_tokens.
+    load_start_tokens: int | None = None
     # Offload tokens beyond the locally computed prefix that this admission's
     # own lookup confirmed readable from the offload tiers. 0 when lookup
     # missed (e.g. when this connector cannot read the producer's tier).

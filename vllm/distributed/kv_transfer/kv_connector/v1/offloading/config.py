@@ -38,7 +38,13 @@ if TYPE_CHECKING:
 
 
 _CONNECTOR_EXTRA_CONFIG_KEYS = frozenset(
-    {"block_size", "blocks_per_chunk", "canonical_layout", "sync_load_budget_bytes"}
+    {
+        "block_size",
+        "blocks_per_chunk",
+        "canonical_layout",
+        "range_aware_load",
+        "sync_load_budget_bytes",
+    }
 )
 
 
@@ -56,6 +62,7 @@ def validate_extra_config(config: OffloadingConfig) -> None:
             f"Unexpected kv_connector_extra_config keys for "
             f"{spec_cls.__name__}: {', '.join(sorted(unexpected_keys))}"
         )
+    get_bool_option(config.extra_config, "range_aware_load", False)
 
 
 def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...]:

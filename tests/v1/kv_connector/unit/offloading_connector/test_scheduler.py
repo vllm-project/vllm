@@ -58,7 +58,10 @@ from vllm.config import (
     SpeculativeConfig,
 )
 from vllm.distributed.kv_events import MEDIUM_CPU, BlockRemoved, BlockStored
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorRole,
+    KVLoadRange,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
     MultiKVConnectorMetadata,
@@ -11740,3 +11743,295 @@ def test_cache_reset_clears_the_recorded_offload_hit(request_runner):
     [(_, job)] = jobs.items()
     assert isinstance(job.src_spec, GPULoadStoreSpec)
     assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+
+
+def _make_range_offloading(
+    *, blocks_per_chunk: int = 2, block_size: int = 4
+) -> tuple[OffloadingConnector, CPUOffloadingManager]:
+    vllm_cfg = _make_vllm_config(
+        extra_config={
+            "cpu_bytes_to_use": 1 << 20,
+            "blocks_per_chunk": blocks_per_chunk,
+            "range_aware_load": True,
+        }
+    )
+    vllm_cfg.cache_config.block_size = block_size
+    kv_cfg = make_kv_cache_config(block_size=block_size, num_blocks=32)
+    conn = OffloadingConnector(vllm_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    manager = conn.scheduler.manager
+    assert isinstance(manager, CPUOffloadingManager)
+    return conn, manager
+
+
+def _seed_cpu_keys(
+    manager: CPUOffloadingManager, keys: list[OffloadKey], positions: list[int]
+) -> None:
+    writer = ReqContext("seed-writer")
+    assert (
+        manager.prepare_store(keys, positions, writer, trigger=StoreTrigger.ON_COMPUTE)
+        is not None
+    )
+    manager.complete_store(keys, positions, writer, trigger=StoreTrigger.ON_COMPUTE)
+
+
+def _start_deferred_pending_store(
+    conn: OffloadingConnector, request_id: int, block_ids: list[int]
+) -> int:
+    """Emit a real pending store for `block_ids` and finish its request."""
+    req = create_request(
+        request_id=request_id, num_tokens=len(block_ids) * 4, block_size=4
+    )
+    conn.on_new_request(req)
+    req.status = RequestStatus.RUNNING
+    out = SchedulerOutput.make_empty()
+    out.scheduled_new_reqs = [
+        NewRequestData.from_request(req, (list(block_ids),), req.prefill_token_ids)
+    ]
+    out.num_scheduled_tokens[req.request_id] = req.num_tokens
+    out.total_num_scheduled_tokens = req.num_tokens
+    meta = conn.build_connector_meta(out)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [(store_job_id, _)] = meta.store_jobs.items()
+    req.status = RequestStatus.FINISHED_STOPPED
+    conn.request_finished(req, list(block_ids))
+    return store_job_id
+
+
+def test_offloading_connector_range_aware_capability_and_alignment():
+    """Full-attention offloaded configs opt into range loading with block-lcm
+    alignment and disable sync loads under range_aware_load; worker role,
+    hybrid models, and HiSparse opt out cleanly."""
+    spec_kw = dict(num_kv_heads=1, head_size=16, dtype=torch.int8)
+    s16 = AttentionSpec(block_size=16, **spec_kw)
+    s24 = AttentionSpec(block_size=24, **spec_kw)
+
+    def kv_cfg(*groups, **kw):
+        return as_single_stage(
+            KVCacheConfig(
+                num_blocks=16, kv_cache_tensors=[], kv_cache_groups=list(groups), **kw
+            )
+        )
+
+    cfg_dcp = _make_vllm_config(
+        extra_config={
+            "cpu_bytes_to_use": 1 << 20,
+            "blocks_per_chunk": 2,
+            "range_aware_load": True,
+            "sync_load_budget_bytes": 1 << 20,
+        },
+        tensor_parallel_size=2,
+        decode_context_parallel_size=2,
+    )
+    cfg_bpc2 = _make_vllm_config(
+        extra_config={"cpu_bytes_to_use": 1 << 20, "blocks_per_chunk": 2}
+    )
+    cfg_base = _make_vllm_config(extra_config={"cpu_bytes_to_use": 1 << 20})
+    cfg_base.attention_config.hisparse_config = None
+    kv_single = _make_kv_cache_config()
+
+    cases = [
+        # Single-group FA, bpc=2, DCP=2 -> tokens_per_block=32; worker opts out.
+        (cfg_dcp, KVConnectorRole.SCHEDULER, kv_single, True, 32),
+        (cfg_dcp, KVConnectorRole.WORKER, kv_single, False, None),
+        # Multi-group FA (16 and 24), bpc=2 -> lcm(16, 24) = 48.
+        (
+            cfg_bpc2,
+            KVConnectorRole.SCHEDULER,
+            kv_cfg(make_kv_cache_group(["l0"], s16), make_kv_cache_group(["l1"], s24)),
+            True,
+            48,
+        ),
+        # Hybrid SWA, hybrid Mamba, and HiSparse opt out.
+        (
+            cfg_base,
+            KVConnectorRole.SCHEDULER,
+            kv_cfg(
+                make_kv_cache_group(["fa"], s16),
+                make_kv_cache_group(
+                    ["swa"],
+                    sliding_window_layer(sliding_window=32, block_size=16, **spec_kw),
+                ),
+            ),
+            False,
+            None,
+        ),
+        (
+            cfg_base,
+            KVConnectorRole.SCHEDULER,
+            as_single_stage(_make_mamba_hybrid_kv_cache_config()),
+            False,
+            None,
+        ),
+        (
+            cfg_base,
+            KVConnectorRole.SCHEDULER,
+            kv_cfg(
+                make_kv_cache_group(["fa"], s16),
+                make_kv_cache_group(
+                    ["idx"], s16, role=KVCacheGroupRole.HISPARSE_INDEXER
+                ),
+                hisparse_host_num_blocks=8,
+            ),
+            False,
+            None,
+        ),
+    ]
+    for vllm_cfg, role, cache_cfg, expected_support, expected_align in cases:
+        conn = OffloadingConnector(vllm_cfg, role, cache_cfg)
+        try:
+            assert conn.supports_load_range is expected_support
+            assert conn.load_range_alignment == expected_align
+            if vllm_cfg is cfg_dcp and role is KVConnectorRole.SCHEDULER:
+                assert conn.scheduler.config.sync_load_budget_bytes == 0
+        finally:
+            conn.shutdown()
+
+
+def test_offloading_range_aware_prefix_and_empty_load():
+    """Trimmed prefix range releases unused pins, fences real pending stores on
+    sibling write blocks, and offloads the sibling-loaded suffix; empty range
+    releases all pins and fences write candidates."""
+    conn, manager = _make_range_offloading()
+    try:
+        pending_job = _start_deferred_pending_store(
+            conn, request_id=90, block_ids=[5, 6]
+        )
+
+        req = create_request(request_id=1, num_tokens=40, block_size=4)
+        conn.on_new_request(req)
+        keys = [make_offload_key(req.block_hashes[2 * i + 1], 0) for i in range(4)]
+        _seed_cpu_keys(manager, keys[:3], [8, 16, 24])
+
+        assert conn.get_num_new_matched_tokens(req, 0) == (24, True)
+        blocks = KVCacheBlocks(([KVCacheBlock(block_id=i + 1) for i in range(8)],))
+
+        conn.update_state_after_alloc_for_range(req, blocks, KVLoadRange(0, 16))
+        assert conn.get_external_cache_hit_sources(req, 16) == {CacheHitSource.HOST: 16}
+        assert not manager.is_evictable(keys[0])
+        assert not manager.is_evictable(keys[1])
+        assert manager.is_evictable(keys[2])
+
+        meta = conn.build_connector_meta(SchedulerOutput.make_empty())
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        assert pending_job in (meta.jobs_to_flush or set())
+        [(load_job_id, load_job)] = meta.load_jobs.items()
+        assert isinstance(load_job.dst_spec, GPULoadStoreSpec)
+        assert load_job.dst_spec.block_ids.tolist() == [1, 2, 3, 4]
+        assert list(load_job.dst_spec.block_indices) == [0]
+
+        # Complete both jobs; zero-token alloc is a no-load op and resuming with
+        # 9 allocated blocks offloads the uncached sibling suffix (chunk 3).
+        conn.update_connector_output(
+            KVConnectorOutput(
+                kv_connector_worker_meta=OffloadingWorkerMetadata(
+                    completed_jobs={pending_job: 1, load_job_id: 1}
+                )
+            )
+        )
+        conn.update_state_after_alloc(req, blocks, 0)
+        req.num_computed_tokens = 32
+        step_out = SchedulerOutput.make_empty()
+        step_out.scheduled_new_reqs = [
+            NewRequestData.from_request(
+                req, (list(range(1, 10)),), req.prefill_token_ids
+            )
+        ]
+        step_out.num_scheduled_tokens[req.request_id] = 4
+        step_out.total_num_scheduled_tokens = 4
+        meta2 = conn.build_connector_meta(step_out)
+        assert isinstance(meta2, OffloadingConnectorMetadata)
+        assert not meta2.load_jobs
+        [(store_job_id, store_job)] = meta2.store_jobs.items()
+        assert isinstance(store_job.src_spec, GPULoadStoreSpec)
+        assert store_job.src_spec.block_ids.tolist() == [7, 8]
+        conn.update_connector_output(
+            KVConnectorOutput(
+                kv_connector_worker_meta=OffloadingWorkerMetadata(
+                    completed_jobs={store_job_id: 1}
+                )
+            )
+        )
+        assert manager.lookup(keys[3], ReqContext("check")) is LookupResult.HIT
+
+        # Empty range releases committed pins and fences real pending stores.
+        pending_job2 = _start_deferred_pending_store(
+            conn, request_id=91, block_ids=[11, 12]
+        )
+        req2 = create_request(request_id=2, num_tokens=20, block_size=4)
+        conn.on_new_request(req2)
+        keys2 = [make_offload_key(req2.block_hashes[2 * i + 1], 0) for i in range(2)]
+        _seed_cpu_keys(manager, keys2, [8, 16])
+        assert conn.get_num_new_matched_tokens(req2, 0) == (16, True)
+        assert not manager.is_evictable(keys2[0])
+        blocks2 = KVCacheBlocks(([KVCacheBlock(block_id=b) for b in (11, 12, 13, 14)],))
+        conn.update_state_after_alloc_for_range(req2, blocks2, KVLoadRange(0, 0))
+        assert manager.is_evictable(keys2[0])
+        assert manager.is_evictable(keys2[1])
+        meta3 = conn.build_connector_meta(SchedulerOutput.make_empty())
+        assert isinstance(meta3, OffloadingConnectorMetadata)
+        assert not meta3.load_jobs
+        assert pending_job2 in (meta3.jobs_to_flush or set())
+    finally:
+        conn.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("local_computed", "start_token", "adopted", "expected_blocks", "expected_idx"),
+    [
+        (0, 16, 32, [5, 6, 7, 8], 4),
+        (8, 16, 20, [5], 4),
+        (0, 12, 24, [4, 5, 6], 3),
+    ],
+)
+def test_offloading_range_aware_suffix_load(
+    local_computed, start_token, adopted, expected_blocks, expected_idx
+):
+    """Suffix range [start_token, adopted) handles block-aligned mid-chunk
+    starts and ends, local prefixes, pin release, selective fencing, and
+    hit-source attribution."""
+    conn, manager = _make_range_offloading()
+    try:
+        local_job = (
+            _start_deferred_pending_store(conn, request_id=90, block_ids=[1, 2])
+            if local_computed
+            else None
+        )
+        sibling_job = _start_deferred_pending_store(
+            conn, request_id=91, block_ids=[3, 4]
+        )
+
+        req = create_request(request_id=1, num_tokens=40, block_size=4)
+        conn.on_new_request(req)
+        keys = [make_offload_key(req.block_hashes[2 * i + 1], 0) for i in range(4)]
+        _seed_cpu_keys(manager, keys, [8, 16, 24, 32])
+
+        assert conn.get_num_new_matched_tokens(req, local_computed) == (
+            32 - local_computed,
+            True,
+        )
+        blocks = KVCacheBlocks(
+            ([KVCacheBlock(block_id=i + 1) for i in range(adopted // 4)],)
+        )
+
+        conn.update_state_after_alloc_for_range(
+            req, blocks, KVLoadRange(start_token, adopted)
+        )
+        assert conn.get_external_cache_hit_sources(req, adopted - start_token) == {
+            CacheHitSource.HOST: adopted - start_token
+        }
+        assert manager.is_evictable(keys[0])
+        assert manager.is_evictable(keys[1]) == (start_token >= 16)
+        assert not manager.is_evictable(keys[2])
+        assert manager.is_evictable(keys[3]) == (adopted < 32)
+
+        meta = conn.build_connector_meta(SchedulerOutput.make_empty())
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        assert sibling_job in (meta.jobs_to_flush or set())
+        if local_job is not None:
+            assert local_job not in (meta.jobs_to_flush or set())
+        [(_, load_job)] = meta.load_jobs.items()
+        assert isinstance(load_job.dst_spec, GPULoadStoreSpec)
+        assert load_job.dst_spec.block_ids.tolist() == expected_blocks
+        assert list(load_job.dst_spec.block_indices) == [expected_idx]
+    finally:
+        conn.shutdown()

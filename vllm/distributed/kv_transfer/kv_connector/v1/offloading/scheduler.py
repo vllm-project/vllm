@@ -19,7 +19,10 @@ from typing import Any
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorMetadata,
+    KVLoadRange,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     CachedBlockIds,
     OffloadingConnectorMetadata,
@@ -1195,6 +1198,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return None, False
 
         req_status.num_locally_computed_tokens = num_computed_tokens
+        req_status.load_start_tokens = None
         req_status.last_max_num_new_tokens = max_num_new_tokens
 
         num_hit_tokens: int | None
@@ -1605,7 +1609,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if num_external_tokens == 0:
             return sources
         req_status = self._req_status[request.request_id]
-        start = req_status.num_locally_computed_tokens
+        start = (
+            req_status.num_locally_computed_tokens
+            if req_status.load_start_tokens is None
+            else req_status.load_start_tokens
+        )
         end = start + num_external_tokens
 
         events: list[tuple[int, int, CacheHitSource]] = [
@@ -1661,6 +1669,21 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return 0
         return local_prefix_tokens // group_config.tokens_per_block
 
+    def _mark_write_candidate_blocks(
+        self, blocks: KVCacheBlocks, num_locally_computed_tokens: int
+    ) -> None:
+        for group_idx, group_blocks in enumerate(blocks.blocks):
+            if group_idx not in self._groups_sharing_offload_pool:
+                continue
+            num_prefix_blocks = self._num_prefix_blocks(
+                group_idx, num_locally_computed_tokens
+            )
+            self._current_batch_write_candidate_block_ids.update(
+                block.block_id
+                for block in group_blocks[num_prefix_blocks:]
+                if block.block_id != 0
+            )
+
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
     ):
@@ -1670,35 +1693,54 @@ class OffloadingConnectorScheduler(OffloadingParent):
         with nullcontext() if in_step else self.manager.lock:
             self._update_state_after_alloc(request, blocks, num_external_tokens)
 
+    def update_state_after_alloc_for_range(
+        self, request: Request, blocks: KVCacheBlocks, load_range: KVLoadRange
+    ) -> None:
+        in_step = self._step_region is not None
+        with nullcontext() if in_step else self.manager.lock:
+            self._update_state_after_alloc(
+                request, blocks, load_range.num_tokens, load_range=load_range
+            )
+
     def _update_state_after_alloc(
-        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
+        self,
+        request: Request,
+        blocks: KVCacheBlocks,
+        num_external_tokens: int,
+        *,
+        load_range: KVLoadRange | None = None,
     ):
         req_status = self._req_status[request.request_id]
         num_locally_computed_tokens = req_status.num_locally_computed_tokens
+        if load_range is not None:
+            assert not load_range.window_group_ids
         if num_external_tokens == 0:
+            req_status.load_start_tokens = None
             # Includes sibling-managed loads, whose destinations are unknown here.
-            for group_idx, group_blocks in enumerate(blocks.blocks):
-                if group_idx not in self._groups_sharing_offload_pool:
-                    continue
-                num_prefix_blocks = self._num_prefix_blocks(
-                    group_idx, num_locally_computed_tokens
-                )
-                self._current_batch_write_candidate_block_ids.update(
-                    block.block_id
-                    for block in group_blocks[num_prefix_blocks:]
-                    if block.block_id != 0
-                )
+            self._mark_write_candidate_blocks(blocks, num_locally_computed_tokens)
             # Core dropped the external hit after the connector committed it.
             # Release whatever the commit took; a no-op if nothing was.
             self._release_plan(req_status)
             return
+        if load_range is not None:
+            load_start_tokens = load_range.start_token
+            num_cached_tokens = load_range.end_token
+            assert load_start_tokens >= num_locally_computed_tokens
+            assert num_cached_tokens > load_start_tokens
+        else:
+            load_start_tokens = num_locally_computed_tokens
+            num_cached_tokens = num_locally_computed_tokens + num_external_tokens
 
         # prepare_load() below pins keys that get_num_new_matched_tokens()
         # already saw as HIT, so both must sit inside the same region.
 
         sync_load = request.request_id in self._current_batch_sync_loads
+        if load_range is not None:
+            assert not sync_load
+        req_status.load_start_tokens = (
+            load_range.start_token if load_range is not None else None
+        )
 
-        num_cached_tokens = num_locally_computed_tokens + num_external_tokens
         partial_tail_boundary = req_status.partial_tail_boundary
         if partial_tail_boundary is not None:
             assert partial_tail_boundary == num_cached_tokens
@@ -1721,12 +1763,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             assert len(group_blocks) >= num_gpu_blocks
             # ``load_start_gpu_block_idx``: the index in ``group_blocks`` where the
             # load region begins -- a slice bound, not a count of computed blocks.
-            # Scan from the computed boundary, not 0: sparse groups (Mamba,
-            # SWA) legitimately hold non-null unhashed blocks below it.
+            # Scan from the load start boundary, not 0: sparse groups (Mamba,
+            # SWA) legitimately hold non-null unhashed blocks below it, and
+            # range loads may start after a sibling connector's range.
             # Skip nulls (sentinel / out-of-retention padding).
-            first_fresh_gpu_block_idx = cdiv(
-                num_locally_computed_tokens, tokens_per_block
-            )
+            first_fresh_gpu_block_idx = cdiv(load_start_tokens, tokens_per_block)
             load_start_gpu_block_idx = num_gpu_blocks
             for i in range(first_fresh_gpu_block_idx, num_gpu_blocks):
                 block = group_blocks[i]
@@ -1743,7 +1784,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     max(load_start_gpu_block_idx, anchor_block), num_gpu_blocks
                 )
 
-            assert num_locally_computed_tokens % tokens_per_block == 0
+            assert load_start_tokens % tokens_per_block == 0
             num_pending_gpu_blocks = num_gpu_blocks - load_start_gpu_block_idx
 
             if group_config.sliding_window_size_in_chunks is not None:
@@ -1806,9 +1847,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
 
         # Null slots preserve transfer offsets and are excluded from fences.
-        self._current_batch_write_candidate_block_ids.update(
-            bid for bid in dst_block_ids if bid != 0
-        )
+        # In range loads, sibling connectors may write other blocks of the same
+        # request in this step, so fence every non-prefix block in our pools.
+        if load_range is not None:
+            self._mark_write_candidate_blocks(blocks, num_locally_computed_tokens)
+        else:
+            self._current_batch_write_candidate_block_ids.update(
+                bid for bid in dst_block_ids if bid != 0
+            )
 
         load_job_id = self._generate_job_id()
         self._current_batch_load_jobs[load_job_id] = TransferJob(
@@ -2556,6 +2602,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             # The reset evicts every stored chunk, including the ones this
             # admission's lookup had confirmed.
             status.num_offload_hit_tokens = 0
+            status.load_start_tokens = None
             status.partial_tail_boundary = None
             status.committed_plan = None
             # The ON_COMPUTE store handler restarts from chunk 0 below.

@@ -18,6 +18,7 @@ from tests.v1.kv_connector.unit.utils import (
     create_request,
     create_scheduler,
     create_vllm_config,
+    make_kv_cache_config,
     maybe_update_block_size,
     set_mtp_config,
 )
@@ -51,12 +52,25 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlKVConnectorStats,
 )
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    OffloadingConnectorMetadata,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+    OffloadingConnector,
+)
+from vllm.v1.core.kv_cache_manager import KVCacheBlock, KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
+from vllm.v1.kv_offload.base import (
+    GPULoadStoreSpec,
+    ReqContext,
+    StoreTrigger,
+    make_offload_key,
+)
+from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, KVConnectorWorkerMetadata
 from vllm.v1.request import RequestStatus
@@ -779,6 +793,140 @@ def test_range_lookup_repolls_all_sources_after_step_changes(change):
 def test_range_load_errors_are_unioned():
     connector = _range_connector([{"load_errors": [1, 2]}, {"load_errors": [2, 3]}])
     assert connector.get_block_ids_with_load_errors() == {1, 2, 3}
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    (
+        "offloading_first",
+        "local_computed",
+        "sibling_cfg",
+        "expected_sibling_range",
+        "expected_blocks",
+        "expected_idx",
+        "expected_sources",
+    ),
+    [
+        pytest.param(
+            True,
+            0,
+            {"endpoint": 32, "alignment": 16},
+            KVLoadRange(16, 32),
+            [1, 2, 3, 4],
+            0,
+            {CacheHitSource.HOST: 16, CacheHitSource.DISK: 16},
+            id="prefix-trim-and-sync-budget-forced-async",
+        ),
+        pytest.param(
+            True,
+            4,
+            {"endpoint": 32, "alignment": 16},
+            KVLoadRange(16, 32),
+            [2, 3, 4],
+            1,
+            {CacheHitSource.HOST: 12, CacheHitSource.DISK: 16},
+            id="mid-chunk-local-prefix",
+        ),
+        pytest.param(
+            False,
+            0,
+            {"endpoint": 12},
+            KVLoadRange(0, 12),
+            [4, 5, 6],
+            3,
+            {CacheHitSource.DISK: 12, CacheHitSource.HOST: 12},
+            id="mid-chunk-suffix-start",
+        ),
+    ],
+)
+def test_range_aware_multi_connector_with_offloading_connector(
+    offloading_first,
+    local_computed,
+    sibling_cfg,
+    expected_sibling_range,
+    expected_blocks,
+    expected_idx,
+    expected_sources,
+):
+    """MultiConnector injects range_aware_load=True and composes OffloadingConnector
+    with a range-aware sibling across prefix, mid-chunk local, and suffix ranges."""
+    offload_entry = {
+        "kv_connector": "OffloadingConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "cpu_bytes_to_use": 1 << 20,
+            "blocks_per_chunk": 2,
+            "sync_load_budget_bytes": 1 << 20,
+        },
+    }
+    sibling_entry = {
+        "kv_connector": "RangeTransport",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": sibling_cfg,
+    }
+    cfg = create_vllm_config(
+        block_size=4,
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "load_policy": "range_aware",
+            "connectors": [offload_entry, sibling_entry]
+            if offloading_first
+            else [sibling_entry, offload_entry],
+        },
+    )
+    multi = MultiConnector(
+        cfg,
+        KVConnectorRole.SCHEDULER,
+        make_kv_cache_config(block_size=4, num_blocks=32),
+    )
+    try:
+        off_idx = 0 if offloading_first else 1
+        offloading = multi.sub_connectors[off_idx]
+        sibling = multi.sub_connectors[1 - off_idx]
+        assert isinstance(offloading, OffloadingConnector)
+        assert isinstance(sibling, RangeTransport)
+        manager = offloading.scheduler.manager
+        assert isinstance(manager, CPUOffloadingManager)
+
+        req = create_request(request_id=1, num_tokens=40, block_size=4)
+        multi.on_new_request(req)
+        keys = [make_offload_key(req.block_hashes[2 * i + 1], 0) for i in range(3)]
+        writer = ReqContext("seed")
+        assert (
+            manager.prepare_store(
+                keys, [8, 16, 24], writer, trigger=StoreTrigger.ON_COMPUTE
+            )
+            is not None
+        )
+        manager.complete_store(
+            keys, [8, 16, 24], writer, trigger=StoreTrigger.ON_COMPUTE
+        )
+
+        total_end = max(24, sibling_cfg["endpoint"])
+        num_external = total_end - local_computed
+        assert multi.get_num_new_matched_tokens(req, local_computed) == (
+            num_external,
+            True,
+        )
+        blocks = KVCacheBlocks(
+            ([KVCacheBlock(block_id=i + 1) for i in range(total_end // 4)],)
+        )
+        multi.update_state_after_alloc(req, blocks, num_external)
+        assert sibling.loads == [expected_sibling_range]
+        assert multi.get_external_cache_hit_sources(req, num_external) == (
+            expected_sources
+        )
+        meta = multi.build_connector_meta(SchedulerOutput.make_empty())
+        assert meta.pending_async_loads == {req.request_id: (0, 1)}
+        off_meta = meta.metadata[off_idx]
+        assert isinstance(off_meta, OffloadingConnectorMetadata)
+        [(_, load_job)] = off_meta.load_jobs.items()
+        assert isinstance(load_job.dst_spec, GPULoadStoreSpec)
+        assert load_job.dst_spec.block_ids.tolist() == expected_blocks
+        assert list(load_job.dst_spec.block_indices) == [expected_idx]
+    finally:
+        multi.shutdown()
 
 
 @pytest.mark.parametrize("alignment", [0, -1])
