@@ -61,7 +61,7 @@ pub async fn report_orca_load(
     let format = header_value::<OrcaFormat>(request.headers(), ENDPOINT_LOAD_METRICS_FORMAT)?;
     let mut response = next.run(request).await;
     // TODO: report load for a provided `Llm` once the trait exposes it.
-    let Some(format) = format.filter(|_| state.has_engine_core_client()) else {
+    let Some(format) = format.filter(|_| state.engine_core().is_some()) else {
         return Ok(response);
     };
     // A stream is `text/event-stream`, and errors are not successes.

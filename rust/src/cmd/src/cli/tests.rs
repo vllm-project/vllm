@@ -11,7 +11,7 @@ use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBacke
 use vllm_engine_core_client::{CoordinatorMode as EngineCoreCoordinatorMode, TransportMode};
 use vllm_managed_engine::data_parallel::DataParallelTopology;
 use vllm_server::{
-    AdmissionLimits, ApiServerOptions, DecisionsReadStrategy, EngineCoreConfig, FingerprintMode,
+    AdmissionLimits, DecisionsReadStrategy, EngineCoreConfig, FingerprintMode,
     GenerationConfigMode, HttpListenerMode, LoraModulePath, OutputLogConfig, OutputLogging,
     ParserSelection, ReasoningEffort, RendererSelection,
 };
@@ -47,14 +47,6 @@ impl Cli {
             panic!("expected frontend args");
         };
         args.into_config()
-    }
-}
-
-impl SharedRuntimeArgs {
-    /// The API options that every listener is served with.
-    fn api_server_options(&self) -> ApiServerOptions {
-        let listener = HttpListenerMode::InheritedFd { fd: -1 };
-        self.server_config(listener, None).api_server_options
     }
 }
 
@@ -1480,7 +1472,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
 
     let config = parse(&[]);
     assert!(!config.server.api_server_options.server_dev_mode);
-    assert!(!config.server.api_server_options.allow_runtime_lora_updating);
+    assert!(!config.engine_core.allow_runtime_lora_updating);
     assert_eq!(config.server.api_server_options.max_n_sequences, 16384);
     assert_eq!(
         config.server.api_server_options.max_completion_prompts,
@@ -1526,7 +1518,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
         " 4 ",
     ]);
     assert!(config.server.api_server_options.server_dev_mode);
-    assert!(config.server.api_server_options.allow_runtime_lora_updating);
+    assert!(config.engine_core.allow_runtime_lora_updating);
     assert_eq!(config.server.api_server_options.max_n_sequences, 8);
     assert_eq!(config.server.api_server_options.max_completion_prompts, 4);
     assert!(config.server.keep_alive_on_engine_death);
@@ -1548,7 +1540,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
         "yes",
     ]);
     assert!(!config.server.api_server_options.skip_model_name_validation);
-    assert!(!config.server.api_server_options.allow_runtime_lora_updating);
+    assert!(!config.engine_core.allow_runtime_lora_updating);
     let config = parse(&["--skip-model-name-validation"]);
     assert!(config.server.api_server_options.skip_model_name_validation);
     let config = parse(&["--http-max-request-body-size", "0"]);
@@ -1585,13 +1577,16 @@ fn args_json_reads_env_only_settings() {
     );
     assert!(!args.engine_core.disable_request_id_randomization);
     assert!(!args.server.keep_alive_on_engine_death);
-    assert!(!args.api_server_options().skip_model_name_validation);
-    assert!(!args.api_server_options().server_dev_mode);
-    assert!(!args.api_server_options().allow_runtime_lora_updating);
-    assert_eq!(args.api_server_options().max_n_sequences, 16384);
-    assert_eq!(args.api_server_options().max_completion_prompts, 1024);
+    assert!(!args.server.api_server_options().skip_model_name_validation);
+    assert!(!args.server.api_server_options().server_dev_mode);
+    assert!(!args.engine_core.allow_runtime_lora_updating);
+    assert_eq!(args.server.api_server_options().max_n_sequences, 16384);
     assert_eq!(
-        args.api_server_options().request_body_limit_bytes,
+        args.server.api_server_options().max_completion_prompts,
+        1024
+    );
+    assert_eq!(
+        args.server.api_server_options().request_body_limit_bytes,
         Some(32 * 1024 * 1024)
     );
 
@@ -1609,17 +1604,20 @@ fn args_json_reads_env_only_settings() {
     );
     assert!(args.engine_core.disable_request_id_randomization);
     assert!(args.server.keep_alive_on_engine_death);
-    assert!(args.api_server_options().skip_model_name_validation);
-    assert!(args.api_server_options().server_dev_mode);
-    assert!(args.api_server_options().allow_runtime_lora_updating);
-    assert_eq!(args.api_server_options().max_n_sequences, 8);
-    assert_eq!(args.api_server_options().max_completion_prompts, 4);
+    assert!(args.server.api_server_options().skip_model_name_validation);
+    assert!(args.server.api_server_options().server_dev_mode);
+    assert!(args.engine_core.allow_runtime_lora_updating);
+    assert_eq!(args.server.api_server_options().max_n_sequences, 8);
+    assert_eq!(args.server.api_server_options().max_completion_prompts, 4);
     assert_eq!(
-        args.api_server_options().request_body_limit_bytes,
+        args.server.api_server_options().request_body_limit_bytes,
         Some(1024 * 1024)
     );
     let args = parse(r#","http_max_request_body_size":0"#).unwrap();
-    assert_eq!(args.api_server_options().request_body_limit_bytes, None);
+    assert_eq!(
+        args.server.api_server_options().request_body_limit_bytes,
+        None
+    );
 
     // Python sends the largest float for `inf`, which JSON cannot express.
     let args = parse(r#","log_stats_interval":1.7976931348623157e308"#).unwrap();
@@ -1658,7 +1656,7 @@ fn log_error_stack_defaults_to_server_dev_mode() {
 
     let json = |args_json: &str| {
         let args = read_args_json(args_json).unwrap();
-        args.api_server_options().log_error_stack
+        args.server.api_server_options().log_error_stack
     };
     assert!(!json(r#"{"model_tag":"Qwen/Qwen3-0.6B"}"#));
     assert!(json(
@@ -1694,7 +1692,7 @@ fn enable_scale_out_defaults_to_server_dev_mode() {
 
     let json = |args_json: &str| {
         let args = read_args_json(args_json).unwrap();
-        args.api_server_options().enable_scale_out
+        args.server.api_server_options().enable_scale_out
     };
     assert!(!json(r#"{"model_tag":"Qwen/Qwen3-0.6B"}"#));
     assert!(json(
@@ -2092,7 +2090,7 @@ fn request_body_log_level_other_than_debug_fails_under_enable_log_requests() {
         read_args_json(r#"{"model_tag":"Qwen/Qwen3-0.6B","request_body_log_level":"WARNING"}"#)
             .unwrap();
     assert_eq!(
-        args.api_server_options().request_body_log_level,
+        args.server.api_server_options().request_body_log_level,
         Some(LogLevel::Warning)
     );
 }
@@ -5088,7 +5086,6 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     enable_scale_out: false,
                     skip_model_name_validation: false,
                     server_dev_mode: false,
-                    allow_runtime_lora_updating: false,
                     sse_keep_alive_interval: None,
                     request_body_limit_bytes: Some(
                         33554432,
@@ -5139,6 +5136,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 coordinator_mode: MaybeInProc,
                 lora_modules: [],
                 default_mm_loras: {},
+                allow_runtime_lora_updating: false,
                 stream_interval: 1,
                 admission_limits: AdmissionLimits {
                     max_num_queued_reqs: None,
@@ -5256,7 +5254,6 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     enable_scale_out: false,
                     skip_model_name_validation: false,
                     server_dev_mode: false,
-                    allow_runtime_lora_updating: false,
                     sse_keep_alive_interval: None,
                     request_body_limit_bytes: Some(
                         33554432,
@@ -5303,6 +5300,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 coordinator_mode: MaybeInProc,
                 lora_modules: [],
                 default_mm_loras: {},
+                allow_runtime_lora_updating: false,
                 stream_interval: 1,
                 admission_limits: AdmissionLimits {
                     max_num_queued_reqs: None,
@@ -5530,7 +5528,6 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     enable_scale_out: false,
                     skip_model_name_validation: false,
                     server_dev_mode: false,
-                    allow_runtime_lora_updating: false,
                     sse_keep_alive_interval: None,
                     request_body_limit_bytes: Some(
                         33554432,
@@ -5577,6 +5574,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 },
                 lora_modules: [],
                 default_mm_loras: {},
+                allow_runtime_lora_updating: false,
                 stream_interval: 1,
                 admission_limits: AdmissionLimits {
                     max_num_queued_reqs: None,

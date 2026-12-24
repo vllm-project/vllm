@@ -1064,8 +1064,6 @@ impl ServerArgs {
                 || self.enable_scale_out.unwrap_or(self.server_dev_mode),
             skip_model_name_validation: self.skip_model_name_validation,
             server_dev_mode: self.server_dev_mode,
-            // Not an argument of the server: the routes need engine-core.
-            allow_runtime_lora_updating: false,
             sse_keep_alive_interval: (self.sse_keep_alive_interval > 0)
                 .then(|| Duration::from_secs(self.sse_keep_alive_interval)),
             request_body_limit_bytes: match self.http_max_request_body_size {
@@ -1115,21 +1113,6 @@ impl ServerArgs {
             allow_headers: self.allowed_headers.0.clone(),
             allow_credentials: self.allow_credentials,
         }
-    }
-}
-
-impl SharedRuntimeArgs {
-    /// Build the OpenAI-server config serving on the given HTTP and gRPC
-    /// listeners.
-    fn server_config(
-        &self,
-        listener_mode: HttpListenerMode,
-        grpc_listener_mode: Option<HttpListenerMode>,
-    ) -> ServerConfig {
-        let mut config = self.server.server_config(listener_mode, grpc_listener_mode);
-        config.api_server_options.allow_runtime_lora_updating =
-            self.engine_core.allow_runtime_lora_updating;
-        config
     }
 }
 
@@ -1352,7 +1335,7 @@ impl FrontendArgs {
         // adopted.
         let inherited = |fd: Option<i32>| fd.unwrap_or(-1);
         Ok(FrontendConfig {
-            server: runtime.server_config(
+            server: runtime.server.server_config(
                 HttpListenerMode::InheritedFd {
                     fd: inherited(self.listen_fd),
                 },
@@ -1449,7 +1432,7 @@ impl ServeArgs {
     }
 
     pub(super) fn to_server_config(&self) -> ServerConfig {
-        self.runtime.server_config(
+        self.runtime.server.server_config(
             self.listeners.http_listener_mode(),
             self.listeners.grpc_listener_mode(),
         )

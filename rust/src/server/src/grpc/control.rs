@@ -102,7 +102,7 @@ impl ControlServiceImpl {
     }
 
     fn require_profiler(&self) -> Result<(), Status> {
-        self.state.profiler.is_some().then_some(()).ok_or_else(|| {
+        self.state.profiler().is_some().then_some(()).ok_or_else(|| {
             Status::failed_precondition(
                 "the profiler is not configured; start vLLM with --profiler-config",
             )
