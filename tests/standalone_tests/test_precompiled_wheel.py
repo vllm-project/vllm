@@ -18,18 +18,21 @@ from typing import Any
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
-# setup.py executes setup() on import; load only the wheel utility class.
+# Load the wheel utilities and their regex without executing setup().
 setup_path = Path(__file__).resolve().parents[2] / "setup.py"
 nodes = [
     node
     for node in ast.parse(setup_path.read_text()).body
     if (isinstance(node, ast.ClassDef) and node.name == "precompiled_wheel_utils")
     or (isinstance(node, ast.Import) and node.names[0].name == "re")
+    or (
+        isinstance(node, ast.Assign)
+        and getattr(node.targets[0], "id", None)
+        == "PRECOMPILED_RUST_EXTENSION_MEMBER_REGEX"
+    )
 ]
 namespace: dict[str, Any] = {
-    "zipfile": zipfile,
     "shutil": shutil,
-    "_is_hip": lambda: namespace["VLLM_TARGET_DEVICE"] == "rocm",
     "subprocess": subprocess,
     "os": os,
     "logger": logging.getLogger("setup"),
@@ -204,63 +207,37 @@ class TestWheelExtraction(unittest.TestCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(tmp.name)
 
-    def extract(self, target, members, *, extensions=True):
+    def extract(self, *members, extensions=True):
         with zipfile.ZipFile("test.whl", "w") as wheel:
-            wheel.writestr("vllm/spinloop.abi3.so", b"")
-            for name, data in members.items():
-                wheel.writestr(f"vllm/{name}", data)
-        with patch.dict(namespace, VLLM_TARGET_DEVICE=target):
-            return wheel_utils.extract_precompiled_and_patch_package(
-                "test.whl",
-                None,
-                extract_extensions=extensions,
-                extract_rust_frontend=True,
-            )
+            for name in members:
+                wheel.writestr(f"vllm/{name}", b"")
+        return wheel_utils.extract_precompiled_and_patch_package(
+            "test.whl", None, extract_extensions=extensions, extract_rust_frontend=True
+        )
 
-    def test_reject_before_writing_any_files(self):
-        core = {"_C.abi3.so": b""}
-        cuda = {**core, "cumem_allocator.abi3.so": b"libcuda.so.1"}
-        rocm = {**core, "cumem_allocator.abi3.so": b"libamdhip64.so.7"}
-        split = {
-            "_C_stable_libtorch.abi3.so": b"",
-            "_moe_C_stable_libtorch.abi3.so": b"",
-        }
-        for target, members in [
-            ("cuda", split),
-            ("cuda", {**cuda, **split}),
-            ("cuda", {**cuda, "_moe_C.abi3.so": b""}),
-            ("rocm", {**rocm, "_rocm_C.abi3.so": b""}),
-            ("cuda", core),
-            ("cuda", rocm),
-            ("rocm", cuda),
-            ("cpu", cuda),
-            ("cuda", {"cumem_allocator.abi3.so": b"libcuda.so.1"}),
+    def test_split_moe_rejected_before_writing_files(self):
+        for core, moe in [
+            ("_C.abi3.so", "_moe_C.abi3.so"),
+            ("_C_stable_libtorch.abi3.so", "_moe_C_stable_libtorch.abi3.so"),
         ]:
-            with self.subTest(target=target, members=members):
-                with self.assertRaisesRegex(ValueError, "precompiled wheel"):
-                    self.extract(target, members)
+            with self.subTest(moe=moe):
+                with self.assertRaisesRegex(ValueError, "separate MoE extension"):
+                    self.extract("spinloop.abi3.so", core, moe)
                 self.assertFalse(Path("vllm").exists())
 
-    def test_matching_extensions(self):
-        for target, extra in [
-            ("cuda", {"cumem_allocator.abi3.so": b"libcuda.so.1"}),
-            ("rocm", {"cumem_allocator.abi3.so": b"libamdhip64.so.7"}),
-            ("cpu", {}),
-            ("cpu", {"_C_AVX2.abi3.so": b"", "_C_AVX512.abi3.so": b""}),
-            ("cpu", {"_C_SVE128.abi3.so": b"", "_C_SVE256.abi3.so": b""}),
+    def test_unified_and_cpu_extensions(self):
+        for extra in [
+            ("cumem_allocator.abi3.so",),
+            ("_C_AVX2.abi3.so", "_C_AVX512.abi3.so"),
+            ("_C_SVE128.abi3.so", "_C_SVE256.abi3.so"),
         ]:
-            with self.subTest(target=target, extra=extra):
-                members = {"_C.abi3.so": b"", **extra}
-                patch_data = self.extract(target, members)
-                self.assertCountEqual(
-                    patch_data["vllm"], ["spinloop.abi3.so", *members]
-                )
+            with self.subTest(extra=extra):
+                members = ("_C.abi3.so", *extra)
+                self.assertCountEqual(self.extract(*members)["vllm"], members)
 
-    def test_rust_only_ignores_native_layout(self):
-        rust = {"vllm-rs": b"", "_rust_test.abi3.so": b""}
-        data = self.extract(
-            "cuda", {**rust, "_C_stable_libtorch.abi3.so": b""}, extensions=False
-        )
+    def test_rust_only_ignores_split_moe(self):
+        rust = ("vllm-rs", "_rust_test.abi3.so")
+        data = self.extract(*rust, "_moe_C_stable_libtorch.abi3.so", extensions=False)
         self.assertCountEqual(data["vllm"], rust)
 
 

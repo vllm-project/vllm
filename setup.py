@@ -11,7 +11,6 @@ import shutil
 import subprocess
 import sys
 import sysconfig
-import zipfile
 from pathlib import Path
 from shutil import which
 
@@ -48,6 +47,9 @@ ROOT_DIR = Path(__file__).parent
 logger = logging.getLogger(__name__)
 
 PRECOMPILED_RUST_FRONTEND_PATH = ROOT_DIR / "vllm" / "vllm-rs"
+# setuptools-rust installs PyO3 artifacts as `<module>.<ext-suffix>`, where the
+# suffix ends with `.so` on Linux and macOS alike (e.g. `_rust_foo.abi3.so`).
+PRECOMPILED_RUST_EXTENSION_MEMBER_REGEX = re.compile(r"vllm/_rust_[^/]*\.so$")
 
 # cannot import envs directly because it depends on vllm,
 #  which is not installed yet
@@ -1082,44 +1084,6 @@ class precompiled_wheel_utils:
         return wheel_url, download_filename
 
     @staticmethod
-    def validate_extension_layout(wheel: zipfile.ZipFile, target: str) -> None:
-        if target not in ("cuda", "rocm", "cpu"):
-            return
-
-        # Check the archive before writing anything into an editable checkout.
-        legacy = {
-            "vllm/_C_stable_libtorch.abi3.so",
-            "vllm/_moe_C_stable_libtorch.abi3.so",
-            "vllm/_moe_C.abi3.so",
-            "vllm/_rocm_C.abi3.so",
-        }
-        allocator = "vllm/cumem_allocator.abi3.so"
-        names = set(wheel.namelist())
-        if legacy & names:
-            reason = "found the old split GPU extensions"
-        elif "vllm/_C.abi3.so" not in names:
-            reason = "missing vllm/_C.abi3.so"
-        elif allocator not in names:
-            if target == "cpu":
-                return
-            reason = f"missing GPU extension {allocator}"
-        elif target == "cpu":
-            reason = f"found GPU extension {allocator}"
-        else:
-            # Both GPU backends ship the allocator. Its driver dependency
-            # distinguishes them even when the wheel has no version suffix.
-            driver = b"libamdhip64.so" if target == "rocm" else b"libcuda.so"
-            if driver in wheel.read(allocator):
-                return
-            reason = f"{allocator} lacks the expected {driver.decode()} dependency"
-
-        raise ValueError(
-            f"Incompatible precompiled wheel for {target}: {reason}. "
-            "Use a matching wheel or unset VLLM_USE_PRECOMPILED and "
-            "VLLM_PRECOMPILED_WHEEL_LOCATION to build from source."
-        )
-
-    @staticmethod
     def extract_precompiled_and_patch_package(
         wheel_url_or_path: str,
         download_filename: str | None,
@@ -1128,6 +1092,7 @@ class precompiled_wheel_utils:
         extract_rust_frontend: bool,
     ) -> dict:
         import tempfile
+        import zipfile
 
         temp_dir = None
         try:
@@ -1149,8 +1114,11 @@ class precompiled_wheel_utils:
             with zipfile.ZipFile(wheel_path) as wheel:
                 exact_members = set()
                 if extract_extensions:
-                    target = "rocm" if _is_hip() else VLLM_TARGET_DEVICE
-                    precompiled_wheel_utils.validate_extension_layout(wheel, target)
+                    if any(name.startswith("vllm/_moe_C") for name in wheel.namelist()):
+                        raise ValueError(
+                            "This precompiled wheel has a separate MoE extension. "
+                            "Use a unified vllm._C wheel or build from source."
+                        )
                     exact_members.update(
                         {
                             "vllm/_C.abi3.so",
@@ -1174,8 +1142,6 @@ class precompiled_wheel_utils:
                 if extract_rust_frontend:
                     exact_members.add("vllm/vllm-rs")
 
-                # PyO3 uses platform-dependent suffixes ending in .so.
-                rust_extension_regex = re.compile(r"vllm/_rust_[^/]*\.so$")
                 flash_attn_regex = re.compile(
                     r"vllm/vllm_flash_attn/(?:[^/.][^/]*/)*(?!\.)[^/]*\.py"
                 )
@@ -1200,8 +1166,11 @@ class precompiled_wheel_utils:
                     if member.filename in exact_members:
                         file_members.append(member)
                         continue
-                    if extract_rust_frontend and rust_extension_regex.match(
-                        member.filename
+                    if (
+                        extract_rust_frontend
+                        and PRECOMPILED_RUST_EXTENSION_MEMBER_REGEX.match(
+                            member.filename
+                        )
                     ):
                         file_members.append(member)
                         continue
