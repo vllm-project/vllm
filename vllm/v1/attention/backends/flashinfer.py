@@ -55,6 +55,7 @@ from vllm.utils.flashinfer import (
     can_use_trtllm_attention,
     flashinfer_xqa_batch_decode_with_kv_cache,
     force_use_trtllm_attention,
+    has_flashinfer_jit_toolchain,
     pin_host_range_buf,
     supports_trtllm_attention,
     use_trtllm_attention,
@@ -862,6 +863,18 @@ class FlashInferBackend(AttentionBackend):
             and head_size == 64
         ):
             return "fa2 prefill misreads an NVFP4 KV cache at head_size 64"
+        # On SM8x, sinks run through FlashInfer's sink wrapper. It requests a
+        # kernel name that flashinfer-jit-cache does not ship, so FlashInfer
+        # compiles it at warmup.
+        if (
+            has_sink
+            and device_capability.major == 8
+            and not has_flashinfer_jit_toolchain()
+        ):
+            return (
+                "attention sinks on SM8x need nvcc and ninja to compile "
+                "(FLASHINFER_NVCC or CUDA_HOME, and PATH)"
+            )
         if use_mm_prefix:
             if kv_cache_dtype not in _MM_PREFIX_KV_DTYPES:
                 return f"mm_prefix is not supported with a {kv_cache_dtype} KV cache"

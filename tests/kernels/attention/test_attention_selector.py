@@ -899,3 +899,132 @@ def test_gemma4_without_fa4_backend(architecture, kv_cache_dtype, expected):
     ):
         Gemma4Config.verify_and_update_config(config)
     assert config.attention_config.backend == AttentionBackendEnum[expected]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="FlashInfer is CUDA-only")
+@pytest.mark.parametrize("missing", [None, "nvcc", "ninja"])
+@pytest.mark.parametrize("capability", [(8, 0), (8, 6), (8, 9), (9, 0), (12, 0)])
+@pytest.mark.parametrize("has_sink", [False, True])
+def test_flashinfer_sm8x_sinks_need_jit_toolchain(
+    has_sink, capability, missing, monkeypatch, tmp_path
+):
+    """The SM8x sink kernels are compiled when the engine warms up, so selection
+    must reject them, and fall back, when nvcc or ninja is missing."""
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("nvcc", "ninja"):
+        if tool != missing:
+            (bin_dir / tool).touch(mode=0o755)
+    monkeypatch.setenv("CUDA_HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.delenv("FLASHINFER_NVCC", raising=False)
+
+    reason = FlashInferBackend.supports_combination(
+        head_size=64,
+        dtype=torch.bfloat16,
+        kv_cache_dtype="auto",
+        block_size=16,
+        use_mla=False,
+        has_sink=has_sink,
+        use_sparse=False,
+        use_mm_prefix=False,
+        device_capability=DeviceCapability(*capability),
+    )
+    if has_sink and capability[0] == 8 and missing is not None:
+        assert reason is not None
+        assert "need nvcc and ninja" in reason
+    else:
+        assert reason is None
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="FlashInfer is CUDA-only")
+@pytest.mark.parametrize("home_has_nvcc", [False, True])
+@pytest.mark.parametrize("override", [None, "working", "broken", "relative"])
+def test_flashinfer_sm8x_sinks_honor_nvcc_override(
+    override, home_has_nvcc, monkeypatch, tmp_path
+):
+    """FlashInfer's JIT runs `FLASHINFER_NVCC` when it is set, so the check
+    must follow it, not `$CUDA_HOME/bin/nvcc`."""
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+
+    home = tmp_path / "home"
+    (home / "bin").mkdir(parents=True)
+    if home_has_nvcc:
+        (home / "bin" / "nvcc").touch(mode=0o755)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "ninja").touch(mode=0o755)
+    (tools / "alt-nvcc").touch(mode=0o755)
+    monkeypatch.setenv("CUDA_HOME", str(home))
+    monkeypatch.setenv("PATH", str(tools))
+    if override == "working":
+        monkeypatch.setenv("FLASHINFER_NVCC", str(tools / "alt-nvcc"))
+    elif override == "broken":
+        monkeypatch.setenv("FLASHINFER_NVCC", str(tools / "missing-nvcc"))
+    elif override == "relative":
+        # Runs from this process's cwd, but not from FlashInfer's build dir.
+        monkeypatch.chdir(tools)
+        monkeypatch.setenv("FLASHINFER_NVCC", "./alt-nvcc")
+    else:
+        monkeypatch.delenv("FLASHINFER_NVCC", raising=False)
+
+    reason = FlashInferBackend.supports_combination(
+        head_size=64,
+        dtype=torch.bfloat16,
+        kv_cache_dtype="auto",
+        block_size=16,
+        use_mla=False,
+        has_sink=True,
+        use_sparse=False,
+        use_mm_prefix=False,
+        device_capability=DeviceCapability(8, 6),
+    )
+    if override == "working" or (override is None and home_has_nvcc):
+        assert reason is None
+    else:
+        assert reason is not None
+        assert "need nvcc and ninja" in reason
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="FlashInfer is CUDA-only")
+@pytest.mark.parametrize("relative", ["ninja_on_path", "nvcc_on_path", "cuda_home"])
+def test_flashinfer_sm8x_sinks_reject_paths_relative_to_cwd(
+    relative, monkeypatch, tmp_path
+):
+    """FlashInfer runs nvcc and ninja from its build directory, so a tool found
+    through a path relative to this process's cwd does not count."""
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+
+    home = tmp_path / "home"
+    (home / "bin").mkdir(parents=True)
+    (home / "bin" / "nvcc").touch(mode=0o755)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "ninja").touch(mode=0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FLASHINFER_NVCC", raising=False)
+    monkeypatch.setenv("CUDA_HOME", str(home))
+    monkeypatch.setenv("PATH", str(tools))
+    if relative == "ninja_on_path":
+        monkeypatch.setenv("PATH", "tools")
+    elif relative == "nvcc_on_path":
+        monkeypatch.setenv("FLASHINFER_NVCC", "nvcc")
+        monkeypatch.setenv("PATH", f"home/bin:{tools}")
+    else:
+        monkeypatch.setenv("CUDA_HOME", "home")
+
+    reason = FlashInferBackend.supports_combination(
+        head_size=64,
+        dtype=torch.bfloat16,
+        kv_cache_dtype="auto",
+        block_size=16,
+        use_mla=False,
+        has_sink=True,
+        use_sparse=False,
+        use_mm_prefix=False,
+        device_capability=DeviceCapability(8, 6),
+    )
+    assert reason is not None
+    assert "need nvcc and ninja" in reason
