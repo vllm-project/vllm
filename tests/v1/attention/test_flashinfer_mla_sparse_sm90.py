@@ -504,20 +504,22 @@ _NO_KPOOL = object()
     ids=["bf16", "fp8"],
 )
 @pytest.mark.parametrize(
-    "index_kpool,prefill_lens",
+    "index_kpool,topk_width,prefill_lens",
     [
-        (4, [2048, 2049, 2050, 2051]),
-        (None, [2048] * 4),
-        (_NO_KPOOL, [2048] * 4),
+        (4, 2176, [2048, 2049, 2050, 2051]),
+        (None, 2048, [2048] * 4),
+        (_NO_KPOOL, 2048, [2048] * 4),
+        (_NO_KPOOL, 2176, [2176] * 4),
     ],
-    ids=["kpool4", "kpool_none", "no_kpool_attr"],
+    ids=["kpool4", "kpool_none", "no_kpool_attr", "sliding_window"],
 )
 def test_builder_kpool_from_model_config(
-    monkeypatch, index_kpool, prefill_lens, spec_dtype, expected_kv_dtype
+    monkeypatch, index_kpool, topk_width, prefill_lens, spec_dtype, expected_kv_dtype
 ):
     """The builder took kpool from the KV cache spec, whose tokens_per_state is
     1, so the tail pool was never read. The state plans the cache's logical
-    dtype: uint8 fp8 storage becomes float8_e4m3fn."""
+    dtype: uint8 fp8 storage becomes float8_e4m3fn. Without pooling, a buffer wider
+    than `index_topk` holds the keys of a sliding window too."""
     monkeypatch.setattr(
         sm90_mod.FlashInferMLASparseMetadataBuilder,
         "__init__",
@@ -531,7 +533,7 @@ def test_builder_kpool_from_model_config(
             self.index_kpool = kwargs["index_kpool"]
 
     monkeypatch.setattr(sm90_mod, "_SM90State", _RecordingState)
-    impl, _ = make_impl(64)
+    impl, _ = make_impl(64, topk_width=topk_width)
     spec = MLAAttentionSpec(
         block_size=BLOCK_SIZE, num_kv_heads=1, head_size=576, dtype=spec_dtype
     )
@@ -730,7 +732,7 @@ def test_plan_admits_cache_smaller_than_stale_indices(monkeypatch):
     assert not out.isnan().any()
 
 
-def test_supports_combination_gates(monkeypatch, default_vllm_config):
+def test_supports_combination_gates(monkeypatch):
     monkeypatch.setattr(sm90_mod, "has_flashinfer_sm90_nope_mla", lambda: True)
     call = lambda **kw: FlashInferMLASparseSM90Backend.supports_combination(
         head_size=576,
@@ -743,15 +745,6 @@ def test_supports_combination_gates(monkeypatch, default_vllm_config):
         use_mm_prefix=False,
         device_capability=SimpleNamespace(major=9),
         **kw,
-    )
-    assert call() is None  # no model config: only the feature gate applies
-
-    import vllm.config as cfg
-
-    monkeypatch.setattr(
-        cfg,
-        "get_current_vllm_config",
-        lambda: SimpleNamespace(model_config=None),
     )
     assert call() is None
     monkeypatch.setattr(sm90_mod, "has_flashinfer_sm90_nope_mla", lambda: False)

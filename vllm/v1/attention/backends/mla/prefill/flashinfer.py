@@ -12,12 +12,7 @@ from vllm.v1.attention.backends.mla.prefill.base import (
     MLADimensions,
     MLAPrefillBackend,
 )
-from vllm.v1.attention.backends.utils import (
-    PerLayerParameters,
-    get_per_layer_parameters,
-    infer_global_hyperparameters,
-    log2_lse_to_ln,
-)
+from vllm.v1.attention.backends.utils import log2_lse_to_ln
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -90,7 +85,6 @@ class FlashInferPrefillBackend(MLAPrefillBackend):
 
         self._prefill_main: BatchPrefillWithRaggedKVCacheWrapper | None = None
         self._prefill_chunks: list[BatchPrefillWithRaggedKVCacheWrapper] = []
-        self._global_hyperparameters: PerLayerParameters | None = None
         self._wrapper_workspace_ptr = 0
         self._workspace_spec = (
             (envs.VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE,),
@@ -113,42 +107,10 @@ class FlashInferPrefillBackend(MLAPrefillBackend):
                     )
                 )
 
-    def _resolve_global_hyperparameters(self) -> PerLayerParameters:
-        if self._global_hyperparameters is not None:
-            return self._global_hyperparameters
-
-        from vllm.model_executor.layers.attention.mla_attention import (
-            MLACommonImpl,
-        )
-        from vllm.model_executor.layers.attention_layer_base import (
-            AttentionLayerBase,
-        )
-
-        # Match any layer with an MLA impl, not just the MLAAttention wrapper:
-        # fused MLA modules (Kimi-K3's MultiHeadLatentAttention) register a
-        # different layer type. Keying on impl also excludes linear/KDA layers.
-        forward_context = self.vllm_config.compilation_config.static_forward_context
-        layer_names = [
-            name
-            for name, layer in forward_context.items()
-            if isinstance(layer, AttentionLayerBase)
-            and isinstance(getattr(layer, "impl", None), MLACommonImpl)
-        ]
-
-        self._global_hyperparameters = infer_global_hyperparameters(
-            get_per_layer_parameters(
-                self.vllm_config,
-                layer_names,
-                MLACommonImpl,  # type: ignore[type-abstract]
-            )
-        )
-        return self._global_hyperparameters
-
     def prepare_metadata(
         self,
         prefill_metadata: "MLACommonPrefillMetadata",
     ) -> None:
-        global_hyperparameters = self._resolve_global_hyperparameters()
         qo_indptr = prefill_metadata.query_start_loc
         has_context = prefill_metadata.chunked_context is not None
         (workspace_buffer,) = current_workspace_manager().get_simultaneous(
@@ -189,9 +151,7 @@ class FlashInferPrefillBackend(MLAPrefillBackend):
                 head_dim_qk=head_dim_qk,
                 head_dim_vo=head_dim_vo,
                 causal=True,
-                sm_scale=global_hyperparameters.sm_scale,
-                window_left=global_hyperparameters.window_left,
-                logits_soft_cap=global_hyperparameters.logits_soft_cap,
+                sm_scale=self.scale,
                 q_data_type=prefill_metadata.q_data_type,
                 o_data_type=prefill_metadata.output_dtype,
             )
@@ -209,9 +169,7 @@ class FlashInferPrefillBackend(MLAPrefillBackend):
                         head_dim_qk=head_dim_qk,
                         head_dim_vo=head_dim_vo,
                         causal=False,
-                        sm_scale=global_hyperparameters.sm_scale,
-                        window_left=global_hyperparameters.window_left,
-                        logits_soft_cap=global_hyperparameters.logits_soft_cap,
+                        sm_scale=self.scale,
                         q_data_type=prefill_metadata.q_data_type,
                         o_data_type=prefill_metadata.output_dtype,
                     )

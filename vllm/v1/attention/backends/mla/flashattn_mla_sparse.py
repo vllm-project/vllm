@@ -10,6 +10,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
+from vllm.model_executor.layers.attention.mla_attention import MLADims
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
     SparseMLACommonMetadata,
@@ -324,15 +325,6 @@ class FlashAttnMLASparseFA4Backend(FlashInferMLASparseTRTLLMBackend):
             # gather_kv_indices' last dim must be a whole number of n-tiles.
             if topk is None or topk % 128 != 0:
                 return f"FA4 sparse MLA requires index_topk % 128 == 0, got {topk}"
-            dims = (
-                getattr(hf_config, "kv_lora_rank", None),
-                getattr(hf_config, "qk_rope_head_dim", None),
-            )
-            if dims != (512, 64):
-                return (
-                    "FA4 sparse MLA requires (kv_lora_rank, qk_rope_head_dim) "
-                    f"== (512, 64), got {dims}"
-                )
             # Under DCP the query is all-gathered: the kernel sees heads * dcp_size.
             dcp_size = vllm_config.parallel_config.decode_context_parallel_size
             num_heads = vllm_config.model_config.get_num_attention_heads(
@@ -346,6 +338,16 @@ class FlashAttnMLASparseFA4Backend(FlashInferMLASparseTRTLLMBackend):
                     f"got num_heads={num_heads} * dcp_size={dcp_size}"
                 )
         return super().supports_combination(*args, **kwargs)
+
+    @classmethod
+    def supports_mla_dims(cls, mla_dims: MLADims) -> str | None:
+        dims = (mla_dims.kv_lora_rank, mla_dims.qk_rope_head_dim)
+        if dims != (512, 64):
+            return (
+                "FA4 sparse MLA requires (kv_lora_rank, qk_rope_head_dim) "
+                f"== (512, 64), got {dims}"
+            )
+        return super().supports_mla_dims(mla_dims)
 
 
 class FlashAttnMLASparseFA4MetadataBuilder(FlashInferMLASparseTRTLLMMetadataBuilder):

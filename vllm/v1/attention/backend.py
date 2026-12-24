@@ -19,6 +19,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.config.cache import CacheDType
+    from vllm.model_executor.layers.attention.mla_attention import MLADims
     from vllm.model_executor.layers.linear import ColumnParallelLinear
     from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
     from vllm.platforms.interface import DeviceCapability
@@ -302,6 +303,11 @@ class AttentionBackend(ABC):
         return None
 
     @classmethod
+    def supports_mla_dims(cls, mla_dims: "MLADims") -> str | None:
+        """Why this backend cannot serve an MLA layer of these dims, if so."""
+        return None
+
+    @classmethod
     def validate_configuration(
         cls,
         head_size: int,
@@ -324,6 +330,7 @@ class AttentionBackend(ABC):
         use_dcp: bool = False,
         use_rswa: bool = False,
         use_hisparse: bool = False,
+        mla_dims: "MLADims | None" = None,
     ) -> list[str]:
         invalid_reasons = []
         if not cls.supports_head_size(head_size):
@@ -395,6 +402,10 @@ class AttentionBackend(ABC):
         )
         if combination_reason is not None:
             invalid_reasons.append(combination_reason)
+        if mla_dims is not None:
+            mla_dims_reason = cls.supports_mla_dims(mla_dims)
+            if mla_dims_reason is not None:
+                invalid_reasons.append(mla_dims_reason)
         return invalid_reasons
 
     @classmethod

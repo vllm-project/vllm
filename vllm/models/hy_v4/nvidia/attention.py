@@ -28,6 +28,7 @@ from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import MLAAttention
+from vllm.model_executor.layers.attention.mla_attention import MLADims
 from vllm.model_executor.layers.hpc import hpc_gated_mla_gemm, hpc_gated_mla_supported
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -42,12 +43,12 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 )
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.sparse_attn_indexer import (
+    DeepseekV32IndexerCache,
     SparseAttnIndexer,
     fuse_indexer_wk_weights_proj,
     init_indexer_wk_weights_proj,
 )
 from vllm.model_executor.model_loader.weight_utils import make_attention_sink
-from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.model_executor.models.utils import compute_skip_topk_layers
 from vllm.models.hy_v4.common.mrope import (
     apply_mrope,
@@ -627,6 +628,7 @@ class HYV4MLAAttention(nn.Module):
             use_per_head_quant_scales=False,
             device_capability=capability,
             attn_type=AttentionType.DECODER,
+            mla_dims=MLADims.from_layer(self),
         )
         if invalid_reasons:
             logger.warning_once(

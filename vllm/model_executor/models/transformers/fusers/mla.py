@@ -6,18 +6,22 @@ import ast
 import inspect
 import textwrap
 from dataclasses import dataclass
+from itertools import takewhile
 from typing import TYPE_CHECKING, ClassVar
 
 from torch import fx, nn
 
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention.mla_attention import MLACommonBackend
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.models.transformers.fusers.base import StackedFuser
 from vllm.model_executor.models.transformers.fusers.rms_norm import RMSNormFuser
 from vllm.model_executor.models.transformers.fx_utils import (
     compile_forward,
     downstream_linear,
+    is_leaf_call,
     is_linear,
+    peel,
     recover_forward,
     replace_expr,
     returned_linear,
@@ -43,11 +47,6 @@ def _consumes_placeholder(node: fx.Node) -> bool:
         and isinstance(node.args[0], fx.Node)
         and node.args[0].op == "placeholder"
     )
-
-
-def _norm_size(norm: nn.Module) -> int:
-    weight = getattr(norm, "weight", None)
-    return weight.numel() if weight is not None else -1
 
 
 def _is_rms_norm(module: nn.Module) -> bool:
@@ -126,6 +125,8 @@ class MLAFuser(StackedFuser):
     kv_a_layernorm_name: str
     kv_b_proj_name: str
     o_proj_name: str | None
+    indexer_name: str | None = None
+    """The DSA indexer, whose top-k selection `_create_attention_instances` backs."""
     merged_name: ClassVar[str] = "fused_qkv_a_proj"
     merged_cls_name: ClassVar[str] = "MergedColumnParallelLinear"
 
@@ -135,6 +136,8 @@ class MLAFuser(StackedFuser):
         )
         if self.q_a_proj_name is not None:
             info_str += "; " + super().info(name).removeprefix("Fused: ")
+        if self.indexer_name is not None:
+            info_str += f"; {self.indexer_name} -> Indexer (DSA)"
         return info_str
 
     @property
@@ -153,7 +156,7 @@ class MLAFuser(StackedFuser):
     @classmethod
     def match(cls, graph: fx.Graph, module: nn.Module) -> "MLAFuser | None":
         # Find all `rms_norm(linear(placeholder))` chains.
-        chains = []
+        q_a_chains, kv_a_chains = [], []
         for node in graph.nodes:
             if node.op != "call_module" or is_linear(node, module) or not node.args:
                 continue
@@ -162,25 +165,22 @@ class MLAFuser(StackedFuser):
                 continue
             if not _is_rms_norm(module.get_submodule(node.target)):
                 continue
-            chains.append((source, node))
+            # The query latent is normalized whole, the KV latent after splitting off
+            # the rotary key. Widths can't tell them apart without RoPE (GLM-5-Next).
+            if peel(node.args[0]) is source:
+                q_a_chains.append((source, node))
+            # A norm on the rotary key (Dots3 Note) feeds no linear.
+            elif (kv_b_proj := downstream_linear(node, module)) is not None:
+                kv_a_chains.append((source, node, kv_b_proj))
 
-        # Tell the chains apart by width.
-        def is_kv_a(chain) -> bool:
-            source, rms_norm = chain
-            source_mod = module.get_submodule(source.target)
-            rms_norm_mod = module.get_submodule(rms_norm.target)
-            return source_mod.out_features != _norm_size(rms_norm_mod)
-
-        kv_a_chains = [chain for chain in chains if is_kv_a(chain)]
-        q_a_chains = [chain for chain in chains if not is_kv_a(chain)]
         # Exactly one KV chain is MLA's signature. The query chain is optional.
         if len(kv_a_chains) != 1 or len(q_a_chains) > 1:
             return None
-        kv_a_proj, kv_a_layernorm = kv_a_chains[0]
+        kv_a_proj, kv_a_layernorm, kv_b_proj = kv_a_chains[0]
 
         # Linear children claimed for a role so far; the rest resolve by elimination.
         claimed_linears = {kv_a_proj.target}
-        q_proj_name = q_a_proj = q_a_layernorm = q_b_proj = None
+        q_proj_name = q_a_proj = q_a_layernorm = q_b_proj = indexer = None
         if q_a_chains:
             # Find `q_b_proj(q_a_layernorm(q_a_proj(placeholder)))`.
             q_a_proj, q_a_layernorm = q_a_chains[0]
@@ -188,11 +188,21 @@ class MLAFuser(StackedFuser):
             if q_b_proj is None:
                 return None
             claimed_linears |= {q_a_proj.target, q_b_proj.target}
+            # A DSA indexer is the query latent's non-linear consumer, scaled or not.
+            indexers = [
+                node
+                for node in q_a_layernorm.users | q_b_proj.args[0].users
+                if node.op == "call_module" and not is_linear(node, module)
+            ]
+            if len(indexers) > 1:
+                return None
+            indexer = indexers[0] if indexers else None
         else:
-            # Find `q_proj(placeholder)`.
+            # Find `q_proj(placeholder)`. An output gate (Ling 3.0) also reads the
+            # input, but only after the attention interface.
             placeholder_linears = {
                 node.target
-                for node in graph.nodes
+                for node in takewhile(lambda n: not is_leaf_call(n), graph.nodes)
                 if is_linear(node, module) and _consumes_placeholder(node)
             }
             if len(q_proj_candidates := placeholder_linears - claimed_linears) != 1:
@@ -200,9 +210,7 @@ class MLAFuser(StackedFuser):
             q_proj_name = next(iter(q_proj_candidates))
             claimed_linears.add(q_proj_name)
 
-        # Find `kv_b_proj(kv_a_layernorm(...))`.
-        kv_b_proj = downstream_linear(kv_a_layernorm, module)
-        if kv_b_proj is None or kv_b_proj.target in claimed_linears:
+        if kv_b_proj.target in claimed_linears:
             return None
         claimed_linears.add(kv_b_proj.target)
 
@@ -221,15 +229,18 @@ class MLAFuser(StackedFuser):
             kv_a_layernorm_name=kv_a_layernorm.target,
             kv_b_proj_name=kv_b_proj.target,
             o_proj_name=o_proj_name,
+            indexer_name=indexer.target if indexer else None,
         )
 
     def validate(self, module: nn.Module, vllm_config: "VllmConfig") -> bool:
-        return vllm_config.model_config.use_mla
+        return vllm_config.model_config.use_mla and MLACommonBackend.supports_head_size(
+            module.kv_lora_rank + module.qk_rope_head_dim
+        )
 
     def update_forward(self, module: nn.Module) -> None:
         """Merge `q_a_proj` and `kv_a_proj` into one fused down proj then split.
-        Bypass the KV expansion method so the compressed latent reaches the `vllm_mla`
-        attention interface unexpanded."""
+        Bypass the KV expansion method so the compressed latent reaches the attention
+        interface unexpanded."""
         funcdef, fn = recover_forward(type(module))
         if (q_a_proj_name := self.q_a_proj_name) is not None:
             # q_a_proj is usually inside the `else` of `if self.q_lora_rank is None`.

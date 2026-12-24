@@ -41,6 +41,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
+from vllm.model_executor.layers.attention.mla_attention import MLADims
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
 )
@@ -222,17 +223,16 @@ class FlashInferMLASparseSM90Backend(AttentionBackend):
             )
         if not use_sparse:
             return "FLASHINFER_MLA_SPARSE_SM90 requires sparse MLA"
-        from vllm.config import get_current_vllm_config
+        return None
 
-        vllm_config = get_current_vllm_config()
-        if vllm_config.model_config is not None:
-            hf = vllm_config.model_config.hf_text_config
-            # The SM90 FA2/FA3 kernel covers ckv=512 with kpe in {0, 64}
-            # (NoPE models and DeepSeek-style rope MLA alike).
-            if hf.kv_lora_rank != 512:
-                return "FLASHINFER_MLA_SPARSE_SM90 requires kv_lora_rank=512"
-            if hf.qk_rope_head_dim not in (0, 64):
-                return "FLASHINFER_MLA_SPARSE_SM90 requires qk_rope_head_dim in (0, 64)"
+    @classmethod
+    def supports_mla_dims(cls, mla_dims: MLADims) -> str | None:
+        # The SM90 FA2/FA3 kernel covers ckv=512 with kpe in {0, 64}
+        # (NoPE models and DeepSeek-style rope MLA alike).
+        if mla_dims.kv_lora_rank != 512:
+            return "FLASHINFER_MLA_SPARSE_SM90 requires kv_lora_rank=512"
+        if mla_dims.qk_rope_head_dim not in (0, 64):
+            return "FLASHINFER_MLA_SPARSE_SM90 requires qk_rope_head_dim in (0, 64)"
         return None
 
     @staticmethod
@@ -551,6 +551,13 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             if kv_cache_spec.dtype == torch.uint8
             else kv_cache_spec.dtype
         )
+        index_kpool = int(getattr(hf_config, "index_kpool", 1) or 1)
+        # Without pooling, the buffer's width includes the layers' sliding window
+        index_topk = (
+            topk_indices_buffer.shape[1]
+            if index_kpool == 1
+            else int(hf_config.index_topk)
+        )
         hisparse = vllm_config.attention_config.hisparse_config is not None
         make_state = functools.partial(
             _SM90State,
@@ -562,8 +569,8 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             kv_lora_rank=impl.kv_lora_rank,
             qk_rope_head_dim=impl.qk_rope_head_dim,
             sm_scale=impl.scale,
-            index_topk=int(hf_config.index_topk),
-            index_kpool=int(getattr(hf_config, "index_kpool", 1) or 1),
+            index_topk=index_topk,
+            index_kpool=index_kpool,
         )
         self.state = make_state()
         self.prefill_state = (

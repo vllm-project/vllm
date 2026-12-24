@@ -969,6 +969,7 @@ class CompilationConfig:
         "vllm::mistral5_gdp_attention",
         "vllm::sparse_attn_indexer",
         "vllm::rocm_aiter_sparse_attn_indexer",
+        "vllm::transformers_append_window",
         "vllm::deepseek_v4_attention",
         "vllm::hpc_rope_norm_forward",
         "vllm::step5_csa_attention",

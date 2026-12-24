@@ -33,6 +33,7 @@ from tests.v1.core.utils import (
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
+from vllm.model_executor.layers.attention.mla_attention import MLADims
 from vllm.models.kimi_k3.common.dsa_cache import SelfAddressedMLASpec
 from vllm.utils import host_memory
 from vllm.v1.attention.backend import (
@@ -1649,6 +1650,46 @@ def test_copy_kv_cache_blocks_overlaid_views_copy_whole_block(device: str):
     torch.testing.assert_close(
         raw.view(num_tensors, num_blocks, block_stride), expected
     )
+
+
+@pytest.mark.parametrize("utils", [attn_utils, cpu_attn_utils])
+def test_mla_layers_with_different_head_dims_get_their_own_builder(monkeypatch, utils):
+    """A builder holds one prefill backend, which has the head dims and scale of
+    one layer, so an equal latent KV layout isn't enough to share it."""
+    backend = SimpleNamespace(
+        full_cls_name=lambda: (__name__, "MLA"),
+        get_supported_kernel_block_sizes_for_layers=lambda *_: [16],
+    )
+    layers = {
+        name: SimpleNamespace(
+            get_attn_backend=lambda: backend,
+            kv_sharing_target_layer_name=None,
+            num_heads=4,
+            mla_dims=MLADims(None, 512, qk_nope_head_dim, 64, 128),
+        )
+        for name, qk_nope_head_dim in [("a", 128), ("b", 64), ("c", 128)]
+    }
+    monkeypatch.setattr(
+        utils,
+        "get_layers_from_vllm_config",
+        lambda _config, _type, names=None: {n: layers[n] for n in names or layers},
+    )
+    monkeypatch.setattr(utils, "get_attn_cg_support", lambda *_: None, raising=False)
+    monkeypatch.setattr(AttentionGroup, "create_metadata_builders", lambda *_, **__: 0)
+    spec = new_kv_cache_spec(num_kv_heads=1, head_size=576)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(list(layers), spec)],
+    )
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
+        parallel_config=SimpleNamespace(use_ubatching=False),
+    )
+
+    groups = utils.init_attn_backend(kv_cache_config, vllm_config, "cpu")[0]
+
+    assert [group.layer_names for group in groups[0]] == [["a", "c"], ["b"]]
 
 
 def test_pp_stage_without_group_layers_keeps_manager_block_size():

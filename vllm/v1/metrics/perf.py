@@ -756,6 +756,8 @@ class MLAConfigParser(Parser):
         """Parse MLA-specific compression dimensions and KV-cache dtype byte size."""
         model_config = vllm_config.model_config
         cfg = model_config.hf_text_config
+        if getattr(cfg, "is_heterogeneous", False):
+            raise InvalidComponent("MLA dimensions can differ between layers")
 
         args.kv_lora_rank = get_required(cfg, "kv_lora_rank")
         args.qk_nope_head_dim = get_required(cfg, "qk_nope_head_dim")

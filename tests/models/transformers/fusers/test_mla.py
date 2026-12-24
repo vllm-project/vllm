@@ -7,11 +7,16 @@ Transformers attribute names) and, when the query is low-rank, merge the checkpo
 separate `q_a_proj`/`kv_a_proj_with_mqa` weights into the single fused down-projection.
 """
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from vllm.model_executor.models.transformers import vllm_mla_attention_forward
+from vllm.model_executor.models.transformers.base import VLLM_ATTN_ATTR
 from vllm.model_executor.models.transformers.fuser import get_fuser
 from vllm.model_executor.models.transformers.fusers import MLAFuser
 from vllm.model_executor.models.transformers.fx_utils import trace
@@ -108,6 +113,59 @@ def test_update_forward_rewrites_real_attention(q_lora_rank):
     if fuser.q_a_proj_name is not None:
         assert _FUSED_QKV_A_PROJ in names
         assert not {"q_a_proj", "kv_a_proj_with_mqa"} & names
+
+
+@pytest.mark.parametrize(
+    "model_type, cls_prefix, q_names",
+    [
+        # An output gate reads the input too, like `q_proj`.
+        ("bailing_hybrid", "BailingHybrid", ("q_proj", None, None)),
+        # The rotary key has its own norm.
+        ("dots3_note", "Dots3NoteText", (None, "q_a_proj", "q_b_proj")),
+        # Without RoPE, `kv_a_proj_with_mqa` is as wide as its norm.
+        ("glm5_next", "Glm5NextText", (None, "q_a_proj", "q_b_proj")),
+    ],
+)
+def test_real_variants(model_type, cls_prefix, q_names):
+    modeling = pytest.importorskip(
+        f"transformers.models.{model_type}.modeling_{model_type}"
+    )
+    config = getattr(modeling, f"{cls_prefix}Config")()
+    with torch.device("meta"):
+        attn = getattr(modeling, f"{cls_prefix}Attention")(config, layer_idx=0)
+    fuser = MLAFuser.match(trace(attn), attn)
+    assert isinstance(fuser, MLAFuser)
+    assert (fuser.q_proj_name, fuser.q_a_proj_name, fuser.q_b_proj_name) == q_names
+    assert fuser.kv_a_proj_name == "kv_a_proj_with_mqa"
+    assert fuser.kv_a_layernorm_name == "kv_a_layernorm"
+    assert fuser.kv_b_proj_name == "kv_b_proj"
+    fuser.update_forward(attn)
+
+
+def test_interface_without_rope():
+    """GLM-5-Next passes a rotary key of width 0."""
+    self_attn = Mock(v_head_dim=4, use_sparse=False)
+    module = SimpleNamespace(**{VLLM_ATTN_ATTR: self_attn})
+    query, kv_c, k_pe = (torch.empty(1, h, 3, d) for h, d in ((2, 8), (1, 16), (1, 0)))
+    vllm_mla_attention_forward(module, query, kv_c, k_pe, None)
+    assert self_attn.forward.call_args.args[2].shape == (3, 1, 0)
+
+
+@pytest.mark.parametrize("model_type", ["deepseek_v32", "axk2", "dots3_note_text"])
+def test_discovers_dsa_indexer(model_type: str):
+    """`q_b_proj` reads the query latent like the indexer (DeepSeek-V3.2), after a cat
+    (A.X-K2), or both read it scaled (Dots3 Note)."""
+    from transformers import AutoConfig, AutoModel
+
+    try:
+        config = AutoConfig.for_model(model_type, num_hidden_layers=1)
+    except ValueError:
+        pytest.skip(f"The installed transformers has no {model_type!r} model")
+    with torch.device("meta"):
+        attn = AutoModel.from_config(config).layers[0].self_attn
+    fuser = MLAFuser.match(trace(attn), attn)
+    assert isinstance(fuser, MLAFuser)
+    assert fuser.indexer_name == "indexer"
 
 
 class _Norm(nn.Module):

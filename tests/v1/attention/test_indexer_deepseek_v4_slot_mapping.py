@@ -116,6 +116,66 @@ def test_adaptive_indexer_uses_configured_max_decode_len():
 
 
 @requires_accelerator
+@pytest.mark.parametrize(
+    "num_speculative_tokens, query_starts, decode_lens",
+    [(2, [0, 1, 3, 9], [0, 95, 96]), (0, [0, 1, 2, 8], [0, 96])],
+)
+def test_indexer_excludes_window(num_speculative_tokens, query_starts, decode_lens):
+    """The top-k only ranks the keys before the window the layer attends anyway."""
+    device = torch.device(DEVICE_TYPE)
+    window = 4
+    kv_cache_spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    vllm_config = create_vllm_config(
+        model_name="vllm/tiny-random-LlamaForCausalLM", max_model_len=1024
+    )
+    if num_speculative_tokens:
+        vllm_config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=num_speculative_tokens
+        )
+    vllm_config.compilation_config.static_forward_context = {
+        "layer": SimpleNamespace(excluded_window=window)
+    }
+    builder = DeepseekV32IndexerMetadataBuilder(
+        kv_cache_spec=kv_cache_spec,
+        layer_names=["layer"],
+        vllm_config=vllm_config,
+        device=device,
+        block_table_width=16,
+    )
+
+    # Two decodes, one of them still within the window, and a prefill
+    query_start_loc_cpu = torch.tensor(query_starts, dtype=torch.int32)
+    seq_lens_cpu = torch.tensor([3, 100, 6], dtype=torch.int32)
+    seq_lens = seq_lens_cpu.to(device)
+    metadata = builder.build(
+        0,
+        CommonAttentionMetadata(
+            query_start_loc=query_start_loc_cpu.to(device),
+            query_start_loc_cpu=query_start_loc_cpu,
+            seq_lens=seq_lens,
+            seq_lens_cpu_upper_bound=seq_lens_cpu,
+            num_reqs=3,
+            num_actual_tokens=query_starts[-1],
+            max_query_len=6,
+            max_seq_len=100,
+            block_table_tensor=torch.ones((3, 16), dtype=torch.int32, device=device),
+            slot_mapping=torch.arange(query_starts[-1], device=device),
+            causal=True,
+        ),
+    )
+
+    assert metadata.decode is not None and metadata.prefill is not None
+    assert metadata.decode.seq_lens.view(-1).tolist() == decode_lens
+    (chunk,) = metadata.prefill.chunks
+    num_keys = chunk.cu_seqlen_ke - chunk.cu_seqlen_ks
+    assert num_keys.tolist() == [0, 0, 0, 0, 1, 2]
+    # Shared with the metadata of the other layers
+    assert seq_lens.tolist() == seq_lens_cpu.tolist()
+
+
+@requires_accelerator
 @pytest.mark.parametrize("query_lens", [[1], [6] * 16, [0, 2, 6, 0, 4], [0, 0, 0]])
 @pytest.mark.parametrize("padding", [0, 17])
 def test_fused_indexer_decode_metadata(query_lens, padding):
@@ -252,8 +312,10 @@ def test_indexer_draft_decode_metadata_update_is_capture_safe():
 
 
 @requires_accelerator
-@pytest.mark.parametrize("compress_ratio", [1, 4])
-def test_indexer_draft_decode_refresh_follows_new_batch(monkeypatch, compress_ratio):
+@pytest.mark.parametrize("compress_ratio, window", [(1, 0), (4, 0), (1, 20)])
+def test_indexer_draft_decode_refresh_follows_new_batch(
+    monkeypatch, compress_ratio, window
+):
     """Without a prior build(), the refresh must not keep the last batch's state."""
     monkeypatch.setattr(indexer_module, "has_deep_gemm", lambda: False)
     device = torch.device(DEVICE_TYPE)
@@ -262,6 +324,7 @@ def test_indexer_draft_decode_refresh_follows_new_batch(monkeypatch, compress_ra
     builder = object.__new__(DeepseekV32IndexerMetadataBuilder)
     builder.dcp_world_size = 1
     builder.compress_ratio = compress_ratio
+    builder.excluded_window = window
     builder.arange_buffer = torch.arange(num_reqs + 1, dtype=torch.int32, device=device)
     builder.kv_cache_spec = SimpleNamespace(block_size=64, num_states=64)
 
@@ -300,6 +363,7 @@ def test_indexer_draft_decode_refresh_follows_new_batch(monkeypatch, compress_ra
     assert torch.all(decode.per_req_decode_lens == 1)
     assert torch.all(decode.decode_lens == 1)
     expected_seq_lens = torch.div(seq_lens, compress_ratio, rounding_mode="floor")
+    expected_seq_lens = (expected_seq_lens - window).clamp(min=0)
     torch.testing.assert_close(decode.seq_lens.flatten(), expected_seq_lens)
 
 

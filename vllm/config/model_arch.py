@@ -50,7 +50,7 @@ class ModelArchitectureConfig:
     """Quantization configuration dictionary containing quantization parameters."""
 
     is_deepseek_mla: bool
-    """Whether the model is a DeepSeek MLA model."""
+    """Whether the layer uses DeepSeek's MLA, or any layer for the whole model."""
 
     is_mm_prefix_lm: bool
     """Whether the model uses image bidirectional attention."""
@@ -95,8 +95,8 @@ class ModelArchitectureConfig:
 
         Fields that agree across layers are taken as they are. Fields that differ
         are collapsed with `max`, so buffers are sized for the largest layer, and
-        the differing values are kept per layer. No field is named here: which
-        ones vary is whatever the checkpoint says.
+        the differing values are kept per layer. Which ones vary is whatever the
+        checkpoint says.
         """
         if not layers:
             raise ValueError("a model must have at least one layer")
@@ -111,16 +111,15 @@ class ModelArchitectureConfig:
                 merged[f.name] = values[0]
                 continue
             # `bool` is an `int`, so an exact type check is what keeps a varying
-            # flag from collapsing to `any`. `is_deepseek_mla` doing that would
-            # make `use_mla` true model wide, and `get_num_kv_heads` then returns
-            # 1 for every layer, discarding the overrides built here.
-            if not all(type(value) in (int, float) for value in values):
+            # flag from collapsing to `any`. Only `is_deepseek_mla` should do that.
+            is_numeric = all(type(value) in (int, float) for value in values)
+            if not is_numeric and f.name != "is_deepseek_mla":
                 raise ValueError(
                     f"{f.name!r} varies across layers and has no whole-model "
-                    f"value: {sorted(set(map(repr, values)))}. Only numeric "
-                    f"fields collapse (with `max`, to size buffers for the "
-                    f"largest layer); give this one an explicit rule in "
-                    f"ModelArchitectureConfig.from_layers."
+                    f"value: {sorted(set(map(repr, values)))}. Only "
+                    f"`is_deepseek_mla` and numeric fields collapse (these with "
+                    f"`max`, to size buffers for the largest layer); give this one "
+                    f"an explicit rule in ModelArchitectureConfig.from_layers."
                 )
             merged[f.name] = max(values)
             for override, value in zip(overrides, values):

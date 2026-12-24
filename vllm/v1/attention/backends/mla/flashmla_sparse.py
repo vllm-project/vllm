@@ -13,6 +13,7 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention.mla_attention import MLADims
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
     SparseMLACommonMetadata,
@@ -254,41 +255,36 @@ class FlashMLASparseBackend(AttentionBackend):
         use_mm_prefix: bool,
         device_capability: DeviceCapability,
     ) -> str | None:
-        if head_size == 512:
-            # GLM5Next NoPE (qk_rope_head_dim == 0, kv_lora_rank == 512) has
-            # head_size 512 and is served here on SM90, either by the direct
-            # 512-wide bf16 cache or by the 576 fp8_ds_mla layout with a zero
-            # RoPE slot (see FlashMLASparseImpl.q_head_size). Plain fp8,
-            # SM100, and rope-carrying 512 models must fall through to
-            # FlashInfer/TRITON.
-            if (
-                kv_cache_dtype in (None, "auto", "bfloat16", "float16", "fp8_ds_mla")
-                and device_capability.major == 9
-            ):
-                # NoPE-512 is only correct for rope-free models.
-                # Precedent for reading hf_text_config in supports_combination:
-                # flashinfer_mla_sparse.py.
-                from vllm.config import get_current_vllm_config
-
-                vllm_config = get_current_vllm_config()
-                if vllm_config.model_config is not None:
-                    hf_text_config = vllm_config.model_config.hf_text_config
-                    if getattr(hf_text_config, "qk_rope_head_dim", 64) != 0:
-                        return (
-                            "FLASHMLA_SPARSE supports head_size 512 only for "
-                            "rope-free (NoPE) models"
-                        )
-            else:
-                return (
-                    "FLASHMLA_SPARSE supports head_size 512 only with bf16 or "
-                    "fp8_ds_mla kv-cache on SM90 (NoPE), got "
-                    f"kv_cache_dtype={kv_cache_dtype}, "
-                    f"capability={device_capability}"
-                )
+        # GLM5Next NoPE (qk_rope_head_dim == 0, kv_lora_rank == 512) has
+        # head_size 512 and is served here on SM90, either by the direct
+        # 512-wide bf16 cache or by the 576 fp8_ds_mla layout with a zero
+        # RoPE slot (see FlashMLASparseImpl.q_head_size). Plain fp8, SM100, and
+        # rope-carrying 512 models (see `supports_mla_dims`) must fall through
+        # to FlashInfer/TRITON.
+        if head_size == 512 and (
+            kv_cache_dtype not in (None, "auto", "bfloat16", "float16", "fp8_ds_mla")
+            or device_capability.major != 9
+        ):
+            return (
+                "FLASHMLA_SPARSE supports head_size 512 only with bf16 or "
+                "fp8_ds_mla kv-cache on SM90 (NoPE), got "
+                f"kv_cache_dtype={kv_cache_dtype}, "
+                f"capability={device_capability}"
+            )
         if kv_cache_dtype == "nvfp4_ds_mla" and device_capability.major != 10:
             return (
                 f"FLASHMLA_SPARSE only supports the {kv_cache_dtype} kv-cache "
                 "dtype on SM100 (Blackwell)"
+            )
+        return None
+
+    @classmethod
+    def supports_mla_dims(cls, mla_dims: MLADims) -> str | None:
+        rope_dim = mla_dims.qk_rope_head_dim
+        if rope_dim != 0 and mla_dims.kv_lora_rank + rope_dim == 512:
+            return (
+                "FLASHMLA_SPARSE supports head_size 512 only for "
+                "rope-free (NoPE) models"
             )
         return None
 

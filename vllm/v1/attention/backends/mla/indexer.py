@@ -1055,6 +1055,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             getattr(layers.get(name), "use_sp_shardq", False)
             for name in self.layer_names
         )
+        # Most recent keys, which the top-k leaves out as the layer always attends them
+        self.excluded_window = max(
+            getattr(layers.get(n), "excluded_window", 0) for n in self.layer_names
+        )
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
@@ -1590,6 +1594,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 num_prefill_tokens=0,
                 prefill=None,
                 decode=None,
+                positions=common_attn_metadata.positions,
                 pcp_partitioned=common_attn_metadata.pcp_partitioned,
             )
 
@@ -1729,6 +1734,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     cp_kv_cache_interleave_size=self.compressed_cp_interleave_size,
                     pcp_plan=pcp_plan,
                     positions=positions,
+                    excluded_window=self.excluded_window,
                 )
                 # Skip when total_seq_lens is 0 (i.e., no compressed token).
                 if metadata is not None:
@@ -1903,6 +1909,16 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     self.expanded_seq_lens_buffer[num_decodes:num_decode_tokens] = 0
                     seq_lens = self.expanded_seq_lens_buffer[:num_decode_tokens]
 
+            if self.excluded_window:
+                # Outside the buffer, `seq_lens` is shared with the other builders
+                out = (
+                    seq_lens
+                    if seq_lens_is_buffer_view
+                    else self.decode_seq_lens_buffer[:num_decodes]
+                )
+                torch.sub(seq_lens, self.excluded_window, out=out).clamp_(min=0)
+                seq_lens = out
+
             # Non-MTP: deep_gemm paged MQA logits requires 2D context_lens
             # (csrc/apis/attention.hpp). Unsqueeze to (B, 1) so downstream
             # kernels see the same (B, next_n) layout as the MTP path.
@@ -1945,6 +1961,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             num_prefill_tokens=num_prefill_tokens,
             prefill=prefill_metadata,
             decode=decode_metadata,
+            positions=common_attn_metadata.positions,
             block_table=common_attn_metadata.block_table_tensor,
             pcp_partitioned=common_attn_metadata.pcp_partitioned,
         )
@@ -1993,6 +2010,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             )
         else:
             decode.seq_lens.view(-1).copy_(metadata.seq_lens)
+            if self.excluded_window:
+                decode.seq_lens.sub_(self.excluded_window).clamp_(min=0)
         decode.decode_lens.fill_(1)
 
         if current_platform.is_cuda() and has_deep_gemm():
@@ -2024,6 +2043,7 @@ def build_prefill_chunk_metadata(
     cp_kv_cache_interleave_size: int = 1,
     pcp_plan: PCPGlobalChunkPlan | None = None,
     positions: torch.Tensor | None = None,
+    excluded_window: int = 0,
 ) -> DeepseekV32IndexerPrefillChunkMetadata | None:
     if pcp_plan is not None:
         total_seq_lens = pcp_plan.total
@@ -2131,6 +2151,8 @@ def build_prefill_chunk_metadata(
         COMPRESS_RATIO=compress_ratio,
         positions=positions,
     )
+    if excluded_window:
+        cu_seq_len_ke = torch.maximum(cu_seq_len_ke - excluded_window, cu_seq_len_ks)
 
     pcp_deinterleave_idx = pcp_plan.deinterleave_idx if pcp_plan is not None else None
 

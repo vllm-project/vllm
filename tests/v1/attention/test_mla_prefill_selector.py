@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from vllm.config import AttentionConfig, ModelConfig, VllmConfig
+from vllm.model_executor.layers.attention.mla_attention import MLADims
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability, Platform
 from vllm.v1.attention.backends.mla.prefill.base import MLADimensions
@@ -234,6 +235,18 @@ class TestGetMLAPrefillBackend:
 
             backend = get_mla_prefill_backend(vllm_config)
             assert backend.get_name() == "FLASH_ATTN"
+
+    def test_selects_for_the_dimensions_of_the_layer(self):
+        """Layers may differ from the model-wide dimensions, and each other."""
+        with patch("vllm.platforms.current_platform") as mock_platform:
+            get_mla_prefill_backend(
+                _make_vllm_config(), MLADims(1536, 512, 192, 64, 256)
+            )
+
+        (selector_config,) = mock_platform.get_mla_prefill_backend_cls.call_args.args
+        assert selector_config.mla_dimensions == MLADimensions(
+            qk_nope_head_dim=192, qk_rope_head_dim=64, v_head_dim=256
+        )
 
     def test_explicit_flash_attn_selection(self):
         try:

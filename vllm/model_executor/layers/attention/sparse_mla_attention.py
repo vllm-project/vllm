@@ -24,10 +24,10 @@ from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonMetadata,
     MLACommonMetadataBuilder,
     MLACommonPrefillMetadata,
+    MLADims,
     accumulate_mla_context_chunk,
     align_mla_chunked_context_workspace_size,
     build_mla_chunked_context_metadata,
-    get_mla_dims,
     get_mla_workspace_dtype,
     init_mla_context_partial,
     should_align_mla_indptr,
@@ -353,7 +353,6 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         self.vllm_config = vllm_config
         self.device = device
         self.model_config = vllm_config.model_config
-        self.mla_dims = get_mla_dims(self.model_config)
         self.topk_tokens: int = vllm_config.model_config.hf_text_config.index_topk
         self.req_id_per_token_buffer = torch.empty(
             (vllm_config.scheduler_config.max_num_batched_tokens,),
@@ -386,12 +385,13 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         self.chunked_prefill_workspace_size = (
             self.determine_chunked_prefill_workspace_size(vllm_config)
         )
-        workspace_head_size = (
-            self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim
-        )
         attention_layer = vllm_config.compilation_config.static_forward_context[
             layer_names[0]
         ]
+        self.mla_dims = MLADims.from_layer(attention_layer)
+        workspace_head_size = (
+            self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim
+        )
         layer_prefill_backend = attention_layer.prefill_backend
         kv_cache_dtype = attention_layer.kv_cache_dtype
         self.q_data_type = self.model_config.dtype
