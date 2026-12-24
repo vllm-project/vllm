@@ -1,0 +1,38 @@
+{
+  "messages": [
+    {"role": "user", "content": "Look up the records."},
+    {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": " ",
+      "tool_calls": [
+        {
+          "id": "call-values",
+          "type": "function",
+          "function": {
+            "name": "lookup",
+            "arguments": "{\"nested\": {\"b\": 2,  \"a\": [1,2]}, \"array\": [1, 2], \"n\": 1e2, \"n\": 1.50, \"large\": 18446744073709551617, \"s\": \"a\\nb\", \"bool\": true, \"nil\": null} trailing"
+          }
+        },
+        {
+          "id": "call-whitespace",
+          "type": "function",
+          "function": {"name": "lookup", "arguments": " "}
+        },
+        {
+          "id": "call-empty",
+          "type": "function",
+          "function": {"name": "lookup", "arguments": ""}
+        },
+        {
+          "id": "call-malformed",
+          "type": "function",
+          "function": {"name": "lookup", "arguments": "  {\"x\":  "}
+        }
+      ]
+    },
+    {"role": "user", "content": "Continue."}
+  ],
+  "tool_choice": "none",
+  "template_kwargs": {"thinking": true}
+}
