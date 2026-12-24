@@ -193,6 +193,22 @@ class MaxQueuedTokensError(GracefulHTTPError):
         )
 
 
+class RequestExceedsQueueLimitError(VLLMValidationError):
+    """Raised when a request alone needs more slots than max_num_queued_reqs.
+
+    Returns HTTP 400 (Bad Request): no server with this limit can admit the
+    request, so retrying it elsewhere cannot succeed.
+    """
+
+    def __init__(self, n: int, max_num_reqs: int):
+        super().__init__(
+            f"The request needs {n} slots, more than --max-num-queued-reqs "
+            f"({max_num_reqs}). No server with this limit can admit it: send "
+            "fewer sequences or items per request, or raise "
+            "--max-num-queued-reqs."
+        )
+
+
 class ProfilerAlreadyActiveError(GracefulHTTPError):
     """Raised when a profiling session is already active."""
 

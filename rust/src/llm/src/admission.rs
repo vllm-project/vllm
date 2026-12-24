@@ -20,7 +20,8 @@ use crate::{Error, Result};
 
 /// Queue limits checked before a request reaches engine-core. A request over
 /// either one is rejected with a retryable error, served as HTTP 503 so that
-/// clients and load balancers retry it elsewhere.
+/// clients and load balancers retry it elsewhere. One that alone exceeds
+/// `max_num_queued_reqs` is invalid instead (HTTP 400).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct AdmissionLimits {
     /// Maximum number of unfinished engine requests (waiting or running). A
@@ -62,9 +63,17 @@ impl Admission {
         let counters = &self.counters;
         let n = u64::from(n);
 
+        // A limit of 0 still means queue-full for every request, like in Python.
+        let max_reqs = self.limits.max_num_queued_reqs;
+        if let Some(max) = max_reqs
+            && max > 0
+            && n > max
+        {
+            return Err(Error::RequestExceedsQueueLimit { n, max });
+        }
+
         // Reserve the request slots in one step, so that concurrent admissions
         // never exceed the limit together.
-        let max_reqs = self.limits.max_num_queued_reqs;
         (counters.requests)
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |requests| {
                 let requests = requests + n;
@@ -188,6 +197,21 @@ mod tests {
         drop(first);
         assert!(admission.admit(2, 1).is_ok());
         drop(second);
+    }
+
+    #[test]
+    fn request_larger_than_the_limit_is_invalid() {
+        let admission = with_limits(Some(3), None);
+        let guards = admission.admit(3, 1).unwrap();
+        // Even with a full queue: the client's error, which takes no slot and
+        // is not an overload rejection.
+        assert!(matches!(
+            admission.admit(4, 1),
+            Err(Error::RequestExceedsQueueLimit { n: 4, max: 3 })
+        ));
+        assert_eq!(counts(&admission), (3, 3));
+        assert_eq!(rejections(&admission), (0, 0));
+        drop(guards);
     }
 
     #[test]

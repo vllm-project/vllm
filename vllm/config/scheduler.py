@@ -131,8 +131,10 @@ class SchedulerConfig:
     """Maximum number of requests that can be in-flight (waiting or running)
     at the same time, or None for no limit. When the limit is reached, new
     requests are rejected with HTTP 503 so the client can retry on another
-    instance. This bounds vLLM's otherwise unbounded request queue and is
-    primarily a coarse capacity valve.
+    instance; a request whose own slot count is above the limit gets HTTP
+    400 instead, since no instance with this limit can run it. This bounds
+    vLLM's otherwise unbounded request queue and is primarily a coarse
+    capacity valve.
 
     Unlike `max_num_seqs`, which applies per data-parallel rank, this
     limit is enforced in the API server process and counts in-flight
