@@ -36,7 +36,10 @@ from vllm.distributed.aux_output_connector.store import (
 )
 from vllm.distributed.aux_output_connector.worker import (
     InlineAuxOutputWorkerConnector,
+    PendingAuxOutput,
 )
+from vllm.platforms import current_platform
+from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu import async_utils
@@ -262,6 +265,34 @@ def test_worker_skips_aux_outputs_for_internal_warmup_step():
     assert worker.prepare_output(_input_batch([], np.array([]), np.array([]))) is None
     worker._capturer.snapshot_routing_data.assert_not_called()
     worker.close()
+
+
+def test_aux_output_copy_reuses_slot_across_devices():
+    """A CPU copy must not leave a pageable slab for an accelerator copy."""
+    worker = _make_worker(1, max_concurrent_batches=1)
+    rows = torch.arange(6, dtype=torch.int32).reshape(1, *_SHAPE)
+    device = current_platform.device_type if torch.accelerator.is_available() else "cpu"
+    try:
+        for src in (rows, (rows + 1).to(device), rows + 2):
+            pending = PendingAuxOutput(
+                connector=worker,
+                request_ids=["request"],
+                token_starts=np.array([0]),
+                query_start_loc=np.array([0, 1]),
+                routed_experts_gpu=src,
+            )
+            pending.enqueue_cpu_copy(np.array([1]), np.array([0]))
+            if src.device.type != "cpu":
+                torch.accelerator.synchronize()
+            out = pending.routed_experts
+            assert out is not None
+            np.testing.assert_array_equal(out, src.cpu().numpy())
+            if src.device.type == "cpu":
+                assert not out.base.is_pinned()
+            elif is_pin_memory_available():
+                assert out.base.is_pinned()
+    finally:
+        worker.close()
 
 
 def test_next_step_does_not_consume_pending_output(monkeypatch):

@@ -47,7 +47,9 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
     bind_routed_experts_capturer,
 )
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.platform_utils import is_pin_memory_available
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -324,7 +326,7 @@ class AuxOutputWorkerConnector(ABC):
     # Class-level defaults keep unit tests constructing subclasses via
     # `object.__new__` safe without duplicating internal ring state.
     _d2h_slot_cursor: int = 0
-    _pinned_slabs: dict[tuple[str, int], torch.Tensor] | None = None
+    _pinned_slabs: dict[tuple[str, int, bool], torch.Tensor] | None = None
     _max_num_batched_tokens: int = 0
     _field_capturer: AuxFieldCapturer | None = None
 
@@ -360,7 +362,7 @@ class AuxOutputWorkerConnector(ABC):
         self._lock = Lock()
         self._max_concurrent_batches = vllm_config.max_concurrent_batches
         self._max_num_batched_tokens = max_num_batched_tokens
-        # Ring buffer of pinned host slabs for true async CUDA DMA D2H copies.
+        # Ring buffer of pinned host slabs for asynchronous device-to-host copies.
         self._d2h_slot_cursor = 0
         self._pinned_slabs = {}
 
@@ -375,7 +377,13 @@ class AuxOutputWorkerConnector(ABC):
         slabs = self._pinned_slabs
         if slabs is None:
             slabs = self._pinned_slabs = {}
-        key = (field_name, slot)
+        async_copy = src.is_cuda or (
+            src.device.type != "cpu"
+            and src.device.type == current_platform.device_type
+            and is_pin_memory_available()
+        )
+        # A CPU field must not seed an accelerator slot with pageable memory.
+        key = (field_name, slot, async_copy)
         slab = slabs.get(key)
         need_rows = src.shape[0]
         trailing = src.shape[1:]
@@ -394,13 +402,13 @@ class AuxOutputWorkerConnector(ABC):
                 (alloc_rows, *trailing),
                 dtype=src.dtype,
                 device="cpu",
-                pin_memory=src.is_cuda,
+                pin_memory=async_copy,
             )
             slabs[key] = slab
         dst = slab[:need_rows]
-        dst.copy_(src, non_blocking=src.is_cuda)
-        if src.is_cuda:
-            src.record_stream(torch.cuda.current_stream())
+        dst.copy_(src, non_blocking=async_copy)
+        if async_copy:
+            src.record_stream(torch.accelerator.current_stream(src.device))
         return dst.numpy()
 
     @abstractmethod
