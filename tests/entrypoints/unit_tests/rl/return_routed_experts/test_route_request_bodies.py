@@ -70,6 +70,9 @@ def test_non_object_body_is_rejected(client, path, body):
         ("/update_weights", {"update_info": 1}),
         ("/update_weights", {"update_info": [1, 2]}),
         ("/update_weights", {"update_info": "x"}),
+        ("/finish_weight_update", []),
+        ("/finish_weight_update", 1),
+        ("/finish_weight_update", "x"),
         ("/finish_weight_update", {"model": None}),
         ("/finish_weight_update", {"model": None, "baseline": {"k": "v"}}),
         ("/finish_weight_update", {"model": "invalid"}),
@@ -81,7 +84,10 @@ def test_non_object_body_is_rejected(client, path, body):
 )
 def test_invalid_field_is_rejected_before_the_engine(client, path, body):
     # Reaching the engine would also abort an in-progress weight update.
-    assert post(client, path, body).status_code == 400
+    response = post(client, path, body)
+    assert response.status_code == 400
+    if isinstance(body, dict) and "model" in body:
+        assert response.json()["error"]["param"] == "body.model"
     assert client.app.state.engine_client.calls == []
 
 
