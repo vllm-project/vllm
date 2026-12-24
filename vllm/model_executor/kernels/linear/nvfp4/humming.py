@@ -5,12 +5,9 @@ import dataclasses
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.humming import (
-    apply_humming_linear,
-    get_humming_linear_compute_config,
     humming_executed_input_quant_key,
-    prepare_humming_linear_layer_config,
+    prepare_humming_linear,
     quant_key_to_input_schema,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -23,12 +20,9 @@ from vllm.model_executor.utils import (
     set_kernel_parameter,
 )
 from vllm.platforms import current_platform
-from vllm.utils.humming import create_humming_locks
 from vllm.utils.import_utils import has_humming
 
 from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
-
-logger = init_logger(__name__)
 
 
 class HummingNvFp4LinearKernel(NvFp4LinearKernel):
@@ -92,14 +86,12 @@ class HummingNvFp4LinearKernel(NvFp4LinearKernel):
             )
             input_quant_key = kNvfp4Dynamic
         input_schema = quant_key_to_input_schema(input_quant_key)
-        self.layer_config = prepare_humming_linear_layer_config(
+        self.humming = prepare_humming_linear(
             layer,
             quant_config,
             input_schema=input_schema,
             allow_input_schema_fallback=self.allow_input_schema_fallback,
         )
-        self.compute_config = get_humming_linear_compute_config()
-        self.locks = create_humming_locks(layer.weight.device)
 
     def apply_weights(
         self,
@@ -107,14 +99,7 @@ class HummingNvFp4LinearKernel(NvFp4LinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return apply_humming_linear(
-            layer,
-            x,
-            skip_bias_add=bias is None,
-            layer_config=self.layer_config,
-            compute_config=self.compute_config,
-            locks=self.locks,
-        )
+        return self.humming(x, skip_bias_add=bias is None)
 
 
 class HummingHadamardNvFp4LinearKernel(HummingNvFp4LinearKernel):
@@ -143,4 +128,7 @@ class HummingHadamardNvFp4LinearKernel(HummingNvFp4LinearKernel):
         super().process_weights_after_loading(layer)
         layer.weight_schema = dataclasses.replace(
             layer.weight_schema, hadamard_block_size=self.hadamard_block_size
+        )
+        self.humming = dataclasses.replace(
+            self.humming, hadamard_block_size=self.hadamard_block_size
         )

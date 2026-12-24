@@ -3,14 +3,16 @@
 """KV cache planning: grouping, sizing, and memory-fit logic."""
 
 import math
-from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Sequence
+from collections import defaultdict
+from collections.abc import Sequence
+from copy import copy
 from dataclasses import replace
-from functools import partial, reduce
+from functools import reduce
 from typing import TYPE_CHECKING, Any
 
-from vllm.config import SpeculativeConfig, VllmConfig
+from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.utils.collection_utils import chunk_list
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import get_dtype_size
@@ -42,6 +44,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     KVCacheLayout,
     KVCacheSpec,
+    KVCacheStage,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
@@ -96,12 +99,13 @@ def _more_kv_cache_memory_hint(
 
 
 def _check_enough_kv_cache_memory(
+    builder: KVCacheConfigBuilder,
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroup],
     available_memory: int,
-    get_needed_memory: Callable[[], int],
-    max_model_len: int,
-    estimate_max_model_len: Callable[[int], int],
-    hint: str,
-):
+    after_warmup: bool = False,
+) -> None:
+    hint = _more_kv_cache_memory_hint(vllm_config, after_warmup=after_warmup)
     if available_memory <= 0:
         raise ValueError(
             f"No available memory for the cache blocks. {hint} "
@@ -109,10 +113,14 @@ def _check_enough_kv_cache_memory(
             "for more details."
         )
 
-    needed_memory = get_needed_memory()
+    needed_memory = _max_memory_usage_bytes_from_groups(
+        builder, vllm_config, kv_cache_groups
+    )
 
     if needed_memory > available_memory:
-        estimated_max_len = estimate_max_model_len(available_memory)
+        estimated_max_len = _estimate_max_model_len_from_groups(
+            builder, vllm_config, kv_cache_groups, available_memory
+        )
         estimated_msg = ""
         if estimated_max_len > 0:
             estimated_msg = (
@@ -122,110 +130,13 @@ def _check_enough_kv_cache_memory(
 
         raise ValueError(
             f"To serve at least one request with the model's max seq len "
-            f"({max_model_len}), ({format_gib(needed_memory)} GiB KV "
+            f"({vllm_config.model_config.max_model_len}), "
+            f"({format_gib(needed_memory)} GiB KV "
             f"cache is needed, which is larger than the available KV cache "
             f"memory ({format_gib(available_memory)} GiB). {estimated_msg}"
             f"{hint} Decreasing `max_model_len` also reduces what is needed. "
             f"See https://docs.vllm.ai/en/latest/configuration/conserving_memory/ "
             f"for more details."
-        )
-
-
-def max_memory_usage_bytes(
-    vllm_config: VllmConfig, layer_configs: Iterable[KVCacheLayerConfig]
-) -> int:
-    """Get the maximum memory usage in bytes for the given KV cache specs."""
-    return sum(layer.max_memory_usage_bytes(vllm_config) for layer in layer_configs)
-
-
-def estimate_max_model_len(
-    vllm_config: VllmConfig,
-    layer_configs: dict[str, KVCacheLayerConfig],
-    available_memory: int,
-) -> int:
-    """Estimates the maximum model length that can fit in the available memory
-    using binary search.
-
-    This function temporarily modifies max_model_len during estimation but
-    restores the original value before returning, ensuring no side effects.
-
-    Args:
-        vllm_config: The global VllmConfig
-        layer_configs: The KV cache config of each attention layer in the model
-        available_memory: Memory available for KV cache in bytes.
-
-    Returns:
-        The estimated maximum model length that can fit in the available memory.
-
-    """
-    # Save the original max_model_len to restore after estimation
-    original_max_model_len = vllm_config.model_config.max_model_len
-
-    # Define a function to check if a given model length fits in memory
-    def fits_in_memory(model_len: int) -> bool:
-        # Temporarily modify the max_model_len for this calculation
-        vllm_config.model_config.max_model_len = model_len
-        # Calculate memory needed for the given model length
-        memory_needed = max_memory_usage_bytes(vllm_config, layer_configs.values())
-        return memory_needed <= available_memory
-
-    try:
-        # Binary search for the maximum model length
-        left, right = 1, original_max_model_len
-
-        # If even the smallest model length doesn't fit, return 0
-        if not fits_in_memory(left):
-            return 0
-
-        # Binary search for the maximum model length that fits
-        result = 1
-        while left <= right:
-            mid = (left + right) // 2
-            if fits_in_memory(mid):
-                result = mid
-                left = mid + 1
-            else:
-                right = mid - 1
-        return result
-    finally:
-        # Always restore the original max_model_len to avoid side effects
-        vllm_config.model_config.max_model_len = original_max_model_len
-
-
-def check_enough_kv_cache_memory(
-    vllm_config: VllmConfig,
-    layer_configs: dict[str, KVCacheLayerConfig],
-    available_memory: int,
-):
-    """Checks whether `available_memory` is enough for the KV cache to hold at
-    least one request with the model's max_model_len.
-
-    Args:
-        vllm_config: The global VllmConfig
-        layer_configs: The KV cache config of each attention layer in the model
-        available_memory: Memory available for KV cache in bytes.
-
-    Raises:
-        ValueError: If there is not enough memory available for the KV cache.
-
-    """
-    # No need to check for available memory if there are no KV cache layers
-    if layer_configs:
-        # Reserve the null block BlockPool permanently holds back, so the check
-        # plans against usable blocks, as in get_kv_cache_configs. Group a copy
-        # of the specs since grouping may unify them in-place.
-        groups = get_kv_cache_groups(vllm_config, dict(layer_configs))
-        check_memory = (
-            available_memory - _pool_bytes_per_block(vllm_config, groups)
-            if groups
-            else available_memory
-        )
-        _check_enough_kv_cache_memory(
-            check_memory,
-            lambda: max_memory_usage_bytes(vllm_config, layer_configs.values()),
-            vllm_config.model_config.max_model_len,
-            lambda am: estimate_max_model_len(vllm_config, layer_configs, am),
-            _more_kv_cache_memory_hint(vllm_config),
         )
 
 
@@ -256,23 +167,10 @@ def _bucket_layers(
     return buckets
 
 
-def may_override_num_blocks(vllm_config: VllmConfig, num_blocks: int) -> int:
-    """Override the number of kv cache blocks if `num_gpu_blocks_override` is set.
-    The override is logged once, at the call site in `get_kv_cache_configs`.
-    """
-    if vllm_config.cache_config.num_gpu_blocks_override is not None:
-        num_blocks = vllm_config.cache_config.num_gpu_blocks_override
-    return num_blocks
-
-
 def _pool_bytes_per_block(
     vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup]
 ) -> int:
-    """Bytes consumed by one block in the worker's shared KV cache pool, mirroring
-    the divisor used by `get_kv_cache_config_from_groups` to convert
-    `available_memory` into `num_blocks`. Used to compute the effective KV cache
-    capacity once `num_gpu_blocks_override` is applied.
-    """
+    """Bytes consumed by one block in the worker's shared device KV cache pool."""
     return _get_kv_cache_bytes_per_block(
         [group for group in kv_cache_groups if not group.host_resident],
         vllm_config.cache_config.get_resolved_kv_cache_layout(),
@@ -291,7 +189,6 @@ def _pool_bytes_per_block_from_builder(
     value through `KVCacheConfigBuilder._get_pool_bytes_per_block`. HiSparse
     keeps the pure computation, since probing its placement would check the host
     pool against `max_model_len` before auto-fit shortens it.
-    `num_gpu_blocks_override` is suppressed so it cannot inflate the probe.
     """
     if not kv_cache_groups:
         return 0
@@ -300,14 +197,9 @@ def _pool_bytes_per_block_from_builder(
     pool_bytes = builder._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
     if pool_bytes is not None:
         return pool_bytes
-    saved_override = vllm_config.cache_config.num_gpu_blocks_override
-    vllm_config.cache_config.num_gpu_blocks_override = None
-    try:
-        probe = builder.get_kv_cache_config_from_groups(
-            vllm_config, kv_cache_groups, num_blocks=1
-        )
-    finally:
-        vllm_config.cache_config.num_gpu_blocks_override = saved_override
+    probe = builder.get_kv_cache_config_from_groups(
+        vllm_config, kv_cache_groups, num_blocks=1
+    )
     backing_sizes = {
         tensor.size for tensor in probe.kv_cache_tensors if not tensor.host_resident
     }
@@ -319,13 +211,6 @@ def _pool_bytes_per_block_from_builder(
             "with several device allocations."
         )
     return backing_sizes.pop()
-
-
-def get_uniform_page_size(kv_cache_specs: Iterable[KVCacheSpec]) -> int:
-    """Get the page size of the KV cache."""
-    page_sizes = {layer.page_size_bytes for layer in kv_cache_specs}
-    assert len(page_sizes) == 1
-    return page_sizes.pop()
 
 
 def unify_kv_cache_spec_page_size(
@@ -363,7 +248,8 @@ def unify_kv_cache_spec_page_size(
         layer_spec = layer_config.spec
         if layer_spec.page_size_bytes == max_page_size:
             new_layer_configs[layer_name] = layer_config
-        elif isinstance(layer_spec, MambaSpec):
+            continue
+        if isinstance(layer_spec, MambaSpec):
             # MambaSpec's page size is determined by its state shapes and does
             # not scale with block_size, so pad the page instead. This is the
             # same padding mechanism the platform uses to align Mamba pages
@@ -371,32 +257,42 @@ def unify_kv_cache_spec_page_size(
             # when another layer (e.g. from a draft model) has a larger page
             # than the already-aligned Mamba page.
             new_spec: KVCacheSpec = replace(layer_spec, page_size_padded=max_page_size)
-            assert new_spec.page_size_bytes == max_page_size
-            new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
+        elif isinstance(layer_spec, AttentionSpec) and not isinstance(
+            layer_spec, MLAAttentionSpec
+        ):
+            # Re-evaluate from the unpadded page first so prior page_size_padded
+            # alignment neither blocks integer scaling nor amplifies waste.
+            unpadded_page_size = layer_spec.unpadded_page_size_bytes
+            if max_page_size % unpadded_page_size == 0:
+                ratio = max_page_size // unpadded_page_size
+                new_spec = replace(
+                    layer_spec,
+                    block_size=layer_spec.block_size * ratio,
+                    page_size_padded=None,
+                )
+            elif max_page_size % layer_spec.page_size_bytes == 0:
+                ratio = max_page_size // layer_spec.page_size_bytes
+                new_spec = replace(
+                    layer_spec,
+                    block_size=layer_spec.block_size * ratio,
+                    page_size_padded=max_page_size,
+                )
+            else:
+                new_spec = replace(layer_spec, page_size_padded=max_page_size)
         else:
             layer_page_size = layer_spec.page_size_bytes
             if max_page_size % layer_page_size == 0:
                 ratio = max_page_size // layer_page_size
-                new_block_size = layer_spec.block_size * ratio
-                new_spec = replace(layer_spec, block_size=new_block_size)
-            elif isinstance(layer_spec, AttentionSpec) and not isinstance(
-                layer_spec, MLAAttentionSpec
-            ):
-                new_spec = replace(layer_spec, page_size_padded=max_page_size)
+                new_spec = replace(layer_spec, block_size=layer_spec.block_size * ratio)
             else:
                 raise NotImplementedError(
                     f"Layer {layer_name}: page size is not divisible by the "
                     "maximum page size and cannot be padded. Padding is only "
                     "supported for non-MLA attention layers."
                 )
-            assert new_spec.page_size_bytes == max_page_size
-            new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
+        assert new_spec.page_size_bytes == max_page_size
+        new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
     return new_layer_configs
-
-
-def is_kv_cache_type_attention_free(configs: dict[str, KVCacheLayerConfig]) -> bool:
-    # configs is an empty dict for attention free models
-    return not configs
 
 
 def _get_kv_cache_groups_uniform_page_size(
@@ -480,9 +376,22 @@ def _get_kv_cache_groups_uniform_page_size(
     # is the minimum number of layers among all attention types. Need a better
     # strategy if we want to support more complex patterns (e.g., 20 full + 30
     # sw, where the group size should be 10).
-    min_num_layers = min([len(layers) for layers in layer_buckets])
+    # Size groups without draft-only sliding-window buckets (e.g. a tail-only
+    # DFlash/DSpark drafter): a small one would shrink the group size and pad
+    # the target's full-attention layers, costing KV memory on every token,
+    # while padding it costs only its window. Other draft-only buckets (e.g.
+    # MQA drafters) are unbounded, so they still count.
+    def _is_windowed_draft_bucket(layers: list[str]) -> bool:
+        return all(layer_configs[n].is_draft for n in layers) and issubclass(
+            layer_configs[layers[0]].manager_cls, SlidingWindowManager
+        )
+
+    sizing_buckets = [
+        layers for layers in layer_buckets if not _is_windowed_draft_bucket(layers)
+    ] or layer_buckets
+    min_num_layers = min(len(layers) for layers in sizing_buckets)
     group_size = min_num_layers
-    max_num_layers = max([len(layers) for layers in layer_buckets])
+    max_num_layers = max(len(layers) for layers in sizing_buckets)
     if max_num_layers < min_num_layers * 1.5:
         # If the number of layers is not much larger than the minimum number of
         # layers, use the maximum number of layers as the group size to avoid
@@ -546,6 +455,19 @@ def _get_kv_cache_bytes_per_block(
     return round_up(bytes_per_block, math.lcm(*alignments))
 
 
+def _group_layers_by_spec(group: KVCacheGroup) -> dict[KVCacheSpec, list[str]]:
+    """The group's layers by spec, in the order its spec regions are placed.
+
+    Layers with the same spec are placed together, in order of first appearance.
+    `get_kv_cache_config_from_groups` and HiSparse's
+    `_build_hisparse_kv_cache_tensors` place the regions in this order.
+    """
+    layers_by_spec: defaultdict[KVCacheSpec, list[str]] = defaultdict(list)
+    for layer_name, spec in group.kv_cache_specs.items():
+        layers_by_spec[spec].append(layer_name)
+    return layers_by_spec
+
+
 def validate_kv_cache_layout(
     layout: KVCacheLayout,
     kv_cache_groups: list[KVCacheGroup],
@@ -583,19 +505,10 @@ def validate_kv_cache_layout(
 def get_kv_cache_config_from_groups(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroup],
-    available_memory: int,
+    num_blocks: int,
 ) -> KVCacheConfig:
-    """Generate the KV cache configuration from the KV cache groups and spec
-    of each layer.
-
-    Args:
-        vllm_config: The global VllmConfig
-        kv_cache_groups: The KV cache groups
-        available_memory: Memory available for KV cache in bytes
-    Returns:
-        The generated KVCacheConfig
-
-    """
+    """Materialize KV cache tensors for `kv_cache_groups` and exactly
+    `num_blocks` blocks."""
     if len(kv_cache_groups) == 0:
         # Attention free models do not have KV cache.
         # Return num_blocks=1 as BlockPool always needs a null_block.
@@ -611,16 +524,13 @@ def get_kv_cache_config_from_groups(
     if vllm_config.attention_config.hisparse_config is not None:
         host_budget = get_hisparse_host_pool_bytes(vllm_config)
         return get_hisparse_kv_cache_config(
-            vllm_config, kv_cache_groups, available_memory, host_budget
+            vllm_config, kv_cache_groups, num_blocks, host_budget
         )
 
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     validate_kv_cache_layout(layout, kv_cache_groups)
     bytes_per_block = _get_kv_cache_bytes_per_block(kv_cache_groups, layout)
     interleaved_block_stride = bytes_per_block if layout.is_block_outermost else None
-
-    num_blocks = available_memory // bytes_per_block
-    num_blocks = may_override_num_blocks(vllm_config, num_blocks)
     size = bytes_per_block * num_blocks
 
     # Groups alias from byte 0. Spec regions are laid out differently:
@@ -636,12 +546,8 @@ def get_kv_cache_config_from_groups(
 
     kv_cache_tensors = []
     for group in kv_cache_groups:
-        layers_by_spec: defaultdict[KVCacheSpec, list[str]] = defaultdict(list)
-        for layer_name, spec in group.kv_cache_specs.items():
-            layers_by_spec[spec].append(layer_name)
-
         byte_offset = 0
-        for spec, layer_names in layers_by_spec.items():
+        for spec, layer_names in _group_layers_by_spec(group).items():
             block_stride = interleaved_block_stride
             padded_page = _get_layer_block_stride(spec)
             if block_stride is None and padded_page != spec.page_size_bytes:
@@ -679,8 +585,13 @@ def get_kv_cache_config_from_groups(
 
 
 def _is_local_attention(layer_config: KVCacheLayerConfig) -> bool:
-    return issubclass(
+    if not issubclass(
         layer_config.manager_cls, (SlidingWindowManager, ChunkedLocalAttentionManager)
+    ):
+        return False
+    params = layer_config.manager_config.params
+    return not (
+        isinstance(params, SlidingWindowManager.Params) and not params.same_step_hits
     )
 
 
@@ -772,8 +683,6 @@ def _try_get_full_allocation_fallback_groups(
     try:
         promoted_specs = _promote_local_kv_cache_specs(layer_configs)
     except ValueError:
-        return None
-    if not can_share_block_table(promoted_specs):
         return None
     logger.warning(
         "KV cache page sizes cannot be unified; treating sliding-window "
@@ -877,18 +786,17 @@ def _get_packed_kv_cache_groups(
         balanced = len(set(map(len, page_size_layers.values()))) == 1
         bucketed.append((bucket_group, page_size_layers, balanced))
 
-    def max_layers_per_page_size(group: KVCacheGroup) -> int:
+    def repeats_in(page_size_layers: dict[int, list[str]]) -> int:
         """Repeats of the layer pattern, for a balanced bucket."""
-        pages = Counter(spec.page_size_bytes for spec in group.kv_cache_specs.values())
-        return pages.most_common(1)[0][1]
+        return len(next(iter(page_size_layers.values())))
 
     # Balanced buckets that mix page sizes must stay whole, so the largest one
     # sets a floor on the repeats per group; larger single-size buckets are
     # split down toward it. No such bucket means nothing needs packing.
     min_repeats_per_group = max(
         (
-            max_layers_per_page_size(spec)
-            for spec, page_size_layers, balanced in bucketed
+            repeats_in(page_size_layers)
+            for _, page_size_layers, balanced in bucketed
             if balanced and len(page_size_layers) > 1
         ),
         default=0,
@@ -896,8 +804,8 @@ def _get_packed_kv_cache_groups(
     repeats_per_group = (
         _approximate_gcd(
             [
-                max_layers_per_page_size(spec)
-                for spec, _, balanced in bucketed
+                repeats_in(page_size_layers)
+                for _, page_size_layers, balanced in bucketed
                 if balanced
             ],
             lower_bound=min_repeats_per_group,
@@ -906,9 +814,9 @@ def _get_packed_kv_cache_groups(
         else None
     )
 
-    def num_groups_for(spec: KVCacheGroup, balanced: bool) -> int:
+    def num_groups_for(page_size_layers: dict[int, list[str]], balanced: bool) -> int:
         if balanced and repeats_per_group is not None:
-            return cdiv(max_layers_per_page_size(spec), repeats_per_group)
+            return cdiv(repeats_in(page_size_layers), repeats_per_group)
         return 1
 
     def widest_group_bytes(page_size_layers: dict[int, list[str]], n: int) -> int:
@@ -933,7 +841,7 @@ def _get_packed_kv_cache_groups(
                 page_size_layers,
                 len(spec.kv_cache_specs)
                 if is_state_bucket(spec)
-                else num_groups_for(spec, balanced),
+                else num_groups_for(page_size_layers, balanced),
             )
             for spec, page_size_layers, balanced in bucketed
         ),
@@ -942,7 +850,7 @@ def _get_packed_kv_cache_groups(
 
     groups = []
     for spec, page_size_layers, balanced in bucketed:
-        num_groups = num_groups_for(spec, balanced)
+        num_groups = num_groups_for(page_size_layers, balanced)
         # Cap a state group at the states a block already fits rather than let
         # it widen the block.
         if anchor_bytes and is_state_bucket(spec):
@@ -967,33 +875,6 @@ def _get_packed_kv_cache_groups(
             )
 
     return groups
-
-
-def _warn_if_unannotated_eagle_mamba(
-    spec_config: SpeculativeConfig,
-    kv_cache_groups: list[KVCacheGroup],
-) -> None:
-    """Warn when no KV cache group could be identified as the draft model's.
-
-    Args:
-        spec_config: Config supplying the speculative method.
-        kv_cache_groups: Groups as they will be handed to consumers.
-
-    """
-    if any(group.is_eagle_group for group in kv_cache_groups):
-        return
-    mamba_groups = [
-        idx
-        for idx, group in enumerate(kv_cache_groups)
-        if issubclass(group.manager_cls, MambaManager)
-    ]
-    if not mamba_groups:
-        return
-    logger.warning(
-        "Speculative decoding (method=%s) is enabled but no KV cache group "
-        "could be identified as the draft model's.",
-        spec_config.method,
-    )
 
 
 def _largest_divisor_at_most(value: int, limit: int) -> int:
@@ -1057,9 +938,8 @@ def get_kv_cache_groups(
     if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
         unify_hybrid_kv_cache_specs(layer_configs)
 
-    if is_kv_cache_type_attention_free(layer_configs):
-        # This returns an empty list to allow for the KVCacheManager to handle
-        # attention free models.
+    if not layer_configs:
+        # Attention-free models have no KV cache groups.
         return []
 
     if hisparse_groups := get_hisparse_kv_cache_groups(vllm_config, layer_configs):
@@ -1105,9 +985,11 @@ def get_kv_cache_groups(
 
     # Add hidden-state layers back with page aligned to the common page.
     if hidden_specs:
-        common_page = get_uniform_page_size(
-            [spec for g in groups for spec in g.kv_cache_specs.values()]
-        )
+        page_sizes = {
+            spec.page_size_bytes for g in groups for spec in g.kv_cache_specs.values()
+        }
+        assert len(page_sizes) == 1
+        common_page = page_sizes.pop()
         # TP may shrink the common page below hidden-state per-token cost.
         groups, common_page = _ensure_min_page_size(groups, common_page, hidden_specs)
         group_block_size = math.gcd(*(g.block_size for g in groups))
@@ -1161,7 +1043,7 @@ def _check_exact_partition(
     assert not missing, f"KV cache groups miss layers: {sorted(missing)}."
 
 
-def _layer_tp_replicas(spec: KVCacheSpec, tp_size: int, dcp_size: int) -> int:
+def layer_tp_replicas(spec: KVCacheSpec, tp_size: int, dcp_size: int) -> int:
     if not isinstance(spec, AttentionSpec) or spec.max_tp_shards is None:
         return 1
     if spec.dcp_sharded and dcp_size > 1:
@@ -1177,7 +1059,7 @@ def kv_cache_groups_tp_replicas(
     if not specs:
         return 1
     return reduce(
-        math.gcd, (_layer_tp_replicas(s, tp_size, dcp_size) for s in specs), tp_size
+        math.gcd, (layer_tp_replicas(s, tp_size, dcp_size) for s in specs), tp_size
     )
 
 
@@ -1394,51 +1276,34 @@ def _auto_fit_max_model_len(
     )
 
 
-def _project_kv_cache_groups_to_worker(
-    global_kv_cache_groups: list[KVCacheGroup],
-    worker_spec: dict[str, KVCacheLayerConfig],
-) -> list[KVCacheGroup]:
-    """Projects global KV cache groups onto a single worker's assigned layers.
-
-    In pipeline parallelism, each worker only owns a subset of layers. This
-    function filters the global groups to include only layers present on the
-    given worker.
-
-    Args:
-        global_kv_cache_groups: The global KV cache groups for the whole model.
-        worker_spec: The KV cache spec of each layer on this worker.
-
-    Returns:
-        The projected KV cache groups containing only this worker's layers.
-
+def _fit_and_check_kv_cache_memory(
+    builder: KVCacheConfigBuilder,
+    vllm_config: VllmConfig,
+    groups_per_stage: list[list[KVCacheGroup]],
+    available_memory: list[int],
+    after_warmup: bool = False,
+) -> None:
+    """Fit max_model_len to `available_memory` of each pipeline stage when it
+    was set to -1, then check that every stage holds a request of that length.
     """
-    projected_groups: list[KVCacheGroup] = []
-    for group in global_kv_cache_groups:
-        worker_layer_names = [
-            layer_name for layer_name in group.layer_names if layer_name in worker_spec
-        ]
-        if len(worker_layer_names) == len(group.layer_names):
-            projected_groups.append(group)
-            continue
-        projected_groups.append(
-            replace(
-                group,
-                kv_cache_specs={
-                    name: group.kv_cache_specs[name] for name in worker_layer_names
-                },
-                unprojected_specs=group.distinct_specs,
-            )
+    if vllm_config.model_config.original_max_model_len == -1:
+        _auto_fit_max_model_len(
+            builder, vllm_config, groups_per_stage, available_memory, after_warmup
         )
-    return projected_groups
+    for groups, memory in zip(groups_per_stage, available_memory):
+        if groups:
+            _check_enough_kv_cache_memory(
+                builder, vllm_config, groups, memory, after_warmup
+            )
 
 
-def get_kv_cache_configs(
+def plan_kv_cache(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
     available_memory: list[int],
     global_kv_cache_groups: list[KVCacheGroup],
-) -> list[KVCacheConfig]:
-    """Generates the KV cache configurations for a model.
+) -> tuple[KVCacheConfig, list[KVCacheConfig]]:
+    """Generates the KV cache configuration of a model.
     Since we use a shared centralized controller for all workers, we need the
     `kv_cache_config` to be consistent across all workers to make sure
     the KV cache allocation can be applied to all workers. However, different
@@ -1450,137 +1315,155 @@ def get_kv_cache_configs(
     2. Generate the KV cache groups based on the layer ratio of the whole model.
        This also handles spec unification for hybrid models.
        (Steps 1-2 are done by `get_global_kv_cache_groups`.)
-    3. Handle auto-fit max_model_len and memory checks using per-worker
-       projected groups to account for PP sharding.
-    4. Generate the KV cache configs for each worker based on the KV cache
-       grouping strategy. (This is reasonable because the layer ratio of
-       different PP stages are similar.)
-    5. Change the num_blocks of each worker to the smallest among all workers
-       and shrink tensor sizes proportionally to avoid allocating unused memory.
+    3. Project the groups onto each pipeline stage. The workers of a stage
+       hold the same layers, so a stage plans with the least memory any of its
+       workers has.
+    4. Handle auto-fit max_model_len and memory checks for each stage.
+    5. Use the smallest num_blocks among the stages for every worker.
+    6. Describe the whole model in the scheduler's configuration. Use the
+       builder's configuration for each stage's workers so they keep the
+       projected groups and the tensors placed for those groups.
 
     Args:
         vllm_config: The global VllmConfig
         layer_configs: List of dict[layer_name, KVCacheLayerConfig] for each
-            worker.
+            worker, ordered by PP rank, then by PCP and TP rank.
         available_memory: Memory available for KV cache in bytes for each
             worker.
         global_kv_cache_groups: From `get_global_kv_cache_groups`.
 
     Returns:
-        The generated KVCacheConfigs for each worker.
+        The scheduler's KVCacheConfig and one KVCacheConfig per worker,
+        in the same order as `layer_configs`.
 
     """
     builder = get_kv_cache_config_builder(vllm_config)
-
-    # If original_max_model_len was -1, automatically
-    # determine the maximum model length that fits in available GPU memory.
-    # We use per-worker projected groups to account for PP sharding.
-    projected_groups_per_worker = [
-        _project_kv_cache_groups_to_worker(global_kv_cache_groups, worker_spec)
-        for worker_spec in layer_configs
+    parallel_config = vllm_config.parallel_config
+    workers_per_stage = len(layer_configs) // parallel_config.pipeline_parallel_size
+    stage_layers = [frozenset(layers) for layers in layer_configs[::workers_per_stage]]
+    groups_per_stage = [
+        [group.for_layers(layers) for group in global_kv_cache_groups]
+        for layers in stage_layers
+    ]
+    bytes_per_block = [
+        _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
+        for groups in groups_per_stage
+    ]
+    stage_memory = [
+        min(chunk) for chunk in chunk_list(available_memory, workers_per_stage)
     ]
 
     # If `num_gpu_blocks_override` is set, the cache size that will actually
     # be allocated is decoupled from the profiled `available_memory`. Reflect
-    # that in `available_memory` here so auto-fit, the admission check, and
-    # the per-worker config builder all plan against the same effective
-    # capacity.
+    # that in `stage_memory` here so auto-fit, the admission check, and the
+    # block count all plan against the same effective capacity.
     override = vllm_config.cache_config.num_gpu_blocks_override
-    if override is not None:
-        adjusted_memory: list[int] = []
-        for groups, avail_mem in zip(projected_groups_per_worker, available_memory):
-            if not groups:
-                adjusted_memory.append(avail_mem)
-                continue
-            bytes_per_block = _pool_bytes_per_block_from_builder(
-                builder, vllm_config, groups
-            )
+    if override is not None and global_kv_cache_groups:
+        for block_bytes, memory in zip(bytes_per_block, stage_memory):
             logger.info(
                 "Overriding num_gpu_blocks=%d with num_gpu_blocks_override=%d",
-                avail_mem // bytes_per_block,
+                memory // block_bytes,
                 override,
             )
-            adjusted_memory.append(override * bytes_per_block)
-        available_memory = adjusted_memory
+        stage_memory = [override * block_bytes for block_bytes in bytes_per_block]
 
     # Reserve the null block BlockPool permanently holds back, so auto-fit and
     # the capacity check both plan against usable blocks. Allocation below
     # still uses the full memory.
     check_memory = [
-        (
-            avail_mem - _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
-            if groups
-            else avail_mem
-        )
-        for groups, avail_mem in zip(projected_groups_per_worker, available_memory)
+        memory - block_bytes
+        for block_bytes, memory in zip(bytes_per_block, stage_memory)
     ]
 
-    if vllm_config.model_config.original_max_model_len == -1:
-        _auto_fit_max_model_len(
-            builder, vllm_config, projected_groups_per_worker, check_memory
-        )
+    _fit_and_check_kv_cache_memory(builder, vllm_config, groups_per_stage, check_memory)
 
-    # Check if the available memory is enough per worker.
-    for groups, avail_mem in zip(projected_groups_per_worker, check_memory):
-        if not groups:
-            continue
-        _check_enough_kv_cache_memory(
-            avail_mem,
-            partial(_max_memory_usage_bytes_from_groups, builder, vllm_config, groups),
-            vllm_config.model_config.max_model_len,
-            partial(_estimate_max_model_len_from_groups, builder, vllm_config, groups),
-            _more_kv_cache_memory_hint(vllm_config),
+    num_blocks = (
+        min(
+            memory // block_bytes
+            for block_bytes, memory in zip(bytes_per_block, stage_memory)
         )
-
-    kv_cache_configs: list[KVCacheConfig] = []
-    for projected_groups, layer_configs_one_worker, available_memory_one_worker in zip(
-        projected_groups_per_worker, layer_configs, available_memory
-    ):
-        assert sum(len(group.layer_names) for group in projected_groups) == len(
-            layer_configs_one_worker
-        ), "Some layers are not assigned to any group."
-        bytes_per_block = _pool_bytes_per_block_from_builder(
-            builder, vllm_config, projected_groups
-        )
-        num_blocks = (
-            available_memory_one_worker // bytes_per_block if projected_groups else 1
-        )
-        kv_cache_configs.append(
-            builder.get_kv_cache_config_from_groups(
-                vllm_config, projected_groups, num_blocks
-            )
-        )
-
-    # Change the num_blocks of each rank to the smallest among all ranks.
-    # We also need to shrink the tensor size proportionally to avoid
-    # allocating unused memory.
-    min_num_blocks = min(
-        kv_cache_config.num_blocks for kv_cache_config in kv_cache_configs
+        if global_kv_cache_groups
+        else 1
     )
-    for i, kv_cache_config in enumerate(kv_cache_configs):
-        if kv_cache_config.num_blocks == min_num_blocks:
-            continue
-        # Re-plan with exactly the smallest rank's block count, so strides and
-        # offsets stay consistent with the shrunken allocation.
-        kv_cache_configs[i] = builder.get_kv_cache_config_from_groups(
-            vllm_config,
-            kv_cache_config.kv_cache_groups,
-            min_num_blocks,
+    stage_configs: list[KVCacheConfig] = []
+    for layers, groups in zip(stage_layers, groups_per_stage):
+        assert sum(len(group.layer_names) for group in groups) == len(layers), (
+            "Some layers are not assigned to any group."
+        )
+        stage_configs.append(
+            builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks)
         )
 
-    for kv_cache_config in kv_cache_configs:
-        kv_cache_config.kv_tp_replicas = kv_cache_groups_tp_replicas(
-            kv_cache_config.kv_cache_groups,
-            vllm_config.parallel_config.tensor_parallel_size,
-            vllm_config.parallel_config.decode_context_parallel_size,
-        )
-
+    cache_config = vllm_config.cache_config
+    # HiSparse sizes its host pool when it places it, and rejects PP.
+    host_pool = stage_configs[0]
+    scheduler_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=list(global_kv_cache_groups),
+        hisparse_host_num_blocks=host_pool.hisparse_host_num_blocks,
+        hisparse_host_block_stride=host_pool.hisparse_host_block_stride,
+        hisparse_shared_host_pool=host_pool.hisparse_shared_host_pool,
+    )
+    kv_tp_replicas = kv_cache_groups_tp_replicas(
+        global_kv_cache_groups,
+        parallel_config.tensor_parallel_size,
+        parallel_config.decode_context_parallel_size,
+    )
+    global_groups = tuple(global_kv_cache_groups)
+    pipeline_stages = tuple(
+        KVCacheStage(bytes_per_block=block_bytes, layers=layers)
+        for block_bytes, layers in zip(bytes_per_block, stage_layers)
+    )
     # Every worker receives the scheduler's new_block_ids_to_zero.
-    needs_kv_cache_zeroing = any(cfg.needs_kv_cache_zeroing for cfg in kv_cache_configs)
-    for cfg in kv_cache_configs:
-        cfg.needs_kv_cache_zeroing = needs_kv_cache_zeroing
+    needs_zeroing = any(
+        stage.has_mamba_layers or stage.has_mixed_precision_kv_cache
+        for stage in stage_configs
+    )
+    for config in (scheduler_config, *stage_configs):
+        config.prefix_cache_retention_interval = (
+            cache_config.prefix_cache_retention_interval
+        )
+        config.kv_cache_layout = cache_config.kv_cache_layout
+        config.kv_tp_replicas = kv_tp_replicas
+        config.global_kv_cache_groups = global_groups
+        config.pipeline_stages = pipeline_stages
+        config.needs_kv_cache_zeroing = needs_zeroing
 
-    return kv_cache_configs
+    worker_configs = [
+        copy(stage) for stage in stage_configs for _ in range(workers_per_stage)
+    ]
+    return scheduler_config, worker_configs
+
+
+def resolve_mamba_block_size(
+    vllm_config: VllmConfig,
+    layer_configs: list[dict[str, KVCacheLayerConfig]],
+) -> int | None:
+    """Mamba block size for every worker's prefix-caching Mamba specs, or None if
+    the workers already agree.
+
+    Each worker sizes its Mamba blocks from the attention layers it holds, which
+    a pipeline stage may lack, but the scheduler aligns every Mamba group to one
+    size. The result is the largest size that every attention block size of the
+    model is a multiple of.
+    """
+    if not vllm_config.cache_config.enable_prefix_caching:
+        return None
+    configs = [lc for worker in layer_configs for lc in worker.values()]
+    mamba_sizes = {
+        lc.spec.block_size for lc in configs if isinstance(lc.spec, MambaSpec)
+    }
+    if len(mamba_sizes) <= 1:
+        return None
+    return math.gcd(
+        *(
+            lc.spec.block_size
+            for lc in configs
+            if not isinstance(lc.spec, MambaSpec)
+            and lc.manager_cls.prefix_cacheable(lc.manager_config)
+        )
+    )
 
 
 def get_global_kv_cache_groups(
@@ -1606,7 +1489,7 @@ def get_global_kv_cache_groups(
 
     # When speculating with more than 1 speculative module (e.g. multi-layered MTP)
     # tag every sliding window with how many extra tokens to retain in the window.
-    extra_retained_tokens = max(0, vllm_config.num_prefill_lookahead_tokens - 1)
+    extra_retained_tokens = vllm_config.num_reprefillable_tokens
     for layer_name, layer_config in merged_layer_configs.items():
         config = layer_config.manager_config
         if isinstance(config.params, SlidingWindowManager.Params):
@@ -1620,18 +1503,7 @@ def get_global_kv_cache_groups(
     # Get global KV cache groups. This also handles spec unification for
     # hybrid models when disable_hybrid_kv_cache_manager is enabled.
     # After this call, merged_layer_configs may be modified in-place.
-    global_kv_cache_groups = get_kv_cache_groups_from_builder(
-        builder, vllm_config, merged_layer_configs
-    )
-    spec_config = vllm_config.speculative_config
-    if spec_config is not None and spec_config.use_eagle_block_drop():
-        draft_layer_names = {
-            name for name, config in merged_layer_configs.items() if config.is_draft
-        }
-        for group in global_kv_cache_groups:
-            group.is_eagle_group = not draft_layer_names.isdisjoint(group.layer_names)
-        _warn_if_unannotated_eagle_mamba(spec_config, global_kv_cache_groups)
-    return global_kv_cache_groups
+    return get_kv_cache_groups_from_builder(builder, vllm_config, merged_layer_configs)
 
 
 class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
@@ -1644,8 +1516,69 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
     Subclasses override only the hooks they need. The planning flow and its
     invariants (`num_gpu_blocks_override`, null-block reservation, auto-fit,
     admission checks, cross-rank convergence) stay in the Core-owned
-    `get_kv_cache_configs`.
+    `plan_kv_cache`.
     """
+
+    def filter_kv_cache_layouts(
+        self,
+        vllm_config: VllmConfig,
+        candidates: Sequence[KVCacheLayout],
+        layer_configs: Sequence[KVCacheLayerConfig],
+    ) -> list[KVCacheLayout]:
+        """See `KVCacheConfigBuilder.filter_kv_cache_layouts`.
+
+        Enforces the default HMA and block-packing layout requirements.
+        """
+        supported_names = [layout.name for layout in candidates]
+        filtered = list(candidates)
+        # A block-compact layout means the block is densely packed in memory, so any
+        # mix of specs can re-interpret HNC with different sizes as long as the total
+        # number of bytes is the same. If not block-compact, each spec must agree on
+        # HNC to alias the same page (this aliasing is done by the Hybrid Memory
+        # Allocator, HMA). Specs without per-layer views lay out their own raw
+        # backing tensor.
+        view_configs = tuple(lc for lc in layer_configs if lc.spec.has_layer_views)
+        kv_cache_specs = [lc.spec for lc in view_configs]
+        hnc_shapes = {
+            (spec.num_heads, spec.num_states, spec.page_size_bytes)
+            for spec in kv_cache_specs
+        }
+        if len(hnc_shapes) > 1:
+            filtered = [m for m in filtered if m.is_block_compact]
+            if not filtered:
+                raise ValueError(
+                    "Specs with mixed HNC shapes need a block-compact layout, but "
+                    f"none is in the candidate layouts: {supported_names}."
+                )
+
+        # Self-addressed per-request rings (e.g. the kpool tail) are replicated
+        # state like Mamba and don't need a separate draft group.
+        dcp_sharding = {
+            lc.spec.dcp_sharded
+            for lc in view_configs
+            if isinstance(lc.spec, AttentionSpec)
+            and lc.manager_cls.uses_slot_mapping
+            and lc.spec.uses_slot_mapping
+        }
+        page_sizes = {spec.page_size_bytes for spec in kv_cache_specs}
+        is_hybrid = any(isinstance(spec, MambaSpec) for spec in kv_cache_specs)
+        if len(dcp_sharding) > 1 and len(page_sizes) > 1 and not is_hybrid:
+            # Sharded target and replicated draft caches need independent groups.
+            # Block-outer layouts can pack those groups without equalizing pages.
+            # Targets with linear-attention layers (MambaSpec: Mamba, KDA, GDN) are
+            # not narrowed to block-outer layouts: they keep a layer-compact layout,
+            # and page unification pads the draft's smaller pages up to the target's.
+            # Their state pages force large blocks (1536 tokens for Kimi-K3 at TP8)
+            # that packed attention caches cannot split into kernel blocks, and NIXL
+            # cannot transfer packed rows that hold the state.
+            filtered = [layout for layout in filtered if layout.is_block_outermost]
+            if not filtered:
+                raise ValueError(
+                    "DCP with a replicated draft and mixed KV page sizes requires "
+                    f"a block-outer KV cache layout; candidates: {supported_names}."
+                )
+
+        return filtered
 
     def get_kv_cache_groups(
         self,
@@ -1678,70 +1611,19 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
         num_blocks: int,
     ) -> KVCacheConfig:
         """See `KVCacheConfigBuilder.get_kv_cache_config_from_groups`."""
-        if len(kv_cache_groups) == 0:
-            # Attention free models do not have KV cache.
-            # Return num_blocks=1 as BlockPool always needs a null_block.
-            return KVCacheConfig(
-                num_blocks=1,
-                kv_cache_tensors=[],
-                kv_cache_groups=kv_cache_groups,
-                prefix_cache_retention_interval=(
-                    vllm_config.cache_config.prefix_cache_retention_interval
-                ),
-            )
-        bytes_per_block = _pool_bytes_per_block(vllm_config, kv_cache_groups)
-        return get_kv_cache_config_from_groups(
-            vllm_config, kv_cache_groups, num_blocks * bytes_per_block
-        )
-
-
-def shrink_kv_cache_configs(
-    vllm_config: VllmConfig, kv_cache_configs: list[KVCacheConfig], num_blocks: int
-) -> None:
-    """Lower num_blocks of every config in place after measured sizing. The
-    tensors' size follows (their strides and offsets keep describing the
-    reservation). Raises if max_model_len no longer fits.
-    """
-    builder = get_kv_cache_config_builder(vllm_config)
-    for kv_cache_config in kv_cache_configs:
-        assert num_blocks <= kv_cache_config.num_blocks
-        kv_cache_config.kv_cache_tensors = [
-            tensor
-            if tensor.host_resident
-            else replace(
-                tensor, size=num_blocks * tensor.size // kv_cache_config.num_blocks
-            )
-            for tensor in kv_cache_config.kv_cache_tensors
-        ]
-        groups = kv_cache_config.kv_cache_groups
-        if groups:
-            # The null block is held back by the BlockPool, as in the capacity
-            # check of `get_kv_cache_configs`.
-            _check_enough_kv_cache_memory(
-                (num_blocks - 1)
-                * _pool_bytes_per_block_from_builder(builder, vllm_config, groups),
-                partial(
-                    _max_memory_usage_bytes_from_groups, builder, vllm_config, groups
-                ),
-                vllm_config.model_config.max_model_len,
-                partial(
-                    _estimate_max_model_len_from_groups, builder, vllm_config, groups
-                ),
-                _more_kv_cache_memory_hint(vllm_config, after_warmup=True),
-            )
-        kv_cache_config.num_blocks = num_blocks
+        return get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
 
 
 def finalize_extensible_kv_cache(
     vllm_config: VllmConfig,
-    kv_cache_configs: list[KVCacheConfig],
-    scheduler_kv_cache_config: KVCacheConfig,
+    kv_cache_config: KVCacheConfig,
     compilation_times: list["CompilationTimes"],
 ) -> int:
     """Settle the KV cache size from the memory workers measured after warmup.
 
     Every rank must agree on one block count, so the minimum becomes the
-    scheduler's num_blocks; the caller commits it on the workers.
+    scheduler's num_blocks; the caller commits it on the workers. Raises if
+    max_model_len no longer fits.
     """
     # No measurements: the elastic-EP scale-up path skips warmup. Elastic EP
     # leaves the extensible KV cache off, so this branch is not reached; it
@@ -1751,27 +1633,21 @@ def finalize_extensible_kv_cache(
         for times in compilation_times
         if times.num_kv_blocks is not None
     )
-    num_blocks = min(block_counts, default=scheduler_kv_cache_config.num_blocks)
-    num_blocks = min(num_blocks, scheduler_kv_cache_config.num_blocks)
-    if vllm_config.model_config.original_max_model_len == -1:
-        # The context length was fitted to the reserved capacity, before CUDA
-        # graphs and warmup took their share; fit it again to the measured one.
-        builder = get_kv_cache_config_builder(vllm_config)
-        groups_per_worker = [config.kv_cache_groups for config in kv_cache_configs]
-        available_memory = [
-            (num_blocks - 1)
-            * _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
-            if groups
-            else 0
-            for groups in groups_per_worker
-        ]
-        _auto_fit_max_model_len(
-            builder, vllm_config, groups_per_worker, available_memory, after_warmup=True
-        )
-    shrink_kv_cache_configs(
-        vllm_config, kv_cache_configs + [scheduler_kv_cache_config], num_blocks
+    num_blocks = min(block_counts, default=kv_cache_config.num_blocks)
+    num_blocks = min(num_blocks, kv_cache_config.num_blocks)
+    builder = get_kv_cache_config_builder(vllm_config)
+    stages = kv_cache_config.pipeline_stages
+    groups_per_stage = [kv_cache_config.stage_groups(stage.layers) for stage in stages]
+    # The null block is held back by the BlockPool, as in the capacity check of
+    # `plan_kv_cache`.
+    available_memory = [(num_blocks - 1) * stage.bytes_per_block for stage in stages]
+    # A context length auto-fitted to the reserved capacity, before CUDA graphs
+    # and warmup took their share, is fitted again to the measured one.
+    _fit_and_check_kv_cache_memory(
+        builder, vllm_config, groups_per_stage, available_memory, after_warmup=True
     )
+    kv_cache_config.num_blocks = num_blocks
     vllm_config.cache_config.num_gpu_blocks = num_blocks
-    if scheduler_kv_cache_config.kv_cache_groups:
-        update_kv_cache_capacity(vllm_config, scheduler_kv_cache_config)
+    if kv_cache_config.kv_cache_groups:
+        update_kv_cache_capacity(vllm_config, kv_cache_config)
     return num_blocks

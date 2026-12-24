@@ -16,7 +16,7 @@ from .mteb_score_utils import mteb_test_rerank_models
 MODELS = [
     ########## BertModel
     EmbedModelInfo(
-        "vllm-project/gte-large",
+        "vllm/gte-large",
         mteb_score=0.76807651,
         mteb_tol=2e-3,
         architecture="BertModel",
@@ -26,22 +26,12 @@ MODELS = [
         is_chunked_prefill_supported=False,
         enable_test=True,
     ),
-    EmbedModelInfo(
-        "vllm-project/gte-base", architecture="BertModel", enable_test=False
-    ),
-    EmbedModelInfo(
-        "vllm-project/gte-small", architecture="BertModel", enable_test=False
-    ),
-    EmbedModelInfo(
-        "vllm-project/gte-large-zh", architecture="BertModel", enable_test=False
-    ),
-    EmbedModelInfo(
-        "vllm-project/gte-base-zh", architecture="BertModel", enable_test=False
-    ),
-    EmbedModelInfo(
-        "vllm-project/gte-small-zh", architecture="BertModel", enable_test=False
-    ),
-    ########### NewModel
+    EmbedModelInfo("vllm/gte-base", architecture="BertModel", enable_test=False),
+    EmbedModelInfo("vllm/gte-small", architecture="BertModel", enable_test=False),
+    EmbedModelInfo("vllm/gte-large-zh", architecture="BertModel", enable_test=False),
+    EmbedModelInfo("vllm/gte-base-zh", architecture="BertModel", enable_test=False),
+    EmbedModelInfo("vllm/gte-small-zh", architecture="BertModel", enable_test=False),
+    ########### GteModel
     # These three architectures are almost the same, but not exactly the same.
     # For example,
     # - whether to use token_type_embeddings
@@ -49,10 +39,9 @@ MODELS = [
     # So only test one (the most widely used) model
     EmbedModelInfo(
         "Alibaba-NLP/gte-multilingual-base",
-        architecture="GteNewModel",
+        architecture="GteModel",
         mteb_score=0.775074696,
         mteb_tol=2e-3,
-        hf_overrides={"architectures": ["GteNewModel"]},
         seq_pooling_type="CLS",
         attn_type="encoder_only",
         is_prefix_caching_supported=False,
@@ -61,14 +50,12 @@ MODELS = [
     ),
     EmbedModelInfo(
         "Alibaba-NLP/gte-base-en-v1.5",
-        architecture="GteNewModel",
-        hf_overrides={"architectures": ["GteNewModel"]},
+        architecture="GteModel",
         enable_test=False,
     ),
     EmbedModelInfo(
         "Alibaba-NLP/gte-large-en-v1.5",
-        architecture="GteNewModel",
-        hf_overrides={"architectures": ["GteNewModel"]},
+        architecture="GteModel",
         enable_test=False,
     ),
     ########### Qwen2ForCausalLM
@@ -129,6 +116,7 @@ RERANK_MODELS = [
     ),
     RerankModelInfo(
         "Alibaba-NLP/gte-multilingual-reranker-base",
+        trust_remote_code=True,
         mteb_score=0.33062,
         mteb_tol=1e-2,
         architecture="GteNewForSequenceClassification",

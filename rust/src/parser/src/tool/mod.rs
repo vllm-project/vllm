@@ -15,6 +15,7 @@ mod kimi_k2;
 mod mimo;
 mod minimax_m2;
 mod minimax_m3;
+mod mistral;
 mod parameters;
 mod qwen_coder;
 mod seed_oss;
@@ -26,6 +27,7 @@ use std::sync::Once;
 
 pub use arguments::JsonStyle;
 pub(crate) use arguments::OpenToolCall;
+use auto_impl::auto_impl;
 pub use deepseek_dsml::{DeepSeekV4ToolParser, DeepSeekV32ToolParser, DeepSeekV41ToolParser};
 pub use deepseek_json::{DeepSeekV3ToolParser, DeepSeekV31ToolParser};
 pub use error::{Result, ToolParserError};
@@ -33,12 +35,13 @@ pub use glm_xml::{Glm45MoeToolParser, Glm47MoeToolParser};
 pub(crate) use hy::{HyDialect, HyToolMarkers, HyToolParser};
 pub use json::{
     Granite4ToolParser, HermesToolParser, Internlm2ToolParser, Llama3JsonToolParser,
-    MistralToolParser, Phi4MiniJsonToolParser, Qwen3JsonToolParser,
+    Qwen3JsonToolParser,
 };
 pub use kimi_k2::KimiK2ToolParser;
 pub use mimo::MiMoToolParser;
 pub use minimax_m2::MinimaxM2ToolParser;
 pub use minimax_m3::MinimaxM3ToolParser;
+pub use mistral::MistralToolParser;
 pub(crate) use parameters::{ToolSchemas, convert_integer_text, convert_number_text};
 pub use qwen_coder::Qwen3CoderToolParser;
 pub use seed_oss::SeedOssToolParser;
@@ -81,8 +84,9 @@ pub struct ToolCallDelta {
 /// One ordered event emitted while parsing assistant text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolParserEvent {
-    /// Plain assistant text that is not part of any tool call.
-    Text(String),
+    /// Plain assistant text that is not part of any tool call, with the
+    /// attributions of the generated tokens that produced it.
+    Text(DecodedText),
     /// A tool-call update extracted from assistant text.
     ToolCall(ToolCallDelta),
 }
@@ -95,16 +99,29 @@ pub struct ToolParserOutput {
 }
 
 impl ToolParserOutput {
-    /// Append one visible text event if `text` is non-empty.
-    pub fn push_text(&mut self, text: impl AsRef<str> + Into<String>) {
-        if text.as_ref().is_empty() {
+    /// Append one visible text event if its text is non-empty.
+    pub fn push_text(&mut self, delta: DecodedText) {
+        if delta.text.is_empty() {
             return;
         }
         if let Some(ToolParserEvent::Text(last_text)) = self.events.last_mut() {
-            last_text.push_str(text.as_ref());
+            last_text.append(delta);
             return;
         }
-        self.events.push(ToolParserEvent::Text(text.into()));
+        self.events.push(ToolParserEvent::Text(delta));
+    }
+
+    /// Append the prefix `[0, len)` of `text` as one visible text event if it
+    /// is non-empty, copying it into the last text event when possible.
+    pub fn push_text_prefix(&mut self, text: &DecodedText, len: usize) {
+        if len == 0 {
+            return;
+        }
+        if let Some(ToolParserEvent::Text(last_text)) = self.events.last_mut() {
+            last_text.append_prefix(text, len);
+            return;
+        }
+        self.events.push(ToolParserEvent::Text(text.prefix(len)));
     }
 
     /// Append one tool-call update event.
@@ -120,7 +137,7 @@ impl ToolParserOutput {
         self.events
             .iter()
             .filter_map(|event| match event {
-                ToolParserEvent::Text(text) => Some(text.as_str()),
+                ToolParserEvent::Text(piece) => Some(piece.text.as_str()),
                 ToolParserEvent::ToolCall(_) => None,
             })
             .collect()
@@ -163,18 +180,25 @@ impl ToolParserOutput {
     pub fn coalesce(self) -> Self {
         let mut merged = BTreeMap::<usize, ToolCallDelta>::new();
         let mut order = Vec::new();
-        let normal_text = self.normal_text();
+        let mut normal_text = DecodedText::default();
 
-        for call in self.calls() {
+        for event in self.events {
+            let call = match event {
+                ToolParserEvent::Text(text) => {
+                    normal_text.append(text);
+                    continue;
+                }
+                ToolParserEvent::ToolCall(call) => call,
+            };
             match merged.entry(call.tool_index) {
                 btree_map::Entry::Vacant(entry) => {
                     order.push(call.tool_index);
-                    entry.insert(call.clone());
+                    entry.insert(call);
                 }
                 btree_map::Entry::Occupied(mut entry) => {
                     let existing = entry.get_mut();
                     if existing.name.is_none() {
-                        existing.name = call.name.clone();
+                        existing.name = call.name;
                     }
                     existing.arguments.push_str(&call.arguments);
                 }
@@ -190,16 +214,25 @@ impl ToolParserOutput {
     }
 }
 
-/// Incremental parser that extracts tool calls from assistant output.
-pub trait ToolParser: Send {
-    /// Construct a boxed parser instance for one request stream.
-    ///
-    /// `tokenizer` is the model's tokenizer, for parsers that resolve the IDs of
-    /// their marker tokens.
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static;
+/// Inputs for building one request's tool parser.
+///
+/// A registry builds each registered parser from this, once per request
+/// stream, with the `create` function it was registered with: by
+/// convention the parser type's inherent
+/// `create(ctx) -> Result<Box<dyn ToolParser>>`.
+/// [`ToolParser`] has only the per-stream methods, so internal components
+/// need not be constructible from a context.
+pub struct ToolParserContext<'a> {
+    /// The request's tools.
+    pub tools: &'a [Tool],
+    /// The model's tokenizer, for parsers that resolve the IDs of their marker
+    /// tokens.
+    pub tokenizer: DynTokenizer,
+}
 
+/// Incremental parser that extracts tool calls from assistant output.
+#[auto_impl(Box)]
+pub trait ToolParser: Send {
     /// Return whether decoded output must preserve tokenizer special tokens.
     ///
     /// Some model families emit tool-call sentinels as special tokens. Those
@@ -224,7 +257,7 @@ pub trait ToolParser: Send {
         &self,
         ctx: &OutputGrammarContext<'_>,
     ) -> output_grammar::Result<Option<Format>> {
-        output_grammar::visible_format_from_builder(self.structural_tag_builder(), ctx)
+        output_grammar::visible_format_from_builder(self.structural_tag_builder(), ctx, false)
     }
 
     /// Build the visible language with the request's answer constraint
@@ -268,8 +301,9 @@ pub trait ToolParser: Send {
         None
     }
 
-    /// Return the parser-provided ID for a tool call by index, if the model
-    /// emitted one.
+    /// Return the ID a tool call must carry, by index: one the model emitted,
+    /// or one the parser assigned because its chat format accepts no other
+    /// form. `None` leaves the ID to the caller.
     fn tool_call_id(&self, _tool_index: usize) -> Option<&str> {
         None
     }
@@ -278,7 +312,9 @@ pub trait ToolParser: Send {
     /// into `output`.
     ///
     /// The delta carries the attributions of the generated tokens that produced
-    /// it. Parsers that match markers by spelling alone read only `chunk.text`.
+    /// it. Parsers that match markers by spelling alone read only `chunk.text`,
+    /// but buffer and emit text as `DecodedText` pieces so the attributions
+    /// follow the text they cover.
     ///
     /// If this returns an error, any output already appended to `output`
     /// remains committed parser output. The parser must keep its uncommitted
@@ -295,7 +331,7 @@ pub trait ToolParser: Send {
     ///
     /// Callers may use this to recover any text that failed to parse after an error
     /// and output it as normal text.
-    fn reset(&mut self) -> String;
+    fn reset(&mut self) -> DecodedText;
 }
 
 /// The tool choice with an optional call made obligatory, or `None` when the
@@ -317,7 +353,7 @@ fn call_required(tool_choice: &ToolChoice) -> Option<ToolChoice> {
 
 /// Warn that a request's answer constraint is ignored because its tool
 /// choice obliges a call, as the Python frontend does.
-fn warn_answer_ignored_once() {
+pub(crate) fn warn_answer_ignored_once() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         warn!("structured outputs are ignored because tool_choice forces a tool call");

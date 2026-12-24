@@ -4,7 +4,7 @@ from typing import cast
 
 import torch
 from datasets import load_dataset
-from transformers import AutoModelForImageTextToText, AutoProcessor
+from transformers import AutoModelForImageTextToText, AutoProcessor, AutoTokenizer
 
 import tests.ci_envs as ci_envs
 from tests.models.utils import (
@@ -25,6 +25,10 @@ def vqa_ppl_test(
     mm_processor_kwargs=None,
     vllm_extra_kwargs=None,
     tol=PPL_TOL,
+    answer_as_string=False,
+    chat_template: str | None = None,
+    processor=None,
+    vllm_image_prefix_len: int | None = None,
 ):
     dataset = load_dataset("lmms-lab-encoder/llava-bench-in-the-wild", split="train")
 
@@ -33,8 +37,22 @@ def vqa_ppl_test(
     if mm_processor_kwargs is None:
         mm_processor_kwargs = {}
 
-    processor = AutoProcessor.from_pretrained(model_info.name)
+    if processor is None:
+        processor = (
+            AutoProcessor.from_pretrained(
+                model_info.name,
+                revision=model_info.revision,
+                trust_remote_code=model_info.trust_remote_code,
+            )
+            if model_info.image_placeholder is None
+            else AutoTokenizer.from_pretrained(
+                model_info.name,
+                revision=model_info.revision,
+                trust_remote_code=model_info.trust_remote_code,
+            )
+        )
     image_token_id = model_info.image_token_id or processor.image_token_id
+    ignore_token_ids = model_info.ignore_token_ids or []
 
     images = []
     prompts = []
@@ -53,19 +71,32 @@ def vqa_ppl_test(
                         "type": "image",
                     },
                     {"type": "text", "text": question},
-                ],
+                ]
+                if model_info.image_placeholder is None
+                else f"{model_info.image_placeholder}\n{question}",
             },
-            {"role": "assistant", "content": answer},
+            {
+                "role": "assistant",
+                "content": answer
+                if answer_as_string or model_info.image_placeholder is not None
+                else [{"type": "text", "text": answer}],
+            },
         ]
 
-        prompt = processor.apply_chat_template(conversation, add_generation_prompt=True)
+        prompt = processor.apply_chat_template(
+            conversation,
+            chat_template=chat_template,
+            add_generation_prompt=False,
+            tokenize=False,
+        )
         prompts.append(prompt)
 
     with vllm_runner(
         model_info.name,
+        revision=model_info.revision,
         gpu_memory_utilization=0.7,
         max_num_seqs=1,
-        max_model_len=4096,
+        max_model_len=model_info.max_model_len or 4096,
         mm_processor_kwargs=mm_processor_kwargs,
         **vllm_extra_kwargs,
     ) as vllm_model:
@@ -74,6 +105,8 @@ def vqa_ppl_test(
 
         model_config = vllm_model.llm.llm_engine.model_config
         mm_device_do_normalize = model_config.multimodal_config.mm_device_do_normalize
+        requested = vllm_extra_kwargs.get("mm_device_do_normalize")
+        assert requested is None or mm_device_do_normalize == requested
 
         # Confirm whether vllm is using the correct architecture
         if model_info.architecture:
@@ -97,12 +130,16 @@ def vqa_ppl_test(
 
             assert token_datas[0] is None
             token_log_probs = []
-            for token_data in token_datas[1:]:
+            for pos, token_data in enumerate(token_datas[1:], start=1):
                 assert token_data is not None
                 assert len(token_data) == 1
                 token_id, token_log_prob = next(iter(token_data.items()))
 
-                if token_id == image_token_id:
+                if token_id == image_token_id and (
+                    vllm_image_prefix_len is None or pos <= vllm_image_prefix_len
+                ):
+                    continue
+                if token_id in ignore_token_ids:
                     continue
                 token_log_probs.append(token_log_prob.logprob)
 
@@ -111,6 +148,7 @@ def vqa_ppl_test(
             ).sum()
             nll_sum += neg_log_likelihood
             n_tokens += len(token_log_probs)
+        print("vLLM scored tokens:", n_tokens)
         vllm_ppl = float(torch.exp(nll_sum / n_tokens))
         vllm_dtype = model_config.dtype
         head_dtype = model_config.head_dtype
@@ -121,6 +159,7 @@ def vqa_ppl_test(
         with hf_runner(
             model_info.name,
             dtype=ci_envs.VLLM_CI_HF_DTYPE or model_info.hf_dtype,
+            trust_remote_code=model_info.trust_remote_code,
             auto_cls=AutoModelForImageTextToText,
         ) as hf_model:
             nll_sum = torch.tensor(0.0, dtype=torch.float32, device="cpu")
@@ -133,12 +172,19 @@ def vqa_ppl_test(
                     padding=True,
                     return_tensors="pt",
                     **mm_processor_kwargs,
+                    **(model_info.hf_processor_kwargs or {}),
                 )
                 inputs.pop("labels", None)
                 inputs = inputs.to("cuda")
                 input_ids = inputs["input_ids"]
 
-                labels = input_ids.masked_fill(input_ids == image_token_id, -100)
+                ignore_mask = torch.isin(
+                    input_ids,
+                    torch.tensor(
+                        [image_token_id, *ignore_token_ids], device=input_ids.device
+                    ),
+                )
+                labels = input_ids.masked_fill(ignore_mask, -100)
                 outputs = hf_model.model(**inputs, labels=labels)
                 neg_log_likelihood = outputs.loss
                 neg_log_likelihood = neg_log_likelihood.to(torch.float32).cpu()

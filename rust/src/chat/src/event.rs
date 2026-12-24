@@ -7,8 +7,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
-use vllm_llm::{RequestTimestamps, TokenUsage, WeightVersionSpan};
-use vllm_text::{DecodedLogprobs, DecodedPromptLogprobs};
+use vllm_llm::{PromptCacheUsage, RequestTimestamps, TokenUsage, WeightVersionSpan};
+use vllm_text::{DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs};
 
 use crate::FinishReason;
 
@@ -192,6 +192,8 @@ pub enum ChatEvent {
     Start {
         /// The actual prompt token IDs for this request.
         prompt_token_ids: Arc<[u32]>,
+        /// Cache accounting from the first engine output.
+        prompt_cache_usage: PromptCacheUsage,
         /// Once-only prompt logprobs metadata, when requested.
         prompt_logprobs: Option<DecodedPromptLogprobs>,
     },
@@ -205,10 +207,18 @@ pub enum ChatEvent {
         index: usize,
         kind: AssistantBlockKind,
         delta: String,
-        /// Number of generated tokens attributed to this delta, when available.
-        token_count: Option<usize>,
+        /// Number of generated tokens attributed to this delta. Text without
+        /// attributions counts 0, such as a separator a parser inserts or
+        /// replayed text.
+        token_count: usize,
+        /// Sampled logprobs of the tokens whose text this delta first shows,
+        /// in generation order, when the request sets
+        /// [`ChatRequest::attach_logprobs_to_blocks`](crate::ChatRequest::attach_logprobs_to_blocks).
+        logprobs: Vec<DecodedPositionLogprobs>,
     },
     /// Per-decoded-update sample metadata: logprobs and/or output token IDs.
+    /// Follows the content and tool-call deltas of its update, including
+    /// output a parser releases when the last update finishes the stream.
     LogprobsDelta {
         logprobs: Option<DecodedLogprobs>,
         token_ids: Vec<u32>,
@@ -239,6 +249,8 @@ pub enum ChatEvent {
         usage: ChatTokenUsage,
         /// Engine lifecycle times used by frontend response metrics.
         timestamps: RequestTimestamps,
+        /// First engine output batch that produced non-empty parsed text.
+        first_content_token_ts: Option<f64>,
         /// Per-request speculative-decoding statistics emitted by the engine.
         spec_decode_metrics: Option<Box<RequestSpecDecodeMetrics>>,
         finish_reason: FinishReason,

@@ -4,11 +4,9 @@
 import torch
 
 from vllm.model_executor.layers.quantization.utils.humming import (
-    apply_humming_linear,
     convert_linear_layer_to_humming_standard,
-    get_humming_linear_compute_config,
     humming_executed_input_quant_key,
-    prepare_humming_linear_layer_config,
+    prepare_humming_linear,
     quant_key_to_input_schema,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -16,7 +14,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp6E2M3Static,
 )
 from vllm.platforms import current_platform
-from vllm.utils.humming import create_humming_locks
 from vllm.utils.import_utils import has_humming
 
 from .base import MxFp6LinearKernel, MxFp6LinearLayerConfig
@@ -83,11 +80,9 @@ class HummingMxFp6LinearKernel(MxFp6LinearKernel):
             name_map={"weight": "weight", "weight_scale": "weight_scale"},
         )
         input_schema = quant_key_to_input_schema(self.config.activation_quant_key)
-        self.layer_config = prepare_humming_linear_layer_config(
+        self.humming = prepare_humming_linear(
             layer, quant_config, input_schema=input_schema
         )
-        self.compute_config = get_humming_linear_compute_config()
-        self.locks = create_humming_locks(layer.weight.device)
 
     def apply_weights(
         self,
@@ -95,11 +90,4 @@ class HummingMxFp6LinearKernel(MxFp6LinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return apply_humming_linear(
-            layer,
-            x,
-            skip_bias_add=bias is None,
-            layer_config=self.layer_config,
-            compute_config=self.compute_config,
-            locks=self.locks,
-        )
+        return self.humming(x, skip_bias_add=bias is None)

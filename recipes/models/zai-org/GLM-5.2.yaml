@@ -74,8 +74,27 @@ features:
           - "--speculative-config"
           - '{"model": "RedHatAI/GLM-5.2-speculator.dspark","num_speculative_tokens": 7,"method": "dspark"}'
 
+  hisparse:
+    label: "HiSparse"
+    description: "Keep the sparse-attention KV cache in host memory, with a host pool per data-parallel replica sized to serve the full 1,048,576-token context on each GPU; under PD, on decode."
+    args:
+      - "--max-model-len"
+      - "1048576"
+    kv_connector: { kv_connector: HiSparseConnector, kv_role: kv_both }
+    pd_roles: [decode]
+    hardware: { default: unsupported, h100: supported, h200: supported, b200: supported, gb200: supported, b300: supported, gb300: supported }
+    strategies: [single_node_tp, single_node_tep, multi_node_tp, multi_node_tep, pd_cluster]
+    hardware_overrides:
+      h100: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 88 } } }
+      h200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 220 } } }
+      b200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 702 } } }
+      gb200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 878 } } }
+      b300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 2063 } } }
+      gb300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 790 } } }
+
 opt_in_features:
   - spec_decoding
+  - hisparse
 
 variants:
   default:
@@ -459,7 +478,7 @@ guide: |
 
   ## Troubleshooting
 
-  - **FP8 performance:** DeepGEMM is required — install via `install_deepgemm.sh`.
+  - **FP8 performance:** DeepGEMM is required — it is bundled in vLLM wheels, so no separate install is needed.
   - **MTP performance:** We fixed some MTP acceptance rate issue in [This PR](https://github.com/vllm-project/vllm/pull/45895). If you encounter MTP acceptance rate issue, please update your branch or refer to [GLM-5.2 Docker Image](https://hub.docker.com/r/vllm/vllm-openai/tags?name=glm52).
 
   ## References

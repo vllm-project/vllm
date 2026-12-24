@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import io
+import os
 import sys
+import tracemalloc
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -60,6 +62,108 @@ def test_video_request_budget_counts_torch_frames(monkeypatch: pytest.MonkeyPatc
 
     with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
         video_io.load_bytes(b"video")
+
+
+def _write_opencv_test_video(tmp_path: Path, side: int, num_frames: int) -> bytes:
+    image_path = f"{tmp_path}/budget_frame.png"
+    Image.new("RGB", (side, side), color=(0, 0, 0)).save(image_path)
+    video_path = f"{tmp_path}/budget_video.mp4"
+    create_video_from_image(image_path, video_path, num_frames=num_frames)
+    return Path(video_path).read_bytes()
+
+
+@pytest.mark.skip_global_cleanup
+def test_video_request_budget_rejects_before_decoding(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    """An oversized sample is rejected before its frames are allocated."""
+    data = _write_opencv_test_video(tmp_path, side=512, num_frames=8)
+    frame_bytes = 512 * 512 * 3
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 4 * frame_bytes)
+    budget = MediaDecodedBudget()
+    video_io = VideoMediaIO(ImageMediaIO(decoded_budget=budget), num_frames=-1)
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
+            video_io.load_bytes(data)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 2 * frame_bytes
+    assert budget.used == 0
+
+
+@pytest.mark.skip_global_cleanup
+def test_video_request_budget_charges_decoded_frames_once(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    data = _write_opencv_test_video(tmp_path, side=32, num_frames=8)
+    frame_bytes = 32 * 32 * 3
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 4 * frame_bytes)
+    budget = MediaDecodedBudget()
+    video_io = VideoMediaIO(ImageMediaIO(decoded_budget=budget), num_frames=4)
+
+    frames, _ = video_io.load_bytes(data).media
+
+    assert frames.shape == (4, 32, 32, 3)
+    assert budget.used == frames.nbytes
+
+
+@pytest.mark.skip_global_cleanup
+def test_video_request_budget_rejects_repeated_frames_before_copying(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    """EmbeddingGemma2 repeats decoded frames to fill the requested indices.
+
+    A 1 fps clip of two frames sampled at 60 fps decodes two frames and
+    repeats them 32 times. The copies are charged before they are allocated.
+    """
+    data = _write_opencv_test_video(tmp_path, side=512, num_frames=2)
+    frame_bytes = 512 * 512 * 3
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 4 * frame_bytes)
+    budget = MediaDecodedBudget()
+    video_io = VideoMediaIO(
+        ImageMediaIO(decoded_budget=budget),
+        video_backend="embedding_gemma2",
+        fps=60,
+        max_frames=32,
+    )
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
+            video_io.load_bytes(data)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # Decoding the two frames needs a few frames of buffers. The copies would
+    # need 32 frames.
+    assert peak < 8 * frame_bytes
+
+
+@pytest.mark.skip_global_cleanup
+def test_video_request_budget_charges_repeated_frames_once(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    data = _write_opencv_test_video(tmp_path, side=32, num_frames=2)
+    frame_bytes = 32 * 32 * 3
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 32 * frame_bytes)
+    budget = MediaDecodedBudget()
+    video_io = VideoMediaIO(
+        ImageMediaIO(decoded_budget=budget),
+        video_backend="embedding_gemma2",
+        fps=60,
+        max_frames=32,
+    )
+
+    frames, metadata = video_io.load_bytes(data).media
+
+    assert frames.shape == (32, 32, 32, 3)
+    assert set(metadata["frames_indices"]) == {0, 1}
+    assert budget.used == frames.nbytes
 
 
 def test_video_media_io_kwargs(monkeypatch: pytest.MonkeyPatch):
@@ -150,6 +254,37 @@ def test_opencv_video_metadata_matches_sampled_frame_timeline(tmp_path):
     assert metadata["duration"] == pytest.approx(2.0)
     assert metadata["frames_indices"] == [0, 3, 6, 9]
     assert metadata["total_num_frames"] == 4
+
+
+def _media_opencv_decode_worker_abort(*args, **kwargs):
+    """Module-level abort so spawn can pickle the worker for VideoMediaIO tests."""
+    os._exit(1)
+
+
+def test_video_media_io_survives_opencv_decode_worker_abort(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    """VideoMediaIO rejects a crashed OpenCV child instead of dying itself."""
+    from vllm.multimodal.video_decoders import opencv as opencv_decoders
+
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    opencv_decoders._reset_decode_pool()
+
+    data = _write_opencv_test_video(tmp_path, side=8, num_frames=6)
+    budget = MediaDecodedBudget()
+    video_io = VideoMediaIO(ImageMediaIO(decoded_budget=budget), num_frames=4)
+    with monkeypatch.context() as m:
+        m.setattr(
+            opencv_decoders, "_decode_opencv_worker", _media_opencv_decode_worker_abort
+        )
+        with pytest.raises(ValueError, match="terminated unexpectedly"):
+            video_io.load_bytes(data)
+    assert budget.used == 0
+
+    frames, metadata = video_io.load_bytes(data).media
+    assert frames.shape[0] == 4
+    assert budget.used == frames.nbytes
+    assert metadata["video_backend"] == "opencv"
 
 
 NUM_FRAMES = 10
@@ -287,12 +422,17 @@ def _make_jpeg_b64_frames(n: int, width: int = 8, height: int = 8) -> list[str]:
     return frames
 
 
-def test_load_base64_jpeg_returns_metadata():
+@pytest.mark.parametrize(
+    "fps_kwargs", [{}, {"fps": 0}, {"fps": -1}], ids=["unset", "fps0", "fps-1"]
+)
+def test_load_base64_jpeg_returns_metadata(fps_kwargs: dict):
     """Regression test: load_base64 with video/jpeg must return metadata.
 
     Previously, base64 JPEG frame sequences returned an empty dict for
     metadata, which broke downstream consumers that rely on fields like
     total_num_frames and fps. See PR #37301.
+
+    fps <= 0 is treated as unset, so it must give the same metadata.
     """
     num_test_frames = 3
 
@@ -300,7 +440,7 @@ def test_load_base64_jpeg_returns_metadata():
     data = ",".join(b64_frames)
 
     imageio = ImageMediaIO()
-    videoio = VideoMediaIO(imageio, num_frames=num_test_frames)
+    videoio = VideoMediaIO(imageio, num_frames=num_test_frames, **fps_kwargs)
     frames, metadata = videoio.load_base64("video/jpeg", data)
 
     # Frames array shape: (num_frames, H, W, 3)
@@ -326,6 +466,40 @@ def test_load_base64_jpeg_returns_metadata():
     # Default fps=1 → duration == num_frames
     assert metadata["fps"] == 1.0
     assert metadata["duration"] == float(num_test_frames)
+
+
+def test_load_base64_jpeg_sets_io_config():
+    """Decode settings that altered the frames must travel with the item so
+    they participate in the processor cache key (see `MediaWithBytes`)."""
+    data = ",".join(_make_jpeg_b64_frames(2))
+
+    default = VideoMediaIO(ImageMediaIO(), num_frames=2)
+    default_item = default.load_base64("video/jpeg", data)
+    assert default_item.io_config is not None
+    assert default_item.io_config["num_frames"] == 2
+    assert default_item.io_config["video_backend"] == default.video_loader_backend
+    assert default_item.io_config["image_io"]["image_mode"] == "RGB"
+
+    # Same payload, different frame decoding options: the decoded frames may
+    # differ, so the item must not share a cache key with the default one.
+    no_convert = VideoMediaIO(ImageMediaIO(image_mode=None), num_frames=2)
+    assert no_convert.load_base64("video/jpeg", data).io_config != (
+        default_item.io_config
+    )
+
+
+def test_load_bytes_sets_io_config():
+    """The video loader's sampling options must be recorded on the item."""
+    videoio = VideoMediaIO(ImageMediaIO(), num_frames=4, fps=2.0)
+    videoio.video_loader = SimpleNamespace(
+        load_bytes=lambda data, **kwargs: np.zeros((4, 8, 8, 3), dtype=np.uint8)
+    )
+
+    item = videoio.load_bytes(b"encoded video")
+
+    assert item.io_config is not None
+    assert item.io_config["num_frames"] == 4
+    assert item.io_config["video_kwargs"] == {"fps": 2.0}
 
 
 def test_load_base64_jpeg_enforces_num_frames_limit():
@@ -374,6 +548,15 @@ def test_load_base64_jpeg_raises_on_zero_num_frames():
     videoio = VideoMediaIO(imageio, num_frames=0)
 
     with pytest.raises(ValueError, match="num_frames must be greater than 0 or -1"):
+        videoio.load_base64("video/jpeg", data)
+
+
+@pytest.mark.parametrize("fps", [float("nan"), float("inf"), float("-inf")])
+def test_load_base64_jpeg_raises_on_non_finite_fps(fps: float):
+    data = ",".join(_make_jpeg_b64_frames(3))
+    videoio = VideoMediaIO(ImageMediaIO(), num_frames=3, fps=fps)
+
+    with pytest.raises(ValueError, match="fps must be a finite number"):
         videoio.load_base64("video/jpeg", data)
 
 
@@ -621,3 +804,53 @@ def test_pynvvc_frames_normalized_to_nhwc(layout: str):
     assert out.shape == (n, h, w, c)
     assert out.is_contiguous()
     assert torch.equal(out, nhwc)  # content preserved / correctly transposed
+
+
+def _jpeg_sequence_b64(count: int, side: int) -> str:
+    """A `video/jpeg` payload: `count` identical JPEG frames, comma separated."""
+    buf = io.BytesIO()
+    Image.new("RGB", (side, side), color=(0, 0, 0)).save(buf, format="JPEG")
+    b64 = pybase64.b64encode(buf.getvalue()).decode()
+    return ",".join([b64] * count)
+
+
+def test_video_jpeg_budget_rejects_before_stacking(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`np.stack` allocates a second copy of every frame.
+
+    ImageMediaIO charges each decoded frame as `w * h * 4`; the stacked array is
+    `w * h * 3` per frame on top of that. A budget that covers only the frames
+    must still refuse the sequence.
+    """
+    side, count = 32, 4
+    frame_bytes = side * side * 4
+    stacked_bytes = side * side * 3 * count
+    monkeypatch.setattr(
+        envs,
+        "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES",
+        frame_bytes * count + stacked_bytes - 1,
+    )
+    budget = MediaDecodedBudget()
+    video_io = VideoMediaIO(ImageMediaIO(decoded_budget=budget), num_frames=count)
+
+    with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
+        video_io.load_base64("video/jpeg", _jpeg_sequence_b64(count, side))
+
+
+def test_video_jpeg_budget_charges_stacked_output(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    side, count = 32, 4
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 1 << 20)
+    budget = MediaDecodedBudget()
+    video_io = VideoMediaIO(ImageMediaIO(decoded_budget=budget), num_frames=count)
+
+    frames, metadata = video_io.load_base64(
+        "video/jpeg", _jpeg_sequence_b64(count, side)
+    ).media
+
+    assert frames.shape == (count, side, side, 3)
+    assert metadata["video_backend"] == "jpeg_sequence"
+    # Per-frame decodes plus the stacked output.
+    assert budget.used == side * side * 4 * count + frames.nbytes

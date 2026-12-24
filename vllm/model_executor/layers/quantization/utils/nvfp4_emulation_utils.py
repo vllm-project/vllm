@@ -12,6 +12,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 __all__ = [
     "break_fp4_bytes",
+    "dequantize_nvfp4_linear_weight",
     "dequantize_nvfp4_moe_weights",
     "dequantize_to_dtype",
     "nvfp4_gathered_bias",
@@ -391,6 +392,7 @@ def _nvfp4_quant_dequant_kernel(
     BLOCK_SIZE: tl.constexpr,
     FP4_MAX_RECIPROCAL: tl.constexpr,
     TILE_BLOCKS: tl.constexpr,
+    PER_TOKEN: tl.constexpr,
 ):
     """Fused NVFP4 quantize-dequantize kernel.
 
@@ -400,7 +402,8 @@ def _nvfp4_quant_dequant_kernel(
     """
     row_idx = tl.program_id(0)
     tile_idx = tl.program_id(1)
-    global_scale = tl.load(global_scale_ptr).to(tl.float32)
+    global_scale = tl.load(global_scale_ptr + (row_idx if PER_TOKEN else 0))
+    global_scale = global_scale.to(tl.float32)
     row_offset = row_idx * k
 
     start_block = tile_idx * TILE_BLOCKS
@@ -466,6 +469,7 @@ def _triton_nvfp4_quant_dequant(
         block_size,
         FLOAT4_E2M1_MAX_RECIPROCAL,
         tile_blocks,
+        PER_TOKEN=global_scale.ndim == 1,
     )
 
     return output
@@ -634,6 +638,42 @@ def dequantize_to_dtype(
     return out.to(dtype)
 
 
+def dequantize_nvfp4_linear_weight(
+    weight: torch.Tensor,
+    block_scale: torch.Tensor,
+    global_scale: torch.Tensor,
+    partition_widths: list[int],
+    dtype: torch.dtype,
+    group_size: int,
+    *,
+    invert_global_scales: bool,
+) -> torch.Tensor:
+    """Dequantize packed NVFP4 linear weights with per-partition scales."""
+    input_size = weight.shape[1] * 2
+    result = torch.empty(
+        (weight.shape[0], input_size), dtype=dtype, device=weight.device
+    )
+    # Limit temporary FP32 allocations in the PyTorch dequantization fallback.
+    chunk_rows = max(1, 16 * 1024 * 1024 // input_size)
+    offset = 0
+    for partition, width in enumerate(partition_widths):
+        scale = global_scale[partition]
+        if invert_global_scales:
+            scale = scale.reciprocal()
+        for start in range(offset, offset + width, chunk_rows):
+            rows = slice(start, min(start + chunk_rows, offset + width))
+            result[rows] = dequantize_to_dtype(
+                weight[rows].contiguous(),
+                block_scale[rows].contiguous(),
+                scale,
+                dtype,
+                block_size=group_size,
+                swizzle=False,
+            )
+        offset += width
+    return result
+
+
 def _dequantize_nvfp4_moe_experts(
     w13_weight_packed: torch.Tensor,
     w13_weight_scale: torch.Tensor,
@@ -773,10 +813,20 @@ def ref_nvfp4_quant_dequant(
 ) -> torch.Tensor:
     """NVFP4 quantize-dequantize operation.
 
-    `global_scale` is expected to have a single element.
+    `global_scale` is a scalar or a vector of FP32 quantization multipliers
+    with one entry per row of `x`.
     """
+    global_scale = global_scale.reshape(-1)
+    if global_scale.numel() == 1:
+        global_scale = global_scale.squeeze(0)
+    else:
+        assert global_scale.numel() == x.shape[0]
+    if x.shape[0] == 0:
+        return x
     if current_platform.is_cuda_alike():
         return _triton_nvfp4_quant_dequant(x, global_scale, block_size)
+    if global_scale.ndim == 1:
+        global_scale = global_scale[:, None, None]
 
     x_m, x_k = x.shape
     output_dtype = x.dtype
@@ -790,6 +840,17 @@ def ref_nvfp4_quant_dequant(
     x_dq = (x_fp4 * x_blockscale).reshape(x_m, x_k).to(output_dtype)
 
     return x_dq
+
+
+def nvfp4_per_token_quant_dequant(x: torch.Tensor) -> torch.Tensor:
+    """Emulate NVFP4 with one dynamic FP32 outer scale per activation row."""
+    row_amax = x.abs().amax(dim=-1).float()
+    # 448 * 6 is the largest product of an E4M3 scale and E2M1 value.
+    # Use a finite encode multiplier for zero and tiny rows.
+    global_scale = ((448.0 * FLOAT4_E2M1_MAX) / row_amax).clamp_max(
+        torch.finfo(torch.float32).max
+    )
+    return ref_nvfp4_quant_dequant(x, global_scale, block_size=16)
 
 
 def run_nvfp4_emulations(

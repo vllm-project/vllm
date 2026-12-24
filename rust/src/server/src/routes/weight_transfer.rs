@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use vllm_metrics::METRICS;
 
 use crate::error::{ApiError, invalid_request};
+use crate::routes::weight_checker::{mismatches, weight_checksums};
 use crate::state::AppState;
+use crate::utils::Json;
 use crate::utils::utility_call_error;
 
 #[derive(Deserialize)]
@@ -27,6 +28,7 @@ pub(crate) struct UpdateWeightsRequest {
 #[derive(Default, Deserialize)]
 pub(crate) struct FinishWeightUpdateRequest {
     weight_version: Option<String>,
+    baseline: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -37,6 +39,15 @@ pub(crate) struct UpdateWeightVersionRequest {
 #[derive(Serialize)]
 pub(crate) struct MessageResponse {
     message: &'static str,
+}
+
+#[derive(Serialize)]
+pub(crate) struct FinishWeightUpdateResponse {
+    message: &'static str,
+    #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
+    matched: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mismatches: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -53,9 +64,8 @@ pub(crate) struct WeightInfoResponse {
 /// Initialize weight transfer for RL training.
 pub async fn init_weight_transfer_engine(
     State(state): State<Arc<AppState>>,
-    body: Result<Json<InitWeightTransferRequest>, JsonRejection>,
+    Json(body): Json<InitWeightTransferRequest>,
 ) -> Result<Json<MessageResponse>, ApiError> {
-    let Json(body) = body?;
     let init_info = body.init_info.filter(JsonValue::is_object).ok_or_else(|| {
         invalid_request!(
             param = Some("init_info"),
@@ -126,9 +136,8 @@ pub async fn start_draft_weight_update(
 /// Update model weights with backend-specific transfer metadata.
 pub async fn update_weights(
     State(state): State<Arc<AppState>>,
-    body: Result<Json<UpdateWeightsRequest>, JsonRejection>,
+    Json(body): Json<UpdateWeightsRequest>,
 ) -> Result<Json<MessageResponse>, ApiError> {
-    let Json(body) = body?;
     let update_info = body
         .update_info
         .filter(|info| {
@@ -154,13 +163,13 @@ pub async fn update_weights(
     }))
 }
 
-/// Finish a weight update transaction and optionally set the weight version.
+/// Finish a weight update; with a baseline, also compare the weights against it.
 pub async fn finish_weight_update(
     State(state): State<Arc<AppState>>,
-    body: Result<Option<Json<FinishWeightUpdateRequest>>, JsonRejection>,
-) -> Result<Json<MessageResponse>, ApiError> {
-    // HTTPVLLMWeightSyncClient omits the body when no version is supplied.
-    let request = body?.map(|Json(request)| request).unwrap_or_default();
+    body: Option<Json<FinishWeightUpdateRequest>>,
+) -> Result<Json<FinishWeightUpdateResponse>, ApiError> {
+    // HTTPVLLMWeightSyncClient omits the body when no field is supplied.
+    let request = body.map(|Json(request)| request).unwrap_or_default();
 
     let client = state.engine_core_client();
     let _recorder = METRICS.api_server.record_weight_operation("finish");
@@ -174,18 +183,23 @@ pub async fn finish_weight_update(
             .await
             .map_err(|error| utility_call_error("set_weight_version", error))?;
     }
+    let mismatches = match request.baseline {
+        Some(baseline) => Some(mismatches(&weight_checksums(client).await?, &baseline)),
+        None => None,
+    };
 
-    Ok(Json(MessageResponse {
+    Ok(Json(FinishWeightUpdateResponse {
         message: "Weight update finished",
+        matched: mismatches.as_ref().map(Vec::is_empty),
+        mismatches,
     }))
 }
 
 /// Update the weight version identifier.
 pub async fn update_weight_version(
     State(state): State<Arc<AppState>>,
-    body: Result<Json<UpdateWeightVersionRequest>, JsonRejection>,
+    Json(body): Json<UpdateWeightVersionRequest>,
 ) -> Result<Json<UpdateWeightVersionResponse>, ApiError> {
-    let Json(body) = body?;
     state
         .engine_core_client()
         .set_weight_version(&body.new_version)

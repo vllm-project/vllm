@@ -6,11 +6,17 @@ import os
 import tempfile
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import vllm.envs as envs
-from vllm.config import CacheConfig, VllmConfig, replace
-from vllm.config.utils import hash_factors
+from vllm.config import (
+    EPLBConfig,
+    MultiModalConfig,
+    ParallelConfig,
+    VllmConfig,
+    replace,
+)
+from vllm.config.utils import hash_config, hash_factors, normalize_value
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -20,23 +26,137 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-def _normalize_cache_config_for_hash(cache_config: CacheConfig) -> CacheConfig:
-    """Normalize cache config for hashing"""
-    if cache_config.mamba_block_size is None and cache_config.kv_cache_layout is None:
-        return cache_config
-    normalized = replace(cache_config, mamba_block_size=None)
-    assert normalized.kv_cache_layout is None
-    return normalized
+def _normalize_parallel_config_for_hash(
+    parallel_config: ParallelConfig,
+) -> ParallelConfig:
+    """Reset EPLB knobs that do not affect the autotuned kernels.
+
+    Keep `enable_eplb` since it can change the selected MoE experts class.
+    """
+    eplb_config = parallel_config.eplb_config
+    # Elastic EP + use_async=True requires NIXL; use_async=False is always valid.
+    norm_eplb_config = EPLBConfig(
+        num_redundant_experts=eplb_config.num_redundant_experts,
+        draft_num_redundant_experts=(
+            eplb_config.draft_num_redundant_experts
+            if parallel_config.enable_eplb
+            else None
+        ),
+        use_async=not parallel_config.enable_elastic_ep,
+    )
+    if eplb_config == norm_eplb_config:
+        return parallel_config
+    return replace(parallel_config, eplb_config=norm_eplb_config)
+
+
+def _flashinfer_identity() -> object:
+    try:
+        from flashinfer.autotuner.autotuner import _collect_metadata
+    except ImportError:
+        try:
+            from flashinfer import __version__ as flashinfer_version
+        except ImportError:
+            flashinfer_version = ""
+        from vllm.platforms import current_platform
+
+        return flashinfer_version, current_platform.get_device_capability()
+    return _collect_metadata()
+
+
+def flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
+    if envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS is not None:
+        return set(envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS) or None
+
+    from vllm.model_executor.kernels.linear import FlashInferCuteDslNvFp4LinearKernel
+
+    skip_ops: set[str] = set()
+    model_config = runner.vllm_config.model_config
+    if (
+        runner.vllm_config.cache_config.enable_extensible_kv_cache
+        and model_config is not None
+        and model_config.use_mla
+    ):
+        # The trtllm-gen MLA decode sweep reads arbitrary block ids, which
+        # an extensible KV cache has not committed yet.
+        skip_ops.add("trtllm_batch_decode_mla")
+    for module in runner.get_model().modules():
+        for holder_name in ("quant_method", "scheme"):
+            kernel = getattr(getattr(module, holder_name, None), "kernel", None)
+            # CuTe-DSL mm_fp4 tuning JIT-compiles every tactic and its
+            # fallback is already the heuristic; all mm_fp4 backends share
+            # the "fp4_gemm" op name, so skip only when cute-dsl is selected.
+            if isinstance(kernel, FlashInferCuteDslNvFp4LinearKernel):
+                skip_ops.add("fp4_gemm")
+    return skip_ops or None
+
+
+def _flashinfer_mm_encoder_autotune_hash(
+    mm_config: MultiModalConfig, *, enable_chunked_prefill: bool
+) -> str:
+    return hash_factors(
+        {
+            "encoder_config": hash_config(mm_config),
+            "enable_chunked_prefill": enable_chunked_prefill,
+            "video_pruning_rate": mm_config.video_pruning_rate,
+            "video_pruning_method": mm_config.video_pruning_method,
+            "mm_processor_kwargs": normalize_value(mm_config.mm_processor_kwargs),
+            "limit_per_prompt": normalize_value(mm_config.limit_per_prompt),
+        }
+    )
+
+
+def get_flashinfer_mm_encoder_autotune_config(
+    vllm_config: VllmConfig,
+) -> MultiModalConfig | None:
+    """Return the multimodal config when encoder autotuning is enabled."""
+    model_config = vllm_config.model_config
+    if (
+        model_config is None
+        or not model_config.supports_multimodal_inputs
+        or not vllm_config.kernel_config.enable_flashinfer_mm_encoder_autotune
+    ):
+        return None
+    mm_config = model_config.multimodal_config
+    if mm_config is None or mm_config.skip_mm_profiling:
+        return None
+    return mm_config
+
+
+def _normalize_config_factors_for_hash(
+    vllm_config: VllmConfig, factors: dict[str, object]
+) -> None:
+    cache_factors = cast(dict[str, object], factors["cache"])
+    cache_factors["mamba_block_size"] = None
+    cache_factors["kv_cache_layout"] = None
+    if vllm_config.model_config is not None:
+        model_factors = cast(dict[str, object], factors["model"])
+        for name in (
+            "enable_sleep_mode",
+            "enable_cumem_allocator",
+            "language_model_only",
+            "mm_limit_per_prompt",
+            "mm_enable_mm_embeds",
+        ):
+            model_factors.pop(name, None)
 
 
 def flashinfer_autotune_cache_hash(runner: "GPUModelRunner") -> str:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
     vllm_config: VllmConfig = runner.vllm_config
-    cache_config = _normalize_cache_config_for_hash(vllm_config.cache_config)
-    if cache_config is not vllm_config.cache_config:
-        vllm_config = replace(vllm_config, cache_config=cache_config)
+    parallel_config = _normalize_parallel_config_for_hash(vllm_config.parallel_config)
+    if parallel_config is not vllm_config.parallel_config:
+        vllm_config = replace(vllm_config, parallel_config=parallel_config)
     factors = vllm_config.compile_factors(include_version=False)
+    _normalize_config_factors_for_hash(vllm_config, factors)
+    mm_config = get_flashinfer_mm_encoder_autotune_config(vllm_config)
+    if mm_config is not None:
+        factors["flashinfer_mm_encoder_autotune"] = (
+            _flashinfer_mm_encoder_autotune_hash(
+                mm_config,
+                enable_chunked_prefill=vllm_config.scheduler_config.enable_chunked_prefill,
+            )
+        )
     # DP runs with padding skip tune TRT-LLM MoE's precomputed-routing ops
     # instead of the logits ops; a cache from before lacks them, and a hit
     # skips all tuning.
@@ -50,6 +170,11 @@ def flashinfer_autotune_cache_hash(runner: "GPUModelRunner") -> str:
         )
     ):
         factors = {**factors, "moe_routed": True}
+    factors = {
+        **factors,
+        "flashinfer": _flashinfer_identity(),
+        "skip_ops": sorted(flashinfer_autotune_skip_ops(runner) or ()),
+    }
     return hash_factors(factors)
 
 

@@ -8,7 +8,8 @@ blocks to copy in each direction.
 """
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
 from itertools import chain
@@ -22,6 +23,10 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
     ECCPUWorkerMetadata,
     create_ec_shared_region,
+)
+from vllm.distributed.ec_transfer.ec_connector.cpu.metrics import (
+    ECCPUConnectorStats,
+    ECCPUMetricName,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.worker.descriptor_buffers import (
     DescriptorBufferPool,
@@ -68,7 +73,7 @@ def _coalesce_runs(
     return slots, ids[slots], ends - slots
 
 
-@dataclass
+@dataclass(slots=True)
 class Transfer:
     """A batched copy in flight on a dedicated GPU stream.
 
@@ -152,6 +157,9 @@ class ECCPUWorker:
         self._stream_pool: list[torch.Stream] = []
         self._event_pool: list[torch.Event] = []
 
+        self._stats = ECCPUConnectorStats()
+        self._encoder_events: deque[tuple[torch.Event, torch.Event]] = deque()
+
     def _acquire_stream(self) -> torch.Stream:
         if self._stream_pool:
             return self._stream_pool.pop()
@@ -164,7 +172,12 @@ class ECCPUWorker:
             else torch.Event(enable_timing=True)
         )
 
-    def _collect_finished(self, inflight: deque[Transfer], direction: str) -> list:
+    def _collect_finished(
+        self,
+        inflight: deque[Transfer],
+        direction: str,
+        metrics: tuple[str, str, str],
+    ) -> list:
         """Pop transfers whose end event has fired, recycle their stream,
         events, and buffers, and return their completions.
 
@@ -173,7 +186,11 @@ class ECCPUWorker:
         is reported exactly once because the transfer is popped as it is
         reported. A later transfer that happens to finish first simply waits
         behind the front and is reported on a subsequent poll.
+
+        `metrics` is the (bytes, time, size) metric name triple to record the
+        transfer's byte count and elapsed time under.
         """
+        bytes_metric, time_metric, size_metric = metrics
         done: list = []
         while inflight and inflight[0].end_event.query():
             transfer = inflight.popleft()
@@ -187,6 +204,10 @@ class ECCPUWorker:
                 transfer.num_bytes,
                 elapsed_ms,
             )
+            self._stats.increase_counter(bytes_metric, transfer.num_bytes)
+            self._stats.increase_counter(time_metric, elapsed_ms / 1000)
+            self._stats.observe_histogram(size_metric, transfer.num_bytes)
+
             self._buf_pool.release(transfer.bufs)
             self._stream_pool.append(transfer.stream)
             self._event_pool.append(transfer.start_event)
@@ -427,14 +448,56 @@ class ECCPUWorker:
 
         Returns None when nothing finished, so the scheduler sees no payload.
         """
-        completed_saves = self._collect_finished(self._inflight_saves, "save")
-        completed_loads = self._collect_finished(self._inflight_loads, "load")
+        completed_saves = self._collect_finished(
+            self._inflight_saves,
+            "save",
+            (
+                ECCPUMetricName.SAVE_BYTES,
+                ECCPUMetricName.SAVE_TIME,
+                ECCPUMetricName.SAVE_SIZE,
+            ),
+        )
+        completed_loads = self._collect_finished(
+            self._inflight_loads,
+            "load",
+            (
+                ECCPUMetricName.LOAD_BYTES,
+                ECCPUMetricName.LOAD_TIME,
+                ECCPUMetricName.LOAD_SIZE,
+            ),
+        )
         if not completed_saves and not completed_loads:
             return None
         return ECCPUWorkerMetadata(
             completed_saves=completed_saves,
             completed_loads=completed_loads,
         )
+
+    @contextmanager
+    def time_encoder_forward(self) -> Generator[None, None, None]:
+        if not self._is_save_rank:
+            yield
+            return
+        start = self._acquire_event()
+        end = self._acquire_event()
+        start.record()
+        yield
+        end.record()
+        self._encoder_events.append((start, end))
+
+    def get_ec_connector_stats(self) -> ECCPUConnectorStats | None:
+        """Return and clear the stats accumulated since the last call."""
+        # Drain only completed batches; never synchronize the forward stream.
+        while self._encoder_events and self._encoder_events[0][1].query():
+            start, end = self._encoder_events.popleft()
+            self._stats.observe_histogram(
+                ECCPUMetricName.ENCODER_TIME, start.elapsed_time(end) / 1000
+            )
+            self._event_pool.extend((start, end))
+        if self._stats.is_empty():
+            return None
+        stats, self._stats = self._stats, ECCPUConnectorStats()
+        return stats
 
     def shutdown(self) -> None:
         for transfer in (*self._inflight_saves, *self._inflight_loads):

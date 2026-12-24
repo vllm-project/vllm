@@ -25,6 +25,8 @@ from vllm.model_executor.warmup.b12x_warmup import b12x_warmup
 from vllm.model_executor.warmup.cutedsl_warmup import cutedsl_warmup
 from vllm.model_executor.warmup.deep_gemm_warmup import deep_gemm_warmup
 from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+    flashinfer_autotune_skip_ops,
+    get_flashinfer_mm_encoder_autotune_config,
     resolve_flashinfer_autotune_v2_root,
     resolve_rank_flashinfer_autotune_file,
     use_flashinfer_autotune_v2,
@@ -46,14 +48,22 @@ from vllm.model_executor.warmup.replayssm_warmup import (
     replayssm_autotune_warmup,
     replayssm_lifecycle_warmup,
 )
+from vllm.model_executor.warmup.rocm_mxfp4_indexer_warmup import (
+    rocm_mxfp4_indexer_warmup,
+)
+from vllm.model_executor.warmup.triton_autotune import triton_autotune
 from vllm.model_executor.warmup.watermark_sample_warmup import (
     watermark_sample_warmup,
 )
 from vllm.platforms import current_platform
+from vllm.tracing import instrument, startup_timing
 from vllm.utils.deep_gemm import is_deep_gemm_supported
 from vllm.utils.flashinfer import has_flashinfer
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 
 if TYPE_CHECKING:
+    from vllm.config import MultiModalConfig
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu_worker import Worker
 
@@ -259,10 +269,19 @@ def _aiter_gemm_m_buckets(max_m: int) -> list[int]:
     return buckets
 
 
-def _rocm_aiter_gemm_warmup(worker: "Worker") -> None:
-    if not worker.vllm_config.kernel_config.enable_rocm_aiter_gemm_warmup:
+def rocm_aiter_gemm_warmup(
+    runner: "GPUModelRunner", *, skip_attn: bool = False
+) -> None:
+    """Build AITER's tuned GEMM kernels for every bucket the runner can hit.
+
+    Args:
+        runner: The model runner to warm up.
+        skip_attn: Additionally skip attention in the warmup dummy runs.
+
+    """
+    if not runner.vllm_config.kernel_config.enable_rocm_aiter_gemm_warmup:
         return
-    max_m = worker.scheduler_config.max_num_batched_tokens
+    max_m = runner.vllm_config.scheduler_config.max_num_batched_tokens
     # Other AITER tables key exact M at multiples of 8 up to 512; max_m - 1
     # covers Triton's divisibility specialization.
     sizes = sorted(
@@ -276,9 +295,11 @@ def _rocm_aiter_gemm_warmup(worker: "Worker") -> None:
             if m > 0
         }
     )
+    # _dummy_run only skips attention in a profile run.
+    dummy_run_kwargs = {"skip_attn": True, "is_profile": True} if skip_attn else {}
     start = time.perf_counter()
     for num_tokens in sizes:
-        worker.model_runner._dummy_run(num_tokens, skip_eplb=True)
+        runner._dummy_run(num_tokens, skip_eplb=True, **dummy_run_kwargs)
     logger.info(
         "Warmed up AITER GEMMs at %d token counts in %.1fs.",
         len(sizes),
@@ -294,7 +315,8 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         logger.info("JIT kernel warmup starting.")
         jit_warmup_start = time.perf_counter()
         try:
-            worker.model_runner.jit_warmup_registry.warmup()
+            with startup_timing.phase("JIT warmup"):
+                worker.model_runner.jit_warmup_registry.warmup()
         except Exception:
             logger.exception(
                 "JIT kernel warmup failed after %.2fs.",
@@ -309,6 +331,10 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     qwen_triton_warmup(worker.model_runner, worker.vllm_config.model_config)
     qwen_vl_triton_warmup(worker.model_runner)
     replayssm_lifecycle_warmup(worker.model_runner)
+    if enable_jit_warmup and worker.vllm_config.cache_config.enable_prefix_caching:
+        # Copy-on-write first copies blocks mid-serving.
+        blocks = torch.zeros(2, 1, dtype=torch.int64, device=worker.device)
+        copy_kv_cache_blocks_inplace([blocks], 2, [KVCacheBlockCopy(0, 1)])
 
     compilation_config = worker.vllm_config.compilation_config
     cudagraph_capture_sizes = list(compilation_config.cudagraph_capture_sizes or [])
@@ -318,6 +344,8 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         kimi_k3_triton_warmup(worker)
         watermark_sample_warmup(worker)
         qwen4_exp_qsa_triton_warmup(worker)
+        if current_platform.is_rocm():
+            rocm_mxfp4_indexer_warmup(worker)
 
     if enable_jit_warmup and current_platform.is_device_capability_family(100):
         _warmup_bf16x3_router_gemm(
@@ -340,13 +368,26 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     if process_local_only:
         return
 
+    if worker.vllm_config.kernel_config.enable_triton_autotune:
+        with _outside_kv_cache_transient_window(worker):
+            triton_autotune(worker)
     if current_platform.is_rocm():
         from vllm.model_executor.warmup.rocm_segmented_attn_autotune_warmup import (
             rocm_segmented_attn_autotune_warmup,
         )
 
         rocm_segmented_attn_autotune_warmup(worker)
-        _rocm_aiter_gemm_warmup(worker)
+        rocm_aiter_gemm_warmup(worker.model_runner)
+        if worker.vllm_config.model_config.hf_text_config.model_type == (
+            "muse_spark_text"
+        ):
+            from vllm.models.muse_spark.amd import ulysses_sp
+
+            ulysses_sp.warmup(worker)
+        if "vllm.models.deepseek_v41.amd.akr_hooks" in sys.modules:
+            from vllm.models.deepseek_v41.amd import akr_warmup
+
+            akr_warmup.prefill_warmup(worker)
 
     flashinfer_sparse_mla_decode_autotune_warmup(worker)
     deepseek_v4_sparse_mla_attention_warmup(worker)
@@ -366,8 +407,9 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
     b12x_warmup(worker, cudagraph_capture_sizes)
 
-    if current_platform.is_cuda():
-        # The MSA kernels, and the CuTe DSL their modules import, are CUDA-only.
+    # The MSA kernels, and the CuTe DSL their modules import, are CUDA-only.
+    # Only MiniMax-M3 has MSA layers, and its package is loaded iff it is served.
+    if current_platform.is_cuda() and "vllm.models.minimax_m3" in sys.modules:
         from vllm.model_executor.warmup.minimax_m3_msa_warmup import (
             minimax_m3_msa_warmup,
         )
@@ -385,41 +427,14 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         flashinfer_pcie_ipc_all_reduce.warmup_flashinfer_pcie_ipc_allreduce(worker)
 
-    enable_flashinfer_autotune = (
-        worker.vllm_config.kernel_config.enable_flashinfer_autotune
-    )
     # FlashInfer autotune for Hopper (SM 9.0) and Blackwell (SM 10.0) GPUs
-    if enable_flashinfer_autotune is False:
+    if not worker.vllm_config.kernel_config.enable_flashinfer_autotune:
         logger.info_once("Skipping FlashInfer autotune because it is disabled.")
     elif has_flashinfer() and current_platform.has_device_capability(90):
         with _outside_kv_cache_transient_window(worker):
             flashinfer_autotune(worker.model_runner)
 
     _warmup_flashinfer_attention(worker)
-
-
-def _flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
-    if envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS is not None:
-        return set(envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS) or None
-
-    from vllm.model_executor.kernels.linear import (
-        FlashInferCuteDslNvFp4LinearKernel,
-    )
-
-    skip_ops: set[str] = set()
-    if runner.cache_config.enable_extensible_kv_cache:
-        # The trtllm-gen MLA decode sweep reads arbitrary block ids, which
-        # an extensible KV cache has not committed yet.
-        skip_ops.add("trtllm_batch_decode_mla")
-    for module in runner.get_model().modules():
-        for holder_name in ("quant_method", "scheme"):
-            kernel = getattr(getattr(module, holder_name, None), "kernel", None)
-            # CuTe-DSL mm_fp4 tuning JIT-compiles every tactic and its
-            # fallback is already the heuristic; all mm_fp4 backends share
-            # the "fp4_gemm" op name, so skip only when cute-dsl is selected.
-            if isinstance(kernel, FlashInferCuteDslNvFp4LinearKernel):
-                skip_ops.add("fp4_gemm")
-    return skip_ops or None
 
 
 def _flashinfer_deferred_moe_token_counts(
@@ -448,6 +463,66 @@ def _flashinfer_autotune_token_counts(runner: "GPUModelRunner") -> tuple[int, ..
     token_counts = [max_tokens]
     token_counts.extend(_flashinfer_deferred_moe_token_counts(runner))
     return tuple(dict.fromkeys(token_counts))
+
+
+def _flashinfer_mm_encoder_autotune_num_items(
+    num_items: int, mm_config: "MultiModalConfig", tp_size: int
+) -> int:
+    # Identical dummy items must split evenly for matching rank caches.
+    if mm_config.mm_encoder_tp_mode == "data":
+        return num_items // tp_size * tp_size
+    return num_items
+
+
+def _run_flashinfer_autotune_mm_encoder(runner: "GPUModelRunner") -> None:
+    mm_config = get_flashinfer_mm_encoder_autotune_config(runner.vllm_config)
+    if mm_config is None:
+        return
+
+    from vllm.distributed.parallel_state import get_pp_group
+    from vllm.multimodal.encoder_budget import MultiModalBudget
+
+    if not get_pp_group().is_first_rank:
+        return
+    budget = MultiModalBudget(
+        runner.vllm_config, runner.mm_registry, enable_cache=False
+    )
+
+    if budget.get_encoder_budget() <= 0 or not budget.mm_max_toks_per_item:
+        return
+
+    encoder_runner = runner.model_state.encoder_runner
+    tp_size = runner.vllm_config.parallel_config.tensor_parallel_size
+
+    for modality in budget.mm_max_toks_per_item:
+        num_profile_items = budget.mm_max_items_per_batch[modality]
+        num_items = _flashinfer_mm_encoder_autotune_num_items(
+            num_profile_items,
+            mm_config,
+            tp_size,
+        )
+        if num_items == 0:
+            logger.warning_once(
+                "Skipping FlashInfer autotuning for the %s encoder: the "
+                "profiling budget of %d items is smaller than TP size %d "
+                "and cannot give every rank nonempty work in data mode.",
+                modality,
+                num_profile_items,
+                tp_size,
+            )
+            continue
+        dummy_inputs = budget.get_dummy_encoder_profile_inputs(
+            modality, max_items_per_batch=num_items
+        )
+        logger.info(
+            "Running FlashInfer autotune for the %s encoder with %d items.",
+            modality,
+            len(dummy_inputs),
+        )
+        # Keep FlashInfer's per-op buckets: raw vision token counts can
+        # exceed the budget for projected multimodal embeddings.
+        outputs = encoder_runner.execute_mm_encoder(dummy_inputs)
+        del outputs
 
 
 def _run_flashinfer_autotune_dummy_runs(
@@ -535,6 +610,7 @@ def _load_shared_autotune_cache(cache_path: Path, tuner, tune_group) -> bool:
     return loaded
 
 
+@instrument(span_name="FlashInfer autotune")
 def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) -> None:
     """Autotune FlashInfer operations.
     FlashInfer have many implementations for the same operation,
@@ -576,7 +652,7 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
     tuner = AutoTuner.get()
 
     autotune_kwargs: dict = {}
-    skip_ops = _flashinfer_autotune_skip_ops(runner)
+    skip_ops = flashinfer_autotune_skip_ops(runner)
     if skip_ops:
         logger.info_once(
             "Skipping FlashInfer autotuning for ops %s",
@@ -625,6 +701,7 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
                 autotune_hisparse_flashinfer_attention(runner)
             if not cache_hit:
                 _run_flashinfer_autotune_dummy_runs(runner, skip_attn=skip_attn)
+                _run_flashinfer_autotune_mm_encoder(runner)
             replayssm_autotune_warmup(runner)
             _autotune_kimi_k3_kda_qkvg(runner.get_model())
     finally:

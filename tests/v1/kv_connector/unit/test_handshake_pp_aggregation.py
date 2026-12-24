@@ -6,11 +6,14 @@ from typing import Any
 
 import pytest
 
+from vllm.config import VllmConfig
+from vllm.distributed.kv_transfer import kv_transfer_state
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorHandshakeMetadata,
 )
 from vllm.v1.engine import core as engine_core_module
+from vllm.v1.worker import gpu_worker
 
 pytestmark = pytest.mark.cpu_test
 
@@ -84,11 +87,10 @@ def _run_engine_core_handshake(
         engine_core_module, "maybe_attach_gc_debug_callback", lambda: None
     )
     monkeypatch.setattr(engine_core_module, "enable_envs_cache", lambda: None)
-    monkeypatch.setattr(engine_core_module, "get_hash_fn_by_name", lambda name: None)
-    monkeypatch.setattr(engine_core_module, "init_none_hash", lambda hash_fn: None)
     monkeypatch.setattr(
-        engine_core_module, "get_request_block_hasher", lambda *args: None
+        engine_core_module.kv_cache_utils, "NONE_HASH", None, raising=False
     )
+    monkeypatch.setattr(engine_core_module.kv_cache_utils, "_NONE_HASH_SEED", None)
 
     vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(data_parallel_rank_local=0),
@@ -110,11 +112,11 @@ def _run_engine_core_handshake(
         ),
         cache_config=SimpleNamespace(
             enable_prefix_caching=False,
-            prefix_caching_hash_algo="builtin",
+            prefix_caching_hash_algo="sha256",
         ),
     )
 
-    engine_core_module.EngineCore(vllm_config, _FakeExecutor, log_stats=False)
+    engine_core_module.EngineCore(vllm_config, _FakeExecutor, collect_stats=False)
     assert _FakeExecutor.last_instance is not None
     return _FakeExecutor.last_instance
 
@@ -233,3 +235,39 @@ def test_engine_passes_handshake_metadata_through_for_pp_aware_connector(
         (0, 0): metadata_0,
         (1, 0): metadata_1,
     }
+
+
+_REPORTED = _Metadata()
+
+
+class _ReportingConnector(_LegacyConnector):
+    def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata:
+        return _REPORTED
+
+
+@pytest.mark.parametrize(
+    ("pcp_rank", "dcp_size", "key"),
+    [(0, 1, (0, 0)), (1, 1, None), (1, 2, (0, 1))],
+)
+def test_worker_handshake_metadata_key_under_pcp(
+    dist_init: None,
+    monkeypatch: pytest.MonkeyPatch,
+    pcp_rank: int,
+    dcp_size: int,
+    key: tuple[int, int] | None,
+) -> None:
+    """Under PCP x DCP, each PCP rank reports its own KV shard. Without DCP, the
+    other PCP ranks hold copies of PCP rank 0's KV cache and do not report, so
+    no two workers share a `(pp_rank, tp_rank)` key."""
+    monkeypatch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", _ReportingConnector())
+    monkeypatch.setattr(
+        gpu_worker, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=pcp_rank)
+    )
+    worker = object.__new__(gpu_worker.Worker)
+    worker.vllm_config = VllmConfig()
+    worker.vllm_config.parallel_config.prefill_context_parallel_size = 2
+    worker.vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+
+    report = worker.get_kv_connector_handshake_metadata()
+
+    assert report == (None if key is None else {key: _REPORTED})

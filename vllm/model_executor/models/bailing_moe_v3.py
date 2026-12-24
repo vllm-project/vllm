@@ -49,10 +49,18 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.mamba.kda_checkpoint import (
+    FlashKDAPrefillCheckpointExporter,
+    TritonKDACheckpointSpec,
+    get_triton_kda_checkpoint_buffer,
+    kda_prefill_checkpoint_alignment,
+    reserve_triton_kda_checkpoint_buffer,
+)
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFuncCalculator,
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
+    create_conv_temporal_state_spec,
     is_conv_state_dim_first,
 )
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
@@ -89,6 +97,7 @@ from vllm.third_party.flash_linear_attention.ops.kda import (
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from .interfaces import HasInnerState, IsHybrid, SupportsPP
 from .utils import (
@@ -640,6 +649,12 @@ class BailingMoeV3MLAAttention(nn.Module):
 class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
     # --8<-- [end:bailing_moe_v3_kimi_delta_attention]
 
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
+        spec = super().get_kv_cache_spec(vllm_config)
+        # The conv state is `Q | K | V`, each this rank's projection.
+        size = self.num_heads * self.head_dim // self.tp_size
+        return create_conv_temporal_state_spec(spec, {"q": size, "k": size, "v": size})
+
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:
         return MambaAttentionBackendEnum.GDN_ATTN
@@ -783,7 +798,20 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
             prefix=f"{prefix}.o_proj",
         )
 
-        compilation_config = get_current_vllm_config().compilation_config
+        vllm_config = get_current_vllm_config()
+        self._checkpoint_exporter = FlashKDAPrefillCheckpointExporter(
+            state_len=self.conv_size - 1
+        )
+        self._triton_checkpoint_spec: TritonKDACheckpointSpec | None = None
+        if vllm_config.cache_config.enable_prefix_caching:
+            self._triton_checkpoint_spec = reserve_triton_kda_checkpoint_buffer(
+                vllm_config,
+                self.local_num_heads,
+                self.head_dim,
+                self.get_state_dtype()[1],
+            )
+
+        compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
@@ -793,6 +821,9 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
             and splitting_op not in compilation_config.splitting_ops
         ):
             compilation_config.splitting_ops.append(splitting_op)
+
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        return kda_prefill_checkpoint_alignment("triton")
 
     def forward(
         self,
@@ -1107,6 +1138,10 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
             assert has_initial_state is not None
             initial_state = recurrent_state_active[state_indices].contiguous()
             initial_state.masked_fill_(~has_initial_state[:, None, None, None], 0)
+            checkpoint = attn_metadata.checkpoint
+            checkpoint_state, checkpoint_offsets = get_triton_kda_checkpoint_buffer(
+                checkpoint, self._triton_checkpoint_spec, initial_state.shape[0]
+            )
             out, last_state = chunk_kda(
                 q=q,
                 k=k,
@@ -1119,7 +1154,30 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
                 safe_gate=self.safe_gate,
                 lower_bound=self.lower_bound,
                 cu_seqlens=query_start_loc,
+                checkpoint_state=checkpoint_state,
+                checkpoint_offsets=checkpoint_offsets,
             )
+            if checkpoint is not None:
+                # Q, K and V keep separate inputs and conv states, so export
+                # each window on its own; the Q call also stores the state.
+                self._checkpoint_exporter.export(
+                    checkpoint,
+                    raw_qkv=q_proj_states_non_spec,
+                    conv_state=conv_state_q,
+                    cu_seqlens=query_start_loc,
+                    recurrent_checkpoint=checkpoint_state,
+                    recurrent_state=recurrent_state_active,
+                )
+                for raw, state in (
+                    (k_proj_states_non_spec, conv_state_k),
+                    (v_proj_states_non_spec, conv_state_v),
+                ):
+                    self._checkpoint_exporter.export(
+                        checkpoint,
+                        raw_qkv=raw,
+                        conv_state=state,
+                        cu_seqlens=query_start_loc,
+                    )
             recurrent_state_active[state_indices] = last_state
         elif attn_metadata.num_decodes > 0:
             assert q is not None and k is not None and v is not None

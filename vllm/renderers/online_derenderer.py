@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
 )
@@ -49,16 +48,13 @@ from vllm.entrypoints.serve.engine.protocol import (
     CompletionTokenUsageInfo,
     UsageInfo,
 )
-from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.entrypoints.serve.utils.tool_calls_utils import (
     resolve_finish_reason,
 )
 from vllm.logger import init_logger
 from vllm.logprobs import Logprob, PromptLogprobs
 from vllm.outputs import CompletionOutput
-from vllm.parser import Parser, ParserManager
-from vllm.renderers import BaseRenderer
-from vllm.renderers.chat_utils import ChatTemplateContentFormatOption
+from vllm.parser import Parser
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.detokenizer_utils import (
     INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET,
@@ -67,8 +63,10 @@ from vllm.tokenizers.detokenizer_utils import (
     get_leading_space_marker,
 )
 from vllm.utils.async_utils import make_async
-from vllm.utils.mistral import is_mistral_tokenizer
 from vllm.v1.engine.detokenizer import check_stop_strings, uses_fast_detokenizer
+
+if TYPE_CHECKING:
+    from vllm.renderers.online_renderer import OnlineRenderer
 
 logger = init_logger(__name__)
 
@@ -76,33 +74,21 @@ logger = init_logger(__name__)
 class OnlineDerenderer:
     def __init__(
         self,
-        model_config: ModelConfig,
-        renderer: BaseRenderer,
+        online_renderer: "OnlineRenderer",
         *,
-        request_logger: RequestLogger | None,
-        chat_template: str | None,
-        chat_template_content_format: ChatTemplateContentFormatOption,
-        trust_request_chat_template: bool = False,
         response_role: str = "assistant",
-        enable_auto_tools: bool = False,
-        exclude_tools_when_tool_choice_none: bool = False,
-        tool_parser: str | None = None,
-        reasoning_parser: str | None = None,
-        tool_strict_level: str | None = None,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
-        reasoning_effort_map: dict[str, str] | None = None,
-        log_error_stack: bool = False,
         return_tokens_as_token_ids: bool = False,
     ) -> None:
-        self.model_config = model_config
-        self.renderer = renderer
-        self.request_logger = request_logger
+        self.online_renderer = online_renderer
+        self.model_config = online_renderer.model_config
+        self.renderer = renderer = online_renderer.renderer
+        self.parser = online_renderer.parser
         self.return_tokens_as_token_ids = return_tokens_as_token_ids
         self.response_role = response_role
 
         # EOS ids the engine stops on, loaded once like InputProcessor does.
         self._eos_token_id = renderer.get_eos_token_id()
-        config_eos = model_config.try_get_generation_config().get("eos_token_id")
+        config_eos = self.model_config.try_get_generation_config().get("eos_token_id")
         model_eos_ids: set[int] = set()
         if config_eos is not None:
             model_eos_ids.update(
@@ -111,37 +97,6 @@ class OnlineDerenderer:
         if self._eos_token_id is not None:
             model_eos_ids.add(self._eos_token_id)
         self._model_eos_token_ids = frozenset(model_eos_ids)
-
-        self.enable_auto_tools = enable_auto_tools
-        self.exclude_tools_when_tool_choice_none = exclude_tools_when_tool_choice_none
-        self.use_harmony = model_config.hf_config.model_type == "gpt_oss"
-        self.parser: type[Parser] | None = ParserManager.get_parser(
-            tool_parser_name=tool_parser,
-            reasoning_parser_name=reasoning_parser,
-            enable_auto_tools=enable_auto_tools,
-            tool_strict_level=tool_strict_level,
-            model_name=model_config.model,
-            is_harmony=self.use_harmony,
-            tokenizer=renderer.tokenizer,
-        )
-        # Like the coupled chat endpoint, report
-        # `usage.completion_tokens_details` only when a reasoning parser
-        # is configured.
-        self._include_reasoning_tokens_details = bool(reasoning_parser)
-
-        self.chat_template = chat_template
-        self.chat_template_content_format: ChatTemplateContentFormatOption = (
-            chat_template_content_format
-        )
-        self.default_chat_template_kwargs: dict[str, Any] = (
-            default_chat_template_kwargs or {}
-        )
-        self.reasoning_effort_map: dict[str, str] = reasoning_effort_map or {}
-        self.trust_request_chat_template = trust_request_chat_template
-
-        self.log_error_stack = log_error_stack
-        self.supports_browsing = False
-        self.supports_code_interpreter = False
 
         # Detokenization, logprob resolution and parsing are CPU-bound;
         # offload them in one hop to keep the event loop responsive.
@@ -313,7 +268,10 @@ class OnlineDerenderer:
 
         has_parser = self.parser is not None and chat_request is not None
         skip_special, spaces_between = _decode_params(
-            tokenizer, chat_request, preserve_special=has_parser
+            tokenizer,
+            chat_request,
+            preserve_special=has_parser,
+            is_mistral=self.renderer.is_mistral_tokenizer,
         )
         seed_ids = (
             prompt_token_ids
@@ -328,7 +286,7 @@ class OnlineDerenderer:
         )
 
         chat_template_kwargs = (
-            self._resolve_chat_template_kwargs(chat_request)
+            self.online_renderer.effective_chat_template_kwargs(chat_request)
             if has_parser and chat_request is not None
             else {}
         )
@@ -406,16 +364,12 @@ class OnlineDerenderer:
                     ),
                     stop_reason=stop_reason,
                     token_ids=choice.token_ids if return_token_ids else None,
+                    routed_experts=choice.routed_experts,
                 )
             )
 
         prompt_logprobs = _resolve_prompt_logprobs(
             generate_response.prompt_logprobs, tokenizer
-        )
-        completion_tokens_details = (
-            CompletionTokenUsageInfo(reasoning_tokens=reasoning_tokens)
-            if self._include_reasoning_tokens_details
-            else None
         )
 
         if chat_request is not None and chat_request.echo:
@@ -423,7 +377,11 @@ class OnlineDerenderer:
             for chat_choice in choices:
                 chat_choice.message.content = echo + (chat_choice.message.content or "")
 
-        return choices, prompt_logprobs, completion_tokens_details
+        return (
+            choices,
+            prompt_logprobs,
+            self._completion_tokens_details(reasoning_tokens),
+        )
 
     async def derender_text_choices(
         self,
@@ -431,7 +389,7 @@ class OnlineDerenderer:
         chat_request: ChatCompletionRequest | None,
         history_tool_call_cnt: int,
         prompt_token_ids: list[int] | None,
-    ) -> list[tuple[ChatMessage, str]]:
+    ) -> tuple[list[tuple[ChatMessage, str]], CompletionTokenUsageInfo | None]:
         """Parse the engine's decoded output text into assistant messages.
 
         Args:
@@ -442,7 +400,9 @@ class OnlineDerenderer:
             prompt_token_ids: Prompt token IDs, if known.
 
         Returns:
-            One message and chat `finish_reason` per output in order.
+            One message and chat `finish_reason` per output in order, and
+            `completion_tokens_details` (reasoning tokens summed over the
+            outputs; None without a reasoning parser).
 
         """
         return await self._derender_text_choices_async(
@@ -455,15 +415,16 @@ class OnlineDerenderer:
         chat_request: ChatCompletionRequest | None,
         history_tool_call_cnt: int,
         prompt_token_ids: list[int] | None,
-    ) -> list[tuple[ChatMessage, str]]:
+    ) -> tuple[list[tuple[ChatMessage, str]], CompletionTokenUsageInfo | None]:
         tokenizer = self.renderer.get_tokenizer()
         results: list[tuple[ChatMessage, str]] = []
         role = self._response_role(chat_request)
+        reasoning_tokens = 0
         for output in outputs:
             if self.parser is None or chat_request is None:
                 message = ChatMessage(role=role, content=output.text)
             else:
-                message, _ = self._parse_and_assemble(
+                message, choice_reasoning_tokens = self._parse_and_assemble(
                     tokenizer,
                     output.text,
                     output.token_ids,
@@ -473,11 +434,48 @@ class OnlineDerenderer:
                     role,
                     history_tool_call_count=history_tool_call_cnt,
                 )
+                reasoning_tokens += choice_reasoning_tokens
             finish_reason = resolve_finish_reason(
                 output.finish_reason, chat_request, bool(message.tool_calls)
             )
             results.append((message, finish_reason))
-        return results
+        return results, self._completion_tokens_details(reasoning_tokens)
+
+    def _completion_tokens_details(
+        self, reasoning_tokens: int
+    ) -> CompletionTokenUsageInfo | None:
+        if not self.online_renderer.include_reasoning_tokens_details:
+            return None
+        return CompletionTokenUsageInfo(reasoning_tokens=reasoning_tokens)
+
+    def stream_completion_tokens_details(
+        self,
+        processors: Sequence[ChatStreamProcessor],
+        output_token_ids: Sequence[Sequence[int]],
+    ) -> CompletionTokenUsageInfo | None:
+        """Count reasoning tokens over every streamed choice.
+
+        Args:
+            processors: The processor of each choice, from
+                `make_stream_processor`.
+            output_token_ids: Every token streamed so far for each choice.
+
+        Returns:
+            Reasoning tokens summed over the choices, or None without a
+            reasoning parser.
+
+        """
+        if not self.online_renderer.include_reasoning_tokens_details:
+            return None
+        return CompletionTokenUsageInfo(
+            reasoning_tokens=sum(
+                processor.parser.count_reasoning_tokens(token_ids)
+                for processor, token_ids in zip(
+                    processors, output_token_ids, strict=True
+                )
+                if processor.parser is not None and token_ids
+            )
+        )
 
     def make_stream_processor(
         self,
@@ -504,7 +502,7 @@ class OnlineDerenderer:
             return ChatStreamProcessor(
                 ParseContext().to_chat_request(),
                 None,
-                enable_auto_tools=self.enable_auto_tools,
+                enable_auto_tools=self.online_renderer.enable_auto_tools,
                 parser_cls=None,
             )
         parser = self.parser(
@@ -517,23 +515,8 @@ class OnlineDerenderer:
         return ChatStreamProcessor(
             chat_request,
             parser,
-            enable_auto_tools=self.enable_auto_tools,
+            enable_auto_tools=self.online_renderer.enable_auto_tools,
             parser_cls=self.parser,
-        )
-
-    def _resolve_chat_template_kwargs(
-        self, chat_request: ChatCompletionRequest
-    ) -> dict[str, Any]:
-        if self.use_harmony:
-            return {}
-        return (
-            chat_request.build_chat_params(
-                self.chat_template,
-                self.chat_template_content_format,
-                self.reasoning_effort_map,
-            )
-            .with_defaults(self.default_chat_template_kwargs)
-            .chat_template_kwargs
         )
 
     def _parse_and_assemble(
@@ -582,7 +565,7 @@ class OnlineDerenderer:
         reasoning, content, tool_calls = parser.parse(
             text,
             chat_request,
-            enable_auto_tools=self.enable_auto_tools,
+            enable_auto_tools=self.online_renderer.enable_auto_tools,
             model_output_token_ids=token_ids,
         )
 
@@ -591,7 +574,7 @@ class OnlineDerenderer:
             reasoning,
             content,
             tool_calls,
-            enable_auto_tools=self.enable_auto_tools,
+            enable_auto_tools=self.online_renderer.enable_auto_tools,
             parser_cls=self.parser,
         )
         message = ChatMessage(
@@ -602,7 +585,7 @@ class OnlineDerenderer:
         )
         reasoning_tokens = (
             parser.count_reasoning_tokens(token_ids)
-            if self._include_reasoning_tokens_details
+            if self.online_renderer.include_reasoning_tokens_details
             else 0
         )
         return message, reasoning_tokens
@@ -888,13 +871,15 @@ class OnlineDerenderer:
         parser = parser_cls(
             tokenizer,
             chat_request.tools,
-            chat_template_kwargs=self._resolve_chat_template_kwargs(chat_request),
+            chat_template_kwargs=self.online_renderer.effective_chat_template_kwargs(
+                chat_request
+            ),
             model_config=self.model_config,
         )
         processor = ChatStreamProcessor(
             chat_request,
             parser,
-            enable_auto_tools=self.enable_auto_tools,
+            enable_auto_tools=self.online_renderer.enable_auto_tools,
             parser_cls=parser_cls,
         )
 
@@ -903,7 +888,10 @@ class OnlineDerenderer:
         # so multi-byte characters split across that boundary still decode
         # correctly. Discarded once the call returns.
         skip_special, spaces_between = _decode_params(
-            tokenizer, chat_request, preserve_special=True
+            tokenizer,
+            chat_request,
+            preserve_special=True,
+            is_mistral=self.renderer.is_mistral_tokenizer,
         )
         detok_state = _seed_stream_state(
             tokenizer, prompt_token_ids, skip_special_tokens=skip_special
@@ -1047,7 +1035,8 @@ class OnlineDerenderer:
             # count can't cover every choice the way `completion_tokens`
             # does; leave the details out then.
             count_reasoning = (
-                self._include_reasoning_tokens_details and (chat_request.n or 1) == 1
+                self.online_renderer.include_reasoning_tokens_details
+                and (chat_request.n or 1) == 1
             )
             completion_tokens_details = (
                 CompletionTokenUsageInfo(
@@ -1167,6 +1156,7 @@ class OnlineDerenderer:
                         ),
                         token_ids=choice.token_ids if return_token_ids else None,
                         prompt_logprobs=prompt_logprobs,
+                        routed_experts=choice.routed_experts,
                     )
                 )
                 total_completion_tokens += len(choice.token_ids)
@@ -1341,6 +1331,8 @@ def _decode_params(
     tokenizer: TokenizerLike,
     request: ChatCompletionRequest | CompletionRequest | None,
     preserve_special: bool = False,
+    *,
+    is_mistral: bool = False,
 ) -> tuple[bool, bool]:
     """Derive `(skip_special_tokens, spaces_between_special_tokens)` the way
     the engine does (`IncrementalDetokenizer`).
@@ -1349,13 +1341,13 @@ def _decode_params(
         tokenizer: Picks the engine's fast or slow detokenizer rules.
         request: The original request, if the caller supplied one.
         preserve_special: Keep special tokens so a parser can see markers.
-            The serving side does this via `adjust_request`, except for
-            `MistralTokenizer`, which keeps the parser's markers when skipping.
+        is_mistral: The tokenizer keeps parser markers even when skipping
+            special tokens.
 
     """
     skip_special = (
         False
-        if preserve_special and not is_mistral_tokenizer(tokenizer)
+        if preserve_special and not is_mistral
         else (request is None or request.skip_special_tokens is not False)
     )
     spaces_between = (
@@ -1631,11 +1623,15 @@ def _convert_chat_logprobs_to_completion_logprobs(
         text_offset.append(offset)
         tokens.append(entry.token)
         token_logprobs.append(entry.logprob)
-        top_logprobs_list.append(
-            {t.token: t.logprob for t in entry.top_logprobs}
-            if source.top_logprobs
-            else None
-        )
+        top: dict[str, float] | None = None
+        if source.top_logprobs:
+            # Keep the highest logprob of candidates decoding to the same
+            # string (the earlier one on a tie), as `/v1/completions` does.
+            top = {}
+            for t in entry.top_logprobs:
+                if t.token not in top or t.logprob > top[t.token]:
+                    top[t.token] = t.logprob
+        top_logprobs_list.append(top)
         offset += len(entry.token)
 
     return CompletionLogProbs(

@@ -341,6 +341,14 @@ class Mxfp8NativeTritonExperts(Mxfp8TritonExpertsBase):
         return True
 
     @staticmethod
+    def supports_lora() -> bool:
+        return False
+
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        return False
+
+    @staticmethod
     def _supports_current_device() -> bool:
         return current_platform.is_rocm() and current_platform.supports_mx()
 

@@ -7,7 +7,9 @@ from torch import Tensor
 from torch.library import Library
 
 from vllm import ir
+from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.torch_utils import direct_register_custom_op
 
 current_platform.import_kernels()
@@ -33,6 +35,23 @@ direct_register_aiter_op = functools.partial(
 
 AITER_SUPPORTED = is_aiter_found()
 """Most kernels in this file are supported if AITER is installed."""
+
+AITER_ROTARY_SUPPORTED = is_aiter_found_and_supported()
+"""AITER rotary kernels need a supported ROCm arch; enablement is by priority."""
+
+
+def aiter_rotary_supported_args(
+    positions: Tensor,
+    query: Tensor,
+    key: Tensor,
+    head_size: int,
+    cos_sin_cache: Tensor,
+    is_neox: bool,
+) -> bool:
+    # AITER's Triton RoPE needs full rotary and a power-of-2 head size.
+    return (
+        cos_sin_cache.shape[-1] == head_size and next_power_of_2(head_size) == head_size
+    )
 
 
 def flatten_to_2d_is_free(x: Tensor) -> bool:
@@ -114,8 +133,26 @@ residual to 2D to be free.
 """
 
 
+def fused_add_rms_norm_functional(
+    x: Tensor,
+    x_residual: Tensor,
+    weight: Tensor | None,
+    epsilon: float,
+    variance_size: int | None = None,
+) -> tuple[Tensor, Tensor]:
+    assert variance_size is None
+    assert x.dtype in (torch.float16, torch.bfloat16)
+    if weight is None:
+        weight = torch.ones(x.shape[-1], device=x.device, dtype=x.dtype)
+    return torch.ops.vllm_aiter.fused_add_rms_norm(x, x_residual, weight, epsilon)
+
+
 @ir.ops.fused_add_rms_norm.register_impl(
-    "aiter", supports_args=rms_add_no_var_16bit_only, supported=AITER_SUPPORTED
+    "aiter",
+    supports_args=rms_add_no_var_16bit_only,
+    supported=AITER_SUPPORTED,
+    inplace=True,
+    functional_impl=fused_add_rms_norm_functional,
 )
 def fused_add_rms_norm(
     x: Tensor,
@@ -128,7 +165,8 @@ def fused_add_rms_norm(
     assert x.dtype in (torch.float16, torch.bfloat16)
     if weight is None:
         weight = torch.ones(x.shape[-1], device=x.device, dtype=x.dtype)
-    return torch.ops.vllm_aiter.fused_add_rms_norm(x, x_residual, weight, epsilon)
+    torch.ops.vllm_aiter.fused_add_rms_norm_inplace(x, x_residual, weight, epsilon)
+    return x, x_residual
 
 
 def _rocm_aiter_rmsnorm2d_fwd_with_add_impl(
@@ -146,9 +184,6 @@ def _rocm_aiter_rmsnorm2d_fwd_with_add_impl(
     x = x.reshape(-1, hidden_size)
     residual = residual.reshape(-1, hidden_size)
 
-    # TODO can out = x and residual_out = residual to save memory?
-    #  Need to check if the kernel supports in-place residual output
-    #  (if yes set mutates_args and inplace)
     residual_out = torch.empty_like(residual)
     out = torch.empty_like(x)
     rmsnorm2d_fwd_with_add(
@@ -180,3 +215,124 @@ direct_register_aiter_op(
     op_func=_rocm_aiter_rmsnorm2d_fwd_with_add_impl,
     fake_impl=_rocm_aiter_rmsnorm2d_fwd_with_add_fake,
 )
+
+
+def _rocm_aiter_rmsnorm2d_fwd_with_add_inplace_impl(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    variance_epsilon: float,
+    gemma_norm: bool = False,
+) -> None:
+    from aiter import rmsnorm2d_fwd_with_add
+
+    hidden_size = x.shape[-1]
+    x_2d = x.reshape(-1, hidden_size)
+    residual_2d = residual.reshape(-1, hidden_size)
+
+    # The kernel reduces a row before writing it, so the output may alias the
+    # input and the residual output the residual input. It indexes both outputs
+    # densely though, while flattening to 2D is free for strided activations as
+    # well, so those go through a dense temporary and are copied back.
+    out = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
+    residual_out = (
+        residual_2d if residual_2d.is_contiguous() else residual_2d.contiguous()
+    )
+    rmsnorm2d_fwd_with_add(
+        out,  # output
+        out,  # input (aliases the output)
+        residual_out,  # residual input
+        residual_out,  # residual output (aliases the residual input)
+        weight,
+        variance_epsilon,
+        gemma_norm=gemma_norm,
+    )
+    if out is not x_2d:
+        x_2d.copy_(out)
+    if residual_out is not residual_2d:
+        residual_2d.copy_(residual_out)
+
+
+direct_register_aiter_op(
+    op_name="fused_add_rms_norm_inplace",
+    op_func=_rocm_aiter_rmsnorm2d_fwd_with_add_inplace_impl,
+    mutates_args=["x", "residual"],  # These tensors are modified in-place
+)
+
+
+def _rotary_embedding_impl(
+    positions: Tensor,
+    query: Tensor,
+    key: Tensor,
+    head_size: int,
+    cos_sin_cache: Tensor,
+    is_neox: bool,
+) -> tuple[Tensor, Tensor]:
+    # Out-of-place, so lowering needs no defensive copies of query/key.
+    from aiter.ops.triton.rope.rope import rope_cached_thd_positions_2c_fwd
+
+    num_tokens = positions.numel()
+    cos, sin = cos_sin_cache.chunk(2, dim=-1)
+    query_out, key_out = rope_cached_thd_positions_2c_fwd(
+        query.view(num_tokens, -1, head_size),
+        key.view(num_tokens, -1, head_size),
+        cos,
+        sin,
+        positions.view(num_tokens),
+        0 if is_neox else 1,
+        reuse_freqs_front_part=True,
+        nope_first=False,
+    )
+    return query_out.view(query.shape), key_out.view(key.shape)
+
+
+def _rotary_embedding_fake(
+    positions: Tensor,
+    query: Tensor,
+    key: Tensor,
+    head_size: int,
+    cos_sin_cache: Tensor,
+    is_neox: bool,
+) -> tuple[Tensor, Tensor]:
+    return torch.empty_like(query), torch.empty_like(key)
+
+
+direct_register_aiter_op(
+    op_name="rotary_embedding",
+    op_func=_rotary_embedding_impl,
+    fake_impl=_rotary_embedding_fake,
+)
+
+
+def rotary_embedding_functional(
+    positions: Tensor,
+    query: Tensor,
+    key: Tensor,
+    head_size: int,
+    cos_sin_cache: Tensor,
+    is_neox: bool,
+) -> tuple[Tensor, Tensor]:
+    return torch.ops.vllm_aiter.rotary_embedding(
+        positions, query, key, head_size, cos_sin_cache, is_neox
+    )
+
+
+@ir.ops.rotary_embedding.register_impl(
+    "aiter",
+    supported=AITER_ROTARY_SUPPORTED,
+    supports_args=aiter_rotary_supported_args,
+    inplace=True,
+    functional_impl=rotary_embedding_functional,
+)
+def rotary_embedding(
+    positions: Tensor,
+    query: Tensor,
+    key: Tensor,
+    head_size: int,
+    cos_sin_cache: Tensor,
+    is_neox: bool,
+) -> tuple[Tensor, Tensor]:
+    torch.ops.vllm.rocm_aiter_triton_rotary_embedding(
+        positions, query, key, head_size, cos_sin_cache, is_neox
+    )
+    return query, key

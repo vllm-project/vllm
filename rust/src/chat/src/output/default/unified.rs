@@ -13,11 +13,12 @@ use futures::{StreamExt as _, pin_mut};
 use thiserror_ext::AsReport;
 use tracing::warn;
 use vllm_parser::unified::{UnifiedParser, UnifiedParserEvent, UnifiedParserOutput};
-use vllm_text::output::{DecodedText, DecodedTextEvent, SampledDelta};
+use vllm_text::output::{DecodedLogprobs, DecodedText, DecodedTextEvent, SampledDelta};
 
 use crate::Result;
 use crate::error::Error;
 use crate::event::{AssistantBlockKind, ChatTokenUsage};
+use crate::output::pending_logprobs::PendingLogprobs;
 use crate::output::{AssistantEvent, DecodedTextEventStream, generate_tool_call_id};
 
 /// Per-stream unified parsing state.
@@ -35,29 +36,61 @@ struct UnifiedParserState {
     /// produce the final count on `Done`; per-delta counts are carried by
     /// each `TextDelta` event itself.
     reasoning_tokens: usize,
+    /// Rows waiting for the text of their tokens, when the request attaches
+    /// logprobs to blocks.
+    pending_logprobs: Option<PendingLogprobs>,
 }
 
 impl UnifiedParserState {
     /// Create one fresh unified parsing state for a new streamed response.
-    fn new(parser: Box<dyn UnifiedParser>) -> Self {
+    fn new(parser: Box<dyn UnifiedParser>, attach_logprobs: bool) -> Self {
         Self {
             parser,
             parser_failed: false,
             open_call_index: None,
             reasoning_tokens: 0,
+            pending_logprobs: attach_logprobs.then(PendingLogprobs::default),
         }
+    }
+
+    /// Process one decoded update: queue its rows, parse its text, flush the
+    /// parser when the update ends the stream, then drop the rows no later
+    /// text can take.
+    fn process_update(
+        &mut self,
+        decoded: DecodedText,
+        logprobs: Option<&DecodedLogprobs>,
+        finished: bool,
+    ) -> Result<Vec<AssistantEvent>> {
+        // Rows go in before the update's text, which may show their tokens.
+        if let (Some(pending), Some(logprobs)) = (&mut self.pending_logprobs, logprobs) {
+            pending.push(logprobs);
+        }
+        let mut events = self.process_delta(decoded)?;
+        if finished {
+            events.extend(self.finish()?);
+        }
+        if let Some(pending) = &mut self.pending_logprobs {
+            pending.trim();
+        }
+        Ok(events)
     }
 
     /// Convert one decoded text delta into zero or more parsed assistant events.
     fn process_delta(&mut self, delta: DecodedText) -> Result<Vec<AssistantEvent>> {
         if self.parser_failed {
             self.open_call_index = None;
-            return Ok(text_event(AssistantBlockKind::Text, delta.text).into_iter().collect());
+            let mut events = Vec::new();
+            self.push_piece_delta(&mut events, AssistantBlockKind::Text, delta);
+            return Ok(events);
         }
 
-        // The parser consumes the delta; keep its text for the fallback path
-        // that re-emits it as plain text.
-        let fallback_text = delta.text.clone();
+        // The parser consumes the delta; keep it for the fallback path that
+        // re-emits it as plain text, with its tokens only when they take rows.
+        let fallback = match self.pending_logprobs {
+            Some(_) => delta.clone(),
+            None => DecodedText::unattributed(delta.text.clone()),
+        };
         let mut output = UnifiedParserOutput::default();
         match self.parser.parse_into(delta, &mut output) {
             Ok(()) => {
@@ -77,10 +110,10 @@ impl UnifiedParserState {
                 self.open_call_index = None;
 
                 let recovered = self.parser.reset();
-                if recovered.is_empty() && events.is_empty() {
-                    push_text_delta(&mut events, AssistantBlockKind::Text, fallback_text);
+                if recovered.text.is_empty() && events.is_empty() {
+                    self.push_piece_delta(&mut events, AssistantBlockKind::Text, fallback);
                 } else {
-                    push_text_delta(&mut events, AssistantBlockKind::Text, recovered);
+                    self.push_piece_delta(&mut events, AssistantBlockKind::Text, recovered);
                 }
                 Ok(events)
             }
@@ -112,7 +145,7 @@ impl UnifiedParserState {
                 self.parser_failed = true;
                 self.open_call_index = None;
                 let recovered = self.parser.reset();
-                push_text_delta(&mut events, AssistantBlockKind::Text, recovered);
+                self.push_piece_delta(&mut events, AssistantBlockKind::Text, recovered);
             }
         }
 
@@ -127,9 +160,9 @@ impl UnifiedParserState {
     ) -> Result<()> {
         for event in output.events {
             match event {
-                UnifiedParserEvent::Text(delta) => {
+                UnifiedParserEvent::Text(piece) => {
                     self.open_call_index = None;
-                    push_text_delta(events, AssistantBlockKind::Text, delta);
+                    self.push_piece_delta(events, AssistantBlockKind::Text, piece);
                 }
                 UnifiedParserEvent::Reasoning(piece) => {
                     self.open_call_index = None;
@@ -137,7 +170,7 @@ impl UnifiedParserState {
                     // the client as reasoning, so the parser-failure fallback
                     // needs no special handling.
                     self.reasoning_tokens += piece.attributions.len();
-                    push_piece_delta(events, AssistantBlockKind::Reasoning, piece);
+                    self.push_piece_delta(events, AssistantBlockKind::Reasoning, piece);
                 }
                 UnifiedParserEvent::ToolCall(item) => {
                     self.process_tool_item(item, events)?;
@@ -146,6 +179,30 @@ impl UnifiedParserState {
         }
 
         Ok(())
+    }
+
+    /// Push one delta of `kind` for `piece`, with the rows of the tokens whose
+    /// first byte it holds, if its text is non-empty. The delta counts the
+    /// piece's attributed tokens.
+    fn push_piece_delta(
+        &mut self,
+        events: &mut Vec<AssistantEvent>,
+        kind: AssistantBlockKind,
+        piece: DecodedText,
+    ) {
+        let logprobs = match &mut self.pending_logprobs {
+            Some(pending) => pending.take(&piece),
+            None => Vec::new(),
+        };
+        if piece.text.is_empty() {
+            return;
+        }
+        events.push(AssistantEvent::TextDelta {
+            kind,
+            token_count: piece.attributions.len(),
+            delta: piece.text,
+            logprobs,
+        });
     }
 
     /// Apply one parsed tool-call delta emitted by the parser.
@@ -197,62 +254,30 @@ impl UnifiedParserState {
     }
 }
 
-/// Build one plain text event with no measured tokens, if `delta` is
-/// non-empty.
-fn text_event(kind: AssistantBlockKind, delta: String) -> Option<AssistantEvent> {
-    if delta.is_empty() {
-        return None;
-    }
-    Some(AssistantEvent::TextDelta {
-        kind,
-        delta,
-        token_count: None,
-    })
-}
-
-/// Push one plain text delta if it is non-empty.
-fn push_text_delta(events: &mut Vec<AssistantEvent>, kind: AssistantBlockKind, delta: String) {
-    if let Some(event) = text_event(kind, delta) {
-        events.push(event);
-    }
-}
-
-/// Push one attributed delta, counting its tokens, if its text is non-empty.
-fn push_piece_delta(
-    events: &mut Vec<AssistantEvent>,
-    kind: AssistantBlockKind,
-    piece: DecodedText,
-) {
-    if piece.text.is_empty() {
-        return;
-    }
-    events.push(AssistantEvent::TextDelta {
-        kind,
-        delta: piece.text,
-        token_count: Some(piece.attributions.len()),
-    });
-}
-
 /// Wrap one decoded-text stream into the internal unified assistant stream.
 #[try_stream]
 pub(crate) async fn unified_event_stream(
     decoded_stream: impl DecodedTextEventStream,
     parser: Box<dyn UnifiedParser>,
+    attach_logprobs: bool,
     mut y: TryYielder<AssistantEvent, Error>,
 ) -> Result<()> {
     pin_mut!(decoded_stream);
 
-    let mut state = UnifiedParserState::new(parser);
+    let mut state = UnifiedParserState::new(parser, attach_logprobs);
+    let mut first_content_token_ts = None;
 
     while let Some(event) = decoded_stream.next().await.transpose()? {
         match event {
             DecodedTextEvent::Start {
                 prompt_token_ids,
+                prompt_cache_usage,
                 prompt_logprobs,
                 ..
             } => {
                 y.yield_ok(AssistantEvent::Start {
                     prompt_token_ids,
+                    prompt_cache_usage,
                     prompt_logprobs,
                 })
                 .await;
@@ -261,13 +286,19 @@ pub(crate) async fn unified_event_stream(
                 decoded,
                 sampled:
                     SampledDelta {
+                        timestamp,
                         token_ids,
                         logprobs,
                         ..
                     },
                 finished,
             } => {
-                for next in state.process_delta(decoded)? {
+                // The blocks take copies of the rows; the per-update event
+                // keeps the originals.
+                let events =
+                    state.process_update(decoded, logprobs.as_ref(), finished.is_some())?;
+                for next in events {
+                    next.record_first_content_token(timestamp, &mut first_content_token_ts);
                     y.yield_ok(next).await;
                 }
                 if logprobs.is_some() || !token_ids.is_empty() {
@@ -278,16 +309,14 @@ pub(crate) async fn unified_event_stream(
                     .await;
                 }
                 if let Some(finished) = finished {
-                    for next in state.finish()? {
-                        y.yield_ok(next).await;
-                    }
                     y.yield_ok(AssistantEvent::Done {
                         usage: ChatTokenUsage {
                             engine: finished.usage,
                             reasoning_tokens: state.reasoning_tokens,
                         },
                         timestamps: finished.timestamps,
-                        spec_decode_metrics: finished.spec_decode_metrics,
+                        first_content_token_ts,
+                        spec_decode_metrics: finished.spec_decode_metrics.map(Box::new),
                         finish_reason: finished.finish_reason,
                         kv_transfer_params: finished.kv_transfer_params,
                         ec_transfer_params: finished.ec_transfer_params,
@@ -311,7 +340,7 @@ mod tests {
     use vllm_parser::reasoning::ReasoningError;
     use vllm_parser::tool::{Tool, ToolCallDelta};
     use vllm_parser::unified::{Gemma4UnifiedParser, UnifiedParserError, UnifiedParserOutput};
-    use vllm_text::DecodedText;
+    use vllm_text::{DecodedText, DecodedTextEvent};
     use vllm_tokenizer::test_utils::TestTokenizer;
     use vllm_tokenizer::{TokenAnchor, TokenAttribution};
 
@@ -358,16 +387,6 @@ mod tests {
     }
 
     impl vllm_parser::unified::UnifiedParser for ScriptedParser {
-        fn create(
-            _tools: &[vllm_parser::tool::Tool],
-            _tokenizer: vllm_tokenizer::DynTokenizer,
-        ) -> vllm_parser::unified::Result<Box<dyn vllm_parser::unified::UnifiedParser>>
-        where
-            Self: Sized + 'static,
-        {
-            Ok(Box::new(Self::new([])))
-        }
-
         fn parse_into(
             &mut self,
             _delta: DecodedText,
@@ -409,8 +428,8 @@ mod tests {
             Ok(self.finish_output.take().unwrap_or_default())
         }
 
-        fn reset(&mut self) -> String {
-            std::mem::take(&mut self.reset_text)
+        fn reset(&mut self) -> DecodedText {
+            DecodedText::unattributed(std::mem::take(&mut self.reset_text))
         }
     }
 
@@ -434,6 +453,7 @@ mod tests {
                 spec_decode_metrics: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
                 timestamps: Default::default(),
             })),
         }
@@ -444,7 +464,7 @@ mod tests {
         events: Vec<vllm_text::output::DecodedTextEvent>,
     ) -> Vec<AssistantEvent> {
         let stream = stream::iter(events.into_iter().map(Ok));
-        unified_event_stream(stream, Box::new(parser))
+        unified_event_stream(stream, Box::new(parser), false)
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -454,7 +474,7 @@ mod tests {
 
     fn text(delta: &str) -> UnifiedParserOutput {
         let mut output = UnifiedParserOutput::default();
-        output.push_text(delta.to_string());
+        output.push_text(DecodedText::unattributed(delta));
         output
     }
 
@@ -469,6 +489,7 @@ mod tests {
         let attributions = (0..tokens)
             .map(|token_id| TokenAttribution {
                 token_id,
+                position: 0,
                 anchor: TokenAnchor::Visible { byte_offset: 0 },
             })
             .collect();
@@ -519,12 +540,63 @@ mod tests {
         }
     }
 
+    fn hermes_parser() -> vllm_parser::unified::CombinedParser {
+        use vllm_parser::tool::{HermesToolParser, ToolParserContext};
+
+        let hermes = HermesToolParser::create(ToolParserContext {
+            tools: &[],
+            tokenizer: Arc::new(TestTokenizer::new()),
+        })
+        .unwrap();
+        vllm_parser::unified::CombinedParser::new(None, Some(Box::new(hermes)))
+    }
+
+    #[tokio::test]
+    async fn streamed_name_survives_a_missing_or_invalid_arguments_header() {
+        use crate::event::{AssistantMessageExt as _, ChatEvent};
+        use crate::output::structured::structured_chat_event_stream;
+
+        let prefix = r#"<tool_call>{"name":"weather""#;
+        for suffix in ["", r#","wrong":{}}"#] {
+            for chunks in [
+                vec![decoded_delta(prefix), finished_delta(suffix)],
+                vec![finished_delta(&format!("{prefix}{suffix}"))],
+            ] {
+                let stream = stream::iter(chunks.into_iter().map(Ok));
+                let parsed = unified_event_stream(stream, Box::new(hermes_parser()), false);
+                let events = structured_chat_event_stream(parsed, None)
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .collect::<crate::Result<Vec<_>>>()
+                    .unwrap();
+                let Some(ChatEvent::ToolCallStart { id, name, .. }) = events.first() else {
+                    panic!("missing tool name: {events:?}");
+                };
+                assert_eq!(name, "weather");
+                let Some(ChatEvent::Done {
+                    message,
+                    finish_reason,
+                    ..
+                }) = events.last()
+                else {
+                    panic!("missing final message: {events:?}");
+                };
+                assert_eq!(finish_reason, &crate::FinishReason::Stop(None));
+                let mut calls = message.tool_calls();
+                let call = calls.next().unwrap();
+                assert_eq!(&call.id, id);
+                assert_eq!(&call.name, name);
+                assert!(call.arguments.is_empty());
+                assert!(calls.next().is_none());
+                assert_eq!(message.text(), suffix);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn unified_stream_parses_formatted_tool_call_without_latch() {
-        use vllm_parser::tool::{HermesToolParser, ToolParser as _};
-
-        let hermes = HermesToolParser::create(&[], Arc::new(TestTokenizer::new())).unwrap();
-        let parser = vllm_parser::unified::CombinedParser::new(None, Some(hermes));
+        let parser = hermes_parser();
 
         // Regression guard: a formatted call (space before the outer `}`) must not
         // trip the parse-error latch that turns it and every later call into text.
@@ -536,7 +608,7 @@ mod tests {
         );
 
         let stream = stream::iter(vec![d1, d2].into_iter().map(Ok));
-        let events = unified_event_stream(stream, Box::new(parser))
+        let events = unified_event_stream(stream, Box::new(parser), false)
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -583,7 +655,8 @@ mod tests {
             vec![AssistantEvent::TextDelta {
                 kind: AssistantBlockKind::Reasoning,
                 delta: "thinking".to_string(),
-                token_count: Some(0),
+                token_count: 0,
+                logprobs: Vec::new(),
             }]
         );
     }
@@ -630,7 +703,8 @@ mod tests {
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Reasoning,
                     delta: "thinking".to_string(),
-                    token_count: Some(0),
+                    token_count: 0,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::ToolCallStart {
                     id: "call_test".to_string(),
@@ -660,7 +734,8 @@ mod tests {
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "visible ".to_string(),
-                    token_count: None,
+                    token_count: 0,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::ToolCallStart {
                     id: "call_test".to_string(),
@@ -700,7 +775,8 @@ mod tests {
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: " done".to_string(),
-                    token_count: None,
+                    token_count: 0,
+                    logprobs: Vec::new(),
                 },
             ]
         );
@@ -723,17 +799,20 @@ mod tests {
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "committed".to_string(),
-                    token_count: None,
+                    token_count: 0,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "buffered".to_string(),
-                    token_count: None,
+                    token_count: 0,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "later".to_string(),
-                    token_count: None,
+                    token_count: 0,
+                    logprobs: Vec::new(),
                 },
             ]
         );
@@ -754,11 +833,13 @@ mod tests {
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "buffered".to_string(),
-                    token_count: None,
+                    token_count: 0,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::Done {
                     usage: done_usage(0),
                     timestamps: Default::default(),
+                    first_content_token_ts: None,
                     spec_decode_metrics: None,
                     finish_reason: crate::FinishReason::Stop(None),
                     kv_transfer_params: None,
@@ -772,12 +853,18 @@ mod tests {
 
     #[tokio::test]
     async fn unified_stream_counts_reasoning_tokens_across_deltas() {
+        let mut deltas = vec![decoded_delta("a"), finished_delta("b")];
+        for (event, timestamp) in deltas.iter_mut().zip([1.0, 2.5]) {
+            if let DecodedTextEvent::TextDelta { sampled, .. } = event {
+                sampled.timestamp = timestamp;
+            }
+        }
         let events = collect(
             ScriptedParser::new([
                 ScriptedStep::Output(attributed_reasoning("think", 2)),
                 ScriptedStep::Output(combined(text("visible"), attributed_reasoning("more", 3))),
             ]),
-            vec![decoded_delta("a"), finished_delta("b")],
+            deltas,
         )
         .await;
 
@@ -787,22 +874,26 @@ mod tests {
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Reasoning,
                     delta: "think".to_string(),
-                    token_count: Some(2),
+                    token_count: 2,
+                    logprobs: Vec::new(),
                 },
-                // Non-reasoning deltas carry no token count.
+                // Scripted text carries no attributions, so it counts 0.
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "visible".to_string(),
-                    token_count: None,
+                    token_count: 0,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Reasoning,
                     delta: "more".to_string(),
-                    token_count: Some(3),
+                    token_count: 3,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::Done {
                     usage: done_usage(5),
                     timestamps: Default::default(),
+                    first_content_token_ts: Some(2.5),
                     spec_decode_metrics: None,
                     finish_reason: crate::FinishReason::Stop(None),
                     kv_transfer_params: None,
@@ -829,16 +920,68 @@ mod tests {
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "visible".to_string(),
-                    token_count: None,
+                    token_count: 0,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Reasoning,
                     delta: "tail".to_string(),
-                    token_count: Some(2),
+                    token_count: 2,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::Done {
                     usage: done_usage(2),
                     timestamps: Default::default(),
+                    first_content_token_ts: None,
+                    spec_decode_metrics: None,
+                    finish_reason: crate::FinishReason::Stop(None),
+                    kv_transfer_params: None,
+                    ec_transfer_params: None,
+                    weight_versions: None,
+                    routed_experts: None,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unified_stream_emits_finish_output_before_the_last_logprobs_delta() {
+        let mut last = finished_delta("raw");
+        let vllm_text::output::DecodedTextEvent::TextDelta { sampled, .. } = &mut last else {
+            unreachable!()
+        };
+        sampled.token_ids = vec![7];
+        let events = collect(
+            ScriptedParser::new([ScriptedStep::Output(text("visible"))])
+                .with_finish_output(text("tail")),
+            vec![last],
+        )
+        .await;
+
+        // The released tail belongs to the last update, so its token IDs follow it.
+        assert_eq!(
+            events,
+            vec![
+                AssistantEvent::TextDelta {
+                    kind: AssistantBlockKind::Text,
+                    delta: "visible".to_string(),
+                    token_count: 0,
+                    logprobs: Vec::new(),
+                },
+                AssistantEvent::TextDelta {
+                    kind: AssistantBlockKind::Text,
+                    delta: "tail".to_string(),
+                    token_count: 0,
+                    logprobs: Vec::new(),
+                },
+                AssistantEvent::LogprobsDelta {
+                    logprobs: None,
+                    token_ids: vec![7],
+                },
+                AssistantEvent::Done {
+                    usage: done_usage(0),
+                    timestamps: Default::default(),
+                    first_content_token_ts: None,
                     spec_decode_metrics: None,
                     finish_reason: crate::FinishReason::Stop(None),
                     kv_transfer_params: None,
@@ -874,27 +1017,32 @@ mod tests {
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Reasoning,
                     delta: "think".to_string(),
-                    token_count: Some(2),
+                    token_count: 2,
+                    logprobs: Vec::new(),
                 },
                 // Committed reasoning still counts before the failure fallback.
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Reasoning,
                     delta: "more".to_string(),
-                    token_count: Some(3),
+                    token_count: 3,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "buffered".to_string(),
-                    token_count: None,
+                    token_count: 0,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "later".to_string(),
-                    token_count: None,
+                    token_count: 0,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::Done {
                     usage: done_usage(5),
                     timestamps: Default::default(),
+                    first_content_token_ts: None,
                     spec_decode_metrics: None,
                     finish_reason: crate::FinishReason::Stop(None),
                     kv_transfer_params: None,
@@ -930,7 +1078,7 @@ mod tests {
                 finished_delta("world<|\"|>"),
             ];
             let stream = stream::iter(events.into_iter().map(Ok));
-            let events = unified_event_stream(stream, Box::new(parser))
+            let events = unified_event_stream(stream, Box::new(parser), false)
                 .collect::<Vec<_>>()
                 .await
                 .into_iter()
@@ -940,11 +1088,13 @@ mod tests {
             let text = (!prefix.is_empty()).then(|| AssistantEvent::TextDelta {
                 kind: AssistantBlockKind::Text,
                 delta: prefix.to_string(),
-                token_count: None,
+                token_count: 0,
+                logprobs: Vec::new(),
             });
             let done = AssistantEvent::Done {
                 usage: done_usage(0),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: crate::FinishReason::Stop(None),
                 kv_transfer_params: None,
@@ -965,20 +1115,24 @@ mod tests {
     /// remains.
     #[tokio::test]
     async fn unified_stream_drops_incomplete_tool_parser_call_at_eos() {
-        use vllm_parser::tool::{Qwen3CoderToolParser, ToolParser as _};
+        use vllm_parser::tool::{Qwen3CoderToolParser, ToolParserContext};
 
         let chunks = ["Checking the weather. ", "<tool_call>", "\n", "<function"];
         let whole = chunks.concat();
         for deltas in [chunks.to_vec(), vec![whole.as_str()]] {
-            let qwen = Qwen3CoderToolParser::create(&[], Arc::new(TestTokenizer::new())).unwrap();
-            let parser = vllm_parser::unified::CombinedParser::new(None, Some(qwen));
+            let qwen = Qwen3CoderToolParser::create(ToolParserContext {
+                tools: &[],
+                tokenizer: Arc::new(TestTokenizer::new()),
+            })
+            .unwrap();
+            let parser = vllm_parser::unified::CombinedParser::new(None, Some(Box::new(qwen)));
             let (last, rest) = deltas.split_last().unwrap();
             let events: Vec<_> = rest
                 .iter()
                 .map(|delta| Ok(decoded_delta(delta)))
                 .chain([Ok(finished_delta(last))])
                 .collect();
-            let events = unified_event_stream(stream::iter(events), Box::new(parser))
+            let events = unified_event_stream(stream::iter(events), Box::new(parser), false)
                 .collect::<Vec<_>>()
                 .await
                 .into_iter()
@@ -999,4 +1153,6 @@ mod tests {
             assert_eq!(text, "Checking the weather. ", "deltas: {deltas:?}");
         }
     }
+
+    mod block_logprobs;
 }

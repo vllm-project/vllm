@@ -12,6 +12,7 @@ logger = init_logger(__name__)
 
 
 class OffloadingSpecFactory:
+    extra_config_keys = frozenset({"spec_name", "spec_module_path"})
     _registry: dict[str, Callable[[], type[OffloadingSpec]]] = {}
 
     @classmethod
@@ -66,4 +67,7 @@ OffloadingSpecFactory.register_spec(
     "TieringOffloadingSpec",
     "vllm.v1.kv_offload.tiering.spec",
     "TieringOffloadingSpec",
+)
+OffloadingSpecFactory.register_spec(
+    "FSOffloadingSpec", "vllm.v1.kv_offload.fs.spec", "FSOffloadingSpec"
 )

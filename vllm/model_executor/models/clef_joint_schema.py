@@ -49,7 +49,7 @@ def segment_mean(
     return (sums / lengths[:, None]).to(values.dtype)
 
 
-@dataclass
+@dataclass(slots=True)
 class SchemaIndices:
     """Where one prompt's questions and options are, on the model's device."""
 
@@ -106,7 +106,9 @@ class JointSchemaHead(nn.Module):
         layers: int,
         heads: int,
         feedforward: int,
+        dropout: float = 0.0,
     ) -> None:
+        # `dropout` is training-only; the head runs without it.
         super().__init__()
         self.hidden_norm = nn.LayerNorm(hidden_size)
         self.memory_projection = nn.Linear(hidden_size, width, bias=False)

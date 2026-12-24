@@ -1,18 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+from torch import nn
 
 import vllm.model_executor.model_loader.reload.inplace as reload_inplace_module
+from vllm.config.load import LoadConfig
 from vllm.lora.layers import LoRAMappingType
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.layers.mamba.abstract import MambaBase
-from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+from vllm.model_executor.model_loader.base_loader import (
+    BaseModelLoader,
+    bind_model_loader,
+)
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+from vllm.multimodal.inputs import (
+    MultiModalFeatureSpec,
+    MultiModalKwargsItem,
+    PlaceholderRange,
+)
 from vllm.platforms import current_platform
 from vllm.platforms.interface import Platform
 from vllm.v1.attention.backend import MultipleOf
@@ -20,7 +31,6 @@ from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
     ROCMAiterMLASparseBackend,
 )
-from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.hisparse.binding import fit_mamba_blocks_to_attention
 from vllm.v1.kv_cache_interface import (
@@ -98,9 +108,12 @@ def test_select_common_block_size_no_valid_option():
         select_common_block_size(48, [backend_a, backend_b])
 
 
-def _mock_backend(supported: list, *, exact: bool = False):
+def _mock_backend(
+    supported: list, *, exact: bool = False, preferred: int | None = None
+):
     """Backend accepting multiples of `supported`, or only those exact sizes
-    when `exact` (as CPU_MLA does)."""
+    when `exact` (as CPU_MLA does). `preferred` overrides the size the
+    backend asks for."""
     from vllm.v1.attention.backend import AttentionBackend
 
     class _MockBackendCls(AttentionBackend):
@@ -120,6 +133,12 @@ def _mock_backend(supported: list, *, exact: bool = False):
             def supports_block_size(cls, block_size: int | None) -> bool:
                 return block_size is None or block_size in supported
 
+        if preferred is not None:
+
+            @classmethod
+            def get_preferred_block_size(cls, default_block_size: int) -> int:
+                return preferred
+
     return _MockBackendCls
 
 
@@ -136,11 +155,43 @@ def _mock_backend(supported: list, *, exact: bool = False):
         ([[32, 64]], 32),
         # Neither divides the other, so only the LCM satisfies both.
         ([[32], [48]], 96),
+        # Both accept the default 16 and prefer 64, so the shared preference
+        # wins over 16.
+        ([([MultipleOf(16)], 64), ([MultipleOf(16)], 64)], 64),
+        # A backend that rejects 16 stays on the LCM path. Preferring 256
+        # must not replace lcm(64, 32).
+        ([[64], ([MultipleOf(32)], 256)], 64),
     ],
 )
 def test_preferred_block_size_satisfies_every_backend(backends, expected):
-    classes = [_mock_backend(s) for s in backends]
+    classes = []
+    for spec in backends:
+        if isinstance(spec, tuple):
+            supported, preferred = spec
+            classes.append(_mock_backend(supported, preferred=preferred))
+        else:
+            classes.append(_mock_backend(spec))
     assert Platform._preferred_block_size_for_backends(classes, 16, None) == expected
+
+
+@pytest.mark.parametrize(
+    "backends,expected",
+    [
+        # ROCm: both backends prefer 16 while the default is 64.
+        ([([MultipleOf(16)], 16), ([MultipleOf(16)], 16)], 16),
+        # HPU: full attention and its chunked-local subclass both prefer 128.
+        ([([16, 128], 128), ([16, 128], 128)], 128),
+        # DeepSeek-V4.1 on SM90: SWA prefers 256, the indexer stays at 64.
+        # 256 is legal for both, and must not replace the default.
+        ([([64], 64), ([MultipleOf(32)], 256)], 64),
+    ],
+)
+def test_preferred_block_size_requires_a_unanimous_preference(backends, expected):
+    classes = [
+        _mock_backend(supported, preferred=preferred)
+        for supported, preferred in backends
+    ]
+    assert Platform._preferred_block_size_for_backends(classes, 64, None) == expected
 
 
 def test_preferred_block_size_searches_past_an_exact_size_backend():
@@ -170,7 +221,10 @@ def test_alignment_rejected_by_a_sibling_backend_raises(monkeypatch, cpu):
 
     monkeypatch.setattr(Platform, "_align_hybrid_block_size", classmethod(bump))
     cache_config = SimpleNamespace(
-        block_size=16, user_specified_block_size=True, kv_cache_dtype_skip_layers=None
+        block_size=16,
+        user_specified_block_size=True,
+        kv_cache_dtype_skip_layers=None,
+        sliding_window_cache_dtype=None,
     )
     vllm_config = SimpleNamespace(
         cache_config=cache_config, model_config=SimpleNamespace(is_hybrid=True)
@@ -182,38 +236,29 @@ def test_alignment_rejected_by_a_sibling_backend_raises(monkeypatch, cpu):
         platform.update_block_size_for_backend(vllm_config)
 
 
-class _CheckpointingMambaLayer(MambaBase):
-    mamba_type = MambaAttentionBackendEnum.GDN_ATTN
-
-    def __init__(self, prefill_checkpoint_alignment: int | None):
-        self._prefill_checkpoint_alignment = prefill_checkpoint_alignment
-
-    def get_prefill_checkpoint_alignment(self) -> int | None:
-        return self._prefill_checkpoint_alignment
-
-    def get_state_shape(self):
-        return ()
-
-    def get_state_dtype(self):
-        return ()
-
-
-def _align_qwen3_5_blocks(*prefill_checkpoint_alignments: int | None):
-    from tests.v1.attention.utils import create_vllm_config
+def _align_qwen3_5_blocks(
+    *prefill_checkpoint_alignments: int | None,
+    grid_layers: set[int] | None = None,
+    prefix_match_unit: int | None = None,
+):
+    from tests.v1.attention.utils import CheckpointingMambaLayer, create_vllm_config
 
     vllm_config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B")
     cache_config = vllm_config.cache_config
-    cache_config.mamba_cache_mode = "align"
+    cache_config.enable_prefix_caching = True
+    cache_config.prefix_match_unit = prefix_match_unit
     forward_context = vllm_config.compilation_config.static_forward_context
     for i, alignment in enumerate(prefill_checkpoint_alignments):
-        forward_context[f"mamba.{i}"] = _CheckpointingMambaLayer(alignment)
+        forward_context[f"mamba.{i}"] = CheckpointingMambaLayer(
+            alignment, requires_grid=bool(grid_layers and i in grid_layers)
+        )
     Platform._align_hybrid_block_size(vllm_config, _mock_backend([MultipleOf(16)]))
     return vllm_config
 
 
 @pytest.mark.parametrize(
     ("prefill_checkpoint_alignments", "block_size"),
-    [((64,), 576), ((None,), 544), ((64, None), 544)],
+    [((64,), 576), ((16, 64), 576), ((None,), 544), ((64, None), 544)],
 )
 def test_blocks_land_on_the_mamba_checkpoint_grid(
     prefill_checkpoint_alignments, block_size
@@ -227,6 +272,42 @@ def test_blocks_land_on_the_mamba_checkpoint_grid(
     vllm_config = _align_qwen3_5_blocks(*prefill_checkpoint_alignments)
 
     assert vllm_config.cache_config.block_size == block_size
+
+
+@pytest.mark.parametrize(
+    ("alignments", "grid_layers", "prefix_match_unit", "expected_alignment"),
+    [
+        ((64, 1), set(), None, 64),
+        ((64, 1), {0}, None, 576),
+        ((64, 1), {0}, 16, 64),
+        ((64, 1), {0}, 256, 256),
+        ((64, None), {0}, None, None),
+    ],
+)
+def test_heterogeneous_mamba_layers_share_checkpoint_alignment(
+    alignments, grid_layers, prefix_match_unit, expected_alignment
+):
+    """All Mamba layers in a heterogeneous model derive one shared KV cache
+    checkpoint alignment from their per-layer declarations."""
+    from vllm.model_executor.layers.mamba.abstract import (
+        get_kv_cache_checkpoint_alignment,
+    )
+
+    vllm_config = _align_qwen3_5_blocks(
+        *alignments,
+        grid_layers=grid_layers,
+        prefix_match_unit=prefix_match_unit,
+    )
+    layers = vllm_config.compilation_config.static_forward_context
+
+    assert get_kv_cache_checkpoint_alignment(vllm_config) == expected_alignment
+    for i in range(len(alignments)):
+        layer_cfg = layers[f"mamba.{i}"].get_kv_cache_config(vllm_config)
+        params = layer_cfg.manager_config.params
+        assert params.prefill_checkpoint_alignment == expected_alignment
+        assert params.num_prefill_checkpoint_blocks == int(
+            expected_alignment is not None
+        )
 
 
 @pytest.mark.parametrize(
@@ -289,6 +370,53 @@ def test_mamba_page_covers_a_drafter_with_more_kv_per_token(draft_kv_heads):
     assert cache_config.mamba_page_size_padded == max(target_page, draft_page)
 
 
+@pytest.mark.parametrize("enable_prefix_caching", [False, True])
+def test_packed_hybrid_block_size_hook_sets_the_block_size(
+    monkeypatch, enable_prefix_caching
+):
+    """A hybrid model that packs every layer's page into one block row sizes
+    that block itself, with `get_packed_hybrid_block_size`. The startup block
+    size update must ask the model and use its answer without padding any Mamba
+    page. If the call is dropped, such models start with a different KV cache
+    layout and no error."""
+    from tests.v1.attention.utils import create_vllm_config
+    from vllm.model_executor.models import ModelRegistry
+
+    # Qwen3.5-0.8B is hybrid; give its class a hook that records each call.
+    vllm_config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B")
+    cache_config = vllm_config.cache_config
+    cache_config.enable_prefix_caching = enable_prefix_caching
+    model_config = vllm_config.model_config
+    model_cls, _ = ModelRegistry.resolve_model_cls(
+        model_config.architecture, model_config=model_config
+    )
+    packed_block_size = 37 * 64  # not a size the default sizing gives
+    calls = []
+
+    def hook(cls, config, attn_page_size_1_token, mamba_page_size, alignment):
+        calls.append((attn_page_size_1_token, mamba_page_size, alignment))
+        return packed_block_size
+
+    monkeypatch.setattr(
+        model_cls, "get_packed_hybrid_block_size", classmethod(hook), raising=False
+    )
+    backends = [_mock_backend([MultipleOf(64)])]
+    monkeypatch.setattr(
+        Platform, "_find_non_ssm_backends", classmethod(lambda cls, c: backends)
+    )
+
+    Platform.update_block_size_for_backend(vllm_config)
+
+    assert len(calls) == 1, "get_packed_hybrid_block_size was not called"
+    attn_page_size_1_token, mamba_page_size, alignment = calls[0]
+    assert attn_page_size_1_token > 0 and mamba_page_size > 0
+    assert alignment % 64 == 0  # the backend's kernel block
+    assert cache_config.block_size == packed_block_size
+    assert cache_config.mamba_page_size_padded is None
+    if enable_prefix_caching:
+        assert cache_config.mamba_block_size == packed_block_size
+
+
 def test_xpu_gdn_rounding_rejected_by_a_sibling_backend_raises(monkeypatch):
     # XPU's GDN rounding runs after super()'s check, so it must check again.
     try:
@@ -312,10 +440,11 @@ def test_xpu_gdn_rounding_rejected_by_a_sibling_backend_raises(monkeypatch):
     )
     cache_config = SimpleNamespace(
         block_size=16,
-        mamba_cache_mode="none",
+        enable_prefix_caching=False,
         mamba_page_size_padded=None,
         user_specified_block_size=True,
         kv_cache_dtype_skip_layers=None,
+        sliding_window_cache_dtype=None,
     )
     vllm_config = SimpleNamespace(
         cache_config=cache_config, model_config=SimpleNamespace(is_hybrid=True)
@@ -340,13 +469,13 @@ def test_set_active_mm_loras_builds_tower_and_connector_mappings():
     encoder_cache = EncoderCache()
     encoder_cache.mm_features["req-with-lora"] = [
         MultiModalFeatureSpec(
-            data=None,
+            data=MultiModalKwargsItem.dummy(),
             modality="image",
             identifier="img-0",
             mm_position=PlaceholderRange(offset=0, length=2),
         ),
         MultiModalFeatureSpec(
-            data=None,
+            data=MultiModalKwargsItem.dummy(),
             modality="image",
             identifier="img-1",
             mm_position=PlaceholderRange(offset=2, length=3),
@@ -354,7 +483,7 @@ def test_set_active_mm_loras_builds_tower_and_connector_mappings():
     ]
     encoder_cache.mm_features["req-no-lora"] = [
         MultiModalFeatureSpec(
-            data=None,
+            data=MultiModalKwargsItem.dummy(),
             modality="image",
             identifier="img-2",
             mm_position=PlaceholderRange(offset=0, length=1),
@@ -413,7 +542,7 @@ def test_set_active_mm_loras_follows_modality_sorted_encoder_order():
     for req_id, modality, length in [("req-a", "video", 1), ("req-b", "image", 2)]:
         encoder_cache.mm_features[req_id] = [
             MultiModalFeatureSpec(
-                data=None,
+                data=MultiModalKwargsItem.dummy(),
                 modality=modality,
                 identifier=f"{req_id}-0",
                 mm_position=PlaceholderRange(offset=0, length=length),
@@ -445,6 +574,7 @@ def test_reload_weights_path_replaces_object_storage_source(monkeypatch):
     # silently re-streams the original checkpoint.
     loader = Mock()
     loader.get_all_weights.return_value = iter(())
+    loader.reload_model.side_effect = partial(BaseModelLoader.reload_model, loader)
     monkeypatch.setattr(reload_inplace_module, "get_model_loader", lambda _: loader)
     monkeypatch.setattr(reload_inplace_module, "start_reload", Mock())
     monkeypatch.setattr(reload_inplace_module, "finish_reload", Mock())
@@ -460,9 +590,12 @@ def test_reload_weights_path_replaces_object_storage_source(monkeypatch):
             quantization=None,
         ),
     )
-    model = Mock()
-    model.named_parameters.return_value = []
-    model.load_weights.return_value = None
+
+    class EmptyModel(torch.nn.Module):
+        def load_weights(self, weights):
+            return {name for name, _ in weights}
+
+    model = EmptyModel()
 
     reload_inplace_module.reload_weights(
         vllm_config,
@@ -475,6 +608,230 @@ def test_reload_weights_path_replaces_object_storage_source(monkeypatch):
     loader.get_all_weights.assert_called_once_with(vllm_config.model_config, model)
     cfg = vllm_config.model_config
     assert (cfg.model, cfg.model_weights, cfg.revision) == ("org/new-model", "", None)
+
+
+def test_reload_weights_reloads_in_checkpoint_draft_first(monkeypatch):
+    """Disk reload reloads an in-checkpoint draft (e.g. MTP) before the target,
+    inside draft_context() with draft overrides active, passing draft
+    model_config and load_config separately without calling replace()."""
+    from contextlib import contextmanager
+
+    from vllm.v1.worker.gpu import model_runner as mrv2
+
+    events: list[tuple] = []
+    target_model = nn.Module()
+    draft_model = nn.Module()
+    draft_load_cfg = SimpleNamespace(tag="draft_load")
+    draft_model_cfg = SimpleNamespace(model="org/model")
+    override_cfg = SimpleNamespace(overridden=True)
+    target_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(model="org/model"),
+        speculative_config=SimpleNamespace(
+            draft_model_config=draft_model_cfg,
+            prefill_context_kv_only=False,
+            apply_draft_overrides=lambda cfg: override_cfg,
+        ),
+    )
+
+    @contextmanager
+    def fake_draft_ctx():
+        events.append(("enter_draft_ctx",))
+        yield
+        events.append(("exit_draft_ctx",))
+
+    @contextmanager
+    def fake_set_cfg(cfg):
+        events.append(("enter_cfg", cfg))
+        yield
+        events.append(("exit_cfg",))
+
+    def fake_reload(
+        vllm_config,
+        model,
+        weights_iterator,
+        weights_path,
+        is_ckpt,
+        *,
+        model_config=None,
+        load_config=None,
+    ):
+        events.append(
+            (
+                "reload",
+                model,
+                vllm_config,
+                model_config,
+                load_config,
+                weights_path,
+                is_ckpt,
+            )
+        )
+
+    monkeypatch.setattr(mrv2, "reload_weights", fake_reload)
+    monkeypatch.setattr(mrv2, "get_draft_load_config", lambda cfg: draft_load_cfg)
+    monkeypatch.setattr(mrv2, "set_current_vllm_config", fake_set_cfg)
+
+    runner = object.__new__(mrv2.GPUModelRunner)
+    runner.vllm_config = target_cfg
+    runner.get_model = lambda: target_model
+    runner.get_draft_model = lambda: draft_model
+    runner.draft_context = fake_draft_ctx
+    runner.on_target_weights_replaced = lambda: events.append(("on_replaced",))
+    runner.reset_encoder_cache = lambda: None
+    runner.reset_mm_cache = lambda: None
+
+    mrv2.GPUModelRunner.reload_weights(
+        runner, weights_path="/new/ckpt", is_checkpoint_format=True
+    )
+
+    assert events == [
+        ("enter_draft_ctx",),
+        ("enter_cfg", override_cfg),
+        (
+            "reload",
+            draft_model,
+            override_cfg,
+            draft_model_cfg,
+            draft_load_cfg,
+            "/new/ckpt",
+            True,
+        ),
+        ("exit_cfg",),
+        ("exit_draft_ctx",),
+        ("reload", target_model, target_cfg, None, None, "/new/ckpt", True),
+        ("on_replaced",),
+    ]
+
+
+def test_reload_weights_explicit_configs_do_not_touch_vllm_config(monkeypatch):
+    """Passing `model_config=` and `load_config=` to `reload_weights` forwards
+    both to the loader and `finish_reload` without mutating `vllm_config`."""
+    draft_load_cfg = LoadConfig(load_format="auto")
+    loader = DefaultModelLoader(draft_load_cfg)
+    loader.get_all_weights = Mock(return_value=[])
+    loader_cfgs: list[object] = []
+
+    def fake_get_loader(lc):
+        loader_cfgs.append(lc)
+        return loader
+
+    monkeypatch.setattr(reload_inplace_module, "get_model_loader", fake_get_loader)
+    monkeypatch.setattr(reload_inplace_module, "start_reload", Mock())
+    finished: list[object] = []
+    monkeypatch.setattr(
+        reload_inplace_module,
+        "finish_reload",
+        lambda model, mc, dev: finished.append(mc),
+    )
+
+    target_mc = SimpleNamespace(
+        model="org/old-model",
+        model_weights="s3://bucket/old",
+        revision="rev-old",
+        quantization=None,
+    )
+    draft_mc = SimpleNamespace(
+        model="org/old-model",
+        model_weights="s3://bucket/old",
+        revision="rev-old",
+        quantization=None,
+    )
+    vllm_config = SimpleNamespace(
+        model_config=target_mc,
+        load_config=LoadConfig(load_format="dummy"),
+        device_config=SimpleNamespace(device="cpu"),
+        lora_config=None,
+    )
+
+    class EmptyModel(torch.nn.Module):
+        def load_weights(self, weights):
+            return {name for name, _ in weights}
+
+    model = EmptyModel()
+    reload_inplace_module.reload_weights(
+        vllm_config,
+        model,
+        weights_iterator=None,
+        weights_path="/new/ckpt",
+        is_checkpoint_format=True,
+        model_config=draft_mc,
+        load_config=draft_load_cfg,
+    )
+
+    assert loader_cfgs == [draft_load_cfg]
+    loader.get_all_weights.assert_called_once_with(draft_mc, model)
+    assert finished == [draft_mc]
+    assert (draft_mc.model, draft_mc.model_weights, draft_mc.revision) == (
+        "/new/ckpt",
+        "",
+        None,
+    )
+    assert (target_mc.model, target_mc.model_weights, target_mc.revision) == (
+        "org/old-model",
+        "s3://bucket/old",
+        "rev-old",
+    )
+
+
+@pytest.mark.parametrize(
+    "weights_iterator,draft_model_name,prefill_context_kv_only",
+    [
+        (iter(()), "org/model", False),
+        (None, "org/separate-draft", False),
+        (None, "org/model", True),
+    ],
+)
+def test_reload_weights_skips_draft_when_not_in_checkpoint(
+    monkeypatch, weights_iterator, draft_model_name, prefill_context_kv_only
+):
+    from vllm.v1.worker.gpu import model_runner as mrv2
+
+    reloaded: list[nn.Module] = []
+    target_model = nn.Module()
+    draft_model = nn.Module()
+
+    monkeypatch.setattr(
+        mrv2,
+        "reload_weights",
+        lambda cfg, model, *args: reloaded.append(model),
+    )
+
+    runner = object.__new__(mrv2.GPUModelRunner)
+    runner.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(model="org/model"),
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(model=draft_model_name),
+            prefill_context_kv_only=prefill_context_kv_only,
+        ),
+    )
+    runner.get_model = lambda: target_model
+    runner.get_draft_model = lambda: draft_model
+    runner.on_target_weights_replaced = lambda: None
+    runner.reset_encoder_cache = lambda: None
+    runner.reset_mm_cache = lambda: None
+
+    mrv2.GPUModelRunner.reload_weights(runner, weights_iterator=weights_iterator)
+    assert reloaded == [target_model]
+
+
+def test_reload_weights_uses_fresh_generic_loader(monkeypatch):
+    """A loader without its own `reload_model` keeps per-load state (e.g. EP
+    expert filters) that must not leak into a reload."""
+    load_config = LoadConfig(load_format="auto")
+    model = nn.Module()
+    bind_model_loader(model, DefaultModelLoader(load_config))
+    fresh = Mock()
+    monkeypatch.setattr(reload_inplace_module, "get_model_loader", lambda _: fresh)
+
+    reload_inplace_module.reload_weights(
+        SimpleNamespace(load_config=load_config, model_config=SimpleNamespace()),
+        model,
+        weights_iterator=None,
+        weights_path=None,
+        is_checkpoint_format=True,
+    )
+
+    fresh.reload_model.assert_called_once()
 
 
 def test_init_kv_cache_with_kv_sharing_invalid_target_layer_order(default_vllm_config):

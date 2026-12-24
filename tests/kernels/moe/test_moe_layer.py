@@ -20,6 +20,7 @@ from typing import get_args
 import pytest
 import torch
 
+import vllm.model_executor.layers.quantization.fp8
 import vllm.model_executor.layers.quantization.utils.w8a8_utils
 from tests.kernels.moe.modular_kernel_tools.parallel_utils import (
     ProcessGroupInfo,
@@ -31,7 +32,6 @@ from tests.kernels.utils import torch_moe
 from vllm.config import (
     CompilationConfig,
     EPLBConfig,
-    KernelConfig,
     ParallelConfig,
     SchedulerConfig,
     VllmConfig,
@@ -205,12 +205,17 @@ def mock_normalize_e4m3fn_to_e4m3fnuz(
 # is not being tested here.
 # NOTE: The weights are quantized by moe_quantize_weights_2d in
 # _quantize_fp8_halves.
-# NOTE: Not able to use monkeypatch because of the spawned parallel workers.
-def override_normalize_e4m3fn_to_e4m3fnuz():
-    vllm.model_executor.layers.quantization.utils.w8a8_utils.normalize_e4m3fn_to_e4m3fnuz = mock_normalize_e4m3fn_to_e4m3fnuz  # noqa: E501
-    vllm.model_executor.layers.quantization.fp8.normalize_e4m3fn_to_e4m3fnuz = (
-        mock_normalize_e4m3fn_to_e4m3fnuz  # noqa: E501
-    )
+# NOTE: Pass monkeypatch in the pytest process so the mock is undone after the
+# test. Spawned workers exit afterwards and patch without it.
+def override_normalize_e4m3fn_to_e4m3fnuz(
+    monkeypatch: pytest.MonkeyPatch | None = None,
+):
+    patch = setattr if monkeypatch is None else monkeypatch.setattr
+    for module in (
+        vllm.model_executor.layers.quantization.utils.w8a8_utils,
+        vllm.model_executor.layers.quantization.fp8,
+    ):
+        patch(module, "normalize_e4m3fn_to_e4m3fnuz", mock_normalize_e4m3fn_to_e4m3fnuz)
 
 
 def sp_wrapper(
@@ -325,7 +330,7 @@ def tp_chunk_gate_up(
     return torch.cat([gate, up], dim=dim)
 
 
-@dataclass
+@dataclass(slots=True)
 class MoETestConfig:
     m: int
     n: int
@@ -708,7 +713,7 @@ def chunk_scales(
     return t
 
 
-@dataclass
+@dataclass(slots=True)
 class QuantizedWeights:
     w13_weight: torch.Tensor
     w2_weight: torch.Tensor
@@ -844,7 +849,7 @@ def make_quant_config(
     raise NotImplementedError(f"Unsupported quantization: {quantization}")
 
 
-@dataclass
+@dataclass(slots=True)
 class SharedExpertsConfig:
     w1: torch.Tensor
     w2: torch.Tensor
@@ -853,7 +858,7 @@ class SharedExpertsConfig:
     quant_dtype: torch.dtype | str | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class MoETestData:
     """Container for MOE test data and transforms."""
 
@@ -1157,7 +1162,7 @@ def make_fused_moe_layer(
                         unpadded.copy_(value)
                     continue
             layer.routed_experts.register_parameter(
-                name, torch.nn.Parameter(value, requires_grad=False)
+                name, torch.nn.Parameter(value.clone(), requires_grad=False)
             )
 
     layer._quant_method.process_weights_after_loading(layer.routed_experts)
@@ -1717,7 +1722,7 @@ def test_moe_layer_no_parallel(
     # Needed since weights will already be in e4m3fnuz format and the
     # normalize_e4m3fn_to_e4m3fnuz() function is not being tested here.
     if current_platform.is_fp8_fnuz():
-        override_normalize_e4m3fn_to_e4m3fnuz()
+        override_normalize_e4m3fn_to_e4m3fnuz(monkeypatch)
 
     test_config = MoETestConfig(
         m,
@@ -2300,13 +2305,8 @@ def _biased_moe_tp_worker(rank: int, tp_size: int, port: int, result_path: str):
         device = torch.device(current_platform.device_type, rank)
         torch.accelerator.set_device_index(device)
     torch.set_default_device(device)
-    # Unquantized FlashInfer CUTLASS drops expert biases, so pin a bias-aware
-    # kernel on GPU; CPU only has its own backend.
     vllm_config = VllmConfig(
-        parallel_config=ParallelConfig(tensor_parallel_size=tp_size),
-        kernel_config=KernelConfig(
-            moe_backend="auto" if current_platform.is_cpu() else "triton"
-        ),
+        parallel_config=ParallelConfig(tensor_parallel_size=tp_size)
     )
     with set_current_vllm_config(vllm_config):
         init_distributed_environment(

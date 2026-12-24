@@ -125,6 +125,9 @@ def _routing(
 def experts():
     """Random MXFP4 experts converted by vLLM for the TRT-LLM-gen backend, the
     tensors both the FlashInfer path and the low-batch kernels read."""
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
+        TrtLlmMxfp4ExpertsModular,
+    )
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         Mxfp4MoeBackend,
         convert_weight_to_mxfp4_moe_kernel_format,
@@ -146,6 +149,7 @@ def experts():
     w2[:, :, SLICE // 2 :] = 0
     w13, w2, w13_scale, w2_scale, _, _ = convert_weight_to_mxfp4_moe_kernel_format(
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+        TrtLlmMxfp4ExpertsModular,
         nn.Module(),
         w13.to(DEVICE),
         w2.to(DEVICE),
@@ -153,7 +157,6 @@ def experts():
         w2_scale.to(DEVICE),
         None,
         None,
-        _cache_permute_indices={},
     )
     clamp = torch.full((e,), 10.0, dtype=torch.float32, device=DEVICE)
     return w13, w13_scale, w2, w2_scale, clamp
@@ -594,6 +597,7 @@ class _Mxfp8Linear(nn.Module):
         self.weight_scale = nn.Parameter(w_s.view(n, k // 32), requires_grad=False)
         # The kernel takes a BF16 input's output dtype from the layer.
         self.params_dtype = torch.bfloat16
+        self.output_size_per_partition = n
         kernel = FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearLayerConfig((n, k)))
         kernel.process_weights_after_loading(self)
         self.quant_method = SimpleNamespace(kernel=kernel)

@@ -12,8 +12,37 @@ from vllm.model_executor.kernels.linear import (
     _POSSIBLE_MXFP8_KERNELS,
     _POSSIBLE_NVFP4_KERNELS,
 )
-from vllm.model_executor.kernels.linear.mxfp8.aiter_flydsl import (
+from vllm.model_executor.kernels.linear.fp8.aiter import (
+    AiterHipbMMPerTokenFp8LinearKernel,
+    AiterPerTokenFp8LinearKernel,
+    AiterPreshuffledPerTokenFp8LinearKernel,
+)
+from vllm.model_executor.kernels.linear.fp8.base import (
+    Fp8LinearLayerConfig,
+)
+from vllm.model_executor.kernels.linear.fp8.block_base import (
+    Fp8BlockLinearKernel,
+)
+from vllm.model_executor.kernels.linear.fp8.cutlass import (
+    CutlassFp8BlockLinearKernel,
+    CutlassFp8LinearKernel,
+)
+from vllm.model_executor.kernels.linear.fp8.flashinfer import (
+    FlashInferFp8LinearKernel,
+    FlashInferTrtllmFp8BlockLinearKernel,
+)
+from vllm.model_executor.kernels.linear.fp8.pytorch import (
+    PerTensorTorchFp8LinearKernel,
+    RowWiseTorchFp8LinearKernel,
+)
+from vllm.model_executor.kernels.linear.fp8.xpu import XPUW8A8Fp8LinearKernel
+from vllm.model_executor.kernels.linear.int8.base import (
+    Int8LinearKernel,
+    Int8LinearLayerConfig,
+)
+from vllm.model_executor.kernels.linear.mxfp8.aiter import (
     AiterFlyDSLMxfp8LinearKernel,
+    AiterTritonMxfp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
     FlashInferCutedslMxfp8LinearKernel,
@@ -23,6 +52,7 @@ from vllm.model_executor.kernels.linear.mxfp8.pytorch import TorchMxFp8LinearKer
 from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
     RocmDotScaledMxfp8LinearKernel,
 )
+from vllm.model_executor.kernels.linear.mxfp8.xpu import XPUMxFp8LinearKernel
 from vllm.model_executor.kernels.linear.nvfp4.base import (
     NvFp4LinearKernel,
     NvFp4LinearLayerConfig,
@@ -36,32 +66,20 @@ from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
     FlashInferTrtllmNvFp4LinearKernel,
 )
 from vllm.model_executor.kernels.linear.nvfp4.pytorch import TorchNvFp4LinearKernel
-from vllm.model_executor.kernels.linear.scaled_mm.aiter import (
-    AiterHipbMMPerTokenFp8ScaledMMLinearKernel,
-    AiterPerTokenFp8ScaledMMLinearKernel,
-    AiterPreshuffledPerTokenFp8ScaledMMLinearKernel,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
-    CutlassFP8ScaledMMLinearKernel,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
-    FlashInferFP8ScaledMMLinearKernel,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.pytorch import (
-    PerTensorTorchFP8ScaledMMLinearKernel,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-    FP8ScaledMMLinearLayerConfig,
-    Int8ScaledMMLinearKernel,
-    Int8ScaledMMLinearLayerConfig,
-)
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     as_quantized_activation,
     expose_input_quant_key,
     get_input_quant_key,
 )
+from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    GroupShape,
+    kFp8Dynamic128Sym,
+    kFp8DynamicTensorSym,
+    kFp8DynamicTokenSym,
+    kFp8Static128BlockSym,
+    kFp8StaticChannelSym,
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
 )
@@ -69,14 +87,16 @@ from vllm.platforms import current_platform
 
 # The only backends that consume a pre-quantized activation.
 SUPPORTING = {
-    CutlassFP8ScaledMMLinearKernel,
-    FlashInferFP8ScaledMMLinearKernel,
+    CutlassFp8LinearKernel,
+    CutlassFp8BlockLinearKernel,
+    FlashInferTrtllmFp8BlockLinearKernel,
+    FlashInferFp8LinearKernel,
     FlashInferCuteDslNvFp4LinearKernel,
     FlashInferCutlassNvFp4LinearKernel,
-    PerTensorTorchFP8ScaledMMLinearKernel,
-    AiterHipbMMPerTokenFp8ScaledMMLinearKernel,
-    AiterPreshuffledPerTokenFp8ScaledMMLinearKernel,
-    AiterPerTokenFp8ScaledMMLinearKernel,
+    PerTensorTorchFp8LinearKernel,
+    AiterHipbMMPerTokenFp8LinearKernel,
+    AiterPreshuffledPerTokenFp8LinearKernel,
+    AiterPerTokenFp8LinearKernel,
     FlashInferCutedslMxfp8LinearKernel,
     FlashInferCutlassMxfp8LinearKernel,
     RocmDotScaledMxfp8LinearKernel,
@@ -85,6 +105,8 @@ SUPPORTING = {
     FlashInferCudnnNvFp4LinearKernel,
     FlashInferB12xNvFp4LinearKernel,
     AiterFlyDSLMxfp8LinearKernel,
+    AiterTritonMxfp8LinearKernel,
+    XPUMxFp8LinearKernel,
 }
 if current_platform.is_cuda():
     SUPPORTING.add(TorchMxFp8LinearKernel)
@@ -111,12 +133,20 @@ def _probe(cls: type):
     obj = cls.__new__(cls)  # type: ignore[call-overload]
     if issubclass(cls, NvFp4LinearKernel):
         obj.config = NvFp4LinearLayerConfig()
-    elif issubclass(cls, Int8ScaledMMLinearKernel):
-        obj.config = Int8ScaledMMLinearLayerConfig(
+    elif issubclass(cls, Int8LinearKernel):
+        obj.config = Int8LinearLayerConfig(
             is_static_input_scheme=True, is_channelwise=False, input_symmetric=True
         )
+    elif issubclass(cls, Fp8BlockLinearKernel):
+        obj.config = Fp8LinearLayerConfig(
+            weight_quant_key=kFp8Static128BlockSym,
+            activation_quant_key=kFp8Dynamic128Sym,
+            weight_shape=(128, 128),
+            input_dtype=torch.bfloat16,
+            out_dtype=torch.bfloat16,
+        )
     else:
-        obj.config = FP8ScaledMMLinearLayerConfig(
+        obj.config = Fp8LinearLayerConfig(
             weight_quant_key=kFp8StaticTensorSym,
             activation_quant_key=kFp8StaticTensorSym,
             weight_shape=(16, 16),
@@ -124,6 +154,23 @@ def _probe(cls: type):
             out_dtype=torch.bfloat16,
         )
     return obj
+
+
+def test_rowwise_torch_fp8_dynamic_token_contract_is_aiter_independent():
+    kernel = RowWiseTorchFp8LinearKernel.__new__(RowWiseTorchFp8LinearKernel)
+    kernel.config = Fp8LinearLayerConfig(
+        weight_quant_key=kFp8StaticChannelSym,
+        activation_quant_key=kFp8DynamicTokenSym,
+        weight_shape=(16, 16),
+        input_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+    )
+
+    assert not hasattr(kernel, "quant_fp8")
+    assert kernel.input_quant_key() == kFp8DynamicTokenSym
+
+    kernel.config.activation_quant_key = kFp8StaticTensorSym
+    assert kernel.input_quant_key() is None
 
 
 def _resolved_apply_weights(cls: type):
@@ -136,6 +183,68 @@ def _resolved_apply_weights(cls: type):
 def test_only_known_backends_support_prequantized_input():
     declarers = {c for c in _all_kernel_classes() if _probe(c).input_quant_key()}
     assert declarers == SUPPORTING
+
+
+@pytest.mark.parametrize(
+    "act_key, expected",
+    [
+        (kFp8DynamicTokenSym, kFp8DynamicTokenSym),
+        (kFp8DynamicTensorSym, None),
+        (kFp8StaticTensorSym, None),
+    ],
+)
+def test_xpu_w8a8_fp8_accepts_only_dynamic_per_token(act_key, expected):
+    obj = _probe(XPUW8A8Fp8LinearKernel)
+    obj.config = Fp8LinearLayerConfig(
+        weight_quant_key=kFp8StaticChannelSym,
+        activation_quant_key=act_key,
+        weight_shape=(16, 16),
+        input_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+    )
+    assert obj.input_quant_key() == expected
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
+def test_xpu_w8a8_fp8_prequantized_nd_input_matches_unfused(default_vllm_config):
+    """A 3-D activation quantized upstream keeps `[B, S, 1]` token scales; the
+    kernel must give the same output as when it quantizes the input itself."""
+    torch.manual_seed(0)
+    k, n = 256, 128
+    config = Fp8LinearLayerConfig(
+        weight_quant_key=kFp8StaticChannelSym,
+        activation_quant_key=kFp8DynamicTokenSym,
+        weight_shape=(n, k),
+        input_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+    )
+    kernel = XPUW8A8Fp8LinearKernel(
+        config, ["weight", "weight_scale", "input_scale", "input_scale_ub"]
+    )
+    fp8 = current_platform.fp8_dtype()
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(
+        torch.randn(n, k, device="xpu").to(fp8), requires_grad=False
+    )
+    layer.weight_scale = torch.nn.Parameter(
+        torch.rand(n, device="xpu") / 10 + 0.01, requires_grad=False
+    )
+    kernel.process_weights_after_loading(layer)
+
+    x = torch.randn(2, 5, k, device="xpu", dtype=torch.bfloat16)
+    x_q, x_s = QuantFP8(static=False, group_shape=GroupShape.PER_TOKEN)(x.view(-1, k))
+    qa = QuantizedActivation(
+        data=x_q.view(2, 5, k),
+        scale=x_s.view(2, 5, 1),
+        orig_dtype=x.dtype,
+        orig_shape=x.shape,
+        quant_key=kFp8DynamicTokenSym,
+    )
+
+    fused = kernel.apply_weights(layer, qa)
+    unfused = kernel.apply_weights(layer, x)
+    assert fused.shape == (2, 5, n)
+    torch.testing.assert_close(fused, unfused, atol=0, rtol=0)
 
 
 def test_supporting_backend_declares_consume_via_helper():

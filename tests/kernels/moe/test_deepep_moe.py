@@ -87,7 +87,7 @@ def make_weights(
     return w1_q, w2_q, w1_scale, w2_scale
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class TestConfig:
     dtype: torch.dtype
     topk: int
@@ -97,7 +97,7 @@ class TestConfig:
     num_experts: int
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class TestTensors:
     rank_tokens: torch.Tensor  # all ranks make this many tokens
     rank_token_scales: torch.Tensor | None
@@ -435,8 +435,8 @@ def _deep_ep_moe(
 
         w1_scale_ep, w2_scale_ep = None, None
         if is_quantized:
-            w1_scale_ep = w1_scale[e_start:e_end]  # type: ignore
-            w2_scale_ep = w2_scale[e_start:e_end]  # type: ignore
+            w1_scale_ep = w1_scale[e_start:e_end]
+            w2_scale_ep = w2_scale[e_start:e_end]
         deepep_combined = deep_ep_moe_impl(
             pg,
             pgi,

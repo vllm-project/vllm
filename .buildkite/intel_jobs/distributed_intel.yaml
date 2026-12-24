@@ -2,6 +2,35 @@ group: Distributed Intel
 depends_on:
   - image-build-xpu
 steps:
+- label: ":intel: (BMG) Distributed Comm Ops"
+  key: distributed-comm-ops-intel
+  timeout_in_minutes: 30
+  optional: true
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+  - vllm/distributed/
+  - tests/distributed/test_shm_broadcast.py
+  - tests/distributed/test_shm_buffer.py
+  - tests/distributed/test_shm_storage.py
+  - tests/distributed/test_pipeline_partition.py
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'pytest -v -s tests/distributed/test_shm_broadcast.py &&
+      pytest -v -s tests/distributed/test_shm_buffer.py &&
+      pytest -v -s tests/distributed/test_shm_storage.py &&
+      pytest -v -s tests/distributed/test_pipeline_partition.py'
+
 - label: ":intel: (BMG) Distributed Torchrun + Shutdown"
   key: distributed-torchrun-shutdown-tests-2-gpus
   timeout_in_minutes: 50
@@ -23,5 +52,40 @@ steps:
   - tests/v1/shutdown
   - tests/v1/worker/test_worker_memory_snapshot.py
   commands:
-    - cd tests
-    - pytest -v -s v1/shutdown -k "not (test_llm_model_error and 2-True) and not (test_async_llm_startup_error and -2)"
+    - pytest -v -s tests/v1/shutdown -k "not (test_llm_model_error and 2-True) and not (test_async_llm_startup_error and -2)"
+  retry:
+    automatic:
+      - exit_status: 1
+        limit: 1
+
+- label: ":intel: (BMG) Context Parallel (4 GPUs)"
+  key: context-parallel-tests-4-gpus
+  timeout_in_minutes: 60
+  num_devices: 4
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 4+
+    mem: 24+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+  - .buildkite/intel_jobs/distributed_intel.yaml
+  - vllm/_custom_ops.py
+  - vllm/_xpu_ops.py
+  - vllm/config/
+  - vllm/distributed/
+  - vllm/model_executor/
+  - vllm/platforms/
+  - vllm/v1/
+  - tests/distributed/test_context_parallel.py
+  - tests/models/registry.py
+  - tests/utils.py
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'pytest -v -s tests/distributed/test_context_parallel.py'

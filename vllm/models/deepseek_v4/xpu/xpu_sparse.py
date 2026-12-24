@@ -73,7 +73,6 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
     """XPU sparse MLA attention layer for DeepSeek V4."""
 
     backend_cls = DeepseekV4XPUSparseBackend
-    use_flashmla_fp8_layout = True
 
     def __init__(self, *args, **kwargs) -> None:
         # torch.cuda.Event() raises RuntimeError on XPU ("dummy base class").
@@ -395,5 +394,6 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
                 sm_scale=self.scale,
                 d_v=q.shape[-1],
                 block_dpe=0,
+                attn_sink=self.attn_sink,
             )
             output[query_start:query_end] = out
