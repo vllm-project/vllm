@@ -1245,9 +1245,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def _report_request_keys(self, req_status: RequestOffloadState) -> None:
         """Report the keys the request gained to the manager. Call this before
         the manager can start a job for them, and before the request finishes."""
-        batch = req_status.take_unreported_keys()
-        if batch.keys:
-            self.manager.on_request_keys(*batch, req_status.make_req_context())
+        batches = req_status.take_unreported_keys()
+        if not batches:
+            return
+        req_context = req_status.make_req_context()
+        for batch in batches:
+            self.manager.on_request_keys(*batch, req_context)
 
     def _release_plan(self, req_status: RequestOffloadState) -> None:
         """Release any prior committed load plan for this request."""
