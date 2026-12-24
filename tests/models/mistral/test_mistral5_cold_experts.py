@@ -61,9 +61,14 @@ def test_cold_pointer_matches_all_gpu_weights_gemv_and_gemm():
     torch.manual_seed(0)
     experts, n_cold, n, k, top_k = 6, 2, 128, 512, 2
     w = torch.randint(0, 256, (experts, n, k // 2), dtype=torch.uint8, device="cuda")
-    ws = torch.randint(
-        120, 130, (experts, n, k // 32), dtype=torch.uint8, device="cuda"
-    )
+    # The checkpoint stores E8M0 expert scales in exponents 61..126 only.
+    # 0, 254 and 255 never occur there.
+    # Arbitrary 0..255 test bytes let E2M1 * 2**127 overflow the fp32 sum and
+    # produce NaN in both the normal and cold kernels, so they are not a
+    # valid input for this comparison. Cover both real endpoints explicitly.
+    ws = torch.randint(61, 127, (experts, n, k // 32), dtype=torch.uint8, device="cuda")
+    ws[..., 0] = 61
+    ws[..., -1] = 126
     hot_ids = [2, 3, 4, 5]
     cold_ids = [0, 1]
     hot = w[hot_ids].contiguous()
