@@ -262,6 +262,9 @@ class SpecializedDecode:
             k for k in self.kernels[config.widths[0]].values()
             if isinstance(k, FfnLayer)
         ]  # fmt: skip
+        from .tiled import prepare
+
+        prepare(self.kernels, config, runner.dcp, logger)
         builds = {
             b for by in self.kernels.values() for k in by.values() for b in k.builds()
         }

@@ -11,6 +11,7 @@ indexer kernels take the native head count.
 
 import functools
 import math
+import os
 from typing import Any, cast
 
 import torch
@@ -74,6 +75,7 @@ from .ops.fp4_indexer_prefill import (
     prefill_workspace_bytes,
 )
 
+_SHARD_INDEXER = os.environ.get("K31_INDEX_TP8") == "1"
 logger = init_logger(__name__)
 
 # Largest batch for the fused q_a/kv_a RMSNorm (MI355X crossover vs. AITER is
@@ -335,6 +337,49 @@ def _select(logits, lengths, out, values=None):
         )
 
 
+def _score_shard(q_payload, q_scales, cache, weights, table, starts, ends, rank):
+    """One full causal query on each rank. Query/keys are replicated at DCP1."""
+    from .ops.fp4_indexer import cache_views
+    from .ops.fp4_indexer_logits import fp4_indexer_logits
+
+    row = slice(rank, rank + 1)
+    logits = torch.empty(
+        (1, table.shape[1] * 64), device=cache.device, dtype=torch.float32
+    )
+    # The only request starts at 0. row_cap=1 bounds the walk to our one
+    # physical row. The original final query offset is an upper bound.
+    return fp4_indexer_logits(
+        q_payload[row],
+        q_scales[row],
+        *cache_views(cache),
+        table[:1],
+        weights[row],
+        starts,
+        ends[row],
+        logits,
+        rows=1,
+        row_cap=1,
+    )
+
+
+def _select_shard(quantized, cache, weights, table, starts, ends, selected):
+    from vllm.distributed import get_tp_group
+
+    from .specialized_decode.levers.tpgather import all_gather_last
+
+    group = get_tp_group()
+    if group.world_size != 8:
+        return False
+    rank = group.rank_in_group
+    payload, scales = quantized
+    logits = _score_shard(payload, scales, cache, weights, table, starts, ends, rank)
+    local = selected[rank : rank + 1]
+    _select(logits, ends[rank : rank + 1], local)
+    selected.copy_(all_gather_last(local).view_as(selected))
+    logger.info_once("Kimi-K3.1 indexer sharded over 8 TP ranks, 1 causal row per rank")
+    return True
+
+
 @eager_break_during_capture
 def _fp4_indexer(
     q: torch.Tensor,
@@ -526,6 +571,27 @@ def _fp4_indexer(
                     score_rows[start:end],
                 ):
                     continue
+            if (
+                _SHARD_INDEXER
+                and prepped
+                and start == 0
+                and end == m.num_decode_tokens == 8
+                and dcp_world_size == 1
+                and score_rows is None
+                and not m.num_prefills
+                and starts.numel() == 2
+                and quantized is not None
+                and _select_shard(
+                    quantized,
+                    cache,
+                    tile_weights,
+                    block_table,
+                    starts,
+                    row_ends,
+                    selected,
+                )
+            ):
+                continue
             logits = score_paged(
                 q[start:end],
                 cache,

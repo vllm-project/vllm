@@ -24,7 +24,6 @@ records, the MXFP4 indexer's 32 x 128 query).
 import pytest
 import torch
 import torch.nn.functional as F
-
 from vllm.platforms import current_platform
 
 bf = torch.bfloat16
@@ -385,20 +384,26 @@ def test_d1a_graph_replay(idx: bool) -> None:
             assert torch.equal(got_state[k], live[k]), (seed, k)
 
 
-def _opt_launches(S, nb, opt, seeds, n=4):
+def _opt_launches(S, nb, opt, seeds, n=4, *, tile=False):
     """``n`` D1a launches (layer slots 0 .. n - 1, one scratch, input sets
     ``seeds[0]`` + i) after one epoch bump, captured once, then replayed over
     the input sets ``seeds[1:]`` -> every replay's outputs and inputs."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre as d
 
     key = d.DsaPreBuild(
-        tokens=S, nblocks=nb, delta=True, idx=True, iw_scale=0.0125, opt=opt
+        tokens=S, nblocks=nb, delta=True, idx=True, iw_scale=0.0125, opt=opt, tiled=tile
     )
     scratch = torch.zeros(d.scratch_bytes(key), dtype=torch.uint8, device="cuda")
     epoch, health, flags = _state()
     ws = [_inputs(S, nb, seed=seeds[0] + i) for i in range(n)]
+    if tile:
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime import tiled
+
+        for w in ws:
+            for name in tiled.DSA_PROJECTIONS:
+                w[name] = tiled.pack(w[name])
     ixs = [_indexer_state(S, seed=seeds[0] + 50 + i) for i in range(n)]
-    outs = [None] * n
+    outs: list[dict[str, torch.Tensor]] = [{} for _ in range(n)]
 
     def step():
         epoch.add_(1)
@@ -435,12 +440,23 @@ def _opt_launches(S, nb, opt, seeds, n=4):
     return res
 
 
+@needs_gfx950
+@torch.inference_mode()
+def test_d1a_tiled_projections_bit_equal() -> None:
+    """Tiling all six C1 projections must preserve every output and cache byte."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre as d
+
+    args = (8, 4, d.DSA_PRE_OPT, [11, 200])
+    ref = _opt_launches(*args, n=1)[0][0]
+    got = _opt_launches(*args, n=1, tile=True)[0][0]
+    for k, expected in ref.items():
+        assert torch.equal(got[k].view(torch.uint8), expected.view(torch.uint8)), k
+
+
 def _opts_tested():
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre as d
 
-    return sorted(
-        {d.OPT_SLICE, d.OPT_UKV, d.OPT_IQ, d.OPT_UKP, d.DSA_PRE_OPT} - {0}
-    )
+    return sorted({d.OPT_SLICE, d.OPT_UKV, d.OPT_IQ, d.OPT_UKP, d.DSA_PRE_OPT} - {0})
 
 
 @needs_gfx950

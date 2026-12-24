@@ -95,10 +95,11 @@ def _build(
     kv_nt: bool,
     waves: int,
     ctas: int,
+    row_cap: int,
 ):
-    assert QMAX % rows == 0 and waves % (QMAX // rows) == 0
+    assert row_cap % rows == 0 and waves % (row_cap // rows) == 0
     assert not packed or rows % 2 == 0
-    groups = QMAX // rows
+    groups = row_cap // rows
     walk_ctas = waves // groups
     n_walk = ctas * walk_ctas
     kv_cm = CM_NT if kv_nt else 0
@@ -106,7 +107,7 @@ def _build(
     name += (
         ("_pipe" if pipe else "") + ("_mix" if mix else "") + ("" if prio else "_np")
     )
-    name += f"_w{waves}_c{ctas}"
+    name += f"_w{waves}_c{ctas}_q{row_cap}"
 
     @flyc.kernel(name=name, known_block_size=[waves * 64, 1, 1])
     def idxl_logits(
@@ -518,6 +519,7 @@ def fp4_indexer_logits(
     ctas: int = 512,
     kv_nt: bool = False,
     waves: int = WAVES,
+    row_cap: int = QMAX,
 ) -> torch.Tensor:
     """flydsl_pa_mqa_logits_fp4_rowgroup's scores for 64-key pages and 32
     heads (`cache_views`' payload / scale views, `quantize_queries`' query),
@@ -533,6 +535,7 @@ def fp4_indexer_logits(
     assert out.dtype == torch.float32 and out.stride(1) == 1
     max_batch = max_batch or batch
     assert 1 <= batch <= max_batch and num_rows <= 64
+    assert row_cap == QMAX or (batch == 1 and num_rows == row_cap == 1)
     launcher, walk_ctas = _build(
         rows,
         depth,
@@ -547,6 +550,7 @@ def fp4_indexer_logits(
         kv_nt,
         waves,
         ctas,
+        row_cap,
     )
     _run_compiled(
         launcher,

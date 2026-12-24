@@ -973,13 +973,12 @@ class DsaM1Layer(MlaOpsLayer):
         # DCP8: vLLM's sparse attention on the rank's shard (no attention build)
         self.key = None if dcp else dsa_key(runner, width)
         self._w_v: torch.Tensor | None = None
+        self.tiled_pre: dict[str, torch.Tensor] | None = None
         # D1a's layouts fit the runner's scratch up to dsa_pre.max_build's rows;
         # wider (wide) steps run the front or vLLM's prologue, or D1a a chunk of
         # rows a launch (`pre_chunked`)
         rows = pre_rows()
-        self.pre = (
-            prologue_on() and not dcp and (width <= rows or self.pre_chunked())
-        )
+        self.pre = prologue_on() and not dcp and (width <= rows or self.pre_chunked())
         # (first row, rows, mailbox slot) of each D1a launch
         self.chunks = [(0, width, layer.layer_idx)]
         if self.pre and width > rows:
@@ -1109,6 +1108,7 @@ class DsaM1Layer(MlaOpsLayer):
                 else 1.0
             ),
             opt=pre_opt(),
+            tiled=self.tiled_pre is not None,
         )
 
     def builds(self) -> list:
@@ -1285,6 +1285,8 @@ class DsaM1Layer(MlaOpsLayer):
                 iw_out=prep[2],
             )
         pw = pre_weights(w)
+        if self.tiled_pre is not None:
+            pw.update(self.tiled_pre)
         logger.info_once(
             "Kimi-K3 specialized decode: D1a opt %d (VLLM_KIMI_SD_DSA_PROLOGUE_OPT)",
             pre_opt(),
@@ -1429,7 +1431,10 @@ class WideDsaLayer(DsaM1Layer):
         )
         out = [self.key, k2] if self.key is not None and self.key.standalone else [k2]
         if self.pre:
-            out = [*(self._pre_key(True, n) for n in {n for _, n, _ in self.chunks}), *out]
+            out = [
+                *(self._pre_key(True, n) for n in {n for _, n, _ in self.chunks}),
+                *out,
+            ]
         return [*([] if self.front is None else [self.front.key(True)]), *out]
 
     def post(self, core, prefix_sum, block_residual, m1b_in, dsa_in):

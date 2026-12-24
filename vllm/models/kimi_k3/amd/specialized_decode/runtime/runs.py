@@ -53,7 +53,7 @@ def run_limit() -> int:
 
 
 _NOT_OVERRIDABLE = frozenset(
-    ("tokens", "qlen", "nblocks", "state_len", "bw", "dbg", "timeline")
+    ("tokens", "qlen", "nblocks", "state_len", "bw", "dbg", "timeline", "tiled")
 )
 
 
@@ -267,7 +267,7 @@ class KdaRun:
                     ares_nw=layer.self_attention_res_norm.weight,
                     ares_qk=layer.self_attention_res_proj.weight.view(kda.HIDDEN),
                     in_nw=layer.input_layernorm.weight,
-                    w_in=attn.in_proj_qkvgfab.weight,
+                    w_in=kernel.input_weight(),
                     w_fb=attn.f_b_proj.weight,
                     conv_w=attn.conv1d.weight.view(kda.QKV, 4),
                     conv_state=conv_state,
@@ -485,6 +485,7 @@ def run_key(run, kernel: "WholeLayer", width: int, over: dict, bw: bool = False)
         onorm_eps=attn.o_norm.eps,
         lower_bound=attn.gate_lower_bound,
         stream_states=lever_on(KDAK1),
+        tiled=kernel.tiled_w_in is not None,
         m_eps=layer.mlp_res_norm.variance_epsilon,
         m_out_eps=layer.post_attention_layernorm.variance_epsilon,
         ln_eps=layer.mlp.routed_expert_norm.variance_epsilon,

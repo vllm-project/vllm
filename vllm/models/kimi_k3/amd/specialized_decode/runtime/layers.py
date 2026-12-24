@@ -49,7 +49,7 @@ def k2_opt() -> int:
     bits = int(switch("VLLM_KIMI_SD_K2_OPT_BITS"), 0)
     if bits < 0:
         return k2.K2_OPT
-    sel = k2.K2_OPT_NEW | k2.K2_OPT_MORE
+    sel = k2.K2_OPT_NEW | k2.K2_OPT_MORE | k2.K2_OPT_EXPERIMENTAL
     if bits & ~sel:
         raise ValueError(f"VLLM_KIMI_SD_K2_OPT_BITS={bits}: bits outside {sel}")
     return (k2.K2_OPT & ~k2.K2_OPT_NEW) | bits
@@ -209,7 +209,7 @@ def _k2(
         front is None,
         uv_bf16,
     )
-    sel = k2.K2_OPT_NEW | k2.K2_OPT_MORE
+    sel = k2.K2_OPT_NEW | k2.K2_OPT_MORE | k2.K2_OPT_EXPERIMENTAL
     logger.info_once(
         "Kimi-K3 specialized decode: K2 opt %d (VLLM_KIMI_SD_K2_OPT_BITS: %d of %d)",
         key.opt,
@@ -319,6 +319,13 @@ class _Layer:
 
 
 class WholeLayer(_Layer):
+    tiled_w_in: torch.Tensor | None = None
+
+    def input_weight(self):
+        if self.tiled_w_in is not None:
+            return self.tiled_w_in
+        return self.layer.self_attn.in_proj_qkvgfab.weight
+
     def _k1_key(self, qlen: int, state_len: int, delta: bool):
         from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import kda
 
@@ -336,6 +343,7 @@ class WholeLayer(_Layer):
             lower_bound=attn.gate_lower_bound,
             write_idx=layer.block_write_idx if layer.is_block_write_layer else -1,
             stream_states=lever_on(KDAK1),
+            tiled=self.tiled_w_in is not None,
             ring=attn.use_kda_replayssm and qlen > 1,
             **k1_ar(),
             **k1_xpad(),
@@ -411,7 +419,7 @@ class WholeLayer(_Layer):
                 ares_nw=layer.self_attention_res_norm.weight,
                 ares_qk=layer.self_attention_res_proj.weight.view(kda.HIDDEN),
                 in_nw=layer.input_layernorm.weight,
-                w_in=attn.in_proj_qkvgfab.weight,
+                w_in=self.input_weight(),
                 w_fb=attn.f_b_proj.weight,
                 conv_w=attn.conv1d.weight.view(kda.QKV, 4),
                 conv_state=conv_state,

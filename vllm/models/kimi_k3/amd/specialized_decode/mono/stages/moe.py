@@ -83,6 +83,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     uniform,
     unlikely,
     wave_sum,
+    xshfl,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
     BLOCKS,
@@ -667,6 +668,7 @@ def stage_route(c, t, bias_v=None):
     (a warmup's NaN row): the full radix select over all 14 keys a lane."""
     lane, wave, red = c["lane"], c["wave"], c["red"]
     a = c["args"]
+    coarse = 16 if c.get("route_bound", False) else 0
     if wave == 0:
         s = c["S"]
         per = E // 64
@@ -717,11 +719,21 @@ def stage_route(c, t, bias_v=None):
         lm = keys[0]
         for i in range_constexpr(1, per):
             lm = (keys[i] > lm).select(keys[i], lm)
+        # A prefix of the lane-max threshold is a valid lower bound.
+        # If more than a wave survives, refine the remaining bits before
+        # resorting to full radix selection. Rank always uses all bits.
         t0 = fx.Uint32(0)
-        for bit in range_constexpr(31, -1, -1):
+        for bit in range_constexpr(31, coarse - 1, -1):
             cand = t0 | fx.Uint32(1 << bit)
             t0 = (popcount(ballot(lm >= cand)) >= TOPK).select(cand, t0)
         n_c = count_ge(t0)
+        # Separate compile-time specialization from the wave-uniform branch.
+        if const_expr(coarse):  # noqa: SIM102
+            if unlikely(n_c > 64):
+                for bit in range_constexpr(coarse - 1, -1, -1):
+                    cand = t0 | fx.Uint32(1 << bit)
+                    t0 = (popcount(ballot(lm >= cand)) >= TOPK).select(cand, t0)
+                n_c = count_ge(t0)
         tl_stamp(c, 27)
         if unlikely(n_c > 64):
             # the 16th largest key by a 32-step bit search; selected: key > th,
@@ -1174,6 +1186,21 @@ def stage_ug(c, task, ops):
     v = situ_aiter(gv, uv)
     amax = butterfly(abs(v), (16, 8, 4, 2, 1), fx.max)
     code = e8m0_roundup(amax)
+    if const_expr(c.get("ug_wave", False)):
+        # Eight adjacent columns supply a packed word. One lane per pair
+        # converts to FP4, then the first lane in each group collects the
+        # bytes with DPP. All lanes participate until the final store.
+        wave_scale = (code << 23).bitcast(fx.Float32)
+        wave_pk = pk_fp4_f32(fx.Int32(0), v, xshfl(v, 1), wave_scale, 0)
+        wave_pk = wave_pk | (xshfl(wave_pk, 2) << 8)
+        wave_pk = wave_pk | (xshfl(wave_pk, 4) << 16)
+        if live & (col % 8 == 0):
+            wave_pick = tt * TOPK + k
+            c["put_words"](c["inter"], wave_pick * 48 + g * 4 + col // 8, [wave_pk])
+            if col == 0:
+                c["put"](c["isc"], wave_pick * UG_GROUPS + g, code)
+        gpu.barrier()
+        return
     # the values through red, its MFMA sums read
     gpu.barrier()
     fx.ptr_store(v, red + tid)
@@ -1212,7 +1239,9 @@ def load_inter(c):
         # checks every tag as before
         nth = 64 * light
         if tid < nth:
-            c["poll"]([(c["inter"], (tid * (nw // nth) + (tid % UG_GROUPS) * 4) % nw, 1)])
+            c["poll"](
+                [(c["inter"], (tid * (nw // nth) + (tid % UG_GROUPS) * 4) % nw, 1)]
+            )
         gpu.barrier()
     if const_expr(bool(c.get("lean", 0) & 2)):
         # (layer.OPT_LEAN) two pairs (16 B) a load, not one: half the load
@@ -1242,7 +1271,9 @@ def load_inter(c):
                     )
         gpu.barrier()
     else:
-        ispecs = [(c["inter"], fx.min(tid + THREADS * i, nw - 1), 1) for i in range(per)]
+        ispecs = [
+            (c["inter"], fx.min(tid + THREADS * i, nw - 1), 1) for i in range(per)
+        ]
         cspecs = [(c["isc"], fx.min(tid + THREADS * i, nc - 1), 1) for i in range(perc)]
         if const_expr(batch_on(c) and per + perc <= 16):
             # (OPT_BATCH) INTER and ISC in one poll batch (one round
@@ -1255,7 +1286,9 @@ def load_inter(c):
         for i in range_constexpr(per):
             if tid + THREADS * i < nw:
                 ix = tid + THREADS * i
-                fx.ptr_store(got[i][0], c["interq"] + ((ix // 48) * ip_row(c) + ix % 48))
+                fx.ptr_store(
+                    got[i][0], c["interq"] + ((ix // 48) * ip_row(c) + ix % 48)
+                )
         if const_expr(gc is None):
             gc = c["poll"](cspecs)
         for i in range_constexpr(perc):
@@ -1316,6 +1349,154 @@ def poll_inter(c, pick, kb):
         ]
         + [(c["isc"], pick * UG_GROUPS + st * 4 + kb, 1) for st in range(W2_STEPS)]
     )
+
+
+# Adapted from sgl-project/sgl-amd-mono@6888db8 (Apache-2.0),
+# kimi_k3/gfx950/stages/moe.py. Use the vLLM row strides and fold.
+DOWN_WIN = 3
+
+
+@traced
+def _down_slot(c, tiles, codes, sl, nu):
+    """Slot ``sl``'s product (its w2 ``tiles`` and scale ``codes`` a K step)
+    against its picks' INTER -> bf16(w acc) a (token, k) in LDS; a slot past
+    |U| stores nothing."""
+    s, lane = c["S"], c["lane"]
+    rt = c["rt"]
+    t = fx.min(lane % 16, s - 1)
+    kb = lane // 16
+    slot = fx.min(sl, nu - 1)
+    live = sl < nu
+    k = fx.ptr_load(rt["kof"] + (slot * s + t))
+    picked = (k >= 0) & (lane % 16 < s)
+    pick = t * TOPK + fx.max(k, 0)
+    acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    for st in range_constexpr(W2_STEPS):
+        bw = fx.Vector(
+            fx.ptr_load(
+                c["interq"] + (pick * ip_row(c) + st * 16 + kb * 4),
+                result_type=fx.Vector.make_type(4, fx.Int32),
+            )
+        )
+        scode = fx.ptr_load(c["intsc"] + (pick * UG_GROUPS + st * 4 + kb))
+        bw = fx.Vector.from_elements(
+            [picked.select(bw[d], fx.Int32(0)) for d in range(4)], fx.Int32
+        )
+        sb = picked.select(scode, fx.Int32(UNIT_SCALE))
+        acc = mfma_scaled(tiles[st], bw, acc, codes[st], sb, FP4, FP4, 0, 0)
+    # lane: rows 4 (lane / 16) + i of token lane % 16
+    if live & picked:
+        wt = fx.ptr_load(rt["route"] + (t * 2 * TOPK + TOPK + k)).bitcast(fx.Float32)
+        for i in range_constexpr(4):
+            row = 4 * (lane // 16) + i
+            fx.ptr_store(
+                bf16_round(acc[i] * wt),
+                c["contrib"] + ((t * TOPK + k) * ROWS + row),
+            )
+
+
+DOWN_SLOT_OPS = W2_STEPS + 2  # a slot's operands: its tiles, its two scale words
+DOWN_SLOTS = max_u(8) // WAVES  # a wave's slots at most (16)
+
+
+def _down_slot_issue(c, rgd, nu, sl):
+    """Slot ``sl``'s w2 tiles and its two scale words (``w2_scales``'s under
+    ``down_sc``, not yet unpacked) for this wave: five loads."""
+    lane = c["lane"]
+    e = uniform(fx.ptr_load(c["rt"]["expert"] + fx.min(sl, nu - 1)))
+    row = e * LAT + rgd * ROWS + lane % 16
+    return [
+        fp4_tile_load(rsrc(c["args"]["w2"]), e * (LAT * RI // 8), rgd, RI, st, lane * 4)
+        for st in range(W2_STEPS)
+    ] + [
+        fx.Int32(
+            bo.buffer_load(
+                rsrc(c["args"]["w2s"]),
+                scale_index(row, st * 4 + lane // 16, 16) // 4,
+                vec_width=1,
+                dtype=T.i32,
+            )
+        )
+        for st in (0, 2)
+    ]
+
+
+@traced
+def _down_slot_loads(c, rgd, nu, sl, prev):
+    """``_down_slot_issue`` of a slot of U, or ``prev``: nothing issued."""
+    out = prev
+    if uniform(sl) < nu:
+        out = _down_slot_issue(c, rgd, nu, sl)
+    return out
+
+
+def down_win_loads(c, rgd, nu):
+    """``down_win``: the operands of a wave's first DOWN_WIN slots (wave, wave +
+    8, ...), flat (``stage_down_win`` takes them); nothing issued past |U|."""
+    zero = [fx.Vector.filled(4, 0, fx.Int32) for _ in range(W2_STEPS)] + [
+        fx.Int32(0),
+        fx.Int32(0),
+    ]
+    out = []
+    for j in range(DOWN_WIN):
+        out += _down_slot_loads(c, rgd, nu, c["wave"] + WAVES * j, zero)
+    return out
+
+
+@traced
+def _down_chain(c, rgd, nu, ops, i, stop):
+    """A wave's slots i .. stop - 1 (its i-th is slot wave + 8 i; slot i's
+    operands are group i % DOWN_WIN of ``ops``): the product, then, on the main
+    chain (``stop`` DOWN_SLOTS), the slot DOWN_WIN on issued into the group the
+    product freed if U has that slot; if not, the slots still in flight and no
+    more loads. Every branch is on the wave's slot count and no two paths join
+    before the fold, so each path is a straight line whose products wait for
+    their own operands and for nothing issued after them."""
+    n = DOWN_SLOT_OPS
+    lane = c["lane"]
+    if const_expr(i < stop):
+        sl = c["wave"] + WAVES * i
+        if uniform(sl) < nu:
+            g = i % DOWN_WIN
+            o = ops[g * n : (g + 1) * n]
+            # a code's byte of its word, as ``w2_scale``'s: (step % 2) 2 + rgd % 2
+            codes = [
+                (
+                    o[W2_STEPS + st // 2]
+                    >> (
+                        (
+                            scale_index(rgd * ROWS + lane % 16, st * 4 + lane // 16, 16)
+                            % 4
+                        )
+                        * 8
+                    )
+                )
+                & 0xFF
+                for st in range(W2_STEPS)
+            ]
+            _down_slot(c, o[:W2_STEPS], codes, sl, nu)
+            if const_expr(stop == DOWN_SLOTS and i + DOWN_WIN < DOWN_SLOTS):
+                if uniform(sl + WAVES * DOWN_WIN) < nu:
+                    new = _down_slot_issue(c, rgd, nu, sl + WAVES * DOWN_WIN)
+                    _down_chain(
+                        c, rgd, nu, ops[: g * n] + new + ops[(g + 1) * n :], i + 1, stop
+                    )
+                else:
+                    _down_chain(c, rgd, nu, ops, i + 1, i + DOWN_WIN)
+            else:
+                _down_chain(c, rgd, nu, ops, i + 1, stop)
+
+
+@traced
+def stage_down_win(c, rgd, nu, ops0):
+    """``stage_down``'s products as a stream (``down_win``; ``ops0``:
+    ``down_win_loads``): a wave multiplies its oldest slot in flight and issues
+    the slot DOWN_WIN on into the registers that product freed, so it never
+    waits for a whole batch, multiplies no slot past |U| and issues nothing
+    past it. The same products of the same operands -> ``down_fold``."""
+    _down_chain(c, rgd, nu, ops0, 0, DOWN_SLOTS)
+    gpu.barrier()
+    down_fold(c, rgd)
 
 
 def down_loads(c, rgd, nt, b0):

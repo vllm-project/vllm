@@ -50,6 +50,35 @@ def chunks(k):
     return (n + WAVES - 1) // WAVES, n
 
 
+def tiled_loads(lane, wave, w, row0, k, steps=None):
+    """BF16 weights from runtime.tiled.pack, in the order consumed by mfmas."""
+    per, n = chunks(k)
+    r_w = rsrc(w)
+    # Dwords. Each chunk of 16 x 128 elements has four 1 KiB tiles.
+    head = row0 * (k // 2) + lane * 4
+    out = []
+    for i in range(per) if steps is None else steps:
+        ch = wave + WAVES * i
+        if per * WAVES != n:
+            ch = fx.min(ch, n - 1)
+        start = head + ch * 1024
+        out.append(
+            [
+                fx.Vector(
+                    bo.buffer_load(
+                        r_w,
+                        start + q * 256,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=CM_NT,
+                    )
+                )
+                for q in range(4)
+            ]
+        )
+    return out
+
+
 def loads(lane, wave, w, row0, k, nt=True, ldk=None, k0=0):
     """This wave's operands of weight rows ``row0`` .. + 16 (row-major, ``ldk``
     bf16 a row at ``w``, K columns ``k0`` .. ``k0 + k``): a list a chunk

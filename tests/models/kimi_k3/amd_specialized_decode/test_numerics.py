@@ -24,13 +24,13 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from einops import rearrange
+from vllm.platforms import current_platform
 
 from tests.utils import (
     init_test_distributed_environment,
     multi_gpu_test,
     multi_process_parallel,
 )
-from vllm.platforms import current_platform
 
 bf = torch.bfloat16
 COS_MIN = 0.9999
@@ -116,6 +116,8 @@ def _kda_reference(w, nb: int, S: int, L: int, write_idx: int):
     from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
         causal_conv1d_update,
     )
+    from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
+
     from vllm.models.kimi_k3.amd.ops.attn_res import attn_res
     from vllm.models.kimi_k3.amd.ops.third_party.kda import fused_recurrent_kda
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import (
@@ -124,7 +126,6 @@ def _kda_reference(w, nb: int, S: int, L: int, write_idx: int):
         PROJ,
         QKV,
     )
-    from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 
     prefix, blocks = w["prefix"].clone(), w["blocks"].clone()
     x = attn_res(
@@ -532,6 +533,8 @@ def _mla_inputs(S: int, nb: int, rank: int = 0, ranks: int = 1):
 
 
 def _mla_reference(w, nb: int):
+    from vllm.platforms import current_platform
+
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.models.kimi_k3.amd.ops.attn_res import attn_res
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.mla import (
@@ -541,7 +544,6 @@ def _mla_reference(w, nb: int):
         QL,
         ROPE,
     )
-    from vllm.platforms import current_platform
 
     fp8 = current_platform.fp8_dtype()
     prefix, blocks = w["prefix"].clone(), w["blocks"].clone()
@@ -1239,10 +1241,15 @@ def _k2_opt_worker(
             want = [run(w, S, reset, layer, 0) for w in ws]
             assert not torch.equal(want[0][0], want[1][0]), (S, reset, layer)
             # back to back on the same regions: the second polls re-armed ones
-            for i, w in enumerate(ws):
-                out, prefix = run(w, S, reset, layer, k2.K2_OPT)
-                assert torch.equal(out, want[i][0]), (S, reset, layer, i)
-                assert torch.equal(prefix, want[i][1]), (S, reset, layer, i)
+            opts = [k2.K2_OPT]
+            if S == 8:
+                opts.append(k2.K2_OPT | k2.K2_OPT_MORE | k2.K2_OPT_EXPERIMENTAL)
+            for opt in opts:
+                for i, w in enumerate(ws):
+                    out, prefix = run(w, S, reset, layer, opt)
+                    case = S, reset, layer, opt, i
+                    assert torch.equal(out, want[i][0]), case
+                    assert torch.equal(prefix, want[i][1]), case
     assert not runner.health.any() and not runner.flags.any()
 
 
@@ -1253,6 +1260,84 @@ def test_k2_tp8_opt_bits_are_bit_exact(monkeypatch: pytest.MonkeyPatch) -> None:
     plain K2's (``opt=0``) bits at every width, block-write layer or not, on
     both layer parities, and again after their regions were re-armed."""
     multi_process_parallel(monkeypatch, 8, 1, _k2_opt_worker)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _kda_run_opt_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size: int,
+    pp_size: int,
+    rank: int,
+    distributed_init_port: str,
+) -> None:
+    device = _init_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
+
+    from vllm.distributed import get_tp_group
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer, run
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.runner import MonoRunner
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.runs import compile_run
+
+    runner = MonoRunner(device, dcp=1, m1=False)
+    mw = _moe_args(_moe_weights(rank, device))
+    m = _k2_inputs(rank, device)
+    table = torch.zeros(run.MAX_LAYERS, run.ROW_WORDS, dtype=torch.int64, device=device)
+
+    def launch(opt, kfast):
+        # Regenerate the same seeded, strided states for each in-place update.
+        w = _kda_inputs(nb=4, nacc=4, dim_first=False, S=8, L=8)
+        out = torch.empty_like(w["prefix"])
+        row = run.row_words(
+            **w,
+            **mw,
+            core=None,
+            w_o=m["w_o"],
+            m_ares_nw=m["ares_nw"],
+            m_ares_qk=m["ares_qk"],
+            m_in_nw=m["in_nw"],
+            out=out,
+            slot=1,
+        )
+        run.fill_table(table, [row])
+        key = run.RunBuild(
+            tokens=8,
+            qlen=8,
+            nblocks=4,
+            state_len=10,
+            stream_states=True,
+            opt=opt,
+            kfast=kfast,
+        )
+        k1s = torch.zeros(run.k1s_bytes(key), dtype=torch.uint8, device=device)
+        compile_run(run, key)
+        dist.barrier(group=get_tp_group().cpu_group)
+        runner.step_begin()
+        run.run_launch(
+            key,
+            table=table,
+            nlayers=1,
+            k1s=k1s,
+            **runner.launch_args(),
+            **runner.peer_args(),
+        )
+        torch.accelerator.synchronize()
+        assert not runner.health.any() and not runner.flags.any()
+        return out, w["prefix"], w["conv_state"], w["rstate"]
+
+    base = layer.K2_OPT | layer.K2_OPT_MORE
+    want = launch(base, kfast=0)
+    got = launch(base | layer.K2_OPT_EXPERIMENTAL, kfast=3)
+    for name, a, b in zip(("out", "prefix", "conv", "recurrent"), got, want):
+        assert torch.equal(a, b), name
+
+
+@needs_gfx950
+@multi_gpu_test(num_gpus=8)
+def test_kda_run_tp8_fast_options_are_bit_exact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The eight-row KDA and K2 options preserve both output and state updates."""
+    multi_process_parallel(monkeypatch, 8, 1, _kda_run_opt_worker)
 
 
 def _gather(t: torch.Tensor) -> torch.Tensor:
@@ -1554,12 +1639,13 @@ def test_m1a_pad_through_aiter_cprr(monkeypatch: pytest.MonkeyPatch, qlen: int) 
 
     import vllm.distributed.parallel_state as ps
     import vllm.model_executor.layers.attention.mla_attention as mla_attention
-    from tests.v1.attention import test_rocm_aiter_mla_dcp_cprr_numerics as cp
     from vllm.config import set_current_vllm_config
-    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.mla import NH
-    from vllm.models.kimi_k3.amd.specialized_decode.runtime import mla
     from vllm.v1.attention.backends.mla import rocm_aiter_mla as am
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    from tests.v1.attention import test_rocm_aiter_mla_dcp_cprr_numerics as cp
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.mla import NH
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import mla
 
     dcp, rank, nr, ctx = 8, 3, 3, 700
     n = dcp * NH
@@ -1778,8 +1864,9 @@ def test_dsa_warmup_compiles_without_launching() -> None:
 def _kv_rows(kv, bs: int):
     """`dsa_attn.kv_rows` and the flat rows a block (`flat_kv_row_view`'s
     pitch)."""
-    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_attn
     from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_attn
 
     return dsa_attn.kv_rows(kv, bs), flat_kv_row_view(kv.view(torch.uint8), bs)[1]
 
@@ -1792,6 +1879,7 @@ def _launch_together(key) -> None:
     first launch compiling in place would leave the peers spinning on this
     rank's mailbox words past their deadline."""
     from vllm.distributed import get_tp_group
+
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import (
         compile_build,
     )
@@ -2710,6 +2798,7 @@ def _dsa_front_qg_worker(
     device = _init_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
 
     from vllm.distributed import get_tp_group
+
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.dsa import (
         front_dcp_scores,
     )

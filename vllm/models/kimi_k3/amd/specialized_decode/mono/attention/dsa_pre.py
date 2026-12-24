@@ -206,6 +206,7 @@ class DsaPreBuild:
     idx: bool = False
     iw_scale: float = 1.0
     opt: int = DSA_PRE_OPT
+    tiled: bool = False
 
 
 ABI = KernelAbi(
@@ -405,6 +406,8 @@ def proj_loads(c, task):
         + fx.Int64(is_g) * (a["w_g"] - a["w_iv"])
     )
     row0 = (task - is_k * IK0 - is_v * (IV0 - IK0) - is_g * (G0 - IV0)) * ROWS
+    if c.get("tiled", False):
+        return gemv.tiled_loads(c["lane"], c["wave"], w, row0, HIDDEN)
     return gemv.loads(c["lane"], c["wave"], w, row0, HIDDEN)
 
 
@@ -643,10 +646,18 @@ def wait_qc(c):
 
 
 def qb_loads(c, task):
+    if c.get("tiled", False):
+        return gemv.tiled_loads(
+            c["lane"], c["wave"], c["args"]["w_qb"], task * ROWS, QL
+        )
     return gemv.loads(c["lane"], c["wave"], c["args"]["w_qb"], task * ROWS, QL)
 
 
 def iq_loads(c, task):
+    if c.get("tiled", False):
+        return gemv.tiled_loads(
+            c["lane"], c["wave"], c["args"]["w_iq"], task * ROWS, QL
+        )
     return gemv.loads(c["lane"], c["wave"], c["args"]["w_iq"], task * ROWS, QL)
 
 
@@ -883,9 +894,7 @@ def build(key: DsaPreBuild):
 
     @fx.struct
     class UkLds:
-        q: fx.Array[
-            fx.Float32, (uk_tpad(s) if key.opt & OPT_UKV else s) * NOPE, 16
-        ]
+        q: fx.Array[fx.Float32, (uk_tpad(s) if key.opt & OPT_UKV else s) * NOPE, 16]
         p: fx.Array[fx.Float32, WAVES * s * 128, 16]
 
     @fx.union
@@ -902,6 +911,7 @@ def build(key: DsaPreBuild):
     keyed = key_tuple(key, _SOURCES)
     name = (
         f"k3_mono_dsa_pre_s{s}_nb{key.nblocks}_d{int(key.delta)}"
+        f"{'_tile' if key.tiled else ''}"
         f"_t{int(key.timeline)}{'_dump' if key.dump else ''}"
         f"{'_idx' if key.idx else ''}{f'_o{key.opt}' if key.opt else ''}"
     )
@@ -978,6 +988,7 @@ def build(key: DsaPreBuild):
             "dump": key.dump,
             "idx": key.idx,
             "iw_scale": key.iw_scale,
+            "tiled": key.tiled,
             "opt": key.opt,
             "vals_all": vals_all(s, ns),
             "put": mb.put,

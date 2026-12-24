@@ -7,7 +7,6 @@ import itertools
 
 import pytest
 import torch
-
 from vllm.platforms import current_platform
 
 if not current_platform.is_rocm() or not torch.cuda.is_available():
@@ -206,3 +205,25 @@ def test_score_paged_route(monkeypatch):
     monkeypatch.setenv("VLLM_K3_INDEXER_LOGITS", "1")
     assert supported(HEADS, 1, 8, 8)
     _assert_same(c, ref, score())
+
+
+@pytest.mark.parametrize("ctx", [2051, 300663, 471509])
+def test_tp8_query_shards_preserve_causal_logits(ctx):
+    """A rank's single row must respect its own end, even across a page."""
+    from vllm.models.kimi_k3.amd.dsa import _score_shard
+
+    c = _case(23, (ctx,), (8,), STRIDES[1], quantized_keys=True)
+    rows = [
+        _score_shard(
+            c["q_payload"],
+            c["q_scales"],
+            c["cache"],
+            c["weights"],
+            c["bt"],
+            c["starts"],
+            c["ends"],
+            rank,
+        )
+        for rank in range(8)
+    ]
+    _assert_same(c, _ours(c), torch.cat(rows))

@@ -82,7 +82,10 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import (
     publish,
     sreg,
 )
-from vllm.models.kimi_k3.amd.specialized_decode.mono.stages.gemv import token_tiles
+from vllm.models.kimi_k3.amd.specialized_decode.mono.stages.gemv import (
+    tiled_loads,
+    token_tiles,
+)
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 HIDDEN = 7168
@@ -174,6 +177,7 @@ class KdaPreBuild:
     # each of its first chunks' MFMAs), 2: all before group 0's pass (once the
     # x rows are in LDS); 0: after its whole pass
     g1_early: int = 0
+    tiled: bool = False
 
 
 ABI = KernelAbi(
@@ -485,7 +489,9 @@ def stage_mix(c, task):
         w = tid + THREADS * i
         if w < nw:
             if const_expr(wst != ns + 1):
-                v = c["poll"]([(c["wgt"], (w // (ns + 1)) * wst + w % (ns + 1), 1)])[0][0]
+                v = c["poll"]([(c["wgt"], (w // (ns + 1)) * wst + w % (ns + 1), 1)])[0][
+                    0
+                ]
             else:
                 v = c["poll"]([(c["wgt"], w, 1)])[0][0]
             fx.ptr_store(f32_of(v), red + w)
@@ -1212,8 +1218,10 @@ def gemv_loads(c, rg, chunks):
     chunk (4 dwordx4). ``rg`` past the last group loads the last group.
     ``c["lines"]``: the same bytes as whole lines (``line_ops`` trades them)."""
     lane, wave = c["lane"], c["wave"]
-    r_w = rsrc(c["args"]["w_in"])
     rg = fx.min(rg, GEMV_TASKS - 1)
+    if c.get("tiled", False):
+        return tiled_loads(lane, wave, c["args"]["w_in"], rg * ROWS, HIDDEN, chunks)
+    r_w = rsrc(c["args"]["w_in"])
     lines = c.get("lines", False)
     if lines:
         # load (h, a): rows 8 a + lane % 8, K 64 h + 32 (lane % 16 / 8) + 8 g
@@ -1400,7 +1408,7 @@ def kda_stage(c, req, h, ch):
             uniform(ld_i32(a["st_idx"], req * a["st_stride"] + j)) for j in range(L)
         ]
     # conv: thread < 48 owns channel (part, d)
-    ct = fx.min(tid, 3 * VCH - 1)
+    ct = fx.min(lane if c.get("kfast", 0) & 2 else tid, 3 * VCH - 1)
     part = ct // VCH
     chan = part * PROJ + h * HD + ch * VCH + ct % VCH
     cs = a["conv_st"] + fx.Int64(fx.max(k["slot_c"], 0)) * fx.Int64(a["cs_seq"]) * 2
@@ -1486,33 +1494,97 @@ def kda_conv(c, k, req, h, ch):
 
 
 @traced
+def kda_conv_rows(c, k, req, h, ch):
+    """One wave per verify position, 48 lanes for Q/K/V, using FA as a
+    temporary 11x64 scratchpad before kda_gates. The reads of the previous
+    convolution state must precede any overwrites of this channel."""
+    lane, j = c["lane"], c["wave"]
+    a = c["args"]
+    if lane < 3 * VCH:
+        at = (req * 8 + j) * NPROJ + k["chan"]
+        x = f32_of(c["poll"]([(c["proj"], at, 1)])[0][0])
+        fx.ptr_store(x, c["fa"] + ((j + 3) * 64 + lane))
+        if j == 0:
+            for i in range_constexpr(3):
+                fx.ptr_store(k["win"][i], c["fa"] + (64 * i + lane))
+    gpu.barrier()
+    if lane < 3 * VCH:
+        seq = [fx.ptr_load(c["fa"] + ((j + i) * 64 + lane)) for i in range(4)]
+        if k["slot_c"] > 0:
+            rs = rsrc(k["cs"])
+            if j == 0:
+                for i in range_constexpr(2):
+                    bo.buffer_store(
+                        seq[i + 1].to(fx.BFloat16), rs, k["co"] + i * a["cs_tok"]
+                    )
+            bo.buffer_store(seq[3].to(fx.BFloat16), rs, k["co"] + (j + 2) * a["cs_tok"])
+        acc = fx.Float32(0.0)
+        for i in range_constexpr(4):
+            acc = acc + k["cw"][i] * seq[i]
+        o = bf16r(acc * sigmoid(acc))
+        if k["part"] < 2:
+            c["put"](
+                c["qk"],
+                ((req * NH + h) * 8 + j) * 2 * HD
+                + k["part"] * HD
+                + ch * VCH
+                + lane % VCH,
+                o,
+            )
+        if k["part"] == 2:
+            fx.ptr_store(o, c["vloc"] + (j * VCH + lane % VCH))
+    gpu.barrier()
+
+
+@traced
 def kda_gates(c, k, req, h):
     """f_a, beta and the head's q / k (one poll batch a thread); g1 = f_b f_a by
     MFMA (a wave 16 rows) -> lower-bound gate -> decay in LDS; q / k l2-normed
     (q scaled)."""
     L, tid, lane, wave = c["L"], c["tid"], c["lane"], c["wave"]
-    n_fa = L * HD
-    n = n_fa + L * 2 * HD
-    per = (n + THREADS - 1) // THREADS
-    specs = []
-    for i in range_constexpr(per):
-        e = fx.min(tid + THREADS * i, n - 1)
-        fa_at = (req * L + e // HD) * NPROJ + FA_0 + e % HD
-        qk_at = (req * NH + h) * L * 2 * HD + (e - n_fa)
-        specs.append((e, fa_at, qk_at))
-    # two regions, two batches: the f_a pairs, then the q / k pairs
-    got_fa = c["poll"](
-        [(c["proj"], fx.min(fa, (req * L + L) * NPROJ - 1), 1) for _, fa, _ in specs]
-    )
-    got_qk = c["poll"](
-        [(c["qk"], fx.max(qk, (req * NH + h) * L * 2 * HD), 1) for _, _, qk in specs]
-    )
-    for i in range_constexpr(per):
-        e = specs[i][0]
-        if tid + THREADS * i < n_fa:
-            fx.ptr_store(f32_of(got_fa[i][0]), c["fa"] + e)
-        if (tid + THREADS * i >= n_fa) & (tid + THREADS * i < n):
-            fx.ptr_store(f32_of(got_qk[i][0]), c["qkl"] + (e - n_fa))
+
+    if const_expr(c.get("kfast", 0) & 1):
+        # For eight tokens all input lengths are exact multiples of the CTA
+        # width. Only fetch words this thread actually uses, in one poll.
+        fa_base = (req * L + tid // HD) * NPROJ + FA_0 + tid % HD
+        qk_base = (req * NH + h) * L * 2 * HD + tid
+        got = c["poll"](
+            [(c["proj"], fa_base + i * 4 * NPROJ, 1) for i in range(2)]
+            + [(c["qk"], qk_base + i * THREADS, 1) for i in range(4)]
+        )
+        for i in range_constexpr(2):
+            fx.ptr_store(f32_of(got[i][0]), c["fa"] + (tid + i * THREADS))
+        for i in range_constexpr(4):
+            fx.ptr_store(f32_of(got[2 + i][0]), c["qkl"] + (tid + i * THREADS))
+    else:
+        n_fa = L * HD
+        n = n_fa + L * 2 * HD
+        per = (n + THREADS - 1) // THREADS
+        specs = []
+        for i in range_constexpr(per):
+            e = fx.min(tid + THREADS * i, n - 1)
+            fa_at = (req * L + e // HD) * NPROJ + FA_0 + e % HD
+            qk_at = (req * NH + h) * L * 2 * HD + (e - n_fa)
+            specs.append((e, fa_at, qk_at))
+        # two regions, two batches: the f_a pairs, then the q / k pairs
+        got_fa = c["poll"](
+            [
+                (c["proj"], fx.min(fa, (req * L + L) * NPROJ - 1), 1)
+                for _, fa, _ in specs
+            ]
+        )
+        got_qk = c["poll"](
+            [
+                (c["qk"], fx.max(qk, (req * NH + h) * L * 2 * HD), 1)
+                for _, _, qk in specs
+            ]
+        )
+        for i in range_constexpr(per):
+            e = specs[i][0]
+            if tid + THREADS * i < n_fa:
+                fx.ptr_store(f32_of(got_fa[i][0]), c["fa"] + e)
+            if (tid + THREADS * i >= n_fa) & (tid + THREADS * i < n):
+                fx.ptr_store(f32_of(got_qk[i][0]), c["qkl"] + (e - n_fa))
     if tid < L:
         b = c["poll"]([(c["proj"], (req * L + tid) * NPROJ + BETA_0 + h, 1)])[0][0]
         fx.ptr_store(sigmoid(f32_of(b)), c["beta"] + tid)
@@ -1705,7 +1777,7 @@ def build(key: KdaPreBuild):
     lay = scratch_layout(key)
     xrow = HIDDEN + LDS_PAD
     assert 1 <= s <= MAX_S and L <= 16 and key.nblocks >= 1
-    assert 0 <= key.inproj and key.inproj + key.x_ahead <= PER_WAVE
+    assert key.inproj >= 0 and key.inproj + key.x_ahead <= PER_WAVE
     # the mix re-reads blocks 0 .. nblocks - 1: none may be this launch's write
     assert vals_all(s, ns) or key.write_idx < 0 or key.write_idx >= key.nblocks
     ar_tok = key.ar_tok if tok_on(s, key.ar_tok) and s <= K1_TOK_ROWS else 0
@@ -1754,7 +1826,7 @@ def build(key: KdaPreBuild):
         f"_t{int(key.timeline)}"
         + ("_ns" if key.stream_states else "")
         + f"_ip{key.inproj}"
-        + ("_ln" if key.lines else "")
+        + ("_tile" if key.tiled else "_ln" if key.lines else "")
         + ("_xp" if key.xrdy_at else "")
         + ("_ring" if key.ring else "")
         + (f"_at{ar_tok}" if ar_tok else "")
@@ -1833,7 +1905,8 @@ def build(key: KdaPreBuild):
             "st_cm": (CM_NT | CM_DEV) if key.stream_states else 0,
             "ring": key.ring,
             "vals_all": vals_all(s, ns),
-            "lines": key.lines,
+            "lines": key.lines and not key.tiled,
+            "tiled": key.tiled,
             "ar_tok": ar_tok,
             "ar_pre": key.ar_pre,
             "xpad": 8 if key.xrdy_at else 1,

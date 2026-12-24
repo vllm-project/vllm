@@ -159,13 +159,44 @@ default, and a switch that is set is its value everywhere; the value in the
 last column turns that piece off.
 
 | switch | unset, conc 1 | unset, elsewhere | off |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `VLLM_KIMI_SD_K2_OPT_BITS` | 403274752: the six `layer.K2_OPT_NEW` bits, no-drain (524288), `layer.OPT_LEAN` (134217728), `layer.OPT_WAITS` (268435456) | -1 (the six bits) | -1 or 97280 (the six bits), 0 (none) |
 | `VLLM_KIMI_SD_K1_AR` | 1 | 0 | 0 |
 | `VLLM_KIMI_SD_DSA_IBATCH` | 3 | 0 | 0 |
 | `VLLM_KIMI_SD_RUN` | 3 (KDA runs of up to 3 layers a launch, `runtime/runs.py`) | 0 | 0 |
 | `VLLM_K31_DRAFT_MONO` | 1 | 0 | 0 |
 | `VLLM_K31_DRAFT_MONO_EMBED` | 0 (vLLM's embedding lookup) | 1 | 1 |
+
+## Experimental Kimi K3.1 latency tuning
+
+To benchmark a single request with TP8, DCP1, seven DSpark draft tokens
+and eight MI355X GPUs, set the following before starting the server.
+
+```sh
+export VLLM_KIMI_SD_DSA_PROLOGUE=1
+export VLLM_KIMI_SD_RUN_BUILD=kfast=3
+export VLLM_KIMI_SD_K2_OPT_BITS=403667972
+export K31_TILE_BF16=dsa
+export K31_INDEX_TP8=1
+```
+
+The run build uses one gate input poll and assigns each convolution
+position to a wave. The K2 mask adds a three-slot pipeline for the down
+projection, wave shuffles for gate/up packing and bounded top-16 routing
+to the concurrency-one defaults. The down pipeline adapts
+[sgl-amd-mono PR 283](https://github.com/sgl-project/sgl-amd-mono/pull/283).
+
+The DSA switch packs six BF16 projections in the lane order used by the
+matrix instructions at model load time. It retains about 1.66 GiB per GPU
+and preserves the original weights for prefill. The indexer switch
+assigns one causal query to each TP rank, then gathers selected indices.
+The collective costs more than it saves on short prompts. Disable this
+switch to benchmark short contexts. Top-k order may differ even when
+the set of selected indices is identical.
+
+Unset the four tuning options after the prologue setting to
+restore the previous behavior. These are kernel tuning settings only.
+The draft model and rejection sampler are configured separately.
 
 ## Drafters
 

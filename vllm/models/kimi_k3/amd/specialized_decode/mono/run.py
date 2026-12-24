@@ -353,6 +353,7 @@ class RunBuild:
     # -1: by width, with ``xbn`` (``__post_init__``)
     inproj: int = -1
     lines: bool = True
+    tiled: bool = False
     kda0: int = 0
     # K2's
     m_eps: float = 1e-5
@@ -365,6 +366,7 @@ class RunBuild:
     # the K2 tail still reads), 2 once every attn CTA holds its delta (the
     # HRDY flags)
     late: int = 0
+    kfast: int = 0  # 1=compact gates, 2=wave-parallel convolution
     # K2's tail on chip (1): every shared-down task (448, 11 MB) runs on the
     # stream CTAs (56 ..) behind their early work, in the window the route is
     # made in (h at once: no ``OPT_H_LATE``), not behind the routed experts.
@@ -528,6 +530,7 @@ def k1_key(key: RunBuild) -> kda.KdaPreBuild:
         stream_states=key.stream_states,
         inproj=key.inproj,
         lines=key.lines,
+        tiled=key.tiled,
         kda0=key.kda0,
     )
 
@@ -694,7 +697,10 @@ def kda_tasks_run(c, c2, on, tls):
         ch = task % NVCH
         k = kda.kda_stage(c, req, h, ch)
         stamp(on, tls, tid, 7)
-        kda.kda_conv(c, k, req, h, ch)
+        if const_expr(c["kfast"] & 2):
+            kda.kda_conv_rows(c, k, req, h, ch)
+        else:
+            kda.kda_conv(c, k, req, h, ch)
         stamp(on, tls, tid, 8)
         kda.kda_gates(c, k, req, h)
         stamp(on, tls, tid, 9)
@@ -1090,11 +1096,17 @@ def k2_body(c, key):
                     k2b.stage_h(c, hb + NA * rr)
             stamp(on, tls, tid, 13)
     if bid < k2b.DOWN_TASKS:
-        dops = k2b.down_loads(c, bid, nt, fx.min(c["wave"], nt - 1))
+        if const_expr(key.opt & k2.OPT_DOWN_STREAM and s <= 8):
+            dops = k2b.down_win_loads(c, bid, nt)
+        else:
+            dops = k2b.down_loads(c, bid, nt, fx.min(c["wave"], nt - 1))
         if const_expr(k2b.inter_lds(s)):
             k2b.load_inter(c)
         stamp(on, tls, tid, 15)
-        k2b.stage_down(c, bid, nt, dops)
+        if const_expr(key.opt & k2.OPT_DOWN_STREAM and s <= 8):
+            k2b.stage_down_win(c, bid, nt, dops)
+        else:
+            k2b.stage_down(c, bid, nt, dops)
         stamp(on, tls, tid, 16)
     if const_expr(key.tail):
         pass
@@ -1252,13 +1264,14 @@ def build(key: RunBuild):
         f"k3_mono_kda_run_s{s}_l{L}_nb{key.nblocks}_o{key.opt}_late{key.late}"
         f"_ip{key.inproj}_k{key.kda0}_cf{key.cflag}_tail{key.tail}_tab{key.tab}_nap{key.nap}"
         f"_xb{key.xb}n{key.xbn}_pre{key.pre}_oh{key.ohold}_xn{key.xnap}_om{key.omap}_wv{key.wv}_kd{key.kdr}_ug{key.ugp}_fw{key.fw}_nw{key.nwp}_sd{key.std}_gx{key.gx}"
+        + (f"_kf{key.kfast}" if key.kfast else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (f"_ln{lean_of(key)}" if lean_of(key) else "")
         + (f"_db{dbt_of(key)}" if dbt_of(key) else "")
         + (f"_xp{key.xpad}" if key.xpad else "")
         + (f"_wt{waits_of(key)}" if waits_of(key) else "")
         + ("_ns" if key.stream_states else "")
-        + ("_ln" if key.lines else "")
+        + ("_tile" if key.tiled else "_ln" if key.lines else "")
         + ("_t" if key.timeline else "")
         + ("_dbg" if key.dbg else "")
         + ("_bw" if key.bw else "")
@@ -1277,7 +1290,12 @@ def build(key: RunBuild):
             t = (env["w64"] + lane_iota(zz)) & (THREADS - 1)
             b = (env["bid"] + zz) & (BLOCKS - 1)
             if const_expr(key.wv):
-                return t, b, lane_iota(zz) & 63, (env["w64"] // 64 + zz) & (THREADS // 64 - 1)
+                return (
+                    t,
+                    b,
+                    lane_iota(zz) & 63,
+                    (env["w64"] // 64 + zz) & (THREADS // 64 - 1),
+                )
             return t, b, t % 64, t // 64
 
         def fresh():
@@ -1322,7 +1340,8 @@ def build(key: RunBuild):
             "st_cm": (CM_NT | CM_DEV) if key.stream_states else 0,
             "ring": False,
             "vals_all": kda.vals_all(s, ns),
-            "lines": key.lines,
+            "lines": key.lines and not key.tiled,
+            "tiled": key.tiled,
             "put": mb1.put,
             "poll": mb1.poll,
             "mb": mb1,
@@ -1346,6 +1365,7 @@ def build(key: RunBuild):
             "pre": key.pre,
             "nwp": key.nwp,
             "st_defer": bool(key.std),
+            "kfast": key.kfast if L == 8 and key.state_len == 10 else 0,
         }
         for region in kda.REGIONS + ("hrdy",):
             c1[region] = sreg(k1s, lay1[region][0], region)
@@ -1450,6 +1470,8 @@ def build(key: RunBuild):
                 "loads_first": bool(key.xb and key.gx),
                 "ug_ptr": key.ugp,
             }
+            c["ug_wave"] = bool(key.opt & k2.OPT_UG_WAVE) and s <= 8
+            c["route_bound"] = bool(key.opt & k2.OPT_ROUTE_BOUND) and s <= 8
             c["tag_x"] = bool(key.opt & k2.OPT_TAG_X)
             c["batch"] = bool(key.opt & k2.OPT_BATCH)
             c["pad_lq"] = pad_lq
@@ -1457,7 +1479,9 @@ def build(key: RunBuild):
             c["inter_light"] = 1 if lean_of(key) & 16 else 0
             c["lean"] = lean_of(key) & 7
             c["waits"] = bool(waits_of(key) & 1)
-            c["down_batch"] = dbt_of(key) or (2 if key.opt & k2.OPT_DOWN2 else k2b.DOWN_BATCH)
+            c["down_batch"] = dbt_of(key) or (
+                2 if key.opt & k2.OPT_DOWN2 else k2b.DOWN_BATCH
+            )
             c["sgu_regs"] = bool(key.opt & k2.OPT_SGU_REGS)
             c["sd_nodrain"] = bool(key.opt & OPT_SD_NODRAIN)
             c["fin_one"] = bool(key.opt & k2.OPT_FIN_ONE) and s <= k2.SENT_ROWS
@@ -1522,7 +1546,10 @@ def build(key: RunBuild):
         slot = ent32(env, r0 + _AT["slot"] // 8)
         own = peer64(env, env["rank"], env["z_end"])
         mb = Mailbox(
-            env["tagbase"] + (128 + slot), env["health"], env["alarm"], region_ids(REGIONS)
+            env["tagbase"] + (128 + slot),
+            env["health"],
+            env["alarm"],
+            region_ids(REGIONS),
         )
         lpar = fx.Int64((128 + slot) % 2) * k2.sent_half_bytes()
         off = k2.sent_offset() + k2.sent_layout()["finals"][0]
@@ -1578,12 +1605,18 @@ def build(key: RunBuild):
             if tid < ENTRIES:
                 wt = fx.Vector(
                     bo.buffer_load(
-                        rsrc(table), fx.min(tid, PEER0 - 1) * 2, vec_width=2, dtype=T.i32
+                        rsrc(table),
+                        fx.min(tid, PEER0 - 1) * 2,
+                        vec_width=2,
+                        dtype=T.i32,
                     )
                 )
                 wp = fx.Vector(
                     bo.buffer_load(
-                        rsrc(peers), fx.max(tid - PEER0, 0) * 2, vec_width=2, dtype=T.i32
+                        rsrc(peers),
+                        fx.max(tid - PEER0, 0) * 2,
+                        vec_width=2,
+                        dtype=T.i32,
                     )
                 )
                 isp = tid >= PEER0

@@ -201,11 +201,14 @@ K2_OPT = (
     | OPT_FIN_ONE
 )
 # the bits ``VLLM_KIMI_SD_K2_OPT_BITS`` selects among (``runtime.layers.k2_opt``)
-K2_OPT_NEW = (
-    OPT_LDS_PAD | OPT_DOWN2 | OPT_H20 | OPT_H_LATE | OPT_SGU_REGS | OPT_FIN_ONE
-)
+K2_OPT_NEW = OPT_LDS_PAD | OPT_DOWN2 | OPT_H20 | OPT_H_LATE | OPT_SGU_REGS | OPT_FIN_ONE
 # bits the switch may add that are not in K2_OPT (off at -1)
+OPT_DOWN_STREAM = 4
+OPT_UG_WAVE = 131072
+OPT_ROUTE_BOUND = 262144
 K2_OPT_MORE = OPT_SD_NODRAIN | OPT_LEAN | OPT_WAITS
+# Separate from the measured conc 1 defaults. Explicitly enable for q <= 8.
+K2_OPT_EXPERIMENTAL = OPT_DOWN_STREAM | OPT_UG_WAVE | OPT_ROUTE_BOUND
 SENT_ROWS = 16  # the served widths (runtime.MAX_ROWS)
 
 _STREAM = fx.Stream(None)
@@ -921,6 +924,8 @@ def build(key: K2Build):
             },
         }
         # the OPT_* bits' switches and regions
+        c["ug_wave"] = bool(key.opt & OPT_UG_WAVE) and s <= 8
+        c["route_bound"] = bool(key.opt & OPT_ROUTE_BOUND) and s <= 8
         c["tag_x"] = bool(key.opt & OPT_TAG_X)
         c["batch"] = bool(key.opt & OPT_BATCH)
         c["inter_light"] = LEAN_ON[0] if lean else 0
@@ -1230,11 +1235,17 @@ def build(key: K2Build):
                             k2b.stage_h(c, hb + NA * rr)
                     stamp(on, tls, tid, 13)
             if bid < k2b.DOWN_TASKS:
-                dops = k2b.down_loads(c, bid, nt, fx.min(c["wave"], nt - 1))
+                if const_expr(key.opt & OPT_DOWN_STREAM and s <= 8):
+                    dops = k2b.down_win_loads(c, bid, nt)
+                else:
+                    dops = k2b.down_loads(c, bid, nt, fx.min(c["wave"], nt - 1))
                 if const_expr(k2b.inter_lds(s)):
                     k2b.load_inter(c)
                 stamp(on, tls, tid, 15)
-                k2b.stage_down(c, bid, nt, dops)
+                if const_expr(key.opt & OPT_DOWN_STREAM and s <= 8):
+                    k2b.stage_down_win(c, bid, nt, dops)
+                else:
+                    k2b.stage_down(c, bid, nt, dops)
                 stamp(on, tls, tid, 16)
             if const_expr(key.opt & OPT_SDOWN_FIRST):
                 k2b.run_sdown_first(c, bid, w_sd)
