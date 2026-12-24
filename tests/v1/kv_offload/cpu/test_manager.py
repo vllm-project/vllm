@@ -17,6 +17,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
+    ScheduleEndContext,
     StepEndContext,
     StoreTrigger,
     make_offload_key,
@@ -573,8 +574,8 @@ def test_drain_keeps_prefix_pending_during_store_offer(eviction_policy: str):
 
 
 def test_commit_hits_refuses_a_missing_key_and_reports_host():
-    """The CPU manager reserves nothing: it refuses a set with a missing key
-    and reports every committed key as a host hit."""
+    """The CPU manager refuses a set with a missing key and reports every
+    committed key as a host hit."""
     manager = make_cpu_manager()
     stored, missing = to_keys([1, 2])
     manager.prepare_store(
@@ -604,6 +605,127 @@ def test_commit_hits_is_readable_once_every_store_completes():
     manager.complete_store(keys[1:], positions[1:], _EMPTY_REQ_CTX, trigger=trigger)
     committed = manager.commit_hits(keys, positions, _EMPTY_REQ_CTX)
     assert committed is not None and committed.readable
+
+
+def _store_ready(manager: CPUOffloadingManager, keys: list[OffloadKey]) -> None:
+    positions = positions_for(keys)
+    manager.prepare_store(
+        keys, positions, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    manager.complete_store(
+        keys, positions, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+
+
+def _end_schedule(manager: CPUOffloadingManager, *live_req_ids: str) -> None:
+    manager.on_schedule_end(
+        ScheduleEndContext(
+            new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set(live_req_ids)
+        )
+    )
+
+
+def test_commit_pin_keeps_a_chunk_through_store_pressure():
+    """A store that needs room between the commit and prepare_load evicts
+    around the committed chunk, which is otherwise the LRU victim."""
+    manager = make_cpu_manager(num_chunks=4)
+    committed = to_key(1)
+    _store_ready(manager, to_keys([1, 2]))
+    ctx = make_req_context("reader")
+    committed_hits = manager.commit_hits([committed], [16], ctx)
+    assert committed_hits is not None
+    assert committed_hits.sources == {committed: CacheHitSource.HOST}
+
+    output = manager.prepare_store(
+        to_keys([2, 3, 4, 5]),
+        [32, 48, 64, 80],
+        _EMPTY_REQ_CTX,
+        trigger=StoreTrigger.ON_COMPUTE,
+    )
+
+    assert output is not None
+    assert committed not in output.evicted_keys
+    verify_load_output(manager.prepare_load([committed], [16], ctx), [0])
+
+
+def _load(manager: CPUOffloadingManager, ctx: ReqContext) -> None:
+    manager.prepare_load([to_key(1)], [16], ctx)
+    manager.complete_load([to_key(1)], ctx)
+
+
+def _reset_and_store_again(manager: CPUOffloadingManager, ctx: ReqContext) -> None:
+    manager.reset_cache()
+    _store_ready(manager, [to_key(1)])
+
+
+@pytest.mark.parametrize(
+    "end_plan",
+    [
+        pytest.param(_load, id="load"),
+        pytest.param(lambda manager, ctx: _end_schedule(manager), id="unscheduled"),
+        pytest.param(
+            lambda manager, ctx: manager.on_request_finished(ctx), id="finished"
+        ),
+        pytest.param(
+            lambda manager, ctx: manager.commit_hits([], (), ctx), id="empty_commit"
+        ),
+        pytest.param(
+            lambda manager, ctx: manager.commit_hits(to_keys([1, 9]), [16, 32], ctx),
+            id="refused_commit",
+        ),
+        pytest.param(_reset_and_store_again, id="reset"),
+    ],
+)
+def test_commit_pins_last_until_the_plan_ends(end_plan):
+    """A commit pins its ready chunks and a live plan keeps them past the end
+    of the step; each way the plan ends releases every pin once."""
+    manager = make_cpu_manager()
+    key = to_key(1)
+    _store_ready(manager, [key])
+    ctx = make_req_context("reader")
+    available = manager.get_num_available_chunks()
+
+    assert manager.commit_hits([key], [16], ctx) is not None
+    _end_schedule(manager, ctx.req_id)
+    assert manager.is_evictable(key) is False
+    assert manager.get_num_available_chunks() == available - 1
+
+    end_plan(manager, ctx)
+    assert manager.is_evictable(key) is True
+    assert manager.get_num_available_chunks() == available
+
+    # A pin left behind would be released again here, from a chunk that holds
+    # no reference.
+    _end_schedule(manager)
+    assert manager.is_evictable(key) is True
+
+
+def test_commit_pins_follow_a_repeat_commit():
+    """A repeat commit releases the keys it drops and pins a kept key once; a
+    chunk still being stored is pinned by the first commit after it lands."""
+    manager = make_cpu_manager()
+    kept, dropped, pending = to_keys([1, 2, 3])
+    _store_ready(manager, [kept, dropped])
+    manager.prepare_store(
+        [pending], [48], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    ctx = make_req_context("reader")
+
+    assert manager.commit_hits([kept, dropped], [16, 32], ctx) is not None
+    assert manager.commit_hits([kept, pending], [16, 32], ctx) is not None
+    assert manager.is_evictable(kept) is False
+    assert manager.is_evictable(dropped) is True
+
+    manager.complete_store(
+        [pending], [48], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert manager.is_evictable(pending) is True
+    assert manager.commit_hits([kept, pending], [16, 32], ctx) is not None
+    assert manager.is_evictable(pending) is False
+
+    manager.on_request_finished(ctx)
+    assert manager.is_evictable(kept) is True
+    assert manager.is_evictable(pending) is True
 
 
 def test_filter_reused_manager_reports_stores_skipped_counter():
@@ -1196,7 +1318,7 @@ def test_releasing_last_lease_restores_eviction_order(retention_policy, in_fligh
     set_lease_count(policy, old, 0)
     if in_flight:
         chunk.ref_cnt = 0
-        policy.mark_evictable(old)
+        policy.mark_evictable([old])
 
     evicted = policy.evict(2, set())
     assert evicted is not None
@@ -1251,6 +1373,39 @@ def test_arc_prefers_non_retained_t2_chunk_over_retained_t1_chunk():
     evicted = policy.evict(2, set())
     assert evicted is not None
     assert [key for key, _ in evicted] == [frequent, recent]
+
+
+def test_lru_stored_chunks_enter_the_ordered_tail():
+    """Pins the O(1) tail placement. The sorted index evicts in the same order."""
+    manager = make_cpu_manager()
+    keys = to_keys([1, 2, 3, 4])
+    _store_ready(manager, keys)
+
+    policy = manager._policy
+    assert isinstance(policy, LRUCachePolicy)
+    assert list(policy._indexes[False].tail) == list(reversed(keys))
+    assert not policy._indexes[False].sorted_ranks
+
+
+@pytest.mark.parametrize("reused_by", ["prepare_load", "prepare_store"])
+def test_lru_reused_prefix_stays_in_the_ordered_tail(reused_by: str):
+    """Pins the O(1) tail placement. The sorted index evicts in the same order."""
+    manager = make_cpu_manager()
+    keys = to_keys([1, 2, 3, 4])
+    _store_ready(manager, keys)
+    manager.on_request_finished(_EMPTY_REQ_CTX)
+    ctx = make_req_context("reader")
+    positions = positions_for(keys)
+    if reused_by == "prepare_load":
+        manager.prepare_load(keys, positions, ctx)
+        manager.complete_load(keys, ctx)
+    else:
+        manager.prepare_store(keys, positions, ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    policy = manager._policy
+    assert isinstance(policy, LRUCachePolicy)
+    assert list(policy._indexes[False].tail) == list(reversed(keys))
+    assert not policy._indexes[False].sorted_ranks
 
 
 def test_lru_batch_eviction_failure_is_atomic():
@@ -3770,7 +3925,7 @@ def test_lru_insert_orders_positioned_chunks_without_followup_access(ready_on_in
         policy.insert(key, chunk, positions[key], ctx)
         if not ready_on_insert:
             chunk.ref_cnt = 0
-            policy.mark_evictable(key)
+            policy.mark_evictable([key])
 
     evicted = policy.evict(2, set())
     assert evicted is not None
