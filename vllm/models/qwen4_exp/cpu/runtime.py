@@ -31,6 +31,13 @@ def verify_cpu_config(vllm_config: "VllmConfig") -> None:
             "Qwen4Exp CPU support requires the QSA kernels, which this vLLM "
             "build does not include."
         )
+    if (
+        vllm_config.model_config.quantization == "fp8"
+        and not torch.cpu._is_amx_tile_supported()
+    ):
+        raise NotImplementedError(
+            "Qwen4Exp FP8 checkpoints on CPU require AMX; use a BF16 checkpoint."
+        )
     if vllm_config.parallel_config.pipeline_parallel_size > 1:
         raise NotImplementedError(
             "Qwen4Exp CPU support does not support pipeline parallelism."

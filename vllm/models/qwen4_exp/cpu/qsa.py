@@ -70,7 +70,7 @@ def _can_use_cpu_qsa(head_size: int, block_size: int | None = None) -> bool:
     )
 
 
-def _split_amx_kv_cache(kv_cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _split_kv_cache(kv_cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     num_blocks, num_kv_heads, block_size, _ = kv_cache.size()
     return kv_cache.view(num_blocks, num_kv_heads, block_size * 2, -1).chunk(2, dim=2)
 
@@ -237,7 +237,7 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 "QSA K/V rows must cover slot_mapping: "
                 f"got key={key.shape[0]}, value={value.shape[0]}, slots={num_slots}"
             )
-        key_cache, value_cache = _split_amx_kv_cache(kv_cache)
+        key_cache, value_cache = _split_kv_cache(kv_cache)
         slots = (
             slot_mapping
             if slot_mapping.dtype == torch.int64 and slot_mapping.is_contiguous()
@@ -270,7 +270,7 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         assert attn_metadata.query_start_loc is not None
         assert attn_metadata.seq_lens is not None
         assert attn_metadata.scheduler_metadata is not None
-        key_cache, value_cache = _split_amx_kv_cache(kv_cache)
+        key_cache, value_cache = _split_kv_cache(kv_cache)
         cpu_ops.cpu_attention_with_kv_cache(
             query=query[:num_tokens],
             key_cache=key_cache,
@@ -310,7 +310,7 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             output[num_tokens:].zero_()
         if num_tokens == 0:
             return output
-        key_cache, value_cache = _split_amx_kv_cache(kv_cache)
+        key_cache, value_cache = _split_kv_cache(kv_cache)
         sparse_attention = (
             cpu_ops.qsa_sparse_attention_cpu
             if layer.isa == "amx"

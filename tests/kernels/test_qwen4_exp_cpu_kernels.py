@@ -45,6 +45,7 @@ from vllm.models.qwen4_exp.cpu.ple_layer import Qwen4ExpPLELayer
 from vllm.models.qwen4_exp.cpu.qsa import (
     Qwen4ExpQSACPUAttentionImpl,
     Qwen4ExpQSACPUMetadata,
+    _split_kv_cache,
 )
 from vllm.models.qwen4_exp.cpu.qsa_indexer import apply_qsa_rope
 from vllm.platforms import current_platform
@@ -549,7 +550,7 @@ def _expand_sparse_tokens(
     return torch.tensor(toks, dtype=torch.long)
 
 
-def _make_dense_amx_meta(
+def _make_dense_meta(
     num_heads: int,
     num_kv_heads: int,
     head_dim: int,
@@ -868,7 +869,7 @@ def test_qsa_cpu_kv_cache_update_handles_padded_kv_and_negative_slots() -> None:
     # Read back slots 0 and 1 via dense AMX attention to verify VNNI packing.
     query = torch.randn(1, num_heads, head_dim, dtype=torch.bfloat16)
     out = torch.empty_like(query)
-    meta = _make_dense_amx_meta(
+    meta = _make_dense_meta(
         num_heads,
         num_kv_heads,
         head_dim,
@@ -1142,7 +1143,7 @@ def test_qsa_amx_dense_to_sparse_boundary_transition() -> None:
         out = torch.empty_like(q)
 
         if cur_seq_len <= token_topk:
-            meta = _make_dense_amx_meta(
+            meta = _make_dense_meta(
                 num_heads,
                 num_kv_heads,
                 head_dim,
@@ -1535,13 +1536,19 @@ def _vec_reference(
     [(2, 8), (1, 4), (1, 24)],
     ids=["tp1_g8", "tp4_g4", "two_head_passes"],
 )
-@pytest.mark.parametrize("block_size", [32, 1152])
+@pytest.mark.parametrize(
+    "block_size,compress_ratio", [(32, 4), (1152, 4), (1152, 2), (32, 8)]
+)
 @pytest.mark.parametrize("num_threads", [1, 32], ids=["one_split", "many_splits"])
 def test_qsa_sparse_attention_vec_cpu_parity(
-    num_kv_heads: int, group_size: int, block_size: int, num_threads: int
+    num_kv_heads: int,
+    group_size: int,
+    block_size: int,
+    compress_ratio: int,
+    num_threads: int,
 ) -> None:
     torch.manual_seed(5 + num_kv_heads + block_size)
-    head_dim, compress_ratio, block_topk = 256, 4, 512
+    head_dim, block_topk = 256, 2048 // compress_ratio
     num_heads = num_kv_heads * group_size
     seq_lens = [2049, 2052, 2055, 8195, 7]
     impl = Qwen4ExpQSACPUAttentionImpl(num_heads, head_dim, num_kv_heads, "bfloat16")
@@ -1568,9 +1575,7 @@ def test_qsa_sparse_attention_vec_cpu_parity(
     )
     query = torch.randn(len(seq_lens), num_heads, head_dim, dtype=torch.bfloat16)
     output = torch.empty_like(query)
-    key_cache, value_cache = kv_cache.view(
-        kv_cache.shape[0], num_kv_heads, block_size * 2, -1
-    ).chunk(2, dim=2)
+    key_cache, value_cache = _split_kv_cache(kv_cache)
     previous_threads = torch.get_num_threads()
     torch.set_num_threads(num_threads)
     try:
@@ -1626,9 +1631,7 @@ def test_qsa_sparse_attention_vec_cpu_excludes_dropped_group() -> None:
     )
     query = torch.zeros(1, num_heads, head_dim, dtype=torch.bfloat16)
     output = torch.empty_like(query)
-    key_cache, value_cache = kv_cache.view(
-        kv_cache.shape[0], num_kv_heads, block_size * 2, -1
-    ).chunk(2, dim=2)
+    key_cache, value_cache = _split_kv_cache(kv_cache)
     cpu_ops.qsa_sparse_attention_vec_cpu(
         query,
         key_cache,
@@ -1664,9 +1667,7 @@ def test_qsa_sparse_attention_vec_cpu_empty_rows_are_zero(num_threads: int) -> N
     block_indices[2] = block_indices[0]
     query = torch.randn(3, num_heads, head_dim, dtype=torch.bfloat16)
     output = torch.full_like(query, float("nan"))
-    key_cache, value_cache = kv_cache.view(
-        kv_cache.shape[0], num_kv_heads, block_size * 2, -1
-    ).chunk(2, dim=2)
+    key_cache, value_cache = _split_kv_cache(kv_cache)
     previous_threads = torch.get_num_threads()
     torch.set_num_threads(num_threads)
     try:
@@ -1834,7 +1835,7 @@ def test_qsa_vec_dense_and_sparse_agree_at_budget() -> None:
     )
     query = torch.randn(1, num_heads, head_dim, dtype=torch.bfloat16)
     dense = torch.empty_like(query)
-    meta = _make_dense_amx_meta(
+    meta = _make_dense_meta(
         num_heads,
         num_kv_heads,
         head_dim,
@@ -1846,9 +1847,7 @@ def test_qsa_vec_dense_and_sparse_agree_at_budget() -> None:
     )
     impl.forward_dense(_isa_layer("vec"), query, kv_cache, meta, dense)
     sparse = torch.empty_like(query)
-    key_cache, value_cache = kv_cache.view(
-        kv_cache.shape[0], num_kv_heads, block_size * 2, -1
-    ).chunk(2, dim=2)
+    key_cache, value_cache = _split_kv_cache(kv_cache)
     cpu_ops.qsa_sparse_attention_vec_cpu(
         query,
         key_cache,
