@@ -92,6 +92,35 @@ def extend_full_context_hit(
     return hit
 
 
+def find_cached_suffix(
+    group: PrefixLookupGroup,
+    pool: BlockPool,
+    block_hashes: Sequence[BlockHash],
+    start: int,
+    end: int,
+) -> list[list[KVCacheBlock]]:
+    """Find each group's blocks from block `start` to token `end`, after any gap."""
+    _, size, group_ids = group
+    hash_size = pool.hash_block_size
+    matches: list[list[KVCacheBlock]] = []
+    for i in reversed(range(start, cdiv(end, size))):
+        stop = (i + 1) * size
+        key = block_hashes[min(stop, end) // hash_size - 1]
+        blocks = pool.get_cached_block(key, group_ids)
+        # A complete attention block also covers its shorter prefixes.
+        if (
+            not blocks
+            and end < stop <= len(block_hashes) * hash_size
+            and group.manager_cls.requires_full_context
+        ):
+            key = block_hashes[stop // hash_size - 1]
+            blocks = pool.get_cached_block(key, group_ids)
+        if not blocks:
+            break
+        matches.append(blocks)
+    return matches[::-1]
+
+
 def lookup_limited_context(
     group: PrefixLookupGroup,
     pool: BlockPool,

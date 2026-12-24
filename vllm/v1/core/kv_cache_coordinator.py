@@ -18,6 +18,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.prefix_cache_lookup import (
     extend_full_context_hit,
+    find_cached_suffix,
     find_shared_prefix,
     lookup_limited_context,
 )
@@ -586,78 +587,44 @@ class KVCacheCoordinator(ABC):
             self._cache_snapshot(request, pos)
 
     def _cache_snapshot(self, request: Request, pos: int) -> None:
-        """Index the prefix, or refill its missing optional blocks."""
+        """Index the prefix unless it is already saved."""
         cache = self.snapshot_cache
         assert cache is not None
         hit_granularity = self._cache_hit_alignment_tokens
         hashes = request.block_hashes
         key = hashes[pos // self.hash_block_size - 1]
-        node = cache.nodes.get(key)
-        if node is None:
-            parent = cache.find_snapshot(hashes, pos - hit_granularity, hit_granularity)
-            if node := self._build_snapshot(hashes, pos, parent):
-                cache.insert(node, request.num_prompt_tokens)
+        if key in cache.nodes:
             return
-
-        # A replay can refill missing optional blocks.
-        for _, size, gids in cache.optional_context_groups:
-            for gid in gids:
-                pool, blocks = cache.block_pools[gid], node.blocks[gid]
-                first = pos // size - len(blocks)
-                for i, block in enumerate(blocks):
-                    if block.is_null:
-                        key = hashes[(first + i + 1) * size // self.hash_block_size - 1]
-                        if cached := pool.get_cached_block(key, [gid]):
-                            pool.retain_cache_blocks(cached)
-                            blocks[i] = cached[0]
+        parent = cache.find_snapshot(hashes, pos - hit_granularity, hit_granularity)
+        if node := self._build_snapshot(hashes, pos, parent):
+            cache.insert(node, request.num_prompt_tokens)
 
     def _build_snapshot(
-        self,
-        hashes: list[BlockHash],
-        pos: int,
-        parent: SnapshotNode,
-        held_only: bool = False,
+        self, hashes: list[BlockHash], pos: int, parent: SnapshotNode
     ) -> SnapshotNode | None:
         managers = self.single_type_managers
         cache = self.snapshot_cache
         assert cache is not None
-        hash_size = self.hash_block_size
         first_block = [0] * len(managers)
-
         blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in managers]
         for group in (*cache.fixed_context_groups, *cache.optional_context_groups):
-            size = group.block_size
             first, end = group.get_required_context_block_range(pos, pos)
             # Only complete blocks can be inherited from the parent.
-            start = max(first, parent.num_tokens // size)
-            for gid in group.group_ids:
-                first_block[gid] = first
-                manager = managers[gid]
-                pool = manager.block_pool
-                blocks = blocks_by_group[gid]
-                for i in range(start, end):
-                    stop = (i + 1) * size
-                    # Use the shared copy, not the request's own duplicate.
-                    key = hashes[min(stop, pos) // hash_size - 1]
-                    cached = pool.get_cached_block(key, [gid])
-                    # A complete attention block also covers its shorter prefixes.
-                    if (
-                        not cached
-                        and pos < stop <= len(hashes) * hash_size
-                        and manager.requires_full_context
-                    ):
-                        key = hashes[stop // hash_size - 1]
-                        cached = pool.get_cached_block(key, [gid])
-                    # A lookup can only borrow blocks held by existing snapshots.
-                    if not cached or (held_only and not cached[0].cache_ref_cnt):
-                        if group.manager_cls.can_refill_context:
-                            blocks.append(pool.null_block)
-                            continue
-                        return None
-                    blocks.append(cached[0])
+            start = max(first, parent.num_tokens // group.block_size)
+            pool = managers[group.group_ids[0]].block_pool
+            cached = find_cached_suffix(group, pool, hashes, start, pos)
+            if len(cached) < end - start:
+                if not group.manager_cls.can_refill_context:
+                    return None
+                # Start the window after the gap.
+                first = end - len(cached)
+            for i, gid in enumerate(group.group_ids):
+                first_block[gid] = max(first, parent.first_block[gid])
+                blocks_by_group[gid] = [blocks[i] for blocks in cached]
+        # Chunked local attention needs no blocks at a chunk boundary.
         if not any(blocks_by_group):
             return None
-        key = hashes[pos // hash_size - 1]
+        key = hashes[pos // self.hash_block_size - 1]
         return SnapshotNode(key, parent, pos, first_block, blocks_by_group, hashes)
 
     def emit_cached_block_events(
@@ -887,10 +854,7 @@ class KVCacheCoordinator(ABC):
             # A sibling can resume inside a retained window without a new index entry.
             boundary = min(shared, limit)
             if boundary > indexed and self.retention_interval is not None:
-                node = (
-                    self._build_snapshot(block_hashes, boundary, node, held_only=True)
-                    or node
-                )
+                node = self._build_snapshot(block_hashes, boundary, node) or node
 
         hit = cache.get_snapshot_blocks(node, blocks, self.block_pool.null_block)
         for _, size, gids in cache.optional_context_groups:

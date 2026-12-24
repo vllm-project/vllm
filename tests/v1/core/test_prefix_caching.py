@@ -8415,9 +8415,10 @@ def test_dflash_refilled_tail_under_pressure(retention_interval, targets):
     manager.free(short)
     assert manager.get_computed_blocks(short)[1] == 64
 
-    # Reclaiming two older blocks still leaves a complete target and draft.
+    # A snapshot does not retain a draft block refilled after it was saved.
     held = pool.get_new_blocks(_num_uncached_free_blocks(pool) + 2)
-    assert manager.get_computed_blocks(short)[1] == 64
+    expected = 48 if manager.uses_snapshots else 64
+    assert manager.get_computed_blocks(short)[1] == expected
     held.extend(pool.get_new_blocks(pool.get_num_free_blocks()))
     assert manager.get_computed_blocks(short)[1] == 0
     pool.free_blocks(held)

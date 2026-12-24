@@ -126,22 +126,20 @@ class SnapshotCache:
 
     def evict(self, pool: SnapshotBlockPool, num_blocks: int) -> None:
         """Evict snapshots until the requesting pool can satisfy the allocation."""
+        group_ids = [gid for gid, p in enumerate(self.block_pools) if p == pool]
         # A shared prefix gets one trip to the back of LRU per allocation.
         remaining = len(self._evict_first) + len(self.lru)
         while pool.free_block_queue.num_free_blocks < num_blocks:
             queue = self._evict_first or self.lru
             key, _ = queue.popitem(last=False)
-            first_pass = remaining > 0
-            remaining -= 1
             node = self.nodes[key]
-            defer_shared = first_pass and queue is self.lru and len(node.children) > 1
-            if defer_shared or all(
-                b.is_null or b.ref_cnt or (first_pass and b.pool is not pool._weak_self)
-                for b in chain.from_iterable(node.blocks)
-            ):
+            shared = queue is self.lru and len(node.children) > 1
+            blocks = chain.from_iterable(node.blocks[gid] for gid in group_ids)
+            if (shared and remaining > 0) or all(b.ref_cnt for b in blocks):
                 self.lru[key] = None
             else:
                 self._evict(key)
+            remaining -= 1
 
     def touch(self, key: BlockHash) -> None:
         """Refresh only the matched snapshot."""
@@ -227,18 +225,16 @@ class SnapshotCache:
         # so we check inherited blocks when we reach that child.
         for key in sorted(self.nodes, key=lambda k: self.nodes[k].num_tokens):
             node = self.nodes[key]
+            assert node.parent is not None
             for group in self.optional_context_groups:
                 for gid in group.group_ids:
-                    # The next request may refill the missing context.
-                    pool, blocks = self.block_pools[gid], node.blocks[gid]
-                    for i, block in enumerate(blocks):
-                        if block.block_hash is None:
-                            pool.release_cache_blocks((block,))
-                            blocks[i] = pool.null_block
-            if any(
-                b.block_hash is None and not b.is_null
-                for b in chain.from_iterable(node.blocks)
-            ):
+                    # Start the window after the last lost block.
+                    blocks, first = node.blocks[gid], node.first_block[gid]
+                    while any(b.block_hash is None for b in blocks):
+                        self.block_pools[gid].release_cache_blocks((blocks.pop(0),))
+                        first = node.num_tokens // group.block_size - len(blocks)
+                    node.first_block[gid] = max(first, node.parent.first_block[gid])
+            if any(b.block_hash is None for b in chain.from_iterable(node.blocks)):
                 self.lru.pop(key, None)
                 self._evict_first.pop(key, None)
                 self._evict(key)
@@ -285,9 +281,9 @@ class SnapshotCache:
     def _drop_inherited_blocks(self, parent: SnapshotNode, child: SnapshotNode) -> None:
         """The parent now stores the blocks they share, so the child no longer does."""
         for gid in self.block_sizes:
-            num_shared = len(self._inherited_blocks(parent, child, gid))
-            self.block_pools[gid].release_cache_blocks(child.blocks[gid][:num_shared])
-            del child.blocks[gid][:num_shared]
+            inherited = self._inherited_blocks(parent, child, gid)
+            del child.blocks[gid][: len(inherited)]
+            self.block_pools[gid].release_cache_blocks(inherited)
 
     def _take_inherited_blocks(self, parent: SnapshotNode, child: SnapshotNode) -> None:
         """The last child takes over the parent's references. Others need their own."""
