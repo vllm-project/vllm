@@ -148,3 +148,22 @@ def test_parse_chat_messages_include_thinking_chunk(mistral_model_config):
     ]
 
     assert conversation_with_thinking == expected_conversation
+
+
+@pytest.mark.parametrize(
+    "part_type,field,value",
+    [
+        ("text", "text", "hello"),
+        ("input_text", "text", "hello"),
+        ("output_text", "text", "hello"),
+        ("refusal", "refusal", "declined"),
+        ("thinking", "thinking", "reasoning"),
+    ],
+)
+def test_parse_text_part_with_uuid_metadata(part_type, field, value):
+    from vllm.renderers.chat_utils.chat_message import (
+        parse_chat_message_content_mm_part,
+    )
+
+    part = {"type": part_type, field: value, "uuid": "msg-1"}
+    assert parse_chat_message_content_mm_part(part) == (part_type, value)

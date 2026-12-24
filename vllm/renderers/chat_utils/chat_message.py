@@ -238,7 +238,11 @@ def parse_chat_message_content_mm_part(
     part_type = part.get("type", None)
     uuid = part.get("uuid", None)
 
-    if isinstance(part_type, str) and part_type in MM_PARSER_MAP and uuid is None:  # noqa: E501
+    if (
+        isinstance(part_type, str)
+        and part_type in MM_PARSER_MAP
+        and (uuid is None or part_type in TEXT_PART_TYPES)
+    ):
         content = MM_PARSER_MAP[part_type](part)
 
         # Special case for 'image_url.detail'
