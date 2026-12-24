@@ -221,6 +221,7 @@ class VLLMServer:
         block_size: int,
         tensor_parallel_size: int,
         kv_cache_bytes: int,
+        max_model_len: int,
         config_path: Path | None,
         port: int,
         log_path: Path,
@@ -231,6 +232,7 @@ class VLLMServer:
         self.block_size = block_size
         self.tensor_parallel_size = tensor_parallel_size
         self.kv_cache_bytes = kv_cache_bytes
+        self.max_model_len = max_model_len
         self.config_path = config_path
         self.port = port
         self.log_path = log_path
@@ -270,12 +272,15 @@ class VLLMServer:
             str(self.tensor_parallel_size),
             "--kv-cache-memory-bytes",
             str(self.kv_cache_bytes),
+            "--max-model-len",
+            str(self.max_model_len),
             "--block-size",
             str(self.block_size),
         ]
         if self.config_path is not None:
             cmd += ["--kv-transfer-config", self.config_path.read_text()]
         cmd += [
+            "--enforce-eager",
             "--enable-prefix-caching",
             "--no-disable-hybrid-kv-cache-manager",
             "--port",

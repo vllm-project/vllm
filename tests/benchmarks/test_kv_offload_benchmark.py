@@ -44,6 +44,7 @@ def test_default_bench_selects_reload_decode():
     assert specs[0].gpu_bytes_are_per_rank is True
     assert benchmark.RELOAD_DECODE.gpu.bytes is None
     assert benchmark.RELOAD_DECODE.cpu.bytes is None
+    assert specs[0].max_request_tokens() == 2576
 
 
 def test_scenario_selection_and_intensity_overrides():
@@ -226,3 +227,12 @@ def test_compare_prints_reload_and_itl(
     assert "avg_load_time_s" in output
     assert "load_bytes" in output
     assert "-20.00%" in output
+
+
+def test_git_common_dir_resolves_when_dot_git_is_a_file():
+    git_path = benchmark.REPO_ROOT / ".git"
+    common = benchmark.git_common_dir(benchmark.REPO_ROOT)
+    assert common.is_dir()
+    assert (common / "HEAD").is_file() or (common / "objects").is_dir()
+    if git_path.is_file():
+        assert common != git_path

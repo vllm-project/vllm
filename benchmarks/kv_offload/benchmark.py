@@ -155,6 +155,17 @@ class Scenario:
     def needs_calibration(self) -> bool:
         return self.gpu.bytes is None or self.cpu.bytes is None
 
+    def max_request_tokens(self) -> int:
+        """Tokens one request occupies, including generated output.
+
+        Extra tokens cover tokenizer specials such as BOS.
+        """
+        return (
+            self.prefix_tokens
+            + self.turns * (self.isl_tokens + self.output_tokens)
+            + 16
+        )
+
     def max_per_request_bytes(self, per_group_block_bytes: float) -> float:
         """Worst-case KV bytes resident for one request at its last turn.
 
@@ -512,6 +523,7 @@ class BenchmarkRun:
             BLOCK_SIZE,
             self.tensor_parallel_size,
             self.spec.kv_cache_bytes_per_rank(self.tensor_parallel_size),
+            self.spec.max_request_tokens(),
             config_path,
             self.port,
             self.run_dir / "vllm.log",
@@ -539,6 +551,12 @@ class BenchmarkRun:
                     )
                 },
             }
+        if self.spec.name == DEFAULT_SCENARIO and not result.get("load_count"):
+            print(
+                "WARNING: reload-decode recorded no KV loads; "
+                "lower --gpu-gib so prefixes leave the GPU cache, "
+                "and keep --cpu-gib large enough to retain those prefixes"
+            )
         return result
 
     def _cleanup(self) -> None:
@@ -703,10 +721,18 @@ def git_output(repo: Path, *args: str) -> str:
     return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
 
 
+def git_common_dir(repo: Path) -> Path:
+    """Return the shared git dir, including when `repo` is a worktree."""
+    common = Path(git_output(repo, "rev-parse", "--git-common-dir"))
+    if not common.is_absolute():
+        common = repo / common
+    return common.resolve()
+
+
 def prepare_baseline_worktree(repo: Path, ref: str) -> tuple[Path, str]:
     """Create or reuse a detached worktree for the baseline revision."""
     sha = git_output(repo, "rev-parse", ref)
-    worktree = repo / ".git" / "kv-offload-bench-worktrees" / sha[:12]
+    worktree = git_common_dir(repo) / "kv-offload-bench-worktrees" / sha[:12]
     subprocess.check_call(["git", "-C", str(repo), "worktree", "prune"])
     if worktree.exists():
         current = git_output(worktree, "rev-parse", "HEAD")
