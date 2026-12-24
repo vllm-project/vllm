@@ -3,7 +3,7 @@
 
 from collections.abc import Callable, Mapping
 from functools import cache
-from typing import NamedTuple, cast
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -14,6 +14,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
+    KVHeadSlotLayout,
     MambaSpec,
     MLAAttentionSpec,
     group_kernel_blocks,
@@ -367,10 +368,6 @@ def kda_conv_ssm(
     spec: MambaSpec,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return zero-copy conv and SSM views over a packed two-state page."""
-    from math import prod
-
-    from vllm.utils.torch_utils import get_dtype_size
-
     if len(spec.shapes) != 2 or len(spec.dtypes) != 2:
         raise ValueError(
             "MoRIIO KDA transfer requires exactly two states (conv and SSM)"
@@ -382,21 +379,8 @@ def kda_conv_ssm(
             "MoRIIO KDA packed cache must have shape [B, 1, 1, C] with "
             "a contiguous byte dimension"
         )
-    # Mirror MambaBase.bind_kv_cache: blocks may be strided within a shared
-    # multi-layer allocation, while every individual byte page is contiguous.
-    pages = kv_cache.squeeze(dim=(1, 2))
-    states: list[torch.Tensor] = []
-    offset = 0
-    for shp, dt in zip(spec.shapes, spec.dtypes, strict=True):
-        nbytes = prod(shp) * get_dtype_size(dt)
-        if offset + nbytes > pages.shape[1]:
-            raise ValueError(
-                "MoRIIO KDA state layout exceeds the packed cache page size"
-            )
-        state = pages[:, offset : offset + nbytes].view(dt)
-        states.append(state.view(-1, *shp))
-        offset += nbytes
-    return states[0], states[1]
+    conv, ssm = spec.split_states(kv_cache)
+    return conv, ssm
 
 
 def iter_layer_registration_regions(
@@ -412,10 +396,7 @@ def iter_layer_registration_regions(
         conv, ssm = kda_conv_ssm(kv_cache, spec)
         geom = get_mamba_transfer_geometry(conv, ssm)
         return [(conv, geom.conv_region_len), (ssm, geom.ssm_region_len)]
-    geometry = cast(
-        LayerTransferGeometry,
-        get_layer_transfer_geometry(layer_name, kv_cache, layer_to_spec),
-    )
+    geometry = get_layer_transfer_geometry(layer_name, kv_cache, layer_to_spec)
     region_len = geometry.num_blocks * geometry.regions_per_block * geometry.block_len
     if geometry.regions_per_block == 1:
         # Padded/interleaved pages stride past block_len: register the strided
@@ -495,11 +476,8 @@ def compute_block_transfer_offsets(
         [list[int], list[int], list[int]], tuple[list[int], list[int], list[int]]
     ] = merge_contiguous_offsets,
 ) -> tuple[list[int], list[int], list[int]]:
-    geometry = cast(
-        LayerTransferGeometry,
-        get_layer_transfer_geometry(
-            layer_name, kv_cache, layer_to_spec, remote_num_blocks
-        ),
+    geometry = get_layer_transfer_geometry(
+        layer_name, kv_cache, layer_to_spec, remote_num_blocks
     )
     validate_transfer_block_ids(
         local_block_ids, remote_block_ids, geometry.num_blocks, remote_num_blocks
@@ -570,10 +548,7 @@ def get_token_run_table(
         or spec.state_content_bytes is not None
     ):
         return None
-    geometry = cast(
-        LayerTransferGeometry,
-        get_layer_transfer_geometry(layer_name, kv_cache, layer_to_spec),
-    )
+    geometry = get_layer_transfer_geometry(layer_name, kv_cache, layer_to_spec)
     if geometry.block_len != geometry.block_size * geometry.slot_size_bytes:
         return None
     if spec.head_size != latent_size:
@@ -607,11 +582,8 @@ def compute_token_run_offsets(
             f"MoRIIO cannot copy layer {layer_name} in runs of {run_tokens} tokens"
         )
     offsets, sizes = table
-    geometry = cast(
-        LayerTransferGeometry,
-        get_layer_transfer_geometry(
-            layer_name, kv_cache, layer_to_spec, remote_num_blocks
-        ),
+    geometry = get_layer_transfer_geometry(
+        layer_name, kv_cache, layer_to_spec, remote_num_blocks
     )
     local_blocks, local_slots, remote_blocks, remote_slots = runs
     for side, blocks, num_blocks in (
@@ -923,7 +895,7 @@ def get_nvfp4_page_split(spec: KVCacheSpec | None) -> Nvfp4PageSplit | None:
         return None
     split = Nvfp4PageSplit(spec.head_size // 2, spec.head_size // 16)
     if (
-        spec.kv_head_major_slots
+        spec.head_slot_layout != KVHeadSlotLayout.OPAQUE
         or spec.head_size_v != spec.head_size
         or spec.num_heads != 2 * spec.num_kv_heads
         or spec.state_content_bytes != sum(split)
@@ -932,7 +904,7 @@ def get_nvfp4_page_split(spec: KVCacheSpec | None) -> Nvfp4PageSplit | None:
             "MoRIIO cannot slice KV heads of this packed NVFP4 page: "
             f"num_head_slots={spec.num_head_slots}, "
             f"state_content_bytes={spec.state_content_bytes}, "
-            f"kv_head_major_slots={spec.kv_head_major_slots}"
+            f"head_slot_layout={spec.head_slot_layout}"
         )
     return split
 

@@ -12,7 +12,13 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+from vllm.platforms import current_platform
+
+pytestmark = pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="the fused all-reduce and sequence parallelism run on NVLink "
+    "multicast (ROCm all-reduces over the TP group)",
+)
 
 BLOCK, HEADS, OFFSET = 16, 2, 256
 
@@ -70,6 +76,12 @@ def _worker(rank: int, world: int, dim: int, port: int, queue) -> None:
         pos = torch.cat([s + torch.arange(qlen) for s in start]).cuda()
         seq = torch.arange(reqs).repeat_interleave(qlen).cuda()
         table = torch.randperm(reqs * 8).view(reqs, 8).int().cuda() + 1
+        if i % len(cases) == 2:
+            # Exercise null-block (block 0) write skipping on interior slots.
+            for r in range(reqs):
+                interior = int(start[r]) // BLOCK + 1
+                if interior < table.shape[1]:
+                    table[r, interior] = 0
         slots = table[seq, pos // BLOCK].long() * BLOCK + pos % BLOCK
         meta = (pos, table, seq.int(), slots, (seq * qlen).int())
 
@@ -136,6 +148,10 @@ def _worker(rank: int, world: int, dim: int, port: int, queue) -> None:
                 "same on all ranks": all(torch.equal(m, mix) for m in gathered),
                 "conv": torch.equal(conv, ref_conv),
                 "cache": torch.equal(out_cache, ref_cache),
+                "null_block": (
+                    torch.equal(out_cache[0], cache[0])
+                    and torch.equal(ref_cache[0], cache[0])
+                ),
                 # Only the fp32 summation order of the mix statistics differs.
                 "mix": torch.allclose(
                     mix.float(), ref_mix.float(), atol=1e-2, rtol=1e-2
@@ -163,7 +179,7 @@ def test_fused_all_reduce_matches_unfused(world, dim):
 
 
 def _seq_parallel_worker(rank: int, world: int, dim: int, port: int, queue) -> None:
-    import vllm._C_stable_libtorch  # noqa: F401
+    import vllm._C  # noqa: F401
 
     from vllm.models.inkling2.nvidia.ops.conv_mix import conv_mix
     from vllm.models.inkling2.nvidia.ops.moe import combine as moe_combine
@@ -203,6 +219,14 @@ def _seq_parallel_worker(rank: int, world: int, dim: int, port: int, queue) -> N
         seq = torch.arange(reqs).repeat_interleave(lens)
         first = (lens.cumsum(0) - lens).repeat_interleave(lens)
         table = torch.randperm(reqs * blocks).view(reqs, blocks).int() + 1
+        if i == 1:
+            # Map alternating interior blocks (including align-boundary rows)
+            # to null block 0 so SP gather must skip both local and peer writes.
+            for r, (s, q) in enumerate(zip(start.tolist(), qlens)):
+                lo = s // BLOCK + 1
+                hi = min((s + q - 1) // BLOCK, blocks)
+                if lo < hi:
+                    table[r, lo:hi:2] = 0
         slots = table[seq, pos // BLOCK].long() * BLOCK + pos % BLOCK
         pad_zeros = torch.zeros(pad, dtype=torch.long)
         pos, seq, first = (torch.cat([t, pad_zeros]) for t in (pos, seq, first))
@@ -291,7 +315,7 @@ def _seq_parallel_worker(rank: int, world: int, dim: int, port: int, queue) -> N
             | (slots[later.clamp(max=tokens - 1)] < 0)
             | (first[later.clamp(max=tokens - 1)] != first)
         )
-        written = (slots >= 0) & (
+        written = (slots >= BLOCK) & (
             ((t >= begin) & (t < end)) | ends | (pos % align >= align - 3)
         )
         expected = cache.clone()
@@ -302,6 +326,10 @@ def _seq_parallel_worker(rank: int, world: int, dim: int, port: int, queue) -> N
             "mix": torch.equal(mix, ref_mix),
             "conv": torch.equal(conv, ref_conv[rows]),
             "cache": torch.equal(out_cache, expected),
+            "null_block": (
+                torch.equal(out_cache[0], cache[0])
+                and torch.equal(ref_cache[0], cache[0])
+            ),
         }
         failures += [f"case {i}: {k}" for k, ok in checks.items() if not ok]
     queue.put((rank, failures))

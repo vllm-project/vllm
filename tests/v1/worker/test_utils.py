@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import dataclasses
 import mmap
 from collections import deque
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 
@@ -30,13 +32,14 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
 )
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.platforms import current_platform
+from vllm.utils import host_memory
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.hisparse.backend import CUDAHiSparseBackend, HiSparseBackend
-from vllm.v1.hisparse.runtime import HiSparseCacheHandle
-from vllm.v1.hisparse.types import SparseKVPageTransfer, SparseKVRowMirror
+from vllm.v1.hisparse.runtime import HiSparseCacheHandle, HiSparseForwardState
+from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseRowMirror
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayout,
@@ -56,7 +59,7 @@ from vllm.v1.worker.utils import (
 
 
 @pytest.mark.parametrize("packed_bytes", [False, True])
-def test_hisparse_resident_gather_preserves_stride_and_payload(packed_bytes):
+def test_hisparse_device_gather_preserves_stride_and_payload(packed_bytes):
     # Include a gap between physical pages and select reordered/repeated rows.
     backing = torch.arange(24, dtype=torch.float32)
     source = backing.as_strided((2, 2, 4), (12, 4, 1))
@@ -65,7 +68,7 @@ def test_hisparse_resident_gather_preserves_stride_and_payload(packed_bytes):
         source = source.view(torch.uint8)
     destination = torch.empty((4, 4), dtype=torch.float32)
 
-    HiSparseBackend().gather_resident_rows(
+    HiSparseBackend().gather_device_rows(
         source, destination, torch.tensor([3, 0, 2, -1])
     )
 
@@ -135,12 +138,25 @@ def _make_hisparse_worker() -> HiSparseConnectorWorker:
     return worker
 
 
+_FORWARD_FIELDS = {field.name for field in dataclasses.fields(HiSparseForwardState)}
+
+
 def _as_cache_handles(*handles: SimpleNamespace) -> list[HiSparseCacheHandle]:
     """Hand the worker SimpleNamespace stand-ins for its cache handles.
 
     Each stand-in carries only the HiSparseCacheHandle fields its test's code
     path reads, so reading any other field still raises AttributeError.
+    Per-forward fields move into the stand-in's `forward` state.
     """
+    for handle in handles:
+        fields = {
+            name: vars(handle).pop(name)
+            for name in _FORWARD_FIELDS & vars(handle).keys()
+        }
+        handle.forward = HiSparseForwardState(**fields)
+        handle.clear_forward_state = partial(
+            setattr, handle, "forward", HiSparseForwardState()
+        )
     return [*handles]  # type: ignore[list-item]  # SimpleNamespace stand-ins
 
 
@@ -157,7 +173,7 @@ def test_hisparse_worker_get_kv_connector_stats_reads_completed_snapshot(monkeyp
         stats_row_bytes=16,
         copy_stream=MagicMock(),
     )
-    worker.leader_runtimes = [SimpleNamespace(index_group=group)]  # type: ignore[list-item]  # runtime stand-in
+    worker.leader_runtimes = [SimpleNamespace(index_group=group, rows_per_unit=1)]  # type: ignore[list-item]  # runtime stand-in
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.accelerator, "current_stream", lambda: compute_stream)
 
@@ -182,8 +198,8 @@ def test_hisparse_worker_get_kv_connector_stats_reads_completed_snapshot(monkeyp
 
 
 def test_hisparse_row_mirrors_follow_runner_request_order():
-    first = SparseKVRowMirror((1,), 10, 1)
-    second = SparseKVRowMirror((2,), 20, 1)
+    first = HiSparseRowMirror((1,), 10, 1)
+    second = HiSparseRowMirror((2,), 20, 1)
     row_mirrors = {"first": (first,), "second": (second,)}
 
     assert _flatten_row_mirrors(row_mirrors, ["second", "first"]) == (
@@ -193,30 +209,30 @@ def test_hisparse_row_mirrors_follow_runner_request_order():
 
 
 def test_hisparse_gpu_slots_select_written_rows_from_async_envelope():
-    """Rejected speculative rows must never become durable host KV."""
+    """Rejected speculative rows must never become host-synced KV."""
     candidates = (
-        SparseKVRowMirror((100, 500), 1000, 4),
-        SparseKVRowMirror((20, 300), 2000, 4),
+        HiSparseRowMirror((100, 500), 1000, 4),
+        HiSparseRowMirror((20, 300), 2000, 4),
     )
     source_slots = np.array([102, 103, -1, 21, 22, 23], dtype=np.int64)
 
     assert _select_written_row_mirrors(candidates, source_slots, 0) == (
-        SparseKVRowMirror((102, 502), 1002, 2),
-        SparseKVRowMirror((21, 301), 2001, 3),
+        HiSparseRowMirror((102, 502), 1002, 2),
+        HiSparseRowMirror((21, 301), 2001, 3),
     )
 
 
 def test_hisparse_written_rows_preserve_scheduler_page_boundaries():
     candidates = (
-        SparseKVRowMirror((0,), 100, 4),
-        SparseKVRowMirror((4,), 104, 4),
+        HiSparseRowMirror((0,), 100, 4),
+        HiSparseRowMirror((4,), 104, 4),
     )
 
     assert _select_written_row_mirrors(
         candidates, np.array([2, 3, 4, 5], dtype=np.int64), 0
     ) == (
-        SparseKVRowMirror((2,), 102, 2),
-        SparseKVRowMirror((4,), 104, 2),
+        HiSparseRowMirror((2,), 102, 2),
+        HiSparseRowMirror((4,), 104, 2),
     )
 
 
@@ -234,7 +250,7 @@ def test_hisparse_appends_reference_slots_within_a_mirror_phase(monkeypatch):
         MagicMock(), MagicMock(), torch.empty(4, dtype=torch.int64)
     )
     worker._slot_mapping_staging = state
-    handle = SimpleNamespace(runtime=SimpleNamespace(resident_source_index=1))
+    handle = SimpleNamespace(runtime=SimpleNamespace(device_group_index=1))
     worker.cache_handles = _as_cache_handles(handle)
     worker._row_mirror_num_rows = 1
     worker._submitted_mirror_layers = set()
@@ -250,20 +266,49 @@ def test_hisparse_appends_reference_slots_within_a_mirror_phase(monkeypatch):
     assert state.stream.wait_stream.call_args_list == [call(main_stream)] * 2
     assert state.event.record.call_args_list == [call(state.stream)] * 2
     assert state.num_tokens == 4
-    assert state.source_index == 1
+    assert state.device_group_index == 1
 
 
 @pytest.mark.parametrize(
-    ("mode", "expected_calls"),
-    [(CUDAGraphMode.PIECEWISE, 1), (CUDAGraphMode.FULL, 0)],
+    ("mode", "ubatch", "expected_calls"),
+    [
+        (CUDAGraphMode.PIECEWISE, None, 1),
+        (CUDAGraphMode.FULL, None, 0),
+        (
+            CUDAGraphMode.NONE,
+            SimpleNamespace(id=1, token_offset=2, request_offset=2),
+            0,
+        ),
+    ],
 )
 def test_hisparse_submits_layer_mirror_at_replayed_attention_boundary(
-    monkeypatch, mode, expected_calls
+    monkeypatch, mode, ubatch, expected_calls
 ):
-    """Piecewise replay must pipeline DMA; FULL replay uses the batch fallback."""
-    handle = object.__new__(hisparse_runtime_module.HiSparseCacheHandle)
-    handle.dummy_batch = False
-    handle.decode_batch = False
+    """Piecewise replay must pipeline DMA; FULL replay uses the batch fallback.
+
+    So does a DBO microbatch: both microbatches pass every layer, and a layer
+    mirrors the whole step's rows once.
+    """
+    monkeypatch.setattr(
+        hisparse_runtime_module, "dbo_current_ubatch_context", lambda: ubatch
+    )
+    handle = hisparse_runtime_module.HiSparseCacheHandle(
+        SimpleNamespace(
+            is_group_leader=True,
+            eager_host_mirror=False,
+            begin_forward=MagicMock(),
+            max_swap_rows=4,
+        )
+    )
+    handle.prepare_group_for_batch(
+        SimpleNamespace(
+            num_actual_tokens=4,
+            num_decode_tokens=4,
+            num_reqs=2,
+            max_query_len=2,
+            req_id_per_token=torch.arange(4) // 2,
+        )
+    )
     handle.submit_layer_mirror = MagicMock()
     monkeypatch.setattr(
         hisparse_runtime_module,
@@ -428,6 +473,7 @@ def test_hisparse_shared_host_pool_uses_one_replicated_mmap(
         "barrier": tp_group.barrier,
         "creator_memory_check": hisparse_runtime_module.check_hisparse_host_memory,
         "populate_shard": populate_shard,
+        "unlink_owner": tp_rank == leader_rank,
         "num_segments": hisparse_runtime_module.REGION_SEGMENTS,
     }
     registration_ranges.assert_called_once_with([24, 40], 4, 4 * page)
@@ -463,18 +509,17 @@ def test_shared_host_pool_tracks_successful_registrations(
         "host_registration_ranges",
         lambda *args: ((0, page), (page, 3 * page)),
     )
-    cudart = MagicMock()
-    cudart.cudaHostRegister.side_effect = [
-        SimpleNamespace(value=int(fail_registration == i)) for i in (1, 2)
-    ]
-    cudart.cudaHostUnregister.return_value = SimpleNamespace(value=0)
-    monkeypatch.setattr(torch.cuda, "cudart", lambda: cudart)
+    register = MagicMock(side_effect=[int(fail_registration == i) for i in (1, 2)])
+    unregister = MagicMock(return_value=0)
+    monkeypatch.setattr(host_memory, "register_host_range", register)
+    monkeypatch.setattr(host_memory, "unregister_host_range", unregister)
+    monkeypatch.setattr(host_memory, "host_error_text", lambda err: "invalid argument")
     config = SimpleNamespace(
         instance_id="test",
         parallel_config=SimpleNamespace(data_parallel_index=0, local_world_size=1),
     )
     context = (
-        pytest.raises(RuntimeError, match="cudaHostRegister failed")
+        pytest.raises(RuntimeError, match="Host memory registration failed")
         if fail_registration
         else nullcontext()
     )
@@ -487,10 +532,10 @@ def test_shared_host_pool_tracks_successful_registrations(
     pinned_ptrs = [backing.data_ptr() + i * page for i in range(successful)]
     attempts = 2 if fail_registration is None else fail_registration
     assert (
-        cudart.cudaHostRegister.call_args_list
+        register.call_args_list
         == [
-            call(backing.data_ptr(), page, 0),
-            call(backing.data_ptr() + page, 2 * page, 0),
+            call(backing.data_ptr(), page),
+            call(backing.data_ptr() + page, 2 * page),
         ][:attempts]
     )
     assert region.pinned_addresses == []
@@ -498,13 +543,11 @@ def test_shared_host_pool_tracks_successful_registrations(
     if fail_registration is None:
         assert result is not None
         assert [t.data_ptr() for t in result[0]] == pinned_ptrs
-        cudart.cudaHostUnregister.assert_not_called()
+        unregister.assert_not_called()
         region.cleanup.assert_not_called()
     else:
-        assert cudart.cudaHostUnregister.call_args_list == [
-            call(ptr) for ptr in reversed(pinned_ptrs)
-        ]
-        region.cleanup.assert_called_once_with()
+        assert unregister.call_args_list == [call(ptr) for ptr in reversed(pinned_ptrs)]
+        region.abort_startup_cleanup.assert_called_once_with()
 
 
 def test_shared_host_pool_registers_layer_spans_in_one_backing(monkeypatch):
@@ -710,16 +753,16 @@ def test_hisparse_transfer_builds_page_descriptors(monkeypatch):
     worker.kernel_block_size = 2
     source = torch.empty((3, 2, 4), dtype=torch.uint8)
     destination = torch.empty((6, 4), dtype=torch.uint8)
-    worker.resident_caches = (source,)
+    worker.device_caches = (source,)
     worker.host_caches = (destination,)
     worker.cache_handles = _as_cache_handles(
-        SimpleNamespace(runtime=SimpleNamespace(resident_source_index=0))
+        SimpleNamespace(runtime=SimpleNamespace(device_group_index=0))
     )
     worker._dma_free_descriptors = []
     submit_dma_descriptors = MagicMock()
     monkeypatch.setattr(worker, "_submit_dma_descriptors", submit_dma_descriptors)
 
-    worker._enqueue_transfers([SparseKVPageTransfer(7, 2, (1,))])
+    worker._enqueue_transfers([HiSparsePageTransfer(7, 2, (1,))])
 
     descriptors, count = submit_dma_descriptors.call_args.args
     assert count == 1
@@ -742,7 +785,7 @@ def test_hisparse_eager_mirror_records_transfer_without_page_copy(monkeypatch):
         worker, "_record_transfer_completion", record_transfer_completion
     )
     monkeypatch.setattr(worker, "_enqueue_transfers", enqueue_transfers)
-    transfers = [SparseKVPageTransfer(7, 2, (1,))]
+    transfers = [HiSparsePageTransfer(7, 2, (1,))]
 
     worker._submit_transfers(transfers)
 
@@ -782,13 +825,13 @@ def test_hisparse_tail_restore_preserves_imported_rows(
         for destination, source in zip(host_caches, worker.host_caches):
             destination.copy_(source)
         worker.host_caches = host_caches
-    worker.resident_caches = tuple(
+    worker.device_caches = tuple(
         torch.full((4, 4, 2), -1.0, device=device) for _ in range(2)
     )
     worker.cache_handles = _as_cache_handles(
         *(
             SimpleNamespace(
-                runtime=SimpleNamespace(resident_source_index=i, eager_host_mirror=True)
+                runtime=SimpleNamespace(device_group_index=i, eager_host_mirror=True)
             )
             for i in range(2)
         )
@@ -799,7 +842,7 @@ def test_hisparse_tail_restore_preserves_imported_rows(
     )
     stream = torch.cuda.current_stream() if device == "cuda" else MagicMock()
     monkeypatch.setattr(torch.accelerator, "current_stream", lambda: stream)
-    transfer = SparseKVPageTransfer(7, 2, (1, 3), restore=True)
+    transfer = HiSparsePageTransfer(7, 2, (1, 3), is_restore=True)
 
     restore_pages = worker._restore_pages
     if device == "cuda":
@@ -813,7 +856,7 @@ def test_hisparse_tail_restore_preserves_imported_rows(
 
     # Appending into unused capacity must preserve every imported prompt row.
     for cache, host, block in zip(
-        worker.resident_caches, worker.host_caches, transfer.resident_block_ids
+        worker.device_caches, worker.host_caches, transfer.device_block_ids
     ):
         assert torch.equal(cache[block].cpu(), host[8:12])
         cache[block, 2:] = 999
@@ -833,7 +876,7 @@ def test_hisparse_lazy_mirror_copies_transfer_pages(monkeypatch):
         worker, "_record_transfer_completion", record_transfer_completion
     )
     monkeypatch.setattr(worker, "_enqueue_transfers", enqueue_transfers)
-    transfers = [SparseKVPageTransfer(7, 2, (1,))]
+    transfers = [HiSparsePageTransfer(7, 2, (1,))]
 
     worker._submit_transfers(transfers)
 
@@ -847,11 +890,11 @@ def test_hisparse_dma_row_mirror_builds_descriptors(monkeypatch):
     worker.kernel_block_size = 2
     source = torch.empty((3, 2, 4), dtype=torch.uint8)
     destination = torch.empty((6, 4), dtype=torch.uint8)
-    worker.resident_caches = (source,)
+    worker.device_caches = (source,)
     worker.host_caches = (destination,)
     worker.cache_handles = _as_cache_handles(
         SimpleNamespace(
-            runtime=SimpleNamespace(resident_source_index=0), decode_batch=True
+            runtime=SimpleNamespace(device_group_index=0), decode_batch=True
         )
     )
     worker.dma_stream = MagicMock()
@@ -868,7 +911,7 @@ def test_hisparse_dma_row_mirror_builds_descriptors(monkeypatch):
     monkeypatch.setattr(torch, "Event", lambda: event)
     monkeypatch.setattr(worker.backend, "swap_blocks_batch", swap_blocks_batch)
 
-    worker._set_row_mirrors((SparseKVRowMirror((3,), 4, 1),))
+    worker._set_row_mirrors((HiSparseRowMirror((3,), 4, 1),))
     worker._enqueue_row_dma(range(1))
 
     src_ptrs, dst_ptrs, sizes = swap_blocks_batch.call_args.args
@@ -881,23 +924,23 @@ def test_hisparse_dma_row_mirror_builds_descriptors(monkeypatch):
     assert worker._dma_submitted
 
 
-def test_hisparse_row_dma_uses_resident_spans(monkeypatch):
+def test_hisparse_row_dma_uses_device_spans(monkeypatch):
     worker = _make_hisparse_worker()
     source = torch.empty((2, 2, 4), dtype=torch.uint8)
     destination = torch.empty((12, 4), dtype=torch.uint8)
     worker.is_host_writer = True
     worker.kernel_block_size = 2
-    worker.resident_caches = (source,)
+    worker.device_caches = (source,)
     worker.host_caches = (destination,)
     worker.cache_handles = _as_cache_handles(
         SimpleNamespace(
-            runtime=SimpleNamespace(resident_source_index=0), decode_batch=True
+            runtime=SimpleNamespace(device_group_index=0), decode_batch=True
         )
     )
     worker._set_row_mirrors(
         (
-            SparseKVRowMirror((0,), 4, 2),
-            SparseKVRowMirror((2,), 9, 1),
+            HiSparseRowMirror((0,), 4, 2),
+            HiSparseRowMirror((2,), 9, 1),
         )
     )
     worker._dma_free_descriptors = []
@@ -944,8 +987,8 @@ def test_hisparse_finish_forward_mirrors_all_layers_once(monkeypatch):
     ]
     worker = _make_hisparse_worker()
     worker.is_host_writer = True
-    worker.cache_handles = handles
-    worker._set_row_mirrors((SparseKVRowMirror((0, 0), 7, 3),))
+    worker.cache_handles = _as_cache_handles(*handles)
+    worker._set_row_mirrors((HiSparseRowMirror((0, 0), 7, 3),))
     worker._dma_submitted = False
     worker._per_layer_mirrored = set()
     worker._submitted_mirror_layers = set()
@@ -992,8 +1035,8 @@ def test_hisparse_finish_forward_does_not_repeat_per_layer_mirrors(monkeypatch):
     ]
     worker = _make_hisparse_worker()
     worker.is_host_writer = True
-    worker.cache_handles = handles
-    worker._set_row_mirrors((SparseKVRowMirror((0, 0), 7, 2),))
+    worker.cache_handles = _as_cache_handles(*handles)
+    worker._set_row_mirrors((HiSparseRowMirror((0, 0), 7, 2),))
     worker._per_layer_mirrored = {0, 1}
     worker._submitted_mirror_layers = {0, 1}
     enqueue_row_dma = MagicMock()
@@ -1012,7 +1055,7 @@ def test_hisparse_skips_layer_mirrors_outside_a_step(monkeypatch):
     monkeypatch.setattr(
         worker,
         "cache_handles",
-        [SimpleNamespace(host_mirror_required=True)],
+        _as_cache_handles(SimpleNamespace(host_mirror_required=True)),
         raising=False,
     )
     enqueue_row_dma = MagicMock()
@@ -1028,13 +1071,13 @@ def test_hisparse_prefill_mirrors_source_groups_and_flushes_partial_group(
     monkeypatch,
 ):
     slots = torch.tensor([7, 8], dtype=torch.int64)
-    source_indices = [0, 0, 1, 1, 1, 1, 2]
+    device_group_indices = [0, 0, 1, 1, 1, 1, 2]
     handles = [
         SimpleNamespace(
             runtime=SimpleNamespace(
                 eager_host_mirror=False,
                 is_group_leader=False,
-                resident_source_index=source_index,
+                device_group_index=device_group_index,
             ),
             decode_batch=False,
             host_mirror_required=layer_index < 5,
@@ -1043,12 +1086,12 @@ def test_hisparse_prefill_mirrors_source_groups_and_flushes_partial_group(
             req_id_per_token=torch.empty(0, dtype=torch.int32),
             mirror_slot_mapping=slots,
         )
-        for layer_index, source_index in enumerate(source_indices)
+        for layer_index, device_group_index in enumerate(device_group_indices)
     ]
     worker = _make_hisparse_worker()
     worker.is_host_writer = True
-    worker.cache_handles = handles
-    worker._set_row_mirrors((SparseKVRowMirror((0, 0, 0), 7, 2),))
+    worker.cache_handles = _as_cache_handles(*handles)
+    worker._set_row_mirrors((HiSparseRowMirror((0, 0, 0), 7, 2),))
     worker._per_layer_mirrored = set()
     worker._in_step = True
     worker._submitted_mirror_layers = set()
@@ -1089,8 +1132,8 @@ def test_hisparse_finish_forward_rejects_partial_per_layer_mirror(monkeypatch):
     ]
     worker = _make_hisparse_worker()
     worker.is_host_writer = True
-    worker.cache_handles = handles
-    worker._set_row_mirrors((SparseKVRowMirror((0, 0), 7, 2),))
+    worker.cache_handles = _as_cache_handles(*handles)
+    worker._set_row_mirrors((HiSparseRowMirror((0, 0), 7, 2),))
     worker._per_layer_mirrored = {0}
     worker._submitted_mirror_layers = set()
     monkeypatch.setattr(worker, "_enqueue_row_dma", MagicMock())
@@ -1150,7 +1193,7 @@ def test_hisparse_finish_forward_mirrors_standalone_mtp_cache(monkeypatch):
     worker = _make_hisparse_worker()
     worker.is_host_writer = True
     worker.cache_handles = _as_cache_handles(inactive, mtp)
-    worker._set_row_mirrors((SparseKVRowMirror((0,), 7, 2),))
+    worker._set_row_mirrors((HiSparseRowMirror((0,), 7, 2),))
     worker._per_layer_mirrored = set()
     worker._submitted_mirror_layers = set()
     enqueue_row_dma = MagicMock()
@@ -1180,7 +1223,7 @@ def test_hisparse_shared_host_reader_skips_mirror(monkeypatch):
     worker = _make_hisparse_worker()
     worker.is_host_writer = False
     worker.cache_handles = _as_cache_handles(handle)
-    worker._set_row_mirrors((SparseKVRowMirror((0,), 7, 2),))
+    worker._set_row_mirrors((HiSparseRowMirror((0,), 7, 2),))
     worker._per_layer_mirrored = set()
     enqueue_row_dma = MagicMock()
     monkeypatch.setattr(worker, "_enqueue_row_dma", enqueue_row_dma)
@@ -1202,7 +1245,7 @@ def test_hisparse_shared_host_reader_skips_transfer_completion():
     worker._enqueued_transfer_ids = []
     worker._pending_transfer_events = []
 
-    worker._record_transfer_completion([SparseKVPageTransfer(1, 2, (3,))])
+    worker._record_transfer_completion([HiSparsePageTransfer(1, 2, (3,))])
 
     assert worker._enqueued_transfer_ids == []
     assert worker._pending_transfer_events == []
@@ -1219,8 +1262,8 @@ def test_hisparse_writer_records_transfer_completion_after_dma(monkeypatch):
 
     worker._record_transfer_completion(
         [
-            SparseKVPageTransfer(3, 2, (1,)),
-            SparseKVPageTransfer(7, 4, (5,)),
+            HiSparsePageTransfer(3, 2, (1,)),
+            HiSparsePageTransfer(7, 4, (5,)),
         ]
     )
 
@@ -1258,24 +1301,24 @@ def test_hisparse_step_waits_for_previous_host_write(monkeypatch, is_host_writer
 
     worker.start_step(
         SimpleNamespace(
-            host_block_copies=[],
+            host_cow_copies=[],
             command=None,
-            source_block_ids=[],
+            host_block_ids=[],
             row_mirrors={},
-            all_context_pages_resident=True,
-            row_mirrors_from_resident=False,
+            all_context_pages_on_device=True,
+            row_mirrors_from_device=False,
             residency_updates={},
         ),
         None,
     )
     worker.start_step(
         SimpleNamespace(
-            host_block_copies=[],
+            host_cow_copies=[],
             command=None,
-            source_block_ids=[],
+            host_block_ids=[],
             row_mirrors={},
-            all_context_pages_resident=True,
-            row_mirrors_from_resident=False,
+            all_context_pages_on_device=True,
+            row_mirrors_from_device=False,
             residency_updates={},
         ),
         None,
@@ -1310,8 +1353,8 @@ def test_hisparse_shared_host_block_copy_has_one_writer(
 
     assert copy_blocks.call_count == expected_copies
     tp_group.barrier.assert_called_once_with()
-    assert worker.take_completed_host_copies() == [1]
-    assert worker.take_completed_host_copies() == []
+    assert worker.take_completed_host_cow_copies() == [1]
+    assert worker.take_completed_host_cow_copies() == []
 
 
 def test_hisparse_empty_step_does_not_replay_stale_host_mirror(monkeypatch):
@@ -1341,12 +1384,12 @@ def test_hisparse_empty_step_does_not_replay_stale_host_mirror(monkeypatch):
 
     worker.start_step(
         SimpleNamespace(
-            host_block_copies=[],
+            host_cow_copies=[],
             command=None,
-            source_block_ids=[],
+            host_block_ids=[],
             row_mirrors={},
-            all_context_pages_resident=True,
-            row_mirrors_from_resident=False,
+            all_context_pages_on_device=True,
+            row_mirrors_from_device=False,
             residency_updates={},
         ),
         None,
@@ -1354,7 +1397,7 @@ def test_hisparse_empty_step_does_not_replay_stale_host_mirror(monkeypatch):
     worker.finish_forward()
 
     enqueue_host_mirror.assert_called_once_with(worker._forward_ready_event)
-    assert handle.num_actual_tokens == 0
+    assert handle.forward.num_actual_tokens == 0
     torch.testing.assert_close(handle.mirror_slot_mapping, torch.tensor([4, 5]))
 
 
@@ -1362,7 +1405,7 @@ def test_hisparse_layer_mirror_only_inside_connector_step(monkeypatch):
     """Layers mirror between start_step and finish_forward only: graph-capture
     forwards run outside connector steps and must not mirror."""
     handle = SimpleNamespace(
-        runtime=SimpleNamespace(eager_host_mirror=False, resident_source_index=0),
+        runtime=SimpleNamespace(eager_host_mirror=False, device_group_index=0),
         decode_batch=False,
         host_mirror_required=False,
         num_actual_tokens=0,
@@ -1385,17 +1428,17 @@ def test_hisparse_layer_mirror_only_inside_connector_step(monkeypatch):
 
     worker.start_step(
         SimpleNamespace(
-            host_block_copies=[],
+            host_cow_copies=[],
             command=None,
-            source_block_ids=[],
+            host_block_ids=[],
             row_mirrors={},
-            all_context_pages_resident=True,
-            row_mirrors_from_resident=False,
+            all_context_pages_on_device=True,
+            row_mirrors_from_device=False,
             residency_updates={},
         ),
         None,
     )
-    handle.host_mirror_required = True
+    handle.forward = HiSparseForwardState(host_mirror_required=True)
     worker._enqueue_layer_mirror(0)
     enqueue_row_dma.assert_called_once_with(
         (0,), ready_event=worker._layer_ready_events[0]
@@ -1403,7 +1446,7 @@ def test_hisparse_layer_mirror_only_inside_connector_step(monkeypatch):
     worker.finish_forward()
 
     enqueue_row_dma.reset_mock()
-    handle.host_mirror_required = True
+    handle.forward = HiSparseForwardState(host_mirror_required=True)
     worker._enqueue_layer_mirror(0)
     worker._enqueue_layer_mirror(0)
     enqueue_row_dma.assert_not_called()
@@ -1541,6 +1584,7 @@ class _TestReplaySSMMixer(MambaMixer2):
         self.use_replayssm = True
         self.use_flashinfer_replayssm = backend == MambaBackendEnum.FLASHINFER
         self.use_replayssm_trackers = self.use_flashinfer_replayssm
+        self.ssm_state_quantized = False
         self.mamba_config = MambaConfig(backend=backend)
         self.cache_config = SimpleNamespace(enable_prefix_caching=True)
 

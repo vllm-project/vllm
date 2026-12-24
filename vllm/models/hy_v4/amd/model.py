@@ -120,6 +120,7 @@ class HYV4DecoderLayer(nn.Module):
         prefix: str = "",
         topk_indices_buffer: torch.Tensor | None = None,
         ihc_sequence_parallel: bool = False,
+        kv_sharing_target_layer_name: str | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -147,6 +148,7 @@ class HYV4DecoderLayer(nn.Module):
             layer_idx=layer_idx,
             topk_indices_buffer=topk_indices_buffer,
             reduce_results=not self.defer_reduction,
+            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         if config.mlp_layer_types[layer_idx] == "dense":
@@ -317,6 +319,7 @@ class HYV4Model(nn.Module):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
+                prefix=maybe_prefix(prefix, "embed_tokens"),
             )
         else:
             self.embed_tokens = PPMissingLayer()
@@ -476,7 +479,7 @@ class HYV4Model(nn.Module):
             hidden_states, residual = layer(positions, hidden_states, residual)
 
         if not get_pp_group().is_last_rank:
-            buffers = {k: v[: positions.shape[0]] for k, v in self.pp_buffers.items()}
+            buffers = {k: v[: positions.shape[-1]] for k, v in self.pp_buffers.items()}
             if self.enable_ihc:
                 # hidden_states is [num_tokens, hc, h]; flatten the channel dim
                 # for PP transfer (matches the 2D receive buffer).
@@ -527,10 +530,7 @@ class HYV4Model(nn.Module):
         # Reload may replace parameters with kernel-specific tensors.
         params_dict = dict(self.named_parameters())
         expert_mapping = self.get_expert_mapping()
-        base_layer = (
-            "base_layer." if any(".base_layer." in name for name in params_dict) else ""
-        )
-        expert_prefix = f".experts.routed_experts.{base_layer}"
+        expert_prefix = ".experts.routed_experts."
         fused_mapping = (
             (".experts.gate_up_proj", f"{expert_prefix}w13_weight", ("w1", "w3")),
             (".experts.down_proj", f"{expert_prefix}w2_weight", ("w2",)),
@@ -625,6 +625,10 @@ class HYV4ForCausalLM(nn.Module, SupportsPP, SupportsLoRA):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        # TODO: Enable HYV4 EPLB on ROCm after integration and validation
+        # on AMD hardware.
+        if vllm_config.parallel_config.enable_eplb:
+            raise NotImplementedError("HYV4 EPLB is not supported on ROCm.")
         warn_if_aiter_triton_sparse_mla_disabled()
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config

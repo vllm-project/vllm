@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::{Request, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderValue, Method, StatusCode};
@@ -12,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use crate::state::{ApiKeyHash, AppState, hash_api_key};
+use crate::utils::Json;
 
 const GUARDED_PREFIXES: &[&str] = &["/v1", "/v2", "/inference"];
 
@@ -57,7 +57,13 @@ fn verify_token(authorization: Option<&HeaderValue>, api_key_hashes: &[ApiKeyHas
         return false;
     }
 
-    let token_hash = hash_api_key(token);
+    let token_hash = match hash_api_key(token) {
+        Ok(hash) => hash,
+        Err(error) => {
+            tracing::error!(%error, "failed to hash bearer token");
+            return false;
+        }
+    };
     let mut token_match = false;
     for api_key_hash in api_key_hashes {
         token_match |= constant_time_eq(&token_hash, api_key_hash);
@@ -78,17 +84,12 @@ mod tests {
 
     #[test]
     fn constant_time_eq_checks_sha256_digests() {
-        assert!(constant_time_eq(
-            &hash_api_key("secret"),
-            &hash_api_key("secret")
-        ));
+        let digest = hash_api_key("secret").unwrap();
+        assert!(constant_time_eq(&digest, &hash_api_key("secret").unwrap()));
+        assert!(!constant_time_eq(&digest, &hash_api_key("secrex").unwrap()));
         assert!(!constant_time_eq(
-            &hash_api_key("secret"),
-            &hash_api_key("secrex")
-        ));
-        assert!(!constant_time_eq(
-            &hash_api_key("secret"),
-            &hash_api_key("secret-more")
+            &digest,
+            &hash_api_key("secret-more").unwrap()
         ));
     }
 }

@@ -30,6 +30,7 @@ from xgrammar.structural_tag import (
     StarFormat,
     TagFormat,
     TagsWithSeparatorFormat,
+    TokenFormat,
     TokenTriggeredTagsFormat,
     TriggeredTagsFormat,
 )
@@ -83,7 +84,7 @@ XGRAMMAR_BUILTIN_STRUCTURAL_TAG_MODELS = frozenset(
     }
 )
 VLLM_BUILTIN_STRUCTURAL_TAG_MODELS = frozenset(
-    {"glm_4_7", "hermes", "hy_v4", "kimi_k3", "longcat", "plamo3"}
+    {"ergo", "glm_4_7", "hermes", "hy_v4", "kimi_k3", "longcat", "plamo3"}
 )
 SUPPORTED_STRUCTURAL_TAG_MODELS = (
     XGRAMMAR_BUILTIN_STRUCTURAL_TAG_MODELS | VLLM_BUILTIN_STRUCTURAL_TAG_MODELS
@@ -582,6 +583,51 @@ def get_plamo3_structural_tag(
             )
         )
     return StructuralTag(format=requests_tag)
+
+
+@register_vllm_structural_tag("ergo")
+def get_ergo_structural_tag(
+    tools: list[FunctionToolParam],
+    builtin_tools: list[BuiltinToolParam],
+    tool_choice: SimplifiedToolChoice,
+    reasoning: bool,
+    token_suffix: str = "",
+) -> StructuralTag:
+    """Build Ergo's `<ctrl3>{"name":...,"arguments":{...}}<ctrl4>` tag.
+
+    The markers are CONTROL tokens given by name; the tool parser sets their ids.
+    """
+    del builtin_tools, reasoning, token_suffix
+
+    def call_tag(tool: FunctionToolParam) -> TagFormat:
+        parameters = get_function_parameters(tool.function)
+        name = json.dumps(tool.function.name, ensure_ascii=False)
+        return TagFormat(
+            begin=TokenFormat(token="<ctrl3>"),
+            content=SequenceFormat(
+                elements=[
+                    ConstStringFormat(value=f'{{"name":{name},"arguments":'),
+                    JSONSchemaFormat(
+                        # Arguments are always an object, also for `{}`.
+                        json_schema=parameters
+                        if isinstance(parameters, dict) and parameters
+                        else {"type": "object"},
+                        any_order=True,
+                        max_whitespace_cnt=4,
+                    ),
+                    ConstStringFormat(value="}"),
+                ]
+            ),
+            end=TokenFormat(token="<ctrl4>"),
+        )
+
+    return StructuralTag(
+        format=TokenTriggeredTagsFormat(
+            trigger_tokens=["<ctrl3>"],
+            tags=[call_tag(tool) for tool in tools],
+            at_least_one=tool_choice != "auto",
+        )
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -34,8 +34,6 @@ from .utils import (
     maybe_prefix,
 )
 
-KVCache = tuple[torch.Tensor, torch.Tensor]
-
 
 @support_torch_compile
 class Exaone4_5MultiTokenPredictor(ExaoneMoeMultiTokenPredictor):
@@ -57,6 +55,7 @@ class Exaone4_5MultiTokenPredictor(ExaoneMoeMultiTokenPredictor):
         self.embed_tokens = VocabParallelEmbedding(
             self.vocab_size,
             text_config.hidden_size,
+            prefix=maybe_prefix(prefix, "embed_tokens"),
         )
 
         self.fc = ColumnParallelLinear(
