@@ -7,10 +7,12 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Callable, Iterable, Sequence
+from functools import partial
 from math import inf
 from typing import TYPE_CHECKING, Any, cast
 
 from openai.types.responses import ToolChoiceCustom, ToolChoiceFunction
+from tokenizers.decoders import DecodeStream
 
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
@@ -28,6 +30,11 @@ from vllm.parser.chat_parsing import ResponseParser
 from vllm.parser.chat_parsing.response_templates import (
     ResponseTemplate,
     load_response_template,
+)
+from vllm.parser.chat_parsing.token_ids import (
+    _CONTEXT_IDS,
+    TokenIdDecoder,
+    strip_markers,
 )
 from vllm.parser.response_template_grammar import message_start_anchors
 from vllm.reasoning.abs_reasoning_parsers import ReasoningParser
@@ -52,6 +59,9 @@ TOOL_FIELD = "tool_calls"
 _THINKING_FIELD = "thinking"
 _REASONING_FIELDS = (REASONING_FIELD, _THINKING_FIELD)
 _SUPPORTED_FIELDS = frozenset({*_REASONING_FIELDS, CONTENT_FIELD, TOOL_FIELD})
+# Prompt tails, in tokens, searched for the start anchor before decoding the whole
+# prompt.
+_PROMPT_WINDOWS = (64, 512, 4096)
 
 
 def _tool_dict(tool: Any) -> dict[str, Any]:
@@ -91,6 +101,27 @@ def _decode(tokenizer: TokenizerLike, token_ids: Sequence[int]) -> str:
         )
     except TypeError:
         return tokenizer.decode(token_ids, skip_special_tokens=False)
+
+
+def _prompt_tail(
+    template: ResponseTemplate,
+    token_ids: Sequence[int],
+    decode: Callable[[Sequence[int]], str],
+) -> tuple[Sequence[int], str]:
+    """The end of the prompt from before its last start anchor, and its text by
+    `decode`: the parser drops the prompt before the anchor, so only that is
+    decoded."""
+    for window in _PROMPT_WINDOWS:
+        if window >= len(token_ids):
+            break
+        tail = token_ids[-window:]
+        text = decode(tail)
+        # The first character of a suffix can decode differently.
+        if any(
+            anchor.start() > 0 for anchor in template.start_anchor_re.finditer(text)
+        ):
+            return tail, text
+    return token_ids, decode(token_ids)
 
 
 def resolve_response_template(
@@ -381,7 +412,11 @@ class ResponseTemplateReasoningParser(ReasoningParser):
         try:
             parser = ResponseParser(
                 self.response_template,
-                prefix=_decode(self.model_tokenizer, input_ids),
+                prefix=_prompt_tail(
+                    self.response_template,
+                    input_ids,
+                    partial(_decode, self.model_tokenizer),
+                )[1],
             )
         except Exception:
             return False
@@ -460,19 +495,25 @@ class _ResponseStream:
         self,
         template: ResponseTemplate,
         *,
-        prefix: str,
+        prefix: str | list[int],
+        tokenizer: TokenizerLike | None,
         tools: list[dict[str, Any]],
         parse_reasoning: bool,
         include_reasoning: bool,
         parse_tools: bool,
+        include_stop_str_in_output: bool = False,
         new_tool_call_id: Callable[[str], str],
     ) -> None:
         self.parse_reasoning = parse_reasoning
         self.include_reasoning = include_reasoning
         self.parse_tools = parse_tools
+        self.include_stop_str_in_output = include_stop_str_in_output
         self.new_tool_call_id = new_tool_call_id
         self.template = template
-        self.parser = ResponseParser(template, prefix=prefix, tools=tools)
+        self.tokenizer = tokenizer
+        self.parser = ResponseParser(
+            template, prefix=prefix, tools=tools, tokenizer=tokenizer
+        )
         self._prefix_end = len(self.parser.input_text)
         self._next_tool_index = 0
         self._finalized = False
@@ -483,17 +524,91 @@ class _ResponseStream:
         self._owes_join = False
         self._track(self.parser.initial_events)
 
-    def feed(self, text: str, *, finished: bool) -> DeltaMessage | None:
+    def feed(
+        self,
+        output: str | list[int],
+        *,
+        finished: bool,
+        decoded: str | None = None,
+    ) -> DeltaMessage | None:
+        """Feed output text, or token ids when created with a `tokenizer`, with
+        the text they decode to as `decoded` when known."""
         if self._finalized:
             return None
+        if (
+            finished
+            and not self.include_stop_str_in_output
+            and not isinstance(output, str)
+            and decoded is not None
+        ):
+            output = self._without_trimmed_stop(list(output), decoded)
         delta = _DeltaBuilder()
-        self._route(self._track(self.parser.feed(text)), delta)
+        self._route(self._track(self.parser.feed(output, decoded)), delta)
         if finished:
             self._finalized = True
             if len(self.parser.input_text) > self._prefix_end:
-                events = self.parser.feed(self._closer_rest())
+                rest: str | list[int] = self._closer_rest()
+                if self.tokenizer is not None:
+                    rest = self.tokenizer.encode(rest, add_special_tokens=False)
+                events = self.parser.feed(rest)
                 self._route(self._track(events + self.parser.finalize()[1]), delta)
         return delta.build()
+
+    def _without_trimmed_stop(self, token_ids: list[int], decoded: str) -> list[int]:
+        """Drop a terminal stop token that the detokenizer excluded from
+        `decoded` while keeping in `token_ids`."""
+        decoder = self.parser._decoder
+        if decoder is None or not token_ids or self.tokenizer is None:
+            return token_ids
+        tokenizer = cast(Any, self.tokenizer)
+        added_tokens = tokenizer.added_tokens_decoder
+        last_id = token_ids[-1]
+        added = added_tokens.get(last_id)
+        if added is None or not added.content:
+            return token_ids
+        spelling = added.content
+        if not decoded.endswith(spelling):
+            return token_ids[:-1]
+        if len(token_ids) == 1:
+            return token_ids
+        prev = token_ids[:-1]
+        backend = tokenizer.backend_tokenizer
+        ctx = (decoder._context + prev)[-_CONTEXT_IDS:]
+        step = (
+            spelling
+            if prev[-1] in added_tokens
+            else DecodeStream(ids=ctx, skip_special_tokens=False).step(backend, last_id)
+            or ""
+        )
+        if not step or not decoded.endswith(step):
+            step = spelling
+        tail_start = len(decoded)
+        while tail_start >= len(step) and decoded.endswith(step, 0, tail_start):
+            tail_start -= len(step)
+        need = len(decoded) - tail_start + 1
+        window = 16
+        while True:
+            start = max(0, len(prev) - window)
+            prefix = (decoder._context + prev[:start])[-_CONTEXT_IDS:]
+            stream = DecodeStream(ids=prefix, skip_special_tokens=False)
+            pieces: list[str] = []
+            last_added = bool(prefix) and prefix[-1] in added_tokens
+            for tid in prev[start:]:
+                piece = stream.step(backend, tid) or ""
+                is_added = tid in added_tokens
+                if is_added and last_added:
+                    piece = added_tokens[tid].content
+                pieces.append(piece)
+                last_added = is_added
+            prev_text = "".join(pieces)
+            if len(prev_text) >= need or start == 0:
+                break
+            window *= 4
+        if decoded.endswith(prev_text + step):
+            return token_ids
+        if decoded.endswith(prev_text):
+            return prev
+        return token_ids
 
     def _track(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Follow the open region, and add a text field's `join` separator as a
@@ -556,7 +671,10 @@ class _ResponseStream:
                 delta.content.append(event["text"])
             else:
                 start = max(event["start"], self._prefix_end)
-                delta.content.append(self.parser.input_text[start : event["end"]])
+                text = self.parser.input_text[start : event["end"]]
+                delta.content.append(
+                    text if self.tokenizer is None else strip_markers(text)
+                )
             return
         if event["type"] == "region_malformed":
             logger.warning("response_template: dropping a malformed tool call")
@@ -581,10 +699,18 @@ class _ReasoningTokenCounter:
     token once."""
 
     def __init__(
-        self, template: ResponseTemplate, prefix: str, tokenizer: TokenizerLike
+        self,
+        template: ResponseTemplate,
+        prefix: str | list[int],
+        tokenizer: TokenizerLike,
+        *,
+        parse_token_ids: bool,
     ) -> None:
         self.tokenizer = tokenizer
-        self.parser = ResponseParser(template, prefix=prefix)
+        self.parse_token_ids = parse_token_ids
+        self.parser = ResponseParser(
+            template, prefix=prefix, tokenizer=tokenizer if parse_token_ids else None
+        )
         self.start = len(self.parser.input_text)
         self.token_ids: list[int] = []
         self.token_ends: list[int] = []
@@ -598,13 +724,15 @@ class _ReasoningTokenCounter:
 
     def count(self, token_ids: Sequence[int]) -> int:
         new_ids = list(token_ids[len(self.token_ids) :])
-        texts = [_decode(self.tokenizer, [token_id]) for token_id in new_ids]
-        end = self.token_ends[-1] if self.token_ends else self.start
-        for text in texts:
-            end += len(text)
-            self.token_ends.append(end)
+        for token_id in new_ids:
+            output = (
+                [token_id]
+                if self.parse_token_ids
+                else _decode(self.tokenizer, [token_id])
+            )
+            self._track(self.parser.feed(output))
+            self.token_ends.append(len(self.parser.input_text))
         self.token_ids.extend(new_ids)
-        self._track(self.parser.feed("".join(texts)))
         # Text held back as a possible closer counts until a closer arrives.
         spans = self.spans if self.open is None else [*self.spans, (self.open, inf)]
         count, start = 0, self.start
@@ -648,8 +776,12 @@ class ResponseTemplateParser(Parser):
         if enable_auto_tools is not None:
             self._enable_auto_tools = enable_auto_tools
         self._tools = _as_tool_dicts(tools)
+        self._fast_tokenizer = (
+            getattr(self.model_tokenizer, "backend_tokenizer", None) is not None
+        )
         self._prompt_token_ids: list[int] | None = None
         self._prefix = ""
+        self._prefix_token_ids: list[int] | None = None
         self._stream: _ResponseStream | None = None
         self._reasoning_counter: _ReasoningTokenCounter | None = None
 
@@ -658,7 +790,12 @@ class ResponseTemplateParser(Parser):
         if prompt_token_ids == self._prompt_token_ids:
             return
         self._prompt_token_ids = prompt_token_ids
-        self._prefix = _decode(self.model_tokenizer, prompt_token_ids)
+        self._prefix = _prompt_tail(
+            self.response_template,
+            prompt_token_ids,
+            partial(_decode, self.model_tokenizer),
+        )[1]
+        self._prefix_token_ids = None
         self._stream = None
         self._reasoning_counter = None
 
@@ -713,9 +850,39 @@ class ResponseTemplateParser(Parser):
         counter = self._reasoning_counter
         if counter is None or not counter.continues(token_ids):
             counter = self._reasoning_counter = _ReasoningTokenCounter(
-                self.response_template, self._prefix, self.model_tokenizer
+                self.response_template,
+                self._prompt_ids() if self._fast_tokenizer else self._prefix,
+                self.model_tokenizer,
+                parse_token_ids=self._fast_tokenizer,
             )
         return counter.count(token_ids)
+
+    def _prompt_ids(self) -> list[int]:
+        """The end of the prompt from its last start anchor, as token-id parsing
+        decodes it."""
+        if self._prefix_token_ids is None:
+
+            def decode(token_ids: Sequence[int]) -> str:
+                decoder = TokenIdDecoder(self.model_tokenizer)
+                return decoder.feed(list(token_ids)) + decoder.flush()
+
+            prompt = self._prompt_token_ids or []
+            tail, _ = _prompt_tail(self.response_template, prompt, decode)
+            self._prefix_token_ids = list(tail)
+        return self._prefix_token_ids
+
+    def _parses_token_ids(
+        self, request: ChatCompletionRequest | ResponsesRequest
+    ) -> bool:
+        """Whether to parse the output's token ids rather than its text, so that
+        control tokens spelled out with ordinary tokens stay text. Stop strings
+        and stop tokens cut the text short of the token ids, so those requests
+        parse the text."""
+        return (
+            self._fast_tokenizer
+            and not getattr(request, "stop", None)
+            and not getattr(request, "stop_token_ids", None)
+        )
 
     def parse(
         self,
@@ -729,8 +896,13 @@ class ResponseTemplateParser(Parser):
             request,
             enable_auto_tools=enable_auto_tools,
             include_reasoning=True,
+            token_ids=bool(model_output_token_ids),
         )
-        delta = stream.feed(model_output, finished=True)
+        if stream.tokenizer is None:
+            delta = stream.feed(model_output, finished=True)
+        else:
+            output = list(model_output_token_ids)
+            delta = stream.feed(output, finished=True, decoded=model_output)
         if delta is None:
             return None, None, None
         tool_calls = [
@@ -761,8 +933,11 @@ class ResponseTemplateParser(Parser):
                 request,
                 enable_auto_tools=self._enable_auto_tools,
                 include_reasoning=request.include_reasoning,
+                token_ids=bool(delta_token_ids) or not delta_text,
             )
-        return self._stream.feed(delta_text, finished=finished)
+        if self._stream.tokenizer is None:
+            return self._stream.feed(delta_text, finished=finished)
+        return self._stream.feed(delta_token_ids, finished=finished, decoded=delta_text)
 
     def _new_stream(
         self,
@@ -770,15 +945,21 @@ class ResponseTemplateParser(Parser):
         *,
         enable_auto_tools: bool,
         include_reasoning: bool,
+        token_ids: bool,
     ) -> _ResponseStream:
+        token_ids = token_ids and self._parses_token_ids(request)
         return _ResponseStream(
             self.response_template,
-            prefix=self._prefix,
+            prefix=self._prompt_ids() if token_ids else self._prefix,
+            tokenizer=self.model_tokenizer if token_ids else None,
             tools=self._tools,
             parse_reasoning=self._reasoning_parser is not None,
             include_reasoning=include_reasoning,
             parse_tools=self._tool_parser is not None
             and _tool_parsing_enabled(request, enable_auto_tools=enable_auto_tools),
+            include_stop_str_in_output=bool(
+                getattr(request, "include_stop_str_in_output", False)
+            ),
             new_tool_call_id=self._new_tool_call_id,
         )
 
