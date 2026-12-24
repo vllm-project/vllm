@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -81,11 +81,11 @@ class _FanoutError(RuntimeError):
     def __init__(
         self,
         error: BaseException,
-        results: list[Any | None],
+        results: Sequence[Any | None],
         *,
         retryable_shards: list[str] | None = None,
     ) -> None:
-        self.results = results
+        self.results: list[Any | None] = list(results)
         self.retryable_shards = list(retryable_shards or ())
         super().__init__(str(error))
 
@@ -612,7 +612,7 @@ class ECMooncakeWorker:
     def _release_preserved_reservations(
         self,
         record: ProducerPushRecord,
-        reservations: list[dict[str, Any]] | None = None,
+        reservations: Sequence[Any | None] | None = None,
     ) -> None:
         """Cancel any preserved READY shard reservations so resident leases release."""
         if reservations is not None:
