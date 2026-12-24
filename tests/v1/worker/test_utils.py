@@ -560,11 +560,11 @@ def test_shared_host_pool_tracks_successful_registrations(
         "host_registration_ranges",
         lambda *args: ((0, page), (page, 3 * page)),
     )
-    cudart = MagicMock()
-    cudart.cudaHostRegister.side_effect = [int(fail_registration == i) for i in (1, 2)]
-    cudart.cudaHostUnregister.return_value = 0
-    cudart.cudaGetErrorString.return_value = "invalid argument"
-    monkeypatch.setattr(host_memory, "_cudart", lambda: cudart)
+    register = MagicMock(side_effect=[int(fail_registration == i) for i in (1, 2)])
+    unregister = MagicMock(return_value=0)
+    monkeypatch.setattr(host_memory, "register_host_range", register)
+    monkeypatch.setattr(host_memory, "unregister_host_range", unregister)
+    monkeypatch.setattr(host_memory, "host_error_text", lambda err: "invalid argument")
     config = SimpleNamespace(
         instance_id="test",
         parallel_config=SimpleNamespace(data_parallel_index=0, local_world_size=1),
@@ -584,10 +584,10 @@ def test_shared_host_pool_tracks_successful_registrations(
     pinned_ptrs = [backing.data_ptr() + i * page for i in range(successful)]
     attempts = 2 if fail_registration is None else fail_registration
     assert (
-        cudart.cudaHostRegister.call_args_list
+        register.call_args_list
         == [
-            call(backing.data_ptr(), page, 0),
-            call(backing.data_ptr() + page, 2 * page, 0),
+            call(backing.data_ptr(), page),
+            call(backing.data_ptr() + page, 2 * page),
         ][:attempts]
     )
     assert region.pinned_addresses == []
@@ -595,12 +595,10 @@ def test_shared_host_pool_tracks_successful_registrations(
     if fail_registration is None:
         assert result is not None
         assert [t.data_ptr() for t in result[0]] == pinned_ptrs
-        cudart.cudaHostUnregister.assert_not_called()
+        unregister.assert_not_called()
         region.cleanup.assert_not_called()
     else:
-        assert cudart.cudaHostUnregister.call_args_list == [
-            call(ptr) for ptr in reversed(pinned_ptrs)
-        ]
+        assert unregister.call_args_list == [call(ptr) for ptr in reversed(pinned_ptrs)]
         region.abort_startup_cleanup.assert_called_once_with()
 
 

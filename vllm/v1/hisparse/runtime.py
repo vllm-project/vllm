@@ -22,7 +22,7 @@ from vllm.platforms import current_platform
 from vllm.utils.host_memory import host_registration_ranges
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
-from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.utils.torch_utils import async_tensor_h2d, new_unpooled_stream
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.types import HiSparseResidencyUpdate
@@ -715,7 +715,7 @@ def _create_shared_topk_state(
 
 
 def _create_copy_stream(device: torch.device) -> torch.Stream:
-    return torch.Stream(device=device)
+    return new_unpooled_stream(device)
 
 
 class HiSparseIndexGroup:

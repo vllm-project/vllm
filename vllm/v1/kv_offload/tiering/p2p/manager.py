@@ -1330,8 +1330,6 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 [c.peer_id for c in new_connections],
             )
 
-        self._accept_new_peers(new_connections)
-
         for session in self._sessions.values():
             result = session.poll()
             for lr in result.loads:
@@ -1398,6 +1396,9 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     )
 
         self._reap_dead_sessions()
+        # After the reap: a reconnecting peer's new connection replaces the
+        # session its old one fed, which the transport has just marked dead.
+        self._accept_new_peers(new_connections)
         self._reap_unbound_stores()
         self._reap_idle_sessions()
         self._poll_retained()

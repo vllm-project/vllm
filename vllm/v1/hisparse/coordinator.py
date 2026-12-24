@@ -32,7 +32,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
     from vllm.v1.core.kv_cache_manager import KVCacheManager
 
 
@@ -111,10 +110,7 @@ class HiSparseCoordinator:
         max_model_len: int,
         *,
         num_reprefillable_tokens: int,
-        import_step_tokens: int = 0,
     ) -> None:
-        # Spec decode step tokens an import needs beyond its sequence.
-        self.import_step_tokens = import_step_tokens
         self.num_reprefillable_tokens = num_reprefillable_tokens
         groups = kv_cache_config.kv_cache_groups
 
@@ -1200,34 +1196,30 @@ class HiSparseCoordinator:
 
 
 def get_hisparse_coordinator(
-    kv_cache_manager: "KVCacheManager", vllm_config: "VllmConfig | None" = None
+    kv_cache_manager: "KVCacheManager",
+    *,
+    num_reprefillable_tokens: int | None = None,
 ) -> HiSparseCoordinator:
     """Return the coordinator shared by a KV cache manager's HiSparse groups.
 
-    The first call builds it from `vllm_config`, so every caller binding the
-    manager gets the same coordinator whatever the order. Memoised on the
-    HiSparse managers it binds itself to; must be built before the first
-    request is admitted.
+    Built on first call and memoised on the HiSparse managers it binds itself
+    to. Must run before the first request is admitted.
     """
     managers = tuple(kv_cache_manager.coordinator.single_type_managers)
     for manager in managers:
         coordinator = getattr(manager, "coordinator", None)
         if coordinator is not None:
             assert isinstance(coordinator, HiSparseCoordinator)
+            assert num_reprefillable_tokens in (
+                None,
+                coordinator.num_reprefillable_tokens,
+            )
             return coordinator
-    if vllm_config is None:
-        raise ValueError("Building the HiSparse coordinator needs the vLLM config.")
-    num_speculative_tokens = vllm_config.num_speculative_tokens
     coordinator = HiSparseCoordinator(
         kv_cache_manager.kv_cache_config,
         managers,
         kv_cache_manager.max_model_len,
-        num_reprefillable_tokens=vllm_config.num_reprefillable_tokens,
-        import_step_tokens=(
-            1 + num_speculative_tokens + vllm_config.num_lookahead_tokens
-            if num_speculative_tokens
-            else 0
-        ),
+        num_reprefillable_tokens=num_reprefillable_tokens or 0,
     )
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")

@@ -889,9 +889,10 @@ def test_varlen_decode_graphs_take_the_decode_cap_as_a_token_budget(monkeypatch)
             if d.max_query_len is not None
         )
 
-    assert varlen_tokens([8, 64]) == varlen_tokens([24]) == [1, 2, 4, 8, 10, 12, 14, 16]
+    expected = [*range(1, 9), 10, 12, 14, 16]
+    assert varlen_tokens([8, 64]) == varlen_tokens([24]) == expected
     # The decode token budget bounds them like uniform decode graphs.
-    assert varlen_tokens([24], max_decode_tokens=10) == [1, 2, 4, 8, 10]
+    assert varlen_tokens([24], max_decode_tokens=10) == [*range(1, 9), 10]
 
 
 def test_decode_graphs_stay_within_the_recorded_max(monkeypatch):

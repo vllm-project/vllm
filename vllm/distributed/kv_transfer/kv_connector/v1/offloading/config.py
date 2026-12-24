@@ -29,6 +29,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingHostPoolConfig,
     OffloadingModelConfig,
     OffloadingParallelConfig,
+    get_bool_option,
 )
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
@@ -234,6 +235,11 @@ def build_offloading_config(
 
     elif tokens_per_chunk is not None:
         tokens_per_chunk_int = int(tokens_per_chunk)
+        if tokens_per_chunk_int <= 0:
+            raise ValueError(
+                f"'block_size'={tokens_per_chunk_int} in kv_connector_extra_config "
+                "must be greater than 0."
+            )
 
         unique_tokens_per_block = set(group_tokens_per_block)
 
@@ -292,7 +298,7 @@ def build_offloading_config(
         vllm_config, kv_tp_replicas
     )
 
-    canonical_layout = bool(extra_config.get("canonical_layout", False))
+    canonical_layout = get_bool_option(extra_config, "canonical_layout", False)
 
     # Only canonical pages can be parallelism-invariant: they are
     # topology-free, so every config whose mappings derive portable, group by

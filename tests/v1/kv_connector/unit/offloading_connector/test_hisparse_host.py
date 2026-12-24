@@ -159,7 +159,7 @@ class Setup:
         self.manager.on_new_request(self.req_context())
 
     def req_context(self, req_id: str = "req") -> ReqContext:
-        return ReqContext(req_id=req_id, _offload_key_positions=self.positions)
+        return ReqContext(req_id=req_id)
 
     def source_key(self, block_idx: int) -> OffloadKey:
         (key,) = self.host.keys_of(self.request, block_idx, block_idx + 1)

@@ -73,8 +73,8 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
   No compatibility machinery (dual paths, deprecation shims, feature flags).
 - Wire protocols are the exception: version them and keep compatibility (the
   p2p tier's control and data protocols).
-- The manager boundary is the API surface: the target is small and serializable.
-  `ReqContext` is the current exception (ARCHITECTURE **API stability**).
+- The manager boundary is the API surface: the target is small and serializable
+  (ARCHITECTURE **API stability**).
 
 ## State
 

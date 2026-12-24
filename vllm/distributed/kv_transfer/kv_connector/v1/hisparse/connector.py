@@ -267,7 +267,10 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.bind_coordinator(
-            get_hisparse_coordinator(kv_cache_manager, self._vllm_config)
+            get_hisparse_coordinator(
+                kv_cache_manager,
+                num_reprefillable_tokens=self._vllm_config.num_reprefillable_tokens,
+            )
         )
 
     @property

@@ -7,10 +7,29 @@ import pytest
 import vllm
 from vllm.lora.request import LoRARequest
 from vllm.platforms import current_platform
+from vllm.utils.import_utils import has_humming
 
 from ..utils import multi_gpu_test
 
 MODEL_PATH = "openai/gpt-oss-20b"
+
+MXFP4_BACKENDS = [
+    "auto",
+    pytest.param(
+        "marlin",
+        marks=pytest.mark.skipif(
+            current_platform.is_rocm() or current_platform.is_xpu(),
+            reason="marlin not supported",
+        ),
+    ),
+    pytest.param(
+        "humming",
+        marks=pytest.mark.skipif(
+            not current_platform.is_cuda() or not has_humming(),
+            reason="humming not supported",
+        ),
+    ),
+]
 
 PROMPT_TEMPLATE = """<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.
 Knowledge cutoff: 2024-06
@@ -112,24 +131,12 @@ def generate_and_test(
             )
 
 
-@pytest.mark.parametrize(
-    "mxfp4_use_marlin",
-    [
-        False,
-        pytest.param(
-            True,
-            marks=pytest.mark.skipif(
-                current_platform.is_rocm() or current_platform.is_xpu(),
-                reason="marlin not supported",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("mxfp4_backend", MXFP4_BACKENDS)
 @pytest.mark.parametrize("specialize_active_lora", [True, False])
 def test_gpt_oss_lora(
     vllm_runner,
     gptoss20b_lora_files,
-    mxfp4_use_marlin,
+    mxfp4_backend,
     specialize_active_lora,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -144,8 +151,8 @@ def test_gpt_oss_lora(
         max_num_seqs=2,
         max_num_batched_tokens=2048,
         specialize_active_lora=specialize_active_lora,
-        moe_backend="marlin" if mxfp4_use_marlin else "auto",
-        linear_backend="marlin" if mxfp4_use_marlin else "auto",
+        moe_backend=mxfp4_backend,
+        linear_backend=mxfp4_backend,
         compilation_config=vllm.config.CompilationConfig(  # Avoid OOM
             cudagraph_specialize_lora=False,
         ),
@@ -157,24 +164,12 @@ def test_gpt_oss_lora(
 
 @multi_gpu_test(num_gpus=2)
 @pytest.mark.parametrize("fully_sharded_loras", [False, True])
-@pytest.mark.parametrize(
-    "mxfp4_use_marlin",
-    [
-        False,
-        pytest.param(
-            True,
-            marks=pytest.mark.skipif(
-                current_platform.is_rocm() or current_platform.is_xpu(),
-                reason="marlin not supported",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("mxfp4_backend", MXFP4_BACKENDS)
 def test_gpt_oss_lora_tp2(
     vllm_runner,
     gptoss20b_lora_files,
     fully_sharded_loras,
-    mxfp4_use_marlin,
+    mxfp4_backend,
     monkeypatch: pytest.MonkeyPatch,
 ):
     _enable_deterministic_lora_shrink(monkeypatch)
@@ -190,8 +185,8 @@ def test_gpt_oss_lora_tp2(
         gpu_memory_utilization=0.8,
         fully_sharded_loras=fully_sharded_loras,
         enable_expert_parallel=not fully_sharded_loras,
-        moe_backend="marlin" if mxfp4_use_marlin else "auto",
-        linear_backend="marlin" if mxfp4_use_marlin else "auto",
+        moe_backend=mxfp4_backend,
+        linear_backend=mxfp4_backend,
         compilation_config=vllm.config.CompilationConfig(
             cudagraph_specialize_lora=False,
         ),

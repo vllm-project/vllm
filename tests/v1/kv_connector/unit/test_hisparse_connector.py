@@ -83,9 +83,7 @@ def test_hisparse_coordinator_does_not_depend_on_binding_order(offloading_first)
 
     from tests.v1.core.test_prefix_caching import make_hisparse_kv_cache_config
 
-    vllm_config = SimpleNamespace(
-        num_speculative_tokens=2, num_lookahead_tokens=1, num_reprefillable_tokens=1
-    )
+    vllm_config = SimpleNamespace(num_reprefillable_tokens=1)
     hisparse = object.__new__(HiSparseConnector)
     hisparse._role = KVConnectorRole.SCHEDULER
     hisparse._vllm_config = vllm_config
@@ -113,7 +111,6 @@ def test_hisparse_coordinator_does_not_depend_on_binding_order(offloading_first)
     offloading.connector_scheduler.attach_hisparse_host.assert_called_once_with(
         coordinator
     )
-    assert coordinator.import_step_tokens == 4
     assert coordinator.num_reprefillable_tokens == 1
 
 

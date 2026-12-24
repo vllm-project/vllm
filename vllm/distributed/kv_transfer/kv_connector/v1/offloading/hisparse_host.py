@@ -4,7 +4,7 @@
 
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -132,7 +132,10 @@ class HiSparseHostPrimary:
                 del self._reading[key]
 
     def reserve_restores(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
+        self,
+        keys: Collection[OffloadKey],
+        positions: Mapping[OffloadKey, int],
+        req_context: ReqContext,
     ) -> bool:
         """Claim every one of `keys` for a restore, or none of them.
 
@@ -147,9 +150,8 @@ class HiSparseHostPrimary:
         if self._num_unallocated + len(keys) > free:
             return False
         for key in keys:
-            end_token = req_context.get_offload_key_position(key)
-            assert end_token is not None and key not in self._restoring
-            self._restoring[key] = _Restore(request, end_token)
+            assert key not in self._restoring
+            self._restoring[key] = _Restore(request, positions[key])
         self._num_unallocated += len(keys)
         return True
 
