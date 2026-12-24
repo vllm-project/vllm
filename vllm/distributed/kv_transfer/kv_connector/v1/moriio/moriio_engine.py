@@ -1001,6 +1001,10 @@ class MoRIIOWrapper:
 
     """
 
+    # prefill_admission="after_decode_alloc": transfers the decode allocated or
+    # released since the worker last reported them. None otherwise.
+    new_allocated_transfer_ids: list[TransferId] | None = None
+
     def __init__(
         self,
         moriio_engine: "IOEngine | None" = None,
@@ -1393,6 +1397,8 @@ class MoRIIOWrapper:
                 ),
                 decode_dp_rank=decode_dp_rank,
             )
+            if self.new_allocated_transfer_ids is not None:
+                self.new_allocated_transfer_ids.append(transfer_id)
 
     def _handle_write_done_message(self, data: dict):
         assert get_role() != ROLE.PRODUCER, (
@@ -1442,6 +1448,12 @@ class MoRIIOWrapper:
             self.done_req_ids.append(MoRIIOTransferAck(transfer_id, consumer_tp_size))
             self.done_remote_allocate_req_dict.pop(transfer_id, None)
             self._mark_transfer_terminal_locked(transfer_id)
+            # The decode will never allocate this transfer (it aborted the
+            # request or needs nothing from the prefill): release any prefill
+            # held for the allocation. The transfer is terminal, so its KV is
+            # not written.
+            if self.new_allocated_transfer_ids is not None:
+                self.new_allocated_transfer_ids.append(transfer_id)
 
     def fail_unallocated_write(self, transfer_id: TransferId) -> bool:
         """Mark a WRITE transfer terminal and release its source blocks if
