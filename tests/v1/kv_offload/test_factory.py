@@ -1129,6 +1129,12 @@ def test_cpu_spec_default_num_blocks_sizes_without_cpu_bytes(blocks_per_chunk):
     assert spec.num_chunks == -(-37 // blocks_per_chunk)
 
 
+@pytest.mark.parametrize("cpu_bytes_to_use", [False, "", [], {}, 0.5, -0.5])
+def test_cpu_spec_invalid_cpu_bytes_does_not_use_default_num_blocks(cpu_bytes_to_use):
+    with pytest.raises(ValueError, match="must be a number of bytes"):
+        _create_spec(cpu_bytes_to_use=cpu_bytes_to_use, default_num_blocks=37)
+
+
 def test_cpu_spec_cpu_bytes_to_use_overrides_default_num_blocks():
     spec = _create_spec(cpu_bytes_to_use=65536, default_num_blocks=1)
     baseline = _create_spec(cpu_bytes_to_use=65536)

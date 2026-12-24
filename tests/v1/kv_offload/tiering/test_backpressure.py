@@ -206,6 +206,28 @@ def test_ema_detector_float_options_must_be_numbers(option, value):
         EMABackpressureDetector(**options)
 
 
+@pytest.mark.parametrize(
+    "option",
+    ["high_water_s", "low_water_s", "alpha", "decay_half_life_s", "cooldown_s"],
+)
+def test_ema_detector_float_options_must_fit_in_a_float(option):
+    options = {"high_water_s": 0.010, "low_water_s": 0.002, option: 10**400}
+    with pytest.raises(ValueError, match=f"{option} must fit in a float"):
+        EMABackpressureDetector(**options)
+
+
+@pytest.mark.parametrize(
+    ("option", "minimum"), [("warmup_completions", 0), ("failure_threshold", 1)]
+)
+def test_ema_detector_count_options_minimum(option, minimum):
+    options = {"high_water_s": 0.010, "low_water_s": 0.002}
+    EMABackpressureDetector(**options, **{option: minimum})
+    with pytest.raises(
+        ValueError, match=f"{option} must be >= {minimum}, got {minimum - 1}"
+    ):
+        EMABackpressureDetector(**options, **{option: minimum - 1})
+
+
 @pytest.mark.parametrize("option", ["warmup_completions", "failure_threshold"])
 @pytest.mark.parametrize("value", ["3", True, 2.5])
 def test_ema_detector_count_options_must_be_integers(option, value):

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Spec for direct device <-> filesystem offloading."""
 
+import os
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
@@ -60,9 +61,14 @@ class FSOffloadingSpec(OffloadingSpec):
         worker_cls = FSWorkerFactory.get_worker_cls(self.extra_config)
         worker_cls.validate_extra_config(self.extra_config)
         root_dir = self.extra_config.get("root_dir")
-        if not root_dir:
+        if root_dir is None or root_dir == "":
             raise ValueError("root_dir must be specified in kv_connector_extra_config")
-        self.root_dir: str = root_dir
+        if not isinstance(root_dir, (str, os.PathLike)):
+            raise ValueError(f"root_dir must be a path, got {root_dir!r}")
+        root_dir_str = os.fspath(root_dir)
+        if not isinstance(root_dir_str, str) or not root_dir_str:
+            raise ValueError(f"root_dir must be a path, got {root_dir!r}")
+        self.root_dir: str = root_dir_str
         index_size = self.extra_config.get("fs_index_size", DEFAULT_INDEX_SIZE)
         # bool is an int subclass, so compare the exact type.
         if type(index_size) is not int:
@@ -78,7 +84,7 @@ class FSOffloadingSpec(OffloadingSpec):
         # Same naming as the FS secondary tier, so either can read the other's
         # files.
         self.file_mapper = FileMapper.from_offloading_spec(
-            root_dir=root_dir,
+            root_dir=self.root_dir,
             offloading_spec=self,
             blocks_per_file=self.blocks_per_chunk,
             parallel_agnostic=True,

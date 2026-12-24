@@ -296,9 +296,17 @@ class EMABackpressureDetector(BackpressureDetector):
         ):
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ValueError(f"{name} must be a number, got {value!r}")
+            try:
+                float(value)
+            except OverflowError as e:
+                raise ValueError(f"{name} must fit in a float, got {value!r}") from e
         if type(warmup_completions) is not int:
             raise ValueError(
                 f"warmup_completions must be an integer, got {warmup_completions!r}"
+            )
+        if warmup_completions < 0:
+            raise ValueError(
+                f"warmup_completions must be >= 0, got {warmup_completions}"
             )
         if failure_threshold is not None and type(failure_threshold) is not int:
             raise ValueError(

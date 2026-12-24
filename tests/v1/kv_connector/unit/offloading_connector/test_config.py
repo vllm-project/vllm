@@ -1505,6 +1505,9 @@ def test_fs_index_size_must_be_an_integer(tmp_path, fs_index_size):
     [
         "nan",
         "inf",
+        float("-inf"),
+        True,
+        False,
         threading.TIMEOUT_MAX * 2,
         10**400,
         None,
@@ -1524,7 +1527,24 @@ def test_tier_poll_interval_rejects_unwaitable_values(tier_poll_interval_s):
     assert str(exc_info.value).endswith(f"got {tier_poll_interval_s!r}")
 
 
-@pytest.mark.parametrize("value", ["10GB", float("nan"), float("inf"), [1]])
+@pytest.mark.parametrize(
+    ("tier_poll_interval_s", "expected"),
+    [("1.0", 1.0), (0, 0.0), (-1, -1.0), (threading.TIMEOUT_MAX,) * 2],
+)
+def test_tier_poll_interval_accepts_waitable_values(tier_poll_interval_s, expected):
+    spec = _create_connector_spec(
+        spec_name="TieringOffloadingSpec",
+        cpu_bytes_to_use=1 << 20,
+        tier_poll_interval_s=tier_poll_interval_s,
+    )
+    assert isinstance(spec, TieringOffloadingSpec)
+    assert spec.tier_poll_interval_s == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["10GB", float("nan"), float("inf"), [1], True, False, "", [], {}, 0.5, -0.5],
+)
 def test_cpu_bytes_to_use_must_be_a_number(value):
     with pytest.raises(ValueError, match="must be a number of bytes") as exc_info:
         _create_connector_spec(cpu_bytes_to_use=value)
@@ -1542,9 +1562,11 @@ def test_cpu_bytes_to_use_must_fit_one_chunk():
         ValueError, match=rf"at least one chunk \({chunk_bytes} bytes\), got"
     ):
         _create_connector_spec(cpu_bytes_to_use=chunk_bytes - 1)
-    spec = _create_connector_spec(cpu_bytes_to_use=chunk_bytes)
-    assert isinstance(spec, CPUOffloadingSpec)
-    assert spec.num_chunks == 1
+    # --kv-offloading-size is in GiB, so it can yield a fractional byte count.
+    for cpu_bytes_to_use in (chunk_bytes, chunk_bytes + 0.5, str(chunk_bytes)):
+        spec = _create_connector_spec(cpu_bytes_to_use=cpu_bytes_to_use)
+        assert isinstance(spec, CPUOffloadingSpec)
+        assert spec.num_chunks == 1
 
 
 def test_store_threshold_needs_a_tracker():

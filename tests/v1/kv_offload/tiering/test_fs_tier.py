@@ -866,10 +866,21 @@ def test_fs_tier_rejects_invalid_thread_counts(
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("root_dir", [None, ""])
-def test_fs_tier_rejects_missing_root_dir(root_dir):
+@pytest.mark.parametrize(
+    ("root_dir", "message"),
+    [
+        (None, "root_dir must be specified"),
+        ("", "root_dir must be specified"),
+        (True, "root_dir must be a path, got True"),
+        (False, "root_dir must be a path, got False"),
+        (0, "root_dir must be a path, got 0"),
+        (123, "root_dir must be a path, got 123"),
+        ([], r"root_dir must be a path, got \[\]"),
+    ],
+)
+def test_fs_tier_rejects_invalid_root_dir(root_dir, message):
     tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
-    with pytest.raises(ValueError, match="root_dir must be specified"):
+    with pytest.raises(ValueError, match=message):
         FileSystemTierManager(
             offloading_spec=_MOCK_OFFLOADING_SPEC,
             parent_ctx=_parent_ctx(memoryview(tensor.numpy())),

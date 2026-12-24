@@ -52,6 +52,7 @@ Example out-of-tree tier configuration:
 }
 """
 
+import math
 import threading
 from collections.abc import Mapping
 from dataclasses import replace
@@ -418,7 +419,12 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             self.tier_poll_interval_s = float(tier_poll_interval_s)
         except (TypeError, ValueError, OverflowError):
             self.tier_poll_interval_s = float("nan")  # rejected below
-        if not self.tier_poll_interval_s <= threading.TIMEOUT_MAX:
+        # float() accepts a bool, so it is rejected explicitly.
+        if (
+            isinstance(tier_poll_interval_s, bool)
+            or not math.isfinite(self.tier_poll_interval_s)
+            or self.tier_poll_interval_s > threading.TIMEOUT_MAX
+        ):
             raise ValueError(
                 "tier_poll_interval_s must be a finite number <= "
                 f"threading.TIMEOUT_MAX ({threading.TIMEOUT_MAX}), or <= 0 to "

@@ -3020,7 +3020,14 @@ class TestBindHostPortDefaults:
         mgr = self._construct(monkeypatch, dp_index=dp_index, port=port)
         assert mgr._local_id.endswith(":65535")
 
-    @pytest.mark.parametrize("timeout_s", [0, float("nan"), float("inf")])
+    def test_numeric_string_unbound_store_timeout_accepted(self, monkeypatch):
+        mgr = self._construct(monkeypatch, unbound_store_timeout_s="2.5")
+        assert mgr._unbound_store_timeout_s == 2.5
+
+    @pytest.mark.parametrize(
+        "timeout_s",
+        [0, -0.5, True, False, None, "", [], float("nan"), float("inf"), 10**400],
+    )
     def test_invalid_unbound_store_timeout_rejected(self, monkeypatch, timeout_s):
         with pytest.raises(ValueError, match="must be a positive finite number"):
             self._construct(monkeypatch, unbound_store_timeout_s=timeout_s)

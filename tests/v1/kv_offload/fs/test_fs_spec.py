@@ -102,6 +102,17 @@ def test_max_io_threads_must_be_an_integer(tmp_path, fs_backend, max_io_threads)
         _make_spec(tmp_path, fs_backend=fs_backend, **{key: max_io_threads})
 
 
+@pytest.mark.parametrize("root_dir", [True, False, 0, 123, [], ["/mnt/kv"]])
+def test_root_dir_must_be_a_path(root_dir):
+    config = make_offloading_config(
+        spec_name="FSOffloadingSpec",
+        cpu_bytes_to_use=None,
+        extra_config={"root_dir": root_dir},
+    )
+    with pytest.raises(ValueError, match="root_dir must be a path, got"):
+        OffloadingSpecFactory.create_spec(config)
+
+
 def test_read_mode_does_not_gate_the_manager(tmp_path):
     """Direction is enforced by the connector scheduler, which issues no store
     job for a manager that cannot write. The manager keeps no direction state

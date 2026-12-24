@@ -132,8 +132,14 @@ class FileSystemTierManager(SecondaryTierManager):
             enable_kv_events=enable_kv_events,
             locality=locality,
         )
-        if not root_dir:
+        if root_dir is None or root_dir == "":
             raise ValueError("root_dir must be specified for the fs secondary tier")
+        if not isinstance(root_dir, (str, os.PathLike)):
+            raise ValueError(f"root_dir must be a path, got {root_dir!r}")
+        root_dir_str = os.fspath(root_dir)
+        if not isinstance(root_dir_str, str) or not root_dir_str:
+            raise ValueError(f"root_dir must be a path, got {root_dir!r}")
+        root_dir = root_dir_str
         thread_counts = (n_read_threads, n_write_threads)
         # bool is an int subclass, so compare the exact type.
         if any(type(n) is not int or n < 0 for n in thread_counts) or not any(

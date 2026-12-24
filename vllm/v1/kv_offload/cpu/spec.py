@@ -219,9 +219,16 @@ class CPUOffloadingSpec(OffloadingSpec):
         if not 0 <= self.async_init_pin_pace < float("inf"):
             raise ValueError("async_init_pin_pace must be a finite number >= 0")
 
-        cpu_bytes = self.extra_config.get("cpu_bytes_to_use") or 0
+        cpu_bytes = self.extra_config.get("cpu_bytes_to_use")
+        if cpu_bytes is None:
+            cpu_bytes = 0
         try:
+            # int() accepts a bool, and truncates a fraction of a byte to 0 (unset).
+            if isinstance(cpu_bytes, bool):
+                raise ValueError("bool is not a number of bytes")
             cpu_bytes_to_use = int(cpu_bytes)
+            if cpu_bytes_to_use == 0 and float(cpu_bytes) != 0:
+                raise ValueError("not a whole byte")
         except (TypeError, ValueError, OverflowError) as e:
             raise ValueError(
                 f"cpu_bytes_to_use must be a number of bytes, got {cpu_bytes!r}"

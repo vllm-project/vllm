@@ -349,7 +349,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             timeout_s = float(unbound_store_timeout_s)
         except (TypeError, ValueError, OverflowError):
             timeout_s = float("nan")
-        if not 0 < timeout_s < float("inf"):
+        # float() accepts a bool, so it is rejected explicitly.
+        if isinstance(unbound_store_timeout_s, bool) or not (
+            0 < timeout_s < float("inf")
+        ):
             raise ValueError(
                 f"unbound_store_timeout_s must be a positive finite number, got "
                 f"{unbound_store_timeout_s!r}"
