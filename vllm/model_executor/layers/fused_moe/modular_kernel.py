@@ -1723,6 +1723,24 @@ class FusedMoEKernelModularImpl:
             a fused consumer.
 
         """
+        # ROCm GLM-5.4 DEP8 (VLLM_ROCM_FUSED_EP_MXFP8_MOE=1): dispatch, experts
+        # and combine in one cross-rank launch; None selects the staged path
+        # below on every rank (fused_ep_mxfp8_moe.py).
+        fused_ep = getattr(self.fused_experts, "fused_ep", None)
+        if fused_ep is not None:
+            fused_ep_out = fused_ep.maybe_apply(
+                self,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                expert_map,
+                apply_router_weight_on_input,
+            )
+            if fused_ep_out is not None:
+                return fused_ep_out
+
         output = hidden_states.new_empty(
             (
                 *hidden_states.shape[:-1],

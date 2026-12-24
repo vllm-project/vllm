@@ -126,3 +126,17 @@ Every route checks its amd-kernels entry's blocker and runs the stock path
 # Ergo with every route except the sharded draft Markov chain
 --kernel-config '{"amd_kernels": {"disabled_routes": ["ergo_draft_markov_sharded"]}}'
 ```
+
+## GLM-5.4 fused EP MoE (DP8 + EP8)
+
+GLM-5.4 with MXFP8 routed experts on 8 x MI355X (`--data-parallel-size 8
+--tensor-parallel-size 1 --enable-expert-parallel`, the amd-kernels MXFP8 MoE
+with `VLLM_MXFP8_MOE_BACKEND=amd_kernels`) can run each MoE call's dispatch,
+expert GEMMs and combine as one amd-kernels launch per rank
+(`moe.mxfp8_expert_parallel`) instead of all-gather, local experts and
+reduce-scatter. It is opt-in: `VLLM_ROCM_FUSED_EP_MXFP8_MOE=1`. Steps whose
+largest DP rank has more than `VLLM_ROCM_FUSED_EP_MXFP8_MOE_MAX_ROWS` tokens
+(default 256) keep the staged path on every rank. The startup log shows
+`[fused_ep] EP rank r/8: fused EP MXFP8 MoE ACTIVE` on every rank, or the
+reason it stays off. It holds an extra copy of the w13 scales (about 25 MiB
+per layer).
