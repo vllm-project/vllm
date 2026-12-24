@@ -126,6 +126,16 @@ def _fake_flydsl_import_modules():
     }
 
 
+def _fake_aiter_import_modules():
+    """Fake the AITER builders that `import aiter` loads; both run on a miss."""
+    fake_core = cast(Any, ModuleType("aiter.jit.core"))
+    fake_core.built = built = []
+    fake_core.build_module = lambda md_name, *args: built.append(md_name)
+    fake_utils = cast(Any, ModuleType("csrc.cpp_itfs.utils"))
+    fake_utils.compile_lib = lambda src_file, folder, *args: built.append(folder)
+    return {"aiter.jit.core": fake_core, "csrc.cpp_itfs.utils": fake_utils}
+
+
 @contextmanager
 def _patch_jit_modules(fake_knobs, *, cute_compile=_fake_cute_compile):
     """Patch the Triton and CuTeDSL imports touched by `jit_monitor.activate`."""
@@ -138,6 +148,7 @@ def _patch_jit_modules(fake_knobs, *, cute_compile=_fake_cute_compile):
                 "triton": fake_triton,
                 **_fake_cute_import_modules(cute_compile),
                 **_fake_flydsl_import_modules(),
+                **_fake_aiter_import_modules(),
                 **_fake_tilelang_import_modules(),
             },
         ),
@@ -439,6 +450,50 @@ def test_flydsl_hook_is_not_double_wrapped():
         first = MlirCompiler.__dict__["compile"]
         jit_monitor._setup_flydsl_jit_hook()
         assert MlirCompiler.__dict__["compile"] is first
+
+
+# ------------------------------------------------------------------
+# AITER hook
+# ------------------------------------------------------------------
+
+
+def test_aiter_builds_log_warning_and_still_build():
+    with _patch_jit_modules(_make_fake_knobs()):
+        core = sys.modules["aiter.jit.core"]
+        jit_monitor.activate()
+        with mock.patch.object(jit_monitor.logger, "warning_once") as warning_once:
+            core.build_module("mha_fwd", ["mha_fwd.cu"])
+            sys.modules["csrc.cpp_itfs.utils"].compile_lib("src", "pa_v1_0123")
+
+    assert core.built == ["mha_fwd", "pa_v1_0123"]
+    msgs = [call[0][0] % call[0][1:] for call in warning_once.call_args_list]
+    assert [msg.split(". ")[0] for msg in msgs] == [
+        "AITER JIT compilation during inference: mha_fwd",
+        "AITER JIT compilation during inference: pa_v1_0123",
+    ]
+
+
+def test_aiter_error_mode_raises_before_building():
+    with _patch_jit_modules(_make_fake_knobs()):
+        core = sys.modules["aiter.jit.core"]
+        jit_monitor.activate(mode="error")
+        with pytest.raises(RuntimeError, match="AITER JIT compilation.*: mha_fwd"):
+            core.build_module("mha_fwd")
+
+    assert core.built == []
+
+
+def test_aiter_is_not_imported_when_unused():
+    """Importing AITER initializes HIP, so the monitor never imports it."""
+
+    def aiter_modules():
+        return [n for n in sys.modules if n.split(".")[0] in ("aiter", "csrc")]
+
+    with _patch_jit_modules(_make_fake_knobs()):
+        for name in aiter_modules():
+            del sys.modules[name]
+        jit_monitor.activate()
+        assert aiter_modules() == []
 
 
 # ------------------------------------------------------------------
