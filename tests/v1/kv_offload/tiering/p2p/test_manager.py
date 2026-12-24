@@ -220,12 +220,15 @@ def _attach_fake_transports(mgr: P2PSecondaryTierManager) -> None:
     mgr._data = _Data()
 
 
-def _init_offloading_spec() -> SimpleNamespace:
+def _init_offloading_spec(
+    *, store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,)
+) -> SimpleNamespace:
     """Minimal offloading_spec for driving the real __init__."""
     return SimpleNamespace(
         config=SimpleNamespace(parallel=SimpleNamespace(data_parallel_index=0)),
         async_init=False,
         blocks_per_chunk=1,
+        store_triggers=store_triggers,
     )
 
 
@@ -310,6 +313,25 @@ class TestBackpressureRejected:
             parent_ctx=_parent_ctx(memoryview(bytearray(16))),
         )
         assert mgr.bp_detector is None
+
+
+@pytest.mark.parametrize("access_mode", ["readwrite", "write", "read"])
+def test_p2p_on_preemption_requires_read_only(monkeypatch, access_mode):
+    monkeypatch.setattr(manager_module, "NixlTransport", lambda *a, **k: object())
+    monkeypatch.setattr(manager_module, "ZmqTransport", lambda *a, **k: object())
+    monkeypatch.setattr(
+        manager_module.FileMapper,
+        "from_offloading_spec",
+        lambda **k: SimpleNamespace(get_run_config=lambda: {}),
+    )
+    spec = _init_offloading_spec(store_triggers=(StoreTrigger.ON_PREEMPTION,))
+    parent = _parent_ctx(memoryview(bytearray(16)))
+    if access_mode == "read":
+        mgr = P2PSecondaryTierManager(spec, parent, access_mode=access_mode)
+        assert not mgr.access_mode.can_write
+    else:
+        with pytest.raises(ValueError, match="writable P2P secondary tier"):
+            P2PSecondaryTierManager(spec, parent, access_mode=access_mode)
 
 
 # ---------------------------------------------------------------------------
@@ -2964,6 +2986,7 @@ class TestBindHostPortDefaults:
         spec = SimpleNamespace(
             async_init=False,
             blocks_per_chunk=1,
+            store_triggers=(StoreTrigger.ON_COMPUTE,),
             config=SimpleNamespace(
                 parallel=SimpleNamespace(data_parallel_index=dp_index)
             ),
