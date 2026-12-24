@@ -273,11 +273,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self.config = SchedulerOffloadConfig.from_spec(
             spec, vllm_config, kv_cache_config
         )
-        # Core applies the same check to every async load.
-        self._full_sequence_must_fit = (
-            vllm_config.scheduler_config.scheduler_reserve_full_isl
-            or not self.config.sync_load_budget_bytes
-        )
+        self._reserve_full_isl = vllm_config.scheduler_config.scheduler_reserve_full_isl
         self._group_configs_by_id = {
             config.group_idx: config for config in self.config.kv_group_configs
         }
@@ -1285,19 +1281,30 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if num_free_gpu_blocks is not None:
             start = req_status.num_locally_computed_tokens
             end = start + num_hit_tokens
-            if self._full_sequence_must_fit:
-                required_end, slack = req_status.req.num_tokens, 0
+            groups = [
+                group
+                for group in self.config.kv_group_configs
+                if issubclass(group.manager_cls, FullAttentionManager)
+            ]
+            # Core's full-sequence fit check covers the flag and any async load.
+            if self._reserve_full_isl or not self._fits_sync_load_budget(
+                req_status, start, num_hit_tokens
+            ):
+                num_tokens = req_status.req.num_tokens
+                min_new_blocks = sum(
+                    cdiv(num_tokens, group.tokens_per_block)
+                    - start // group.tokens_per_block
+                    for group in groups
+                )
             else:
                 # One block of slack per group keeps this a lower bound, as the
                 # scheduler may round the accepted hit down to a block.
-                required_end, slack = end, 1
-            min_new_blocks = sum(
-                cdiv(required_end, group.tokens_per_block)
-                - start // group.tokens_per_block
-                - slack
-                for group in self.config.kv_group_configs
-                if issubclass(group.manager_cls, FullAttentionManager)
-            )
+                min_new_blocks = sum(
+                    cdiv(end, group.tokens_per_block)
+                    - start // group.tokens_per_block
+                    - 1
+                    for group in groups
+                )
             if min_new_blocks > num_free_gpu_blocks and probe.readable_keys.issuperset(
                 self._keys_to_commit(req_status, end).keys
             ):
@@ -1584,6 +1591,24 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """Reserve the step's sync-load budget for a hit, if it fits."""
         req_id = req_status.req.request_id
         self._current_batch_sync_loads.discard(req_id)
+        if not self._fits_sync_load_budget(
+            req_status, num_computed_tokens, num_hit_tokens
+        ):
+            return False
+        assert num_hit_tokens is not None
+        self._current_batch_sync_load_bytes += (
+            num_hit_tokens * self.config.kv_bytes_per_token
+        )
+        self._current_batch_sync_loads.add(req_id)
+        return True
+
+    def _fits_sync_load_budget(
+        self,
+        req_status: RequestOffloadState,
+        num_computed_tokens: int,
+        num_hit_tokens: int | None,
+    ) -> bool:
+        """Whether a hit fits what is left of the step's sync-load budget."""
         # Keep at least one token to compute, or the request can't be scheduled.
         if (
             not self.config.sync_load_budget_bytes
@@ -1594,11 +1619,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # Overestimates sliding-window and recurrent groups, which load less.
         num_bytes = num_hit_tokens * self.config.kv_bytes_per_token
         budget = self.config.sync_load_budget_bytes
-        if self._current_batch_sync_load_bytes + num_bytes > budget:
-            return False
-        self._current_batch_sync_load_bytes += num_bytes
-        self._current_batch_sync_loads.add(req_id)
-        return True
+        return self._current_batch_sync_load_bytes + num_bytes <= budget
 
     def get_external_cache_hit_sources(
         self,

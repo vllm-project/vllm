@@ -3454,11 +3454,21 @@ class RecordingLRUCachePolicy(LRUCachePolicy):
     "secondary_tiers", [[], [{"type": "example"}]], ids=["cpu", "cpu_and_secondary"]
 )
 @pytest.mark.parametrize(
-    "num_blocks, num_tokens, reserve_full_isl",
-    [(14, 17, True), (15, 29, False)],
+    "num_blocks, num_tokens, reserve_full_isl, sync_load_budget_bytes",
+    [
+        pytest.param(14, 17, True, 0, id="flag_on"),
+        pytest.param(15, 29, False, 0, id="flag_off"),
+        pytest.param(15, 29, False, 1, id="flag_off_over_budget"),
+    ],
 )
 def test_waiting_cpu_hit_is_not_pinned(
-    secondary_tiers, num_blocks, num_tokens, reserve_full_isl, tmp_path, monkeypatch
+    secondary_tiers,
+    num_blocks,
+    num_tokens,
+    reserve_full_isl,
+    sync_load_budget_bytes,
+    tmp_path,
+    monkeypatch,
 ):
     """A CPU hit of an async load stays unpinned until the full input fits,
     with or without `scheduler_reserve_full_isl`."""
@@ -3472,6 +3482,7 @@ def test_waiting_cpu_hit_is_not_pinned(
         num_blocks=num_blocks,
         model=str(model),
         reserve_full_isl=reserve_full_isl,
+        sync_load_budget_bytes=sync_load_budget_bytes,
         eviction_policy="RecordingLRUCachePolicy",
         cache_policy_module_path=__name__,
     )
