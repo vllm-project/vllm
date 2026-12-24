@@ -309,6 +309,7 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
     kv_cache = SimpleNamespace(
         reserved_headroom_bytes=gib,
         torch_reserve_growth_bytes=0,
+        margin_floor_bytes=2 * gib,
         physical_bytes=gib,
         bytes_per_block=gib,
         blocks_within=lambda num_bytes: num_bytes // gib,
@@ -325,8 +326,11 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
         Platform.free_device_memory,
     )
     monkeypatch.setattr(accelerator, "memory_reserved", lambda *args: 2 * gib)
+    measured: list[dict] = []
     monkeypatch.setattr(
-        extensible_kv_cache, "measure_kv_cache_bytes", lambda **kwargs: 5 * gib
+        extensible_kv_cache,
+        "measure_kv_cache_bytes",
+        lambda **kwargs: measured.append(kwargs) or 5 * gib,
     )
     # One GiB of the 5 GiB budget is held for multimodal IPC.
     monkeypatch.setattr(
@@ -353,6 +357,8 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
     # 6 GiB free, of which extending to 4 blocks takes 3 and IPC keeps 1.
     left_free = 2 * gib - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
     assert limits == [2 * gib + left_free]
+    # The cache's own margin floor (2 GiB for multimodal models) sizes it.
+    assert measured[0]["margin_floor_bytes"] == 2 * gib
 
 
 @pytest.mark.parametrize(
@@ -375,6 +381,7 @@ def test_measured_sizing_warns_when_utilization_withholds_memory(
     kv_cache = SimpleNamespace(
         reserved_headroom_bytes=0,
         torch_reserve_growth_bytes=0,
+        margin_floor_bytes=extensible_kv_cache.KV_CACHE_MARGIN_FLOOR_BYTES,
         physical_bytes=gib,
         bytes_per_block=gib,
         blocks_within=lambda num_bytes: num_bytes // gib,
@@ -422,6 +429,7 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
     kv_cache = SimpleNamespace(
         reserved_headroom_bytes=7 * gib,
         torch_reserve_growth_bytes=0,
+        margin_floor_bytes=extensible_kv_cache.KV_CACHE_MARGIN_FLOOR_BYTES,
         physical_bytes=gib,
         bytes_per_block=gib,
         blocks_within=lambda num_bytes: num_bytes // gib,
