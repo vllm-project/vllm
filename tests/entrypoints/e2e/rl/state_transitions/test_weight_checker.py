@@ -41,18 +41,24 @@ from vllm.platforms import current_platform
 
 
 def weight_checker(
-    url: str, action: str, baseline=None, model=None
+    url: str, action: str, baseline=None, model=None, hash_algorithm=None
 ) -> requests.Response:
     body = {"action": action}
     if baseline is not None:
         body["baseline"] = baseline
     if model is not None:
         body["model"] = model
+    if hash_algorithm is not None:
+        body["hash_algorithm"] = hash_algorithm
+        if baseline is not None:
+            body["baseline_hash_algorithm"] = hash_algorithm
     return requests.post(f"{url}/weight_checker", json=body, timeout=300)
 
 
-def checksums(url: str, model=None) -> dict[str, str]:
-    response = weight_checker(url, "checksum", model=model)
+def checksums(url: str, model=None, hash_algorithm=None) -> dict[str, str]:
+    response = weight_checker(
+        url, "checksum", model=model, hash_algorithm=hash_algorithm
+    )
     response.raise_for_status()
     return response.json()["checksums"]
 
@@ -126,6 +132,37 @@ class TestSingleGPU:
             "mismatches": sorted([changed, missing]),
         }
 
+    def test_blake3_checksum_and_comparison(self, server_url):
+        def request(action, **kwargs):
+            return requests.post(
+                f"{server_url}/weight_checker",
+                json={"action": action, "hash_algorithm": "blake3", **kwargs},
+                timeout=300,
+            )
+
+        result = request("checksum").json()
+        assert result["hash_algorithm"] == "blake3"
+        baseline = result["checksums"]
+        assert baseline.keys() == checksums(server_url).keys()
+        assert request("checksum").json() == result
+        assert request("compare", baseline=baseline).status_code == 400
+        compare = {"baseline": baseline, "baseline_hash_algorithm": "blake3"}
+        assert request("compare", **compare).json() == {
+            "match": True,
+            "mismatches": [],
+            "hash_algorithm": "blake3",
+        }
+        try:
+            weight_checker(server_url, "reset").raise_for_status()
+            assert request("compare", **compare).json()["match"] is False
+        finally:
+            requests.post(
+                f"{server_url}/collective_rpc",
+                json={"method": "reload_weights"},
+                timeout=300,
+            ).raise_for_status()
+        assert request("compare", **compare).json()["match"] is True
+
     def test_reset_changes_weights_and_reload_restores_them(self, server_url):
         reset_reload_and_compare(server_url)
         assert ok(gen(server_url))
@@ -134,7 +171,8 @@ class TestSingleGPU:
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="IPC weight transfer uses CUDA IPC."
 )
-def test_ipc_weight_transfer_restores_reset_weights():
+@pytest.mark.parametrize("hash_algorithm", [None, "blake3"])
+def test_ipc_weight_transfer_restores_reset_weights(hash_algorithm):
     """The documented RL flow: reset, then transfer the checkpoint back."""
     if current_platform.is_xpu():
         pytest.skip("IPC weight transfer backend uses CUDA IPC handles")
@@ -143,7 +181,16 @@ def test_ipc_weight_transfer_restores_reset_weights():
         patch.dict(os.environ, {"VLLM_ALLOW_INSECURE_SERIALIZATION": "1"}),
         server(extra_args=args, port=8772) as url,
     ):
-        baseline = checksums(url)
+        if hash_algorithm is None:
+            baseline = checksums(url)
+        else:
+            response = requests.post(
+                f"{url}/weight_checker",
+                json={"action": "checksum", "hash_algorithm": hash_algorithm},
+                timeout=300,
+            )
+            response.raise_for_status()
+            baseline = response.json()["checksums"]
         weight_checker(url, "reset").raise_for_status()
         trainer_model = AutoModelForCausalLM.from_pretrained(
             MODEL_NAME, torch_dtype=torch.bfloat16
@@ -151,7 +198,10 @@ def test_ipc_weight_transfer_restores_reset_weights():
         client = HTTPVLLMWeightSyncClient(url)
         # send_weights() finishes the update itself; this makes it verify too.
         client.finish_weight_update = partial(  # type: ignore[method-assign]
-            client.finish_weight_update, baseline=baseline
+            client.finish_weight_update,
+            baseline=baseline,
+            hash_algorithm=hash_algorithm,
+            baseline_hash_algorithm=hash_algorithm,
         )
         trainer = WeightTransferTrainerFactory.trainer_init(
             IPCTrainerInitInfo(rank=0),
@@ -263,7 +313,7 @@ def eagle_checkpoints(tmp_path):
 
 
 @contextmanager
-def paused_eagle_server(eagle_checkpoints):
+def paused_eagle_server(eagle_checkpoints, hash_algorithm=None):
     target_path, draft_path, _, _ = eagle_checkpoints
     args = [
         "--served-model-name",
@@ -289,7 +339,11 @@ def paused_eagle_server(eagle_checkpoints):
         assert ok(gen(url, prompt))
         requests.post(f"{url}/pause?mode=abort", timeout=30).raise_for_status()
 
-        baseline = checksums(url, "both")
+        baseline = checksums(url, "both", hash_algorithm)
+        assert baseline == (
+            checksums(url, "target", hash_algorithm)
+            | checksums(url, "draft", hash_algorithm)
+        )
         # EAGLE reuses the target embedding and head.
         shared = {
             f"draft:dp0:pp0:pcp0:tp0:{name}"
@@ -304,18 +358,28 @@ def paused_eagle_server(eagle_checkpoints):
         assert ok(gen(url, prompt))
 
 
-def assert_mismatches(url, baseline, expected):
-    comparison = weight_checker(url, "compare", baseline, model="both")
+def assert_mismatches(url, baseline, expected, hash_algorithm=None):
+    comparison = weight_checker(
+        url, "compare", baseline, model="both", hash_algorithm=hash_algorithm
+    )
     comparison.raise_for_status()
-    assert comparison.json() == {"match": not expected, "mismatches": sorted(expected)}
+    result = {"match": not expected, "mismatches": sorted(expected)}
+    if hash_algorithm is not None:
+        result["hash_algorithm"] = hash_algorithm
+    assert comparison.json() == result
 
 
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="IPC weight transfer uses CUDA IPC."
 )
-def test_eagle_reset_and_recover(eagle_checkpoints):
+@pytest.mark.parametrize("hash_algorithm", [None, "blake3"])
+def test_eagle_reset_and_recover(eagle_checkpoints, hash_algorithm):
     _, _, target, draft = eagle_checkpoints
-    with paused_eagle_server(eagle_checkpoints) as (url, baseline, shared):
+    with paused_eagle_server(eagle_checkpoints, hash_algorithm) as (
+        url,
+        baseline,
+        shared,
+    ):
         target_keys = {key for key in baseline if not key.startswith("draft:")}
         draft_keys = baseline.keys() - target_keys
         target_shared = {key.removeprefix("draft:") for key in shared}
@@ -338,7 +402,7 @@ def test_eagle_reset_and_recover(eagle_checkpoints):
             ),
         ]:
             weight_checker(url, "reset", model=model).raise_for_status()
-            assert_mismatches(url, baseline, reset_keys)
+            assert_mismatches(url, baseline, reset_keys, hash_algorithm)
             for client, module in restore:
                 send_ipc_weights(client, module)
-            assert_mismatches(url, baseline, set())
+            assert_mismatches(url, baseline, set(), hash_algorithm)

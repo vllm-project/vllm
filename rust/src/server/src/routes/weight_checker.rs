@@ -42,6 +42,14 @@ impl WeightCheckerModel {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WeightHashAlgorithm {
+    #[default]
+    Sha256,
+    Blake3,
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct WeightCheckerRequest {
     action: WeightCheckerAction,
@@ -49,6 +57,8 @@ pub(crate) struct WeightCheckerRequest {
     baseline: Option<BTreeMap<String, String>>,
     #[serde(default)]
     model: WeightCheckerModel,
+    hash_algorithm: Option<WeightHashAlgorithm>,
+    baseline_hash_algorithm: Option<WeightHashAlgorithm>,
 }
 
 #[derive(Serialize)]
@@ -56,6 +66,8 @@ pub(crate) struct WeightCheckerRequest {
 pub(crate) enum WeightCheckerResponse {
     Checksums {
         checksums: BTreeMap<String, String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hash_algorithm: Option<WeightHashAlgorithm>,
     },
     Reset {
         status: &'static str,
@@ -64,6 +76,8 @@ pub(crate) enum WeightCheckerResponse {
         #[serde(rename = "match")]
         matched: bool,
         mismatches: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hash_algorithm: Option<WeightHashAlgorithm>,
     },
 }
 
@@ -78,6 +92,9 @@ pub async fn weight_checker(
             param = Some("baseline"),
             "action='compare' requires a 'baseline' object"
         ));
+    }
+    if body.action == WeightCheckerAction::Compare {
+        validate_baseline_hash_algorithm(body.hash_algorithm, body.baseline_hash_algorithm)?;
     }
     if body.model != WeightCheckerModel::Target {
         // Check every worker before any of them changes its weights.
@@ -110,28 +127,54 @@ pub async fn weight_checker(
         return Ok(Json(WeightCheckerResponse::Reset { status: "reset" }));
     }
 
-    let checksums = weight_checksums(client, body.model).await?;
+    let checksums =
+        weight_checksums(client, body.model, body.hash_algorithm.unwrap_or_default()).await?;
     let Some(baseline) = body.baseline.filter(|_| body.action == WeightCheckerAction::Compare)
     else {
-        return Ok(Json(WeightCheckerResponse::Checksums { checksums }));
+        return Ok(Json(WeightCheckerResponse::Checksums {
+            checksums,
+            hash_algorithm: body.hash_algorithm,
+        }));
     };
     let mismatches = mismatches(&checksums, &baseline);
     Ok(Json(WeightCheckerResponse::Compare {
         matched: mismatches.is_empty(),
         mismatches,
+        hash_algorithm: body.hash_algorithm,
     }))
+}
+
+/// Legacy baselines use SHA-256; an opt-in BLAKE3 comparison must identify its baseline.
+pub(crate) fn validate_baseline_hash_algorithm(
+    hash_algorithm: Option<WeightHashAlgorithm>,
+    baseline_hash_algorithm: Option<WeightHashAlgorithm>,
+) -> Result<(), ApiError> {
+    if hash_algorithm.unwrap_or_default() != baseline_hash_algorithm.unwrap_or_default() {
+        return Err(invalid_request!(
+            param = Some("baseline_hash_algorithm"),
+            "baseline_hash_algorithm must match hash_algorithm"
+        ));
+    }
+    Ok(())
 }
 
 /// Merge every worker's weight checksums, rejecting duplicate keys.
 pub(crate) async fn weight_checksums(
     client: &EngineCoreClient,
     model: WeightCheckerModel,
+    hash_algorithm: WeightHashAlgorithm,
 ) -> Result<BTreeMap<String, String>, ApiError> {
+    let args = match hash_algorithm {
+        WeightHashAlgorithm::Sha256 => vec![JsonValue::from(model.as_str())],
+        WeightHashAlgorithm::Blake3 => {
+            vec![JsonValue::from(model.as_str()), JsonValue::from("blake3")]
+        }
+    };
     let workers = client
         .collective_rpc(
             "compute_weight_checksums",
             None,
-            (model.as_str(),),
+            args,
             BTreeMap::<String, JsonValue>::new(),
         )
         .await

@@ -52,7 +52,7 @@ def _models(worker: "Worker", model: WeightCheckerModel) -> list[tuple[str, nn.M
 
 
 def compute_worker_weight_checksums(
-    worker: "Worker", model: WeightCheckerModel
+    worker: "Worker", model: WeightCheckerModel, hash_algorithm: str = "sha256"
 ) -> dict[str, str]:
     # data_parallel_rank is 0 in dense workers; only the index is unique.
     dp = worker.parallel_config.data_parallel_index
@@ -66,7 +66,7 @@ def compute_worker_weight_checksums(
         prefix = rank_prefix if role == "target" else f"{role}:{rank_prefix}"
         checksums.update(
             (prefix + key, digest)
-            for key, digest in compute_tensor_digests(module).items()
+            for key, digest in compute_tensor_digests(module, hash_algorithm).items()
         )
     return checksums
 

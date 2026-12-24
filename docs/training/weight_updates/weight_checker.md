@@ -1,7 +1,7 @@
 # Weight Checker
 
 The Weight Checker verifies that an RL weight update landed on every rank. It
-hashes each model parameter with SHA-256, so a caller can save the original
+hashes each model parameter with SHA-256 by default, so a caller can save the original
 digests, reset the weights, transfer them back, and confirm they match.
 
 To also check generated outputs before and after an update, see
@@ -27,6 +27,26 @@ without `baseline`) return HTTP 400. A `draft`/`both` request without a resident
 draft, or a `draft`/`both` reset under PP > 1, without a backend supporting draft
 updates, or with a drafter that has derived state, returns HTTP 409. Every worker
 is checked before any weight changes, so a 409 leaves all weights untouched.
+
+## GPU-native BLAKE3 checksums
+
+Pass `"hash_algorithm": "blake3"` to use BLAKE3-256. Contiguous CUDA and ROCm
+parameters are hashed on the GPU and only their 32-byte digests are copied to
+the host. CPU and other backends use the same BLAKE3 format, including dtype,
+shape, and logical tensor bytes. Non-contiguous parameters use the CPU path.
+
+```bash
+curl -X POST "$URL/weight_checker" -H 'Content-Type: application/json' \
+  -d '{"action":"checksum","hash_algorithm":"blake3"}' > baseline.json
+
+curl -X POST "$URL/weight_checker" -H 'Content-Type: application/json' \
+  -d "{\"action\":\"compare\",\"hash_algorithm\":\"blake3\",\"baseline_hash_algorithm\":\"blake3\",\"baseline\":$(jq .checksums baseline.json)}"
+```
+
+The checksum response includes `hash_algorithm` when explicitly requested.
+For `compare` or `/finish_weight_update`, pass `baseline_hash_algorithm` from
+the saved response. An untagged baseline uses SHA-256. Mismatched algorithms
+are rejected before comparing or finishing the update.
 
 ## Shared weights and reset scope
 
@@ -102,4 +122,5 @@ jq '{baseline: .checksums}' baseline.json | \
 - compressed-tensors online transforms and MoE weights padded beyond checkpoint
   shape (DeepEP hidden size, MXFP4) can report mismatches.
 - `--offload-backend prefetch` is not supported.
-- Hashing copies every weight to CPU, so keep it off latency-sensitive paths.
+- SHA-256 and the BLAKE3 CPU fallback copy weight data to the host. Keep checksum
+  requests outside latency-sensitive serving paths.

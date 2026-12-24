@@ -315,7 +315,7 @@ class EngineClient(ABC):
         raise NotImplementedError
 
     async def compute_weight_checksums(
-        self, model: "WeightCheckerModel" = "target"
+        self, model: "WeightCheckerModel" = "target", hash_algorithm: str = "sha256"
     ) -> list[dict[str, str]]:
         """Return rank-qualified weight digests from every worker of every engine."""
         raise NotImplementedError

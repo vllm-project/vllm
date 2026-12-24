@@ -39,12 +39,28 @@ def _weights(model: nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
         yield from _tensors(name, param)
 
 
+def _contiguous_bytes(weight: torch.Tensor) -> torch.Tensor:
+    # A contiguous singleton can still have a non-unit stride; byte views
+    # require a unit stride even in that case.
+    return weight.as_strided((weight.numel(),), (1,)).view(torch.uint8)
+
+
 def _digest_sync(weight: torch.Tensor) -> str:
-    data = weight.cpu().contiguous().view(-1).view(torch.uint8).numpy()
+    data = _contiguous_bytes(weight.cpu().contiguous()).numpy()
     return hashlib.sha256(data).hexdigest()
 
 
-def compute_tensor_digests(model: nn.Module) -> dict[str, str]:
+def compute_tensor_digests(
+    model: nn.Module, hash_algorithm: str = "sha256"
+) -> dict[str, str]:
+    if hash_algorithm == "blake3":
+        from vllm.model_executor.model_loader.weight_checksum_blake3 import (
+            compute_blake3_digests,
+        )
+
+        return compute_blake3_digests(dict(_weights(model)))
+    if hash_algorithm != "sha256":
+        raise ValueError(f"Unsupported weight checksum algorithm: {hash_algorithm}")
     # Same per-tensor sha256 as hashing each tensor's bytes serially; copies and
     # hashlib release the GIL, so tensors are hashed in parallel threads.
     weights = dict(_weights(model))
@@ -110,7 +126,7 @@ def compute_tensor_digests(model: nn.Module) -> dict[str, str]:
             local.bufs = bufs
         events = local.events
         bufs = local.bufs
-        data = weight.view(-1).view(torch.uint8)
+        data = _contiguous_bytes(weight)
         chunks = [
             data[i : i + chunk_bytes] for i in range(0, data.numel(), chunk_bytes)
         ]

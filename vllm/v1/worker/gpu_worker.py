@@ -441,9 +441,9 @@ class Worker(WorkerBase):
         return weight_checker_conflict(self, model, reset)
 
     def compute_weight_checksums(
-        self, model: WeightCheckerModel = "target"
+        self, model: WeightCheckerModel = "target", hash_algorithm: str = "sha256"
     ) -> dict[str, str]:
-        return compute_worker_weight_checksums(self, model)
+        return compute_worker_weight_checksums(self, model, hash_algorithm)
 
     def reset_weights(self, model: WeightCheckerModel = "target") -> None:
         reset_worker_weights(self, model)

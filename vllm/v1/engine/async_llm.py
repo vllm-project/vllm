@@ -1386,9 +1386,11 @@ class AsyncLLM(EngineClient):
         return await self.engine_core.is_sleeping_async()
 
     async def compute_weight_checksums(
-        self, model: str = "target"
+        self, model: str = "target", hash_algorithm: str = "sha256"
     ) -> list[dict[str, str]]:
-        return await self.engine_core.compute_weight_checksums_async(model)
+        return await self.engine_core.compute_weight_checksums_async(
+            model, hash_algorithm
+        )
 
     async def add_lora(self, lora_request: LoRARequest) -> bool:
         """Load a new LoRA adapter into the engine for future requests."""

@@ -14966,6 +14966,53 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn weight_checker_route_hash_algorithm_and_model_scope() {
+    let (mut app, engine_task) = admin_app_with_utility_replies(vec![
+        (
+            json!(["compute_weight_checksums", null, ["target"], {}]),
+            json!([{"tp0:a": "1"}]),
+        ),
+        (
+            json!(["weight_checker_conflict", null, ["draft", false], {}]),
+            json!([null]),
+        ),
+        (
+            json!(["compute_weight_checksums", null, ["draft", "blake3"], {}]),
+            json!([{"draft:tp0:a": "b2"}]),
+        ),
+        (
+            json!(["weight_checker_conflict", null, ["both", false], {}]),
+            json!([null]),
+        ),
+        (
+            json!(["compute_weight_checksums", null, ["both", "blake3"], {}]),
+            json!([{"tp0:a": "b1", "draft:tp0:a": "b2"}]),
+        ),
+    ])
+    .await;
+    for (request, expected) in [
+        (
+            json!({"action": "checksum", "hash_algorithm": "sha256"}),
+            json!({"checksums": {"tp0:a": "1"}, "hash_algorithm": "sha256"}),
+        ),
+        (
+            json!({"action": "checksum", "model": "draft", "hash_algorithm": "blake3"}),
+            json!({"checksums": {"draft:tp0:a": "b2"}, "hash_algorithm": "blake3"}),
+        ),
+        (
+            json!({"action": "compare", "model": "both", "hash_algorithm": "blake3", "baseline_hash_algorithm": "blake3", "baseline": {"tp0:a": "b1", "draft:tp0:a": "bad"}}),
+            json!({"match": false, "mismatches": ["draft:tp0:a"], "hash_algorithm": "blake3"}),
+        ),
+    ] {
+        let (status, body) = post_json(&mut app, "/weight_checker", request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, expected);
+    }
+    engine_task.abort_and_join().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn finish_weight_update_compares_weights_against_baseline() {
     let (mut app, engine_task) = admin_app_with_utility_replies(vec![
         (json!(["finish_weight_update", null, [], {}]), json!([null])),
@@ -14973,20 +15020,43 @@ async fn finish_weight_update_compares_weights_against_baseline() {
             json!(["compute_weight_checksums", null, ["target"], {}]),
             json!([{"tp0:a": "1"}]),
         ),
+        (json!(["finish_weight_update", null, [], {}]), json!([null])),
+        (
+            json!(["compute_weight_checksums", null, ["target"], {}]),
+            json!([{"tp0:a": "1"}]),
+        ),
+        (json!(["finish_weight_update", null, [], {}]), json!([null])),
+        (
+            json!(["compute_weight_checksums", null, ["target", "blake3"], {}]),
+            json!([{"tp0:a": "b1"}]),
+        ),
+        (json!(["finish_weight_update", null, [], {}]), json!([null])),
     ])
     .await;
 
-    let (status, body) = post_json(
-        &mut app,
-        "/finish_weight_update",
-        json!({"baseline": {"tp0:a": "9"}}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        body,
-        json!({"message": "Weight update finished", "match": false, "mismatches": ["tp0:a"]})
-    );
+    for (request, expected) in [
+        (
+            json!({"baseline": {"tp0:a": "9"}}),
+            json!({"message": "Weight update finished", "match": false, "mismatches": ["tp0:a"]}),
+        ),
+        (
+            json!({"hash_algorithm": "sha256", "baseline": {"tp0:a": "1"}}),
+            json!({"message": "Weight update finished", "match": true, "mismatches": [], "hash_algorithm": "sha256"}),
+        ),
+        (
+            json!({"hash_algorithm": "blake3", "baseline_hash_algorithm": "blake3",
+                   "baseline": {"tp0:a": "b1"}}),
+            json!({"message": "Weight update finished", "match": true, "mismatches": [], "hash_algorithm": "blake3"}),
+        ),
+        (
+            json!({"hash_algorithm": "blake3"}),
+            json!({"message": "Weight update finished", "hash_algorithm": "blake3"}),
+        ),
+    ] {
+        let (status, body) = post_json(&mut app, "/finish_weight_update", request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, expected);
+    }
     engine_task.abort_and_join().await;
 }
 
@@ -15006,8 +15076,24 @@ async fn weight_checker_route_rejects_invalid_requests_before_engine_calls() {
         json!({"action": "compare"}),
         json!({"action": "compare", "baseline": {"k": 1}}),
         json!({"action": "checksum", "model": "invalid"}),
+        json!({"action": "checksum", "hash_algorithm": "md5"}),
+        json!({"action": "compare", "baseline_hash_algorithm": "md5", "baseline": {"k": "v"}}),
+        json!({"action": "compare", "model": "both", "hash_algorithm": "blake3", "baseline": {"k": "v"}}),
+        json!({"action": "compare", "hash_algorithm": "blake3",
+               "baseline_hash_algorithm": "sha256", "baseline": {"k": "v"}}),
+        json!({"action": "compare", "baseline_hash_algorithm": "blake3", "baseline": {"k": "v"}}),
     ] {
         let (status, _) = post_json(&mut app, "/weight_checker", body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    for body in [
+        json!({"hash_algorithm": "md5", "weight_version": "step-1"}),
+        json!({"hash_algorithm": "blake3", "baseline": {"k": "v"}, "weight_version": "step-1"}),
+        json!({"hash_algorithm": "blake3", "baseline_hash_algorithm": "sha256",
+               "baseline": {"k": "v"}, "weight_version": "step-1"}),
+        json!({"baseline_hash_algorithm": "blake3", "baseline": {"k": "v"}, "weight_version": "step-1"}),
+    ] {
+        let (status, _) = post_json(&mut app, "/finish_weight_update", body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
     engine_task.abort_and_join().await;

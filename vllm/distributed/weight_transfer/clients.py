@@ -138,11 +138,23 @@ class HTTPVLLMWeightSyncClient:
         self,
         weight_version: str | None = None,
         baseline: dict[str, str] | None = None,
+        hash_algorithm: str | None = None,
+        baseline_hash_algorithm: str | None = None,
     ) -> None:
         """Finish the update; raise if the weights differ from `baseline`."""
-        fields = {"weight_version": weight_version, "baseline": baseline}
+        fields = {
+            "weight_version": weight_version,
+            "baseline": baseline,
+            "hash_algorithm": hash_algorithm,
+            "baseline_hash_algorithm": baseline_hash_algorithm,
+        }
         json = {key: value for key, value in fields.items() if value is not None}
         result = self._post("finish_weight_update", json or None)
+        if (
+            hash_algorithm is not None
+            and result.get("hash_algorithm") != hash_algorithm
+        ):
+            raise RuntimeError("Weight checksum algorithm differs from request")
         if baseline is not None and not result["match"]:
             mismatches = result["mismatches"]
             raise RuntimeError(

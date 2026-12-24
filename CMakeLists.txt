@@ -375,6 +375,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/muse_spark_mul_tanh_soft_cap_kernel.cu"
     "csrc/ngram_embedding_kernels.cu"
     "csrc/vocab_parallel_embedding_kernels.cu"
+    "csrc/weight_checksum_blake3.cu"
     "csrc/quantization/activation_kernels.cu"
     "csrc/quantization/w8a8/int8/scaled_quant.cu"
     "csrc/quantization/w8a8/fp8/common.cu"
