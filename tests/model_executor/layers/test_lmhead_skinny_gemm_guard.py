@@ -65,7 +65,7 @@ def _clean_env(monkeypatch):
     monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
     monkeypatch.setattr(
         "vllm.model_executor.layers.utils._amd_l3_cache_bytes",
-        lambda cache_info=None: 128 * 1024 * 1024,
+        lambda device: 128 * 1024 * 1024,
     )
     _skinny_guard_warned.clear()
     envs.disable_envs_cache()
@@ -146,10 +146,10 @@ def test_guard_decision():
 def test_no_memory_side_cache_disables_automatic_cap(monkeypatch):
     monkeypatch.setattr(
         "vllm.model_executor.layers.utils._amd_l3_cache_bytes",
-        lambda cache_info=None: 0,
+        lambda device: 0,
     )
     _skinny_gemm_max_weight_bytes.cache_clear()
-    assert _skinny_gemm_max_weight_bytes() is None
+    assert _skinny_gemm_max_weight_bytes(0) is None
 
     big = torch.zeros(BIG_SHAPE, dtype=torch.bfloat16)
     for n in (1, 2, 3, 4, 5):
@@ -193,6 +193,25 @@ _AMD_SMI_MI300X_CLASS = [
 ]
 
 
+def test_l3_follows_gpu_pci_address(monkeypatch):
+    """HIP device 0 can be the second GPU in amdsmi order."""
+    import amdsmi
+
+    props = torch.cuda.get_device_properties(0)
+    pci = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}"
+    bdfs = ["ffff:ff:1f.0", pci + ".0"]
+    caches = [_AMD_SMI_MI355X, _AMD_SMI_MI300X_CLASS]
+    monkeypatch.setattr(amdsmi, "amdsmi_get_processor_handles", lambda: [0, 1])
+    monkeypatch.setattr(amdsmi, "amdsmi_get_gpu_device_bdf", bdfs.__getitem__)
+    monkeypatch.setattr(
+        amdsmi, "amdsmi_get_gpu_cache_info", lambda h: {"cache": caches[h]}
+    )
+    with torch.accelerator.device_index(0):
+        assert _amd_l3_cache_bytes() == 128 << 20
+        bdfs[0] = pci + ".1"
+        assert _amd_l3_cache_bytes() is None
+
+
 def test_l3_parse_selects_level3_data_cache():
     """The parse takes the level-3 DATA_CACHE (the memory-side cache),
     not the L2 below it, in amdsmi's KB units."""
@@ -213,29 +232,17 @@ def test_cap_env_hardware_fallback_precedence(monkeypatch):
     unreadable L3 falls back to the documented 256 MiB; an explicit env
     value overrides the hardware."""
     _set_cap(None)
+    # One process can use multiple devices without clearing the cached caps.
     monkeypatch.setattr(
         "vllm.model_executor.layers.utils._amd_l3_cache_bytes",
-        lambda cache_info=None: 128 * 1024 * 1024,
+        lambda device: [128 << 20, None, 0][device],
     )
-    _skinny_gemm_max_weight_bytes.cache_clear()
-    assert _skinny_gemm_max_weight_bytes() == 128 * 1024 * 1024
-
-    monkeypatch.setattr(
-        "vllm.model_executor.layers.utils._amd_l3_cache_bytes",
-        lambda cache_info=None: None,
-    )
-    _skinny_gemm_max_weight_bytes.cache_clear()
-    assert _skinny_gemm_max_weight_bytes() == 256 * 1024 * 1024
-
-    monkeypatch.setattr(
-        "vllm.model_executor.layers.utils._amd_l3_cache_bytes",
-        lambda cache_info=None: 0,
-    )
-    _skinny_gemm_max_weight_bytes.cache_clear()
-    assert _skinny_gemm_max_weight_bytes() is None
+    assert _skinny_gemm_max_weight_bytes(0) == 128 << 20
+    assert _skinny_gemm_max_weight_bytes(1) == 256 << 20
+    assert _skinny_gemm_max_weight_bytes(2) is None
 
     _set_cap(1024 * 1024 * 1024)
-    assert _skinny_gemm_max_weight_bytes() == 1024 * 1024 * 1024
+    assert _skinny_gemm_max_weight_bytes(0) == 1024 * 1024 * 1024
 
 
 def test_census_warning_fires_once_per_site(caplog):
