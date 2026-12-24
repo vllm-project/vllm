@@ -16,13 +16,11 @@ from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.attention.backends.utils import (
-    create_fast_prefill_custom_backend,
-)
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayerConfig,
     KVCacheSpec,
+    KVCacheViews,
     MambaSpec,
 )
 from vllm.v1.worker.utils import (
@@ -165,9 +163,7 @@ def init_attn_backend(
                     f"{attn_backend.get_name()}."
                 )
             if layer_name in fast_prefill_eligible_layers:
-                attn_backend = create_fast_prefill_custom_backend(
-                    "FastPrefill", attn_backend
-                )
+                attn_backend = attn_backend.get_fast_prefill_backend_cls()
 
             layer_kv_cache_spec = kv_cache_group_spec.kv_cache_specs[layer_name]
 
@@ -214,7 +210,7 @@ def init_kv_cache(
     kv_cache_allocation_context: AbstractContextManager | None = None,
     *,
     attn_groups: Iterable[AttentionGroup] = (),
-) -> dict[str, Any]:
+) -> KVCacheViews:
     allocation_context = kv_cache_allocation_context or nullcontext()
     with allocation_context:
         kv_caches = allocate_kv_cache(

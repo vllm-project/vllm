@@ -4,6 +4,7 @@
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -320,11 +321,13 @@ def test_scheduler_role_initializes_store_scheduler_only():
     mock_worker.assert_not_called()
     assert connector.connector_scheduler is mock_scheduler.return_value
     assert connector.connector_worker is None
-    block_pool = MagicMock()
+    kv_cache_manager = MagicMock()
 
-    connector.bind_gpu_block_pool(block_pool)
+    connector.bind_kv_cache_manager(kv_cache_manager)
     assert isinstance(mock_scheduler.return_value, MagicMock)
-    mock_scheduler.return_value.bind_gpu_block_pool.assert_called_once_with(block_pool)
+    mock_scheduler.return_value.bind_kv_cache_manager.assert_called_once_with(
+        kv_cache_manager
+    )
 
 
 def test_scheduler_reports_mooncake_cache_source():
@@ -1473,7 +1476,11 @@ def test_finish_during_prefill_saves_only_completed_kv(
             config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
         )
     pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
-    connector.bind_gpu_block_pool(pool)
+    kv_mgr: Any = SimpleNamespace(
+        touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
+        free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
+    )
+    connector.bind_kv_cache_manager(kv_mgr)
     owned = pool.get_new_blocks(2)
     block_ids = ([b.block_id for b in owned],)
     init_none_hash(sha256)
@@ -1590,7 +1597,11 @@ def test_finish_preserves_both_store_jobs_and_releases_their_own_blocks(
             kv_config,
         )
     pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=4)
-    connector.bind_gpu_block_pool(pool)
+    kv_mgr: Any = SimpleNamespace(
+        touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
+        free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
+    )
+    connector.bind_kv_cache_manager(kv_mgr)
     owned = pool.get_new_blocks(3)
     block_ids = ([b.block_id for b in owned[:2]], [owned[2].block_id])
     init_none_hash(sha256)

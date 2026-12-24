@@ -90,17 +90,20 @@ class TieringMetricsTracker:
         tier_label: TierLabel,
         result: LookupResult,
         lookup_duration: float,
+        *,
+        record_sync: bool = True,
     ) -> None:
-        # Every sync lookup call counts, whatever its result.
-        self._stats.increase_counter(
-            TieringOffloadingMetrics.LOOKUP_SYNC_TIME,
-            lookup_duration,
-            labelvalues=tier_label,
-        )
-        self._stats.increase_counter(
-            TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED,
-            labelvalues=tier_label,
-        )
+        # Every scheduler-blocking lookup call counts, whatever its result.
+        if record_sync:
+            self._stats.increase_counter(
+                TieringOffloadingMetrics.LOOKUP_SYNC_TIME,
+                lookup_duration,
+                labelvalues=tier_label,
+            )
+            self._stats.increase_counter(
+                TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED,
+                labelvalues=tier_label,
+            )
 
         state = self._request_states.get(req_context.req_id)
         if state is None:
@@ -133,6 +136,19 @@ class TieringMetricsTracker:
         else:
             state.active_cascade_count += 1
             state.primary_read_chunk_count += len(transfer_job.chunk_ids)
+
+    def on_job_unregistered(self, job_metadata: _JobMetadataLike) -> None:
+        """Undo `on_job_registered` for a job that was never submitted."""
+        transfer_job = job_metadata.transfer_job
+        state = self._tier_states[job_metadata.tier_idx]
+        if transfer_job.is_promotion:
+            state.active_promotion_count -= 1
+            if transfer_job.is_materialized():
+                state.primary_write_chunk_count -= len(transfer_job.chunk_ids)
+                assert state.primary_write_chunk_count >= 0
+        else:
+            state.active_cascade_count -= 1
+            state.primary_read_chunk_count -= len(transfer_job.chunk_ids)
 
     def on_job_finished(
         self, job_metadata: _JobMetadataLike, result: JobResult
@@ -224,6 +240,25 @@ class TieringMetricsTracker:
                     labelvalues=label,
                 )
 
+    def add_tier_label(
+        self, tier_idx: int, tier_stats: OffloadingConnectorStats
+    ) -> None:
+        tier_label = self.tier_label(tier_idx)
+        _, values = tier_stats.metric_sections()
+        for name, label_values in values.items():
+            values[name] = {
+                tier_label + labelvalues: value
+                for labelvalues, value in label_values.items()
+            }
+
+    def record_tier_ready(self, tiers: list[SecondaryTierManager]) -> None:
+        for i, tier in enumerate(tiers):
+            self._stats.set_gauge(
+                TieringOffloadingMetrics.TIER_READY,
+                int(tier.is_ready()),
+                labelvalues=self.tier_label(i),
+            )
+
     def take_stats(self) -> OffloadingConnectorStats | None:
         active_transfer_stats = OffloadingConnectorStats()
         self._observe_active_transfer_stats(active_transfer_stats)
@@ -299,7 +334,8 @@ class TieringMetricsTracker:
         """
         self._stats.observe_histogram(
             TieringOffloadingMetrics.PROMOTION_LATENCY,
-            time.monotonic() - job_metadata.transfer_job.submit_time,
+            (time.monotonic() if result.finished_at is None else result.finished_at)
+            - job_metadata.transfer_job.submit_time,
             (
                 *self.tier_label(job_metadata.tier_idx),
                 "success" if result.success else "failure",
