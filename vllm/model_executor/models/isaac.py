@@ -18,6 +18,7 @@ from vllm.distributed import parallel_state
 from vllm.distributed import utils as dist_utils
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.attention import MMEncoderAttention
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -425,6 +426,11 @@ class IsaacProcessingInfo(BaseProcessingInfo):
         return IsaacConfig()
 
     def get_image_processor(self, **kwargs) -> IsaacImageProcessor:
+        # IsaacProcessor forwards scoped image kwargs at call time. Rescaling
+        # and normalization must stay together on the configured device.
+        kwargs.pop("images_kwargs", None)
+        kwargs.pop("do_rescale", None)
+        kwargs["do_normalize"] = not self.ctx.get_mm_config().mm_device_do_normalize
         return IsaacImageProcessor(**kwargs)
 
     def get_hf_processor(self, **kwargs) -> IsaacProcessor:
@@ -857,10 +863,12 @@ class IsaacVisionEmbedding(nn.Module):
         vision_cfg: PixelShuffleSiglip2VisionConfig,
         hidden_dim: int,
         output_dim: int,
+        input_norm: nn.Module,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ):
         super().__init__()
+        self.input_norm = input_norm
         self.transformer = Siglip2VisionTransformer(
             vision_cfg,
             quant_config=quant_config,
@@ -894,8 +902,12 @@ class IsaacVisionEmbedding(nn.Module):
         sequence_lengths: torch.Tensor | None = None,
         gather_idx: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        patches, grids = packed_seq_patches
+        # Isaac flattens each patch with RGB channels last.
+        dtype = self.transformer.embeddings.patch_embedding.params_dtype
+        pixels = self.input_norm(patches.reshape(-1, 3), dtype)
         hidden_states = self.transformer(
-            packed_seq_patches,
+            (pixels.view_as(patches), grids),
             pos_embeds=pos_embeds,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
@@ -934,6 +946,7 @@ class IsaacForConditionalGeneration(
     }
 
     supports_encoder_tp_data = True
+    supports_mm_device_do_normalize = True
 
     # To ensure correct weight loading and mapping.
     hf_to_vllm_mapper = WeightsMapper(
@@ -1020,6 +1033,7 @@ class IsaacForConditionalGeneration(
                 vision_cfg=vision_cfg,
                 hidden_dim=hidden_dim,
                 output_dim=config.hidden_size,
+                input_norm=build_mm_input_norm(vllm_config.model_config),
                 quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "vision_embedding"),
             )
@@ -1212,8 +1226,6 @@ class IsaacForConditionalGeneration(
         )
         device = self._get_execution_device(pixel_values)
         embeddings = self.vision_embedding.transformer.embeddings
-        patch_dtype = embeddings.patch_embedding.params_dtype
-
         if pixel_values.numel() == 0:
             empty_out = torch.empty(
                 (0, int(self.config.hidden_size)),
@@ -1222,11 +1234,7 @@ class IsaacForConditionalGeneration(
             )
             return empty_out, output_lengths
 
-        if pixel_values.device != device or pixel_values.dtype != patch_dtype:
-            pixel_values = pixel_values.to(
-                device=device, dtype=patch_dtype, non_blocking=True
-            )
-
+        pixel_values = pixel_values.to(device=device, non_blocking=True)
         pos_embeds = embeddings.get_packed_pos_embeds(spatial_shapes, device=device)
         attn_metadata = self._prepare_vision_attn_metadata(input_lengths, device=device)
         r = self.config.vision_config.pixel_shuffle_scale_factor
@@ -1422,7 +1430,10 @@ class IsaacForConditionalGeneration(
 
         embeddings = self.vision_embedding.transformer.embeddings
         patch_dim = embeddings.patch_embedding.input_size
-        patch_dtype = embeddings.patch_embedding.params_dtype
+        patch_dtype = (
+            self.vision_embedding.input_norm.input_dtype
+            or embeddings.patch_embedding.params_dtype
+        )
         embed_dim = embeddings.embed_dim
         pos_dtype = embeddings.position_embedding.weight.dtype
 
@@ -1466,14 +1477,6 @@ class IsaacForConditionalGeneration(
         pixel_values = mm_kwargs["pixel_values"]
         device = self._get_execution_device(pixel_values)
         embeddings = self.vision_embedding.transformer.embeddings
-        patch_dtype = embeddings.patch_embedding.params_dtype
-
-        if pixel_values.device != device or pixel_values.dtype != patch_dtype:
-            pixel_values_packed = pixel_values.to(
-                device=device, dtype=patch_dtype, non_blocking=True
-            )
-        else:
-            pixel_values_packed = pixel_values
 
         pos_embeds = embeddings.get_packed_pos_embeds(spatial_shapes, device=device)
         attn_metadata = self._prepare_vision_attn_metadata(input_lengths, device=device)
@@ -1481,7 +1484,7 @@ class IsaacForConditionalGeneration(
         attn_metadata.pop("max_seqlen", None)
 
         values: dict[str, torch.Tensor | None] = {
-            "pixel_values_packed": pixel_values_packed,
+            "pixel_values_packed": pixel_values.to(device=device, non_blocking=True),
             "pos_embeds": pos_embeds,
         }
         r = self.config.vision_config.pixel_shuffle_scale_factor
