@@ -1283,22 +1283,38 @@ def _kda_run_opt_worker(
     m = _k2_inputs(rank, device)
     table = torch.zeros(run.MAX_LAYERS, run.ROW_WORDS, dtype=torch.int64, device=device)
 
-    def launch(opt, kfast, ugp=1):
+    def launch(opt, kfast, ugp=1, *, nlayers=1, dma_in=0):
         # Regenerate the same seeded, strided states for each in-place update.
-        w = _kda_inputs(nb=4, nacc=4, dim_first=False, S=8, L=8)
-        out = torch.empty_like(w["prefix"])
-        row = run.row_words(
-            **w,
-            **mw,
-            core=None,
-            w_o=m["w_o"],
-            m_ares_nw=m["ares_nw"],
-            m_ares_qk=m["ares_qk"],
-            m_in_nw=m["in_nw"],
-            out=out,
-            slot=1,
-        )
-        run.fill_table(table, [row])
+        inputs = [
+            _kda_inputs(nb=4, nacc=4 + i, dim_first=False, S=8, L=8)
+            for i in range(nlayers)
+        ]
+        prefix = inputs[0]["prefix"]
+        out = torch.empty_like(prefix)
+        rows = []
+        states = [prefix]
+        for i, w in enumerate(inputs):
+            # Only the last 8 x 128 columns differ across layers. Using the
+            # previous layer's DMA data would leave all other chunks intact.
+            if i:
+                w["w_in"][:, -1024:].mul_(-1.0 if i == 1 else 0.5)
+            w["prefix"] = prefix
+            w["blocks"] = inputs[0]["blocks"]
+            states.extend((w["conv_state"], w["rstate"]))
+            rows.append(
+                run.row_words(
+                    **w,
+                    **mw,
+                    core=None,
+                    w_o=m["w_o"],
+                    m_ares_nw=m["ares_nw"],
+                    m_ares_qk=m["ares_qk"],
+                    m_in_nw=m["in_nw"],
+                    out=out if i == nlayers - 1 else None,
+                    slot=i + 1,
+                )
+            )
+        run.fill_table(table, rows)
         key = run.RunBuild(
             tokens=8,
             qlen=8,
@@ -1308,28 +1324,58 @@ def _kda_run_opt_worker(
             opt=opt,
             kfast=kfast,
             ugp=ugp,
+            handoff=int(nlayers > 1),
+            dma_in=dma_in,
         )
         k1s = torch.zeros(run.k1s_bytes(key), dtype=torch.uint8, device=device)
         compile_run(run, key)
+
+        def step():
+            runner.step_begin()
+            run.run_launch(
+                key,
+                table=table,
+                nlayers=nlayers,
+                k1s=k1s,
+                **runner.launch_args(),
+                **runner.peer_args(),
+            )
+
+        saved = [v.clone() for v in states] if dma_in else []
         dist.barrier(group=get_tp_group().cpu_group)
-        runner.step_begin()
-        run.run_launch(
-            key,
-            table=table,
-            nlayers=1,
-            k1s=k1s,
-            **runner.launch_args(),
-            **runner.peer_args(),
-        )
+        step()
         torch.accelerator.synchronize()
         assert not runner.health.any() and not runner.flags.any()
-        return out, w["prefix"], w["conv_state"], w["rstate"]
+        result = (out, *states)
+        if dma_in:
+            eager = [v.clone() for v in result]
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                step()
+            for _ in range(2):
+                for dst, src in zip(states, saved):
+                    dst.copy_(src)
+                out.fill_(float("nan"))
+                graph.replay()
+                torch.accelerator.synchronize()
+                assert not runner.health.any() and not runner.flags.any()
+                for i, (a, b) in enumerate(zip(result, eager)):
+                    assert torch.equal(a, b), i
+        return result
 
     base = layer.K2_OPT | layer.K2_OPT_MORE
     want = launch(base, kfast=0)
     got = launch(base | layer.K2_OPT_EXPERIMENTAL, kfast=3, ugp=6)
     for name, a, b in zip(("out", "prefix", "conv", "recurrent"), got, want):
         assert torch.equal(a, b), name
+
+    # First row self-primes, middle row consumes and replenishes, last
+    # row consumes without reading a fourth descriptor.
+    opt = base | layer.K2_OPT_EXPERIMENTAL
+    want = launch(opt, kfast=3, ugp=6, nlayers=3)
+    got = launch(opt, kfast=3, ugp=6, nlayers=3, dma_in=1)
+    for i, (a, b) in enumerate(zip(got, want)):
+        assert torch.equal(a, b), i
 
 
 @needs_gfx950

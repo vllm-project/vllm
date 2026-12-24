@@ -458,6 +458,33 @@ def mix_src(c, t, src, cc, c0):
     return ld_bf4(a["blocks"], t * a["blk_sm"] + src * a["blk_sr"] + col)
 
 
+def native_ix(chunk, token, k):
+    """BF16 index in [chunk, pair, K group, odd, token, 8].
+
+    A lane reads eight BF16s. In each row of 16 lanes the low half holds
+    the even MFMA operand, the high half the odd operand. Move that upper
+    half down with DPP. Only accumulator columns 0..7 are needed for C1.
+    """
+    return (
+        chunk * 1024
+        + (k // 64) * 512
+        + ((k % 32) // 8) * 128
+        + (k // 32 % 2) * 64
+        + token * 8
+        + k % 8
+    )
+
+
+def native_odd(x):
+    return fx.Vector.from_elements(
+        [
+            fx.Int32(update_dpp_i32(x[i], x[i], 0x108, 0xF, 0x3, False))
+            for i in range(4)
+        ],
+        fx.Int32,
+    )
+
+
 @traced
 def stage_mix(c, task):
     """Columns 128 task ..: the softmax mix of the sources (4 columns a thread,
@@ -471,6 +498,7 @@ def stage_mix(c, task):
     # read here, not in a traced branch (a method call on ``c`` there makes
     # FlyDSL carry ``c`` as branch state)
     tag_x = c.get("tag_x", False)
+    native = c.get("native_x", False)
     xp = c.get("xpad", 1)  # (KdaPreBuild.xrdy_at / the run kernel) pairs an XRDY slot
     wst = c.get("wst", ns + 1)  # WGT pairs a token
     early_w = c.get("waits", False)
@@ -543,7 +571,10 @@ def stage_mix(c, task):
         r = hw_rsq(tot * fx.Float32(1.0 / HIDDEN) + fx.Float32(c["out_eps"]))
         xw = bf4_words([mixed[j] * r * wn[j] for j in range(4)])
         if mine:
-            at = (t * HIDDEN + c0 + cc) // 2
+            if const_expr(native):
+                at = native_ix(task, t, cc) // 2
+            else:
+                at = (t * HIDDEN + c0 + cc) // 2
             if const_expr(tag_x):
                 # K2 (``layer.OPT_TAG_X``): the rows also as tagged pairs,
                 # which the router and latent GEMVs poll (no XRDY wait)

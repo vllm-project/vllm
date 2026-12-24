@@ -482,8 +482,13 @@ class RunBuild:
     # word), 2 the K1 body's mix (its in-norm weight; not shown to pay).
     # -1 (default): 1 when ``opt`` has ``layer.OPT_WAITS``, else 0
     waits: int = -1
+    # C1: pair the K1 projections and prefetch the last BF16 chunks
+    # during the preceding layer's K2 routing window.
+    dma_in: int = 0
 
     def __post_init__(self):
+        if self.tokens != 8 or self.qlen != 8 or self.state_len != 10:
+            object.__setattr__(self, "dma_in", 0)
         wide = self.tokens > XB_ALL
         if self.xbn < 0:
             object.__setattr__(self, "xbn", 7 if wide else 0)
@@ -863,6 +868,161 @@ def load_x(c, t0, n):
         kda.load_x(c, t0, n)
 
 
+# The tail of K2's xl is idle after the early projections. Keep the last
+# 64 KiB of the next K1 projection here. The first row primes itself.
+DMA_BASE = 60 * 1024
+DMA_BYTES = 64 * 1024
+
+
+def dma_byte(lane, wave, rg, q, tiled, lines):
+    """Same four 16-byte operands as kda.gemv_loads, in byte units."""
+    ch = wave + WAVES * (kda.PER_WAVE - 1)
+    if tiled:
+        return rg * 16 * HIDDEN * 2 + ch * 4096 + q * 1024 + lane * 16
+    if lines:
+        r = rg * 16 + lane % 8 + 8 * (q % 2)
+        k = ch * 128 + lane % 16 // 8 * 32 + lane // 16 * 8 + 64 * (q // 2)
+    else:
+        r = rg * 16 + lane % 16
+        k = ch * 128 + lane // 16 * 8 + 32 * q
+    return 2 * (r * HIDDEN + k)
+
+
+def dma_pos(lane, q, lines):
+    """Consume DMA's whole lines directly in MFMA order."""
+    if lines:
+        return (
+            (2 * (q // 2) + lane % 16 // 8) * 64
+            + lane // 16 * 16
+            + (q % 2) * 8
+            + lane % 8
+        )
+    return q * 64 + lane
+
+
+@traced
+def dma_prime(c, key, w_in, dst):
+    lane, wave, bid = c["lane"], c["wave"], c["bid"]
+    if bid >= NA:
+        # The last CTA can have one live group. All following CTAs
+        # duplicate the last weight group and suppress the result.
+        g = 2 * (bid - NA)
+        base = fx.Int32(fx.ptrtoint(dst)) + wave * 8192
+        for j in range_constexpr(2):
+            rg = fx.min(g + j, kda.GEMV_TASKS - 1)
+            for q in range_constexpr(4):
+                offset = dma_byte(lane, wave, rg, q, key.tiled, key.lines)
+                src = fx.to_llvm_ptr(
+                    fx.inttoptr(
+                        fx.PointerType.get(T.i8, fx.AddressSpace.Global),
+                        fx.Int64(w_in) + fx.Int64(offset),
+                    )
+                )
+                target = fx.to_llvm_ptr(
+                    fx.inttoptr(
+                        fx.PointerType.get(T.i8, fx.AddressSpace.Shared),
+                        fx.Int64(uniform(base + (j * 4 + q) * 1024)),
+                    )
+                )
+                rocdl.global_load_lds(
+                    src, target, 16, 0, aux=ir.IntegerAttr.get(T.i32, CM_NT)
+                )
+
+
+def dma_operands(c, j):
+    start = c["dma"] + (c["wave"] * 2 + j) * 1024
+    return [
+        fx.Vector(
+            fx.ptr_load(
+                start + 4 * dma_pos(c["lane"], q, c["lines"]),
+                result_type=fx.Vector.make_type(4, fx.Int32),
+            )
+        )
+        for q in range(4)
+    ]
+
+
+def native_x_reads(c):
+    """Get this wave's seven chunks. CM_DEV pairs with stage_mix's publish."""
+    desc = rsrc(c["xbuf"])
+    lane, wave = c["lane"], c["wave"]
+    return [
+        [
+            fx.Vector(
+                bo.buffer_load(
+                    desc,
+                    ((wave + WAVES * i) * 128 + p * 64 + lane) * 4,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
+            )
+            for p in range(2)
+        ]
+        for i in range(kda.PER_WAVE)
+    ]
+
+
+def native_gemv(c, gi, x, ops0, ops1):
+    """Two 16x8 outputs, one register copy of the BF16 input tile."""
+    a = fx.Vector.filled(4, 0.0, fx.Float32)
+    b = fx.Vector.filled(4, 0.0, fx.Float32)
+    for i in range(kda.PER_WAVE):
+        if i == kda.PER_WAVE - 1:
+            w0, w1 = dma_operands(c, 0), dma_operands(c, 1)
+        else:
+            w0 = kda.line_ops(ops0[i]) if c["lines"] else ops0[i]
+            w1 = kda.line_ops(ops1[i]) if c["lines"] else ops1[i]
+        for q in range(4):
+            v = x[i][q // 2]
+            if q % 2:
+                v = kda.native_odd(v)
+            v = v.bitcast(fx.BFloat16)
+            a = kda.mfma_bf16(w0[q].bitcast(fx.BFloat16), v, a)
+            b = kda.mfma_bf16(w1[q].bitcast(fx.BFloat16), v, b)
+        if len(ops0) < kda.PER_WAVE - 1:
+            ops0 = ops0 + kda.gemv_loads(c, 2 * gi, [len(ops0)])
+        if len(ops1) < kda.PER_WAVE - 1:
+            ops1 = ops1 + kda.gemv_loads(c, 2 * gi + 1, [len(ops1)])
+    return a, b
+
+
+@traced
+def native_input(c, gi):
+    """Read X once into registers. No store to xl, one reduction barrier."""
+    tid, lane, wave, red = c["tid"], c["lane"], c["wave"], c["red"]
+    on, tls, rtl = c["on"], c["tls"], c["rtl"]
+    xp = c.get("xpad", 1)
+    # Nine weight chunks (144 vector registers) in flight before X.
+    # Stream three more as the preceding MFMAs retire. Two arrived by DMA.
+    ops0 = kda.gemv_loads(c, 2 * gi, range(5))
+    ops1 = kda.gemv_loads(c, 2 * gi + 1, range(4))
+    stamp(on, rtl, tid, 5)
+    if lane < kda.PER_WAVE:
+        c["poll"]([(c["xrdy"], (wave + WAVES * lane) * xp, 1)])
+    # All lanes consume only the slices polled by this wave. Its last
+    # weight chunks have the same owner. Complete DMA before the LDS reads.
+    llvm.inline_asm(None, [], "s_waitcnt vmcnt(0)", "~{memory}", has_side_effects=True)
+    x = native_x_reads(c)
+    stamp(on, tls, tid, 4)
+    a, b = native_gemv(c, gi, x, ops0, ops1)
+    if lane % 16 < 8:
+        # Accumulator columns 8..15 are dead. Use their slots for group 1.
+        at = (wave * 64 + lane) * 4
+        fx.ptr_store(a, red + at)
+        fx.ptr_store(b, red + (at + 32))
+    gpu.barrier()
+    stamp(on, tls, tid, 5)
+    tt, r = tid // 32, tid % 16
+    half = tid // 16 % 2
+    rg = 2 * gi + half
+    if (tid < 256) & (rg < kda.GEMV_TASKS):
+        v = kda.bf16r(kda.row_sum(red, r, tt + 8 * half))
+        c["put"](c["proj"], tt * kda.NPROJ + rg * 16 + r, v)
+    gpu.barrier()
+    stamp(on, tls, tid, 6)
+
+
 @traced
 def k1_body(c, c2, cp, key, li):
     """K1 of the layer (``kda.build``'s kernel body, its stages) behind the
@@ -923,38 +1083,43 @@ def k1_body(c, c2, cp, key, li):
             if tid < NA:
                 c["poll"]([(c["hrdy"], tid, 1)])
             gpu.barrier()
-        ops0 = kda.gemv_loads(c, rg0, range(kda.PER_WAVE))
-        # group 1's first ``pre`` chunks in flight before the XRDY poll
-        pre = key.inproj if s <= kda.XT else 0
-        ops1 = kda.gemv_loads(c, rg1, range(pre))
-        stamp(on, rtl, tid, 5)
-        if const_expr(key.xnap > 0):
-            # the XRDY wait throttled: a gemv CTA is here long before x
-            # (``late`` 0), and its spin's loads share the path its own and
-            # the other CTAs' in_proj streams come in on
-            if tid < NA:
-                nap_wait(c["mb"], c["xrdy"], tid * (8 if key.xpad & 1 else 1), key.xnap)
-        kda.wait_x(c)
-        if const_expr(s <= kda.XT):
-            load_x(c, 0, s)
-            stamp(on, tls, tid, 4)
-            ops1 = ops1 + kda.gemv_loads(c, rg1, range(pre, max(pre, 4)))
-            kda.stage_gemv(c, rg0, ops0, 0, s)
-            stamp(on, tls, tid, 5)
-            ops1 = ops1 + kda.gemv_loads(c, rg1, range(max(pre, 4), kda.PER_WAVE))
-            kda.stage_gemv(c, rg1, ops1, 0, s)
-            stamp(on, tls, tid, 6)
+        if const_expr(key.dma_in):
+            native_input(c, gi)
         else:
-            stamp(on, tls, tid, 4)
-            for t0, n in gemv.token_tiles(s, kda.XT):
-                load_x(c, t0, n)
-                kda.stage_gemv(c, rg0, ops0, t0, n)
-            stamp(on, tls, tid, 5)
-            ops1 = kda.gemv_loads(c, rg1, range(kda.PER_WAVE))
-            for t0, n in gemv.token_tiles(s, kda.XT):
-                load_x(c, t0, n)
-                kda.stage_gemv(c, rg1, ops1, t0, n)
-            stamp(on, tls, tid, 6)
+            ops0 = kda.gemv_loads(c, rg0, range(kda.PER_WAVE))
+            # group 1's first ``pre`` chunks in flight before the XRDY poll
+            pre = key.inproj if s <= kda.XT else 0
+            ops1 = kda.gemv_loads(c, rg1, range(pre))
+            stamp(on, rtl, tid, 5)
+            if const_expr(key.xnap > 0):
+                # the XRDY wait throttled: a gemv CTA is here long before x
+                # (``late`` 0), and its spin's loads share the path its own and
+                # the other CTAs' in_proj streams come in on
+                if tid < NA:
+                    nap_wait(
+                        c["mb"], c["xrdy"], tid * (8 if key.xpad & 1 else 1), key.xnap
+                    )
+            kda.wait_x(c)
+            if const_expr(s <= kda.XT):
+                load_x(c, 0, s)
+                stamp(on, tls, tid, 4)
+                ops1 = ops1 + kda.gemv_loads(c, rg1, range(pre, max(pre, 4)))
+                kda.stage_gemv(c, rg0, ops0, 0, s)
+                stamp(on, tls, tid, 5)
+                ops1 = ops1 + kda.gemv_loads(c, rg1, range(max(pre, 4), kda.PER_WAVE))
+                kda.stage_gemv(c, rg1, ops1, 0, s)
+                stamp(on, tls, tid, 6)
+            else:
+                stamp(on, tls, tid, 4)
+                for t0, n in gemv.token_tiles(s, kda.XT):
+                    load_x(c, t0, n)
+                    kda.stage_gemv(c, rg0, ops0, t0, n)
+                stamp(on, tls, tid, 5)
+                ops1 = kda.gemv_loads(c, rg1, range(kda.PER_WAVE))
+                for t0, n in gemv.token_tiles(s, kda.XT):
+                    load_x(c, t0, n)
+                    kda.stage_gemv(c, rg1, ops1, t0, n)
+                stamp(on, tls, tid, 6)
     kda_tasks_run(c, c2, on, tls)
 
 
@@ -1051,6 +1216,10 @@ def k2_body(c, key):
             stamp(on, rtl, tid, 6)
     # ---- the routed experts
     tid, bid = rekey(c, key)
+    if const_expr(key.dma_in):  # noqa: SIM102 - compile-time guard
+        # Read the descriptor inside the guard, including at MAX_LAYERS.
+        if c["more_layers"]:
+            dma_prime(c, key, c["next_w_in"](), c["xl"] + DMA_BASE // 4)
     if const_expr(k2b.few_rows(s)):
         k2b.load_latq4(c)
     else:
@@ -1147,6 +1316,13 @@ def build(key: RunBuild):
     assert k2.k2_sent(kk2) and (key.opt & k2.OPT_SENT_FINAL)
     assert s <= 8 or (key.opt & k2.OPT_FIN_ONE)
     assert key.late in (0, 1, 2)
+    if key.dma_in:
+        # A skipped K1 cannot consume the first row's transfers. Delayed
+        # in_proj and the CTA-wide X wait use a different schedule.
+        assert key.dma_in == 1 and s == L == 8 and key.state_len == 10
+        assert not (key.ent or key.late or key.xnap)
+        assert (WAVES, kda.PER_WAVE, kda.KCH, kda.ROWS) == (8, 7, 128, 16)
+        assert NA == WAVES * kda.PER_WAVE and HIDDEN == NA * kda.KCH
     assert not key.handoff or (
         s == L == 8
         and key.handoff == 1
@@ -1201,9 +1377,13 @@ def build(key: RunBuild):
         f: RedF
         i: RedI
 
+    xl_words = k2.xl_words(s)
+    if key.dma_in:
+        xl_words = max(xl_words, (DMA_BASE + DMA_BYTES) // 4)
+
     @fx.struct
     class EarlyLds:
-        xl: fx.Array[fx.Int32, k2.xl_words(s), 16]
+        xl: fx.Array[fx.Int32, xl_words, 16]
         av: fx.Array[fx.Float32, THREADS, 16]
 
     @fx.struct
@@ -1267,6 +1447,15 @@ def build(key: RunBuild):
         hand: fx.Array[fx.Float32, s * COLS, 16]
         ltab: fx.Array[fx.Int32, 2 * ENTRIES if key.tab else 2, 16]
 
+    if key.dma_in:
+        # StageLds aliases xl. From the end of the early K2 projections
+        # until the next K1 GEMV, only UG, down, shared-down and latent-up
+        # can write this region. The latter two use the low part of xl.
+        # Only GEMV CTAs (bid >= NA) issue DMA. They never run K1 AttnRes
+        # and finish reading these weights before entering any KDA task.
+        assert max(lds_bytes(UgLds), lds_bytes(DownLds)) <= DMA_BASE
+        assert 2 * s * (max(k2b.SI, k2b.LAT) + gemv.LDS_PAD) <= DMA_BASE
+        assert DMA_BYTES == WAVES * 2 * 4 * 64 * 16
     total_lds = lds_bytes(Smem) + lds_bytes(RedLds) + lds_bytes(MainLds)
     assert total_lds <= LDS_BYTES, total_lds
 
@@ -1276,6 +1465,7 @@ def build(key: RunBuild):
         f"_ip{key.inproj}_k{key.kda0}_cf{key.cflag}_tail{key.tail}_tab{key.tab}_nap{key.nap}"
         f"_xb{key.xb}n{key.xbn}_pre{key.pre}_oh{key.ohold}_xn{key.xnap}_om{key.omap}_wv{key.wv}_kd{key.kdr}_ug{key.ugp}_fw{key.fw}_nw{key.nwp}_sd{key.std}_gx{key.gx}"
         + (f"_kf{key.kfast}" if key.kfast else "")
+        + ("_dma" if key.dma_in else "")
         + (f"_en{key.ent}" if key.ent else "")
         + (f"_hf{key.handoff}" if key.handoff else "")
         + (f"_ln{lean_of(key)}" if lean_of(key) else "")
@@ -1378,6 +1568,8 @@ def build(key: RunBuild):
             "xbn": key.xbn,
             "pre": key.pre,
             "nwp": key.nwp,
+            "native_x": bool(key.dma_in),
+            "dma": env["xl"] + DMA_BASE // 4 if key.dma_in else None,
             "st_defer": bool(key.std),
             "kfast": key.kfast if L == 8 and key.state_len == 10 else 0,
         }
@@ -1390,6 +1582,10 @@ def build(key: RunBuild):
             c1["wgt"] = sreg(k1s, lay1["wg1"][0], "wg1")
             c1["wst"] = wgt_stride(key)
         c1["waits"] = bool(waits_of(key) & 2)
+        if const_expr(key.dma_in):  # noqa: SIM102 - compile-time guard
+            # Use the actual table row even on a previous-FINAL handoff.
+            if li == 0:
+                dma_prime(c1, key, c1["args"]["w_in"], c1["dma"])
         par = env["par"]
         # the core hand-off (K1's KDA tasks -> K2's o_proj): the run's scratch
         ch = {"put": mb2.put, "put_words": mb2.put_words}
@@ -1481,6 +1677,8 @@ def build(key: RunBuild):
                 "nap": key.nap,
                 "ohold": key.ohold,
                 "omap": key.omap,
+                "more_layers": (li + 1 < env["nlayers"]) if key.dma_in else None,
+                "next_w_in": lambda: ent64(env, r0 + ROW_WORDS + _AT["w_in"] // 8),
                 "loads_first": bool(key.xb and key.gx),
                 "ug_ptr": key.ugp,
             }
@@ -1647,6 +1845,7 @@ def build(key: RunBuild):
             "w64": uniform(tid),
             "bid": bid,
             "table": table,
+            "nlayers": nlayers,
             "ltab": ltab,
             "scratch": scratch,
             "k1s": k1s,
