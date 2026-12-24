@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -16,6 +17,7 @@ import torch.distributed as dist
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_dcp_group
+from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.warmup.jit_warmup import (
     WarmupChoices,
@@ -1249,6 +1251,35 @@ def _use_cutedsl_direct_a2a(
     )
 
 
+if hasattr(torch.ops._C, "init_direct_dcp_timeout"):
+
+    @torch.library.register_fake("_C::init_direct_dcp_timeout")
+    def _fake_dcp_timeout(epoch, rank, operation, timeout_ns):
+        return epoch.new_empty(1, dtype=torch.int64)
+
+
+def _direct_dcp_timeout_ns(distributed_timeout: timedelta | None) -> int:
+    seconds = envs.VLLM_DIRECT_DCP_TIMEOUT_SECONDS
+    if seconds is None:
+        if distributed_timeout is None:
+            distributed_timeout = dist.constants.default_pg_nccl_timeout
+        assert distributed_timeout is not None
+        seconds = int(distributed_timeout.total_seconds())
+    ns = seconds * 1_000_000_000
+    if not 0 < ns < 2**63:
+        raise ValueError("Direct DCP timeout must be positive and fit in int64 ns")
+    return ns
+
+
+def _init_timeout(
+    workspace: DirectCPWorkspace, operation: str
+) -> tuple[int, torch.Tensor]:
+    ns = _direct_dcp_timeout_ns(get_distributed_timeout_or_none())
+    return ns, torch.ops._C.init_direct_dcp_timeout(
+        workspace.epoch, workspace.rank, operation, ns
+    )
+
+
 class DirectDCPA2AWorkspace(DirectCPWorkspace):
     """Persistent symmetric buffers for direct DCP output exchange."""
 
@@ -1273,6 +1304,7 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
         self.heads_per_rank = heads_per_rank
         self.head_dim = head_dim
 
+        self.timeout_ns, self.timeout_error = _init_timeout(self, "A2A")
         output_shape = (
             num_ubatches,
             2,
@@ -1336,6 +1368,8 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
             self.rank,
             self.max_num_tokens,
             is_lse_base_on_e,
+            self.timeout_ns,
+            self.timeout_error,
         )
         if self.cutedsl_counters is None:
             torch.ops._C.direct_dcp_a2a_lse_reduce(*args)
@@ -1447,6 +1481,7 @@ class DirectDCPQGatherWorkspace(DirectCPWorkspace):
             )
         self.head_dim = head_dim
 
+        self.timeout_ns, self.timeout_error = _init_timeout(self, "q-gather")
         query_shape = (
             num_ubatches,
             max_num_tokens,
@@ -1505,6 +1540,8 @@ class DirectDCPQGatherWorkspace(DirectCPWorkspace):
             self.padded_num_heads,
             query_multicast_ptr,
             signal_multicast_ptr,
+            self.timeout_ns,
+            self.timeout_error,
         )
         return output
 
@@ -1590,6 +1627,7 @@ class DirectDCPKVGatherWorkspace(DirectCPWorkspace):
             )
         self.max_gathered_tokens = max_gathered_tokens
 
+        self.timeout_ns, self.timeout_error = _init_timeout(self, "kv-gather")
         kv_shape = (num_ubatches, 2, max_gathered_tokens, token_dim)
         signal_shape = (num_ubatches, 2, self.world_size)
         self.received_kv, _ = self._allocate(kv_shape, dtype)
@@ -1625,6 +1663,8 @@ class DirectDCPKVGatherWorkspace(DirectCPWorkspace):
             self.max_gathered_tokens,
             kv_multicast_ptr,
             signal_multicast_ptr,
+            self.timeout_ns,
+            self.timeout_error,
         )
 
 

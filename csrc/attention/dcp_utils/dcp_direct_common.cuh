@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <cuda/atomic>
+#include <cuda/ptx>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -11,8 +13,6 @@
 #include "../../torch_utils.h"
 
 namespace vllm::direct_dcp {
-
-constexpr uint64_t kSpinLimit = 100000000;
 
 // Advance the invocation ID; its low bit selects one of two staging slots.
 static __global__ void increment_epoch_kernel(int64_t* epoch) {
@@ -72,15 +72,36 @@ __device__ __forceinline__ uint32_t load_acquire_system(const uint32_t* ptr) {
   return value;
 }
 
-__device__ __forceinline__ bool wait_for_epoch(const uint32_t* ptr,
-                                               uint32_t epoch) {
-  for (uint64_t spins = 0; spins < kSpinLimit; ++spins) {
-    if (load_acquire_system(ptr) == epoch) {
-      return true;
+struct PeerWait {
+  uint64_t timeout_ns;
+  int64_t* error;
+
+  PeerWait(int64_t ns, torch::stable::Tensor& status, int64_t device)
+      : timeout_ns(ns) {
+    STD_TORCH_CHECK(ns > 0 && status.is_cuda() && status.numel() == 1 &&
+                        status.get_device_index() == device,
+                    "invalid direct DCP timeout or error buffer");
+    error = status.mutable_data_ptr<int64_t>();
+  }
+
+  __device__ void wait_all(const uint32_t* signals, uint32_t epoch,
+                           int64_t world_size) const {
+    using cuda::ptx::get_sreg_globaltimer;
+    const uint64_t start = get_sreg_globaltimer();
+    signals += (epoch & 1u) * world_size;
+    for (int64_t source = 0; source < world_size; ++source) {
+      bool reported = false;
+      while (load_acquire_system(signals + source) != epoch) {
+        if (!reported && get_sreg_globaltimer() - start >= timeout_ns) {
+          // Any missing peer suffices. Keep waiting to avoid unpublished data.
+          cuda::atomic_ref<int64_t, cuda::thread_scope_system>(*error).store(
+              ((source + 1) << 32) | epoch, cuda::memory_order_release);
+          reported = true;
+        }
+      }
     }
   }
-  return false;
-}
+};
 
 inline void check_cuda_launch(const char* operation) {
   cudaError_t error = cudaGetLastError();
