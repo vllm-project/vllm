@@ -178,6 +178,9 @@ OPT_SLICE = 1
 OPT_UKV = 4
 OPT_IQ = 8
 OPT_UKP = 16
+OPT_TOKEN = 32  # run K1's token-major AttnRes producer
+OPT_EARLY_QC = 64  # publish the normalized query before packing cache rows
+OPT_NORM_PRELOAD = 128  # issue all norm weights and slots before waiting on QA
 DSA_PRE_OPT = OPT_SLICE | OPT_UKV | OPT_IQ | OPT_UKP
 
 assert X_TASKS > 0 and XA0 + X_TASKS <= NA and QB0 >= MAX_S and UK0 + UK_TASKS == BLOCKS
@@ -512,7 +515,7 @@ def mxfp4_code(x):
 
 
 @traced
-def stage_ikey(c, t, y):
+def stage_ikey(c, t, y, pre_slot=None):
     """Token t's indexer key (``y``: elements 4 (tid % 32) .., LayerNormed bf16)
     -> MXFP4 in the indexer cache at its slot (``_store_key``'s page layout:
     4 x 1024 B payload, then AITER's transposed 16 x 4 scale tile), and its
@@ -523,7 +526,10 @@ def stage_ikey(c, t, y):
     code, inv = mxfp4_scale(am)
     q = [mxfp4_code(y[j] * inv) for j in range(4)]
     h = q[0] | (q[1] << 4) | (q[2] << 8) | (q[3] << 12)
-    islot = uniform(ld_i32(a["islots"], t * 2))
+    if const_expr(pre_slot is not None):
+        islot = pre_slot
+    else:
+        islot = uniform(ld_i32(a["islots"], t * 2))
     if (tid < 32) & (islot >= 0):
         g = tid // 8
         off = islot % IK_PAGE
@@ -552,6 +558,17 @@ def stage_norm(c, t):
     col = is_q.select(tid * 4, QL + (tid - QL // 4) * 4)
     pe = QL + KVL + fx.min(tid, ROPE // 4 - 1) * 4
     kc = (tid % 32) * 4
+    preload = c["opt"] & OPT_NORM_PRELOAD
+    early_qc = c["opt"] & OPT_EARLY_QC
+    pre_slot = None
+    if const_expr(preload):
+        nw = ld_bf4(a["q_nw"], fx.min(tid, QL // 4 - 1) * 4)
+        kw = ld_bf4(a["kv_nw"], fx.max(tid - QL // 4, 0) * 4)
+        lw = ld_bf4(a["ik_nw"], kc)
+        lb = ld_bf4(a["ik_nb"], kc)
+        slot = uniform(ld_i32(a["slots"], t * 2))
+        if const_expr(c["idx"]):
+            pre_slot = uniform(ld_i32(a["islots"], t * 2))
     got = c["poll"](
         [
             (c["qa"], (t * QKV_A + col) // 2, 2),
@@ -565,8 +582,9 @@ def stage_norm(c, t):
     qs, kvs = block_sum2(c, sq)
     rq = hw_rsq(qs * fx.Float32(1.0 / QL) + fx.Float32(c["q_eps"]))
     rkv = hw_rsq(kvs * fx.Float32(1.0 / KVL) + fx.Float32(c["kv_eps"]))
-    nw = ld_bf4(a["q_nw"], fx.min(tid, QL // 4 - 1) * 4)
-    kw = ld_bf4(a["kv_nw"], fx.max(tid - QL // 4, 0) * 4)
+    if const_expr(not preload):
+        nw = ld_bf4(a["q_nw"], fx.min(tid, QL // 4 - 1) * 4)
+        kw = ld_bf4(a["kv_nw"], fx.max(tid - QL // 4, 0) * 4)
     qn = [bf16r(v[j] * rq * nw[j]) for j in range(4)]
     kn = [bf16r(v[j] * rkv * kw[j]) for j in range(4)]
     if is_q:
@@ -576,6 +594,10 @@ def stage_norm(c, t):
             (t * QL + tid * 4) // 2,
             cache_modifier=CM_DEV,
         )
+    if const_expr(early_qc):
+        # QCR guards only the normalized query. No cache consumer runs until
+        # the launch ends, so query projections can overlap cache packing.
+        publish(c["put"], c["qcr"], t, fx.Int32(1), tid == 0)
     if const_expr(c["dump"]):  # noqa: SIM102 (compile-time, then traced)
         if tid >= QL // 4:
             bo.buffer_store(
@@ -593,7 +615,8 @@ def stage_norm(c, t):
     )
     code = code_ceil(sc)
     inv = rcp_pow2(code)
-    slot = uniform(ld_i32(a["slots"], t * 2))
+    if const_expr(not preload):
+        slot = uniform(ld_i32(a["slots"], t * 2))
     if slot >= 0:
         blk = slot // a["kv_bs"]
         off = slot % a["kv_bs"]
@@ -624,14 +647,16 @@ def stage_norm(c, t):
     s2 = butterfly(d[0] * d[0] + d[1] * d[1] + d[2] * d[2] + d[3] * d[3],
                    (16, 8, 4, 2, 1))  # fmt: skip
     rs = hw_rsq(s2 * fx.Float32(1.0 / IKD) + fx.Float32(c["k_eps"]))
-    lw = ld_bf4(a["ik_nw"], kc)
-    lb = ld_bf4(a["ik_nb"], kc)
+    if const_expr(not preload):
+        lw = ld_bf4(a["ik_nw"], kc)
+        lb = ld_bf4(a["ik_nb"], kc)
     y = [bf16r(d[j] * rs * lw[j] + lb[j]) for j in range(4)]
     if tid < 32:
         bo.buffer_store(bf4_words(y), rsrc(a["ik_out"]), (t * IKD + kc) // 2)
     if const_expr(c["idx"]):
-        stage_ikey(c, t, y)
-    publish(c["put"], c["qcr"], t, fx.Int32(1), tid == 0)
+        stage_ikey(c, t, y, pre_slot)
+    if const_expr(not early_qc):
+        publish(c["put"], c["qcr"], t, fx.Int32(1), tid == 0)
     gpu.barrier()
 
 
@@ -883,6 +908,7 @@ def build(key: DsaPreBuild):
     lay = scratch_layout(key)
     xrow = HIDDEN + LDS_PAD
     assert 1 <= s <= 16 and key.nblocks >= 1
+    token = bool(key.opt & OPT_TOKEN) and s == 8
 
     @fx.struct
     class AttnLds:
@@ -990,6 +1016,9 @@ def build(key: DsaPreBuild):
             "iw_scale": key.iw_scale,
             "tiled": key.tiled,
             "opt": key.opt,
+            "ar_tok": 3 if token else 0,
+            "ar_pre": bool(key.opt & OPT_SLICE),
+            "tk_own": True,
             "vals_all": vals_all(s, ns),
             "put": mb.put,
             "put_bf": mb.put_bf,
@@ -1051,15 +1080,18 @@ def build(key: DsaPreBuild):
         stamp_begin(on, tls, tid, TL_POINTS)
         iq_task = first_task(bid, IQ0)  # one a CTA
         if bid < NA:
-            if const_expr(key.opt & OPT_SLICE):
-                stage_slice_pre(c, bid, slice_loads(c, bid))
+            if const_expr(token):
+                kda.tok_stages(c, bid)
             else:
-                stage_slice(c, bid)
-            stamp(on, tls, tid, 1)
-            stage_gates(c, bid)
-            stamp(on, tls, tid, 2)
-            stage_mix(c, bid)
-            stamp(on, tls, tid, 3)
+                if const_expr(key.opt & OPT_SLICE):
+                    stage_slice_pre(c, bid, slice_loads(c, bid))
+                else:
+                    stage_slice(c, bid)
+                stamp(on, tls, tid, 1)
+                stage_gates(c, bid)
+                stamp(on, tls, tid, 2)
+                stage_mix(c, bid)
+                stamp(on, tls, tid, 3)
             if (bid >= XA0) & (bid < XA0 + X_TASKS):
                 extra_task(c, bid - XA0, proj_loads(c, GEMV_CTAS + bid - XA0))
             else:

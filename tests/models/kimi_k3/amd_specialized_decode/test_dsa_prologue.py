@@ -448,9 +448,11 @@ def test_d1a_tiled_projections_bit_equal() -> None:
 
     args = (8, 4, d.DSA_PRE_OPT, [11, 200])
     ref = _opt_launches(*args, n=1)[0][0]
-    got = _opt_launches(*args, n=1, tile=True)[0][0]
-    for k, expected in ref.items():
-        assert torch.equal(got[k].view(torch.uint8), expected.view(torch.uint8)), k
+    extra = d.OPT_TOKEN | d.OPT_EARLY_QC | d.OPT_NORM_PRELOAD
+    for opt in (d.DSA_PRE_OPT, d.DSA_PRE_OPT | extra):
+        got = _opt_launches(8, 4, opt, args[-1], n=1, tile=True)[0][0]
+        for k, expected in ref.items():
+            assert torch.equal(got[k].view(torch.uint8), expected.view(torch.uint8)), k
 
 
 def _opts_tested():
