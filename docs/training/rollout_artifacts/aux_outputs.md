@@ -2,7 +2,7 @@
 
 An RL trainer recomputes the logprobs of the tokens an inference engine sampled. Some values the engine computed on the way cannot be recomputed by the trainer, such as the experts each MoE layer routed a position to (routed experts, R3). They have to travel with the rollout. Returned inline, they force the client to hold every row it received and hand it to each request or trainer worker that needs the same prefix; for long multi-turn rollouts that is most of the data.
 
-This page specifies the second path: an engine started with `object_key_prefix` writes every request's rows once to a shared object store, and the response lists object keys instead of rows. Any process that can reach the store reads them. The path is chosen per engine, not per request: an engine with `object_key_prefix` delivers every request this way, and one without returns every request's rows inline. On such an engine a request's `cache_salt` is its **scope**: the requests that share KV and objects, and the objects removed together. The user guide is [Routed Experts Return](routed_experts.md#delivering-routed-experts-through-a-shared-object-store).
+This page specifies the second path: an engine started with `object_key_prefix` writes auxiliary rows to a shared object store, and the response lists object keys instead of rows. Any process that can reach the store reads them. The delivery path is chosen per engine; each request can select its rows or opt out with [a collection window](#per-request-collection-windows). Without `object_key_prefix`, only routed experts support inline delivery; hidden states and raw top-k outputs require the object store. On an object-store engine a request's `cache_salt` is its **scope**: the requests that share KV and objects, and the objects removed together. The user guide is [Routed Experts Return](routed_experts.md#delivering-routed-experts-through-a-shared-object-store).
 
 **Single-tenant deployments only.** A cache salt appears, percent-encoded, in the keys of the objects it scopes, and those keys are listed to the client and readable by every process that reaches the store. Use this mode for RL rollouts whose clients all belong to one job, with the session or trajectory id as the salt, never with salts used as secrets that separate tenants.
 
@@ -16,6 +16,10 @@ This page specifies the second path: an engine started with `object_key_prefix` 
 - **Listing.** The `aux_objects` of a response: `[key, start, end]` entries, each saying that the rows of positions `[start, end)` are the first `end - start` rows of object `key`.
 
 ## Rows follow the KV
+
+This section describes the default full-collection range. Non-default windows
+use a separate KV namespace and request-private objects as described under
+[collection windows](#per-request-collection-windows).
 
 A request that reuses KV computed its later tokens against that KV, so the rows it needs for those positions are those of the computation that produced the KV. The design makes the name of a span identify that computation:
 
@@ -42,10 +46,11 @@ Requests without a salt share one scope across the engine, directory `@none`. Re
 | --- | --- |
 | `cache_salt` | The scope (an existing request field, top-level on every route). Without it the request is in the scope of all requests without a salt. |
 | `routed_experts_prompt_start` | How many leading positions the client already holds rows for, `0 <= S <= prompt length` (default 0). It also sets where inline rows start. |
+| `aux_output_range` | `SamplingParams` absolute collection interval `[start, end)` shared by all enabled object fields; `(0, None)` preserves full collection, `None` or an empty interval opts out. See [collection windows](#per-request-collection-windows). |
 
 `routed_experts_prompt_start` is a `SamplingParams` field, accepted on `POST /inference/v1/generate` (inside `sampling_params`), top-level on the OpenAI routes, and by the offline `LLM` API. The listing is returned there and offline; the OpenAI routes return none. With `object_key_prefix` configured, every request is rejected with a validation error (`VLLMValidationError`) with `n > 1` (send each sample as its own request), with `stop` strings (the frontend would end the request before the engine returns its listing; use `stop_token_ids`), and as a streaming-input request. The input processor rejects `n > 1`, since the engine core receives each sample as its own request; the engine core rejects the other two and returns the error to the client.
 
-The final output of a request that stops or is aborted (the last chunk when streaming) carries `aux_objects`, in order of `start`. The entries cover `[S, num_tokens - 1)` for a stopped request without a gap or an overlap, one key per span. They include the spans the request took from the prefix cache, so the first entry is the object that holds position `S` and can start before it. A key is listed whether its write has landed, is pending, or was dropped. A stopped request with nothing to list gets an empty listing.
+The final output of a request that stops or is aborted (the last chunk when streaming) carries `aux_objects`, in order of `start`. With the default collection range, the entries cover `[S, num_tokens - 1)` for a stopped request without a gap or an overlap, one key per span. They include the spans the request took from the prefix cache, so the first entry is the object that holds position `S` and can start before it. A non-default window instead lists only its intersection with the computed positions, using private objects; opt-out requests list no objects. A key is listed whether its write has landed, is pending, or was dropped. A stopped request with nothing to list gets an empty listing.
 
 - **Aborted.** An aborted request lists the positions its returned tokens cover from `S`: full objects for the spans they complete, then a tail for the rest, or nothing (`aux_objects` is null) if they cover no position at or after `S`. One whose rows were dropped before it ran again (a prefix-cache reset while it was preempted, or a `recompute` of a failed load below its written spans) lists only its written spans, with no tail, so its listing can end before its returned tokens; continue the trajectory from the listing's end. When a client aborts its own request, `AsyncLLM.abort` delivers a final output with `finish_reason` `abort` and no listing (`aux_objects` is null), while offline `LLMEngine.abort_request` produces no final output at all; either way, the engine still writes the request's spans and an unlisted tail, removed with the scope.
 - **Preempted.** A preempted request writes the full spans it computed. It resumes from its prefix-cache hit, a span boundary, and computes the positions after it again; as for inline rows, its listing holds that recomputation.
@@ -59,7 +64,7 @@ The final output of a request that stops or is aborted (the last chunk when stre
 | Full | `<object_key_prefix>/<directory>/<hash of the span's last hash block, hex>` | the rows of one span |
 | Tail | `<object_key_prefix>/<directory>/tail-<UUID4 hex>` | the rows of the positions after the last full object a request lists |
 
-An object is a safetensors file with one array, `routed_experts`, of the inline rows' layout: `[positions, layer visits, experts per token]`, `uint8` up to 256 experts, else `uint16`. A tail's name is drawn at random when the engine lists it and carried by the listing; a name derived from the request id could repeat across retries or replicas.
+An object is a safetensors file containing the enabled fields and their bound `token_ids`. When enabled, `routed_experts` uses the inline rows' layout: `[positions, layer visits, experts per token]`, `uint8` up to 256 experts, else `uint16`. Hidden-state fields carry dtype metadata so the tensor readers can restore BF16 from stored integer bit patterns. A tail's name is drawn at random when the engine lists it and carried by the listing; a name derived from the request id could repeat across retries or replicas.
 
 **Partial hash hits.** When a Mamba or linear-attention group with prefix caching has a block larger than the hash block, vLLM lets prefix-cache hits end inside a KV block. Objects then span one hash block (`--prefix-match-unit` when set, else the gcd of the prefix-cacheable groups' block sizes), so every hit ends on an object boundary. Otherwise an object spans one block of the anchor group (the full-attention group, else group 0), whatever the block sizes of the other groups.
 
@@ -108,8 +113,8 @@ positions `[start, end)`. Position `p` processes token `p` and predicts token
 # Keep the existing full-collection behavior.
 full = SamplingParams(max_tokens=32)
 
-# Collect 32 prediction rows from a rollout.
-window = SamplingParams(max_tokens=32, aux_output_range=(1000, 1032))
+# Collect absolute prediction positions 1000 through 1031 if reached.
+window = SamplingParams(max_tokens=1056, aux_output_range=(1000, 1032))
 
 # Collect from position 128 until the request ends.
 suffix = SamplingParams(max_tokens=32, aux_output_range=(128, None))
@@ -120,14 +125,29 @@ off = SamplingParams(max_tokens=32, aux_output_range=None)
 
 The default `(0, None)` preserves shared-object delivery and
 `routed_experts_prompt_start`. Other ranges override that legacy prompt offset.
-`None` or an empty range such as `(0, 0)` opts out. A request that ends before
-its window returns an empty `aux_objects` listing. Windows apply to all enabled
+`None` or an empty range such as `(0, 0)` or `(10, 10)` opts out. A request that
+ends before its window returns an empty `aux_objects` listing. Windows apply to all enabled
 fields together, including hidden states, routed experts and top-k logprobs.
 Non-default ranges, including `None`, require enabled object-store delivery;
 they are rejected when auxiliary outputs are disabled or routed experts use
 inline delivery.
 Use the existing `read_aux_fields(_batch)` APIs to read the listed objects;
 no hidden-state tensors are attached to generation responses.
+
+The bounds are not offsets from the start of generated output. If the prompt
+has `P` tokens, output token `j` (zero-based) is predicted by row `P - 1 + j`.
+To collect prediction rows for output tokens `[a, b)`, request
+`aux_output_range=(P - 1 + a, P - 1 + b)`. The last generated token is not
+fed through the model unless generation continues, so its own input row is
+not part of the returned rows.
+
+For an OPD teacher scoring context `x` followed by student response `y`, submit
+the token IDs of `x + y`, enable final hidden states, and use
+`SamplingParams(max_tokens=1, aux_output_range=(len(x) - 1, len(x) + len(y) - 1))`
+for nonempty `x` and `y`. These rows predict exactly the tokens of `y`; the extra
+sampled teacher token is outside the selected range. Reconstruct full-vocabulary
+logits with the matching checkpoint's output head and logits processing, or use
+the enabled raw top-k fields when only a sparse teacher distribution is needed.
 
 Windowed requests write private objects containing only the selected rows.
 Their KV cache namespace is separate from default full-collection requests,
@@ -188,6 +208,8 @@ from vllm.config import AuxOutputConfig
 
 llm = LLM(
     model="Qwen/Qwen3-4B",
+    enable_prefix_caching=True,
+    async_scheduling=True,
     aux_output_config=AuxOutputConfig(
         object_key_prefix="draft-training",
         aux_hidden_state_layer_ids=[1, 2, 3],
@@ -197,6 +219,11 @@ llm = LLM(
 )
 params = SamplingParams(max_tokens=1056, aux_output_range=(1000, 1032))
 ```
+
+Configure a reachable Mooncake store (the default), or supply a custom
+`AuxObjectStore`, before running this example. Choose a fresh key prefix for
+each engine deployment. The example selects absolute sequence positions,
+not generated-token offsets.
 
 Layer IDs follow the model's EAGLE capture convention. For Qwen3, `0` is
 the embedding boundary and `i + 1` is the residual output after decoder layer
@@ -220,8 +247,11 @@ using `read_aux_tensors` or `read_aux_tensors_batch`, as for other fields.
 Auxiliary-layer export requires PP=1. With an auxiliary-state drafter, the
 exported layer IDs must exactly match its configured taps; export reuses those
 tensors without changing the drafter's layout. No extra capture runs when the
-export option is unset. With export enabled, windowing reduces CPU copies and
-stored rows, but does not skip model tap collection, GPU snapshots or extra
+export option is unset. Export alone does not require an EAGLE3 drafter:
+`SupportsEagle3` is the target model's layer-tap interface. A drafter that does
+not consume auxiliary hidden states receives `None` for that argument; export
+retains the auxiliary tensors independently. With export enabled, windowing
+reduces CPU copies and stored rows, but does not skip model tap collection, GPU snapshots or extra
 top-k computation outside the window.
 
 | `AuxOutputConfig` field | Meaning |
@@ -234,7 +264,7 @@ top-k computation outside the window.
 | `object_store` | `"mooncake"` (default), or the qualified name of a class implementing `AuxObjectStore`, `create` included ([the store](#the-store)). |
 | `object_store_extra_config` | Keyword arguments of the store's `create`. Mooncake: `"config_path"`, its configuration file (default `MOONCAKE_CONFIG_PATH`); `"hard_pin"`, pin objects in memory (default `false`). |
 
-With `object_key_prefix` and `enable_return_routed_experts` set, the engine refuses to start without prefix caching, and when a KV cache group uses prefix replay (DeepSeek-V4.1 sliding-window bounded replay recomputes the window instead of hitting it; pass `--no-swa-bounded-replay`). Every other KV cache layout is accepted: sliding window, Mamba and linear attention, sink and R-SWA full attention, HiSparse, partial hash hits and hash look-ahead. The checks of routed experts themselves apply as before.
+With object-store delivery enabled for any auxiliary field, the engine refuses to start without prefix caching, and when a KV cache group uses prefix replay (DeepSeek-V4.1 sliding-window bounded replay recomputes the window instead of hitting it; pass `--no-swa-bounded-replay`). Every other KV cache layout is accepted: sliding window, Mamba and linear attention, sink and R-SWA full attention, HiSparse, partial hash hits and hash look-ahead. The checks of routed experts themselves apply as before.
 
 ## Supported models
 
