@@ -250,6 +250,10 @@ _TOOL_PARSERS_TO_REGISTER = {
         "inkling_tool_parser",
         "InklingEngineToolParser",
     ),
+    "intellect4": (
+        "intellect4_tool_parser",
+        "Intellect4ToolParser",
+    ),
     "xlam": (
         "xlam_tool_parser",
         "xLAMToolParser",

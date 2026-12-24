@@ -33,6 +33,7 @@ from vllm.config import (
 )
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+from vllm.models.muse_spark.amd import fp8_dense
 from vllm.models.muse_spark.amd.model import norm_residual_then_norm
 from vllm.models.muse_spark.amd.mono.decoder import (
     FIRST_LAYER,
@@ -215,9 +216,20 @@ DSPARK = {
 }
 
 
+# The online FP8 dense linears of the Muse Spark docs (qkv_proj, pooler, unpooler).
+FP8_DENSE = {"linear": "fp8_per_channel", "ignore": ["*o_proj"]}
+
+
 def _vllm_config(
-    target, draft=None, tp: int = 1, cache_dtype: str = "auto", **parallel
+    target,
+    draft=None,
+    tp: int = 1,
+    cache_dtype: str = "auto",
+    fp8_dense: bool = False,
+    **parallel,
 ) -> VllmConfig:
+    from vllm.config.quantization import QuantizationConfigArgs
+
     model_config = ModelConfig(
         model=str(target),
         tokenizer_mode="skip",
@@ -225,6 +237,9 @@ def _vllm_config(
         max_model_len=4096,
         language_model_only=True,
         enforce_eager=True,
+        quantization_config=(
+            QuantizationConfigArgs(**FP8_DENSE) if fp8_dense else None
+        ),
     )
     # Config-only: "mp" skips the executor's local GPU count check.
     parallel_config = ParallelConfig(
@@ -273,19 +288,25 @@ def test_buckets_pad_rows_up_to_the_next_build() -> None:
     assert built_buckets(16) == built_buckets(128) == [8, 16, 32, 64, 96, 128]
 
 
-def test_kv_cache_guard_accepts_only_dense_bf16_lbhnc() -> None:
+def test_kv_cache_guard_accepts_only_dense_lbhnc_of_the_configured_dtype() -> None:
     lbhnc = torch.empty(10, 2, 16, 128, dtype=torch.bfloat16, device="meta")
-    assert kv_cache_refusal(lbhnc, 2) is None
+    assert kv_cache_refusal(lbhnc, 2, kv_fp8=False) is None
+    assert kv_cache_refusal(lbhnc, 2, kv_fp8=True) == "kv:torch.bfloat16"
     lhbnc = torch.empty(2, 10, 16, 128, dtype=torch.bfloat16, device="meta")
-    assert (reason := kv_cache_refusal(lhbnc.transpose(0, 1), 2)) is not None
-    assert reason.startswith("kv:stride")
-    fp8 = torch.empty(10, 2, 16, 128, dtype=torch.float8_e4m3fn, device="meta")
-    assert (reason := kv_cache_refusal(fp8, 2)) is not None
-    assert reason.startswith("kv:torch.float8")
+    assert str(kv_cache_refusal(lhbnc.transpose(0, 1), 2, False)).startswith(
+        "kv:stride"
+    )
+    # vLLM allocates an fp8 cache as uint8; the backend views it as e4m3.
+    for dtype in (torch.uint8, torch.float8_e4m3fn):
+        fp8 = torch.empty(10, 2, 16, 128, dtype=dtype, device="meta")
+        assert kv_cache_refusal(fp8, 2, kv_fp8=True) is None
+        assert kv_cache_refusal(fp8, 2, kv_fp8=False) == f"kv:{dtype}"
+    e5m2 = torch.empty(10, 2, 16, 128, dtype=torch.float8_e5m2, device="meta")
+    assert kv_cache_refusal(e5m2, 2, kv_fp8=True) == "kv:torch.float8_e5m2"
     block32 = torch.empty(10, 2, 32, 128, dtype=torch.bfloat16, device="meta")
-    assert (reason := kv_cache_refusal(block32, 2)) is not None
-    assert reason.startswith("kv:shape")
-    assert kv_cache_refusal(torch.empty(0, dtype=torch.bfloat16), 2) == "kv:unbound"
+    assert str(kv_cache_refusal(block32, 2, False)).startswith("kv:shape")
+    unbound = torch.empty(0, dtype=torch.bfloat16)
+    assert kv_cache_refusal(unbound, 2, False) == "kv:unbound"
 
 
 def test_config_guard_accepts_only_the_checkpoint_shape() -> None:
@@ -321,6 +342,9 @@ def test_deployment_guard_accepts_only_tep8_with_dspark(checkpoints) -> None:
     tiny, dspark = checkpoints / "tiny", checkpoints / "dspark"
     tep8 = _vllm_config(tiny, dspark, tp=8)
     assert deployment_refusals(tep8, 3, 8, _moe_parallel()) == []
+    for cache_dtype in ("fp8", "fp8_e4m3"):
+        fp8 = _vllm_config(tiny, dspark, tp=8, cache_dtype=cache_dtype)
+        assert deployment_refusals(fp8, 3, 8, _moe_parallel()) == []
 
     tp4 = _vllm_config(tiny, dspark, tp=4, expert_placement_strategy="round_robin")
     tp4.parallel_config.enable_expert_parallel = False
@@ -331,7 +355,7 @@ def test_deployment_guard_accepts_only_tep8_with_dspark(checkpoints) -> None:
         "MoE layers not expert parallel",
     ]
 
-    no_draft = _vllm_config(tiny, tp=8, cache_dtype="fp8")
+    no_draft = _vllm_config(tiny, tp=8, cache_dtype="fp8_e5m2")
     no_draft.lora_config = LoRAConfig()
     no_draft.model_config.enable_sleep_mode = True
     no_draft.weight_transfer_config = WeightTransferConfig()
@@ -340,7 +364,7 @@ def test_deployment_guard_accepts_only_tep8_with_dspark(checkpoints) -> None:
         "LoRA on",
         "sleep mode on",
         "weight transfer on",
-        "kv_cache_dtype=fp8 (kernel: bf16)",
+        "kv_cache_dtype=fp8_e5m2 (kernel: bf16, fp8_e4m3)",
     ]
 
 
@@ -378,7 +402,8 @@ class TinyModel:
 
 
 @pytest.fixture(scope="module")
-def tiny_model(checkpoints):
+def tiny_model(request, checkpoints):
+    """The tiny model; `indirect` param True: with FP8 dense linears."""
     from vllm.config.load import LoadConfig
     from vllm.distributed import (
         cleanup_dist_env_and_memory,
@@ -400,7 +425,11 @@ def tiny_model(checkpoints):
         rocm_aiter_ops.refresh_env_variables()
         device = torch.device("cuda", 0)
         torch.accelerator.set_device_index(device)
-        vllm_config = _vllm_config(checkpoints / "tiny", checkpoints / "dspark")
+        vllm_config = _vllm_config(
+            checkpoints / "tiny",
+            checkpoints / "dspark",
+            fp8_dense=getattr(request, "param", False),
+        )
         store = checkpoints / "dist_store"
         with set_current_vllm_config(vllm_config):
             init_distributed_environment(
@@ -414,8 +443,6 @@ def tiny_model(checkpoints):
             init_workspace_manager(device)
             with set_default_torch_dtype(torch.bfloat16), device:
                 lm = MuseSparkForConditionalGeneration(vllm_config=vllm_config)
-            # A preceding CPU test may have populated the shared RoPE cache.
-            lm.to(device)
             model_config = vllm_config.model_config
             text_config = model_config.hf_text_config
             dims = MonoDims.from_config(text_config, 1)
@@ -425,6 +452,8 @@ def tiny_model(checkpoints):
             )
             lm.load_weights([])
             process_weights_after_loading(lm, model_config, device)
+            # A preceding CPU test may have populated the shared RoPE cache.
+            lm.to(device)
             kv = dict(
                 block_size=16,
                 num_kv_heads=dims.local_kv_heads,
@@ -510,6 +539,36 @@ def test_weight_views_alias_the_rank_slices(tiny_model) -> None:
 
 
 @requires_gfx950
+@pytest.mark.parametrize("tiny_model", [True], indirect=True)
+def test_fp8_dense_weights_are_read_in_place_with_their_row_scales(
+    tiny_model,
+) -> None:
+    """With online `fp8_per_channel` qkv / pooler / unpooler, the guards accept
+    the model and the launches read the e4m3 weights and the fp32 row scales
+    of this rank's rows in place."""
+    assert layer_refusals(tiny_model.model, tiny_model.dims) == []
+    dims = dataclasses.replace(tiny_model.dims, world_size=2)
+    layer, nxt = tiny_model.layers[1], tiny_model.layers[2]
+    w = collect_layer_weights(tiny_model.layers, 1, 1, dims)
+    moe, qkv = layer.feed_forward, nxt.self_attn.qkv_proj
+    nk = fp8_dense.nk_weight
+    for view, base, row0 in (
+        (w.w_pre, nk(moe.pooler), dims.pooled_size // 2),
+        (w.w_pp, nk(moe.unpooler), dims.hidden_size // 2),
+        (w.w_qkvg, nk(qkv), 0),
+    ):
+        assert view.dtype == torch.float8_e4m3fn and view.is_contiguous()
+        offset = row0 * base.stride(0) * base.element_size()
+        assert view.data_ptr() == base.data_ptr() + offset
+    # The launches' row scales: this rank's pooler / unpooler rows, all qkvg rows.
+    rows = (dims.pooled_size // 2, dims.hidden_size // 2, 0)
+    scales = (moe.pooler.weight_scale, moe.unpooler.weight_scale, qkv.weight_scale)
+    assert w.scales == tuple(
+        s.data_ptr() + r * s.element_size() for s, r in zip(scales, rows)
+    )
+
+
+@requires_gfx950
 def test_fused_attention_layers_follow_the_window(tiny_model) -> None:
     layers = tiny_model.layers
     fused = fused_attention_layers(layers, 4096, 1 << 20)
@@ -524,7 +583,8 @@ def test_fused_attention_layers_follow_the_window(tiny_model) -> None:
 _K3_HEAD = (
     "attn_o attn_g stream_pre w_o alpha_a beta_a w_pffn w_r bias w_pre w_pren "
     "w13 w13s w2 w2s w_post w_pp w_pff alpha beta w_in w_qkvg stream_out xn_out "
-    "part_out q_out g_out k_cache v_cache slots cos_sin pos scratch epoch health tl"
+    "part_out q_out g_out k_cache v_cache slots cos_sin pos k_scale v_scale scratch "
+    "epoch health tl"
 )
 _HA_HEAD = (
     "attn_o attn_g stream_in w_o alpha_a beta_a w_pffn w_r bias w_pre w_pren "
@@ -533,10 +593,11 @@ _HA_HEAD = (
 _HM_HEAD = "h ids sc w13 w13s w2 w2s w_post part_out scratch epoch health tl"
 _HB_HEAD = (
     "part w_pp w_pff alpha beta w_in w_qkvg stream_out sfull_out q_out g_out "
-    "k_cache v_cache slots cos_sin pos scratch epoch health tl"
+    "k_cache v_cache slots cos_sin pos k_scale v_scale scratch epoch health tl"
 )
 _REPLICAS = " w13r w13sr w2r w2sr eptab"
-_DESC_WORDS = 10
+_K3_SCALES = " w_pre_s w_pp_s w_qkvg_s"
+_DESC_WORDS = 12
 
 
 def _params(head: str, world_size: int, tail: str) -> list[str]:
@@ -597,13 +658,14 @@ class StockLaunches:
         if not fused:
             return _device_view(attn_o, (rows, d.q_rows), torch.bfloat16)
         words = _device_view(attn_o, (_DESC_WORDS,), torch.int64).tolist()
-        md, _, kv_cache, _ = _attention_context(layer)
+        md, attn, kv_cache, _ = _attention_context(layer)
         assert words[1:5] == [
             kv_cache.data_ptr(),
             kv_cache.stride(0),
             md.block_table.data_ptr(),
             md.seq_lens.data_ptr(),
         ]
+        assert words[10:] == [attn._k_scale.data_ptr(), attn._v_scale.data_ptr()]
         assert words[8] == nreq
         q = _device_view(words[0], (rows, d.q_rows), torch.bfloat16)
         out = _device_view(words[5], (rows, d.q_rows), torch.bfloat16)
@@ -621,19 +683,26 @@ class StockLaunches:
         )
         stream = _device_view(a["stream"], (rows, d.hidden_size), torch.float32)
         positions = _device_view(b["pos"], (rows,), torch.int64)
-        _, _, kv_cache, slots = _attention_context(nxt)
+        _, attn, kv_cache, slots = _attention_context(nxt)
         assert b["k_cache"] == kv_cache.data_ptr()
         assert b["v_cache"] == kv_cache.stride(0)
         assert b["slots"] == slots.data_ptr()
+        assert b["k_scale"] == attn._k_scale.data_ptr()
+        assert b["v_scale"] == attn._v_scale.data_ptr()
         rope = nxt.self_attn.rotary_emb
         if rope is not None:
             assert b["cos_sin"] == rope.cos_sin_cache.data_ptr()
 
         y = layer.after_attention(stream, layer.self_attn.back(o, g))
-        attn_input, stream_next = norm_residual_then_norm(
-            y, nxt.self_attn.pre_qkv_proj_norm, out_dtype=nxt.default_dtype
-        )
-        qkv, _ = nxt.self_attn.qkv_proj(attn_input)
+        qkv_proj = nxt.self_attn.qkv_proj
+        if fp8_dense.takes_fp8_input(qkv_proj):
+            xq, xs, stream_next = nxt._pre_attention_fp8(y)
+            qkv, _ = qkv_proj(fp8_dense.fp8_input(xq, xs, torch.bfloat16))
+        else:
+            attn_input, stream_next = norm_residual_then_norm(
+                y, nxt.self_attn.pre_qkv_proj_norm, out_dtype=nxt.default_dtype
+            )
+            qkv, _ = qkv_proj(attn_input)
         q, _, _, g_next = nxt.self_attn._qk_norm_rope_kv_insert(qkv, positions)
         streams = ["stream_out"] + (["sfull_out"] if b.get("gather") else [])
         for names, t in ((streams, stream_next), (["q_out"], q), (["g_out"], g_next)):
@@ -648,6 +717,7 @@ class _Key:
     next_rope: bool = True
     attn: str = ""
     bnd: int = 0
+    kv_fp8: bool = False
 
 
 class _Kernel:
@@ -666,19 +736,24 @@ class _Kernel:
     def scratch_layout(self, S, W=1, bnd=0):
         return {}, 4096
 
-    def build_vllm(self, S, W, next_rope=True, attn=""):
-        return _Key(S, W, next_rope, attn, self.owner.bnd if self.name == "k5" else 0)
+    def build_vllm(self, S, W, next_rope=True, attn="", fp8=False, kv_fp8=False):
+        bnd = self.owner.bnd if self.name == "k5" else 0
+        return _Key(S, W, next_rope, attn, bnd, kv_fp8)
 
     def build(self, key: _Key):
         o, w = self.owner, key.W
         if self.name == "k3":
-            params = _params(_K3_HEAD, w, "layer rank g_stride" + _REPLICAS)
+            params = _params(
+                _K3_HEAD, w, "layer rank g_stride" + _REPLICAS + _K3_SCALES
+            )
             return o.launcher("k3", params, lambda a: _run_k3(o, key, a))
         if self.name == "k5m":
             params = _params(_HM_HEAD, w, "layer rank nrows" + _REPLICAS)
             return o.launcher("hm", params, lambda a: None)
-        ha = _params(_HA_HEAD, w, "layer rank g_stride s_full nrows")
-        hb = _params(_HB_HEAD, w, "layer rank so_stride so_off gather nrows")
+        ha = _params(_HA_HEAD, w, "layer rank g_stride s_full nrows w_pre_s")
+        hb = _params(
+            _HB_HEAD, w, "layer rank so_stride so_off gather nrows w_pp_s w_qkvg_s"
+        )
 
         def run_ha(a):
             o.pending[a["layer"]] = a | {"fused": bool(key.attn)}
@@ -699,7 +774,9 @@ class _AttnFrag:
         return 4096
 
     @staticmethod
-    def vllm_desc(q, kv_cache, block_table, seq_lens, out, part, nreq, scale):
+    def vllm_desc(
+        q, kv_cache, block_table, seq_lens, out, part, nreq, scale, k_scale, v_scale
+    ):
         return [
             q.data_ptr(),
             kv_cache.data_ptr(),
@@ -711,6 +788,8 @@ class _AttnFrag:
             block_table.stride(0),
             nreq,
             0,
+            k_scale.data_ptr(),
+            v_scale.data_ptr(),
         ]
 
 
@@ -876,6 +955,25 @@ def test_mono_step_matches_the_stock_loop(
     assert kernels == ({"k3"} if num_reqs <= 2 else {"ha", "hm", "hb"})
     assert [a["layer"] for name, a in launches.calls if name in ("k3", "hb")] == list(
         range(FIRST_LAYER, LAST_LAYER + 1)
+    )
+    _assert_same_step(stock, mono)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("tiny_model", [True], indirect=True)
+@pytest.mark.parametrize("num_reqs", [2, 4, 5])
+def test_fp8_dense_mono_step_matches_the_stock_loop(tiny_model, num_reqs) -> None:
+    """With FP8 dense linears, 8-32 rows run the launches (layer 1 takes the
+    stock FP8 input) and 40+ rows the stock FP8 layers."""
+    tiny_model.lm.set_aux_hidden_state_layers((14, 30, 46, 58, 62))
+    step = Step(tiny_model, [ROWS_PER_REQUEST] * num_reqs, seed=num_reqs)
+    stock = step.run(tiny_model)
+    buckets = built_buckets(16, fp8=True)
+    launches, mono = _run_mono(tiny_model, step, 3, buckets)
+
+    kernels = {name for name, _ in launches.calls}
+    assert kernels == (
+        {"k3"} if num_reqs <= 2 else {"ha", "hm", "hb"} if num_reqs <= 4 else set()
     )
     _assert_same_step(stock, mono)
 

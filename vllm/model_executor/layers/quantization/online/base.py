@@ -106,6 +106,7 @@ class OnlineQuantizationSource(StrEnum):
 
     linear = "linear"  # LinearBase
     moe = "moe"  # RoutedExperts
+    lm_head = "lm_head"  # ParallelLMHead
     targets = "targets"
 
 
@@ -229,11 +230,12 @@ class OnlineQuantizationConfig(QuantizationConfig):
         args: QuantizationConfigArgs,
     ) -> None:
         super().__init__()
-        if args.linear is None and args.moe is None and args.targets is None:
+        if args.targets is None and all(
+            spec is None for spec in (args.linear, args.moe, args.lm_head)
+        ):
             raise ValueError(
                 "OnlineQuantizationConfig requires at least one of "
-                "quantization_config.linear, quantization_config.moe, or "
-                "quantization_config.targets to be set."
+                "quantization_config.linear, moe, lm_head or targets to be set."
             )
         self.args = args
         self.ignored_layers: list[str] = args.ignore
@@ -245,14 +247,18 @@ class OnlineQuantizationConfig(QuantizationConfig):
         self.online_quantization_time = 0.0
 
     @property
-    def unmatched_target_patterns(self) -> list[str]:
+    def unmatched_selections(self) -> list[str]:
         """`quantization_config.targets` patterns that selected no layer, in
-        config order. Only meaningful once every layer of the model is built."""
-        if self.args.targets is None:
-            return []
+        config order, or `lm_head` if that field quantized no layer. Only
+        meaningful once every layer of the model is built."""
+        if self.args.lm_head is not None and all(
+            source != OnlineQuantizationSource.lm_head
+            for source, _, _ in self.quantized_layers.values()
+        ):
+            return ["lm_head"]
         return [
             pattern
-            for pattern in self.args.targets
+            for pattern in self.args.targets or ()
             if pattern not in self.matched_target_patterns
         ]
 
@@ -342,8 +348,8 @@ class OnlineQuantizationConfig(QuantizationConfig):
             layer_cls, ParallelLMHead
         ):
             raise ValueError(
-                f"weight={spec.weight} quantizes only the lm_head: select it "
-                "with a quantization_config.targets pattern naming the "
+                f"weight={spec.weight} quantizes only the lm_head: set it in "
+                "quantization_config.lm_head or a targets pattern naming the "
                 f"lm_head, not for {layer_cls.__name__} layers."
             )
         # TODO: InputHadamardLinearMethod is format-agnostic; allow the
@@ -384,7 +390,11 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 return None
             source, quant_key_str, target_pattern, quant_spec, table = resolved_pattern
         else:
-            if issubclass(layer_cls, LinearBase):
+            if issubclass(layer_cls, ParallelLMHead):
+                source = OnlineQuantizationSource.lm_head
+                quant_spec = self.args.lm_head
+                table = _ONLINE_LINEAR_METHODS
+            elif issubclass(layer_cls, LinearBase):
                 source = OnlineQuantizationSource.linear
                 quant_spec = self.args.linear
                 table = _ONLINE_LINEAR_METHODS
@@ -417,9 +427,11 @@ class OnlineQuantizationConfig(QuantizationConfig):
             # 128-aligned shards, neither validated on a padded, sharded vocab.
             raise NotImplementedError(
                 f"{prefix}: {quant_method_cls.__name__} does not support the "
-                "lm_head, use `fp8_per_channel` (or `fp8_per_channel_static` "
-                "with `activation: null`), `int4_per_group_32_asym`, "
-                "`int8_per_channel_static` or `int8_per_group_32`."
+                "lm_head (not validated on its padded, sharded vocab), use "
+                "`fp8_per_channel` (or `fp8_per_channel_static` "
+                "with `activation: null`), `nvfp4_weight_only`, "
+                "`int4_per_group_32_asym`, `int8_per_channel_static` or "
+                "`int8_per_group_32`."
             )
         explicit = "activation" in quant_spec.fields_set
         quant_spec = QuantSpec(
@@ -530,7 +542,9 @@ class OnlineQuantizationConfig(QuantizationConfig):
             spec = matched[3] if matched is not None else None
         elif issubclass(layer_cls, RoutedExperts):
             spec = self.args.moe
-        elif issubclass(layer_cls, (LinearBase, ParallelLMHead)):
+        elif issubclass(layer_cls, ParallelLMHead):
+            spec = self.args.lm_head
+        elif issubclass(layer_cls, LinearBase):
             spec = self.args.linear
         else:
             return None
@@ -539,7 +553,7 @@ class OnlineQuantizationConfig(QuantizationConfig):
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> "QuantizeMethodBase | None":
-        # `targets` takes precedence over `moe` and `linear` and is exclusive.
+        # `targets` is exclusive with `linear`, `moe` and `lm_head`.
         resolved = self.resolve_quant_method_cls(type(layer), prefix)
         if resolved is not None:
             source, quant_key_str, target_pattern, quant_spec, quant_method_cls = (
@@ -573,13 +587,20 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 return quant_method_cls(moe=layer.moe_config, **kwargs)
 
             assert issubclass(quant_method_cls, OnlineLinearBase)
+            if quant_method_cls is Mxfp4OnlineLinearMethod:
+                # The normalized spec also marks an inferred default explicit.
+                override = self.get_activation_override(type(layer), prefix)
+                with layer_target_spec_scope(override):
+                    linear_method = quant_method_cls(**kwargs)
+            else:
+                linear_method = quant_method_cls(**kwargs)
             if quant_spec.hadamard_size is not None:
                 return InputHadamardLinearMethod(
-                    quant_method_cls(**kwargs),
+                    linear_method,
                     quant_spec.hadamard_size,
                     rotate_weight=True,
                 )
-            return quant_method_cls(**kwargs)
+            return linear_method
 
         if isinstance(layer, LinearBase):
             return UnquantizedLinearMethod()

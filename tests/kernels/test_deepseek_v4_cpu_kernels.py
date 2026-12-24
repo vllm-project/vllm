@@ -24,10 +24,10 @@ from vllm._cpu_ops import (
     compress_norm_rope_store_cpu,
     compress_norm_rope_store_indexer_cpu,
     flash_mla_with_kvcache_cpu,
-    fp8_paged_mqa_logits_cpu,
     fused_indexer_q_rope_quant_cpu,
     fused_qnorm_rope_kv_insert_cpu,
     inverse_gptj_rope_o_proj_cpu,
+    paged_mqa_logits_cpu,
     save_partial_states_cpu,
 )
 from vllm.models.deepseek_v4.common.ops import fused_indexer_q_rope_quant
@@ -61,7 +61,7 @@ pytestmark = pytest.mark.skipif(
         "flash_mla_with_kvcache_cpu",
         "fused_qnorm_rope_kv_insert_cpu",
         "inverse_gptj_rope_o_proj_cpu",
-        "fp8_paged_mqa_logits_cpu",
+        "paged_mqa_logits_cpu",
         "fused_indexer_q_rope_quant_cpu",
     ),
     reason="CPU not available or DeepSeek-V4 CPU kernels not built in",
@@ -1080,7 +1080,7 @@ def test_inverse_gptj_rope_o_proj_cpu_kernel_matches_eager(
 
 
 # ---------------------------------------------------------------------------
-# fp8_paged_mqa_logits_cpu (paged_mqa_logits.cpp): sparse indexer's
+# paged_mqa_logits_cpu (paged_mqa_logits.cpp): sparse indexer's
 # decode-path MQA-logits kernel
 # ---------------------------------------------------------------------------
 
@@ -1175,7 +1175,7 @@ def _paged_mqa_logits_page_layout(
 
 
 @pytest.mark.parametrize("block_size", [64, 256])
-def test_fp8_paged_mqa_logits_cpu_matches_eager(block_size: int):
+def test_paged_mqa_logits_cpu_matches_eager(block_size: int):
     num_heads = 4
     seq_lens = [1, block_size + 7, 3 * block_size]
     n_pages, buf_width = _paged_mqa_logits_page_layout(block_size, seq_lens)
@@ -1185,7 +1185,7 @@ def test_fp8_paged_mqa_logits_cpu_matches_eager(block_size: int):
         _build_paged_mqa_logits_batch(block_size, seq_lens, num_heads, pages, seed=0)
     )
 
-    logits = fp8_paged_mqa_logits_cpu(
+    logits = paged_mqa_logits_cpu(
         q_fp8, pages, weight, seq_lens_t, page_table, block_size, max_seq_len
     )
     ref = _reference_paged_mqa_logits(q_fp8, weight, ref_k, ref_scale, max_seq_len)
@@ -1196,7 +1196,7 @@ def test_fp8_paged_mqa_logits_cpu_matches_eager(block_size: int):
         )
 
 
-def test_fp8_paged_mqa_logits_cpu_non_contiguous_kv_cache_row_stride():
+def test_paged_mqa_logits_cpu_non_contiguous_kv_cache_row_stride():
     """The paged K-cache in production is a per-layer view into a shared
     multi-layer allocation, so its page stride generally exceeds the page
     byte width -- check the kernel reads a padded/strided buffer identically
@@ -1221,10 +1221,10 @@ def test_fp8_paged_mqa_logits_cpu_non_contiguous_kv_cache_row_stride():
     )
     assert strided_pages.stride(0) != strided_pages.size(1)
 
-    logits_tight = fp8_paged_mqa_logits_cpu(
+    logits_tight = paged_mqa_logits_cpu(
         q_fp8, tight_pages, weight, seq_lens_t, page_table, block_size, max_seq_len
     )
-    logits_strided = fp8_paged_mqa_logits_cpu(
+    logits_strided = paged_mqa_logits_cpu(
         q_fp8, strided_pages, weight, seq_lens_t, page_table, block_size, max_seq_len
     )
     # Only [:seq_len] is ever written (and ever read downstream by
@@ -1551,3 +1551,53 @@ def test_cpu_swa_builder_decode_step_reads_every_layer_type():
     assert md.num_decode_tokens == 2
     assert md.tile_sched_c1a is None
     assert md.tile_sched_c2a is None
+
+
+# ---------------------------------------------------------------------------
+# topk_transform_512_cpu (topk.cpp) page mode, as used by the DeepSeek-V4
+# sparse indexer
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not _op_available("topk_transform_512_cpu"),
+    reason="topk_transform_512_cpu is not built in",
+)
+def test_topk_transform_page_mode_selects_every_position_of_short_rows():
+    """Rows no longer than 512 select every position in order, whatever their
+    scores; non-finite scores are not filtered in page mode."""
+    page_size = 64
+    seq_len = 300
+    scores = torch.randn(1, 640)
+    scores[0, 7] = float("-inf")
+    scores[0, 11] = float("nan")
+    seq_lens = torch.tensor([seq_len], dtype=torch.int32)
+    page_table = torch.tensor([[3, 9, 4, 1, 7, 0, 2, 5, 6, 8]], dtype=torch.int32)
+    out_page = torch.empty((1, 512), dtype=torch.int32)
+    out_raw = torch.empty((1, 512), dtype=torch.int32)
+    torch.ops._C.topk_transform_512_cpu(
+        scores, seq_lens, page_table, out_page, page_size, out_raw
+    )
+    raw = torch.arange(seq_len, dtype=torch.int32)
+    expected_page = page_table[0, raw // page_size] * page_size + raw % page_size
+    assert out_raw[0, :seq_len].tolist() == raw.tolist()
+    assert out_page[0, :seq_len].tolist() == expected_page.tolist()
+    assert (out_raw[0, seq_len:] == -1).all()
+    assert (out_page[0, seq_len:] == -1).all()
+
+
+@pytest.mark.skipif(
+    not _op_available("topk_transform_512_cpu"),
+    reason="topk_transform_512_cpu is not built in",
+)
+def test_topk_transform_page_mode_selects_top_512_of_long_rows():
+    seq_len = 1000
+    scores = torch.randperm(seq_len).to(torch.float32).unsqueeze(0)
+    seq_lens = torch.tensor([seq_len], dtype=torch.int32)
+    page_table = torch.arange(16, dtype=torch.int32).unsqueeze(0)
+    out_page = torch.empty((1, 512), dtype=torch.int32)
+    torch.ops._C.topk_transform_512_cpu(
+        scores, seq_lens, page_table, out_page, 64, None
+    )
+    expected = torch.topk(scores[0], 512).indices
+    assert sorted(out_page[0].tolist()) == sorted(expected.tolist())
