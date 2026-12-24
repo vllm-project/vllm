@@ -65,7 +65,7 @@ class _CudaProfileRegion:
         if not self.enabled or self.start_event is None or self.end_event is None:
             return
         self.end_event.record()
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         torch.cuda.nvtx.range_pop()
         details = " ".join(f"{key}={value}" for key, value in self.fields.items())
         logger.info(
