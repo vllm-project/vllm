@@ -67,7 +67,7 @@ class LoadConfig:
     Specifies the loading strategy for safetensors weights.
 
     - None (default): Uses memory-mapped (lazy) loading. On NFS, Lustre,
-      and WekaFS, prefetching is enabled automatically when the total
+      WekaFS, and JuiceFS, prefetching is enabled automatically when the total
       checkpoint size fits within 90% of available RAM.
     - "lazy": Weights are memory-mapped from the file. This enables
       on-demand loading and is highly efficient for models on local storage.

@@ -1130,7 +1130,7 @@ def safetensors_weights_iterator(
     sorted_files = sorted(hf_weights_files, key=_natural_sort_key)
 
     fs_type = _get_fs_type(sorted_files)
-    is_net_fs = fs_type in ("nfs", "nfs4", "lustre", "wekafs")
+    is_net_fs = fs_type in ("nfs", "nfs4", "lustre", "wekafs", "fuse.juicefs")
     total_bytes = _get_checkpoints_size_bytes(sorted_files)
     avail_bytes = get_available_memory()
     ram_threshold_pct = 90
@@ -1162,15 +1162,17 @@ def safetensors_weights_iterator(
         elif not is_net_fs and fits_in_ram:
             logger.info_once(
                 "Auto-prefetch is disabled because the filesystem (%s) is not a "
-                "recognized network FS (NFS/Lustre/WekaFS). If you want to force "
-                "prefetching, start vLLM with --safetensors-load-strategy=prefetch.",
+                "recognized network FS (NFS/Lustre/WekaFS/JuiceFS). If you want "
+                "to force prefetching, start vLLM with "
+                "--safetensors-load-strategy=prefetch.",
                 fs_name,
             )
         elif not is_net_fs and not fits_in_ram:
             logger.info_once(
                 "Auto-prefetch is disabled because the filesystem (%s) is not a "
-                "recognized network FS (NFS/Lustre/WekaFS) and the checkpoint size "
-                "(%.2f GiB) exceeds %d%% of available RAM (%.2f GiB).",
+                "recognized network FS (NFS/Lustre/WekaFS/JuiceFS) and the "
+                "checkpoint size (%.2f GiB) exceeds %d%% of available RAM "
+                "(%.2f GiB).",
                 fs_name,
                 total_bytes / 1024**3,
                 ram_threshold_pct,
