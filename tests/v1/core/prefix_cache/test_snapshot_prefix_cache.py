@@ -37,8 +37,10 @@ from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
+    get_group_id,
     get_request_block_hasher,
     init_none_hash,
+    make_block_hash_with_group_id,
     maybe_convert_block_hash,
     resolve_cache_hit_alignment_tokens,
     resolve_kv_cache_block_sizes,
@@ -347,6 +349,26 @@ def _pop_uncached(scheduler: Scheduler) -> list:
     """Hand out every uncached free block, so the next pop needs a victim."""
     pool = scheduler.kv_cache_manager.block_pool
     return pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
+
+
+@pytest.mark.parametrize("layout", ["fa", "mamba", "swa", "conv"])
+def test_evicted_conversation_is_reused_from_its_end(layout: str):
+    """The blocks not reused yet must still form a usable prefix."""
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=64)
+    for end in (97, 161):
+        _run(scheduler, _request(list(range(end))))
+    pool = scheduler.kv_cache_manager.block_pool
+    ends = {
+        b.block_id: b.block_hash_num_tokens
+        for b in pool.blocks
+        if b.block_hash is not None and get_group_id(b.block_hash) == 0
+    }
+    held = _pop_uncached(scheduler)
+    while pool.get_num_free_blocks():
+        held += pool.get_new_blocks(1)
+    order = [ends[b.block_id] for b in held if b.block_id in ends]
+    assert order == list(range(160, 0, -BS))
+    pool.free_blocks(held)
 
 
 def _reaches_itself(obj: object) -> bool:
@@ -1705,9 +1727,10 @@ def _pressure_trace(
     retention_interval: int | None = 0,
     num_blocks: int = NUM_PRESSURE_BLOCKS,
     seed: int | None = None,
+    lose_blocks: bool = True,
 ) -> Iterator[Scheduler]:
-    """Multi-turn sessions with forks, aborts and connector evictions under
-    pressure."""
+    """Multi-turn sessions with forks, aborts and connector evictions (with
+    `lose_blocks`) under pressure."""
     scheduler = _scheduler(
         LAYOUTS[layout](),
         num_blocks=num_blocks,
@@ -1731,7 +1754,7 @@ def _pressure_trace(
             abort = rng.choice(scheduler.running)
         _step(scheduler, abort=abort)
         held = [b.block_id for b in manager.block_pool.blocks if b.cache_ref_cnt]
-        if held and rng.random() < 0.1:
+        if lose_blocks and held and rng.random() < 0.1:
             manager.evict_blocks({rng.choice(held)})
         yield scheduler
 
@@ -1768,6 +1791,35 @@ def test_the_cache_is_never_reentered(
     for _ in trace:
         pass
     assert {"on_uncached", "evict"} <= calls
+
+
+@pytest.mark.parametrize(
+    ("layout", "dcp", "pmu"), [("mamba", 1, 8), ("kimi", 2, 8), ("fa2", 2, None)]
+)
+def test_keeping_evicted_keys_does_not_change_the_cache(layout, dcp, pmu):
+    """They only stay on the block: under pressure every snapshot and hit is the
+    same, and no evicted key serves a hit."""
+    runs = []
+    for keep in (False, True):
+        trace = _pressure_trace(layout, dcp, pmu, lose_blocks=False)
+        scheduler = next(trace)
+        cache = _cache(scheduler)
+        pool = scheduler.kv_cache_manager.block_pool
+        pool.keep_evicted_keys = keep
+        log: list = []
+        kept = 0
+        for scheduler in trace:
+            log.append(sorted(cache.nodes))
+            log.append([r.num_computed_tokens for r in scheduler.running])
+            kept += any(
+                not pool.cached_block_hash_to_block.contain(key, block.block_id)
+                for block in pool.blocks
+                for key in pool.block_keys(block)
+            )
+        assert bool(kept) == keep
+        check_cache(cache, quiescent=True)
+        runs.append(log)
+    assert runs[0] == runs[1]
 
 
 def test_rejected_commit_adds_no_key():
@@ -1902,13 +1954,11 @@ def test_sparse_prefill_can_borrow_an_earlier_sibling_window(split_pools: bool):
     check_cache(_cache(scheduler), quiescent=True)
 
 
-@pytest.mark.parametrize("lazy", [False, True])
-def test_cpu_offload_restores_snapshot(lazy):
-    from tests.v1.simple_kv_offload.test_scheduler import simulate_store_completion
+def _cpu_offload_scheduler(lazy: bool, num_blocks: int = 32, hash_size: int = BS):
+    """Return a scheduler and its CPU offload manager."""
     from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (  # noqa: E501
         SimpleCPUOffloadConnector,
     )
-    from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadMetadata
 
     config = pd_utils.create_vllm_config(
         block_size=BS,
@@ -1917,26 +1967,41 @@ def test_cpu_offload_restores_snapshot(lazy):
         kv_role="kv_both",
         kv_connector_extra_config={"num_cpu_blocks": 64, "lazy_offload": lazy},
     )
+    config.cache_config.prefix_match_unit = hash_size
     kv = pd_utils.make_kv_cache_config(
-        BS, mamba_enabled=True, num_blocks=32, enable_prefix_caching=True
+        BS, mamba_enabled=True, num_blocks=num_blocks, enable_prefix_caching=True
     )
     kv.prefix_cache_retention_interval = 0
     scheduler = pd_utils.create_scheduler(
-        config, num_blocks=32, kv_cache_config=kv, hash_block_size=BS
+        config, num_blocks=num_blocks, kv_cache_config=kv, hash_block_size=hash_size
     )
+    assert isinstance(scheduler.connector, SimpleCPUOffloadConnector)
+    assert scheduler.connector.scheduler_manager is not None
+    return scheduler, scheduler.connector.scheduler_manager
+
+
+def _offload_step(scheduler: Scheduler) -> int:
+    """Run one step and return its store event, or -1."""
+    from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadMetadata
+
+    meta = _step(scheduler).kv_connector_metadata
+    assert isinstance(meta, SimpleCPUOffloadMetadata)
+    return meta.store_event
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_cpu_offload_restores_snapshot(lazy):
+    from tests.v1.simple_kv_offload.test_scheduler import simulate_store_completion
+
+    scheduler, offload = _cpu_offload_scheduler(lazy)
     tokens = list(range(65))
     req = _request(tokens)
     scheduler.add_request(req)
-    assert isinstance(scheduler.connector, SimpleCPUOffloadConnector)
-    offload = scheduler.connector.scheduler_manager
-    assert offload is not None
     # Lazy offload sees idle blocks on the step after the request finishes.
     for _ in range(5):
         idle = req.is_finished()
-        meta = _step(scheduler).kv_connector_metadata
-        assert isinstance(meta, SimpleCPUOffloadMetadata)
-        if meta.store_event >= 0:
-            simulate_store_completion(offload, meta.store_event)
+        if (event := _offload_step(scheduler)) >= 0:
+            simulate_store_completion(offload, event)
         elif idle and not offload.has_pending_stores():
             break
     assert _cache(scheduler).nodes and scheduler.reset_prefix_cache(
@@ -1950,6 +2015,184 @@ def test_cpu_offload_restores_snapshot(lazy):
     _step(scheduler, finished_recving={req.request_id})
     assert _step(scheduler).scheduled_new_reqs[0].num_computed_tokens == 64
     assert _hit(scheduler, tokens) == 64
+
+
+def test_lazy_cpu_store_recovers_an_evicted_conversation():
+    """Small allocations evict a whole conversation at once, then reuse its
+    blocks a few at a time. The store must get to copy them before that."""
+    from tests.v1.simple_kv_offload.test_scheduler import simulate_store_completion
+
+    scheduler, offload = _cpu_offload_scheduler(lazy=True, num_blocks=40)
+    offload._target_free = 6
+    pool = scheduler.kv_cache_manager.block_pool
+    tokens = list(range(321))
+    _run(scheduler, _request(tokens))
+    for start in range(1000, 13000, 1000):
+        request = _request(list(range(start, start + 33)))
+        scheduler.add_request(request)
+        while not request.is_finished() or offload.has_pending_stores():
+            if (event := _offload_step(scheduler)) >= 0:
+                simulate_store_completion(offload, event)
+    request = _request(tokens)
+    _, local, _ = scheduler.kv_cache_manager.get_computed_blocks(request)
+    external, _ = scheduler.connector.get_num_new_matched_tokens(request, local)
+    assert (local, external) == (0, 320)
+    # No remembered key outlives the reuse of its block.
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
+    assert all(
+        scheduler.kv_cache_manager.get_block_hash_info(b.block_id).block_hash is None
+        for b in held
+    )
+    pool.free_blocks(held)
+
+
+def test_lazy_cpu_store_sees_blocks_evicted_before_its_first_store():
+    scheduler, offload = _cpu_offload_scheduler(lazy=True, num_blocks=40)
+    offload._target_free = 0
+    pool = scheduler.kv_cache_manager.block_pool
+    _run(scheduler, _request(list(range(321))))
+    pool.free_blocks(_pop_uncached(scheduler) + pool.get_new_blocks(1))
+    assert not _cache(scheduler).nodes
+    offload._target_free = pool.num_gpu_blocks
+    assert _offload_step(scheduler) >= 0
+
+
+@pytest.mark.parametrize("how", ["reuse", "invalidate", "reset"])
+def test_remembered_keys_do_not_outlive_their_contents(how: str):
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    pool.keep_evicted_keys = True
+    _run(scheduler, _request(list(range(161))))
+    cached = {
+        b.block_id: manager.get_block_hash_info(b.block_id)
+        for b in pool.blocks
+        if b.block_hash is not None
+    }
+    held = _pop_uncached(scheduler)
+    held += pool.get_new_blocks(1)
+    left = set(cached) - {b.block_id for b in held}
+    assert left and not _cache(scheduler).nodes
+    assert all(manager.get_block_hash_info(i) == cached[i] for i in left)
+    assert _hit(scheduler, list(range(161))) == 0
+    if how == "reuse":
+        held += pool.get_new_blocks(pool.get_num_free_blocks())
+    elif how == "invalidate":
+        pool.evict_blocks(left)
+    pool.free_blocks(held)
+    if how == "reset":
+        assert pool.reset_prefix_cache()
+    assert all(manager.get_block_hash_info(i).block_hash is None for i in cached)
+
+
+def test_lazy_cpu_store_keeps_evicted_keys_of_a_shared_block():
+    """The prompt and the answer end in one attention block. Evicting the prompt's
+    snapshot must not stop a store from saving that block for it."""
+    from tests.v1.simple_kv_offload.test_scheduler import simulate_store_completion
+
+    scheduler, offload = _cpu_offload_scheduler(lazy=True, hash_size=8)
+    pool = scheduler.kv_cache_manager.block_pool
+    offload._target_free = 1
+    tokens = list(range(13))
+    _run(scheduler, _request(tokens, max_tokens=5, hash_block_size=8))
+    # The window reaches the prompt's state, but not the block it shares.
+    offload._target_free = pool.free_block_queue.num_free_blocks + 1
+    simulate_store_completion(offload, _offload_step(scheduler))
+    held = _pop_uncached(scheduler) + pool.get_new_blocks(1)
+    assert _hit(scheduler, tokens) == 0
+    pool.free_blocks(held)
+    offload._target_free = pool.num_gpu_blocks
+    simulate_store_completion(offload, _offload_step(scheduler))
+    request = _request(tokens, hash_block_size=8)
+    assert scheduler.connector.get_num_new_matched_tokens(request, 0)[0] == 8
+
+
+@pytest.mark.parametrize("evict_all", [False, True])
+def test_growing_a_partial_block_keeps_its_evicted_keys(evict_all: bool):
+    """Prefill saves snapshots at 32 and 64 in one attention block. A store can
+    still want the first one's key after it was evicted and the block grew."""
+    scheduler = _scheduler(
+        [_fa_group(128), _mamba_group(block_size=32)],
+        num_blocks=64,
+        max_num_batched_tokens=32,
+        retention_interval=None,
+        prefix_match_unit=16,
+    )
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    pool.keep_evicted_keys = True
+    request = _request(list(range(81)), max_tokens=64)
+    scheduler.add_request(request)
+    for _ in range(8):
+        _step(scheduler)
+    block = manager.get_blocks(request.request_id).blocks[0][0]
+    first = make_block_hash_with_group_id(request.block_hashes[1], 0)
+    held = _pop_uncached(scheduler)
+    held += pool.get_new_blocks(pool.get_num_free_blocks() if evict_all else 1)
+    assert bool(block.cache_ref_cnt) != evict_all
+    pool.free_blocks(held)
+    while request.num_computed_tokens < 128:
+        _step(scheduler)
+    assert block.block_hash_num_tokens == 128
+    assert first in pool.block_keys(block)
+    assert not pool.cached_block_hash_to_block.contain(first, block.block_id)
+
+
+def test_umbp_lazy_store_sees_evicted_blocks():
+    from tests.v1.kv_connector.umbp_test_utils import (
+        _SchedulerHandle,
+        _vllm_config,
+        make_scheduler_output,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
+        BlockIdentityCodec,
+        UMBPNamespace,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.umbp.scheduler import (
+        UMBPStoreConnectorScheduler,
+    )
+
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=32)
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    store = UMBPStoreConnectorScheduler(
+        _vllm_config({"mode": "embedded", "lazy_offload": True}),
+        scheduler.kv_cache_config,
+        _SchedulerHandle({}),
+        BlockIdentityCodec(UMBPNamespace("evicted")),
+    )
+    store.bind_kv_cache_manager(manager)
+    request = _request(list(range(161)))
+    _run(scheduler, request)
+    # One allocation evicts the whole conversation and reuses its state.
+    held = _pop_uncached(scheduler) + pool.get_new_blocks(1)
+    assert not _cache(scheduler).nodes
+    plans = store.build_connector_meta(make_scheduler_output()).store_plans
+    assert {plan.key for plan in plans} >= {
+        store.codec.key(key, 0) for key in request.block_hashes
+    }
+    pool.free_blocks(held)
+    store.close()
+
+
+def test_eager_cpu_store_keeps_evicted_keys_of_a_shared_block():
+    """Evicting the prompt's snapshot while the store of the attention block it
+    shares with the answer is pending must not lose the prompt's key."""
+    from tests.v1.simple_kv_offload.test_scheduler import simulate_store_completion
+
+    scheduler, offload = _cpu_offload_scheduler(lazy=False, hash_size=8)
+    pool = scheduler.kv_cache_manager.block_pool
+    tokens = list(range(13))
+    scheduler.add_request(_request(tokens, max_tokens=5, hash_block_size=8))
+    events = [_offload_step(scheduler) for _ in range(6)]
+    state_store, kv_store = [event for event in events if event >= 0]
+    simulate_store_completion(offload, state_store)
+    held = _pop_uncached(scheduler) + pool.get_new_blocks(1)
+    assert _hit(scheduler, tokens) == 0
+    simulate_store_completion(offload, kv_store)
+    request = _request(tokens, hash_block_size=8)
+    assert scheduler.connector.get_num_new_matched_tokens(request, 0)[0] == 8
+    pool.free_blocks(held)
 
 
 @pytest.mark.parametrize("abort", [False, True])

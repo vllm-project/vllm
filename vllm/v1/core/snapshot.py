@@ -98,8 +98,9 @@ class Snapshot:
                 tail = delta[-1]
                 if tail.is_null or (
                     not layout.hybrid
-                    and make_block_hash_with_group_id(prefix_hash, gid)
-                    not in pools[gid].block_keys(tail)
+                    and not pools[gid].cached_block_hash_to_block.contain(
+                        make_block_hash_with_group_id(prefix_hash, gid), tail.block_id
+                    )
                 ):
                     return None
             blocks[gid] = delta
@@ -119,11 +120,10 @@ class Snapshot:
                 continue
             block = self.blocks[gid][-1]
             key = make_block_hash_with_group_id(self.key, gid)
-            if key not in pools[gid].block_keys(block):
+            pool = pools[gid]
+            if not pool.cached_block_hash_to_block.contain(key, block.block_id):
                 assert request is not None
-                pools[gid].cache_partial_block(
-                    request, block, self.position, gid, block_size
-                )
+                pool.cache_partial_block(request, block, self.position, gid, block_size)
                 published = True
         return published
 
@@ -162,7 +162,10 @@ class Snapshot:
         return nodes
 
     def iter_blocks(self) -> Iterator[KVCacheBlock]:
-        return chain.from_iterable((*self.blocks, *(self.state or ())))
+        """Every direct hold, last first: a conversation is reused from its end,
+        so that the blocks not reused yet still form a prefix."""
+        groups = (*self.blocks, *(self.state or ()))
+        return chain.from_iterable(map(reversed, reversed(groups)))
 
     def own_blocks(
         self, layout: "SnapshotLayout", gids: Sequence[int] | None = None

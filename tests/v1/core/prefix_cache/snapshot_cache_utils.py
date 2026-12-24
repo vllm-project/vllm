@@ -50,7 +50,8 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
                     assert block.block_hash_num_tokens == (k + 1) * bs
                 else:
                     tail = make_block_hash_with_group_id(node.key, gid)
-                    assert tail in cache.pools[gid].block_keys(block), "unkeyed tail"
+                    lookup = cache.pools[gid].cached_block_hash_to_block
+                    assert lookup.contain(tail, block.block_id), "unkeyed tail"
             if node.position % bs == 0:
                 last = node.blocks[gid][-1]
                 assert last.block_hash is not None
@@ -117,8 +118,15 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         assert node.pins == pins[node]
     if quiescent:
         assert not cache.reqs
+    if cache.sub_block:
         for block in blocks:
-            if block.block_hash is not None and block.cache_ref_cnt and cache.sub_block:
-                keep = cache.kept_keys(block)
-                pool = cache.pools[get_group_id(block.block_hash)]
-                assert set(pool.block_keys(block)) <= keep.keys(), f"dead key: {block}"
+            # A running request can own keys that no snapshot has yet.
+            if not block.cache_ref_cnt or (block.ref_cnt and not quiescent):
+                continue
+            pool = cache.pools[get_group_id(block.block_hash)]
+            # An evicted key can stay on the block, but must serve no hits.
+            lookup = pool.cached_block_hash_to_block
+            keys = pool.block_keys(block)
+            hits = {key for key in keys if lookup.contain(key, block.block_id)}
+            assert hits <= cache.kept_keys(block).keys(), f"dead key: {block}"
+            assert pool.keep_evicted_keys or hits == set(keys)

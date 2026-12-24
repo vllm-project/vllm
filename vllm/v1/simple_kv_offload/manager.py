@@ -330,6 +330,7 @@ class SimpleCPUOffloadScheduler:
         """Bind GPU KV cache manager so that we can inspect and pin blocks during
         transfers. Called by Scheduler after kv_cache_manager is ready."""
         self._kv_cache_manager = kv_cache_manager
+        kv_cache_manager.block_pool.keep_evicted_keys = True
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int

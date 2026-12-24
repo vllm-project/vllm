@@ -616,7 +616,11 @@ class KVConnectorBase_V1(ABC):
     # ==============================
 
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
-        """Bind the scheduler's cache manager after it has been constructed."""
+        """Bind the scheduler's cache manager after it has been constructed.
+
+        A connector that reads the keys of idle blocks to store them must set
+        `kv_cache_manager.block_pool.keep_evicted_keys`.
+        """
         self._kv_cache_manager = kv_cache_manager
         self.bind_gpu_block_pool(kv_cache_manager.block_pool)
 

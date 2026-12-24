@@ -200,6 +200,9 @@ class BlockPool:
         # Idle blocks the prefix cache holds, in the order they went idle:
         # counted as free, linked through the free-queue slots.
         self.cached_idle_queue = FreeKVCacheBlockQueue([])
+        # Set by connectors that read block keys to store them. An evicted block
+        # then serves no hits but keeps its keys until reused.
+        self.keep_evicted_keys = False
         # Per key, the `BlockRemoved` events of copies uncached while another
         # copy stays cached, emitted with the last copy's.
         self._deferred_removals: Counter[BlockHashWithGroupId] = Counter()
@@ -577,9 +580,17 @@ class BlockPool:
             and self.cached_block_hash_to_block.pop(key, block.block_id) is not None
         ]
         block.reset_hash()
-        if keep:
+        if (
+            rekey
+            and self.keep_evicted_keys
+            and cache is not None
+            and get_group_id(primary) in cache.layout.kv_group_ids
+        ):
+            # Growing appends KV, so the block still holds its earlier prefixes.
+            self.cached_block_hashes_by_block[block.block_id] = set(keys)
+        elif keep:
             self.cached_block_hashes_by_block[block.block_id] = set(keep)
-        elif block.cache_ref_cnt:
+        if not keep and block.cache_ref_cnt:
             if lost is not None:
                 lost.add(block.block_id)
             else:
@@ -592,19 +603,28 @@ class BlockPool:
     ) -> None:
         """Drop the keys of `block` not in `keep` (key -> its tokens)."""
         assert block.block_hash is not None and keep
-        extra = self.cached_block_hashes_by_block.pop(block.block_id, set())
-        dropped = [k for k in (block.block_hash, *extra) if k not in keep]
-        for key in dropped:
-            self.cached_block_hash_to_block.pop(key, block.block_id)
-            extra.discard(key)
-        self._emit_block_removed_events(dropped)
+        keys = set(self.block_keys(block))
+        self._stop_hits(block, keys - keep.keys())
         if block.block_hash not in keep:
-            primary = max(extra, key=keep.__getitem__)
-            extra.discard(primary)
+            primary = max(keep, key=keep.__getitem__)
             block.reset_hash()
             block.set_block_hash(primary, num_tokens=keep[primary])
+        # Only KV has more than one key, and its bytes stay in the block.
+        extra = keys if self.keep_evicted_keys else set(keep)
+        extra.discard(block.block_hash)
         if extra:
             self.cached_block_hashes_by_block[block.block_id] = extra
+        else:
+            self.cached_block_hashes_by_block.pop(block.block_id, None)
+
+    def _stop_hits(
+        self, block: KVCacheBlock, keys: Iterable[BlockHashWithGroupId]
+    ) -> None:
+        """Take `keys` out of the lookup only, not off `block`."""
+        cached = self.cached_block_hash_to_block
+        self._emit_block_removed_events(
+            [key for key in keys if cached.pop(key, block.block_id) is not None]
+        )
 
     def _emit_block_removed_events(
         self,
@@ -741,10 +761,9 @@ class BlockPool:
         snapshot can span pools, so pass on the blocks of the others."""
         cache = self.prefix_cache
         assert cache is not None
-        reusable = []
+        free, reusable = [], []
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
         for group in released:
-            free = []
             for block in group:
                 if block.pool is not self._weak_self:
                     assert block.pool is not None and (pool := block.pool()) is not None
@@ -757,12 +776,14 @@ class BlockPool:
                 assert not block.ref_cnt
                 self.cached_idle_queue.remove(block)
                 if block.block_hash is not None:
-                    if keep_hashes:
+                    if keep_hashes or self.keep_evicted_keys:
+                        if not keep_hashes:
+                            self._stop_hits(block, self.block_keys(block))
                         reusable.append(block)
                         continue
                     self._maybe_evict_cached_block(block)
                 free.append(block)
-            self.free_block_queue.prepend_n(free)
+        self.free_block_queue.prepend_n(free)
         self.free_block_queue.append_n(reusable)
         for pool, blocks in other_pools.items():
             pool.release_cache_held([blocks], keep_hashes=keep_hashes)

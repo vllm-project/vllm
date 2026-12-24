@@ -418,7 +418,8 @@ class KVCacheCoordinator(ABC):
                 # A longer physical block need not have a key at this boundary.
                 idx = snapshot_length // pool.hash_block_size - 1
                 key = make_block_hash_with_group_id(request.block_hashes[idx], gid)
-                if key in pool.block_keys(blocks[full]):
+                block_id = blocks[full].block_id
+                if pool.cached_block_hash_to_block.contain(key, block_id):
                     pool.emit_cached_block_events(
                         request, 1, pool.hash_block_size, gid, start_block=idx
                     )

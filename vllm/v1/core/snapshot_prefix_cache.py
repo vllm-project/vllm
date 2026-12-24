@@ -566,7 +566,9 @@ class SnapshotCache:
         self.eviction.discard(node)
         node.covered = False
         self._uncover_neighbors(node)
-        moved = self._reclaim(itertools.chain.from_iterable(state))
+        moved = self._reclaim(
+            itertools.chain.from_iterable(map(reversed, reversed(state)))
+        )
         if not node.children and not node.pins:
             moved += self._remove(node)
         else:

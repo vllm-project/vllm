@@ -450,6 +450,8 @@ class UMBPStoreConnectorScheduler:
 
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
         self._kv_cache_manager = kv_cache_manager
+        if self.lazy_offload:
+            kv_cache_manager.block_pool.keep_evicted_keys = True
 
     def _has_local_block(self, group_id: int, block_hash: bytes) -> bool:
         kv_cache_manager = self._kv_cache_manager
