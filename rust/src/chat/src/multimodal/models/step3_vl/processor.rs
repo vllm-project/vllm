@@ -18,11 +18,14 @@
 
 use image::{DynamicImage, Rgb, RgbImage, imageops::FilterType};
 
-use llm_multimodal::vision::transforms::{resize, stack_batch, to_tensor_and_normalize};
+use llm_multimodal::vision::transforms::{resize, to_tensor_and_normalize};
 use llm_multimodal::{
     ModelSpecificValue, PreProcessorConfig, PreprocessedEncoderInputs, TransformError,
     VisionPreProcessor,
 };
+use ndarray::Axis;
+
+use crate::multimodal::models::{CLIP_MEAN, CLIP_STD, PreProcessorConfigExt};
 
 /// Reference `MAX_IMAGE_SIZE`: longer side is downscaled below this.
 const MAX_IMAGE_SIZE: u32 = 3024;
@@ -133,6 +136,13 @@ fn square_pad(img: &RgbImage) -> RgbImage {
     let mut padded = RgbImage::from_pixel(size, size, Rgb([0, 0, 0]));
     image::imageops::overlay(&mut padded, img, 0, 0);
     padded
+}
+
+/// Reference `Image.crop`: the part of the window outside the image is black.
+fn crop_window(img: &RgbImage, (x, y, width, height): Window) -> RgbImage {
+    let mut patch = RgbImage::new(width, height);
+    image::imageops::replace(&mut patch, img, -i64::from(x), -i64::from(y));
+    patch
 }
 
 /// One image split into a global view and sliding-window patches.
@@ -265,8 +275,8 @@ impl Step3VLProcessor {
         let (windows, x_num, _y_num) = slide_window(crop_width, crop_height, window_size);
         let mut patches = Vec::with_capacity(windows.len());
         let mut newline_mask = vec![0u32; windows.len()];
-        for (patch_id, &(x, y, pw, ph)) in windows.iter().enumerate() {
-            patches.push(image::imageops::crop_imm(&img_for_crop, x, y, pw, ph).to_image());
+        for (patch_id, &window) in windows.iter().enumerate() {
+            patches.push(crop_window(&img_for_crop, window));
             if (patch_id as u32 + 1).is_multiple_of(x_num) {
                 newline_mask[patch_id] = 1;
             }
@@ -285,16 +295,16 @@ impl Step3VLProcessor {
 
 impl VisionPreProcessor for Step3VLProcessor {
     fn default_mean(&self) -> [f64; 3] {
-        PreProcessorConfig::CLIP_MEAN
+        CLIP_MEAN
     }
 
     fn default_std(&self) -> [f64; 3] {
-        PreProcessorConfig::CLIP_STD
+        CLIP_STD
     }
 
     fn preprocess(
         &self,
-        images: &[DynamicImage],
+        images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         if images.is_empty() {
             return Err(TransformError::EmptyBatch);
@@ -342,7 +352,9 @@ impl VisionPreProcessor for Step3VLProcessor {
             item_sizes.push((image.width(), image.height()));
         }
 
-        let encoder_input = stack_batch(&globals)?;
+        let globals: Vec<_> = globals.iter().map(|global| global.view()).collect();
+        let encoder_input = ndarray::stack(Axis(0), &globals)
+            .map_err(|error| TransformError::ShapeError(error.to_string()))?;
         let total_patches = patch_data.len() / (3 * patch_size as usize * patch_size as usize);
         let patch_pixel_values = ModelSpecificValue::Tensor {
             data: patch_data,
@@ -355,17 +367,20 @@ impl VisionPreProcessor for Step3VLProcessor {
                 .with_extra("num_patches", ModelSpecificValue::int_1d(num_patches))
                 .with_extra(
                     "patch_newline_mask",
-                    ModelSpecificValue::uint_1d(newline_mask),
+                    ModelSpecificValue::UintTensor {
+                        shape: vec![newline_mask.len()],
+                        data: newline_mask,
+                    },
                 ),
         )
     }
 
-    fn calculate_num_tokens(&self, width: u32, height: u32) -> usize {
+    fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
         let (num_patches, num_newlines) = self.get_num_patches(width, height);
-        num_patches * (self.num_patch_feature_size + 2)
+        Ok(num_patches * (self.num_patch_feature_size + 2)
             + self.num_image_feature_size
             + 2
-            + num_newlines
+            + num_newlines)
     }
 
     fn model_name(&self) -> &'static str {
@@ -493,22 +508,36 @@ mod tests {
     }
 
     #[test]
+    fn a_window_wider_than_the_image_is_filled_with_black() {
+        // 333x1000 resizes to 333x1008 for two 504x504 windows.
+        let patched = Step3VLProcessor::new().patch_one(&solid(333, 1000)).unwrap();
+        assert_eq!(patched.patches.len(), 2);
+        for patch in &patched.patches {
+            assert_eq!(patch.dimensions(), (504, 504));
+            for (x, y, pixel) in patch.enumerate_pixels() {
+                let expected = if x < 333 { [120, 30, 200] } else { [0; 3] };
+                assert_eq!(pixel.0, expected, "({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
     fn calculate_num_tokens_matches_reference_math() {
         let processor = Step3VLProcessor::new();
 
         // No patches: just the global span (169 + 2).
-        assert_eq!(processor.calculate_num_tokens(504, 504), 171);
-        assert_eq!(processor.calculate_num_tokens(400, 300), 171);
+        assert_eq!(processor.calculate_num_tokens(504, 504).unwrap(), 171);
+        assert_eq!(processor.calculate_num_tokens(400, 300).unwrap(), 171);
 
         // 2x2 grid: 4 * (81 + 2) + 1 newline + (169 + 2).
-        assert_eq!(processor.calculate_num_tokens(1008, 1008), 504);
+        assert_eq!(processor.calculate_num_tokens(1008, 1008).unwrap(), 504);
 
         // Single column, two rows: 2 * 83 + 1 newline + 171.
-        assert_eq!(processor.calculate_num_tokens(504, 1008), 338);
+        assert_eq!(processor.calculate_num_tokens(504, 1008).unwrap(), 338);
 
         // Wide strip: ratio > 4 -> window = short side (300), crop rounds
         // 2000/300 = 6.67 up to 7 windows; trailing newline popped -> 0 rows.
-        assert_eq!(processor.calculate_num_tokens(2000, 300), 752);
+        assert_eq!(processor.calculate_num_tokens(2000, 300).unwrap(), 752);
 
         // Consistent with the per-image patch counts.
         let (n, rows) = processor.get_num_patches(1008, 1008);
@@ -521,7 +550,7 @@ mod tests {
             enable_patch: false,
             ..Step3VLProcessor::new()
         };
-        assert_eq!(processor.calculate_num_tokens(1008, 1008), 171);
+        assert_eq!(processor.calculate_num_tokens(1008, 1008).unwrap(), 171);
         let patched = processor.patch_one(&solid(1008, 1008)).unwrap();
         assert!(patched.patches.is_empty());
     }
@@ -530,7 +559,7 @@ mod tests {
     fn preprocess_emits_engine_contract() {
         let processor = Step3VLProcessor::new();
         let images = [solid(1008, 1008), solid(400, 300)];
-        let out = processor.preprocess(&images).unwrap();
+        let out = processor.preprocess(&images.iter().collect::<Vec<_>>()).unwrap();
 
         // Global views stack to [B, 3, 728, 728].
         assert_eq!(out.encoder_input.shape(), &[2, 3, 728, 728]);
@@ -567,7 +596,7 @@ mod tests {
         // CLIP-normalized: a solid (120, 30, 200) view lands at the normalized
         // value everywhere (resize preserves the flat field).
         let expected_r = (120.0f32 / 255.0 - 0.481_454_66) / 0.268_629_55;
-        assert!((out.encoder_input[[0, 0, 0, 0]] - expected_r).abs() < 1e-3);
+        assert!((out.encoder_input.as_f32()[[0, 0, 0, 0]] - expected_r).abs() < 1e-3);
         assert!((patch_data[0] - expected_r).abs() < 1e-3);
     }
 
@@ -575,7 +604,7 @@ mod tests {
     fn preprocess_without_patches_emits_empty_patch_tensor() {
         let processor = Step3VLProcessor::new();
         let images = [solid(400, 300)];
-        let out = processor.preprocess(&images).unwrap();
+        let out = processor.preprocess(&images.iter().collect::<Vec<_>>()).unwrap();
 
         assert_eq!(out.encoder_input.shape(), &[1, 3, 728, 728]);
         let ModelSpecificValue::Tensor { data, shape } = &out.model_specific["patch_pixel_values"]
@@ -595,7 +624,7 @@ mod tests {
     fn tiny_extreme_aspect_image_is_square_padded_first() {
         let processor = Step3VLProcessor::new();
         // 20x100 pads to 100x100, then ratio 1 -> window size 0.
-        let out = processor.preprocess(std::slice::from_ref(&solid(20, 100))).unwrap();
+        let out = processor.preprocess(&[&solid(20, 100)]).unwrap();
         assert_eq!(out.encoder_input.shape(), &[1, 3, 728, 728]);
         assert_eq!(out.feature_token_counts, vec![169]);
         assert_eq!(out.item_sizes, vec![(20, 100)]);
@@ -617,8 +646,8 @@ mod tests {
         .unwrap();
         let processor = Step3VLProcessor::from_preprocessor_config(&config);
 
-        assert_eq!(processor.calculate_num_tokens(1008, 1008), 146);
-        let out = processor.preprocess(std::slice::from_ref(&solid(1008, 1008))).unwrap();
+        assert_eq!(processor.calculate_num_tokens(1008, 1008).unwrap(), 146);
+        let out = processor.preprocess(&[&solid(1008, 1008)]).unwrap();
         assert_eq!(out.encoder_input.shape(), &[1, 3, 336, 336]);
         assert_eq!(out.feature_token_counts, vec![144]);
     }

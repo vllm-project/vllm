@@ -3,21 +3,21 @@
 """Tests for ECCPUWorker.
 
 The byte-level tests exercise real accelerator (CUDA/XPU/...) stream/event
-coordination against a real ``ECSharedRegion`` mmap and are skipped on hosts
+coordination against a real `ECSharedRegion` mmap and are skipped on hosts
 without an accelerator. The lifecycle tests don't fire any
-``current_platform.*`` device primitives and run anywhere.
+`current_platform.*` device primitives and run anywhere.
 
 Mocking policy
 --------------
-- ``create_ec_shared_region`` is patched to inject a real ``ECSharedRegion``
+- `create_ec_shared_region` is patched to inject a real `ECSharedRegion`
   (mmap backed) with deterministic small dimensions, so byte assertions
   hit the actual mmap. The real responsibility of the worker — block
   index → mmap byte mapping, stream coordination, dtype/shape — is
   exercised end to end against a real GPU.
-- ``is_pin_memory_available`` is patched per-test so the rank-gating
+- `is_pin_memory_available` is patched per-test so the rank-gating
   path can be probed deterministically without depending on host caps.
-- The shutdown test bypasses ``__init__`` via ``object.__new__`` and
-  injects a ``MagicMock`` region.
+- The shutdown test bypasses `__init__` via `object.__new__` and
+  injects a `MagicMock` region.
 """
 
 import contextlib
@@ -41,6 +41,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
 from vllm.distributed.ec_transfer.ec_connector.cpu.worker import (
     ECCPUTransferDirection,
     ECCPUWorker,
+    Transfer,
 )
 from vllm.platforms import current_platform
 
@@ -56,7 +57,7 @@ _NUM_BLOCKS = 8
 DEVICE_TYPE = current_platform.device_type
 
 _requires_accelerator = pytest.mark.skipif(
-    not (current_platform.is_cuda() or current_platform.is_xpu()),
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
     reason="exercises real accelerator stream/event coordination in ECCPUWorker",
 )
 
@@ -122,7 +123,7 @@ def _load_id(meta: ECCPUConnectorMetadata, mm_hash: str) -> int:
 
 @pytest.fixture
 def make_worker():
-    """Factory that builds an ``ECCPUWorker`` over a real ``ECSharedRegion``.
+    """Factory that builds an `ECCPUWorker` over a real `ECSharedRegion`.
 
     Tracks the workers and regions it creates and tears them down at the
     end of the test, so each test starts from a fresh /dev/shm file.
@@ -176,7 +177,7 @@ def make_worker():
 def _wait_for_completion(
     worker: ECCPUWorker, expected, direction: str, timeout_s: float = 30.0
 ) -> None:
-    """Poll ``build_connector_worker_meta`` until ``expected`` is reported done.
+    """Poll `build_connector_worker_meta` until `expected` is reported done.
 
     Saves are reported by mm_hash, loads by transfer id.
     """
@@ -246,6 +247,7 @@ def test_load_path_delegates_transfer_submission(make_worker):
 
     dst_buf = MagicMock()
     dst_buf.data_ptr.return_value = 1000
+    dst_buf.nbytes = _BLOCK_SIZE_BYTES
 
     platform = Mock()
     platform.device_type = "cpu"
@@ -285,13 +287,13 @@ def test_load_path_delegates_transfer_submission(make_worker):
     ids=["exact-fit", "partial-last-block", "adjacent-blocks", "run-then-gap"],
 )
 def test_save_caches_writes_to_assigned_blocks(make_worker, n_elements, block_ids):
-    """``save_caches`` + ``flush_saves`` copies the source GPU tensor's bytes
-    into the block IDs named by ``meta.saves``, in the order they appear,
+    """`save_caches` + `flush_saves` copies the source GPU tensor's bytes
+    into the block IDs named by `meta.saves`, in the order they appear,
     via a single batched GPU→CPU copy.
 
-    When ``total_bytes`` is not a multiple of ``block_size_bytes`` the last
+    When `total_bytes` is not a multiple of `block_size_bytes` the last
     block is partially written; the unwritten tail must remain whatever
-    was there before. Blocks not named in ``meta.saves`` must be untouched.
+    was there before. Blocks not named in `meta.saves` must be untouched.
     Blocks adjacent in the region share one descriptor, which must land the
     same bytes in the same blocks as one descriptor per block does.
     """
@@ -364,8 +366,8 @@ def test_save_caches_coalesces_only_adjacent_blocks(
 
 
 def test_save_caches_noop_when_mm_hash_not_in_saves(make_worker):
-    """When the scheduler hasn't pre-allocated blocks for ``mm_hash``,
-    ``save_caches`` + ``flush_saves`` is a pure no-op."""
+    """When the scheduler hasn't pre-allocated blocks for `mm_hash`,
+    `save_caches` + `flush_saves` is a pure no-op."""
     worker = make_worker()
     sentinel = 0x42
     worker._region.blocks.fill_(sentinel)
@@ -397,7 +399,7 @@ def test_save_caches_noop_for_non_save_rank(make_worker, tp_rank, pcp_rank):
 
 
 def test_save_caches_raises_when_allocated_blocks_too_small(make_worker):
-    """``save_caches`` must raise ``AssertionError`` when the encoder output
+    """`save_caches` must raise `AssertionError` when the encoder output
     is larger than the allocated block space."""
     worker = make_worker()
     src = torch.zeros(3 * _HIDDEN_DIM, dtype=_DTYPE)
@@ -512,18 +514,16 @@ def test_start_load_caches_copies_with_correct_shape_dtype_and_bytes(make_worker
 @pytest.mark.parametrize(
     "loads,expected_sizes",
     [
-        ({"a": [2, 3], "b": [4, 5]}, [4 * _BLOCK_SIZE_BYTES]),
-        ({"b": [4, 5], "a": [2, 3]}, [4 * _BLOCK_SIZE_BYTES]),
+        ({"a": [2, 3], "b": [4, 5]}, [2 * _BLOCK_SIZE_BYTES] * 2),
+        ({"b": [4, 5], "a": [2, 3]}, [2 * _BLOCK_SIZE_BYTES] * 2),
         ({"a": [2, 3], "b": [6, 7]}, [2 * _BLOCK_SIZE_BYTES] * 2),
     ],
     ids=["adjacent-entries", "adjacent-entries-reversed", "gap-between-entries"],
 )
-def test_start_load_caches_coalesces_across_entries(make_worker, loads, expected_sizes):
-    """Blocks adjacent in the region share a descriptor across entries too.
-
-    Entries are ordered by first block, so whether they coalesce follows from
-    the region layout rather than the order the scheduler dispatched them.
-    """
+def test_start_load_caches_batches_independent_entries(
+    make_worker, loads, expected_sizes
+):
+    """Coalesce within each entry and submit all entries together."""
     worker = make_worker()
     captured: list[list[int]] = []
 
@@ -531,14 +531,45 @@ def test_start_load_caches_coalesces_across_entries(make_worker, loads, expected
         "vllm.distributed.ec_transfer.ec_connector.cpu.worker.swap_blocks_batch",
         side_effect=lambda src, dst, sizes, **kw: captured.append(sizes.tolist()),
     ):
-        worker.start_load_caches({}, _meta(loads=loads))
+        meta = _meta(loads=loads)
+        meta.load_blocks_sorted = True
+        worker.start_load_caches({}, meta)
 
     assert captured == [expected_sizes]
 
 
 @_requires_accelerator
+@_requires_swap_blocks_batch
+def test_load_eviction_does_not_retain_batch_storage(make_worker):
+    worker = make_worker()
+    cache: dict[str, torch.Tensor] = {}
+    meta = _meta(loads={"cold": [0, 1], "hot": [2, 4]})
+    meta.load_blocks_sorted = True
+    worker.start_load_caches(cache, meta)
+    del cache["cold"]
+    hot = cache["hot"]
+    assert hot.untyped_storage().nbytes() == hot.nbytes
+
+
+@_requires_accelerator
+@_requires_swap_blocks_batch
+def test_load_fragmented_entry_with_partial_last_block(make_worker):
+    worker = make_worker()
+    cache: dict[str, torch.Tensor] = {}
+    # The last block is only partially occupied.
+    shape = (2, _HIDDEN_DIM - 1)
+    meta = ECCPUConnectorMetadata(loads={"hot": (1, [2, 4], shape)})
+    worker._region.blocks[2].view(_DTYPE).fill_(1)
+    worker._region.blocks[4].view(_DTYPE).fill_(2)
+    worker.start_load_caches(cache, meta)
+    hot = cache["hot"]
+    assert hot.shape == shape
+    assert hot.cpu().flatten().tolist() == [1] * _HIDDEN_DIM + [2] * (_HIDDEN_DIM - 2)
+
+
+@_requires_accelerator
 def test_start_load_caches_noop_when_loads_is_empty(make_worker):
-    """When ``meta.loads`` is empty the early-return must fire."""
+    """When `meta.loads` is empty the early-return must fire."""
     worker = make_worker()
     encoder_cache: dict[str, torch.Tensor] = {}
     worker.start_load_caches(encoder_cache, _meta(loads={}))
@@ -549,8 +580,8 @@ def test_start_load_caches_noop_when_loads_is_empty(make_worker):
 @_requires_swap_blocks_batch
 @_requires_accelerator
 def test_start_load_caches_skips_cached_and_loads_new_in_same_step(make_worker):
-    """Every hash in ``meta.loads`` is copied from mmap, including one whose
-    key is already resident in ``encoder_cache`` — there is no worker-side
+    """Every hash in `meta.loads` is copied from mmap, including one whose
+    key is already resident in `encoder_cache` — there is no worker-side
     skip."""
     worker = make_worker()
     n_blocks = 3
@@ -639,8 +670,8 @@ def test_save_then_load_round_trips_bytes(make_worker):
 @_requires_swap_blocks_batch
 @_requires_cuda_alike
 def test_save_survives_encoder_cache_free_before_copy_runs(make_worker):
-    """The bytes handed to ``save_caches`` must reach the mmap intact even when
-    the caller drops its ``encoder_cache`` reference before the copy has run.
+    """The bytes handed to `save_caches` must reach the mmap intact even when
+    the caller drops its `encoder_cache` reference before the copy has run.
 
     The model runner pops encoder cache entries on whatever step the scheduler
     asks it to, with no dependency on the save copy having landed. Dropping the
@@ -704,7 +735,7 @@ def test_load_buffer_survives_eviction_while_consumer_read_is_queued(make_worker
     queued on the compute stream, even after the entry is dropped and another
     load is dispatched.
 
-    ``start_load_caches`` allocates its destination inside the load stream's
+    `start_load_caches` allocates its destination inside the load stream's
     context, which ties that memory to the load stream in the caching allocator.
     Dropping the encoder cache entry returns it to the load stream's pool, where
     the next load can claim it — while the model's read of it is still queued on
@@ -802,6 +833,74 @@ def test_buffer_pool_is_reused_across_load_steps(make_worker):
     assert id(worker._buf_pool._pool[0].src_ptrs) == buf_id
 
 
+# ── metrics ──────────────────────────────────────────────────────────────────
+
+
+def _fake_completed_transfer(
+    *, completions: list, num_bytes: int, elapsed_ms: float
+) -> Transfer:
+    end_event = Mock()
+    end_event.query.return_value = True
+    start_event = Mock()
+    start_event.elapsed_time.return_value = elapsed_ms
+    return Transfer(
+        start_event=start_event,
+        end_event=end_event,
+        completions=completions,
+        bufs=Mock(),
+        stream=Mock(),
+        num_bytes=num_bytes,
+    )
+
+
+def test_get_ec_connector_stats_records_completed_save(make_worker):
+    worker = make_worker()
+    worker._inflight_saves.append(
+        _fake_completed_transfer(completions=["h"], num_bytes=1024, elapsed_ms=12.5)
+    )
+
+    worker.build_connector_worker_meta()
+    reduced = worker.get_ec_connector_stats().reduce()
+
+    assert reduced["vllm:ec_cpu_save_bytes"] == 1024
+    assert reduced["vllm:ec_cpu_save_time_seconds"] == pytest.approx(0.0125)
+    assert reduced["vllm:ec_cpu_save_size_bytes_count"] == 1
+    assert reduced["vllm:ec_cpu_save_size_bytes_sum"] == 1024
+
+
+def test_get_ec_connector_stats_records_completed_load(make_worker):
+    worker = make_worker()
+    worker._inflight_loads.append(
+        _fake_completed_transfer(completions=[0], num_bytes=2048, elapsed_ms=5.0)
+    )
+
+    worker.build_connector_worker_meta()
+    reduced = worker.get_ec_connector_stats().reduce()
+
+    assert reduced["vllm:ec_cpu_load_bytes"] == 2048
+    assert reduced["vllm:ec_cpu_load_time_seconds"] == pytest.approx(0.005)
+    assert reduced["vllm:ec_cpu_load_size_bytes_count"] == 1
+    assert reduced["vllm:ec_cpu_load_size_bytes_sum"] == 2048
+
+
+def test_get_ec_connector_stats_resets_after_read(make_worker):
+    worker = make_worker()
+    worker._inflight_saves.append(
+        _fake_completed_transfer(completions=["h"], num_bytes=1024, elapsed_ms=1.0)
+    )
+    worker.build_connector_worker_meta()
+
+    worker.get_ec_connector_stats()
+
+    assert worker.get_ec_connector_stats() is None
+
+
+def test_get_ec_connector_stats_returns_none_when_empty(make_worker):
+    worker = make_worker()
+
+    assert worker.get_ec_connector_stats() is None
+
+
 # ── lifecycle ────────────────────────────────────────────────────────────────
 
 
@@ -814,7 +913,7 @@ def test_buffer_pool_is_reused_across_load_steps(make_worker):
     ids=["available", "unavailable"],
 )
 def test_init_pins_memory_when_available(pin_available, expected_pinned):
-    """Every worker must call ``pin_memory()`` when the platform allows it."""
+    """Every worker must call `pin_memory()` when the platform allows it."""
     region = _make_region()
     region.pin_memory = MagicMock()  # type: ignore[method-assign]
 
@@ -850,7 +949,7 @@ def test_init_pins_memory_when_available(pin_available, expected_pinned):
 
 
 def test_shutdown_calls_region_cleanup_and_swallows_errors(caplog_vllm, monkeypatch):
-    """``shutdown`` must always call ``region.cleanup`` — and must never
+    """`shutdown` must always call `region.cleanup` — and must never
     raise."""
     worker = object.__new__(ECCPUWorker)
     mock_region = Mock(spec=ECSharedRegion)
@@ -958,6 +1057,7 @@ def test_e2e_scheduler_worker_save_then_load(make_worker, monkeypatch):
     # -- Step 3: scheduler emits load, worker loads --
     scheduler.update_state_after_alloc(_Request(), 0)
     meta_load = scheduler.build_connector_meta(scheduler_output=None)
+    assert meta_load.load_blocks_sorted
     assert "img_001" in meta_load.loads
     _, load_blocks, shape = meta_load.loads["img_001"]
     assert load_blocks == meta_save.saves["img_001"]
@@ -973,3 +1073,23 @@ def test_e2e_scheduler_worker_save_then_load(make_worker, monkeypatch):
     assert torch.equal(out.cpu(), src.cpu())
 
     scheduler.shutdown()
+
+
+def test_encoder_time_waits_for_completion(make_worker):
+    worker = make_worker()
+    start, end = Mock(), Mock()
+    start.elapsed_time.return_value = 12.5
+    end.query.side_effect = [False, True]
+    with (
+        patch.object(worker, "_acquire_event", side_effect=[start, end]),
+        worker.time_encoder_forward(),
+    ):
+        start.record.assert_called_once()
+        end.record.assert_not_called()
+    end.record.assert_called_once()
+    assert worker.get_ec_connector_stats() is None
+    assert worker.get_ec_connector_stats().reduce() == {
+        "vllm:ec_cpu_encoder_forward_seconds_count": 1,
+        "vllm:ec_cpu_encoder_forward_seconds_sum": pytest.approx(0.0125),
+    }
+    assert worker.get_ec_connector_stats() is None

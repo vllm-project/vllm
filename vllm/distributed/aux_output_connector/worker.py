@@ -4,7 +4,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+import os
+from abc import ABC, abstractmethod
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from threading import Lock
 from typing import TYPE_CHECKING, Any
@@ -14,8 +17,20 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
+    AuxObject,
     AuxOutputConnectorMetadata,
     AuxRequestOutput,
+    object_put_timeout_s,
+    retained_objects,
+)
+from vllm.distributed.aux_output_connector.fields import (
+    AuxFieldCapturer,
+    FieldCaptureContext,
+)
+from vllm.distributed.aux_output_connector.object_store import (
+    AuxObjects,
+    AuxObjectWriter,
+    create_aux_object_store,
 )
 from vllm.distributed.aux_output_connector.routed_experts import (
     RoutedExpertsBuffer,
@@ -27,23 +42,180 @@ from vllm.distributed.aux_output_connector.store import (
     BackgroundBlockObjectStore,
     BlockObjectStore,
 )
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
     bind_routed_experts_capturer,
 )
-from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+from vllm.utils.math_utils import cdiv, round_up
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
-@dataclass
+_DEFAULT_ARRAY_POOL_MAX_BYTES = max(
+    0, int(os.environ.get("VLLM_AUX_OUTPUT_HOST_POOL_BYTES", str(256 * 1024 * 1024)))
+)
+
+
+class _HostArrayPool:
+    """Bounded pool of pre-faulted NumPy host arrays to avoid repeated 4 KiB
+    page faults on per-block auxiliary-output copies."""
+
+    def __init__(self, max_bytes: int = _DEFAULT_ARRAY_POOL_MAX_BYTES) -> None:
+        self._max_bytes = max_bytes
+        self._lock = Lock()
+        self._free: dict[tuple[tuple[int, ...], np.dtype[Any]], deque[np.ndarray]] = {}
+        self._cached_bytes = 0
+
+    def acquire(self, shape: tuple[int, ...], dtype: np.dtype[Any]) -> np.ndarray:
+        dt = np.dtype(dtype)
+        with self._lock:
+            if bucket := self._free.get((shape, dt)):
+                arr = bucket.pop()
+                self._cached_bytes -= arr.nbytes
+                return arr
+        return np.empty(shape, dtype=dt)
+
+    def release(self, arrays: Iterable[np.ndarray]) -> None:
+        with self._lock:
+            for arr in arrays:
+                if arr.base is not None or not arr.flags["C_CONTIGUOUS"]:
+                    continue
+                if self._cached_bytes + arr.nbytes > self._max_bytes:
+                    continue
+                self._free.setdefault((arr.shape, arr.dtype), deque()).append(arr)
+                self._cached_bytes += arr.nbytes
+
+    def clear(self) -> None:
+        with self._lock:
+            self._free.clear()
+            self._cached_bytes = 0
+
+
+@dataclass(slots=True)
+class _ObjectRun:
+    """Rows a request computed since it was last scheduled, with the token id
+    each row was computed for, by KV block, and the objects still to write
+    from them. Positions computed again, after a failed KV load, go to copies
+    of their blocks: the writer may still read objects taken from them."""
+
+    block_size: int
+    array_pool: _HostArrayPool | None = None
+    end: int = -1
+    blocks: dict[int, dict[str, np.ndarray]] = field(default_factory=dict)
+    writes: list[AuxObject] = field(default_factory=list)
+    extra_metadata: dict[str, str] = field(default_factory=dict)
+
+    def add(
+        self,
+        token_start: int,
+        fields: dict[str, np.ndarray],
+        *,
+        extra_metadata: dict[str, str] | None = None,
+    ) -> None:
+        if extra_metadata:
+            self.extra_metadata.update(extra_metadata)
+        num_rows = len(fields["token_ids"])
+        if 0 <= self.end < token_start:
+            # A step scheduled while drafts were in flight starts after the
+            # ones rejected: its rows follow those kept.
+            token_start = self.end
+        size = self.block_size
+        if token_start < self.end:
+            for block in range(token_start // size, cdiv(self.end, size)):
+                if (buffer := self.blocks.get(block)) is not None:
+                    self.blocks[block] = {k: v.copy() for k, v in buffer.items()}
+        position = token_start
+        self.end = end = token_start + num_rows
+        pool = self.array_pool
+        while position < end:
+            block, offset = divmod(position, size)
+            stop = min(end, position - offset + size)
+            parts = {
+                name: array[position - token_start : stop - token_start]
+                for name, array in fields.items()
+            }
+            count = stop - position
+            position = stop
+            if count == size:
+                if pool is not None:
+                    block_dict: dict[str, np.ndarray] = {}
+                    for name, part in parts.items():
+                        dst = pool.acquire(part.shape, part.dtype)
+                        np.copyto(dst, part)
+                        block_dict[name] = dst
+                    self.blocks[block] = block_dict
+                else:
+                    self.blocks[block] = {
+                        name: part.copy() for name, part in parts.items()
+                    }
+                continue
+            if (buffer := self.blocks.get(block)) is None:
+                buffer = self.blocks[block] = {
+                    name: (
+                        pool.acquire((size, *part.shape[1:]), part.dtype)
+                        if pool is not None
+                        else np.empty((size, *part.shape[1:]), part.dtype)
+                    )
+                    for name, part in parts.items()
+                }
+            for name, part in parts.items():
+                buffer[name][offset : offset + count] = part
+
+    def take_ready(self, *, recyclable: list[np.ndarray] | None = None) -> AuxObjects:
+        """Objects whose rows are all here. Later writes start at or after
+        the start of the last one, so earlier blocks are dropped."""
+        if not self.writes:
+            return []
+        ready = [write for write in self.writes if write[2] <= self.end]
+        if not ready:
+            return []
+        self.writes = [write for write in self.writes if write[2] > self.end]
+        size = self.block_size
+        objects = [
+            (
+                key,
+                self._fields(start, end),
+                {"start": str(start), **self.extra_metadata},
+            )
+            for key, start, end in ready
+        ]
+        keep = min(
+            (start for _, start, _ in self.writes),
+            default=max(start for _, start, _ in ready),
+        )
+        for block in [block for block in self.blocks if block < keep // size]:
+            evicted = self.blocks.pop(block)
+            if recyclable is not None and self.array_pool is not None:
+                recyclable.extend(evicted.values())
+        return objects
+
+    def _fields(self, start: int, end: int) -> dict[str, np.ndarray]:
+        size = self.block_size
+        first, offset = divmod(start, size)
+        if offset + end - start <= size:
+            block = self.blocks[first]
+            return {
+                name: rows[offset : offset + end - start]
+                for name, rows in block.items()
+            }
+        blocks = [self.blocks[block] for block in range(first, cdiv(end, size))]
+        return {
+            name: np.concatenate([b[name] for b in blocks])[
+                offset : offset + end - start
+            ]
+            for name in blocks[0]
+        }
+
+
+@dataclass(slots=True)
 class _WorkerRequestState:
     aux_output_keys: list[str] = field(default_factory=list)
     pending_blocks: list[tuple[int, np.ndarray]] = field(default_factory=list)
     capture_cursor: int | None = None
+    buffer_start: int = 0
     scheduled_cursor: int = 0
     emit_cursor: int = 0
     pending_outputs: int = 0
@@ -51,7 +223,7 @@ class _WorkerRequestState:
     finished: bool = False
 
 
-@dataclass
+@dataclass(slots=True)
 class PendingAuxOutput:
     """Own one step's R3 snapshot until its asynchronous copy is consumed."""
 
@@ -59,12 +231,19 @@ class PendingAuxOutput:
     request_ids: list[str]
     token_starts: np.ndarray
     query_start_loc: np.ndarray
-    # GPU snapshot taken on the main stream.
-    routed_experts_gpu: torch.Tensor
+    # GPU snapshots taken on the main stream.
+    routed_experts_gpu: torch.Tensor | None = None
+    field_tensors_gpu: dict[str, torch.Tensor] = field(default_factory=dict)
+    extra_metadata: dict[str, str] = field(default_factory=dict)
+    input_ids_gpu: torch.Tensor | None = None
     # Filled by enqueue_cpu_copy on the output copy stream.
     routed_experts: np.ndarray | None = None
+    field_arrays: dict[str, np.ndarray] = field(default_factory=dict)
+    input_ids: np.ndarray | None = None
     num_sampled: np.ndarray | None = None
     num_rejected: np.ndarray | None = None
+    # Object delivery: the run each request's rows go to.
+    runs: dict[str, _ObjectRun] = field(default_factory=dict)
 
     def enqueue_cpu_copy(
         self, num_sampled: np.ndarray, num_rejected: np.ndarray
@@ -72,33 +251,106 @@ class PendingAuxOutput:
         """Enqueue asynchronous D2H copies; call on the output copy stream."""
         self.num_sampled = num_sampled
         self.num_rejected = num_rejected
-        self.routed_experts = self.routed_experts_gpu.to(
-            "cpu", non_blocking=True
-        ).numpy()
+        slot = self.connector._next_d2h_slot()
+        if self.routed_experts_gpu is not None:
+            self.routed_experts = self.connector._copy_to_pinned_cpu(
+                self.routed_experts_gpu, "routed_experts", slot
+            )
+        for name, tensor in self.field_tensors_gpu.items():
+            self.field_arrays[name] = self.connector._copy_to_pinned_cpu(
+                tensor, name, slot
+            )
+        if self.input_ids_gpu is not None:
+            self.input_ids = self.connector._copy_to_pinned_cpu(
+                self.input_ids_gpu, "input_ids", slot
+            )
 
     def process_output(self) -> dict[str, AuxRequestOutput]:
         return self.connector.process_output(self)
 
+    def take_dropped_objects(self) -> list[str] | None:
+        return self.connector.take_dropped_objects()
 
-class AuxOutputWorkerConnector:
-    """Own capture, request tails, and backend resources on the output worker."""
+    def kept_rows(self) -> Iterator[tuple[str, int, int, int, np.ndarray]]:
+        """Each request's first position and numbers of scheduled and sampled
+        tokens, and the rows of the tokens it kept."""
+        routed_experts = self.routed_experts
+        assert routed_experts is not None, "auxiliary output CPU copy was not enqueued"
+        for request_id, token_start, num_tokens, sampled, kept in self.kept_slices():
+            yield request_id, token_start, num_tokens, sampled, routed_experts[kept]
+
+    def kept_slices(self) -> Iterator[tuple[str, int, int, int, slice]]:
+        """Each request's first position, scheduled and sampled token counts,
+        and row slice in the step batch for the tokens it kept."""
+        num_sampled = self.num_sampled
+        num_rejected = self.num_rejected
+        assert num_sampled is not None and num_rejected is not None, (
+            "auxiliary output CPU copy was not enqueued"
+        )
+        # Use the ModelRunner's actual batch boundaries rather than rebuilding them.
+        query_start_loc = self.query_start_loc.tolist()
+        for request_id, token_start, start, end, sampled, rejected in zip(
+            self.request_ids,
+            self.token_starts.tolist(),
+            query_start_loc[:-1],
+            query_start_loc[1:],
+            num_sampled.tolist(),
+            num_rejected.tolist(),
+            strict=True,
+        ):
+            request_num_tokens = end - start
+            assert request_num_tokens > 0, (
+                "auxiliary output request token count must be positive"
+            )
+            # Capture precedes speculative acceptance, so discard the rejected
+            # suffix. Batch boundaries still span the full executed range.
+            assert 0 <= rejected <= request_num_tokens, (
+                "auxiliary output rejected-token count is invalid"
+            )
+            yield (
+                request_id,
+                token_start,
+                request_num_tokens,
+                sampled,
+                slice(start, end - rejected),
+            )
+
+
+class AuxOutputWorkerConnector(ABC):
+    """Own capture and backend resources on the output worker. An instance
+    delivers every request's rows one way, chosen at construction by
+    `get_aux_output_connector`."""
+
+    # Class-level defaults keep unit tests constructing subclasses via
+    # `object.__new__` safe without duplicating internal ring state.
+    _d2h_slot_cursor: int = 0
+    _pinned_slabs: dict[tuple[str, int], torch.Tensor] | None = None
+    _max_num_batched_tokens: int = 0
+    _field_capturer: AuxFieldCapturer | None = None
 
     def __init__(
         self,
         *,
         vllm_config: VllmConfig,
         model: torch.nn.Module,
-        kv_cache_config: KVCacheConfig,
     ) -> None:
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        capturer = RoutedExpertsCapturer(
-            max_num_batched_tokens=max_num_batched_tokens, vllm_config=vllm_config
-        )
-        bind_routed_experts_capturer(model, capturer)
-        self._capturer = capturer
-        self._store: BackgroundBlockObjectStore | None = None
-        self._buffer: RoutedExpertsBuffer | None = None
-        self._requests: dict[str, _WorkerRequestState] = {}
+        aux_cfg = vllm_config.aux_output_config
+        self._model = model
+        self._capturer: RoutedExpertsCapturer | None = None
+        if aux_cfg.enable_return_routed_experts:
+            capturer = RoutedExpertsCapturer(
+                max_num_batched_tokens=max_num_batched_tokens, vllm_config=vllm_config
+            )
+            layer_ids = bind_routed_experts_capturer(model, capturer)
+            if aux_cfg.compact_layers:
+                capturer.set_capture_layers(layer_ids)
+            self._capturer = capturer
+        # Field binders are bound on the owning output rank in
+        # `initialize_output_storage` so non-last PP / non-zero TP ranks stay
+        # free of capture hooks.
+        self._field_capturer = None
+        self._vllm_config = vllm_config
         self._generation = 0
         self._step_metadata: AuxOutputConnectorMetadata | None = None
         # Steps whose asynchronous copy has not been consumed yet. The engine
@@ -107,21 +359,195 @@ class AuxOutputWorkerConnector:
         self._pending_outputs: list[PendingAuxOutput] = []
         self._lock = Lock()
         self._max_concurrent_batches = vllm_config.max_concurrent_batches
+        self._max_num_batched_tokens = max_num_batched_tokens
+        # Ring buffer of pinned host slabs for true async CUDA DMA D2H copies.
+        self._d2h_slot_cursor = 0
+        self._pinned_slabs = {}
+
+    def _next_d2h_slot(self) -> int:
+        slot = self._d2h_slot_cursor
+        self._d2h_slot_cursor = (slot + 1) % max(self._max_concurrent_batches, 1)
+        return slot
+
+    def _copy_to_pinned_cpu(
+        self, src: torch.Tensor, field_name: str, slot: int
+    ) -> np.ndarray:
+        slabs = self._pinned_slabs
+        if slabs is None:
+            slabs = self._pinned_slabs = {}
+        key = (field_name, slot)
+        slab = slabs.get(key)
+        need_rows = src.shape[0]
+        trailing = src.shape[1:]
+        if (
+            slab is None
+            or slab.dtype != src.dtype
+            or slab.shape[1:] != trailing
+            or slab.shape[0] < need_rows
+        ):
+            alloc_rows = max(need_rows, slab.shape[0] * 2 if slab is not None else 0)
+            if self._max_num_batched_tokens > 0:
+                alloc_rows = min(
+                    alloc_rows, max(need_rows, self._max_num_batched_tokens)
+                )
+            slab = torch.empty(
+                (alloc_rows, *trailing),
+                dtype=src.dtype,
+                device="cpu",
+                pin_memory=src.is_cuda,
+            )
+            slabs[key] = slab
+        dst = slab[:need_rows]
+        dst.copy_(src, non_blocking=src.is_cuda)
+        if src.is_cuda:
+            src.record_stream(torch.cuda.current_stream())
+        return dst.numpy()
+
+    @abstractmethod
+    def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
+        """Create the output data plane once the KV cache layout is resolved."""
+
+    @abstractmethod
+    def _owns_output(self) -> bool:
+        """Whether this rank owns the output data plane."""
+
+    @abstractmethod
+    def _track_output(self, pending: PendingAuxOutput) -> None:
+        """Record a new step output of the requests it covers."""
+
+    @abstractmethod
+    def process_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
+        """Commit one consumed R3 snapshot and build request outputs."""
+
+    @abstractmethod
+    def _apply_metadata(self, metadata: AuxOutputConnectorMetadata) -> Any:
+        """Apply one scheduler step's metadata, under `_lock`."""
+
+    @abstractmethod
+    def _close_output_storage(self) -> Callable[[], None] | None: ...
+
+    def prepare_output(
+        self,
+        input_batch: InputBatch,
+        capture_ctx: FieldCaptureContext | None = None,
+    ) -> PendingAuxOutput | None:
+        """Snapshot one step's auxiliary tensors for asynchronous CPU transfer.
+
+        Called on every TP rank of the output PP stage so collective field
+        binders (such as vocab-parallel `topk_logprobs`) run in lockstep;
+        non-owning TP ranks drop their local results and return `None`.
+        """
+        if self._step_metadata is None or (
+            not self._owns_output() and self._field_capturer is None
+        ):
+            return None
+
+        request_ids = list(input_batch.req_ids)
+        query_start_loc = input_batch.query_start_loc_np[: len(request_ids) + 1]
+        num_rows = int(query_start_loc[-1])
+        field_tensors_gpu: dict[str, torch.Tensor] = {}
+        extra_metadata: dict[str, str] = {}
+        if self._field_capturer is not None:
+            field_tensors_gpu, extra_metadata = self._field_capturer.snapshot(
+                num_rows, capture_ctx
+            )
+        if not self._owns_output():
+            return None
+        routed_experts_gpu = (
+            self._capturer.snapshot_routing_data(num_rows)
+            if self._capturer is not None
+            else None
+        )
+        pending_output = PendingAuxOutput(
+            connector=self,
+            request_ids=request_ids,
+            token_starts=input_batch.num_computed_tokens_np,
+            query_start_loc=query_start_loc,
+            routed_experts_gpu=routed_experts_gpu,
+            field_tensors_gpu=field_tensors_gpu,
+            extra_metadata=extra_metadata,
+        )
+        with self._lock:
+            assert len(self._pending_outputs) < self._max_concurrent_batches, (
+                "auxiliary output step outputs are not consumed in order"
+            )
+            self._pending_outputs.append(pending_output)
+            self._track_output(pending_output)
+        if pending_output.runs:
+            # The next step overwrites the input buffer in stream order after
+            # this copy.
+            pending_output.input_ids_gpu = input_batch.input_ids[:num_rows].clone()
+        return pending_output
+
+    def take_dropped_objects(self) -> list[str] | None:
+        """Keys of the objects the writer dropped since the last call."""
+        return None
+
+    def flush(self, timeout_s: float | None = None) -> None:  # noqa: B027
+        """Wait for all queued auxiliary-output writes to finish."""
+
+    def begin_step(self, metadata: AuxOutputConnectorMetadata | None) -> None:
+        """Apply one scheduler step's request and block-hash updates.
+
+        While an unconsumed step covers a finished request, its teardown is
+        deferred to that step's process_output.
+        """
+        self._step_metadata = metadata
+        if not self._owns_output() or metadata is None:
+            return
+        assert not metadata.requests.keys() & metadata.finished_requests, (
+            "auxiliary output request cannot run and finish in one step"
+        )
+        assert metadata.generation >= self._generation, (
+            "auxiliary output metadata generation moved backwards"
+        )
+        with self._lock:
+            deferred = self._apply_metadata(metadata)
+        if deferred is not None:
+            self._flush_deferred_put(deferred)
+
+    def _flush_deferred_put(self, deferred: Any) -> None:  # noqa: B027
+        pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._pending_outputs.clear()
+            if self._pinned_slabs is not None:
+                self._pinned_slabs.clear()
+            cleanup = self._close_output_storage()
+        if cleanup is not None:
+            cleanup()
+
+
+class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
+    """Return rows inline: keep them per KV block and hand each request's
+    accepted rows to the scheduler."""
+
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        model: torch.nn.Module,
+    ) -> None:
+        super().__init__(vllm_config=vllm_config, model=model)
+        self._store: BackgroundBlockObjectStore | None = None
+        self._buffer: RoutedExpertsBuffer | None = None
+        self._requests: dict[str, _WorkerRequestState] = {}
+
+    def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
+        """Create the output data plane once the KV cache layout is resolved."""
         # Every TP rank participates in capture collectives, but only the
         # executor output rank owns the auxiliary output data plane.
         if not get_tp_group().is_first_rank:
             return
 
+        vllm_config = self._vllm_config
+        assert self._capturer is not None
         shape_per_token = self._capturer.shape_per_token
         dtype: np.dtype[Any] = np.dtype(self._capturer.output_dtype_name)
-        scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
-            kv_cache_config, vllm_config
-        )
-        hashes_per_kv_block = scheduler_block_size // hash_block_size
+        num_objects, hash_block_size = retained_objects(vllm_config, kv_cache_config)
         block_nbytes = hash_block_size * int(np.prod(shape_per_token)) * dtype.itemsize
-        max_bytes = vllm_config.aux_output_config.max_bytes
-        if max_bytes is None:
-            max_bytes = kv_cache_config.num_blocks * hashes_per_kv_block * block_nbytes
+        max_bytes = num_objects * block_nbytes
         self._store = BackgroundBlockObjectStore(
             BlockObjectStore(max_bytes=max_bytes, object_nbytes=block_nbytes),
             max_pending_batches=2 * vllm_config.scheduler_config.max_num_seqs,
@@ -131,33 +557,16 @@ class AuxOutputWorkerConnector:
             shape_per_token,
             hash_block_size,
             vllm_config.scheduler_config.max_num_seqs,
-            max_num_batched_tokens,
+            vllm_config.scheduler_config.max_num_batched_tokens,
             vllm_config.max_concurrent_batches,
         )
 
-    def prepare_output(self, input_batch: InputBatch) -> PendingAuxOutput | None:
-        """Snapshot one step's R3 tensor for asynchronous CPU transfer."""
-        if self._buffer is None or self._step_metadata is None:
-            return None
+    def _owns_output(self) -> bool:
+        return self._buffer is not None
 
-        request_ids = list(input_batch.req_ids)
-        query_start_loc = input_batch.query_start_loc_np[: len(request_ids) + 1]
-        num_rows = int(query_start_loc[-1])
-        pending_output = PendingAuxOutput(
-            connector=self,
-            request_ids=request_ids,
-            token_starts=input_batch.num_computed_tokens_np,
-            query_start_loc=query_start_loc,
-            routed_experts_gpu=self._capturer.snapshot_routing_data(num_rows),
-        )
-        with self._lock:
-            assert len(self._pending_outputs) < self._max_concurrent_batches, (
-                "auxiliary output step outputs are not consumed in order"
-            )
-            self._pending_outputs.append(pending_output)
-            for request_id in pending_output.request_ids:
-                self._requests[request_id].pending_outputs += 1
-        return pending_output
+    def _track_output(self, pending: PendingAuxOutput) -> None:
+        for request_id in pending.request_ids:
+            self._requests[request_id].pending_outputs += 1
 
     def process_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
         """Commit one consumed R3 snapshot and build request outputs.
@@ -166,6 +575,12 @@ class AuxOutputWorkerConnector:
         in-flight step covers the request.
         """
         with self._lock:
+            if (
+                self._buffer is None
+                or self._store is None
+                or pending not in self._pending_outputs
+            ):
+                return {}
             teardown = []
             release_keys: list[str] = []
             try:
@@ -189,48 +604,19 @@ class AuxOutputWorkerConnector:
         assert buffer is not None and store is not None
         block_size = buffer.block_size
 
-        routed_experts = pending.routed_experts
-        num_sampled = pending.num_sampled
-        num_rejected = pending.num_rejected
-        assert (
-            routed_experts is not None
-            and num_sampled is not None
-            and num_rejected is not None
-        ), "auxiliary output CPU copy was not enqueued"
-
         # Publish the whole batch before materializing any consumer output.
         materialize_outputs: list[tuple[str, int, int]] = []
         block_batches = []
         outputs: dict[str, AuxRequestOutput] = {}
 
-        # Use the ModelRunner's actual batch boundaries rather than rebuilding them.
-        for request_id, token_start, start, end, sampled, rejected in zip(
-            pending.request_ids,
-            pending.token_starts,
-            pending.query_start_loc[:-1],
-            pending.query_start_loc[1:],
-            num_sampled,
-            num_rejected,
-            strict=True,
-        ):
-            request_num_tokens = end - start
-            assert request_num_tokens > 0, (
-                "auxiliary output request token count must be positive"
-            )
+        for request_id, token_start, num_tokens, sampled, rows in pending.kept_rows():
             state = self._requests[request_id]
-
-            # Capture precedes speculative acceptance, so discard the rejected
-            # suffix. Batch boundaries still span the full executed range.
-            rejected = int(rejected)
-            assert 0 <= rejected <= request_num_tokens, (
-                "auxiliary output rejected-token count is invalid"
-            )
-            rows = routed_experts[start : end - rejected]
-
             capture_start = token_start
             capture_cursor = state.capture_cursor
             if capture_cursor is None:
                 capture_cursor = capture_start
+                # KV loaded up to mid-block has no rows here for that block.
+                state.buffer_start = round_up(capture_start, block_size)
 
             assert capture_start >= capture_cursor, (
                 "auxiliary output capture moved backwards"
@@ -242,18 +628,22 @@ class AuxOutputWorkerConnector:
                 )
                 capture_start = capture_cursor
 
+            skip = max(state.buffer_start - capture_start, 0)
+
             emit_start = state.emit_cursor
             # Complete blocks without keys remain pending until a hash update.
-            completed = buffer.capture(request_id, capture_start, rows)
+            completed = buffer.capture(request_id, capture_start + skip, rows[skip:])
             token_end = capture_start + len(rows)
             state.capture_cursor = token_end
-            state.scheduled_cursor = token_start + request_num_tokens
+            state.scheduled_cursor = token_start + num_tokens
             block_batches.append((state, completed))
 
             if sampled > 0 and emit_start <= token_end:
                 if emit_start >= capture_start:
+                    # Detach from the reusable pinned D2H ring slab before the
+                    # next step overwrites it.
                     outputs[request_id] = AuxRequestOutput(
-                        emit_start, rows[emit_start - capture_start :]
+                        emit_start, rows[emit_start - capture_start :].copy()
                     )
                     state.emit_cursor = token_end
                 else:
@@ -278,11 +668,14 @@ class AuxOutputWorkerConnector:
                 local_start = emit_start % block_size
                 rows = stored[local_start : local_start + stored_end - emit_start]
                 if stored_end < token_end:
-                    rows = np.concatenate(
-                        (rows, buffer.read(request_id, stored_end, token_end))
+                    suffix = buffer.read(
+                        request_id, stored_end, token_end, state.pending_blocks
                     )
+                    rows = np.concatenate((rows, suffix))
             else:
-                rows = buffer.read(request_id, emit_start, token_end)
+                rows = buffer.read(
+                    request_id, emit_start, token_end, state.pending_blocks
+                )
             outputs[request_id] = AuxRequestOutput(emit_start, rows)
             state.emit_cursor = token_end
         return outputs
@@ -330,83 +723,227 @@ class AuxOutputWorkerConnector:
                 buffer.release_block(rows)
             buffer.discard(request_id)
 
-    def begin_step(self, metadata: AuxOutputConnectorMetadata | None) -> None:
-        """Apply one scheduler step's request and block-hash updates.
+    def _apply_metadata(self, metadata: AuxOutputConnectorMetadata) -> None:
+        assert self._buffer is not None
+        namespace = str(self._generation)
+        hashes = metadata.retained_block_hashes or ()
+        retained_keys = routed_experts_keys(hashes, namespace)
+        hashes = metadata.released_block_hashes or ()
+        release_keys = routed_experts_keys(hashes, namespace)
+        if metadata.generation > self._generation:
+            # A generation change follows a prefix-cache reset, which the
+            # scheduler only performs once all model output is consumed.
+            assert not self._pending_outputs, (
+                "auxiliary output generation changed with output in flight"
+            )
+            release_keys.extend(
+                key
+                for state in self._requests.values()
+                for key in reversed(state.aux_output_keys)
+            )
+            self._buffer.reset()
+            self._requests.clear()
+            self._generation = metadata.generation
+        for request_id, emit_start in metadata.requests.items():
+            state = self._requests.setdefault(
+                request_id, _WorkerRequestState(emit_cursor=emit_start)
+            )
+            if state.pending_outputs == 0:
+                # In-flight steps leave the worker cursor behind the
+                # scheduler's optimistic view; only check settled requests.
+                assert emit_start <= state.emit_cursor, (
+                    "auxiliary output Scheduler emit cursor moved ahead"
+                )
+        block_batches: list[
+            tuple[_WorkerRequestState, list[tuple[int, np.ndarray]]]
+        ] = []
+        for request_id, block_hashes in metadata.block_hashes.items():
+            state = self._requests[request_id]
+            keys = routed_experts_keys(block_hashes, str(self._generation))
+            state.aux_output_keys.extend(keys)
+            retained_keys.extend(keys)
+            block_batches.append((state, []))
+        finished_now: list[str] = []
+        for request_id in metadata.finished_requests:
+            state = self._requests[request_id]
+            state.finished = True
+            if state.pending_outputs:
+                continue
+            finished_now.append(request_id)
+            release_keys.extend(reversed(state.aux_output_keys))
+        self._publish_blocks(block_batches, retained_keys, release_keys)
+        self._teardown(finished_now)
 
-        While an unconsumed step covers a finished request, its teardown is
-        deferred to that step's process_output.
-        """
-        self._step_metadata = metadata
-        if self._buffer is None or metadata is None:
+    def _close_output_storage(self) -> None:
+        if self._store is not None:
+            try:
+                self._store.close()
+            finally:
+                self._store = None
+
+
+class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
+    """Deliver rows as objects: keep each request's rows in its run and hand
+    the objects the scheduler names to the writer."""
+
+    _array_pool: _HostArrayPool | None = None
+
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        model: torch.nn.Module,
+    ) -> None:
+        super().__init__(vllm_config=vllm_config, model=model)
+        self._writer: AuxObjectWriter | None = None
+        self._runs: dict[str, _ObjectRun] = {}
+        self._array_pool = _HostArrayPool()
+
+    def _submit_to_writer(
+        self,
+        writer: AuxObjectWriter | None,
+        objects: AuxObjects,
+        recyclable: list[np.ndarray],
+    ) -> None:
+        if not objects or writer is None:
             return
-        assert not metadata.requests.keys() & metadata.finished_requests, (
-            "auxiliary output request cannot run and finish in one step"
-        )
-        assert metadata.generation >= self._generation, (
-            "auxiliary output metadata generation moved backwards"
-        )
-        with self._lock:
-            release_keys: list[str] = []
-            if metadata.generation > self._generation:
-                # A generation change follows a prefix-cache reset, which the
-                # scheduler only performs once all model output is consumed.
-                assert not self._pending_outputs, (
-                    "auxiliary output generation changed with output in flight"
-                )
-                release_keys.extend(
-                    key
-                    for state in self._requests.values()
-                    for key in reversed(state.aux_output_keys)
-                )
-                self._buffer.reset()
-                self._requests.clear()
-                self._generation = metadata.generation
-            for request_id, emit_start in metadata.requests.items():
-                state = self._requests.setdefault(
-                    request_id, _WorkerRequestState(emit_cursor=emit_start)
-                )
-                if state.pending_outputs == 0:
-                    # In-flight steps leave the worker cursor behind the
-                    # scheduler's optimistic view; only check settled requests.
-                    assert emit_start <= state.emit_cursor, (
-                        "auxiliary output Scheduler emit cursor moved ahead"
-                    )
-            block_batches: list[
-                tuple[_WorkerRequestState, list[tuple[int, np.ndarray]]]
-            ] = []
-            retained_keys: list[str] = []
-            for request_id, block_hashes in metadata.block_hashes.items():
-                state = self._requests[request_id]
-                keys = routed_experts_keys(block_hashes, str(self._generation))
-                state.aux_output_keys.extend(keys)
-                retained_keys.extend(keys)
-                block_batches.append((state, []))
-            finished_now: list[str] = []
-            for request_id in metadata.finished_requests:
-                state = self._requests[request_id]
-                state.finished = True
-                if state.pending_outputs:
-                    continue
-                finished_now.append(request_id)
-                release_keys.extend(reversed(state.aux_output_keys))
-            self._publish_blocks(block_batches, retained_keys, release_keys)
-            self._teardown(finished_now)
+        pool = self._array_pool
+        if recyclable and pool is not None:
+            writer.put(objects, on_done=lambda arrs=recyclable: pool.release(arrs))
+        else:
+            writer.put(objects)
 
-    def close(self) -> None:
+    def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
+        """Connect the object store once the KV cache layout is resolved."""
+        # Non-last PP stages never hold LM-head inputs or write objects.
+        if not get_pp_group().is_last_rank:
+            return
+        is_output_rank = get_tp_group().is_first_rank
+        config = self._vllm_config.aux_output_config
+        if config.aux_fields:
+            capturer = AuxFieldCapturer(
+                self._model, self._vllm_config, is_output_rank=is_output_rank
+            )
+            if capturer.has_fields:
+                self._field_capturer = capturer
+        # Every TP rank participates in collective field binders above, but
+        # only the executor output rank (TP0 on last PP stage) writes objects.
+        if not is_output_rank:
+            return
+        self._writer = AuxObjectWriter(
+            create_aux_object_store(
+                config.object_store, config.object_store_extra_config
+            ),
+            timeout_s=object_put_timeout_s(),
+        )
+
+    def _owns_output(self) -> bool:
+        return self._writer is not None
+
+    def _track_output(self, pending: PendingAuxOutput) -> None:
+        pending.runs = {
+            request_id: self._runs[request_id] for request_id in pending.request_ids
+        }
+
+    def process_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
+        """Add one consumed R3 snapshot to the runs it covers and write the
+        objects whose rows are all there. Returns no rows."""
+        objects: AuxObjects = []
+        recyclable: list[np.ndarray] = []
+        writer: AuxObjectWriter | None = None
         with self._lock:
-            self._pending_outputs.clear()
-            if self._store is not None:
-                try:
-                    self._store.close()
-                finally:
-                    self._store = None
+            try:
+                if self._writer is None or pending not in self._pending_outputs:
+                    return {}
+                routed_experts = pending.routed_experts
+                field_arrays = pending.field_arrays
+                extra_meta = pending.extra_metadata or None
+                input_ids = pending.input_ids
+                for request_id, token_start, _, _, kept in pending.kept_slices():
+                    assert input_ids is not None
+                    fields: dict[str, np.ndarray] = {"token_ids": input_ids[kept]}
+                    if routed_experts is not None:
+                        fields["routed_experts"] = routed_experts[kept]
+                    fields.update((n, a[kept]) for n, a in field_arrays.items())
+                    run = pending.runs[request_id]
+                    run.add(token_start, fields, extra_metadata=extra_meta)
+                    objects.extend(run.take_ready(recyclable=recyclable))
+                writer = self._writer
+            finally:
+                if pending in self._pending_outputs:
+                    self._pending_outputs.remove(pending)
+                pending.routed_experts_gpu = None
+                pending.field_tensors_gpu.clear()
+                pending.input_ids_gpu = None
+        self._submit_to_writer(writer, objects, recyclable)
+        return {}
+
+    def take_dropped_objects(self) -> list[str] | None:
+        """Keys of the objects the writer dropped since the last call."""
+        writer = self._writer
+        return (writer.take_dropped() or None) if writer is not None else None
+
+    def flush(self, timeout_s: float | None = None) -> None:
+        """Wait for all queued asynchronous object-store writes to complete."""
+        writer = self._writer
+        if writer is not None:
+            writer.flush(timeout_s=timeout_s)
+
+    def _flush_deferred_put(
+        self, deferred: tuple[AuxObjectWriter, AuxObjects, list[np.ndarray]]
+    ) -> None:
+        self._submit_to_writer(*deferred)
+
+    def _apply_metadata(
+        self, metadata: AuxOutputConnectorMetadata
+    ) -> tuple[AuxObjectWriter, AuxObjects, list[np.ndarray]] | None:
+        objects: AuxObjects = []
+        recyclable: list[np.ndarray] = []
+        for request_id, writes in (metadata.object_writes or {}).items():
+            run = self._runs[request_id]
+            run.writes.extend(writes)
+            objects.extend(run.take_ready(recyclable=recyclable))
+        if metadata.generation > self._generation:
+            # A generation change follows a prefix-cache reset, which the
+            # scheduler only performs once all model output is consumed.
+            assert not self._pending_outputs, (
+                "auxiliary output generation changed with output in flight"
+            )
+            self._runs.clear()
+            self._generation = metadata.generation
+        # Step outputs in flight keep the runs they cover; blocks still
+        # referenced by queued writer batches are released naturally via GC.
+        for request_id in metadata.finished_requests:
+            self._runs.pop(request_id)
+        pool = self._array_pool
+        for request_id in metadata.object_runs or ():
+            self._runs[request_id] = _ObjectRun(
+                metadata.object_block_size, array_pool=pool
+            )
+        if objects and self._writer is not None:
+            return (self._writer, objects, recyclable)
+        return None
+
+    def _close_output_storage(self) -> Callable[[], None]:
+        writer, self._writer = self._writer, None
+        array_pool = self._array_pool
+
+        def _cleanup() -> None:
+            try:
+                if writer is not None:
+                    writer.close()
+            finally:
+                if array_pool is not None:
+                    array_pool.clear()
+
+        return _cleanup
 
 
 def get_aux_output_connector(
-    model: torch.nn.Module, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
+    model: torch.nn.Module, vllm_config: VllmConfig
 ) -> AuxOutputWorkerConnector:
-    return AuxOutputWorkerConnector(
-        model=model,
-        kv_cache_config=kv_cache_config,
-        vllm_config=vllm_config,
-    )
+    """The worker connector of the instance's delivery: objects when
+    `AuxOutputConfig.object_key_prefix` is set, else inline rows."""
+    if vllm_config.aux_output_config.object_key_prefix is not None:
+        return ObjectAuxOutputWorkerConnector(model=model, vllm_config=vllm_config)
+    return InlineAuxOutputWorkerConnector(model=model, vllm_config=vllm_config)

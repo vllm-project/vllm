@@ -5,6 +5,7 @@ import json
 import sys
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from inspect import signature
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -16,13 +17,145 @@ import torch
 
 import vllm.model_executor.warmup.kernel_warmup as warmup
 import vllm.utils.flashinfer as fi_utils
+from vllm.config import MultiModalConfig
+from vllm.config.utils import hash_config, hash_factors
+from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+    _flashinfer_mm_encoder_autotune_hash,
+    get_flashinfer_mm_encoder_autotune_config,
+)
 from vllm.model_executor.warmup.kernel_warmup import (
     _flashinfer_autotune_token_counts,
+    _flashinfer_mm_encoder_autotune_num_items,
     _run_flashinfer_autotune_dummy_runs,
     flashinfer_autotune,
 )
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.parametrize(
+    "mode,num_items,tp_size,expected",
+    [
+        ("data", 1, 2, 0),
+        ("data", 3, 2, 2),
+        ("data", 4, 2, 4),
+        ("data", 1, 4, 0),
+        ("data", 3, 1, 3),
+        ("weights", 3, 2, 3),
+    ],
+)
+def test_encoder_autotune_dummy_items_balance_rank_shapes(
+    mode, num_items, tp_size, expected
+):
+    """Balance data-mode tuning without exceeding the profiled item count."""
+    from vllm.model_executor.models.vision import get_load_balance_assignment
+
+    count = _flashinfer_mm_encoder_autotune_num_items(
+        num_items, MultiModalConfig(mm_encoder_tp_mode=mode), tp_size
+    )
+    assert count == expected
+    assert count <= num_items
+    if mode == "data" and count:
+        _, counts, loads = get_load_balance_assignment([256] * count, tp_size)
+        assert min(counts) > 0
+        assert len(set(counts)) == len(set(loads)) == 1
+
+
+def test_encoder_autotune_identity_ignores_ipc():
+    assert _flashinfer_mm_encoder_autotune_hash(
+        MultiModalConfig(mm_tensor_ipc="torch_shm"), enable_chunked_prefill=True
+    ) == _flashinfer_mm_encoder_autotune_hash(
+        MultiModalConfig(), enable_chunked_prefill=True
+    )
+
+
+def test_encoder_autotune_identity_tracks_chunked_prefill():
+    mm_config = MultiModalConfig()
+    chunked = _flashinfer_mm_encoder_autotune_hash(
+        mm_config, enable_chunked_prefill=True
+    )
+    unchunked = _flashinfer_mm_encoder_autotune_hash(
+        mm_config, enable_chunked_prefill=False
+    )
+    assert chunked != unchunked
+
+
+@pytest.fixture
+def encoder_autotune_config(tmp_path):
+    from transformers import Qwen2_5_VLConfig
+
+    from vllm.config import DeviceConfig, KernelConfig, ModelConfig, VllmConfig
+
+    Qwen2_5_VLConfig().save_pretrained(tmp_path)
+    return VllmConfig(
+        model_config=ModelConfig(
+            str(tmp_path), skip_tokenizer_init=True, max_model_len=512
+        ),
+        device_config=DeviceConfig("cpu"),
+        kernel_config=KernelConfig(enable_flashinfer_mm_encoder_autotune=True),
+    )
+
+
+@pytest.mark.parametrize("excluded_by", [None, "disabled", "skip_profiling"])
+def test_encoder_autotune_eligibility(encoder_autotune_config, excluded_by):
+    config = encoder_autotune_config
+    mm_config = config.model_config.get_multimodal_config()
+    if excluded_by == "disabled":
+        config.kernel_config.enable_flashinfer_mm_encoder_autotune = False
+    elif excluded_by == "skip_profiling":
+        mm_config.skip_mm_profiling = True
+
+    expected = mm_config if excluded_by is None else None
+    assert get_flashinfer_mm_encoder_autotune_config(config) is expected
+
+
+def test_encoder_autotune_processor_cache_capacity_preserves_both_hash_components(
+    encoder_autotune_config,
+):
+    """Processor cache capacity must not change either part of the cache key."""
+    config = encoder_autotune_config
+    mm_config = config.model_config.get_multimodal_config()
+    config_hash = hash_factors(config.compile_factors(include_version=False))
+    encoder_hash = _flashinfer_mm_encoder_autotune_hash(
+        mm_config, enable_chunked_prefill=True
+    )
+
+    assert mm_config.mm_processor_cache_gb > 0
+    mm_config.mm_processor_cache_gb = 0
+    assert hash_factors(config.compile_factors(include_version=False)) == config_hash
+    assert (
+        _flashinfer_mm_encoder_autotune_hash(mm_config, enable_chunked_prefill=True)
+        == encoder_hash
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"mm_processor_kwargs": {"size": {"longest_edge": 256}}},
+        {"limit_per_prompt": {"image": {"count": 1, "width": 256}}},
+        {"limit_per_prompt": {"video": {"count": 1, "num_frames": 4}}},
+        {"mm_encoder_tp_mode": "data"},
+        {"mm_encoder_attn_backend": "TORCH_SDPA"},
+        {"video_pruning_rate": 0.5},
+    ],
+)
+def test_encoder_autotune_identity_covers_profiling_inputs(overrides):
+    assert _flashinfer_mm_encoder_autotune_hash(
+        MultiModalConfig(**overrides), enable_chunked_prefill=True
+    ) != _flashinfer_mm_encoder_autotune_hash(
+        MultiModalConfig(), enable_chunked_prefill=True
+    )
+
+
+def test_encoder_autotune_identity_tracks_video_pruning_method():
+    assert _flashinfer_mm_encoder_autotune_hash(
+        MultiModalConfig(video_pruning_rate=0.5, video_pruning_method="evs"),
+        enable_chunked_prefill=True,
+    ) != _flashinfer_mm_encoder_autotune_hash(
+        MultiModalConfig(video_pruning_rate=0.5, video_pruning_method="vidcom2"),
+        enable_chunked_prefill=True,
+    )
 
 
 class _FakeMoERunner:
@@ -46,6 +179,7 @@ def _make_runner(modules, *, max_tokens: int = 8192):
     return SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_batched_tokens=max_tokens),
         vllm_config=SimpleNamespace(
+            model_config=None,
             attention_config=SimpleNamespace(hisparse_config=None),
             parallel_config=SimpleNamespace(
                 enable_elastic_ep=False,
@@ -57,7 +191,9 @@ def _make_runner(modules, *, max_tokens: int = 8192):
         get_model=Mock(
             return_value=SimpleNamespace(modules=Mock(return_value=modules))
         ),
+        get_draft_model=Mock(return_value=None),
         _dummy_run=Mock(),
+        speculator=None,
     )
 
 
@@ -92,11 +228,10 @@ def test_flashinfer_autotune_token_counts_are_bounded_and_deduplicated():
 
 @pytest.mark.parametrize("skip_attn", [False, True])
 def test_flashinfer_autotune_uses_token_buckets_for_each_dummy_run(skip_attn):
-    from vllm.v1.worker.gpu.model_runner import GPUModelRunner as V2Runner
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner as V1Runner
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     runner = _make_runner([])
-    dummy_run_signature = signature((V2Runner if skip_attn else V1Runner)._dummy_run)
+    dummy_run_signature = signature(GPUModelRunner._dummy_run)
     runner._dummy_run.side_effect = lambda **kwargs: dummy_run_signature.bind(
         None, **kwargs
     )
@@ -176,7 +311,11 @@ def test_flashinfer_autotune_lifecycle(
     model = runner.get_model()
     cache_path = tmp_path / "autotune.json"
     rank_cache_path = cache_path.with_name(f"autotune_dp0_rank{rank}.json")
-    rank_cache_path.write_text(json.dumps({"_metadata": {}, "op": 1}))
+    # A matching cache lets every rank skip the tuning sweep, so the dummy
+    # failure case must run on a cache miss to reach the sweep at all.
+    cache_hit = failure != "dummy"
+    if cache_hit:
+        rank_cache_path.write_text(json.dumps({"_metadata": {}, "op": 1}))
     events = Mock()
     events.tuner.load_configs.return_value = True
     events.tuner._dirty = True
@@ -226,9 +365,9 @@ def test_flashinfer_autotune_lifecycle(
     monkeypatch.setattr(fi_utils, "has_flashinfer_autotune_v2", lambda: has_v2)
     monkeypatch.setattr(fi_utils, "autotune", events.autotune)
     monkeypatch.setattr(warmup.envs, "VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS", skip_ops)
-    resolve_file = Mock(return_value=cache_path)
+    resolve_file = Mock(return_value=rank_cache_path)
     resolve_root = Mock(return_value=str(tmp_path))
-    monkeypatch.setattr(warmup, "resolve_flashinfer_autotune_file", resolve_file)
+    monkeypatch.setattr(warmup, "resolve_rank_flashinfer_autotune_file", resolve_file)
     monkeypatch.setattr(warmup, "resolve_flashinfer_autotune_v2_root", resolve_root)
 
     def gather(out, value, *, group):
@@ -257,22 +396,21 @@ def test_flashinfer_autotune_lifecycle(
     else:
         resolve_root.assert_not_called()
         resolve_file.assert_called_once_with(runner)
-        expected.extend(
-            [
-                call.tuner.load_configs(str(rank_cache_path)),
-                call.autotune(tune_mode=True, **kwargs),
-            ]
-        )
+        if cache_hit:
+            expected.append(call.tuner.load_configs(str(rank_cache_path)))
+        expected.append(call.autotune(tune_mode=True, **kwargs))
     expected.extend(
         [call.set_group(world.cpu_group if world_size > 1 else None), call.enter()]
     )
     if hisparse:
         expected.append(call.hisparse(runner))
-    for name, arg, kwargs in [
-        ("dummy", runner, {"skip_attn": hisparse}),
+    warmup_calls: list[tuple[str, object, dict]] = [
         ("replayssm", runner, {}),
         ("kimi", model, {}),
-    ]:
+    ]
+    if use_v2 or not cache_hit:
+        warmup_calls.insert(0, ("dummy", runner, {"skip_attn": hisparse}))
+    for name, arg, kwargs in warmup_calls:
         expected.append(getattr(call, name)(arg, **kwargs))
         if failure == name:
             break
@@ -293,7 +431,7 @@ def test_flashinfer_autotune_lifecycle(
     [(1, False, 1), (2, False, 1), (1, True, 1), (1, False, 2)],
 )
 @pytest.mark.parametrize("world_size,rank", [(1, 0), (2, 0), (2, 1)])
-@pytest.mark.parametrize("model_runner_v2,max_reqs", [(False, 2), (True, 1), (True, 2)])
+@pytest.mark.parametrize("max_reqs", [1, 2])
 def test_sparse_autotune_respects_cache_selection(
     monkeypatch,
     tmp_path,
@@ -302,14 +440,12 @@ def test_sparse_autotune_respects_cache_selection(
     pp_size,
     world_size,
     rank,
-    model_runner_v2,
     max_reqs,
 ):
     import vllm.model_executor.warmup.flashinfer_sparse_mla_warmup as sparse
 
     runner = _make_runner([])
     runner.max_num_reqs = max_reqs
-    runner.vllm_config.use_v2_model_runner = model_runner_v2
     runner.vllm_config.kernel_config = SimpleNamespace(enable_flashinfer_autotune=True)
     runner.vllm_config.parallel_config.enable_elastic_ep = elastic_ep
     runner.vllm_config.parallel_config.pipeline_parallel_size = pp_size
@@ -388,7 +524,7 @@ def test_sparse_autotune_respects_cache_selection(
             b"cached" if rank == 0 else None, src=0
         )
         tuner.load_configs.assert_called_once_with(str(cache_path))
-    assert mixed.call_count == (1 if model_runner_v2 and max_reqs >= 2 else 0)
+    assert mixed.call_count == (1 if max_reqs >= 2 else 0)
     assert runner._dummy_run.call_count == (0 if mixed.called else 1)
 
 
@@ -567,12 +703,10 @@ def autotune_run(monkeypatch, tmp_path):
         )
         monkeypatch.setattr(
             warmup,
-            "resolve_flashinfer_autotune_file",
-            lambda runner: tmp_path / "autotune_configs.json",
+            "resolve_rank_flashinfer_autotune_file",
+            lambda runner: run.cache_path(run.rank),
         )
-        monkeypatch.setattr(
-            warmup, "_flashinfer_autotune_skip_ops", lambda runner: None
-        )
+        monkeypatch.setattr(warmup, "flashinfer_autotune_skip_ops", lambda runner: None)
         monkeypatch.setattr(
             warmup, "_run_flashinfer_autotune_dummy_runs", run.dummy_runs
         )
@@ -651,32 +785,401 @@ def test_rejected_cache_retunes_every_rank_in_its_tuning_group(autotune_run, pp,
     assert {rank for rank, _, _ in rerun.saves} == set(range(tp))
 
 
-def test_autotune_cache_key_normalizes_kv_init_fields():
-    """mamba_block_size/kv_cache_layout only resolve at engine KV-init time;
-    they must not feed the autotune cache key, or nothing can compute the key
-    before startup (the daemon tunes before any KV init). block_size must
-    stay in the key: the daemon replays the engine's block-size resolution
-    before tuning, and different block sizes may select different ops."""
-    from vllm.config.cache import CacheConfig
+@pytest.mark.parametrize("model_family", ["minimax", "qwen3.5"])
+def test_autotune_cache_key_normalizes_kv_init_fields(tmp_path, model_family):
+    """KV-init write-backs do not change the key; block size still does."""
+    from vllm.config import VllmConfig
+
+    fresh = VllmConfig(
+        model_config=_autotune_model_config(tmp_path / "model", model_family)
+    )
+    mutated = deepcopy(fresh)
+    mutated.cache_config.mamba_block_size = 512
+    mutated.cache_config.kv_cache_layout = "LBHNC"
+
+    assert fresh.compile_factors() != mutated.compile_factors()
+    assert _autotune_cache_hash(mutated) == _autotune_cache_hash(fresh)
+
+    mutated.cache_config.block_size = 32
+    assert _autotune_cache_hash(mutated) != _autotune_cache_hash(fresh)
+
+
+@pytest.mark.parametrize("model_family", ["minimax", "qwen3.5"])
+def test_autotune_cache_key_keeps_sliding_window_cache_dtype(tmp_path, model_family):
+    """KV-init layout resolution must not drop the recipe's FP8 SWA dtype."""
+    from vllm.config import CacheConfig, VllmConfig
+
+    model_config = _autotune_model_config(tmp_path / "model", model_family)
+    fresh = VllmConfig(
+        model_config=model_config,
+        cache_config=CacheConfig(cache_dtype="nvfp4_swa_fp8"),
+    )
+    resolved = deepcopy(fresh)
+    resolved.cache_config.kv_cache_layout = "HND"
+    assert resolved.cache_config.sliding_window_cache_dtype == "fp8"
+    assert _autotune_cache_hash(resolved) == _autotune_cache_hash(fresh)
+
+    plain = VllmConfig(
+        model_config=model_config,
+        cache_config=CacheConfig(cache_dtype="nvfp4"),
+    )
+    assert _autotune_cache_hash(fresh) != _autotune_cache_hash(plain)
+
+
+def test_autotune_cache_key_separates_moe_routed_tuning_under_dp(monkeypatch):
+    """DP runs with MoE padding skip tune the precomputed-routing TRT-LLM MoE
+    ops instead of the logits ops; a cache tuned without them must not hit and
+    skip tuning. Other configs, models without such a layer, and routing
+    simulator runs (which keep the logits ops) keep their key."""
+    from vllm.config import ParallelConfig, VllmConfig
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
     from vllm.model_executor.warmup.flashinfer_autotune_cache import (
-        _normalize_cache_config_for_hash,
+        flashinfer_autotune_cache_hash,
     )
 
-    fresh = CacheConfig()
-    # Simulate the engine's KV-init write-backs (hybrid model values).
-    mutated = CacheConfig()
-    mutated.mamba_block_size = 512
-    mutated.kv_cache_layout = "LBHNC"
+    class Routed(RoutedExperts):
+        supports_precomputed_routing = True
 
-    # Negative control: the write-backs are hashed factors.
-    assert mutated.compute_hash() != fresh.compute_hash()
-    normalized = _normalize_cache_config_for_hash(mutated)
-    assert normalized.compute_hash() == fresh.compute_hash()
-    # Factory state is returned untouched.
-    assert _normalize_cache_config_for_hash(fresh) is fresh
-    # block_size stays significant (the daemon keys on the resolved value).
-    resolved = CacheConfig(block_size=64)
-    assert (
-        _normalize_cache_config_for_hash(resolved).compute_hash()
-        != fresh.compute_hash()
+    def key(dp: int, skip: str, routed: bool, sim: str = "") -> str:
+        monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", skip)
+        monkeypatch.setenv("VLLM_MOE_ROUTING_SIMULATION_STRATEGY", sim)
+        config = VllmConfig(parallel_config=ParallelConfig(data_parallel_size=dp))
+        layers = [torch.nn.Linear(2, 2)] + ([Routed.__new__(Routed)] if routed else [])
+        model = SimpleNamespace(modules=lambda: iter(layers))
+        return flashinfer_autotune_cache_hash(
+            SimpleNamespace(vllm_config=config, get_model=lambda: model)
+        )
+
+    assert key(1, "1", routed=True) == key(1, "0", routed=True)
+    assert key(2, "1", routed=True) != key(2, "0", routed=True)
+    assert key(2, "1", routed=False) == key(2, "0", routed=False)
+    sim = "uniform_random"
+    assert key(2, "1", routed=True, sim=sim) == key(2, "0", routed=True, sim=sim)
+
+
+def test_autotune_cache_key_normalizes_non_shape_eplb_fields():
+    """EPLB runtime/logging knobs must not invalidate the autotune cache, while
+    `enable_eplb` (MoE experts class selection) and the redundant expert counts
+    (local physical expert counts) stay in the key."""
+    from vllm.config.parallel import EPLBConfig, ParallelConfig
+    from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+        _normalize_parallel_config_for_hash,
     )
+
+    def config(enable_eplb=True, enable_elastic_ep=False, **eplb) -> ParallelConfig:
+        return ParallelConfig(
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            enable_eplb=enable_eplb,
+            enable_elastic_ep=enable_elastic_ep,
+            eplb_config=EPLBConfig(**eplb),
+        )
+
+    def key(parallel_config: ParallelConfig) -> str:
+        return hash_config(_normalize_parallel_config_for_hash(parallel_config))
+
+    static = config(enable_eplb=False)
+    eplb = config(num_redundant_experts=0)
+    eplb_knobs = config(
+        num_redundant_experts=0,
+        window_size=200,
+        step_interval=2048,
+        log_balancedness=True,
+        log_balancedness_interval=50,
+        communicator="torch_gloo",
+        enable_migration_batching=True,
+    )
+    assert _normalize_parallel_config_for_hash(static) is static
+    assert key(eplb) != key(static)
+    assert hash_config(eplb) != hash_config(eplb_knobs)
+    assert key(eplb) == key(eplb_knobs)
+
+    redundant = config(num_redundant_experts=4)
+    draft = config(num_redundant_experts=4, draft_num_redundant_experts=8)
+    assert len({key(eplb), key(redundant), key(draft)}) == 3
+
+    # Elastic EP + use_async=True requires NIXL, so it normalizes to False.
+    elastic = {"enable_elastic_ep": True, "num_redundant_experts": 0}
+    elastic_a = config(**elastic, use_async=False)
+    elastic_b = config(**elastic, use_async=False, step_interval=9999)
+    assert key(elastic_a) == key(elastic_b)
+
+
+def _autotune_model_config(model_dir: Path, model_family: str, **model_kwargs):
+    from transformers import Qwen3_5MoeConfig, Qwen3_5MoeTextConfig
+
+    from vllm.config import ModelConfig
+
+    if model_family == "minimax":
+        from transformers import MiniMaxM3VLConfig
+
+        hf_config = MiniMaxM3VLConfig(
+            architectures=["MiniMaxM3SparseForConditionalGeneration"]
+        )
+    else:
+        text_config = Qwen3_5MoeTextConfig(
+            hidden_size=128,
+            moe_intermediate_size=128,
+            shared_expert_intermediate_size=128,
+            num_experts=8,
+            num_experts_per_tok=2,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            head_dim=32,
+            vocab_size=128,
+            layer_types=["full_attention"],
+        )
+        hf_config = Qwen3_5MoeConfig(
+            architectures=["Qwen3_5MoeForConditionalGeneration"],
+            text_config=text_config,
+        )
+    hf_config.save_pretrained(model_dir)
+    return ModelConfig(
+        model=str(model_dir),
+        skip_tokenizer_init=True,
+        max_model_len=128,
+        dtype="bfloat16",
+        **model_kwargs,
+    )
+
+
+def _autotune_identity(monkeypatch, identity):
+    autotuner = ModuleType("flashinfer.autotuner.autotuner")
+    monkeypatch.setattr(autotuner, "_collect_metadata", lambda: identity, raising=False)
+    monkeypatch.setitem(sys.modules, "flashinfer.autotuner.autotuner", autotuner)
+    return autotuner
+
+
+def _autotune_cache_hash(config) -> str:
+    from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+        flashinfer_autotune_cache_hash,
+    )
+
+    model = torch.nn.Module()
+    return flashinfer_autotune_cache_hash(
+        SimpleNamespace(vllm_config=config, get_model=lambda: model)
+    )
+
+
+@pytest.mark.parametrize("model_family", ["minimax", "qwen3.5"])
+def test_autotune_cache_reuses_table_across_non_kernel_launch_settings(
+    tmp_path, monkeypatch, model_family
+):
+    """A start with different placement, sleep, text-only and debug settings
+    finds the table saved by an otherwise identical start."""
+    from vllm.config import VllmConfig
+    from vllm.model_executor.warmup import flashinfer_autotune_cache as cache
+    from vllm.platforms import current_platform
+
+    monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    _autotune_identity(monkeypatch, ("0.7.6", (10, 0)))
+    config = VllmConfig(
+        model_config=_autotune_model_config(tmp_path / "model", model_family)
+    )
+    runner = SimpleNamespace(vllm_config=config, get_model=lambda: torch.nn.Module())
+    cache_path = cache.resolve_flashinfer_autotune_file(runner)
+    cache_path.write_text("{}")
+
+    # Sleep mode on CUDA also turns on the cumem allocator.
+    platform = type(current_platform)
+    for name in (
+        "is_cuda_alike",
+        "is_sleep_mode_available",
+        "is_cumem_allocator_available",
+    ):
+        monkeypatch.setattr(platform, name, lambda _: True)
+    restarted = deepcopy(config)
+    restarted.model_config = _autotune_model_config(
+        tmp_path / "model",
+        model_family,
+        language_model_only=True,
+        served_model_name="another-name",
+        enable_sleep_mode=True,
+    )
+    assert restarted.model_config.enable_cumem_allocator
+    restarted.parallel_config.data_parallel_rank = 1
+    restarted.parallel_config.data_parallel_rank_local = 1
+    for name, value in (
+        ("VLLM_DP_RANK", "1"),
+        ("VLLM_DP_RANK_LOCAL", "1"),
+        ("VLLM_PORT", "8001"),
+        ("MASTER_PORT", "29511"),
+        ("NCCL_DEBUG", "INFO"),
+        ("TORCH_LOGS", "recompiles"),
+        ("TORCH_SHOW_CPP_STACKTRACES", "1"),
+        ("TRITON_PRINT_AUTOTUNING", "1"),
+        ("FLASHINFER_LOGLEVEL", "2"),
+        ("CUDA_LAUNCH_BLOCKING", "1"),
+    ):
+        monkeypatch.setenv(name, value)
+    restarted_runner = SimpleNamespace(
+        vllm_config=restarted, get_model=lambda: torch.nn.Module()
+    )
+
+    assert cache.resolve_flashinfer_autotune_file(restarted_runner) == cache_path
+    assert cache_path.is_file()
+
+
+@pytest.mark.parametrize("model_family", ["minimax", "qwen3.5"])
+def test_text_only_table_misses_multimodal_encoder_tuning(
+    tmp_path, monkeypatch, model_family
+):
+    """A text-only table has no encoder winners and must not satisfy a
+    multimodal start with encoder autotuning enabled."""
+    from vllm.config import KernelConfig, VllmConfig
+    from vllm.model_executor.warmup import flashinfer_autotune_cache as cache
+
+    monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    _autotune_identity(monkeypatch, ("0.7.6", (10, 0)))
+    kernel_config = KernelConfig(enable_flashinfer_mm_encoder_autotune=True)
+    text_only = VllmConfig(
+        model_config=_autotune_model_config(
+            tmp_path / "model", model_family, language_model_only=True
+        ),
+        kernel_config=kernel_config,
+    )
+    multimodal = VllmConfig(
+        model_config=_autotune_model_config(tmp_path / "model", model_family),
+        kernel_config=KernelConfig(enable_flashinfer_mm_encoder_autotune=True),
+    )
+    assert cache.get_flashinfer_mm_encoder_autotune_config(text_only) is None
+    assert cache.get_flashinfer_mm_encoder_autotune_config(multimodal) is not None
+
+    text_runner = SimpleNamespace(
+        vllm_config=text_only, get_model=lambda: torch.nn.Module()
+    )
+    cache_path = cache.resolve_flashinfer_autotune_file(text_runner)
+    cache_path.write_text("{}")
+    mm_runner = SimpleNamespace(
+        vllm_config=multimodal, get_model=lambda: torch.nn.Module()
+    )
+
+    assert cache.resolve_flashinfer_autotune_file(mm_runner) != cache_path
+
+
+@pytest.mark.parametrize("model_family", ["minimax", "qwen3.5"])
+def test_autotune_cache_key_separates_kernel_choice_inputs(
+    tmp_path, monkeypatch, model_family
+):
+    """Library, device, parallel, precision and tuning-shape changes miss."""
+    from vllm.config import VllmConfig
+
+    identity = ("0.7.6", (10, 0))
+    autotuner = _autotune_identity(monkeypatch, identity)
+    config = VllmConfig(
+        model_config=_autotune_model_config(tmp_path / model_family, model_family)
+    )
+    base = _autotune_cache_hash(config)
+
+    for field, value in (
+        ("tensor_parallel_size", 2),
+        ("pipeline_parallel_size", 2),
+    ):
+        changed = deepcopy(config)
+        setattr(changed.parallel_config, field, value)
+        assert _autotune_cache_hash(changed) != base
+
+    for field, value in (("dtype", "float16"), ("quantization", "fp8")):
+        changed = deepcopy(config)
+        setattr(changed.model_config, field, value)
+        assert _autotune_cache_hash(changed) != base
+
+    changed = deepcopy(config)
+    changed.scheduler_config.max_num_batched_tokens *= 2
+    assert _autotune_cache_hash(changed) != base
+
+    for changed_identity in (("0.7.7", (10, 0)), ("0.7.6", (10, 3))):
+        monkeypatch.setattr(
+            autotuner,
+            "_collect_metadata",
+            lambda value=changed_identity: value,
+            raising=False,
+        )
+        assert _autotune_cache_hash(config) != base
+
+    monkeypatch.setattr(autotuner, "_collect_metadata", lambda: identity, raising=False)
+    monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS", "fp4_gemm")
+    assert _autotune_cache_hash(config) != base
+
+
+def test_flashinfer_identity_collects_metadata(monkeypatch):
+    from vllm.model_executor.warmup import flashinfer_autotune_cache as cache
+
+    metadata = {"gpu": "B200", "capability": (10, 0), "cuda_version": "13.0"}
+    _autotune_identity(monkeypatch, metadata)
+
+    assert cache._flashinfer_identity() == metadata
+
+
+def test_autotune_cache_key_separates_metadata_environment(tmp_path, monkeypatch):
+    """The same capability on another named GPU or software stack misses."""
+    from vllm.config import VllmConfig
+
+    config = VllmConfig(
+        model_config=_autotune_model_config(tmp_path / "model", "minimax")
+    )
+    identity = {"gpu": "B200", "capability": (10, 0), "cuda_version": "13.0"}
+    autotuner = _autotune_identity(monkeypatch, identity)
+    base = _autotune_cache_hash(config)
+
+    monkeypatch.setattr(
+        autotuner,
+        "_collect_metadata",
+        lambda: {**identity, "gpu": "GB200"},
+        raising=False,
+    )
+    assert _autotune_cache_hash(config) != base
+
+    monkeypatch.setattr(
+        autotuner,
+        "_collect_metadata",
+        lambda: {**identity, "cuda_version": "12.9"},
+        raising=False,
+    )
+    assert _autotune_cache_hash(config) != base
+
+
+@pytest.mark.parametrize("model_family", ["minimax", "qwen3.5"])
+def test_non_mla_extensible_kv_does_not_change_key(tmp_path, monkeypatch, model_family):
+    """Extensible KV does not add an MLA skip op to a non-MLA model."""
+    from vllm.config import CacheConfig, VllmConfig
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(type(current_platform), "is_cuda_alike", lambda _: True)
+    assert not _autotune_model_config(tmp_path / "model", model_family).use_mla
+    extensible = VllmConfig(
+        model_config=_autotune_model_config(tmp_path / "model", model_family),
+        cache_config=CacheConfig(enable_extensible_kv_cache=True),
+    )
+    standard = VllmConfig(
+        model_config=_autotune_model_config(tmp_path / "model", model_family),
+        cache_config=CacheConfig(enable_extensible_kv_cache=False),
+    )
+
+    assert _autotune_cache_hash(extensible) == _autotune_cache_hash(standard)
+
+
+@pytest.mark.parametrize("model_family", ["minimax", "qwen3.5"])
+def test_text_only_kv_consumer_reuses_multimodal_table(tmp_path, model_family):
+    """Consumer-only embedding-input derivation does not change tuned ops."""
+    from vllm.config import KVTransferConfig, VllmConfig
+
+    def consumer():
+        return KVTransferConfig(kv_connector="ExampleConnector", kv_role="kv_consumer")
+
+    multimodal = VllmConfig(
+        model_config=_autotune_model_config(tmp_path / "model", model_family),
+        kv_transfer_config=consumer(),
+    )
+    text_only = VllmConfig(
+        model_config=_autotune_model_config(
+            tmp_path / "model", model_family, language_model_only=True
+        ),
+        kv_transfer_config=consumer(),
+    )
+    assert multimodal.model_config.multimodal_config.enable_mm_embeds
+    assert not text_only.model_config.multimodal_config.enable_mm_embeds
+    assert multimodal.compile_factors() != text_only.compile_factors()
+
+    assert _autotune_cache_hash(multimodal) == _autotune_cache_hash(text_only)

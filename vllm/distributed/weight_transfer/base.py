@@ -2,9 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Base class for weight transfer engines."""
 
+import math
+import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterator
+from collections.abc import Generator, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -13,6 +17,7 @@ from typing import (
     Protocol,
     Self,
     TypeVar,
+    get_args,
     runtime_checkable,
 )
 
@@ -20,27 +25,21 @@ import torch
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.engine import PauseMode
 
 from vllm.config.parallel import ParallelConfig
 from vllm.config.weight_transfer import WeightTransferConfig
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 TInitInfo = TypeVar("TInitInfo", bound="WeightTransferInitInfo")
 TUpdateInfo = TypeVar("TUpdateInfo", bound="WeightTransferUpdateInfo")
 TTrainerInitInfo = TypeVar("TTrainerInitInfo", bound="TrainerInitInfo")
 WeightTransferUpdatePayload = dict[str, Any] | list[dict[str, Any]]
 
-# A trainer supplies its parameters as a `WeightSource` (defined below): a
-# re-iterable stream of materialized `(name, tensor)` pairs plus a `metadata()`
-# channel. The built-in `ModuleSource` uses `materialize_full_tensor`.
-
 
 def _stack_key(name: str) -> tuple[str, int] | None:
-    """``(prefix, index)`` of the OUTERMOST integer segment, or None if there is
-    none.
-
-    Outermost is what keeps a MoE layer whole:
-    ``model.layers.3.mlp.experts.7.w1`` keys on the layer, not the expert.
-    """
     parts = name.split(".")
     for i, part in enumerate(parts):
         if part.isdigit():
@@ -49,35 +48,18 @@ def _stack_key(name: str) -> tuple[str, int] | None:
 
 
 def layerwise_groups(names: list[str]) -> list[list[str]]:
-    """Partition flat parameter names into one group per decoder layer, keyed on
-    the outermost index segment of each name.
+    """Deprecated: no weight transfer backend groups by layer any more.
 
-    This defines what a *group index* means for `WeightSource.groups` and
-    `WeightSource.iter_groups`: index *g* names the same group on every trainer
-    rank and every consumer, because it is derived from one rank's `metadata()`
-    order.
-
-    Keying on the index rather than a literal prefix needs no per-architecture
-    naming table: ``model.layers.0.``, ``model.language_model.layers.0.``,
-    ``transformer.h.0.``, ``backbone.layers.0.`` and a vision tower's
-    ``visual.blocks.0.`` all partition alike. Matching one fixed prefix does not,
-    and its failure is silent — every name lands in a single group holding the
-    whole model, which defeats the per-layer bound below.
-
-    Un-indexed names split by POSITION relative to the first indexed one: the pre
-    block (embeddings) and the post block (the final norm, `lm_head`, and any
-    inter-stack projector). Post lands last however early it arrived, which is
-    what a pipeline-parallel source needs — Megatron-Bridge streams the last
-    stage's output block *before* its layers.
-
-    Stacks come out in first-appearance order of their prefix and ascending index
-    within it, whatever order the source yielded them, so a source can normalize
-    an arbitrary export order by flattening this partition.
-
-    Backends that gather and free per group (sharded RDT) also use it as the unit
-    of transfer, which bounds their buffer sizes: without it a whole model becomes
-    one chunk.
+    Partition parameter names into one group per decoder layer, keyed on the
+    outermost integer segment of each name; un-indexed names before the first
+    indexed one form a leading group, the rest a trailing one.
     """
+    warnings.warn(
+        "layerwise_groups is deprecated and will be removed in a future "
+        "release: no weight transfer backend uses it.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     pre: list[str] = []
     post: list[str] = []
     stacks: dict[tuple[str, int], list[str]] = {}
@@ -91,12 +73,10 @@ def layerwise_groups(names: list[str]) -> list[list[str]]:
             stacks[key] = []
             order.append(key)
         stacks[key].append(name)
-
     prefix_rank: dict[str, int] = {}
     for key in order:
         prefix_rank.setdefault(key[0], len(prefix_rank))
     order.sort(key=lambda key: (prefix_rank[key[0]], key[1]))
-
     groups: list[list[str]] = [pre] if pre else []
     groups += [stacks[key] for key in order]
     if post:
@@ -108,160 +88,258 @@ def materialize_full_tensor(tensor: torch.Tensor) -> torch.Tensor:
     """Return a full, locally-materialized tensor ready to send.
 
     FSDP shards (DTensors) expose `full_tensor()`, a collective all-gather;
-    regular tensors do not and are returned unchanged. Trainer engines call
-    this at send time so the (potentially expensive) gather happens exactly
-    once — reading `.shape`/`.dtype` for metadata does not trigger it.
+    regular tensors do not and are returned unchanged. Sources call this at
+    iteration time, so the gather happens once per round; reading
+    `.shape`/`.dtype` for metadata does not trigger it.
     """
     full_tensor = getattr(tensor, "full_tensor", None)
     return full_tensor() if callable(full_tensor) else tensor
 
 
+@dataclass(frozen=True, slots=True)
+class Replicate:
+    """Every coordinate along this mesh axis holds the whole extent."""
+
+
+@dataclass(frozen=True, slots=True)
+class Shard:
+    """This mesh axis splits tensor dim `dim` the way `torch.chunk` does."""
+
+    dim: int
+
+
+Placement = Replicate | Shard
+
+
 @dataclass(frozen=True)
 class ParamMeta:
-    """Name / wire dtype / full (HF) shape for one output parameter."""
+    """One output parameter: its name, wire dtype and full (HF) shape, plus
+    which trainer ranks own it and how it is laid out across them.
+
+    Metadata is identical on every trainer rank, ownership included, so every
+    rank and every engine derives the same plan from it without a runtime
+    exchange.
+
+    Attributes:
+        owners: Global trainer ranks (`TrainerInitInfo.rank`) that own this
+            parameter, in mesh order. `None` means every rank.
+        mesh_shape: Row-major shape of the mesh over `owners`. Defaults to
+            `(len(owners),)`.
+        placements: One `Replicate` or `Shard` per mesh axis, describing what
+            `WeightSource.iter_local` yields on each owner; `Shard` splits the
+            way `torch.chunk` does, outer mesh axis first when two axes shard
+            one dim. `None` means replicated; a source without `iter_local`
+            leaves it unused.
+
+    """
 
     name: str
     dtype: torch.dtype
     shape: tuple[int, ...]
+    owners: tuple[int, ...] | None = field(default=None, kw_only=True)
+    mesh_shape: tuple[int, ...] | None = field(default=None, kw_only=True)
+    placements: tuple[Placement, ...] | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "shape", tuple(self.shape))
+        if self.owners is None:
+            if self.mesh_shape is not None or self.placements is not None:
+                raise ValueError(
+                    f"parameter {self.name!r} declares a mesh or placements "
+                    "without owners"
+                )
+            return
+        owners = tuple(self.owners)
+        if (
+            not owners
+            or any(not isinstance(r, int) or isinstance(r, bool) for r in owners)
+            or min(owners) < 0
+            or len(set(owners)) != len(owners)
+        ):
+            raise ValueError(
+                f"parameter {self.name!r} owners must be distinct non-negative "
+                f"ranks, got {self.owners}"
+            )
+        mesh_shape = (len(owners),) if self.mesh_shape is None else self.mesh_shape
+        mesh_shape = tuple(mesh_shape)
+        if any(d <= 0 for d in mesh_shape) or math.prod(mesh_shape) != len(owners):
+            raise ValueError(
+                f"parameter {self.name!r} mesh_shape {mesh_shape} does not cover "
+                f"its {len(owners)} owners"
+            )
+        placements = self.placements
+        if placements is not None:
+            placements = tuple(placements)
+            if len(placements) != len(mesh_shape):
+                raise ValueError(
+                    f"parameter {self.name!r} has {len(placements)} placements "
+                    f"for a {len(mesh_shape)}-D mesh"
+                )
+            for p in placements:
+                if isinstance(p, Shard):
+                    if not 0 <= p.dim < len(self.shape):
+                        raise ValueError(
+                            f"parameter {self.name!r} shards dim {p.dim} of a "
+                            f"{len(self.shape)}-D tensor"
+                        )
+                elif not isinstance(p, Replicate):
+                    raise TypeError(
+                        f"parameter {self.name!r} placement {p!r} is neither "
+                        "Replicate nor Shard"
+                    )
+            if all(isinstance(p, Replicate) for p in placements):
+                placements = None
+        object.__setattr__(self, "owners", owners)
+        object.__setattr__(self, "mesh_shape", mesh_shape)
+        object.__setattr__(self, "placements", placements)
 
 
 class WeightSource(ABC):
-    """A re-iterable source of the trainer's weights, handed to a trainer engine.
+    """The trainer's weights, as metadata plus one or two iteration modes.
 
-    Two channels:
+    * `metadata` declares every parameter of the whole model, on every rank:
+      name, wire dtype, full shape, and which ranks own it in what layout (see
+      `ParamMeta`). It transfers nothing.
+    * `iter_full()` yields each owned parameter as a full tensor.
+    * `iter_local()` yields each owned parameter as this rank's piece, shaped
+      by `ParamMeta.placements`.
 
-    * `metadata()` — `(name, wire dtype, full shape)` for every parameter,
-      *without* transferring. Cheap when shapes are known locally (FSDP
-      `DTensor` global shape); may be expensive on first call for backends that
-      must materialize to learn shapes (e.g. a Megatron-Bridge export), in which
-      case it should cache.
-    * iteration — yields fully-materialized `(name, tensor)` pairs, one at a
-      time. Materializing is typically a collective (FSDP `full_tensor()`, a
-      Megatron export), so the ranks that share a parameter must iterate it in
-      the same order in lockstep, or they deadlock.
-    * `held_names()` — which parameters this rank holds, for producers that are
-      split so each rank holds only part of the model. Defaults to all.
-    * `iter_groups()` — the same stream batched per gather group (see
-      `layerwise_groups`). Defaults to batching `__iter__`; override to
-      materialize a whole group in one step.
+    A source implements one mode or both, and nothing is derived from one mode
+    to the other. Each engine consumes the mode it needs: broadcast, IPC and
+    RDT consume `iter_full`, NCCL M2N consumes `iter_local`.
 
-    `iter(source)` must yield a *fresh* pass each round. Backends with custom
-    producer logic (Megatron export, RDT plans, MoE re-fusing) subclass this.
+    Both modes yield `(name, tensor)` pairs: exactly `owned_names(rank)`, in
+    metadata order. Either may run collectives among a parameter's
+    owners (an FSDP all-gather, one per layer if it likes); every owner
+    iterates in metadata order, so the collectives line up. Work is enqueued
+    on the caller's current stream. Each call starts a fresh pass.
     """
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        metadata = cls.__dict__.get("metadata")
+        if metadata is not None and not isinstance(metadata, cached_property):
+            raise TypeError(
+                f"{cls.__name__}.metadata must be a functools.cached_property: "
+                "engines read it repeatedly and it must not change."
+            )
+
+    @property
     @abstractmethod
     def metadata(self) -> list[ParamMeta]:
-        """Declare what iteration will yield, without transferring anything.
+        """Every parameter, declared without transferring anything.
 
-        Must agree with iteration element for element: the same parameters, in
-        the same order, with the same dtypes and shapes. Backends may read both
-        channels and trust that they match (dense NCCL sizes the worker's receive
-        buffers and its packed chunk boundaries from this, then sends the bytes
-        from iteration), so a source that disagrees between the two splits the
-        stream differently on each side.
+        Implement it as a `functools.cached_property`. Must be identical on
+        every trainer rank, including ownership: engines plan from it without
+        exchanging it.
         """
         raise NotImplementedError
 
-    @abstractmethod
-    def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
-        raise NotImplementedError
+    def owned_names(self, rank: int) -> list[str]:
+        """The names `rank` owns, in metadata order: exactly what it iterates."""
+        return [m.name for m in self.metadata if m.owners is None or rank in m.owners]
 
-    def held_names(self) -> "Collection[str] | None":
-        """The parameters this rank holds, or None for all of them.
+    def implements_iter_full(self) -> bool:
+        return type(self).iter_full is not WeightSource.iter_full
 
-        This is the whole ownership contract. Override it when producers are
-        split so each holds only part of the model — pipeline parallelism (a rank
-        holds some layers), expert parallelism (a rank holds some experts), or
-        any combination, including layouts that fit neither. A consumer routes
-        each name to a rank that holds it, so per-name is the granularity that
-        matters; the engine derives everything else from this.
+    def implements_iter_local(self) -> bool:
+        return type(self).iter_local is not WeightSource.iter_local
 
-        Three requirements come with overriding it:
+    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
+        """Yield the full tensor of each name this rank owns."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement iter_full")
 
-        * `metadata()` must still describe the WHOLE model on every rank. The
-          group partition, the iteration checks and the consumers' pull plans are
-          all built from one rank's metadata, so a rank that reported only its own
-          share would leave the rest of the model silently un-transferred. The
-          sharded-RDT engine cross-checks this across ranks at init.
-        * Every name must be held by at least one rank, or it can never be
-          served. The engine raises at init naming the first orphan.
-        * Iteration must cover exactly `groups()` in metadata order, yielding a
-          real tensor for each held name and `None` for the rest. A group's
-          gather is a collective among the ranks that hold part of it, so the
-          name must still appear (to keep the order check aligned) while the
-          data is absent.
+    def iter_local(self) -> Iterator[tuple[str, torch.Tensor]]:
+        """Yield this rank's piece of each name it owns."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement iter_local"
+        )
 
-        Returns:
-            The held parameter names, or None to hold every one.
 
-        """
+def _dtensor_layout(
+    param: torch.Tensor,
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[Placement, ...] | None] | None:
+    """`(owners, mesh_shape, placements)` of a DTensor, or None for a plain
+    tensor. Placements are None when the layout is not plain `Shard` /
+    `Replicate` (e.g. `Partial`, or FSDP+TP's strided shards)."""
+    device_mesh = getattr(param, "device_mesh", None)
+    if device_mesh is None:
         return None
+    from torch.distributed.tensor import Replicate as TorchReplicate
+    from torch.distributed.tensor import Shard as TorchShard
 
-    def groups(self) -> list[list[str]]:
-        """This rank's gather groups, in metadata order: `layerwise_groups` over
-        `metadata()`, restricted to the groups holding at least one held name.
+    grid = device_mesh.mesh
+    placements: list[Placement] = []
+    for p in param.placements:  # type: ignore[attr-defined]
+        if type(p) is TorchShard:
+            placements.append(Shard(p.dim))
+        elif type(p) is TorchReplicate:
+            placements.append(Replicate())
+        else:
+            return tuple(grid.flatten().tolist()), tuple(grid.shape), None
+    return tuple(grid.flatten().tolist()), tuple(grid.shape), tuple(placements)
 
-        A group with nothing held here is not iterated at all — its gather is a
-        collective among the ranks that do hold part of it.
-        """
-        groups = layerwise_groups([m.name for m in self.metadata()])
-        held = self.held_names()
-        if held is None:
-            return groups
-        held = set(held)
-        return [g for g in groups if any(n in held for n in g)]
 
-    def iter_groups(self) -> Iterator[tuple[list[str], list[torch.Tensor]]]:
-        """Yield one `(names, tensors)` batch per group from `groups()`.
-
-        The default drives `__iter__` and batches its output, checking as it goes
-        that the names arrive in metadata order — ranks sharing a parameter
-        materialize it with a collective, so a rank that iterates out of order
-        deadlocks its peers rather than returning wrong data.
-
-        Override when a backend can produce a whole group at once. Materializing
-        is usually a collective, and driving it per group instead of per tensor
-        turns ~37k generator resumes into ~95 on a per-expert MoE model (worth
-        ~0.9s per sync there). An override must yield the same batches in the same
-        order as this default.
-        """
-        it = iter(self)
-        for group in self.groups():
-            names: list[str] = []
-            tensors: list[torch.Tensor] = []
-            for expected in group:
-                name, tensor = next(it)
-                if name != expected:
-                    raise RuntimeError(
-                        f"WeightSource yielded {name!r} but expected "
-                        f"{expected!r}; iteration order must match metadata()."
-                    )
-                names.append(name)
-                tensors.append(tensor)
-            yield names, tensors
+def _is_member(param: torch.Tensor) -> bool:
+    device_mesh = getattr(param, "device_mesh", None)
+    return device_mesh is None or device_mesh.get_coordinate() is not None
 
 
 class ModuleSource(WeightSource):
-    """`WeightSource` over `module.named_parameters()` — the common case.
+    """`WeightSource` over `module.named_parameters()`: plain, FSDP or DTensor.
 
-    Handles both plain dense modules and FSDP-sharded ones with no special
-    casing: iteration all-gathers each `DTensor` via `full_tensor()` (a
-    collective) and passes regular tensors through. `metadata()` reads the
-    *global* `.shape` / `.dtype`, so it never triggers a gather.
+    A plain tensor is owned by every rank. A `DTensor` is owned by the global
+    ranks of its device mesh, with the mesh's shape and the DTensor's
+    placements. `iter_full` gathers each DTensor with `full_tensor()` (a
+    collective among its owners); `iter_local` yields `to_local()`. A DTensor
+    whose placements are not plain `Shard` / `Replicate` is declared replicated,
+    and `iter_local` gathers it. `metadata` reads global shapes, never
+    gathers, and is cached on first read, so shard the module first.
+
+    The mesh ranks are taken as trainer ranks, so the default process group's
+    ranks must be the `TrainerInitInfo.rank`s.
     """
 
     def __init__(self, module: torch.nn.Module) -> None:
         self._module = module
 
+    @cached_property
     def metadata(self) -> list[ParamMeta]:
-        return [
-            ParamMeta(name, p.dtype, tuple(p.shape))
-            for name, p in self._module.named_parameters()
-        ]
+        metas = []
+        for name, p in self._module.named_parameters():
+            layout = _dtensor_layout(p)
+            if layout is None:
+                metas.append(ParamMeta(name, p.dtype, tuple(p.shape)))
+                continue
+            owners, mesh_shape, placements = layout
+            metas.append(
+                ParamMeta(
+                    name,
+                    p.dtype,
+                    tuple(p.shape),
+                    owners=owners,
+                    mesh_shape=mesh_shape,
+                    placements=placements,
+                )
+            )
+        return metas
 
-    def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
+    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
         for name, param in self._module.named_parameters():
-            yield name, materialize_full_tensor(param)
+            if _is_member(param):
+                yield name, materialize_full_tensor(param)
+
+    def iter_local(self) -> Iterator[tuple[str, torch.Tensor]]:
+        for name, param in self._module.named_parameters():
+            if not _is_member(param):
+                continue
+            layout = _dtensor_layout(param)
+            if layout is None:
+                yield name, param
+            elif layout[2] is None:
+                yield name, materialize_full_tensor(param)
+            else:
+                yield name, param.to_local()  # type: ignore[attr-defined]
 
 
 # Base protocols for backend-specific dataclasses
@@ -287,12 +365,15 @@ class TrainerInitInfo:
     Every concrete subclass sets a class-level `backend` string (the same key it
     registers under in `WeightTransferTrainerFactory`). The factory reads it to
     dispatch, so callers pass only the init info/ It is a `ClassVar`
-    (a fixed per-backend constant), so it is not an ``__init__`` field.
+    (a fixed per-backend constant), so it is not an `__init__` field.
     """
 
     backend: ClassVar[str]
 
     rank: int = field(kw_only=True)
+    pause_mode: "PauseMode" = field(default="keep", kw_only=True)
+    """How `send_weights` pauses generation around the apply."""
+    pause_clear_cache: bool = field(default=True, kw_only=True)
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -305,6 +386,19 @@ class TrainerInitInfo:
     @property
     def is_sender(self) -> bool:
         return self.rank == 0
+
+
+def staging_finished(statuses: Iterable[tuple[bool, str | None]]) -> bool:
+    """Whether every worker's `staging_status` is done; raise if any failed."""
+    statuses = list(statuses)
+    if not all(done for done, _ in statuses):
+        return False
+    if errors := [error for _, error in statuses if error is not None]:
+        raise RuntimeError(
+            f"stage_weights failed on {len(errors)} worker(s): {errors[0]}. Call "
+            "stage_weights again before the next update."
+        )
+    return True
 
 
 @dataclass
@@ -354,30 +448,21 @@ class WeightTransferEngine(ABC, Generic[TInitInfo, TUpdateInfo]):
 
     supports_draft_weight_update: bool = True
 
+    supports_staging: ClassVar[bool] = False
+    """Whether `stage_weights` does anything; see its docstring."""
+
     defers_processing: bool = False
-    """Whether `update_weights` returns before the weights are on the device.
-
-    An engine that pipelines its GPU post-processing onto background threads
-    cannot let `update_weights` synchronize the device — that would block on those
-    threads and serialize the pipeline. Such an engine sets this True, omits the
-    per-update sync, and guarantees completion in `finish_weight_update` instead.
-
-    Callers that go through `finish_weight_update` need do nothing: the engine
-    drains there. A caller that instead drives the tail itself — running its own
-    `finalize_layerwise_reload`, say — must read this flag and call
-    `drain_pending()` first, because with it set a returned `update_weights` means
-    "queued", not "applied".
-    """
+    """Deprecated, always False: every engine applies its updates by the time
+    `update_weights` returns."""
 
     def drain_pending(self) -> None:
-        """Block until every deferred update has been applied to the model.
-
-        The companion to `defers_processing`: a caller that has taken over the
-        update tail calls this to re-establish the guarantee that
-        `finish_weight_update` would otherwise have given it. Idempotent, and a
-        no-op by default — an engine that processes synchronously has nothing to
-        drain, so this is always safe to call.
-        """
+        """Deprecated no-op: no engine defers its updates any more."""
+        warnings.warn(
+            "WeightTransferEngine.drain_pending is deprecated and will be "
+            "removed in a future release: it has nothing to drain.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
 
     def __init__(
         self,
@@ -501,6 +586,14 @@ class WeightTransferEngine(ABC, Generic[TInitInfo, TUpdateInfo]):
         # next step uses the new weights.
         torch.accelerator.synchronize()
 
+    def stage_weights(self, update_info: TUpdateInfo) -> None:
+        """Fetch the next version without touching live weights. No-op by default.
+
+        Blocking: the worker runs it on a background thread while the engine
+        serves, so it must follow the staging rules in the weight transfer docs.
+        `start_weight_update` waits for it before the apply.
+        """
+
     @abstractmethod
     def receive_weights(self, update_info: TUpdateInfo) -> None:
         """Receive weights from the trainer and load them into the model.
@@ -531,19 +624,29 @@ class VLLMWeightSyncClient(Protocol):
     inference side already accepts). Concurrency that some backends need
     (e.g. NCCL must run `update_weights` concurrently with the trainer-side
     broadcast) is the engine's responsibility, not the client's, so the
-    protocol stays a flat four-method surface that any wrapper can implement.
+    protocol stays a flat surface that any wrapper can implement.
 
     The protocol is structural (PEP 544), so user implementations need only
-    define these four methods — no import or subclassing required.
+    define these methods — no import or subclassing required.
     """
 
     def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None: ...
+
+    def stage_weights(self, update_info: WeightTransferUpdatePayload) -> None: ...
 
     def start_weight_update(self) -> None: ...
 
     def update_weights(self, update_info: WeightTransferUpdatePayload) -> None: ...
 
     def finish_weight_update(self, weight_version: str | None = None) -> None: ...
+
+    def pause_generation(
+        self, mode: "PauseMode" = "keep", clear_cache: bool = True
+    ) -> None: ...
+
+    def resume_generation(self) -> None: ...
+
+    def is_paused(self) -> bool: ...
 
 
 class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
@@ -573,6 +676,9 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
     RPCs and the transmit on `self.is_sender`, so only the sender touches the
     client.
 
+    Pausing: `send_weights` pauses generation only around start .. finish
+    (`_pause_for_update`), and collective inits pause too (`_pause_for_init`).
+
     Subclasses should define:
         init_info_cls: Type of backend-specific trainer init info
     """
@@ -586,12 +692,84 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
         client: "VLLMWeightSyncClient",
         source: "WeightSource | None" = None,
         is_sender: bool = True,
+        rank: int = 0,
     ) -> None:
         self.is_sender = is_sender
+        self.rank = rank
         # The real client is held on every rank; each engine only *calls* it when
         # `is_sender`, so non-sender ranks never touch the wire.
         self.client = client
         self.source = source
+        self.pause_mode: PauseMode = "keep"
+        self.pause_clear_cache = True
+        # Set while a failed update leaves its own pause in place.
+        self._holds_pause = False
+
+    def _apply_pause_config(self, init_info: TrainerInitInfo) -> None:
+        """Validate and take the pause settings; call early in `trainer_init`."""
+        from vllm.v1.engine import PauseMode
+
+        if init_info.pause_mode not in get_args(PauseMode):
+            raise ValueError(
+                f"pause_mode must be one of {get_args(PauseMode)}, "
+                f"got {init_info.pause_mode!r}"
+            )
+        self.pause_mode = init_info.pause_mode
+        self.pause_clear_cache = init_info.pause_clear_cache
+
+    @contextmanager
+    def _pause_for_update(self) -> Generator[None]:
+        """Pause generation on the sender around the apply; resume on success
+        unless the caller had already paused it.
+
+        Stays paused on failure, so partial weights never serve.
+        """
+        if not self.is_sender:
+            yield
+            return
+        client = self.client
+        caller_paused = not self._holds_pause and client.is_paused()
+        # Pause even if already paused, so the configured cache clear still runs.
+        client.pause_generation(
+            mode=self.pause_mode, clear_cache=self.pause_clear_cache
+        )
+        self._holds_pause = not caller_paused
+        try:
+            yield
+        except Exception:
+            logger.error(
+                "Weight update failed; generation may stay paused. Retry "
+                "send_weights (after stage_weights again if staging failed) or "
+                "call resume_generation on the client."
+            )
+            raise
+        if caller_paused:
+            return
+        try:
+            client.resume_generation()
+        except Exception as e:
+            raise RuntimeError(
+                "Weights were installed but resume_generation failed; "
+                "generation is still paused."
+            ) from e
+        self._holds_pause = False
+
+    @contextmanager
+    def _pause_for_init(self) -> Generator[None]:
+        """Pause generation on the sender around an init RPC that runs a collective
+        on the workers, which could deadlock with live traffic; resume unless the
+        caller had already paused it.
+
+        Weights don't change, so in-flight requests are kept with their cache.
+        """
+        if not self.is_sender or self.client.is_paused():
+            yield
+            return
+        self.client.pause_generation(mode="keep", clear_cache=False)
+        try:
+            yield
+        finally:
+            self.client.resume_generation()
 
     @classmethod
     @abstractmethod
@@ -616,7 +794,8 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
         """Push weights to inference workers and drive the full update round
         trip: `start_weight_update`, `update_weights` (run concurrently with the
         trainer-side broadcast when the backend requires it), then
-        `finish_weight_update`. Called on every trainer rank.
+        `finish_weight_update`, inside `_pause_for_update`. Called on every
+        trainer rank.
         """
         raise NotImplementedError
 

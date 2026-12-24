@@ -39,9 +39,11 @@ class OpenAIModelRegistry:
         self,
         model_config: ModelConfig,
         base_model_paths: list[BaseModelPath],
+        skip_model_name_validation: bool = False,
     ) -> None:
         self.model_config = model_config
         self.base_model_paths = base_model_paths
+        self.skip_model_name_validation = skip_model_name_validation
         self.lora_requests: dict[str, LoRARequest] = {}
 
     def model_name(self, lora_request: LoRARequest | None = None) -> str:
@@ -95,6 +97,7 @@ class OpenAIServingModels:
         base_model_paths: list[BaseModelPath],
         *,
         lora_modules: list[LoRAModulePath] | None = None,
+        skip_model_name_validation: bool = False,
     ):
         super().__init__()
 
@@ -105,6 +108,7 @@ class OpenAIServingModels:
 
         self.engine_client = engine_client
         self.base_model_paths = base_model_paths
+        self.skip_model_name_validation = skip_model_name_validation
 
         self.static_lora_modules = lora_modules
         self.lora_requests: dict[str, LoRARequest] = {}
@@ -194,7 +198,8 @@ class OpenAIServingModels:
             # Validate that the adapter can be loaded into the engine
             # This will also preload it for incoming requests
             try:
-                await self.engine_client.add_lora(lora_request)
+                if not await self.engine_client.add_lora(lora_request):
+                    raise RuntimeError(f"Failed to load LoRA adapter '{lora_name}'.")
             except Exception as e:
                 if str(
                     LoRAAdapterNotFoundError(
@@ -222,6 +227,9 @@ class OpenAIServingModels:
                     lora_name,
                     lora_path,
                 )
+            # Reset load_inplace before caching so the flag does not leak to
+            # subsequent generate requests.
+            lora_request.load_inplace = False
             self.lora_requests[lora_name] = lora_request
             logger.info(
                 "Loaded new LoRA adapter: name '%s', path '%s'", lora_name, lora_path
@@ -327,7 +335,10 @@ class OpenAIServingModels:
                     lora_request.lora_int_id = unique_id
 
                     try:
-                        await self.engine_client.add_lora(lora_request)
+                        if not await self.engine_client.add_lora(lora_request):
+                            raise RuntimeError(
+                                f"Failed to load LoRA adapter '{lora_name}'."
+                            )
                         self.lora_requests[lora_name] = lora_request
                         logger.info(
                             "Resolved and loaded LoRA adapter '%s' using %s",

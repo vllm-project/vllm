@@ -1,19 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
+import copy
+import socket
+from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
+from unittest.mock import patch
 
+import huggingface_hub
+import huggingface_hub.constants as hf_constants
 import pytest
+from pydantic import TypeAdapter, ValidationError
+from transformers import LlamaConfig
 
-from vllm.config.cache import CacheConfig
-from vllm.config.scheduler import SchedulerConfig
+from tests.config_utils import create_test_model_config, create_test_vllm_config
+from vllm.config import (
+    CacheConfig,
+    CompilationConfig,
+    FaultToleranceConfig,
+    KernelConfig,
+    LoRAConfig,
+    ModelConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    VllmConfig,
+    config,
+)
 from vllm.config.utils import (
+    RuntimeDefault,
+    assert_runtime_defaults_resolved,
     get_attr_docs,
-    get_hash_factors,
+    get_compile_factors,
+    get_field,
+    hash_config,
     hash_factors,
+    is_runtime_default,
     normalize_value,
 )
+from vllm.engine.arg_utils import get_kwargs
+from vllm.transformers_utils.repo_utils import hf_api
 
 # Helpers
 
@@ -32,9 +58,9 @@ def expected_path(p_str: str = ".") -> str:
     return p.expanduser().resolve().as_posix()
 
 
-# Minimal dataclass to test get_hash_factors.
+# Minimal dataclass to test get_compile_factors.
 # Avoid importing heavy vLLM configs.
-@dataclass
+@dataclass(slots=True)
 class SimpleConfig:
     a: object
     b: object | None = None
@@ -143,8 +169,8 @@ def test_enum_vs_int_disambiguation():
     assert enum_val == "raw_logits"
 
     # Build factor dicts from configs with int vs enum
-    f_int = get_hash_factors(SimpleConfig(1), set())
-    f_enum = get_hash_factors(SimpleConfig(DummyLogprobsMode.RAW_LOGITS), set())
+    f_int = get_compile_factors(SimpleConfig(1), set())
+    f_enum = get_compile_factors(SimpleConfig(DummyLogprobsMode.RAW_LOGITS), set())
     # The int case remains a primitive value
     assert f_int["a"] == 1
     # The enum case becomes a tagged tuple ("module.QualName", "raw_logits")
@@ -159,6 +185,36 @@ def test_enum_vs_int_disambiguation():
     h_enum = hash_factors(f_enum)
     assert isinstance(h_int, str) and len(h_int) == 64
     assert isinstance(h_enum, str) and len(h_enum) == 64
+
+
+@dataclass(slots=True)
+class NestedConfig:
+    graph_field: int = 0
+    runtime_field: int = 0
+
+    def compile_factors(self):
+        return {"graph_field": self.graph_field}
+
+
+def test_nested_config_uses_its_compile_factors():
+    """Nested configs (directly or in containers) hash only their own factors,
+    so parents need no special cases for them."""
+    base = get_compile_factors(SimpleConfig(NestedConfig(), [NestedConfig()]), set())
+    runtime = get_compile_factors(
+        SimpleConfig(NestedConfig(runtime_field=1), [NestedConfig(runtime_field=1)]),
+        set(),
+    )
+    graph = get_compile_factors(SimpleConfig(NestedConfig(graph_field=1)), set())
+    assert base["a"] == {"graph_field": 0}
+    assert hash_factors(base) == hash_factors(runtime)
+    assert hash_factors(base) != hash_factors(graph)
+
+
+def test_unknown_ignored_factor_raises():
+    """A typo in ignored_factors must not silently hash the field it meant to
+    exclude."""
+    with pytest.raises(ValueError, match="unknown fields"):
+        get_compile_factors(SimpleConfig(1), {"not_a_field"})
 
 
 def test_classes_are_types():
@@ -188,25 +244,82 @@ def test_ir_config_hash_initializes_provider_and_tracks_implementation(monkeypat
 
     monkeypatch.setattr(current_platform, "import_ir_kernels", import_ir_kernels)
     config = IrOpPriorityConfig(rms_norm=["test_lazy_provider"])
-    first_hash = config.compute_hash()
-    assert config.compute_hash() == first_hash
+    first_hash = hash_config(config)
+    assert hash_config(config) == first_hash
 
     implementation.uuid = lambda: "changed-implementation"
-    assert config.compute_hash() != first_hash
+    assert hash_config(config) != first_hash
+
+
+def test_eager_fingerprint_avoids_compiler_source_reads():
+    import subprocess
+    import sys
+
+    # Check the hashing step in isolation from config construction and from
+    # kernels already registered by earlier tests in this process.
+    code = """
+import builtins
+from pathlib import Path
+from unittest.mock import patch
+
+from vllm.config import CompilationConfig, CompilationMode, VllmConfig
+from vllm.config.utils import hash_config
+from vllm.platforms import current_platform
+
+config = VllmConfig(compilation_config=CompilationConfig(mode=CompilationMode.NONE))
+original_import = builtins.__import__
+def guard_import(name, *args, **kwargs):
+    assert not name.startswith("vllm.ir"), name
+    return original_import(name, *args, **kwargs)
+
+with (
+    patch.object(current_platform, "import_ir_kernels", side_effect=AssertionError),
+    patch("vllm.ir.op.hash_source", side_effect=AssertionError),
+    patch("builtins.__import__", guard_import),
+    patch.object(Path, "read_text", side_effect=AssertionError),
+):
+    class UnusedPass:
+        def uuid(self):
+            raise AssertionError("hashed an unused compiler pass")
+    options = config.compilation_config.inductor_compile_config
+    options["post_grad_custom_post_pass"] = UnusedPass()
+    digest = hash_config(config)
+    assert len(bytes.fromhex(digest)) == 32
+    assert hash_config(config) == digest
+    config.kernel_config.ir_op_priority.rms_norm = ["other"]
+    assert hash_config(config) != digest
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_compiled_config_hash_tracks_ir_implementation(monkeypatch):
+    from vllm.config import CompilationConfig, CompilationMode
+    from vllm.ir.op import IrOp
+
+    config = VllmConfig(
+        compilation_config=CompilationConfig(mode=CompilationMode.VLLM_COMPILE),
+    )
+    # CPU platform defaults may select DYNAMO_TRACE_ONCE at construction.
+    config.compilation_config.mode = CompilationMode.VLLM_COMPILE
+    config.kernel_config.ir_op_priority.rms_norm = ["native"]
+    implementation = IrOp.registry["rms_norm"].impls["native"]
+    first = hash_config(config)
+    monkeypatch.setattr(implementation, "uuid", lambda: "changed")
+    assert hash_config(config) != first
 
 
 def test_get_attr_docs_includes_inherited_fields():
     """get_attr_docs must collect attribute docstrings inherited from base
     classes, not just those declared in the class's own body."""
 
-    @dataclass
+    @dataclass(slots=True)
     class Base:
         inherited: object = None
         """doc for inherited (base)."""
         overridden: object = None
         """base version of overridden."""
 
-    @dataclass
+    @dataclass(slots=True)
     class Derived(Base):
         own: object = None
         """doc for own (derived)."""
@@ -257,6 +370,22 @@ print(hash_factors(envs.compile_factors()))
     )
 
 
+def test_expert_lora_slot_rank_affects_compile_factors():
+    default = LoRAConfig(max_lora_rank=16)
+    same_shape = LoRAConfig(max_lora_rank=16, max_expert_lora_rank=16)
+    compact = LoRAConfig(max_lora_rank=16, max_expert_lora_rank=4)
+
+    assert same_shape.compile_factors() == default.compile_factors()
+    assert compact.compile_factors() != default.compile_factors()
+    assert compact.max_lora_rank == 16
+
+
+@pytest.mark.parametrize("rank", [0, 17])
+def test_expert_lora_slot_rank_must_fit_global_rank(rank):
+    with pytest.raises(ValueError, match="max_expert_lora_rank"):
+        LoRAConfig(max_lora_rank=16, max_expert_lora_rank=rank)
+
+
 def test_cache_config_hash_ignores_kv_cache_sizing_knobs():
     """kv_cache_memory_bytes only sizes the KV cache allocation (like
     gpu_memory_utilization, which is already ignored); it does not affect
@@ -264,35 +393,116 @@ def test_cache_config_hash_ignores_kv_cache_sizing_knobs():
     documented fast-boot knob silently invalidates the torch.compile cache
     and forces a full recompile.
     """
-    base_hash = CacheConfig().compute_hash()
-    assert CacheConfig(kv_cache_memory_bytes=1 << 30).compute_hash() == base_hash
-    assert CacheConfig(gpu_memory_utilization=0.5).compute_hash() == base_hash
+    base_hash = hash_config(CacheConfig())
+    assert hash_config(CacheConfig(kv_cache_memory_bytes=1 << 30)) == base_hash
+    assert hash_config(CacheConfig(gpu_memory_utilization=0.5)) == base_hash
     config = CacheConfig()
     config.effective_attention_block_size = 64
-    assert config.compute_hash() == base_hash
+    assert hash_config(config) == base_hash
 
 
 def test_scheduler_config_hash_includes_max_num_seqs():
     """Per-request workspace sizes must invalidate compiled graphs."""
-    base_hash = SchedulerConfig(
-        max_model_len=8192,
-        is_encoder_decoder=False,
-        max_num_batched_tokens=8192,
-        max_num_seqs=128,
-    ).compute_hash()
-    larger_batch_hash = SchedulerConfig(
-        max_model_len=8192,
-        is_encoder_decoder=False,
-        max_num_batched_tokens=8192,
-        max_num_seqs=1024,
-    ).compute_hash()
+    base_hash = hash_config(
+        SchedulerConfig(
+            max_model_len=8192,
+            is_encoder_decoder=False,
+            max_num_batched_tokens=8192,
+            max_num_seqs=128,
+        )
+    )
+    larger_batch_hash = hash_config(
+        SchedulerConfig(
+            max_model_len=8192,
+            is_encoder_decoder=False,
+            max_num_batched_tokens=8192,
+            max_num_seqs=1024,
+        )
+    )
 
     assert larger_batch_hash != base_hash
 
 
+def test_cache_config_default_block_size():
+    config = CacheConfig()
+    assert config.block_size == CacheConfig.DEFAULT_BLOCK_SIZE
+    assert config.user_specified_block_size is False
+    explicit = CacheConfig(block_size=16)
+    assert explicit.block_size == 16
+    assert explicit.user_specified_block_size is True
+
+
 def test_cache_config_hash_ignores_prefix_cache_retention_interval():
-    base_hash = CacheConfig().compute_hash()
-    assert CacheConfig(prefix_cache_retention_interval=64).compute_hash() == base_hash
+    base_hash = hash_config(CacheConfig())
+    assert hash_config(CacheConfig(prefix_cache_retention_interval=64)) == base_hash
+
+
+def test_model_config_hash_ignores_renderer_and_quantization_validation():
+    """Host-only frontend and deprecation-warning flags must not bust compile
+    or tuning caches."""
+
+    def key(**kwargs) -> str:
+        return hash_config(create_test_vllm_config(model_config_kwargs=kwargs))
+
+    base_hash = key(dtype="float16")
+    assert key(dtype="float16", renderer_num_workers=4) == base_hash
+    assert key(dtype="float16", allow_deprecated_quantization=True) == base_hash
+    assert key(dtype="float32") != base_hash
+
+
+def test_model_config_hash_ignores_hub_errors():
+    """A Hub error while resolving the revision must not change the key, or the
+    next start with a reachable Hub misses the compile cache."""
+    resolved = ModelConfig("Qwen/Qwen3-0.6B")
+    with patch.object(hf_api(), "resolve_revision", side_effect=OSError("Hub down")):
+        unresolved = ModelConfig("Qwen/Qwen3-0.6B")
+    assert hash_config(unresolved) == hash_config(resolved)
+
+
+def test_parallel_config_hash_ignores_timeouts_and_recovery_policy():
+    """Distributed timeouts and host-side FT recovery policy do not change
+    compiled graphs or collective patterns."""
+    base_hash = hash_config(ParallelConfig())
+    assert hash_config(ParallelConfig(distributed_timeout_seconds=42)) == base_hash
+    assert hash_config(ParallelConfig(cpu_distributed_timeout_seconds=30)) == base_hash
+    assert hash_config(ParallelConfig(all2all_timeout_seconds=5)) == base_hash
+    assert (
+        hash_config(
+            ParallelConfig(
+                fault_tolerance_config=FaultToleranceConfig(
+                    engine_recovery_timeout_sec=60
+                )
+            )
+        )
+        == base_hash
+    )
+    assert (
+        hash_config(
+            ParallelConfig(
+                fault_tolerance_config=FaultToleranceConfig(
+                    request_failure_policy="recompute"
+                )
+            )
+        )
+        == base_hash
+    )
+    assert (
+        hash_config(
+            ParallelConfig(tensor_parallel_size=2, distributed_executor_backend="mp")
+        )
+        != base_hash
+    )
+    assert hash_config(ParallelConfig(enable_fault_tolerance=True)) != base_hash
+
+
+def test_scheduler_config_hash_includes_async_scheduling_depth():
+    """async_scheduling_depth derives max_concurrent_batches for KV and GPU
+    buffer allocation, so it must stay in the compile key."""
+    base_hash = hash_config(SchedulerConfig.default_factory())
+    assert (
+        hash_config(SchedulerConfig.default_factory(async_scheduling_depth=3))
+        != base_hash
+    )
 
 
 def test_envs_compile_factors_relocation_invariant(tmp_path):
@@ -362,3 +572,183 @@ def test_get_attr_docs_rejects_non_class():
     untyped callers, so keep asserting the documented TypeError."""
     with pytest.raises(TypeError, match="Given object was not a class."):
         get_attr_docs(object())  # type: ignore[arg-type]
+
+
+@config
+class RuntimeDefaultConfig:
+    size: int = RuntimeDefault()
+    """A size decided at runtime."""
+
+
+def test_runtime_default_unset_until_set():
+    """Omitted and `None` both mean unset; set values are still validated."""
+    assert is_runtime_default(RuntimeDefaultConfig().size)
+    assert is_runtime_default(RuntimeDefaultConfig(size=None).size)
+    assert RuntimeDefaultConfig(size=4).size == 4
+    with pytest.raises(ValidationError):
+        RuntimeDefaultConfig(size="four")
+
+
+def test_runtime_default_survives_copy_and_serializes_as_none():
+    """`EngineArgs` copies and logs configs before they are resolved."""
+    unset = copy.deepcopy(RuntimeDefaultConfig())
+    assert is_runtime_default(unset.size)
+    assert TypeAdapter(RuntimeDefaultConfig).dump_python(unset) == {"size": None}
+
+
+def test_runtime_default_is_none_for_engine_args_and_cli():
+    """`EngineArgs` and argparse keep `None` as unset, never the sentinel."""
+    assert get_field(KernelConfig, "enable_flashinfer_autotune").default is None
+    assert get_kwargs(KernelConfig)["enable_flashinfer_autotune"]["default"] is None
+
+
+def test_assert_runtime_defaults_resolved_names_nested_fields():
+    with pytest.raises(ValueError, match=r"pass_config\.fuse_norm_quant"):
+        assert_runtime_defaults_resolved(CompilationConfig())
+
+
+@dataclass
+class PerLayerHFConfig:
+    """Mimics a transformers config whose global per-layer fields raise."""
+
+    head_dim: int = 0
+
+    def __getattribute__(self, name):
+        if name == "head_dim":
+            raise AttributeError("per-layer attribute")
+        return super().__getattribute__(name)
+
+
+@config
+class HFConfigHolder:
+    size: int = RuntimeDefault()
+    """A size decided at runtime."""
+    hf_config: PerLayerHFConfig = field(default_factory=PerLayerHFConfig)
+    """A foreign dataclass that must not be walked."""
+
+
+def test_assert_runtime_defaults_resolved_skips_foreign_dataclasses():
+    """Only vLLM configs are walked, so per-layer HF config fields are never
+    read."""
+    with pytest.raises(ValueError, match=r"\['size'\]"):
+        assert_runtime_defaults_resolved(HFConfigHolder())
+
+
+def test_offline_config_factories_work_without_network(monkeypatch):
+    """`create_test_model_config` and `create_test_vllm_config` must construct
+    real configs across all supported `hf_config` forms without any socket or
+    Hugging Face Hub network attempts, both in default mode and with HF offline
+    mode active."""
+    network_calls: list[tuple[str, object]] = []
+
+    def _block_connect(sock, address):
+        network_calls.append(("connect", address))
+        raise OSError("Offline config factory attempted socket connection")
+
+    def _block_getaddrinfo(host, *args, **kwargs):
+        network_calls.append(("getaddrinfo", host))
+        raise OSError("Offline config factory attempted DNS resolution")
+
+    def _block_hub_download(*args, **kwargs):
+        network_calls.append(("hf_hub_download", args[:2]))
+        raise OSError("Offline config factory attempted hf_hub_download")
+
+    monkeypatch.setattr(socket.socket, "connect", _block_connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", _block_connect)
+    monkeypatch.setattr(socket, "getaddrinfo", _block_getaddrinfo)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _block_hub_download)
+
+    default_cfg = create_test_model_config()
+    assert default_cfg.get_hidden_size() == 256
+    assert default_cfg.hf_config.num_hidden_layers == 2
+
+    pretrained_cfg = create_test_model_config(
+        LlamaConfig(
+            architectures=["LlamaForCausalLM"],
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=3,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=512,
+            max_position_embeddings=1024,
+        )
+    )
+    assert pretrained_cfg.get_hidden_size() == 128
+    assert pretrained_cfg.hf_config.num_hidden_layers == 3
+
+    # `HF_HUB_OFFLINE` is cached on `huggingface_hub.constants` at import time;
+    # patch both the env vars and the cached constant to exercise active HF
+    # offline mode as well.
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+    monkeypatch.setattr(hf_constants, "HF_HUB_OFFLINE", True)
+    assert hf_constants.is_offline_mode() is True
+
+    dict_vllm_cfg = create_test_vllm_config(
+        {
+            "architectures": ["Qwen2ForCausalLM"],
+            "model_type": "qwen2",
+            "hidden_size": 192,
+            "intermediate_size": 384,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 3,
+            "num_key_value_heads": 1,
+            "vocab_size": 1024,
+            "max_position_embeddings": 512,
+        },
+        model_config_kwargs={"max_model_len": 256},
+    )
+    assert dict_vllm_cfg.model_config.get_hidden_size() == 192
+    assert dict_vllm_cfg.model_config.max_model_len == 256
+    assert network_calls == []
+
+
+def test_offline_config_factories_isolate_instances_and_recover_cache():
+    """Cached `config.json` directories are reused by content digest while
+    returned `VllmConfig` / `ModelConfig` / `hf_config` instances stay
+    independent and self-heal if the cached file is removed."""
+    first = create_test_vllm_config()
+    second = create_test_vllm_config()
+
+    assert first.model_config.model == second.model_config.model
+    assert first is not second
+    assert first.model_config is not second.model_config
+    assert first.model_config.hf_config is not second.model_config.hf_config
+    assert first.cache_config is not second.cache_config
+
+    original_max_len = second.model_config.max_model_len
+    original_block_size = second.cache_config.block_size
+    first.model_config.max_model_len = 64
+    first.model_config.hf_config.hidden_size = 999
+    first.cache_config.block_size = 128
+
+    assert second.model_config.max_model_len == original_max_len
+    assert second.model_config.hf_config.hidden_size == 256
+    assert second.cache_config.block_size == original_block_size
+
+    cached_file = Path(first.model_config.model) / "config.json"
+    assert cached_file.is_file()
+    cached_file.unlink()
+
+    recovered = create_test_model_config()
+    assert cached_file.is_file()
+    assert recovered.hf_config.hidden_size == 256
+
+
+def test_offline_config_factories_validate_arguments():
+    """Invalid `hf_config` types and conflicting `model_config` arguments fail
+    fast with clear errors."""
+    model_cfg = create_test_model_config()
+
+    with pytest.raises(TypeError, match="hf_config"):
+        create_test_model_config("not-a-config")  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="Cannot specify `hf_config`"):
+        create_test_vllm_config({"model_type": "llama"}, model_config=model_cfg)
+
+    with pytest.raises(ValueError, match="Cannot specify `hf_config`"):
+        create_test_vllm_config(
+            model_config=model_cfg,
+            model_config_kwargs={"max_model_len": 128},
+        )

@@ -1,24 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import array
 import contextlib
-import importlib.metadata
+import functools
 import os
 import random
 import sys
 import threading
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import numpy as np
 import numpy.typing as npt
 import torch
-from packaging import version
-from packaging.version import Version
 from torch.library import Library, infer_schema
 
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.utils.platform_utils import is_pin_memory_available
+from vllm.utils.torch_version import (  # noqa: F401
+    _is_torch_equal,
+    _is_torch_equal_or_newer,
+    is_torch_equal,
+    is_torch_equal_or_newer,
+)
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -54,9 +59,13 @@ STR_DTYPE_TO_TORCH_DTYPE = {
     "turboquant_4bit_nc": torch.uint8,
     "turboquant_k3v4_nc": torch.uint8,
     "turboquant_3bit_nc": torch.uint8,
+    "octave_k3v4": torch.uint8,
+    "octave_k3v3": torch.uint8,
+    "octave_k3v3_compact": torch.uint8,
     "ultraquant_4bit": torch.uint8,
     "nvfp4": torch.uint8,
     "nvfp4_4over6": torch.uint8,
+    "mxfp4_mla": torch.uint8,
 }
 
 TORCH_DTYPE_TO_NUMPY_DTYPE = {
@@ -64,9 +73,20 @@ TORCH_DTYPE_TO_NUMPY_DTYPE = {
     torch.float32: np.float32,
     torch.float64: np.float64,
     torch.uint8: np.uint8,
+    torch.uint16: np.uint16,
+    torch.uint32: np.uint32,
+    torch.uint64: np.uint64,
+    torch.int8: np.int8,
+    torch.int16: np.int16,
     torch.int32: np.int32,
     torch.int64: np.int64,
+    torch.bool: np.bool_,
 }
+
+# array.array typecodes with the same item layout as the torch dtype.
+TORCH_DTYPE_TO_ARRAY_TYPECODE = {torch.int32: "i", torch.int64: "q", torch.float32: "f"}
+for _dtype, _typecode in TORCH_DTYPE_TO_ARRAY_TYPECODE.items():
+    assert array.array(_typecode).itemsize == _dtype.itemsize
 
 
 MODELOPT_TO_VLLM_KV_CACHE_DTYPE_MAP = {
@@ -77,15 +97,12 @@ MODELOPT_TO_VLLM_KV_CACHE_DTYPE_MAP = {
 T = TypeVar("T")
 
 
-if TYPE_CHECKING:
-    PIN_MEMORY: bool
-
-
-def __getattr__(name: str) -> Any:
-    # Lazy so that importing this module does not resolve current_platform.
-    if name == "PIN_MEMORY":
-        return is_pin_memory_available()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+def token_ids_to_tensor(
+    token_ids: Sequence[int], dtype: torch.dtype = torch.int64
+) -> torch.Tensor:
+    """CPU tensor of token ids. A TokenBuffer is copied as one block rather than
+    read token by token; the copy keeps the buffer resizable."""
+    return torch.tensor(np.asarray(token_ids), dtype=dtype)
 
 
 def is_meta_module(module: torch.nn.Module) -> bool:
@@ -127,7 +144,7 @@ def is_strictly_contiguous(t: torch.Tensor) -> bool:
 def is_non_overlapping_and_dense(t: torch.Tensor) -> bool:
     """Check if the tensor's elements cover one gapless, non-overlapping byte
     range, in any dimension order (i.e. a permuted view of a contiguous
-    tensor); ``is_contiguous()`` additionally requires row-major order.
+    tensor); `is_contiguous()` additionally requires row-major order.
     """
     expected_stride = 1
     for size, stride in sorted(zip(t.shape, t.stride()), key=lambda p: p[1]):
@@ -189,12 +206,15 @@ def _cgroup_cpu_limit() -> float | None:
 
         def visit(base: str, rel_path: str, read_quota) -> None:
             nonlocal limit
-            path = rel_path
-            while path:
-                quota = read_quota(os.path.join(base, path.lstrip("/")))
+            path = rel_path.strip("/")
+            while True:
+                cg_dir = os.path.join(base, path) if path else base
+                quota = read_quota(cg_dir)
                 if quota is not None:
                     limit = quota if limit is None else min(limit, quota)
-                path = path.rsplit("/", 1)[0]
+                if not path:
+                    break
+                path = path.rsplit("/", 1)[0] if "/" in path else ""
 
         def read_v2(cg_dir: str) -> float | None:
             try:
@@ -222,7 +242,10 @@ def _cgroup_cpu_limit() -> float | None:
             if controllers == "":  # cgroup v2
                 visit("/sys/fs/cgroup", rel_path, read_v2)
             elif "cpu" in controllers.split(","):  # cgroup v1
-                visit("/sys/fs/cgroup/cpu", rel_path, read_v1)
+                for mount in dict.fromkeys(
+                    (f"/sys/fs/cgroup/{controllers}", "/sys/fs/cgroup/cpu")
+                ):
+                    visit(mount, rel_path, read_v1)
     except OSError:
         pass
     return limit
@@ -397,7 +420,10 @@ def common_broadcastable_dtype(dtypes: Collection[torch.dtype]):
     """
     return max(
         dtypes,
-        key=lambda dtype: sum(is_lossless_cast(dt, dtype) for dt in dtypes),
+        key=lambda dtype: (
+            sum(is_lossless_cast(dt, dtype) for dt in dtypes),
+            dtype == torch.bfloat16,
+        ),
     )
 
 
@@ -549,23 +575,69 @@ def nvfp4_kv_cache_full_dim(head_size: int) -> int:
     return head_size // 2 + head_size // 16
 
 
+def nvfp4_mla_kv_cache_full_dim(head_size: int, rope_dim: int = 64) -> int:
+    """Packed last dim for NVFP4 MLA KV cache: fp4 NoPE + fp8 RoPE + fp8 scales."""
+    nope_dim = head_size - rope_dim
+    return nope_dim // 2 + rope_dim + nope_dim // 16
+
+
+def nvfp4_mla_kv_cache_split_views(
+    kv_cache: torch.Tensor, rope_dim: int = 64
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Split an NVFP4 MLA KV cache into zero-copy NoPE, RoPE and scale views.
+
+    Each token entry has the nvfp4_ds_mla byte layout:
+    `(head_size - rope_dim) // 2` packed-fp4 NoPE bytes (even element in the
+    low nibble), `rope_dim` fp8-e4m3 RoPE bytes, then
+    `(head_size - rope_dim) // 16` fp8-e4m3 NoPE scales, here in plain order.
+    These are the `ckv_cache` / `kpe_cache` / `ckv_sf_cache` operands of
+    FlashInfer's Cake NVFP4 MLA decode.
+
+    Args:
+        kv_cache: uint8 tensor of shape `(num_pages, block_size, full_dim)`,
+            where `full_dim = nvfp4_mla_kv_cache_full_dim(head_size,
+            rope_dim)`.
+        rope_dim: number of RoPE dims stored as fp8 (default 64).
+
+    Returns:
+        `(nope, rope, scale)`: a uint8 `(num_pages, block_size, nope_dim //
+        2)` view and float8_e4m3fn `(num_pages, block_size, rope_dim)` and
+        `(num_pages, block_size, nope_dim // 16)` views.
+
+    """
+    assert kv_cache.dim() == 3, f"MLA NVFP4 KV cache must be 3D, got {kv_cache.dim()}D"
+    assert kv_cache.dtype == torch.uint8
+
+    # full_dim = nope_dim // 2 + rope_dim + nope_dim // 16
+    #          = 9 * nope_dim / 16 + rope_dim
+    full_dim = kv_cache.shape[-1]
+    nope_dim = (full_dim - rope_dim) * 16 // 9
+    data_dim = nope_dim // 2 + rope_dim
+    assert data_dim + nope_dim // 16 == full_dim
+
+    nope = kv_cache[..., : nope_dim // 2]
+    rope = kv_cache[..., nope_dim // 2 : data_dim].view(torch.float8_e4m3fn)
+    scale = kv_cache[..., data_dim:].view(torch.float8_e4m3fn)
+    return nope, rope, scale
+
+
 def nvfp4_split_data_scale(
     kv_side: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Split one side (K or V) of an NVFP4 KV cache into data and scale.
 
     The input is a 4D uint8 tensor whose last dimension is
-    ``full_dim = data_dim + scale_dim``.  The physical layout within each
-    side is ``[data | scale]``, both packed contiguously.
+    `full_dim = data_dim + scale_dim`.  The physical layout within each
+    side is `[data | scale]`, both packed contiguously.
 
     The caller is responsible for slicing K and V from the combined cache
-    first (e.g. ``kv_cache.split(num_kv_heads, dim=1)``).
+    first (e.g. `kv_cache.split(num_kv_heads, dim=1)`).
 
     Args:
-        kv_side: 4D uint8 tensor ``(B, H, N, full_dim)``.
+        kv_side: 4D uint8 tensor `(B, H, N, full_dim)`.
 
     Returns:
-        ``(data, scale)`` where *data* is uint8 and *scale* is
+        `(data, scale)` where *data* is uint8 and *scale* is
         float8_e4m3fn, both views of the same storage.
 
     """
@@ -717,15 +789,13 @@ def async_tensor_h2d(
         data = torch.from_numpy(data)
     if isinstance(data, torch.Tensor):
         t = data
-        if is_pin_memory_available() and not t.is_pinned():
+        if PIN_MEMORY and not t.is_pinned():
             # Stage in pinned, contiguous buffer to ensure fully async copy.
             t = torch.empty(
                 t.shape, dtype=dtype or t.dtype, device="cpu", pin_memory=True
             ).copy_(t)
     else:
-        t = torch.tensor(
-            data, dtype=dtype, pin_memory=is_pin_memory_available(), device="cpu"
-        )
+        t = torch.tensor(data, dtype=dtype, pin_memory=PIN_MEMORY, device="cpu")
     assert t.is_cpu
 
     if out is not None:
@@ -737,7 +807,7 @@ def async_tensor_h2d(
 
 def np_to_pinned_tensor(array: np.ndarray) -> torch.Tensor:
     t = torch.from_numpy(array)
-    return t.pin_memory() if is_pin_memory_available() else t
+    return t.pin_memory() if PIN_MEMORY else t
 
 
 def make_ndarray_with_pad(
@@ -762,30 +832,6 @@ def make_ndarray_with_pad(
         padded_x[ind, : len(blocktb)] = blocktb
 
     return padded_x
-
-
-def make_tensor_with_pad(
-    x: list[list[T]],
-    pad: T,
-    dtype: torch.dtype,
-    *,
-    max_len: int | None = None,
-    device: str | torch.device | None = None,
-    pin_memory: bool = False,
-) -> torch.Tensor:
-    """Make a padded tensor from 2D inputs.
-
-    The padding is applied to the end of each inner list until it reaches
-    `max_len`.
-    """
-    np_dtype = TORCH_DTYPE_TO_NUMPY_DTYPE[dtype]
-    padded_x = make_ndarray_with_pad(x, pad, np_dtype, max_len=max_len)
-
-    tensor = torch.from_numpy(padded_x).to(device)
-    if pin_memory:
-        tensor = tensor.pin_memory()
-
-    return tensor
 
 
 prev_set_stream = torch.cuda.set_stream
@@ -848,6 +894,44 @@ def current_stream() -> torch.cuda.Stream:
     return _current_stream_tls.value
 
 
+_CUDA_STREAM_NON_BLOCKING = 0x01
+
+
+@functools.cache
+def _cuda_rt_library():
+    from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
+
+    return CudaRTLibrary()
+
+
+def new_unpooled_stream(
+    device: torch.device | str | int | None = None,
+) -> torch.Stream:
+    """Create a stream that no `torch.Stream()` call can return: on NVIDIA GPUs
+    it is created outside torch's 32-stream pool; other platforms get
+    `torch.Stream(device=device)`. The stream is never destroyed, so create it
+    once per process."""
+    from vllm.platforms import current_platform
+
+    if device is None:
+        device = torch.device(current_platform.device_type)
+    elif not isinstance(device, torch.device):
+        device = torch.device(device)
+    if not current_platform.is_cuda() or device.type != "cuda":
+        return torch.Stream(device=device)
+    # Pass an explicit index: on CUDA 12+ torch can defer a device switch, and
+    # device_index(None) does not apply it, so the CUDA runtime could create the
+    # stream on another device.
+    index = (
+        torch.accelerator.current_device_index()
+        if device.index is None
+        else device.index
+    )
+    with torch.accelerator.device_index(index):
+        handle = _cuda_rt_library().cudaStreamCreateWithFlags(_CUDA_STREAM_NON_BLOCKING)
+    return torch.cuda.ExternalStream(handle, device=torch.device("cuda", index))
+
+
 # Global auxiliary stream for running operations in background streams.
 # We have single global auxiliary stream to avoid an explosion of streams
 # for every layer (and make profiling look sane).
@@ -858,13 +942,17 @@ _aux_stream: torch.cuda.Stream | None = None
 
 
 def aux_stream() -> torch.cuda.Stream | None:
-    """Ensures aux_stream is initialized only once."""
+    """Ensures aux_stream is initialized only once. On NVIDIA GPUs it is created
+    with `new_unpooled_stream()`, outside torch's stream pool; on other platforms
+    it behaves the same as `torch.Stream`."""
     global _aux_stream
 
     from vllm.platforms import current_platform
 
     if _aux_stream is None and current_platform.is_cuda_alike():
-        _aux_stream = torch.cuda.Stream()
+        _aux_stream = (
+            new_unpooled_stream() if current_platform.is_cuda() else torch.cuda.Stream()
+        )
 
     return _aux_stream
 
@@ -888,14 +976,17 @@ def weak_ref_tensors(
     | IntermediateTensors,
 ) -> torch.Tensor | list[Any] | tuple[Any] | Any:
     """Convenience function to create weak references to tensors,
-    for single tensor, list of tensors or tuple of tensors.
+    for single tensor, possibly nested list/tuple of tensors, or
+    IntermediateTensors. Ints and LayerNames are returned as is.
     """
     if isinstance(tensors, torch.Tensor):
         return weak_ref_tensor(tensors)
     if isinstance(tensors, list):
-        return [weak_ref_tensor(t) for t in tensors]
+        return [weak_ref_tensors(t) for t in tensors]
     if isinstance(tensors, tuple):
-        return tuple(weak_ref_tensor(t) for t in tensors)
+        return tuple(weak_ref_tensors(t) for t in tensors)
+    if isinstance(tensors, (int, LayerName)):
+        return tensors
 
     # For IntermediateTensors used in pipeline parallelism
     from vllm.sequence import IntermediateTensors
@@ -905,108 +996,36 @@ def weak_ref_tensors(
             {key: weak_ref_tensor(val) for key, val in tensors.tensors.items()}
         )
         return ret
-    raise ValueError("Invalid type for tensors")
+    raise ValueError(f"Invalid type for tensors: {type(tensors)}")
 
 
-def get_accelerator_view_from_cpu_tensor(cpu_tensor: torch.Tensor) -> torch.Tensor:
-    """Get an accelerator view of a CPU tensor via Unified Virtual Addressing."""
+def get_accelerator_view_from_cpu_tensor(
+    cpu_tensor: torch.Tensor,
+) -> torch.Tensor:
+    """Get an accelerator view of a CPU tensor via UVA."""
     from vllm.platforms import current_platform
 
-    if current_platform.is_xpu():
-        # Remove once the vllm-xpu-kernels fix for empty and non-pinned inputs
-        # (vllm-project/vllm-xpu-kernels#513) is in a released package.
-        if cpu_tensor.numel() == 0:
-            return torch.empty(cpu_tensor.shape, dtype=cpu_tensor.dtype, device="xpu")
-        if not cpu_tensor.is_pinned():
-            pinned = torch.empty_strided(
-                cpu_tensor.size(),
-                cpu_tensor.stride(),
-                dtype=cpu_tensor.dtype,
-                device="cpu",
-                pin_memory=True,
-            )
-            pinned.copy_(cpu_tensor)
-            return torch.ops._C.get_xpu_view_from_cpu_tensor(pinned)
-        return torch.ops._C.get_xpu_view_from_cpu_tensor(cpu_tensor)
-    elif current_platform.is_cuda_alike():
-        return torch.ops._C.get_cuda_view_from_cpu_tensor(cpu_tensor)
-    else:
-        raise ValueError(
-            f"`get_accelerator_view_from_cpu_tensor` is currently "
-            f"not supported in: {current_platform.device_name}"
-        )
+    return current_platform.get_accelerator_view_from_cpu_tensor(cpu_tensor)
 
 
-# Helper function used in testing.
-def _is_torch_equal_or_newer(torch_version: str, target: str) -> bool:
-    return version.parse(torch_version) >= version.parse(target)
+HAS_CUSTOM_CLASS = is_torch_equal_or_newer("2.14.0.dev")
 
+# Set VLLM_USE_LAYERNAME=0 to pass layer names as plain str.
+_USE_LAYERNAME = envs.VLLM_USE_LAYERNAME
 
-def is_torch_equal_or_newer(target: str) -> bool:
-    """Check if the installed torch version is >= the target version.
-
-    Args:
-        target: a version string, like "2.6.0".
-
-    Returns:
-        Whether the condition meets.
-
-    """
-    try:
-        return _is_torch_equal_or_newer(str(torch.__version__), target)
-    except Exception:
-        # Fallback to PKG-INFO to load the package info, needed by the doc gen.
-        return Version(importlib.metadata.version("torch")) >= Version(target)
-
-
-def _is_torch_equal(target: str) -> bool:
-    assert target.count(".") == 2
-    torch_version = str(torch.__version__)
-    torch_version = version.parse(torch_version)
-    # torch version is like "2.6.0.dev20240101" or "2.6.0.dev20240101+cpu"
-    # or "2.6.0+cu128" but never "2.6.0.1"
-    return (
-        torch_version >= version.parse(target)
-        and version.parse(target + ".1") > torch_version
-    )
-
-
-def is_torch_equal(target: str) -> bool:
-    """Check if the installed torch version is == the target version.
-
-    Args:
-        target: a version string, like "2.6.0".
-
-    Returns:
-        Whether the condition meets.
-
-    """
-    try:
-        return _is_torch_equal(target)
-    except Exception:
-        return Version(importlib.metadata.version("torch")) == Version(target)
-
-
-HAS_OPAQUE_TYPE = is_torch_equal_or_newer("2.11.0.dev")
-
-# Allow toggling LayerName usage via environment variable.
-# Defaults to True on torch >= 2.11, False otherwise.
-# Set VLLM_USE_LAYERNAME=0 to disable even on torch >= 2.11.
-_USE_LAYERNAME = HAS_OPAQUE_TYPE and envs.VLLM_USE_LAYERNAME
-
-if HAS_OPAQUE_TYPE:
-    from torch._opaque_base import OpaqueBase
+if HAS_CUSTOM_CLASS:
+    from torch._custom_class_base import CustomClassBase
 else:
-    OpaqueBase = object  # type: ignore[misc, assignment]
+    from torch._opaque_base import OpaqueBase as CustomClassBase
 
 
-class LayerName(OpaqueBase):  # type: ignore[misc]
+class LayerName(CustomClassBase):  # type: ignore[misc]
     """Wraps a module name string for use as a torch opaque type.
 
-    When torch >= 2.11, this is registered as a hoisted value-type opaque
-    object so that torch.compile lifts it as a graph input instead of baking
-    it as a constant.  This avoids per-layer recompilation for custom ops
-    that accept layer name strings (attention, MOE, KV cache, etc.).
+    This is registered as a hoisted opaque object so that torch.compile lifts
+    it as a graph input instead of baking it as a constant. This avoids
+    per-layer recompilation for custom ops that accept layer name strings
+    (attention, MOE, KV cache, etc.).
     """
 
     def __init__(self, value: str):
@@ -1022,13 +1041,17 @@ class LayerName(OpaqueBase):  # type: ignore[misc]
         return (f"LayerName({self.value!r})", {"LayerName": LayerName})
 
 
-if HAS_OPAQUE_TYPE:
+if HAS_CUSTOM_CLASS:
+    from torch._library.opaque_object import register_custom_class
+
+    register_custom_class(LayerName, typ="constant", hoist=True)
+else:
     from torch._library.opaque_object import register_opaque_type
 
     register_opaque_type(LayerName, typ="value", hoist=True)
 
-# On torch >= 2.11 (with VLLM_USE_LAYERNAME enabled), custom op
-# layer_name parameters use LayerName; otherwise they remain plain str.
+# With VLLM_USE_LAYERNAME enabled, custom op layer_name parameters use
+# LayerName; otherwise they remain plain str.
 if TYPE_CHECKING:
     from typing import TypeAlias
 
@@ -1045,11 +1068,6 @@ def _resolve_layer_name(layer_name: str | LayerName) -> str:
 def _encode_layer_name(layer_name: str) -> str | LayerName:
     """Wrap a str layer name as LayerName when enabled."""
     return LayerName(layer_name) if _USE_LAYERNAME else layer_name
-
-
-# Supports XPU Graph with PyTorch versions >= 2.11.0.dev for XPU platform
-def supports_xpu_graph() -> bool:
-    return is_torch_equal_or_newer("2.11.0.dev")
 
 
 # create a library to hold the custom op
@@ -1094,3 +1112,28 @@ def direct_register_custom_op(
     my_lib.impl(op_name, op_func, dispatch_key=dispatch_key)
     if fake_impl is not None:
         my_lib._register_fake(op_name, fake_impl)
+
+
+def eager_bypass_custom_op(
+    op_name: str,
+    op_func: Callable,
+    target_lib: Library | None = None,
+) -> Callable:
+    """Wrap a registered custom op so that only Dynamo tracing goes through
+    the dispatcher, where the op is needed as a graph boundary; eager calls
+    go straight to `op_func`. Use it on host-bound hot paths such as
+    per-linear GEMM calls, where dispatch costs several µs per call."""
+    op = getattr(getattr(torch.ops, (target_lib or vllm_lib).ns), op_name)
+
+    def wrapper(*args, **kwargs):
+        if torch.compiler.is_compiling():
+            return op(*args, **kwargs)
+        return op_func(*args, **kwargs)
+
+    return wrapper
+
+
+# Keep this at the end of the module: it resolves current_platform, which can
+# load platform plugins that import from this (then partially initialized)
+# module, so everything else here must already be defined.
+PIN_MEMORY = is_pin_memory_available()

@@ -3,6 +3,7 @@
 
 import torch
 
+from vllm import envs
 from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -13,7 +14,7 @@ from vllm.triton_utils.allocation import set_triton_allocator
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.torch_utils import async_tensor_h2d, direct_register_custom_op
 
-from .utils import supports_pdl, supports_tma
+from .utils import FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS, supports_pdl, supports_tma
 
 
 @triton.jit
@@ -136,6 +137,7 @@ def _fused_moe_lora_one_shot_kernel(
     token_lora_mapping_ptr,
     lora_ids_ptr,
     adapter_enabled_ptr,
+    row_map_ptr,
     # ---- dims ----
     N,
     K,
@@ -171,6 +173,8 @@ def _fused_moe_lora_one_shot_kernel(
     BLOCK_K: tl.constexpr,
     EVEN_K: tl.constexpr,
     ADD_INPUTS: tl.constexpr,
+    A_ALIGNED_16: tl.constexpr,
+    HAS_ROW_MAP: tl.constexpr,
 ):
     pid_full = tl.program_id(axis=0)
     pid_m = pid_full // NPID_FACTOR
@@ -221,6 +225,24 @@ def _fused_moe_lora_one_shot_kernel(
             other=num_valid_tokens,
         )
     token_mask = offs_token < num_valid_tokens
+    if HAS_ROW_MAP:
+        offs_out_row = tl.load(row_map_ptr + offs_token, mask=token_mask, other=-1).to(
+            tl.int64
+        )
+        token_mask = token_mask & (offs_out_row >= 0)
+        offs_x_row = (
+            offs_out_row if MUL_ROUTED_WEIGHT else offs_token // token_mapping_factor
+        )
+    else:
+        offs_out_row = offs_token
+        offs_x_row = offs_token // token_mapping_factor
+
+    # Loaded before the shrink loop: on XPU (Triton 3.8), loading it after
+    # the loop reads zeros when the output rows are offs_token.
+    if MUL_ROUTED_WEIGHT:
+        moe_w = tl.load(topk_weights_ptr + offs_token, mask=token_mask, other=0.0).to(
+            tl.float32
+        )
 
     # N range owned by this program. Splitting [0, N) into NPID_FACTOR
     # contiguous outer blocks lets us scale parallelism for small batches.
@@ -236,6 +258,10 @@ def _fused_moe_lora_one_shot_kernel(
 
     A_base = cur_A_ptr + lora_id * stride_A_lora + expert_id * stride_A_expert
     B_base = cur_B_ptr + lora_id * stride_B_lora + expert_id * stride_B_expert
+    if A_ALIGNED_16:
+        # A_base comes from a pointer table, so Triton cannot infer alignment.
+        # The host checks it before launch.
+        A_base = tl.multiple_of(A_base, 16)
 
     # SHRINK: tmp[BLOCK_M, BLOCK_R] = x @ A^T, accumulated in fp32 registers.
     offs_r = tl.arange(0, BLOCK_R)
@@ -243,11 +269,11 @@ def _fused_moe_lora_one_shot_kernel(
     # Clamp rank offsets so OOB rows of A / B map to address 0; the mask
     # zeros the loaded values. Required when BLOCK_R > actual_rank
     # (e.g. rank=4 padded to 16) -- without clamping, tl.load would address
-    # the next expert's memory.
-    safe_offs_r = tl.where(rank_mask, offs_r, 0)
+    # the next expert's memory. Skipped otherwise: the clamp hides the
+    # contiguity of B's rank dim and scalarizes its loads.
+    safe_offs_r = offs_r if actual_rank == BLOCK_R else tl.where(rank_mask, offs_r, 0)
     offs_k = tl.arange(0, BLOCK_K)
 
-    offs_x_row = offs_token // token_mapping_factor
     x_ptrs = x_ptr + offs_x_row[:, None] * stride_xm + offs_k[None, :] * stride_xk
     a_ptrs = A_base + offs_k[:, None] * stride_A_k + safe_offs_r[None, :] * stride_A_r
 
@@ -275,11 +301,6 @@ def _fused_moe_lora_one_shot_kernel(
     # this program's [n_lo, n_hi). The (offs_n < n_hi) mask is required
     # whenever BLOCK_N > n_per_outer to keep adjacent outer blocks from
     # writing into each other's columns.
-    if MUL_ROUTED_WEIGHT:
-        moe_w = tl.load(topk_weights_ptr + offs_token, mask=token_mask, other=0.0).to(
-            tl.float32
-        )
-
     out_slice_base = out_ptr + slice_id * slice_n_offset
 
     for n_start in range(n_lo, n_hi, BLOCK_N):
@@ -297,7 +318,7 @@ def _fused_moe_lora_one_shot_kernel(
 
         out_ptrs = (
             out_slice_base
-            + offs_token[:, None] * stride_om
+            + offs_out_row[:, None] * stride_om
             + offs_n[None, :] * stride_on
         )
         out_mask = token_mask[:, None] & n_mask[None, :]
@@ -306,6 +327,42 @@ def _fused_moe_lora_one_shot_kernel(
             tl.store(out_ptrs, prev + acc.to(out_ptr.dtype.element_ty), mask=out_mask)
         else:
             tl.store(out_ptrs, acc.to(out_ptr.dtype.element_ty), mask=out_mask)
+
+
+def _can_use_aligned_lora_a(
+    lora_a_stacked: list[torch.Tensor], output: torch.Tensor
+) -> bool:
+    """Return True if each LoRA A row base is 16-byte aligned.
+
+    The kernel reads each A base pointer from a table and adds the lora
+    and expert offsets. This checks those base pointers and the strides
+    the kernel uses.
+    """
+    if not lora_a_stacked:
+        return False
+
+    reference = lora_a_stacked[0]
+    if reference.dim() != 4:
+        return False
+
+    expected_shape = reference.shape
+    expected_stride = reference.stride()
+    itemsize = reference.element_size()
+    byte_strides = tuple(stride * itemsize for stride in expected_stride)
+    if byte_strides[3] != itemsize or any(
+        stride % 16 != 0 for stride in byte_strides[:3]
+    ):
+        return False
+
+    return all(
+        weight.dim() == 4
+        and weight.shape == expected_shape
+        and weight.stride() == expected_stride
+        and weight.dtype == output.dtype
+        and weight.device == output.device
+        and weight.data_ptr() % 16 == 0
+        for weight in lora_a_stacked
+    )
 
 
 def _run_fused_moe_lora_one_shot(
@@ -326,6 +383,7 @@ def _run_fused_moe_lora_one_shot(
     mul_routed_weight: bool,
     block_size_m: int,
     add_inputs: bool = True,
+    row_map: torch.Tensor | None = None,
 ) -> None:
     """Fast-path wrapper: launches one fused shrink+expand kernel.
 
@@ -396,6 +454,7 @@ def _run_fused_moe_lora_one_shot(
 
     A_ptrs = _get_ptr(lora_a_stacked, device)
     B_ptrs = _get_ptr(lora_b_stacked, device)
+    a_aligned_16 = _can_use_aligned_lora_a(lora_a_stacked, output)
 
     # Flatten (num_tokens, top_k) → flat_token axis. The kernel addresses
     # output via offs_token * stride_om, which is correct iff the dim-0 /
@@ -465,6 +524,13 @@ def _run_fused_moe_lora_one_shot(
         work_per_expert = topk_weights.numel() / max(num_experts, 1)
         block_k = 128 if work_per_expert >= 16 else 64
 
+    if a_aligned_16 and current_platform.is_cuda_alike():
+        # Aligned A tiles are staged in shared memory with x, one per
+        # pipeline stage. Lower the stage count when they would not fit.
+        stage_shmem_bytes = (BLOCK_M + BLOCK_R) * block_k * output.element_size()
+        max_stages = get_max_shared_memory_bytes(device.index) // stage_shmem_bytes
+        ns = min(ns, max(1, max_stages))
+
     grid = (M_blocks * npid, num_slices, grid_lora_dim)
 
     _fused_moe_lora_one_shot_kernel[grid](
@@ -479,6 +545,7 @@ def _run_fused_moe_lora_one_shot(
         token_lora_mapping,
         lora_ids,
         adapter_enabled,
+        row_map,
         N_per_slice,
         K,
         topk_weights.numel(),
@@ -509,6 +576,8 @@ def _run_fused_moe_lora_one_shot(
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         ADD_INPUTS=add_inputs,
+        A_ALIGNED_16=a_aligned_16,
+        HAS_ROW_MAP=row_map is not None,
         num_warps=nw,
         num_stages=ns,
     )
@@ -532,6 +601,7 @@ def _fused_moe_lora_small_batch_kernel(
     expert_ids_ptr,  # (num_tokens * top_k_num,)
     token_lora_mapping_ptr,  # (num_tokens,)
     adapter_enabled_ptr,
+    row_map_ptr,
     # ---- dims ----
     N,
     K,
@@ -572,6 +642,7 @@ def _fused_moe_lora_small_batch_kernel(
     BLOCK_K: tl.constexpr,
     NUM_SLICES: tl.constexpr,
     EVEN_K: tl.constexpr,
+    HAS_ROW_MAP: tl.constexpr,
 ):
     """Persistent fused MoE-LoRA kernel for naive_block_assignment inputs.
 
@@ -596,8 +667,8 @@ def _fused_moe_lora_small_batch_kernel(
     # Clamp OOB rank lanes so they address row 0 of A/B; the mask zeros
     # the loaded values. Required when BLOCK_R > actual_rank (e.g. rank=4
     # padded to 16) -- without clamping, tl.load would address the next
-    # expert's memory.
-    safe_offs_r = tl.where(rank_mask, offs_r, 0)
+    # expert's memory. Skipped otherwise, as in the one-shot kernel.
+    safe_offs_r = offs_r if actual_rank == BLOCK_R else tl.where(rank_mask, offs_r, 0)
     offs_k = tl.arange(0, BLOCK_K)
 
     # Persistent stride loop: when grid < work_total each program walks
@@ -621,6 +692,13 @@ def _fused_moe_lora_small_batch_kernel(
         valid = valid & (enabled != 0)
         expert_id = tl.load(expert_ids_ptr + pair_idx)
         valid = valid & (expert_id >= 0)
+        if HAS_ROW_MAP:
+            out_row = tl.load(row_map_ptr + pair_idx)
+            valid = valid & (out_row >= 0)
+            x_row = out_row if MUL_ROUTED_WEIGHT else pair_idx // token_mapping_factor
+        else:
+            out_row = pair_idx
+            x_row = pair_idx // token_mapping_factor
 
         if valid:
             cur_A_ptr = tl.load(A_ptrs + slice_id).to(
@@ -632,7 +710,6 @@ def _fused_moe_lora_small_batch_kernel(
             A_base = cur_A_ptr + lora_id * stride_A_lora + expert_id * stride_A_expert
             B_base = cur_B_ptr + lora_id * stride_B_lora + expert_id * stride_B_expert
 
-            x_row = pair_idx // token_mapping_factor
             x_row_ptr = x_ptr + x_row * stride_xm
 
             # SHRINK GEMV (once per program; reused across n_tiles_per_program
@@ -672,7 +749,7 @@ def _fused_moe_lora_small_batch_kernel(
             # tl.static_range) so a single compiled kernel handles every
             # chunk size — see the note on the kernel signature.
             n_tile_start = n_chunk_idx * n_tiles_per_program
-            out_row_ptr = out_ptr + slice_id * slice_n_offset + pair_idx * stride_om
+            out_row_ptr = out_ptr + slice_id * slice_n_offset + out_row * stride_om
 
             if MUL_ROUTED_WEIGHT:
                 moe_w = tl.load(topk_weights_ptr + pair_idx).to(tl.float32)
@@ -740,6 +817,7 @@ def _run_fused_moe_lora_small_batch(
     adapter_enabled: torch.Tensor,
     mul_routed_weight: bool,
     add_inputs: bool = True,
+    row_map: torch.Tensor | None = None,
 ) -> None:
     """Small-batch GEMV-style wrapper. Naive-block-assignment inputs only.
 
@@ -826,6 +904,7 @@ def _run_fused_moe_lora_small_batch(
         expert_ids_flat,
         token_lora_mapping,
         adapter_enabled,
+        row_map,
         N_per_slice,
         K,
         top_k_num,
@@ -855,6 +934,7 @@ def _run_fused_moe_lora_small_batch(
         BLOCK_N=BLOCK_N,
         BLOCK_K=BLOCK_K,
         NUM_SLICES=num_slices,
+        HAS_ROW_MAP=row_map is not None,
         num_warps=nw,
         num_stages=ns,
     )
@@ -918,6 +998,7 @@ def _fused_moe_lora_kernel(
     expert_ids_ptr,
     num_tokens_post_padded_ptr,
     token_lora_mapping_ptr,
+    row_map_ptr,
     # Matrix dimensions
     N,
     K,
@@ -963,6 +1044,7 @@ def _fused_moe_lora_kernel(
     USE_GDC: tl.constexpr,
     launch_pdl: tl.constexpr,
     IS_PRIMARY: tl.constexpr,
+    FP32_ADD_INPUTS: tl.constexpr,
     USE_TMA: tl.constexpr,
     # sort_c determines whether tokens are stored in C in the order determined
     # by sorted_token_ids to enable later TMA loads from this tensor.
@@ -975,6 +1057,10 @@ def _fused_moe_lora_kernel(
     #   yes     | no      | False  | expand kernel (num_slices>1)
     #   no      | no      | True   | shrink kernel (num_slices>1)
     sort_c: tl.constexpr,
+    # Remap A / C rows from flat (token, topk) pairs through row_map_ptr;
+    # pairs mapped to a negative row are skipped.
+    REMAP_A: tl.constexpr = False,
+    REMAP_C: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
     slice_id = tl.program_id(axis=1)
@@ -1045,11 +1131,22 @@ def _fused_moe_lora_kernel(
     )
     # get a_ptr,b_ptr,c_ptr
     cur_a_ptr = a_ptr + (slice_id % num_slice_a) * slice_a_size
-    cur_b_ptr = tl.load(b_ptr + slice_id).to(tl.pointer_type(c_ptr.dtype.element_ty))
+    if c_ptr.dtype.element_ty == tl.float32:
+        w_dtype = a_ptr.dtype.element_ty
+    else:
+        w_dtype = c_ptr.dtype.element_ty
+    cur_b_ptr = tl.load(b_ptr + slice_id).to(tl.pointer_type(w_dtype))
     cur_c_ptr = c_ptr + (slice_id % num_slice_c) * slice_c_size
 
     offs_k = pid_sk * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
     token_mask = offs_token < num_valid_tokens
+    if REMAP_A or REMAP_C:
+        offs_row = tl.load(row_map_ptr + offs_token, mask=token_mask, other=-1).to(
+            tl.int64
+        )
+        token_mask = token_mask & (offs_row >= 0)
+    offs_a_row = offs_row if REMAP_A else offs_token // token_mapping_factor
+    offs_c_row = offs_row if REMAP_C else offs_token
 
     if USE_TMA and a_desc is not None:
         # Expand path - with TMA enabled, load from A using TMA descriptor
@@ -1064,8 +1161,7 @@ def _fused_moe_lora_kernel(
         # 'sorted_token_ids_ptr' then store them in c_ptr in this same sorted order
         tl.static_assert(a_desc is None, "a_desc must be none")
         a_ptrs = cur_a_ptr + (
-            offs_token[:, None] // token_mapping_factor * stride_am
-            + offs_k[None, :] * stride_ak
+            offs_a_row[:, None] * stride_am + offs_k[None, :] * stride_ak
         )
 
     if USE_TMA:
@@ -1131,16 +1227,18 @@ def _fused_moe_lora_kernel(
             )
             a_ptrs += BLOCK_SIZE_K * SPLIT_K * stride_ak
 
-        # Cast operands to matching dtype for tl.dot. On ROCm, Triton's
-        # compiler may infer different types for a and b when merging
-        # if/else branches (TMA desc path returns fp32, tl.load returns
-        # the pointer's element type).
-        accumulator += tl.dot(a.to(tl.bfloat16), b.to(tl.bfloat16))
+        # Cast operands to the input dtype for tl.dot. On ROCm, Triton's
+        # compiler may infer different types for a and b when merging if/else
+        # branches (TMA desc path returns fp32, tl.load returns the pointer's
+        # element type). Casting to bfloat16 here silently changes fp16 LoRA
+        # operands and can produce incorrect results.
+        accumulator += tl.dot(a.to(w_dtype), b.to(w_dtype))
 
     if MUL_ROUTED_WEIGHT:
         moe_weight = tl.load(topk_weights_ptr + offs_token, mask=token_mask, other=0.0)
         accumulator = accumulator * moe_weight[:, None]
-    accumulator = accumulator.to(c_ptr.dtype.element_ty)
+    if not FP32_ADD_INPUTS:
+        accumulator = accumulator.to(c_ptr.dtype.element_ty)
     # Write back the block of the output
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     c_ptrs = _get_c_ptrs(
@@ -1148,7 +1246,7 @@ def _fused_moe_lora_kernel(
         lora_id,
         pid_m,
         offs,
-        offs_token,
+        offs_c_row,
         offs_cn,
         stride_cm,
         stride_cn,
@@ -1161,6 +1259,8 @@ def _fused_moe_lora_kernel(
     if SPLIT_K == 1:
         if ADD_INPUTS:
             prev = tl.load(c_ptrs, mask=c_mask, other=0.0)
+            if FP32_ADD_INPUTS:
+                prev = prev.to(tl.float32)
             tl.store(c_ptrs, prev + accumulator, mask=c_mask)
         else:
             tl.store(c_ptrs, accumulator, mask=c_mask)
@@ -1204,7 +1304,9 @@ def _fused_moe_lora_shrink(
     mul_routed_weight: bool = False,
     use_gdc: bool = False,
     use_tma: bool = False,
+    row_map: torch.Tensor | None = None,
 ) -> None:
+    assert row_map is None or not use_tma
     w1_lora_a_stacked = lora_a_stacked[0]
     shrink_config = {
         "BLOCK_SIZE_M": block_size_m,
@@ -1216,6 +1318,7 @@ def _fused_moe_lora_shrink(
         "SPLIT_K": split_k,
         "USE_GDC": use_gdc,
         "launch_pdl": use_gdc,  # triton kernel metadata
+        "FP32_ADD_INPUTS": False,
         "USE_TMA": use_tma,
     }
 
@@ -1224,6 +1327,8 @@ def _fused_moe_lora_shrink(
     grid_lora_dim, stride_tl, stride_el = _adjust_kernel_inputs(
         num_active_loras, sorted_token_ids, expert_ids
     )
+    if grid_lora_dim == 0:
+        return
     grid = lambda META: (
         split_k
         * triton.cdiv(EM, META["BLOCK_SIZE_M"])
@@ -1235,7 +1340,9 @@ def _fused_moe_lora_shrink(
     a_desc = None
     b_desc = None
     if use_tma and num_slices == 1:
-        b_desc = triton.tools.tensor_descriptor.TensorDescriptor.from_tensor(
+        from triton.tools.tensor_descriptor import TensorDescriptor
+
+        b_desc = TensorDescriptor.from_tensor(
             lora_a_stacked[0],
             [1, 1, shrink_config["BLOCK_SIZE_N"], shrink_config["BLOCK_SIZE_K"]],
         )
@@ -1251,6 +1358,7 @@ def _fused_moe_lora_shrink(
         expert_ids,
         num_tokens_post_padded,
         token_lora_mapping,
+        row_map,
         N,
         K,
         EM,
@@ -1281,6 +1389,7 @@ def _fused_moe_lora_shrink(
         USE_B_L2_CACHE=True,
         sort_c=use_tma and sorted_token_ids is not None,
         IS_PRIMARY=True,
+        REMAP_A=row_map is not None and mul_routed_weight,
         **shrink_config,
     )
 
@@ -1324,7 +1433,9 @@ def _fused_moe_lora_expand(
     use_gdc: bool = False,
     use_tma: bool = False,
     add_inputs: bool = True,
+    row_map: torch.Tensor | None = None,
 ) -> None:
+    assert row_map is None or not use_tma
     b_ptr = _get_ptr(lora_b_stacked, device)
     K = max_lora_rank
     N = w1_output_dim_size
@@ -1345,12 +1456,15 @@ def _fused_moe_lora_expand(
         "SPLIT_K": 1,  # Set split_k = 1 for expand calls
         "USE_GDC": use_gdc,
         "launch_pdl": use_gdc,  # triton kernel metadata
+        "FP32_ADD_INPUTS": device.type == "xpu",
         "USE_TMA": use_tma,
     }
 
     grid_lora_dim, stride_tl, stride_el = _adjust_kernel_inputs(
         num_active_loras, sorted_token_ids, expert_ids
     )
+    if grid_lora_dim == 0:
+        return
 
     grid = lambda META: (
         triton.cdiv(EM, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
@@ -1364,13 +1478,15 @@ def _fused_moe_lora_expand(
     a_desc = None
     b_desc = None
     if use_tma:
+        from triton.tools.tensor_descriptor import TensorDescriptor
+
         if sorted_token_ids is not None:
-            a_desc = triton.tools.tensor_descriptor.TensorDescriptor.from_tensor(
+            a_desc = TensorDescriptor.from_tensor(
                 a_intermediate_cache1,
                 [expand_config["BLOCK_SIZE_M"], expand_config["BLOCK_SIZE_K"]],
             )
         if num_slices == 1:
-            b_desc = triton.tools.tensor_descriptor.TensorDescriptor.from_tensor(
+            b_desc = TensorDescriptor.from_tensor(
                 lora_b_stacked[0],
                 [1, 1, expand_config["BLOCK_SIZE_N"], expand_config["BLOCK_SIZE_K"]],
             )
@@ -1388,6 +1504,7 @@ def _fused_moe_lora_expand(
         expert_ids,
         num_tokens_post_padded,
         token_lora_mapping,
+        row_map,
         N,
         K,
         EM,
@@ -1418,6 +1535,7 @@ def _fused_moe_lora_expand(
         USE_B_L2_CACHE=True,
         sort_c=False,
         IS_PRIMARY=False,
+        REMAP_C=row_map is not None,
         **expand_config,
     )
 
@@ -1460,7 +1578,15 @@ def _fused_moe_lora(
     fully_sharded: bool = False,
     offset: int = 0,
     add_inputs: bool = True,
+    row_map: torch.Tensor | None = None,
 ) -> None:
+    """Adds the MoE LoRA delta of each (token, topk) pair to `output`.
+
+    If `row_map` is given, `output` (and `qcurr_hidden_states` when it holds
+    one row per pair, i.e. `mul_routed_weight=True`) are indexed by
+    `row_map[token * top_k_num + k]` instead of the pair index, and pairs
+    mapped to a negative row are skipped.
+    """
     assert len(lora_a_stacked) == len(lora_b_stacked) > 0
     assert topk_weights.dim() == qcurr_hidden_states.dim() == 2
     if sorted_token_ids is None:
@@ -1483,8 +1609,13 @@ def _fused_moe_lora(
     assert output.shape[0] == topk_weights.shape[0]
     assert top_k_num == topk_weights.shape[1]
 
-    # Fast path: single fused kernel
-    if not fully_sharded and max_lora_rank <= _FUSED_MOE_LORA_ONE_SHOT_MAX_RANK:
+    # BI keeps the reduction and residual-rounding path fixed across batches.
+    if (
+        not envs.VLLM_BATCH_INVARIANT
+        and not fully_sharded
+        and max_lora_rank <= _FUSED_MOE_LORA_ONE_SHOT_MAX_RANK
+        and topk_weights.shape[0] > FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS
+    ):
         M_pairs = topk_weights.numel()
         if (
             sorted_token_ids is None
@@ -1503,6 +1634,7 @@ def _fused_moe_lora(
                 adapter_enabled,
                 mul_routed_weight,
                 add_inputs=add_inputs,
+                row_map=row_map,
             )
             return
         # shrink/expand BLOCK_SIZE_M must match the block_size that
@@ -1527,6 +1659,7 @@ def _fused_moe_lora(
             mul_routed_weight,
             shrink_block_size_m,
             add_inputs=add_inputs,
+            row_map=row_map,
         )
         return
 
@@ -1552,7 +1685,12 @@ def _fused_moe_lora(
 
     # TMA is not currently compatiple with fully_sharded due to the non-determinism
     # of token id sorting across ranks.
-    use_tma = supports_tma(device) and not fully_sharded
+    use_tma = (
+        supports_tma(device)
+        and not fully_sharded
+        and max_lora_rank * output.element_size() % 16 == 0
+        and row_map is None
+    )
 
     intermediate_cache_shape = (
         num_slices,
@@ -1578,7 +1716,7 @@ def _fused_moe_lora(
 
     a_intermediate_cache1 = torch.zeros(
         intermediate_cache_shape,
-        dtype=output.dtype,
+        dtype=torch.float32 if shrink_split_k > 1 else output.dtype,
         device=device,
     )
 
@@ -1615,6 +1753,7 @@ def _fused_moe_lora(
         mul_routed_weight,
         use_gdc=use_gdc,
         use_tma=use_tma,
+        row_map=row_map,
     )
 
     if fully_sharded:
@@ -1666,6 +1805,7 @@ def _fused_moe_lora(
         use_gdc=use_gdc,
         use_tma=use_tma,
         add_inputs=add_inputs,
+        row_map=row_map,
     )
 
 

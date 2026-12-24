@@ -17,7 +17,6 @@ from vllm.entrypoints.generate.base.protocol import (
     FunctionCall,
     PerRequestMetrics,
     RequestResponseMetadata,
-    ToolCall,
 )
 from vllm.entrypoints.generate.base.serving import (
     GenerateBaseServing,
@@ -27,11 +26,14 @@ from vllm.entrypoints.generate.base.serving import (
     clamp_prompt_logprobs,
     format_token_id_placeholder,
 )
+from vllm.entrypoints.openai.chat_completion.message_assembly import (
+    assemble_chat_message_fields,
+    get_echo_content,
+)
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionLogProb,
     ChatCompletionLogProbs,
     ChatCompletionLogProbsContent,
-    ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
     ChatCompletionResponse,
     ChatCompletionResponseChoice,
@@ -52,36 +54,32 @@ from vllm.entrypoints.serve.engine.protocol import (
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens, should_include_usage
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.entrypoints.serve.utils.tool_calls_utils import (
-    maybe_filter_parallel_tool_calls,
     resolve_finish_reason,
 )
-from vllm.exceptions import GenerationError
+from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.inputs import EngineInput, MultiModalPlaceholders
 from vllm.logger import init_logger
 from vllm.logprobs import Logprob
 from vllm.outputs import RequestOutput
-from vllm.parser import ParserManager
-from vllm.parser.abstract_parser import Parser
-from vllm.renderers.chat_utils import (
-    ChatTemplateContentFormatOption,
-    ConversationMessage,
-    make_tool_call_id,
-)
+from vllm.parser import Parser
+from vllm.renderers.chat_utils import ConversationMessage
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.params import ChatParams, TokenizeParams
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.collection_utils import as_list
+from vllm.utils.gc_utils import untracked_list
 from vllm.utils.serial_utils import numpy2base64
 
 logger = init_logger(__name__)
 
 
 def _get_mm_token_counts(engine_input: EngineInput) -> dict[str, int]:
-    """Sum per-modality placeholder tokens from ``mm_placeholders``.
+    """Sum per-modality placeholder tokens from `mm_placeholders`.
 
-    Keyed by modality name; ``PlaceholderRange.length`` is the placeholder's
+    Keyed by modality name; `PlaceholderRange.length` is the placeholder's
     prompt token span, so each sum matches the placeholder tokens already
-    counted in ``usage.prompt_tokens``.
+    counted in `usage.prompt_tokens`.
     """
     mm_placeholders = cast(
         MultiModalPlaceholders | None, engine_input.get("mm_placeholders")
@@ -99,7 +97,7 @@ def _make_prompt_tokens_details(
     num_cache_creation_tokens: int | None,
     mm_token_counts: dict[str, int] | None,
 ) -> PromptTokenUsageInfo | None:
-    """Build ``prompt_tokens_details`` from cached + multimodal token counts."""
+    """Build `prompt_tokens_details` from cached + multimodal token counts."""
     if not enable_prompt_tokens_details:
         return None
     if (
@@ -130,20 +128,11 @@ class OpenAIServingChat(GenerateBaseServing):
         *,
         online_renderer: "OnlineRenderer",
         request_logger: RequestLogger | None,
-        chat_template: str | None,
-        chat_template_content_format: ChatTemplateContentFormatOption,
-        trust_request_chat_template: bool = False,
         return_tokens_as_token_ids: bool = False,
-        reasoning_parser: str = "",
-        enable_auto_tools: bool = False,
-        exclude_tools_when_tool_choice_none: bool = False,
-        tool_parser: str | None = None,
-        tool_strict_level: str | None = None,
         enable_prompt_tokens_details: bool = False,
         enable_force_include_usage: bool = False,
         enable_log_outputs: bool = False,
         enable_log_deltas: bool = True,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
         enable_per_request_metrics: bool = False,
     ) -> None:
         super().__init__(
@@ -155,25 +144,8 @@ class OpenAIServingChat(GenerateBaseServing):
 
         self.online_renderer = online_renderer
         self.response_role = response_role
-        self.chat_template = chat_template
-        self.chat_template_content_format: Final = chat_template_content_format
-        self.trust_request_chat_template = trust_request_chat_template
-        self.default_chat_template_kwargs = default_chat_template_kwargs or {}
         self.enable_log_outputs = enable_log_outputs
         self.enable_log_deltas = enable_log_deltas
-
-        self.enable_auto_tools: bool = enable_auto_tools
-        self._include_reasoning_tokens_details = bool(reasoning_parser)
-        self.parser_cls = ParserManager.get_parser(
-            tool_parser_name=tool_parser,
-            reasoning_parser_name=reasoning_parser,
-            enable_auto_tools=enable_auto_tools,
-            tool_strict_level=tool_strict_level,
-            model_name=self.model_config.model,
-            is_harmony=self.model_config.hf_config.model_type == "gpt_oss",
-            tokenizer=self.renderer.tokenizer,
-        )
-        self.exclude_tools_when_tool_choice_none = exclude_tools_when_tool_choice_none
 
         self.enable_prompt_tokens_details = enable_prompt_tokens_details
         self.enable_force_include_usage = enable_force_include_usage
@@ -195,40 +167,14 @@ class OpenAIServingChat(GenerateBaseServing):
         self.supports_code_interpreter = False
         self.python_tool = None
 
-    def _effective_chat_template_kwargs(
-        self, request: ChatCompletionRequest
-    ) -> dict[str, Any]:
-        return (
-            request.build_chat_params(
-                self.chat_template,
-                self.chat_template_content_format,
-            )
-            .with_defaults(self.default_chat_template_kwargs)
-            .chat_template_kwargs
-        )
-
-    def _make_parser(
-        self,
-        request: ChatCompletionRequest,
-        tokenizer: TokenizerLike,
-        chat_template_kwargs: dict[str, Any] | None,
-    ) -> Parser:
-        assert self.parser_cls is not None
-        return self.parser_cls(
-            tokenizer,
-            request.tools,
-            chat_template_kwargs=chat_template_kwargs,
-            model_config=self.model_config,
-        )
-
     def _engine_chat_template_kwargs(
         self, chat_template_kwargs: dict[str, Any]
     ) -> dict[str, Any]:
-        """Subclass hook to narrow ``chat_template_kwargs`` for the engine.
+        """Subclass hook to narrow `chat_template_kwargs` for the engine.
 
         The same dict is used twice: to build the API-server-side parser
         instance, and to populate
-        ``EngineCoreRequest.reasoning_parser_kwargs`` for the engine-core
+        `EngineCoreRequest.reasoning_parser_kwargs` for the engine-core
         side. The latter crosses ZMQ as msgpack, so a handler that stashes
         request-scoped state only the API-server-side parser needs (values
         msgpack can't encode, or payloads not worth shipping) can drop
@@ -243,7 +189,7 @@ class OpenAIServingChat(GenerateBaseServing):
         self,
         request: ChatCompletionRequest,
         parser: Parser | None,
-        chat_template_kwargs: dict[str, Any],
+        chat_params: ChatParams | None,
         prompt_token_ids: list[int] | None,
     ) -> dict[str, Any]:
         """`reasoning_ended` and `reasoning_parser_kwargs` for `generate()`."""
@@ -251,7 +197,7 @@ class OpenAIServingChat(GenerateBaseServing):
         if parser is not None and parser.reasoning_parser is not None:
             reasoning_parser_kwargs = {
                 "chat_template_kwargs": self._engine_chat_template_kwargs(
-                    chat_template_kwargs
+                    self.online_renderer.parser_kwargs(chat_params)
                 ),
             }
         return {
@@ -264,6 +210,9 @@ class OpenAIServingChat(GenerateBaseServing):
     async def render_chat_request(
         self,
         request: ChatCompletionRequest,
+        tok_params: TokenizeParams | None = None,
+        *,
+        skip_mm_cache: bool = False,
     ) -> tuple[list[ConversationMessage], list[EngineInput]] | ErrorResponse:
         """Validate the model and preprocess a chat completion request.
 
@@ -282,7 +231,9 @@ class OpenAIServingChat(GenerateBaseServing):
 
         self._preflight(request.n or 1)
 
-        return await self.online_renderer.render_chat(request)
+        return await self.online_renderer.render_chat(
+            request, skip_mm_cache=skip_mm_cache, tok_params=tok_params
+        )
 
     async def create_chat_completion(
         self,
@@ -295,6 +246,15 @@ class OpenAIServingChat(GenerateBaseServing):
         for the API specification. This API mimics the OpenAI
         Chat Completion API.
         """
+        # Reject empty messages before scheduling any work. This is checked
+        # here rather than on the request model because internal callers
+        # (renderers, adapters) construct ChatCompletionRequest directly.
+        if not request.messages:
+            return self.create_error_response(
+                VLLMValidationError(
+                    "messages must be a non-empty list.", parameter="messages"
+                )
+            )
         return await self._with_kv_transfer_rejection_cleanup(
             self._create_chat_completion(request, raw_request), request, raw_request
         )
@@ -307,10 +267,7 @@ class OpenAIServingChat(GenerateBaseServing):
         # Streaming response
         tokenizer = self.renderer.tokenizer
         assert tokenizer is not None
-        chat_template_kwargs = self._effective_chat_template_kwargs(request)
-        parser: Parser | None = None
-        if self.parser_cls is not None:
-            parser = self._make_parser(request, tokenizer, chat_template_kwargs)
+        parser, chat_params = self.online_renderer.prepare_parser(request)
         result = await self.render_chat_request(request)
         if isinstance(result, ErrorResponse):
             return result
@@ -391,6 +348,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     trace_headers=trace_headers,
                     session_id=session_id,
                     priority=self._get_priority(request, raw_request),
+                    data_parallel_rank=data_parallel_rank,
                 )
             else:
                 generator = self.engine_client.generate(
@@ -403,7 +361,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     data_parallel_rank=data_parallel_rank,
                     session_id=session_id,
                     **self._engine_reasoning_kwargs(
-                        request, parser, chat_template_kwargs, prompt_token_ids
+                        request, parser, chat_params, prompt_token_ids
                     ),
                 )
 
@@ -421,7 +379,8 @@ class OpenAIServingChat(GenerateBaseServing):
                 conversation,
                 tokenizer,
                 request_metadata,
-                chat_template_kwargs=chat_template_kwargs,
+                parser=parser,
+                chat_params=chat_params,
                 mm_token_counts=mm_token_counts,
             )
 
@@ -434,23 +393,18 @@ class OpenAIServingChat(GenerateBaseServing):
             tokenizer,
             request_metadata,
             parser=parser,
+            chat_params=chat_params,
             mm_token_counts=mm_token_counts,
         )
 
-    def get_chat_request_role(self, request: ChatCompletionRequest) -> str:
-        if request.add_generation_prompt:
-            return self.response_role
-        return request.messages[-1]["role"]
-
     def _create_chat_message(self, *args: Any, **kwargs: Any) -> ChatMessage:
-        """Construct the response :class:`ChatMessage` for the non-streaming path.
+        """Construct the response `ChatMessage` for the non-streaming path.
 
-        The full-generator calls this at every construction site so
-        subclasses can swap in a specialized :class:`ChatMessage`
-        subclass (e.g. :class:`CohereServingChatV2` returning
-        :class:`CohereChatMessage`) without duplicating the branchy
-        tool-choice / auto-tools logic that decides which fields are
-        populated. The default returns a plain :class:`ChatMessage`.
+        Subclasses can swap in a specialized `ChatMessage` subclass
+        (e.g. `CohereServingChatV2` returning `CohereChatMessage`)
+        without duplicating the field selection in
+        `assemble_chat_message_fields`. The default returns a plain
+        `ChatMessage`.
         """
         return ChatMessage(*args, **kwargs)
 
@@ -460,13 +414,13 @@ class OpenAIServingChat(GenerateBaseServing):
         *,
         parser: Parser | None,
     ) -> ChatMessage:
-        """Subclass hook to enrich a fully-constructed :class:`ChatMessage`.
+        """Subclass hook to enrich a fully-constructed `ChatMessage`.
 
         Default is a no-op. Subclasses that need to surface parser-side
-        extras (e.g. :class:`CohereServingChatV2` reading grounding
+        extras (e.g. `CohereServingChatV2` reading grounding
         citations off the reasoning parser and populating
-        :class:`CohereChatMessage.citations`) override this to inspect
-        ``parser`` and mutate/replace ``message``.
+        `CohereChatMessage.citations`) override this to inspect
+        `parser` and mutate/replace `message`.
         """
         return message
 
@@ -479,8 +433,9 @@ class OpenAIServingChat(GenerateBaseServing):
         conversation: list[ConversationMessage],
         tokenizer: TokenizerLike,
         request_metadata: RequestResponseMetadata,
-        chat_template_kwargs: dict[str, Any] | None = None,
+        chat_params: ChatParams | None = None,
         mm_token_counts: dict[str, int] | None = None,
+        parser: Parser | None = None,
     ) -> AsyncGenerator[str, None]:
         try:
             async for chunk in self.chat_completion_stream_generator_raw(
@@ -491,7 +446,8 @@ class OpenAIServingChat(GenerateBaseServing):
                 conversation,
                 tokenizer,
                 request_metadata,
-                chat_template_kwargs=chat_template_kwargs,
+                parser=parser,
+                chat_params=chat_params,
                 mm_token_counts=mm_token_counts,
             ):
                 if isinstance(chunk, ErrorResponse):
@@ -516,18 +472,24 @@ class OpenAIServingChat(GenerateBaseServing):
         conversation: list[ConversationMessage],
         tokenizer: TokenizerLike,
         request_metadata: RequestResponseMetadata,
-        chat_template_kwargs: dict[str, Any] | None = None,
+        chat_params: ChatParams | None = None,
         mm_token_counts: dict[str, int] | None = None,
+        parser: Parser | None = None,
     ) -> AsyncGenerator[ChatCompletionStreamResponse | ErrorResponse, None]:
         """Yield chat chunks or errors without serializing them into SSE frames."""
         created_time = int(time.time())
         chunk_object_type: Final = "chat.completion.chunk"
         first_iteration = True
+        include_reasoning_details = (
+            self.online_renderer.include_reasoning_tokens_details
+        )
 
         # Send response for each token for each request.n (index)
         num_choices = 1 if request.n is None else request.n
         # TODO: Remove once all reasoning parsers use the Parser Engine.
-        generated_token_ids: list[list[int]] = [[] for _ in range(num_choices)]
+        generated_token_ids: list[list[int]] = [
+            untracked_list() for _ in range(num_choices)
+        ]
         previous_reasoning_tokens = [0] * num_choices
         finish_reason_sent = [False] * num_choices
         num_prompt_tokens = 0
@@ -535,24 +497,27 @@ class OpenAIServingChat(GenerateBaseServing):
         num_cache_creation_tokens = None
 
         previous_texts = [""] * num_choices
+        first_content_token_ts: float | None = None
 
         try:
-            if self.parser_cls is not None:
-                if tokenizer is None:
-                    raise ValueError(
-                        "Tokenizer not available when `skip_tokenizer_init=True`"
+            parser_cls = self.online_renderer.parser
+            if parser_cls is not None and chat_params is None:
+                chat_params = self.online_renderer.effective_chat_params(request)
+            chat_template_kwargs = self.online_renderer.parser_kwargs(chat_params)
+            processors = []
+            for i in range(num_choices):
+                if parser_cls is not None and (i > 0 or parser is None):
+                    parser = self.online_renderer.make_parser(
+                        request, chat_template_kwargs
                     )
-                processors = [
+                processors.append(
                     ChatStreamProcessor(
                         request,
-                        self._make_parser(request, tokenizer, chat_template_kwargs),
+                        parser,
+                        enable_auto_tools=self.online_renderer.enable_auto_tools,
+                        parser_cls=parser_cls,
                     )
-                    for _ in range(num_choices)
-                ]
-            else:
-                processors = [
-                    ChatStreamProcessor(request, None) for _ in range(num_choices)
-                ]
+                )
         except Exception as e:
             logger.exception("Error in parser creation.")
             yield self.create_error_response(e)
@@ -580,7 +545,9 @@ class OpenAIServingChat(GenerateBaseServing):
                     num_cache_creation_tokens = res.num_cache_creation_tokens
                     # Send first response for each request.n (index) with
                     # the role
-                    role = self.get_chat_request_role(request)
+                    role = self.online_renderer.get_chat_response_role(
+                        request, self.response_role, chat_params
+                    )
 
                     # ``res.prompt`` is the rendered chat-templated prompt
                     prompt_text = res.prompt if request.return_prompt_text else None
@@ -621,8 +588,16 @@ class OpenAIServingChat(GenerateBaseServing):
                                 total_tokens=num_prompt_tokens,
                                 completion_tokens_details=(
                                     _make_completion_tokens_details(0)
-                                    if self._include_reasoning_tokens_details
+                                    if include_reasoning_details
                                     else None
+                                ),
+                                # Known from the first output, so the first
+                                # chunk's prompt split matches the final one.
+                                prompt_tokens_details=_make_prompt_tokens_details(
+                                    self.enable_prompt_tokens_details,
+                                    num_cached_tokens,
+                                    num_cache_creation_tokens,
+                                    mm_token_counts,
                                 ),
                             )
 
@@ -631,14 +606,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     # Send response to echo the input portion of the
                     # last message
                     if request.echo:
-                        last_msg_content: str | list[dict[str, str]] = ""
-                        if (
-                            conversation
-                            and "content" in conversation[-1]
-                            and conversation[-1].get("role") == role
-                        ):
-                            last_msg_content = conversation[-1]["content"] or ""
-
+                        last_msg_content = get_echo_content(conversation, role)
                         if last_msg_content:
                             for i in range(num_choices):
                                 choice_data = ChatCompletionResponseStreamChoice(
@@ -661,7 +629,7 @@ class OpenAIServingChat(GenerateBaseServing):
                                         total_tokens=num_prompt_tokens,
                                         completion_tokens_details=(
                                             _make_completion_tokens_details(0)
-                                            if self._include_reasoning_tokens_details
+                                            if include_reasoning_details
                                             else None
                                         ),
                                     )
@@ -709,9 +677,20 @@ class OpenAIServingChat(GenerateBaseServing):
                         res.prompt_token_ids,
                     )
 
+                    if (
+                        self.enable_per_request_metrics
+                        and num_choices == 1
+                        and first_content_token_ts is None
+                        and delta_message is not None
+                        and delta_message.content
+                        and res.metrics is not None
+                        and res.metrics.last_token_ts > 0
+                    ):
+                        first_content_token_ts = res.metrics.last_token_ts
+
                     previous_texts[i] += delta_text
 
-                    if parser is not None and self._include_reasoning_tokens_details:
+                    if parser is not None and include_reasoning_details:
                         generated_token_ids[i].extend(output.token_ids)
                         if include_continuous_usage:
                             previous_reasoning_tokens[i] = (
@@ -811,6 +790,9 @@ class OpenAIServingChat(GenerateBaseServing):
                         created=created_time,
                         choices=[choice_data],
                         model=model_name,
+                        kv_transfer_params=(
+                            res.kv_transfer_params if finish_reason_sent[i] else None
+                        ),
                     )
                     # Stamp the fingerprint on terminal chunks only (those with
                     # finish_reason set). When ``include_usage`` is on, the
@@ -834,14 +816,14 @@ class OpenAIServingChat(GenerateBaseServing):
                                 _make_completion_tokens_details(
                                     previous_reasoning_tokens[i]
                                 )
-                                if self._include_reasoning_tokens_details
+                                if include_reasoning_details
                                 else None
                             ),
                         )
 
                     yield chunk
 
-            if self._include_reasoning_tokens_details and not include_continuous_usage:
+            if include_reasoning_details and not include_continuous_usage:
                 for i, processor in enumerate(processors):
                     parser = processor.parser
                     if parser is not None and generated_token_ids[i]:
@@ -860,7 +842,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     completion_tokens_details=_make_completion_tokens_details(
                         sum(previous_reasoning_tokens)
                     )
-                    if self._include_reasoning_tokens_details
+                    if include_reasoning_details
                     else None,
                 )
                 final_usage.prompt_tokens_details = _make_prompt_tokens_details(
@@ -882,7 +864,9 @@ class OpenAIServingChat(GenerateBaseServing):
                             last_res.metrics if last_res is not None else None
                         )
                         stream_per_request_metrics = build_per_request_timing_metrics(
-                            last_metrics, completion_tokens
+                            last_metrics,
+                            completion_tokens,
+                            first_content_token_ts=first_content_token_ts,
                         )
                     spec_stats = build_spec_decoding_metrics(last_res)
                     if spec_stats is not None:
@@ -911,7 +895,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 completion_tokens_details=_make_completion_tokens_details(
                     sum(previous_reasoning_tokens)
                 )
-                if self._include_reasoning_tokens_details
+                if include_reasoning_details
                 else None,
             )
 
@@ -953,6 +937,7 @@ class OpenAIServingChat(GenerateBaseServing):
         request_metadata: RequestResponseMetadata,
         parser: Parser | None = None,
         mm_token_counts: dict[str, int] | None = None,
+        chat_params: ChatParams | None = None,
     ) -> ErrorResponse | ChatCompletionResponse:
         created_time = int(time.time())
         final_res: RequestOutput | None = None
@@ -973,19 +958,19 @@ class OpenAIServingChat(GenerateBaseServing):
         choices: list[ChatCompletionResponseChoice] = []
         total_reasoning_tokens = 0
 
-        role = self.get_chat_request_role(request)
-        tool_parser_cls = (
-            self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
+        if parser is not None and chat_params is None:
+            chat_params = self.online_renderer.effective_chat_params(request)
+        role = self.online_renderer.get_chat_response_role(
+            request, self.response_role, chat_params
         )
+        chat_template_kwargs = self.online_renderer.parser_kwargs(chat_params)
         for i, output in enumerate(final_res.outputs):
             # check for error finish reason and raise GenerationError
             # finish_reason='error' indicates a retryable request-level internal error
             self._raise_if_error(output.finish_reason, request_id)
             if i > 0 and parser is not None:
                 # Parsers are stateful: like streaming, use one per choice.
-                parser = self._make_parser(
-                    request, tokenizer, self._effective_chat_template_kwargs(request)
-                )
+                parser = self.online_renderer.make_parser(request, chat_template_kwargs)
             if parser is not None and final_res.prompt_token_ids is not None:
                 parser.set_prompt_token_ids(final_res.prompt_token_ids)
             token_ids = output.token_ids
@@ -1005,15 +990,14 @@ class OpenAIServingChat(GenerateBaseServing):
                 logprobs = None
 
             if parser is not None:
-                reasoning, content, tool_calls = parser.parse(
+                reasoning, content, tool_calls = await asyncio.to_thread(
+                    parser.parse,
                     output.text,
                     request,
-                    enable_auto_tools=self.enable_auto_tools,
+                    enable_auto_tools=self.online_renderer.enable_auto_tools,
                     model_output_token_ids=token_ids,
                 )
                 suppress_metadata = not request.include_reasoning and parser is not None
-                if not request.include_reasoning:
-                    reasoning = None
                 total_reasoning_tokens += parser.count_reasoning_tokens(token_ids)
                 if suppress_metadata:
                     logprobs = None
@@ -1023,76 +1007,20 @@ class OpenAIServingChat(GenerateBaseServing):
                 tool_calls = []
                 suppress_metadata = False
 
-            is_named_tool_choice = (
-                request.tool_choice is not None
-                and type(request.tool_choice) is ChatCompletionNamedToolChoiceParam
+            fields = assemble_chat_message_fields(
+                request,
+                reasoning,
+                content,
+                tool_calls,
+                enable_auto_tools=self.online_renderer.enable_auto_tools,
+                parser_cls=self.online_renderer.parser,
             )
-            is_required_tool_choice = request.tool_choice == "required"
-
-            # All six construction sites route through ``self._create_chat_message``
-            # so subclasses can swap in a specialized :class:`ChatMessage`
-            # (e.g. the Cohere v2 handler's ``CohereChatMessage``) without
-            # having to duplicate this branch logic.
-            if (not self.enable_auto_tools or not tool_parser_cls) and (
-                not is_named_tool_choice and not is_required_tool_choice
-            ):
-                message = self._create_chat_message(
-                    role=role, reasoning=reasoning, content=content
-                )
-
-            elif is_named_tool_choice or is_required_tool_choice:
-                message = self._create_chat_message(
-                    role=role,
-                    reasoning=reasoning,
-                    content=content or "",
-                    tool_calls=[
-                        ToolCall(id=tc.id or make_tool_call_id(), function=tc)
-                        for tc in (tool_calls or [])
-                    ],
-                )
-
-            # if the request doesn't use tool choice
-            # OR specifies to not use a tool
-            elif not request.tool_choice or request.tool_choice == "none":
-                message = self._create_chat_message(
-                    role=role, reasoning=reasoning, content=content
-                )
-
-            # handle when there are tools and tool choice is auto
-            elif (
-                request.tools
-                and (request.tool_choice == "auto" or request.tool_choice is None)
-                and self.enable_auto_tools
-                and tool_parser_cls
-            ):
-                if tool_calls:
-                    message = self._create_chat_message(
-                        role=role,
-                        reasoning=reasoning,
-                        content=content,
-                        tool_calls=[
-                            ToolCall(id=tc.id or make_tool_call_id(), function=tc)
-                            for tc in tool_calls
-                        ],
-                    )
-
-                else:
-                    message = self._create_chat_message(
-                        role=role,
-                        reasoning=reasoning,
-                        content=content,
-                    )
-
-            # undetermined case that is still important to handle
-            else:
-                logger.error(
-                    "Error in chat_completion_full_generator - cannot determine"
-                    " if tools should be extracted. Returning a standard chat "
-                    "completion."
-                )
-                message = self._create_chat_message(
-                    role=role, reasoning=reasoning, content=content
-                )
+            message = self._create_chat_message(
+                role=role,
+                reasoning=fields.reasoning,
+                content=fields.content,
+                tool_calls=fields.tool_calls,
+            )
 
             # Subclass hook: enrich the constructed message with any
             # parser-side extras that don't fit through the plain
@@ -1125,21 +1053,11 @@ class OpenAIServingChat(GenerateBaseServing):
                     output.weight_versions if request.return_weight_versions else None
                 ),
             )
-            choice_data = maybe_filter_parallel_tool_calls(choice_data, request)
 
             choices.append(choice_data)
 
         if request.echo:
-            last_msg_content: str | list[dict[str, str]] = ""
-            if (
-                conversation
-                and "content" in conversation[-1]
-                and conversation[-1].get("role") == role
-            ):
-                last_msg_content = conversation[-1]["content"] or ""
-            if isinstance(last_msg_content, list):
-                last_msg_content = "\n".join(msg["text"] for msg in last_msg_content)
-
+            last_msg_content = get_echo_content(conversation, role)
             for choice in choices:
                 full_message = last_msg_content + (choice.message.content or "")
                 choice.message.content = full_message
@@ -1158,7 +1076,7 @@ class OpenAIServingChat(GenerateBaseServing):
             completion_tokens_details=_make_completion_tokens_details(
                 total_reasoning_tokens
             )
-            if self._include_reasoning_tokens_details
+            if self.online_renderer.include_reasoning_tokens_details
             else None,
         )
         usage.prompt_tokens_details = _make_prompt_tokens_details(
@@ -1214,8 +1132,8 @@ class OpenAIServingChat(GenerateBaseServing):
                 elif choice.message.tool_calls:
                     # For tool calls, log the function name and arguments
                     tool_call_descriptions = []
-                    for tc in choice.message.tool_calls:  # type: ignore
-                        function_call: FunctionCall = tc.function  # type: ignore
+                    for tc in choice.message.tool_calls:
+                        function_call: FunctionCall = tc.function
                         tool_call_descriptions.append(
                             f"{function_call.name}({function_call.arguments})"
                         )

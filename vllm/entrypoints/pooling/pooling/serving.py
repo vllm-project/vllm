@@ -2,23 +2,22 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import assert_never, cast
 
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
+from vllm.entrypoints.serve.utils.api_utils import create_json_response
 from vllm.exceptions import VLLMValidationError
-from vllm.logger import init_logger
 from vllm.outputs import PoolingRequestOutput
 from vllm.tasks import SupportedTask
-from vllm.utils.serial_utils import EmbedDType, Endianness
+from vllm.utils.serial_utils import EmbedDType, EncodingFormat, Endianness
 
 from ..base.io_processor import PoolingIOProcessor
 from ..base.serving import PoolingBaseServing
 from ..factories import init_pooling_io_processors
-from ..typing import AnyPoolingRequest, PoolingServeContext
+from ..types import AnyPoolingRequest, PoolingServeContext
 from ..utils import (
     BytesEncodingFormat,
     JsonEncodingFormat,
     build_pooling_bytes_streaming_response,
-    get_json_response_cls,
     get_pooling_output_encoder,
     get_pooling_usage,
 )
@@ -28,8 +27,6 @@ from .protocol import (
     PoolingResponse,
     PoolingResponseData,
 )
-
-logger = init_logger(__name__)
 
 
 class ServingPooling(PoolingBaseServing):
@@ -51,7 +48,6 @@ class ServingPooling(PoolingBaseServing):
             renderer=self.renderer,
             chat_template_config=self.chat_template_config,
         )
-        self.json_response_cls = get_json_response_cls()
 
     def get_io_processor(self, request: AnyPoolingRequest) -> PoolingIOProcessor:
         request = cast(PoolingRequest, request)
@@ -105,9 +101,9 @@ class ServingPooling(PoolingBaseServing):
     ) -> Response:
         if ctx.response is not None:
             # for IOProcessorResponse
-            return self.json_response_cls(content=ctx.response.model_dump())
+            return create_json_response(ctx.response)
 
-        encoding_format = ctx.request.encoding_format
+        encoding_format: EncodingFormat = ctx.request.encoding_format
         embed_dtype = ctx.request.embed_dtype
         endianness = ctx.request.endianness
 
@@ -144,31 +140,29 @@ class ServingPooling(PoolingBaseServing):
         encoding_format: JsonEncodingFormat,
         embed_dtype: EmbedDType,
         endianness: Endianness,
-    ) -> JSONResponse:
+    ) -> Response:
         encode_fn = get_pooling_output_encoder(
             encoding_format=encoding_format,
             embed_dtype=embed_dtype,
             endianness=endianness,
         )
 
-        items: list[PoolingResponseData] = []
-
+        items = []
         for idx, final_res in enumerate(final_res_batch):
-            item = PoolingResponseData(
-                index=idx,
-                data=encode_fn(final_res),
-            )
-
+            item = PoolingResponseData(index=idx, data="").model_dump()
+            # Keep float outputs out of Pydantic's list conversion.
+            item["data"] = encode_fn(final_res)
             items.append(item)
 
         response = PoolingResponse(
             id=request_id,
             created=created_time,
             model=model_name,
-            data=items,
+            data=[],
             usage=get_pooling_usage(final_res_batch),
-        )
-        return self.json_response_cls(content=response.model_dump())
+        ).model_dump()
+        response["data"] = items
+        return create_json_response(response)
 
     def request_output_to_pooling_bytes_response(
         self,

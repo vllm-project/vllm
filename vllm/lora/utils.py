@@ -14,18 +14,26 @@ from vllm.logger import init_logger
 
 # being imported for _all_lora_classes below
 from vllm.lora.layers import (
+    BaseClassificationHeadWithLoRA,
     BaseLayerWithLoRA,
     ClassificationHeadWithLoRA,
     ColumnParallelLinearWithLoRA,
     ColumnParallelLinearWithShardedLoRA,
+    DeepseekV4CompressorKVScoreWithLoRA,
+    DeepseekV4GroupedWoAWithLoRA,
     FusedMoE3DWithLoRA,
     FusedMoEWithLoRA,
+    Glm5NextIndexerWkWeightsWithLoRA,
     LogitsProcessorWithLoRA,
     MergedColumnParallelLinearVariableSliceWithLoRA,
     MergedColumnParallelLinearWithLoRA,
     MergedColumnParallelLinearWithShardedLoRA,
     MergedQKVParallelLinearWithLoRA,
     MergedQKVParallelLinearWithShardedLoRA,
+    MLAKVBProjWithLoRA,
+    MLAKVBProjWithShardedLoRA,
+    MuseSparkQKVOGateWithLoRA,
+    MuseSparkQKVOGateWithShardedLoRA,
     QKVParallelLinearWithLoRA,
     QKVParallelLinearWithShardedLoRA,
     ReplicatedLinearWithLoRA,
@@ -33,6 +41,7 @@ from vllm.lora.layers import (
     RowParallelLinearWithShardedLoRA,
     Step5FusedQKVIndexerWithLoRA,
     Step5SparseIndexerWWithLoRA,
+    TokenClassificationHeadWithLoRA,
     VocabParallelEmbeddingWithLoRA,
 )
 from vllm.model_executor.custom_op import maybe_get_oot_by_class
@@ -56,8 +65,7 @@ def get_captured_lora_counts(max_loras: int, specialize: bool) -> list[int]:
     When specialize=True: powers of 2 up to max_loras, plus max_loras + 1.
     When specialize=False: just [max_loras + 1].
 
-    This is the single source of truth for LoRA capture cases, used by both
-    CudagraphDispatcher and PunicaWrapperGPU.
+    This is the single source of truth for LoRA capture cases.
     """
     if not specialize:
         return [max_loras + 1]
@@ -79,8 +87,15 @@ def get_lora_id():
 # Order matters here: more specific wrappers must be checked before generic
 # merged/column-parallel wrappers in from_layer().
 _all_lora_classes: tuple[type[BaseLayerWithLoRA], ...] = (
+    DeepseekV4CompressorKVScoreWithLoRA,
+    DeepseekV4GroupedWoAWithLoRA,
     Step5FusedQKVIndexerWithLoRA,
     Step5SparseIndexerWWithLoRA,
+    Glm5NextIndexerWkWeightsWithLoRA,
+    MLAKVBProjWithLoRA,
+    MLAKVBProjWithShardedLoRA,
+    MuseSparkQKVOGateWithLoRA,
+    MuseSparkQKVOGateWithShardedLoRA,
     VocabParallelEmbeddingWithLoRA,
     ColumnParallelLinearWithLoRA,
     MergedColumnParallelLinearWithLoRA,
@@ -152,8 +167,15 @@ def from_layer_classification(
     max_loras: int,
     lora_config: LoRAConfig,
     model_config: PreTrainedConfig | None = None,
-) -> ClassificationHeadWithLoRA:
-    instance_layer = ClassificationHeadWithLoRA(layer)
+    *,
+    is_token_level: bool = False,
+) -> BaseClassificationHeadWithLoRA:
+    head_cls = (
+        TokenClassificationHeadWithLoRA
+        if is_token_level
+        else ClassificationHeadWithLoRA
+    )
+    instance_layer = head_cls(layer)
     instance_layer.create_lora_weights(max_loras, lora_config, model_config)
     return instance_layer
 
@@ -262,7 +284,7 @@ def is_supported_lora_module(
 
     Args:
         module_name: Full dot-separated module name.
-        module: Runtime module associated with ``module_name``.
+        module: Runtime module associated with `module_name`.
         supported_lora_modules: List of module suffixes supported by the
             model.
 
@@ -302,7 +324,7 @@ def is_in_target_modules(
             LoRAConfig.target_modules.
         packed_modules_mapping: Optional model-defined mapping from packed
             runtime module names to their adapter-visible submodule names
-            (e.g. ``{"gate_up_proj": ["gate_proj", "up_proj"]}``).
+            (e.g. `{"gate_up_proj": ["gate_proj", "up_proj"]}`).
 
     Returns:
         True if the module passes the filter, False otherwise.

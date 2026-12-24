@@ -17,8 +17,8 @@ logger = init_logger(__name__)
 @contextlib.contextmanager
 def device_stream(stream: torch.Stream | None):
     """Platform-agnostic context manager that activates *stream* as the
-    current accelerator stream for the duration of the ``with`` block.
-    A no-op when *stream* is ``None``."""
+    current accelerator stream for the duration of the `with` block.
+    A no-op when *stream* is `None`."""
     if stream is None:
         yield
         return
@@ -50,26 +50,48 @@ class CpuGpuEvent:
         self._event = torch.Event()
         self._recorded = threading.Event()
 
-    def wait(self, stream: torch.Stream | None = None):
+    def wait_for_record(self, timeout: float | None = None) -> bool:
+        """Wait for the producer to publish the event on the CPU."""
+        return self._recorded.wait(timeout)
+
+    def wait(
+        self, stream: torch.Stream | None = None, timeout: float | None = None
+    ) -> bool:
         """Blocks the calling thread until record finishes. Used to guarantee that the
         record kernel is called before wait.
 
         Should only be called by the Async Eplb thread.
+
+        Returns False if the CPU wait times out before record().
         """
-        self._recorded.wait()
-        self._event.wait(stream)
-        self._recorded.clear()
+        if not self.wait_for_record(timeout):
+            return False
+        self.wait_on_device(stream)
+        return True
+
+    def wait_on_device(self, stream: torch.Stream | None = None) -> None:
+        """Consume the device event after wait_for_record() succeeds."""
+        try:
+            self._event.wait(stream)
+        finally:
+            # Clear even if the CUDA wait raises, so a faulted cycle does
+            # not leave the event armed for the next iteration.
+            self._recorded.clear()
+
+    def ensure_unrecorded(self) -> None:
+        """Check that the producer can publish a new signal."""
+        if self._recorded.is_set():
+            raise RuntimeError(
+                "CpuGpuEvent.record() called before the previous event was "
+                "consumed by wait()"
+            )
 
     def record(self, stream: torch.Stream | None = None):
         """Unblocks the waiting thread after calling event.record().
 
         Should only be called by the main thread.
         """
-        if self._recorded.is_set():
-            raise RuntimeError(
-                "CpuGpuEvent.record() called before the previous event was "
-                "consumed by wait()"
-            )
+        self.ensure_unrecorded()
         self._event = torch.Event()
         self._event.record(stream)
         self._recorded.set()
@@ -83,7 +105,7 @@ def override_envs_for_eplb(
 
     Args:
         parallel_config: The parallel configuration object.
-        moe_backend: The configured MoE backend (e.g. ``deep_gemm_mega_moe``).
+        moe_backend: The configured MoE backend (e.g. `deep_gemm_mega_moe`).
 
     """
     is_data_parallel = parallel_config.data_parallel_size > 1

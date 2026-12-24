@@ -4,8 +4,8 @@
 """SM100 BF16/MXFP8 GEMM with fused tensor-parallel reduce-scatter/all-reduce.
 
 Model-neutral: any row-parallel projection whose output is reduced across TP
-(Kimi-K3 ``o_proj``/``down_proj``, DeepSeek-V4.1 ``wo_b``) can bind to the
-process-wide workspace through ``maybe_init_gemm_rs_ar`` + ``GemmRsAr.apply``.
+(Kimi-K3 `o_proj`/`down_proj`, DeepSeek-V4.1 `wo_b`) can bind to the
+process-wide workspace through `maybe_init_gemm_rs_ar` + `GemmRsAr.apply`.
 """
 
 # Based on CUTLASS's Blackwell distributed GEMM-RS example at dcf215a.
@@ -40,8 +40,17 @@ from cutlass.utils import get_smem_capacity_in_bytes
 
 from vllm.cute_utils import _tcgen05, mbarrier, simple_tma_copy, to_cta0_smem
 from vllm.distributed import get_tp_group
+from vllm.distributed.device_communicators.nvlink_fabric import (
+    SymmetricMemoryTopology,
+    get_symmetric_memory_topology,
+)
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    as_quantized_activation,
+)
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
@@ -390,9 +399,18 @@ class Sm100GemmRsAr:
                     if tma_stage == 0:
                         parity ^= 1
 
+            if cutlass.const_expr(is_2cta):
+                # Drain multicast tcgen05.commit arrivals on tma_empty_mbar.
+                for _ in cutlass.range_constexpr(num_stages):
+                    cute.arch.mbarrier_wait(tma_empty_mbar + tma_stage, parity)
+                    tma_stage = (tma_stage + 1) % num_stages
+                    if tma_stage == 0:
+                        parity ^= 1
+
         elif warp_id == 8:
             # MMA warp
             cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=5 * 32)
+            tmem_base = taddr[0]
 
             if cta_rank == 0:
                 tma_stage = 0
@@ -406,21 +424,21 @@ class Sm100GemmRsAr:
                 if cutlass.const_expr(self.dtype == "mxfp8"):
                     # SF smem descriptor: no swizzle, SBO = 8 * 16 bytes.
                     sdesc_sf = Uint64((8 << 32) | (1 << 46))
-                    sfa_tmem = 496
+                    sfa_tmem = tmem_base + 496
                     sfb_tmem = sfa_tmem + 4
                     idesc = _tcgen05.make_mxfp8_idesc(MMA_M, MMA_N)
                 else:
                     idesc = _tcgen05.make_bf16_idesc(MMA_M, MMA_N)
                 multicast_mask = Uint16((1 << self.cta_group) - 1)
 
-                for bid in range(raw_bid, total_tiles, num_bids):
+                for _ in range(raw_bid, total_tiles, num_bids):
                     cute.arch.mbarrier_wait(
                         tmem_empty_mbar + tmem_stage, tmem_empty_parity
                     )
                     _tcgen05.fence_after_thread_sync()
 
                     for iter_k in cutlass.range(cute.ceil_div(K, BK), unroll=1):
-                        d_tmem = BN * tmem_stage
+                        d_tmem = tmem_base + BN * tmem_stage
                         a_addr = sA[None, None, tma_stage].iterator.toint()
                         b_addr = sB[None, None, tma_stage].iterator.toint()
                         a_desc = sdesc | (a_addr >> 4)
@@ -490,6 +508,16 @@ class Sm100GemmRsAr:
                     tmem_stage = (tmem_stage + 1) % num_tmem_stages
                     if tmem_stage == 0:
                         tmem_empty_parity ^= 1
+
+                if cutlass.const_expr(is_2cta):
+                    # Drain peer epilogue cluster-scope arrives on CTA0's mbarriers.
+                    for _ in cutlass.range_constexpr(num_tmem_stages):
+                        cute.arch.mbarrier_wait(
+                            tmem_empty_mbar + tmem_stage, tmem_empty_parity
+                        )
+                        tmem_stage = (tmem_stage + 1) % num_tmem_stages
+                        if tmem_stage == 0:
+                            tmem_empty_parity ^= 1
 
         elif warp_id >= 4:
             # Communication warps
@@ -693,14 +721,16 @@ class Sm100GemmRsAr:
                     )
 
             if warp_id_ == 0:
-                _tcgen05.alloc(taddr, cta_group)
+                _tcgen05.alloc(taddr, 512, cta_group)
+                cute.arch.relinquish_tmem_alloc_permit(is_two_cta=is_2cta)
             cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=5 * 32)
+            tmem_base = taddr[0]
 
             WIDTH = cutlass.const_expr(16)
             partial_vecs = cute.zipped_divide(partial_uc, (1, WIDTH))
 
             bf16x16_atom = cute.make_copy_atom(
-                cute.nvgpu.CopyUniversalOp(),
+                cute.nvgpu.CopyR2GOp(),
                 BFloat16,
                 num_bits_per_copy=256,
                 l1c_evict_priority=cute.nvgpu.CacheEvictionPriority.NO_ALLOCATE,
@@ -724,7 +754,7 @@ class Sm100GemmRsAr:
                 _tcgen05.fence_after_thread_sync()
 
                 for i in cutlass.range_constexpr(BN // WIDTH):
-                    tcol = tmem_stage * BN + i * WIDTH
+                    tcol = tmem_base + tmem_stage * BN + i * WIDTH
                     regs = _tcgen05.ld(warp_id_ * 32, tcol, "32x32b", WIDTH)
                     _tcgen05.wait_ld()
 
@@ -774,7 +804,7 @@ class Sm100GemmRsAr:
             else:
                 cute.arch.barrier(barrier_id=BAR_EPILOGUE, number_of_threads=128)
             if warp_id_ == 0:
-                _tcgen05.dealloc(cta_group)
+                _tcgen05.dealloc(tmem_base, 512, cta_group)
 
     @cache
     @staticmethod
@@ -889,6 +919,11 @@ class GemmRsAr:
         assert 1 < world_size <= 16
         assert 128 % world_size == 0
         assert max_M >= 128 and N % 128 == 0
+        if (
+            get_symmetric_memory_topology(tp_group.cpu_group)
+            is SymmetricMemoryTopology.UNSUPPORTED
+        ):
+            raise RuntimeError("TP ranks do not share a symmetric-memory fabric")
 
         max_M = (max_M + world_size - 1) // world_size * world_size
         self.rank = rank
@@ -984,7 +1019,9 @@ class GemmRsAr:
         # supported but faster on the existing LL path.
         return x.shape[0] >= 128
 
-    def apply(self, x: torch.Tensor, linear: LinearBase) -> torch.Tensor:
+    def apply(
+        self, x: torch.Tensor | QuantizedActivation, linear: LinearBase
+    ) -> torch.Tensor:
         from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
             FlashInferCutedslMxfp8LinearKernel,
         )
@@ -998,16 +1035,23 @@ class GemmRsAr:
             w = w.t()
         w_sf = getattr(linear, "weight_scale", None)
 
+        # A pre-quantized activation carries F8_128x4-swizzled MXFP8 scales,
+        # the layout the in-kernel quantization below produces.
+        qa = as_quantized_activation(x, kMxfp8Dynamic)
+        if qa is not None:
+            assert qa.orig_dtype == torch.bfloat16
+            x, x_sf = qa.data, qa.scale
+        else:
+            assert isinstance(x, torch.Tensor) and x.dtype == torch.bfloat16
+            x_sf = None
         assert x.ndim == 2
         M, K = x.shape
         assert 0 < M <= self.max_M
-        assert x.dtype == torch.bfloat16
         assert x.device == self.device
         assert x.is_contiguous()
         assert w.device == self.device
         N = self.N
         dtype = "mxfp8" if w.dtype == torch.float8_e4m3fn else "bf16"
-        x_sf = None
         if dtype == "mxfp8":
             from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
                 mxfp8_e4m3_quantize,
@@ -1019,13 +1063,14 @@ class GemmRsAr:
             assert w_sf.numel() == N * (K // 32)
             assert w.shape == (N, K) and K % 128 == 0
             assert w.is_contiguous()
-            x, x_sf = mxfp8_e4m3_quantize(x, is_sf_swizzled_layout=True)
+            if x_sf is None:
+                x, x_sf = mxfp8_e4m3_quantize(x, is_sf_swizzled_layout=True)
             # The kernel declares the scales as E8M0; the stored/quantized
             # tensors carry the same bits as uint8.
             x_sf = x_sf.view(torch.float8_e8m0fnu)
             w_sf = w_sf.view(torch.float8_e8m0fnu)
         else:
-            assert w_sf is None
+            assert x_sf is None and w_sf is None
             assert w.shape == (N, K) and K % 64 == 0
             assert w.dtype == torch.bfloat16
             assert w.is_contiguous()
@@ -1110,7 +1155,7 @@ def maybe_init_gemm_rs_ar(
     Callers gate on their own feature flag first; this checks the worker
     topology (SM100-family CUDA, BF16 model dtype, no ubatching, a TP size in
     2-16 that divides 128) and the NVLink multicast rendezvous. Returns whether
-    projections may bind to the kernel through ``get_gemm_rs_ar().can_run``.
+    projections may bind to the kernel through `get_gemm_rs_ar().can_run`.
     """
     mode = "GEMM-AR" if all_reduce else "GEMM-RS"
     parallel_config = vllm_config.parallel_config

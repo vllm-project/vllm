@@ -9,8 +9,8 @@
 //!
 //! The tool-call fixture also snapshots the output grammars built by the initialized parser, one
 //! entry per distinct grammar with the rendered completion of every variant that builds it as a
-//! generation, as one file per model under `tests/grammar_replay/`. `grammar_replay.rs` replays
-//! these generations through the real XGrammar.
+//! generation, as one JSON Lines file per model under `tests/grammar_replay/`.
+//! `grammar_replay.rs` replays these generations through the real XGrammar.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -21,18 +21,18 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use futures::{Stream, StreamExt as _, stream};
-use serde::ser::Error as _;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 use serde_json_fmt::JsonFormat as JsonFmt;
-use serial_test::file_serial;
 use vllm_chat::{
     AssistantContentBlock, AssistantMessage, AssistantMessageExt as _, AssistantToolCall,
     ChatEvent, ChatMessage, ChatRequest, ChatRole, ChatTool, ChatToolChoice, FinishReason,
-    GenerationPromptMode, LoadModelBackendsOptions, NewChatOutputProcessorOptions, ParserSelection,
-    RendererSelection, ToolStrictLevel, load_model_backends,
+    GenerationPromptMode, LoadModelBackendsOptions, ModelRegistry, NewChatOutputProcessorOptions,
+    ParserSelection, Phase, RendererSelection, ToolStrictLevel, load_model_backends,
+    register_builtin_models,
 };
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_parser::output_grammar::BuiltOutputGrammar;
+use vllm_parser::tool::JsonStyle;
 use vllm_text::{DecodedTextEvent, Finished, Prompt};
 use vllm_tokenizer::Tokenizer;
 
@@ -54,17 +54,18 @@ struct RoundtripCase {
     reasoning_parser: ParserSelection,
     /// How this model's chat template handles thinking mode.
     thinking_behavior: ThinkingBehavior,
-    /// JSON formatting expected after this model's template has materialized
-    /// tool-call arguments.
-    json_fmt: JsonFmt,
+    /// JSON style this model's template renders tool-call argument values in
+    /// (`Spaced` when it renders no JSON), which the parsed arguments must
+    /// match byte for byte.
+    json_style: JsonStyle,
     /// Whether the template renders tool-call argument object keys in sorted order.
     sort_json_keys: bool,
     /// Which tool-call fixture variants with a JSON schema this case runs;
     /// every case runs the variants without one. The variants answered with
     /// content need a template that renders a final turn without tool calls
     /// back to its completion (some templates drop its reasoning or its stop
-    /// suffix); the variant answered with calls needs a tool grammar, which
-    /// holds the calls next to the schema.
+    /// suffix); the `auto` variants need a tool grammar, which holds the calls
+    /// next to the schema (without one the request is refused).
     with_schema: &'static [ToolCallMixVariant],
 }
 
@@ -81,6 +82,10 @@ enum ThinkingBehavior {
         enabled: &'static str,
         disabled: &'static str,
     },
+    /// The chat template disables thinking through a dedicated
+    /// `disable_reasoning` kwarg, and reasons by `default` when the request
+    /// does not specify it.
+    DisableReasoning { default: bool },
 }
 
 impl ThinkingBehavior {
@@ -89,12 +94,13 @@ impl ThinkingBehavior {
             Self::Toggleable { default } => default,
             Self::Always { value } => value,
             Self::ReasoningEffort { default, .. } => default,
+            Self::DisableReasoning { default } => default,
         }
     }
 
     fn fixtures(self) -> Vec<Option<bool>> {
         match self {
-            Self::Toggleable { .. } => vec![
+            Self::Toggleable { .. } | Self::DisableReasoning { .. } => vec![
                 Some(true),  // explicitly enable thinking
                 Some(false), // explicitly disable thinking
                 None,        // use default template behavior
@@ -130,6 +136,12 @@ impl ThinkingBehavior {
                     if thinking { enabled } else { disabled }.into(),
                 );
             }
+            Self::DisableReasoning { .. } => {
+                request
+                    .chat_options
+                    .template_kwargs
+                    .insert("disable_reasoning".to_string(), (!thinking).into());
+            }
         }
     }
 }
@@ -154,7 +166,22 @@ enum ToolCallMixVariant {
     /// `auto` with a JSON schema, answered with tool calls only: builder
     /// grammars hold either schema-valid content or the calls.
     AutoSchemaCalls,
+    /// `auto` with a JSON schema and `parallel_tool_calls: false`, answered
+    /// with a single tool call.
+    AutoSchemaSingleCall,
+    /// `required` with a JSON schema, answered with tool calls only.
+    RequiredSchema,
+    /// `auto` with a JSON schema, answered with schema-valid content and then
+    /// tool calls: the content is a preamble, which the schema governs.
+    AutoSchemaContentThenCalls,
+    /// `auto` with a JSON schema on a route that labels commentary, answered
+    /// with commentary and then tool calls.
+    AutoSchemaCommentaryCalls,
 }
+
+/// The content of the `auto` variant, and the commentary of the variant that
+/// labels it.
+const CONTENT: &str = "I will call the tools.";
 
 /// The schema-valid content of the schema variants answered with content.
 const SCHEMA_CONTENT: &str = r#"{"answer":"sunny"}"#;
@@ -169,8 +196,13 @@ impl ToolCallMixVariant {
 
     fn tool_choice(self) -> ChatToolChoice {
         match self {
-            Self::Auto | Self::AutoSchemaContent | Self::AutoSchemaCalls => ChatToolChoice::Auto,
-            Self::Required => ChatToolChoice::Required,
+            Self::Auto
+            | Self::AutoSchemaContent
+            | Self::AutoSchemaCalls
+            | Self::AutoSchemaSingleCall
+            | Self::AutoSchemaContentThenCalls
+            | Self::AutoSchemaCommentaryCalls => ChatToolChoice::Auto,
+            Self::Required | Self::RequiredSchema => ChatToolChoice::Required,
             Self::Named => ChatToolChoice::Function {
                 name: "get_weather".to_string(),
             },
@@ -178,12 +210,16 @@ impl ToolCallMixVariant {
         }
     }
 
+    fn label_commentary(self) -> bool {
+        self == Self::AutoSchemaCommentaryCalls
+    }
+
+    fn parallel_tool_calls(self) -> bool {
+        self != Self::AutoSchemaSingleCall
+    }
+
     fn structured_outputs(self) -> Option<StructuredOutputsParams> {
-        matches!(
-            self,
-            Self::NoneSchema | Self::AutoSchemaContent | Self::AutoSchemaCalls
-        )
-        .then(|| {
+        (!matches!(self, Self::Auto | Self::Required | Self::Named)).then(|| {
             StructuredOutputsParams::json(serde_json::json!({
                 "type": "object",
                 "properties": { "answer": { "type": "string" } },
@@ -192,13 +228,15 @@ impl ToolCallMixVariant {
         })
     }
 
-    /// The expected text content and number of tool calls.
-    fn expected(self) -> (Option<&'static str>, usize) {
+    /// The expected text content, with its phase, and number of tool calls.
+    fn expected(self) -> (Option<(&'static str, Option<Phase>)>, usize) {
         match self {
-            Self::Auto => (Some("I will call the tools."), 2),
-            Self::Required | Self::AutoSchemaCalls => (None, 2),
-            Self::Named => (None, 1),
-            Self::NoneSchema | Self::AutoSchemaContent => (Some(SCHEMA_CONTENT), 0),
+            Self::Auto => (Some((CONTENT, None)), 2),
+            Self::Required | Self::AutoSchemaCalls | Self::RequiredSchema => (None, 2),
+            Self::Named | Self::AutoSchemaSingleCall => (None, 1),
+            Self::NoneSchema | Self::AutoSchemaContent => (Some((SCHEMA_CONTENT, None)), 0),
+            Self::AutoSchemaContentThenCalls => (Some((SCHEMA_CONTENT, None)), 2),
+            Self::AutoSchemaCommentaryCalls => (Some((CONTENT, Some(Phase::Commentary))), 2),
         }
     }
 }
@@ -212,7 +250,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
-            json_fmt: spaced_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -226,7 +264,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -240,7 +278,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -254,7 +292,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -268,14 +306,11 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The MiniMax M3 tool parser builds no tool grammar, so the schema
-            // excludes the calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The MiniMax M3 tool parser builds no tool grammar, so `auto` with a
+            // schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -287,7 +322,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: false },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -301,7 +336,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -315,7 +350,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: false },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -329,14 +364,11 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The GLM-4.5 tool parser builds no tool grammar, so the schema
-            // excludes the calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The GLM-4.5 tool parser builds no tool grammar, so `auto` with a
+            // schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -348,7 +380,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -362,7 +394,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -376,9 +408,12 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: true,
-            with_schema: &[ToolCallMixVariant::AutoSchemaCalls],
+            // The Gemma 4 parser builds no tool grammar, so `auto` with a
+            // schema is refused, and a final turn without tool calls does not
+            // render back to its completion (no `<|tool_response>` suffix).
+            with_schema: &[],
         }
     }
 
@@ -400,7 +435,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
-            json_fmt: spaced_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: &[ToolCallMixVariant::AutoSchemaCalls],
         }
@@ -418,9 +453,55 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Compact,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
+        }
+    }
+
+    /// Muse Spark recipient-routed segments with ATEM tool calls (generic
+    /// HF Jinja renderer + unified parser).
+    fn muse_spark() -> Self {
+        Self {
+            model_id: "amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4",
+            assistant_stop_suffix: "<|eot|>",
+            tool_call_parser: ParserSelection::Auto,
+            reasoning_parser: ParserSelection::Auto,
+            // The template's true thinking switch is the `disable_reasoning`
+            // kwarg: it drops "self" from the valid recipients and suppresses
+            // the "Reasoning strength" hint. `reasoning_effort`
+            // minimal/low/medium/high only tunes the strength hint while
+            // reasoning stays enabled.
+            thinking_behavior: ThinkingBehavior::DisableReasoning { default: true },
+            json_style: JsonStyle::Spaced,
+            sort_json_keys: false,
+            // Muse builds its own grammar, so the case runs every schema variant.
+            with_schema: &[
+                ToolCallMixVariant::NoneSchema,
+                ToolCallMixVariant::AutoSchemaContent,
+                ToolCallMixVariant::AutoSchemaCalls,
+                ToolCallMixVariant::AutoSchemaSingleCall,
+                ToolCallMixVariant::RequiredSchema,
+                ToolCallMixVariant::AutoSchemaContentThenCalls,
+                ToolCallMixVariant::AutoSchemaCommentaryCalls,
+            ],
+        }
+    }
+
+    /// Muse Glimmer shares the Muse Spark output format and unified parser,
+    /// with its own chat template.
+    fn muse_glimmer() -> Self {
+        Self {
+            model_id: "meta-models/Muse-Glimmer-30B",
+            assistant_stop_suffix: "<|eot|>",
+            tool_call_parser: ParserSelection::Explicit("muse_glimmer".to_owned()),
+            reasoning_parser: ParserSelection::Explicit("muse_glimmer".to_owned()),
+            // The template has no thinking switch; `reasoning_strength` only
+            // tunes the hint.
+            thinking_behavior: ThinkingBehavior::Always { value: true },
+            json_style: JsonStyle::Spaced,
+            sort_json_keys: false,
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -436,9 +517,28 @@ impl RoundtripCase {
                 enabled: "high",
                 disabled: "no_think",
             },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: &[ToolCallMixVariant::AutoSchemaCalls],
+        }
+    }
+
+    /// HY4's compact tool-call markers, with the suffix discovered from the
+    /// tokenizer as for HY3.
+    fn hy_v4() -> Self {
+        Self {
+            model_id: "tencent/Hy4",
+            assistant_stop_suffix: "<｜hy_end:opensource｜>",
+            tool_call_parser: ParserSelection::Auto,
+            reasoning_parser: ParserSelection::Auto,
+            thinking_behavior: ThinkingBehavior::ReasoningEffort {
+                default: true,
+                enabled: "high",
+                disabled: "no_think",
+            },
+            json_style: JsonStyle::Spaced,
+            sort_json_keys: false,
+            with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
     }
 
@@ -450,14 +550,11 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The Seed-OSS tool parser builds no tool grammar, so the schema
-            // excludes the calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The Seed-OSS tool parser builds no tool grammar, so `auto` with a
+            // schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -469,7 +566,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -483,7 +580,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -497,23 +594,31 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
     }
 
-    /// GPT-OSS Harmony token-id renderer and native Harmony output processor.
+    /// GPT-OSS Harmony token-id renderer and Harmony unified parser.
     fn gpt_oss() -> Self {
         Self {
             model_id: "openai/gpt-oss-20b",
-            assistant_stop_suffix: "",
+            // Every fixture this case runs ends with a tool call.
+            assistant_stop_suffix: "<|call|>",
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Compact,
             sort_json_keys: false,
-            with_schema: &[ToolCallMixVariant::AutoSchemaCalls],
+            // Harmony builds its own grammar, so the case also runs a single
+            // call, a forced call, and a schema-valid preamble before calls.
+            with_schema: &[
+                ToolCallMixVariant::AutoSchemaCalls,
+                ToolCallMixVariant::AutoSchemaSingleCall,
+                ToolCallMixVariant::RequiredSchema,
+                ToolCallMixVariant::AutoSchemaContentThenCalls,
+            ],
         }
     }
 
@@ -525,9 +630,44 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Compact,
             sort_json_keys: true,
+            // Inkling builds no tool grammar and frames no answer, so `auto`
+            // with a schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
+        }
+    }
+
+    /// Ergo control-token turns (native token-id renderer + unified parser).
+    fn ergo() -> Self {
+        Self {
+            model_id: "Amazon-FMR/Ergo",
+            assistant_stop_suffix: "<ctrl100>",
+            tool_call_parser: ParserSelection::Auto,
+            reasoning_parser: ParserSelection::Auto,
+            thinking_behavior: ThinkingBehavior::Toggleable { default: true },
+            json_style: JsonStyle::Compact,
+            sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
+        }
+    }
+
+    /// Mistral v11+ `[TOOL_CALLS]name[ARGS]{...}` tool calls with
+    /// `[THINK]`/`[/THINK]` reasoning (tekken v15).
+    fn mistral_large4() -> Self {
+        Self {
+            model_id: "mistralai/Mistral-Large-4-1T-A52B",
+            assistant_stop_suffix: "</s>",
+            tool_call_parser: ParserSelection::Explicit("mistral".to_owned()),
+            reasoning_parser: ParserSelection::Explicit("mistral".to_owned()),
+            // `reasoning_effort` only takes low/medium/high; the model always
+            // thinks.
+            thinking_behavior: ThinkingBehavior::Always { value: true },
+            json_style: JsonStyle::Spaced,
+            sort_json_keys: false,
+            // The v11+ Mistral tool parser builds no tool grammar, so `auto`
+            // with a schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 }
@@ -537,7 +677,6 @@ macro_rules! roundtrip_tests {
         paste::paste! {
             $(
                 #[tokio::test]
-                #[file_serial([<hf_ $case>])]
                 $(#[$case_attr])*
                 async fn [<roundtrip_ $case>]() -> Result<()> {
                     let case = RoundtripCase::$case();
@@ -553,31 +692,45 @@ macro_rules! roundtrip_tests {
 }
 
 roundtrip_tests! {
-    qwen3 => [reasoning_and_content, tool_call_mix],
-    qwen35 => [reasoning_and_content, tool_call_mix],
-    mimo_v26 => [reasoning_and_content, tool_call_mix],
-    minimax_m25 => [reasoning_and_content, tool_call_mix],
-    minimax_m3 => [reasoning_and_content, tool_call_mix],
-    deepseek_v4 => [reasoning_and_content, tool_call_mix],
-    deepseek_v41 => [reasoning_and_content, tool_call_mix],
-    deepseek_v32 => [tool_call_mix],
-    glm45 => [reasoning_and_content, tool_call_mix],
-    glm47 => [reasoning_and_content, tool_call_mix],
-    glm52 => [reasoning_and_content, tool_call_mix],
-    seed_oss => [reasoning_and_content, tool_call_mix],
-    step3p5 => [reasoning_and_content],
-    step5 => [reasoning_and_content, tool_call_mix],
-    nemotron_v3 => [reasoning_and_content],
+    qwen3 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    qwen35 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    mimo_v26 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    minimax_m25 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    minimax_m3 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    deepseek_v4 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    deepseek_v41 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    deepseek_v32 => [continue_final_message, tool_call_mix],
+    glm45 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    glm47 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    glm52 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    seed_oss => [reasoning_and_content, continue_final_message, tool_call_mix],
+    step3p5 => [reasoning_and_content, continue_final_message],
+    step5 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    nemotron_v3 => [reasoning_and_content, continue_final_message],
     gemma4 => [tool_call_mix], // Gemma4 strips reasoning in history if there's no tool call
     gemma4_hf => [tool_call_mix],
-    kimi_k25 => [tool_call_mix], // Kimi K2.5 strips reasoning in history
+    kimi_k25 => [continue_final_message, tool_call_mix], // Kimi K2.5 strips reasoning in history
     // K3 drops plain-assistant reasoning in history; tool-call turns keep it.
+    // TODO: enable `continue_final_message` once the renderer supports it.
     kimi_k3 => [tool_call_mix],
     // HY3's final plain-assistant history omits EOS; tool-call history keeps it
     // and exercises both stages of the tokenizer-derived unified parser.
     hy_v3 => [tool_call_mix],
-    gpt_oss => [tool_call_mix], // Harmony strips reasoning in history if there's no tool call
+    hy_v4 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    muse_spark => [reasoning_and_content, continue_final_message, tool_call_mix],
+    muse_glimmer => [reasoning_and_content, continue_final_message], // Glimmer drops content on tool-call turns in history
+    // Harmony strips reasoning in history if there's no tool call.
+    gpt_oss => [tool_call_mix, phased_commentary],
     inkling => [reasoning_and_content, tool_call_mix],
+    ergo => [reasoning_and_content, continue_final_message, tool_call_mix],
+    mistral_large4 => [reasoning_and_content, continue_final_message, tool_call_mix],
+}
+
+/// The registry with the model families built into `vllm-chat`.
+fn builtin_registry() -> ModelRegistry {
+    let mut registry = ModelRegistry::new();
+    registry.register(register_builtin_models);
+    registry
 }
 
 /// Run the fixed reasoning+content fixture for one model/parser case.
@@ -617,6 +770,7 @@ async fn run_roundtrip_reasoning_and_content_inner(
         }
         content.push(AssistantContentBlock::Text {
             text: expected_text.to_string(),
+            phase: None,
         });
         AssistantMessage { content }
     };
@@ -636,6 +790,133 @@ async fn run_roundtrip_reasoning_and_content_inner(
         result.closed_completion
     );
 
+    Ok(())
+}
+
+/// Run the fixed continuation fixture for one model/parser case: the final
+/// message stops midway through its text, and the completion continues it.
+///
+/// The continuation prompt must be a prefix of the whole message rendered as
+/// closed history, whose remainder must parse to the rest of the text.
+async fn run_roundtrip_continue_final_message(
+    case: &RoundtripCase,
+    backends: &vllm_chat::LoadedModelBackends,
+) -> Result<()> {
+    for thinking in case.thinking_behavior.fixtures() {
+        run_roundtrip_continue_final_message_inner(case, backends, thinking).await?;
+    }
+    Ok(())
+}
+
+async fn run_roundtrip_continue_final_message_inner(
+    case: &RoundtripCase,
+    backends: &vllm_chat::LoadedModelBackends,
+    thinking: Option<bool>,
+) -> Result<()> {
+    let text_prefix = "The answer";
+    let text_rest = " is 4.";
+    let effective_thinking = thinking.unwrap_or(case.thinking_behavior.default());
+
+    let request = |text: String, mode| {
+        let mut content = Vec::new();
+        if effective_thinking {
+            content.push(AssistantContentBlock::Reasoning {
+                text: "Need compute 2 + 2 directly.".to_string(),
+            });
+        }
+        content.push(AssistantContentBlock::Text { text, phase: None });
+        let mut request = roundtrip_request(
+            "roundtrip-continue-final-message",
+            vec![
+                ChatMessage::text(ChatRole::User, "What is 2 + 2?"),
+                ChatMessage::assistant_blocks(content),
+            ],
+            Vec::new(),
+            None,
+            thinking,
+            case.thinking_behavior,
+        );
+        request.chat_options.generation_prompt_mode = mode;
+        request
+    };
+    let continued = request(
+        text_prefix.to_string(),
+        GenerationPromptMode::ContinueFinalAssistant,
+    );
+    let closed = request(
+        format!("{text_prefix}{text_rest}"),
+        GenerationPromptMode::NoGenerationPrompt,
+    );
+
+    let renderer = backends.chat_backend.chat_renderer();
+    let prompt = renderer.render(&continued).context("failed to render continuation")?.prompt;
+    let full = renderer.render(&closed).context("failed to render closed history")?.prompt;
+    let completion = match (&prompt, &full) {
+        (Prompt::Text(prompt), Prompt::Text(full)) => {
+            full.strip_prefix(prompt.as_str()).map(|rest| Prompt::Text(rest.to_string()))
+        }
+        (Prompt::TokenIds(prompt), Prompt::TokenIds(full)) => {
+            full.strip_prefix(prompt.as_slice()).map(|rest| Prompt::TokenIds(rest.to_vec()))
+        }
+        _ => None,
+    }
+    .with_context(|| {
+        format!("continuation prompt is not a prefix of closed history\nprompt: {prompt:?}\nfull: {full:?}")
+    })?;
+
+    let rendered = RenderedTurn { prompt, completion };
+    let parsed = parse_completion(case, backends, &continued, &rendered).await?.message;
+    assert_eq!(parsed.text(), text_rest, "parsed message: {parsed:#?}");
+    assert_eq!(parsed.reasoning(), None);
+    assert_eq!(parsed.tool_calls().count(), 0);
+
+    Ok(())
+}
+
+/// Run the fixed fixture of commentary before a tool call, labeled by phase,
+/// for a format whose message headers name it.
+async fn run_roundtrip_phased_commentary(
+    case: &RoundtripCase,
+    backends: &vllm_chat::LoadedModelBackends,
+) -> Result<()> {
+    let mut request = roundtrip_request(
+        "roundtrip-phased-commentary",
+        vec![ChatMessage::text(ChatRole::User, "Check Shanghai weather.")],
+        test_tools(),
+        Some(ChatToolChoice::Auto),
+        None,
+        case.thinking_behavior,
+    );
+    request.label_commentary = true;
+    let assistant = AssistantMessage {
+        content: vec![
+            AssistantContentBlock::Text {
+                text: "I will check the weather.\nCalling the tool now.".to_string(),
+                phase: Some(Phase::Commentary),
+            },
+            AssistantContentBlock::ToolCall(AssistantToolCall {
+                id: "functions.get_weather:0".to_string(),
+                name: "get_weather".to_string(),
+                arguments: r#"{"location":"Shanghai"}"#.to_string(),
+            }),
+        ],
+    };
+    let result = run_roundtrip(case, backends, &request, assistant.clone()).await?;
+
+    // The commentary renders and parses back with its phase.
+    assert_eq!(result.parsed_message.content[0], assistant.content[0]);
+    let tool_calls = result.parsed_message.tool_calls().collect::<Vec<_>>();
+    assert_eq!(
+        tool_calls.len(),
+        1,
+        "parsed message: {:#?}",
+        result.parsed_message
+    );
+    assert_eq!(tool_calls[0].arguments, r#"{"location":"Shanghai"}"#);
+    assert_eq!(
+        result.rerendered_closed_completion,
+        result.closed_completion
+    );
     Ok(())
 }
 
@@ -672,15 +953,20 @@ async fn run_roundtrip_tool_call_mix_inner(
         case.thinking_behavior,
     );
     request.sampling_params.structured_outputs = variant.structured_outputs();
+    request.tool_context.parallel_tool_calls = variant.parallel_tool_calls();
+    request.label_commentary = variant.label_commentary();
     let expected_reasoning = "Need call the weather and add tools.";
     let (expected_text, tool_call_count) = variant.expected();
 
     let mut content = vec![AssistantContentBlock::Reasoning {
         text: expected_reasoning.to_string(),
     }];
-    content.extend(expected_text.map(|text| AssistantContentBlock::Text {
-        text: text.to_string(),
-    }));
+    content.extend(
+        expected_text.map(|(text, phase)| AssistantContentBlock::Text {
+            text: text.to_string(),
+            phase,
+        }),
+    );
     let tool_calls = [
         AssistantContentBlock::ToolCall(AssistantToolCall {
             id: "functions.get_weather:0".to_string(),
@@ -707,7 +993,7 @@ async fn run_roundtrip_tool_call_mix_inner(
     );
     assert_eq!(
         result.parsed_message.text(),
-        expected_text.unwrap_or_default()
+        expected_text.map_or("", |(text, _)| text)
     );
 
     let tool_calls = result.parsed_message.tool_calls().collect::<Vec<_>>();
@@ -765,7 +1051,12 @@ fn expected_arguments(case: &RoundtripCase, raw_json: &str) -> Result<String> {
         sort_json_value(&mut value);
     }
 
-    case.json_fmt
+    // Format with `serde_json_fmt`, independently of the parsers' `JsonStyle`.
+    let json_fmt = match case.json_style {
+        JsonStyle::Compact => compact_json_fmt(),
+        JsonStyle::Spaced => spaced_json_fmt(),
+    };
+    json_fmt
         .format_to_string(&value)
         .context("failed to format expected tool-call arguments")
 }
@@ -797,8 +1088,14 @@ async fn load_roundtrip_backends(case: &RoundtripCase) -> Result<vllm_chat::Load
         case.model_id,
         LoadModelBackendsOptions {
             renderer: RendererSelection::Auto,
+            tool_call_parser: case.tool_call_parser.clone(),
+            reasoning_parser: case.reasoning_parser.clone(),
+            // Roundtrips render and parse text only; some cases are multimodal
+            // checkpoints the Rust frontend serves only as text.
+            language_model_only: true,
             ..Default::default()
         },
+        &builtin_registry(),
     )
     .await
     .with_context(|| format!("failed to load HF model files for {}", case.model_id))
@@ -974,8 +1271,6 @@ async fn parse_completion(
             // Pin every tool schema so that builder-backed parsers build an
             // output grammar for replay. The strict level does not affect parsing.
             tool_strict_level: Some(ToolStrictLevel::Parameter),
-            tool_call_parser: &case.tool_call_parser,
-            reasoning_parser: &case.reasoning_parser,
         },
     )?;
     processor.initialize(&prompt_token_ids)?;
@@ -1015,7 +1310,9 @@ fn decoded_completion_stream(
 ) -> Result<Pin<Box<dyn Stream<Item = vllm_chat::Result<DecodedTextEvent>> + Send>>> {
     let mut events = vec![DecodedTextEvent::Start {
         prompt_token_ids: Arc::from(prompt_token_ids.clone().into_boxed_slice()),
+        prompt_cache_usage: Default::default(),
         prompt_logprobs: None,
+        prompt_token_id_logprobs: None,
     }];
 
     let chunks = match completion_body(tokenizer, completion, assistant_stop_suffix)? {
@@ -1065,7 +1362,10 @@ fn decoded_completion_stream(
                     finish_reason: FinishReason::stop_eos(),
                     kv_transfer_params: None,
                     ec_transfer_params: None,
-                    sampling_mask: None,
+                    spec_decode_metrics: None,
+                    weight_versions: None,
+                    routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 })),
             }
@@ -1078,14 +1378,19 @@ fn decoded_completion_stream(
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
-                sampling_mask: None,
+                spec_decode_metrics: None,
+                weight_versions: None,
+                routed_experts: None,
+                aux_objects: None,
                 timestamps: Default::default(),
             });
             events.push(DecodedTextEvent::TextDelta {
                 decoded: chunk.delta,
                 sampled: vllm_text::SampledDelta {
+                    timestamp: 0.0,
                     token_ids: chunk.token_ids,
                     logprobs: None,
+                    sampling_mask: None,
                 },
                 finished: finished.map(Box::new),
             });
@@ -1210,19 +1515,17 @@ fn incremental_decode_chunks(
     Ok(chunks)
 }
 
-/// Grammar replay cases of one model, replayed through the real XGrammar by
-/// `grammar_replay.py`.
+/// The model whose grammar replay cases `grammar_replay.py` replays through
+/// the real XGrammar: the first line of its grammar replay file, followed by
+/// one [`GrammarReplayCase`] per line.
 #[derive(Serialize)]
-struct GrammarReplayFile {
+struct GrammarReplayModel {
     /// Hugging Face model id whose tokenizer the replay loads.
     model_id: &'static str,
     /// Model vocabulary size, which sizes the XGrammar token mask.
     vocab_size: usize,
     /// Request stop set, passed to the matcher as `override_stop_tokens`.
-    #[serde(serialize_with = "serialize_one_line")]
     all_stop_token_ids: BTreeSet<u32>,
-    /// Distinct output grammars, in the order of the first variant building each.
-    grammars: Vec<GrammarReplayCase>,
 }
 
 /// One parser-built output grammar with the generations it must accept.
@@ -1241,19 +1544,7 @@ struct GrammarReplayGeneration {
     /// Generated completion text, without the stop token.
     completion: String,
     /// Generated token IDs presented to the matcher, ending with a stop token.
-    #[serde(serialize_with = "serialize_one_line")]
     generation_token_ids: Vec<u32>,
-}
-
-/// Serialize a token ID list on one line inside the pretty-printed file.
-fn serialize_one_line<S: Serializer>(
-    token_ids: &impl Serialize,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    let json = spaced_json_fmt().format_to_string(token_ids).map_err(S::Error::custom)?;
-    serde_json::value::RawValue::from_string(json)
-        .map_err(S::Error::custom)?
-        .serialize(serializer)
 }
 
 /// Directory of checked-in grammar replay files.
@@ -1270,7 +1561,7 @@ fn check_grammar_replay_file(
     results: Vec<(ToolCallMixVariant, RoundtripResult)>,
 ) -> Result<()> {
     let model_name = case.model_id.rsplit_once('/').map_or(case.model_id, |(_, name)| name);
-    let path = grammar_replay_dir().join(format!("{model_name}.json"));
+    let path = grammar_replay_dir().join(format!("{model_name}.jsonl"));
     let outline_path = path.with_extension("txt");
     let results = results
         .into_iter()
@@ -1319,6 +1610,18 @@ fn check_grammar_replay_file(
             CompletionBody::TokenIds(body) => (tokenizer.decode(body, false)?, body.to_vec()),
         };
         generation_token_ids.push(stop_token_id);
+        // The engine stops at the first stop token, such as Harmony's `<|call|>`
+        // after the first of several calls.
+        let (completion, generation_token_ids) = match generation_token_ids
+            .iter()
+            .position(|token_id| all_stop_token_ids.contains(token_id))
+        {
+            Some(stop) if stop + 1 < generation_token_ids.len() => (
+                tokenizer.decode(&generation_token_ids[..stop], false)?,
+                generation_token_ids[..=stop].to_vec(),
+            ),
+            _ => (completion, generation_token_ids),
+        };
         let generation = GrammarReplayGeneration {
             completion,
             generation_token_ids,
@@ -1362,15 +1665,19 @@ fn check_grammar_replay_file(
     }
     expect_test::expect_file![outline_path].assert_eq(&outline);
 
-    let file = GrammarReplayFile {
+    let model = GrammarReplayModel {
         model_id: case.model_id,
         vocab_size: backends.text_backend.model_vocab_size(),
         all_stop_token_ids,
-        grammars,
     };
-    let mut json = serde_json::to_string_pretty(&file)?;
-    json.push('\n');
-    expect_test::expect_file![path].assert_eq(&json);
+    // The model, then the distinct output grammars, in the order of the first
+    // variant building each, one JSON value per line.
+    let mut json_lines = serde_json::to_string(&model)? + "\n";
+    for case in &grammars {
+        json_lines += &serde_json::to_string(case)?;
+        json_lines.push('\n');
+    }
+    expect_test::expect_file![path].assert_eq(&json_lines);
 
     Ok(())
 }

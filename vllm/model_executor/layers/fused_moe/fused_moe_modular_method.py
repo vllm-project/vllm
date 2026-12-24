@@ -16,6 +16,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
 from vllm.model_executor.layers.fused_moe.modular_kernel import (
     FusedMoEKernel,
 )
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import triton_weight
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
 )
@@ -78,6 +79,31 @@ class FusedMoEModularMethod(FusedMoEMethodBase, CustomOp):
     ) -> FusedMoEQuantConfig | None:
         return self.moe_quant_config
 
+    def process_weights_after_loading(self, layer: "RoutedExperts") -> None:
+        # FusedMoEWithLoRA exposes this method as its ``quant_method``, so
+        # post-load passes reach it through the wrapper too. The wrapped
+        # RoutedExperts is visited on its own; process the weights only there.
+        if getattr(layer, "routed_experts", None) is not None:
+            return
+
+        old_kernel = self.old_quant_method.moe_kernel
+        self.old_quant_method.process_weights_after_loading(layer)
+        new_kernel = self.old_quant_method.moe_kernel
+        if new_kernel is old_kernel:
+            return
+        assert self.moe_kernel is not None and new_kernel is not None
+        for old, new in (
+            (self.moe_kernel.fused_experts, new_kernel.fused_experts),
+            (self.moe_kernel.prepare_finalize, new_kernel.prepare_finalize),
+        ):
+            context = getattr(old, "_lora_context", None)
+            if context is not None:
+                assert hasattr(new, "set_lora_context")
+                new.set_lora_context(context)
+        self.moe_kernel.impl = new_kernel.impl
+        self.old_quant_method.moe_kernel = self.moe_kernel
+        self.moe_quant_config = self.old_quant_method.moe_quant_config
+
     def apply(
         self,
         layer: "RoutedExperts",
@@ -90,8 +116,8 @@ class FusedMoEModularMethod(FusedMoEMethodBase, CustomOp):
         assert self.moe_kernel is not None
         return self.moe_kernel.apply(
             hidden_states=x,
-            w1=layer.w13_weight,
-            w2=layer.w2_weight,
+            w1=triton_weight(layer, "w13_weight"),
+            w2=triton_weight(layer, "w2_weight"),
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             activation=layer.activation,

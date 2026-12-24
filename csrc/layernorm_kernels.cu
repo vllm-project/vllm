@@ -74,7 +74,8 @@ __global__ void rms_norm_kernel(
   }
   __syncthreads();
 
-  scalar_t* out_row = out + blockIdx.x * hidden_size;
+  const int64_t token_idx = blockIdx.x;
+  scalar_t* out_row = out + token_idx * hidden_size;
   auto* v_in = reinterpret_cast<const vec_n_t<scalar_t, VEC_SIZE>*>(input_row);
   auto* v_w = reinterpret_cast<const vec_n_t<scalar_t, VEC_SIZE>*>(weight_row);
   auto* v_out = reinterpret_cast<vec_n_t<scalar_t, VEC_SIZE>*>(out_row);
@@ -320,12 +321,18 @@ void fused_add_rms_norm(torch::stable::Tensor& input,     // [..., hidden_size]
                         std::optional<torch::stable::Tensor> weight,
                         double epsilon) {
   STD_TORCH_CHECK(input.scalar_type() == residual.scalar_type());
+  STD_TORCH_CHECK(input.sizes().equals(residual.sizes()),
+                  "input and residual must have the same shape, got ",
+                  dims_str(input.sizes()), " and ", dims_str(residual.sizes()));
   STD_TORCH_CHECK(residual.stride(-1) == 1);
+  int hidden_size = input.size(-1);
   if (weight.has_value()) {
     STD_TORCH_CHECK(weight->scalar_type() == input.scalar_type());
     STD_TORCH_CHECK(weight->is_contiguous());
+    STD_TORCH_CHECK(weight->sizes().equals({hidden_size}),
+                    "weight must have shape [", hidden_size, "], got ",
+                    dims_str(weight->sizes()));
   }
-  int hidden_size = input.size(-1);
   int64_t input_stride = input.stride(-2);
   int64_t residual_stride = residual.stride(-2);
   int num_tokens = input.numel() / hidden_size;

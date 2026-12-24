@@ -8,20 +8,30 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.v1.attention.utils import (
+    BatchSpec,
+    create_common_attn_metadata,
+    create_vllm_config,
+)
+from vllm.config import set_current_vllm_config
 from vllm.model_executor.kernels.linear.zentorch_utils import has_zentorch_op
+from vllm.model_executor.layers.attention import Attention
 from vllm.platforms import CpuArchEnum, current_platform
+from vllm.platforms.cpu import CpuPlatform
 from vllm.utils.torch_utils import set_default_torch_num_threads, set_random_seed
 from vllm.v1.attention.backend import AttentionType
-from vllm.v1.attention.backends.cpu_attn import _get_attn_isa
+from vllm.v1.attention.backends.cpu_attn import _get_attn_isa, _split_kv_cache
 from vllm.v1.attention.backends.zentorch_sdpa import (
     should_use_zentorch_sdpa,
     zentorch_sdpa_attn,
 )
+from vllm.v1.attention.selector import AttentionSelectorConfig
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 if not current_platform.is_cpu():
     pytest.skip("skipping CPU-only tests", allow_module_level=True)
 
-from vllm._custom_ops import (
+from vllm._cpu_ops import (
     cpu_attention_with_kv_cache,
     cpu_attn_get_scheduler_metadata,
     cpu_attn_reshape_and_cache,
@@ -160,7 +170,7 @@ def ref_paged_attn(
 
         k = key_cache[block_indices].view(-1, num_kv_heads, head_size)
         k = k[:kv_len].float()
-        v = value_cache[block_indices].view(-1, num_kv_heads, head_size)
+        v = value_cache[block_indices].view(-1, num_kv_heads, value_cache.shape[-1])
         v = v[:kv_len].float()
 
         if q.shape[1] != k.shape[1]:
@@ -460,8 +470,10 @@ def varlen_with_paged_kv(
     v_scale: float = 1.0,
     dynamic_causal: list[bool] | None = None,
     s_aux_dtype: torch.dtype = torch.bfloat16,
+    head_size_v: int | None = None,
 ) -> None:
     set_random_seed(0)
+    head_size_v = head_size_v or head_size
     num_seqs = len(seq_lens)
     query_lens = [x[0] for x in seq_lens]
     kv_lens = [x[1] for x in seq_lens]
@@ -498,32 +510,34 @@ def varlen_with_paged_kv(
     )
 
     key_value = tensor_cache(
-        elem_num=2 * num_blocks * num_kv_heads * block_size * head_size,
+        elem_num=num_blocks * num_kv_heads * block_size * (head_size + head_size_v),
         dtype=dtype,
     )
     key_value = key_value.view(
-        2,
         num_blocks,
         block_size,
         num_kv_heads,
-        head_size,
+        head_size + head_size_v,
     )
     if is_fp8:
         # Clamp KV to [-1, 1] so FP8 quantization error (<=12.5% for E4M3,
         # <=25% for E5M2) stays within the test tolerances regardless of
         # which tensor_cache values happen to be in use.
         key_value = key_value.clamp(-1, 1)
-    key_cache, value_cache = key_value.unbind(0)
+    key_cache, value_cache = key_value.split([head_size, head_size_v], dim=-1)
 
     # KV cache for CPU attention
     cache_dtype = torch.uint8 if is_fp8 else dtype
-    packed_key_value_cache = torch.empty(
-        num_blocks, num_kv_heads, block_size, head_size * 2, dtype=cache_dtype
+    packed_key_cache, packed_value_cache = _split_kv_cache(
+        torch.empty(
+            num_blocks,
+            num_kv_heads,
+            block_size,
+            head_size + head_size_v,
+            dtype=cache_dtype,
+        ),
+        head_size,
     )
-    packed_key_value_cache = packed_key_value_cache.view(
-        (num_blocks, num_kv_heads, block_size * 2, -1)
-    )
-    packed_key_cache, packed_value_cache = packed_key_value_cache.chunk(2, dim=2)
 
     cu_query_lens = torch.tensor([0] + query_lens, dtype=torch.int32).cumsum(
         dim=0, dtype=torch.int32
@@ -543,7 +557,7 @@ def varlen_with_paged_kv(
     )
     cpu_attn_reshape_and_cache(
         key=key_cache.view(-1, num_kv_heads, head_size),
-        value=value_cache.view(-1, num_kv_heads, head_size),
+        value=value_cache.view(-1, num_kv_heads, head_size_v),
         key_cache=packed_key_cache,
         value_cache=packed_value_cache,
         slot_mapping=slot_mapping,
@@ -565,9 +579,10 @@ def varlen_with_paged_kv(
         enable_kv_split=False,
         dynamic_causal=dynamic_causal_tensor,
         kv_cache_dtype=kv_cache_dtype,
+        head_dim_v=head_size_v,
     )
 
-    out_without_split = torch.empty_like(query)
+    out_without_split = query.new_empty(token_num, num_query_heads, head_size_v)
     if s_aux is not None and s_aux.dtype != torch.bfloat16:
         s_aux = s_aux.to(torch.float32)
     cpu_attention_with_kv_cache(
@@ -603,9 +618,10 @@ def varlen_with_paged_kv(
         enable_kv_split=True,
         dynamic_causal=dynamic_causal_tensor,
         kv_cache_dtype=kv_cache_dtype,
+        head_dim_v=head_size_v,
     )
 
-    out_with_split = torch.empty_like(query)
+    out_with_split = torch.empty_like(out_without_split)
     cpu_attention_with_kv_cache(
         query=query,
         key_cache=packed_key_cache,
@@ -628,13 +644,19 @@ def varlen_with_paged_kv(
     if is_fp8:
         # Build a float KV cache via the non-FP8 path and run float attention
         # to use as the reference.
-        ref_key_cache = torch.empty(
-            num_blocks, num_kv_heads, block_size, head_size, dtype=dtype
+        ref_key_cache, ref_value_cache = _split_kv_cache(
+            torch.empty(
+                num_blocks,
+                num_kv_heads,
+                block_size,
+                head_size + head_size_v,
+                dtype=dtype,
+            ),
+            head_size,
         )
-        ref_value_cache = torch.empty_like(ref_key_cache)
         cpu_attn_reshape_and_cache(
             key=key_cache.view(-1, num_kv_heads, head_size),
-            value=value_cache.view(-1, num_kv_heads, head_size),
+            value=value_cache.view(-1, num_kv_heads, head_size_v),
             key_cache=ref_key_cache,
             value_cache=ref_value_cache,
             slot_mapping=slot_mapping,
@@ -654,8 +676,9 @@ def varlen_with_paged_kv(
             enable_kv_split=True,
             dynamic_causal=dynamic_causal_tensor,
             kv_cache_dtype="auto",
+            head_dim_v=head_size_v,
         )
-        ref_output = torch.empty_like(query)
+        ref_output = torch.empty_like(out_without_split)
         cpu_attention_with_kv_cache(
             query=query,
             key_cache=ref_key_cache,
@@ -801,6 +824,72 @@ def test_varlen_encoder_attention_amx(
         block_size=block_size,
         isa=isa,
     )
+
+
+@pytest.mark.parametrize("sliding_window", SLIDING_WINDOWS)
+@torch.inference_mode()
+def test_encoder_only_attention_ignores_default_causal(
+    sliding_window: int | None,
+) -> None:
+    """ENCODER_ONLY layers attend bidirectionally even though the encoder-only
+    runner leaves CommonAttentionMetadata.causal at its default (True)."""
+    set_random_seed(0)
+    seq_lens = [1, 37, 300]
+    num_heads, num_kv_heads, head_size = 4, 2, 128
+    block_size = 128
+    dtype = torch.float32
+    device = torch.device("cpu")
+    layer_name = "model.layers.0.self_attn.attn"
+    vllm_config = create_vllm_config(dtype=dtype, block_size=block_size)
+
+    with set_current_vllm_config(vllm_config):
+        layer = Attention(
+            num_heads,
+            head_size,
+            head_size**-0.5,
+            num_kv_heads=num_kv_heads,
+            per_layer_sliding_window=sliding_window,
+            attn_type=AttentionType.ENCODER_ONLY,
+            prefix=layer_name,
+        )
+        spec = AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            dtype=dtype,
+        )
+        builder = layer.get_attn_backend().get_builder_cls()(
+            spec, [layer_name], vllm_config, device
+        )
+        common_attn_metadata = create_common_attn_metadata(
+            BatchSpec(seq_lens=seq_lens, query_lens=seq_lens),
+            block_size,
+            device,
+            arange_block_indices=True,
+        )
+        common_attn_metadata.positions = torch.cat(
+            [torch.arange(seq_len) for seq_len in seq_lens]
+        )
+        attn_metadata = builder.build(0, common_attn_metadata)
+
+        num_tokens = sum(seq_lens)
+        query = torch.randn(num_tokens, num_heads, head_size, dtype=dtype)
+        key = torch.randn(num_tokens, num_kv_heads, head_size, dtype=dtype)
+        value = torch.randn(num_tokens, num_kv_heads, head_size, dtype=dtype)
+        output = torch.empty_like(query)
+        layer.impl.forward(
+            layer, query, key, value, torch.empty(0), attn_metadata, output
+        )
+
+    ref_output = ref_varlen_encoder_attn(
+        query=query,
+        key=key,
+        value=value,
+        seq_lens=seq_lens,
+        scale=head_size**-0.5,
+        sliding_window=sliding_window,
+    )
+    torch.testing.assert_close(output, ref_output, atol=1e-4, rtol=1e-4)
 
 
 @torch.inference_mode()
@@ -1410,6 +1499,13 @@ def test_varlen_with_paged_kv_dynamic_causal(
     ("seq_lens", "num_heads", "head_size", "num_blocks"),
     [
         pytest.param(
+            [(1, 4096)] * 6,
+            (32, 4),
+            128,
+            128,
+            id="decode_final_partition_remainder",
+        ),
+        pytest.param(
             [(5, 513), (1, 193), (4, 4097)],
             (32, 4),
             128,
@@ -1468,6 +1564,44 @@ def _amx_fp8_available() -> bool:
     """Return True iff the runtime reports AMX_FP8 capability."""
     return torch.cpu._is_amx_tile_supported() and torch.ops._C.cpu_attn_has_isa(
         "amx_fp8"
+    )
+
+
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8_e4m3"])
+@pytest.mark.parametrize("seq_lens", SEQ_LENS)
+@pytest.mark.parametrize("sliding_window", [None, 128])
+@pytest.mark.parametrize("isa", ["vec", "vec16", "amx", "amx_fp8"])
+@pytest.mark.skipif(
+    current_platform.get_cpu_architecture() != CpuArchEnum.X86,
+    reason="head_size != head_size_v is only compiled for x86",
+)
+def test_varlen_with_paged_kv_head_size_v(
+    seq_lens: list[tuple[int, int]],
+    sliding_window: int | None,
+    isa: str,
+    kv_cache_dtype: str,
+) -> None:
+    """V head size differs from Q/K's (MiMo-V2: 192 / 128, GQA 16, sinks)."""
+    if isa == "amx" and not torch.cpu._is_amx_tile_supported():
+        pytest.skip("no AMX support.")
+    if isa == "amx_fp8" and (kv_cache_dtype == "auto" or not _amx_fp8_available()):
+        pytest.skip("no AMX_FP8 support (requires Diamond Rapids).")
+    if isa == "vec16" and kv_cache_dtype != "auto":
+        pytest.skip("VEC16 has no FP8 KV cache.")
+    varlen_with_paged_kv(
+        seq_lens=seq_lens,
+        num_heads=(32, 2),
+        head_size=192,
+        head_size_v=128,
+        sliding_window=sliding_window,
+        dtype=torch.bfloat16,
+        block_size=64 if isa == "amx_fp8" else 32 if isa != "vec16" else 16,
+        soft_cap=None,
+        num_blocks=NUM_BLOCKS[0],
+        use_alibi=False,
+        use_sink=True,
+        isa=isa,
+        kv_cache_dtype=kv_cache_dtype,
     )
 
 
@@ -1589,3 +1723,38 @@ def test_amx_fp8_qk_covers_full_64_token_group() -> None:
     )
 
     torch.testing.assert_close(output, torch.ones_like(output), atol=0.05, rtol=0)
+
+
+def _select_attn_backend(kv_cache_dtype: str, use_mla: bool = False) -> str:
+    config = AttentionSelectorConfig(
+        head_size=576 if use_mla else 64,
+        dtype=torch.bfloat16,
+        kv_cache_dtype=kv_cache_dtype,
+        block_size=128,
+        use_mla=use_mla,
+    )
+    return CpuPlatform.get_attn_backend_cls(None, config)
+
+
+@pytest.mark.parametrize("fp8_isa", [True, False])
+@pytest.mark.parametrize(
+    "kv_cache_dtype",
+    ["auto", "bfloat16", "fp8", "turboquant_k8v4", "nvfp4"],
+)
+def test_cpu_attn_kv_cache_dtype_validation(
+    monkeypatch: pytest.MonkeyPatch, kv_cache_dtype: str, fp8_isa: bool
+) -> None:
+    monkeypatch.setattr("torch.cpu._is_amx_tile_supported", lambda: False)
+    monkeypatch.setattr("torch.cpu._is_avx512_supported", lambda: fp8_isa)
+
+    if kv_cache_dtype in ("auto", "bfloat16") or (kv_cache_dtype == "fp8" and fp8_isa):
+        assert _select_attn_backend(kv_cache_dtype).endswith("CPUAttentionBackend")
+    else:
+        with pytest.raises(ValueError, match=kv_cache_dtype):
+            _select_attn_backend(kv_cache_dtype)
+
+
+def test_cpu_mla_rejects_quantized_kv_cache() -> None:
+    assert "MLA" in _select_attn_backend("auto", use_mla=True)
+    with pytest.raises(ValueError, match="fp8"):
+        _select_attn_backend("fp8", use_mla=True)
