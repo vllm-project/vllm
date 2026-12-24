@@ -2030,7 +2030,10 @@ class SpeculativeConfig:
         """
         for src, config_name, dst in _DRAFT_VLLM_CONFIG_OVERRIDES:
             if (value := getattr(self, src)) is not None:
-                sub_config = replace(getattr(vllm_config, config_name), **{dst: value})
+                updates: dict[str, Any] = {dst: value}
+                if src == "attention_backend":
+                    updates["backend_per_kind"] = {}
+                sub_config = replace(getattr(vllm_config, config_name), **updates)
                 vllm_config = replace(vllm_config, **{config_name: sub_config})
         return self.apply_draft_eplb_overrides(vllm_config)
 

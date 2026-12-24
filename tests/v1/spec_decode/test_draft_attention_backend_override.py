@@ -15,6 +15,8 @@ import torch
 
 from vllm.config import CacheConfig, LoadConfig, SpeculativeConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dflash.utils import load_dflash_model
+from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 
 
@@ -22,6 +24,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 class _AttentionConfig:
     backend: str | None = None
     use_non_causal: bool = False
+    backend_per_kind: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -43,6 +46,9 @@ class _SpeculativeConfig:
     resolved_draft_num_redundant_experts: int | None = None
     draft_model_config: object = None
     draft_load_config: object = None
+    draft_parallel_config: SimpleNamespace = field(
+        default_factory=lambda: SimpleNamespace(tensor_parallel_size=1)
+    )
 
     apply_draft_overrides = SpeculativeConfig.apply_draft_overrides
     apply_draft_eplb_overrides = SpeculativeConfig.apply_draft_eplb_overrides
@@ -51,11 +57,16 @@ class _SpeculativeConfig:
 @dataclass(slots=True)
 class _EPLBConfig:
     initial_placement: str | None = None
+    num_redundant_experts: int = 0
 
 
 @dataclass(slots=True)
 class _ParallelConfig:
     eplb_config: _EPLBConfig = field(default_factory=_EPLBConfig)
+    enable_eplb: bool = False
+    pipeline_parallel_size: int = 1
+    tensor_parallel_size: int = 1
+    enable_elastic_ep: bool = False
 
 
 @dataclass(slots=True)
@@ -65,6 +76,7 @@ class _VllmConfig:
     cache_config: _CacheConfig
     speculative_config: _SpeculativeConfig
     load_config: LoadConfig = field(default_factory=LoadConfig)
+    quant_config: object = None
     parallel_config: _ParallelConfig = field(default_factory=_ParallelConfig)
     model_config: SimpleNamespace = field(
         default_factory=lambda: SimpleNamespace(dtype=torch.bfloat16)
@@ -144,3 +156,117 @@ def test_draft_attn_builders_get_overrides_and_keep_resolved_cache_state():
     assert used.cache_config.kv_cache_layout == "HND"
     assert cfg.attention_config.backend == "FLASHINFER"
     assert cfg.cache_config.cache_dtype == "nvfp4"
+
+
+def test_draft_attention_backend_clears_inherited_backend_per_kind():
+    """An explicit draft attention_backend must not be shadowed by the target's
+    backend_per_kind map (which takes precedence in attention selection)."""
+    per_kind = {"full_attention": "B12X", "sliding_window": "B12X"}
+    cfg = _VllmConfig(
+        attention_config=_AttentionConfig(
+            backend="FLASHINFER", backend_per_kind=dict(per_kind)
+        ),
+        kernel_config=_KernelConfig(),
+        cache_config=_CacheConfig(),
+        speculative_config=_SpeculativeConfig(attention_backend="FLASH_ATTN"),
+    )
+    used = _capture_draft_config(cfg)
+    assert used.attention_config.backend == "FLASH_ATTN"
+    assert used.attention_config.backend_per_kind == {}
+    assert cfg.attention_config.backend_per_kind == per_kind
+
+
+def test_unset_preserves_inherited_backend_per_kind():
+    per_kind = {"full_attention": "B12X", "sliding_window": "FLASH_ATTN"}
+    cfg = _VllmConfig(
+        attention_config=_AttentionConfig(
+            backend=None, backend_per_kind=dict(per_kind)
+        ),
+        kernel_config=_KernelConfig(),
+        cache_config=_CacheConfig(),
+        speculative_config=_SpeculativeConfig(attention_backend=None),
+    )
+    used = _capture_draft_config(cfg)
+    assert used.attention_config.backend_per_kind == per_kind
+
+
+def test_dflash_loader_and_attn_builders_clear_backend_per_kind():
+    per_kind = {"full_attention": "B12X", "sliding_window": "B12X"}
+    draft_mc = SimpleNamespace(
+        dtype=torch.bfloat16,
+        hf_config=SimpleNamespace(is_causal=False, num_hidden_layers=2),
+    )
+    cfg = _VllmConfig(
+        attention_config=_AttentionConfig(
+            backend=None, backend_per_kind=dict(per_kind)
+        ),
+        kernel_config=_KernelConfig(),
+        cache_config=_CacheConfig(),
+        speculative_config=_SpeculativeConfig(
+            attention_backend="FLASH_ATTN",
+            draft_model_config=draft_mc,
+        ),
+    )
+
+    speculator = object.__new__(DFlashSpeculator)
+    speculator.vllm_config = cfg
+    speculator.speculative_config = cfg.speculative_config
+    speculator.requires_non_causal = True
+    speculator.dtype = torch.bfloat16
+
+    builder_cfg = speculator.attn_vllm_config
+    assert builder_cfg.attention_config.backend == "FLASH_ATTN"
+    assert builder_cfg.attention_config.backend_per_kind == {}
+
+    def _fake_get_model(*, vllm_config, model_config):
+        raise _Captured(vllm_config)
+
+    with (
+        patch("vllm.v1.worker.gpu.spec_decode.dflash.utils.get_model", _fake_get_model),
+        pytest.raises(_Captured) as exc,
+    ):
+        load_dflash_model(object(), cfg)
+
+    loader_cfg = exc.value.vllm_config
+    assert loader_cfg.attention_config.backend == "FLASH_ATTN"
+    assert loader_cfg.attention_config.backend_per_kind == {}
+    assert cfg.attention_config.backend_per_kind == per_kind
+
+
+def test_dspark_loader_clears_inherited_backend_per_kind():
+    per_kind = {"full_attention": "B12X", "sliding_window": "B12X"}
+    draft_mc = SimpleNamespace(
+        dtype=torch.bfloat16,
+        hf_config=SimpleNamespace(
+            is_causal=False, num_hidden_layers=2, model_type="muse_spark"
+        ),
+    )
+    cfg = _VllmConfig(
+        attention_config=_AttentionConfig(
+            backend=None, backend_per_kind=dict(per_kind)
+        ),
+        kernel_config=_KernelConfig(),
+        cache_config=_CacheConfig(),
+        speculative_config=_SpeculativeConfig(
+            attention_backend="FLASH_ATTN",
+            draft_model_config=draft_mc,
+        ),
+    )
+
+    def _fake_get_model(*, vllm_config, model_config):
+        raise _Captured(vllm_config)
+
+    with (
+        patch("vllm.model_executor.model_loader.get_model", _fake_get_model),
+        patch(
+            "vllm.model_executor.models.utils.get_draft_quant_config",
+            return_value=None,
+        ),
+        pytest.raises(_Captured) as exc,
+    ):
+        load_dspark_model(object(), cfg)
+
+    loader_cfg = exc.value.vllm_config
+    assert loader_cfg.attention_config.backend == "FLASH_ATTN"
+    assert loader_cfg.attention_config.backend_per_kind == {}
+    assert cfg.attention_config.backend_per_kind == per_kind

@@ -409,6 +409,8 @@ class DraftModelSpeculator(BaseSpeculator):
             if (value := getattr(self.speculative_config, src)) is not None:
                 sub_config = copy.copy(getattr(config, config_name))
                 setattr(sub_config, dst, value)
+                if src == "attention_backend":
+                    sub_config.backend_per_kind = {}
                 setattr(config, config_name, sub_config)
         return config
 
