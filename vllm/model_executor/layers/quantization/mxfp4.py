@@ -1040,6 +1040,7 @@ class PackedMxfp4MoEMethod(Mxfp4MoEMethod):
         return self.mxfp4_backend in (
             *FLASHINFER_MOE_EP_MXFP4_BACKENDS,
             Mxfp4MoeBackend.MARLIN,
+            Mxfp4MoeBackend.HUMMING,
         )
 
     def create_weights(self, layer: RoutedExperts, *args, **kwargs):
