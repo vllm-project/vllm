@@ -86,6 +86,37 @@ class DFlashSpeculator(DraftModelSpeculator):
         if self.context_kv_only:
             self.use_draft_logits = False
 
+        self._ctx_skip_window: int = 0
+        self._ctx_skip_block_size: int = int(vllm_config.cache_config.block_size)
+        self._ctx_skip_retention_interval: int | None = None
+        if (
+            not self._has_target_pcp
+            and self.dcp_size == 1
+            and type(self).prepare_context_anchor
+            is DFlashSpeculator.prepare_context_anchor
+        ):
+            draft_hf = self.draft_model_config.hf_config
+            sw = getattr(draft_hf, "sliding_window", None)
+            layer_types = getattr(draft_hf, "layer_types", None)
+            all_swa = (
+                sw is not None
+                and int(sw) > 0
+                and (
+                    layer_types is None
+                    or all(lt == "sliding_attention" for lt in layer_types)
+                )
+            )
+            if all_swa:
+                self._ctx_skip_window = int(sw)
+                cache_cfg = vllm_config.cache_config
+                if not cache_cfg.enable_prefix_caching:
+                    self._ctx_skip_retention_interval = 0
+                else:
+                    ri = getattr(cache_cfg, "prefix_cache_retention_interval", None)
+                    self._ctx_skip_retention_interval = (
+                        int(ri) if ri is not None else None
+                    )
+
         self.hidden_states = torch.zeros(
             self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=device
         )
@@ -239,6 +270,105 @@ class DFlashSpeculator(DraftModelSpeculator):
         if attn_metadata is not None and self.supports_decode_metadata_update:
             self._update_draft_decode_metadata(attn_metadata, num_reqs)
 
+    def _needed_eager_ctx_slices(
+        self,
+        input_batch: InputBatch,
+        eager_start: int,
+        eager_end: int,
+    ) -> list[tuple[int, int]] | None:
+        if (
+            self._ctx_skip_window <= 0
+            or eager_end <= eager_start
+            or not input_batch.has_prefill
+            or self._ctx_skip_retention_interval is None
+        ):
+            return None
+        return _compute_needed_ctx_slices(
+            query_start_loc=input_batch.query_start_loc_np,
+            num_computed_tokens=input_batch.num_computed_tokens_np,
+            prefill_len=input_batch.prefill_len_np,
+            is_prefilling=input_batch.is_prefilling_np,
+            num_reqs=input_batch.num_reqs,
+            eager_start=eager_start,
+            eager_end=eager_end,
+            window=self._ctx_skip_window + self._ctx_skip_block_size,
+            retention_interval=self._ctx_skip_retention_interval,
+        )
+
+    def _run_eager_context_slices(
+        self,
+        slices: list[tuple[int, int]],
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        dummy_run: bool = False,
+    ) -> None:
+        if not slices:
+            return
+        if len(slices) == 1:
+            s, e = slices[0]
+            if aux_hidden_states:
+                hs = self.model.combine_hidden_states(
+                    _concat_columns([h[s:e] for h in aux_hidden_states]).to(self.dtype)
+                )
+            else:
+                hs = last_hidden_states[s:e]
+            self.hidden_states[s:e].copy_(hs)
+            self._precompute_context_kv(s, e, dummy_run)
+            return
+        idx = torch.cat(
+            [
+                torch.arange(s, e, device=self.device, dtype=torch.int64)
+                for s, e in slices
+            ],
+            dim=0,
+        )
+        if aux_hidden_states:
+            hs_in = torch.cat(
+                [h.index_select(0, idx) for h in aux_hidden_states], dim=-1
+            ).to(self.dtype)
+            hs = self.model.combine_hidden_states(hs_in)
+        else:
+            hs = last_hidden_states.index_select(0, idx)
+        pos = self.context_positions.index_select(0, idx)
+        if dummy_run:
+            slots = None
+        elif self._layer_group_idx is not None:
+            slots = [
+                self._context_slot_mappings[gidx].index_select(0, idx)
+                for gidx in self._layer_group_idx
+            ]
+        else:
+            slots = self._context_slot_mappings[0].index_select(0, idx)
+        self.model.precompute_and_store_context_kv(hs, pos, slots)
+
+    def _store_and_precompute_eager_context(
+        self,
+        input_batch: InputBatch,
+        num_target_tokens: int,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        dummy_run: bool,
+        anchor_args: tuple[int, torch.Tensor, torch.Tensor] | None = None,
+    ) -> None:
+        eager_slices = (
+            None
+            if dummy_run
+            else self._needed_eager_ctx_slices(input_batch, 0, num_target_tokens)
+        )
+        if eager_slices is not None:
+            self._run_eager_context_slices(
+                eager_slices, last_hidden_states, aux_hidden_states, dummy_run
+            )
+            if anchor_args is not None:
+                self.prepare_context_anchor(*anchor_args)
+            return
+        self._store_hidden_states(
+            num_target_tokens, last_hidden_states, aux_hidden_states
+        )
+        if anchor_args is not None:
+            self.prepare_context_anchor(*anchor_args)
+        self._precompute_context_kv(0, num_target_tokens, dummy_run)
+
     def _prepare_graph_replay(
         self,
         input_batch: InputBatch,
@@ -253,6 +383,23 @@ class DFlashSpeculator(DraftModelSpeculator):
         num_reqs = input_batch.num_reqs
         num_target_tokens = input_batch.num_tokens
         num_context = self._num_graph_context_tokens(num_graph_reqs)
+        eager_slices = (
+            None
+            if (dummy_run or num_target_tokens <= num_context)
+            else self._needed_eager_ctx_slices(
+                input_batch, num_context, num_target_tokens
+            )
+        )
+        if eager_slices is not None:
+            self._store_hidden_states(
+                num_context, last_hidden_states, aux_hidden_states, num_context
+            )
+            if self._num_rejected is not None:
+                self._num_rejected[:num_reqs].copy_(num_rejected[:num_reqs])
+            self._run_eager_context_slices(
+                eager_slices, last_hidden_states, aux_hidden_states, dummy_run=False
+            )
+            return
         self._store_hidden_states(
             num_target_tokens, last_hidden_states, aux_hidden_states, num_context
         )
@@ -355,6 +502,12 @@ class DFlashSpeculator(DraftModelSpeculator):
         ]
         assert self.draft_kv_cache_group_ids, "No draft attention groups found."
         self.draft_kv_cache_group_id = self.draft_kv_cache_group_ids[0]
+        self._ctx_skip_block_size = max(
+            self._ctx_skip_block_size,
+            max(
+                self.block_tables.block_sizes[g] for g in self.draft_kv_cache_group_ids
+            ),
+        )
 
         # Per-group context slot buffers for the precompute (one row per group).
         self._context_slot_mappings = make_slot_mappings(
@@ -671,10 +824,13 @@ class DFlashSpeculator(DraftModelSpeculator):
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
-            self._store_hidden_states(
-                num_target_tokens, last_hidden_states, aux_hidden_states
+            self._store_and_precompute_eager_context(
+                input_batch,
+                num_target_tokens,
+                last_hidden_states,
+                aux_hidden_states,
+                dummy_run,
             )
-            self._precompute_context_kv(0, num_target_tokens, dummy_run)
             return self.draft_tokens[:num_reqs]
 
         batch_sync, num_batch_tokens = (
@@ -714,13 +870,14 @@ class DFlashSpeculator(DraftModelSpeculator):
                 dummy_run,
             )
         else:
-            self._store_hidden_states(
-                num_target_tokens, last_hidden_states, aux_hidden_states
+            self._store_and_precompute_eager_context(
+                input_batch,
+                num_target_tokens,
+                last_hidden_states,
+                aux_hidden_states,
+                dummy_run,
+                anchor_args=(num_reqs, input_batch.query_start_loc, num_rejected),
             )
-            self.prepare_context_anchor(
-                num_reqs, input_batch.query_start_loc, num_rejected
-            )
-            self._precompute_context_kv(0, num_target_tokens, dummy_run)
 
         is_full_cudagraph = batch_desc.cg_mode == CUDAGraphMode.FULL
         # During FULL cudagraph with a model that supports decode metadata updates,
@@ -760,6 +917,84 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
 
         return self.draft_tokens[:num_reqs]
+
+
+def _compute_needed_ctx_slices(
+    query_start_loc: Any,
+    num_computed_tokens: Any,
+    prefill_len: Any,
+    is_prefilling: Any,
+    num_reqs: int,
+    eager_start: int,
+    eager_end: int,
+    window: int,
+    retention_interval: int,
+) -> list[tuple[int, int]] | None:
+    """Return contiguous `[s, e)` slices inside `[eager_start, eager_end)` that
+    need DFlash context KV projection, or `None` when all rows are required.
+
+    Keeps all decode tokens, each prefill request's final `window` tokens
+    (`sliding_window + block_size`), and (when `retention_interval > 0`) each
+    segment tail retained by `SlidingWindowManager.reachable_block_mask`.
+    """
+    if retention_interval > 0 and window >= retention_interval:
+        return None
+
+    kept: list[tuple[int, int]] = []
+    skipped_any = False
+
+    def _add(s: int, e: int) -> None:
+        if e <= s:
+            return
+        if kept and kept[-1][1] == s:
+            kept[-1] = (kept[-1][0], e)
+        else:
+            kept.append((s, e))
+
+    for r in range(num_reqs):
+        q0 = int(query_start_loc[r])
+        q1 = int(query_start_loc[r + 1])
+        s0 = max(q0, eager_start)
+        s1 = min(q1, eager_end)
+        if s1 <= s0:
+            continue
+        if not is_prefilling[r]:
+            _add(s0, s1)
+            continue
+        p_len = int(prefill_len[r])
+        pos_base = int(num_computed_tokens[r])
+        p0 = pos_base + (s0 - q0)
+        p1 = pos_base + (s1 - q0)
+        tail_start = p_len - window
+        if p0 >= tail_start:
+            _add(s0, s1)
+            continue
+        req_kept_start = len(kept)
+        if retention_interval > 0:
+            pre_tail_end = min(p1, tail_start)
+            k0 = p0 // retention_interval
+            k1 = (
+                (pre_tail_end - 1) // retention_interval
+                if pre_tail_end > p0
+                else k0 - 1
+            )
+            for k in range(k0, k1 + 1):
+                seg_s = max(p0, k * retention_interval + (retention_interval - window))
+                seg_e = min(pre_tail_end, (k + 1) * retention_interval)
+                if seg_e > seg_s:
+                    _add(s0 + (seg_s - p0), s0 + (seg_e - p0))
+        if p1 > tail_start:
+            t_s = max(p0, tail_start)
+            _add(s0 + (t_s - p0), s1)
+        kept_toks = sum(
+            min(e, s1) - max(s, s0)
+            for s, e in kept[max(0, req_kept_start - 1) :]
+            if e > s0 and s < s1
+        )
+        if kept_toks < (s1 - s0):
+            skipped_any = True
+
+    return kept if skipped_any else None
 
 
 def _concat_columns(parts: list[torch.Tensor]) -> torch.Tensor:
