@@ -3336,6 +3336,9 @@ class DPMoEEngineCoreActor(EngineCoreActorMixin, DPEngineCoreProc):
         dp_rank: int = 0,
         local_dp_rank: int = 0,
     ):
+        from vllm.platforms import current_platform
+
+        current_platform.initialize_engine_core_process(vllm_config)
         vllm_config.parallel_config.data_parallel_rank = dp_rank
 
         EngineCoreActorMixin.__init__(
@@ -3359,6 +3362,9 @@ class EngineCoreActor(EngineCoreActorMixin, EngineCoreProc):
         dp_rank: int = 0,
         local_dp_rank: int = 0,
     ):
+        from vllm.platforms import current_platform
+
+        current_platform.initialize_engine_core_process(vllm_config)
         vllm_config.parallel_config.reconfigure_for_independent_dp_rank()
         EngineCoreActorMixin.__init__(
             self, vllm_config, addresses, dp_rank, local_dp_rank
