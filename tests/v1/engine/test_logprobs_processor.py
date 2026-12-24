@@ -284,3 +284,60 @@ def test_byte_fallback_context_spans_rows_and_batches(prompt, flat_logprobs, spl
         ["é", "u"],
         ["n", "u", ""],
     ]
+
+
+@pytest.mark.parametrize("flat_logprobs", [False, True])
+def test_prompt_logprobs_byte_fallback_across_position_0_and_1(flat_logprobs):
+    """A multi-byte UTF-8 character split across prompt positions 0 and 1
+    uses the unscored position-0 prompt token ID as context."""
+    # Prompt tokens: [11, 12, 0] -> "é" (bytes 11, 12) + "a" (0).
+    params = SamplingParams(prompt_logprobs=1, flat_logprobs=flat_logprobs)
+    request = SimpleNamespace(sampling_params=params, prompt_token_ids=[11, 12, 0])
+    processor = LogprobsProcessor.from_new_request(_ByteFallbackTokenizer(), request)
+
+    # Engine scores prompt positions 1 (token 12) and 2 (token 0).
+    processor._update_prompt_logprobs(
+        LogprobsTensors(
+            logprob_token_ids=torch.tensor([[12, 20], [0, 20]], dtype=torch.int32),
+            logprobs=torch.tensor([[-0.5, -1.0], [-0.2, -1.5]], dtype=torch.float32),
+            selected_token_ranks=torch.tensor([1, 1], dtype=torch.int32),
+        )
+    )
+
+    prompt_logprobs = processor.pop_prompt_logprobs()
+    assert prompt_logprobs is not None
+    assert not prompt_logprobs[0]
+    assert prompt_logprobs[1] is not None
+    assert prompt_logprobs[1][12].decoded_token == "é"
+    assert prompt_logprobs[2] is not None
+    assert prompt_logprobs[2][0].decoded_token == "a"
+
+
+@pytest.mark.parametrize("flat_logprobs", [False, True])
+def test_prompt_logprobs_byte_fallback_across_prompt_logprob_start(flat_logprobs):
+    """A multi-byte UTF-8 character split across the unscored
+    prompt_logprob_start boundary still reconstructs cleanly."""
+    # prompt_logprob_start=2 -> positions 0, 1, 2 are unscored; position 3 is first scored.
+    # Prompt tokens: [0, 1, 11, 12, 2] -> "abéc"
+    params = SamplingParams(
+        prompt_logprobs=1, prompt_logprob_start=2, flat_logprobs=flat_logprobs
+    )
+    request = SimpleNamespace(
+        sampling_params=params, prompt_token_ids=[0, 1, 11, 12, 2]
+    )
+    processor = LogprobsProcessor.from_new_request(_ByteFallbackTokenizer(), request)
+
+    processor._update_prompt_logprobs(
+        LogprobsTensors(
+            logprob_token_ids=torch.tensor([[12, 20], [2, 20]], dtype=torch.int32),
+            logprobs=torch.tensor([[-0.5, -1.0], [-0.2, -1.5]], dtype=torch.float32),
+            selected_token_ranks=torch.tensor([1, 1], dtype=torch.int32),
+        )
+    )
+
+    prompt_logprobs = processor.pop_prompt_logprobs()
+    assert prompt_logprobs is not None
+    assert prompt_logprobs[3] is not None
+    assert prompt_logprobs[3][12].decoded_token == "é"
+    assert prompt_logprobs[4] is not None
+    assert prompt_logprobs[4][2].decoded_token == "c"
