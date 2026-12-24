@@ -286,6 +286,11 @@ class SchedulerOffloadConfig(NamedTuple):
 
         # Per-step KV bytes (per worker) loaded within the step (0 disables).
         sync_load_budget_bytes = int(spec.extra_config.get("sync_load_budget_bytes", 0))
+        if sync_load_budget_bytes < 0:
+            raise ValueError(
+                f"sync_load_budget_bytes "
+                f"({sync_load_budget_bytes}) must be non-negative."
+            )
         if sync_load_budget_bytes and has_partial_recurrent_group:
             # Sync loads are not yet ordered before the Mamba state pre-copy (#70632).
             logger.warning_once(
