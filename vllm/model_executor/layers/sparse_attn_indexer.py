@@ -1042,10 +1042,12 @@ def sparse_attn_indexer(
                 # budget: split their rows (budget-planned chunks, the only ones
                 # under pure DCP, are one window, so the merge below sees all
                 # the rows).
+                selector = get_indexer_topk(topk_backend)
                 for sub in range(0, q_slice.shape[0], dense_rows):
                     if sub:
                         # Startup reserves logits for one window at a time.
                         del logits
+                    use_deep_select = False
                     rows = slice(sub, min(sub + dense_rows, q_slice.shape[0]))
                     tokens = slice(row_start + rows.start, row_start + rows.stop)
                     if current_platform.is_xpu():
@@ -1094,14 +1096,21 @@ def sparse_attn_indexer(
                             chunk.max_seqlen_k,
                             logits_dtype=logits_dtype,
                         )
-                        # DeepSelect ranks the bf16 logits in place of their exact
-                        # fp32 copy; fp32 logits keep the per-row top-k.
-                        use_deep_select = get_indexer_topk(
-                            topk_backend
-                        ).prefill_takes_bf16_logits(
+                        # DeepSelect and the BF16-native per-row kernel rank
+                        # bf16 logits in place of their exact fp32 copy. Keep
+                        # candidate-filtered logits FP32 for now: candidate
+                        # masking/selection runs on the dense path and is
+                        # validated separately.
+                        use_deep_select = selector.prefill_takes_bf16_logits(
                             logits, topk_tokens, prefill_dcp_world_size
                         )
-                        if not use_deep_select:
+                        use_bf16_topk = use_deep_select or (
+                            candidate_blocks is None
+                            and selector.prefill_per_row_takes_bf16_logits(
+                                logits, topk_tokens, prefill_dcp_world_size
+                            )
+                        )
+                        if not use_bf16_topk:
                             logits = as_fp32_logits(logits, row_ends)
                     num_rows = logits.shape[0]
                     if candidate_blocks is not None:
@@ -1135,7 +1144,7 @@ def sparse_attn_indexer(
                             mask_out_of_range=True,
                         )
                     else:
-                        get_indexer_topk(topk_backend).forward_prefill(
+                        selector.forward_prefill(
                             logits,
                             row_starts,
                             row_ends,

@@ -413,6 +413,7 @@ def sparse_attn_indexer_kpool(
             # so topk selects pools. We pick topk_tokens // kpool pools then
             # expand each pool back to its kpool constituent tokens.
             select_k = topk_tokens // index_kpool if index_kpool > 1 else topk_tokens
+            selector = get_indexer_topk(topk_backend)
             if index_kpool > 1:
                 pool_topk = torch.empty(
                     (num_rows, select_k), dtype=torch.int32, device=q_slice.device
@@ -455,22 +456,23 @@ def sparse_attn_indexer_kpool(
                     )
                     # Compressed: row i starts at K position cu_seqlen_ks[i].
                     row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
-                    logits = as_fp32_logits(
-                        fp8_fp4_mqa_logits(
-                            (q_slice_cast[rows], q_scale_rows),
-                            (k_quant_cast, k_scale_cast),
-                            chunk_weights,
-                            cu_seqlen_ks[rows],
-                            cu_seqlen_ke[rows],
-                            chunk.max_seqlen_k,
-                            logits_dtype=logits_dtype,
-                        ),
-                        row_ends,
+                    logits = fp8_fp4_mqa_logits(
+                        (q_slice_cast[rows], q_scale_rows),
+                        (k_quant_cast, k_scale_cast),
+                        chunk_weights,
+                        cu_seqlen_ks[rows],
+                        cu_seqlen_ke[rows],
+                        chunk.max_seqlen_k,
+                        logits_dtype=logits_dtype,
                     )
+                    if not selector.prefill_per_row_takes_bf16_logits(
+                        logits, select_k, dcp_world_size
+                    ):
+                        logits = as_fp32_logits(logits, row_ends)
                     if logits.shape[1] == 0:
                         topk_dst[rows].fill_(-1)
                     else:
-                        get_indexer_topk(topk_backend).forward_prefill(
+                        selector.forward_prefill(
                             logits, None, row_ends, topk_dst[rows], select_k
                         )
             # Local pool ids -> request-relative global pool ids.

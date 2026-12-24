@@ -8,6 +8,7 @@
 
 #ifndef USE_ROCM
   #include <cub/cub.cuh>
+  #include "top_k_per_row_bf16.cuh"
 #else
   #include <hipcub/hipcub.hpp>
 #endif
@@ -1061,6 +1062,26 @@ void top_k_per_row_prefill(const torch::stable::Tensor& logits,
   const torch::stable::accelerator::DeviceGuard device_guard(
       logits.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
+
+#ifndef USE_ROCM
+  if (logits.scalar_type() == torch::headeronly::ScalarType::BFloat16) {
+    STD_TORCH_CHECK(topK > 0 && topK <= 8192,
+                    "top_k_per_row_prefill: topK must be in [1, 8192], got ",
+                    topK);
+    STD_TORCH_CHECK(logits.stride(1) == stride1,
+                    "top_k_per_row_prefill: stride1 mismatch");
+    const auto* logits_ptr =
+        reinterpret_cast<const uint16_t*>(logits.const_data_ptr());
+    cudaError_t err = vllm::bf16_topk::launch(
+        logits_ptr, rowStarts.const_data_ptr<int>(),
+        rowEnds.const_data_ptr<int>(), indices.mutable_data_ptr<int>(),
+        static_cast<int>(numRows), static_cast<int>(stride0),
+        static_cast<int>(stride1), static_cast<int>(topK), stream);
+    STD_TORCH_CHECK(err == cudaSuccess, "top_k_per_row_prefill bf16 failed: ",
+                    cudaGetErrorString(err));
+    return;
+  }
+#endif
 
   int numInsertionBlocks =
       std::min(static_cast<int>(numRows), kSortingAlgorithmThreshold);

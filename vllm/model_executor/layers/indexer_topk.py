@@ -322,6 +322,20 @@ class SparseIndexerTopk(torch.nn.Module):
             and is_deep_select_supported(logits, topk_tokens)
         )
 
+    def prefill_per_row_takes_bf16_logits(
+        self, logits: torch.Tensor, topk_tokens: int, dcp_world_size: int
+    ) -> bool:
+        """Whether the resolved prefill top-k is the CUDA BF16-native per-row
+        kernel and can avoid the FP32 upcast. The DCP top-k merge reads FP32
+        logits, and the per-row kernel accepts topK in [1, 8192]."""
+        return (
+            self._is_cuda
+            and dcp_world_size == 1
+            and logits.dtype == torch.bfloat16
+            and 0 < topk_tokens <= 8192
+            and self.resolve_prefill_backend(logits, topk_tokens, None) == "per_row"
+        )
+
     def _resolve_auto(
         self, logits: torch.Tensor, topk_tokens: int, num_rows: int
     ) -> str:

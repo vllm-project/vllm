@@ -923,6 +923,26 @@ def test_prefill_top_k_backend(monkeypatch):
     assert takes("deep_select") == available
 
 
+def test_prefill_per_row_bf16_logits():
+    """The CUDA per-row prefill kernel can rank BF16 logits directly instead of
+    upcasting to FP32, except when DCP merges FP32 logits or topK is outside
+    the kernel's supported range."""
+    from vllm.model_executor.layers.indexer_topk import SparseIndexerTopk
+
+    selector = SparseIndexerTopk("auto")
+    selector._is_cuda = True
+    bf16 = torch.zeros(4, 2048, dtype=torch.bfloat16)
+    assert selector.prefill_per_row_takes_bf16_logits(bf16, 512, 1)
+    assert selector.prefill_per_row_takes_bf16_logits(
+        torch.zeros(4, 2048, dtype=torch.bfloat16)[:, ::2], 512, 1
+    )
+    assert not selector.prefill_per_row_takes_bf16_logits(bf16.float(), 512, 1)
+    assert not selector.prefill_per_row_takes_bf16_logits(bf16, 512, 2)
+    assert not selector.prefill_per_row_takes_bf16_logits(bf16, 9000, 1)
+    selector._is_cuda = False
+    assert not selector.prefill_per_row_takes_bf16_logits(bf16, 512, 1)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_sparse_topk_remap_bounds_nan_rows():
     """DeepSelect writes an out-of-range sentinel to slot 0 of NaN rows (the
