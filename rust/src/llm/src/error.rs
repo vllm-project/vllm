@@ -41,6 +41,8 @@ pub enum Error {
          (for example, it runs with --kv-sharing-fast-prefill)"
     )]
     PromptLogprobsUnsupported { parameter: &'static str },
+    #[error("Trace replay is disabled. Start the engine with --enable-trace-replay to use it.")]
+    TraceReplayDisabled,
     /// Without chunked prefill, the request's multimodal items are all encoded
     /// in one step, and need more encoder cache than the engine has.
     #[error(

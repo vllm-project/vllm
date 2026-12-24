@@ -112,12 +112,6 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<(), ApiError> 
             bail_invalid_request!(param = name, "{name} is not supported.");
         }
     }
-    if request.sampling_params.trace_decode_token_ids.is_some() {
-        bail_invalid_request!(
-            param = "trace_decode_token_ids",
-            "trace_decode_token_ids is not supported."
-        );
-    }
 
     Ok(())
 }
@@ -200,22 +194,6 @@ mod tests {
                     assert_eq!(validate_request(&parsed.unwrap()).is_ok(), value.is_null());
                 }
             }
-        }
-    }
-
-    #[test]
-    fn validate_request_rejects_trace_decode_token_ids() {
-        for (trace_decode_token_ids, accepted) in [(json!(null), true), (json!([7, 8]), false)] {
-            let request: GenerateRequest = serde_json::from_value(json!({
-                "token_ids": [11, 22],
-                "sampling_params": {"trace_decode_token_ids": trace_decode_token_ids},
-            }))
-            .expect("parse request");
-            assert_eq!(
-                validate_request(&request).is_ok(),
-                accepted,
-                "{trace_decode_token_ids}"
-            );
         }
     }
 
