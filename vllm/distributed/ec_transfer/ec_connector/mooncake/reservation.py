@@ -167,7 +167,10 @@ class ConsumerReservationManager:
                         f"Cannot reserve transfer {transfer_id!r} in "
                         f"{existing.state.name}"
                     )
-                if existing.state is ConsumerReservationState.WRITING:
+                if existing.state in {
+                    ConsumerReservationState.WRITING,
+                    ConsumerReservationState.READY,
+                }:
                     existing.expires_at = time.monotonic() + self._lease_ttl
                 return existing, False
 

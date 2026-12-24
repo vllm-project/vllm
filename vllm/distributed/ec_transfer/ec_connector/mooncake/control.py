@@ -276,15 +276,18 @@ class ControlClient:
 
                 now = time.monotonic()
                 for addr, peer in list(peers.items()):
-                    while peer.pending:
-                        queued = peer.pending[0]
-                        if queued.future.cancelled():
-                            peer.pending.popleft()
-                        elif queued.deadline <= now:
-                            peer.pending.popleft()
-                            set_exception(queued.future, zmq.ZMQError(errno.ETIMEDOUT))
-                        else:
-                            break
+                    if peer.pending:
+                        remaining_pending: deque[_PendingControlRequest] = deque()
+                        for queued in peer.pending:
+                            if queued.future.cancelled():
+                                continue
+                            if queued.deadline <= now:
+                                set_exception(
+                                    queued.future, zmq.ZMQError(errno.ETIMEDOUT)
+                                )
+                                continue
+                            remaining_pending.append(queued)
+                        peer.pending = remaining_pending
 
                     if peer.active is not None:
                         if peer.active.future.cancelled():
@@ -335,7 +338,7 @@ class ControlClient:
                     for call in ([peer.active] if peer.active is not None else [])
                 ]
                 deadlines.extend(
-                    peer.pending[0].deadline for peer in peers.values() if peer.pending
+                    call.deadline for peer in peers.values() for call in peer.pending
                 )
                 timeout_ms: int | None = None
                 if deadlines:
@@ -463,18 +466,32 @@ class ControlClient:
         with contextlib.suppress(BlockingIOError):
             self._wake_w.send(b"\x01")
 
-    def request(self, addr: str, payload: ControlRequest) -> Any:
+    def request(
+        self,
+        addr: str,
+        payload: ControlRequest,
+        *,
+        timeout_s: float | None = None,
+    ) -> Any:
+        effective_timeout_s = self._timeout_ms / 1000
+        if timeout_s is not None:
+            effective_timeout_s = min(effective_timeout_s, timeout_s)
+        if effective_timeout_s <= 0:
+            raise zmq.ZMQError(errno.ETIMEDOUT)
         future: Future[ControlResponse] = Future()
-        deadline = time.monotonic() + self._timeout_ms / 1000
+        deadline = time.monotonic() + effective_timeout_s
         with self._lifecycle_lock:
             if self._closed or not self._thread.is_alive():
                 raise RuntimeError("EC Mooncake control client is closed")
             self._requests.put((addr, payload, future, deadline))
             self._signal_wake_locked()
+        wait_timeout = (
+            max(0.0, deadline - time.monotonic())
+            if timeout_s is not None
+            else effective_timeout_s + _REQUEST_WAIT_GRACE_SECONDS
+        )
         try:
-            response = future.result(
-                timeout=self._timeout_ms / 1000 + _REQUEST_WAIT_GRACE_SECONDS
-            )
+            response = future.result(timeout=wait_timeout)
         except TimeoutError as exc:
             future.cancel()
             raise zmq.ZMQError(errno.ETIMEDOUT) from exc
@@ -499,7 +516,12 @@ class ControlClient:
                 self._endpoint_invalidations[addr] = self._topology_sequence
                 self._endpoint_invalidations.move_to_end(addr)
 
-    def discover_shards(self, base_addr: str) -> list[str] | None:
+    def discover_shards(
+        self,
+        base_addr: str,
+        *,
+        timeout_s: float | None = None,
+    ) -> list[str] | None:
         with self._topologies_lock:
             shards = self._topologies.get(base_addr)
             if shards is not None:
@@ -511,7 +533,7 @@ class ControlClient:
 
         discovered_shards: tuple[str, ...] | None = None
         try:
-            reply = self.request(base_addr, {"op": "peers"})
+            reply = self.request(base_addr, {"op": "peers"}, timeout_s=timeout_s)
             ports = reply.get("ports") if isinstance(reply, dict) else None
             if not isinstance(ports, list) or not ports:
                 raise ValueError("invalid or empty peer list")
