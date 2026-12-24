@@ -4315,7 +4315,8 @@ def test_swa_mamba_hybrid_without_full_attention_offloads_swa_group(
         new_reqs={req.request_id: kv_blocks.get_block_ids()},
     )
     meta = sched.build_connector_meta(sched_out)
-    assert set(meta.store_gpu_blocks) <= {b.block_id for b in swa_blocks}
+    assert meta.store_event >= 0
+    assert set(meta.store_gpu_blocks) == {b.block_id for b in swa_blocks}
 
 
 @pytest.mark.cpu_test
