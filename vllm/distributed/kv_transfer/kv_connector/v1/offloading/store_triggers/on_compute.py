@@ -178,21 +178,11 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             self._next_stored_chunk_idxs[req_id] = next_idxs
         return next_idxs
 
-    def _advance_stored_idx(
-        self, req_status: RequestOffloadState, num_offloadable_tokens: int
-    ) -> None:
-        next_idxs = self._next_idxs(req_status)
-        for config_group_idx, (group_config, group_state) in enumerate(
-            zip(self._config.kv_group_configs, req_status.group_states)
-        ):
-            # max(): the finish-time clamp can lower num_offloadable_tokens, and
-            # the index must not move back past chunks already stored.
-            next_idxs[config_group_idx] = max(
-                next_idxs[config_group_idx],
-                req_status.storable_chunks(
-                    group_config, group_state, num_offloadable_tokens
-                ),
-            )
+    @staticmethod
+    def _advance_stored_idx(next_idxs: list[int], candidates: StoreCandidates) -> None:
+        # The finish-time clamp can lower the end below the stored progress.
+        for i, (_, end) in enumerate(candidates.group_ranges):
+            next_idxs[i] = max(next_idxs[i], end)
 
     @override
     def build_store_jobs(
@@ -296,17 +286,19 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             req_status,
             next_idxs,
         )
+        if candidates is None:
+            return _OfferResult(True)
+
         dropped = (
             self._dropped_pending_chunks(req_status, next_idxs, candidates)
             if drain
             else frozenset()
         )
-        num_offloadable_tokens = candidates.num_offloadable_tokens
         new_offload_keys = candidates.keys
         group_store_ranges = candidates.group_ranges
 
         if not new_offload_keys:
-            self._advance_stored_idx(req_status, num_offloadable_tokens)
+            self._advance_stored_idx(next_idxs, candidates)
             return _OfferResult(True, dropped)
 
         store_output = sink.prepare_store(
@@ -345,15 +337,9 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 "A key is both stored and retried"
             )
 
+        self._advance_stored_idx(next_idxs, candidates)
         if not store_output.keys_to_store:
-            for config_group_idx, (_, num_chunks) in enumerate(group_store_ranges):
-                next_idxs[config_group_idx] = max(
-                    next_idxs[config_group_idx], num_chunks
-                )
             return _OfferResult(not store_output.keys_to_retry, dropped)
-
-        for config_group_idx, (_, num_chunks) in enumerate(group_store_ranges):
-            next_idxs[config_group_idx] = max(next_idxs[config_group_idx], num_chunks)
 
         # Blocks that a running request cannot free are watched only once it
         # finishes.
