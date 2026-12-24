@@ -10,7 +10,7 @@ use serde_json::Value as JsonValue;
 use vllm_metrics::METRICS;
 
 use crate::error::{ApiError, invalid_request};
-use crate::routes::weight_checker::{
+use crate::routes::rl::weight_checker::{
     WeightCheckerModel, check_weight_checker_conflict, mismatches, weight_checksums,
 };
 use crate::state::AppState;
