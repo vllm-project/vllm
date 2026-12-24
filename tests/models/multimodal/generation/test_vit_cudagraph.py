@@ -884,6 +884,12 @@ def test_vit_cudagraph(model_id, vllm_runner, image_assets, video_assets):
     if config.skip:
         pytest.skip(f"{model_id} is marked to be skipped.")
 
+    runner_kwargs = dict(config.vllm_runner_kwargs)
+    if current_platform.is_rocm():
+        # These tests send one or two short requests. A smaller KV cache makes
+        # the engine start and stop faster.
+        runner_kwargs.setdefault("gpu_memory_utilization", 0.3)
+
     with vllm_runner(
         config.model,
         dtype=config.dtype,
@@ -891,7 +897,7 @@ def test_vit_cudagraph(model_id, vllm_runner, image_assets, video_assets):
         max_num_seqs=config.max_num_seqs,
         limit_mm_per_prompt=dict.fromkeys(config.modalities, 1),
         compilation_config=get_compilation_config(config),
-        **config.vllm_runner_kwargs,
+        **runner_kwargs,
     ) as vllm_model:
         if "image" in config.modalities:
             _check_image(vllm_model, config, image_assets)
