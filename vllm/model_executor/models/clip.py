@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import cached_property
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypeVar
 
 import torch
 import torch.nn as nn
@@ -20,7 +20,6 @@ from vllm.distributed import divide, get_tensor_model_parallel_world_size
 from vllm.inputs import MultiModalDataDict, MultiModalInput
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention import Attention, MMEncoderAttention
-from vllm.model_executor.layers.conv import Conv2dLayer
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -52,6 +51,12 @@ from vllm.multimodal.processing import (
     TimingContext,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.transformers_utils.processors.patch_embedding import (
+    PatchConfig,
+    patch_shape,
+    patchify_inputs,
+    patchify_pixels,
+)
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import MultiModalEmbeddings, SupportsMultiModal
@@ -63,6 +68,8 @@ from .vision import (
     VisionFeatureSelectStrategyStr,
     get_num_selected_vision_tokens,
     is_vit_use_data_parallel,
+    iter_vision_weights,
+    normalize_patch_pixels,
     resolve_visual_encoder_outputs,
 )
 
@@ -70,13 +77,12 @@ from .vision import (
 class CLIPImagePixelInputs(TensorSchema):
     """Dimensions:
     - bn: Batch size * number of images
-    - c: Number of channels (3)
-    - h: Height of each image
-    - w: Width of each image
+    - n: Number of patches per image
+    - d: Flattened patch size
     """
 
     type: Literal["pixel_values"]
-    data: Annotated[torch.Tensor, TensorShape("bn", 3, "h", "w")]
+    data: Annotated[torch.Tensor, TensorShape("bn", "n", "d")]
 
 
 class CLIPEncoderInfo(VisionEncoderInfo[CLIPVisionConfig]):
@@ -220,7 +226,35 @@ class CLIPDummyInputsBuilder(BaseDummyInputsBuilder[CLIPProcessingInfo]):
         }
 
 
-class CLIPMultiModalProcessor(BaseMultiModalProcessor[CLIPProcessingInfo]):
+_I = TypeVar("_I", bound=BaseProcessingInfo)
+
+
+class BasePatchMultiModalProcessor(BaseMultiModalProcessor[_I]):
+    """Pack image patches after model-specific preprocessing and before caching."""
+
+    def _get_patch_config(self) -> PatchConfig | None:
+        return self.info.get_hf_config().vision_config
+
+    def _finalize_hf_mm_data(
+        self,
+        hf_data: Mapping[str, object],
+        hf_kwargs: Mapping[str, object],
+        passthrough_data: Mapping[str, object],
+        processed_data: BatchFeature | None = None,
+    ) -> BatchFeature:
+        data = super()._finalize_hf_mm_data(
+            hf_data, hf_kwargs, passthrough_data, processed_data
+        )
+        if not data:
+            return data
+        config = self._get_patch_config()
+        if config is None:
+            return data
+        size = getattr(self.info.get_hf_config(), "force_image_size", None)
+        return patchify_inputs(data, config, image_size=size)
+
+
+class CLIPMultiModalProcessor(BasePatchMultiModalProcessor[CLIPProcessingInfo]):
     @cached_property
     def image_token_id(self) -> int:
         tokenizer = self.info.get_tokenizer()
@@ -324,12 +358,8 @@ class CLIPVisionEmbeddings(nn.Module):
 
         self.class_embedding = nn.Parameter(torch.randn(self.embed_dim))
 
-        self.patch_embedding = Conv2dLayer(
-            in_channels=config.num_channels,
-            out_channels=self.embed_dim,
-            kernel_size=self.patch_size,
-            stride=self.patch_size,
-            bias=False,
+        self.patch_embedding = nn.Linear(
+            config.num_channels * self.patch_size**2, self.embed_dim, bias=False
         )
 
         self.num_patches = (self.image_size // self.patch_size) ** 2
@@ -341,13 +371,13 @@ class CLIPVisionEmbeddings(nn.Module):
             persistent=False,
         )
 
+    def project_patches(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        patches = patchify_pixels(pixel_values, self.patch_size)
+        return self.patch_embedding(patches.to(self.class_embedding))
+
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         batch_size = pixel_values.shape[0]
-        target_dtype = self.patch_embedding.weight.dtype
-        patch_embeds = self.patch_embedding(
-            pixel_values.to(dtype=target_dtype)
-        )  # shape = [*, width, grid, grid]
-        patch_embeds = patch_embeds.flatten(2).transpose(1, 2)
+        patch_embeds = self.project_patches(pixel_values)
 
         class_embeds = self.class_embedding.expand(batch_size, 1, -1)
         embeddings = torch.cat([class_embeds, patch_embeds], dim=1)
@@ -716,16 +746,8 @@ class CLIPVisionTransformer(nn.Module):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
 
-        # Drop layers beyond num_hidden_layers_override.
-        def _filter(ws):
-            for name, w in ws:
-                if name.startswith("encoder.layers.") and int(
-                    name.split(".")[2]
-                ) >= len(self.encoder.layers):
-                    continue
-                yield name, w
-
-        return loader.load_weights(_filter(weights), mapper=self.hf_to_vllm_mapper)
+        weights = iter_vision_weights(weights, len(self.encoder.layers))
+        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
 
 class CLIPVisionModel(nn.Module):
@@ -820,9 +842,7 @@ class CLIPEmbeddingModel(nn.Module, SupportsMultiModal, SupportsQuant):
             )
 
         with self._mark_tower_model(vllm_config, "image"):
-            self.input_norm = build_mm_input_norm(
-                vllm_config.model_config, layout="bchw"
-            )
+            self.input_norm = build_mm_input_norm(vllm_config.model_config)
             self.vision_model = CLIPVisionTransformer(
                 vision_config,
                 quant_config=quant_config,
@@ -888,15 +908,20 @@ class CLIPEmbeddingModel(nn.Module, SupportsMultiModal, SupportsQuant):
         if pixel_values is None:
             return None
 
-        expected_h = expected_w = self.config.vision_config.image_size
+        config = self.config.vision_config
+        count, dim = patch_shape(config)
         return CLIPImagePixelInputs(
             type="pixel_values",
-            data=pixel_values,
-            resolve_bindings={"h": expected_h, "w": expected_w},
+            data=patchify_pixels(
+                pixel_values, config.patch_size, image_size=config.image_size
+            ),
+            resolve_bindings={"n": count, "d": dim},
         )
 
     def _process_image_inputs(self, inputs: CLIPImagePixelInputs) -> torch.Tensor:
-        pixel_values = self.input_norm(inputs["data"], self.vision_model.dtype)
+        pixel_values = normalize_patch_pixels(
+            self.input_norm, inputs["data"], self.vision_model.dtype
+        )
 
         return self.get_image_features(pixel_values)
 

@@ -57,9 +57,14 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     maybe_prefix,
 )
+from vllm.model_executor.models.vision import normalize_patch_pixels
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.sequence import IntermediateTensors
+from vllm.transformers_utils.processors.patch_embedding import (
+    patch_shape,
+    patchify_pixels,
+)
 from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphCaptureInputs,
     EncoderCudaGraphConfig,
@@ -501,9 +506,7 @@ class Granite4VisionForConditionalGeneration(
 
         # ----- Vision tower + projectors (marked as tower) -----
         with self._mark_tower_model(vllm_config, "image"):
-            self.input_norm = build_mm_input_norm(
-                vllm_config.model_config, layout="bchw"
-            )
+            self.input_norm = build_mm_input_norm(vllm_config.model_config)
             # Do NOT use init_vision_tower_for_llava here — it truncates the
             # encoder to vision_feature_layer depth. Deepstack needs ALL hidden
             # states (deepstack_layer_map uses negative indices into the full
@@ -607,7 +610,8 @@ class Granite4VisionForConditionalGeneration(
         vt = self.vision_tower
         vm = vt.vision_model if hasattr(vt, "vision_model") else vt
 
-        hidden_states = vm.embeddings(self.input_norm(pixel_values, vt.dtype))
+        pixels = normalize_patch_pixels(self.input_norm, pixel_values, vt.dtype)
+        hidden_states = vm.embeddings(pixels)
         all_hidden_states = vm.encoder(
             inputs_embeds=hidden_states,
             return_all_hidden_states=True,
@@ -658,8 +662,7 @@ class Granite4VisionForConditionalGeneration(
         if isinstance(pixel_values, torch.Tensor) and all(
             np_ == pixel_values.shape[1] for np_ in image_num_patches
         ):
-            b, num_patches, c, h, w = pixel_values.shape
-            return pixel_values.reshape(b * num_patches, c, h, w)
+            return pixel_values.flatten(0, 1)
         if len(image_num_patches) == 1:
             return pixel_values[0][: image_num_patches[0]]
         return torch.cat(
@@ -843,12 +846,8 @@ class Granite4VisionForConditionalGeneration(
             return None
 
         if pixel_values is not None:
-            expected_h = expected_w = self.config.vision_config.image_size
-            return LlavaNextImagePixelInputs(
-                type="pixel_values",
-                pixel_values=pixel_values,
-                image_sizes=image_sizes,
-                resolve_bindings={"h": expected_h, "w": expected_w},
+            return LlavaNextImagePixelInputs.from_tiles(
+                pixel_values, image_sizes, self.config.vision_config
             )
 
         if image_embeds is not None:
@@ -1099,7 +1098,7 @@ class Granite4VisionForConditionalGeneration(
         indices: list[int],
     ) -> dict[str, Any]:
         pixel_values = mm_kwargs["pixel_values"]
-        # Use per-image 4D views so 5D tensors avoid fancy-indexing copies
+        # Use per-image views to avoid fancy-indexing copies
         # (including padding tiles) and H2D index transfers.
         selected_pv: torch.Tensor | list[torch.Tensor] = (
             [pixel_values[i] for i in indices]
@@ -1131,9 +1130,7 @@ class Granite4VisionForConditionalGeneration(
         vision_config = self.config.vision_config
         dummy_pixel_values = torch.zeros(
             num_tiles,
-            vision_config.num_channels,
-            vision_config.image_size,
-            vision_config.image_size,
+            *patch_shape(vision_config),
             device=device,
             dtype=self.input_norm.input_dtype or dtype,
         )
@@ -1148,9 +1145,9 @@ class Granite4VisionForConditionalGeneration(
         max_frames_per_batch: int,
         path: str = "default",
     ) -> EncoderCudaGraphReplayBuffers:
-        return EncoderCudaGraphReplayBuffers(
-            values={"pixel_values": self._flatten_valid_tiles(mm_kwargs)}
-        )
+        pixels = self._flatten_valid_tiles(mm_kwargs)
+        pixels = patchify_pixels(pixels, self.config.vision_config.patch_size)
+        return EncoderCudaGraphReplayBuffers(values={"pixel_values": pixels})
 
     def encoder_cudagraph_forward(
         self,

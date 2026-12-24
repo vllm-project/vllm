@@ -3,6 +3,7 @@
 
 import math
 from collections.abc import Iterable, Mapping
+from typing import Annotated
 
 import torch
 from torch import nn
@@ -44,7 +45,13 @@ from vllm.transformers_utils.configs.colultravbert import (
     UltraBertConfig,
 )
 from vllm.transformers_utils.processor import cached_get_image_processor
+from vllm.transformers_utils.processors.patch_embedding import (
+    patch_shape,
+    patchify_pixels,
+)
+from vllm.utils.tensor_schema import TensorShape
 
+from .clip import BasePatchMultiModalProcessor
 from .idefics3 import (
     Idefics3DummyInputsBuilder,
     Idefics3ImagePixelInputs,
@@ -397,7 +404,13 @@ class ColUltraVBertDummyInputsBuilder(Idefics3DummyInputsBuilder):
         }
 
 
-class ColUltraVBertMultiModalProcessor(Idefics3MultiModalProcessor):
+class ColUltraVBertImagePixelInputs(Idefics3ImagePixelInputs):
+    pixel_values: Annotated[torch.Tensor, TensorShape("bnp", "n", "d")]
+
+
+class ColUltraVBertMultiModalProcessor(
+    Idefics3MultiModalProcessor, BasePatchMultiModalProcessor[Idefics3ProcessingInfo]
+):
     info: ColUltraVBertProcessingInfo
 
     def _call_hf_processor(
@@ -465,7 +478,7 @@ class ColUltraVBertForRetrieval(nn.Module, SupportsMultiModal, SupportsLateInter
                 config.vision_config,
                 quant_config,
                 prefix=maybe_prefix(prefix, "vision_model"),
-                input_norm=build_mm_input_norm(vllm_config.model_config, layout="bchw"),
+                input_norm=build_mm_input_norm(vllm_config.model_config),
             )
             self.connector = ColUltraVBertConnector(
                 config, quant_config, prefix=maybe_prefix(prefix, "connector")
@@ -488,13 +501,21 @@ class ColUltraVBertForRetrieval(nn.Module, SupportsMultiModal, SupportsLateInter
         if pixel_values is None:
             return None
 
-        size = self.config.vision_config.image_size
-        return Idefics3ImagePixelInputs(
+        config = self.config.vision_config
+        count, dim = patch_shape(config)
+        return ColUltraVBertImagePixelInputs(
             type="pixel_values",
-            pixel_values=pixel_values,
+            pixel_values=patchify_pixels(
+                pixel_values, config.patch_size, image_size=config.image_size
+            ),
             pixel_attention_mask=kwargs.pop("pixel_attention_mask"),
             num_patches=kwargs.pop("num_patches"),
-            resolve_bindings={"h": size, "w": size},
+            resolve_bindings={
+                "n": count,
+                "d": dim,
+                "h": config.image_size,
+                "w": config.image_size,
+            },
         )
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:

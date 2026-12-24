@@ -241,13 +241,13 @@ def test_mm_device_do_normalize(model_id):
 
     normalized = run(False)
     raw = run(True)
-    input_norm = build_mm_input_norm(ctx.model_config, layout="bchw").to(device)
+    input_norm = build_mm_input_norm(ctx.model_config).to(device)
 
     for key in ("pixel_values", "pixel_values_videos"):
         assert raw[key].dtype == torch.uint8
         torch.testing.assert_close(
-            input_norm(raw[key].flatten(0, 1).to(device), normalized[key].dtype),
-            normalized[key].flatten(0, 1).to(device),
+            input_norm(raw[key].flatten(0, 2).to(device), normalized[key].dtype),
+            normalized[key].flatten(0, 2).to(device),
             rtol=1e-5,
             atol=1e-6,
         )
@@ -273,7 +273,10 @@ def test_video_budget_rejects_frames_before_sampling(
         assert isinstance(pixels, torch.Tensor)
         return pixels
 
-    frame_bytes = process(12)[0].nbytes
+    # The budget applies before patch extraction drops incomplete edge patches.
+    config = ctx.model_config.hf_config.vision_config
+    frame_elements = config.image_size**2 * config.num_channels
+    frame_bytes = frame_elements * process(12).element_size()
     monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", 12 * frame_bytes)
     assert process(12).shape[0] == 12
 

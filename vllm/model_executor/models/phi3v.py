@@ -46,7 +46,6 @@ from vllm.multimodal.parse import (
 )
 from vllm.multimodal.processing import BaseDummyInputsBuilder
 from vllm.multimodal.processing.processor import (
-    BaseMultiModalProcessor,
     BaseProcessingInfo,
     MultiModalPromptUpdates,
     PlaceholderFeaturesInfo,
@@ -56,9 +55,10 @@ from vllm.multimodal.processing.processor import (
     cached_encode,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.transformers_utils.processors.patch_embedding import patch_shape
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
-from .clip import CLIPVisionModel
+from .clip import BasePatchMultiModalProcessor, CLIPVisionModel
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsMultiModal,
@@ -136,6 +136,13 @@ class Phi3VImagePixelInputs(TensorSchema):
 
     # Stacked tensor with height and width for each image
     image_sizes: Annotated[torch.Tensor | None, TensorShape("bn", 2)]
+
+
+class Phi3VImagePatchInputs(Phi3VImagePixelInputs):
+    pixel_values: Annotated[
+        torch.Tensor | list[torch.Tensor],
+        TensorShape("bn", "p", "n", "d", dynamic_dims={"p"}),
+    ]
 
 
 class Phi3VImageEmbeddingInputs(TensorSchema):
@@ -224,10 +231,10 @@ class Phi3HDImageEmbedding(nn.Module):
     ) -> torch.FloatTensor:
         """Process image and return vision embeddings.
 
-        pixel_values: (num_images, num_crops, c, h, w)
+        pixel_values: raw crops or CLIP patches grouped by image and crop
         output: (num_images, num_img_tokens, hidden_size)
         """
-        num_images, num_crops, c, h, w = pixel_values.shape
+        num_images, num_crops = pixel_values.shape[:2]
         pixel_values = pixel_values.flatten(0, 1)
         img_features = self.get_img_features(pixel_values)
         img_features = img_features.reshape(
@@ -381,7 +388,10 @@ class Phi3VDummyInputsBuilder(BaseDummyInputsBuilder[Phi3VProcessingInfo]):
         }
 
 
-class Phi3VMultiModalProcessor(BaseMultiModalProcessor[Phi3VProcessingInfo]):
+class Phi3VMultiModalProcessor(BasePatchMultiModalProcessor[Phi3VProcessingInfo]):
+    def _get_patch_config(self) -> CLIPVisionConfig:
+        return CLIP_VIT_LARGE_PATCH14_336_CONFIG
+
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
 
@@ -594,6 +604,13 @@ class Phi3VForCausalLM(nn.Module, SupportsMultiModal, SupportsPP, SupportsQuant)
             return None
 
         if pixel_values is not None:
+            if isinstance(pixel_values, torch.Tensor) and pixel_values.ndim == 4:
+                count, dim = patch_shape(CLIP_VIT_LARGE_PATCH14_336_CONFIG)
+                return Phi3VImagePatchInputs(
+                    pixel_values=pixel_values,
+                    image_sizes=image_sizes,
+                    resolve_bindings={"n": count, "d": dim},
+                )
             return Phi3VImagePixelInputs(
                 type="pixel_values",
                 pixel_values=pixel_values,

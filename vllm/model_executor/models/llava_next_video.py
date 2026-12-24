@@ -3,7 +3,6 @@
 
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, Literal
 
 import torch
 import torch.nn as nn
@@ -22,21 +21,17 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItems,
 )
 from vllm.multimodal.parse import (
-    ImageSize,
     MultiModalDataItems,
     VideoEmbeddingItems,
     VideoProcessorItems,
 )
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
-    BaseMultiModalProcessor,
-    BaseProcessingInfo,
     PromptReplacement,
     PromptUpdate,
 )
 from vllm.sequence import IntermediateTensors
 from vllm.utils.collection_utils import is_list_of
-from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
     MultiModalEmbeddings,
@@ -44,7 +39,12 @@ from .interfaces import (
     SupportsMultiModal,
     SupportsPP,
 )
-from .llava import init_vision_tower_for_llava
+from .llava import (
+    BaseLlavaMultiModalProcessor,
+    BaseLlavaProcessingInfo,
+    LlavaVideoPixelInputs,
+    init_vision_tower_for_llava,
+)
 from .module_mapping import MultiModelKeys
 from .siglip import SiglipVisionModel
 from .utils import (
@@ -53,48 +53,18 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-from .vision import get_vision_encoder_info
+from .vision import get_vision_encoder_info, normalize_patch_pixels
 
 
-class LlavaNextVideoPixelInputs(TensorSchema):
-    """Dimensions:
-        - bn: Batch size * number of videos
-        - f: Number of frames
-        - c: Number of channels (3)
-        - h: Height of each frame
-        - w: Width of each frame
-
-    Note that `f` may be different for each batch, in which case
-    the data is passed as a list instead of a batched tensor.
-
-    Note that it only supports one video input for one batch.
-    """
-
-    type: Literal["pixel_values_videos"] = "pixel_values_videos"
-
-    pixel_values_videos: Annotated[
-        torch.Tensor | list[torch.Tensor],
-        TensorShape("bn", "f", 3, "h", "w", dynamic_dims={"f"}),
-    ]
-
-
-class LlavaNextVideoProcessingInfo(BaseProcessingInfo):
+class LlavaNextVideoProcessingInfo(BaseLlavaProcessingInfo):
     def get_hf_config(self):
         return self.ctx.get_hf_config(LlavaNextVideoConfig)
-
-    def get_vision_encoder_info(self):
-        return get_vision_encoder_info(self.get_hf_config())
 
     def get_hf_processor(self, **kwargs: object):
         return self.ctx.get_hf_processor(LlavaNextVideoProcessor, **kwargs)
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"video": 1}
-
-    def get_image_size_with_most_features(self) -> ImageSize:
-        vision_encoder_info = self.get_vision_encoder_info()
-        width = height = vision_encoder_info.get_image_size()
-        return ImageSize(width=width, height=height)
 
     def _get_num_frame_tokens(
         self,
@@ -189,7 +159,7 @@ class LlavaNextVideoDummyInputsBuilder(
 
 
 class LlavaNextVideoMultiModalProcessor(
-    BaseMultiModalProcessor[LlavaNextVideoProcessingInfo]
+    BaseLlavaMultiModalProcessor[LlavaNextVideoProcessingInfo]
 ):
     def _get_mm_fields_config(
         self,
@@ -221,8 +191,8 @@ class LlavaNextVideoMultiModalProcessor(
                 ].data
                 assert isinstance(pixel_values, torch.Tensor)
                 num_video_tokens = self.info.get_num_video_tokens(
-                    image_width=pixel_values.shape[-1],
-                    image_height=pixel_values.shape[-2],
+                    image_width=hf_config.vision_config.image_size,
+                    image_height=hf_config.vision_config.image_size,
                     num_frames=pixel_values.shape[0],
                 )
 
@@ -353,9 +323,7 @@ class LlavaNextVideoForConditionalGeneration(
         )
 
         with self._mark_tower_model(vllm_config, "video"):
-            self.input_norm = build_mm_input_norm(
-                vllm_config.model_config, layout="bchw"
-            )
+            self.input_norm = build_mm_input_norm(vllm_config.model_config)
             # Initialize the vision tower only up to the required feature layer
             self.vision_tower = init_vision_tower_for_llava(
                 config,
@@ -384,26 +352,15 @@ class LlavaNextVideoForConditionalGeneration(
 
     def _parse_and_validate_video_input(
         self, **kwargs: object
-    ) -> LlavaNextVideoPixelInputs | None:
-        """A legal video input should have the following dimensions:
-        {
-            "pixel_values_videos" :
-                list[b, Tensor(nb_frames, nb_channels, height, width)]
-        }
-        """
+    ) -> LlavaVideoPixelInputs | None:
+        """Accept video frames as raw pixels or precomputed patches."""
         pixel_values_videos = kwargs.pop("pixel_values_videos", None)
 
         if pixel_values_videos is None:
             return None
 
-        expected_h = expected_w = self.config.vision_config.image_size
-        return LlavaNextVideoPixelInputs(
-            type="pixel_values_videos",
-            pixel_values_videos=pixel_values_videos,
-            resolve_bindings={
-                "h": expected_h,
-                "w": expected_w,
-            },
+        return LlavaVideoPixelInputs.from_frames(
+            pixel_values_videos, self.config.vision_config
         )
 
     def _video_pixels_to_features(
@@ -414,19 +371,19 @@ class LlavaNextVideoForConditionalGeneration(
         # NOTE: we skip the step to select the vision feature layer since
         # this is already done inside the vision tower
         image_features = vision_tower(
-            self.input_norm(pixel_values, vision_tower.dtype),
+            normalize_patch_pixels(self.input_norm, pixel_values, vision_tower.dtype),
             feature_select_strategy=self.config.vision_feature_select_strategy,
         )
         image_features = self.vision_resampler(image_features)
         image_features = self.multi_modal_projector(image_features)
         return image_features
 
-    def _process_video_pixels(self, inputs: LlavaNextVideoPixelInputs):
+    def _process_video_pixels(self, inputs: LlavaVideoPixelInputs):
         video_pixels = inputs["pixel_values_videos"]
 
         if isinstance(video_pixels, torch.Tensor):
-            bn, f, c, h, w = video_pixels.shape
-            stacked_pixels = video_pixels.view(bn * f, c, h, w)
+            bn, f = video_pixels.shape[:2]
+            stacked_pixels = video_pixels.flatten(0, 1)
             stacked_embeddings = self._video_pixels_to_features(
                 self.vision_tower, stacked_pixels
             )

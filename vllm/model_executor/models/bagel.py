@@ -12,6 +12,7 @@ from typing import Any, Literal, TypeAlias
 
 import torch
 import torch.nn as nn
+from transformers import SiglipVisionConfig
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
@@ -31,14 +32,15 @@ from vllm.multimodal.inputs import (
 from vllm.multimodal.parse import MultiModalDataItems
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
-    BaseMultiModalProcessor,
     BaseProcessingInfo,
     PromptReplacement,
 )
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.processors.bagel import BagelProcessor
+from vllm.transformers_utils.processors.patch_embedding import patch_shape
 from vllm.utils.tensor_schema import TensorSchema
 
+from .clip import BasePatchMultiModalProcessor
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsLoRA,
@@ -66,7 +68,7 @@ class BagelImagePixelInputs(TensorSchema):
     """
 
     type: Literal["pixel_values"]
-    pixel_values: torch.Tensor  # Shape: (bn, 3, h, w)
+    pixel_values: torch.Tensor
 
 
 BagelImageInputs: TypeAlias = BagelImagePixelInputs
@@ -265,7 +267,7 @@ class BagelDummyInputsBuilder(BaseDummyInputsBuilder[BagelProcessingInfo]):
         }
 
 
-class BagelMultiModalProcessor(BaseMultiModalProcessor[BagelProcessingInfo]):
+class BagelMultiModalProcessor(BasePatchMultiModalProcessor[BagelProcessingInfo]):
     """Multimodal processor for BAGEL model."""
 
     def _get_prompt_updates(
@@ -298,6 +300,9 @@ class BagelMultiModalProcessor(BaseMultiModalProcessor[BagelProcessingInfo]):
                 replacement=get_replacement_bagel,
             )
         ]
+
+    def _get_patch_config(self) -> SiglipVisionConfig:
+        return self.info.get_hf_config().vit_config
 
     def _get_mm_fields_config(
         self,
@@ -434,18 +439,12 @@ class BagelForConditionalGeneration(
         """Process image inputs through vision encoder and connector."""
         pixel_values = image_input["pixel_values"]
 
-        # Handle potential extra batch dimension
-        # Expected shape: (batch_size * num_images, 3, H, W)
-        # But might receive: (batch_size, num_images, 3, H, W)
-        if pixel_values.ndim == 5:
-            # Flatten batch and num_images dimensions
-            batch_size, num_images, channels, height, width = pixel_values.shape
-            pixel_values = pixel_values.reshape(
-                batch_size * num_images, channels, height, width
-            )
-
-        # Get vision features from SigLIP
-        # pixel_values shape: (batch_size * num_images, 3, H, W)
+        # Flatten a separate image axis for both raw and pre-patched inputs.
+        if pixel_values.ndim == 5 or (
+            pixel_values.ndim == 4
+            and pixel_values.shape[-2:] == patch_shape(self.config.vit_config)
+        ):
+            pixel_values = pixel_values.flatten(0, 1)
         vision_features = self.vit_model(pixel_values)
 
         # Pass through connector

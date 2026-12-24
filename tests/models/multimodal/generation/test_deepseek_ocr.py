@@ -243,8 +243,11 @@ class TestAbsPosEmbedCache:
             pixel_values = torch.randn(2, 3, 24, 24)
             with torch.inference_mode():
                 cached_out = module(pixel_values)
-                patch_embeds = module.patch_embedding(pixel_values)
-                patch_embeds = patch_embeds.flatten(2).transpose(1, 2)
+                if isinstance(module, DeepCLIPVisionEmbeddings):
+                    patch_embeds = module.project_patches(pixel_values)
+                else:
+                    patch_embeds = module.patch_embedding(pixel_values)
+                    patch_embeds = patch_embeds.flatten(2).transpose(1, 2)
                 class_embeds = module.class_embedding.expand(
                     pixel_values.shape[0], 1, -1
                 )

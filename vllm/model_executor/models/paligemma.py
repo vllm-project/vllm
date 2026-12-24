@@ -23,7 +23,6 @@ from vllm.multimodal.parse import (
 )
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
-    BaseMultiModalProcessor,
     BaseProcessingInfo,
     ProcessorInputs,
     PromptIndexTargets,
@@ -34,8 +33,13 @@ from vllm.multimodal.processing import (
 )
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
+from vllm.transformers_utils.processors.patch_embedding import (
+    patch_shape,
+    patchify_pixels,
+)
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
+from .clip import BasePatchMultiModalProcessor
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsLoRA,
@@ -56,13 +60,12 @@ from .vision import get_vision_encoder_info
 class PaliGemmaImagePixelInputs(TensorSchema):
     """Dimensions:
     - bn: Batch size * number of images
-    - c: Number of channels (3)
-    - h: Height
-    - w: Width
+    - n: Number of SigLIP patches per image tile
+    - d: Flattened patch size
     """
 
     type: Literal["pixel_values"] = "pixel_values"
-    data: Annotated[torch.Tensor, TensorShape("bn", 3, "h", "w")]
+    data: Annotated[torch.Tensor, TensorShape("bn", "n", "d")]
 
 
 class PaliGemmaImageEmbeddingInputs(TensorSchema):
@@ -143,7 +146,9 @@ class PaliGemmaDummyInputsBuilder(BaseDummyInputsBuilder[PaliGemmaProcessingInfo
         }
 
 
-class PaliGemmaMultiModalProcessor(BaseMultiModalProcessor[PaliGemmaProcessingInfo]):
+class PaliGemmaMultiModalProcessor(
+    BasePatchMultiModalProcessor[PaliGemmaProcessingInfo]
+):
     def _get_mm_fields_config(
         self,
         hf_inputs: BatchFeature,
@@ -308,12 +313,14 @@ class PaliGemmaForConditionalGeneration(
             return None
 
         if pixel_values is not None:
-            h = w = self.config.vision_config.image_size
-
+            config = self.config.vision_config
+            count, dim = patch_shape(config)
             return PaliGemmaImagePixelInputs(
                 type="pixel_values",
-                data=pixel_values,
-                resolve_bindings={"h": h, "w": w},
+                data=patchify_pixels(
+                    pixel_values, config.patch_size, image_size=config.image_size
+                ),
+                resolve_bindings={"n": count, "d": dim},
             )
 
         if image_embeds is not None:
@@ -329,10 +336,7 @@ class PaliGemmaForConditionalGeneration(
         vision_tower: SiglipVisionModel,
         pixel_values: torch.Tensor,
     ) -> torch.Tensor:
-        target_dtype = vision_tower.get_input_embeddings().weight.dtype
-        image_features = vision_tower(pixel_values.to(dtype=target_dtype))
-
-        return image_features
+        return vision_tower(pixel_values)
 
     def _process_image_input(
         self,

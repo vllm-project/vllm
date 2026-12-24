@@ -13,6 +13,7 @@ from transformers import PreTrainedConfig
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.models.clip import BasePatchMultiModalProcessor
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.siglip import SiglipVisionModel
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -22,6 +23,10 @@ from vllm.transformers_utils.processors.nemotron_vl import (
     SIGLIP_STD,
     LlamaNemotronVLEmbedImageProcessor,
     LlamaNemotronVLEmbedProcessor,
+)
+from vllm.transformers_utils.processors.patch_embedding import (
+    patch_shape,
+    patchify_pixels,
 )
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
@@ -57,13 +62,12 @@ class Eagle2_5_VLImagePixelInputs(TensorSchema):
     """Dimensions:
     - bn: Batch size * number of images
     - bnp: Batch size * number of images * (1 + num_patches)
-    - c: Number of channels (3)
-    - h: Height of each image patch
-    - w: Width of each image patch
+    - n: Number of SigLIP patches per image tile
+    - d: Flattened patch size
     """
 
     type: Literal["pixel_values"]
-    pixel_values_flat: Annotated[torch.Tensor, TensorShape("bnp", 3, "h", "w")]
+    pixel_values_flat: Annotated[torch.Tensor, TensorShape("bnp", "n", "d")]
     num_patches: Annotated[torch.Tensor, TensorShape("bn")]
 
 
@@ -127,11 +131,10 @@ class Eagle2_5_VLDummyInputsBuilder(
 
 
 class Eagle2_5_VLMultiModalProcessor(
-    BaseInternVLMultiModalProcessor[Eagle2_5_VLProcessingInfo]
+    BaseInternVLMultiModalProcessor[Eagle2_5_VLProcessingInfo],
+    BasePatchMultiModalProcessor[Eagle2_5_VLProcessingInfo],
 ):
     """Multi-modal processor for Eagle2.5-VL model."""
-
-    pass
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -246,7 +249,6 @@ class Eagle2_5_VLForConditionalGeneration(
                     image_mean=list(SIGLIP_MEAN),
                     image_std=list(SIGLIP_STD),
                     rescale_factor=1 / 255,
-                    layout="bchw",
                 )
                 if self.multimodal_config.mm_device_do_normalize
                 else None
@@ -297,7 +299,7 @@ class Eagle2_5_VLForConditionalGeneration(
         """Extract visual features from pixel values.
 
         Args:
-            pixel_values: Input pixel values of shape (batch, channels, height, width)
+            pixel_values: Raw tiles or flattened SigLIP patches.
 
         Returns:
             Visual embeddings
@@ -337,17 +339,15 @@ class Eagle2_5_VLForConditionalGeneration(
             self.img_context_token_id = image_token_id
 
         if pixel_values_flat is not None:
-            image_size = getattr(self.config, "force_image_size", None)
-            if image_size is None:
-                image_size = self.config.vision_config.image_size
-            expected_h = expected_w = image_size
-            resolve_bindings = {"h": expected_h, "w": expected_w}
-
+            config = self.config.vision_config
+            count, dim = patch_shape(config, self.image_size)
             return Eagle2_5_VLImagePixelInputs(
                 type="pixel_values",
-                pixel_values_flat=pixel_values_flat,
+                pixel_values_flat=patchify_pixels(
+                    pixel_values_flat, config.patch_size, image_size=self.image_size
+                ),
                 num_patches=image_num_patches,
-                resolve_bindings=resolve_bindings,
+                resolve_bindings={"n": count, "d": dim},
             )
 
         raise AssertionError("This line should be unreachable.")
@@ -582,9 +582,7 @@ class Eagle2_5_VLForConditionalGeneration(
         input_dtype = self.vision_model.vision_model.input_norm.input_dtype or dtype
         dummy_pixel_values = torch.zeros(
             total_tiles,
-            3,
-            self.image_size,
-            self.image_size,
+            *patch_shape(self.config.vision_config, self.image_size),
             device=device,
             dtype=input_dtype,
         )
@@ -604,9 +602,9 @@ class Eagle2_5_VLForConditionalGeneration(
         )
 
         del max_batch_size, max_frames_per_batch, path
-        return EncoderCudaGraphReplayBuffers(
-            values={"pixel_values_flat": mm_kwargs["pixel_values_flat"]},
-        )
+        pixels = mm_kwargs["pixel_values_flat"]
+        pixels = patchify_pixels(pixels, self.config.vision_config.patch_size)
+        return EncoderCudaGraphReplayBuffers(values={"pixel_values_flat": pixels})
 
     def encoder_cudagraph_forward(
         self,

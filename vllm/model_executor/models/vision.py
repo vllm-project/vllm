@@ -4,7 +4,7 @@
 import itertools
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Generic, Literal, Protocol, TypeAlias, TypeVar
 
 import torch
@@ -84,6 +84,31 @@ def get_vision_encoder_info(hf_config: VisionLanguageConfig) -> VisionEncoderInf
 
     msg = f"Unsupported vision config: {type(hf_config.vision_config)}"
     raise NotImplementedError(msg)
+
+
+def iter_vision_weights(
+    weights: Iterable[tuple[str, torch.Tensor]], layer_count: int | None = None
+) -> Iterator[tuple[str, torch.Tensor]]:
+    for name, weight in weights:
+        if (
+            layer_count is not None
+            and name.startswith("encoder.layers.")
+            and int(name.split(".")[2]) >= layer_count
+        ):
+            continue
+        if name == "embeddings.patch_embedding.weight":
+            weight = weight.flatten(1)
+        yield name, weight
+
+
+def normalize_patch_pixels(
+    norm: torch.nn.Module, pixels: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor:
+    if getattr(norm, "layout", None) != "pcl":
+        return norm(pixels, dtype)
+    # PCL treats a raw BCHW image as a single patch per batch item.
+    flat = pixels.flatten(0, 1) if pixels.ndim == 3 else pixels.flatten(1)
+    return norm(flat, dtype).view_as(pixels)
 
 
 def _get_vit_attn_backend(

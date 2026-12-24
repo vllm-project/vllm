@@ -27,7 +27,6 @@ from vllm.multimodal.inputs import (
 from vllm.multimodal.parse import ImageSize, MultiModalDataItems
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
-    BaseMultiModalProcessor,
     BaseProcessingInfo,
     PromptIndexTargets,
     PromptReplacement,
@@ -36,6 +35,7 @@ from vllm.multimodal.processing import (
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.hf import HfTokenizer
 
+from .clip import BasePatchMultiModalProcessor
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsLateInteraction,
@@ -155,7 +155,7 @@ class ColModernVBertDummyInputsBuilder(
 
 
 class ColModernVBertMultiModalProcessor(
-    BaseMultiModalProcessor[ColModernVBertProcessingInfo],
+    BasePatchMultiModalProcessor[ColModernVBertProcessingInfo],
 ):
     def _apply_hf_processor_main(
         self,
@@ -203,10 +203,11 @@ class ColModernVBertMultiModalProcessor(
             if device_normalize:
                 result["pixel_values"] = result["pixel_values"].to(torch.uint8)
 
-        processed_data = result
-        return self._finalize_hf_mm_data(
-            mm_data, hf_kwargs, passthrough_data, processed_data
-        )
+            pixels = result["pixel_values"]
+            if pixels.ndim == 5:
+                result["pixel_values"] = pixels.flatten(0, 1)
+
+        return self._finalize_hf_mm_data(mm_data, hf_kwargs, passthrough_data, result)
 
     def _get_mm_fields_config(
         self,
@@ -280,7 +281,7 @@ class ColModernVBertForRetrieval(
             config.vision_config,
             quant_config,
             prefix=maybe_prefix(prefix, "vision_model"),
-            input_norm=build_mm_input_norm(vllm_config.model_config, layout="bchw"),
+            input_norm=build_mm_input_norm(vllm_config.model_config),
         )
 
         # --- Connector (pixel shuffle + linear projection) ---

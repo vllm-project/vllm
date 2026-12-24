@@ -35,7 +35,6 @@ from vllm.multimodal.inputs import (
 from vllm.multimodal.parse import ImageProcessorItems, ImageSize, MultiModalDataItems
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
-    BaseMultiModalProcessor,
     BaseProcessingInfo,
     PromptReplacement,
     PromptUpdate,
@@ -43,8 +42,13 @@ from vllm.multimodal.processing import (
     cached_encode,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.transformers_utils.processors.patch_embedding import (
+    patch_shape,
+    patchify_pixels,
+)
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
+from .clip import BasePatchMultiModalProcessor
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsMultiModal,
@@ -64,18 +68,14 @@ class Cohere2VisionImagePixelInputs(TensorSchema):
     """Dimensions:
     - np: The total number of patches over each image over each prompt in
           the batch
-    - c: Number of channels
-    - h: Height of each image patch
-    - w: Width of each image patch
+    - n: Number of SigLIP patches per image tile
+    - d: Flattened patch size
     - bn: Batch size * number of images
     """
 
     type: Literal["pixel_values"]
 
-    pixel_values: Annotated[
-        torch.Tensor,
-        TensorShape("np", 3, "h", "w"),
-    ]
+    pixel_values: Annotated[torch.Tensor, TensorShape("np", "n", "d")]
 
     num_patches: Annotated[
         torch.Tensor,
@@ -217,7 +217,7 @@ class Cohere2VisionDummyInputsBuilder(
 
 
 class Cohere2VisionMultiModalProcessor(
-    BaseMultiModalProcessor[Cohere2VisionProcessingInfo]
+    BasePatchMultiModalProcessor[Cohere2VisionProcessingInfo]
 ):
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
@@ -404,14 +404,15 @@ class Cohere2VisionForConditionalGeneration(
         if pixel_values is None:
             return None
 
+        config = self.config.vision_config
+        count, dim = patch_shape(config)
         return Cohere2VisionImagePixelInputs(
             type="pixel_values",
-            pixel_values=pixel_values,
+            pixel_values=patchify_pixels(
+                pixel_values, config.patch_size, image_size=config.image_size
+            ),
             num_patches=num_patches,
-            resolve_bindings={
-                "h": self.config.vision_config.image_size,
-                "w": self.config.vision_config.image_size,
-            },
+            resolve_bindings={"n": count, "d": dim},
         )
 
     def _patch_quant_config(
