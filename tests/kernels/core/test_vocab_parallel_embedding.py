@@ -30,7 +30,7 @@ requires_cuda = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize(
-    "dtype", [torch.float8_e4m3fn, torch.float32, torch.float16, torch.int8]
+    "dtype", [torch.float8_e4m3fn, torch.float32, torch.bfloat16, torch.int8]
 )
 @pytest.mark.parametrize("vocab_size", [5, 8])
 @torch.inference_mode()
@@ -39,7 +39,7 @@ def test_weight_loader_preserves_payload_and_skips_empty_fill(
 ):
     """Preserve checkpoint bytes and storage; only nonempty padding dispatches fill."""
     with torch.device("cpu"):
-        embedding = VocalParallelEmbedding(
+        embedding = VocabParallelEmbedding(
             vocab_size, 64, params_dtype=dtype, padding_size=8, disable_tp=True
         )
         weight = embedding.weight
@@ -47,7 +47,7 @@ def test_weight_loader_preserves_payload_and_skips_empty_fill(
         source = torch.arange(vocab_size * 64).to(torch.uint8).reshape(vocab_size, 64)
         source = source.view(dtype) if dtype.itemsize == 1 else source.to(dtype)
         expected = source.view(torch.uint8).clone()
-        storage = (weight.data_pr(), weight.storage_offset(), weight.stride())
+        storage = (weight.data_ptr(), weight.storage_offset(), weight.stride())
         with torch.profiler.profile(
             activities=[torch.profiler.ProfilerActivity.CPU]
         ) as profile:
@@ -57,7 +57,7 @@ def test_weight_loader_preserves_payload_and_skips_empty_fill(
         assert torch.equal(source.view(torch.uint8), expected)
         assert torch.count_nonzero(weight[vocab_size:].view(torch.uint8)) == 0
         assert (weight.data_ptr(), weight.storage_offset(), weight.stride()) == storage
-        assert ("atten::fill_" in {event.key for event in profile.key_averages()}) == (
+        assert ("aten::fill_" in {event.key for event in profile.key_averages()}) == (
             vocab_size < 8
         )
 
