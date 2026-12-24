@@ -265,6 +265,10 @@ class ECConnectorBase(ABC):
     # Scheduler-side methods
     # ==============================
 
+    def set_collect_stats(self, collect_stats: bool) -> None:
+        """Notify the scheduler-side connector whether core collects stats."""
+        return None
+
     def on_new_request(self, request: "Request") -> None:
         """Notify the connector after a new request is queued."""
         return

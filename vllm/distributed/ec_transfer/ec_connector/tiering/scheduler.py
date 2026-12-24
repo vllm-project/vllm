@@ -20,6 +20,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
     ECCPUWorkerMetadata,
 )
+from vllm.distributed.ec_transfer.ec_connector.cpu.metrics import ECCPUConnectorStats
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import (
     ECCPUScheduler,
 )
@@ -55,6 +56,7 @@ class ECTieringScheduler(ECCPUScheduler):
     def __init__(self, vllm_config: VllmConfig) -> None:
         self._tiering_manager: ECTieringManager | None = None
         self._filesystem: ECFileSystemTierManager | None = None
+        self._collect_stats = True
         tiering_config = ECTieringConfig.from_vllm_config(vllm_config)
         fs_config = tiering_config.filesystem_tier
         # Filesystem prefetch already pins CPU entries on behalf of waiting
@@ -88,6 +90,20 @@ class ECTieringScheduler(ECCPUScheduler):
                 filesystem.shutdown()
             super().shutdown()
             raise
+
+    def set_collect_stats(self, collect_stats: bool) -> None:
+        self._collect_stats = collect_stats
+
+    def get_ec_connector_stats(self) -> ECCPUConnectorStats | None:
+        if self._filesystem is not None and self._collect_stats:
+            snapshot, failures = self._filesystem.take_io_metrics()
+            if snapshot is not None:
+                for field, value in vars(snapshot).items():
+                    suffix = "_seconds" if field.endswith("_age") else ""
+                    self._stats.set_gauge(f"vllm:ec_fs_{field}{suffix}", value)
+            for operation, count in failures.items():
+                self._stats.increase_counter(f"vllm:ec_fs_{operation}_failures", count)
+        return super().get_ec_connector_stats()
 
     def on_new_request(self, request: Request) -> None:
         super().on_new_request(request)
@@ -248,7 +264,14 @@ class ECTieringScheduler(ECCPUScheduler):
         secondary_pending = (
             self._tiering_manager is not None and self._tiering_manager.has_pending()
         )
-        return secondary_pending or super().has_pending_push_work()
+        filesystem_pending = (
+            self._collect_stats
+            and self._filesystem is not None
+            and self._filesystem.has_pending_metrics()
+        )
+        return (
+            secondary_pending or filesystem_pending or super().has_pending_push_work()
+        )
 
     def reset(self) -> None:
         if self._tiering_manager is not None:
