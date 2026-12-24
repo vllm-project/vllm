@@ -1655,10 +1655,9 @@ class ModelConfig:
                 )
             else:
                 raise ValueError(
-                    "The quantization method %s is deprecated "
+                    f"The quantization method {self.quantization} is deprecated "
                     "and will be removed in future versions of vLLM. To bypass, "
-                    "set `--allow-deprecated-quantization`.",
-                    self.quantization,
+                    "set `--allow-deprecated-quantization`."
                 )
 
     def _verify_masked_token_ids(self) -> None:
