@@ -55,10 +55,15 @@ def _get_dspark_parallel_config(
         )
 
     if enable_draft_eplb:
+        eplb_config = parallel_config.eplb_config
+        # The target's EPLB initial placement never applies to the draft.
+        if eplb_config.initial_placement is not None:
+            eplb_config = replace(eplb_config, initial_placement=None)
         return replace(
             parallel_config,
             pipeline_parallel_size=1,
             tensor_parallel_size=tensor_parallel_size,
+            eplb_config=eplb_config,
             enable_elastic_ep=False,
         )
 
@@ -70,6 +75,7 @@ def _get_dspark_parallel_config(
         eplb_config=replace(
             parallel_config.eplb_config,
             num_redundant_experts=0,
+            initial_placement=None,
         ),
         enable_elastic_ep=False,
     )
@@ -146,11 +152,17 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         getattr(draft_model_config.hf_config, "draft_vocab_size", None)
         or draft_model_config.get_vocab_size()
     )
-    share_target_lm_head(
+    draft_lm_head = share_target_lm_head(
         draft_model,
         get_target_lm_head(target_model, target_language_model),
         speculative_config.draft_lm_head_quantization,
         can_share=draft_output_vocab_size == target_vocab_size,
     )
+    if speculative_config.target_lm_head_quantization is not None:
+        target_language_model.use_quantized_lm_head(draft_lm_head)
+        logger.info(
+            "The target computes its logits on the drafter's %s lm_head copy.",
+            speculative_config.target_lm_head_quantization,
+        )
 
     return draft_model

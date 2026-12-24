@@ -594,12 +594,6 @@ def _context_norm_constants(
     return constants, None
 
 
-def context_kv_unsupported(model: "MuseSparkDSparkModel") -> str | None:
-    """Why the fused context K/V chain is not bitwise the stock one for this
-    draft (the draft keeps the stock method), or None."""
-    return _context_norm_constants(model)[1]
-
-
 def plan_context_kv(
     model: "MuseSparkDSparkModel",
 ) -> tuple[ContextKV | None, str | None]:

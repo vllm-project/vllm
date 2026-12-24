@@ -237,9 +237,15 @@ def _why_not(spec, num_reqs: int) -> str | None:
     return None
 
 
-def sample_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
+def sample_sequential(
+    spec,
+    num_reqs: int,
+    head_hidden: torch.Tensor,
+    sample_hidden: torch.Tensor | None = None,
+) -> bool:
     """DSparkSpeculator._sample_sequential with the fused launches. Returns
-    False, having done nothing, when this step takes vLLM's loop."""
+    False, having done nothing, when this step takes vLLM's loop.
+    `sample_hidden`: optional precomputed `head_hidden[spec.sample_indices]`."""
     if not monokernel_cdna3_or_4():
         return False
     why = _why_not(spec, num_reqs)
@@ -248,7 +254,8 @@ def sample_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
         return False
     n_spec = spec.num_speculative_steps
     num_sample = num_reqs * n_spec
-    sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
+    if sample_hidden is None:
+        sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
     base_logits = spec.model.compute_draft_logits(sample_hidden)
     if base_logits.dtype != torch.bfloat16 or base_logits.stride(-1) != 1:
         # The base logits come from the lm_head, which may differ from the

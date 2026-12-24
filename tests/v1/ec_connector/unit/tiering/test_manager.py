@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -183,6 +184,7 @@ def test_scheduler_admission_publishes_completion_and_preserves_h2d_pin(
     scheduler._dtype = SimpleNamespace(itemsize=4)
     scheduler._pending_loads = {}
     scheduler._pending_saves = {}
+    scheduler._fallback_inputs = {}
     scheduler._load_acks = {}
     scheduler._next_transfer_id = 0
     scheduler._expected_load_reports = load_reports
@@ -313,7 +315,12 @@ def test_shutdown_drains_prefetch_and_releases_ready_reservations():
 
 
 @pytest.fixture
-def indexed_scheduler(tmp_path, request, monkeypatch):
+def full_filesystem():
+    return False
+
+
+@pytest.fixture
+def indexed_scheduler(tmp_path, request, full_filesystem):
     """Real local config, mmap, index, executor and scheduler."""
     from transformers import LlamaConfig
 
@@ -328,7 +335,6 @@ def indexed_scheduler(tmp_path, request, monkeypatch):
         ECTieringScheduler,
     )
 
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     model_path = tmp_path / "model"
     LlamaConfig(
         architectures=["LlamaForCausalLM"],
@@ -347,6 +353,7 @@ def indexed_scheduler(tmp_path, request, monkeypatch):
         ec_transfer_config=ECTransferConfig(
             ec_connector="ECTieringConnector",
             ec_role="ec_both",
+            ec_connector_extra_config={"ec_cpu_bytes": 1 << 20},
         ),
     )
     ec_config = config.ec_transfer_config
@@ -354,21 +361,21 @@ def indexed_scheduler(tmp_path, request, monkeypatch):
     ec_config.mm_encoder_output_widths = getattr(request, "param", None) or {
         "image": 32
     }
+    file_size = 2 * ec_config.mm_encoder_output_widths["image"] * 2
     ec_config.ec_connector_extra_config = {
         "ec_cpu_bytes": 1 << 20,
         "secondary_tiers": [
             {
                 "type": "fs",
                 "root_dir": str(tmp_path),
-                "capacity_bytes": 2 << 20,
+                "capacity_bytes": file_size if full_filesystem else 2 << 20,
                 "n_read_threads": 1,
                 "n_write_threads": 1,
             }
         ],
     }
     digest = ECTieringScheduler._build_namespace(config).digest()
-    file_size = 2 * ec_config.mm_encoder_output_widths["image"] * 2
-    for identifier in ("A", "B"):
+    for identifier in ("A",) if full_filesystem else ("A", "B"):
         key = build_ec_cache_key(digest, identifier, "image", 2, file_size)
         path = get_ec_entry_path(tmp_path, digest, key)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -484,6 +491,81 @@ def test_restart_restores_exact_bytes_or_recomputes_after_deletion(
         release.set()
         for request in requests:
             restored.request_finished(request)
+        restored.shutdown()
+
+
+@pytest.mark.parametrize("cpu_bytes", [127, 128])
+@pytest.mark.parametrize("arrival_prefetch", [False, True])
+def test_restart_with_smaller_cpu_budget_recomputes_oversized_entry(
+    indexed_scheduler, cpu_bytes, arrival_prefetch
+):
+    """Retain full-block files across restarts, even when promotion cannot fit."""
+    from vllm.distributed.ec_transfer.ec_connector.tiering.layout import (
+        get_ec_entry_path,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.tiering.scheduler import (
+        ECTieringScheduler,
+    )
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    first = indexed_scheduler
+    config = first._vllm_config
+    entry = first._primary.alloc("persisted", 2, (2, 32))
+    expected = bytes(range(128))
+    views = first._primary.block_views(entry.block_ids)
+    offset = 0
+    for view in views:
+        view[:] = expected[offset : offset + len(view)]
+        offset += len(view)
+    first._primary.mark_ready("persisted")
+    first._tiering_manager.register_cpu_save("persisted", "image", 2)
+    first._tiering_manager.on_cpu_save_completed("persisted")
+    first._filesystem.drain()
+    first._tiering_manager.poll()
+    digest = first._tiering_manager._namespace_digest
+    key = build_ec_cache_key(digest, "persisted", "image", 2, 128)
+    path = get_ec_entry_path(first._filesystem._root_dir, digest, key)
+    assert path.read_bytes() == expected
+    del views, view
+    first.shutdown()
+
+    config.ec_transfer_config.ec_connector_extra_config["ec_cpu_bytes"] = cpu_bytes
+    restored = ECTieringScheduler(config)
+    manager = restored._tiering_manager
+    filesystem = restored._filesystem
+    assert manager is not None
+    assert filesystem is not None
+    request = image_request("persisted")
+    fits = cpu_bytes == 128
+    try:
+        assert manager._namespace_digest == digest
+        assert restored._region.num_blocks == cpu_bytes // 64
+        if arrival_prefetch:
+            restored.on_new_request(request)
+        available = restored.ensure_cache_available(request, 0, set())
+        if fits:
+            if not available:
+                filesystem.drain()
+            assert restored.ensure_cache_available(request, 0, set())
+            entry = restored._primary.get("persisted")
+            assert entry is not None
+            assert b"".join(restored._primary.block_views(entry.block_ids)) == expected
+        else:
+            assert available  # Admission proceeds with an encoder cache miss.
+            assert not restored.has_cache_item("persisted")
+            assert not manager.has_pending()
+            assert not restored._cache.has_held_entries()
+        restored.update_state_after_alloc(request, 0)
+        metadata = restored.build_connector_meta(SchedulerOutput.make_empty())
+        assert set(metadata.loads) == ({"persisted"} if fits else set())
+        assert not metadata.saves  # Recomputed oversized results bypass CPU saving.
+        if not fits:
+            assert restored._primary.get("persisted") is None
+            assert not manager.has_pending()
+            assert not restored._cache.has_held_entries()
+        assert path.read_bytes() == expected
+    finally:
+        restored.request_finished(request)
         restored.shutdown()
 
 
@@ -627,6 +709,90 @@ def test_admission_retry_holds_one_image_and_recomputes_the_other(indexed_schedu
     assert not scheduler._tiering_manager.has_pending()
     scheduler.request_finished(request)
     assert primary.alloc("pressure", primary._region.num_blocks) is not None
+
+
+def _wait_for_admission(scheduler, request):
+    deadline = time.monotonic() + 10
+    while not scheduler.ensure_cache_available(request, 0):
+        if time.monotonic() >= deadline:
+            pytest.fail(f"Cache admission timed out for request {request.request_id!r}")
+        time.sleep(0.001)
+
+
+@pytest.mark.parametrize("pending", [False, True], ids=["stored", "write-in-flight"])
+def test_reset_prevents_promotion_of_old_writes(indexed_scheduler, pending):
+    scheduler = indexed_scheduler
+    manager = scheduler._tiering_manager
+    primary = scheduler._primary
+
+    def save(value):
+        entry = primary.alloc("saved", 2, (2, 32))
+        for view in primary.block_views(entry.block_ids):
+            view[:] = bytes([value]) * len(view)
+        primary.mark_ready("saved")
+        manager.register_cpu_save("saved", "image", 2)
+        manager.on_cpu_save_completed("saved")
+
+    old_key = build_ec_cache_key(manager._namespace_digest, "saved", "image", 2, 128)
+    save(1)
+    if not pending:
+        scheduler._filesystem.drain()
+        manager.poll()
+    scheduler.reset()
+    scheduler._filesystem.drain()
+    manager.poll()
+
+    request = image_request("saved")
+    scheduler.on_new_request(request)
+    _wait_for_admission(scheduler, request)
+    assert scheduler._filesystem.contains(old_key)
+    assert not scheduler.has_cache_item("saved")
+    scheduler.request_finished(request)
+
+    # A new save under the same identifier must still survive CPU eviction.
+    save(2)
+    scheduler._filesystem.drain()
+    manager.poll()
+    scheduler._cache.reset()
+    request = image_request("saved")
+    scheduler.on_new_request(request)
+    _wait_for_admission(scheduler, request)
+    assert scheduler.has_cache_item("saved")
+    entry = primary.get("saved")
+    assert b"".join(primary.block_views(entry.block_ids)) == bytes([2]) * 128
+    scheduler.request_finished(request)
+
+
+@pytest.mark.parametrize(
+    "completed", [False, True], ids=["read-in-flight", "prefetched"]
+)
+def test_cache_reset_during_filesystem_read_keeps_admission_working(
+    indexed_scheduler, completed
+):
+    scheduler = indexed_scheduler
+    primary = scheduler._primary
+    request = image_request("A")
+    scheduler.on_new_request(request)
+    assert scheduler._tiering_manager._pending_reads
+    if completed:
+        scheduler._filesystem.drain()
+        scheduler._tiering_manager.poll()
+        assert scheduler.has_cache_item("A")
+    scheduler.reset()
+    scheduler._filesystem.drain()
+    _wait_for_admission(scheduler, request)
+    assert primary.get("A") is None
+    scheduler.request_finished(request)
+    assert primary.alloc("pressure", primary._region.num_blocks) is not None
+
+
+def test_waiting_request_hold_does_not_keep_engine_stepping(indexed_scheduler):
+    scheduler = indexed_scheduler
+    scheduler._primary.alloc("C", 2, (2, 32))
+    scheduler._primary.mark_ready("C")
+    scheduler.on_new_request(image_request("C", request_id="waiting"))
+    assert not scheduler._primary.get("C").evictable
+    assert not scheduler.has_pending_push_work()
 
 
 def test_cpu_full_is_feature_miss_but_submitted_read_stays_pending(
@@ -780,3 +946,37 @@ def test_default_connector_hooks_preserve_cpu_cache(indexed_scheduler):
         assert entry.ready and entry.evictable
     finally:
         connector.shutdown()
+
+
+@pytest.mark.parametrize("full_filesystem", [False, True], ids=["room", "full"])
+def test_gpu_republish_writes_through_to_filesystem(
+    indexed_scheduler, tmp_path, full_filesystem
+):
+    from vllm.distributed.ec_transfer.ec_connector.cpu.common import ECCPUWorkerMetadata
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.outputs import ECConnectorOutput
+
+    scheduler = indexed_scheduler
+    request = image_request("hot")
+    scheduler.bind_encoder_cache_query(lambda req, i: req.get_num_encoder_embeds(i))
+    scheduler.on_new_request(request)
+    assert scheduler.ensure_cache_available(request, 0, {"hot"})
+    step = SchedulerOutput.make_empty()
+    step.num_scheduled_tokens[request.request_id] = 2
+    meta = scheduler.build_connector_meta(step)
+    assert set(meta.saves) == {"hot"}
+    before = set(tmp_path.rglob("*.ec"))
+    worker = ECCPUWorkerMetadata(completed_saves=["hot"])
+    scheduler.update_connector_output(
+        ECConnectorOutput(ec_connector_worker_meta=worker)
+    )
+    filesystem = scheduler._filesystem
+    assert filesystem is not None
+    filesystem.drain()
+    scheduler._tiering_manager.poll()
+    assert scheduler.has_cache_item("hot")
+    after = set(tmp_path.rglob("*.ec"))
+    assert len(after - before) == 1
+    assert len(before - after) == int(full_filesystem)
+    scheduler.request_finished(request)
+    assert scheduler._cache.get("hot").evictable

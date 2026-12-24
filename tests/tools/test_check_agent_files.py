@@ -41,6 +41,9 @@ def repo(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     write("AGENTS.md", "See the [guide](docs/guide.md#some-heading).\n")
     write("docs/guide.md", "## Some Heading\n")
+    write("vllm/AGENTS.md", "Domain guide.\n")
+    for path in ("CLAUDE.md", "vllm/CLAUDE.md"):
+        write(path, "@AGENTS.md\n")
     write(SKILL_MD, SKILL)
     os.makedirs(".claude/skills")
     os.symlink("../../.agents/skills/demo", ".claude/skills/demo")
@@ -84,9 +87,14 @@ def test_valid_repo_passes():
             id="no-frontmatter",
         ),
         pytest.param(
-            lambda: write("vllm/CLAUDE.md", "@AGENTS.md\n"),
-            "remove it",
-            id="claude-md",
+            lambda: write("CLAUDE.md", "@AGENTS.md\nMore rules.\n"),
+            "allowed only",
+            id="claude-md-not-stub",
+        ),
+        pytest.param(
+            lambda: write("csrc/CLAUDE.md", "@AGENTS.md\n"),
+            "allowed only",
+            id="claude-md-without-agents-md",
         ),
         pytest.param(
             lambda: write("AGENTS.md", "line\n" * 201),
@@ -120,6 +128,14 @@ def test_broken_convention_is_reported(break_repo, expected):
     errors, _ = check(tracked())
     assert len(errors) == 1
     assert expected in errors[0]
+
+
+def test_missing_claude_md_stub_is_created():
+    os.unlink("CLAUDE.md")
+    errors, _ = check(tracked())
+    assert len(errors) == 1
+    assert "created it" in errors[0]
+    assert Path("CLAUDE.md").read_text() == "@AGENTS.md\n"
 
 
 def test_description_without_trigger_is_advisory():

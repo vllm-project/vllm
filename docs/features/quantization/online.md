@@ -66,7 +66,20 @@ vllm serve Qwen/Qwen3.6-35B-A3B --quantization lut_b_moe
 | `mxfp4` | fp4_e2m1 data, e8m0 per-1x32-block scale ([OCP MX specs](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)) | - linear: fp4_e2m1 data, e8m0 per-1x32-block scale in some backends, or BF16. <br> - MOE: fp4_e2m1 data, e8m0 per-1x32-block scale. | Linear MXFP4 backend is auto-selected per platform, not enforcing activation dtype. Some use BF16 activation. Use `--linear-backend` to pin one (e.g. `--linear-backend flashinfer`). |
 | `lut_b_moe` | MoE only: 3-bit indices into an E4M3 codebook per 8x64 tile, with an e8m0 scale per 1x32 block | MoE only: fp8_e4m3 data, e8m0 per-1x32-block scale | Native on Rubin (SM 10.7) via the tensor core LUT decode. Other GPUs emulate the same numerics for accuracy checks with dequantized weights. Dense layers stay unquantized. |
 | `mxfp4_hadamard32` | `mxfp4`, with the weight rotated along its input dimension by a 32-wide block Hadamard matrix before quantization | `mxfp4`, with activations rotated by the same matrix before quantization | Linear only. The rotation is orthogonal, so the GEMM is unchanged up to quantization error, which it shrinks by spreading outliers across each 32-element block. The activation rotation runs in PyTorch before the selected MXFP4 linear backend. |
+| `nvfp4_per_token` | MoE only: FP4 E2M1 values, E4M3 scales per 16 values, and one FP32 scale per expert weight matrix | Dynamic FP32 outer scale per input token at FC1 and per routed row at FC2, with E4M3 scales per 16 values | Native on Blackwell. On ROCm, the default backend selection uses Triton emulation: activations are quantized and dequantized as NVFP4, and GEMMs run in the model dtype. Dense layers stay unquantized. |
 | `nvfp4_weight_only` | fp4_e2m1 data, fp8_e4m3 per-1x16-block scale, fp32 per-tensor global scale | None (activations stay in the model dtype) | Linear only; MoE stays unquantized. The W4A16 linear backend is auto-selected per platform (e.g. FlashInfer CuTe-DSL on SM 10.0/10.3, Marlin on SM 12.x); pin one with `--kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a16":"marlin"}}'`. Also accepted as `quantization` in `--speculative-config` to quantize a BF16 drafter at load time. |
+
+## ROCm Gemma 4 GELU + FP8 fusion
+
+On ROCm, Gemma 4 MLPs can fuse tanh-GELU × Mul with dynamic per-token FP8 activation quantization for `down_proj` when using per-channel FP8 weight scales. The optimized path requires BF16 inputs, AITER, and a compatible per-token consumer. Enable the activation and quantization custom ops explicitly:
+
+```bash
+VLLM_ROCM_USE_AITER=1 vllm serve google/gemma-4-E4B \
+    --quantization fp8_per_channel \
+    --compilation-config '{"custom_ops":["none","+gelu_and_mul","+quant_fp8"]}'
+```
+
+The AITER FP8-linear defaults already enable `+quant_fp8`, but `+gelu_and_mul` remains opt-in. Unsupported activation or consumer combinations use the unfused path.
 
 ## RL Weight Updates with Direct Reload
 
@@ -84,6 +97,12 @@ for the refused schemes and the NVFP4 delivery rule.
 
 For fine-grained control, use a `quantization_config` dictionary.
 
+!!! info
+    For an unquantized checkpoint, a `quantization_config` that quantizes weights
+    (in `linear`, `moe`, `lm_head` or `targets`) selects online quantization without
+    `--quantization online`. One that quantizes no weights (only activations or
+    `ignore`) is rejected.
+
 ### Schema
 
 ```yaml
@@ -95,19 +114,26 @@ quantization_config:
   moe:
     weight: <name>
     activation: <name>
+  lm_head:              # see "Quantizing the lm_head"
+    weight: <name>
+    activation: <name>
+  draft_lm_head:        # the speculative-decoding drafter's copy of the lm_head
+    weight: <name>
+    activation: <name>
   ignore: [<layer-name-or-regex-or-fnmatch-pattern>, ...]
 ```
 
-`linear` and `moe` accept a full `{weight, activation}` dict, or a bare
-string. A string resolves first against the `--quantization` shorthands
-(taking the matching layer-kind slot), then against `QUANT_KEY_NAMES` as a
-weight name. Unset fields fall back to the `--quantization` shorthand's
+The spec fields (`linear`, `moe`, `lm_head` and `draft_lm_head`) accept a
+full `{weight, activation}` dict, or a bare string. A string resolves first
+against the `--quantization` shorthands (taking the matching layer-kind slot,
+`linear` for the lm_head fields), then against `QUANT_KEY_NAMES` as a weight
+name. Unset fields fall back to the `--quantization` shorthand's
 defaults, or for already-quantized checkpoints to whatever the checkpoint
 declares. An explicitly configured `activation: null` is not the same as an
 omitted activation: it requests unquantized (BF16) activations instead of the
 method's default.
 
-On XPU, non-block FP8 scaled-mm linear layers default to W8A16; setting `--linear-backend xpu` forces W8A8. Use `--linear-backend xpu_woq` to explicitly select weight-only quantization (W8A16). Setting `--linear-backend torch` also forces W8A8 but runs the GEMM through `torch._scaled_mm` instead of the custom XPU kernel.
+On XPU, FP8 scaled-mm linear layers (both non-block and block) use W8A8 on Xe3p (native FP8) and default to W8A16 elsewhere; on XPUs without native FP8, setting `--linear-backend xpu` forces W8A8 and `--linear-backend xpu_woq` explicitly selects weight-only quantization (W8A16). Setting `--linear-backend torch` also forces W8A8 but runs the GEMM through `torch._scaled_mm` instead of the custom XPU kernel.
 
 The CLI accepts the same shape as JSON or as dotted keys:
 
@@ -150,6 +176,12 @@ quantization:
 vllm serve <mxfp4-model> --quantization-config.linear.activation int8_per_group_32
 ```
 
+For NVFP4 checkpoints, `null` runs W4A4 linear layers weight-only:
+
+```bash
+vllm serve <nvfp4-model> --quantization-config '{"linear":{"activation":null}}'
+```
+
 Likewise, for int4 (GPTQ, AWQ, compressed-tensors WNA16) MoE checkpoints on
 RDNA3/RDNA3.5 (gfx11), `int8_per_group_32` selects the `rdna3_int4_int8` MoE
 backend, which decodes batches of up to 64 tokens with int8 activations;
@@ -177,6 +209,7 @@ Currently supported combinations are:
 | Serialized ModelOpt NVFP4 MoE | any online MoE method | Target-specific hardware requirements |
 | Serialized Quark NVFP4 MoE | any online MoE method | Target-specific hardware requirements |
 | Serialized FP8 MoE with dynamic activation quantization (`fp8`, compressed-tensors, Quark; per-tensor, per-channel or block weight scales) | any online MoE method | Target-specific hardware requirements |
+| Serialized MXFP4 MoE (`mxfp4` such as DeepSeek-V4.1-Flash or Kimi-K3, and compressed-tensors W4A8 MXFP4; not GPT-OSS) | any online MoE method | Target-specific hardware requirements |
 
 For example, serialized ModelOpt MXFP8 linears can be converted to
 per-channel-weight/per-token-activation FP8 at load time:
@@ -208,6 +241,20 @@ vllm serve ricursiveAI/Ripple-65B-Preview-NVFP4 \
 Unconverted checkpoint-quantized layers require native support for their
 checkpoint format. NVFP4-to-MXFP4 conversion can reduce accuracy; validate it
 per model or consider MXFP8 for dense and attention linears.
+
+For MoE experts stored with power-of-two (E8M0) scales, such as MXFP4, `fp8_per_block`
+uses power-of-two block scales. MXFP4 converts exactly when its scales within each
+128×128 block span at most 2^14 and the block's largest value is at least 1e-4.
+
+The MoE weight `int4_per_group_32` (ROCm only) quantizes routed experts to
+symmetric int4 with one scale per 32 input channels and BF16 activations. It
+runs on AITER's a16wi4 kernels on gfx942 with `VLLM_ROCM_USE_AITER=1`, and on
+Triton otherwise:
+
+```bash
+VLLM_ROCM_USE_AITER=1 vllm serve mistralai/Mistral-Large-4-1T-A52B \
+  --tensor-parallel-size 4 --quantization-config.moe.weight int4_per_group_32
+```
 
 !!! info
 
@@ -252,44 +299,51 @@ vllm serve amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
 ### Quantizing the lm_head
 
 The lm_head (`ParallelLMHead`) is neither a linear nor an MoE layer, but online
-quantization can quantize an fp16/bf16 lm_head at load time with the online
-linear methods. Decode reads the whole lm_head every step, so on
-bandwidth-bound GPUs a full-precision head can be one of the largest per-token
-costs, even when a checkpoint quantizes every other linear layer.
+quantization can quantize an fp16/bf16 lm_head at load time. Decode reads the
+whole lm_head every step, so on bandwidth-bound GPUs a full-precision head can
+be one of the largest per-token costs, even when the checkpoint quantizes every
+other linear layer.
 
-Select the lm_head with a [`targets`](#fine-grained-per-layer-quantization-schemes)
-pattern that contains its module name. Patterns match the full layer name, so
-`"lm_head"` only selects a top-level head; use `"re:.*lm_head$"` for models
-that nest it, such as `language_model.lm_head` in multimodal wrappers. Broad
-patterns such as `"re:.*"`, and the `linear` field, do not select it. For
-example:
+Set `lm_head` to quantize every lm_head of the model, or use a
+[`targets`](#fine-grained-per-layer-quantization-schemes) pattern that contains
+its module name. `linear` and broad patterns such as `"re:.*"` do not select it.
+Patterns match the full layer name: `"lm_head"` selects only a top-level head,
+`"re:.*lm_head$"` also a nested one such as `language_model.lm_head` in
+multimodal wrappers. Both accept these values:
 
-| Target value | Recipe | Notes |
-| ------------ | ------ | ----- |
+| Value | Recipe | Notes |
+| ----- | ------ | ----- |
 | `{"weight": "fp8_per_channel_static", "activation": null}` | fp8_e4m3 data, per-output-channel scale, BF16 activations | `"fp8_per_channel"` (W8A8) is also accepted; other FP8 schemes are not. CUDA and XPU only, use `"fp8_per_channel"` on ROCm. |
+| `"nvfp4_weight_only"` | NVFP4 data, BF16 activations | Runs on the platform's W4A16 linear kernel. |
 | `{"weight": "int4_per_group_32_asym"}` | uint4 data, one scale and zero point per 32 input channels, BF16 activations | lm_head only. Weight-only: `"activation"` may be omitted or `null`. Runs on the platform's mixed-precision (W4A16) linear kernel, e.g. `RDNAHybridW4A16LinearKernel` on gfx11/gfx12. |
+| `{"weight": "int8_per_channel_static"}` | int8 data, per-output-channel scale, BF16 activations | lm_head only, weight-only like `int4_per_group_32_asym`. Twice its bytes, with logits much closer to the BF16 lm_head. Runs on the platform's mixed-precision (W8A16) linear kernel, e.g. `RDNAW8A16LinearKernel` on gfx11/gfx12. |
+| `{"weight": "int8_per_group_32"}` | int8 data, one scale per 32 input channels, BF16 activations | lm_head only, weight-only. Closer to the BF16 lm_head than `int8_per_channel_static`, for 1/16 more bytes. Same kernels. |
 
 ```bash
 # Quark int4 checkpoint whose lm_head (language_model.lm_head) is left in bf16
 vllm serve amd/Qwen3.6-35B-A3B-Quark-UINT4-G128 \
-    --quantization-config '{"targets":{"re:.*lm_head$":{"weight":"int4_per_group_32_asym"}}}'
+    --quantization-config.lm_head int4_per_group_32_asym
 ```
 
 - The checkpoint must leave the lm_head unquantized: online re-quantization of
   a checkpoint-quantized lm_head raises `NotImplementedError`.
-- `targets` is mutually exclusive with `linear` and `moe`. To also quantize
-  the linear layers online, add patterns for them to `targets`.
-- This quantizes the model's own lm_head. It is unrelated to
-  `draft_lm_head_quantization` in `--speculative-config`, which gives a
-  speculative-decoding drafter a private quantized copy of the target's lm_head
-  and leaves the target unchanged. Both live in
-  `vllm/model_executor/layers/quantization/online/lm_head.py`, where
-  `OnlineLMHeadMethodBase` implements the weight-only methods above that are
-  specific to the lm_head.
+- `targets` is mutually exclusive with `linear`, `moe` and `lm_head`; to also
+  quantize the linear layers, add patterns for them to `targets`.
+- Models and drafters that read `lm_head.weight` directly (Gemma4 MTP,
+  DiffusionGemma, K2Horizon, DSpine, Inkling2 DSpark) or are converted to
+  sequence classification raise an error.
+- Models that build their lm_head without the quantization config (e.g.
+  DeepSeek-V4, gpt-oss, Qwen3-Next) keep it unquantized; a warning reports it
+  unless speculative decoding or pipeline parallelism is enabled.
+- Speculative-decoding drafters that share the target's lm_head (most MTP,
+  EAGLE, DSpark and DFlash drafters) use the quantized head. MTP drafters that
+  build their own lm_head quantize it with the same value; other drafters keep
+  their own lm_head unquantized.
 
 !!! warning
-    A lm_head tied to the input embeddings (e.g. small Qwen3 and Gemma models)
-    keeps the embeddings' fp16/bf16 weight and adds the `int4_per_group_32_asym`
+    An lm_head tied to the input embeddings (e.g. small Qwen3 and Gemma models)
+    keeps the embeddings' fp16/bf16 weight and adds the lm_head-only
+    (`int4_per_group_32_asym`, `int8_per_channel_static` or `int8_per_group_32`)
     copy next to it. It reduces the weight bytes read per decode step, but
     increases memory instead of saving it; the extra size is logged at load.
     The other online methods reject a tied lm_head.
@@ -298,6 +352,28 @@ vllm serve amd/Qwen3.6-35B-A3B-Quark-UINT4-G128 \
     reloading (`reload_weights`, RL weight sync): the head keeps the copy
     quantized at load while the embeddings take the new weights. Do not use it
     with weight updates.
+
+#### Quantizing the drafter's lm_head
+
+`draft_lm_head` gives a speculative-decoding drafter that shares the target's
+lm_head (EAGLE, MTP and DeepSeek-V4/V4.1 DSpark, with Model Runner V2) a
+quantized copy of it. The target keeps and verifies with its own head, so
+outputs are unchanged; only the acceptance length can move. It accepts the same
+values as `lm_head`, but copies an unquantized target lm_head, so it cannot be
+combined with `lm_head`:
+
+```bash
+vllm serve Qwen/Qwen3.6-27B \
+    --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
+    --quantization-config.draft_lm_head nvfp4_weight_only
+```
+
+The copy costs about one byte (FP8) or 0.56 bytes (NVFP4) per lm_head weight,
+e.g. 0.6 or 0.35 GiB for a 248k x 2560 head. It counts as model weights, so
+leave room for it with `--kv-cache-memory-bytes`. `draft_lm_head` sets
+`draft_lm_head_quantization` in `--speculative-config`, which also takes
+`"fp8"` for `fp8_per_channel` and `"nvfp4"` for `nvfp4_weight_only`; set only
+one of them.
 
 ### Separate Schemes for Dense and MoE Layers
 
@@ -394,25 +470,16 @@ vllm serve Qwen/Qwen3.5-35B-A3B \
 
 !!! info
 
-    - `targets` is mutually exclusive with online `linear` and `moe`: set one or the other, not both.
+    - `targets` is mutually exclusive with online `linear`, `moe` and `lm_head`: set one or the other, not both.
     - A layer that matches no `targets` pattern is left unchanged from its checkpoint dtype.
     - A layer name may not match both `targets` and `ignore`, raising an error.
     - A layer may not match more than one `targets` pattern, raising an error.
-    - The lm_head (`ParallelLMHead`) is neither a linear nor an MoE layer. It is
-      quantized only when the text of a `targets` pattern contains its module name
-      (`lm_head`), so `"re:.*"` and `"*"` do not select it, for example
-      weight-only FP8:
-      `"re:.*lm_head$": {"weight": "fp8_per_channel_static", "activation": None}`.
-      See [Quantizing the lm_head](#quantizing-the-lm_head).
-    - The lm_head supports per-channel FP8 and `int4_per_group_32_asym` only:
-      `fp8_per_channel` (W8A8), `fp8_per_channel_static` with
-      `"activation": None` (weight-only; CUDA and XPU only, use
-      `fp8_per_channel` on ROCm), or `int4_per_group_32_asym` (weight-only).
-      Other schemes, and a lm_head the checkpoint already quantizes, raise an
-      error; so does a tied lm_head, except with `int4_per_group_32_asym`. It
-      cannot be combined with `draft_lm_head_quantization` or with models that
-      read `lm_head.weight` directly (Gemma4 MTP, DiffusionGemma, K2Horizon).
-      Models converted to sequence classification raise an error.
+    - A `targets` pattern that matches no layer has no effect, and a warning
+      lists it after the model is built. The check is skipped with pipeline
+      parallelism or speculative decoding.
+    - A pattern selects the lm_head (`ParallelLMHead`) only if its text contains
+      the module name (`lm_head`), so `"re:.*"` and `"*"` do not; see
+      [Quantizing the lm_head](#quantizing-the-lm_head).
     - `"activation": None` on `fp8_per_channel_static` is valid for any linear
       layer; MoE experts reject it.
     - fnmatch-style patterns are supported only by online quantization; they are

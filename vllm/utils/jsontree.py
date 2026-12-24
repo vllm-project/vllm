@@ -4,6 +4,7 @@
 
 from collections.abc import Callable, Iterable
 from functools import reduce
+from types import EllipsisType
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, overload
 
 if TYPE_CHECKING:
@@ -86,9 +87,9 @@ def json_map_leaves(
 ) -> "BatchedTensorInputs" | _JSONTree[_U]:
     """Apply a function to each leaf in a nested JSON structure."""
     if isinstance(value, dict):
-        return {k: json_map_leaves(func, v) for k, v in value.items()}  # type: ignore
+        return {k: json_map_leaves(func, v) for k, v in value.items()}
     elif isinstance(value, list):
-        return [json_map_leaves(func, v) for v in value]  # type: ignore
+        return [json_map_leaves(func, v) for v in value]
     elif isinstance(value, tuple):
         return tuple(json_map_leaves(func, v) for v in value)
     else:
@@ -139,7 +140,7 @@ def json_reduce_leaves(
 def json_reduce_leaves(
     func: Callable[[_T, _T], _T] | Callable[[_U, _T], _U],
     value: _JSONTree[_T],
-    initial: _U = ...,  # type: ignore[assignment]
+    initial: _U | EllipsisType = ...,
     /,
 ) -> _T | _U:
     """Apply a function of two arguments cumulatively to each leaf in a
@@ -147,9 +148,9 @@ def json_reduce_leaves(
     sequence to a single value.
     """
     if initial is ...:
-        return reduce(func, json_iter_leaves(value))  # type: ignore
+        return reduce(func, json_iter_leaves(value))
 
-    return reduce(func, json_iter_leaves(value), initial)  # type: ignore
+    return reduce(func, json_iter_leaves(value), initial)
 
 
 def json_count_leaves(value: JSONTree[_T]) -> int:
