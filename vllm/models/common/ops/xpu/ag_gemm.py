@@ -73,8 +73,7 @@ def _has_fused_all_gather_matmul() -> bool:
     except ImportError:
         return False
     return (
-        hasattr(torch.ops.symm_mem, "fused_all_gather_matmul")
-        and _can_use_symm_mem()
+        hasattr(torch.ops.symm_mem, "fused_all_gather_matmul") and _can_use_symm_mem()
     )
 
 
