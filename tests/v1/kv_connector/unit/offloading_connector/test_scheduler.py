@@ -18,9 +18,11 @@ import torch
 from transformers import OPTConfig
 
 from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+    _full_attention_spec,
     _make_kv_cache_config,
     _make_mamba_hybrid_kv_cache_config,
     _make_vllm_config,
+    _swa_group,
 )
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     GPUBlock,
@@ -6176,6 +6178,40 @@ def test_sliding_window_chunk_with_null_block_is_not_stored(
         decoded_tokens=[EOS_TOKEN_ID],
         expected_stored=((0, 0), (0, 1), (1, 0), (1, 1)),
     )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("chunk,stored_blocks", [([0, 0, 7, 8], 0), ([0, 6, 7, 8], 4)])
+def test_swa_store_with_different_chunk_sizes(chunk: list[int], stored_blocks: int):
+    config = create_vllm_config(
+        block_size=4,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"blocks_per_chunk": 4, "cpu_bytes_to_use": 1 << 24},
+    )
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=32,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                _swa_group(["a"], _full_attention_spec(12), sliding_window=5),
+                _swa_group(["b"], _full_attention_spec(8), sliding_window=5),
+            ],
+        )
+    )
+    spec = CPUOffloadingSpec(build_offloading_config(config, kv_cache_config))
+    scheduler = OffloadingConnectorScheduler(spec, config, kv_cache_config)
+
+    # B's 32-token chunks can end a hit at 64, 16 tokens into A's chunk [48, 96).
+    # A needs [60, 64) in its second block, so only the first can be null.
+    request = _make_real_partial_tail_request(scheduler, "req", 96)
+    output = SchedulerOutput.make_empty()
+    _schedule_new_request(output, request, ([0] * 4 + chunk, list(range(9, 21))), 96)
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [job] = meta.store_jobs.values()
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.group_sizes[0] == stored_blocks
 
 
 def test_single_block_window_retries_last_store(request_runner):
