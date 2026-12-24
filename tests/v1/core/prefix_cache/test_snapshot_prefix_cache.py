@@ -2476,6 +2476,8 @@ def test_mode_selection(layout: str, mode: str | None, expected: str):
     scheduler = _scheduler(groups(), num_blocks=64, mode=mode, dcp=dcp)
     snapshot_cache = scheduler.kv_cache_manager.snapshot_cache
     assert (snapshot_cache is not None) == (expected == "snapshot")
+    info = scheduler.cache_config.metrics_info()
+    assert info["prefix_caching_mode"] == expected
     if layout in LAYOUTS:
         tokens = list(range(49))
         _run(scheduler, _request(tokens))

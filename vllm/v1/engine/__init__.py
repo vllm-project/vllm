@@ -11,6 +11,7 @@ import msgspec
 import numpy as np
 import torch
 
+from vllm.config.cache import PrefixCachingMode
 from vllm.config.kv_events import KVEventsConfig
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import MultiModalFeatureSpec
@@ -153,6 +154,7 @@ class EngineCoreReadyResponse:
     supports_lora: bool
     max_loras: int
     mamba_block_size: int | None = None
+    prefix_caching_mode: PrefixCachingMode = "auto"
     # KV cache capacity (None for encoder-only/attention-free models).
     kv_cache_size_tokens: int | None = None
     kv_cache_max_concurrency: float | None = None
