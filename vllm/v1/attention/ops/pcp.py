@@ -42,6 +42,10 @@ class QueryPartition:
     def token_counts(self) -> np.ndarray:
         return self.lengths.sum(axis=(1, 2))
 
+    @property
+    def segment_counts(self) -> np.ndarray:
+        return np.count_nonzero(self.lengths, axis=(1, 2))
+
     def rank_segments(self, rank: int) -> RankSegments:
         offsets, lengths = self.offsets[rank], self.lengths[rank]
         req, chunk = np.nonzero(lengths)

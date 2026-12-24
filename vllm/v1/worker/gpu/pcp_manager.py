@@ -509,7 +509,7 @@ class PCPManager:
                 global_query_lens_np=num_scheduled_tokens[segments.request_indices],
                 global_seq_lens_cpu_upper_bound_np=request_seq_lens,
                 dcp_local_seq_lens_cpu_upper_bound=shard_rows,
-                max_num_segments=max(1, max(map(len, segments_by_rank))),
+                max_num_segments=max(1, int(partition.segment_counts.max())),
             ),
             num_computed_tokens_np=local_start_pos_np,
             prefill_len_np=local_prefill_len_np,
