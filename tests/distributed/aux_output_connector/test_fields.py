@@ -158,12 +158,17 @@ def test_field_binders_snapshot_bfloat16_and_extensibility(monkeypatch):
 def test_topk_logprobs_binder_chunking_tp_scaling_and_validation(
     monkeypatch, vlm_wrapper
 ):
+    import vllm.distributed.aux_output_connector.fields as aux_fields
     import vllm.v1.worker.gpu.sample.prompt_logprob as plp
 
-    monkeypatch.setattr(plp, "CHUNK_SIZE", 2)
+    monkeypatch.setattr(
+        aux_fields,
+        "_TOPK_LOGITS_BUDGET_BYTES",
+        2 * 32 * aux_fields._TOPK_LOGITS_BYTES_PER_ELEM,
+    )
     monkeypatch.setattr(plp, "TOPK_MAX_ELEMENTS", 1024)
 
-    # tp_size=2 scales chunk size from 2 -> 4, so 9 rows execute in [4, 4, 1].
+    # vocab_per_rank=16 (tp_size=2) doubles rows from 2 -> 4, so 9 rows run [4, 4, 1].
     model, lp, lm_head = _make_lm_model(
         hidden_dim=8, vocab_size=32, tp_size=2, with_bias=True, vlm_wrapper=vlm_wrapper
     )
