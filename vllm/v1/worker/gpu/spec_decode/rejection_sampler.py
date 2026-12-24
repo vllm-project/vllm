@@ -6,6 +6,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from vllm import envs
 from vllm.config import SpeculativeConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.triton_utils import tl, triton
@@ -399,15 +400,20 @@ class RejectionSampler:
         use_processed_logits = self.sampler.logprobs_mode in PROCESSED_LOGPROBS_MODES
         num_reqs = input_batch.num_reqs
 
-        skip_chunking = (
-            not self.enable_adaptive_verification
-            and topk_workspace_bytes(logits.shape[0], logits.shape[1])
-            <= max_chunk_logits * logits.shape[1] * 4
-            and get_topk_first_n_keep(
+        skip_chunking = False
+        if (
+            logits.shape[0] > max_chunk_logits
+            and not self.enable_adaptive_verification
+            and not (logprobs_dims is not None and envs.VLLM_BATCH_INVARIANT)
+        ):
+            topk_n_keep = get_topk_first_n_keep(
                 self, logits, draft_logits, input_batch.idx_mapping_np
             )
-            > 0
-        )
+            skip_chunking = (
+                topk_n_keep > 0
+                and topk_workspace_bytes(logits.shape[0], logits.shape[1], topk_n_keep)
+                <= max_chunk_logits * logits.shape[1] * _FP32_BYTES
+            )
         if logits.shape[0] <= max_chunk_logits or skip_chunking:
             # One chunk covers the batch. Adaptive verification compacts the logits
             # without updating cu_num_logits_np (it keeps the pre-compacted layout),
