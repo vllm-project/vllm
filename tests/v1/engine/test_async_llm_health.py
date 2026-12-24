@@ -7,13 +7,18 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import psutil
 import pytest
 
+from tests.config_utils import create_test_vllm_config
+from vllm.config import ParallelConfig, SchedulerConfig
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.engine import EngineHealthState
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.core import DPEngineCoreProc, EngineCoreProc
 from vllm.v1.engine.exceptions import EngineSleepingError, EngineUnhealthyError
+from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+from vllm.v1.worker.worker_base import WorkerBase
 
 OK = EngineHealthState.OK
 BUSY = EngineHealthState.BUSY
@@ -41,10 +46,63 @@ def test_engine_probes_only_idle_ranks(
     core.scheduler = SimpleNamespace(
         pause_state=PauseState.PAUSED_ALL if paused else PauseState.UNPAUSED
     )
-    core.model_executor = SimpleNamespace(is_sleeping=asleep, probe_forward=Mock())
+    core.eep_scaling_state = None
+    core.model_executor = SimpleNamespace(
+        is_sleeping=asleep, probe_forward=Mock(), collective_rpc=Mock()
+    )
 
     assert core.check_health_generate() == expected
     assert core.model_executor.probe_forward.called == probed
+
+
+class ModellessWorker(WorkerBase):
+    def init_device(self) -> None: ...
+
+    def load_model(self, *, load_dummy_weights: bool = False) -> None: ...
+
+
+@pytest.fixture
+def two_worker_executor(monkeypatch):
+    """A real executor over two worker processes that load no model."""
+    monkeypatch.setenv("VLLM_CPU_OMP_THREADS_BIND", "nobind")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    executor = MultiprocExecutor(
+        create_test_vllm_config(
+            parallel_config=ParallelConfig(
+                tensor_parallel_size=2,
+                distributed_executor_backend="mp",
+                worker_cls=f"{__name__}.ModellessWorker",
+                numa_bind=False,
+            ),
+            scheduler_config=SchedulerConfig.default_factory(async_scheduling=False),
+        )
+    )
+    yield executor
+    executor.shutdown()
+
+
+def test_moe_dp_probe_detects_frozen_worker(two_worker_executor, monkeypatch):
+    """An idle MoE DP rank is not ready while any of its workers is frozen,
+    including one whose output the engine does not read."""
+    core = object.__new__(DPEngineCoreProc)
+    core.has_work = Mock(return_value=False)  # type: ignore[method-assign]
+    core.scheduler = SimpleNamespace(pause_state=PauseState.UNPAUSED)
+    core.eep_scaling_state = None
+    core.model_executor = two_worker_executor
+    assert core.check_health_generate() == OK
+
+    worker = psutil.Process(two_worker_executor.workers[1].proc.pid)
+    worker.suspend()
+    with monkeypatch.context() as m:
+        m.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "2")
+        with pytest.raises(TimeoutError):
+            core.check_health_generate()
+    # Workers can be waiting on peers' transfers while elastic EP prepares.
+    core.eep_scaling_state = Mock()
+    assert core.check_health_generate() == OK
+    core.eep_scaling_state = None
+    worker.resume()
+    assert core.check_health_generate() == OK
 
 
 def make_async_engine(*rank_results) -> AsyncLLM:

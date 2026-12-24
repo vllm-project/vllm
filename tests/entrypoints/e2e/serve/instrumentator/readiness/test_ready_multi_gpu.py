@@ -3,15 +3,16 @@
 """`/health_generate` against injected failures across two GPUs (DP=2 and PP=2).
 
 MoE DP ranks step in lockstep waves where idle ranks run dummy batches, and
-must not be probed with an ad-hoc dummy batch; dense DP ranks are independent
-engines that can be probed like a single engine.
+must not be probed with an ad-hoc dummy batch, only by waiting for their
+workers; dense DP ranks are independent engines that can be probed like a
+single engine.
 """
 
 import time
 
 import pytest
 
-from tests.utils import multi_gpu_marks
+from tests.utils import find_server_process, multi_gpu_marks
 from vllm.platforms import current_platform
 
 from .utils import PROBE_TIMEOUT_S, ready_probe_server
@@ -64,9 +65,28 @@ def test_moe_collective_mismatch_while_idle():
         assert srv.ready_body()["reason"] == "probe_timeout"
 
 
-def test_dense_latent_cuda_error_while_idle():
-    """A latent CUDA fault on an idle dense DP rank is caught by its probe."""
-    with ready_probe_server(DENSE_MODEL, DENSE_DP_ARGS) as srv:
+def test_moe_frozen_worker_while_idle():
+    """A worker process that stops responding on an idle MoE DP rank is caught."""
+    with ready_probe_server(MOE_MODEL, MOE_DP_ARGS) as srv:
+        assert srv.status() == 200
+        find_server_process(srv.server, "Worker_DP1").suspend()
+        body = srv.wait_until_unready()
+        assert body is not None
+        assert body["reason"] == "probe_timeout"
+        assert body["engine_ranks"] == [1]
+        assert srv.status("/health") == 200
+
+
+@pytest.mark.parametrize(
+    ("model", "args"),
+    [
+        pytest.param(DENSE_MODEL, DENSE_DP_ARGS, id="dense"),
+        pytest.param(MOE_MODEL, MOE_DP_ARGS, id="moe"),
+    ],
+)
+def test_latent_cuda_error_while_idle(model, args):
+    """A latent CUDA fault on an idle DP rank is caught by its probe."""
+    with ready_probe_server(model, args) as srv:
         assert srv.status() == 200
         srv.rpc("fault_ima_now", "1")
         assert srv.wait_until_unready() is not None

@@ -2895,11 +2895,16 @@ class DPEngineCoreProc(EngineCoreProc):
             self.engines_running = True
 
     def _probe_forward(self) -> None:
-        """Liveness only: the reply proves the busy loop is not wedged.
+        """Only wait for the workers and their queued device work.
 
         A dummy batch here would run outside the DP wave and could deadlock
         against a peer's wave collectives.
         """
+        # Elastic EP prepares while serving, and its transfers can wait on peers.
+        if self.eep_scaling_state is None:
+            self.model_executor.collective_rpc(
+                "synchronize_device", timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS
+            )
 
     def barrier(self):
         """Blocking barrier on the DP process group (test-only utility)."""
