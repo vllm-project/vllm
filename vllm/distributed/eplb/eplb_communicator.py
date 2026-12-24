@@ -937,11 +937,11 @@ def create_eplb_communicator(
         group_coordinator: Process-group coordinator that provides the
             device and CPU communication groups.
         backend: Communicator backend name (`"torch_nccl"`,
-            `"torch_gloo"`, `"pynccl"`, `"nixl"`, or `"symm_mem"`).
-            Falls back to `"torch_nccl"` when *None*.
+            `"torch_gloo"`, `"torch_xccl"`, `"pynccl"`, `"nixl"`, or
+            `"symm_mem"`). Falls back to `"torch_nccl"` when *None*.
             Stateless (elastic EP) groups support `"torch_nccl"`,
-            `"pynccl"`, and `"nixl"`; `"torch_nccl"` is silently
-            promoted to `"pynccl"`.  When tensors reside on CPU,
+            `"pynccl"`, `"torch_xccl"`, and `"nixl"`; `"torch_nccl"` is
+            silently promoted to `"pynccl"`.  When tensors reside on CPU,
             `"torch_gloo"` or
             `"torch_nccl"` are used via the CPU process group.
         expert_weights: Expert weight tensors for *all* MoE layers.
@@ -1005,8 +1005,8 @@ def create_eplb_communicator(
     if is_stateless and backend != "nixl":
         if backend not in ("torch_nccl", "pynccl"):
             raise ValueError(
-                f"Elastic EP requires 'torch_nccl', 'pynccl', or 'nixl' "
-                f"EPLB communicator (got '{backend}')."
+                "Elastic EP requires 'torch_nccl', 'pynccl', 'torch_xccl', or "
+                f"'nixl' EPLB communicator (got '{backend}')."
             )
         if backend == "torch_nccl":
             logger.warning(
