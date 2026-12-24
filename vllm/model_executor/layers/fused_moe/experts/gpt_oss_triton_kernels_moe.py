@@ -134,87 +134,34 @@ def _constrain_cdna_tiles(num_rows: int, num_experts: int) -> None:
         update_opt_flags_constraints({"block_m": _cdna4_block_m(num_rows, num_experts)})
 
 
-# RDNA4 (gfx12x, 64KB LDS, no native FP4) upcasts MXFP4 inside the kernel.
-# Pin small decode tiles (16x64x256, 4 warps) for low-M decode batches and
-# batch tiles (64x256x64, 8 warps) above the 512-row switch (M * top_k rows).
-_GFX12X_DECODE_MAX_ROWS = 512
-_GFX12X_DECODE_TILES = {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4}
-_GFX12X_BATCH_TILES = {"block_m": 64, "block_n": 256, "block_k": 64, "num_warps": 8}
-
-# Scoped 32-expert gpt-oss-20b BF16 specialization on gfx12x (handles both
-# padded 3072 and unpadded 2880 dims for compatibility with #71131):
-# block_k=128 up to 512 rows (128 tokens at top-4) and a mid-batch 32x64x128
-# tier for 513..768 rows (129..192 tokens at top-4).
-_GFX12X_32E_NUM_EXPERTS = 32
-_GFX12X_32E_DIMS = (2880, 3072)
-_GFX12X_32E_DECODE_MAX_ROWS = 512
-_GFX12X_32E_MID_MAX_ROWS = 768
-_GFX12X_32E_DECODE_TILES = {
-    "block_m": 16,
-    "block_n": 64,
-    "block_k": 128,
-    "num_warps": 4,
-}
-_GFX12X_32E_MID_TILES = {
-    "block_m": 32,
-    "block_n": 64,
-    "block_k": 128,
-    "num_warps": 4,
-}
+# triton_kernels switches gfx12x from 16-row to 64-row tiles above 512 rows, whatever
+# the number of experts. While experts still get few rows each, most of a 64-row tile
+# is padding, so keep a smaller block_m until they can fill it.
+_GFX12X_DEFAULT_SMALL_TILE_MAX_ROWS = 512
+# Below 32, since routing is uneven and some experts already need a second tile.
+_GFX12X_MAX_ROWS_PER_EXPERT = 28
+_GFX12X_DEFAULT_TILES = dict.fromkeys(("block_m", "block_n", "block_k", "num_warps"))
 
 
-def _select_gfx12x_tiles(
-    num_rows: int,
-    *,
-    num_experts: int,
-    hidden_dim: int,
-    inter_dim: int,
-    dtype: torch.dtype,
-    has_expert_map: bool,
-) -> dict[str, int]:
+def _gfx12x_tiles(num_rows: int, num_experts: int) -> dict[str, int | None]:
+    """Matmul tiles for gfx12x; None values keep the triton_kernels default."""
+    per_expert = num_rows // max(1, num_experts)
     if (
-        not has_expert_map
-        and dtype == torch.bfloat16
-        and num_experts == _GFX12X_32E_NUM_EXPERTS
-        and hidden_dim in _GFX12X_32E_DIMS
-        and inter_dim in _GFX12X_32E_DIMS
-        and 1 <= num_rows <= _GFX12X_32E_MID_MAX_ROWS
+        num_rows <= _GFX12X_DEFAULT_SMALL_TILE_MAX_ROWS
+        or per_expert >= _GFX12X_MAX_ROWS_PER_EXPERT
     ):
-        return (
-            _GFX12X_32E_DECODE_TILES
-            if num_rows <= _GFX12X_32E_DECODE_MAX_ROWS
-            else _GFX12X_32E_MID_TILES
-        )
-    return (
-        _GFX12X_DECODE_TILES
-        if num_rows <= _GFX12X_DECODE_MAX_ROWS
-        else _GFX12X_BATCH_TILES
-    )
+        return _GFX12X_DEFAULT_TILES
+    block_m = 16 if per_expert < 16 else 32
+    return {"block_m": block_m, "block_n": 64, "block_k": 256, "num_warps": 4}
 
 
-def _constrain_gfx12x_tiles(
-    num_rows: int,
-    *,
-    num_experts: int,
-    hidden_dim: int,
-    inter_dim: int,
-    dtype: torch.dtype,
-    has_expert_map: bool,
-) -> None:
+def _constrain_gfx12x_tiles(num_rows: int, num_experts: int) -> None:
     """Pin the matmul tiles for the following calls on gfx12x (triton_kernels 3.8)."""
     from vllm.platforms.rocm import on_gfx12x
 
     if on_gfx12x():
-        update_opt_flags_constraints(
-            _select_gfx12x_tiles(
-                num_rows,
-                num_experts=num_experts,
-                hidden_dim=hidden_dim,
-                inter_dim=inter_dim,
-                dtype=dtype,
-                has_expert_map=has_expert_map,
-            )
-        )
+        # Constraints persist across calls, so the default has to be restored too.
+        update_opt_flags_constraints(_gfx12x_tiles(num_rows, num_experts))
 
 
 def _patch_make_bitmatrix_metadata() -> None:
@@ -845,7 +792,6 @@ def triton_kernel_moe_forward(
         apply_router_weight_on_input=apply_router_weight_on_input,
         global_num_experts=effective_global_num_experts,
         expert_map=effective_expert_map,
-        has_expert_map=expert_map is not None,
     )
 
 
@@ -868,7 +814,6 @@ def triton_kernel_fused_experts(
     expert_map: torch.Tensor | None = None,
     intermediate_cache: torch.Tensor | None = None,
     a1q_scale: torch.Tensor | None = None,
-    has_expert_map: bool = False,
 ) -> torch.Tensor:
     """Triton implementation of fused expert computation using OAI kernels."""
     assert activation == MoEActivation.SWIGLUOAI, (
@@ -881,14 +826,7 @@ def triton_kernel_fused_experts(
         assert quant_config is not None
         M, K = hidden_states.shape[-2:]
         _constrain_cdna_tiles(M * topk, w1.shape[0])
-        _constrain_gfx12x_tiles(
-            M * topk,
-            num_experts=w1.shape[0],
-            hidden_dim=K,
-            inter_dim=w2.shape[1],
-            dtype=hidden_states.dtype,
-            has_expert_map=has_expert_map,
-        )
+        _constrain_gfx12x_tiles(M * topk, w1.shape[0])
         a_ragged = routing_data.ragged
         gather_tok = routing_data.gather_tok
         gammas = routing_data.gate_scal
@@ -1374,7 +1312,6 @@ class OAITritonExperts(BaseOAITritonExperts):
             expert_map=None,  # applied already
             intermediate_cache=workspace2,
             a1q_scale=a1q_scale,
-            has_expert_map=expert_map is not None,
         )
 
 
@@ -1534,14 +1471,7 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
             act_out_dim = self.adjust_N_for_activation(w1.shape[2], activation)
             M, K = hidden_states.shape[-2:]
             _constrain_cdna_tiles(M * topk, w1.shape[0])
-            _constrain_gfx12x_tiles(
-                M * topk,
-                num_experts=local_num_experts,
-                hidden_dim=K,
-                inter_dim=w2.shape[1],
-                dtype=hidden_states.dtype,
-                has_expert_map=expert_map is not None,
-            )
+            _constrain_gfx12x_tiles(M * topk, w1.shape[0])
             a_ragged = routing_data.ragged
             gather_tok = routing_data.gather_tok
             gammas = routing_data.gate_scal
