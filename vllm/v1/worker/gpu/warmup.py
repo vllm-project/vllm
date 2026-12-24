@@ -113,10 +113,10 @@ def _reserved_block_count(
 
 
 def _warmup_token_ids(model_runner: GPUModelRunner, num_tokens: int) -> list[int]:
-    """Distinct-looking prompt token ids that stay within the vocabulary, which
-    can be smaller than a full-budget or full-length prompt."""
+    """Start each DP replica at a different offset and wrap within the vocabulary."""
     vocab_size = model_runner.model_config.get_vocab_size()
-    return [i % vocab_size for i in range(num_tokens)]
+    offset = model_runner.dp_rank * vocab_size // model_runner.dp_size
+    return [(offset + i) % vocab_size for i in range(num_tokens)]
 
 
 def _warmup_block_counter(
