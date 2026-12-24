@@ -631,6 +631,11 @@ def compare(
     *,
     with_vllm_metrics: bool = False,
 ) -> None:
+    if __package__:
+        from .benchmark_tiering import Scenario
+    else:
+        from benchmark_tiering import Scenario
+
     def load(d: Path) -> tuple[str, dict]:
         data = json.loads((d / "results.json").read_text())
         return data["mode"], {r["name"]: r for r in data["results"]}
@@ -661,13 +666,9 @@ def compare(
     print(f"  Mode: {mode_b}")
     print(f"  Scenarios: {', '.join(sorted(b)) or 'None'}")
     for name in names:
-        # Tier capacities may differ by design. Only warn on known workload fields.
-        spec_a, spec_b = a[name].get("spec") or {}, b[name].get("spec") or {}
-        differences = [
-            f"{key}={spec_a[key]} -> {spec_b[key]}"
-            for key in ("concurrency", "phase", "prefix_tokens", "isl_tokens")
-            if key in spec_a and key in spec_b and spec_a[key] != spec_b[key]
-        ]
+        differences = Scenario.workload_differences(
+            a[name].get("spec") or {}, b[name].get("spec") or {}
+        )
         if differences:
             changes = ", ".join(differences)
             print(f"WARNING: workload differs for {name}: {changes}", file=sys.stderr)
