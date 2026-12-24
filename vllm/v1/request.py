@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import enum
+import hashlib
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -26,7 +27,7 @@ from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.metrics.stats import PrefillStats, RequestSpecDecodeMetrics
 from vllm.v1.structured_output.request import StructuredOutputRequest
 from vllm.v1.token_buffer import TokenBuffer
-from vllm.v1.utils import ConstantList
+from vllm.v1.utils import ConstantList, tensor_data
 
 if TYPE_CHECKING:
     from vllm.lora.request import LoRARequest
@@ -306,6 +307,17 @@ class Request:
             self._all_token_ids.extend(token_ids)
 
         self.update_block_hashes()
+
+    def get_prompt_embeds_hash(self, start: int, end: int) -> bytes | None:
+        """Cache the digest of each prompt embedding range used for hashing."""
+        if self.prompt_embeds is None:
+            return None
+        key = (start, end)
+        digest = self._prompt_embeds_per_block_hashes.get(key)
+        if digest is None:
+            digest = hashlib.sha256(tensor_data(self.prompt_embeds[start:end])).digest()
+            self._prompt_embeds_per_block_hashes[key] = digest
+        return digest
 
     def update_block_hashes(self) -> None:
         """Compute block hashes for any new full blocks and append them."""

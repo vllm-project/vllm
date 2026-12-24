@@ -248,14 +248,17 @@ Request-level tiers such as P2P can receive these hits. The filesystem tier
 only receives newly computed chunks. This behavior is automatic and requires
 no additional setting.
 
-Self-describing `BlockStored.extra_keys` contains one entry per announced hash,
+## Extra keys in self-describing KV events
+
+`BlockStored.extra_keys` contains one entry per announced hash,
 using the GPU event format for LoRA names, multimodal identifiers and relative
 offsets, the cache salt on the first block, and prompt-embedding digests.
 With lookahead hashing enabled, multimodal offsets and prompt-embedding
 digests cover the same lookahead window as GPU events. These fields remain
 available when an asynchronous store completes after its request is released.
 Recurrent checkpoints carry only the final block's extra keys and lookahead
-tokens. Sliding-window and chunked-local stores report extra keys only for
+tokens. If the checkpoint omits the first block, it also drops the cache salt.
+Sliding-window and chunked-local stores report extra keys only for
 the blocks after the last null page. If the connector did not capture the
 windowed store, it emits a placeholder. Placeholder events carry no tokens,
 parent hash, or namespace metadata.
