@@ -6,6 +6,7 @@ from types import ModuleType
 
 import torch
 
+from vllm.config import CompilationMode, get_current_vllm_config_or_none
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_SCALE_DTYPE,
@@ -89,8 +90,10 @@ class EmulationMxfp8LinearKernel(Mxfp8LinearKernel):
             weight = dequant_mxfp8_to_bf16(weight.contiguous(), weight_scale)
         replace_parameter(layer, "weight", weight.contiguous())
         replace_parameter(layer, "weight_scale", weight_scale)
-        # AITER's kernels for a few rows read a second copy of the weight, in FP8.
-        op = _gemm_small_m_op()
+        # A compiled model never calls AITER's kernels, so it keeps no copy for them.
+        config = get_current_vllm_config_or_none()
+        compiled = config and config.compilation_config.mode != CompilationMode.NONE
+        op = None if compiled else _gemm_small_m_op()
         packed = op and op.gemm_bf16_small_m_pack(layer.weight.data)
         refill_derived(layer, "_small_m_weight", packed)
 

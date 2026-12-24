@@ -7,6 +7,12 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm.config import (
+    CompilationConfig,
+    CompilationMode,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.platforms import current_platform
 
 
@@ -162,6 +168,15 @@ def test_other_calls_keep_the_current_path(aiter_gemm):
     linear(x[:1])
     project(o[:1])
     assert not aiter_gemm.mock_calls
+
+
+@pytest.mark.parametrize("mode", [CompilationMode.NONE, CompilationMode.VLLM_COMPILE])
+def test_only_uncompiled_models_keep_a_copy(aiter_gemm, mode):
+    config = VllmConfig(compilation_config=CompilationConfig(mode=mode))
+    with set_current_vllm_config(config):
+        layer, _ = _mxfp8_layer(*WO_B)
+    kept = layer._small_m_weight is not None
+    assert kept == (mode == CompilationMode.NONE)
 
 
 @torch.inference_mode()
