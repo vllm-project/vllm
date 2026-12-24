@@ -8,16 +8,22 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image as PILImage
+from transformers import Gemma3nConfig
+from transformers.models.gemma3n import modeling_gemma3n as hf_gemma3n
 from transformers.models.gemma4 import Gemma4AudioFeatureExtractor
 
-from vllm.config import ModelConfig
+from vllm.config import ModelConfig, get_current_vllm_config
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.layers.fusion.mm_input_norm import (
     FusedMMInputNorm,
     build_mm_input_norm,
 )
 from vllm.model_executor.model_loader import get_model_cls
-from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
+from vllm.model_executor.model_loader.reload.inplace import (
+    reload_weights_from_iterator,
+)
+from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.models.gemma3n_mm import (
     Gemma3nForConditionalGeneration,
     Gemma3nMultimodalEmbedder,
@@ -783,42 +789,90 @@ def test_encoder_cudagraph_config_respects_max_soft_tokens(mm_processor_kwargs):
     assert config.capture_axes == ((70, 140, 280, 560),)
 
 
-def test_gemma3n_embeds_hard_tokens_with_their_embedder(dist_init):
+@pytest.mark.parametrize(
+    "reload_mode",
+    [
+        pytest.param(
+            "direct",
+            marks=pytest.mark.skipif(
+                current_platform.is_cpu(),
+                reason="oneDNN linear layers replace their weight parameter after "
+                "loading, which direct reload refuses",
+            ),
+        ),
+        "layerwise",
+    ],
+)
+def test_gemma3n_embeds_hard_tokens_with_their_embedder(
+    dist_init, monkeypatch, reload_mode
+):
     """Tokens in the vision and audio vocabularies, such as <end_of_image>, are
     embedded by embed_vision / embed_audio as in Transformers; other tokens
     keep their text embedding. The embeddings follow a weight update."""
-    device = current_platform.device_type
-    text_config = SimpleNamespace(hidden_size=6)
+    monkeypatch.setenv("VLLM_RELOAD_MODE", reload_mode)
+    device = torch.device(current_platform.device_type)
+    config = Gemma3nConfig()
+    hidden_size = config.text_config.hidden_size
+    mm_configs = {
+        "embed_vision": config.vision_config,
+        "embed_audio": config.audio_config,
+    }
+    # The last text token, then the first and last token of each modality.
+    input_ids = [config.vision_config.vocab_offset - 1]
+    for mm_config in mm_configs.values():
+        first = mm_config.vocab_offset
+        input_ids += [first, first + mm_config.vocab_size - 1]
 
-    def build_embedder(vocab_offset: int) -> Gemma3nMultimodalEmbedder:
-        config = SimpleNamespace(
-            hidden_size=8, rms_norm_eps=1e-6, vocab_offset=vocab_offset, vocab_size=4
+    def random_checkpoint() -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        """Random embedder weights and the embeddings Transformers gives them."""
+        weights = {}
+        expected = [torch.zeros(1, hidden_size)]
+        for i, (name, mm_config) in enumerate(mm_configs.items()):
+            embedder = hf_gemma3n.Gemma3nMultimodalEmbedder(
+                mm_config, config.text_config
+            )
+            for param in embedder.parameters():
+                torch.nn.init.normal_(param)
+            for key, value in embedder.state_dict().items():
+                weights[f"model.{name}.{key}"] = value
+            hard_ids = torch.tensor(input_ids[1 + 2 * i : 3 + 2 * i])
+            with torch.no_grad():
+                expected.append(embedder(input_ids=hard_ids))
+        return weights, torch.cat(expected)
+
+    def check_embeddings(expected: torch.Tensor) -> None:
+        output = model._embed_text_input_ids(
+            torch.tensor(input_ids, device=device),
+            lambda ids: torch.zeros(len(ids), hidden_size, device=device),
+            is_multimodal=None,
         )
-        return Gemma3nMultimodalEmbedder(config, text_config)
+        torch.testing.assert_close(output.cpu(), expected, rtol=1e-4, atol=1e-4)
 
     model = object.__new__(Gemma3nForConditionalGeneration)
     torch.nn.Module.__init__(model)
-    with torch.device(device):
-        model.embed_vision = build_embedder(vocab_offset=100)
-        model.embed_audio = build_embedder(vocab_offset=104)
+    with device:
+        for name, mm_config in mm_configs.items():
+            embedder = Gemma3nMultimodalEmbedder(mm_config, config.text_config)
+            setattr(model, name, embedder)
+        record_metadata_for_reloading(model)  # as the loader does at cold start
+    model_config = SimpleNamespace(
+        quantization=None, word_embeddings_untied_by_checkpoint=False
+    )
 
-    # The first round is the initial load, the second a weight update; both end
-    # in finalize_model_weights.
-    for _ in range(2):
-        for param in model.parameters():
-            torch.nn.init.normal_(param)
-        finalize_model_weights(model)
+    weights, expected = random_checkpoint()
+    model.load_weights(weights.items())
+    process_weights_after_loading(model, model_config, device)
+    check_embeddings(expected)
 
-        output = model._embed_text_input_ids(
-            torch.tensor([1, 100, 103, 104, 107, 108], device=device),
-            lambda ids: torch.zeros(len(ids), 6, device=device),
-            is_multimodal=None,
-        )
-        with torch.no_grad():
-            vision = model.embed_vision(torch.tensor([100, 103], device=device))
-            audio = model.embed_audio(torch.tensor([104, 107], device=device))
-        text = torch.zeros(1, 6, device=device)
-        torch.testing.assert_close(output, torch.cat([text, vision, audio, text]))
+    weights, expected = random_checkpoint()
+    reload_weights_from_iterator(
+        get_current_vllm_config(),
+        model,
+        weights.items(),
+        is_checkpoint_format=True,
+        model_config=model_config,
+    )
+    check_embeddings(expected)
 
 
 @pytest.mark.parametrize(
