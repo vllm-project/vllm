@@ -3934,6 +3934,8 @@ def test_hisparse_resolve_residency_preserves_rows_across_eviction(row_width, kv
         (64, 576, True),
         (65, 32, False),
         (129, 576, True),
+        # Longer than the 2048 bytes a warp loads before it stores them.
+        (8, 2064, True),
     ],
 )
 @pytest.mark.parametrize("use_graph", [False, True])

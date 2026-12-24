@@ -84,8 +84,13 @@ __device__ __forceinline__ int next_slot(int h, int size) {
   return h + 1 == size ? 0 : h + 1;
 }
 
+// 16-byte loads a lane issues before it stores them, so that a warp keeps
+// several host reads per lane in flight.
+constexpr int kCopyVecsPerLane = 4;
+
 // Copy one row of `row_bytes` bytes with a single warp, 16 bytes at a time
-// when the addresses allow it, else 4 bytes or 1 byte at a time.
+// when the addresses allow it, else 4 bytes or 1 byte at a time. `src` and
+// `dst` must not overlap.
 __device__ __forceinline__ void copy_row_warp(int lane_id, const char* src,
                                               char* dst, int64_t row_bytes) {
   const auto alignment = reinterpret_cast<uintptr_t>(src) |
@@ -95,8 +100,24 @@ __device__ __forceinline__ void copy_row_warp(int lane_id, const char* src,
     const int64_t num_vec = row_bytes / 16;
     const vec16_t* src4 = reinterpret_cast<const vec16_t*>(src);
     vec16_t* dst4 = reinterpret_cast<vec16_t*>(dst);
-    for (int64_t j = lane_id; j < num_vec; j += kWarpSize) {
-      HISPARSE_STORE_CG(dst4 + j, HISPARSE_LOAD_CG(src4 + j));
+    constexpr int64_t kChunk =
+        static_cast<int64_t>(kCopyVecsPerLane) * kWarpSize;
+    for (int64_t chunk = 0; chunk < num_vec; chunk += kChunk) {
+      vec16_t vals[kCopyVecsPerLane];
+#pragma unroll
+      for (int i = 0; i < kCopyVecsPerLane; ++i) {
+        const int64_t j = chunk + lane_id + i * kWarpSize;
+        if (j < num_vec) {
+          vals[i] = HISPARSE_LOAD_CG(src4 + j);
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < kCopyVecsPerLane; ++i) {
+        const int64_t j = chunk + lane_id + i * kWarpSize;
+        if (j < num_vec) {
+          HISPARSE_STORE_CG(dst4 + j, vals[i]);
+        }
+      }
     }
     return;
   }
@@ -865,7 +886,7 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
 // Prefill staging: copy the planned host rows (miss_mask != 0) into the
 // staged cache. Fixed shape (num_rows x top_k), so it is CUDA-graph-capture
 // safe.
-__global__ void hisparse_gather_plan_kernel(
+__global__ __launch_bounds__(1024) void hisparse_gather_plan_kernel(
     const char* __restrict__ host_cache,         // [host_rows, row_bytes]
     char* __restrict__ hot_cache,                // [hot_rows, row_bytes]
     const int32_t* __restrict__ global_indices,  // [num_rows, top_k]
