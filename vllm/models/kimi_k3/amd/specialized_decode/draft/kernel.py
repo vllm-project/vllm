@@ -65,6 +65,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     bf2_f32,
     bf16_pair,
     bf16_round,
+    fp8_pack4,
     hw_exp2,
     hw_rsq,
     ld_i32,
@@ -168,6 +169,7 @@ class DraftPostBuild:
     # gets the rows (the first tail launch's residual)
     embed: bool = False
     timeline: bool = False  # per-CTA stamps of the TL points into ``tl``
+    kv_fp8: bool = False  # next draft head stores scaled E4M3 K and V
 
 
 def gu_tasks(inter: int) -> int:
@@ -183,6 +185,7 @@ def gu_split(s: int) -> bool:
 def check(key: DraftPostBuild) -> None:
     assert 1 <= key.tokens <= MAX_S, key.tokens
     assert key.inter % 128 == 0 and gu_tasks(key.inter) == NW, key.inter
+    assert not key.kv_fp8 or key.pre
     assert key.post or key.pre, "a launch with neither part"
     assert not (key.embed and key.post), "the embeddings: the first launch only"
 
@@ -539,7 +542,9 @@ def gu_mfmas(lane, wave, xl, s, ops, c0, c1, acc):
                 xb = fx.Vector.from_elements(
                     [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
                 )
-            acc = mfma_bf16(ops[i][q].bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), acc)
+            acc = mfma_bf16(
+                ops[i][q].bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), acc
+            )
     return acc
 
 
@@ -614,15 +619,27 @@ def finish_head(c, key, a, h):
     16 partial tasks (4 row groups x 4 K slices) summed in slice order -> bf16
     (the qkv GEMM's output); q / k: RMSNorm (bf16(bf16(x rstd) w), as vLLM's
     rms_norm) and neox RoPE (bf16(bf16(x cos) -/+ bf16(y sin)), as vLLM's
-    rotary_embedding on bf16); q -> ``q_out`` [S, 12, 64], k / v -> the bf16
+    rotary_embedding on bf16); q -> ``q_out`` [S, 12, 64], k / v -> the draft
     cache at the token's slot (none for a pad row's -1). Thread: token =
     wave (+ 8 a round), dim = lane."""
-    s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
+    s, tid, wave = c["S"], c["tid"], c["wave"]
     if tid < 16:
         c["poll"]([(c["qkvrdy"], 16 * h + tid, 1)])
     gpu.barrier()
     for tg in range(-(-s // WAVES)):
         finish_head_rows(c, key, a, h, wave + WAVES * tg)
+
+
+def scaled_kv_word(o, scale):
+    """Four adjacent post-RoPE K or projected V values, BF16 -> FP8 E4M3.
+
+    An aligned lane d sees d+1 via XOR 1, d+2 via XOR 2 and d+3 through
+    the two shuffles. Every lane participates before the store predicate.
+    """
+    val = fx.Float32(o / scale)
+    val = fx.max(fx.min(val, fx.Float32(448.0)), fx.Float32(-448.0))
+    odd = xshfl(val, 1)
+    return fp8_pack4(val, odd, xshfl(val, 2), xshfl(odd, 2))
 
 
 @traced
@@ -658,13 +675,23 @@ def finish_head_rows(c, key, a, h, tw):
     p = xshfl(n, 32)
     xc = bf16_round(n * cs)
     ys = bf16_round(p * sn)
-    o = is_v.select(v, (d < HEAD_DIM // 2).select(bf16_round(xc - ys), bf16_round(xc + ys)))
+    o = is_v.select(
+        v, (d < HEAD_DIM // 2).select(bf16_round(xc - ys), bf16_round(xc + ys))
+    )
     word = bf16_pair(o, xshfl(o, 1)).bitcast(fx.Int32)
     even = (d % 2) == 0
     if is_q & live & even:
         bo.buffer_store(word, rsrc(a["q_out"]), ((t * Q_HEADS + h) * HEAD_DIM + d) // 2)
     slot = ld_i32(a["slots"], 2 * t)
-    if ~is_q & live & even & (slot >= 0):
+    if const_expr(key.kv_fp8):
+        ks = ld_i32(a["k_scale"], 0).bitcast(fx.Float32)
+        vs = ld_i32(a["v_scale"], 0).bitcast(fx.Float32)
+        kv_word = scaled_kv_word(o, is_v.select(vs, ks))
+        writer = (d % 4) == 0
+    else:
+        kv_word = word
+        writer = even
+    if ~is_q & live & writer & (slot >= 0):
         kvh = (h - Q_HEADS) % KV_HEADS
         blk = fx.Int64(slot // a["kv_bs"])
         off = fx.Int64(slot % a["kv_bs"])
@@ -674,7 +701,7 @@ def finish_head_rows(c, key, a, h, tw):
             + off * fx.Int64(a["kv_s2"])
             + fx.Int64(d + is_v.select(fx.Int32(HEAD_DIM), fx.Int32(0)))
         )
-        global_store(a["kv"] + e * 2, word)
+        global_store(a["kv"] + e * (1 if key.kv_fp8 else 2), kv_word)
 
 
 @traced
@@ -728,6 +755,8 @@ ABI = KernelAbi(
         "kv_s1",
         "kv_s2",
         "kv_bs",
+        "k_scale",
+        "v_scale",
         "q_out",
         "tl",
         "ids",
@@ -773,6 +802,7 @@ def build(key: DraftPostBuild):
     keyed = key_tuple(key, _SOURCES)
     name = f"k3_dspark_post_s{s}_i{inter}_p{int(key.post)}{int(key.pre)}"
     name += "_e" if key.embed else ""
+    name += "_kvfp8" if key.kv_fp8 else ""
     name += "_t" if key.timeline else ""
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -797,6 +827,8 @@ def build(key: DraftPostBuild):
         kv_s1: Int32,
         kv_s2: Int32,
         kv_bs: Int32,
+        k_scale: Int64,
+        v_scale: Int64,
         q_out: Int64,
         tl: Int64,
         ids: Int64,
@@ -825,9 +857,7 @@ def build(key: DraftPostBuild):
             peer[region] = [
                 shift(preg(b, off, region), fx.Int64(par) * half) for b in bases
             ]
-            peer[region + "_own"] = shift(
-                preg(own, off, region), fx.Int64(par) * half
-            )
+            peer[region + "_own"] = shift(preg(own, off, region), fx.Int64(par) * half)
         c = {
             "S": s,
             "tid": tid,
@@ -1002,6 +1032,8 @@ def build(key: DraftPostBuild):
                     "kv_s1": kv_s1,
                     "kv_s2": kv_s2,
                     "kv_bs": kv_bs,
+                    "k_scale": k_scale,
+                    "v_scale": v_scale,
                     "q_out": q_out,
                 },
             )
@@ -1029,6 +1061,8 @@ def build(key: DraftPostBuild):
         kv_s1: Int32,
         kv_s2: Int32,
         kv_bs: Int32,
+        k_scale: Int64,
+        v_scale: Int64,
         q_out: Int64,
         tl: Int64,
         ids: Int64,
@@ -1063,6 +1097,8 @@ def build(key: DraftPostBuild):
             kv_s1,
             kv_s2,
             kv_bs,
+            k_scale,
+            v_scale,
             q_out,
             tl,
             ids,
@@ -1115,15 +1151,18 @@ def draft_post_launch(
     embeddings. With ``key.pre``, ``pre`` holds the next layer's ``w_qkv``
     [1024, 7168], ``w_qn`` / ``w_kn`` [64], ``cos_sin`` [P, 64] bf16,
     ``positions`` / ``slots`` [S] int64, ``kv`` (its cache, logical [blocks,
-    2, block_size, 128] bf16) and ``q_out`` [S, 12, 64]; ``w_nn`` is its
+    2, block_size, 128] bf16 or E4M3 with FP32 tensor scales ``k_scale``
+    and ``v_scale``) and ``q_out`` [S, 12, 64]; ``w_nn`` is its
     input_layernorm. ``peers`` is the TP table of the draft's peer buffer
     (``peer_bytes``), ``scratch`` at least ``scratch_bytes(key)``."""
     import torch
 
     s = key.tokens
-    shapes = [(w_nn, (HIDDEN,))]
+    shapes: list[tuple[torch.Tensor, tuple[int, ...]]] = [(w_nn, (HIDDEN,))]
     if key.embed:
-        assert res_in.dim() == 2 and res_in.shape[1] == HIDDEN and res_in.is_contiguous()
+        assert (
+            res_in.dim() == 2 and res_in.shape[1] == HIDDEN and res_in.is_contiguous()
+        )
         assert res_in.numel() * 2 < 2**32 and ids.dtype == torch.int32
         shapes += [(ids, (s,)), (res_out, (s, HIDDEN))]
     else:
@@ -1143,15 +1182,24 @@ def draft_post_launch(
     if key.pre:
         p = pre
         kv = p["kv"]
+        if key.kv_fp8:
+            assert kv.dtype in (torch.uint8, torch.float8_e4m3fn), kv.dtype
+            assert kv.data_ptr() % 4 == 0 and all(
+                kv.stride(i) % 4 == 0 for i in range(3)
+            )
+            for scale in (p["k_scale"], p["v_scale"]):
+                assert scale.dtype == torch.float32 and scale.numel() == 1
+                assert scale.device == kv.device
+        else:
+            assert kv.dtype == torch.bfloat16, kv.dtype
         assert (
-            kv.dtype == torch.bfloat16
-            and kv.dim() == 4
-            and kv.shape[1] == KV_HEADS
-            and kv.shape[3] == 2 * HEAD_DIM
+            kv.dim() == 4 and kv.shape[1] == KV_HEADS and kv.shape[3] == 2 * HEAD_DIM
         ), (kv.dtype, tuple(kv.shape))
         assert kv.stride(3) == 1 and max(kv.stride(i) for i in range(3)) < 2**31
         kv_st = (kv.stride(0), kv.stride(1), kv.stride(2), kv.shape[2])
-        assert p["cos_sin"].dtype == torch.bfloat16 and p["cos_sin"].shape[1] == HEAD_DIM
+        assert (
+            p["cos_sin"].dtype == torch.bfloat16 and p["cos_sin"].shape[1] == HEAD_DIM
+        )
         assert p["positions"].dtype == torch.int64 and p["slots"].dtype == torch.int64
         shapes += [
             (p["w_qkv"], (QKV_ROWS, HIDDEN)),
@@ -1185,6 +1233,8 @@ def draft_post_launch(
         _ptr(p.get("slots")),
         _ptr(p.get("kv")),
         *kv_st,
+        _ptr(p.get("k_scale")),
+        _ptr(p.get("v_scale")),
         _ptr(p.get("q_out")),
         _ptr(tl),
         _ptr(ids),

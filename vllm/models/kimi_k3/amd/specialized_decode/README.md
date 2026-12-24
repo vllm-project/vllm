@@ -200,6 +200,27 @@ The draft model and rejection sampler are configured separately.
 
 ## Drafters
 
+### DSpark at concurrency one
+
+When using the Kimi K3.1 DSpark checkpoint with seven draft positions
+and TP8 on gfx950, the following switches are opt-in.
+
+- `K31_LOCAL_MARKOV=1` keeps each rank's 20,480 base logits local during
+  Markov sampling. The final biased logits and token maxima are gathered.
+- `K31_FUSED_TOPP=1` enables the AMD top-p mask on up to eight rows for
+  vocabulary size 163,840, independently of the other AKR switches.
+- `K31_DRAFT_FP8_MONO=1` enables per-tensor E4M3FN cache writes in the
+  fused draft projection. `K31_DRAFT_FP8_CTX=1` enables scaled FP8 writes
+  for the draft's context tokens. To use these two options, set
+  `"kv_cache_dtype":"fp8"` **in the DSpark speculative configuration**.
+  The target's KV cache setting is independent. Both paths use each
+  draft layer's K and V scales.
+
+With these switches unset, the existing paths apply. These options leave
+draft token count and the rejection method under the caller's control.
+Use real block rejection for quality checks. Synthetic acceptance is
+only for benchmarks that specify a calibrated acceptance length.
+
 The specialized decode serves the target model's layers. The draft runs vLLM's
 DSpark speculator either way, with its own KV cache group(s). Both Kimi-K3.1
 DSpark drafts are served:

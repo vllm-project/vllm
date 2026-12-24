@@ -8,6 +8,7 @@ non-TRITON_ATTN caches, V scales, partial RoPE, a layer without a slot
 mapping), which runs stock; why is logged once."""
 
 import functools
+import os
 
 import torch
 
@@ -46,13 +47,28 @@ def model_why_not(model) -> str | None:
         return "head dim or KV heads not a power of 2"
     if model._k_norm_weights.shape != (model._num_attn_layers, model._head_dim):
         return "K norm weights"
+    fp8 = os.getenv("K31_DRAFT_FP8_CTX", "0") == "1" and model._attn_layers[
+        0
+    ].impl.kv_cache_dtype in ("fp8", "fp8_e4m3")
     for attn in model._attn_layers:
         impl = attn.impl
         if not isinstance(impl, TritonAttentionImpl):
             return f"draft attention {type(impl).__name__}"
         if impl.attn_type != AttentionType.DECODER:
             return f"attention type {impl.attn_type}"
-        if impl.kv_cache_dtype != "auto" or impl._is_per_token_head_quant:
+        if fp8:
+            from vllm.v1.kv_cache_interface import KVQuantMode
+
+            if (
+                impl.kv_cache_dtype not in ("fp8", "fp8_e4m3")
+                or impl._kv_quant_mode != KVQuantMode.FP8_PER_TENSOR
+                or impl.fp8_dtype != torch.float8_e4m3fn
+            ):
+                return "draft context needs per-tensor E4M3FN"
+            for scale in (attn._k_scale, attn._v_scale):
+                if scale.dtype != torch.float32 or scale.numel() != 1:
+                    return "draft FP8 scale must be an FP32 scalar"
+        elif impl.kv_cache_dtype != "auto" or impl._is_per_token_head_quant:
             return f"KV cache dtype {impl.kv_cache_dtype}"
     return None
 
@@ -75,6 +91,7 @@ def _why_not(model, context_slot_mapping) -> str | None:
         [a.kv_cache for a in model._attn_layers],
         model._num_kv_heads,
         model._head_dim,
+        kv_fp8=model._attn_layers[0].impl.kv_cache_dtype in ("fp8", "fp8_e4m3"),
     )
 
 
@@ -106,6 +123,10 @@ def _wrap_precompute(stock):
             all_kv = all_kv.contiguous()
         if not isinstance(context_slot_mapping, (list, tuple)):
             context_slot_mapping = [context_slot_mapping] * L
+        scales = None
+        if self._attn_layers[0].impl.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+            scales = [(a._k_scale, a._v_scale) for a in self._attn_layers]
+            logger.info_once("Draft context K/V store: scaled E4M3FN")
         ctx_kv_store.store_context_kv(
             all_kv,
             context_positions,
@@ -115,6 +136,7 @@ def _wrap_precompute(stock):
             self._rope_is_neox,
             [a.kv_cache for a in self._attn_layers],
             list(context_slot_mapping),
+            scales=scales,
         )
 
     return precompute_and_store_context_kv

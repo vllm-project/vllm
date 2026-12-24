@@ -22,6 +22,7 @@ to replace.
 up the draft monokernels (``draft.runtime``)."""
 
 import functools
+import os
 
 import torch
 
@@ -62,6 +63,50 @@ def fused_markov_ok(spec, num_reqs: int) -> bool:
     return True
 
 
+def _local_markov(spec, num_reqs: int, sample_hidden: torch.Tensor) -> bool:
+    """Skip the draft lm_head gather only for the matching unpadded TP8 shard."""
+    if os.getenv("K31_LOCAL_MARKOV", "0") != "1":
+        return False
+    from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
+    from vllm.models.kimi_k3.amd.ops import markov_sample
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import tpgather
+
+    model = spec.model
+    if (
+        type(model) is not Qwen3DSparkForCausalLM
+        or num_reqs != 1
+        or spec.num_speculative_steps != 7
+        or spec.use_confidence_head
+        or "compute_draft_logits" in vars(model)
+    ):
+        return False
+    lm, lp = model.lm_head, model.logits_processor
+    vocab = lp.org_vocab_size
+    if (
+        vocab != 163840
+        or lm.num_embeddings_padded != vocab
+        or lm.tp_size != 8
+        or lp.logits_as_input
+        or not lp.use_all_gather
+    ):
+        return False
+    tp = tpgather.markov_tp(num_reqs, vocab)
+    if tp is None or tp[1] != lm.tp_size:
+        return False
+    nv = vocab // tp[1]
+    assert lm.tp_rank == tp[0]
+    assert lm.shard_indices.org_vocab_start_index == tp[0] * nv
+    assert lm.shard_indices.org_vocab_end_index == (tp[0] + 1) * nv
+    # Qwen3DSparkForCausalLM.compute_draft_logits is exactly this call
+    # with skip_gather=False. Keep the same LM projection and arithmetic.
+    base = lp(lm, sample_hidden, skip_gather=True)
+    assert base.shape == (spec.num_speculative_steps, nv)
+    if not markov_sample.run(spec, num_reqs, base.unsqueeze(0), tp, local_base=True):
+        return False
+    logger.info_once("DSpark TP8 Markov reads local base logits, %d columns", nv)
+    return True
+
+
 def sample_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> None:
     """``DSparkSpeculator._sample_sequential`` when ``fused_markov_ok``: the
     base logits, then the fused launches (or, if they decline the base logits,
@@ -75,6 +120,8 @@ def sample_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> None:
     n_spec = spec.num_speculative_steps
     num_sample = num_reqs * n_spec
     sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
+    if _local_markov(spec, num_reqs, sample_hidden):
+        return
     base_logits = spec.model.compute_draft_logits(sample_hidden)
     base_logits = base_logits.view(num_reqs, n_spec, base_logits.shape[-1])
     from vllm.models.kimi_k3.amd.specialized_decode.levers import tpgather
@@ -109,9 +156,7 @@ def sample_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> None:
         else:
             embed = torch.stack(embeds, dim=1)
         confidence = spec.model.compute_confidence(sample_hidden, embed.flatten(0, 1))
-        spec.draft_token_confidence_probs[:num_reqs] = confidence.view(
-            num_reqs, n_spec
-        )
+        spec.draft_token_confidence_probs[:num_reqs] = confidence.view(num_reqs, n_spec)
 
 
 def _wrap_sample_sequential(stock):

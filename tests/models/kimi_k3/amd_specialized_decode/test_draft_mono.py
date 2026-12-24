@@ -10,19 +10,20 @@ chain replayed bit-identically."""
 import importlib.util
 import sys
 import time
+from dataclasses import replace
 
 import pytest
 import ray
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from vllm.platforms import current_platform
 
 from tests.utils import (
     init_test_distributed_environment,
     multi_gpu_test,
     multi_process_parallel,
 )
-from vllm.platforms import current_platform
 
 bf = torch.bfloat16
 COS_MIN = 0.9999
@@ -69,10 +70,14 @@ def _weights(rank: int, device, seed: int = 0):
     gn = torch.Generator(device=device).manual_seed(1000 * seed + 99)
     return {
         "w_o": _randn(g, dk.HIDDEN, dk.OK, scale=(dk.OK * dk.TP) ** -0.5),
-        "w_pn": (1.0 + 0.1 * torch.randn(dk.HIDDEN, generator=gn, device=device)).to(bf),
+        "w_pn": (1.0 + 0.1 * torch.randn(dk.HIDDEN, generator=gn, device=device)).to(
+            bf
+        ),
         "w_gu": _randn(g, 2 * INTER, dk.HIDDEN, scale=dk.HIDDEN**-0.5),
         "w_d": _randn(g, dk.HIDDEN, INTER, scale=(INTER * dk.TP) ** -0.5),
-        "w_nn": (1.0 + 0.1 * torch.randn(dk.HIDDEN, generator=gn, device=device)).to(bf),
+        "w_nn": (1.0 + 0.1 * torch.randn(dk.HIDDEN, generator=gn, device=device)).to(
+            bf
+        ),
     }
 
 
@@ -138,7 +143,7 @@ def _key(
 
 
 def _cos_sin(device, npos: int = 4096):
-    """vLLM's neox RotaryEmbedding cache (theta 1e4, rotary dim 64) as the
+    """VLLM's neox RotaryEmbedding cache (theta 1e4, rotary dim 64) as the
     stock op reads it: [cos | sin] in bf16."""
     inv = 1.0 / (1e4 ** (torch.arange(0, 64, 2, device=device).float() / 64))
     f = torch.outer(torch.arange(npos, device=device).float(), inv)
@@ -163,12 +168,16 @@ def _pre_inputs(rank: int, device, s: int, seed: int = 0):
             0, 4096, (s,), generator=gn, device=device, dtype=torch.int64
         ),
         "slots": slots.to(torch.int64),
-        "kv": torch.zeros(nblk, dk.KV_HEADS, BS, 2 * dk.HEAD_DIM, dtype=bf, device=device),
-        "q_out": torch.full((s, dk.Q_HEADS, dk.HEAD_DIM), float("nan"), dtype=bf, device=device),
+        "kv": torch.zeros(
+            nblk, dk.KV_HEADS, BS, 2 * dk.HEAD_DIM, dtype=bf, device=device
+        ),
+        "q_out": torch.full(
+            (s, dk.Q_HEADS, dk.HEAD_DIM), float("nan"), dtype=bf, device=device
+        ),
     }
 
 
-def _pre_reference(src, w_nn, p):
+def _pre_reference(src, w_nn, p) -> tuple[torch.Tensor, torch.Tensor]:
     """The stock next-layer head: input_layernorm -> qkv_proj -> q / k RMSNorm
     (vLLM's rms_norm rounding) -> neox RoPE on bf16 -> the cache write."""
     s = src.shape[0]
@@ -208,6 +217,63 @@ def _check_pre(p, q_ref, kv_ref, what):
     assert _rel_l2(p["q_out"], q_ref) < 2e-2, what
     assert _cos(p["kv"], kv_ref) > COS_MIN, (what, _cos(p["kv"], kv_ref))
     assert torch.equal(p["kv"] == 0, kv_ref == 0), (what, "cache slots written")
+
+
+def _fp8_cache(cache, slots, k_scale, v_scale):
+    """Quantize the same BF16 K and V rows with vLLM's cache writer."""
+    from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+        triton_reshape_and_cache_flash,
+    )
+
+    result = torch.zeros_like(cache, dtype=torch.uint8)
+    k, v = cache.transpose(1, 2).chunk(2, -1)
+    kc, vc = result.view(torch.float8_e4m3fn).transpose(1, 2).chunk(2, -1)
+    rows = slots.clamp_min(0)
+    triton_reshape_and_cache_flash(
+        k[rows // BS, rows % BS].contiguous(),
+        v[rows // BS, rows % BS].contiguous(),
+        kc,
+        vc,
+        slots,
+        "fp8",
+        k_scale,
+        v_scale,
+    )
+    return result
+
+
+@needs_gfx950
+@torch.inference_mode()
+def test_draft_fp8_context_matches_cache_writer() -> None:
+    """Each layer uses its own scales and leaves the padded slots untouched."""
+    from vllm.models.kimi_k3.amd.ops import ctx_kv_store
+
+    g = torch.Generator(device="cuda").manual_seed(247)
+    pos = torch.arange(17, device=g.device)
+    args = (
+        _randn(g, 17, 5, 2, 2, 64),
+        pos,
+        _randn(g, 5, 64),
+        _cos_sin(g.device, 17),
+        EPS,
+        True,
+    )
+    caches = [
+        torch.zeros(2, BS, 2, 128, device=g.device, dtype=bf).transpose(1, 2)
+        for _ in range(5)
+    ]
+    packed = [torch.zeros_like(c, dtype=torch.uint8) for c in caches]
+    slots = [(pos * 7 + i) % (2 * BS) for i in range(5)]
+    for i, ids in enumerate(slots):
+        ids[i] = -1
+    scales = [
+        (torch.tensor(2.0**i, device=g.device), torch.tensor(2.0**-i, device=g.device))
+        for i in range(5)
+    ]
+    ctx_kv_store.store_context_kv(*args, caches, slots)
+    ctx_kv_store.store_context_kv(*args, packed, slots, scales=scales)
+    for i, cache in enumerate(caches):
+        assert torch.equal(packed[i], _fp8_cache(cache, slots[i], *scales[i])), i
 
 
 @needs_gfx950
@@ -327,11 +393,39 @@ def _post_worker(
         assert _rel_l2(res_out, ref_res) < 1e-2, ("post+pre", s)
         _check_pre(p, *_pre_reference(res_out, w["w_nn"], p), ("post+pre", s))
 
+        if s == NSPEC:
+            # Repeat the fused tail + head with per-tensor E4M3 writes.
+            ks = torch.tensor(0.125, device=device)
+            vs = torch.tensor(3.0, device=device)
+            packed = dict(
+                p,
+                kv=torch.zeros_like(p["kv"], dtype=torch.uint8),
+                q_out=torch.empty_like(p["q_out"]),
+                k_scale=ks,
+                v_scale=vs,
+            )
+            runner.step_begin()
+            dk.draft_post_launch(
+                replace(_key(s, pre=True), kv_fp8=True),
+                attn=attn,
+                res_in=res_in,
+                res_out=res_out,
+                pre=packed,
+                slot=1,
+                **w,
+                **runner.args(),
+            )
+            assert torch.equal(packed["q_out"], p["q_out"])
+            ref_kv = _fp8_cache(p["kv"], p["slots"], ks, vs)
+            assert torch.equal(packed["kv"], ref_kv)
+
         # the first launch gathering the embeddings (a replicated table): the
         # rows copied bitwise, the head bit-equal to the launch given the rows
         g = torch.Generator(device=device).manual_seed(77)
         table = _randn(g, 4096, dk.HIDDEN)
-        ids = torch.randint(0, 4096, (s,), generator=g, device=device, dtype=torch.int32)
+        ids = torch.randint(
+            0, 4096, (s,), generator=g, device=device, dtype=torch.int32
+        )
         rows = torch.full((s, dk.HIDDEN), float("nan"), dtype=bf, device=device)
         pe = _pre_inputs(rank, device, s, seed=2)
         pr = _pre_inputs(rank, device, s, seed=2)
@@ -398,6 +492,42 @@ VOCAB = 163840
 NSPEC = 7
 
 
+@needs_gfx950
+@torch.inference_mode()
+def test_fused_top_p_matches_split_mask(monkeypatch) -> None:
+    """A draft-length verify batch with tied logits and one unmasked row."""
+    from vllm.v1.sample.ops import topk_topp_triton as topp
+
+    from vllm.models.kimi_k3.amd import akr_sampling
+
+    monkeypatch.setenv("K31_FUSED_TOPP", "1")
+    g = torch.Generator(device="cuda").manual_seed(213)
+    logits = _randn(g, NSPEC + 1, VOCAB, scale=4.0).float()
+    p = torch.full((NSPEC + 1,), 0.95, device=g.device)
+    p[-1] = 1.0
+    saved = topp.split_top_p_override
+    try:
+        topp.split_top_p_override = None
+        ref = topp.apply_top_k_top_p_triton(logits.clone(), None, p)
+        installed = akr_sampling.install_top_p(VOCAB)
+        try:
+            from amd_kernels.sampling import top_p_mask_common as masks
+        except ImportError:
+            assert not installed
+        else:
+            supported = (
+                hasattr(masks, "warmup_top_p_mask")
+                and hasattr(masks, "top_p_mask_unsupported_reason")
+                and masks.available()
+                and (VOCAB,) in masks.top_p_mask_shapes()
+            )
+            assert installed == supported
+        got = topp.apply_top_k_top_p_triton(logits, None, p)
+        assert torch.equal(got.view(torch.int32), ref.view(torch.int32))
+    finally:
+        topp.split_top_p_override = saved
+
+
 def _markov_spec(device, greedy: bool, seed: int = 0):
     """The DSpark speculator's state the Markov launches read, one request
     (random Markov weights at the release draft's shapes, the same on every
@@ -448,6 +578,7 @@ def _markov_check(monkeypatch, tp_size, pp_size, rank, distributed_init_port, be
     device = _init_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
 
     from vllm.distributed import tensor_model_parallel_all_gather
+
     from vllm.models.kimi_k3.amd.ops import markov_sample
     from vllm.models.kimi_k3.amd.specialized_decode.draft import markov
     from vllm.models.kimi_k3.amd.specialized_decode.draft.runtime import DraftRunner
@@ -468,7 +599,9 @@ def _markov_check(monkeypatch, tp_size, pp_size, rank, distributed_init_port, be
         base = _randn(g, NSPEC, VOCAB, scale=3.0)
         local = base[:, rank * nv : (rank + 1) * nv].contiguous()
         ref = _fresh(spec)
-        assert markov_sample.run(ref, 1, base.view(1, NSPEC, VOCAB), (rank, tp_size, gather))
+        assert markov_sample.run(
+            ref, 1, base.view(1, NSPEC, VOCAB), (rank, tp_size, gather)
+        )
         return spec, local, ref
 
     def same(got, ref):
@@ -481,6 +614,11 @@ def _markov_check(monkeypatch, tp_size, pp_size, rank, distributed_init_port, be
     for greedy in (False, True):
         for seed in range(3):
             spec, local, ref = case(greedy, seed)
+            sharded = _fresh(spec)
+            assert markov_sample.run(
+                sharded, 1, local.unsqueeze(0), (rank, tp_size, gather), local_base=True
+            )
+            assert same(sharded, ref), (greedy, seed, "local base logits")
             got = _fresh(spec)
             runner.step_begin()
             markov.run(got, st, local, runner.epoch, rank)
@@ -543,7 +681,9 @@ def _markov_bench_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_p
 @needs_gfx950
 @needs_ll_allreduce
 @multi_gpu_test(num_gpus=8)
-def test_markov_tp8_tokens_equal_the_stock_lever(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_markov_tp8_tokens_equal_the_stock_lever(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The persistent Markov launch samples the stock lever's (MARKOV +
     MARKOVTP) tokens and draft logits bitwise, probabilistic and greedy, the
     ranks agree, and a captured graph replays them."""
@@ -574,7 +714,7 @@ def test_setup_markov_without_the_markov_module(
     assert runtime.DraftMono.setup_markov(None, None) == f"{runtime.MARKOV_ENV} not 1"
     monkeypatch.setenv(runtime.MARKOV_ENV, "1")
     why = runtime.DraftMono.setup_markov(None, None)
-    assert why.startswith("no persistent Markov launch here")
+    assert why is not None and why.startswith("no persistent Markov launch here")
 
 
 @ray.remote(num_gpus=1, max_calls=1)
@@ -585,7 +725,7 @@ def _bench_worker(
     rank: int,
     distributed_init_port: str,
 ) -> None:
-    """us a layer: a graph of the epoch bump + five chained launches (their
+    """Us a layer: a graph of the epoch bump + five chained launches (their
     weights 5 x 88 MB, past the LLC), the mean of 100 replays."""
     device = _init_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
 

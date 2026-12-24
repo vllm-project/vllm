@@ -23,6 +23,8 @@
   the same cache.
 """
 
+import os
+
 import torch
 
 from vllm.logger import init_logger
@@ -34,7 +36,10 @@ logger = init_logger(__name__)
 # ---------------------------------------------------------------- top-p
 def install_top_p(vocab: int) -> bool:
     """`vocab`: the sampled logits' width (the lm_head's unpadded vocabulary)."""
-    if not akr_nonlayer.switch("TOPP"):
+    # Keep all other AKR routes, in particular the draft monokernels,
+    # on the user's settings when testing the top-p mask independently.
+    local = vocab == 163840 and os.getenv("K31_FUSED_TOPP", "0") == "1"
+    if not local and not akr_nonlayer.switch("TOPP"):
         return False
     from vllm.v1.sample.ops import topk_topp_triton
 
@@ -57,7 +62,19 @@ def install_top_p(vocab: int) -> bool:
     ):
         return False
 
+    if local:
+        try:
+            from amd_kernels.sampling.top_p_mask_common import warmup_top_p_mask
+        except ImportError:
+            return False
+
+        warmup_top_p_mask(
+            vocab, torch.device("cuda", torch.accelerator.current_device_index())
+        )
+
     def override(logits: torch.Tensor, p: torch.Tensor, mask_value: float) -> bool:
+        if local and logits.shape[0] > 8:
+            return False
         if mask_value != float("-inf") or top_p_mask_unsupported_reason(logits, p):
             return False
         top_p_mask(logits, p)

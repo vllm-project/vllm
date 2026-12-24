@@ -17,9 +17,14 @@ draft's launches never share mailboxes with the target's kernels. The epoch is
 bumped once a forward (inside the draft's CUDA graph).
 """
 
+from typing import TYPE_CHECKING
+
 import torch
 
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.models.kimi_k3.amd.specialized_decode.draft.markov import MarkovState
 
 logger = init_logger(__name__)
 
@@ -60,8 +65,7 @@ def keep_backbone_uncompiled() -> bool:
 
     setattr(DFlashQwen3Model, IGNORE_COMPILE_KEY, True)
     logger.info_once(
-        "DSpark draft monokernels: the draft backbone stays out of torch.compile"
-        " (%s)",
+        "DSpark draft monokernels: the draft backbone stays out of torch.compile (%s)",
         NOCOMPILE_ENV,
     )
     return True
@@ -82,7 +86,7 @@ def platform_reason(device=None) -> str | None:
     if not on_gfx950():
         return "not gfx950"
     if device is None:
-        device = torch.cuda.current_device()
+        device = torch.accelerator.current_device_index()
     props = torch.cuda.get_device_properties(device)
     if props.multi_processor_count != dk.BLOCKS:
         return f"{props.multi_processor_count} CUs (the launches need {dk.BLOCKS})"
@@ -233,6 +237,11 @@ class DraftRunner:
         }
 
 
+def fp8_draft(attn) -> bool:
+    """Only the GQA drafter, with an explicitly requested E4M3 cache."""
+    return attn.kv_cache_dtype in ("fp8", "fp8_e4m3")
+
+
 def head_reason(model) -> str | None:
     """Why the layers' heads (qkv_proj, the q / k norms, RoPE, the cache
     write) stay vLLM's ops (None: the launches run them). Local checks."""
@@ -252,7 +261,19 @@ def head_reason(model) -> str | None:
                 f"the attention backend is {type(impl).__name__}"
                 f" ({getattr(impl, '_off_reason', None)})"
             )
-        if a.attn.kv_cache_dtype not in ("auto", "bfloat16"):
+        if fp8_draft(a.attn) and os_flag("K31_DRAFT_FP8_MONO", "0") == "1":
+            from vllm.platforms import current_platform
+            from vllm.v1.kv_cache_interface import KVQuantMode
+
+            if (
+                impl._kv_quant_mode != KVQuantMode.FP8_PER_TENSOR
+                or current_platform.fp8_dtype() != torch.float8_e4m3fn
+            ):
+                return "draft requires per-tensor E4M3FN on gfx950"
+            for scale in (a.attn._k_scale, a.attn._v_scale):
+                if scale.dtype != torch.float32 or scale.numel() != 1:
+                    return "draft FP8 scale must be an FP32 scalar"
+        elif a.attn.kv_cache_dtype not in ("auto", "bfloat16"):
             return f"KV cache dtype {a.attn.kv_cache_dtype}"
         if a.v_scale is not None:
             return "attention_value_scale"
@@ -310,7 +331,6 @@ def embed_table(m):
     """The draft's replicated input embedding table [V, 7168] bf16, or None
     (the first launch then takes vLLM's embeddings)."""
     from vllm.models.kimi_k3.amd.specialized_decode.draft import kernel as dk
-
     from vllm.models.kimi_k3.amd.specialized_decode.levers import switch
 
     # (unset: vLLM's embeddings in the measured conc 1 deployment, else the launch's)
@@ -372,6 +392,7 @@ class DraftMono:
                     "w_qkv": a.qkv_proj.weight,
                     "w_qn": a.q_norm.weight,
                     "w_kn": a.k_norm.weight,
+                    "kv_fp8": heads and fp8_draft(a.attn),
                 }
             )
             if heads and a.rotary_emb.cos_sin_cache.dtype != bf:
@@ -382,7 +403,7 @@ class DraftMono:
         # the last forward ran on the launches (its epoch was bumped): the
         # Markov launch's tags are this forward's
         self.mono_fwd = False
-        self.markov = None  # markov.MarkovState (``setup_markov``)
+        self.markov: MarkovState | None = None
 
     def setup_markov(self, spec) -> str | None:
         """The persistent Markov launch's state, or why the stock lever keeps
@@ -422,6 +443,7 @@ class DraftMono:
         if self.markov is None or not self.mono_fwd or num_reqs != 1:
             return False
         from vllm.models.kimi_k3.amd.specialized_decode.draft import markov
+
         model = spec.model
         vocab = self.markov.vocab
         why = markov.why_not(spec, num_reqs, vocab, self.runner.rank, markov.TP)
@@ -451,6 +473,7 @@ class DraftMono:
                 pre=True,
                 qk_eps=self.qk_eps,
                 embed=embed,
+                kv_fp8=w["kv_fp8"],
             )
         w = self.weights[i]
         return self.dk.DraftPostBuild(
@@ -460,6 +483,7 @@ class DraftMono:
             out_eps=w["out_eps"],
             pre=pre,
             qk_eps=self.qk_eps,
+            kv_fp8=pre and self.weights[i + 1]["kv_fp8"],
         )
 
     def keys(self, s: int) -> set:
@@ -481,7 +505,9 @@ class DraftMono:
         os.environ["COMPILE_ONLY"] = "1"
         try:
             for key in sorted(keys, key=str):
-                dk.build(key)(*[0] * len(dk.ABI.names), stream=torch.cuda.current_stream())
+                dk.build(key)(
+                    *[0] * len(dk.ABI.names), stream=torch.cuda.current_stream()
+                )
         finally:
             if old is None:
                 del os.environ["COMPILE_ONLY"]
@@ -518,7 +544,7 @@ class DraftMono:
         return res_out, out
 
     def head_args(self, i: int, positions, ctx) -> dict:
-        _, _, kv, slots = ctx
+        _, attn, kv, slots = ctx
         w = self.weights[i]
         s = positions.shape[0]
         return {
@@ -529,6 +555,8 @@ class DraftMono:
             "positions": positions,
             "slots": slots[:s],
             "kv": kv,
+            "k_scale": attn._k_scale if w["kv_fp8"] else None,
+            "v_scale": attn._v_scale if w["kv_fp8"] else None,
             "q_out": self.q[:s],
         }
 
@@ -591,7 +619,7 @@ class DraftMono:
         return x
 
     def _forward_ops(self, positions, input_embeds) -> torch.Tensor:
-        """vLLM's heads and attention, a tail launch a layer."""
+        """VLLM's heads and attention, a tail launch a layer."""
         m = self.m
         residual = input_embeds
         x = m.layers[0].input_layernorm(input_embeds)
@@ -636,6 +664,14 @@ class DraftMono:
         for i in range(n):
             md, layer, kv, _ = ctxs[i]
             impl = layer.impl
+            fp8 = self.weights[i]["kv_fp8"]
+            if fp8:
+                logger.info_once(
+                    "DSpark draft mono: E4M3FN K/V with per-layer FP32 scales, "
+                    "cache dtype %s, %d byte per element",
+                    kv.dtype,
+                    kv.element_size(),
+                )
             flydsl_swa_gqa_fwd(
                 q,
                 kv,
@@ -646,6 +682,8 @@ class DraftMono:
                 ao,
                 impl.scale,
                 impl._window,
+                layer._k_scale if fp8 else None,
+                layer._v_scale if fp8 else None,
             )
             nxt = self.head_args(i + 1, positions, ctxs[i + 1]) if i + 1 < n else None
             residual, x = self.tail(i, ao.view(s, -1), residual, nxt)

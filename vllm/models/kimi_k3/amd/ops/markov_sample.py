@@ -124,6 +124,7 @@ def _k31_markov_step_kernel(
     NSUB: tl.constexpr,
     TP_SPLIT: tl.constexpr = False,
     NKEY: tl.constexpr = 1,
+    LOCAL_BASE: tl.constexpr = False,
 ):
     r64 = tl.program_id(0).to(tl.int64)
     p = tl.program_id(1)
@@ -161,7 +162,10 @@ def _k31_markov_step_kernel(
         acc += tl.sum(w.to(tl.float32) * e[None, :], axis=1)
     # The GEMV output is bf16; a bf16 tensor add is one FP32 add rounded once.
     bias = acc.to(tl.bfloat16).to(tl.float32)
-    base = tl.load(base_ptr + r64 * base_stride + v, mask=vmask, other=0.0)
+    # Only the base logits can be shard-local. W2, the Gumbel draw and
+    # the packed token continue to use global vocabulary indices.
+    base_v = vl if LOCAL_BASE else v
+    base = tl.load(base_ptr + r64 * base_stride + base_v, mask=vmask, other=0.0)
     logits = (base.to(tl.float32) + bias).to(tl.bfloat16)
     lf = tl.where(vmask, logits.to(tl.float32), float("-inf"))
 
@@ -368,9 +372,12 @@ def run(
     num_reqs: int,
     base_logits: torch.Tensor,
     tp: tuple[int, int, Callable[[torch.Tensor], torch.Tensor]] | None = None,
+    *,
+    local_base: bool = False,
 ) -> bool:
     """The Markov loop of ``_sample_sequential`` from its base logits
-    ([num_reqs, k, V]) on. Returns False, having done nothing, when the base
+    ([num_reqs, k, V], or [1, k, V/TP] with local_base) on.
+    Returns False, having done nothing, when the base
     logits are not what the fused launch takes.
 
     ``tp`` = (rank, size, all_gather_last): each rank's launches read only its
@@ -380,6 +387,9 @@ def run(
     token is the whole-vocabulary launch's (``tp_split_why_not`` first)."""
     n_spec = spec.num_speculative_steps
     vocab = base_logits.shape[-1]
+    if local_base:
+        assert tp is not None and num_reqs == 1
+        vocab *= tp[1]
     head = spec.model.model.markov_head
     w1, w2 = head.markov_w1.weight, head.markov_w2.weight
     # Greedy drafts: no cache (the launch neither reads nor writes it).
@@ -395,7 +405,7 @@ def run(
         why = "non-contiguous base logits"
     elif w2.shape[0] < vocab:
         why = f"{w2.shape[0]} Markov rows for vocabulary {vocab}"
-    elif cache.shape[-1] < vocab:
+    elif not greedy and cache.shape[-1] < vocab:
         why = f"a {cache.shape[-1]}-wide draft logits cache for vocabulary {vocab}"
     if why is not None:
         logger.info_once("DSpark fused Markov sampling off: %s", why)
@@ -417,7 +427,7 @@ def run(
     )  # fmt: skip
     if tp is not None:
         _run_tp(spec, base_logits, w1, w2, greedy, cache, row_mapping, idx_map,
-                sample_pos, tokens, slots, nslot, tp)  # fmt: skip
+                sample_pos, tokens, slots, nslot, tp, local_base)  # fmt: skip
         return True
     for step in range(n_spec):
         _k31_markov_step_kernel[(num_reqs, nb)](
@@ -467,13 +477,13 @@ def run(
 
 def _run_tp(
     spec, base_logits, w1, w2, greedy, cache, row_mapping, idx_map, sample_pos,
-    tokens, slots, nslot, tp,
+    tokens, slots, nslot, tp, local_base=False,
 ) -> None:  # fmt: skip
     """``run``'s launches for one request with the vocabulary split over TP."""
     tp_rank, tp_size, gather = tp
     n_spec = spec.num_speculative_steps
-    vocab = base_logits.shape[-1]
-    nv = vocab // tp_size
+    nv = base_logits.shape[-1] if local_base else base_logits.shape[-1] // tp_size
+    vocab = nv * tp_size
     loc = None if greedy else _local_logits(base_logits.device, n_spec, nv)
     keys = None
     for step in range(n_spec):
@@ -509,6 +519,7 @@ def _run_tp(
             NSLOT=nslot,
             NSUB=NSUB,
             TP_SPLIT=True,
+            LOCAL_BASE=local_base,
             NKEY=tp_size * NSUB,
             num_warps=NUM_WARPS,
         )
