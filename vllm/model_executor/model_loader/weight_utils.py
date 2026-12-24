@@ -1376,28 +1376,29 @@ def fastsafetensors_weights_iterator(
     nogds = world_size > 1
 
     queue_size = envs.VLLM_FASTSAFETENSORS_QUEUE_SIZE
-    # Tensors cannot be split, so a chunk must hold the largest one. Ranks must agree
-    # on the chunks they broadcast, so the size depends only on the checkpoint.
-    max_batch_bytes = max(
-        _FASTSAFETENSORS_CHUNK_BYTES,
-        *(
+    # Tensors cannot be split, so shards with one over the chunk size are memory-mapped.
+    mmap_files = [
+        path
+        for path in hf_weights_files
+        if any(
             info["data_offsets"][1] - info["data_offsets"][0]
-            for path in hf_weights_files
+            > _FASTSAFETENSORS_CHUNK_BYTES
             for name, info in parse_safetensors_file_metadata(path).items()
             if name != "__metadata__"
-        ),
-    )
+        )
+    ]
+    gpu_files = [path for path in hf_weights_files if path not in mmap_files]
     tqdm_enabled = enable_tqdm(use_tqdm_on_load)
 
     def _make_loader(nogds: bool) -> "ParallelLoader":
         return ParallelLoader(
             pg=pg,
-            hf_weights_files=hf_weights_files,
+            hf_weights_files=gpu_files,
             queue_size=queue_size,
             use_tqdm_on_load=tqdm_enabled,
             device=str(device),
             nogds=nogds,
-            max_batch_bytes=max_batch_bytes,
+            max_batch_bytes=_FASTSAFETENSORS_CHUNK_BYTES,
         )
 
     # GDS can fail either at construction or lazily inside the producer
@@ -1429,6 +1430,9 @@ def fastsafetensors_weights_iterator(
         finally:
             if pl is not None:
                 pl.close()
+
+    if mmap_files:
+        yield from safetensors_weights_iterator(mmap_files, use_tqdm_on_load)
 
 
 _ENGRAM_WEIGHT_RE = re.compile(

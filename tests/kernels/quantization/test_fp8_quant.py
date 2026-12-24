@@ -11,8 +11,11 @@ from tests.kernels.quant_utils import (
     ref_dynamic_per_token_quant,
 )
 from tests.kernels.utils import opcheck
+from vllm.forward_context import set_forward_context
+from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
+    get_fp8_min_max,
     scaled_quantize,
 )
 from vllm.platforms import current_platform
@@ -147,6 +150,26 @@ def test_dynamic_per_tensor_fp8_quant_all_zero(dtype: torch.dtype) -> None:
     out, scale = ops.scaled_fp8_quant(x)
     assert torch.count_nonzero(out.view(torch.uint8)) == 0
     assert torch.count_nonzero(out.float() * scale) == 0
+
+
+@pytest.mark.parametrize("backend", ["native", "cuda"])
+@torch.inference_mode()
+def test_quantfp8_per_tensor_ignores_padding_rows(default_vllm_config, backend) -> None:
+    """Undefined CUDA graph padding rows must not set the scale of the real rows."""
+    x = torch.ones(8, 1024, dtype=torch.bfloat16, device="cuda")
+    x[:3] = float("inf")
+    is_padding = torch.arange(8, device="cuda") < 3
+
+    quant = QuantFP8(static=False, group_shape=GroupShape.PER_TENSOR)
+    forward = getattr(quant, f"forward_{backend}")
+    with set_forward_context(None, default_vllm_config, is_padding=is_padding):
+        _, scale = forward(x)
+        # The mask describes other rows than these, so it must not hide them.
+        _, unmasked_scale = forward(x[3:6])
+
+    expected = pytest.approx(1 / get_fp8_min_max()[1])
+    assert scale.item() == expected
+    assert unmasked_scale.item() == expected
 
 
 # Regression test for a case with large activations where an int32 index cannot
