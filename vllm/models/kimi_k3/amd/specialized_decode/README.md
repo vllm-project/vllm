@@ -174,20 +174,30 @@ and eight MI355X GPUs, set the following before starting the server.
 
 ```sh
 export VLLM_KIMI_SD_DSA_PROLOGUE=1
-export VLLM_KIMI_SD_RUN_BUILD=kfast=3,ugp=6
+export VLLM_KIMI_SD_DSA_PROLOGUE_OPT=253
+export VLLM_KIMI_SD_RUN_BUILD=kfast=3,ugp=6,handoff=1
 export VLLM_KIMI_SD_K2_OPT_BITS=403667972
 export K31_TILE_BF16=dsa
 export K31_INDEX_TP8=1
+export K31_INDEX_DIRECT=1
 ```
 
 The run build uses one gate input poll and assigns each convolution
 position to a wave. The `ugp=6` option reuses four MXFP4 latent tiles and
-their scales in each lane across routed expert tasks. The K2 mask adds a three-slot pipeline for the down
+their scales in each lane across routed expert tasks. With `handoff=1` the first
+KDA layer after an eligible DSA layer consumes its final partials in rank
+order. Layers at auxiliary capture boundaries retain the full reduction.
+The K2 mask adds a three-slot pipeline for the down
 projection, wave shuffles for gate/up packing and bounded top-16 routing
 to the concurrency-one defaults. The down pipeline adapts
 [sgl-amd-mono PR 283](https://github.com/sgl-project/sgl-amd-mono/pull/283).
 
-The DSA switch packs six BF16 projections in the lane order used by the
+Option 253 assigns residual work by token, preloads the norm weights
+and publishes the normalized query before the KV writes finish. The
+cache consumers run in later launches. Set the option to 29 for the
+original schedule.
+
+`K31_TILE_BF16=dsa` packs six BF16 projections in the lane order used by the
 matrix instructions at model load time. It retains about 1.66 GiB per GPU
 and preserves the original weights for prefill. The indexer switch
 assigns one causal query to each TP rank, then gathers selected indices.
@@ -200,9 +210,9 @@ into the top-k buffer. This requires the AITER sampled top-k path and
 its registered or staged IPC all-gather. The ordinary gather followed by
 a copy remains the fallback.
 
-Unset the four tuning options after the prologue setting to
-restore the previous behavior. These are kernel tuning settings only.
-The draft model and rejection sampler are configured separately.
+Unset the tuning options after the prologue setting to restore the
+previous behavior. See the [AgentX C1 recipe](c1_mi355x.md) for the
+matching draft, sampler and benchmark settings.
 
 ## Drafters
 
