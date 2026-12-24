@@ -661,6 +661,51 @@ async fn thinking_controls_reach_renderer_and_engine() {
     }
 }
 
+/// Disabled thinking lowers to `none` effort, which a template that rejects it
+/// renders with the fallback effort on every Messages route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn disabled_thinking_falls_back_when_the_template_rejects_none() {
+    let backend = hf_chat_backend(concat!(
+        "{% if reasoning_effort == 'none' %}",
+        "{{ raise_exception('reasoning_effort=none is not supported') }}{% endif %}",
+        "{{ reasoning_effort }}|{% for message in messages %}{{ message.role }}:{{ message.content }};{% endfor %}",
+    ))
+    .await;
+    let expected = token_ids("low|user:Hi;");
+    let body = json!({"max_tokens": 64, "thinking": {"type": "disabled"},
+        "messages": [{"role": "user", "content": "Hi"}]});
+
+    let mut render_app = build_render_router(Arc::new(RenderState {
+        model: "backend-model".to_string(),
+        served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
+        max_model_len: None,
+        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+        chat: ChatRequestProcessor::new(backend.clone(), None, None),
+        lora_modules: Vec::new(),
+    }));
+    let mut render_body = body.clone();
+    render_body["model"] = json!("render-model");
+    let (status, rendered) = post_json(&mut render_app, "/v1/messages/render", render_body).await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    assert_eq!(rendered["token_ids"], json!(expected));
+
+    let expected_count = expected.len();
+    let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
+        move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
+        move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), expected),
+    )
+    .await;
+    let mut body = body;
+    body["model"] = json!("Qwen/Qwen1.5-0.5B-Chat");
+    let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{count}");
+    assert_eq!(count["input_tokens"], expected_count);
+    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn messages_strip_billing_headers_only_from_system_instructions() {

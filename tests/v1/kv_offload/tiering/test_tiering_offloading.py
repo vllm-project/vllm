@@ -791,10 +791,16 @@ class TestTieringOffloadingManager:
             secondary_tiers=[self.secondary_tier1, self.secondary_tier2],
         )
 
-    def _simulate_on_schedule_end(self, new_req_ids: list[str] | None = None):
+    def _simulate_on_schedule_end(
+        self,
+        new_req_ids: list[str] | None = None,
+        preempted_req_ids: tuple[str, ...] = (),
+    ):
         """Simulate end of scheduler step: lifecycle flush + drain events."""
         ctx = ScheduleEndContext(
-            new_req_ids=new_req_ids or [], preempted_req_ids=(), live_plan_req_ids=()
+            new_req_ids=new_req_ids or [],
+            preempted_req_ids=preempted_req_ids,
+            live_plan_req_ids=(),
         )
         self.manager.on_schedule_end(ctx)
         list(self.manager.take_events())
@@ -1304,6 +1310,29 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         assert count_hits(self.manager, keys[:5]) == 5
 
+    def test_each_tier_gets_a_key_report_once(self, manager_setup, monkeypatch):
+        """The manager forwards a report, and storing or committing the keys
+        does not repeat it."""
+        calls = []
+        tiers = (self.secondary_tier1, self.secondary_tier2)
+        for tier in tiers:
+            monkeypatch.setattr(
+                tier,
+                "on_request_keys",
+                lambda *args, tier=tier: calls.append((tier, *args)),
+            )
+        self._start_request()
+        keys, positions = to_keys(range(2)), [16, 32]
+        trigger = StoreTrigger.ON_COMPUTE
+        self.manager.on_request_keys(keys, positions, _CTX)
+        self.manager.prepare_store(keys, positions, _CTX, trigger=trigger)
+        self.manager.complete_store(
+            keys, positions, _CTX, trigger=trigger, success=True
+        )
+        self._simulate_on_schedule_end()
+        assert self.manager.commit_hits(keys, positions, _CTX) is not None
+        assert calls == [(tier, keys, positions, _CTX) for tier in tiers]
+
     def test_promotions_share_the_primary_space_across_requests(self, manager_setup):
         """A promotion queued for one request holds its room until it claims a
         slot, so another request's commit cannot count the same room."""
@@ -1334,6 +1363,41 @@ class TestTieringOffloadingManager:
         assert (
             self.manager.commit_hits(more[:5], [16, 32, 48, 64, 80], other) is not None
         )
+
+    @pytest.mark.parametrize("req_id", [_CTX.req_id, "other"])
+    def test_plan_must_fit_the_queued_promotions_it_waits_on(
+        self, manager_setup, req_id
+    ):
+        """Residents need room beside the promotions, whichever request queued them."""
+        resident, secondary = to_keys(range(3)), to_keys(range(3, 6))
+        waiter = ReqContext(req_id=req_id)
+        self._start_request()
+        self._start_request(waiter)
+        self._write_primary(resident, _CTX)
+        for key in secondary:
+            self.secondary_tier1.chunks[key] = True
+
+        # The primary has 5 slots.
+        assert self.manager.commit_hits(secondary, [16, 32, 48], _CTX) is not None
+        plan = secondary + resident
+        assert self.manager.commit_hits(plan, positions_for(plan), waiter) is None
+        plan = secondary + resident[:2]
+        assert self.manager.commit_hits(plan, positions_for(plan), waiter) is not None
+
+    def test_unchanged_recommit_keeps_its_plan_when_room_shrinks(self, manager_setup):
+        """An unchanged retry keeps its plan when another request's pins take its
+        room: they may be released before its promotions claim slots."""
+        resident, secondary = to_keys(range(3)), to_keys(range(3, 6))
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(other)
+        self._write_primary(resident, other)
+        for key in secondary:
+            self.secondary_tier1.chunks[key] = True
+
+        assert self.manager.commit_hits(secondary, [16, 32, 48], _CTX) is not None
+        assert self.manager.commit_hits(resident, [16, 32, 48], other) is not None
+        assert self.manager.commit_hits(secondary, [16, 32, 48], _CTX) is not None
 
     def test_shrinking_recommit_drops_the_promotions_of_dropped_keys(
         self, manager_setup
@@ -2408,12 +2472,16 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         assert self.manager.commit_hits(plan, positions_for(plan), _CTX) is None
 
-    @pytest.mark.parametrize("num_lost_claims", [1, 2])
+    @pytest.mark.parametrize(
+        "num_lost_claims, preempted, promotes",
+        [(1, False, True), (2, False, False), (2, True, True)],
+    )
     def test_promotion_that_loses_its_room_is_committed_again(
-        self, manager_setup, num_lost_claims
+        self, manager_setup, num_lost_claims, preempted, promotes
     ):
         """A store after the commit can take the room its promotions counted on.
-        The request's next commit promotes again, but not after a second loss."""
+        The request's next commit promotes again, but not after a second loss,
+        unless a preemption came between the two."""
         promoted = to_keys(range(3))
         for key in promoted:
             self.secondary_tier1.chunks[key] = True
@@ -2431,14 +2499,16 @@ class TestTieringOffloadingManager:
             assert output is not None and output.keys_to_store == keys
             self._simulate_on_schedule_end()
             self.manager.complete_store(keys, positions, writer, trigger=trigger)
-            self._simulate_on_schedule_end()
+            self._simulate_on_schedule_end(
+                preempted_req_ids=(_CTX.req_id,) if preempted and i == 0 else ()
+            )
 
         assert self.primary_tier.get_num_available_chunks() == 5
         committed = self.manager.commit_hits(promoted, positions_for(promoted), _CTX)
-        assert (committed is not None) == (num_lost_claims == 1)
+        assert (committed is not None) == promotes
         self._simulate_on_schedule_end()
         committed = self.manager.commit_hits(promoted, positions_for(promoted), _CTX)
-        assert (committed is not None and committed.readable) == (num_lost_claims == 1)
+        assert (committed is not None and committed.readable) == promotes
 
     def test_commit_counts_the_residents_its_promotion_pins(self, manager_setup):
         """A promoting commit needs room for its evictable residents too, since
@@ -2552,6 +2622,89 @@ class TestTieringOffloadingManager:
         # pending, the unscheduled plan gives its pins back.
         self.manager.complete_store([in_flight], [16], writer, trigger=trigger)
         assert state.commit_pins == {resident, in_flight}
+        self.manager.on_schedule_end(not_live)
+        assert state.commit_pins == set()
+
+    def test_unscheduled_plan_keeps_pin_when_its_promotion_skips_the_key(
+        self, manager_setup
+    ):
+        """Another request's store takes the slot of a key whose promotion a
+        plan committed, so the promotion skips the key, and the store's landing
+        pins it for the plan. The key stays in the plan, so the unscheduled
+        plan keeps that pin while its other key is still being written."""
+        promoted, in_flight = to_keys([60, 61])
+        self.secondary_tier1.chunks[promoted] = True
+        writer, other = ReqContext(req_id="writer"), ReqContext(req_id="other")
+        for req_context in (writer, other, _CTX):
+            self._start_request(req_context)
+        trigger = StoreTrigger.ON_COMPUTE
+        not_live = ScheduleEndContext(
+            new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
+        )
+
+        assert (
+            self.manager.prepare_store([in_flight], [32], writer, trigger=trigger)
+            is not None
+        )
+        assert self.manager.lookup(promoted, _CTX) is LookupResult.HIT_PENDING
+        assert self.manager.commit_hits([promoted, in_flight], [16, 32], _CTX)
+        assert (
+            self.manager.prepare_store([promoted], [16], other, trigger=trigger)
+            is not None
+        )
+        # The step end submits the promotion, which finds the key's slot taken.
+        self.manager.on_schedule_end(not_live)
+        self.manager.complete_store([promoted], [16], other, trigger=trigger)
+        state = self.manager._req_state[_CTX.req_id]
+        assert state.commit_pins == {promoted}
+
+        # The next step's first lookup reaps the promotion.
+        assert self.manager.lookup(promoted, other) is LookupResult.HIT
+        assert state.commit_pins <= state.plan_sources.keys()
+        self.manager.on_schedule_end(not_live)
+        assert state.commit_pins == {promoted}
+        assert self.primary_tier.is_evictable(promoted) is False
+
+        # Once the write lands nothing is pending, and the pins go.
+        self.manager.complete_store([in_flight], [32], writer, trigger=trigger)
+        self.manager.on_schedule_end(not_live)
+        assert state.commit_pins == set()
+
+    def test_unscheduled_plan_waits_for_skipped_key_after_its_promotion_ends(
+        self, manager_setup
+    ):
+        """The promotion that skipped a key ends before the other request's
+        store of it lands. The plan still waits for that store, so its resident
+        key stays pinned until the store lands."""
+        promoted, resident = to_keys([62, 63])
+        self.secondary_tier1.chunks[promoted] = True
+        other = ReqContext(req_id="other")
+        for req_context in (other, _CTX):
+            self._start_request(req_context)
+        assert self.primary_tier.prepare_write([resident], {}, _CTX) is not None
+        self.primary_tier.complete_write([resident], {}, _CTX, success=True)
+        trigger = StoreTrigger.ON_COMPUTE
+        not_live = ScheduleEndContext(
+            new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
+        )
+
+        assert self.manager.lookup(promoted, _CTX) is LookupResult.HIT_PENDING
+        assert self.manager.commit_hits([promoted, resident], [16, 32], _CTX)
+        assert (
+            self.manager.prepare_store([promoted], [16], other, trigger=trigger)
+            is not None
+        )
+        # The step end submits the promotion, which finds the key's slot taken.
+        self.manager.on_schedule_end(not_live)
+        # The next step's first lookup reaps it, with the store still running.
+        assert self.manager.lookup(promoted, other) is LookupResult.HIT_PENDING
+        state = self.manager._req_state[_CTX.req_id]
+        self.manager.on_schedule_end(not_live)
+        assert state.commit_pins == {resident}
+
+        # The landing pins the key too; then nothing is pending, and the pins go.
+        self.manager.complete_store([promoted], [16], other, trigger=trigger)
+        assert state.commit_pins == {promoted, resident}
         self.manager.on_schedule_end(not_live)
         assert state.commit_pins == set()
 
@@ -2877,6 +3030,37 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits([resident], [16], _CTX).sources == {
             resident: CacheHitSource.HOST
         }
+
+    def test_failed_request_can_wait_on_a_shared_promotion(self, manager_setup):
+        """A failed request can still use a promotion another request started."""
+        key = to_keys([0])[0]
+        residents = to_keys(range(1, 6))
+        reader = ReqContext(req_id="reader")
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(reader)
+        self._start_request(other)
+        self._write_primary(residents, reader)
+        self.secondary_tier1.chunks[key] = True
+        # The request has lost a claim before, so the next one ends its promotions.
+        self.manager._lost_claim_requests.add(_CTX.req_id)
+
+        # A concurrent load takes all five slots before the promotion claims one.
+        self._commit_promotion([key])
+        positions = positions_for(residents)
+        assert self.manager.commit_hits(residents, positions, reader) is not None
+        self.manager.prepare_load(residents, positions, reader)
+        self._simulate_on_schedule_end()
+        self.manager.complete_load(residents, reader)
+        assert self.manager.lookup(key, _CTX) is LookupResult.MISS
+
+        self._commit_promotion([key], other)
+        assert self.manager.lookup(key, _CTX) is LookupResult.HIT_PENDING
+        pending = self.manager.commit_hits([key], [16], _CTX)
+        assert pending is not None and not pending.readable
+        self._simulate_on_schedule_end()
+        ready = self.manager.commit_hits([key], [16], _CTX)
+        assert ready is not None and ready.readable
 
     def test_commit_promotes_all_or_nothing(self, manager_setup):
         """When the primary tier cannot fit every promotion a commit needs,

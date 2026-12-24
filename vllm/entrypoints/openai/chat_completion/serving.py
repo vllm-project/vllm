@@ -990,7 +990,8 @@ class OpenAIServingChat(GenerateBaseServing):
                 logprobs = None
 
             if parser is not None:
-                reasoning, content, tool_calls = parser.parse(
+                reasoning, content, tool_calls = await asyncio.to_thread(
+                    parser.parse,
                     output.text,
                     request,
                     enable_auto_tools=self.online_renderer.enable_auto_tools,

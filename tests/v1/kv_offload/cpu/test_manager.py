@@ -1318,7 +1318,7 @@ def test_releasing_last_lease_restores_eviction_order(retention_policy, in_fligh
     set_lease_count(policy, old, 0)
     if in_flight:
         chunk.ref_cnt = 0
-        policy.mark_evictable(old)
+        policy.mark_evictable([old])
 
     evicted = policy.evict(2, set())
     assert evicted is not None
@@ -1373,6 +1373,39 @@ def test_arc_prefers_non_retained_t2_chunk_over_retained_t1_chunk():
     evicted = policy.evict(2, set())
     assert evicted is not None
     assert [key for key, _ in evicted] == [frequent, recent]
+
+
+def test_lru_stored_chunks_enter_the_ordered_tail():
+    """Pins the O(1) tail placement. The sorted index evicts in the same order."""
+    manager = make_cpu_manager()
+    keys = to_keys([1, 2, 3, 4])
+    _store_ready(manager, keys)
+
+    policy = manager._policy
+    assert isinstance(policy, LRUCachePolicy)
+    assert list(policy._indexes[False].tail) == list(reversed(keys))
+    assert not policy._indexes[False].sorted_ranks
+
+
+@pytest.mark.parametrize("reused_by", ["prepare_load", "prepare_store"])
+def test_lru_reused_prefix_stays_in_the_ordered_tail(reused_by: str):
+    """Pins the O(1) tail placement. The sorted index evicts in the same order."""
+    manager = make_cpu_manager()
+    keys = to_keys([1, 2, 3, 4])
+    _store_ready(manager, keys)
+    manager.on_request_finished(_EMPTY_REQ_CTX)
+    ctx = make_req_context("reader")
+    positions = positions_for(keys)
+    if reused_by == "prepare_load":
+        manager.prepare_load(keys, positions, ctx)
+        manager.complete_load(keys, ctx)
+    else:
+        manager.prepare_store(keys, positions, ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    policy = manager._policy
+    assert isinstance(policy, LRUCachePolicy)
+    assert list(policy._indexes[False].tail) == list(reversed(keys))
+    assert not policy._indexes[False].sorted_ranks
 
 
 def test_lru_batch_eviction_failure_is_atomic():
@@ -3892,7 +3925,7 @@ def test_lru_insert_orders_positioned_chunks_without_followup_access(ready_on_in
         policy.insert(key, chunk, positions[key], ctx)
         if not ready_on_insert:
             chunk.ref_cnt = 0
-            policy.mark_evictable(key)
+            policy.mark_evictable([key])
 
     evicted = policy.evict(2, set())
     assert evicted is not None
