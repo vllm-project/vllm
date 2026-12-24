@@ -2640,6 +2640,29 @@ async def test_harmony_stream_completed_response_reuses_streamed_ids():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("recipient", "server_label", "name"),
+    [
+        ("container.exec", "container", "exec"),
+        ("mcp.docs.search", "docs", "search"),
+        ("mcp.docs.v1.search", "docs", "v1.search"),
+        ("mcp.docs", "docs", "docs"),
+    ],
+)
+async def test_harmony_stream_mcp_call_name(recipient, server_label, name):
+    """Every event names the MCP call the way the final response does."""
+    events = await _harmony_stream_events(
+        [_harmony_segments(_harmony_msg("commentary", '{"cmd": ["ls"]}', recipient))]
+    )
+
+    items = [e.item for e in events if e.type.startswith("response.output_item.")]
+    items += events[-1].response.output
+    assert [(i.server_label, i.name) for i in items] == [(server_label, name)] * 3
+    (done,) = [e for e in events if e.type == "response.mcp_call_arguments.done"]
+    assert done.name == name
+
+
+@pytest.mark.asyncio
 async def test_harmony_stream_unstreamed_item_keeps_own_id():
     """An item with no done event (zero-delta) must not take the streamed id
     of a later item of the same type."""

@@ -84,6 +84,25 @@ BUILTIN_TOOL_TO_MCP_SERVER_LABEL: dict[str, str] = {
 MCP_BUILTIN_TOOLS: set[str] = set(BUILTIN_TOOL_TO_MCP_SERVER_LABEL.values())
 
 
+def parse_mcp_recipient(recipient: str) -> tuple[str, str]:
+    """Parse MCP recipient into (server_label, tool_name).
+
+    For dotted recipients like "mcp.docs.v1.search":
+        - server_label: "docs" (namespace/server)
+        - tool_name: "v1.search" (specific tool)
+
+    For simple recipients like "filesystem":
+        - server_label: "filesystem"
+        - tool_name: "filesystem"
+    """
+    recipient = recipient.removeprefix("mcp.")
+    # Handle built-in tools that need server_label mapping
+    if recipient in BUILTIN_TOOL_TO_MCP_SERVER_LABEL:
+        return BUILTIN_TOOL_TO_MCP_SERVER_LABEL[recipient], recipient
+    server_label, _, tool_name = recipient.partition(".")
+    return server_label, tool_name or server_label
+
+
 def has_custom_tools(tool_types: set[str]) -> bool:
     """Checks if the given tool types are custom tools
     (i.e. any tool other than MCP builtin tools)
