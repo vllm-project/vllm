@@ -15,23 +15,12 @@ steps:
   - csrc/
   - vllm/model_executor/layers/quantization
   - vllm/model_executor/kernels/linear/
-  - tests/quantization
+  - tests/models/quantization/test_fp8_per_channel.py
   - tests/fusion/test_quant_activation_contract.py
+  - tests/kernels/moe/test_ocp_mx_moe.py
   - tests/kernels/quantization/test_triton_w4a16.py
   - tests/kernels/quantization/test_w4a16_kernel_selection.py
   commands:
-  # - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s quantization/ --ignore quantization/test_blackwell_moe.py
-  - >-
-    VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s
-    tests/quantization/test_per_token_kv_cache.py
-  - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s tests/quantization/test_auto_awq.py
-  - >-
-    VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s
-    tests/quantization/test_compressed_tensors.py::test_compressed_tensors_wNa16
-  - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s tests/quantization/test_fp8_per_channel.py
-  - >-
-    pytest -v -s tests/quantization/test_fp8.py
-    -k test_xpu_block_fp8_linear_activation_scale_fmt
   - >-
     VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s
     tests/models/quantization/test_fp8_per_channel.py
@@ -41,6 +30,7 @@ steps:
     tests/kernels/quantization/test_triton_w4a16.py
     tests/kernels/quantization/test_w4a16_kernel_selection.py
   - pytest -v -s tests/fusion/test_quant_activation_contract.py
+  - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py::test_packed_mxfp4_xpu_strict_activation
 
 - label: ":intel: (BMG) Quantization Extended"
   key: quantization-extended-intel
@@ -60,28 +50,17 @@ steps:
   source_file_dependencies:
   - csrc/
   - vllm/model_executor/layers/quantization/
+  - vllm/model_executor/kernels/linear/
   - tests/quantization/
+  - tests/models/quantization/
   - tests/single_rank_group.py
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s
-      tests/quantization/test_auto_gptq.py
-      tests/quantization/test_config*.py
-      tests/quantization/test_compressed_tensors.py
-      tests/quantization/test_fp8.py
-      tests/quantization/test_gptq_dynamic.py
-      tests/quantization/test_humming*.py
-      tests/quantization/test_input_hadamard.py
-      tests/quantization/test_int8_moe_oracle.py
-      tests/quantization/test_lm_head.py
-      tests/quantization/test_modelopt*.py
-      tests/quantization/test_moe_wna16.py
-      tests/quantization/test_online_*.py
-      tests/quantization/test_quantization_config_args.py
-      tests/quantization/test_register_quantization_config.py
-      tests/quantization/test_trtllm_nvfp4_hidden_dim_padding.py
-      tests/quantization/test_turboquant.py
+      'VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s tests/quantization/
+      --ignore=tests/quantization/test_{blackwell_moe,cutlass_w4a16,fp8_dequant,keep_param_objects}.py
+      --ignore=tests/quantization/test_{gfx950_moe,mixed_precision,quark,rocm_moe}.py
+      --ignore=tests/quantization/test_{cpu_int8_w4a8,cpu_w8a8,cpu_wna16}.py
       --deselect=tests/quantization/test_compressed_tensors.py::test_compressed_tensors_nvfp4
       --deselect=tests/quantization/test_fp8.py::test_deepseek_v41_vl_exposes_quant_mappings_on_class
       --deselect=tests/quantization/test_fp8.py::test_deepseek_v41_engram_scale_accepts_quark_name
@@ -89,4 +68,7 @@ steps:
       --deselect=tests/quantization/test_modelopt.py::test_modelopt_nested_mixed_checkpoint
       --deselect=tests/quantization/test_modelopt.py::test_modelopt_mixed_dspark_checkpoint
       --deselect=tests/quantization/test_quantization_config_args.py::test_rocm_platform_supports_mxfp4_hadamard32
-      -k not test_compressed_tensors_w4a8_fp8'
+      --deselect=tests/quantization/test_online.py::test_online_quantization_loads_real_weights
+      --deselect="tests/quantization/test_online.py::test_online_quantization[False-requantization_mxfp8_ptcp_fp8]"
+      -k not test_compressed_tensors_w4a8_fp8 &&
+      pytest -v -s tests/models/quantization/test_{mimo_v2_qkv_shard,mimo_v2_w4a16_routing,fp8}.py'
