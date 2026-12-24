@@ -339,6 +339,17 @@ class DeepseekV41ModelState(DefaultModelState):
                 vllm_config, layers.window
             )
 
+    def draft_context_rows(self) -> torch.Tensor | None:
+        # The replay layers compute the drafter's auxiliary hidden states (and
+        # the final ones) only for the replay batch's rows: each prefill's last
+        # `window` rows, all of a prompt's last `window` positions over its
+        # chunks. The drafter's sliding window is at most that window
+        # (`_decoder_replay_supported`), so it reads no context K/V of the others.
+        layers = self.decoder_replay_layers
+        if layers is None or layers.replay_batch is None:
+            return None
+        return layers.replay_batch.rows
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
         self._replay_start_np[req_index] = new_req_data.replay_start

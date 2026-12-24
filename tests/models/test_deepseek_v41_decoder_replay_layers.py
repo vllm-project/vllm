@@ -101,6 +101,40 @@ def test_run_gathers_states():
     assert outputs[0][1:173].abs().sum() == 0
 
 
+@pytest.mark.parametrize("declines", [False, True])
+def test_finalize_runs_on_the_replay_rows(declines):
+    """`finalize` turns the replay rows' (hidden states, pre_mix) into the final
+    hidden states before the scatter; a declined finalize keeps the outputs."""
+    seen = []
+
+    def run_layers(hidden_states, positions, input_ids, pre_mix, post, res, residual):
+        return residual, pre_mix, hidden_states
+
+    def finalize(hidden_states, pre_mix):
+        seen.append(hidden_states.shape[0])
+        return None if declines else hidden_states.sum(1) * pre_mix.sum(1, True)
+
+    layers = DecoderReplayLayers(
+        WINDOW, run_layers, MagicMock(), set(), "swa", finalize=finalize
+    )
+    states = _states(NUM_TOKENS)
+    _set_replay_batch(layers, REPLAY_ROWS, object())
+    with override_forward_context(_context(object())):
+        outputs = layers(*states)
+
+    rows = torch.tensor(REPLAY_ROWS, device=DEVICE)
+    residual, pre_mix, aux = states[-1], states[3], states[0]
+    assert seen == [len(REPLAY_ROWS)]
+    if declines:
+        assert outputs[0].shape == residual.shape and outputs[1] is not None
+        return
+    final = residual[rows].sum(1) * pre_mix[rows].sum(1, True)
+    assert outputs[1] is None and outputs[0].shape == (NUM_TOKENS, HIDDEN)
+    assert torch.equal(outputs[0][rows], final)
+    assert outputs[0][1:173].abs().sum() == 0
+    assert torch.equal(outputs[2][rows], aux[rows])
+
+
 def test_no_replay_batch_runs_the_whole_batch():
     seen = {}
 
