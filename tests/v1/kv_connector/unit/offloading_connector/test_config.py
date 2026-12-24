@@ -1365,6 +1365,26 @@ def test_canonical_mla_dsa_rows_are_tp_independent(tp_size):
     assert mapper.get_run_config()["replicated_layout"] is True
 
 
+def test_layer_split_changes_the_storage_namespace():
+    """Each rank stores the KV of its stage's layers, so engines that split the
+    same layers differently must not share files."""
+    config = _make_vllm_config(pipeline_parallel_size=2)
+    config.cache_config.kv_cache_layout = "LBNHC"
+    layers = [f"layer{i}" for i in range(8)]
+    group = make_kv_cache_group(layers, _full_attention_spec())
+
+    def base_path(split: int) -> str:
+        kv_cache_config = as_pipeline_stage(
+            KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group]),
+            [group],
+            [layers[:split], layers[split:]],
+        )
+        spec = MockOffloadingSpec(build_offloading_config(config, kv_cache_config))
+        return FileMapper.from_offloading_spec("", spec).base_path
+
+    assert base_path(3) != base_path(5)
+
+
 @pytest.mark.parametrize(
     "total_kv_heads,tp_size,canonical",
     [(4, 2, True), (1, 4, True), (2, 4, True), (1, 4, False)],

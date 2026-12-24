@@ -40,6 +40,7 @@ class FileMapper:
         replicated_layout: bool = False,
         canonical_format: str | None = None,
         kv_cache_layout: str | None = None,
+        layers_per_stage: tuple[int, ...] = (),
     ):
         """Initialize the file mapper. Each worker constructs its own, but
         `config.json` is shared across workers since rank lives outside the hash.
@@ -62,6 +63,10 @@ class FileMapper:
             "kv_cache_groups": kv_cache_groups or [],
             "inference_engine": inference_engine,
         }
+        # `kv_cache_groups` doesn't say which stage holds which layers. Stages
+        # hold consecutive layers, so the number of layers per stage does.
+        if pp_size > 1:
+            self.fields["layers_per_stage"] = list(layers_per_stage)
         if not parallel_agnostic:
             self.fields["parallel_agnostic"] = False
         # Only written when True so existing deployments' hashed fields are
@@ -123,6 +128,7 @@ class FileMapper:
             replicated_layout=(parallel_agnostic and config.replicated_layout),
             canonical_format=canonical_format,
             kv_cache_layout=config.kv_cache_layout,
+            layers_per_stage=parallel.layers_per_stage,
         )
 
     def get_file_name(self, key: OffloadKey) -> str:

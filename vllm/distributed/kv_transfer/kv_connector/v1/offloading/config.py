@@ -377,6 +377,9 @@ def build_offloading_config(
             per_rank_engine=(
                 parallel_config.distributed_executor_backend == "external_launcher"
             ),
+            layers_per_stage=tuple(
+                len(stage.layers) for stage in kv_cache_config.pipeline_stages
+            ),
         ),
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
