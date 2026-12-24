@@ -1083,6 +1083,34 @@ def test_partial_snapshot_event_describes_the_checkpoint_prefix():
     )
 
 
+@pytest.mark.parametrize(
+    ("groups", "options"),
+    [
+        (_kimi_groups, {"dcp": 4}),
+        (lambda: [_fa_group(64), _mamba_group()], {"prefix_match_unit": 8}),
+    ],
+    ids=["dcp", "match-unit"],
+)
+def test_checkpoint_at_an_evicted_partial_position(groups, options):
+    """Publishing its partial key must not drop the snapshot it is for."""
+    scheduler = _scheduler(groups(), num_blocks=64, **options)
+    pool = scheduler.kv_cache_manager.block_pool
+    request = partial(_request, hash_block_size=pool.hash_block_size)
+    running = request(list(range(128)), max_tokens=60)
+    scheduler.add_request(running)
+    for _ in range(3):
+        _step(scheduler)
+    # Under pressure, the snapshot at 112 keeps only the KV that 128 needs.
+    pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks()))
+    shorter = request(list(range(107)))
+    scheduler.add_request(shorter)
+    while shorter.request_id in scheduler.requests:
+        _step(scheduler)
+    # Its last KV block grows from an earlier key to one at 112.
+    _run(scheduler, request(list(range(112)), max_tokens=2))
+    assert _hit(scheduler, list(range(113))) == 112
+
+
 def test_cache_creation_counts_detached_checkpoint():
     scheduler = _scheduler(LAYOUTS["mamba32"](), num_blocks=64)
     request = _request(list(range(49)), max_tokens=3)

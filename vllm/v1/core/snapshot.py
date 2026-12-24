@@ -129,19 +129,19 @@ class Snapshot:
 
     def restore_tails(
         self, layout: "SnapshotLayout", tables: Sequence[list[KVCacheBlock]]
-    ) -> bool:
-        """A new checkpoint at a KV-only node supplies its own partial blocks."""
+    ) -> list[KVCacheBlock] | None:
+        """A new checkpoint at a KV-only node supplies its own partial blocks,
+        unless one is missing. The caller holds them."""
         tails = []
         for gid in layout.kv_group_ids:
             i, offset = divmod(self.position, layout.block_sizes[gid])
             if offset:
                 if i >= len(tables[gid]) or tables[gid][i].is_null:
-                    return False
+                    return None
                 tails.append((gid, tables[gid][i]))
         for gid, block in tails:
             self.blocks[gid].append(block)
-            block.cache_ref_cnt += 1
-        return True
+        return [block for _, block in tails]
 
     def group_blocks(
         self, layout: "SnapshotLayout", gid: int

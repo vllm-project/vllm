@@ -404,9 +404,14 @@ class SnapshotCache:
             return []
         elif state_blocks is not None and node.state is None:
             if self.sub_block and self.layout.pending_group_ids:
-                if not node.restore_tails(self.layout, block_tables):
+                tails = node.restore_tails(self.layout, block_tables)
+                if tails is None:
                     return []
+                # Before the holds: a held block that loses its old key would
+                # take this node with it.
                 self._publish_partial(node, cache_partial_block)
+                for block in tails:
+                    block.cache_ref_cnt += 1
             node.attach_state(state_blocks)
         node.add_draft_blocks(self.layout, block_tables)
         if not kv_only:
