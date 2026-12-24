@@ -40,16 +40,6 @@
      "output_tokens": 3,
      "prompt_len": 7
     }
-   },
-   "rust": {
-    "pr": "#65301",
-    "got": {
-     "success": true,
-     "itl": 2,
-     "text": "aaa",
-     "output_tokens": 3,
-     "prompt_len": 7
-    }
    }
   }
  },
@@ -73,16 +63,6 @@
      "output_tokens": 0,
      "prompt_len": 100
     }
-   },
-   "rust": {
-    "pr": "#65301",
-    "got": {
-     "success": true,
-     "itl": 0,
-     "text": "a",
-     "output_tokens": 0,
-     "prompt_len": 100
-    }
    }
   }
  },
@@ -97,18 +77,6 @@
   "expect": {
    "success": false,
    "error_contains": "generation failed"
-  },
-  "known_gap": {
-   "rust": {
-    "pr": "#65301",
-    "got": {
-     "success": true,
-     "itl": 0,
-     "text": "a",
-     "output_tokens": 0,
-     "prompt_len": 100
-    }
-   }
   }
  },
  {
@@ -133,16 +101,6 @@
      "output_tokens": 0,
      "prompt_len": 100
     }
-   },
-   "rust": {
-    "pr": "#65301",
-    "got": {
-     "success": true,
-     "itl": 0,
-     "text": "a",
-     "output_tokens": 0,
-     "prompt_len": 100
-    }
    }
   }
  },
@@ -156,15 +114,6 @@
   "expect": {
    "success": false,
    "error_contains": "generation failed"
-  },
-  "known_gap": {
-   "rust": {
-    "pr": "#65301",
-    "got": {
-     "success": false,
-     "error_contains": "Never received a valid chunk to calculate TTFT. This response will be marked as failed!"
-    }
-   }
   }
  },
  {
@@ -412,13 +361,6 @@
      "success": false,
      "error_contains": "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)"
     }
-   },
-   "rust": {
-    "pr": "#67538",
-    "got": {
-     "success": false,
-     "error_contains": "Never received a valid chunk to calculate TTFT. This response will be marked as failed!"
-    }
    }
   }
  },
@@ -579,16 +521,6 @@
      "output_tokens": 3,
      "prompt_len": 7
     }
-   },
-   "rust": {
-    "pr": "#65301",
-    "got": {
-     "success": true,
-     "itl": 2,
-     "text": "aaa",
-     "output_tokens": 3,
-     "prompt_len": 7
-    }
    }
   }
  },
@@ -612,16 +544,6 @@
      "output_tokens": 0,
      "prompt_len": 100
     }
-   },
-   "rust": {
-    "pr": "#65301",
-    "got": {
-     "success": true,
-     "itl": 0,
-     "text": "a",
-     "output_tokens": 0,
-     "prompt_len": 100
-    }
    }
   }
  },
@@ -636,18 +558,6 @@
   "expect": {
    "success": false,
    "error_contains": "generation failed"
-  },
-  "known_gap": {
-   "rust": {
-    "pr": "#65301",
-    "got": {
-     "success": true,
-     "itl": 0,
-     "text": "a",
-     "output_tokens": 0,
-     "prompt_len": 100
-    }
-   }
   }
  },
  {
@@ -672,16 +582,6 @@
      "output_tokens": 0,
      "prompt_len": 100
     }
-   },
-   "rust": {
-    "pr": "#65301",
-    "got": {
-     "success": true,
-     "itl": 0,
-     "text": "a",
-     "output_tokens": 0,
-     "prompt_len": 100
-    }
    }
   }
  },
@@ -695,15 +595,6 @@
   "expect": {
    "success": false,
    "error_contains": "generation failed"
-  },
-  "known_gap": {
-   "rust": {
-    "pr": "#65301",
-    "got": {
-     "success": false,
-     "error_contains": "Never received a valid chunk to calculate TTFT. This response will be marked as failed!"
-    }
-   }
   }
  },
  {
@@ -950,13 +841,6 @@
     "got": {
      "success": false,
      "error_contains": "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)"
-    }
-   },
-   "rust": {
-    "pr": "#67538",
-    "got": {
-     "success": false,
-     "error_contains": "Never received a valid chunk to calculate TTFT. This response will be marked as failed!"
     }
    }
   }

@@ -28,6 +28,9 @@ class ChatTemplateConfig:
     trust_request_chat_template: bool
     default_chat_template_kwargs: dict[str, Any] | None
     reasoning_effort_map: dict[str, str] | None
+    raw_chat_template: str | None
+    """Text of the template as configured, without newline translation. The
+    render fingerprint records it. None means `chat_template`."""
 
     def __init__(
         self,
@@ -36,6 +39,7 @@ class ChatTemplateConfig:
         trust_request_chat_template: bool = False,
         default_chat_template_kwargs: dict[str, Any] | None = None,
         reasoning_effort_map: dict[str, str] | None = None,
+        raw_chat_template: str | None = None,
     ) -> None:
         from vllm.renderers.chat_utils.chat_template import (
             load_chat_template,
@@ -46,6 +50,7 @@ class ChatTemplateConfig:
         self.trust_request_chat_template = trust_request_chat_template
         self.default_chat_template_kwargs = default_chat_template_kwargs
         self.reasoning_effort_map = reasoning_effort_map
+        self.raw_chat_template = raw_chat_template
 
         if isinstance(chat_template, Path):
             template = load_chat_template(chat_template)

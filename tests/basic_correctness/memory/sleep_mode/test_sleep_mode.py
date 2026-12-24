@@ -11,9 +11,11 @@ import torch
 import vllm.device_allocator.cumem as cumem
 import vllm.envs as envs
 from vllm import LLM, AsyncEngineArgs, AsyncLLMEngine, SamplingParams
+from vllm.device_allocator import get_mem_allocator_instance
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
+from vllm.v1.engine.core_client import SyncMPClient
 
 from ....utils import (
     create_new_process_for_each_test,
@@ -71,6 +73,12 @@ def test_end_to_end(model: str):
 
     # should just reallocate memory for weights (1B model, ~2GiB weights)
     assert used_bytes < 10 * GiB_bytes
+
+    # A resume between partial wakes (e.g. from send_weights) waits for wake_up.
+    engine_core = llm.llm_engine.engine_core
+    assert isinstance(engine_core, SyncMPClient)
+    engine_core.call_utility("resume_scheduler")
+    assert engine_core.call_utility("is_scheduler_paused")
 
     # now allocate kv cache memory
     llm.wake_up(tags=["kv_cache"])
@@ -134,7 +142,7 @@ def _embed_tokens(worker) -> torch.Tensor:
 
 
 def _allocator_tag_for_tensor(tensor: torch.Tensor) -> str | None:
-    allocator = cumem.CuMemAllocator.get_instance()
+    allocator = get_mem_allocator_instance()
     ptr = tensor.untyped_storage().data_ptr()
     for base, data in allocator.pointer_to_data.items():
         if base <= ptr < base + data.handle[1]:

@@ -88,7 +88,7 @@ The code can be found in [vllm/v1/engine/core.py](../../vllm/v1/engine/core.py) 
 
 Each GPU is managed by a dedicated worker process. The worker process loads model weights, executes forward passes, and manages GPU memory. Workers communicate with the engine core process that owns them.
 
-There is **1 worker process per GPU**. The total number of GPU worker processes equals `tensor_parallel_size x pipeline_parallel_size` per engine core.
+There is **1 worker process per GPU**. Each engine core manages `PP × PCP × TP` GPU workers, where PP, PCP, and TP denote the pipeline parallel, prefill context parallel, and tensor parallel sizes.
 
 The code can be found in [vllm/v1/executor/multiproc_executor.py](../../vllm/v1/executor/multiproc_executor.py) and [vllm/v1/worker/gpu_worker.py](../../vllm/v1/worker/gpu_worker.py).
 
@@ -102,13 +102,13 @@ The code can be found in [vllm/v1/engine/coordinator.py](../../vllm/v1/engine/co
 
 ### Process Count Summary
 
-For a deployment with `N` GPUs, `TP` tensor parallel size, `DP` data parallel size, and `A` API server count:
+The table shows the process counts for a deployment with `N` GPUs, `DP` data parallel replicas, and `A` API servers.
 
 | Process Type | Count | Notes |
 | - | - | - |
 | API Server | `A` (default `DP`) | Handles HTTP requests and input processing |
 | Engine Core | `DP` (default 1) | Scheduler and KV cache management |
-| GPU Worker | `N` (= `DP x PP x TP`) | One per GPU, executes model forward passes |
+| GPU Worker | `N` (= `DP × PP × PCP × TP`) | One per GPU, executes model forward passes |
 | DP Coordinator | 1 if `DP > 1`, else 0 | Load balancing across DP ranks |
 | **Total** | **`A + DP + N` (+ 1 if DP > 1)** | |
 
@@ -116,17 +116,13 @@ For example, a typical single-node deployment with 4 GPUs (`vllm serve -tp=4`) h
 
 - 1 API server + 1 engine core + 4 GPU workers = **6 processes**
 
-<figure markdown="1">
 ![V1 Process Architecture - TP=4](../assets/design/arch_overview/v1_process_architecture_tp4.png)
-</figure>
 
 A data parallel deployment with 8 GPUs (`vllm serve -tp=2 -dp=4`) has:
 
 - 4 API servers + 4 engine cores + 8 GPU workers + 1 DP coordinator = **17 processes**
 
-<figure markdown="1">
 ![V1 Process Architecture - TP=2, DP=4](../assets/design/arch_overview/v1_process_architecture_tp2_dp4.png)
-</figure>
 
 For CPU resource sizing recommendations, see
 [CPU Resources for GPU Deployments](../configuration/optimization.md#cpu-resources-for-gpu-deployments).
