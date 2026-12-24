@@ -177,6 +177,59 @@ def _warmup_ll_bf16_router_gemm(model: torch.nn.Module) -> None:
     )
 
 
+def _ll_bf16_bf16_out_shapes_from_model(
+    model: torch.nn.Module,
+) -> tuple[tuple[int, int, int], ...]:
+    shapes: set[tuple[int, int, int]] = set()
+    for module in model.modules():
+        if not getattr(module, "ll_bf16_down_proj", False):
+            continue
+        proj = getattr(module, "routed_expert_down_proj", None)
+        weight = getattr(proj, "weight", None)
+        if not isinstance(weight, torch.Tensor):
+            continue
+        if weight.dim() != 2 or weight.dtype != torch.bfloat16:
+            continue
+        n, k = weight.shape
+        max_tokens = int(getattr(module, "ll_bf16_down_proj_max_tokens", 0))
+        if k >= 2048 and k % 8 == 0 and max_tokens > 0:
+            shapes.add((int(k), int(n), max_tokens))
+    return tuple(sorted(shapes))
+
+
+def _warmup_ll_bf16_down_proj_gemm(model: torch.nn.Module) -> None:
+    from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+        is_available as is_ll_bf16_gemm_available,
+    )
+    from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+        ll_bf16_gemm_c1_pdl_kernel,
+        ll_bf16_gemm_kernel,
+    )
+
+    if not is_ll_bf16_gemm_available():
+        return
+
+    shapes = _ll_bf16_bf16_out_shapes_from_model(model)
+    if not shapes:
+        return
+
+    logger.info_once(
+        "Warming up ll_bf16 bf16-output GEMM kernels for shapes: %s.", shapes
+    )
+    for k, n, max_tokens in shapes:
+        ll_bf16_gemm_c1_pdl_kernel.warmup(
+            shapes=((k, n),),
+            m_values=(1,),
+            output_dtype=torch.bfloat16,
+        )
+        if max_tokens >= 2:
+            ll_bf16_gemm_kernel.warmup(
+                shapes=((k, n),),
+                m_values=range(2, max_tokens + 1),
+                output_dtype=torch.bfloat16,
+            )
+
+
 def _warmup_skinny_gemm(model: torch.nn.Module) -> None:
     from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
         SkinnyGemmConfig,
@@ -358,6 +411,11 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
     if current_platform.has_device_capability(90):
         _warmup_ll_bf16_router_gemm(worker.get_model())
+
+    if current_platform.is_device_capability_family(100):
+        for model in (worker.get_model(), worker.get_draft_model()):
+            if model is not None:
+                _warmup_ll_bf16_down_proj_gemm(model)
 
     _warmup_gemm_rs_ar()
 

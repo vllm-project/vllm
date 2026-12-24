@@ -40,15 +40,24 @@ _DEFAULT_SPLITK_CONFIG = (6, 4)
 
 # SM100f-specific tuned configs
 _SM100F_TUNED_DOTPROD_BS: dict[tuple[int, int], dict[int, int]] = {
+    (3072, 768): {M: 256 for M in (1, 2)},
     (6144, 256): {M: 256 for M in (1, 3, 4)},
 }
 _SM100F_TUNED_SPLITK_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, int]]] = {
+    (3072, 768): {
+        **{M: (4, 4) for M in range(5, 17)},
+        **{M: (4, 3) for M in range(17, 33)},
+    },
     (4096, 256): {
         **{M: (8, 5) for M in (5, 8)},
         9: (8, 2),
     },
     (5120, 1792): {M: (2, 4) for M in range(5, 17)},
     (5120, 3584): {M: (2, 4) for M in range(5, 17)},
+    (5632, 1536): {
+        **{M: (4, 4) for M in range(5, 17)},
+        **{M: (2, 4) for M in range(17, 33)},
+    },
     (7168, 256): {14: (8, 2)},
     (6144, 256): {M: (8, 2) for M in (9, 12, 16)},
     (7168, 384): {M: (7, 5) for M in (13, 16)},
