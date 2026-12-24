@@ -1458,6 +1458,18 @@ class ParallelConfig:
             and getattr(self.distributed_executor_backend, "uses_ray", False)
         )
 
+    def metrics_info(self) -> dict[str, str]:
+        return {
+            "tensor_parallel_size": str(self.tensor_parallel_size),
+            "pipeline_parallel_size": str(self.pipeline_parallel_size),
+            "data_parallel_size": str(self.data_parallel_size),
+            "enable_expert_parallel": str(self.enable_expert_parallel),
+            "prefill_context_parallel_size": str(self.prefill_context_parallel_size),
+            "decode_context_parallel_size": str(self.decode_context_parallel_size),
+            "world_size": str(self.world_size),
+            "nnodes": str(self.nnodes),
+        }
+
     @model_validator(mode="after")
     def _verify_args(self) -> Self:
         # Lazy import to avoid circular import

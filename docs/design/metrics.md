@@ -386,6 +386,14 @@ We use this concept for the `vllm:cache_config_info` metric:
 vllm:cache_config_info{block_size="16",cache_dtype="auto",cpu_offload_gb="0",enable_prefix_caching="False",gpu_memory_utilization="0.9",...} 1.0
 ```
 
+The parallel configuration is exposed the same way as `vllm:parallel_config_info`:
+
+```text
+# HELP vllm:parallel_config_info Information of the LLMEngine ParallelConfig
+# TYPE vllm:parallel_config_info gauge
+vllm:parallel_config_info{decode_context_parallel_size="1",data_parallel_size="1",enable_expert_parallel="False",engine="0",nnodes="1",pipeline_parallel_size="1",prefill_context_parallel_size="1",tensor_parallel_size="1",world_size="1"} 1.0
+```
+
 However, `prometheus_client` has
 [never supported Info metrics in multiprocessing mode](https://github.com/prometheus/client_python/pull/300) -
 for [unclear reasons](gh-pr:7279#discussion_r1710417152). We

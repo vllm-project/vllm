@@ -330,6 +330,34 @@ async def test_metrics_exist(
         assert sample.labels.get("kv_cache_max_concurrency") not in (None, "None", "")
 
 
+@pytest.mark.skip_rust_frontend("does not export vllm:parallel_config_info yet")
+@pytest.mark.asyncio
+async def test_parallel_config_info_metric(server: RemoteOpenAIServer):
+    response = requests.get(server.url_for("metrics"))
+    assert response.status_code == HTTPStatus.OK
+
+    samples = [
+        sample
+        for family in text_string_to_metric_families(response.text)
+        if family.name == "vllm:parallel_config_info"
+        for sample in family.samples
+    ]
+    assert samples
+    for sample in samples:
+        assert sample.value == 1.0
+        assert sample.labels == {
+            "engine": "0",
+            "tensor_parallel_size": "1",
+            "pipeline_parallel_size": "1",
+            "data_parallel_size": "1",
+            "enable_expert_parallel": "False",
+            "prefill_context_parallel_size": "1",
+            "decode_context_parallel_size": "1",
+            "world_size": "1",
+            "nnodes": "1",
+        }
+
+
 @pytest.mark.asyncio
 async def test_abort_metrics_reset(
     server: RemoteOpenAIServer,
