@@ -837,7 +837,7 @@ class MLAAttentionMetrics(ComponentMetrics):
         - Attention: Q @ K^T and attn @ V
         - Output: num_heads * v_head_dim -> h
         """
-        L = self.num_hidden_layers
+        L = self.num_hidden_layers / (self.pp_size if per_gpu else 1)
         D = self.hidden_size
         q = self.num_attention_heads
         qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
@@ -850,10 +850,9 @@ class MLAAttentionMetrics(ComponentMetrics):
         TC = ctx.total_token_context_product()
 
         if per_gpu:
-            L //= self.pp_size
             q = max(1, q // self.tp_size)
 
-        flops: dict[str, int] = {}
+        flops: dict[str, float] = {}
 
         # Q projection
         if q_rank is not None:
@@ -877,13 +876,13 @@ class MLAAttentionMetrics(ComponentMetrics):
         # Output projection: num_heads * v_head_dim -> h
         flops["out_proj"] = 2 * T * q * v_d * D * L
 
-        return flops
+        return {name: int(value) for name, value in flops.items()}
 
     def get_read_bytes_breakdown(
         self, ctx: ExecutionContext, per_gpu: bool = True
     ) -> dict[str, int]:
         """Calculate read memory traffic for MLA attention layers."""
-        L = self.num_hidden_layers
+        L = self.num_hidden_layers / (self.pp_size if per_gpu else 1)
         D = self.hidden_size
         q = self.num_attention_heads
         qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
@@ -897,34 +896,29 @@ class MLAAttentionMetrics(ComponentMetrics):
         kv_compressed_dim = c + r
 
         if per_gpu:
-            L //= self.pp_size
             q = max(1, q // self.tp_size)
 
-        read_bytes: dict[str, int] = {}
+        read_bytes: dict[str, float] = {}
 
         # Q projection weight + input reads
         if q_rank is not None:
             read_bytes["q_a_input"] = T * D * self.activation_byte_size * L
-            read_bytes["q_a_weight"] = int(D * q_rank * self.weight_byte_size * L)
+            read_bytes["q_a_weight"] = D * q_rank * self.weight_byte_size * L
             read_bytes["q_b_input"] = T * q_rank * self.activation_byte_size * L
-            read_bytes["q_b_weight"] = int(
+            read_bytes["q_b_weight"] = (
                 q_rank * q * qk_head_dim * self.weight_byte_size * L
             )
         else:
             read_bytes["q_input"] = T * D * self.activation_byte_size * L
-            read_bytes["q_weight"] = int(
-                D * q * qk_head_dim * self.weight_byte_size * L
-            )
+            read_bytes["q_weight"] = D * q * qk_head_dim * self.weight_byte_size * L
 
         # KV projection weight + input reads
         # kv_a is replicated (not TP-sharded)
         read_bytes["kv_a_input"] = T * D * self.activation_byte_size * L
-        read_bytes["kv_a_weight"] = int(
-            D * kv_compressed_dim * self.weight_byte_size * L
-        )
+        read_bytes["kv_a_weight"] = D * kv_compressed_dim * self.weight_byte_size * L
         # kv_b is TP-sharded along heads
         read_bytes["kv_b_input"] = T * c * self.activation_byte_size * L
-        read_bytes["kv_b_weight"] = int(
+        read_bytes["kv_b_weight"] = (
             c * q * (self.qk_nope_head_dim + v_d) * self.weight_byte_size * L
         )
 
@@ -949,15 +943,15 @@ class MLAAttentionMetrics(ComponentMetrics):
 
         # Output projection reads
         read_bytes["out_input"] = T * q * v_d * self.activation_byte_size * L
-        read_bytes["out_weight"] = int(q * v_d * D * self.weight_byte_size * L)
+        read_bytes["out_weight"] = q * v_d * D * self.weight_byte_size * L
 
-        return read_bytes
+        return {name: int(value) for name, value in read_bytes.items()}
 
     def get_write_bytes_breakdown(
         self, ctx: ExecutionContext, per_gpu: bool = True
     ) -> dict[str, int]:
         """Calculate write memory traffic for MLA attention layers."""
-        L = self.num_hidden_layers
+        L = self.num_hidden_layers / (self.pp_size if per_gpu else 1)
         D = self.hidden_size
         q = self.num_attention_heads
         qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
@@ -970,10 +964,9 @@ class MLAAttentionMetrics(ComponentMetrics):
         kv_compressed_dim = c + r
 
         if per_gpu:
-            L //= self.pp_size
             q = max(1, q // self.tp_size)
 
-        write_bytes: dict[str, int] = {}
+        write_bytes: dict[str, float] = {}
 
         # Q projection outputs
         if q_rank is not None:
@@ -1002,7 +995,7 @@ class MLAAttentionMetrics(ComponentMetrics):
         # Output projection
         write_bytes["out_output"] = T * D * self.activation_byte_size * L
 
-        return write_bytes
+        return {name: int(value) for name, value in write_bytes.items()}
 
 
 #### Ffn ####
@@ -1192,27 +1185,29 @@ class FfnMetrics(ComponentMetrics):
             FfnQuantizationConfigParser(),
         )
 
+    def _layer_counts(self, per_gpu: bool) -> tuple[float, float]:
+        """Return the dense and MoE layer counts, per average stage if `per_gpu`."""
+        num_stages = self.pp_size if per_gpu else 1
+        num_dense_layers = self.num_hidden_layers - self.num_moe_layers
+        return num_dense_layers / num_stages, self.num_moe_layers / num_stages
+
     def get_num_flops_breakdown(
         self, ctx: ExecutionContext, per_gpu: bool = True
     ) -> dict[str, int]:
         """Calculate flops breakdown for FFN layers."""
-        L, D, DI = self.num_hidden_layers, self.hidden_size, self.intermediate_size
-        Lm, E, MI, S = (
-            self.num_moe_layers,
+        D, DI = self.hidden_size, self.intermediate_size
+        E, MI, S = (
             self.num_experts_per_tok,
             self.moe_intermediate_size,
             self.num_shared_experts,
         )
         T = ctx.total_num_tokens()
 
-        Ld = L - Lm
+        Ld, Lm = self._layer_counts(per_gpu)
 
         num_activated_tokens = T * E if E else 0
 
         if per_gpu:
-            Ld //= self.pp_size
-            Lm //= self.pp_size
-
             DI //= self.ffn_tp_size
             if MI is not None:
                 MI //= self.ffn_tp_size
@@ -1223,15 +1218,15 @@ class FfnMetrics(ComponentMetrics):
 
         # Dense FFN layers (SwiGLU: 3 linear layers: up, gate, down)
         if Ld:
-            flops["dense_ffn"] = 2 * D * 3 * DI * T * Ld
+            flops["dense_ffn"] = int(2 * D * 3 * DI * T * Ld)
 
         # MoE routed experts (each token activates E experts)
         if Lm and E:
-            flops["routed_ffn"] = 2 * D * 3 * MI * num_activated_tokens * Lm
+            flops["routed_ffn"] = int(2 * D * 3 * MI * num_activated_tokens * Lm)
 
         # MoE shared experts (all S shared experts run for every token)
         if Lm and S:
-            flops["shared_ffn"] = 2 * D * 3 * MI * S * T * Lm
+            flops["shared_ffn"] = int(2 * D * 3 * MI * S * T * Lm)
 
         return flops
 
@@ -1239,9 +1234,8 @@ class FfnMetrics(ComponentMetrics):
         self, ctx: ExecutionContext, per_gpu: bool = True
     ) -> dict[str, int]:
         """Calculate read memory traffic for FFN layers."""
-        L, D, DI = self.num_hidden_layers, self.hidden_size, self.intermediate_size
-        Lm, E, MI, S = (
-            self.num_moe_layers,
+        D, DI = self.hidden_size, self.intermediate_size
+        E, MI, S = (
             self.num_experts_per_tok,
             self.moe_intermediate_size,
             self.num_shared_experts,
@@ -1249,14 +1243,11 @@ class FfnMetrics(ComponentMetrics):
         T = ctx.total_num_tokens()
         num_experts = self.num_experts
 
-        Ld = L - Lm
+        Ld, Lm = self._layer_counts(per_gpu)
 
         num_activated_tokens = T * E if E else 0
 
         if per_gpu:
-            Ld //= self.pp_size
-            Lm //= self.pp_size
-
             DI //= self.ffn_tp_size
             if MI is not None:
                 MI //= self.ffn_tp_size
@@ -1329,23 +1320,19 @@ class FfnMetrics(ComponentMetrics):
         self, ctx: ExecutionContext, per_gpu: bool = True
     ) -> dict[str, int]:
         """Calculate write memory traffic for FFN layers."""
-        L, D, DI = self.num_hidden_layers, self.hidden_size, self.intermediate_size
-        Lm, E, MI, S = (
-            self.num_moe_layers,
+        D, DI = self.hidden_size, self.intermediate_size
+        E, MI, S = (
             self.num_experts_per_tok,
             self.moe_intermediate_size,
             self.num_shared_experts,
         )
         T = ctx.total_num_tokens()
 
-        Ld = L - Lm
+        Ld, Lm = self._layer_counts(per_gpu)
 
         num_activated_tokens = T * E if E else 0
 
         if per_gpu:
-            Ld //= self.pp_size
-            Lm //= self.pp_size
-
             DI //= self.ffn_tp_size
             if MI is not None:
                 MI //= self.ffn_tp_size
@@ -1403,6 +1390,7 @@ class UnembedMetrics(ComponentMetrics):
     activation_byte_size: int = Field(..., gt=0)
 
     tp_size: int
+    pp_size: int
 
     @classmethod
     def component_type(cls) -> str:
@@ -1422,12 +1410,13 @@ class UnembedMetrics(ComponentMetrics):
         """Calculate flops breakdown for unembedding layer."""
         D, V = self.hidden_size, self.vocab_size
         T = ctx.num_logits_tokens()
+        num_stages = self.pp_size if per_gpu else 1
 
         if per_gpu:
             V //= self.tp_size
 
         return {
-            "unembed": 2 * T * D * V,
+            "unembed": 2 * T * D * V // num_stages,
         }
 
     def get_read_bytes_breakdown(
@@ -1436,13 +1425,14 @@ class UnembedMetrics(ComponentMetrics):
         """Calculate read memory traffic for unembedding layer."""
         D, V = self.hidden_size, self.vocab_size
         T = ctx.num_logits_tokens()
+        num_stages = self.pp_size if per_gpu else 1
 
         if per_gpu:
             V //= self.tp_size
 
         return {
-            "input": T * D * self.activation_byte_size,
-            "weight": D * V * self.weight_byte_size,
+            "input": T * D * self.activation_byte_size // num_stages,
+            "weight": D * V * self.weight_byte_size // num_stages,
         }
 
     def get_write_bytes_breakdown(
@@ -1451,12 +1441,13 @@ class UnembedMetrics(ComponentMetrics):
         """Calculate write memory traffic for unembedding layer."""
         V = self.vocab_size
         T = ctx.num_logits_tokens()
+        num_stages = self.pp_size if per_gpu else 1
 
         if per_gpu:
             V //= self.tp_size
 
         return {
-            "output": T * V * self.activation_byte_size,
+            "output": T * V * self.activation_byte_size // num_stages,
         }
 
 
