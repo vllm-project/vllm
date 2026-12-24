@@ -295,7 +295,9 @@ def add_ffn_half(num: Numerics, S: int, lay, r, p, c, y, rt, live: int) -> None:
     num.add(MOE_ROUNDED, S, y[:live], mx8)
 
 
-def _runtime(width, rank, tp, poll_timeout_us, launches=1, early_out=False, fault=None):
+def _runtime(
+    width, rank, tp, poll_timeout_us, launches=1, early_out=False, fault=None, tpr=1
+):
     from vllm.distributed import get_tp_group
     from vllm.models.glm5next.amd.specialized_decode.mono.ffn.op import FlashFfnRuntime
 
@@ -309,6 +311,7 @@ def _runtime(width, rank, tp, poll_timeout_us, launches=1, early_out=False, faul
         poll_timeout_us,
         poll_early_out=early_out,
         fault=fault,
+        tpr=tpr,
     )
 
 
@@ -319,6 +322,7 @@ def _check(
     separate: bool,
     widths: tuple[int, ...],
     bounds: dict[str, Bound],
+    tpr: int = 1,
 ) -> None:
     import torch.distributed as dist
 
@@ -334,7 +338,7 @@ def _check(
     shared = "packed apart" if separate else "fused"
     num = Numerics(f"FFN layer, TP{tp}, shared expert {shared}", bounds, rank)
     for S in widths:
-        rt = _runtime(S, rank, tp, POLL_TIMEOUT_US)
+        rt = _runtime(S, rank, tp, POLL_TIMEOUT_US, tpr=tpr)
         op = FlashFfnOp(rt, lay.weights(separate), 0)
         g = lay.g
         parts = [
@@ -408,7 +412,9 @@ def _check(
     num.check()
 
 
-def _check_fault(rank: int, tp: int, device, early_out: bool = False) -> None:
+def _check_fault(
+    rank: int, tp: int, device, early_out: bool = False, width: int = 2, tpr: int = 1
+) -> None:
     import tempfile
 
     import torch.distributed as dist
@@ -422,20 +428,33 @@ def _check_fault(rank: int, tp: int, device, early_out: bool = False) -> None:
     from vllm.models.glm5next.amd.specialized_decode.mono.ffn.op import FlashFfnOp
 
     lay = _Layer(rank, tp, device)
-    fault = FaultSpec(rank=1, step=0, us=2_000_000)
-    rt = _runtime(2, rank, tp, FAULT_POLL_TIMEOUT_US, early_out=early_out, fault=fault)
+    # step 0 is the same launch not stalled: it must set no error word
+    fault = FaultSpec(rank=1, step=1, us=2_000_000)
+    rt = _runtime(
+        width,
+        rank,
+        tp,
+        FAULT_POLL_TIMEOUT_US,
+        early_out=early_out,
+        fault=fault,
+        tpr=tpr,
+    )
     op = FlashFfnOp(rt, lay.weights(), 0)
-    x = torch.randn(2, HIDDEN, device=device).bfloat16()
-    res = torch.randn(2, HC_MULT, HIDDEN, device=device).bfloat16()
-    post = torch.ones(2, HC_MULT, 1, device=device)
-    comb = torch.full((2, HC_MULT, HC_MULT), 1.0 / HC_MULT, device=device)
+    x = torch.randn(width, HIDDEN, device=device).bfloat16()
+    res = torch.randn(width, HC_MULT, HIDDEN, device=device).bfloat16()
+    post = torch.ones(width, HC_MULT, 1, device=device)
+    comb = torch.full((width, HC_MULT, HC_MULT), 1.0 / HC_MULT, device=device)
     group = get_tp_group().cpu_group
-    dist.barrier(group)
-    op.launch(x, res, post, comb)
-    torch.accelerator.synchronize()
-    dist.barrier(group)
     report = [None] * tp
-    dist.all_gather_object(report, rt.words.tolist(), group=group)
+    for stalled in (False, True):
+        dist.barrier(group)
+        op.launch(x, res, post, comb)
+        torch.accelerator.synchronize()
+        dist.barrier(group)
+        dist.all_gather_object(report, rt.words.tolist(), group=group)
+        if not stalled:
+            assert not any(any(w) for w in report), report
+            rt.advance_step()
     if rank == 0:
         waiting = [r for r in range(tp) if r != 1]
         flags = rt.flags.tolist()

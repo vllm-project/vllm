@@ -14,6 +14,7 @@ from ._ffn import (
     POLL_TIMEOUT_US,
     REPLAYS,
     _Layer,
+    _on_gfx942,
     _vllm_seam,
     add_ffn_half,
 )
@@ -26,7 +27,9 @@ class _Kda:
     """One KDA layer's random attention weights (every rank builds the same) and
     this rank's shard, in vLLM's post-load layouts."""
 
-    def __init__(self, rank: int, tp: int, device, tpr: int = 1) -> None:
+    def __init__(
+        self, rank: int, tp: int, device, tpr: int = 1, slots: int = SLOTS
+    ) -> None:
         from vllm.models.glm5next.amd.specialized_decode.mono.config import (
             HC_MULT,
             HIDDEN,
@@ -72,8 +75,8 @@ class _Kda:
         self.a_log = sh(self.a_log_full, H).contiguous()
         self.dt_bias = sh(self.dt_full, P).contiguous()
         # a verify step's conv state keeps one more column a draft token
-        self.conv0 = rnd(SLOTS, 3 * P, 2 + tpr).bfloat16()
-        self.rec0 = rnd(SLOTS, H, D, D, scale=0.05)
+        self.conv0 = rnd(slots, 3 * P, 2 + tpr).bfloat16()
+        self.rec0 = rnd(slots, H, D, D, scale=0.05)
 
     def weights(self):
         from vllm.models.glm5next.amd.specialized_decode.mono.ffn.op import (
@@ -171,6 +174,12 @@ def _box(rt, name, n, packed=False):
     return words[: 2 * n : 2].contiguous().view(torch.float32)
 
 
+def _worst_slot(got, ref, slots) -> float:
+    """The largest relative L2 error of one state slot among `slots`."""
+    got, ref = got[slots].to(F64).flatten(1), ref[slots].to(F64).flatten(1)
+    return ((got - ref).norm(dim=1) / ref.norm(dim=1)).max().item()
+
+
 def _check(
     rank: int,
     tp: int,
@@ -180,12 +189,16 @@ def _check(
     tpr: int,
     widths: tuple[int, ...],
     bounds: dict[str, Bound],
+    accs: tuple[int, ...] = (),
 ) -> None:
     """`saturate` drives half the gate channels far below the sigmoid's range
     (amp * g < -88.7), where exp(-amp * g) is inf and the gate divides by it.
     `tpr` > 1: an MTP verify step, `tpr` tokens a request; `kda_decode` is one
     token a row, so its KDA stages are measured against vLLM's spec-decode ops
-    (stage names end in "vs vLLM")."""
+    (stage names end in "vs vLLM"); on gfx942 the step is then run from every
+    accepted count, which sets the conv column and the recurrent slot it starts
+    from. `accs`: a verify step's requests start from these accepted counts and
+    none of them is padding."""
     import torch.distributed as dist
 
     from vllm.distributed import get_tp_group
@@ -200,7 +213,9 @@ def _check(
         FlashKdaState,
     )
 
-    lay, kda = _Layer(rank, tp, device), _Kda(rank, tp, device, tpr)
+    # a slot a row, and the null slot 0
+    slots = max(SLOTS, max(widths) + 1)
+    lay, kda = _Layer(rank, tp, device), _Kda(rank, tp, device, tpr, slots)
     if not dim_first:
         kda.conv0 = kda.conv0.transpose(1, 2).contiguous()
     if saturate:
@@ -238,8 +253,8 @@ def _check(
         # the last row is padding (state index -1); the rest decode one token each
         idx = torch.arange(1, S + 1, dtype=torch.int32, device=device)
         nreq = S // tpr
-        # the last request pads (when there is more than one)
-        pad = nreq > 1 or tpr == 1
+        # the last request pads (when there is more than one and `accs` names none)
+        pad = (nreq > 1 or tpr == 1) and not accs
         if pad:
             idx[S - tpr :] = -1
         live = S - tpr if pad else S
@@ -249,6 +264,9 @@ def _check(
             acc = torch.randint(
                 1, tpr + 1, (nreq,), generator=g, device=device, dtype=torch.int32
             )
+        if accs:
+            assert tpr > 1 and len(accs) == nreq
+            acc = torch.tensor(accs, dtype=torch.int32, device=device)
         kidx = idx if tpr == 1 else torch.cat([idx, acc])
         state = FlashKdaState(kda.conv0.clone(), kda.rec0.clone())
         dist.barrier(group)
@@ -346,6 +364,23 @@ def _check(
         r64 = mhc_post(x_attn64, ra64, pa64, ca64)
         num.add("residual", S, r2[:live], r64[:live], v_r[:live])
         add_ffn_half(num, S, lay, r2, p2, c2, y, rt, live)
+
+        # gfx942's verify step from each accepted count: every slot it writes
+        for a in range(1, tpr + 1) if tpr > 1 and _on_gfx942() else ():
+            acc_a = torch.full_like(acc, a)
+            st = FlashKdaState(kda.conv0.clone(), kda.rec0.clone())
+            dist.barrier(group)
+            rt.advance_step()
+            op.launch(x, res, post, comb, st, torch.cat([idx, acc_a]))
+            torch.accelerator.synchronize()
+            assert not rt.words.any(), f"S={S}, {a} accepted: expired waits"
+            conv_v, rec_v = kda.conv0.clone(), kda.rec0.clone()
+            rows = (proj.bfloat16(), gates.bfloat16())
+            _kda_vllm(kda, *rows, conv_v, rec_v, idx, dim_first, tpr, acc_a)
+            e_conv = _worst_slot(st.conv_state, conv_v, slots[::tpr])
+            num.add_errors("conv slot vs vLLM (worst)", S, e_conv)
+            e_rec = _worst_slot(st.rec_state, rec_v, slots)
+            num.add_errors("rec slot vs vLLM (worst)", S, e_rec)
 
         if not pad:
             dist.barrier(group)

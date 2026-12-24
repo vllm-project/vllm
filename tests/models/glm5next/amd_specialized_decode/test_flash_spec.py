@@ -241,6 +241,199 @@ def test_dsa_row_table_clears_graph_padding_positions():
     assert rows[:, ROW_SLOT].tolist() == [70, 9, 33, -1]
 
 
+def test_bind_takes_the_mi300x_deployments_caches():
+    """The KDA state as vLLM sizes it for TP4 with five MTP drafts and the
+    sparse-attention caches with the kpool tail ring those drafts need, each a
+    view of the blocks every layer shares (its blocks a whole block apart), the
+    index cache in pages of 32 pools."""
+    pytest.importorskip("flydsl")
+    pytest.importorskip("aiter")
+    from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
+
+    conv, rec = MambaStateShapeCalculator.kda_state_shape(
+        4, 64, 128, conv_kernel_size=4, num_spec=5
+    )
+
+    def blocks(*shape, dtype=torch.bfloat16):
+        return torch.empty(3, 2, *shape, dtype=dtype)[:, 0]
+
+    ctx = _ctx(4)
+    ctx.state["tpr"] = 6
+    caches = {
+        "4.conv": blocks(*conv),
+        "4.rec": blocks(*rec, dtype=torch.float32),
+        "3.mla": blocks(1152, 512),
+        "3.icache": torch.empty(7, 32, 132, dtype=torch.uint8),
+        "3.tail": blocks(2, spec.tail_ring(6), 128),
+    }
+    assert not caches["4.conv"].is_contiguous()
+    assert layers.bind(ctx, caches) == []
+    state = ctx.state["kda_states"][4]
+    assert state.conv_state.shape[1:] == conv
+    # the launch steps from slot to slot by the block, in elements
+    assert state.conv_stride == 2 * 8 * 6144 and state.rec_stride == 2 * 16 * 128 * 128
+    assert ctx.state["dsa_caches"][3].tail_cache.shape[2] == 16
+
+
+def _verify_step(
+    requests: int = 1,
+    kda: dict | None = None,
+    index: dict | None = None,
+    tpr: int = 6,
+):
+    """A step of `requests` verifying `tpr` tokens each (its token and its
+    drafts), as the engine's builders describe it to a KDA layer (its state slots a
+    request and how many tokens the last step accepted) and to the
+    sparse-attention layers (the indexer flattens it to one query a token, a
+    block-table row each)."""
+    from types import SimpleNamespace
+
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepSeekV32IndexerDecodeMetadata,
+        DeepseekV32IndexerMetadata,
+    )
+
+    n = tpr * requests
+    slots = torch.arange(1, n + 1, dtype=torch.int32).view(requests, tpr)
+    gdn = dict(
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=requests,
+        num_spec_decode_tokens=n,
+        num_actual_tokens=n,
+        spec_state_indices_tensor=slots,
+        num_accepted_tokens=torch.arange(1, requests + 1, dtype=torch.int32),
+    )
+    lens = torch.ones(n, dtype=torch.int32)
+    decode = DeepSeekV32IndexerDecodeMetadata(
+        block_table=torch.arange(n, dtype=torch.int32).view(n, 1),
+        seq_lens=lens,
+        decode_lens=lens,
+        requires_padding=False,
+        schedule_metadata=torch.empty(0),
+    )
+    indexer = dict(
+        seq_lens=lens,
+        max_seq_len=1,
+        slot_mapping=torch.arange(100, 100 + n),
+        num_decodes=requests,
+        num_decode_tokens=n,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        decode=decode,
+    )
+    metadata = {
+        "kda": GDNAttentionMetadata(**{**gdn, **(kda or {})}),
+        "ic": DeepseekV32IndexerMetadata(**{**indexer, **(index or {})}),
+        "mla": SimpleNamespace(slot_mapping=torch.arange(200, 200 + n)),
+        "tail": SimpleNamespace(slot_mapping=torch.arange(300, 300 + n)),
+    }
+    return DecodeStep(n, n, torch.arange(40, 40 + n), metadata)
+
+
+@pytest.mark.parametrize(
+    "tpr, kda, index, reason",
+    [
+        (6, {}, {}, None),
+        # six requests of one token and no drafts take the engine's spec path too
+        (
+            6,
+            dict(
+                num_spec_decodes=6,
+                spec_state_indices_tensor=torch.ones(6, 6, dtype=torch.int32),
+            ),
+            {},
+            "not a uniform verify step",
+        ),
+        (
+            6,
+            dict(spec_state_indices_tensor=torch.ones(1, 4, dtype=torch.int32)),
+            {},
+            "not a uniform verify step",
+        ),
+        (6, dict(num_accepted_tokens=None), {}, "not a uniform verify step"),
+        (
+            6,
+            dict(num_spec_decodes=0, spec_state_indices_tensor=None, num_decodes=6),
+            {},
+            "not a uniform verify step",
+        ),
+        (6, {}, dict(decode=None), "no indexer decode metadata"),
+    ],
+)
+def test_a_verify_step_of_one_request_is_eligible(monkeypatch, tpr, kda, index, reason):
+    """On gfx942 a launch takes one request's verify step, its token and five
+    drafts: that step runs the launches. Rows that are not one request's
+    verify step of that many tokens, or come without the indexer's decode rows,
+    run vLLM's layers."""
+    monkeypatch.setattr(spec, "device_arch", lambda: "gfx942")
+    ctx = _ctx(4)
+    ctx.state.update(tpr=tpr, kda_names=["kda"], dsa_names={3: ("mla", "ic", "tail")})
+    assert layers.eligible(ctx, _verify_step(1, kda, index, tpr)) == reason
+
+
+@pytest.mark.parametrize(
+    "requests, kda, reason",
+    [
+        (2, {}, None),
+        (4, {}, None),
+        # two requests' rows where the engine names one verifying request
+        (2, dict(num_spec_decodes=1), "not a uniform verify step"),
+        # a request decoding without drafts beside the verifying ones
+        (2, dict(num_decodes=1), "not a uniform verify step"),
+    ],
+)
+def test_a_verify_step_of_several_requests_is_eligible(
+    monkeypatch, requests, kda, reason
+):
+    """A step of several requests is a verify step when each of them verifies its
+    token and its five drafts; whether a launch that wide is built is the step
+    routing's question."""
+    monkeypatch.setattr(spec, "device_arch", lambda: "gfx942")
+    ctx = _ctx(4)
+    ctx.state.update(tpr=6, kda_names=["kda"], dsa_names={3: ("mla", "ic", "tail")})
+    assert layers.eligible(ctx, _verify_step(requests, kda)) == reason
+
+
+@pytest.mark.parametrize("requests", [1, 2, 4])
+def test_a_verify_steps_rows_read_their_requests_state_and_tables(
+    monkeypatch, requests
+):
+    """The launches of a verify step get every request's KDA state slots in row
+    order, then the requests' accepted-token counts; every row reads its
+    request's row of the MLA block table and its own row of the indexer's
+    flattened one, at its own position and cache slots."""
+    from vllm.models.glm5next.amd.specialized_decode.mono.ffn.layout import (
+        ROW_BT,
+        ROW_IBT,
+        ROW_POOL_SLOT,
+        ROW_POS,
+        ROW_SLOT,
+        ROW_TAIL_SLOT,
+    )
+
+    monkeypatch.setattr(spec, "device_arch", lambda: "gfx942")
+    tpr = 6
+    n = tpr * requests
+    step = _verify_step(requests, tpr=tpr)
+    kda = step.attn_metadata["kda"]
+    w = layers._Width(
+        None, n, torch.device("cpu"), max_reqs=requests, tpr=tpr, flat_index=True
+    )
+    table = w.verify_idx(step, kda.spec_state_indices_tensor, kda.num_accepted_tokens)
+    assert table.tolist() == [*range(1, n + 1), *range(1, requests + 1)]
+    rows = w.dsa_rows(step, ("mla", "ic", "tail"))
+    assert rows[:, ROW_BT].tolist() == [r for r in range(requests) for _ in range(tpr)]
+    assert rows[:, ROW_IBT].tolist() == list(range(n))
+    assert rows[:, ROW_POS].tolist() == list(range(40, 40 + n))
+    assert rows[:, ROW_SLOT].tolist() == list(range(200, 200 + n))
+    assert rows[:, ROW_POOL_SLOT].tolist() == list(range(100, 100 + n))
+    assert rows[:, ROW_TAIL_SLOT].tolist() == list(range(300, 300 + n))
+
+
 def _mtp_config(tp: int, k: int | None, method: str = "mtp", **sc):
     from types import SimpleNamespace
 
@@ -309,3 +502,26 @@ def test_kda_split_fits_one_grid_pass(tp, k):
         split = kda_split(tp, width, tpr)
         assert split > 1 and KDA_DIM % split == 0
         assert width // tpr * heads * split <= BLOCKS
+
+
+@pytest.mark.parametrize("tp", spec.TP_SIZES)
+def test_plain_decode_launch_has_no_verify_scratch_or_tasks(tp):
+    # a launch that takes no verify step is the one built without them: the same
+    # scratch regions and one cache task a row, one KDA task a (row, head)
+    from vllm.models.glm5next.amd.specialized_decode.mono.config import FlashShard
+    from vllm.models.glm5next.amd.specialized_decode.mono.ffn.layout import (
+        layout,
+        stage_tasks,
+    )
+
+    shard = FlashShard(tp)
+    for width in spec.WIDTHS:
+        scratch, _ = layout(width, tp, shard.inter, kda=True)
+        assert "o_kda" not in scratch
+        kda = dict(stage_tasks(width, shard.inter, tp, kda=True))
+        assert kda["kda"] == width * shard.kda_heads
+        dsa = dict(stage_tasks(width, shard.inter, tp, dsa=True))
+        assert dsa["cache"] == width
+    verify, _ = layout(4, tp, shard.inter, kda=True, tpr=2)
+    assert verify["_bytes"] > layout(4, tp, shard.inter, kda=True)[0]["_bytes"]
+    assert verify["o_kda"] > verify["o_in"]

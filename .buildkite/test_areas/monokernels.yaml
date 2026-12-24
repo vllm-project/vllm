@@ -454,6 +454,7 @@ steps:
     pytest -v -s
     tests/models/glm5next/amd_specialized_decode/test_runtime.py
     tests/models/glm5next/amd_specialized_decode/test_flash_spec.py
+    tests/models/glm5next/amd_specialized_decode/test_wide_plan.py
   - >-
     pytest -v -s
     tests/kernels/models/amd/glm5next_mono/test_ops.py
@@ -478,6 +479,7 @@ steps:
     pytest -v -s
     tests/models/glm5next/amd_specialized_decode/test_runtime.py
     tests/models/glm5next/amd_specialized_decode/test_flash_spec.py
+    tests/models/glm5next/amd_specialized_decode/test_wide_plan.py
 
 - label: ':amd: (MI300) GLM-5.3-Flash gfx942 Mono Decode Kernel'
   key: glm53-flash-mono-decode-kernel-gfx942-amd
@@ -499,8 +501,63 @@ steps:
   - vllm/v1/worker/gpu/model_states/mamba_hybrid.py
   - tests/kernels/models/amd/glm5next_mono/
   commands:
-  # TP4 cases; gfx942 builds no TP2 and this agent has no 8 GPUs.
+  # TP4 cases; gfx942 builds no TP2 and this agent has no 8 GPUs. The MTP verify
+  # steps' cases run in the step below.
   - >-
     pytest -v -s
     tests/kernels/models/amd/glm5next_mono/test_ops.py
     tests/kernels/models/amd/glm5next_mono/test_model.py
+    --deselect=tests/kernels/models/amd/glm5next_mono/test_ops.py::test_ffn_layer_of_a_verify_step_vs_fp64
+    --deselect=tests/kernels/models/amd/glm5next_mono/test_ops.py::test_stalled_rank_in_a_verify_step_reports_expiry
+    --deselect=tests/kernels/models/amd/glm5next_mono/test_ops.py::test_stalled_rank_in_a_sparse_verify_step_reports_expiry
+    --deselect=tests/kernels/models/amd/glm5next_mono/test_ops.py::test_verify_step_selects_pools_of_one_score_bin
+    --deselect=tests/kernels/models/amd/glm5next_mono/test_ops.py::test_dsa_verify_step_bounds_its_tail_slots
+    --deselect=tests/kernels/models/amd/glm5next_mono/test_ops.py::test_dsa_verify_step_of_a_short_and_a_long_request
+    --deselect=tests/kernels/models/amd/glm5next_mono/test_ops.py::test_kda_verify_step_of_two_live_requests
+    --deselect="tests/kernels/models/amd/glm5next_mono/test_ops.py::test_kda_layer_vs_fp64[4-False-False-6]"
+    --deselect="tests/kernels/models/amd/glm5next_mono/test_ops.py::test_kda_layer_vs_fp64[4-True-False-6]"
+    --deselect="tests/kernels/models/amd/glm5next_mono/test_ops.py::test_dsa_layer_vs_fp64[4-bf16-6-False]"
+    --deselect="tests/kernels/models/amd/glm5next_mono/test_ops.py::test_dsa_layer_long_rows[verify]"
+    --deselect="tests/kernels/models/amd/glm5next_mono/test_ops.py::test_dsa_layer_long_rows[verify-fits]"
+    --deselect="tests/kernels/models/amd/glm5next_mono/test_ops.py::test_sparse_attention_selects_through_tied_scores[0.0-6]"
+    --deselect="tests/kernels/models/amd/glm5next_mono/test_ops.py::test_sparse_attention_selects_through_tied_scores[0.02-6]"
+    --deselect="tests/kernels/models/amd/glm5next_mono/test_ops.py::test_sparse_attention_selects_through_tied_scores[0.5-6]"
+
+- label: ':amd: (MI300) GLM-5.3-Flash gfx942 Mono Decode Kernel (MTP Verify Steps)'
+  key: glm53-flash-mono-decode-kernel-verify-gfx942-amd
+  automatic_shard: true
+  dind: false
+  device: mi300_4
+  num_devices: 4
+  timeout_in_minutes: 40
+  working_dir: /vllm-workspace/
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - docker/Dockerfile.rocm_base
+  - vllm/models/glm5next/amd/
+  - vllm/models/glm5next/common/attention.py
+  - vllm/models/glm5next/common/kda.py
+  - vllm/models/glm5next/common/model.py
+  - vllm/models/glm5next/common/sparse_indexer.py
+  - vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+  - tests/kernels/models/amd/glm5next_mono/
+  commands:
+  # The verify steps of MTP on gfx942's wide launches (6 tokens a request).
+  - >-
+    pytest -v -s
+    tests/kernels/models/amd/glm5next_mono/test_ops.py::test_ffn_layer_of_a_verify_step_vs_fp64
+    tests/kernels/models/amd/glm5next_mono/test_ops.py::test_stalled_rank_in_a_verify_step_reports_expiry
+    tests/kernels/models/amd/glm5next_mono/test_ops.py::test_stalled_rank_in_a_sparse_verify_step_reports_expiry
+    tests/kernels/models/amd/glm5next_mono/test_ops.py::test_verify_step_selects_pools_of_one_score_bin
+    tests/kernels/models/amd/glm5next_mono/test_ops.py::test_dsa_verify_step_bounds_its_tail_slots
+    tests/kernels/models/amd/glm5next_mono/test_ops.py::test_dsa_verify_step_of_a_short_and_a_long_request
+    tests/kernels/models/amd/glm5next_mono/test_ops.py::test_kda_verify_step_of_two_live_requests
+    "tests/kernels/models/amd/glm5next_mono/test_ops.py::test_kda_layer_vs_fp64[4-False-False-6]"
+    "tests/kernels/models/amd/glm5next_mono/test_ops.py::test_kda_layer_vs_fp64[4-True-False-6]"
+    "tests/kernels/models/amd/glm5next_mono/test_ops.py::test_dsa_layer_vs_fp64[4-bf16-6-False]"
+    "tests/kernels/models/amd/glm5next_mono/test_ops.py::test_dsa_layer_long_rows[verify]"
+    "tests/kernels/models/amd/glm5next_mono/test_ops.py::test_dsa_layer_long_rows[verify-fits]"
+    "tests/kernels/models/amd/glm5next_mono/test_ops.py::test_sparse_attention_selects_through_tied_scores[0.0-6]"
+    "tests/kernels/models/amd/glm5next_mono/test_ops.py::test_sparse_attention_selects_through_tied_scores[0.02-6]"
+    "tests/kernels/models/amd/glm5next_mono/test_ops.py::test_sparse_attention_selects_through_tied_scores[0.5-6]"

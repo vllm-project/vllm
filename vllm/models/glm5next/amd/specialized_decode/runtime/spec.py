@@ -56,6 +56,7 @@ NUMERICS = (
 )
 NUMERICS_GFX942 = (
     "attention TP reduce summed in BF16 inside the launch",
+    "mHC mix projections read the residual after its bf16 rounding (vLLM: before it)",
     "KDA conv taps, L2 norms, gates and recurrence in FP32, as vLLM's kernels",
     *_SPLIT_NUMERICS,
 )
@@ -99,8 +100,15 @@ class Arch:
     numerics: tuple[str, ...] = NUMERICS
     # a narrow step reads a kernel layer's output in place (else copies it)
     pad_in_place: bool = False
-    # MTP verify steps (a request's token and its drafts) run the kernels
-    verify_steps: bool = False
+    # MTP verify steps (a request's token and its drafts) the kernels take: the
+    # requests of a step (none: MTP is refused), the draft counts the launches are
+    # built for (None: any that fits) and the rows of the widest launch
+    verify_requests: tuple[int, ...] = ()
+    verify_drafts: tuple[int, ...] | None = None
+    verify_rows: int = MAX_ROWS
+    # those verify steps are served beside vLLM's breakable CUDA graphs (whose
+    # steps run vLLM's layers)
+    verify_breakable: bool = False
 
 
 ARCHS = {
@@ -113,7 +121,7 @@ ARCHS = {
         experts="mxfp4",
         fp8_max=FP8_MAX,
         fp8_projections=True,
-        verify_steps=True,
+        verify_requests=STEP_TOKENS,
     ),
     "gfx942": Arch(
         tp_sizes=(4,),
@@ -126,6 +134,10 @@ ARCHS = {
         fp8_projections=False,
         numerics=NUMERICS_GFX942,
         pad_in_place=True,
+        verify_requests=(1, 2),
+        verify_drafts=(5,),
+        verify_rows=12,
+        verify_breakable=True,
     ),
 }
 
@@ -207,17 +219,17 @@ def tail_ring(tpr: int) -> int:
 
 def step_tokens(vllm_config: VllmConfig) -> tuple[int, ...]:
     """The step token counts the kernels take: the arch's decode steps, or with MTP
-    whole verify steps of at most the TP size's row cap (none on an arch that
-    builds no verify steps)."""
+    its whole verify steps of at most the widest launch's rows and the TP size's
+    cap (none on an arch that builds no verify steps, or none for these drafts)."""
     arch = arch_spec()
     t = mtp_tokens(vllm_config)
     if t == 1:
         return arch.tokens
-    if not arch.verify_steps:
+    if arch.verify_drafts is not None and t - 1 not in arch.verify_drafts:
         return ()
     tp = vllm_config.parallel_config.tensor_parallel_size
-    cap = min(TP_MAX_WIDTH.get(tp, MAX_ROWS), MAX_ROWS)
-    return tuple(r * t for r in STEP_TOKENS if r * t <= cap)
+    cap = min(TP_MAX_WIDTH.get(tp, arch.verify_rows), arch.verify_rows)
+    return tuple(r * t for r in arch.verify_requests if r * t <= cap)
 
 
 def speculative_reasons(vllm_config: VllmConfig) -> list[str]:
@@ -226,9 +238,16 @@ def speculative_reasons(vllm_config: VllmConfig) -> list[str]:
     sc = vllm_config.speculative_config
     if sc is None or getattr(sc, "method", None) != "mtp":
         return []
+    arch, tpr = arch_spec(), mtp_tokens(vllm_config)
     reasons = []
-    if not arch_spec().verify_steps:
+    if not arch.verify_requests:
         reasons.append(f"MTP verify steps on {device_arch()}")
+    elif arch.verify_drafts is not None and tpr - 1 not in arch.verify_drafts:
+        built = " or ".join(map(str, arch.verify_drafts))
+        reasons.append(
+            f"MTP with {tpr - 1} drafts on {device_arch()} (its launches are built "
+            f"for {built})"
+        )
     elif not step_tokens(vllm_config):
         reasons.append(
             f"MTP with {sc.num_speculative_tokens} drafts: one request's verify step "
@@ -323,7 +342,9 @@ def graph_reasons(
                 f"CUDA graph capture sizes {bad} are not kernel step sizes "
                 f"{sorted(tokens)}"
             )
-    if envs.VLLM_USE_BREAKABLE_CUDAGRAPH:
+    if envs.VLLM_USE_BREAKABLE_CUDAGRAPH and not (
+        tpr > 1 and arch_spec().verify_breakable
+    ):
         reasons.append("breakable CUDA graphs")
     return reasons
 
