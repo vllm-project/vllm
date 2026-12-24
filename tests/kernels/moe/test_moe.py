@@ -2433,6 +2433,23 @@ def test_moe_sum(m: int, topk: int, k: int, dtype: torch.dtype, layout: str):
     opcheck(torch.ops._moe_C.moe_sum, (input, actual))
 
 
+@pytest.mark.parametrize("pad_aware", [False, True])
+def test_moe_sum_empty_batch(pad_aware: bool):
+    # An empty batch is a no-op and must not poison the CUDA stream.
+    topk, k = 4, 128
+    input = torch.empty((0, topk, k), device="cuda", dtype=torch.bfloat16)
+    actual = torch.empty((0, k), device="cuda", dtype=torch.bfloat16)
+    if pad_aware:
+        topk_ids = torch.empty((0, topk), device="cuda", dtype=torch.int32)
+        torch.ops._moe_C.moe_sum(input, actual, topk_ids, None)
+    else:
+        torch.ops._moe_C.moe_sum(input, actual)
+
+    # The stream must still be healthy.
+    torch.randn((4, 4), device="cuda")
+    torch.accelerator.synchronize()
+
+
 @pytest.mark.parametrize("topk", [2, 8])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("topk_ids_dtype", [torch.int32, torch.int64])

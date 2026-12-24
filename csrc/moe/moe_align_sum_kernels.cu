@@ -795,6 +795,10 @@ void moe_sum(torch::stable::Tensor& input,   // [num_tokens, topk, hidden_size]
   STD_TORCH_CHECK(output.is_contiguous(),
                   "moe_sum expects a contiguous output");
 
+  if (output.numel() == 0) {
+    return;
+  }
+
   const int hidden_size = input.size(-1);
   const int64_t num_tokens = output.numel() / hidden_size;
   const int topk = input.size(1);
