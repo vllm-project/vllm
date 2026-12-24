@@ -16,17 +16,32 @@ def find_waiting_prefix(
     block_size: int,
     hash_block_size: int,
     prefill_chunk_alignment: int,
+    own_checkpoint: int = 0,
+    checkpoint_alignment: int | None = None,
 ) -> int:
-    """Find a whole-page fork not yet passed by this chunked prefill."""
+    """Find a whole-page fork not yet passed by this chunked prefill.
+
+    Returns 0 when no stop is needed, a non-last page fork (`lo * block_size`),
+    or the last page boundary (`last * block_size`) when that page's state
+    must still be published for a waiting peer.
+
+    `own_checkpoint` is the prompt checkpoint position the producer's final
+    chunk would retain internally (0 without internal checkpoint blocks), and
+    `checkpoint_alignment` is the backend's internal-checkpoint alignment
+    (`None` when it cannot save one). A last-page fork is skipped only when
+    the checkpoint is already usable by the peer and valid under the chunk
+    grid; otherwise the `last * block_size` page stop is still needed.
+    """
     first = request.num_computed_tokens // block_size + 1
     stride = block_size // hash_block_size
     hashes = request.block_hashes
     last = min(len(hashes) // stride, (request.num_prompt_tokens - 1) // block_size)
-    if first >= last:
+    if first > last:
         return 0
 
     # Aligned prefill cannot leave just one uncached token at admission.
     min_tail = 2 if prefill_chunk_alignment > 1 else 1
+    fallback_last_page = 0
     for peer in waiting:
         if (
             peer.status != RequestStatus.WAITING
@@ -47,9 +62,40 @@ def find_waiting_prefix(
                 lo = mid
             else:
                 hi = mid - 1
-        if lo < last:  # The prompt's own last checkpoint is already retained.
-            return lo * block_size
-    return 0
+        if lo == last:
+            # The prompt's own final checkpoint may retain the last page.
+            # With fine-grained internal checkpoints it can land past this
+            # page, and only a peer sharing up to that checkpoint can use it.
+            if own_checkpoint > lo * block_size:
+                n_hashes = own_checkpoint // hash_block_size
+                can_use_checkpoint = (
+                    checkpoint_alignment is not None
+                    and own_checkpoint % hash_block_size == 0
+                    # Keep the same divisibility condition as
+                    # is_mamba_prefill_checkpoint_valid:
+                    # (checkpoint - query_start) % checkpoint_alignment == 0.
+                    # Final chunk starts lie on the block grid (clipped chunks
+                    # on the prefill_chunk_alignment grid), so require both the
+                    # checkpoint and the chunk grid to be alignment multiples.
+                    and own_checkpoint % checkpoint_alignment == 0
+                    and block_size % checkpoint_alignment == 0
+                    and (
+                        prefill_chunk_alignment <= 1
+                        or prefill_chunk_alignment % checkpoint_alignment == 0
+                    )
+                    and peer.num_prompt_tokens - min_tail >= own_checkpoint
+                    and len(hashes) >= n_hashes
+                    and len(other) >= n_hashes
+                    # Hashes chain the full prefix (hash_block_tokens includes
+                    # parent_block_hash), so equal endpoint hashes imply equal
+                    # prefixes without copying the whole prefix list.
+                    and hashes[n_hashes - 1] == other[n_hashes - 1]
+                )
+                if not can_use_checkpoint and fallback_last_page == 0:
+                    fallback_last_page = lo * block_size
+            continue
+        return lo * block_size
+    return fallback_last_page
 
 
 class WaitingPrefillEstimator:

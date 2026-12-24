@@ -3,8 +3,9 @@
 
 import pytest
 
+from tests.models.utils import check_logprobs_close
 from tests.v1.core.utils import uniform_spec
-from vllm import SamplingParams
+from vllm import SamplingParams, TokensPrompt
 from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import MambaSpec
 
@@ -12,6 +13,8 @@ from ...utils import large_gpu_mark
 
 QWEN_MODEL = "Qwen/Qwen3.5-4B"
 QWEN_KV_CACHE_BYTES = 12 << 30
+COLD_PREFIX_MODEL = "Qwen/Qwen3.5-0.8B"
+COLD_PREFIX_KV_CACHE_BYTES = 2 << 30
 HYBRID_MTP_MODELS = [
     pytest.param(
         QWEN_MODEL,
@@ -212,3 +215,109 @@ def test_qwen_mtp_mamba_prefix_cache_hit_is_bounded(vllm_runner, monkeypatch):
             if code not in output.outputs[0].text
         ]
         assert not missed, f"{arm} cache missed access codes for prompts {missed}"
+
+
+def _cold_prefix_prompts(
+    tokenizer, block_size: int
+) -> tuple[list[int], list[int], int]:
+    """Build a shared 2-page prefix with a divergent sibling tail."""
+    shared = 2 * block_size
+    total = 3 * block_size + 32
+    prefix_text = (
+        "The maintenance manual records each inspection in the ledger. "
+        "Every line lists the station, the reading and the recorded time. "
+    ) * (total // 8 + 1)
+    other_text = " ".join(
+        f"Section {i}: alternate equipment log entry {i} for verification."
+        for i in range(total)
+    )
+    prefix_ids = tokenizer.encode(prefix_text)
+    other_ids = tokenizer.encode(other_text)
+    assert len(prefix_ids) >= total
+    assert len(other_ids) >= total - shared
+    producer_ids = list(prefix_ids[:total])
+    sibling_ids = list(prefix_ids[:shared]) + list(other_ids[: total - shared])
+    assert producer_ids[:shared] == sibling_ids[:shared]
+    assert producer_ids[shared:] != sibling_ids[shared:]
+    return producer_ids, sibling_ids, shared
+
+
+@large_gpu_mark(min_gb=16)
+def test_cold_mamba_prefix_reused_by_waiting_sibling(
+    vllm_runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A waiting sibling reuses the cold producer's Mamba page state.
+
+    The producer and sibling enter the queue together; the producer's first
+    chunk runs before the shared page boundary, so the scheduler can stop at
+    the shared page and publish its Mamba state. The sibling must report a
+    cache hit covering the shared pages. A cold reference with a distinct cache
+    salt is compared with check_logprobs_close (always_check_logprobs=False):
+    matching tokens pass without comparing logprobs, and a token mismatch is
+    accepted when each sampled token is in the other's top-5 logprobs (with a
+    warning), so this is not a token-for-token equality assertion.
+    """
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with vllm_runner(
+        COLD_PREFIX_MODEL,
+        tensor_parallel_size=1,
+        max_model_len=4096,
+        kv_cache_memory_bytes=COLD_PREFIX_KV_CACHE_BYTES,
+        block_size=None,
+        enforce_eager=True,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        max_num_batched_tokens=1024,
+        max_num_seqs=4,
+    ) as runner:
+        llm = runner.get_llm()
+        block_size = _get_mamba_block_size(llm)
+        # Keep the guard dynamic: the shared 2-page boundary (2 * block_size)
+        # must lie beyond the first 1024-token prefill chunk, and the 3-page
+        # producer prompt must fit max_model_len=4096.
+        assert block_size > 512 and 3 * block_size + 32 <= 4096, (
+            "max_num_batched_tokens=1024 / max_model_len=4096 do not fit the "
+            f"shared 2-page prefix for block_size={block_size}"
+        )
+        producer_ids, sibling_ids, shared = _cold_prefix_prompts(
+            llm.get_tokenizer(), block_size
+        )
+        params = SamplingParams(
+            temperature=0.0, max_tokens=16, ignore_eos=True, logprobs=5
+        )
+        producer_out, sibling_out = llm.generate(
+            [
+                TokensPrompt(prompt_token_ids=producer_ids),
+                TokensPrompt(prompt_token_ids=sibling_ids),
+            ],
+            params,
+        )
+        assert producer_out.num_cached_tokens == 0
+        assert sibling_out.num_cached_tokens >= shared, (
+            "waiting sibling did not reuse the shared Mamba page: "
+            f"cached={sibling_out.num_cached_tokens}, expected>={shared}"
+        )
+
+        control_out = llm.generate(
+            [TokensPrompt(prompt_token_ids=sibling_ids, cache_salt="cold-control")],
+            params,
+        )[0]
+        assert control_out.num_cached_tokens == 0
+        check_logprobs_close(
+            outputs_0_lst=[
+                (
+                    list(control_out.outputs[0].token_ids),
+                    control_out.outputs[0].text,
+                    control_out.outputs[0].logprobs,
+                )
+            ],
+            outputs_1_lst=[
+                (
+                    list(sibling_out.outputs[0].token_ids),
+                    sibling_out.outputs[0].text,
+                    sibling_out.outputs[0].logprobs,
+                )
+            ],
+            name_0="cold_control",
+            name_1="shared_prefix",
+        )
