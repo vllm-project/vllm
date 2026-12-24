@@ -17,7 +17,7 @@ use super::{
     MmCachePins, MmModality, MultimodalModelInfo, PreparedMedia, RawMediaInput,
     VisionModalitySupport,
 };
-use crate::error::{Result, multimodal};
+use crate::error::{Error, Result, multimodal};
 
 /// Forward-kwargs name of the primary image encoder input.
 pub(super) const IMAGE_PRIMARY_KEY: &str = "pixel_values";
@@ -124,7 +124,9 @@ impl MultimodalModelInfo {
                 .iter()
                 .map(|frame| frame.image())
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok(processor.preprocess_with_context(&images, &preprocessing_context)?)
+            processor
+                .preprocess_with_context(&images, &preprocessing_context)
+                .map_err(Error::ImageTransform)
         })
         .await
         .map_err(|error| multimodal!("image preprocessing task failed: {error}"))?

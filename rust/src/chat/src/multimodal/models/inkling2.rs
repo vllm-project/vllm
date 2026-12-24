@@ -32,6 +32,7 @@ const VISION_PIXELS_KEY: &str = "vision_pixels";
 const VISION_GRID_THW_KEY: &str = "vision_grid_thw";
 
 const PATCH_SIZE: usize = 40;
+const PATCH_VALUES: usize = PATCH_SIZE * PATCH_SIZE * 3;
 /// The encoder's CLIP normalization (applied on the GPU to raw pixels).
 const CLIP_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
 const CLIP_STD: [f32; 3] = [0.26862954, 0.2613026, 0.2757771];
@@ -86,7 +87,10 @@ impl ModelProcessorSpec for Inkling2Spec {
         modality: Modality,
     ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
         match modality {
-            Modality::Image => Ok(Box::new(Inkling2ImageProcessor)),
+            Modality::Image => Ok(Box::new(Inkling2ImageProcessor {
+                // Match the default Python media preprocessing budget.
+                max_patch_bytes: 715_827_880,
+            })),
             _ => Err(self.unsupported(modality)),
         }
     }
@@ -135,7 +139,9 @@ impl ModelProcessorSpec for Inkling2Spec {
 /// padding pixels at -1; the encoder normalizes them) and `vision_grid_thw`
 /// (int64 `[num_images, 3]`). Images are not resized.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Inkling2ImageProcessor;
+struct Inkling2ImageProcessor {
+    max_patch_bytes: usize,
+}
 
 impl Inkling2ImageProcessor {
     fn grid(width: usize, height: usize) -> (usize, usize) {
@@ -149,7 +155,6 @@ impl Inkling2ImageProcessor {
         let raw = pixels.as_raw();
         let (rows, cols) = Self::grid(width, height);
 
-        out.reserve(rows * cols * PATCH_SIZE * PATCH_SIZE * 3);
         for row in 0..rows {
             for col in 0..cols {
                 for y in row * PATCH_SIZE..(row + 1) * PATCH_SIZE {
@@ -190,7 +195,25 @@ impl VisionPreProcessor for Inkling2ImageProcessor {
             return Err(TransformError::EmptyBatch);
         }
 
+        let max_patches = self.max_patch_bytes / (PATCH_VALUES * size_of::<f32>());
+        let total_patches = images.iter().try_fold(0usize, |total, image| {
+            let (rows, cols) = Self::grid(image.width() as usize, image.height() as usize);
+            rows.checked_mul(cols)
+                .and_then(|count| total.checked_add(count))
+                .filter(|&count| count <= max_patches)
+                .ok_or_else(|| {
+                    TransformError::CpuBudgetExhausted(format!(
+                        "Image patches exceed the preprocessing limit of {} bytes",
+                        self.max_patch_bytes
+                    ))
+                })
+        })?;
         let mut patches = Vec::new();
+        patches.try_reserve_exact(total_patches * PATCH_VALUES).map_err(|error| {
+            TransformError::ReserveRefused(format!(
+                "failed to allocate {VISION_PIXELS_KEY}: {error}"
+            ))
+        })?;
         let mut grid_thw = Vec::with_capacity(images.len() * 3);
         let mut num_tokens = Vec::with_capacity(images.len());
         for image in images {
@@ -199,7 +222,6 @@ impl VisionPreProcessor for Inkling2ImageProcessor {
             num_tokens.push(rows * cols);
         }
 
-        let total_patches = num_tokens.iter().sum::<usize>();
         let shape = vec![total_patches, PATCH_SIZE, PATCH_SIZE, 3];
         let encoder_input = ArrayD::from_shape_vec(shape, patches).map_err(|error| {
             TransformError::ShapeError(format!("failed to build {VISION_PIXELS_KEY}: {error}"))

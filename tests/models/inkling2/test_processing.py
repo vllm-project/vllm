@@ -10,10 +10,13 @@ import pytest
 import torch
 from PIL import Image
 
+from vllm import envs
 from vllm.config.multimodal import MultiModalConfig
+from vllm.exceptions import VLLMValidationError
 from vllm.models.inkling2.processing import (
     IMAGE_MARKER_ID,
     IMAGE_PAD_ID,
+    PATCH_SIZE,
     Inkling2DummyInputsBuilder,
     Inkling2ImageProcessor,
     Inkling2MultiModalProcessor,
@@ -25,6 +28,7 @@ from vllm.multimodal.processing import (
     ProcessorInputs,
     TimingContext,
 )
+from vllm.multimodal.processing.context import profiling_media
 
 
 def _raw(pixels) -> torch.Tensor:
@@ -63,6 +67,31 @@ def test_grid_covers_image_without_extra_column():
     assert torch.equal(patches[1, :39, :1], _raw(pixels[:, 40:]))
     assert (patches[1, :, 1:] == -1).all()
     assert (patches[:, 39] == -1).all()
+
+
+def test_image_budget_counts_batch_and_largest_padding_buffer(monkeypatch):
+    images = [
+        Image.new("RGB", (41, 1), "red"),
+        Image.new("RGB", (40, 120), "green"),
+        Image.new("RGB", (1, 41), "blue"),
+    ]
+    processor = Inkling2ImageProcessor()
+    # Seven output patches and two temporary patches for either unaligned image.
+    budget = (7 + 2) * PATCH_SIZE**2 * 3 * torch.bfloat16.itemsize
+    key = "VLLM_MAX_MEDIA_PREPROCESSING_BYTES"
+    monkeypatch.setitem(vars(envs), key, budget - 1)
+    expected = torch.cat(
+        [processor.preprocess([image])["vision_pixels"] for image in images]
+    )
+    with pytest.raises(VLLMValidationError, match=key) as exc:
+        processor.preprocess(images)
+    assert exc.value.parameter == "image"
+
+    with profiling_media():
+        assert torch.equal(processor.preprocess(images)["vision_pixels"], expected)
+    for limit in (budget, 0):
+        monkeypatch.setitem(vars(envs), key, limit)
+        assert torch.equal(processor.preprocess(images)["vision_pixels"], expected)
 
 
 def test_transparency_composited_on_checkerboard():

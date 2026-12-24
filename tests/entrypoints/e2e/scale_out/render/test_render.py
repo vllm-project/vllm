@@ -978,6 +978,30 @@ QWEN2_VL_MODEL = "Qwen/Qwen2-VL-2B-Instruct"
 LLAVA_OV_MODEL = "llava-hf/llava-onevision-qwen2-7b-ov-hf"
 
 
+def test_inkling2_render_limits_padded_image_patches():
+    model = "thinkingmachines/Inkling-2-Small"
+    limit = "VLLM_MAX_MEDIA_PREPROCESSING_BYTES"
+    # Two BF16 patches fit, but the temporary padding buffer would exceed the limit.
+    with RemoteLaunchRenderServer(model, [], env_dict={limit: "19200"}) as server:
+        for size, status in [
+            ((41, 1), HTTPStatus.BAD_REQUEST),
+            ((40, 40), HTTPStatus.OK),
+        ]:
+            url = encode_image_url(Image.new("RGB", size))
+            content = [{"type": "image_url", "image_url": {"url": url}}]
+            response = httpx.post(
+                server.url_for("v1/chat/completions/render"),
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": content}],
+                },
+                timeout=120,
+            )
+            assert response.status_code == status, response.text[:1000]
+            if status == HTTPStatus.BAD_REQUEST:
+                assert limit in response.json()["error"]["message"]
+
+
 @pytest.fixture(scope="module")
 def qwen2_vl_server():
     with RemoteLaunchRenderServer(QWEN2_VL_MODEL, []) as remote_server:
