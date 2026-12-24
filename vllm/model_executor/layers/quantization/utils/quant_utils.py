@@ -1001,7 +1001,6 @@ def convert_bf16_scales_to_fp8(
     assert scales.is_contiguous(), (
         f"scale tensor must be contiguous, got {scales.stride()=}"
     )
-    assert scales.is_cuda, "scales must be on gpu"
 
     orig_shape = scales.shape
     k_groups = orig_shape[-1]
@@ -1019,19 +1018,9 @@ def convert_bf16_scales_to_fp8(
 
 
 def convert_packed_uint4b8_to_signed_int4_inplace(t: torch.Tensor) -> torch.Tensor:
-    """Convert int4b8 (packed to int32) to signed int4."""
-    assert t.is_cuda, "tensor must be on gpu"
+    """Convert packed uint4b8 weights to signed int4 in place."""
     assert t.dtype == torch.int32, f"expected int32 packed weights but got {t.dtype}"
 
-    # loop through the 8 4-bit nibbles in each int32 entry
-    for i in range(8):
-        shift = 4 * i
-        # extract the i-th 4-bit nibble
-        nib = (t >> shift) & 0xF
-        # clear the original nibble by masking out
-        t &= ~(0xF << shift)
-        # convert int4b8 [0..15] to signed int4 [-8..7] by subtracting 8
-        # and update in-place
-        t |= ((nib - 8) & 0xF) << shift
-
-    return t
+    # Subtracting 8 modulo 16 flips the high bit of each packed nibble.
+    # Express the mask 0x88888888 as a signed int32.
+    return t.bitwise_xor_(-0x77777778)
