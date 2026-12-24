@@ -150,8 +150,12 @@ class ECCPUScheduler:
         self._quarantined_blocks: dict[str, int] = {}
         self._in_flight: set[str] = set()
         self._in_flight_readers: dict[str, set[str]] = {}
+        self._in_flight_announcements: dict[str, dict[str, Any]] = {}
         self._tombstones: dict[str, set[str]] = {}
         self._step_completed: set[str] = set()
+        self._remote_encoder: Any = None
+        self._dispatched_hashes: dict[Request, set[str]] = {}
+        self._dispatch_fallbacks: dict[str, set[str]] = {}
         self._enable_admission_reservations = enable_admission_reservations
         self._admission_claims: dict[Request, set[str]] = {}
         self._capacity_waiters: OrderedDict[str, tuple[int, Request]] = OrderedDict()
@@ -176,9 +180,35 @@ class ECCPUScheduler:
         assert isinstance(dtype, torch.dtype)
         self._dtype = dtype
         self._ack_timeout_s: float = 0.0
+        has_encoder_urls = bool(
+            self._ec_config.get_from_extra_config("ec_encoder_urls", None)
+        )
+        if has_encoder_urls:
+            if not self._nixl_enabled:
+                self.shutdown()
+                raise ValueError("ec_encoder_urls requires ec_enable_p2p=True")
+            if self._ec_config.ec_connector != "ECCPUConnector":
+                self.shutdown()
+                raise ValueError(
+                    "ec_encoder_urls is only supported with ECCPUConnector"
+                )
         if self._nixl_enabled:
             try:
                 self._setup_nixl(vllm_config)
+                if (
+                    has_encoder_urls
+                    and self._is_consumer
+                    and not vllm_config.is_mm_encoder_only
+                ):
+                    from vllm.distributed.ec_transfer.ec_connector import (
+                        remote_encoder,
+                    )
+
+                    self._remote_encoder = (
+                        remote_encoder.RemoteEncodeDispatcher.from_extra_config(
+                            self._ec_config.ec_connector_extra_config
+                        )
+                    )
             except Exception:
                 self.shutdown()
                 raise
@@ -470,7 +500,7 @@ class ECCPUScheduler:
             item is pending or the request must be aborted.
 
         """
-        if not request.ec_transfer_params:
+        if not request.ec_transfer_params and self._remote_encoder is None:
             self._capacity_fallbacks.pop(request, None)
             self._release_admission(request)
             return True
@@ -481,6 +511,7 @@ class ECCPUScheduler:
                     del fallbacks[mm_hash]
             if not fallbacks:
                 del self._capacity_fallbacks[request]
+        dispatch_pending = self._dispatch_missing_encodes(request, num_computed_tokens)
         if self._enable_admission_reservations and not self._reserve_request(
             request, num_computed_tokens
         ):
@@ -503,7 +534,91 @@ class ECCPUScheduler:
                 if claims is not None and feature.identifier in claims:
                     claims.remove(feature.identifier)
                     self._cache.release_reservation(feature.identifier)
-        return not pending
+        return not pending and not dispatch_pending
+
+    def _dispatch_missing_encodes(
+        self, request: "Request", num_computed_tokens: int
+    ) -> bool:
+        """Dispatch uncached items not covered by prefix KV to remote encoders."""
+        if self._remote_encoder is None:
+            return False
+        lora_config = getattr(self._vllm_config, "lora_config", None)
+        if (
+            getattr(request, "lora_request", None) is not None
+            and lora_config is not None
+            and lora_config.enable_tower_connector_lora
+        ):
+            return False
+
+        dispatch_fallbacks = self._dispatch_fallbacks.get(request.request_id)
+        capacity_fallbacks = self._capacity_fallbacks.get(request)
+        dispatch_pending = False
+
+        for input_id, feature in enumerate(request.mm_features):
+            pos = feature.mm_position
+            if pos.offset + pos.length <= num_computed_tokens:
+                continue
+            mm_hash = feature.identifier
+            if (dispatch_fallbacks and mm_hash in dispatch_fallbacks) or (
+                capacity_fallbacks and mm_hash in capacity_fallbacks
+            ):
+                continue
+            if self._remote_announcement(request, mm_hash) is not None:
+                continue
+            entry = self._cache.get(mm_hash)
+            if entry is not None and entry.ready:
+                continue
+            if self._runner_has_encoding(request, input_id):
+                continue
+            if mm_hash in self._in_flight:
+                # Join an active READ; wait out an abandoned or pre-reset READ
+                # without inheriting its failure or stale announcement.
+                if (
+                    self._in_flight_readers.get(mm_hash)
+                    and (active := self._in_flight_announcements.get(mm_hash))
+                    is not None
+                ):
+                    request.ec_transfer_params = {
+                        **(request.ec_transfer_params or {}),
+                        mm_hash: active,
+                    }
+                    self._dispatched_hashes.setdefault(request, set()).add(mm_hash)
+                else:
+                    dispatch_pending = True
+                continue
+            if entry is not None and not entry.stale:
+                continue
+            data = feature.data
+            if (
+                feature.modality == "prompt_embeds"
+                or data is None
+                or "address" in data
+                or f"{feature.modality}_embeds" in data
+                or not self._metadata_resolver.has_encoder_input(feature)
+            ):
+                continue
+
+            if self._remote_encoder.dispatch(request, feature):
+                dispatch_pending = True
+        return dispatch_pending
+
+    def _poll_remote_encodes(self) -> None:
+        assert self._remote_encoder is not None
+        for mm_hash, waiters, announcement in self._remote_encoder.poll():
+            valid = isinstance(announcement, dict) and "peer_host" in announcement
+            for request in waiters:
+                if valid:
+                    assert announcement is not None
+                    request.ec_transfer_params = {
+                        **(request.ec_transfer_params or {}),
+                        mm_hash: announcement,
+                    }
+                    self._dispatched_hashes.setdefault(request, set()).add(mm_hash)
+                elif not self.has_cache_item(mm_hash):
+                    self._dispatch_fallbacks.setdefault(request.request_id, set()).add(
+                        mm_hash
+                    )
+                    self._record_fallback(request, mm_hash)
 
     def _reserve_request(self, request: "Request", num_computed_tokens: int) -> bool:
         """Resolve failed reads and size the remaining inputs before reserving."""
@@ -838,6 +953,7 @@ class ECCPUScheduler:
         if started:
             self._in_flight.add(mm_hash)
             self._in_flight_readers.setdefault(mm_hash, set()).add(request.request_id)
+            self._in_flight_announcements[mm_hash] = remote
         return False
 
     def _check_read_quarantine(self, mm_hash: str, remote: dict[str, Any]) -> None:
@@ -934,6 +1050,10 @@ class ECCPUScheduler:
             # items therefore refer to media that the worker can encode.
             request.ec_transfer_params = dict(request.ec_transfer_params or {})
             request.ec_transfer_params.pop(mm_hash, None)
+            if self._remote_encoder is not None:
+                self._dispatch_fallbacks.setdefault(request.request_id, set()).add(
+                    mm_hash
+                )
             logger.warning(
                 "EC consumer: request %s mm_hash=%s: %s; using local input",
                 request.request_id,
@@ -1028,6 +1148,8 @@ class ECCPUScheduler:
         return True
 
     def _poll_step(self) -> None:
+        if self._remote_encoder is not None:
+            self._poll_remote_encodes()
         now = time.monotonic()
         all_messages = self._transport.poll()
         for addr, session in list(self._sessions.items()):
@@ -1051,6 +1173,7 @@ class ECCPUScheduler:
         for mm_hash in r.completed:
             self._in_flight.discard(mm_hash)
             self._in_flight_readers.pop(mm_hash, None)
+            self._in_flight_announcements.pop(mm_hash, None)
             self._cache.mark_ready(mm_hash)
             entry = self._cache.get(mm_hash)
             if entry is not None and entry.ready:
@@ -1059,6 +1182,7 @@ class ECCPUScheduler:
             logger.debug("EC consumer: NIXL xfer complete mm_hash=%s", mm_hash)
         for mm_hash in r.tombstoned:
             self._in_flight.discard(mm_hash)
+            self._in_flight_announcements.pop(mm_hash, None)
             self._cache.discard(mm_hash)
             if readers := self._in_flight_readers.pop(mm_hash, None):
                 self._tombstones.setdefault(mm_hash, set()).update(readers)
@@ -1067,6 +1191,7 @@ class ECCPUScheduler:
             # DMA still running: keep the blocks reserved (entry stays
             # not-ready, hence non-evictable) until the xfer settles.
             self._in_flight.discard(mm_hash)
+            self._in_flight_announcements.pop(mm_hash, None)
             if readers := self._in_flight_readers.pop(mm_hash, None):
                 self._tombstones.setdefault(mm_hash, set()).update(readers)
             entry = self._cache.get(mm_hash)
@@ -1083,6 +1208,7 @@ class ECCPUScheduler:
             # Release this attempt's blocks, retaining the request wait budget.
             self._in_flight.discard(mm_hash)
             self._in_flight_readers.pop(mm_hash, None)
+            self._in_flight_announcements.pop(mm_hash, None)
             self._cache.discard(mm_hash)
             logger.debug(
                 "EC consumer: NIXL xfer mm_hash=%s retryable; will re-request",
@@ -1335,6 +1461,10 @@ class ECCPUScheduler:
         self, request: "Request"
     ) -> tuple[bool, "dict[str, Any] | None"]:
         self._release_admission(request)
+        if self._remote_encoder is not None:
+            self._remote_encoder.cancel_request(request.request_id)
+        self._dispatched_hashes.pop(request, None)
+        self._dispatch_fallbacks.pop(request.request_id, None)
         self._fallback_inputs.pop(request.request_id, None)
         self._capacity_fallbacks.pop(request, None)
         self._waiting_kv_lookup_blocked.discard(request.request_id)
@@ -1425,6 +1555,16 @@ class ECCPUScheduler:
         # discard), which drop their stale entries.
         for request in list(self._admission_claims):
             self._release_admission(request)
+        if self._remote_encoder is not None:
+            self._remote_encoder.reset()
+        for req, hashes in self._dispatched_hashes.items():
+            if req.ec_transfer_params:
+                req.ec_transfer_params = {
+                    k: v for k, v in req.ec_transfer_params.items() if k not in hashes
+                }
+        self._dispatched_hashes.clear()
+        self._dispatch_fallbacks.clear()
+        self._in_flight_announcements.clear()
         self._capacity_waiters.clear()
         self._fallback_inputs.clear()
         self._capacity_fallbacks.clear()
@@ -1452,6 +1592,9 @@ class ECCPUScheduler:
         self._pending_loads.clear()
         self._load_acks.clear()
         self._deferred_since.clear()
+        self._dispatched_hashes.clear()
+        self._dispatch_fallbacks.clear()
+        self._in_flight_announcements.clear()
 
         self._is_producer = False
         self._is_consumer = False
@@ -1463,6 +1606,10 @@ class ECCPUScheduler:
             self._region.cleanup(keep_mapping=self._region_in_use)
         except Exception:
             logger.debug("ec: region cleanup failed", exc_info=True)
+
+        if self._remote_encoder is not None:
+            self._remote_encoder.close()
+            self._remote_encoder = None
 
     def _teardown_nixl(self) -> None:
         """Close the control sockets and release the NIXL agent.

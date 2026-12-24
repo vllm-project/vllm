@@ -59,6 +59,24 @@ vllm serve <model> --ec-transfer-config '{
 }'
 ```
 
+### Demand-driven P/PD -> E dispatch
+
+Instead of encoding every multimodal item on E before consulting P/PD, an `ECCPUConnector` consumer with `ec_enable_p2p: true` can configure `ec_encoder_urls` in `ec_connector_extra_config` pointing to encoder-only instances started with `--enable-scale-out` and producer-side `ECCPUConnector` (`ec_role: "ec_producer"`, `ec_enable_p2p: true`, `ec_cpu_bytes`):
+
+```bash
+vllm serve <model> --ec-transfer-config '{
+  "ec_connector": "ECCPUConnector",
+  "ec_role": "ec_consumer",
+  "ec_connector_extra_config": {
+    "ec_enable_p2p": true,
+    "ec_cpu_bytes": 1073741824,
+    "ec_encoder_urls": ["http://e-host-0:8001", "http://e-host-1:8001"]
+  }
+}'
+```
+
+After the scheduler computes prefix KV hits (local and external) and checks both GPU and CPU encoder caches, the consumer dispatches only the remaining missing multimodal items to E over `/inference/v1/generate` using the already-preprocessed tensors (`features.kwargs_data`), deduplicating concurrent requests by `mm_hash`. Once E publishes the embeddings, the consumer pulls them through the normal P2P read path. Items already covered by prefix KV or local caches skip E completely; SHM-backed processor cache items (`mm_processor_cache_type="shm"`) and failed or timed-out remote encodes fall back to local encoding.
+
 ### Usage With P2P MoRI-IO
 
 On AMD GPUs the data plane can run over MoRI-IO instead of NIXL. Add `"ec_transport": "moriio"` to `ec_connector_extra_config` on both the producer and the consumer. The MoRI-IO engine and the completion-notification socket bind to `VLLM_EC_SIDE_CHANNEL_HOST` (or the detected host IP when unset) on OS-assigned ports, so that address must be reachable from the peer on both sides:
@@ -151,6 +169,9 @@ EC transfer is configured via `--ec-transfer-config` (CLI) or the `ec_transfer_c
 | `ec_transport` | `"nixl" \| "moriio"` | No (default `"nixl"`) | P2P data plane, used only when `ec_enable_p2p` is true. `"nixl"` needs the `nixl` package; `"moriio"` needs the `mori` package (AMD MoRI-IO) and RDMA devices in the container, and does not use NIXL. Any other value raises `ValueError`. Use the same value on producer and consumer. |
 | `consumer_ack_timeout_s` | `float` | No (default `30.0`, the producer's pin lease) | How long a consumer waits for an `XferAck` before giving up on a read. The producer answers `XferReq`s from its own scheduler step, so its reply latency scales with the encoder's `--max-num-batched-tokens`: a loaded encoder whose steps run longer than this makes consumers abandon reads the producer is about to grant. Raise it for large encoder batches. |
 | `ec_cpu_bytes` | `int` | Yes | Total size, in bytes, of the shared CPU mmap region. `ECCPUConnector` raises `ValueError` if unset. Block count = `ec_cpu_bytes // block_size_bytes`, where each block holds one LLM input-embedding vector. Entries allocate enough blocks for their modality-specific output shape, including visual DeepStack features. |
+| `ec_encoder_urls` | `list[str]` | No (default unset) | Encoder-only HTTP(S) base URLs for demand-driven P/PD → E dispatch (`ECCPUConnector` consumer with `ec_enable_p2p: true`; encoder instances require `--enable-scale-out` and producer-side `ECCPUConnector` with `ec_enable_p2p: true`). When set, the consumer dispatches only items not covered by prefix KV or local caches and pulls the resulting embeddings via P2P. |
+| `ec_encoder_timeout_s` | `float` | No (default `30.0`) | HTTP timeout in seconds for each demand-driven remote encode request. On timeout, the consumer falls back to local encoding. |
+| `ec_encoder_max_workers` | `int` | No (default `8`) | Maximum concurrent background worker threads dispatching remote encode requests. |
 
 The control address uses vLLM's standard IP discovery. Set `VLLM_HOST_IP` to select a specific network interface when automatic discovery is unsuitable.
 

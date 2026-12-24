@@ -25,6 +25,7 @@ P2P_MODULES = [
     f"{_CPU}.data.nixl",
     f"{_CPU}.protocol",
     f"{_CPU}.session",
+    "vllm.distributed.ec_transfer.ec_connector.remote_encoder",
 ]
 
 
