@@ -3433,6 +3433,24 @@ class Scheduler(SchedulerInterface):
         ):
             self._idle_step = None
         sampled_token_ids = model_runner_output.sampled_token_ids
+        req_indices = {
+            req_id: i for i, req_id in enumerate(model_runner_output.req_ids)
+        }
+        # A repair request must never deliver sampled tokens.  Detect any
+        # such delivery before verdicts are consumed so an out-of-tree
+        # runner cannot use a matching verdict to commit a repair step
+        # that ignored repair_works; such a delivery fails the repair closed.
+        repair_works = scheduler_output.repair_works or {}
+        repair_output_token_violations: set[str] = set()
+        if repair_works and sampled_token_ids:
+            for req_id in repair_works:
+                req_index = req_indices.get(req_id)
+                if (
+                    req_index is not None
+                    and req_index < len(sampled_token_ids)
+                    and sampled_token_ids[req_index]
+                ):
+                    repair_output_token_violations.add(req_id)
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
         prompt_token_id_logprobs_dict = (
@@ -3642,6 +3660,11 @@ class Scheduler(SchedulerInterface):
             # consuming outcome, and a consuming outcome replaces an
             # earlier stale one (the stale verdict consumed nothing).
             for result in kv_connector_output.repair_results:
+                if result.request_id in repair_output_token_violations:
+                    # Unauthorized sampled tokens on a repair step: do not
+                    # let this output commit the plan; the fail-safe verdict
+                    # synthesis below aborts it to the recompute fallback.
+                    continue
                 disposition = self._consume_repair_result(result)
                 if result.request_id not in repair_dispositions or (
                     repair_dispositions[result.request_id] == "stale"
@@ -3663,14 +3686,24 @@ class Scheduler(SchedulerInterface):
                 plan = self.recovery_plans.get(req_id)
                 if plan is None or plan.state != "ADMITTED":
                     continue
-                logger.warning(
-                    "Repair step admitted req=%s plan_id=%d span=%s but no "
-                    "verdict arrived with it; applying the recompute "
-                    "fallback",
-                    req_id,
-                    work.plan_id,
-                    work.repair_span,
-                )
+                if req_id in repair_output_token_violations:
+                    logger.warning(
+                        "Repair step delivered unauthorized tokens for "
+                        "req=%s plan_id=%d span=%s; discarding its verdict "
+                        "and applying the recompute fallback",
+                        req_id,
+                        work.plan_id,
+                        work.repair_span,
+                    )
+                else:
+                    logger.warning(
+                        "Repair step admitted req=%s plan_id=%d span=%s but no "
+                        "verdict arrived with it; applying the recompute "
+                        "fallback",
+                        req_id,
+                        work.plan_id,
+                        work.repair_span,
+                    )
                 missing = RepairResultReport(
                     request_id=req_id,
                     plan_id=work.plan_id,
@@ -3755,9 +3788,6 @@ class Scheduler(SchedulerInterface):
         # Stopped resumable requests to re-enqueue, in output order.
         continuing_reqs: list[Request] = []
         # The worker's output order follows its batch, not num_scheduled_tokens.
-        req_indices = {
-            req_id: i for i, req_id in enumerate(model_runner_output.req_ids)
-        }
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
             request = self.requests.get(req_id)
@@ -3786,18 +3816,29 @@ class Scheduler(SchedulerInterface):
             if scheduler_output.repair_works is not None and (
                 req_id in scheduler_output.repair_works
             ):
-                # A repair-only step produces no tokens by contract. Any
-                # output arriving for its requests came from a runner
-                # that ignored repair_works (possible only for an
-                # out-of-tree platform runner); suppress it loudly -- the
-                # request's real output continues on the next ordinary
-                # step, after the verdict settled the plan.
-                logger.error_once(
-                    "Suppressing output delivered for req=%s on its "
-                    "repair-only step: a repair step produces no tokens "
-                    "(a runner ignored repair_works)",
-                    req_id,
+                # A repair request produces no tokens by contract. A
+                # conforming repair-only output names the repair requests
+                # with sampled_token_ids=None (or empty rows) so the
+                # scheduler can settle their in-flight accounting; a mixed
+                # step names every row and leaves the repair rows empty.
+                # Only an actual token delivery is unauthorized: suppress it
+                # loudly and keep the request's real output for the next
+                # ordinary step, after the verdict settled the plan.
+                req_index = req_indices.get(req_id)
+                delivered_tokens = (
+                    sampled_token_ids[req_index]
+                    if sampled_token_ids
+                    and req_index is not None
+                    and req_index < len(sampled_token_ids)
+                    else []
                 )
+                if delivered_tokens:
+                    logger.error_once(
+                        "Suppressing output delivered for req=%s on its "
+                        "repair-only step: a repair step produces no tokens "
+                        "(a runner ignored repair_works)",
+                        req_id,
+                    )
                 continue
             if request is None or request.is_finished():
                 # The request is already finished. This can happen if the

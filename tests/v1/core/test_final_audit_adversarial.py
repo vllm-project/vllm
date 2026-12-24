@@ -197,15 +197,17 @@ def test_duplicate_verdict_consumes_plan_once():
         span=plan.repair_span,
     )
     output = create_model_runner_output(reqs=[r1], use_eos=False)
+    output.sampled_token_ids = None  # conforming silent repair-only row
     output.kv_connector_output = KVConnectorOutput(repair_results=[verdict, verdict])
     scheduler.update_from_output(out2, output)
     assert r1.request_id not in scheduler.recovery_plans
-    # The commit restored the external extent; the step's own sampled
-    # token advances the count by one.
-    assert r1.num_computed_tokens >= plan.restored_extent
+    # The duplicate verdict is consumed once; the commit restores the
+    # external extent and emits no sampled token.
+    assert r1.num_computed_tokens == plan.restored_extent
 
     out3 = scheduler.schedule()
     output2 = create_model_runner_output(reqs=[r1], use_eos=False)
+    output2.sampled_token_ids = None
     output2.kv_connector_output = KVConnectorOutput(repair_results=[verdict])
     scheduler.update_from_output(out3, output2)
     assert r1.request_id not in scheduler.recovery_plans
