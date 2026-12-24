@@ -6,6 +6,7 @@ NIXL push and Mooncake (checksums in the connector's messages): the consumer
 accepts a correct load whatever the TP and PP sizes, and handles a corrupted or
 unverifiable one per kv_load_failure_policy."""
 
+import logging
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -30,6 +31,7 @@ from vllm.distributed.kv_transfer.kv_checksum.scheduler import (
     _Unverified,
 )
 from vllm.distributed.kv_transfer.kv_checksum.worker import KVChecksumWorker
+from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
@@ -214,6 +216,8 @@ class _Engine:
             for _ in range(tp_size)
         ]
         self.workers = []
+        # Completes a load once every worker reports it, as the executor does.
+        self.aggregator = KVOutputAggregator(pp_size * pcp_size * tp_size)
         for pp_rank, layers in enumerate(stages):
             for rank in range(pcp_size * tp_size):
                 pcp_rank, tp_rank = divmod(rank, tp_size)
@@ -268,35 +272,55 @@ class _Engine:
         output: SchedulerOutput,
         finished_recving: set[str] | None = None,
         received: dict[str, bytes] | None = None,
+        per_rank: list[tuple[set[str], set[str]]] | None = None,
     ):
         """Run the workers' post_forward and the scheduler's update.
 
         `received`: checksums the connector received with the loads.
+        `per_rank`: each worker's own finished and failed loads instead of
+        `finished_recving`, aggregated across workers like the executor does.
         """
+        if per_rank is None:
+            per_rank = [(finished_recving or set(), set())] * len(self.workers)
         checksums = []
-        for worker in self.workers:
+        kv_outputs = []
+        for worker, (finished, failed) in zip(self.workers, per_rank):
             pending = worker.post_forward(
                 KVConnectorTransferResults(
-                    finished_recving=finished_recving or set(),
+                    finished_recving=finished,
+                    failed_recving=failed,
                     kv_checksums=received or {},
                 ),
                 output.finished_req_ids,
             )
+            record = None
             if pending is not None:
-                checksums.append(pending.enqueue_async_cpu_copy())
+                record = pending.enqueue_async_cpu_copy()
+                checksums.append(record)
+            kv_outputs.append(
+                KVConnectorOutput(
+                    finished_recving=finished or None,
+                    failed_recving=failed,
+                    kv_checksums=[record] if record else None,
+                    # A test may drop a worker, to leave its report missing.
+                    expected_finished_count=len(self.workers),
+                )
+            )
         if checksums:
             # The copies are asynchronous; the model runner also waits for them
             # before the scheduler reads the values.
             torch.accelerator.synchronize()
         requests = [self.scheduler.requests[i] for i in output.num_scheduled_tokens]
-        model_runner_output = create_model_runner_output(requests)
-        # Like the model runner, sample nothing for a prefill not yet done.
-        for i, request in enumerate(requests):
-            if request.is_prefill_chunk:
-                model_runner_output.sampled_token_ids[i] = []
-        model_runner_output.kv_connector_output = KVConnectorOutput(
-            finished_recving=finished_recving, kv_checksums=checksums or None
-        )
+        worker_outputs = []
+        for kv_output in kv_outputs:
+            model_runner_output = create_model_runner_output(requests)
+            # Like the model runner, sample nothing for a prefill not yet done.
+            for i, request in enumerate(requests):
+                if request.is_prefill_chunk:
+                    model_runner_output.sampled_token_ids[i] = []
+            model_runner_output.kv_connector_output = kv_output
+            worker_outputs.append(model_runner_output)
+        model_runner_output = self.aggregator.aggregate(worker_outputs)
         return self.scheduler.update_from_output(output, model_runner_output)
 
 
@@ -962,6 +986,68 @@ def test_loads_reported_failed_are_not_verified(early_checksums):
     )
     sched.update_from_output(output)
     assert output.failed_recving == (set() if early_checksums else {"control"})
+
+
+@_NEEDS_TRITON
+@pytest.mark.parametrize("outcome", ["accepted", "corrupt", "rejected"])
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_nixl_kv_block_validation_reports_are_checksummed_once(
+    outcome, policy, caplog_vllm
+):
+    """With NIXL kv_block_validation, each TP rank reports a load only after
+    reading the block metadata, possibly steps after the data landed and in
+    different steps per rank, and reports an "enforce" mismatch as finished
+    and failed together. A load it accepts is still verified once, from every
+    rank's checksums; one it rejects is not checksummed and follows
+    kv_load_failure_policy once."""
+    # Per request, unlike the warning_once naming the reason.
+    caplog_vllm.set_level(logging.DEBUG, logger=KVChecksumScheduler.__module__)
+    producer = _Engine("kv_producer", tp_size=2)
+    consumer = _Engine("kv_consumer", tp_size=2, policy=policy)
+    transfer = _prefill(producer, create_request(1, NUM_TOKENS, do_remote_decode=True))
+    request = create_request(1, NUM_TOKENS, do_remote_prefill=True)
+    req_id = request.request_id
+    request.kv_transfer_params = {**transfer.params, "do_remote_prefill": True}
+    consumer.scheduler.add_request(request)
+    output = consumer.schedule()
+    start, block_ids = _block_ids(output, req_id, send=False)
+    _copy_blocks(producer, consumer, transfer, start, block_ids)
+    if outcome != "accepted":
+        # A rejected load read stale or reused blocks.
+        consumer.kv[LAYERS[1]][block_ids[-1], 0, 0, 0] ^= 1
+
+    # Rank 0 validated its read in the step the data landed, rank 1 a step
+    # later, when it may also reject it.
+    failed = {req_id} if outcome == "rejected" else set()
+    engine_outputs = [
+        consumer.finish_step(output, per_rank=[({req_id}, set()), (set(), set())])
+    ]
+    output = consumer.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    engine_outputs.append(
+        consumer.finish_step(output, per_rank=[(set(), set()), ({req_id}, failed)])
+    )
+
+    errors = [
+        o.request_id
+        for step in engine_outputs
+        for outputs in step.values()
+        for o in outputs.outputs
+        if o.finish_reason == FinishReason.ERROR
+    ]
+    assert ("KV checksum mismatch" in caplog_vllm.text) == (outcome == "corrupt")
+    assert f"KV checksums of request {req_id} not verified" not in caplog_vllm.text
+    if outcome == "accepted":
+        assert not errors
+        consumer.schedule()
+        assert request.status == RequestStatus.RUNNING
+    elif policy == "fail":
+        assert errors == [req_id]
+        assert request.status == RequestStatus.FINISHED_ERROR
+    else:
+        assert not errors
+        output = consumer.schedule()
+        assert output.num_scheduled_tokens[req_id] == NUM_TOKENS
 
 
 @_NEEDS_TRITON

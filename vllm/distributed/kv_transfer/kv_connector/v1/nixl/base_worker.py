@@ -49,6 +49,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.kv_validation import (
+    KVBlockMetaPool,
+    KVBlockValidationMode,
+    KVBlockValidator,
+    get_block_hash_identity,
+    get_kv_block_validation_mode,
+    make_entries,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     GET_META_MSG,
     HB_NOTIF_PREFIX,
@@ -199,6 +207,11 @@ class _RemoteStage:
     local_descs: _LocalDescs | None = None
 
 
+# How long a step waits for kv_block_validation metadata reads it just
+# posted before leaving them to the next step.
+_KV_META_READ_SPIN_S = 200e-6
+
+
 class DeferredBlockRelease:
     """Report requests only after the GPU work queued when they were handed in
     has completed: an event recorded on the current stream, polled with
@@ -238,6 +251,13 @@ class NixlBaseConnectorWorker:
     # (WRITE) connector and a pull (READ) connector never handshake together.
     # Overridden by NixlPushConnectorWorker.
     _TRANSFER_MODE: str = "pull"
+
+    # kv_block_validation state; class defaults keep it off for partially
+    # constructed workers.
+    _kv_validation_mode: KVBlockValidationMode = "off"
+    _kv_meta_pool: KVBlockMetaPool | None = None
+    _kv_validator: KVBlockValidator | None = None
+    _kv_meta_handles: set[int]
 
     # Default UCX `num_threads` (kv_connector_extra_config can override it).
     _DEFAULT_NUM_THREADS: int = 4
@@ -969,6 +989,19 @@ class NixlBaseConnectorWorker:
         self._failed_recv_reqs: queue.Queue[ReqId] = queue.Queue()
         self._recv_failures: set[ReqId] = set()
         self._pending_recv_notifs: dict[ReqId, list[tuple[str, bytes]]] = {}
+
+        # kv_block_validation: the local KV block metadata pool, the consumer-side
+        # validator, and the in-flight metadata reads (kept out of xfer stats).
+        self._kv_validation_mode = get_kv_block_validation_mode(
+            vllm_config, kv_cache_config, self._TRANSFER_MODE
+        )
+        self._kv_meta_pool = None
+        self._kv_validator = None
+        self._kv_meta_handles = set()
+        # Metadata read handles still in flight for a request whose validation
+        # was abandoned: their requests are already reported, so they are only
+        # released as they complete.
+        self._kv_meta_orphan_handles: dict[ReqId, list[int]] = {}
 
         # Handshake metadata of this worker for NIXL transfers.
         self.xfer_handshake_metadata: NixlHandshakePayload | None = None
@@ -1714,6 +1747,12 @@ class NixlBaseConnectorWorker:
             self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
             self._registered_descs.append(descs)
 
+        kv_meta_base_addr = None
+        if self._kv_validation_mode != "off":
+            kv_meta_base_addr = self._setup_kv_validation(
+                next(iter(self.device_kv_caches.values())).device
+            )
+
         # After KV Caches registered, listen for new connections.
         agent_metadata = NixlAgentMetadata(
             engine_id=self.engine_id,
@@ -1742,6 +1781,15 @@ class NixlBaseConnectorWorker:
                 name: serialize_layer_meta_tensors(views)
                 for name, (views, _) in self._layer_views.items()
             },
+            kv_meta_base_addr=kv_meta_base_addr,
+            kv_meta_num_entries=(
+                self._kv_meta_pool.num_blocks if self._kv_meta_pool is not None else 0
+            ),
+            kv_meta_hash_identity=(
+                get_block_hash_identity(self.vllm_config)
+                if self._kv_meta_pool is not None
+                else None
+            ),
         )
         # Wrap metadata in payload with hash for defensive decoding
         assert self.compat_hash is not None
@@ -1750,6 +1798,64 @@ class NixlBaseConnectorWorker:
             compatibility_hash=self.compat_hash,
             agent_metadata_bytes=encoder.encode(agent_metadata),
         )
+
+    def _setup_kv_validation(self, device: torch.device) -> int | None:
+        """Set up kv_block_validation for this engine's role.
+
+        A producer keeps the metadata pool its consumers read; a consumer
+        validates what it reads. A consumer's blocks are never read, so it
+        keeps no pool. Returns the address of the pool, if any.
+        """
+        kv_transfer_config = self.vllm_config.kv_transfer_config
+        assert kv_transfer_config is not None
+        if self._kv_meta_pool is None and kv_transfer_config.is_kv_producer:
+            self._kv_meta_pool = KVBlockMetaPool(
+                self.kv_cache_config.num_blocks, device
+            )
+        if self._kv_validator is None and kv_transfer_config.is_kv_consumer:
+            self._kv_validator = self._make_kv_validator()
+        if self._kv_meta_pool is None:
+            return None
+        entries = self._kv_meta_pool.entries
+        descs = self.nixl_wrapper.get_reg_descs(
+            [(entries.data_ptr(), entries.numel(), self.device_id, "")],
+            self.nixl_memory_type,
+        )
+        self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
+        self._registered_descs.append(descs)
+        return entries.data_ptr()
+
+    def _make_kv_validator(self) -> KVBlockValidator:
+        return KVBlockValidator(
+            self.nixl_wrapper,
+            self.nixl_backends,
+            self._kv_validation_mode,
+            get_block_hash_identity(self.vllm_config),
+            self.kv_cache_config.num_blocks,
+            remote_mem_type=self.nixl_memory_type,
+            pool=self._kv_meta_pool,
+        )
+
+    def apply_kv_meta_before_forward(self, metadata: NixlConnectorMetadata) -> None:
+        """Invalidate the entries of blocks this step's forward pass rewrites."""
+        if self._kv_validator is not None:
+            self._kv_validator.weight_version = metadata.kv_weight_version
+        if self._kv_meta_pool is not None:
+            if metadata.kv_meta_invalidate_all:
+                self._kv_meta_pool.invalidate_all()
+            self._kv_meta_pool.invalidate(metadata.kv_meta_invalidate)
+
+    def apply_kv_meta_after_forward(self, metadata: NixlConnectorMetadata) -> None:
+        """Publish the hashes of blocks this step's forward pass filled."""
+        if self._kv_meta_pool is not None and metadata.kv_meta_publish_ids:
+            self._kv_meta_pool.write(
+                metadata.kv_meta_publish_ids,
+                make_entries(
+                    metadata.kv_meta_publish_hashes, metadata.kv_weight_version
+                ),
+            )
+            # wait_for_save can run twice for one metadata (deferred finalize).
+            metadata.kv_meta_publish_ids = []
 
     def unregister_kv_caches(self) -> None:
         if self._kv_unregistered or not self._registered_descs:
@@ -2203,6 +2309,16 @@ class NixlBaseConnectorWorker:
             block_size_ratio,
             stage,
         )
+        if self._kv_validator is not None and remote_pp_size == 1:
+            self._kv_validator.add_remote(
+                engine_id,
+                remote_tp_rank,
+                remote_agent_name,
+                nixl_agent_meta.kv_meta_base_addr,
+                nixl_agent_meta.kv_meta_num_entries,
+                nixl_agent_meta.device_id,
+                nixl_agent_meta.kv_meta_hash_identity,
+            )
         return remote_agent_name
 
     def _add_remote_stage(
@@ -2468,6 +2584,8 @@ class NixlBaseConnectorWorker:
         assert self.transfer_topo is not None
         done_sending = self._get_new_notifs()
         done_recving, newly_failed = self._pop_done_transfers(self._recving_transfers)
+        if self._kv_validator is not None:
+            done_recving = self._advance_kv_validation(done_recving, newly_failed)
         if newly_failed:
             self._recv_failures.update(newly_failed)
 
@@ -2697,12 +2815,15 @@ class NixlBaseConnectorWorker:
                 )
 
     def _pop_done_transfers(
-        self, transfers: dict[str, list[int]]
+        self, transfers: dict[str, list[int]], record_failed_transfer: bool = True
     ) -> tuple[set[str], set[str]]:
         """Poll transfers, retaining handles until they can be released.
 
         Args:
             transfers: Outstanding handles by request, updated in place.
+            record_failed_transfer: Whether a failed transfer counts toward the
+                transport-failure metric and marks its peer failed. KV block
+                metadata reads pass False: they are not KV transfers.
 
         Returns:
             Requests with no outstanding handles and requests with observed
@@ -2717,9 +2838,15 @@ class NixlBaseConnectorWorker:
                 try:
                     xfer_state = self.nixl_wrapper.check_xfer_state(handle)
                     if xfer_state == "DONE":
-                        self.xfer_stats.record_transfer(
-                            self._try_get_xfer_telemetry(handle)
-                        )
+                        if (
+                            self._kv_validator is not None
+                            and handle in self._kv_meta_handles
+                        ):
+                            self._kv_meta_handles.discard(handle)
+                        else:
+                            self.xfer_stats.record_transfer(
+                                self._try_get_xfer_telemetry(handle)
+                            )
                         self.nixl_wrapper.release_xfer_handle(handle)
                     elif xfer_state == "PROC":
                         in_progress.append(handle)
@@ -2729,9 +2856,15 @@ class NixlBaseConnectorWorker:
                             req_id=req_id,
                             xfer_state=xfer_state,
                         )
-                        if not self._handle_failed_transfer(
-                            req_id, handle, failed_req_ids
+                        if self._handle_failed_transfer(
+                            req_id,
+                            handle,
+                            failed_req_ids,
+                            record_failed_transfer=record_failed_transfer,
                         ):
+                            # Released; nothing will poll it again.
+                            self._kv_meta_handles.discard(handle)
+                        else:
                             in_progress.append(handle)
                 except Exception as e:
                     self._log_failure(
@@ -2739,9 +2872,15 @@ class NixlBaseConnectorWorker:
                         req_id=req_id,
                         error=e,
                     )
-                    if not self._handle_failed_transfer(
-                        req_id, handle, failed_req_ids, error=e
+                    if self._handle_failed_transfer(
+                        req_id,
+                        handle,
+                        failed_req_ids,
+                        record_failed_transfer=record_failed_transfer,
+                        error=e,
                     ):
+                        self._kv_meta_handles.discard(handle)
+                    else:
                         in_progress.append(handle)
 
             if not in_progress:
@@ -2750,6 +2889,136 @@ class NixlBaseConnectorWorker:
             else:
                 transfers[req_id] = in_progress
         return done_req_ids, failed_req_ids
+
+    def _advance_kv_validation(
+        self, done_recving: set[ReqId], failed: set[ReqId]
+    ) -> set[ReqId]:
+        """Run the validation stage of requests whose reads completed.
+
+        Once a request's KV data has landed, read the remote metadata entries of
+        its blocks; once those landed, compare them with the expected hashes.
+        Returns the requests that are done. A mismatch under "enforce" is added
+        to `failed` and follows kv_load_failure_policy. So is a request whose
+        metadata cannot be read: under "log" it is served unvalidated instead
+        (see `_abandon_kv_validation`).
+        """
+        validator = self._kv_validator
+        assert validator is not None
+        self._release_kv_meta_orphans()
+        complete: set[ReqId] = set()
+        posted: dict[ReqId, list[int]] = {}
+        for req_id in done_recving:
+            if req_id in failed or req_id in self._recv_failures:
+                validator.drop(req_id)
+                complete.add(req_id)
+            elif validator.is_posted(req_id):
+                self._finish_kv_validation(req_id, failed, complete)
+            elif not validator.has_pending(req_id):
+                complete.add(req_id)
+            else:
+                try:
+                    handles = validator.post(req_id)
+                except Exception as e:
+                    self._abandon_kv_validation(
+                        req_id, posted, failed, complete, error=e
+                    )
+                    continue
+                self._kv_meta_handles.update(handles)
+                posted[req_id] = handles
+        # The entries are small, so poll briefly rather than wait a step.
+        deadline = time.perf_counter() + _KV_META_READ_SPIN_S
+        while posted:
+            # A metadata read failure is not a KV transfer failure.
+            landed, newly_failed = self._pop_done_transfers(
+                posted, record_failed_transfer=False
+            )
+            # A failed read decides the request now, even if another of its
+            # reads is still in flight: polling the rest as its work would
+            # compare staging areas the failure left unwritten.
+            for req_id in newly_failed:
+                self._abandon_kv_validation(
+                    req_id, posted, failed, complete, error=None
+                )
+            for req_id in landed - newly_failed:
+                self._finish_kv_validation(req_id, failed, complete)
+            if time.perf_counter() >= deadline:
+                break
+        self._recving_transfers.update(posted)
+        return complete
+
+    def _abandon_kv_validation(
+        self,
+        req_id: ReqId,
+        posted: dict[ReqId, list[int]],
+        failed: set[ReqId],
+        complete: set[ReqId],
+        error: BaseException | None,
+    ) -> None:
+        """Stop validating `req_id` because its metadata could not be read.
+
+        The KV data itself has landed, so the producer may free its blocks in
+        every case and is told so now: a request whose load is abandoned must
+        not pin the producer's blocks until the lease expires. What an
+        unvalidated read means is the mode's decision, so that the mode's
+        promise holds: "log" serves the request, "enforce" fails the load and
+        leaves it to kv_load_failure_policy.
+        """
+        assert self._kv_validator is not None
+        meta = self._recving_metadata.get(req_id)
+        engine_id = "?"
+        if meta is not None and meta.remote is not None:
+            engine_id = meta.remote.engine_id
+        if error is not None:
+            self._log_failure(
+                failure_type="kv_block_validation_failed",
+                req_id=req_id,
+                msg="Could not read the KV block metadata to validate the read",
+                error=error,
+            )
+        if self._kv_validation_mode == "enforce":
+            logger.warning(
+                "KV block metadata read from engine %s failed; failing request "
+                "%s under kv_block_validation=enforce.",
+                engine_id,
+                req_id,
+            )
+            failed.add(req_id)
+        else:
+            logger.warning(
+                "KV block metadata read from engine %s failed; request %s is "
+                "served with its KV blocks unvalidated.",
+                engine_id,
+                req_id,
+            )
+            complete.add(req_id)
+        self._kv_validator.drop(req_id)
+        # Handles still in flight belong to a request that is now reported;
+        # release them as they complete instead of polling them as its work.
+        remaining = posted.pop(req_id, None)
+        if remaining:
+            self._kv_meta_orphan_handles.setdefault(req_id, []).extend(remaining)
+        self._send_pending_recv_notifs(req_id)
+
+    def _release_kv_meta_orphans(self) -> None:
+        """Release the metadata read handles of abandoned validations."""
+        if self._kv_meta_orphan_handles:
+            self._pop_done_transfers(
+                self._kv_meta_orphan_handles, record_failed_transfer=False
+            )
+
+    def _finish_kv_validation(
+        self, req_id: ReqId, failed: set[ReqId], complete: set[ReqId]
+    ) -> None:
+        assert self._kv_validator is not None
+        mismatched = self._kv_validator.finish(req_id)
+        if mismatched:
+            self.xfer_stats.record_kv_block_validation_failure()
+        if mismatched and self._kv_validation_mode == "enforce":
+            # The read itself finished, so the producer may free its blocks.
+            self._send_pending_recv_notifs(req_id)
+            failed.add(req_id)
+        else:
+            complete.add(req_id)
 
     def _try_get_xfer_telemetry(self, handle: int):
         """Return NIXL transfer telemetry, or None when it is unavailable.
@@ -3295,6 +3564,8 @@ class NixlBaseConnectorWorker:
         """
         assert engine_id in self._remote_agents
 
+        if self._kv_validator is not None:
+            self._kv_validator.remove_remote(engine_id)
         # Notif-only engines (push-mode D side) have no stages.
         for stage in self._remote_stages.pop(engine_id, {}).values():
             for handle in stage.xfer_side_handles.values():
@@ -3349,6 +3620,11 @@ class NixlBaseConnectorWorker:
 
     def _finish_shutdown(self) -> None:
         self._recving_transfers.clear()
+        if self._kv_validator is not None:
+            try:
+                self._kv_validator.shutdown()
+            except Exception:
+                logger.exception("KV block validator shutdown failed.")
         try:
             self._release_local_xfer_handles()
         except Exception:
@@ -3393,8 +3669,14 @@ class NixlBaseConnectorWorker:
             self._release_local_xfer_handles()
             for peer in list(self._remote_agents):
                 self._cleanup_remote_engine(peer, log_eviction=False)
+        old_validator = self._kv_validator
+        if old_validator is not None:
+            # Its staging and remotes live on the old agent.
+            old_validator.shutdown()
         self.nixl_wrapper = self._create_nixl_wrapper()
         self._has_agent = True
+        if old_validator is not None:
+            self._kv_validator = self._make_kv_validator()
         engine_id = self.kv_transfer_config.engine_id
         assert engine_id is not None
         local_state: tuple[dict[EngineId, Any], ...] = (

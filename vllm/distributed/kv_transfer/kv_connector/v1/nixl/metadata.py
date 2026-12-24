@@ -17,6 +17,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.kv_validation import (
+    DEFAULT_WEIGHT_VERSION_DIGEST,
+)
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -78,8 +81,9 @@ KV_CHECKSUM_NOTIF_PREFIX = b"KV_CHECKSUM:"
 #      slice_for_tp_transfer views
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
 #  20: Push WRITE completion notifs can carry KV checksums
+#  21: Advertise the KV block metadata pool for kv_block_validation
 #
-NIXL_CONNECTOR_VERSION: int = 20
+NIXL_CONNECTOR_VERSION: int = 21
 
 
 @dataclass(slots=True)
@@ -109,6 +113,11 @@ class NixlAgentMetadata:
     layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = field(
         default_factory=dict
     )
+    # KV block metadata pool (kv_block_validation): base address, one entry per
+    # logical block, and a digest of the block hash function. None when off.
+    kv_meta_base_addr: int | None = None
+    kv_meta_num_entries: int = 0
+    kv_meta_hash_identity: str | None = None
 
 
 @dataclass(slots=True)
@@ -326,6 +335,9 @@ class ReqMeta:
     # Worker-only, per-group range of the remote-sized sub-blocks of each local
     # group a pull covers. None derives it from the block counts.
     covered_sub_blocks: list[range] | None = None
+    # kv_block_validation (D side): the block hashes of local_block_ids[0].
+    # None when not validated.
+    kv_expected_hashes: list[bytes] | None = None
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):
@@ -353,6 +365,15 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (P side): KV checksums of push_finished_blocks requests,
         # sent to D on the WRITE completion notif.
         self.push_finished_kv_checksums: dict[ReqId, bytes] = {}
+        # kv_block_validation: metadata entries to invalidate before this step's
+        # forward pass, and to publish after it.
+        self.kv_meta_invalidate: list[int] = []
+        self.kv_meta_publish_ids: list[int] = []
+        self.kv_meta_publish_hashes: list[bytes] = []
+        # Invalidate every entry first: the prefix cache was reset.
+        self.kv_meta_invalidate_all: bool = False
+        # Digest of the engine's current weight version.
+        self.kv_weight_version: bytes = DEFAULT_WEIGHT_VERSION_DIGEST
 
     def _add_new_req(
         self,

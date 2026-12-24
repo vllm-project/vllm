@@ -378,7 +378,31 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 meta.covered_sub_blocks = covered
 
         # D may have to perform multiple reads from different remote ranks.
-        for rank, (local_ids, remote_ids) in reads.items():
+        validate = self._kv_validator is not None and bool(local_block_ids)
+        if validate and (
+            meta.kv_expected_hashes is None
+            or len(stages) != 1
+            or self.dcp_size != remote_info.remote_dcp_size
+            or different_block_sizes
+            or self._physical_blocks_per_logical_kv_block != 1
+            or self._mixed_mem_types
+        ):
+            logger.warning_once(
+                "kv_block_validation does not cover reads from engine %s yet "
+                "(needs equal block and DCP sizes and one remote PP stage); "
+                "they are not validated.",
+                engine_id,
+            )
+            validate = False
+
+        for i, (rank, (local_ids, remote_ids)) in enumerate(reads.items()):
+            meta_read = (
+                self._kv_meta_read(req_id, local_ids[0], remote_ids[0])
+                if validate
+                and self._kv_validator is not None
+                and self._kv_validator.supports(engine_id, rank)
+                else None
+            )
             logger.debug(
                 "Remote agent %s available, calling _read_blocks"
                 " on remote rank %s with remote block size %s for req %s",
@@ -406,6 +430,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     expected_consumers=num_consumers,
                     awaiting_kvs=meta.awaiting_kvs,
                     stage=stage,
+                    meta_read=meta_read,
+                    source_index=i,
                 ):
                     return
 
@@ -447,9 +473,16 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         expected_consumers: int,
         awaiting_kvs: bool,
         stage: _RemoteStage,
+        meta_read: tuple[list[int], list[int], list[bytes]] | None = None,
+        source_index: int = 0,
     ) -> bool:
         """Post a READ point-to-point xfer request from a single local worker to
         one PP stage of a single remote worker.
+
+        With `meta_read` (local and remote block ids and the hashes they are
+        expected to hold), the read also schedules a read of the remote KV
+        block metadata (see `_advance_kv_validation`), and the producer is
+        notified only after it.
 
         Returns True when the read was posted (or was unnecessary), False
         when the request was routed to failure reporting — the caller must
@@ -523,7 +556,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 local_block_descs_ids,
                 remote_xfer_side_handle,
                 remote_block_descs_ids,
-                notif_msg=notif_id,
+                # The producer may free its blocks once notified, so a validated
+                # read notifies it after the metadata read instead.
+                notif_msg=b"" if meta_read is not None else notif_id,
             )
 
             # Begin async xfer.
@@ -531,6 +566,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
             # Use handle to check completion in future step().
             self._recving_transfers[request_id].append(handle)
+            if meta_read is not None:
+                assert self._kv_validator is not None
+                self._pending_recv_notifs.setdefault(request_id, []).append(
+                    (agent_name, notif_id)
+                )
+                self._kv_validator.add_read(
+                    request_id, dst_engine_id, remote_rank, source_index, *meta_read
+                )
             return True
         except Exception as e:
             self._log_failure(
@@ -547,6 +590,30 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 assert handle is not None
                 self._recving_transfers[request_id].append(handle)
             return False
+
+    def _kv_meta_read(
+        self,
+        request_id: str,
+        local_block_ids: list[int],
+        remote_block_ids: list[int],
+    ) -> tuple[list[int], list[int], list[bytes]] | None:
+        """Pair the read blocks with the hashes they are expected to hold: a
+        local block holds the hash at its index in the blocks received."""
+        meta = self._recving_metadata.get(request_id)
+        if meta is None or meta.kv_expected_hashes is None:
+            return None
+        hashes = meta.kv_expected_hashes
+        index = {block: i for i, block in enumerate(meta.local_block_ids[0])}
+        local: list[int] = []
+        remote: list[int] = []
+        expected: list[bytes] = []
+        for local_id, remote_id in zip(local_block_ids, remote_block_ids):
+            # The partial last block has no hash yet.
+            if index[local_id] < len(hashes):
+                local.append(local_id)
+                remote.append(remote_id)
+                expected.append(hashes[index[local_id]])
+        return (local, remote, expected) if local else None
 
     def _read_blocks_mixed(
         self,

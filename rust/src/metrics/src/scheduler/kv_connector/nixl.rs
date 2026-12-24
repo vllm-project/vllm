@@ -33,6 +33,9 @@ pub struct NixlStats {
     /// Declined expired-read counter increments collected since the previous update.
     #[serde(default)]
     pub num_declined_expired_reads: Vec<u64>,
+    /// KV block validation failure counter increments collected since the previous update.
+    #[serde(default)]
+    pub num_kv_block_validation_failures: Vec<u64>,
 }
 
 // Buckets copied verbatim from the Python `NixlPromMetrics` class so
@@ -91,6 +94,7 @@ pub(super) struct NixlMetrics {
     num_kv_expired_reqs: Family<EngineLabels, U64Counter>,
     num_notifications_after_expiry: Family<EngineLabels, U64Counter>,
     num_declined_expired_reads: Family<EngineLabels, U64Counter>,
+    num_kv_block_validation_failures: Family<EngineLabels, U64Counter>,
 }
 
 impl NixlMetrics {
@@ -171,6 +175,16 @@ impl NixlMetrics {
             num_declined_expired_reads.clone(),
         );
 
+        let num_kv_block_validation_failures = Family::default();
+        registry.register(
+            "vllm:nixl_num_kv_block_validation_failures",
+            "Number of received requests whose KV blocks held content other than \
+             expected (kv_block_validation). Under 'enforce' each one follows \
+             kv_load_failure_policy. NOTE: This metric is tracked on the reading \
+             (consumer) instance.",
+            num_kv_block_validation_failures.clone(),
+        );
+
         Self {
             xfer_time_seconds,
             post_time_seconds,
@@ -181,6 +195,7 @@ impl NixlMetrics {
             num_kv_expired_reqs,
             num_notifications_after_expiry,
             num_declined_expired_reads,
+            num_kv_block_validation_failures,
         }
     }
 
@@ -221,5 +236,8 @@ impl NixlMetrics {
         self.num_declined_expired_reads
             .get_or_create(labels)
             .inc_by(stats.num_declined_expired_reads.iter().sum());
+        self.num_kv_block_validation_failures
+            .get_or_create(labels)
+            .inc_by(stats.num_kv_block_validation_failures.iter().sum());
     }
 }

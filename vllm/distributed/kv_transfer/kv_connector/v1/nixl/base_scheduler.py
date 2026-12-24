@@ -24,6 +24,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.kv_validation import (
+    DEFAULT_WEIGHT_VERSION_DIGEST,
+    KVBlockMetaTracker,
+    get_kv_block_validation_mode,
+    get_weight_version_digest,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     GET_META_MSG,
     HeartbeatInfo,
@@ -35,6 +41,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import zmq_ctx
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_path
+from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -58,6 +65,11 @@ class NixlBaseConnectorScheduler:
     # pull (READ) producer from a push (WRITE) one. Overridden by the push
     # scheduler.
     _TRANSFER_MODE: str = "pull"
+    # kv_block_validation bookkeeping; None when validation is off.
+    _kv_meta_tracker: KVBlockMetaTracker | None = None
+    _kv_validation: bool = False
+    _kv_weight_version: bytes = DEFAULT_WEIGHT_VERSION_DIGEST
+    _kv_meta_reset_pending: bool = False
 
     def __init__(
         self,
@@ -206,6 +218,28 @@ class NixlBaseConnectorScheduler:
             )
         )
 
+        # kv_block_validation: tracks which KV block metadata entries each step
+        # invalidates and publishes.
+        # A producer maintains the pool; a consumer attaches the hashes it
+        # expects to each pull.
+        self._kv_meta_tracker = None
+        self._kv_validation = (
+            get_kv_block_validation_mode(
+                vllm_config, kv_cache_config, self._TRANSFER_MODE
+            )
+            != "off"
+        )
+        if self._kv_validation and vllm_config.kv_transfer_config.is_kv_producer:
+            # Under DCP a block hash spans the block of every DCP rank.
+            self._kv_meta_tracker = KVBlockMetaTracker(
+                resolve_dcp_kv_block_size(
+                    kv_cache_config.kv_cache_groups[0],
+                    parallel_config.decode_context_parallel_size,
+                )
+            )
+        self._kv_weight_version = DEFAULT_WEIGHT_VERSION_DIGEST
+        self._kv_meta_reset_pending = False
+
         if self.is_bidirectional_kv_xfer_enabled and self.kv_recompute_threshold > 0:
             logger.info(
                 "Bidirectional KV transfer is enabled and the kv "
@@ -220,6 +254,16 @@ class NixlBaseConnectorScheduler:
         if self._nixl_handshake_listener_t is not None:
             self._nixl_handshake_listener_t.join()
             self._nixl_handshake_listener_t = None
+
+    def reset_kv_block_metadata(self) -> bool | None:
+        """After a prefix cache reset, no block's metadata entry is trusted."""
+        if self._kv_meta_tracker is None:
+            return None
+        self._kv_meta_reset_pending = True
+        return True
+
+    def set_weight_version(self, weight_version: str) -> None:
+        self._kv_weight_version = get_weight_version_digest(weight_version)
 
     def checkpoint_prepare(self) -> None:
         # Stop the handshake listener, which is bound to this pod's address.
@@ -264,6 +308,8 @@ class NixlBaseConnectorScheduler:
 
     def on_new_request(self, request: "Request") -> None:
         """Track a request that may need heartbeats."""
+        if self._kv_meta_tracker is not None:
+            self._kv_meta_tracker.add_request(request)
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_decode"):
             self._truncate_request_for_prefill(request)
@@ -650,9 +696,26 @@ class NixlBaseConnectorScheduler:
                 local_num_computed_blocks=cached,
                 awaiting_kvs=awaiting_kvs,
             )
+            if self._kv_validation and block_ids and block_ids[0]:
+                if self._kv_meta_tracker is not None:
+                    # The blocks are about to be overwritten by the pull.
+                    meta.kv_meta_invalidate.extend(block_ids[0])
+                first_block = cached[0] if cached else 0
+                meta.reqs_to_recv[req_id].kv_expected_hashes = list(
+                    req.block_hashes[first_block:]
+                )
 
         if self.use_host_buffer:
             self._build_save_meta(meta, scheduler_output)
+
+        if self._kv_meta_tracker is not None:
+            invalidate, meta.kv_meta_publish_ids, meta.kv_meta_publish_hashes = (
+                self._kv_meta_tracker.collect(scheduler_output)
+            )
+            meta.kv_meta_invalidate.extend(invalidate)
+            meta.kv_meta_invalidate_all = self._kv_meta_reset_pending
+            self._kv_meta_reset_pending = False
+        meta.kv_weight_version = self._kv_weight_version
 
         meta.reqs_to_send = self._reqs_need_send
         # Clock reference for reqs_to_send: deadlines above are in this
