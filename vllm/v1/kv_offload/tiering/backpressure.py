@@ -198,12 +198,12 @@ class EMABackpressureDetector(BackpressureDetector):
     cluster.  Two presets are provided:
 
       LOCAL (NVMe/SSD): NVMe sustains ~5 GB/s writes.
-        high=0.005 s/MiB (~200 MB/s) catches severe congestion;
-        low=0.001 s/MiB (~1 GB/s) requires meaningful recovery.
+        high=0.010 s/MiB (~100 MB/s) catches severe congestion;
+        low=0.002 s/MiB (~500 MB/s) requires meaningful recovery.
 
-      NETWORK (CephFS, object store, `obj`tiers, or any tier
+      NETWORK (CephFS, object store, `obj` tiers, or any tier
         with `"locality": "REMOTE"`): CephFS sustains ~1.5 GB/s.
-        high=0.020 s/MiB (~50 MB/s); low=0.005 s/MiB (~200 MB/s).
+        high=0.050 s/MiB (~20 MB/s); low=0.010 s/MiB (~100 MB/s).
 
     `obj` tiers get NETWORK defaults automatically. An
     `fs` tier defaults to LOCAL (appropriate for NVMe/SSD); set
@@ -225,8 +225,8 @@ class EMABackpressureDetector(BackpressureDetector):
     # When under pressure and no completions arrive, the EMA decays
     # toward zero so the detector can eventually recover.  The half-life
     # controls how quickly: after this many seconds of silence the EMA
-    # halves.  With a 2 s half-life and high_water=0.005, an EMA frozen
-    # at 0.010 reaches low_water=0.001 in ~6.6 s.
+    # halves.  With a 2 s half-life and high_water=0.010, an EMA frozen
+    # at 0.020 reaches low_water=0.002 in ~6.6 s.
     DEFAULT_DECAY_HALF_LIFE_S = 2.0
 
     # After pressure clears, stores are throttled to 50% for this many
