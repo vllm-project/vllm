@@ -1838,6 +1838,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self._chunks_being_loaded.update(keys_to_load)
         req_status.partial_tail_boundary = None
 
+    def get_load_block_ids(self, request_id: str) -> set[int]:
+        block_ids: set[int] = set()
+        for job_id in self._req_status[request_id].transfer_jobs:
+            if (job := self._current_batch_load_jobs.get(job_id)) is not None:
+                assert isinstance(job.dst_spec, GPULoadStoreSpec)
+                block_ids.update(job.dst_spec.block_ids.tolist())
+        return block_ids
+
     def _first_live_block_idx(
         self, req_status: RequestOffloadState, config_group_idx: int
     ) -> int:

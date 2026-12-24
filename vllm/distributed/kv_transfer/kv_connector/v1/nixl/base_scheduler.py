@@ -322,6 +322,10 @@ class NixlBaseConnectorScheduler:
                     # Clean up empty engines so we don't leak a key when remote dies.
                     del self._heartbeat_by_engine[engine_id]
 
+    def get_load_block_ids(self, request_id: str) -> set[int]:
+        pending = self._reqs_need_recv.get(request_id)
+        return set().union(*pending[1]) if pending else set()
+
     def get_exchange_clipped_blocks(
         self, block_ids: BlockIds, clip_ssm: bool = True
     ) -> BlockIds:

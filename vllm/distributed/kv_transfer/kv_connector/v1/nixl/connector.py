@@ -234,6 +234,10 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
             request, blocks, num_external_tokens
         )
 
+    def get_load_block_ids(self, request_id: str) -> set[int] | None:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_load_block_ids(request_id)
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,

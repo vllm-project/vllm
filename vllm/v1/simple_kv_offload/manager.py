@@ -528,6 +528,10 @@ class SimpleCPUOffloadScheduler:
             request=request, transfer_meta=TransferMeta(gpu_block_ids, cpu_block_ids)
         )
 
+    def get_load_block_ids(self, request_id: str) -> set[int]:
+        load = self._reqs_to_load.get(request_id)
+        return set(load.transfer_meta.gpu_block_ids) if load else set()
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,

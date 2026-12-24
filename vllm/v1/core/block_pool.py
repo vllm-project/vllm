@@ -174,8 +174,7 @@ class BlockPool:
         self.kv_event_queue: list[KVCacheEvent] = []
 
         self.metrics_collector = metrics_collector
-        # Callbacks for blocks released with ``unpin_blocks`` whose contents
-        # are still being read until the pool reuses them.
+        # Callbacks for when the pool reuses a block, by block ID.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
 
     def get_cached_block(
@@ -753,6 +752,13 @@ class BlockPool:
             watcher = self._reuse_watchers.pop(block.block_id, None)
             if watcher is not None:
                 watcher(block)
+
+    def watch_reuse(
+        self, block_id: int, on_reuse: Callable[[KVCacheBlock], None]
+    ) -> None:
+        """Call `on_reuse` when `get_new_blocks` next hands the block out (or the
+        cache is reset)."""
+        self._reuse_watchers[block_id] = on_reuse
 
     def unpin_blocks(
         self,

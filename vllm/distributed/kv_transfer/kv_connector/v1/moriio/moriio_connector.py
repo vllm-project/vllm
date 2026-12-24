@@ -528,6 +528,10 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
 
+    def get_load_block_ids(self, request_id: str) -> set[int] | None:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_load_block_ids(request_id)
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
@@ -1047,6 +1051,11 @@ class MoRIIOConnectorScheduler:
                 if group.prefix_cacheable
             )
         )
+
+    def get_load_block_ids(self, request_id: str) -> set[int] | None:
+        # In WRITE mode, none are pending: the prefiller picks the blocks.
+        pending = self._reqs_need_recv.get(request_id)
+        return set().union(*pending[1]) if pending else None
 
     def get_exchange_clipped_blocks(
         self,
