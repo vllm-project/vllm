@@ -228,6 +228,7 @@ def test_profile_run_creates_aux_output_connector_before_forward(
     runner = GPUModelRunner.__new__(GPUModelRunner)
     runner.vllm_config = vllm_config
     runner.model = model
+    runner.speculator = None
     runner.aux_output_connector = None
     runner.supports_mm_inputs = False
     runner.is_last_pp_rank = False
