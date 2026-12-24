@@ -296,6 +296,17 @@ impl Tokenizer for TestTokenizer {
     fn is_special_id(&self, token_id: u32) -> bool {
         self.id_to_token.get(&token_id).is_some_and(|token| token.kind.is_special())
     }
+
+    fn estimate_min_token(&self, text: &str) -> usize {
+        let max_token_len = self
+            .id_to_token
+            .values()
+            .map(|token| token.text.len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        text.len() / max_token_len
+    }
 }
 
 /// Decode the concatenated `chunks` as the frontend streams them, split back

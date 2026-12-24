@@ -17161,14 +17161,16 @@ async fn tokenize_chat_max_tokenize_tokens_enforcement() {
     );
     let mut app = build_router(state);
 
-    // 1. Oversized chat payload is rejected early by pre-check.
-    // In TestTokenizer, each ASCII char is 1 byte / 1 token, so 10 chars is estimated as 10 tokens > 5 limit.
+    // 1. Oversized rendered chat payload is rejected early by pre-check.
+    // `fake_chat_tokenizer()` has a max token byte length of 18 (`<｜fim▁begin｜>`).
+    // `"user: " + "a".repeat(120) + "\nassistant:"` is 137 bytes -> 137 / 18 = 7 > 5.
     let (status, err_json) = post_json(
         &mut app,
         "/tokenize",
         json!({
             "model": "Qwen/Qwen1.5-0.5B-Chat",
-            "messages": [{"role": "user", "content": "0123456789"}],
+            "messages": [{"role": "user", "content": "a".repeat(120)}],
+            "add_generation_prompt": true,
         }),
     )
     .await;
@@ -17176,16 +17178,16 @@ async fn tokenize_chat_max_tokenize_tokens_enforcement() {
     assert_eq!(err_json["error"]["param"], "input_tokens");
     let err_msg = err_json["error"]["message"].as_str().unwrap();
     assert!(
-        err_msg.contains("at least 10 input tokens"),
-        "expected 'at least 10 input tokens' in error message: {err_msg}"
+        err_msg.contains("at least 7 input tokens"),
+        "expected 'at least 7 input tokens' in error message: {err_msg}"
     );
     assert!(
         err_msg.contains("maximum context length is 5 tokens"),
         "expected 'maximum context length is 5 tokens' in error message: {err_msg}"
     );
 
-    // 2. Chat payload passes pre-check (e.g. 2 chars estimated as 2 tokens <= 5),
-    // but chat template overhead pushes actual token count over 5 tokens.
+    // 2. Rendered chat payload passes pre-check (`"user: hi\nassistant:"` is 19 bytes ->
+    // 19 / 18 = 1 <= 5), but actual token count (19) exceeds the limit of 5.
     // Post-check catches this and rejects with the exact token count (without "at least ").
     let (status, err_json) = post_json(
         &mut app,
@@ -17209,8 +17211,8 @@ async fn tokenize_chat_max_tokenize_tokens_enforcement() {
         "expected 'maximum context length is 5 tokens' in error message: {err_msg}"
     );
     assert!(
-        err_msg.contains("input tokens, which exceeds this limit"),
-        "expected standard error message structure: {err_msg}"
+        err_msg.contains("19 input tokens, which exceeds this limit"),
+        "expected exact token count in error message: {err_msg}"
     );
 
     // 3. Valid request within max_tokenize_tokens succeeds.
@@ -17244,6 +17246,61 @@ async fn tokenize_chat_max_tokenize_tokens_enforcement() {
     assert_eq!(status, StatusCode::OK);
     assert!(ok_json["count"].as_u64().unwrap() <= 100);
     assert!(!ok_json["tokens"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn tokenize_chat_max_tokenize_tokens_ignores_dropped_reasoning() {
+    // Minimal Qwen3-style template: only emit `reasoning_content` for assistant
+    // messages after the last user turn.
+    let template = r#"
+{%- set ns = namespace(last_user_idx=-1) -%}
+{%- for msg in messages -%}
+  {%- if msg.role == 'user' -%}
+    {%- set ns.last_user_idx = loop.index0 -%}
+  {%- endif -%}
+{%- endfor -%}
+{%- for msg in messages -%}
+  {%- if msg.role == 'assistant' and loop.index0 > ns.last_user_idx and msg.reasoning_content -%}
+    <think>{{ msg.reasoning_content }}</think>
+  {%- endif -%}
+  {{ msg.role }}: {{ msg.content }}
+{%- endfor -%}
+"#;
+    let backend = hf_chat_backend(template).await;
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-tokenize-chat-dropped-reasoning",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::with_chat_renderer(backend.chat_renderer())),
+    )
+    .await;
+    let state = Arc::new(
+        AppState::new(vec!["test-model".to_string()], chat).with_api_server_options(
+            ApiServerOptions {
+                max_tokenize_tokens: Some(64),
+                ..Default::default()
+            },
+        ),
+    );
+    let mut app = build_router(state);
+
+    // Raw `reasoning` is 4000 bytes (4000 / 18 = 222 > 64), but the template
+    // drops it because a newer user turn follows.
+    let (status, ok_json) = post_json(
+        &mut app,
+        "/tokenize",
+        json!({
+            "model": "test-model",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello", "reasoning": "r".repeat(4000)},
+                {"role": "user", "content": "next"},
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ok_json}");
+    assert!(ok_json["count"].as_u64().unwrap() <= 64);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
