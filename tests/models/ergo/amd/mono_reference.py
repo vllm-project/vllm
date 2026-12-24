@@ -404,19 +404,18 @@ def route(x: torch.Tensor, moe, tie: float = 1e-4):
     return ids, w, (top.values[:, 7] - top.values[:, 8]) >= tie
 
 
-def routed_reference(view: dict, moe, experts, tp: int, rank: int, eps: float):
+def routed_reference(view: dict, moe, experts, group, eps: float):
     """The routed experts' output (bf16 `[S, H]`, every rank's experts
     summed) of the MXFP8 input `view["xq"]` / `view["xqs"]` and the routing of
     `view["x"]`, as the launch computes it: h = x̃ w1ᵀ, v = relu(h)² in fp32 ->
     MXFP8 (the launch's rule) -> y = ṽ w2ᵀ -> bf16, rstd over y, each pick's
-    bf16(y rstd scale) x its weight, summed. Accumulations in float64."""
-    from vllm.distributed import get_tp_group
-    from vllm.models.ergo.amd.mono import layout as L
-
+    bf16(y rstd scale) x its weight, summed. Accumulations in float64.
+    Without MXFP8 codes, use BF16 input and intermediate activations."""
     w13, w13s, w2, w2s = experts
-    local = L.local(tp)
+    local = w13.shape[0]
+    rank = group.rank_in_group
     enorm = moe.experts.routed_experts.expert_output_norm_scale.to(F64)
-    xt = dequant_mxfp8(view["xq"], view["xqs"])
+    xt = dequant_mxfp8(view["xq"], view["xqs"]) if "xq" in view else view["x"].double()
     ids, weights, _ = route(view["x"], moe)
     out = torch.zeros(xt.shape, dtype=F64, device=xt.device)
     for el in range(local):
@@ -426,13 +425,13 @@ def routed_reference(view: dict, moe, experts, tp: int, rank: int, eps: float):
         w1 = dequant_mxfp4(w13[el], w13s[el])  # [I, H]
         h = (xt[rows] @ w1.T).float()
         v = torch.relu(h).square()
-        vq = dequant_mxfp8(*mxfp8(v))
+        vq = dequant_mxfp8(*mxfp8(v)) if "xq" in view else v.bfloat16().double()
         w2d = dequant_mxfp4(w2[el], w2s[el])  # [H, I]
         y = (vq @ w2d.T).to(BF16).to(F64)
         rstd = torch.rsqrt(y.square().mean(-1, keepdim=True) + eps)
         term = (y * rstd * enorm[el]).to(BF16).to(F64)
         out.index_add_(0, rows, term * weights[rows, ks].unsqueeze(-1))
-    torch.distributed.all_reduce(out, group=get_tp_group().device_group)
+    torch.distributed.all_reduce(out, group=group.device_group)
     return out.to(BF16)
 
 

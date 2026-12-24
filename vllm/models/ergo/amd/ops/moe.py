@@ -5,6 +5,7 @@ under TP, packing each token's partial route rows and shared-expert row densely
 so one all-reduce yields whole rows for the per-expert norm; and the
 `amd_kernels` routes of the FFN layers (`kernel_config.amd_kernels`):
 
+- `ergo_fused_ep8`: dispatch, MXFP8 experts and combine for DP8 decode.
 - `moe_experts`: one EP rank's routed experts on MXFP8 rows with each expert's
   output RMSNorm and the weighted top-k sum (`moe.relu2_norm_experts`), in
   place of AITER's BF16-activation ReLU² stages and the Triton finalize.
@@ -55,6 +56,7 @@ ROUTES = AmdKernelsRoutes(
         "shared_ffn",
         "dense_ffn",
         "shared_overlap",
+        "ergo_fused_ep8",
     ),
     needs={"moe_router": ("moe_experts",), "shared_overlap": ("moe_experts",)},
 )
@@ -482,25 +484,29 @@ class AkrExperts:
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         eps: float,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """This rank's routed output (each expert's output normed, the
         weighted top-k sum), before the all-reduce."""
-        from amd_kernels.moe import relu2_norm_experts
+        from amd_kernels.moe import relu2_norm_experts, relu2_norm_experts_blocker
 
-        out = torch.empty(
-            x.shape[0], self.norm_scale.shape[1], dtype=torch.bfloat16, device=x.device
-        )
-        return relu2_norm_experts(
-            x,
-            x_scales,
-            self.weights,
-            topk_weights,
-            topk_ids,
-            self.norm_scale,
-            eps,
-            out=out,
-            expert_offset=self.offset,
-        )
+        args = (x, x_scales, self.weights, topk_weights, topk_ids, self.norm_scale, eps)
+        if out is None:
+            out = torch.empty(
+                x.shape[0],
+                self.norm_scale.shape[1],
+                dtype=torch.bfloat16,
+                device=x.device,
+            )
+        else:
+            # After dispatch the router tensors and output come from the MoE backend.
+            reason = relu2_norm_experts_blocker(
+                *args, out=out, expert_offset=self.offset
+            )
+            if reason is not None:
+                raise ValueError(f"Ergo MXFP8 expert call is unsupported: {reason}")
+        return relu2_norm_experts(*args, out=out, expert_offset=self.offset)
 
 
 _fused_ep_runtimes: dict[tuple[int, int, int, int, int, int], Any] = {}

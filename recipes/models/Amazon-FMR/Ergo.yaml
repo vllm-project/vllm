@@ -835,6 +835,27 @@ presets:
 
       Load balance: `--data-parallel-multi-port-external-lb` starts one API server per DP rank, on :8100 and :8101, and vllm-router >= 0.1.17 `--policy sticky_least_loaded` on :8000 fronts both: a session's first request (keyed by `X-Session-ID`) goes to the DP rank with the fewest active sessions and its later turns stay there, so they reuse that rank's prefix cache. Send a session key on every request, as in `gb300_dep2_tp4`.
 
+  mi350x_dep8_mxfp8:
+    label: "DP8, EP8, MXFP8 fused decode"
+    hardware: mi350x
+    strategy: single_node_dep
+    variants: [mxfp4_rocm]
+    description: "Opt into fused decode on eight MI350X GPUs. Requires a ROCm build with Ergo fused EP support."
+    source: { label: "vLLM #71956", href: "https://github.com/vllm-project/vllm/pull/71956" }
+    env: { VLLM_USE_RUST_FRONTEND: "0" }
+    select:
+      frontend: python
+      features: { spec_decoding: false }
+    args:
+      - "--tensor-parallel-size"
+      - "1"
+      - "--all2all-backend"
+      - "allgather_reducescatter"
+      - "--max-num-seqs"
+      - "64"
+      - "--quantization-config.moe.activation"
+      - "mxfp8"
+
   mi355x_agentx:
     label: "AgentX TP8, EP8, amd_kernels + mono + sharded prefill"
     hardware: mi355x
@@ -1023,6 +1044,32 @@ notes:
       hardware: [mi350x, mi355x]
     body: |
       Both profiles use one eight-GPU node, EP8 experts, the Python frontend, and a configured context of 65,536 tokens. Tensor + Expert Parallel uses TP8 attention. Data + Expert Parallel uses eight data-parallel ranks, with the sequence limit applied per rank. Global-attention layers use FP8 KV cache, while sliding-window layers use BF16. Allow about 626 GB for the checkpoint and another 6 GB for the optional DSpark draft. The [ROCm build and test results](https://github.com/andyluo7/ergo) cover MI350X.
+
+      Routed expert activations for Ergo MXFP4 on gfx950, by `moe.activation`:
+
+      | Configuration | Unset | `null` | `mxfp8` |
+      | --- | --- | --- | --- |
+      | TP8 + EP8 | Rank-local MXFP8 when available, otherwise staged BF16 | Staged BF16 | Rank-local MXFP8 or error |
+      | DP8 + EP8, `allgather_reducescatter` | Staged BF16 | Staged BF16 | Fused EP MXFP8 on eligible decode graphs, rank-local MXFP8 after dispatch elsewhere, or error |
+      | TP8 + EP8, `--monokernel` | MXFP8 on eligible decode graphs | Unsupported | MXFP8 on eligible decode graphs |
+
+      The first two rows cover both prefill and decode. The monokernel uses
+      regular TP routing outside eligible decode graphs, including prefill.
+      For staged BF16, omit `--monokernel` and pass
+      `--quantization-config '{"moe":{"activation":null}}'`.
+      Outside the monokernel, `--quantization-config.moe.activation mxfp8`
+      requires AITER MXFP4, the `moe_experts` route and linear expert placement
+      without EPLB or weight offloading. The kernel quantizes BF16 inputs
+      internally, which can change accuracy.
+
+      On DP8 + EP8 (TP1, `--all2all-backend allgather_reducescatter`),
+      `--quantization-config.moe.activation mxfp8` also enables the fused EP
+      kernel in `amd-kernels` (route `ergo_fused_ep8`). It fuses dispatch,
+      expert computation and combine in full decode graphs with 1–1,024 token
+      rows per rank. Prefill and other steps use the rank-local MXFP8 experts
+      after dispatch, so every step runs MXFP8. Disabling `ergo_fused_ep8`
+      keeps MXFP8 on the rank-local path. Omit the option to keep DP8 + EP8
+      on staged BF16.
   - title: "DSpark on MI350X and MI355X"
     when:
       hardware: [mi350x, mi355x]
