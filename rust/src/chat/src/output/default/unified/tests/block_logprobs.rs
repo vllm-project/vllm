@@ -340,7 +340,7 @@ impl UnifiedParser for DropPrefix {
 
 /// A token split at the answer boundary reports its row with its first byte:
 /// on the first fragment when both are kept, and nowhere once the first byte
-/// is dropped, whether the decoder's holdback or the parser split it.
+/// is dropped, whether the stop-string holdback or the parser split it.
 #[tokio::test]
 async fn a_split_token_reports_its_row_with_its_first_byte() {
     let token_ids = [HELLO_ID, b'!' as u32, EOS_ID];
@@ -353,10 +353,10 @@ async fn a_split_token_reports_its_row_with_its_first_byte() {
         (" Hello".len(), vec![1]),
     ] {
         let mut reports = Vec::new();
-        // Without a stop string the decoder releases the token whole; with
-        // one it holds back the last bytes, so the token reaches the parser in
-        // two fragments.
-        for stop_strings in [None, Some(vec!["zzzz".to_string()])] {
+        // Without a stop string the token is released whole. With these, `lo` is
+        // held back until `!` rules out `lox`, and `!` is held back in turn, so
+        // the token reaches the parser in two fragments.
+        for stop_strings in [None, Some(vec!["lox".to_string(), "!x".to_string()])] {
             let run = Run {
                 updates: vec![1, 1, 1],
                 stop_strings,
@@ -377,8 +377,8 @@ async fn a_split_token_reports_its_row_with_its_first_byte() {
         assert_eq!(split.answer_text(), whole.answer_text());
         if drop == 0 {
             // The first fragment carries the row; the next one carries none.
-            assert_eq!(split.answer[0], (" He".to_string(), vec![0]));
-            assert_eq!(split.answer[1], ("l".to_string(), vec![]));
+            assert_eq!(split.answer[0], (" Hel".to_string(), vec![0]));
+            assert_eq!(split.answer[1], ("lo".to_string(), vec![]));
         }
     }
 }

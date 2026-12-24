@@ -1398,6 +1398,57 @@ mod tests {
         assert!(output.finish_reason.is_stop());
     }
 
+    /// Text is held only while it may begin a stop string.
+    #[tokio::test]
+    async fn stream_stop_string_holds_only_a_possible_beginning() {
+        // Output decoded one byte per update, and the text each update releases.
+        for (stops, include, output, deltas, stopped) in [
+            (&["</block>"][..], false, "no</block>", "n|o||||||||", true),
+            // A false start is released once it cannot continue.
+            (&["</block>"], false, "a<b>", "a||<b|>|", false),
+            // Multibyte characters are held whole, only when they match.
+            (&["끝"], false, "AB끝", "A|B|||", true),
+            (&["끝!"], false, "A끝?", "A||||끝?|", false),
+            // A longer false start gives way to a shorter one inside it.
+            (&["aab"], false, "aaab", "||a|", true),
+            (&["abcd", "bcxy"], false, "abcx!", "|||a|bcx!|", false),
+            (&["abcd", "bce"], false, "abce", "|||a", true),
+            // The rest of the held text is released at the end.
+            (&["</block>"], false, "a</b", "a||||</b", false),
+            (&["ab"], true, "xab", "x|a|b", true),
+        ] {
+            let mut outputs = vec![GenerateOutput::for_test(Some(Arc::from([])), vec![], None)];
+            outputs.extend(
+                ascii_tokens(output)
+                    .into_iter()
+                    .map(|id| GenerateOutput::for_test(None, vec![id], None)),
+            );
+            outputs.push(GenerateOutput::for_test(
+                None,
+                vec![],
+                Some(FinishReason::Length),
+            ));
+            let options = TextDecodeOptions {
+                include_stop_str_in_output: include,
+                ..opts(stops, 0)
+            };
+
+            let mut actual = Vec::new();
+            let mut finish_reason = None;
+            for event in run_intermediate(outputs, options).await {
+                if let DecodedTextEvent::TextDelta {
+                    decoded, finished, ..
+                } = event
+                {
+                    actual.push(decoded.text);
+                    finish_reason = finished.map(|finished| finished.finish_reason);
+                }
+            }
+            assert_eq!(actual[1..].join("|"), deltas, "{stops:?} {output:?}");
+            assert_eq!(finish_reason.unwrap().is_stop(), stopped, "{stops:?}");
+        }
+    }
+
     /// A backend that matched a stop string itself, like a remote server given
     /// the stop strings, ends on the token that completes the string. The text
     /// keeps that token, so it is cut where the backend stopped.

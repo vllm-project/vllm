@@ -6,22 +6,19 @@
 use vllm_tokenizer::DecodedText;
 
 /// Finds the first stop string completed in decoded text, and holds back the
-/// text that a match could still cut off.
+/// text that a match could still cut off: the longest end of the text that
+/// begins a stop string.
 pub(super) struct StopStringMatcher {
-    stops: Vec<String>,
+    stops: Vec<StopString>,
     include_in_output: bool,
-    /// All text since the last flush.
-    text: String,
-    /// The end of `text` that is not released yet.
     held: DecodedText,
 }
 
 impl StopStringMatcher {
     pub(super) fn new(stops: Vec<String>, include_in_output: bool) -> Self {
         Self {
-            stops,
+            stops: stops.into_iter().map(StopString::new).collect(),
             include_in_output,
-            text: String::new(),
             held: DecodedText::default(),
         }
     }
@@ -29,83 +26,97 @@ impl StopStringMatcher {
     /// Take the text of one token and return what can be released now, already
     /// cut if the token completed a stop string, with that stop string.
     ///
-    /// A stop string completed while `can_match` is false is ignored for good,
+    /// The stop string completed earliest in the text wins, whatever the token
+    /// boundaries, and the first in the list among those completed together. A
+    /// stop string completed while `can_match` is false is ignored for good,
     /// but one that only begins there can still match later.
     pub(super) fn push(
         &mut self,
         piece: DecodedText,
         can_match: bool,
     ) -> (DecodedText, Option<String>) {
-        let new_bytes = piece.text.len();
-        self.text.push_str(&piece.text);
+        let piece_start = self.held.text.len();
         self.held.append(piece);
 
-        if can_match
-            && let Some((idx, off)) = matches_stop_string(&self.stops, &self.text, new_bytes)
-        {
-            let stop_str = self.stops[idx].clone();
-            let end = match self.include_in_output {
-                true => off + stop_str.len(),
-                false => off,
-            };
-            let held_start = self.text.len() - self.held.text.len();
-            self.held.truncate(end - held_start);
-            return (self.flush(), Some(stop_str));
+        for (offset, byte) in self.held.text.bytes().enumerate().skip(piece_start) {
+            for stop in &mut self.stops {
+                if stop.advance(byte) && can_match {
+                    let end = offset + 1;
+                    let stop_str = stop.text.clone();
+                    self.held.truncate(match self.include_in_output {
+                        true => end,
+                        false => end - stop_str.len(),
+                    });
+                    return (self.flush(), Some(stop_str));
+                }
+            }
         }
 
-        let cutoff = self.held.text.len().saturating_sub(self.min_bytes_to_buffer());
-        // Ensure we split at a utf-8 char boundary.
-        let cutoff = self.held.text.floor_char_boundary(cutoff);
-        (self.held.drain_prefix(cutoff), None)
+        let hold = match self.include_in_output {
+            true => 0,
+            false => self.stops.iter().map(|stop| stop.matched).max().unwrap_or(0),
+        };
+        let released = self.held.drain_prefix(self.held.text.len() - hold);
+        (released, None)
     }
 
     /// Release the held text and forget the text matched so far, at the end of
     /// the text or where the next piece does not continue it.
     pub(super) fn flush(&mut self) -> DecodedText {
-        self.text.clear();
-        self.held.take()
-    }
-
-    /// If we are excluding stop strings from output, we need to buffer
-    /// the output so that we don't return the beginning of a stop string
-    /// when streaming the outputs.
-    fn min_bytes_to_buffer(&self) -> usize {
-        match self.include_in_output {
-            true => 0,
-            false => self.stops.iter().map(|ss| ss.len()).max().unwrap_or(1).saturating_sub(1),
+        for stop in &mut self.stops {
+            stop.matched = 0;
         }
+        self.held.take()
     }
 }
 
-/// If stop string matches, returns tuple
-/// (index into stop string vec, byte index of first byte of stop string in
-/// output)
-///
-/// When several stop strings match within the newly generated text (for example
-/// when a step appends multiple tokens, or one token decodes to several
-/// characters), the stop string that completes earliest in the text is selected,
-/// so the result matches appending one character at a time. Ties are broken by
-/// stop-list order.
-fn matches_stop_string(stops: &[String], output: &str, new_bytes: usize) -> Option<(usize, usize)> {
-    // We compare byte subslices to avoid utf8 boundary problem
-    let output = output.as_bytes();
-    let next_off = (output.len() + 1) - new_bytes;
-    stops
-        .iter()
-        .map(|ss| (ss.as_bytes(), ss.len(), next_off.saturating_sub(ss.len())))
-        .enumerate()
-        .filter_map(|(ss_idx, (ss, len, start_off))| {
-            if len == 0 {
-                return None;
+/// One stop string and how much of it the text ends with, tracked with the
+/// Knuth-Morris-Pratt algorithm, so the cost per byte of text does not depend on
+/// the length of the stop string.
+struct StopString {
+    text: String,
+    /// For the first `i + 1` bytes of `text`, the length of the longest shorter
+    /// prefix they end with: where to go on when the next byte does not match.
+    fallbacks: Vec<usize>,
+    /// Length of the longest prefix, short of the whole stop string, that the
+    /// text ends with.
+    matched: usize,
+}
+
+impl StopString {
+    fn new(text: String) -> Self {
+        let mut this = Self {
+            text,
+            fallbacks: vec![0],
+            matched: 0,
+        };
+        // Matching the stop string against itself from its second byte finds the
+        // fallback of each prefix from those of the shorter ones.
+        for i in 1..this.text.len() {
+            this.advance(this.text.as_bytes()[i]);
+            this.fallbacks.push(this.matched);
+        }
+        this.matched = 0;
+        this
+    }
+
+    /// Take the next byte of the text, and return whether it completes the stop
+    /// string. An empty stop string never completes.
+    fn advance(&mut self, byte: u8) -> bool {
+        let stop = self.text.as_bytes();
+        while stop.get(self.matched) != Some(&byte) {
+            if self.matched == 0 {
+                return false;
             }
-            output[start_off..]
-                .windows(len)
-                .position(|w| w == ss)
-                .map(|pos| (ss_idx, start_off + pos, start_off + pos + len))
-        })
-        // `min_by_key` keeps the first minimum, so ties fall back to stop-list order.
-        .min_by_key(|&(_, _, end)| end)
-        .map(|(ss_idx, start, _)| (ss_idx, start))
+            self.matched = self.fallbacks[self.matched - 1];
+        }
+        self.matched += 1;
+        let completed = self.matched == stop.len();
+        if completed {
+            self.matched = self.fallbacks[self.matched - 1];
+        }
+        completed
+    }
 }
 
 #[cfg(test)]
@@ -133,27 +144,8 @@ mod tests {
     }
 
     #[test]
-    fn hold_back_splits_text_at_character_boundaries() {
-        // A cutoff inside a multibyte character holds the whole character back.
-        for (input, stop, streamed, pending) in [
-            ("Hello!", "1234", "Hel", "lo!"),
-            ("你好A", "123", "你", "好A"),
-        ] {
-            let mut matcher = StopStringMatcher::new(vec![stop.to_string()], false);
-            let mut chunks = String::new();
-            for ch in input.chars() {
-                let (released, matched) = matcher.push(DecodedText::unattributed(ch), true);
-                assert_eq!(matched, None);
-                chunks.push_str(&released.text);
-            }
-            assert_eq!(chunks, streamed);
-            assert_eq!(matcher.flush().text, pending);
-        }
-    }
-
-    #[test]
     fn hold_back_splits_text_without_repeating_token() {
-        let mut matcher = StopStringMatcher::new(vec!["123".to_string()], false);
+        let mut matcher = StopStringMatcher::new(vec!["cd!".to_string()], false);
         assert_eq!(
             matcher.push(decoded("abcd", &[visible(0)]), true),
             (decoded("ab", &[visible(0)]), None)
@@ -184,140 +176,65 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stop_string_matches_at_end() {
-        let stops = vec!["wor".to_string()];
-        // Output: "say wor", last byte 'r' was just added (new_bytes=1)
-        let result = matches_stop_string(&stops, "say wor", 1);
-        assert_eq!(result, Some((0, 4)));
+    /// Push `pieces` until one completes a stop string, and return all released
+    /// text with the matched stop string.
+    fn run(stops: &[&str], pieces: &[&str]) -> (String, Option<String>) {
+        let stops = stops.iter().map(|stop| stop.to_string()).collect();
+        let mut matcher = StopStringMatcher::new(stops, false);
+        let mut text = String::new();
+        for &piece in pieces {
+            let (released, matched) = matcher.push(DecodedText::unattributed(piece), true);
+            text.push_str(&released.text);
+            if matched.is_some() {
+                return (text, matched);
+            }
+        }
+        text.push_str(&matcher.flush().text);
+        (text, None)
     }
 
     #[test]
-    fn stop_string_no_match() {
-        let stops = vec!["xyz".to_string()];
-        let result = matches_stop_string(&stops, "say wor", 1);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn stop_string_matches_first_of_multiple() {
-        let stops = vec!["wor".to_string(), "say".to_string()];
-        // Only "wor" can complete in the 1-new-byte window; the "say" at index 0
-        // is behind the window start and is not a candidate.
-        let result = matches_stop_string(&stops, "say wor", 1);
-        assert_eq!(result, Some((0, 4)));
-    }
-
-    /// Several stop strings can land in the same window when a step appends
-    /// multiple tokens (speculative decoding) or when one token decodes to
-    /// several characters. The earliest-completing one must win over stop-list
-    /// order, so that a batched step agrees with character-at-a-time appending.
-    #[test]
-    fn stop_string_earliest_completing_wins_regardless_of_list_order() {
-        // " The user is a": " is a" (5 bytes) was appended in one step. Both
-        // "is" (index 10, completes at 12) and " a" (index 12, completes at 14)
-        // land in the window. "is" completes earlier, so it wins either order.
-        for stops in [vec!["a", "is"], vec!["is", "a"]] {
-            let owned: Vec<String> = stops.iter().map(|s| s.to_string()).collect();
-            let is_idx = stops.iter().position(|s| *s == "is").unwrap();
-            let result = matches_stop_string(&owned, " The user is a", " is a".len());
-            assert_eq!(result, Some((is_idx, 10)), "stop list order {stops:?}");
+    fn finds_the_first_completed_stop_string() {
+        for (stops, output, text, matched) in [
+            (&["wor"][..], "say wor", "say ", Some("wor")),
+            (&["say"], "say wor", "", Some("say")),
+            (&["abc"], "abc", "", Some("abc")),
+            (&["!"], "hello!", "hello", Some("!")),
+            (&["xyz", "wor"], "say wor", "say ", Some("wor")),
+            (&["xyz"], "say wor", "say wor", None),
+            (&["\n"], "Answer\n\n", "Answer", Some("\n")),
+            (&["世界"], "你好世界", "你好", Some("世界")),
+            // An empty stop string is ignored.
+            (&["", "world"], "hello", "hello", None),
+            // The one that completes first wins, in either list order and even
+            // when it starts later.
+            (&["a", "is"], " The user is a", " The user ", Some("is")),
+            (&["is", "a"], " The user is a", " The user ", Some("is")),
+            (&["abc", "b"], "abc", "a", Some("b")),
+            // Completed by the same byte, the first in the list wins.
+            (&["ab", "b"], "ab", "", Some("ab")),
+            (&["b", "ab"], "ab", "a", Some("b")),
+            // The match begins inside a longer false start.
+            (&["aab"], "aaab", "a", Some("aab")),
+            (&["ababc"], "abababc!", "ab", Some("ababc")),
+        ] {
+            let expected = (text.to_string(), matched.map(str::to_string));
+            // The same whether the text comes at once or by character.
+            assert_eq!(run(stops, &[output]), expected, "{stops:?} {output:?}");
+            let chars: Vec<_> = output.split_inclusive(|_| true).collect();
+            assert_eq!(run(stops, &chars), expected, "{stops:?} {output:?}");
         }
     }
 
-    /// Both stops complete at the same offset, so stop-list order decides. This
-    /// pins `min_by_key`'s first-minimum behavior, which is what implements the
-    /// tie-break.
     #[test]
-    fn stop_string_ties_broken_by_list_order() {
-        for (stops, expected) in [(vec!["ab", "b"], (0, 0)), (vec!["b", "ab"], (0, 1))] {
-            let owned: Vec<String> = stops.iter().map(|s| s.to_string()).collect();
-            let result = matches_stop_string(&owned, "ab", "ab".len());
-            assert_eq!(result, Some(expected), "stop list order {stops:?}");
-        }
-    }
-
-    #[test]
-    fn stop_string_completion_position_not_start_position() {
-        // "b" starts later than "abc" but completes earlier, so it must win.
-        let stops = vec!["abc".to_string(), "b".to_string()];
-        let result = matches_stop_string(&stops, "abc", 3);
-        assert_eq!(result, Some((1, 1)));
-    }
-
-    #[test]
-    fn stop_string_matches_second_of_multiple() {
-        let stops = vec!["xyz".to_string(), "wor".to_string()];
-        let result = matches_stop_string(&stops, "say wor", 1);
-        assert_eq!(result, Some((1, 4)));
-    }
-
-    #[test]
-    fn stop_string_matches_with_multiple_new_bytes() {
-        let stops = vec!["wor".to_string()];
-        // "say wor" where last 3 bytes "wor" were added at once
-        let result = matches_stop_string(&stops, "say wor", 3);
-        assert_eq!(result, Some((0, 4)));
-    }
-
-    #[test]
-    fn stop_string_matches_leftmost_with_multiple_new_bytes() {
-        let stops = vec!["\n".to_string()];
-        let result = matches_stop_string(&stops, "Answer\n\n", 2);
-        assert_eq!(result, Some((0, 6)));
-    }
-
-    #[test]
-    fn stop_string_matches_at_beginning() {
-        let stops = vec!["say".to_string()];
-        let result = matches_stop_string(&stops, "say wor", 7);
-        assert_eq!(result, Some((0, 0)));
-    }
-
-    #[test]
-    fn stop_string_exact_output() {
-        let stops = vec!["abc".to_string()];
-        let result = matches_stop_string(&stops, "abc", 3);
-        assert_eq!(result, Some((0, 0)));
-    }
-
-    #[test]
-    fn stop_string_single_char() {
-        let stops = vec!["!".to_string()];
-        let result = matches_stop_string(&stops, "hello!", 1);
-        assert_eq!(result, Some((0, 5)));
-    }
-
-    #[test]
-    fn stop_string_not_in_new_bytes_region() {
-        let stops = vec!["say".to_string()];
-        // "say" is in the output but before the new byte region.
-        // new_bytes=1 means only 'r' was added; "say" ended at byte 3,
-        // but the search window starts at next_off - stop_len = 7+1-1 - 3 = 4.
-        let result = matches_stop_string(&stops, "say wor", 1);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn stop_string_empty_list() {
-        let stops: Vec<String> = vec![];
-        let result = matches_stop_string(&stops, "hello", 1);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn empty_stop_string_is_ignored_by_matcher() {
-        let stops = vec!["".to_string(), "world".to_string()];
-        let result = matches_stop_string(&stops, "hello", 1);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn stop_string_multibyte_utf8() {
-        let stops = vec!["世界".to_string()];
-        // "你好世界" is 12 bytes: 你(3) + 好(3) + 世(3) + 界(3)
-        // "世界" starts at byte 6
-        let result = matches_stop_string(&stops, "你好世界", 3);
-        assert_eq!(result, Some((0, 6)));
+    fn ignored_match_can_begin_a_later_one() {
+        let mut matcher = StopStringMatcher::new(vec!["aba".to_string()], false);
+        let released = matcher.push(DecodedText::unattributed("xaba"), false);
+        assert_eq!(released, (DecodedText::unattributed("xab"), None));
+        let released = matcher.push(DecodedText::unattributed("ba"), true);
+        assert_eq!(
+            released,
+            (DecodedText::unattributed(""), Some("aba".to_string()))
+        );
     }
 }
