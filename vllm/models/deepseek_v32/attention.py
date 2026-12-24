@@ -707,11 +707,8 @@ class DeepseekV32Attention(MLAAttention):
                 if mqa_q.dtype != q_pe.dtype
                 else mqa_q
             )
-            mha_q = torch.cat((q_nope, mha_q_pe), dim=-1)
-            if self.dcp_q_replicate:
-                mha_q = self._local_query_heads(mha_q)
             self.forward_impl(
-                mha_q,
+                torch.cat((q_nope, mha_q_pe), dim=-1),
                 kv_c,
                 k_pe.unsqueeze(1),
                 kv_cache,
