@@ -553,6 +553,36 @@ def _get_backend_priorities(
     return backends
 
 
+def _use_aiter_hybrid_attn(
+    cfg: "AttentionSelectorConfig",
+    vllm_config: "VllmConfig | None",
+) -> bool:
+    """Whether ROCM_AITER_HYBRID_ATTN goes ahead of ROCM_ATTN. Only for the
+    shape it was measured on: MI300X, 32 query and 2 KV heads of size 256 per
+    GPU, as in Qwen3.5-397B-A17B on one GPU."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    model_config = getattr(vllm_config, "model_config", None)
+    if (
+        vllm_config is None
+        or not on_gfx942()
+        or not rocm_aiter_ops.is_mha_enabled()
+        or getattr(model_config, "is_hybrid", False) is not True
+        or vllm_config.speculative_config is not None
+        or cfg.has_sliding_window
+        or cfg.head_size != 256
+        or cfg.dtype != torch.bfloat16
+        or cfg.kv_cache_dtype not in (None, "auto", "bfloat16", "fp8", "fp8_e4m3")
+        or vllm_config.cache_config.kv_cache_dtype_skip_layers
+    ):
+        return False
+    parallel_config = vllm_config.parallel_config
+    return (
+        model_config.get_num_attention_heads(parallel_config) == 32
+        and model_config.get_num_kv_heads(parallel_config) == 2
+    )
+
+
 def _uses_turboquant(vllm_config: "VllmConfig | None") -> bool:
     """Whether the run's KV cache dtype is one of the turboquant_* presets."""
     cache_config = getattr(vllm_config, "cache_config", None)
@@ -757,6 +787,14 @@ class RocmPlatform(Platform):
             backend_priorities[rocm_idx], backend_priorities[triton_idx] = (
                 AttentionBackendEnum.TRITON_ATTN,
                 AttentionBackendEnum.ROCM_ATTN,
+            )
+        if (
+            AttentionBackendEnum.ROCM_ATTN in backend_priorities
+            and _use_aiter_hybrid_attn(attn_selector_config, vllm_config)
+        ):
+            backend_priorities.insert(
+                backend_priorities.index(AttentionBackendEnum.ROCM_ATTN),
+                AttentionBackendEnum.ROCM_AITER_HYBRID_ATTN,
             )
         is_turboquant_run = _uses_turboquant(vllm_config)
         is_ultraquant_run = _uses_ultraquant(vllm_config)
