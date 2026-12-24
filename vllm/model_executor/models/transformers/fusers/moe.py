@@ -17,7 +17,6 @@ from torch import fx, nn
 from typing_extensions import TypeIs
 
 from vllm.distributed import tensor_model_parallel_all_gather
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import GateLinear
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.models.transformers.fx_utils import (
@@ -31,8 +30,6 @@ from vllm.model_executor.models.transformers.fx_utils import (
 )
 from vllm.model_executor.models.transformers.utils import named_state
 from vllm.model_executor.models.utils import maybe_prefix, sequence_parallel_chunk
-
-logger = init_logger(__name__)
 
 
 def _own_returns(node: ast.AST) -> Iterator[ast.Return]:

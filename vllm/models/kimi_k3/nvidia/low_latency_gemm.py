@@ -113,7 +113,6 @@ def _cute(
 
 
 _M1_TO_16 = frozenset(range(1, 17))
-_M1 = frozenset({1})
 
 # Keyed by local (N, K). Where two projections share a shape (only 1536x7168:
 # shared_gate_up_proj and mla_g_proj) the entry is unified.
@@ -122,7 +121,7 @@ KIMI_K3_PROJECTIONS: dict[tuple[int, int], ProjectionSpec] = {
     (3072, 128): ProjectionSpec(3072, 128, _M1_TO_16, name="f_b_proj"),
     # 1536x7168 is shared by shared_gate_up_proj and mla_g_proj. dsv3 M1..16 is
     # only crash-safe once the mla_g aux-stream/PDL capture fix lands (subtask
-    # task_7388aba1); the fallback if it cannot be fixed is dsv3_tokens=_M1.
+    # task_7388aba1); the fallback if it cannot be fixed is dsv3_tokens=frozenset({1}).
     (1536, 7168): ProjectionSpec(
         1536, 7168, _M1_TO_16, name="shared_gate_up_proj/mla_g_proj"
     ),

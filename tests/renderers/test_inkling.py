@@ -25,6 +25,7 @@ from vllm.renderers.inkling_encoding import (
     render_inkling_messages,
 )
 from vllm.renderers.params import ChatParams
+from vllm.renderers.types import ChatTemplateConfig
 
 
 @pytest.fixture()
@@ -416,19 +417,25 @@ class TestRenderingSemantics:
             "<|content_model_end_sampling|>"
         )
 
-    def test_tool_call_non_object_args_rejected(self, inkling_tokenizer):
+    @pytest.mark.parametrize("raw_args", ["[1]", '{"broken":', "42", "null"])
+    def test_tool_call_invalid_args_fallback_to_empty_object(
+        self, inkling_tokenizer, raw_args
+    ):
         messages = [
             {
                 "role": "assistant",
                 "tool_calls": [
-                    {"id": "x", "function": {"name": "f", "arguments": "[1]"}}
+                    {"id": "x", "function": {"name": "f", "arguments": raw_args}}
                 ],
             }
         ]
-        with pytest.raises(TypeError, match="decode to an object"):
-            render_inkling_messages(
-                messages, inkling_tokenizer, add_generation_prompt=False
-            )
+        assert render_text(
+            inkling_tokenizer, messages, add_generation_prompt=False
+        ) == (
+            "<|message_model|>f<|content_invoke_tool_json|>"
+            '{"name":"f","args":{}}<|end_message|>'
+            "<|content_model_end_sampling|>"
+        )
 
     def test_unsupported_role_rejected(self, inkling_tokenizer):
         with pytest.raises(ValueError, match="unsupported Inkling message role"):
@@ -891,8 +898,12 @@ class TestInkling2Rendering:
         request = ChatCompletionRequest(
             model=INKLING2_TOKENIZER, messages=messages, tools=tools, **request_fields
         )
-        params = request.build_chat_params(None, "auto").with_defaults({"tools": tools})
         renderer = InklingRenderer.__new__(InklingRenderer)
+        params = renderer.resolve_chat_params(
+            request.build_chat_params(),
+            template_config=ChatTemplateConfig(),
+            template_kwargs={"tools": tools},
+        )
         renderer._inkling_tokenizer = _HfBackedTmlTokenizer(
             FakeInkling2HfTokenizer(), split_special_tokens=True
         )

@@ -10,7 +10,7 @@
 # ]
 # ///
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 
 import msgpack
@@ -122,7 +122,6 @@ class EngineCoreOutput(
 ):
     request_id: str
     new_token_ids: list[int]
-    new_logprobs: object | None = None
     new_prompt_logprobs_tensors: object | None = None
     pooling_output: object | None = None
     finish_reason: FinishReason | None = None
@@ -140,6 +139,8 @@ class EngineCoreOutput(
     prompt_token_id_logprobs: object | None = None
     error: RequestError | None = None
     watermarking: bool | None = None
+    aux_objects: list[tuple[str, int, int]] | None = None
+    remaining_prefill_tokens: object | None = None
 
 
 class ExtendedEngineCoreOutput(EngineCoreOutput):
@@ -163,6 +164,7 @@ class EngineCoreOutputs(
     wave_complete: int | None = None
     start_wave: int | None = None
     weight_version: str | None = None
+    packed_logprobs: object | None = None
 
 
 def token_ids(ids: list[int]) -> list:
@@ -299,6 +301,8 @@ outputs = EngineCoreOutputs(
             finish_reason=FinishReason.ERROR,
             error=RequestError("engine_paused", "Generation is paused.", True),
             watermarking=True,
+            aux_objects=[("job/@none/ab", 0, 16)],
+            remaining_prefill_tokens=4,
             routed_experts=[
                 np.arange(4, dtype=np.uint8).reshape(2, 1, 2).dtype.str,
                 [2, 1, 2],
@@ -411,46 +415,80 @@ def encode_output_frames(obj, *, size_threshold: int = 256) -> list[bytes]:
 def engine_output_wire(
     request_id: str,
     *,
-    new_logprobs=None,
     new_prompt_logprobs_tensors=None,
+    pooling_output=None,
 ):
     return [
         request_id,
         [7, 8],
-        new_logprobs,
         new_prompt_logprobs_tensors,
-        None,
+        pooling_output,
         int(FinishReason.LENGTH),
     ]
 
 
-def engine_outputs_wire(output):
-    return [0, [output], None, 0.0, None, ["req-1"]]
+def engine_outputs_wire(output, packed_logprobs=None):
+    wire = [0, [output], None, 0.0, None, ["req-1"]]
+    if packed_logprobs is not None:
+        wire += [None, None, None, packed_logprobs]
+    return wire
 
 
+# One output's sample logprobs, batched in EngineCoreOutputs.packed_logprobs.
 inline_logprobs = engine_outputs_wire(
-    engine_output_wire(
-        "req-1",
-        new_logprobs=(
-            np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int64),
-            np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32),
-            np.array([1, 2], dtype=np.int64),
-            None,
-        ),
-    )
+    engine_output_wire("req-1"),
+    packed_logprobs=(
+        np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int64),
+        np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32),
+        np.array([1, 2], dtype=np.int64),
+        [0],
+    ),
 )
 
 multipart_logprobs = engine_outputs_wire(
+    engine_output_wire("req-1"),
+    packed_logprobs=(
+        np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int64),
+        np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32),
+        np.array([1, 2], dtype=np.int64),
+        [0],
+    ),
+)
+
+multipart_pooling_output = engine_outputs_wire(
     engine_output_wire(
-        "req-1",
-        new_logprobs=(
-            np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int64),
-            np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32),
-            np.array([1, 2], dtype=np.int64),
-            None,
+        "embed-1",
+        pooling_output=(
+            "float32",
+            [2],
+            np.array([0.25, -0.5], dtype=np.float32).tobytes(),
         ),
     )
 )
+
+
+def packed_logprobs_outputs_wire():
+    # EngineCoreOutputs.packed_logprobs: the outputs' sample logprobs rows
+    # gathered by the scheduler, with each output's first row as
+    # cu_num_generated_tokens.
+    return [
+        0,
+        [engine_output_wire(f"req-{i}") for i in range(1, 4)],
+        None,
+        0.0,
+        None,
+        ["req-1"],
+        None,
+        None,
+        None,
+        (
+            np.array([[1, 2, 3], [4, 5, 6], [7, 8, 9]], dtype=np.int32),
+            np.array([[1, 2, 3], [4, 5, 6], [7, 8, 9]], dtype=np.float32),
+            np.array([1, 2, 3], dtype=np.int32),
+            [0, 2, 2],
+        ),
+    ]
+
 
 inline_prompt_logprobs = engine_outputs_wire(
     engine_output_wire(
@@ -555,8 +593,13 @@ class EngineCoreReadyResponse:
     supports_prompt_logprobs: bool = True
     allow_missing_mm_embeddings: bool = False
     is_kv_consumer: bool = False
+    writes_aux_objects: bool = False
     max_mm_embeds_per_request: int | None = None
     device_type: str | None = None
+    kv_connectors: list[str] = field(default_factory=list)
+    kv_cache_metrics: bool = False
+    supported_tasks: tuple[str, ...] = ()
+    pooling_task: str | None = None
 
 
 ready_response = EngineCoreReadyResponse(
@@ -577,6 +620,8 @@ ready_response = EngineCoreReadyResponse(
     instance_id="test-instance",
     supports_lora=True,
     max_loras=8,
+    supported_tasks=("generate", "embed"),
+    pooling_task="embed",
     weight_transfer_backend="nccl",
     enable_sleep_mode=True,
     supports_draft_weight_updates=True,
@@ -609,8 +654,11 @@ ready_response = EngineCoreReadyResponse(
     supports_prompt_logprobs=False,
     allow_missing_mm_embeddings=True,
     is_kv_consumer=True,
+    writes_aux_objects=True,
     max_mm_embeds_per_request=16384,
     device_type="cpu",
+    kv_connectors=["NixlConnector", "OffloadingConnector"],
+    kv_cache_metrics=True,
 )
 
 nixl_stats = {
@@ -707,6 +755,25 @@ kv_offload_stats = {
         }
     ],
 }
+# `HiSparseKVConnectorStats.data`: worker counter snapshots and the scheduler's
+# host-tier levels and eviction samples, merged as `aggregate` does.
+hisparse_stats = {
+    "cache_hits": [10, 5],
+    "cache_misses": [2, 1],
+    "host_to_device_bytes": [8192, 4096],
+    "host_cache_usage_perc": [0.5],
+    "pending_page_transfers": [3],
+    "host_block_lifetime_seconds": [12.0],
+    "host_block_idle_before_evict_seconds": [3.0],
+    "host_block_reuse_gap_seconds": [1.0, 2.0],
+}
+hf3fs_stats = {
+    "save_duration": [0.25, 0.5],
+    "load_duration": [0.125],
+    "num_failed_save": 1,
+    "num_failed_load": 2,
+    "num_transfer_task": 5,
+}
 multi_connector_stats = {
     "NixlConnector": nixl_stats,
     "MooncakeConnector": mooncake_transfer_stats,
@@ -714,6 +781,8 @@ multi_connector_stats = {
     "UMBPStoreConnector": umbp_stats,
     "SimpleCPUOffloadConnector": simple_cpu_offload_stats,
     "OffloadingConnector": kv_offload_stats,
+    "HiSparseConnector": hisparse_stats,
+    "HF3FSKVConnector": hf3fs_stats,
     "UnsupportedConnector": {"sample_count": 1},
 }
 
@@ -741,9 +810,30 @@ print(msgspec.msgpack.encode(mooncake_stats).hex())
 print(msgspec.msgpack.encode(mooncake_transfer_stats).hex())
 print(msgspec.msgpack.encode(umbp_stats).hex())
 print(msgspec.msgpack.encode(multi_connector_stats).hex())
+print(
+    " ".join(
+        frame.hex()
+        for frame in encode_output_frames(multipart_pooling_output, size_threshold=1)
+    )
+)
 print(msgspec.msgpack.encode(ready_response).hex())
 print(extended_outputs_bytes.hex())
 print(msgspec.msgpack.encode(lora_request).hex())
 print(msgspec.msgpack.encode(inplace_lora_request).hex())
 print(msgspec.msgpack.encode(simple_cpu_offload_stats).hex())
 print(msgspec.msgpack.encode(kv_offload_stats).hex())
+print(msgspec.msgpack.encode(hisparse_stats).hex())
+print(msgspec.msgpack.encode(hf3fs_stats).hex())
+print(
+    " ".join(
+        frame.hex() for frame in encode_output_frames(packed_logprobs_outputs_wire())
+    )
+)
+print(
+    " ".join(
+        frame.hex()
+        for frame in encode_output_frames(
+            packed_logprobs_outputs_wire(), size_threshold=1
+        )
+    )
+)

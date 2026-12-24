@@ -7,7 +7,6 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -38,8 +37,6 @@ from vllm.utils.math_utils import round_up
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-
-logger = init_logger(__name__)
 
 
 class FlashInferCuteDSLBatchedExperts(mk.FusedMoEExpertsModular):
@@ -147,16 +144,14 @@ class FlashInferCuteDSLBatchedExperts(mk.FusedMoEExpertsModular):
             kMxfp8Dynamic,
         ):
             return supported, reason
-        # The MXFP8 path applies plain SiLU-and-mul without expert biases.
+        # The MXFP8 path applies plain SiLU-and-mul.
         if (
-            moe_config.has_bias
-            or moe_config.swiglu_limit is not None
+            moe_config.swiglu_limit is not None
             or moe_config.swiglu_alpha is not None
             or moe_config.swiglu_beta is not None
         ):
             return False, (
-                "kernel does not support mxfp8 with expert biases or a "
-                "clamped or scaled SwiGLU"
+                "kernel does not support mxfp8 with a clamped or scaled SwiGLU"
             )
         # Both MXFP8 GEMM K dims (hidden and intermediate) must be whole
         # 128-column tiles; the quantizers pad activations to that width.
