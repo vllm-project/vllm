@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
@@ -178,6 +179,23 @@ def _fp8_kv_pages(
     return rows.view(-1, 64, rows.shape[-1]), block_stride_rows
 
 
+@dataclass
+class SparseMLABank:
+    """Constant kernel inputs for one explicit-bank sparse MLA call.
+
+    Build one per distinct top-k width with
+    `FlashMLASparseImpl.prepare_sparse_bank`. The fp8 scheduler metadata
+    binds to the `(seq_len_q, topk)` of its first call, so it lives on the
+    batch metadata instead (`bank_scheduler_metadata`) and is shared by every
+    bank call of that batch with the same shape.
+    """
+
+    topk_width: int
+    # fp8 only, and constant across batches.
+    cache_lens: torch.Tensor | None = None
+    dummy_block_table: torch.Tensor | None = None
+
+
 class FlashMLASparseBackend(AttentionBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -191,6 +209,11 @@ class FlashMLASparseBackend(AttentionBackend):
     @classmethod
     def supports_hisparse(cls) -> bool:
         return True
+
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        # The FP8 decode kernel's unsplit path; SM90 has none.
+        return current_platform.is_device_capability_family(100)
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
@@ -354,6 +377,11 @@ class FlashMLASparseMetadata(SparseMLACommonMetadata):
 
     fp8_extra_metadata: FP8SeparatePrefillDecode | FP8KernelMetadata | None = None
     fp8_use_mixed_batch: bool = False
+    # Keyed by (top-k width, query rows). Every bank call of a batch with the
+    # same key schedules identically, so the tile scheduler runs once per key.
+    bank_scheduler_metadata: dict[tuple[int, int], FlashMLASchedMeta] = field(
+        default_factory=dict
+    )
 
 
 def get_prefill_workspace_size(vllm_config: VllmConfig) -> int:
@@ -565,7 +593,7 @@ class FlashMLASparseMetadataBuilder(
         # row when the global decode batch is smaller than the PCP world size.
         # The row has no actual query tokens and must not be interpreted as a
         # zero-length decode request by the sparse FP8 metadata builder.
-        if num_tokens == 0:
+        if num_tokens == 0 or common_attn_metadata.query_start_loc_cpu[-1].item() == 0:
             return FP8Meta()
 
         (
@@ -809,6 +837,9 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
     supports_shardq: ClassVar[bool] = True
     can_return_lse_for_decode: bool = True
     supports_dcp: bool = True
+    # The fp8_ds_mla scales are not powers of two: the FP8 decode kernel
+    # applies them as stored (SM100, 64 heads) rather than their exponents.
+    fp32_kv_scales: bool = False
     supports_mtp_with_cp_non_trivial_interleave_size: bool = True
 
     @staticmethod
@@ -1169,8 +1200,10 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         kv_c_and_k_pe_cache: torch.Tensor,
         topk_indices: torch.Tensor,
         attn_metadata: FlashMLASparseMetadata,
+        *,
+        return_all_lse: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """The lse covers the decode rows and is only returned under PCP+DCP."""
+        """The lse covers the decode rows (or all rows if `return_all_lse`)."""
         fp8_metadata = attn_metadata.fp8_extra_metadata
         assert isinstance(fp8_metadata, FlashMLASparseMetadata.FP8SeparatePrefillDecode)
         num_decodes = fp8_metadata.num_decodes
@@ -1335,6 +1368,13 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 attn_out = padded_out[:, : q.shape[1]]
             else:
                 attn_out = compact_out[:num_mqa_tokens]
+            all_lse = (
+                torch.empty(
+                    (num_mqa_tokens, q.shape[1]), dtype=torch.float32, device=q.device
+                )
+                if return_all_lse
+                else None
+            )
 
             if num_decode_tokens > 0:
                 attn_out[:num_decode_tokens] = _fp8_decode(
@@ -1343,6 +1383,8 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                     if decode_topk is not None
                     else topk_indices[:num_decode_tokens],
                 )
+                if all_lse is not None and lse is not None:
+                    all_lse[:num_decode_tokens] = lse
 
             assert fp8_metadata.prefill is not None
             for chunk_index, chunk in enumerate(fp8_metadata.prefill.chunks):
@@ -1395,15 +1437,23 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                     assert topk_length is not None
                     chunk_topk_length = topk_length[chunk.tokens_slice]
 
+                # Without head padding the kernel writes the output in place.
+                direct = chunk_q.shape[1] % self.prefill_padding == 0
                 chunk_out, chunk_lse = self._bf16_flash_mla_kernel(
                     chunk_q,
                     chunk_workspace,
                     chunk_topk_indices_workspace,
                     chunk_topk_length,
-                    out=padded_out[chunk.tokens_slice],
+                    out=(attn_out if direct else padded_out)[chunk.tokens_slice],
                 )
-                attn_out[chunk.tokens_slice].copy_(chunk_out)
+                if not direct:
+                    attn_out[chunk.tokens_slice].copy_(chunk_out)
+                if all_lse is not None:
+                    all_lse[chunk.tokens_slice] = chunk_lse
                 del chunk_out, chunk_lse
+
+            if all_lse is not None:
+                return attn_out, all_lse
 
         if self.pcp_dcp_kv_gather and lse is None:
             # No decode rows: the DCP merge still expects an LSE, of no rows.
@@ -1579,6 +1629,8 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             indices=topk_indices,
             softmax_scale=self.softmax_scale,
             topk_length=topk_length,
+            enable_batch_invariant=envs.VLLM_BATCH_INVARIANT,
+            **({"fp32_kv_scales": True} if self.fp32_kv_scales else {}),
         )
 
         # Slice output and lse back to actual head count if we padded
@@ -1684,6 +1736,121 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         output = output[:, :actual_num_heads, :]
         lse = lse[:, :actual_num_heads]
         return output, lse
+
+    def prepare_sparse_bank(self, topk_width: int) -> SparseMLABank:
+        """Allocate the kernel state for one explicit sparse bank.
+
+        See `SparseMLABank`. Safe to call only outside cudagraph
+        capture; the returned handle is reusable for every later forward.
+        """
+        if self.kv_cache_dtype not in QUANTIZED_DS_MLA_CACHE_FORMATS:
+            return SparseMLABank(topk_width=topk_width)
+        vllm_config = get_current_vllm_config()
+        assert self.topk_indices_buffer is not None
+        device = self.topk_indices_buffer.device
+        # Batch of 1: a bank call packs every token into one row group, like
+        # the mixed-batch path.
+        return SparseMLABank(
+            topk_width=topk_width,
+            cache_lens=torch.full(
+                (1,),
+                vllm_config.model_config.max_model_len,
+                dtype=torch.int32,
+                device=device,
+            ),
+            dummy_block_table=torch.zeros((1, 1), dtype=torch.int32, device=device),
+        )
+
+    def forward_sparse_bank(
+        self,
+        bank: SparseMLABank,
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        logical_topk: torch.Tensor,
+        attn_metadata: FlashMLASparseMetadata,
+        *,
+        via_index_group: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Attend one explicit `(kv_cache, logical_topk)` bank, with its LSE.
+
+        Unlike `forward_mqa` the caller picks both the cache and the
+        indices, so several banks over different caches can be merged into one
+        softmax with `merge_attn_states` (the LSE is natural-log for both the
+        bf16 and the fp8 kernel). `q` is the packed MQA query
+        `[tokens, heads, head_size]` and the result is
+        `([tokens, heads, kv_lora_rank], [tokens, heads])`.
+
+        `via_index_group` reuses the index group's shared conversion in
+        decode-only batches; prefill rows are converted independently. Pass
+        `False` for indices the caller derived itself.
+
+        Rows whose indices are all `-1` come back with a zero output and an
+        infinite LSE: `+inf` from the fp8 kernel, `-inf` otherwise.
+        `merge_attn_states` treats either as an empty side.
+        """
+        assert logical_topk.shape[-1] == bank.topk_width, (
+            f"bank built for top-k width {bank.topk_width}, got "
+            f"{logical_topk.shape[-1]}"
+        )
+
+        def convert(block_stride_rows, *, counts):
+            decode_only = (
+                attn_metadata.num_decode_tokens
+                == attn_metadata.num_actual_tokens
+                == logical_topk.shape[0]
+            )
+            if via_index_group and decode_only:
+                return self._convert_logical_to_physical_topk(
+                    logical_topk,
+                    attn_metadata,
+                    block_stride_rows=block_stride_rows,
+                    return_valid_counts=counts,
+                )
+            return triton_convert_req_index_to_global_index(
+                attn_metadata.req_id_per_token[: logical_topk.shape[0]],
+                attn_metadata.block_table,
+                logical_topk,
+                BLOCK_SIZE=attn_metadata.block_size,
+                BLOCK_STRIDE_ROWS=block_stride_rows,
+                NUM_TOPK_TOKENS=bank.topk_width,
+                return_valid_counts=counts,
+            )
+
+        if bank.cache_lens is not None:
+            pages, block_stride_rows = _fp8_kv_pages(kv_cache, attn_metadata.block_size)
+            # The fp8 kernel masks -1 lanes natively, so it needs no lengths.
+            physical = cast(torch.Tensor, convert(block_stride_rows, counts=False))
+            assert bank.dummy_block_table is not None
+            key = (bank.topk_width, q.shape[0])
+            sched_meta = attn_metadata.bank_scheduler_metadata.get(key)
+            if sched_meta is None:
+                sched_meta = get_mla_metadata()[0]
+                attn_metadata.bank_scheduler_metadata[key] = sched_meta
+            out, lse = self._fp8_flash_mla_kernel(
+                q.unsqueeze(0),
+                pages,
+                physical.unsqueeze(0),
+                FlashMLASparseMetadata.FP8KernelMetadata(
+                    scheduler_metadata=sched_meta,
+                    dummy_block_table=bank.dummy_block_table,
+                    cache_lens=bank.cache_lens,
+                ),
+            )
+            return out.squeeze(0), lse.squeeze(0).transpose(0, 1)
+
+        rows, block_stride_rows = flat_kv_row_view(kv_cache, attn_metadata.block_size)
+        physical, lengths = cast(
+            "tuple[torch.Tensor, torch.Tensor]",
+            convert(block_stride_rows, counts=True),
+        )
+        actual_num_heads = q.shape[1] if self.dcp_world_size > 1 else self.num_heads
+        out, lse = self._bf16_flash_mla_kernel(
+            q, rows, physical, lengths, actual_num_heads
+        )
+        empty_rows = lengths == 0
+        out = out.masked_fill(empty_rows.view(-1, 1, 1), 0.0)
+        lse = lse.masked_fill(empty_rows.view(-1, 1), float("-inf"))
+        return out, lse
 
     def forward_mqa(
         self,

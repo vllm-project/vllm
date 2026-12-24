@@ -1142,6 +1142,8 @@ def requant_weight_ue8m0_inplace(
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
     block_size: Sequence[int] = (128, 128),
+    *,
+    requant_input_dtype: torch.dtype = torch.float32,
 ) -> None:
     """Re-quantise *weight* so that its per-block scaling factors are in the
     UE8M0 (power-of-two) format expected by the new DeepGEMM kernels inplace.
@@ -1153,6 +1155,8 @@ def requant_weight_ue8m0_inplace(
             with shape `(..., M // block_size[0], K // block_size[1])`.
         block_size: 2-element iterable `[block_m, block_k]` describing the
             block quantisation granularity.
+        requant_input_dtype: Dtype of the dequantized weights before UE8M0
+            scales and E4M3 codes are computed.
 
     """
     if weight.numel() == 0:
@@ -1181,8 +1185,7 @@ def requant_weight_ue8m0_inplace(
         w_q = w_view[idx]
         s_old = s_view[idx]
 
-        # De-quantise with the *old* scaling factors (float32).
-        w_dq = dequant_block_fp8(w_q, s_old, [block_m, block_k], torch.float32)
+        w_dq = dequant_block_fp8(w_q, s_old, [block_m, block_k], requant_input_dtype)
         # Re-quantise using power-of-two scaling (UE8M0).
         w_requant, s_requant = per_block_cast_to_fp8(
             w_dq, [block_m, block_k], use_ue8m0=True
@@ -1238,6 +1241,8 @@ def deepgemm_post_process_fp8_weight_block(
     use_e8m0: bool,
     is_bmm: bool = False,
     bmm_batch_size: int = 0,
+    *,
+    requant_input_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert wq.dtype == torch.float8_e4m3fn, (
         "Expected quantized tensor dtype "
@@ -1250,7 +1255,9 @@ def deepgemm_post_process_fp8_weight_block(
             f"torch.float8_e8m0fnu or torch.uint8, got {ws.dtype} instead"
         )
         if use_e8m0:
-            requant_weight_ue8m0_inplace(wq, ws, block_size=quant_block_shape)
+            requant_weight_ue8m0_inplace(
+                wq, ws, quant_block_shape, requant_input_dtype=requant_input_dtype
+            )
 
     if is_bmm:
         # Reshape 2D weight/scale to 3D for grouped BMM (einsum):

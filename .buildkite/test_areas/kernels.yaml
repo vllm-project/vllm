@@ -1061,6 +1061,15 @@ steps:
   - vllm/models/bailing_v3/nvidia/ops/
   - tests/kernels/test_bf16x3_router_gemm_cutedsl.py
   - tests/kernels/test_top_k_per_row.py
+  - csrc/attention/dsa/topk/
+  - vllm/model_executor/layers/indexer_topk.py
+  - vllm/models/glm_loop/nvidia/attention.py
+  - vllm/models/glm_loop/nvidia/ep_mega_moe.py
+  - vllm/models/glm_loop/nvidia/ops/indexer_topk.py
+  - vllm/models/glm_loop/nvidia/ops/sparse_decode.py
+  - vllm/models/glm_loop/common/ops/kernels.py
+  - tests/models/glm_loop/test_loop.py
+  - tests/models/glm_loop/test_ep_mega_moe.py
   - csrc/attention/dsa/fused_mqa_topk/
   - tests/kernels/attention/test_fused_mqa_topk.py
   - tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
@@ -1084,6 +1093,15 @@ steps:
     - pytest -v -s tests/kernels/attention/test_flashinfer_trtllm_attention.py
     - pytest -v -s tests/kernels/attention/test_flashinfer_mla_decode.py
     - pytest -v -s tests/kernels/test_top_k_per_row.py
+    - >-
+      pytest -v -s
+      tests/models/glm_loop/test_ep_mega_moe.py::test_ep_mega_moe_selection
+      tests/models/glm_loop/test_loop.py::test_loop_indexer_topk_auto_with_long_padded_logits
+      tests/models/glm_loop/test_loop.py::test_loop_indexer_projection_selection
+      tests/models/glm_loop/test_loop.py::test_loop_continuous_fp8_kv_cache
+      tests/models/glm_loop/test_loop.py::test_loop_prologue_emits_q_b_proj_input
+      'tests/models/glm_loop/test_loop.py::test_loop_mtp_loads_weights_and_preserves_target_predictions[mxfp8]'
+      tests/models/glm_loop/test_loop.py::test_loop_two_bank_decode_kernel_choice
     - pytest -v -s tests/kernels/attention/test_fused_mqa_topk.py
     - pytest -v -s tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
     - pytest -v -s tests/kernels/quantization/test_flashinfer_scaled_mm.py

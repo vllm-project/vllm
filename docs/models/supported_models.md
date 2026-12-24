@@ -544,6 +544,9 @@ Some models are supported only via the [Transformers modeling backend](#transfor
 
 ## List of Multimodal Language Models
 
+For GLM-5.4 checkpoints, see [GLM-5.4](glm_loop.md) for the model metadata,
+supported execution settings, and migration from legacy GLM5Next metadata.
+
 The following modalities are supported depending on the model:
 
 - **T**ext

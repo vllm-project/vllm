@@ -210,11 +210,11 @@ class ModelConfig:
       It rejects the generic Hugging Face Jinja fallback.
     - "qwen4" uses the checkpoint's native Qwen4 segment-based chat encoder.
     - "glm5_next" uses the "hf" tokenizer and renderer on the Python frontend;
-      the Rust frontend renders GLM-5.3 and GLM-5.3-Flash prompts natively,
-      and selects this under "auto" for the `glm5_next` model type
-      (GLM-5.3-Flash). GLM-5.3-Flash multimodal inputs require the Rust
-      frontend; Python supports text-only inference with image and video
-      limits set to zero.
+      the Rust frontend renders GLM-5.3, GLM-5.3-Flash and GLM-5.4 prompts
+      natively, and selects this under "auto" for the `glm5_next`
+      (GLM-5.3-Flash) and `glm_loop` (GLM-5.4) model types. Multimodal inputs
+      of these two require the Rust frontend; Python supports text-only
+      inference with image and video limits set to zero.
     - "intellect4" will always use the "hf" tokenizer but render chat
       prompts with the INTELLECT-4 encoding instead of a Jinja template.
       INTELLECT-4 checkpoints are `DeepseekV4ForCausalLM`, so "auto" does

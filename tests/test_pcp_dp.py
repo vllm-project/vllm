@@ -165,3 +165,29 @@ def test_expanded_slot_mapping_keeps_pcp_prefill_padding(monkeypatch):
     assert cache_kv.shape == (4, 2)
     assert cache_slots is not None
     assert cache_slots.tolist() == [3, 4, 8, -1]
+
+
+def test_packed_mla_latent_gathers_in_single_collective(monkeypatch):
+    calls = []
+
+    def all_gather(tensor, dim):
+        calls.append(tuple(tensor.shape))
+        return torch.cat((tensor, tensor + 100), dim=dim)
+
+    monkeypatch.setattr(
+        "vllm.v1.attention.ops.pcp.get_pcp_group",
+        lambda: SimpleNamespace(world_size=2, all_gather=all_gather),
+    )
+    packed = torch.arange(15, dtype=torch.float32).reshape(3, 5)
+    kv = packed[:, :3]
+    pe = packed[:, 3:].unsqueeze(1)
+    slots = torch.tensor([1, 2, 3, 1, 5, 6])
+    cache_kv, cache_pe, cache_slots = maybe_gather_mla_latent_cache_inputs(
+        kv, pe, slots, num_decode_tokens=1, use_pcp=True
+    )
+    assert calls == [(2, 5)]
+    assert cache_slots.tolist() == [1, 2, 3, 5, 6]
+    expected_kv = torch.cat((kv[:1], kv[1:], kv[1:] + 100), dim=0)
+    expected_pe = torch.cat((pe[:1], pe[1:], pe[1:] + 100), dim=0)
+    torch.testing.assert_close(cache_kv, expected_kv)
+    torch.testing.assert_close(cache_pe, expected_pe)

@@ -135,6 +135,9 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "Glm5NextForCausalLM",
         "Glm5NextForConditionalGeneration",
         "Glm5NextMTPModel",
+        "GlmLoopForCausalLM",
+        "GlmLoopForConditionalGeneration",
+        "GlmLoopMTPModel",
         "GlmMoeDsaForCausalLM",
         "HYV4ForCausalLM",
         "HYV4FlashForCausalLM",
@@ -3678,6 +3681,9 @@ class VllmConfig:
         if cache_config._extensible_kv_cache_resolved:
             return
         cache_config._extensible_kv_cache_resolved = True
+        if self.parallel_config.dcp_gather:
+            cache_config.enable_extensible_kv_cache = False
+            return
         requested = cache_config.enable_extensible_kv_cache
         kv_cache_access = (
             KVCacheAccess.IN_PROCESS

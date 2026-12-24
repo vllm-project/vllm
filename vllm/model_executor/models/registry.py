@@ -121,6 +121,7 @@ _TEXT_GENERATION_MODELS = {
     "Glm4MoeForCausalLM": ("glm4_moe", "Glm4MoeForCausalLM"),
     "Glm4MoeLiteForCausalLM": ("glm4_moe_lite", "Glm4MoeLiteForCausalLM"),
     "GlmMoeDsaForCausalLM": ("vllm.models.deepseek_v32", "GlmMoeDsaForCausalLM"),
+    "GlmLoopForCausalLM": ("vllm.models.glm_loop.nvidia.model", "GlmLoopForCausalLM"),
     "Glm5NextForCausalLM": ("vllm.models.glm5next", "Glm5NextForCausalLM"),
     "GptOssForCausalLM": ("gpt_oss", "GptOssForCausalLM"),
     "GPT2LMHeadModel": ("gpt2", "GPT2LMHeadModel"),
@@ -448,6 +449,10 @@ _MULTIMODAL_MODELS = {
     "Glm5NextForConditionalGeneration": (
         "vllm.models.glm5next",
         "Glm5NextForConditionalGeneration",
+    ),
+    "GlmLoopForConditionalGeneration": (
+        "vllm.models.glm_loop.common.multimodal",
+        "GlmLoopForConditionalGeneration",
     ),
     "GraniteSpeechForConditionalGeneration": (
         "granite_speech",
@@ -814,6 +819,7 @@ _SPECULATIVE_DECODING_MODELS = {
     "Glm4MoeLiteMTPModel": ("glm4_moe_lite_mtp", "Glm4MoeLiteMTP"),
     "GlmOcrMTPModel": ("glm_ocr_mtp", "GlmOcrMTP"),
     "Glm5NextMTPModel": ("vllm.models.glm5next", "Glm5NextMTP"),
+    "GlmLoopMTPModel": ("vllm.models.glm_loop.nvidia.mtp", "GlmLoopMTP"),
     "OpenPanguMTPModel": ("openpangu_mtp", "OpenPanguMTP"),
     "ParseAuxMTPModel": ("nemotron_parse3_5_mtp", "ParseAuxMTPModel"),
     "Qwen3NextMTP": ("qwen3_next_mtp", "Qwen3NextMTP"),

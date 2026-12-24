@@ -108,6 +108,7 @@ MTPModelTypes = Literal[
     "inkling_mtp",
     "glm5_next_mtp",
     "mistral5_mtp",
+    "glm_loop_mtp",
 ]
 NgramGPUTypes = Literal["ngram_gpu"]
 DFlashModelTypes = Literal["dflash"]
@@ -559,7 +560,8 @@ class SpeculativeConfig:
     """Use vocab-parallel local argmax instead of all-gathering full logits
     for draft token generation. Reduces communication from O(vocab_size) to
     O(2 * tp_size) per token. Only applies to greedy draft selection in
-    non-tree speculation. Unset lets the model choose."""
+    non-tree speculation. Unset (None) leaves it to the model: off unless
+    the model's config hook turns it on."""
 
     # Ngram proposer configuration
     prompt_lookup_max: int | None = Field(default=None, ge=1)
@@ -868,6 +870,24 @@ class SpeculativeConfig:
             ):
                 hf_config.dspark_target_layer_ids = hf_config.target_layer_ids
             return hf_config
+        if hf_config.model_type in ("glm_loop", "glm_loop_text"):
+            text_config = copy.deepcopy(hf_config.get_text_config())
+            n_predict = text_config.num_nextn_predict_layers
+            if n_predict < 1:
+                raise ValueError("GLM Loop MTP requires num_nextn_predict_layers > 0")
+            text_config.num_hidden_layers = (
+                text_config.loop_prelude_layers
+                + text_config.loop_layers
+                + text_config.loop_coda_layers
+            )
+            quantization_config = getattr(hf_config, "quantization_config", None)
+            if quantization_config is not None:
+                text_config.quantization_config = copy.deepcopy(quantization_config)
+            text_config.model_type = "glm_loop_mtp"
+            text_config.update(
+                {"n_predict": n_predict, "architectures": ["GlmLoopMTPModel"]}
+            )
+            return text_config
         if initial_architecture == "RadioMBartPrefixForCausalLM" and getattr(
             getattr(hf_config, "decoder", None), "causal_vision_prefix", False
         ):

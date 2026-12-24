@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import typing
 from collections.abc import Callable, Iterable
+from typing import ClassVar
 
 import torch
 import torch.nn as nn
@@ -163,6 +164,10 @@ class DeepseekV32MultiTokenPredictorLayer(nn.Module):
 
 
 class DeepseekV32MultiTokenPredictor(nn.Module):
+    layer_cls: ClassVar[type[DeepseekV32MultiTokenPredictorLayer]] = (
+        DeepseekV32MultiTokenPredictorLayer
+    )
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -170,9 +175,7 @@ class DeepseekV32MultiTokenPredictor(nn.Module):
         self.num_mtp_layers = config.num_nextn_predict_layers
         self.layers = torch.nn.ModuleDict(
             {
-                str(idx): DeepseekV32MultiTokenPredictorLayer(
-                    vllm_config, f"{prefix}.layers.{idx}"
-                )
+                str(idx): self.layer_cls(vllm_config, f"{prefix}.layers.{idx}")
                 for idx in range(
                     self.mtp_start_layer_idx,
                     self.mtp_start_layer_idx + self.num_mtp_layers,
@@ -265,11 +268,15 @@ class DeepseekV32MultiTokenPredictor(nn.Module):
 
 
 class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
+    model_cls: ClassVar[type[DeepseekV32MultiTokenPredictor]] = (
+        DeepseekV32MultiTokenPredictor
+    )
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.config = vllm_config.model_config.hf_config
         self.quant_config = vllm_config.quant_config
-        self.model = DeepseekV32MultiTokenPredictor(
+        self.model = self.model_cls(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
         if self.config.model_type == "glm_moe_dsa":

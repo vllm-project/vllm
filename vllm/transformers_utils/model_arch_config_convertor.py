@@ -331,6 +331,8 @@ class ModelArchConfigConvertorBase:
             "k3_dspark",
             "glm5_next",
             "glm5_next_text",
+            "glm_loop_text",
+            "glm_loop_mtp",
             "glm_moe_dsa",
             "glm4_moe_lite",
             "glm4_moe_lite_mtp",
@@ -580,6 +582,26 @@ class NemotronNasModelArchConfigConvertor(ModelArchConfigConvertorBase):
 class DeepSeekMTPModelArchConfigConvertor(ModelArchConfigConvertorBase):
     def get_num_hidden_layers(self) -> int:
         return getattr(self.hf_text_config, "num_nextn_predict_layers", 0)
+
+
+class GlmLoopModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    def get_quantization_config(self):
+        quant_cfg = super().get_quantization_config()
+        if (
+            quant_cfg is not None
+            and quant_cfg.get("quant_method") == "mxfp8"
+            and quant_cfg.get("weight_block_size") is not None
+        ):
+            # The block-FP8 schema selects DeepGEMM and validates 1x32 scales.
+            # Plain MXFP8 metadata uses the native ModelOpt loader instead.
+            quant_cfg = {**quant_cfg, "quant_method": "fp8"}
+        return quant_cfg
+
+
+class GlmLoopMTPModelArchConfigConvertor(
+    GlmLoopModelArchConfigConvertor, DeepSeekMTPModelArchConfigConvertor
+):
+    pass
 
 
 class DeepseekV4ModelArchConfigConvertor(ModelArchConfigConvertorBase):
@@ -913,6 +935,8 @@ MODEL_ARCH_CONFIG_CONVERTORS = {
     "gemma4_unified_text": Gemma4ModelArchConfigConvertor,
     "glm4_moe_mtp": GLM4MoeMTPModelArchConfigConvertor,
     "glm_ocr_mtp": GLM4MoeMTPModelArchConfigConvertor,
+    "glm_loop": GlmLoopModelArchConfigConvertor,
+    "glm_loop_mtp": GlmLoopMTPModelArchConfigConvertor,
     "longcat_flash": LongCatFlashModelArchConfigConvertor,
     "longcat_flash_mtp": LongCatFlashMTPModelArchConfigConvertor,
     "mamba": MambaModelArchConfigConvertor,

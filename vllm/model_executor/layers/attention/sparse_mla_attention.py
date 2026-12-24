@@ -284,6 +284,8 @@ class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
     num_decode_tokens: int = 0
     decode_max_query_len: int = 0
     prefill_max_seq_len: int = 0
+    prefill_total_seq_len: int = 0
+    prefill_seq_lens_cpu: torch.Tensor | None = None
     prefill: SparseMLAPrefillMetadata | None = None
     cp_kv_cache_interleave_size: int = 1
     # Index of the first query token's top-k in the top-k buffer.
@@ -609,7 +611,8 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             gathered_context = self.dcp_shardq(common_attn_metadata, shardq_split)
             if gathered_context is None:
                 shardq_split = None
-        prefill_max_seq_len = 0
+        prefill_max_seq_len = prefill_total_seq_len = 0
+        prefill_seq_lens_cpu = None
         prefill: SparseMLAPrefillMetadata | None = None
         if num_prefills > 0 and (
             self._prefill_backend is not None
@@ -617,9 +620,11 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         ):
             seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             assert seq_lens_cpu is not None
-            prefill_max_seq_len = int(
-                seq_lens_cpu[num_decodes : num_decodes + num_prefills].max().item()
-            )
+            prefill_seq_lens_cpu = seq_lens_cpu[
+                num_decodes : num_decodes + num_prefills
+            ]
+            prefill_max_seq_len = int(prefill_seq_lens_cpu.max().item())
+            prefill_total_seq_len = int(prefill_seq_lens_cpu.sum().item())
             block_table = common_attn_metadata.block_table_tensor[num_decodes:, ...]
             chunked_context = self._build_chunked_context_fields(
                 common_attn_metadata,
@@ -634,7 +639,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                     common_attn_metadata.seq_lens[num_decodes:],
                     self.kv_cache_spec.block_size,
                     hisparse_staging_block_capacity(
-                        seq_lens_cpu[num_decodes : num_decodes + num_prefills],
+                        prefill_seq_lens_cpu,
                         self.kv_cache_spec.block_size,
                     ),
                     first_request=num_decodes,
@@ -682,6 +687,8 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             num_decode_tokens=num_decode_tokens,
             decode_max_query_len=decode_max_query_len,
             prefill_max_seq_len=prefill_max_seq_len,
+            prefill_total_seq_len=prefill_total_seq_len,
+            prefill_seq_lens_cpu=prefill_seq_lens_cpu,
             prefill=prefill,
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
         )

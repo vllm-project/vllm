@@ -208,6 +208,214 @@ class GlmMoeDsaForCausalLM(VerifyAndUpdateConfig):
         )
 
 
+class GlmLoopForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        from vllm.models.glm_loop.common.layout import (
+            _expand_quantization_exclusions,
+            expand_glm_loop_config,
+        )
+
+        config = model_config.hf_text_config
+        already_expanded = hasattr(config, "loop_physical_num_hidden_layers")
+        layout = expand_glm_loop_config(config)
+        if model_config.hf_config is not config and not already_expanded:
+            _expand_quantization_exclusions(model_config.hf_config, layout)
+        model_config.model_arch_config = model_config.get_model_arch_config()
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.models.glm_loop.common.layout import (
+            GLM_LOOP_WINDOW_GRANULARITY,
+        )
+        from vllm.platforms import current_platform
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        cache_config = vllm_config.cache_config
+        requested_cache_dtype = cache_config.cache_dtype
+        GlmMoeDsaForCausalLM.verify_and_update_config(vllm_config)
+
+        hf_config = vllm_config.model_config.hf_text_config
+
+        def reject(option: str, value, requirement: str):
+            raise ValueError(
+                f"GLM LoopLM does not support {option}={value!r}; {requirement}"
+            )
+
+        if not current_platform.is_cuda():
+            raise NotImplementedError("GLM LoopLM is only implemented for CUDA")
+        # The window bank is one sparse FlashMLA call of its own width; the
+        # bf16 kernel needs topk >= 128 and a multiple of 2 * B_TOPK, and
+        # the fp8 kernel accepts any width.
+        window = hf_config.loop_swa_window
+        if window % GLM_LOOP_WINDOW_GRANULARITY != 0:
+            raise ValueError(
+                f"GLM LoopLM loop_swa_window={window} must be a multiple of "
+                f"{GLM_LOOP_WINDOW_GRANULARITY} (FlashMLA sparse index width)"
+            )
+        # Explicit fp8_e4m3 KV cache runs on FLASHINFER_MLA_SPARSE (TRTLLM-Gen
+        # decode + FA4 1CTA FP8 prefill); auto / fp8_ds_mla / bfloat16 default
+        # to FLASHMLA_SPARSE; nvfp4_ds_mla works on both.
+        attention_config = vllm_config.attention_config
+        if attention_config.backend is None:
+            attention_config.backend = (
+                AttentionBackendEnum.FLASHINFER_MLA_SPARSE
+                if requested_cache_dtype in ("fp8", "fp8_e4m3")
+                else AttentionBackendEnum.FLASHMLA_SPARSE
+            )
+        elif attention_config.backend not in (
+            AttentionBackendEnum.FLASHMLA_SPARSE,
+            AttentionBackendEnum.FLASHINFER_MLA_SPARSE,
+        ):
+            reject(
+                "--attention-backend",
+                attention_config.backend.name,
+                "Loop attention requires FLASHMLA_SPARSE or FLASHINFER_MLA_SPARSE",
+            )
+        # Every token runs the sparse MQA path: the continuous FP8 KV scales
+        # (see GlmLoopAttention) are written and read only there.
+        attention_config.sparse_mla_force_mqa = True
+        # Greedy MTP drafts take the argmax on each rank's vocab shard and
+        # gather (value, index) pairs instead of the full logits.
+        spec = vllm_config.speculative_config
+        if (
+            spec is not None
+            and spec.use_local_argmax_reduction is None
+            and spec.method == "mtp"
+            and spec.draft_sample_method != "probabilistic"
+            and not spec.enable_adaptive_verification
+        ):
+            spec.use_local_argmax_reduction = True
+        # Keep auto defaulting to fp8_ds_mla on FLASHMLA_SPARSE; allow
+        # fp8_e4m3 on FLASHINFER_MLA_SPARSE.
+        is_flashinfer = (
+            attention_config.backend is AttentionBackendEnum.FLASHINFER_MLA_SPARSE
+        )
+        if cache_config.cache_dtype in ("fp8", "fp8_e4m3") and not is_flashinfer:
+            if requested_cache_dtype == "auto":
+                cache_config.cache_dtype = "fp8_ds_mla"
+            else:
+                reject(
+                    "--kv-cache-dtype",
+                    cache_config.cache_dtype,
+                    "fp8_e4m3 requires --attention-backend FLASHINFER_MLA_SPARSE "
+                    "(FLASHMLA_SPARSE reads fp8 KV as fp8_ds_mla)",
+                )
+        if is_flashinfer and cache_config.cache_dtype not in (
+            "fp8",
+            "fp8_e4m3",
+            "nvfp4_ds_mla",
+        ):
+            reject(
+                "--attention-backend",
+                attention_config.backend.name,
+                "GLM LoopLM FLASHINFER_MLA_SPARSE requires --kv-cache-dtype "
+                "fp8_e4m3 or nvfp4_ds_mla",
+            )
+
+        parallel_config = vllm_config.parallel_config
+        if (
+            parallel_config.prefill_context_parallel_size > 1
+            and parallel_config.decode_context_parallel_size > 1
+            and not (
+                isinstance(vllm_config.additional_config, dict)
+                and vllm_config.additional_config.get("loop_kv_cache_swa") is True
+            )
+        ):
+            # Prefer GenericKVP (async per-layer symmetric-memory gather) for
+            # PCP x DCP unless the caller explicitly forces SWA KV.
+            if not isinstance(vllm_config.additional_config, dict):
+                vllm_config.additional_config = {}
+            vllm_config.additional_config.setdefault("loop_kv_cache_swa", False)
+            parallel_config.dcp_gather = True
+        # Under PCP, large prefill steps (> 512 local tokens) are GPU-bound;
+        # running them eagerly unlocks fused W_UV+quant (`_fused_values`),
+        # overlapped PCP KV all-gathers, and avoids capturing large activation
+        # buffers in the PIECEWISE CUDA graph pool while keeping decode graphs.
+        compilation_config = vllm_config.compilation_config
+        if parallel_config.prefill_context_parallel_size > 1 and all(
+            getattr(compilation_config, name) is None
+            for name in (
+                "cudagraph_capture_sizes",
+                "max_cudagraph_capture_size",
+                "prefill_cudagraph_capture_token_sizes",
+                "max_prefill_cudagraph_capture_tokens",
+            )
+        ):
+            compilation_config.max_prefill_cudagraph_capture_tokens = 512
+        from vllm.models.glm_loop.common.kv_config import GlmLoopKVCacheOptions
+
+        loop_kv_options = GlmLoopKVCacheOptions.from_vllm_config(vllm_config)
+        if loop_kv_options.layer_sharding:
+            if cache_config.block_size not in (None, 64):
+                reject("loop_kv_cache_layer_sharding", True, "requires --block-size 64")
+            if parallel_config.tensor_parallel_size < 2:
+                reject("loop_kv_cache_layer_sharding", True, "requires TP >= 2")
+            if not vllm_config.model_config.enforce_eager:
+                reject("loop_kv_cache_layer_sharding", True, "requires --enforce-eager")
+            if vllm_config.kv_transfer_config is not None:
+                reject(
+                    "loop_kv_cache_layer_sharding",
+                    True,
+                    "KV transfer does not export sharded ownership yet",
+                )
+            if vllm_config.speculative_config is not None:
+                reject(
+                    "loop_kv_cache_layer_sharding",
+                    True,
+                    "MTP cache placement is not sharded yet",
+                )
+        # PP stage cuts are validated against the slot layout at model init.
+        if (
+            parallel_config.pipeline_parallel_size != 1
+            and loop_kv_options.layer_sharding
+        ):
+            reject(
+                "loop_kv_cache_layer_sharding",
+                True,
+                "pipeline parallelism replicates cycle-0 KV on a later stage",
+            )
+        if getattr(parallel_config, "use_sequence_parallel_moe", False):
+            reject(
+                "--use-sequence-parallel-moe",
+                True,
+                "region boundaries materialize the full residual stream",
+            )
+        if getattr(parallel_config, "enable_dbo", False):
+            reject(
+                "--enable-dbo",
+                True,
+                "micro-batching would split the per-slot Top-K index groups",
+            )
+        from vllm.models.glm_loop.nvidia.ep_mega_moe import ep_mega_moe_enabled
+
+        # The MegaMoE experts track the shared modules' load over all their
+        # slots, which is what one placement for every cycle balances.
+        if parallel_config.enable_eplb and not ep_mega_moe_enabled(vllm_config):
+            reject(
+                "--enable-eplb",
+                True,
+                "later cycles share the cycle-0 MoE modules and expert placement; "
+                "only the MegaMoE experts (--moe-backend deep_gemm_mega_moe, the "
+                "NVFP4 default) support it",
+            )
+        if (
+            vllm_config.speculative_config is not None
+            and vllm_config.speculative_config.method != "mtp"
+        ):
+            reject(
+                "--speculative-config",
+                vllm_config.speculative_config.method,
+                "only MTP speculative decoding is supported",
+            )
+        if vllm_config.attention_config.hisparse_config is not None:
+            reject(
+                "--attention-config.hisparse_config",
+                "set",
+                "HiSparse caches are registered per index group, not per slot",
+            )
+
+
 class Glm5NextModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -2309,6 +2517,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Glm5NextForCausalLM": Glm5NextModelConfig,
     "Glm5NextForConditionalGeneration": Glm5NextModelConfig,
     "GlmMoeDsaForCausalLM": GlmMoeDsaForCausalLM,
+    "GlmLoopForCausalLM": GlmLoopForCausalLMConfig,
+    "GlmLoopForConditionalGeneration": GlmLoopForCausalLMConfig,
     "GptOssForCausalLM": GptOssForCausalLMConfig,
     "HrmTextForCausalLM": HrmTextForCausalLMConfig,
     "Inkling2ForConditionalGeneration": Inkling2Config,

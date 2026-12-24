@@ -395,6 +395,10 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     flashinfer_sparse_mla_decode_autotune_warmup(worker)
     deepseek_v4_sparse_mla_attention_warmup(worker)
     step5_dsa_warmup(worker)
+    if current_platform.is_cuda():
+        from vllm.models.glm_loop.nvidia.warmup import glm_loop_prefill_warmup
+
+        glm_loop_prefill_warmup(worker)
 
     # Deep GEMM warmup
     do_deep_gemm_warmup = (
@@ -554,8 +558,10 @@ def _run_flashinfer_autotune_dummy_runs(
                 max_tuning_tokens, num_draft_reqs * num_query_per_req
             )
 
+        # Every DP rank's tokens are gathered into one MoE call.
+        dp_size = runner.parallel_config.data_parallel_size
         tuning_buckets = fi_utils.flashinfer_get_hybrid_num_tokens_buckets(
-            max_tuning_tokens
+            max(max_tuning_tokens, num_tokens * dp_size)
         )
         logger.info(
             "Running FlashInfer autotune with %d tokens and token buckets %s.",

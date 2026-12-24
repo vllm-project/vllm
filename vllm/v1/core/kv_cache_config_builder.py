@@ -4,7 +4,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
@@ -35,6 +35,9 @@ class KVCacheConfigBuilder(ABC):
     `SupportsKVCacheGrouping` owns its grouping there); a platform that
     replaces the builder fully owns its own grouping.
     """
+
+    supports_extensible_kv_cache: ClassVar[bool] = True
+    """Whether backing regions can grow by committing block prefixes."""
 
     @abstractmethod
     def get_kv_cache_groups(
@@ -113,6 +116,19 @@ def get_kv_cache_config_builder(
     same process always get the correct builder.
     """
     from vllm.platforms import current_platform
+
+    if (
+        vllm_config.model_config is not None
+        and vllm_config.model_config.hf_text_config.model_type == "glm_loop_text"
+    ):
+        from vllm.models.glm_loop.common.kv_config import GlmLoopKVCacheOptions
+
+        if GlmLoopKVCacheOptions.from_vllm_config(vllm_config).layer_sharding:
+            from vllm.models.glm_loop.common.kv_sharding import (
+                GlmLoopKVCacheConfigBuilder,
+            )
+
+            return GlmLoopKVCacheConfigBuilder()
 
     builder_cls = resolve_obj_by_qualname(
         current_platform.get_kv_cache_config_builder_cls(vllm_config)

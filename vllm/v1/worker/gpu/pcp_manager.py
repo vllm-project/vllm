@@ -857,6 +857,12 @@ class PCPManager:
             return batch, batch.is_padding
         return input_buffers, self.moe_is_padding(input_buffers.is_padding[:num_tokens])
 
+    def select_local_rows(self, x: torch.Tensor) -> torch.Tensor:
+        """This rank's rows of `x` (one row per token of the global batch), in
+        the order of the partitioned batch."""
+        assert self._local_gather_idx is not None
+        return x.index_select(0, self._local_gather_idx)
+
     def prepare_draft_prefill(
         self, input_batch: InputBatch, input_ids: torch.Tensor
     ) -> None:

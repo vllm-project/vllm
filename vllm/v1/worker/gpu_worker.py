@@ -136,6 +136,12 @@ from vllm.v1.worker.extensible_kv_cache import (
     pad_kv_cache_segments,
     registers_kv_cache_memory,
 )
+from vllm.v1.worker.gpu.generic_kvp import (
+    generic_kvp_kv_cache_fraction,
+    get_generic_kvp_size,
+    get_kv_cache_dcp_size,
+    maybe_enter_generic_kvp_mode,
+)
 from vllm.v1.worker.iteration_timing import (
     finish_iteration_timing,
     make_iteration_timer,
@@ -599,6 +605,8 @@ class Worker(WorkerBase):
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
+            maybe_enter_generic_kvp_mode(self.vllm_config)
+
             # Initialize the distributed environment BEFORE taking
             # memory snapshot
             # This ensures NCCL buffers are allocated before we measure
@@ -829,6 +837,22 @@ class Worker(WorkerBase):
 
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
+        available_memory = self._determine_available_memory()
+        if get_generic_kvp_size() > 1:
+            # Generic KVP's scratch caches come out of the KV cache budget.
+            available_memory = int(
+                available_memory
+                * generic_kvp_kv_cache_fraction(
+                    {
+                        k: cfg.spec
+                        for k, cfg in self.get_kv_cache_layer_configs().items()
+                    },
+                    self.vllm_config.compilation_config.static_forward_context,
+                )
+            )
+        return available_memory
+
+    def _determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much
         memory can be used for KV cache without OOMs.
 
@@ -1037,7 +1061,7 @@ class Worker(WorkerBase):
         parallel_config = self.vllm_config.parallel_config
         if parallel_config.prefill_context_parallel_size > 1:
             pcp_rank = get_pcp_group().rank_in_group
-            if parallel_config.decode_context_parallel_size > 1:
+            if get_kv_cache_dcp_size(parallel_config) > 1:
                 tp_rank += pcp_rank * parallel_config.tensor_parallel_size
             elif pcp_rank > 0:
                 return None
@@ -1099,6 +1123,11 @@ class Worker(WorkerBase):
             if has_kv_transfer_group():
                 mem_pool_context = get_kv_transfer_group().get_mem_pool_context()
                 if mem_pool_context is not None:
+                    if get_generic_kvp_size() > 1:
+                        raise NotImplementedError(
+                            "DCP gather allocates the KV cache from symmetric "
+                            "memory and cannot use a KV connector's memory pool."
+                        )
                     allocation_context = mem_pool_context
 
         # Offload KV-init state, except on XPU, whose outermost pool would win.

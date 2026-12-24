@@ -1171,3 +1171,59 @@ def test_dspark_speculator_preserves_physical_pcp_topology(tmp_path, monkeypatch
     assert draft_parallel.prefill_context_parallel_size == 4
     assert draft_parallel.decode_context_parallel_size == 4
     assert draft_parallel == parallel
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU kernels")
+def test_local_embeds_follow_partitioned_prefill_tokens():
+    """Media embeddings are merged over the global batch: each PCP rank must
+    take exactly the embedding rows of its own (zig-zag) prefill tokens."""
+    device = torch.device("cuda:0")
+    num_tokens, hidden = 8, 4
+    seen = []
+    for rank in range(2):
+        manager = PCPManager(
+            pcp_world_size=2,
+            pcp_rank=rank,
+            device=device,
+            shard_decode_requests=False,
+            max_num_reqs=4,
+            max_num_tokens=num_tokens,
+        )
+        buffers = InputBuffers(4, num_tokens, device)
+        base = _make_global_decode_batch([0], buffers, device)
+        buffers.input_ids[:num_tokens] = torch.arange(100, 100 + num_tokens)
+        buffers.positions[:num_tokens] = torch.arange(num_tokens)
+        buffers.seq_lens[:1] = num_tokens
+        query_start_loc_np = np.array([0, num_tokens], dtype=np.int32)
+        buffers.query_start_loc[:2] = torch.from_numpy(query_start_loc_np)
+        global_batch = replace(
+            base,
+            num_scheduled_tokens=np.array([num_tokens], dtype=np.int32),
+            num_tokens=num_tokens,
+            num_tokens_after_padding=num_tokens,
+            query_start_loc=buffers.query_start_loc[:2],
+            query_start_loc_np=query_start_loc_np,
+            seq_lens=buffers.seq_lens[:1],
+            seq_lens_cpu_upper_bound=torch.tensor([num_tokens], dtype=torch.int32),
+            num_computed_tokens_np=np.zeros(1, dtype=np.int32),
+            prefill_len_np=np.array([num_tokens], dtype=np.int32),
+            is_prefilling_np=np.ones(1, dtype=np.bool_),
+            input_ids=buffers.input_ids[:num_tokens],
+            positions=buffers.positions[:num_tokens],
+            is_padding=buffers.is_padding[:num_tokens],
+        )
+        local_batch = manager.partition_batch(
+            global_batch,
+            BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE, num_tokens=num_tokens, num_reqs=None
+            ),
+        )
+        # Each global token's embedding row holds its own input id.
+        global_embeds = global_batch.input_ids.float()[:, None].expand(-1, hidden)
+        local_embeds = manager.select_local_rows(global_embeds.contiguous())
+
+        local_ids = local_batch.input_ids[: local_batch.num_tokens]
+        assert local_embeds.shape[0] == local_batch.num_tokens_after_padding
+        assert torch.equal(local_embeds[: local_batch.num_tokens, 0].long(), local_ids)
+        seen += local_ids.tolist()
+    assert sorted(seen) == list(range(100, 100 + num_tokens))

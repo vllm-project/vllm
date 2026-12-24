@@ -36,7 +36,11 @@ class DeepGemmFp8BlockLinearKernel(Fp8BlockLinearKernel):
     def __init__(self, config: Fp8LinearLayerConfig):
         super().__init__(config)
         self.use_deep_gemm_e8m0 = is_deep_gemm_e8m0_used()
+        self.requant_input_dtype = torch.float32
         act_scale_descriptor = config.activation_quant_key.scale
+        weight_group = config.weight_quant_key.scale.group_shape
+        # MXFP8 weights: UE8M0 scales per 1x32, per-128 activation groups.
+        self.mxfp8_weight = (weight_group.row, weight_group.col) == (1, 32)
         self.is_deep_gemm_supported = is_deep_gemm_supported()
         self.quant_fp8 = QuantFP8(
             static=False,
@@ -104,6 +108,7 @@ class DeepGemmFp8BlockLinearKernel(Fp8BlockLinearKernel):
                 use_e8m0=self.use_deep_gemm_e8m0,
                 is_bmm=is_bmm,
                 bmm_batch_size=getattr(layer, "bmm_batch_size", 0),
+                requant_input_dtype=self.requant_input_dtype,
             )
             replace_parameter(layer, params.WEIGHT, dg_weight)
             replace_parameter(layer, params.block_scale_attr, dg_weight_scale)
@@ -130,7 +135,9 @@ class DeepGemmFp8BlockLinearKernel(Fp8BlockLinearKernel):
             dtype=out_dtype,
             device=A.device,
         )
-        torch.ops.vllm.fp8_gemm_nt_op(A, As, B, Bs, output, self.use_deep_gemm_e8m0)
+        torch.ops.vllm.fp8_gemm_nt_op(
+            A, As, B, Bs, output, self.use_deep_gemm_e8m0, self.mxfp8_weight
+        )
         return output
 
 
@@ -141,12 +148,14 @@ def _fp8_gemm_nt_op(
     weight_scale: torch.Tensor,
     output: torch.Tensor,
     use_deep_gemm_e8m0: bool,
+    mxfp8_weight: bool = False,
 ) -> None:
     fp8_gemm_nt(
         (q_input, input_scale),
         (weight, weight_scale),
         output,
         is_deep_gemm_e8m0_used=use_deep_gemm_e8m0,
+        **({"recipe_a": (1, 128), "recipe_b": (1, 32)} if mxfp8_weight else {}),
     )
 
 

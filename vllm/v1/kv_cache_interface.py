@@ -773,6 +773,15 @@ class KVCacheTensor:
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
 
+    tp_owner_rank: int | None = None
+    """TP rank holding this layer's persistent MLA KV."""
+    tp_remote_offset: int | None = None
+    """Byte offset of the remote current-bank prefetch buffer."""
+    tp_prefix_offsets: tuple[int, int] | None = None
+    """Byte offsets of the two remote prefix-bank prefetch buffers."""
+    tp_transfer_offset: int | None = None
+    """Byte offset of the dense, shared transport staging area."""
+
 
 class KVCacheGroupRole(StrEnum):
     DEFAULT = "default"

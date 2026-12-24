@@ -49,6 +49,7 @@ from vllm.v1.attention.ops.pcp import (
 )
 from vllm.v1.attention.ops.shardq import shard_q, unshard_out
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.worker.gpu.generic_kvp import get_generic_kvp
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
@@ -59,6 +60,7 @@ if TYPE_CHECKING:
 
 class DeepseekV32Indexer(nn.Module):
     indexer_cache_cls = DeepseekV32IndexerCache
+    defer_k_projections: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -86,8 +88,8 @@ class DeepseekV32Indexer(nn.Module):
             prefix=f"{prefix}.wq_b",
         )
 
-        # wk + weights_proj run as one BF16 GEMM (wk_weights_proj)
-        init_indexer_wk_weights_proj(self, hidden_size, quant_config, prefix)
+        if not self.defer_k_projections:
+            init_indexer_wk_weights_proj(self, hidden_size, quant_config, prefix)
         self.k_norm = LayerNorm(self.head_dim, eps=1e-6, dtype=torch.float32)
         self.softmax_scale = self.head_dim**-0.5
 
@@ -130,6 +132,7 @@ class DeepseekV32Attention(MLAAttention):
     indexer_cls: "type[DeepseekV32Indexer]" = DeepseekV32Indexer
     supports_pcp_dcp: ClassVar[bool] = True
     supports_sparse_pcp_cudagraph: bool = True
+    supports_shardq: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -218,7 +221,8 @@ class DeepseekV32Attention(MLAAttention):
             # MTP draft steps reuse each token slot's top-k, which ShardQ's
             # compact per-rank layout would break. Under DCP only indexer layers
             # gather their MLA context, so shared-top-k models keep the DCP path.
-            shardq_eligible=not is_mtp_layer
+            shardq_eligible=self.supports_shardq
+            and not is_mtp_layer
             and (
                 vllm_config.parallel_config.decode_context_parallel_size == 1
                 or not skip_topk_layers
@@ -344,10 +348,16 @@ class DeepseekV32Attention(MLAAttention):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         sequence_parallel = self.uses_fused_sp_shardq()
-        full_num_tokens = positions.shape[0]
-        cache_positions = positions
+        # GLM-5.4 MRoPE positions are [3, T]; _get_rope_inputs returns one row
+        # index per token plus the matching cos/sin caches.
+        cache_positions, rope_cache, indexer_rope_cache = self._get_rope_inputs(
+            positions
+        )
+        full_num_tokens = cache_positions.shape[0]
+        rope_positions = cache_positions
         if sequence_parallel:
             positions = sp_shard(positions)
+            rope_positions = sp_shard(cache_positions)
         # Captured: A-projections (+ indexer A-GEMM on indexer layers).
         qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
         if self.indexer is not None and not self.skip_topk:
@@ -420,7 +430,7 @@ class DeepseekV32Attention(MLAAttention):
             indexer_k_norm_w = self.indexer.k_norm.weight
             indexer_k_norm_bias = self.indexer.k_norm.bias
             indexer_k_norm_eps = self.indexer.k_norm.eps
-            indexer_k_rope_cos_sin_cache = self.indexer_rope_emb.cos_sin_cache
+            indexer_k_rope_cos_sin_cache = indexer_rope_cache
             indexer_cache_shuffled = self.indexer.k_cache.uses_shuffled_layout
             indexer_k_cache = None if self.use_pcp else self.indexer.k_cache.kv_cache
             index_k_out = torch.empty_like(index_k) if self.use_pcp else None
@@ -459,7 +469,7 @@ class DeepseekV32Attention(MLAAttention):
             self.kv_a_layernorm.weight,
             self.kv_a_layernorm.variance_epsilon,
             k_pe,
-            self.rotary_emb.cos_sin_cache,
+            rope_cache,
             index_k,
             indexer_k_norm_w,
             indexer_k_norm_bias,
@@ -510,11 +520,11 @@ class DeepseekV32Attention(MLAAttention):
             index_q = None
 
         index_q_fp8, index_weights_out, mqa_q = fused_q(
-            positions,
+            rope_positions,
             q_pe,
-            self.rotary_emb.cos_sin_cache,
+            rope_cache,
             index_q,
-            self.indexer_rope_emb.cos_sin_cache if has_indexer else None,
+            indexer_rope_cache if has_indexer else None,
             ql_nope,
             self._q_scale,
             index_weights,
@@ -541,6 +551,15 @@ class DeepseekV32Attention(MLAAttention):
             self.layer_name,
         )
         return self.o_proj(output)[0]
+
+    def _get_rope_inputs(
+        self, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            positions,
+            self.rotary_emb.cos_sin_cache,
+            self.indexer_rope_emb.cos_sin_cache,
+        )
 
     @eager_break_during_capture
     @maybe_transfer_kv_layer
@@ -606,6 +625,8 @@ class DeepseekV32Attention(MLAAttention):
             )
         self.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
 
+        if (generic_kvp := get_generic_kvp()) is not None:
+            generic_kvp.acquire(self.layer_name)
         attn_metadata, _, kv_cache, layer_slot_mapping = get_attention_context(
             layer_name
         )
@@ -641,6 +662,8 @@ class DeepseekV32Attention(MLAAttention):
 
         num_actual = attn_metadata.num_actual_tokens  # type: ignore[attr-defined]
         if num_actual == 0:
+            if generic_kvp is not None:
+                generic_kvp.release(self.layer_name)
             output.zero_()
             return
 
@@ -660,6 +683,8 @@ class DeepseekV32Attention(MLAAttention):
                 attn_metadata,
                 output,
             )
+            if generic_kvp is not None:
+                generic_kvp.release(self.layer_name)
             return
 
         if self._fp8_kv_needs_view:
@@ -708,6 +733,8 @@ class DeepseekV32Attention(MLAAttention):
         torch.bmm(x, self.W_UV, out=out)
         if self.use_pcp and num_actual < output.shape[0]:
             output[num_actual:].zero_()
+        if generic_kvp is not None:
+            generic_kvp.release(self.layer_name)
 
     def _forward_sparse_mqa(
         self,

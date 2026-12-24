@@ -1384,12 +1384,16 @@ class ModelOptMxFp8Config(ModelOptQuantConfigBase):
                     f"moe_quant_format={config.get('moe_quant_format')!r}, "
                     f"group_size={config.get('group_size')!r}."
                 )
+            excluded = config.get("ignored_layers") or []
+            if not excluded and config.get("modules_to_not_convert"):
+                # FP8-style MXFP8 checkpoints also keep the output heads in BF16.
+                excluded = [*config["modules_to_not_convert"], "lm_head", "*.head"]
             config = {
                 "quant_method": "modelopt",
                 "quantization": {
                     "quant_algo": "MXFP8",
                     "kv_cache_quant_algo": config.get("kv_cache_quant_algo"),
-                    "exclude_modules": config.get("ignored_layers", []) or [],
+                    "exclude_modules": excluded,
                     "moe_quant_algo": moe_quant_algo,
                 },
             }

@@ -636,6 +636,8 @@ def allocate_kv_cache(
         buf = _allocate_kv_cache_buffer(raw_size, device)
 
     kv_caches: dict[str, torch.Tensor] = {}
+    shard_views: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    transfer_views: dict[str, torch.Tensor] = {}
     for tensor in kv_cache_config.kv_cache_tensors:
         first_layer = tensor.layers[0]
         group_id = kv_cache_config.group_id_by_layer[first_layer]
@@ -644,15 +646,61 @@ def allocate_kv_cache(
             kv_caches.update((name, buf) for name in tensor.layers)
             continue
 
+        layer_name = tensor.layers[0]
+        num_blocks = kv_cache_config.num_blocks_of(tensor)
+        kernel_block_size = group_kernel_block_sizes[group_id]
+        if tensor.tp_owner_rank is not None:
+            from vllm.distributed import get_tp_group
+
+            assert len(tensor.layers) == 1 and tensor.tp_remote_offset is not None
+            if get_tp_group().rank_in_group != tensor.tp_owner_rank:
+                tensor = replace(tensor, offset=tensor.tp_remote_offset)
+            if tensor.tp_prefix_offsets is not None:
+                shard_views[layer_name] = tuple(
+                    create_kv_cache_views(
+                        buf,
+                        spec,
+                        num_blocks,
+                        layout,
+                        replace(tensor, offset=offset),
+                        kernel_block_size=kernel_block_size,
+                    )[0]
+                    for offset in tensor.tp_prefix_offsets
+                )
+            assert tensor.tp_transfer_offset is not None
+            transfer_views[layer_name] = create_kv_cache_views(
+                buf,
+                spec,
+                num_blocks,
+                layout,
+                replace(
+                    tensor,
+                    offset=tensor.tp_transfer_offset,
+                    layer_stride=tensor.layer_stride * num_blocks,
+                    block_stride=tensor.layer_stride,
+                ),
+                kernel_block_size=kernel_block_size,
+            )[0]
         views = create_kv_cache_views(
             buf,
             spec,
-            kv_cache_config.num_blocks_of(tensor),
+            num_blocks,
             layout,
             tensor,
-            kernel_block_size=group_kernel_block_sizes[group_id],
+            kernel_block_size=kernel_block_size,
         )
         kv_caches.update(zip(tensor.layers, views))
+    if any(t.tp_owner_rank is not None for t in kv_cache_config.kv_cache_tensors):
+        from vllm.config import get_current_vllm_config
+        from vllm.models.glm_loop.common.kv_sharding import GlmLoopKVShards
+
+        GlmLoopKVShards(
+            kv_cache_config,
+            kv_caches,
+            shard_views,
+            transfer_views,
+            get_current_vllm_config().compilation_config.static_forward_context,
+        )
     memory = KVCacheMemory((buf,), ((buf,),), segments, layer_spans)
     return KVCacheViews(kv_caches, memory, group_kernel_block_sizes)
 

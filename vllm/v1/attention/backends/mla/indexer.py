@@ -226,6 +226,12 @@ class DeepseekV32IndexerBackend(AttentionBackend):
         return True
 
     @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        # Each logit reduces one query row against one key alone; the top-k
+        # over them takes its batch-invariant path under VLLM_BATCH_INVARIANT.
+        return True
+
+    @classmethod
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:
         # Only the varlen paged MQA logits kernel takes per-request query
         # lengths from device tensors natively. Hopper and SM120 can instead

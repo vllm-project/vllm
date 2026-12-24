@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -2581,7 +2582,12 @@ def grouped_topk(
             bias,
             scoring_func,
         )
-    return torch.ops._moe_C.grouped_topk(
+    op = (
+        torch.ops.glm_bi_router.grouped_topk
+        if _glm_bi_router_library
+        else torch.ops._moe_C.grouped_topk
+    )
+    return op(
         scores,
         num_expert_group,
         topk_group,
@@ -2613,6 +2619,13 @@ if hasattr(torch.ops._moe_C, "grouped_topk"):
             scores.new_empty((num_tokens, topk), dtype=torch.float32),
             scores.new_empty((num_tokens, topk), dtype=torch.int32),
         )
+
+
+_glm_bi_router_library = os.environ.get("GLM_BI_GROUPED_TOPK_LIBRARY")
+if _glm_bi_router_library:
+    torch.ops.load_library(_glm_bi_router_library)
+    register_fake("glm_bi_router::grouped_topk")(_grouped_topk_fake)
+    logger.info("Loaded grouped_topk from %s", _glm_bi_router_library)
 
 
 def moe_wna16_marlin_gemm(

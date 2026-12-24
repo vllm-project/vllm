@@ -3932,19 +3932,7 @@ async fn render_chat_accepts_assistant_turn_without_content() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("config.json"),
-        r#"{"model_type":"glm_moe_dsa"}"#,
-    )
-    .unwrap();
-    fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
-    let files = vllm_text::backend::hf::ResolvedModelFiles::new(dir.path().to_str().unwrap(), None)
-        .await
-        .unwrap();
+fn glm_test_tokenizer() -> TestTokenizer {
     let mut tokenizer = TestTokenizer::new();
     for (index, token) in "[gMASK] <sop> <|system|> <|user|> <|assistant|> <|observation|> \
         <think> </think> <tool_call> </tool_call> <arg_key> </arg_key> <arg_value> </arg_value> \
@@ -3955,7 +3943,19 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
     {
         tokenizer = tokenizer.with_regular_token(token, 256 + index as u32);
     }
-    let backend = Arc::new(
+    tokenizer
+}
+
+async fn glm_test_backend(
+    dir: &std::path::Path,
+    tokenizer: &TestTokenizer,
+    options: vllm_chat::LoadModelBackendsOptions,
+) -> Arc<vllm_chat::HfChatBackend> {
+    fs::write(dir.join("tokenizer.json"), "{}").unwrap();
+    let files = vllm_text::backend::hf::ResolvedModelFiles::new(dir.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    Arc::new(
         vllm_chat::HfChatBackend::from_resolved_model_files(
             files,
             "glm-test".into(),
@@ -3968,7 +3968,29 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             &crate::builtin_registry(),
         )
         .unwrap(),
-    );
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"model_type":"glm_moe_dsa"}"#,
+    )
+    .unwrap();
+    let tokenizer = glm_test_tokenizer();
+    let backend = glm_test_backend(
+        dir.path(),
+        &tokenizer,
+        vllm_chat::LoadModelBackendsOptions {
+            renderer: vllm_chat::RendererSelection::Glm5Next,
+            language_model_only: true,
+            ..Default::default()
+        },
+    )
+    .await;
     for exclude in [false, true] {
         let mut app = build_render_router(Arc::new(RenderState {
             model: "glm-test".into(),
@@ -4001,6 +4023,59 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             "exclude={exclude}"
         );
     }
+}
+
+#[tokio::test]
+async fn glm_loop_render_places_the_image_after_literal_placeholder_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokenizer = glm_test_tokenizer();
+    let image_id = tokenizer.token_to_id("<|image|>").unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        json!({"model_type": "glm_loop", "image_token_id": image_id}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("preprocessor_config.json"),
+        r#"{"min_image_tokens":16,"max_image_tokens":128}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("chat_template.jinja"),
+        include_str!("../../../chat/src/renderer/glm5_next/fixtures/glm_5_3_flash.jinja"),
+    )
+    .unwrap();
+    let backend = glm_test_backend(dir.path(), &tokenizer, Default::default()).await;
+    let mut app = build_render_router(Arc::new(RenderState {
+        chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
+        ..test_render_state(None)
+    }));
+    let literal = "This is the literal <|image|>. Here is the photo:";
+    let (status, json) = post_json(
+        &mut app,
+        "/v1/chat/completions/render",
+        json!({"model": "render-model", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": literal},
+            {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}},
+            {"type": "text", "text": "Caption it."}
+        ]}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+
+    let ids: Vec<u32> = serde_json::from_value(json["token_ids"].clone()).unwrap();
+    let slots = json["features"]["mm_placeholders"]["image"].as_array().unwrap();
+    let [slot] = slots.as_slice() else {
+        panic!("expected one image slot");
+    };
+    let offset = slot["offset"].as_u64().unwrap() as usize;
+    let end = offset + slot["length"].as_u64().unwrap() as usize;
+    let mut before = tokenizer.encode_ordinary(literal).unwrap();
+    before.push(tokenizer.token_to_id("<|begin_of_image|>").unwrap());
+    let after = tokenizer.encode("<|end_of_image|>Caption it.", false).unwrap();
+    assert!(ids[..offset].ends_with(&before));
+    assert!(end > offset && ids[offset..end].iter().all(|&id| id == image_id));
+    assert!(ids[end..].starts_with(&after));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

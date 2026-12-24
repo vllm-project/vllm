@@ -175,6 +175,7 @@ pub(crate) fn register_builtin(registry: &mut RendererRegistry) {
         // templates differ, so only its multimodal `glm5_next` maps here.
         .register(names::GLM5_NEXT, Glm5NextChatRenderer::create)
         .auto_by_model_type(super::glm5_next::GLM5_NEXT_MODEL_TYPE, names::GLM5_NEXT)
+        .auto_by_model_type(super::glm5_next::GLM_LOOP_MODEL_TYPE, names::GLM5_NEXT)
         .register(names::QWEN4, Qwen4ChatRenderer::create)
         .auto_by_model_type("qwen4_moe", names::QWEN4)
         .register(names::ERGO, ErgoChatRenderer::create)

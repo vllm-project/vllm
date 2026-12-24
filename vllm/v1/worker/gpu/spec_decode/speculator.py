@@ -213,7 +213,7 @@ class DraftModelSpeculator(BaseSpeculator):
         self.vocab_size = self.draft_model_config.get_vocab_size()
         self.dtype = vllm_config.model_config.dtype
         self.use_fp64_gumbel = vllm_config.model_config.use_fp64_gumbel
-        self.use_local_argmax_reduction = (
+        self.use_local_argmax_reduction = bool(
             self.speculative_config.use_local_argmax_reduction
         )
 
