@@ -20,6 +20,7 @@ use axum::http::{Request, StatusCode};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
+use itertools::Itertools as _;
 use rmpv::Value;
 use serde_json::json;
 use serial_test::serial;
@@ -10813,6 +10814,130 @@ async fn chat_and_generate_logprobs_of_request_aborted_during_prefill() {
     }
 }
 
+/// Like Python's dicts, each `prompt_logprobs` row keeps the engine's order,
+/// the prompt token before the likelier candidate, and `decoded_token` is the
+/// token's text (empty while a character is incomplete), or null when nothing
+/// is decoded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn prompt_logprobs_rows_carry_decoded_tokens_in_engine_order() {
+    let model = "Qwen/Qwen1.5-0.5B-Chat";
+    // `你` is three byte tokens.
+    let prompt = token_ids("hi你");
+    let generate = |sampling_params: serde_json::Value| {
+        (
+            "/inference/v1/generate",
+            json!({"token_ids": prompt, "sampling_params": sampling_params}),
+        )
+    };
+    let cases = [
+        (
+            FakeChatBackend::new(),
+            generate(json!({"prompt_logprobs": 1})),
+        ),
+        // Rows up to `prompt_logprob_start` are not scored.
+        (
+            FakeChatBackend::new(),
+            generate(json!({"prompt_logprobs": 1, "prompt_logprob_start": 3})),
+        ),
+        (
+            FakeChatBackend::new(),
+            generate(json!({"prompt_logprobs": 1, "detokenize": false})),
+        ),
+        (
+            FakeChatBackend::without_tokenizer(),
+            generate(json!({"prompt_logprobs": 1})),
+        ),
+        (
+            FakeChatBackend::without_tokenizer(),
+            (
+                "/v1/completions",
+                json!({"model": model, "prompt": prompt, "prompt_logprobs": 1}),
+            ),
+        ),
+    ];
+    let mut rows = Vec::new();
+    for (backend, (uri, request)) in cases {
+        let start = request["sampling_params"]["prompt_logprob_start"].as_u64().unwrap_or(0);
+        let scored = prompt[1 + start as usize..].to_vec();
+        let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+            b"engine-openai",
+            move |request_id| {
+                let entry = |token_id, logprob, rank| TokenLogprob {
+                    token_id,
+                    logprob,
+                    rank,
+                };
+                let positions = scored
+                    .into_iter()
+                    .map(|token_id| PositionLogprobs {
+                        entries: vec![entry(token_id, -1.5, 3), entry(b'A' as u32, -0.25, 1)],
+                    })
+                    .collect();
+                RequestBatchOutputs {
+                    outputs: vec![request_output_with_logprobs(
+                        request_id,
+                        token_ids("!"),
+                        Some(EngineCoreFinishReason::Length),
+                        None,
+                        None,
+                        Some(Logprobs { positions }),
+                    )],
+                    ..Default::default()
+                }
+                .into()
+            },
+            |_| {},
+            Arc::new(backend),
+        )
+        .await;
+        let mut app = build_router_with_gates(
+            Arc::new(AppState::new(vec![model.to_string()], chat)),
+            RouteGates {
+                scale_out: true,
+                ..RouteGates::default()
+            },
+        );
+        let (status, response) = post_json(&mut app, uri, request).await;
+        engine_task.await.expect("mock engine task");
+        assert_eq!(status, StatusCode::OK, "{uri}: {response}");
+        let prompt_logprobs = response
+            .get("prompt_logprobs")
+            .unwrap_or(&response["choices"][0]["prompt_logprobs"]);
+        rows.push(prompt_logprobs.as_array().unwrap().iter().map(|row| row.to_string()).join("\n"));
+    }
+    expect_test::expect![[r#"
+        null
+        {"105":{"logprob":-1.5,"rank":3,"decoded_token":"i"},"65":{"logprob":-0.25,"rank":1,"decoded_token":"A"}}
+        {"228":{"logprob":-1.5,"rank":3,"decoded_token":""},"65":{"logprob":-0.25,"rank":1,"decoded_token":"A"}}
+        {"189":{"logprob":-1.5,"rank":3,"decoded_token":""},"65":{"logprob":-0.25,"rank":1,"decoded_token":"�A"}}
+        {"160":{"logprob":-1.5,"rank":3,"decoded_token":"你"},"65":{"logprob":-0.25,"rank":1,"decoded_token":"�A"}}
+
+        null
+        null
+        null
+        null
+        {"160":{"logprob":-1.5,"rank":3,"decoded_token":"你"},"65":{"logprob":-0.25,"rank":1,"decoded_token":"�A"}}
+
+        null
+        {"105":{"logprob":-1.5,"rank":3,"decoded_token":null},"65":{"logprob":-0.25,"rank":1,"decoded_token":null}}
+        {"228":{"logprob":-1.5,"rank":3,"decoded_token":null},"65":{"logprob":-0.25,"rank":1,"decoded_token":null}}
+        {"189":{"logprob":-1.5,"rank":3,"decoded_token":null},"65":{"logprob":-0.25,"rank":1,"decoded_token":null}}
+        {"160":{"logprob":-1.5,"rank":3,"decoded_token":null},"65":{"logprob":-0.25,"rank":1,"decoded_token":null}}
+
+        null
+        {"105":{"logprob":-1.5,"rank":3,"decoded_token":null},"65":{"logprob":-0.25,"rank":1,"decoded_token":null}}
+        {"228":{"logprob":-1.5,"rank":3,"decoded_token":null},"65":{"logprob":-0.25,"rank":1,"decoded_token":null}}
+        {"189":{"logprob":-1.5,"rank":3,"decoded_token":null},"65":{"logprob":-0.25,"rank":1,"decoded_token":null}}
+        {"160":{"logprob":-1.5,"rank":3,"decoded_token":null},"65":{"logprob":-0.25,"rank":1,"decoded_token":null}}
+
+        null
+        {"105":{"logprob":-1.5,"rank":3,"decoded_token":null},"65":{"logprob":-0.25,"rank":1,"decoded_token":null}}
+        {"228":{"logprob":-1.5,"rank":3,"decoded_token":null},"65":{"logprob":-0.25,"rank":1,"decoded_token":null}}
+        {"189":{"logprob":-1.5,"rank":3,"decoded_token":null},"65":{"logprob":-0.25,"rank":1,"decoded_token":null}}
+        {"160":{"logprob":-1.5,"rank":3,"decoded_token":null},"65":{"logprob":-0.25,"rank":1,"decoded_token":null}}"#]].assert_eq(&rows.join("\n\n"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn include_usage_adds_final_usage_chunk_before_done() {
@@ -12753,10 +12878,7 @@ async fn non_stream_raw_generate_returns_token_output_envelope() {
         44
     );
     assert_eq!(json["prompt_logprobs"][0], serde_json::Value::Null);
-    assert_eq!(
-        json["prompt_logprobs"][1]["22"]["decoded_token"],
-        "token_id:22"
-    );
+    assert_eq!(json["prompt_logprobs"][1]["22"]["decoded_token"], "\u{16}");
     assert_eq!(json["kv_transfer_params"], json!({"connector": "x"}));
 
     // Like Python's token-in-token-out route, generate records no render.
