@@ -4,13 +4,16 @@
 
 from bisect import bisect_left
 from collections.abc import Sequence
-from functools import partial
 from itertools import chain
 
 from vllm.utils.math_utils import round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
-from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock, trim_null_head
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    KVCacheBlock,
+    trim_null_head,
+)
 from vllm.v1.core.single_type_kv_cache_manager import SnapshotStorage
 from vllm.v1.core.snapshot import Snapshot, SnapshotLayout
 from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
@@ -88,11 +91,23 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             pending_group_ids=pending_group_ids,
             tail_groups=tail_groups,
         )
-        self.snapshot_cache = SnapshotCache(self.layout, self.block_pool)
+        self.snapshot_cache = SnapshotCache(self.layout)
         # How far each running request has looked for windows.
         self._checked_windows: dict[str, int] = {}
-        self.block_pool.prefix_cache = self.snapshot_cache
-        self.block_pool.reclaim = self._make_room
+        self.connect_pools()
+
+    def connect_pools(self) -> None:
+        """Cache the blocks of every group's pool. Call again if a group changes
+        pools, before anything is cached."""
+        cache = self.snapshot_cache
+        assert not cache.nodes
+        cache.pools = [manager.block_pool for manager in self.single_type_managers]
+        cached = self.layout.cacheable_group_ids
+        for pool in cache.pools:
+            pool.prefix_cache = cache
+            pool.reclaim = self._make_room
+            gids = [gid for gid in cached if cache.pools[gid] is pool]
+            cache.pool_gids[pool] = gids if len(gids) < len(cached) else None
 
     def match(
         self,
@@ -128,10 +143,17 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         Which snapshots to evict is up to the cache."""
         cache = self.snapshot_cache
         while (short := pool.num_missing_blocks(num_blocks)) > 0:
-            released = cache.evict(short)
+            released = cache.evict(short, pool)
             if not released:
                 return
             pool.release_cache_held(released)
+
+    def reset_prefix_cache(self) -> bool:
+        """Snapshots span pools, so reset all of them or none."""
+        for pool in self.snapshot_cache.pools:
+            if pool.get_num_free_blocks() < pool.num_gpu_blocks - 1:
+                return pool.reset_prefix_cache()  # Fails and logs why.
+        return super().reset_prefix_cache()
 
     def _record_checkpoint(
         self, request_id: str, gid: int, position: int, block: KVCacheBlock
@@ -176,9 +198,6 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             if not positions:
                 return
             tables = self.get_blocks(rid)
-        cache_partial_block = (
-            partial(pool.cache_partial_block, request) if layout.sub_block else None
-        )
         i = bisect_left(positions, start + layout.alignment) if checkpoints else 0
         while i < len(positions):
             p = positions[i]
@@ -201,7 +220,7 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
                 position=p,
                 block_tables=tables,
                 state_blocks=state,
-                cache_partial_block=cache_partial_block,
+                request=request,
             )
             if released:
                 pool.release_cache_held(released)
@@ -220,14 +239,10 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
                 )
                 pool.release_cache_held(released)
         if checkpoints:
-            pool.evict_blocks(
-                [
-                    block.block_id
-                    for groups in checkpoints.values()
-                    for block in groups.values()
-                    if not block.cache_ref_cnt
-                ]
-            )
+            for groups in checkpoints.values():
+                for gid, block in groups.items():
+                    if not block.cache_ref_cnt:
+                        cache.pools[gid].evict_blocks((block.block_id,))
 
     def _publish_blocks(
         self,
@@ -316,8 +331,8 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
 
     def _discard_unused_hashes(self, tables: Sequence[list[KVCacheBlock]]) -> None:
         cache = self.snapshot_cache
-        pool = self.block_pool
         for gid in self.layout.cacheable_group_ids:
+            pool = cache.pools[gid]
             bs = self.group_block_sizes[gid]
             for i, block in enumerate(tables[gid]):
                 if block.cache_ref_cnt and (

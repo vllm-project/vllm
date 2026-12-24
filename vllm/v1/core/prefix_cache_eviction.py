@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import itertools
 from collections import OrderedDict
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from vllm.v1.core.kv_cache_utils import BlockHash
@@ -144,16 +144,21 @@ class VictimSelector:
         self.layout = layout
         self.nodes = nodes
 
-    def select(self, order: SnapshotLRU) -> list[Snapshot]:
-        """Return the next snapshots to evict, or none if no eviction helps."""
+    def select(
+        self, order: SnapshotLRU, gids: Sequence[int] | None = None
+    ) -> list[Snapshot]:
+        """Return the next snapshots to evict, or none if no eviction helps.
+        With `gids`, only blocks of those groups help."""
         layout = self.layout
+        if gids is not None and layout.state_groups.keys().isdisjoint(gids):
+            return self._select_kv(order, gids)
         covered = []
         victim = None
         for node in order:
             if node.children and layout.composable and self._is_covered(node):
                 covered.append(node)
                 continue
-            for block in node.own_blocks():
+            for block in node.own_blocks(layout, gids):
                 if block.cache_ref_cnt == 1 and not block.ref_cnt:
                     victim = node
                     break
@@ -174,7 +179,9 @@ class VictimSelector:
         for node in self.nodes.values():
             if node.pins or (node.children and node.state is None):
                 continue
-            idle = [b.cache_ref_cnt for b in node.own_blocks() if not b.ref_cnt]
+            idle = [
+                b.cache_ref_cnt for b in node.own_blocks(layout, gids) if not b.ref_cnt
+            ]
             if not idle:
                 continue
             batch.append(node)
@@ -188,6 +195,38 @@ class VictimSelector:
             ):
                 break
         return batch
+
+    def _select_kv(self, order: SnapshotLRU, gids: Sequence[int]) -> list[Snapshot]:
+        """`select` for groups with only attention KV. A snapshot frees its blocks
+        there once its children are gone, and a partial last block once all that
+        end inside it are gone."""
+        passed = set()
+        shared: dict[int, list[Snapshot]] = {}
+        for node in order:
+            passed.add(node)
+            if node.children and not self.layout.sub_block:
+                continue
+            blocks = [b for b in node.own_blocks(self.layout, gids) if not b.ref_cnt]
+            # With a block of its own, it goes without those that share another.
+            blocks.sort(key=lambda b: b.cache_ref_cnt)
+            for block in blocks:
+                sharers = shared.setdefault(block.block_id, [])
+                sharers.append(node)
+                if len(sharers) < block.cache_ref_cnt:
+                    continue
+                if node.children or len(sharers) > 1:
+                    return sharers
+                # The parents passed above only waited for it, so they are next.
+                victims = [node]
+                parent = node.parent
+                while parent in passed and len(parent.children) == 1:
+                    held = (b for gid in gids for b in parent.blocks[gid])
+                    if all(b.ref_cnt or b.cache_ref_cnt > 1 for b in held):
+                        break
+                    victims.append(parent)
+                    parent = parent.parent
+                return victims
+        return []
 
     def _is_covered(self, node: Snapshot) -> bool:
         """Whether the parent and one child together hold every state block of

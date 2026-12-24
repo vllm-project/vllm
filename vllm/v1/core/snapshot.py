@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Blocks and group requirements for resuming a cached prefix."""
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 from math import lcm
 
@@ -11,13 +11,11 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
-    BlockHashWithGroupId,
     KVCacheBlock,
     make_block_hash_with_group_id,
 )
 from vllm.v1.kv_cache_interface import PrefixLookupGroup
-
-CachePartialBlock = Callable[[KVCacheBlock, int, int, int], BlockHashWithGroupId | None]
+from vllm.v1.request import Request
 
 
 class Snapshot:
@@ -69,7 +67,7 @@ class Snapshot:
     def from_block_tables(
         cls,
         layout: "SnapshotLayout",
-        pool: BlockPool,
+        pools: Sequence[BlockPool],
         parent: "Snapshot | None",
         prefix_hash: BlockHash,
         position: int,
@@ -101,7 +99,7 @@ class Snapshot:
                 if tail.is_null or (
                     not layout.hybrid
                     and make_block_hash_with_group_id(prefix_hash, gid)
-                    not in pool.block_keys(tail)
+                    not in pools[gid].block_keys(tail)
                 ):
                     return None
             blocks[gid] = delta
@@ -110,8 +108,8 @@ class Snapshot:
     def publish_partial_blocks(
         self,
         layout: "SnapshotLayout",
-        pool: BlockPool,
-        cache_partial_block: CachePartialBlock | None,
+        pools: Sequence[BlockPool],
+        request: Request | None,
     ) -> bool:
         """Register missing partial keys only after all groups passed validation."""
         published = False
@@ -121,9 +119,11 @@ class Snapshot:
                 continue
             block = self.blocks[gid][-1]
             key = make_block_hash_with_group_id(self.key, gid)
-            if key not in pool.block_keys(block):
-                assert cache_partial_block is not None
-                cache_partial_block(block, self.position, gid, block_size)
+            if key not in pools[gid].block_keys(block):
+                assert request is not None
+                pools[gid].cache_partial_block(
+                    request, block, self.position, gid, block_size
+                )
                 published = True
         return published
 
@@ -164,17 +164,29 @@ class Snapshot:
     def iter_blocks(self) -> Iterator[KVCacheBlock]:
         return chain.from_iterable((*self.blocks, *(self.state or ())))
 
-    def own_blocks(self) -> Iterable[KVCacheBlock]:
-        """The holds that evicting this snapshot drops. A branch can lose its
-        state, but its children still need its KV."""
-        if not self.children:
-            return self.iter_blocks()
-        return chain.from_iterable(self.state or ())
+    def own_blocks(
+        self, layout: "SnapshotLayout", gids: Sequence[int] | None = None
+    ) -> Iterable[KVCacheBlock]:
+        """The holds that evicting this snapshot drops, or only those of the
+        groups in `gids`. A branch can lose its state, but its children still
+        need its KV. Without `gids`, this leaves out the partial KV that goes
+        with the state."""
+        if gids is None:
+            if not self.children:
+                return self.iter_blocks()
+            return chain.from_iterable(self.state or ())
+        groups = [self.group_blocks(layout, gid) or [] for gid in gids]
+        if self.children:
+            tails = layout.partial_kv_groups(self.position)
+            for i, gid in enumerate(gids):
+                if gid not in layout.state_groups:
+                    groups[i] = groups[i][-1:] if gid in tails else []
+        return chain.from_iterable(groups)
 
     def restore(
         self,
         layout: "SnapshotLayout",
-        null_block: KVCacheBlock,
+        pools: Sequence[BlockPool],
         hit_blocks: list[list[KVCacheBlock]],
     ) -> None:
         """Read KV from the chain and state from this snapshot."""
@@ -195,7 +207,7 @@ class Snapshot:
 
         for (gid, group), window in zip(layout.state_groups.items(), self.state or ()):
             start, _ = group.get_required_context_block_range(position, position)
-            hit_blocks[gid] = [null_block] * start + window
+            hit_blocks[gid] = [pools[gid].null_block] * start + window
 
     def add_draft_blocks(
         self, layout: "SnapshotLayout", tables: Sequence[Sequence[KVCacheBlock]]
@@ -298,6 +310,13 @@ class SnapshotLayout:
             or (group_hits[gid] < position and gid in self.pending_group_ids)
             for gid in self.cacheable_group_ids
         )
+
+    def partial_kv_groups(self, position: int) -> list[int]:
+        """The groups where a recurrent state at `position` has a partial KV
+        block. It goes with the state: children inherit complete blocks only."""
+        if not self.sub_block or not self.pending_group_ids:
+            return []
+        return [gid for gid in self.kv_group_ids if position % self.block_sizes[gid]]
 
     def key(self, block_hashes: Sequence[BlockHash], position: int) -> BlockHash:
         return block_hashes[position // self.hash_block_size - 1]
