@@ -8,6 +8,9 @@ import pytest
 from prometheus_client import Counter, Gauge, Histogram
 
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorLogging
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    OffloadingWorkerMetadata,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     KV_OFFLOAD_CONFIG_INFO,
     OffloadingConnectorStats,
@@ -28,6 +31,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.kv_offload.tiering.base import TieringOffloadingMetrics
+from vllm.v1.outputs import KVConnectorOutput
 
 LOAD_BYTES = _TransferMetricName.LOAD_BYTES
 LOAD_TIME = _TransferMetricName.LOAD_TIME
@@ -38,6 +42,7 @@ STORE_SIZE = _TransferMetricName.STORE_SIZE
 STORES_SKIPPED = "vllm:kv_offload_stores_skipped"
 PENDING_STORES = "vllm:kv_offload_pending_stores"
 LOOKUP_LATENCY = "vllm:kv_offload_lookup_latency_seconds"
+READY = "vllm:kv_offload_ready"
 MY_COUNTER = "my_counter"
 MY_LABEL = "my_label"
 
@@ -1114,4 +1119,53 @@ def test_scheduler_sends_the_config_info_once(request_runner):
 
     assert stats is not None
     assert stats.data[_StatsKey.INFO] == [{}]
-    assert runner.connector_scheduler.get_stats() is None
+    stats = runner.connector_scheduler.get_stats()
+    assert stats is not None
+    assert stats.data.get(_StatsKey.INFO) is None
+
+
+def test_scheduler_reports_ready_on_every_payload_without_async_init(
+    request_runner,
+):
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+    )
+
+    for _ in range(2):
+        stats = runner.connector_scheduler.get_stats()
+        assert stats is not None
+        assert stats.data[_StatsKey.DATA][READY] == {(): 1}
+
+
+def test_scheduler_reports_ready_once_every_worker_is(request_runner):
+    """Under async_init the gauge reads 0 until every worker has reported
+    ready, and every payload carries it."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        worker_count=2,
+        extra_config_overrides={"async_init": True},
+    )
+    scheduler = runner.connector_scheduler
+
+    def report_ready(rank: int) -> None:
+        scheduler.update_connector_output(
+            KVConnectorOutput(
+                kv_connector_worker_meta=OffloadingWorkerMetadata(ready_ranks={rank})
+            )
+        )
+
+    def ready() -> dict[tuple[str, ...], int | float]:
+        stats = scheduler.get_stats()
+        assert stats is not None
+        return stats.data[_StatsKey.DATA][READY]
+
+    assert ready() == {(): 0}
+    report_ready(0)
+    assert ready() == {(): 0}
+    report_ready(1)
+    assert ready() == {(): 1}
+    assert ready() == {(): 1}

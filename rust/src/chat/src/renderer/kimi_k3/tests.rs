@@ -18,9 +18,9 @@ use crate::ChatRenderer;
 use crate::EffortValue;
 use crate::renderer::kimi_k3::encoding::{CLOSE, END_OF_MSG, IMAGE_PLACEHOLDER, OPEN, SEP};
 use crate::renderer::test_utils::{
-    FixtureRequestOptions, fixture_chat_request, tool_search_request,
+    FixtureRequestOptions, fixture_chat_request, tool_declaration_request, tool_search_request,
 };
-use crate::request::{ChatContentPart, ChatMessage, ChatTool, GenerationPromptMode};
+use crate::request::{ChatContentPart, ChatMessage, ChatTool, GenerationPromptMode, OperatorRole};
 use crate::{AssistantContentBlock, AssistantToolCall};
 
 const OPEN_ID: u32 = 256;
@@ -204,6 +204,27 @@ fn golden_dynamic_only_tool_declare() {
     assert_golden("dynamic_only_tool_declare");
 }
 
+/// The text of a tool declaration follows the tool-declare as a system
+/// message, whatever its role.
+#[test]
+fn tool_declaration_text_follows_the_tool_declare() {
+    let prompt = render_request(&tool_declaration_request(Some(OperatorRole::System)));
+    assert_eq!(
+        prompt,
+        render_request(&tool_declaration_request(Some(OperatorRole::Developer)))
+    );
+    let (_, declaration) = prompt.split_once("question").unwrap();
+    expect![[r#"
+        <|close|>message<|sep|><|end_of_msg|><|open|>message role="system" type="tool-declare"<|sep|>## New Tools Available
+        The system dynamically extends the toolset via lazy-loading.
+        You have access to all existing and extended tools.
+        Here are the specs for the extended tools.
+
+        ```json
+        [{"function":{"description":"Look up","name":"lookup","parameters":{"type":"object"}},"type":"function"}]
+        ```<|close|>message<|sep|><|end_of_msg|><|open|>message role="system"<|sep|>policy<|close|>message<|sep|><|end_of_msg|><|open|>message role="assistant"<|sep|><|open|>think<|sep|>"#]].assert_eq(declaration);
+}
+
 #[test]
 fn tool_declare_omits_absent_fields_and_preserves_parameter_nulls() {
     let mut request = crate::request::ChatRequest::for_test();
@@ -233,6 +254,27 @@ fn tool_declare_omits_absent_fields_and_preserves_parameter_nulls() {
     ));
     assert!(!rendered.contains(r#""description":"#));
     assert!(!rendered.contains(r#""strict":"#));
+}
+
+/// A tool sent without `parameters` (lowered to `null`) declares no
+/// `parameters` key, like the other absent fields.
+#[test]
+fn tool_declare_omits_absent_parameters() {
+    let mut request = crate::request::ChatRequest::for_test();
+    let tools = vec![ChatTool {
+        name: "ping".to_string(),
+        description: None,
+        parameters: json!(null),
+        strict: None,
+        defer_loading: None,
+    }];
+    request.tool_context =
+        crate::request::ResolvedToolContext::new(&request.messages, tools, None, true)
+            .expect("tool context should resolve");
+
+    let rendered = render_request(&request);
+
+    assert!(rendered.contains(r#"[{"function":{"name":"ping"},"type":"function"}]"#));
 }
 
 #[test]
@@ -344,6 +386,7 @@ fn non_thinking_history_omits_reasoning_channel() {
             },
             AssistantContentBlock::Text {
                 text: "answer".to_string(),
+                phase: None,
             },
         ]),
         ChatMessage::user("follow-up"),
