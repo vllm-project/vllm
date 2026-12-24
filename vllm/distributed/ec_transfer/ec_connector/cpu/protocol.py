@@ -58,6 +58,9 @@ class XferReq(  # type: ignore[call-arg]
     session_id: str = ""
     request_id: int = 0
     connector_version: int = EC_CONNECTOR_VERSION
+    # A speculative reader has not seen the producer's layout announcement.
+    # Only grant the READ if the actual encoder output matches its reservation.
+    expected_shape: tuple[int, int] | None = None
 
 
 class XferAck(  # type: ignore[call-arg]

@@ -38,6 +38,14 @@ class ECTieringConnector(ECCPUConnector):
         super().bind_encoder_cache_query(query)
         self._encoder_cache_query = query
 
+    def get_prefill_ready_end(
+        self, request: Request, num_computed_tokens: int
+    ) -> int | None:
+        # Secondary tiers have their own admission checks after CPU admission.
+        if self.ensure_cache_available(request, num_computed_tokens):
+            return None
+        return num_computed_tokens
+
     def ensure_cache_available(
         self, request: Request, num_computed_tokens: int
     ) -> bool:

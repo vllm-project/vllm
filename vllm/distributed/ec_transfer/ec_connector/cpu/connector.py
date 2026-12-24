@@ -143,6 +143,14 @@ class ECCPUConnector(ECConnectorBase):
             request, input_ids, start, end
         )
 
+    def get_prefill_ready_end(
+        self, request: "Request", num_computed_tokens: int
+    ) -> int | None:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_prefill_ready_end(
+            request, num_computed_tokens
+        )
+
     def ensure_cache_available(
         self,
         request: "Request",

@@ -88,6 +88,12 @@ class ECMooncakeConnector(ECConnectorBase):
         assert self._scheduler is not None
         return self._scheduler.has_cache_item(identifier)
 
+    def get_prefill_ready_end(
+        self, request: Request, num_computed_tokens: int
+    ) -> int | None:
+        assert self._scheduler is not None
+        return self._scheduler.get_prefill_ready_end(request, num_computed_tokens)
+
     def ensure_cache_available(
         self, request: Request, num_computed_tokens: int
     ) -> bool:

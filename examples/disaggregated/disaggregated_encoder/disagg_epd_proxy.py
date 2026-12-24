@@ -488,6 +488,9 @@ if ENCODER_MAX_BATCH_SIZE < 0:
 # e.g. an encoder embedding the connector could not deliver). Re-issuing runs
 # the encode again, which produces a fresh transfer.
 DECODE_RETRIES = 1
+PARTIAL_PREFILL = False
+# Encoder HTTP URL -> fixed NIXL control endpoint and measured vision width.
+IMAGE_PEERS: dict[str, dict] = {}
 
 
 # Grid metadata reported by the encoder instance, keyed by item index.
@@ -680,6 +683,13 @@ def _video_positions(req_data: dict) -> tuple[dict[int, int], int]:
 
 
 def _validate_proxy_request(req_data: dict, enable_slicing: bool) -> None:
+    # Early routes come from the proxy's deployment config, never the client.
+    for source in (req_data, req_data.get("vllm_xargs")):
+        params = source.get("ec_transfer_params") if isinstance(source, dict) else None
+        if isinstance(params, dict) and (
+            "partial_prefill" in params or "image_peers" in params
+        ):
+            raise HTTPException(400, "Partial prefill routing is reserved by EPD")
     mm_kwargs = req_data.get("mm_processor_kwargs")
     if isinstance(mm_kwargs, dict) and EPD_VIDEO_PARTITION_KEY in mm_kwargs:
         raise HTTPException(400, f"{EPD_VIDEO_PARTITION_KEY} is reserved by EPD")
@@ -692,6 +702,58 @@ def _validate_proxy_request(req_data: dict, enable_slicing: bool) -> None:
 EncoderResult = tuple[dict[int, list[dict]], dict[str, Any]]
 
 
+@dataclass
+class _ImagePlan:
+    groups: list[tuple[str, list[int]]]
+    transfer_ids: list[str]
+    prefill_body: dict
+
+
+async def _plan_partial_prefill(
+    req: dict, e_urls: list[str], consumer_zmq: str | None
+) -> _ImagePlan | None:
+    """Plan both stages once. P processes original images to determine positions."""
+    if req.get("ec_transfer_params") or (
+        not consumer_zmq and not all(url in IMAGE_PEERS for url in e_urls)
+    ):
+        return None
+
+    images = []
+    messages = []
+    for msg in req.get("messages", []):
+        content = msg.get("content")
+        if not isinstance(content, list):
+            messages.append(msg)
+            continue
+        items = []
+        for item in content:
+            if item.get("type") == "image_url":
+                # Match E's UUIDs without changing the body used by retries.
+                if not NO_REWRITE:
+                    item = {**item, "uuid": item.get("uuid") or content_uuid(item)}
+                images.append(item)
+            elif item.get("type") != "text":
+                # Other inputs can expand into a different number of features.
+                return None
+            items.append(item)
+        messages.append({**msg, "content": items})
+    if not images:
+        return None
+
+    groups = await _encoder_groups(images, e_urls)
+    ids = [uuid.uuid4().hex for _ in images]
+    params: dict[str, Any] = {"partial_prefill": True}
+    if consumer_zmq:
+        # Match by position: the proxy cannot derive processor-specific hashes.
+        params["ec_items"] = [{"transfer_id": tid} for tid in ids]
+    else:
+        peers = {i: IMAGE_PEERS[url] for url, indices in groups for i in indices}
+        params["image_peers"] = [peers[i] for i in range(len(images))]
+    return _ImagePlan(
+        groups, ids, {**req, "messages": messages, "ec_transfer_params": params}
+    )
+
+
 async def fanout_encoder_primer(
     orig_request: dict,
     e_urls: list[str],
@@ -699,6 +761,7 @@ async def fanout_encoder_primer(
     consumer_zmq: str | None = None,
     *,
     enable_per_video_kwargs_slicing: bool = False,
+    plan: _ImagePlan | None = None,
 ) -> EncoderResult:
     """1. Group images by encoder, retaining per-item round-robin assignment.
     2. Send them concurrently to the encode cluster.
@@ -741,7 +804,7 @@ async def fanout_encoder_primer(
     # Round-robin over encode servers to distribute load a bit. The cursor
     # persists across requests so fan-out doesn't restart at e_urls[0] every
     # time (which would hot-spot the first encoder for single-item requests).
-    groups = await _encoder_groups(mm_items, e_urls)
+    groups = plan.groups if plan else await _encoder_groups(mm_items, e_urls)
 
     for target_url, indices in groups:
         # Derive a *child* request id:  <parent>:<index>:<random-short>
@@ -759,7 +822,11 @@ async def fanout_encoder_primer(
             if item_uuid is not None:
                 item_uuids[idx] = item_uuid
             num_features = 1 + int(item["type"] == "video_url" and load_audio)
-            item_transfer_ids[idx] = [uuid.uuid4().hex for _ in range(num_features)]
+            item_transfer_ids[idx] = (
+                [plan.transfer_ids[idx]]
+                if plan
+                else [uuid.uuid4().hex for _ in range(num_features)]
+            )
             content.append(item if item_uuid is None else {**item, "uuid": item_uuid})
 
         encoder_req = {
@@ -1128,14 +1195,40 @@ async def prepare_for_decode(
     rather than from a body whose images are already metadata references.
     """
     _t0 = time.perf_counter()
-    item_meta, ec_params = await fanout_encoder_primer(
-        req_data,
-        e_urls,
-        req_id,
-        consumer_zmq,
-        enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
-    )
-    encode_s = time.perf_counter() - _t0
+    plan = None
+    if PARTIAL_PREFILL and p_url:
+        plan = await _plan_partial_prefill(req_data, e_urls, consumer_zmq)
+    kv_params = None
+    if plan is None:
+        item_meta, ec_params = await fanout_encoder_primer(
+            req_data,
+            e_urls,
+            req_id,
+            consumer_zmq,
+            enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
+        )
+        encode_s = time.perf_counter() - _t0
+    else:
+        # Wait for both outcomes before handing off to D. Cancel the sibling
+        # on errors or disconnects, including requests still waiting for E.
+        async def encode() -> tuple[EncoderResult, float]:
+            result = await fanout_encoder_primer(
+                plan.prefill_body, e_urls, req_id, consumer_zmq, plan=plan
+            )
+            return result, time.perf_counter() - _t0
+
+        encoder = asyncio.create_task(encode())
+        prefill = asyncio.create_task(
+            process_prefill_stage(plan.prefill_body, p_url, req_id, prefill_dp_rank)
+        )
+        try:
+            encoded, kv_params = await asyncio.gather(encoder, prefill)
+            (item_meta, ec_params), encode_s = encoded
+        except BaseException:
+            encoder.cancel()
+            prefill.cancel()
+            await asyncio.gather(encoder, prefill, return_exceptions=True)
+            raise
     _t1 = time.perf_counter()
     prepared = req_data if NO_REWRITE else rewrite_for_decode(req_data, item_meta)
     if ec_params:
@@ -1146,7 +1239,10 @@ async def prepare_for_decode(
         handles.update(ec_params)
         prepared = {**prepared, "ec_transfer_params": handles}
     _t2 = time.perf_counter()
-    prepared = await maybe_prefill(prepared, p_url, req_id, prefill_dp_rank)
+    if plan is None:
+        prepared = await maybe_prefill(prepared, p_url, req_id, prefill_dp_rank)
+    elif kv_params:
+        prepared = {**prepared, "kv_transfer_params": kv_params}
     return prepared, encode_s, _t2 - _t1
 
 
@@ -2247,7 +2343,32 @@ if __name__ == "__main__":
         ),
     )
 
+    parser.add_argument(
+        "--partial-prefill",
+        action="store_true",
+        help="Dispatch image chat requests to E and a separate P concurrently.",
+    )
+    parser.add_argument(
+        "--ec-encoder-peers",
+        type=json.loads,
+        default={},
+        help="NIXL JSON map from encoder URLs to host, port and image output width.",
+    )
     args = parser.parse_args()
+    PARTIAL_PREFILL = args.partial_prefill
+    IMAGE_PEERS = args.ec_encoder_peers
+    if not isinstance(IMAGE_PEERS, dict) or any(
+        not isinstance(peer, dict)
+        or not isinstance(peer.get("host"), str)
+        or not peer["host"]
+        or not isinstance(peer.get("port"), int)
+        or not 0 < peer["port"] <= 65535
+        or not isinstance(peer.get("width"), int)
+        or peer["width"] <= 0
+        for peer in IMAGE_PEERS.values()
+    ):
+        parser.error("--ec-encoder-peers requires host, port and width per encoder")
+
     media_fanout_token_ids = {
         modality: marker
         for modality in ("image", "audio", "video")

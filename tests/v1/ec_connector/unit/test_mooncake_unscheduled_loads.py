@@ -200,6 +200,18 @@ def _request(request_id, *items):
     )
 
 
+def test_partial_prefill_does_not_skip_an_earlier_missing_image(ec):
+    req = _request("r", ("a", "ta"), ("b", "tb"))
+    ec.push("tb", "b")
+    assert ec.sched.get_prefill_ready_end(req, 0) == 0
+    ec.step()
+    assert set(ec.encoder_cache) == {"b"}
+    assert ec.sched.get_prefill_ready_end(req, 3) == 0
+    assert ec.sched.get_prefill_ready_end(req, 10) is None
+    ec.sched.request_finished(req)
+    ec.step()
+
+
 def test_request_failing_before_scheduling_frees_its_slots(ec):
     # Two of three images arrive and fill the buffer; the third cannot.
     req = _request("r", ("h1", "t1"), ("h2", "t2"), ("h3", "t3"))

@@ -397,6 +397,13 @@ class TestProxyApi:
             client.headers["X-API-Key"] = "test-key"
             yield client
 
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_partial_prefill_reserves_peer_routes(self, client, nested):
+        params = {"ec_transfer_params": {"partial_prefill": True, "image_peers": []}}
+        body = {"vllm_xargs": params} if nested else params
+        response = client.post("/v1/chat/completions", json={"messages": [], **body})
+        assert response.status_code == 400
+
     def test_proxy_serves_before_anything_registers(self, client):
         assert client.get("/health").status_code == 200
         assert client.get("/instances").json()["encode"]["live"] == []
@@ -728,3 +735,76 @@ def test_encoder_handles_and_json_metadata_survive_rewrite(proxy, push, monkeypa
         assert prepared["messages"][0]["content"][index]["image_embeds"] == {
             "image_grid_thw": [1, 2, 3]
         }
+
+
+@pytest.mark.cpu_test
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mooncake", [False, True])
+async def test_partial_prefill_dispatches_before_encoder_returns(monkeypatch, mooncake):
+    """The encoder can only return after P starts. No timing assumptions."""
+    arrived = asyncio.Event()
+    received = {}
+    calls = []
+
+    async def serve(request):
+        body = await request.json()
+        stage = request.match_info["stage"]
+        calls.append(stage)
+        received[stage] = body
+        if stage == "p":
+            arrived.set()
+            return web.json_response({"kv_transfer_params": {"id": "kv"}})
+        await arrived.wait()
+        return web.json_response(
+            {
+                "ec_transfer_params": {
+                    "processed": {
+                        "modality": "image",
+                        "metadata": {"image_grid_thw": [1, 2, 2]},
+                    }
+                }
+            }
+        )
+
+    app = web.Application()
+    app.router.add_post("/{stage}/v1/chat/completions", serve)
+    async with TestServer(app) as server, ClientSession() as session:
+        encoder = str(server.make_url("/e"))
+        prefill = str(server.make_url("/p"))
+        peer = {"host": "h", "port": 1234, "width": 32}
+        monkeypatch.setattr(proxy_module, "encode_session", session)
+        monkeypatch.setattr(proxy_module, "prefill_session", session)
+        monkeypatch.setattr(proxy_module, "PARTIAL_PREFILL", True, raising=False)
+        monkeypatch.setattr(proxy_module, "IMAGE_PEERS", {encoder: peer}, raising=False)
+        req = {
+            "model": "m",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Describe this"},
+                        IMAGE_ITEM,
+                    ],
+                }
+            ],
+        }
+        try:
+            prepared, _, _ = await asyncio.wait_for(
+                proxy_module.prepare_for_decode(
+                    req, "r", [encoder], prefill, "consumer" if mooncake else None
+                ),
+                timeout=5,
+            )
+        finally:
+            arrived.set()
+    assert sorted(calls) == ["e", "p"]
+    assert prepared["kv_transfer_params"] == {"id": "kv"}
+    assert "ec_transfer_params" not in req
+    assert "uuid" not in IMAGE_ITEM
+    assert extract_mm_items(received["e"]) == extract_mm_items(received["p"])
+    params = received["p"]["ec_transfer_params"]
+    assert params["partial_prefill"]
+    if mooncake:
+        assert params["ec_items"] == received["e"]["ec_transfer_params"]["ec_items"]
+    else:
+        assert params["image_peers"] == [peer]

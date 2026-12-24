@@ -334,6 +334,19 @@ class ECConnectorBase(ABC):
         """
         return True
 
+    def get_prefill_ready_end(
+        self, request: "Request", num_computed_tokens: int
+    ) -> int | None:
+        """Start transfers and return the exclusive safe prompt boundary.
+
+        None permits the full prompt. Connectors without per-item readiness
+        retain all-or-nothing admission. A boundary at or before the cursor
+        defers the request, including a KV hit ending inside a pending item.
+        """
+        if self.ensure_cache_available(request, num_computed_tokens):
+            return None
+        return num_computed_tokens
+
     def requires_encoder_cache_readmission(
         self, request: "Request", input_id: int
     ) -> bool:
