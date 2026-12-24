@@ -53,10 +53,12 @@ vllm serve DSA_MODEL --kv-transfer-config '{
 }'
 ```
 
-The flag sizes the indexer tier by token count rather than bytes, so the two
-pools always cover the same tokens. It also counts the tier's copies: one per
-node when the TP ranks share it (MLA on CUDA or XPU), otherwise one per rank,
-which an explicit `cpu_bytes_to_use` must include.
+The flag gives the offload tier enough slots to cover the host pool's tokens
+once. On hybrid models each stored recurrent checkpoint takes a separate slot
+per group, so the two pools can hold different token counts (see
+[Indexer KV offloading](#indexer-kv-offloading)). The flag also counts the
+tier's copies: one per node when the TP ranks share it (MLA on CUDA or XPU),
+otherwise one per rank, which an explicit `cpu_bytes_to_use` must include.
 
 For P/D, keep the NIXL `--kv-transfer-config` and add the same flag; vLLM
 composes its connectors with yours through `MultiConnector`:
