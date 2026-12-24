@@ -1095,9 +1095,11 @@ async def test_completion_stream_n_echo_logprobs_child_prefilled_later():
     assert set(first_chunks) == {0, 1}
     for choice in first_chunks.values():
         assert choice["text"].startswith("Test prompt")
-        assert len(choice["logprobs"]["tokens"]) == len(
-            choice["logprobs"]["token_logprobs"]
-        )
+        # Only the first prompt token has no logprob.
+        token_logprobs = choice["logprobs"]["token_logprobs"]
+        assert len(token_logprobs) == len(choice["logprobs"]["tokens"]) > 2
+        assert token_logprobs[0] is None
+        assert None not in token_logprobs[1:]
 
 
 @pytest.mark.asyncio
