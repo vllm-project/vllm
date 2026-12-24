@@ -28,6 +28,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
@@ -354,9 +355,14 @@ def run_attention_backend(
                 for layer_name in layer_names
             }
 
-        with unittest.mock.patch(
-            "vllm.v1.attention.backends.flashinfer.get_per_layer_parameters",
-            mock_get_per_layer_parameters,
+        # Builder init reads the active config (e.g. trtllm attention
+        # resolution for FP8 KV decode), so set it before constructing.
+        with (
+            unittest.mock.patch(
+                "vllm.v1.attention.backends.flashinfer.get_per_layer_parameters",
+                mock_get_per_layer_parameters,
+            ),
+            set_current_vllm_config(vllm_config),
         ):
             builder = builder_cls(kv_cache_spec, layer_names, vllm_config, device)
             attn_metadata = builder.build(
@@ -1235,6 +1241,7 @@ def test_flashinfer_xqa_single_token_decode_preserves_cudagraph_padding(monkeypa
     impl.bmm2_scale = None
     impl.kv_cache_dtype = "auto"
     impl.is_kvcache_nvfp4 = False
+    impl.uses_separate_kv_planes = False
     impl.head_size = 16
     impl.dcp_world_size = 1
     impl.o_sf_scale = None
@@ -2793,3 +2800,178 @@ def test_non_causal_backend_correctness(
             causal=False,
             block_size=128,
         )
+
+
+# ---------------------------------------------------------------------------
+# SM120 PRIMS FP8 prefill (FlashInfer PR #4714): default-on contract tests.
+# ---------------------------------------------------------------------------
+
+
+def test_prims_prefill_plane_contract():
+    """Pure structural gate behind the SM120 PRIMS prefill default; no mocks."""
+    from vllm.v1.attention.backends import flashinfer as fb
+
+    ok = fb._prims_prefill_plane_contract
+    assert ok(DeviceCapability(12, 0), "fp8_e4m3", 256)
+    assert ok(DeviceCapability(12, 0), "fp8", 128, 128)
+    assert not ok(DeviceCapability(10, 0), "fp8_e4m3", 256)
+    assert not ok(DeviceCapability(12, 0), "auto", 256)
+    assert not ok(DeviceCapability(12, 0), "fp8_e4m3", 512)
+    assert not ok(DeviceCapability(12, 0), "fp8_e4m3", 256, 128)
+
+
+def _flashinfer_prims_hardware_ready() -> bool:
+    if not current_platform.is_cuda():
+        return False
+    capability = current_platform.get_device_capability()
+    if capability is None or (capability.major, capability.minor) != (12, 0):
+        return False
+    try:
+        from flashinfer.attention.cute_dsl.sm120_fmha import (  # noqa: F401
+            SM120PrimsBatchPrefillBackend,
+        )
+    except Exception:
+        return False
+    return True
+
+
+
+def test_flashinfer_prims_prefill_correctness():
+    """PRIMS full prefill over its split FP8 planes matches SDPA on the
+    exact FP8 values it stored, isolating kernel error from quantization.
+
+    Opt-in by hardware only: requires an SM120 GPU and FlashInfer PR #4714;
+    with FP8 KV the backend selects the kernel automatically (no env flag).
+    """
+    import unittest.mock
+
+    if AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST:
+        pytest.skip("FlashInfer is not installed")
+    if not _flashinfer_prims_hardware_ready():
+        pytest.skip("PRIMS prefill requires SM120 with FlashInfer PR #4714")
+
+    from vllm.v1.attention.backends import flashinfer as fi
+
+    seq_lens = [40, 300, 1027]
+    bs, d, num_qo_heads, num_kv_heads = 32, 256, 24, 4
+    config = create_vllm_config(
+        model_name="Qwen/Qwen3-0.6B",
+        max_model_len=max(seq_lens),
+        block_size=bs,
+    )
+    # GQA 24/4 at head_dim 256, as Qwen3.8-27B; PRIMS contract shape.
+    config.model_config.model_arch_config = replace(
+        config.model_config.model_arch_config,
+        total_num_attention_heads=num_qo_heads,
+        total_num_kv_heads=num_kv_heads,
+        head_size=d,
+    )
+    config.cache_config.cache_dtype = "fp8_e4m3"
+    # The planes cache above is physically head-major, as PRIMS requires.
+    config.cache_config.kv_cache_layout = KVCacheLayout.LBHNC.name
+    device = torch.device(f"{DEVICE_TYPE}:0")
+
+    # Request i owns consecutive pages from starts[i]; page 0 stays null.
+    pages = [0] + [cdiv(s, bs) for s in seq_lens[:-1]]
+    starts = 1 + torch.tensor(pages).cumsum(0)
+    max_pages = cdiv(max(seq_lens), bs)
+    block_table = (starts[:, None] + torch.arange(max_pages)).int().to(device)
+
+    spec = fi.FlashInferBackend.customize_spec(
+        AttentionSpec(
+            block_size=bs,
+            num_kv_heads=num_kv_heads,
+            head_size=d,
+            dtype=torch.float8_e4m3fn,
+            kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+        )
+    )
+    assert spec.num_head_slots == 2 * num_kv_heads
+    assert spec.state_content_bytes == d
+
+    # Physical HND: per block, compact [2H, page, D] planes.
+    kv_cache = torch.zeros(
+        int(starts[-1]) + max_pages,
+        2 * num_kv_heads,
+        bs,
+        d,
+        dtype=torch.float8_e4m3fn,
+        device=device,
+    )
+
+    torch.manual_seed(0)
+    total = sum(seq_lens)
+    q, k, v = (
+        torch.randn(total, h, d).bfloat16().to(device)
+        for h in (num_qo_heads, num_kv_heads, num_kv_heads)
+    )
+
+    req = torch.repeat_interleave(
+        torch.arange(len(seq_lens)), torch.tensor(seq_lens)
+    )
+    pos = torch.cat([torch.arange(s) for s in seq_lens])
+    metadata = replace(
+        create_common_attn_metadata(BatchSpec(seq_lens, seq_lens), bs, device),
+        block_table_tensor=block_table,
+        slot_mapping=(starts[req] * bs + pos).to(device),
+    )
+
+    class _WrapperSpy(fi.BatchPrefillWithPagedKVCacheWrapper):
+        seen_backends: list[str | None] = []
+
+        def __init__(self, *args, **kwargs):
+            _WrapperSpy.seen_backends.append(kwargs.get("backend"))
+            super().__init__(*args, **kwargs)
+
+    with unittest.mock.patch.object(
+        fi, "BatchPrefillWithPagedKVCacheWrapper", _WrapperSpy
+    ):
+        with set_current_vllm_config(config):
+            output = run_attention_backend(
+                AttentionBackendEnum.FLASHINFER,
+                spec,
+                ["placeholder"],
+                config,
+                device,
+                metadata,
+                q,
+                k,
+                v,
+                kv_cache,
+                kv_cache_dtype="fp8_e4m3",
+            )
+    assert _WrapperSpy.seen_backends
+    assert all(b == "cute-dsl-prims" for b in _WrapperSpy.seen_backends)
+
+    # Reference over the exact FP8 values stored, in fp32. FP8 FMHA
+    # quantizes attention probabilities for the PV matmul; atol/rtol 0.2
+    # is the accuracy bar flashinfer's own PRIMS prefill test upholds.
+    q_all = q.to(torch.float8_e4m3fn).to(torch.float32)
+    token_planes = kv_cache[
+        block_table[req.to(device), (pos // bs).to(device)]
+    ]
+    flat = token_planes[
+        torch.arange(total, device=device), :, (pos % bs).to(device)
+    ].to(torch.float32)
+    kv_of_q = torch.arange(num_qo_heads, device=device) // (
+        num_qo_heads // num_kv_heads
+    )
+    bounds = [0, *torch.tensor(seq_lens).cumsum(0).tolist()]
+    outs = []
+    for i, seq_len in enumerate(seq_lens):
+        a, bnd = bounds[i], bounds[i + 1]
+        q_i = q_all[a:bnd].transpose(0, 1)
+        k_i = flat[a:bnd, :num_kv_heads][:, kv_of_q].transpose(0, 1)
+        v_i = flat[a:bnd, num_kv_heads:][:, kv_of_q].transpose(0, 1)
+        scores = torch.matmul(q_i, k_i.transpose(1, 2)) / (d**0.5)
+        scores = scores.masked_fill(
+            ~torch.ones(seq_len, seq_len, device=device).tril().bool()[None],
+            float("-inf"),
+        )
+        outs.append(
+            torch.matmul(scores.softmax(-1), v_i).transpose(0, 1)
+        )
+    reference = torch.cat(outs)
+    torch.testing.assert_close(
+        output.float(), reference, atol=2e-1, rtol=2e-1
+    )

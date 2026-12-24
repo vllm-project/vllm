@@ -200,6 +200,31 @@ def _nvfp4_kv_views(
     )
 
 
+_PRIMS_PREFILL_HEAD_DIMS = (32, 64, 128, 256)
+
+
+def _prims_prefill_plane_contract(
+    capability: tuple[int, int] | None,
+    kv_dtype: str,
+    head_size: int | None = None,
+    head_size_v: int | None = None,
+) -> bool:
+    """Structural contract for the SM120 PRIMS prefill kernel (FlashInfer
+    PR #4714): SM120, FP8 KV, head dims the kernel implements, symmetric K/V.
+    Shared by spec customization, layout selection and the attention impl so
+    the three decisions can never disagree. head_size None skips the dim
+    check for call sites without model context."""
+    if capability is None or (capability.major, capability.minor) != (12, 0):
+        return False
+    if kv_dtype not in ("fp8", "fp8_e4m3"):
+        return False
+    if head_size is not None and head_size not in _PRIMS_PREFILL_HEAD_DIMS:
+        return False
+    if head_size_v is not None and head_size_v != head_size:
+        return False
+    return True
+
+
 @dataclass(frozen=True, kw_only=True)
 class NVFP4AttentionSpec(AttentionSpec, MultiComponentSpec):
     """NVFP4 Attention page: K data, K block scales, V data and V block
@@ -713,16 +738,36 @@ class FlashInferBackend(AttentionBackend):
     @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
         """NVFP4 stores K and V as separate per-head slots of packed fp4 data
-        plus fp8 block scales."""
-        if spec.state_content_bytes is not None or not spec.kv_quant_mode.is_nvfp4:
+        plus fp8 block scales. PRIMS on SM120 splits an FP8 cache into
+        separate K/V head planes as well."""
+        if spec.state_content_bytes is not None:
             return spec
-        hs_k = nvfp4_kv_cache_full_dim(spec.head_size)
-        hs_v = nvfp4_kv_cache_full_dim(spec.head_size_v)
-        assert hs_k == hs_v, "nvfp4 with asymmetric K/V head sizes not yet supported"
-        kwargs = {f.name: getattr(spec, f.name) for f in fields(spec) if f.init}
-        kwargs["num_head_slots"] = 2 * spec.num_kv_heads
-        kwargs["state_content_bytes"] = hs_k * get_dtype_size(spec.dtype)
-        return NVFP4AttentionSpec(**kwargs)
+        if spec.kv_quant_mode.is_nvfp4:
+            hs_k = nvfp4_kv_cache_full_dim(spec.head_size)
+            hs_v = nvfp4_kv_cache_full_dim(spec.head_size_v)
+            assert (
+                hs_k == hs_v
+            ), "nvfp4 with asymmetric K/V head sizes not yet supported"
+            kwargs = {f.name: getattr(spec, f.name) for f in fields(spec) if f.init}
+            kwargs["num_head_slots"] = 2 * spec.num_kv_heads
+            kwargs["state_content_bytes"] = hs_k * get_dtype_size(spec.dtype)
+            return NVFP4AttentionSpec(**kwargs)
+        if spec.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR and (
+            _prims_prefill_plane_contract(
+                current_platform.get_device_capability(),
+                "fp8",
+                spec.head_size,
+                spec.head_size_v,
+            )
+        ):
+            # PRIMS requires compact head-major K/V planes: one slot per KV
+            # head holding a single plane, so slicing either plane preserves
+            # the token stride D.
+            kwargs = {f.name: getattr(spec, f.name) for f in fields(spec) if f.init}
+            kwargs["num_head_slots"] = 2 * spec.num_kv_heads
+            kwargs["state_content_bytes"] = spec.head_size * get_dtype_size(spec.dtype)
+            return spec.__class__(**kwargs)
+        return spec
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -913,6 +958,15 @@ class FlashInferBackend(AttentionBackend):
         if capability is not None and capability.major == 10:
             # The trtllm-gen kernels consume head-major block interiors; the L/B
             # nesting outside the block is immaterial to them.
+            return (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
+        vllm_config = get_current_vllm_config_or_none()
+        if (
+            vllm_config is not None
+            and _prims_prefill_plane_contract(
+                capability, vllm_config.cache_config.kv_cache_dtype
+            )
+        ):
+            # PRIMS reads compact head-major K/V planes on SM120.
             return (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
         # FlashInfer addresses a layer's cache as NHD or HND pages, so it cannot
         # consume LHBNC, which puts the head dim outside the block dim.
@@ -1192,13 +1246,6 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             assert self.kv_cache_spec.dtype == self.model_config.dtype
             self.kv_cache_dtype = self.kv_cache_spec.dtype
 
-        # Compute per-phase Q dtype.  On SM90 (XQA decode), the prefill and
-        # decode phases require different Q dtypes when the KV cache is FP8
-        # (FP8-Q for the FI native prefill, BF16/FP16-Q for XQA decode),
-        # so both values must be tracked independently.
-        self.q_data_type_prefill = self.get_q_data_type(is_prefill=True)
-        self.q_data_type_decode = self.get_q_data_type(is_prefill=False)
-
         # Prefer TRTLLM/XQA for decoding whenever supported. The decode kernel
         # must be selected statically for FULL cudagraph capture.
         # XQA reads an NVFP4 cache only on SM12x; SM90 decodes it with fa2.
@@ -1302,6 +1349,14 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         if self.use_trtllm_dcp_prefill:
             logger.info_once("Using the trtllm-gen context kernel for DCP prefill.")
         self.has_sinks = self.global_hyperparameters.has_sinks
+        self.use_prims_prefill = self._prims_prefill_supported()
+        # Compute per-phase Q dtype.  On SM90 (XQA decode), the prefill and
+        # decode phases require different Q dtypes when the KV cache is FP8
+        # (FP8-Q for the FI native prefill, BF16/FP16-Q for XQA decode),
+        # so both values must be tracked independently. The PRIMS decision
+        # above feeds this, hence the ordering.
+        self.q_data_type_prefill = self.get_q_data_type(is_prefill=True)
+        self.q_data_type_decode = self.get_q_data_type(is_prefill=False)
         if self.has_sinks and (self.nvfp4_fa2 or not FlashInferBackend.supports_sink()):
             raise NotImplementedError(
                 "FlashInfer backend currently does not support attention "
@@ -1344,9 +1399,10 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         )
         logger.info_once(
             "FlashInfer resolved query dtypes: prefill=%s, decode=%s, "
-            "decode_backend=%s, kv_cache_dtype=%s, arch=%s",
+            "prefill_backend=%s, decode_backend=%s, kv_cache_dtype=%s, arch=%s",
             self.q_data_type_prefill,
             self.q_data_type_decode,
+            "cute-dsl-prims" if self.use_prims_prefill else "auto",
             decode_backend,
             self.kv_cache_dtype,
             arch,
@@ -1407,6 +1463,31 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
     def kv_cache_layout(self) -> KVCacheLayout:
         return self.cache_config.get_resolved_kv_cache_layout()
 
+    def _prims_prefill_supported(self) -> bool:
+        """Runtime contract for the SM120 PRIMS prefill kernel (FlashInfer
+        PR #4714). When any condition fails the backend keeps its default
+        prefill path rather than failing startup: the kernel is a silent
+        optimization, never a correctness requirement."""
+        if not _prims_prefill_plane_contract(
+            current_platform.get_device_capability(),
+            getattr(self, "cache_dtype", ""),
+            self.head_dim,
+        ):
+            return False
+        if self.attention_config.disable_flashinfer_q_quantization:
+            return False
+        if self.model_config.dtype not in (torch.float16, torch.bfloat16):
+            return False
+        if self.num_kv_heads <= 0 or self.num_qo_heads % self.num_kv_heads != 0:
+            return False
+        if self.use_dcp or envs.VLLM_BATCH_INVARIANT:
+            return False
+        if self.has_sinks or self.window_left != -1:
+            return False
+        if self.logits_soft_cap not in (None, 0.0):
+            return False
+        return True
+
     # Keep SM90 prefill/decode Q dtype selection in one place.
     def get_q_data_type(self, is_prefill: bool) -> torch.dtype:
         # The user sets --attention-config.disable_flashinfer_q_quantization
@@ -1456,11 +1537,14 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             # FP8-Q requires an fp8 tensor-core attention path. SM90 uses
             # native FA3 for prefill; XQA decode on SM90/SM12x is handled
             # above with model-dtype Q, while SM100 uses trtllm-gen.
-            # Architectures with only fa2 (e.g. SM89, SM120) cannot
-            # consume FP8 queries, so keep the model dtype for Q there.
-            if current_platform.is_device_capability(
-                90
-            ) or current_platform.is_device_capability_family(100):
+            # Architectures with only fa2 (e.g. SM89 and stock SM120) cannot
+            # consume FP8 queries. PR #4714 adds an explicit SM120 prefill
+            # exception; decode remains on the model dtype for XQA.
+            if (
+                current_platform.is_device_capability(90)
+                or current_platform.is_device_capability_family(100)
+                or (is_prefill and self.use_prims_prefill)
+            ):
                 return FlashInferBackend.get_dtype_for_flashinfer(cache_dtype)
             return self.model_config.dtype
         if cache_dtype.startswith("nvfp4"):
@@ -1735,6 +1819,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     # NVFP4 KV cache requires the trtllm-gen backend inside
                     # the wrapper on SM100; SM8x, SM90 and SM12x read it with fa2.
                     backend = "trtllm-gen" if self.nvfp4_trtllm else "auto"
+                    if not self.is_kvcache_nvfp4 and self.use_prims_prefill:
+                        backend = "cute-dsl-prims"
                     self._prefill_wrapper = BatchPrefillWithPagedKVCacheWrapper(
                         self._get_workspace_buffer(),
                         get_flashinfer_layout_string(self.kv_cache_layout),
@@ -2253,6 +2339,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     o_dtype = (
                         FP8_DTYPE if self.nvfp4_trtllm else self.model_config.dtype
                     )
+                    prims_plan_kwargs = (
+                        {"block_tables": block_table_tensor[prefill_start:]}
+                        if self.use_prims_prefill
+                        else {}
+                    )
                     prefill_wrapper.plan(
                         qo_indptr=qo_indptr_prefill_cpu,
                         paged_kv_indptr=paged_kv_indptr_prefill_cpu,
@@ -2272,7 +2363,17 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                         o_data_type=o_dtype,
                         fixed_split_size=self.prefill_fixed_split_size,
                         disable_split_kv=self.disable_split_kv,
+                        **prims_plan_kwargs,
                     )
+                    if self.use_prims_prefill:
+                        logger.info_once(
+                            "Planned FlashInfer prefill with "
+                            "backend=cute-dsl-prims, q_dtype=%s, "
+                            "kv_dtype=%s, layout=%s",
+                            self.q_data_type_prefill,
+                            self.kv_cache_dtype,
+                            get_flashinfer_layout_string(self.kv_cache_layout),
+                        )
                 attn_metadata.prefill = FIPrefill(wrapper=prefill_wrapper)
 
             if use_mm_prefix:
@@ -2472,6 +2573,13 @@ class FlashInferImpl(AttentionImpl):
         self.nvfp4_fa2 = self.is_kvcache_nvfp4 and _nvfp4_kv_on_fa2()
         self.nvfp4_trtllm = self.is_kvcache_nvfp4 and not self.nvfp4_fa2
         self.kv_cache_dtype = "nvfp4" if self.is_kvcache_nvfp4 else kv_cache_dtype
+        self.uses_separate_kv_planes = self.is_kvcache_nvfp4 or (
+            _prims_prefill_plane_contract(
+                current_platform.get_device_capability(),
+                self.kv_cache_dtype,
+                self.head_size,
+            )
+        )
         self.logits_soft_cap = logits_soft_cap
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
 
@@ -2659,7 +2767,10 @@ class FlashInferImpl(AttentionImpl):
                 KV-sharing decoder layer.
             value: shape = [num_tokens, num_kv_heads, head_size], or None for a
                 KV-sharing decoder layer.
-            kv_cache: [num_blocks, num_kv_heads, block_size, 2*head_size]
+            kv_cache: KV cache tensor with different possible shapes:
+                - packed K/V: [num_blocks, num_kv_heads, block_size, 2 * head_size]
+                - separate K/V planes used by PRIMS/NVFP4:
+                  [num_blocks, 2 * num_kv_heads, block_size, head_size]
             attn_metadata: Metadata for attention.
             output: Tensor that the attention result is written into.
             output_scale: Scale for fused output quantization. Enables the
@@ -2791,20 +2902,21 @@ class FlashInferImpl(AttentionImpl):
             )
         kv_cache_permute = fixed
 
-        # Split K/V — zero-copy views. NVFP4 stores K/V as separate head
-        # groups; other dtypes pack K/V in the content dim.
+        # Split K/V into zero-copy views. NVFP4 and PRIMS store K/V as
+        # separate head groups; other paths pack K/V in the content dim.
         hs = self.head_size
         nvfp4_kv_data = None
         nvfp4_kv_block_scales = None
-        if self.is_kvcache_nvfp4:
+        if self.uses_separate_kv_planes:
             k_cache, v_cache = kv_cache.split(self.num_kv_heads, dim=1)
             kv_cache_tuple = (
                 canonicalize_singleton_dim_strides(k_cache.permute(*stride_order)),
                 canonicalize_singleton_dim_strides(v_cache.permute(*stride_order)),
             )
-            nvfp4_kv_data, nvfp4_kv_block_scales, _ = _nvfp4_kv_views(
-                kv_cache, self.num_kv_heads, hs
-            )
+            if self.is_kvcache_nvfp4:
+                nvfp4_kv_data, nvfp4_kv_block_scales, _ = _nvfp4_kv_views(
+                    kv_cache, self.num_kv_heads, hs
+                )
         else:
             kv_cache_tuple = kv_cache_permute.split(hs, dim=-1)
 
@@ -3385,9 +3497,9 @@ class FlashInferImpl(AttentionImpl):
                     kv_layout=kv_layout,
                 )
                 return
-            if self.is_kvcache_nvfp4:
-                # (B, 2*H, N, full_dim) -> ((B, N, H, full_dim),
-                #                            (B, N, H, full_dim));
+            if self.uses_separate_kv_planes:
+                # (B, 2*H, N, plane_dim) -> ((B, N, H, plane_dim),
+                #                             (B, N, H, plane_dim));
                 # K heads first, then V heads.
                 k_cache, v_cache = kv_cache.transpose(1, 2).split(
                     self.num_kv_heads, dim=-2
