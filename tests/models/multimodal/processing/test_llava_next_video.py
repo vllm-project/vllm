@@ -16,6 +16,11 @@ from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 
 from ...utils import build_model_context
 
+VIDEO_MODELS = [
+    "llava-hf/LLaVA-NeXT-Video-7B-hf",
+    "llava-hf/llava-onevision-qwen2-0.5b-ov-hf",
+]
+
 
 class _StubModel:
     """Carries only the attributes the token-count method reads from
@@ -104,13 +109,24 @@ def test_num_mm_tokens_zero():
     ) == (0, 0)
 
 
-@pytest.mark.parametrize(
-    "model_id",
-    [
-        "llava-hf/LLaVA-NeXT-Video-7B-hf",
-        "llava-hf/llava-onevision-qwen2-0.5b-ov-hf",
-    ],
-)
+@pytest.mark.parametrize("model_id", VIDEO_MODELS)
+def test_video_render_preserves_custom_frame_size(model_id):
+    ctx = build_model_context(model_id, limit_mm_per_prompt={"video": 1})
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    frames = np.zeros((2, 32, 48, 3), dtype=np.uint8)
+    processed = processor(
+        processor.info.get_hf_processor().video_token,
+        mm_items=processor.info.parse_mm_data({"video": [frames]}),
+        hf_processor_mm_kwargs={
+            "videos_kwargs": {"do_resize": False, "do_center_crop": False}
+        },
+    )
+    pixels = processed["mm_kwargs"].get_data()["pixel_values_videos"][0]
+    assert isinstance(pixels, torch.Tensor)
+    assert pixels.shape == (2, 3, 32, 48)
+
+
+@pytest.mark.parametrize("model_id", VIDEO_MODELS)
 @pytest.mark.parametrize("num_frames", [None, 4, 8])
 @pytest.mark.parametrize("kwargs_on_init", [False, True])
 @pytest.mark.parametrize("token_prompt", [False, True])
