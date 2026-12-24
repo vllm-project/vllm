@@ -31,6 +31,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.config import OffloadingConfig, get_bool_option
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
+from vllm.v1.kv_offload.cpu.hints import DEFAULT_RETENTION_TTL_S, MAX_RETENTION_TTL_S
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
@@ -94,6 +95,7 @@ class CPUOffloadingSpec(OffloadingSpec):
         "async_init_pin_pace",
         "cache_policy_module_path",
         "cpu_bytes_to_use",
+        "default_retention_ttl_s",
         "eviction_policy",
         "max_tracker_size",
         "store_threshold",
@@ -298,6 +300,15 @@ class CPUOffloadingSpec(OffloadingSpec):
         )
         if not 0 <= self.async_init_pin_pace < float("inf"):
             raise ValueError("async_init_pin_pace must be a finite number >= 0")
+        # Lease TTL of a cpu.retain KV hint that sets no ttl_s.
+        self.default_retention_ttl_s = float(
+            self.extra_config.get("default_retention_ttl_s", DEFAULT_RETENTION_TTL_S)
+        )
+        if not 0 < self.default_retention_ttl_s <= MAX_RETENTION_TTL_S:
+            raise ValueError(
+                f"default_retention_ttl_s must be in (0, {MAX_RETENTION_TTL_S:g}], "
+                f"got {self.default_retention_ttl_s}"
+            )
 
         cpu_bytes_to_use = int(self.extra_config.get("cpu_bytes_to_use") or 0)
         if cpu_bytes_to_use < 0:
@@ -401,6 +412,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             "store_threshold": self.store_threshold,
             "max_tracker_size": self.max_tracker_size,
             "info": self.cpu_info,
+            "default_retention_ttl_s": self.default_retention_ttl_s,
         }
 
     @override
