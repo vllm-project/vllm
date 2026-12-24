@@ -314,6 +314,14 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         )
         self._complete_store(keys, event_positions, req_context, success)
 
+    def can_forward(self, key: OffloadKey) -> bool:
+        """Only a device load can remap a CPU row written at another TP.
+
+        Secondary transfers send the raw row without its writer TP.
+        """
+        chunk = self._policy.get(key)
+        return chunk is not None and self._chunk_source_tps[chunk.chunk_id] == 0
+
     def prepare_read(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> LoadStoreSpec:
@@ -1033,6 +1041,8 @@ class TieringOffloadingManager(OffloadingManager):
             record_sync=record_sync,
         )
         if primary_hit is LookupResult.HIT:
+            if exclude_tier_idx is not None and not self.primary_tier.can_forward(key):
+                return LookupResult.MISS
             return LookupResult.HIT
         if primary_hit is LookupResult.HIT_PENDING:
             return LookupResult.HIT_PENDING
@@ -1907,6 +1917,7 @@ class TieringOffloadingManager(OffloadingManager):
         resident: list[OffloadKey] = []
         pending: list[OffloadKey] = []
         missing: list[OffloadKey] = []
+        rejected: list[OffloadKey] = []
         to_promote: list[tuple[int, OffloadKey]] = []
 
         for key in keys:
@@ -1914,7 +1925,10 @@ class TieringOffloadingManager(OffloadingManager):
                 key, req_context, tier_idx, promote=promote
             )
             if result is LookupResult.HIT:
-                resident.append(key)
+                if self.primary_tier.can_forward(key):
+                    resident.append(key)
+                else:
+                    rejected.append(key)
             elif result is LookupResult.HIT_PENDING:
                 if source_tier is None:
                     pending.append(key)
@@ -1941,7 +1955,6 @@ class TieringOffloadingManager(OffloadingManager):
             )
             self._register_job(job, tier_idx)
 
-        rejected: list[OffloadKey] = []
         # A key the primary tier cannot fit is rejected.
         for source_tier, key in to_promote:
             if self._initiate_promotion(
