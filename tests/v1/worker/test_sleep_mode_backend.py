@@ -31,10 +31,12 @@ def test_worker_drives_communicator_suspension(monkeypatch, enable_nccl_comm_sus
     model's loader is told before memory is freed and after it is restored."""
     from types import SimpleNamespace
 
+    import torch
     from torch import nn
 
     from vllm.model_executor.model_loader.base_loader import bind_model_loader
     from vllm.v1.worker.gpu_worker import Worker
+    from vllm.v1.worker.utils import KVBlockCopyPlan
 
     calls: list[tuple[str, object]] = []
 
@@ -55,7 +57,11 @@ def test_worker_drives_communicator_suspension(monkeypatch, enable_nccl_comm_sus
             on_wake_up=lambda tags: calls.append(("loader.on_wake_up", tuple(tags))),
         ),
     )
-    worker.model_runner = SimpleNamespace(extensible_kv_cache=None, model=model)
+    worker.model_runner = SimpleNamespace(
+        extensible_kv_cache=None,
+        model=model,
+        kv_block_copy_plan=KVBlockCopyPlan([torch.empty(2, 1)], num_blocks=2),
+    )
     worker.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(enable_nccl_comm_suspend=enable_nccl_comm_suspend)
     )
@@ -72,6 +78,7 @@ def test_worker_drives_communicator_suspension(monkeypatch, enable_nccl_comm_sus
     )
 
     worker.sleep(level=1)
+    assert worker.model_runner.kv_block_copy_plan is None
     worker.wake_up(tags=["weights"])
 
     expected: list[tuple[str, object]] = [

@@ -609,8 +609,15 @@ def test_copy_plan_switches_grid_without_changing_compact_runs():
     long = torch.empty((16, 8 * 4096 + 3), dtype=torch.uint8)
     runs = np.concatenate([_block_copy_runs(short), _block_copy_runs(long)])
     original = runs.copy()
-    planned, tiles, split_at = _plan_copy_runs(runs, word_bytes=1, block=4096)
+    compact, tiles, split_at = _plan_copy_runs(
+        runs, word_bytes=1, block=4096, max_pairs=7
+    )
+    assert (tiles, split_at) == (9, None)
+    np.testing.assert_array_equal(compact, original)
 
+    planned, tiles, split_at = _plan_copy_runs(
+        runs, word_bytes=1, block=4096, max_pairs=8
+    )
     assert (tiles, split_at) == (9, 8)
     np.testing.assert_array_equal(planned[:513], original)
     assert planned[513:].tolist() == [
@@ -669,6 +676,19 @@ def test_copy_plan_spans_grid_z_limit():
     pairs[-1] = KVCacheBlockCopy(2, count + 1)
     with pytest.raises(AssertionError, match="Chained block copies"):
         plan.copy(pairs)
+
+    pairs[-1] = KVCacheBlockCopy(1, 2)
+    with pytest.raises(AssertionError, match="Duplicate block copy destinations"):
+        plan.copy(pairs)
+
+
+def test_copy_plan_ignores_empty_views_before_whole_storage_copy():
+    # The empty slice still has a block stride spanning the whole storage.
+    backing = torch.arange(12).view(4, 3)
+    cache = torch.arange(4)
+    copy_kv_cache_blocks_inplace([backing[:, :0], cache], 4, [KVCacheBlockCopy(1, 2)])
+    assert torch.equal(backing, torch.arange(12).view(4, 3))
+    assert cache.tolist() == [0, 1, 1, 3]
 
 
 def test_copy_cpu_kv_cache_logical_blocks_ignores_storage_padding():

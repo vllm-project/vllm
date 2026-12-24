@@ -1003,7 +1003,7 @@ def _block_copy_runs(blocks: torch.Tensor) -> np.ndarray:
 
 
 def _plan_copy_runs(
-    runs: np.ndarray, word_bytes: int, block: int
+    runs: np.ndarray, word_bytes: int, block: int, max_pairs: int
 ) -> tuple[np.ndarray, int, int | None]:
     """Build both grids from runs with byte addresses and lengths in words.
 
@@ -1012,16 +1012,17 @@ def _plan_copy_runs(
     """
     sizes = runs[:, 2]
     tiles = cdiv(int(sizes.max()), block)
-    if tiles == 1:
+    min_savings = 32768
+    potential = len(runs) * (tiles - 1)
+    if potential * max_pairs < min_savings:
         return runs, tiles, None
 
-    # Each copy has the same padding, so decide once how many block pairs
-    # it takes to save 32768 programs. Bound descriptor growth to 3x.
+    # Each pair has the same padding. Bound descriptor growth to 3x.
     long_runs = np.flatnonzero(sizes > block)
     extra = (sizes[long_runs] - 1) // block
     num_extra = int(extra.sum())
-    saved = len(runs) * (tiles - 1) - num_extra
-    if saved <= 0 or num_extra > 2 * len(runs):
+    saved = potential - num_extra
+    if saved * max_pairs < min_savings or num_extra > 2 * len(runs):
         return runs, tiles, None
 
     # The compact grid uses the original rows. A one-tile grid copies just
@@ -1031,7 +1032,7 @@ def _plan_copy_runs(
     tails = runs[np.repeat(long_runs, extra)]
     tails[:, 0] += offsets * word_bytes
     tails[:, 2] = np.minimum(tails[:, 2] - offsets, block)
-    return np.concatenate([runs, tails]), tiles, cdiv(32768, saved)
+    return np.concatenate([runs, tails]), tiles, cdiv(min_savings, saved)
 
 
 @triton.jit
@@ -1058,6 +1059,8 @@ def _kv_block_views(
     seen: set[tuple[Any, ...]] = set()
     copied_storages: set[tuple[torch.device, int]] = set()
     for cache in kv_caches:
+        if cache.numel() == 0:
+            continue
         # Layers sharing KV (cross-layer sharing) alias the same view; copy it
         # once. Hybrid models overlay layers of different kinds on one tensor,
         # so views at the same address can differ in geometry (a Mamba state
@@ -1105,7 +1108,13 @@ class KVBlockCopyPlan:
 
     BLOCK = 4096
 
-    def __init__(self, kv_caches: Iterable[torch.Tensor], num_blocks: int):
+    def __init__(
+        self,
+        kv_caches: Iterable[torch.Tensor],
+        num_blocks: int,
+        *,
+        max_pairs: int | None = None,
+    ):
         # Keep the storages underlying the absolute addresses alive.
         self.views = _kv_block_views(kv_caches, num_blocks)
         if not self.views or self.views[0].device.type != "cuda":
@@ -1118,7 +1127,12 @@ class KVBlockCopyPlan:
         self.word = {8: tl.int64, 4: tl.int32, 2: tl.int16, 1: tl.int8}[word_bytes]
         runs[:, 2] //= word_bytes
         self.num_runs = len(runs)
-        runs, self.tiles, self.split_at = _plan_copy_runs(runs, word_bytes, self.BLOCK)
+        # Destinations are distinct and at least one block is a source.
+        if max_pairs is None:
+            max_pairs = num_blocks - 1
+        runs, self.tiles, self.split_at = _plan_copy_runs(
+            runs, word_bytes, self.BLOCK, max_pairs
+        )
         self.runs = async_tensor_h2d(runs, device=self.views[0].device)
 
     def copy(self, copies: Sequence[KVCacheBlockCopy]) -> None:
@@ -1134,7 +1148,9 @@ class KVBlockCopyPlan:
 
         # Check the whole wave before splitting it across launches.
         src_ids, dst_ids = zip(*copies)
-        assert set(src_ids).isdisjoint(dst_ids), "Chained block copies"
+        destinations = set(dst_ids)
+        assert len(destinations) == len(copies), "Duplicate block copy destinations"
+        assert destinations.isdisjoint(src_ids), "Chained block copies"
         num_runs, tiles = self.num_runs, self.tiles
         if self.split_at is not None and len(copies) >= self.split_at:
             num_runs, tiles = len(self.runs), 1
@@ -1158,7 +1174,9 @@ def copy_kv_cache_blocks_inplace(
     kv_cache_block_copies: Sequence[KVCacheBlockCopy],
 ) -> None:
     if kv_cache_block_copies:
-        KVBlockCopyPlan(kv_caches, num_blocks).copy(kv_cache_block_copies)
+        KVBlockCopyPlan(
+            kv_caches, num_blocks, max_pairs=len(kv_cache_block_copies)
+        ).copy(kv_cache_block_copies)
 
 
 def is_uniform_query_len(num_reqs: int, num_tokens: int, max_query_len: int) -> bool:
