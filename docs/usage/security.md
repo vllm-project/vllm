@@ -677,6 +677,24 @@ If tenants must be isolated from each other, enforce it in the deployment archit
 - Run a dedicated vLLM instance per tenant.
 - Place a gateway in front of vLLM that authenticates callers and scopes client-supplied cache identifiers, such as `cache_salt` and multimodal `uuid` values, per tenant.
 
+### Request inputs to control at a gateway
+
+These inputs reach beyond the request that carries them. A gateway in front of untrusted clients should set, check or remove them. Where a row says "else", the first source that is set wins. Some endpoints read only one of the sources, so set all of them.
+
+| Input | What it decides | What limits it in vLLM |
+| --- | --- | --- |
+| `cache_salt` | Which requests can reuse each other's prefix cache blocks | Nothing. Requests without a salt share with each other. |
+| `uuid` of a media part, `features.mm_hashes` on `/inference/v1/generate` | The [cache identity](#multimodal-media-uuid-security) of a media item | Nothing |
+| `kv_transfer_params`, `ec_transfer_params` | Where KV blocks and encoder outputs are read from and sent to | Transfers need a KV or encoder cache connector. `kv_transfer_params.prompt_token_ids`, which replaces the rendered prompt, also works without one under `--enable-prompt-token-ids`. |
+| `X-data-parallel-rank` | The data-parallel engine that runs the request | Nothing |
+| `X-Vllm-Priority`, else `priority` | The order in the scheduler | Unused without `--scheduling-policy priority` |
+| `X-Request-Id`, else `request_id` | The request ID, which `/inference/v1/abort_requests` aborts by | That endpoint needs `--enable-scale-out` or `--tokens-only` |
+| `session_id`, else `X-Session-ID`, else `vllm_xargs.session_id` | The session on KV cache events, and the lease of a KV hint that names none | Nothing |
+| `store`, `background`, `previous_response_id` | Responses that stay on the server and are returned to any caller with the ID | Off without `VLLM_ENABLE_RESPONSES_API_STORE=1` |
+| `vllm_xargs.kv_cache_report_mode` | `"full"` repeats the KV cache event of every reused block | Unused without KV cache events |
+
+`max_load_tokens`, `max_offload_tokens` and `kv_load_tiers` inside `kv_transfer_params` only limit how the request itself uses [offloaded storage](../features/kv_offloading_usage.md#per-request-load-control).
+
 ## Prefix Cache Timing Side-Channel Mitigation (Cache Salting)
 
 ### Background
