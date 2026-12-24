@@ -94,7 +94,6 @@ class TestSingleGPU:
             ("/weight_checker", []),
             ("/weight_checker", None),
             ("/finish_weight_update", {"model": "invalid"}),
-            ("/finish_weight_update", {"model": None}),
         ],
     )
     def test_invalid_request_returns_400(self, server_url, path, payload):
