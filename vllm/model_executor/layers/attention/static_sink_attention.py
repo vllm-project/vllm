@@ -86,14 +86,15 @@ def create_static_sink_attention_backend(
             common_attn_metadata.seq_lens[
                 common_attn_metadata.seq_lens == self.sink_len
             ] = 0
+            max_num_req_blocks = cdiv(common_attn_metadata.max_seq_len, self.block_size)
             common_attn_metadata.max_seq_len = (
                 common_attn_metadata.max_seq_len + self.sink_len
             )
-            max_num_blocks = cdiv(common_attn_metadata.max_seq_len, self.block_size)
             num_reqs = common_attn_metadata.num_reqs
             self.block_table_with_sink[
-                :num_reqs, self.num_sink_blocks : self.num_sink_blocks + max_num_blocks
-            ] = common_attn_metadata.block_table_tensor[:, :max_num_blocks]
+                :num_reqs,
+                self.num_sink_blocks : self.num_sink_blocks + max_num_req_blocks,
+            ] = common_attn_metadata.block_table_tensor[:, :max_num_req_blocks]
             common_attn_metadata.block_table_tensor = self.block_table_with_sink[
                 :num_reqs
             ]
