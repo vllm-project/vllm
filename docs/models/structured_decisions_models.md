@@ -10,7 +10,6 @@ used for classification and routing.
 
 | Architecture              | ReadStrategy               | Task             | Head              | Example HF Models                          |
 |---------------------------|----------------------------|------------------|-------------------|--------------------------------------------|
-| `ClefFlashForJointSchema` | `ClefFlashStrategy`        | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-flash`                    |
 | `Gemma4ForCausalLM`       | `NextTokenStrategy`        | `generate`       | N/A               | `google/gemma-4-E2B-it`                    |
 | `Gemma4ForSlotDecision`   | `SlotLMStrategy`           | `generate`       | LM head (fp32)    | `baselabs/bison-1`, `baselabs/groundhog-1` |
 | `NemotronForDecision`     | `NemotronDecisionStrategy` | `generate`       | LM head           |                                            |
@@ -25,6 +24,7 @@ used for classification and routing.
 | Architecture                            | Inputs                                | ReadStrategy                   | Task             | Head              | Example HF Models                        |
 |-----------------------------------------|---------------------------------------|--------------------------------|------------------|-------------------|------------------------------------------|
 | `Clef2ForJointSchema`                   | T + I + V                             | `ClefFlashStrategy`            | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-2`                      |
+| `ClefFlashForJointSchema`               | T + I + V                             | `ClefFlashStrategy`            | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-flash`                  |
 | `ClefOmniForJointSchema`                | T + I + V                             | `JointSchemaStrategy`          | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-omni`                   |
 | `D3ForSequenceClassification`           | T + I + V                             | `D3Strategy`                   | `classify`       | Linear (`score`)  | `vllm-sr/d3`, `vllm-sr/d3-mini`, etc.    |
 | `Gemma4ForConditionalGeneration`        | T + I<sup>+</sup> + V + A<sup>*</sup> | `NextTokenStrategy`            | `generate`       | N/A               | `google/gemma-4-E2B-it`, etc.            |

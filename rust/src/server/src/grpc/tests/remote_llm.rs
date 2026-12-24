@@ -1239,7 +1239,7 @@ async fn remote_llm_engine_error_reaches_the_client() {
           {
             "status": 500,
             "error": {
-              "message": "failed to collect chat completion response: remote error: code: 'Internal error', message: \"engine failed during generation\"",
+              "message": "failed to collect chat completion response: remote error: Internal: engine failed during generation",
               "type": "InternalServerError",
               "param": null,
               "code": 500
@@ -1249,7 +1249,7 @@ async fn remote_llm_engine_error_reaches_the_client() {
             "status": 200,
             "event_count": 3,
             "error": {
-              "message": "chat stream failed: remote error: code: 'Internal error', message: \"engine failed during generation\"",
+              "message": "chat stream failed: remote error: Internal: engine failed during generation",
               "type": "InternalServerError",
               "param": null,
               "code": 500
@@ -1397,6 +1397,7 @@ fn prompt_and_h_frames() -> Vec<Result<pb::GenerateResponse, Status>> {
                 ..Default::default()
             }),
             outputs: None,
+            prefill_progress: None,
         }),
         Ok(pb::GenerateResponse {
             prompt_info: None,
@@ -1405,6 +1406,7 @@ fn prompt_and_h_frames() -> Vec<Result<pb::GenerateResponse, Status>> {
                 token_ids: vec![u32::from(b'h')],
                 ..Default::default()
             }),
+            prefill_progress: None,
         }),
     ]
 }
@@ -1548,9 +1550,9 @@ async fn remote_llm_rejects_unsupported_fields() {
 
     expect![[r#"
         n: 400 BadRequestError param="n > 1" "`n > 1` is not supported"
-        vllm_xargs: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Internal error', message: \"the worker was called\""
-        kv_transfer_params: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Internal error', message: \"the worker was called\""
-        X-data-parallel-rank: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Internal error', message: \"the worker was called\"""#]].assert_eq(&lines.join("\n"));
+        vllm_xargs: 500 InternalServerError param=null "failed to submit chat request: remote error: Internal: the worker was called"
+        kv_transfer_params: 500 InternalServerError param=null "failed to submit chat request: remote error: Internal: the worker was called"
+        X-data-parallel-rank: 500 InternalServerError param=null "failed to submit chat request: remote error: Internal: the worker was called""#]].assert_eq(&lines.join("\n"));
 }
 
 /// A worker whose model is shorter than the frontend's limit rejects a prompt
@@ -1591,7 +1593,7 @@ async fn remote_llm_worker_rejection_is_a_bad_request() {
             "status": 400,
             "body": {
               "error": {
-                "message": "code: 'Client specified an invalid argument', message: \"This model's maximum context length is 4 tokens. However, your prompt contains 5 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.\"",
+                "message": "This model's maximum context length is 4 tokens. However, your prompt contains 5 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.",
                 "type": "BadRequestError",
                 "param": null,
                 "code": 400
@@ -1602,7 +1604,7 @@ async fn remote_llm_worker_rejection_is_a_bad_request() {
             "status": 400,
             "body": {
               "error": {
-                "message": "code: 'Client specified an invalid argument', message: \"This model's maximum context length is 4 tokens. However, your prompt contains 5 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.\"",
+                "message": "This model's maximum context length is 4 tokens. However, your prompt contains 5 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.",
                 "type": "BadRequestError",
                 "param": null,
                 "code": 400

@@ -52,10 +52,7 @@ from transformers.models.qwen3_vl.video_processing_qwen3_vl import (
 )
 from transformers.video_utils import VideoMetadata
 
-from vllm.compilation.decorators import (
-    should_torch_compile_mm_encoder,
-    support_torch_compile,
-)
+from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.multimodal import (
     MultiModalConfig,
@@ -75,6 +72,7 @@ from vllm.model_executor.layers.fusion.mm_input_norm import (
     IdentityInputNorm,
     build_mm_input_norm,
 )
+from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
@@ -189,13 +187,6 @@ logger = init_logger(__name__)
 DUMMY_VIDEO_NUM_FRAMES = 2048
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class Qwen3_VisionPatchEmbed(nn.Module):
     def __init__(
         self,
@@ -262,17 +253,6 @@ class Qwen3_VisionMLP(nn.Module):
         return mlp_output
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 0,
-        "cu_seqlens": 0,
-        "rotary_pos_emb_cos": 0,
-        "rotary_pos_emb_sin": 0,
-        "sequence_lengths": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class Qwen3_VisionBlock(nn.Module):
     def __init__(
         self,
@@ -286,7 +266,7 @@ class Qwen3_VisionBlock(nn.Module):
     ) -> None:
         super().__init__()
         if norm_layer is None:
-            norm_layer = partial(nn.LayerNorm, eps=1e-6)
+            norm_layer = partial(LayerNorm, eps=1e-6, enforce_enable=True)
         self.norm1 = norm_layer(dim)
         self.norm2 = norm_layer(dim)
         self.attn = Qwen2_5_VisionAttention(
@@ -313,18 +293,24 @@ class Qwen3_VisionBlock(nn.Module):
         rotary_pos_emb_sin: torch.Tensor,
         max_seqlen: torch.Tensor,  # Only used for Flash Attention
         sequence_lengths: torch.Tensor,  # Only used for FlashInfer CuDNN backend
-    ) -> torch.Tensor:
-        x = x + self.attn(
-            self.norm1(x),
+        residual: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = x
+            x = self.norm1(x)
+        else:
+            x, residual = self.norm1(x, residual=residual)
+        x = self.attn(
+            x,
             cu_seqlens=cu_seqlens,
             rotary_pos_emb_cos=rotary_pos_emb_cos,
             rotary_pos_emb_sin=rotary_pos_emb_sin,
             max_seqlen=max_seqlen,
             sequence_lengths=sequence_lengths,
         )
-
-        x = x + self.mlp(self.norm2(x))
-        return x
+        x, residual = self.norm2(x, residual=residual)
+        x = self.mlp(x)
+        return x, residual
 
 
 class Qwen3_VisionPatchMerger(nn.Module):
@@ -436,7 +422,7 @@ class Qwen3_VisionTransformer(nn.Module):
 
         self.pos_embed = nn.Embedding(self.num_position_embeddings, self.hidden_size)
 
-        norm_layer = partial(nn.LayerNorm, eps=norm_eps)
+        norm_layer = partial(LayerNorm, eps=norm_eps, enforce_enable=True)
         head_dim = self.hidden_size // self.num_heads
 
         # FP8 attention: Q/K/V become independent contiguous tensors
@@ -699,25 +685,31 @@ class Qwen3_VisionTransformer(nn.Module):
             encoder_metadata = self.prepare_encoder_metadata(grid_thw_list)
 
         pos_embeds = encoder_metadata["pos_embeds"]
-        hidden_states = hidden_states + pos_embeds
+        assert pos_embeds is not None
         hidden_states = hidden_states.unsqueeze(1)
+        residual: torch.Tensor | None = pos_embeds.unsqueeze(1)
 
         deepstack_feature_lists = []
         for layer_num, blk in enumerate(self.blocks):
-            hidden_states = blk(
+            hidden_states, residual = blk(
                 hidden_states,
                 cu_seqlens=encoder_metadata["cu_seqlens"],
                 rotary_pos_emb_cos=encoder_metadata["rotary_pos_emb_cos"],
                 rotary_pos_emb_sin=encoder_metadata["rotary_pos_emb_sin"],
                 max_seqlen=encoder_metadata["max_seqlen"],
                 sequence_lengths=encoder_metadata.get("sequence_lengths"),
+                residual=residual,
             )
             if layer_num in self.deepstack_visual_indexes:
+                hidden_states = hidden_states + residual
+                residual = None
                 deepstack_merger_idx = self.deepstack_visual_indexes.index(layer_num)
                 deepstack_feature = self.deepstack_merger_list[deepstack_merger_idx](
                     hidden_states
                 )
                 deepstack_feature_lists.append(deepstack_feature)
+        if residual is not None:
+            hidden_states = hidden_states + residual
         hidden_states = self.merger(hidden_states)
         hidden_states = torch.cat(
             [hidden_states] + deepstack_feature_lists, dim=1
