@@ -2196,6 +2196,7 @@ def _minimax_aiter_triton_mxfp4_bf16_layer(
     quant_swiglu: tuple[float | None, float | None, float | None],
     model_swiglu: tuple[float | None, float | None, float | None],
     expected_swiglu: tuple[float, float, float | None],
+    intermediate_size_unpadded: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """A MiniMax layer on `AITER_TRITON_MXFP4_BF16`, and the same layer in fp32
     from the dequantized weights, routed by vLLM's top-k.
@@ -2266,6 +2267,11 @@ def _minimax_aiter_triton_mxfp4_bf16_layer(
     # The conversion rewrites the weights in place; dequantize them first.
     w13_dq = mxfp4_dequantize(w13_q, w13_s)
     w2_dq = mxfp4_dequantize(w2_q, w2_s)
+    if intermediate_size_unpadded is not None:
+        # The reference drops the padding; the layer's weights keep it nonzero.
+        padding = slice(intermediate_size_unpadded, intermediate_size)
+        w13_dq.view(num_experts, 2, intermediate_size, hidden_size)[:, :, padding] = 0
+        w2_dq[..., padding] = 0
 
     x = torch.randn(num_tokens, hidden_size, dtype=dtype, device=device)
     router_logits = 2.0 * torch.randn(num_tokens, num_experts, device=device)
@@ -2305,6 +2311,7 @@ def _minimax_aiter_triton_mxfp4_bf16_layer(
         swiglu_alpha=model_swiglu[0],
         swiglu_beta=model_swiglu[1],
         swiglu_limit=model_swiglu[2],
+        intermediate_size_per_partition_unpadded=intermediate_size_unpadded,
     )
     layer = torch.nn.Module()
     layer.moe_config = moe_config
@@ -2399,6 +2406,28 @@ def test_aiter_triton_mxfp4_bf16_minimax(
     # bf16 kernel against fp32 reference: 0.0029 over 20 seeds per case. A
     # wrong alpha, residual, clamp, gate/up layout, router, correction bias or
     # scaling factor gives 0.086 or more; 0.015 is the log midpoint.
+    relative_error = (out - ref).norm() / ref.norm()
+    assert relative_error < 0.015, f"relative L2 error {relative_error:.4f}"
+
+
+@pytest.mark.skipif(not ROCM_GFX942, reason="Requires gfx942")
+@pytest.mark.skipif(
+    not is_aiter_found_and_supported(),
+    reason="Requires ROCm with a supported AITER install",
+)
+@torch.inference_mode()
+def test_aiter_triton_mxfp4_bf16_skips_intermediate_padding(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The expert GEMMs do not read past the unpadded intermediate size."""
+    out, ref = _minimax_aiter_triton_mxfp4_bf16_layer(
+        monkeypatch,
+        "SILU",
+        _UNSET_SWIGLU,
+        _UNSET_SWIGLU,
+        (1.0, 0.0, None),
+        intermediate_size_unpadded=288,
+    )
     relative_error = (out - ref).norm() / ref.norm()
     assert relative_error < 0.015, f"relative L2 error {relative_error:.4f}"
 
