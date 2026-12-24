@@ -66,6 +66,8 @@ class SnapshotCache:
             g for g in groups if not g.manager_cls.can_refill_context
         ]
         self.block_sizes = {i: g.block_size for g in groups for i in g.group_ids}
+        full = (g.group_ids for g in groups if g.manager_cls.requires_full_context)
+        self.full_context_ids = set(chain.from_iterable(full))
 
     def find_snapshot(
         self,
@@ -137,7 +139,7 @@ class SnapshotCache:
 
     def evict(self, pool: SnapshotBlockPool, num_blocks: int) -> None:
         """Evict snapshots until the requesting pool can satisfy the allocation."""
-        group_ids = [gid for gid, p in enumerate(self.block_pools) if p == pool]
+        group_ids = {gid for gid, p in enumerate(self.block_pools) if p == pool}
         # A shared prefix gets one trip to the back of LRU per allocation.
         remaining = len(self._evict_first) + len(self.lru)
         while pool.free_block_queue.num_free_blocks < num_blocks:
@@ -145,7 +147,9 @@ class SnapshotCache:
             key, _ = queue.popitem(last=False)
             node = self.nodes[key]
             shared = queue is self.lru and len(node.children) > 1
-            blocks = chain.from_iterable(node.blocks[gid] for gid in group_ids)
+            # Children inherit full-context blocks, so evicting won't release them.
+            kept = self.full_context_ids if node.children and remaining > 0 else set()
+            blocks = chain.from_iterable(node.blocks[gid] for gid in group_ids - kept)
             if (shared and remaining > 0) or all(b.ref_cnt for b in blocks):
                 self.lru[key] = None
             else:

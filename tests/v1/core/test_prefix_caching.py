@@ -629,6 +629,96 @@ def test_hisparse_prefix_eviction(evict_host, with_mamba):
     assert manager.reset_prefix_cache()
 
 
+@pytest.mark.parametrize("evict_host", [True, False])
+def test_hisparse_snapshot_eviction_prefers_reclaimable_pool_victim(evict_host):
+    """Evicting a parent whose requesting-pool blocks transfer to a child
+    frees nothing in that pool; pick a victim that actually releases capacity."""
+    size = HISPARSE_BLOCK_SIZE
+    config = make_hisparse_kv_cache_config(32, 16)
+    mamba = _make_hybrid_kv_cache_config(size, config.num_blocks, ["mamba"])
+    config.kv_cache_groups.insert(0, mamba.kv_cache_groups[0])
+    manager = make_kv_cache_manager(
+        config, max_model_len=128, enable_caching=True, hash_block_size=size
+    )
+    assert manager.uses_snapshots
+    cache = manager.coordinator.snapshot_cache
+    assert cache is not None
+
+    tokens_a = list(range(size))
+    tokens_b = tokens_a + list(range(size, 2 * size))
+    tokens_x = list(range(100, 100 + size))
+
+    req_a = make_request("a", tokens_a, size, sha256)
+    assert _allocate_scheduled(manager, req_a, len(tokens_a))
+    _publish_hisparse_pages(manager)
+    manager.new_step_starts()
+    manager.free(req_a)
+
+    req_b = make_request("b", tokens_b, size, sha256)
+    blocks_b, hit_b, _ = manager.get_computed_blocks(req_b)
+    assert hit_b == size
+    assert _allocate_scheduled(
+        manager,
+        req_b,
+        len(tokens_b) - hit_b,
+        num_new_computed_tokens=hit_b,
+        new_computed_blocks=blocks_b,
+    )
+    _publish_hisparse_pages(manager)
+    manager.new_step_starts()
+    manager.free(req_b)
+
+    req_x = make_request("x", tokens_x, size, sha256)
+    assert _allocate_scheduled(manager, req_x, len(tokens_x))
+    _publish_hisparse_pages(manager)
+    manager.new_step_starts()
+    manager.free(req_x)
+
+    # Touch B without adding a new snapshot so LRU order is A, X, B.
+    req_b_touch = make_request("b_touch", tokens_b + [999], size, sha256)
+    blocks_bt, hit_bt, _ = manager.get_computed_blocks(req_b_touch)
+    assert hit_bt == 2 * size
+    assert _allocate_scheduled(
+        manager,
+        req_b_touch,
+        1,
+        num_new_computed_tokens=hit_bt,
+        new_computed_blocks=blocks_bt,
+    )
+    manager.new_step_starts()
+    manager.free(req_b_touch)
+    assert list(cache.lru) == [
+        req_a.block_hashes[0],
+        req_x.block_hashes[0],
+        req_b.block_hashes[1],
+    ]
+
+    host_pool = _host_manager(manager).block_pool
+    gpu_pool = manager.block_pool
+    pool = host_pool if evict_host else gpu_pool
+    # Drain the requesting pool's free queue, then request one more block.
+    drain = pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
+    assert pool.free_block_queue.num_free_blocks == 0
+    extra = pool.get_new_blocks(1)
+
+    probe_a = make_request("probe_a", tokens_a + [500], size, sha256)
+    probe_b = make_request("probe_b", tokens_b + [500], size, sha256)
+    probe_x = make_request("probe_x", tokens_x + [500], size, sha256)
+    if evict_host:
+        # A's host block transfers to B, so host pressure must evict X first.
+        assert manager.get_computed_blocks(probe_a)[1] == size
+        assert manager.get_computed_blocks(probe_b)[1] == 2 * size
+        assert manager.get_computed_blocks(probe_x)[1] == 0
+    else:
+        # Control: A releases its GPU Mamba block, so GPU pressure evicts A.
+        assert manager.get_computed_blocks(probe_a)[1] == 0
+        assert manager.get_computed_blocks(probe_b)[1] == 2 * size
+        assert manager.get_computed_blocks(probe_x)[1] == size
+
+    pool.free_blocks(drain + extra)
+    assert manager.reset_prefix_cache()
+
+
 def test_hisparse_host_pressure_skips_pages_with_pending_writes():
     """Idle indexer blocks cannot satisfy a host allocation."""
     manager = make_hisparse_kv_cache_manager(32, 6, enable_caching=True)
