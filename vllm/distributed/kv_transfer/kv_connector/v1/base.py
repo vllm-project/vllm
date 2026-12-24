@@ -44,7 +44,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import torch
 
@@ -210,6 +210,15 @@ class KVConnectorWorkerMetadata(ABC):
         pass
 
 
+class AdmissionLimits(NamedTuple):
+    """What the scheduler's admission check allows a waiting request."""
+
+    # Free blocks the request may take.
+    num_available_blocks: int
+    # Tokens its full sequence must fit, with the first decode step's slots.
+    num_full_sequence_tokens: int
+
+
 class KVConnectorBase_V1(ABC):
     """Base class for KV connectors."""
 
@@ -327,6 +336,9 @@ class KVConnectorBase_V1(ABC):
             raise ValueError("kv_transfer_config must be set for KVConnectorBase_V1")
         self._kv_cache_config = kv_cache_config
         self._kv_cache_manager: KVCacheManager | None = None
+        self._get_admission_limits: (
+            Callable[[Request, bool], AdmissionLimits] | None
+        ) = None
         self._role = role
 
     @property
@@ -619,6 +631,13 @@ class KVConnectorBase_V1(ABC):
         """Bind the scheduler's cache manager after it has been constructed."""
         self._kv_cache_manager = kv_cache_manager
         self.bind_gpu_block_pool(kv_cache_manager.block_pool)
+
+    def bind_admission_limits(
+        self, get_admission_limits: Callable[["Request", bool], AdmissionLimits]
+    ) -> None:
+        """Bind the scheduler's admission limits for a waiting request, given
+        whether its KV loads asynchronously."""
+        self._get_admission_limits = get_admission_limits
 
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         """Bind the GPU block pool to the connector for per-GPU block status tracking.

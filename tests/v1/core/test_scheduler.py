@@ -9675,6 +9675,39 @@ def test_async_load_admission_reads_parked_reservations_from_cache(monkeypatch):
     assert scheduler._parked_reserved_blocks == sum(map(remaining, parked)) > 0
 
 
+def test_admission_limits_follow_allocate_slots():
+    """A connector reads the limits `allocate_slots` applies: the watermark
+    beside a running request, the reservations an async load must leave, and
+    the first decode step's slots."""
+    from tests.v1.kv_connector.unit.utils import create_model_runner_output
+
+    scheduler = create_scheduler(
+        use_kv_connector=mock_kv(matched_tokens=32, is_async=True)
+    )
+    scheduler._decode_step_tokens = 5
+    manager = scheduler.kv_cache_manager
+    manager.watermark_blocks = 3
+    running, parked, waiting = create_requests(3, num_tokens=80)
+    scheduler.add_request(running)
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        create_model_runner_output([], finished_recving={running.request_id}),
+    )
+    scheduler.add_request(parked)
+    scheduler.schedule()
+    assert running.status == RequestStatus.RUNNING
+    reserved = scheduler._inflight_prefill_reserved_blocks()
+    assert reserved > 0
+
+    available = manager.get_num_free_blocks() - 3
+    num_tokens = waiting.num_tokens + 5
+    assert scheduler._get_admission_limits(waiting, False) == (available, num_tokens)
+    assert scheduler._get_admission_limits(waiting, True) == (
+        available - reserved,
+        num_tokens,
+    )
+
+
 def test_failed_load_reservation_keeps_new_async_loads_out():
     """Promotion frees a failed load's blocks, but it still needs its full sequence.
     A stale reservation would admit a new load into them and overcommit the pool."""

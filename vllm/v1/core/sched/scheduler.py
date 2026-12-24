@@ -32,7 +32,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
     KVConnectorRole,
     SupportsHMA,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    AdmissionLimits,
+    KVConnectorMetadata,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
@@ -414,6 +417,7 @@ class Scheduler(SchedulerInterface):
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
+            self.connector.bind_admission_limits(self._get_admission_limits)
         self.kv_checksum = KVChecksumScheduler.create(
             self.vllm_config, self.kv_cache_manager, self.connector
         )
@@ -4078,6 +4082,23 @@ class Scheduler(SchedulerInterface):
             if stage is not None:
                 kv_fetch_stages[request] = stage
                 self._kv_fetch_counts[stage] += 1
+
+    def _get_admission_limits(
+        self, request: Request, load_kv_async: bool
+    ) -> AdmissionLimits:
+        """What `allocate_slots` allows a waiting request in `schedule`."""
+        num_available_blocks = self.kv_cache_manager.get_num_free_blocks()
+        if self.running and request.status in (
+            RequestStatus.WAITING,
+            RequestStatus.PREEMPTED,
+        ):
+            num_available_blocks -= self.kv_cache_manager.watermark_blocks
+        if load_kv_async:
+            num_available_blocks -= self._inflight_prefill_reserved_blocks()
+        return AdmissionLimits(
+            num_available_blocks,
+            min(request.num_tokens + self._decode_step_tokens, self.max_model_len),
+        )
 
     def _inflight_prefill_reserved_blocks(self) -> int:
         """Num blocks in-flight prefills still need to finish (their reservation)."""

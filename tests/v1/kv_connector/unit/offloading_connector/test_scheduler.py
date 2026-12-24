@@ -3330,6 +3330,7 @@ def _make_tiering_engine_scheduler(
     num_blocks: int = 64,
     model: str = "facebook/opt-125m",
     reserve_full_isl: bool = True,
+    watermark: float = 0.0,
     **extra_config: Any,
 ):
     """A real engine scheduler whose OffloadingConnector runs the real
@@ -3340,6 +3341,7 @@ def _make_tiering_engine_scheduler(
     vllm_config.parallel_config.world_size = num_workers
     vllm_config.scheduler_config.async_scheduling = False
     vllm_config.scheduler_config.scheduler_reserve_full_isl = reserve_full_isl
+    vllm_config.scheduler_config.watermark = watermark
     vllm_config.kv_transfer_config = KVTransferConfig(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
@@ -3454,11 +3456,13 @@ class RecordingLRUCachePolicy(LRUCachePolicy):
     "secondary_tiers", [[], [{"type": "example"}]], ids=["cpu", "cpu_and_secondary"]
 )
 @pytest.mark.parametrize(
-    "num_blocks, num_tokens, reserve_full_isl, sync_load_budget_bytes",
+    "num_blocks, num_tokens, reserve_full_isl, sync_load_budget_bytes, watermark",
     [
-        pytest.param(14, 17, True, 0, id="flag_on"),
-        pytest.param(15, 29, False, 0, id="flag_off"),
-        pytest.param(15, 29, False, 1, id="flag_off_over_budget"),
+        pytest.param(14, 17, True, 0, 0.0, id="flag_on"),
+        pytest.param(15, 29, False, 0, 0.0, id="flag_off"),
+        pytest.param(15, 29, False, 1, 0.0, id="flag_off_over_budget"),
+        pytest.param(12, 29, False, 1 << 30, 0.0, id="flag_off_within_budget"),
+        pytest.param(13, 29, False, 1 << 30, 0.1, id="watermark"),
     ],
 )
 def test_waiting_cpu_hit_is_not_pinned(
@@ -3467,11 +3471,13 @@ def test_waiting_cpu_hit_is_not_pinned(
     num_tokens,
     reserve_full_isl,
     sync_load_budget_bytes,
+    watermark,
     tmp_path,
     monkeypatch,
 ):
-    """A CPU hit of an async load stays unpinned until the full input fits,
-    with or without `scheduler_reserve_full_isl`."""
+    """A CPU hit stays unpinned until its blocks fit what core's admission
+    leaves: the full input under `scheduler_reserve_full_isl` or for an async
+    load, else the hit itself."""
     monkeypatch.setattr(
         "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
     )
@@ -3482,6 +3488,7 @@ def test_waiting_cpu_hit_is_not_pinned(
         num_blocks=num_blocks,
         model=str(model),
         reserve_full_isl=reserve_full_isl,
+        watermark=watermark,
         sync_load_budget_bytes=sync_load_budget_bytes,
         eviction_policy="RecordingLRUCachePolicy",
         cache_policy_module_path=__name__,
@@ -3544,7 +3551,15 @@ def test_waiting_cpu_hit_is_not_pinned(
         assert job.src_spec.chunk_ids.tolist() == stored.store_spec.chunk_ids.tolist()
         assert counts == (4, 0)
 
-        _report_jobs(scheduler, output, {job_id})
+        scheduler.update_from_output(
+            output,
+            create_model_runner_output(
+                scheduler.running,
+                kv_connector_worker_meta=OffloadingWorkerMetadata(
+                    completed_jobs={job_id: 1}
+                ),
+            ),
+        )
         assert all(manager.primary_tier.is_evictable(key) for key in keys)
     finally:
         scheduler.shutdown()
