@@ -19,6 +19,7 @@ from vllm.model_executor.layers.mamba.ops.gather_initial_states import (  # noqa
 from vllm.model_executor.layers.mamba.ops.scatter_states import (  # noqa: E402
     scatter_states,
 )
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
 
 # A small GDN-like state: (slots, heads, rows, cols).
 SLOTS, HEADS, ROWS, COLS = 512 + 3, 4, 128, 128
@@ -99,6 +100,56 @@ def test_scatter_correctness(pool_dtype, src_dtype, batch, strided):
     got = pool.clone()
     scatter_states(got, src, indices)
     torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "padding,storage_offset",
+    [(1, 0), (4, 0), (0, 1)],
+    ids=["odd-bf16-stride", "8byte-stride", "unaligned-base"],
+)
+@pytest.mark.parametrize("src_dtype", [torch.bfloat16, torch.float32])
+def test_scatter_unaligned_rows(padding, storage_offset, src_dtype):
+    row_size = 128
+    storage = torch.arange(
+        4 * (row_size + padding) + storage_offset,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    pool = storage[storage_offset:].view(4, row_size + padding)[:, :row_size]
+    src = torch.randn(3, row_size, device="cuda", dtype=src_dtype)
+    indices = torch.tensor([3, 2, NULL_BLOCK_ID], device="cuda", dtype=torch.int32)
+
+    want = pool.clone()
+    want[3] = src[0].to(pool.dtype)
+    want[2] = src[1].to(pool.dtype)
+    scatter_states(pool, src, indices)
+    torch.testing.assert_close(pool, want, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    ("state_shape", "expected_aligned"),
+    [((4, 128, 128), True), ((1, 1, 129), False)],
+    ids=["aligned", "unaligned"],
+)
+def test_scatter_warmup_keys_handle_fake_tensor_alignment(
+    state_shape, expected_aligned
+):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    keys = scatter_states.get_warmup_keys(
+        state_shape=state_shape,
+        state_dtype=torch.bfloat16,
+        indices_dtype=torch.int32,
+        max_num_tokens=4,
+    )
+    assert keys
+
+    with FakeTensorMode():
+        state = torch.empty((1, *state_shape), dtype=torch.bfloat16, device="cuda")
+        src = torch.empty((1, *state_shape), dtype=torch.bfloat16, device="cuda")
+        indices = torch.empty((1,), dtype=torch.int32, device="cuda")
+        _, kwargs = scatter_states._dispatch_fn(state, src, indices)
+    assert kwargs["state_rows_aligned"] is expected_aligned
 
 
 def test_one_variant_for_every_batch_layout():

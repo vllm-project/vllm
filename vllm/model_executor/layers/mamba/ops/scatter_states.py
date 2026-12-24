@@ -4,6 +4,7 @@
 from typing import Any
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
 
 from vllm.model_executor.warmup.jit_warmup import WarmupIntRange
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
@@ -30,6 +31,7 @@ def _scatter_states_kernel(
     stride_indices,
     row_size: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    state_rows_aligned: tl.constexpr,
     launch_pdl: tl.constexpr,
     NULL_BLOCK_ID: tl.constexpr,
 ):
@@ -48,7 +50,9 @@ def _scatter_states_kernel(
     # blocks, so it must not receive state.
     mask = mask & (state_idx != NULL_BLOCK_ID)
     values = tl.load(src_ptr + batch_idx * stride_src_batch + offsets, mask=mask)
-    state_row = tl.multiple_of(state_ptr + state_idx * stride_state_batch, 16)
+    state_row = state_ptr + state_idx * stride_state_batch
+    if state_rows_aligned:
+        state_row = tl.multiple_of(state_row, 16)
     tl.store(state_row + offsets, values, mask=mask)
 
 
@@ -104,18 +108,24 @@ def scatter_states(
     row_size = state[0].numel()
     assert state[0].is_contiguous()
     assert src[0].is_contiguous()
-    # The kernel hints 16-byte aligned state rows. (Warm-up passes fake
-    # tensors, which have no data_ptr; allocations are 16-byte aligned.)
-    assert state.storage_offset() * state.element_size() % 16 == 0
-    assert state.stride(0) * state.element_size() % 16 == 0
+    state_stride = state.stride(0)
+    if isinstance(state, FakeTensor):
+        base_aligned = (
+            getattr(state, "_vllm_warmup_aligned", True)
+            and state.storage_offset() * state.element_size() % 16 == 0
+        )
+    else:
+        base_aligned = state.data_ptr() % 16 == 0
+    state_rows_aligned = base_aligned and state_stride * state.element_size() % 16 == 0
     block_size = min(triton.next_power_of_2(row_size), 1024)
     grid = (triton.cdiv(row_size, block_size), indices.numel())
     return grid, dict(
-        stride_state_batch=state.stride(0),
+        stride_state_batch=state_stride,
         stride_src_batch=src.stride(0),
         stride_indices=indices.stride(0),
         row_size=row_size,
         BLOCK_SIZE=block_size,
+        state_rows_aligned=state_rows_aligned,
         num_warps=8,
         launch_pdl=current_platform.is_arch_support_pdl(),
         NULL_BLOCK_ID=NULL_BLOCK_ID,
