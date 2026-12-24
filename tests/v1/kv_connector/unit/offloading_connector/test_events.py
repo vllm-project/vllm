@@ -580,6 +580,8 @@ def _real_request(
     req_id: str,
     token_ids: list[int],
     block_hashes: list[BlockHash],
+    *,
+    cache_salt: str | None = None,
 ) -> Request:
     return Request(
         request_id=req_id,
@@ -587,6 +589,7 @@ def _real_request(
         sampling_params=SamplingParams(max_tokens=1),
         pooling_params=None,
         block_hashes=block_hashes,
+        cache_salt=cache_salt,
     )
 
 
@@ -1744,11 +1747,11 @@ def test_reoffload_preserves_secondary_residency(record_method, position):
     assert key not in tracker._pending_event_metadata
 
 
-def _windowed_chunk():
+def _windowed_chunk(*, cache_salt: str | None = None):
     """A windowed chunk of four blocks: its tracker, a function that captures
     a store of it, the raw event of a CPU store, its key and its hashes."""
     block_hashes = [_hash(i) for i in range(4)]
-    req = _real_request("req", list(range(16)), block_hashes)
+    req = _real_request("req", list(range(16)), block_hashes, cache_salt=cache_salt)
     group_config = _group_config(blocks_per_chunk=4, sliding_window_size_in_chunks=1)
     key = make_offload_key(block_hashes[3], group_config.group_idx)
     tracker = _tracker()
@@ -1756,6 +1759,18 @@ def _windowed_chunk():
     record_store = partial(tracker.record_store, req, group_config, 0, key)
     stored = _stored_event([key], removal_expected=True, req_id="req", positions=[16])
     return tracker, record_store, stored, key, [_wire_hash(h) for h in block_hashes]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("live_suffix_start", [0, 2])
+def test_windowed_store_keeps_salt_only_on_the_first_block(live_suffix_start):
+    tracker, record_store, stored, _, hashes = _windowed_chunk(cache_salt="salt")
+    record_store(live_suffix_start)
+    [event] = tracker.take_events([stored])
+
+    assert isinstance(event, BlockStored)
+    assert event.block_hashes == hashes[live_suffix_start:]
+    assert event.extra_keys == [("salt",), None, None, None][live_suffix_start:]
 
 
 def test_windowed_restore_keeps_hashes_another_tier_announces():

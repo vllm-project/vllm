@@ -249,15 +249,18 @@ only receives newly computed chunks. This behavior is automatic and requires
 no additional setting.
 
 Self-describing `BlockStored.extra_keys` contains one entry per announced hash,
-using the GPU event format: LoRA names, multimodal identifiers and relative
+using the GPU event format for LoRA names, multimodal identifiers and relative
 offsets, the cache salt on the first block, and prompt-embedding digests.
 With lookahead hashing enabled, multimodal offsets and prompt-embedding
 digests cover the same lookahead window as GPU events. These fields remain
 available when an asynchronous store completes after its request is released.
 Recurrent checkpoints carry only the final block's extra keys and lookahead
-tokens. Placeholder events have no token, parent-chain, or namespace metadata;
-consumers that need salted namespaces must enable `self_describing_kv_events`
-and ignore placeholder stores (including unsupported windowed groups).
+tokens. Sliding-window and chunked-local stores report extra keys only for
+the blocks after the last null page. If the connector did not capture the
+windowed store, it emits a placeholder. Placeholder events carry no tokens,
+parent hash, or namespace metadata.
+Consumers that need salted namespaces must enable `self_describing_kv_events`
+and ignore placeholder stores.
 
 ## Canonical Layout
 
