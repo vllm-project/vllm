@@ -695,13 +695,9 @@ fn render_fake_message_content(
     message: &ChatMessage,
     placeholder: &str,
 ) -> vllm_chat::Result<String> {
-    match message {
-        ChatMessage::System { content }
-        | ChatMessage::Developer { content, .. }
-        | ChatMessage::User { content }
-        | ChatMessage::ToolResponse { content, .. }
-        | ChatMessage::Custom { content, .. } => render_fake_content(content, placeholder),
-        ChatMessage::Assistant { .. } => message.text_content(),
+    match message.content() {
+        Some(content) => render_fake_content(content, placeholder),
+        None => message.text_content(),
     }
 }
 
@@ -7459,10 +7455,43 @@ async fn skip_special_tokens_defaults_to_generation_config() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn non_stream_chat_image_url_reaches_engine_mm_features() {
+async fn non_stream_chat_retries_image_url_before_sending_mm_features() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::routing::get;
+    use base64::Engine as _;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let media = axum::Router::new().route(
+        "/image.png",
+        get({
+            let attempts = Arc::clone(&attempts);
+            async move || {
+                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return (StatusCode::SERVICE_UNAVAILABLE, Vec::new());
+                }
+                let png = base64::engine::general_purpose::STANDARD
+                    .decode(TINY_PNG_DATA_URI.split_once(',').unwrap().1)
+                    .unwrap();
+                (StatusCode::OK, png)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/image.png", listener.local_addr().unwrap());
+    let origin = tokio::spawn(async move { axum::serve(listener, media).await.unwrap() });
+
     let (app, engine_task) = test_app_with_backend_and_engine_request_check(
         Arc::new(FakeChatBackend::with_multimodal_model_info(
-            qwen_multimodal_model_info(),
+            qwen_multimodal_model_info_with_options(
+                Default::default(),
+                Default::default(),
+                &vllm_chat::multimodal::MediaAccess {
+                    allowed_domains: Some(vec!["127.0.0.1".to_string()]),
+                    fetch_max_retries: 1,
+                    ..Default::default()
+                },
+            ),
         )),
         |request| {
             let prompt_token_ids = decode_prompt_token_ids(request).expect("prompt token ids");
@@ -7502,7 +7531,7 @@ async fn non_stream_chat_image_url_reaches_engine_mm_features() {
                                 {
                                     "type": "image_url",
                                     "image_url": {
-                                        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                                        "url": url,
                                         "detail": "original"
                                     },
                                     "uuid": "image-1"
@@ -7517,6 +7546,8 @@ async fn non_stream_chat_image_url_reaches_engine_mm_features() {
         .await
         .expect("call app");
 
+    origin.abort();
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     engine_task.await.expect("mock engine task");
