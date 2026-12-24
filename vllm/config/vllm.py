@@ -36,6 +36,7 @@ from .compilation import (
     CompilationMode,
     CUDAGraphCaptureDefaults,
     CUDAGraphMode,
+    cudagraph_tuning_decode_shape,
     decode_cudagraph_capture_shapes,
     validate_cudagraph_capture_grid,
 )
@@ -3021,8 +3022,8 @@ class VllmConfig:
         mode = config.cudagraph_mode
         if not config.use_breakable_cudagraph or not mode.has_piecewise_cudagraphs():
             return "requires breakable piecewise CUDA graphs"
-        if self.scheduler_config.runner_type != "generate" or self.speculative_config:
-            return "requires generation without speculative decoding"
+        if self.scheduler_config.runner_type != "generate":
+            return "requires a generation model"
         pc = self.parallel_config
         if pc.pipeline_parallel_size > 1 or pc.prefill_context_parallel_size > 1:
             return "pipeline and prefill context parallelism are unsupported"
@@ -3032,6 +3033,17 @@ class VllmConfig:
         batch_limit = self.scheduler_config.max_num_batched_tokens
         if min(batch_limit, self.model_config.max_model_len) < max_width:
             return f"requires max_num_batched_tokens and max_model_len >= {max_width}"
+        spec = self.speculative_config
+        if spec is not None:
+            num_decode, _ = cudagraph_tuning_decode_shape(self)
+            num_reqs = num_decode + 1
+            if max_width + num_reqs * spec.max_num_new_slots_for_drafting > batch_limit:
+                return "the largest tuning batch leaves too few slots for drafting"
+            target_rows = spec.speculator_config.max_num_target_forward_tokens(
+                max_width, num_reqs
+            )
+            if target_rows > max_width:
+                return "drafting adds rows to the target forward"
         splits = pc.data_parallel_size > 1 or pc.dbo_schedule == "all-reduce-overlap"
         if pc.use_ubatching and splits and pc.dbo_prefill_token_threshold <= max_width:
             return "mixed batches would run as microbatches"

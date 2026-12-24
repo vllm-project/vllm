@@ -36,6 +36,17 @@ logger = init_logger(__name__)
 CUDAGRAPH_TUNING_SIZES = (8192, 4096, 2048)
 
 
+def cudagraph_tuning_decode_shape(config: VllmConfig) -> tuple[int, int]:
+    """Decode requests and query length, leaving room for one fresh prompt."""
+    scheduler = config.scheduler_config
+    max_reqs = scheduler.max_num_active_seqs or scheduler.max_num_seqs
+    query_len = (
+        config.uniform_decode_query_len if config.num_scheduled_spec_tokens else 1
+    )
+    max_decode = (min(CUDAGRAPH_TUNING_SIZES) - 1) // query_len
+    return min(31, max_reqs - 1, max_decode), query_len
+
+
 class CompilationMode(enum.IntEnum):
     """The compilation approach used for torch.compile-based compilation of the
     model."""

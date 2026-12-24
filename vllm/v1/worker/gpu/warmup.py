@@ -15,7 +15,10 @@ import torch
 
 from vllm import PoolingParams, SamplingParams
 from vllm.config import VllmConfig
-from vllm.config.compilation import CUDAGRAPH_TUNING_SIZES
+from vllm.config.compilation import (
+    CUDAGRAPH_TUNING_SIZES,
+    cudagraph_tuning_decode_shape,
+)
 from vllm.distributed import get_world_group
 from vllm.distributed.utils import all_reduce_int
 from vllm.logger import init_logger
@@ -296,12 +299,14 @@ def cudagraph_tuning_batches(
         runner, max_blocks=kv.committable_blocks() if kv is not None else None
     )
     history = 2
-    num_decode = min(31, runner.max_num_reqs - 1)
-    num_steps = steps_per_size * len(CUDAGRAPH_TUNING_SIZES)
+    num_drafts = runner.vllm_config.num_scheduled_spec_tokens
+    num_decode, query_len = cudagraph_tuning_decode_shape(runner.vllm_config)
+    decode_width = num_decode * query_len
+    max_decode_tokens = steps_per_size * len(CUDAGRAPH_TUNING_SIZES) * query_len
     max_width = max(CUDAGRAPH_TUNING_SIZES)
     count = _warmup_block_counter(runner)
-    decode = [count(history + num_steps, group) for group in groups]
-    prompt = [count(max_width - num_decode, group) for group in groups]
+    decode = [count(history + max_decode_tokens, group) for group in groups]
+    prompt = [count(max_width - decode_width, group) for group in groups]
     required = [num_decode * d + p for d, p in zip(decode, prompt)]
     fits = bool(groups) and num_decode > 0 and blocks.num_reqs_fitting(required) > 0
     if not all_reduce_int(get_world_group().cpu_group, int(fits)):
@@ -311,7 +316,7 @@ def cudagraph_tuning_batches(
     rows = [blocks.alloc(decode) for _ in range(num_decode)]
     pages = blocks.alloc(prompt)
     params = SamplingParams(
-        max_tokens=num_steps + 1, temperature=0.0, watermarking=False
+        max_tokens=max_decode_tokens + 1, temperature=0.0, watermarking=False
     )
     ids = [f"_warmup_decode_{i}" for i in range(num_decode)]
     prompt_id = "_warmup_prompt"
@@ -330,11 +335,11 @@ def cudagraph_tuning_batches(
                 for block in row
             ]
 
-    tick = 0
+    scheduled = 0
 
     def make_step(width: int) -> SchedulerOutput:
-        nonlocal tick
-        length = width - num_decode
+        nonlocal scheduled
+        length = width - decode_width
         row = tuple(page[: count(length, g)] for page, g in zip(pages, groups))
         step = SchedulerOutput.make_empty()
         step.scheduled_new_reqs = [
@@ -343,13 +348,18 @@ def cudagraph_tuning_batches(
         zero_new_blocks(step)
         cached = step.scheduled_cached_reqs
         cached.req_ids = ids.copy()
-        cached.num_computed_tokens = [history + tick] * num_decode
-        cached.num_output_tokens = [1 + tick] * num_decode
+        cached.num_computed_tokens = [history + scheduled] * num_decode
+        cached.num_output_tokens = [1 + scheduled] * num_decode
         cached.new_block_ids = [None] * num_decode
-        step.num_scheduled_tokens = dict.fromkeys(ids, 1)
+        step.num_scheduled_tokens = dict.fromkeys(ids, query_len)
         step.num_scheduled_tokens[prompt_id] = length
         step.total_num_scheduled_tokens = width
-        tick += 1
+        if num_drafts:
+            step.num_spec_tokens_to_schedule = num_drafts
+            step.scheduled_spec_decode_tokens = {
+                req_id: [0] * num_drafts for req_id in ids
+            }
+        scheduled += query_len
         return step
 
     runner.kv_connector.set_disabled(True)
@@ -361,9 +371,11 @@ def cudagraph_tuning_batches(
         ]
         initial.num_scheduled_tokens = dict.fromkeys(ids, history)
         initial.total_num_scheduled_tokens = history * num_decode
+        initial.num_spec_tokens_to_schedule = num_drafts
         zero_new_blocks(initial)
-        _run_step(runner.execute_model, runner.sample_tokens, initial)
-        yield make_step
+        with _fixed_draft_counts(runner):
+            _run_step(runner.execute_model, runner.sample_tokens, initial)
+            yield make_step
     finally:
         runner.kv_connector.set_disabled(False)
         runner.finish_requests(cleanup)
