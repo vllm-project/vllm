@@ -197,7 +197,7 @@ class SchedulerOffloadConfig(NamedTuple):
             kv_cache_config, vllm_config
         )
 
-        chunk_alignment = gcd(*spec.tokens_per_block) * spec.blocks_per_chunk
+        chunk_size_gcd = gcd(*spec.tokens_per_block) * spec.blocks_per_chunk
         kv_group_configs_list: list[GroupOffloadConfig] = []
         for group in spec.config.groups:
             group_id = group.group_id
@@ -208,9 +208,9 @@ class SchedulerOffloadConfig(NamedTuple):
             if issubclass(kv_cache_group.manager_cls, SlidingWindowManager):
                 # A shorter hit can end in any chunk, one token early for
                 # logits or at another group's chunk boundary.
-                right_padding = max(1, tokens_per_chunk - chunk_alignment)
+                max_hit_shift = max(1, tokens_per_chunk - chunk_size_gcd)
                 required_suffix_blocks = cdiv(
-                    kv_cache_group.sliding_window_reach + right_padding,
+                    kv_cache_group.sliding_window_reach + max_hit_shift,
                     tokens_per_block,
                 )
             kv_group_configs_list.append(

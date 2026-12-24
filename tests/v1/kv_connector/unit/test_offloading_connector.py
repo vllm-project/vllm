@@ -392,11 +392,12 @@ def _sliding_window_partial_chunk_test(
 @pytest.mark.parametrize(
     ("model", "window", "blocks_per_chunk", "hit_blocks", "shared_blocks"),
     [
-        # B leaves seven null blocks inside C's window.
+        # B's 15-block hit leaves blocks 0-6 null. C needs blocks 0-7.
         ("google/gemma-3-1b-it", None, 8, 15, 8),
-        # Only C's shorter hit needs the missing first block.
+        # B's 9-block hit leaves block 0 null. C needs blocks 0-5.
         ("Qwen/Qwen3-0.6B", 512, 3, 9, 6),
-        # Recomputing C's last token moves its window one token earlier.
+        # B's 6-block hit leaves blocks 0-3 null. Recomputing C's last
+        # token at position 383 needs the last token of block 3.
         ("Qwen/Qwen3-0.6B", 129, 3, 6, 6),
     ],
 )

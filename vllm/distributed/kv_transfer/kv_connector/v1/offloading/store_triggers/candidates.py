@@ -379,6 +379,7 @@ def iter_store_chunks(
         reachable_boundaries=reachable_boundaries,
     )
 
+    # Leading nulls are safe only outside both the store mask and the reader's suffix.
     required_from = max(0, blocks_per_chunk - group_config.required_suffix_blocks)
     for chunk_idx in range(start_chunk_idx, end_chunk_idx):
         start = chunk_idx * blocks_per_chunk
