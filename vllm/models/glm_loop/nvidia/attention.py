@@ -120,7 +120,8 @@ def _prequantized_kernel(layer: torch.nn.Module) -> Any:
     """The layer's DeepGEMM kernel if it takes packed-UE8M0 FP8 input as is."""
     kernel = getattr(getattr(layer, "quant_method", None), "fp8_linear", None)
     if (
-        isinstance(kernel, DeepGemmFp8BlockScaledMMKernel)
+        current_platform.is_device_capability_family(100)
+        and isinstance(kernel, DeepGemmFp8BlockScaledMMKernel)
         and kernel.is_deep_gemm_supported
         and kernel.use_deep_gemm_e8m0
         and kernel.apply_input_quant

@@ -137,14 +137,16 @@ def test_loop_window_uses_sequence_offsets_for_mixed_prefill_decode():
     [
         ([1, 32], "fp8", "weight_scale_inv", torch.float8_e8m0fnu),
         (None, "modelopt_mxfp8", "weight_scale", torch.uint8),
-        ([128, 128], "fp8", None, None),
+        ([128, 128], "fp8", "weight_scale_inv", torch.float32),
+        ([64, 64], "fp8", None, None),
     ],
-    ids=["deepgemm", "modelopt", "unsupported-block"],
+    ids=["deepgemm", "modelopt", "block-fp8", "unsupported-block"],
 )
 def test_loop_mxfp8_checkpoint_scales(
     loop_config, block_size, loader, scale_suffix, scale_dtype
 ):
-    """Target and drafter must read the same UE8M0 bytes in their backend's format."""
+    """Target and drafter must read the same scales in their backend's format:
+    UE8M0 bytes for MXFP8, FP32 scales untouched for 128x128 block FP8."""
     from vllm.model_executor.layers.quantization import get_quantization_config
     from vllm.models.glm_loop.common.mxfp8 import remap_mxfp8_scales, use_mxfp8_weights
     from vllm.transformers_utils.model_arch_config_convertor import (
@@ -160,6 +162,8 @@ def test_loop_mxfp8_checkpoint_scales(
         quantization_config=metadata,
     )
     scales = torch.tensor([0, 126, 127, 254], dtype=torch.uint8)
+    if scale_dtype == torch.float32:
+        scales = scales.float()
     prefix = "self_attn.q_b_proj."
     for hf in (target, SpeculativeConfig.hf_config_override(target)):
         converter = MODEL_ARCH_CONFIG_CONVERTORS[hf.model_type](
@@ -178,7 +182,10 @@ def test_loop_mxfp8_checkpoint_scales(
         )
         assert name == prefix + scale_suffix
         assert loaded.dtype == scale_dtype
-        assert torch.equal(loaded.view(torch.uint8), scales)
+        assert getattr(quant, "is_scale_e8m0", False) == (block_size == [1, 32])
+        if scale_dtype != torch.float32:
+            loaded = loaded.view(torch.uint8)
+        assert torch.equal(loaded, scales)
 
 
 def test_loop_mtp_uses_physical_layers_without_expanding_draft(tmp_path, loop_config):
