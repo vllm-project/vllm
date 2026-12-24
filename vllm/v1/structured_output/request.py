@@ -5,6 +5,9 @@ import functools
 import json
 from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import unquote
+
+import regex as re
 
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.structured_output.backend_types import (
@@ -15,6 +18,110 @@ from vllm.v1.structured_output.backend_types import (
 
 if TYPE_CHECKING:
     from vllm.reasoning import ReasoningParser
+
+
+def _canonicalize_json(value: Any) -> str:
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return value
+    else:
+        parsed = value
+    if not _is_generic_required_tools_candidate(parsed):
+        if isinstance(value, str):
+            return value
+        return json.dumps(value)
+    parsed = _canonicalize_generic_required_tools(parsed)
+    return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+
+
+def _is_generic_required_tools_candidate(schema: Any) -> bool:
+    if not isinstance(schema, dict) or schema.get("type") != "array":
+        return False
+    if schema.get("minItems") != 1:
+        return False
+    items = schema.get("items")
+    if not isinstance(items, dict) or set(items) != {"type", "anyOf"}:
+        return False
+    if items["type"] != "object":
+        return False
+    branches = items["anyOf"]
+    return isinstance(branches, list) and len(branches) >= 2
+
+
+def _has_positional_anyof_reference(value: Any) -> bool:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in {"$ref", "$dynamicRef", "$recursiveRef", "$id"} and isinstance(
+                item, str
+            ):
+                normalized = unquote(item).lower()
+                if re.search(r"/items/anyOf/\d+(?:/|$)", normalized, re.IGNORECASE):
+                    return True
+            if _has_positional_anyof_reference(item):
+                return True
+    elif isinstance(value, list):
+        return any(_has_positional_anyof_reference(item) for item in value)
+    return False
+
+
+def _canonicalize_generic_required_tools(schema: Any) -> Any:
+    """Sort only the disjoint tool union generated for generic required calls."""
+    if _has_positional_anyof_reference(schema):
+        return schema
+    items = schema["items"]
+    branches = items["anyOf"]
+
+    names = []
+    for branch in branches:
+        if not isinstance(branch, dict) or set(branch) != {"properties", "required"}:
+            return schema
+        if branch["required"] != ["name", "parameters"]:
+            return schema
+        properties = branch["properties"]
+        if not isinstance(properties, dict) or set(properties) != {
+            "name",
+            "parameters",
+        }:
+            return schema
+        name_schema = properties["name"]
+        if not isinstance(name_schema, dict) or set(name_schema) != {"type", "enum"}:
+            return schema
+        if name_schema["type"] != "string":
+            return schema
+        enum = name_schema["enum"]
+        if not isinstance(enum, list) or len(enum) != 1:
+            return schema
+        name = enum[0]
+        if not isinstance(name, str):
+            return schema
+        names.append(name)
+
+    # Duplicate discriminators can keep ambiguous branches alive together.
+    if len(set(names)) != len(names):
+        return schema
+    canonical = schema
+    if names != sorted(names):
+        sorted_branches = [
+            branch
+            for _, branch in sorted(zip(names, branches), key=lambda item: item[0])
+        ]
+        canonical = {**canonical, "items": {**items, "anyOf": sorted_branches}}
+
+    # Generic tool building hoists parameter definitions in tool order. Sort
+    # only that root map; definition bodies and properties remain untouched.
+    defs = canonical.get("$defs")
+    if (
+        isinstance(defs, dict)
+        and all(isinstance(key, str) for key in defs)
+        and list(defs) != sorted(defs)
+    ):
+        canonical = {**canonical, "$defs": dict(sorted(defs.items()))}
+
+    # Only replaced containers are copied. Caller-owned input, property order
+    # and every array other than the disjoint outer union remain intact.
+    return canonical
 
 
 @dataclasses.dataclass
@@ -76,11 +183,7 @@ class StructuredOutputRequest:
 
 def get_structured_output_key(params: StructuredOutputsParams) -> StructuredOutputKey:
     if params.json is not None:
-        if not isinstance(params.json, str):
-            json_str = json.dumps(params.json)
-        else:
-            json_str = params.json
-        return StructuredOutputOptions.JSON, json_str
+        return StructuredOutputOptions.JSON, _canonicalize_json(params.json)
     if params.json_object:
         return StructuredOutputOptions.JSON_OBJECT, ""
     if params.regex is not None:
