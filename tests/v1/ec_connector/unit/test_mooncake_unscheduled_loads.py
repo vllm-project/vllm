@@ -560,8 +560,11 @@ def test_slot_is_kept_until_the_push_expires_or_its_request_is_done(
     assert ec.sched.take_evictable_items() == ["h1"]
 
 
-@pytest.mark.parametrize("slot_reused", ["never", "after_use"])
+@pytest.mark.parametrize("slot_reused", ["never", "before_push", "after_use"])
 def test_request_preempted_after_using_its_image(engine, slot_reused):
+    if slot_reused == "before_push":
+        engine.serve("r0", ("h1", "t0"))
+        assert engine.ec.reuse_free_slots() == 2
     req = engine.serve("r1", ("h1", "t1"), max_tokens=1000)
     if slot_reused == "after_use":
         engine.serve("r2", ("h2", "t2"), ("h3", "t3"))

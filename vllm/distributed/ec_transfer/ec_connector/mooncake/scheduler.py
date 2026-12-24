@@ -594,12 +594,12 @@ class ECMooncakeScheduler:
         meta = connector_output.ec_connector_worker_meta
         if not isinstance(meta, ECMooncakeWorkerMetadata):
             return
+        for mm_hash in meta.reclaimed:
+            self._transfers.reclaim(mm_hash, time.monotonic())
         for transfer_id in meta.loaded:
             self._transfers.complete_load(transfer_id)
         for transfer_id in meta.failed_loads:
             self._transfers.fail_load(transfer_id, time.monotonic())
-        for mm_hash in meta.reclaimed:
-            self._transfers.reclaim(mm_hash, time.monotonic())
         self._scheduler_pending_work = meta.pending_saves
         self._failed_saves.update(meta.failed_saves)
 
