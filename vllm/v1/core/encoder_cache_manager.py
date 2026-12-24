@@ -235,11 +235,11 @@ class EncoderCacheManager:
         return True
 
     def get_cached_num_encoder_embeds(
-        self, request: Request, input_id: int
+        self, request: Request, input_id: int, *, include_pending: bool = False
     ) -> int | None:
-        """Return the encoder-embedding count stored for a cached input."""
+        """Return a cached input's count, optionally including pending reservations."""
         mm_hash = request.mm_features[input_id].identifier
-        if mm_hash in self._pending:
+        if not include_pending and mm_hash in self._pending:
             return None
         return self.num_embeds_by_hash.get(mm_hash)
 

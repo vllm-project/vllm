@@ -2563,7 +2563,9 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 cached_num_encoder_embeds = (
-                    self.encoder_cache_manager.get_cached_num_encoder_embeds(request, i)
+                    self.encoder_cache_manager.get_cached_num_encoder_embeds(
+                        request, i, include_pending=True
+                    )
                 )
                 if cached_num_encoder_embeds is not None and (
                     self._reject_on_encoder_cache_embed_mismatch(
