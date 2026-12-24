@@ -17,11 +17,11 @@ use crate::EffortValue;
 use crate::event::{AssistantContentBlock, AssistantToolCall};
 use crate::renderer::test_utils::{
     FixtureRequestOptions, assert_tool_search_keeps_prompt_prefix, fixture_chat_request, tool,
-    tool_search_request,
+    tool_declaration_request, tool_search_request,
 };
 use crate::request::{
     ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode,
-    ResolvedToolContext,
+    OperatorRole, ResolvedToolContext,
 };
 
 fn render(request: &ChatRequest) -> String {
@@ -149,7 +149,7 @@ fn media_order_includes_historical_developer_content() {
     let renderer = DeepSeekV41ChatRenderer::default();
     let request = ChatRequest {
         messages: vec![
-            ChatMessage::developer(vec![image_part("historical-image")], None),
+            ChatMessage::developer(vec![image_part("historical-image")]),
             ChatMessage::user("question"),
         ],
         ..ChatRequest::for_test()
@@ -172,18 +172,18 @@ fn media_order_includes_historical_developer_content() {
     .assert_debug_eq(&media_order);
 }
 
-/// A developer message is a system turn that lists its tools after its
-/// content, as deepseek-recipe renders a system message that loads tools.
+/// A tool declaration is a system turn that lists its tools after its text,
+/// as deepseek-recipe renders a system message that loads tools.
 /// With no request tools to introduce them, the first declaration carries the
 /// full tool instructions. One that opens the conversation also takes the
 /// request tools.
 #[test]
-fn developer_tools_follow_content_as_updated_tool_schemas() {
+fn declared_tools_follow_text_as_updated_tool_schemas() {
     let lookup = tool("lookup", "Look up", json!({"type": "object"}), false);
     let get_time = tool("get_time", "Time", json!({"type": "object"}), false);
     let messages = vec![
         ChatMessage::user("question"),
-        ChatMessage::developer("", Some(vec![lookup])),
+        ChatMessage::tool_declaration(vec![lookup]),
     ];
     let render_with = |request_tools: Vec<ChatTool>| {
         render(&ChatRequest {
@@ -218,7 +218,7 @@ fn developer_tools_follow_content_as_updated_tool_schemas() {
 
     // A later declaration is a schema update again.
     let mut messages = messages.clone();
-    messages.push(ChatMessage::developer("", Some(vec![get_time.clone()])));
+    messages.push(ChatMessage::tool_declaration(vec![get_time.clone()]));
     let prompt = render(&ChatRequest {
         tool_context: ResolvedToolContext::new(&messages, vec![], None, true).unwrap(),
         messages,
@@ -235,7 +235,7 @@ fn developer_tools_follow_content_as_updated_tool_schemas() {
     );
 
     let messages = vec![
-        ChatMessage::developer("policy", None),
+        ChatMessage::developer("policy"),
         ChatMessage::user("question"),
     ];
     let request = ChatRequest {
@@ -260,7 +260,10 @@ fn drop_thinking_keeps_current_turn_across_tool_results() {
         ChatMessage::user("q1"),
         ChatMessage::assistant_blocks(vec![
             AssistantContentBlock::Reasoning { text: "r1".into() },
-            AssistantContentBlock::Text { text: "a1".into() },
+            AssistantContentBlock::Text {
+                text: "a1".into(),
+                phase: None,
+            },
         ]),
         ChatMessage::user("q2"),
         ChatMessage::assistant_blocks(vec![
@@ -326,6 +329,7 @@ fn client_special_token_spellings_encode_as_plain_text() {
             },
             AssistantContentBlock::Text {
                 text: SPELLED.into(),
+                phase: None,
             },
             AssistantContentBlock::ToolCall(AssistantToolCall {
                 id: "call_1".into(),
@@ -461,6 +465,16 @@ fn tool_references_list_deferred_tools_like_deepseek_recipe() {
         .assert_eq(&render(&tool_search_request(&["get_weather", "get_time"])));
 }
 
+/// The text of a tool declaration opens its system segment, whatever its
+/// role.
+#[test]
+fn tool_declaration_text_renders_the_same_for_either_role() {
+    assert_eq!(
+        render(&tool_declaration_request(Some(OperatorRole::System))),
+        render(&tool_declaration_request(Some(OperatorRole::Developer)))
+    );
+}
+
 /// A tool that a search loaded is not listed up front, so the prompt before
 /// the search stays its prefix, and it is listed in the system turn after the
 /// result, like a deferred tool.
@@ -518,14 +532,15 @@ fn rejects_requests_whose_tools_are_all_deferred() {
 
     // A listed message-scoped tool is enough.
     let messages = vec![
-        ChatMessage::developer(
-            "policy",
-            Some(vec![tool(
+        ChatMessage::tool_declaration_with_text(
+            vec![tool(
                 "tool_search",
                 "Search",
                 json!({"type": "object"}),
                 false,
-            )]),
+            )],
+            OperatorRole::Developer,
+            "policy",
         ),
         ChatMessage::user("question"),
     ];
@@ -667,7 +682,7 @@ fn leading_system_in_chat_mode_uses_system_token() {
 fn leading_developer_is_system_turn() {
     let mut request = ChatRequest {
         messages: vec![
-            ChatMessage::developer("old policy", None),
+            ChatMessage::developer("old policy"),
             ChatMessage::system("sys"),
         ],
         ..ChatRequest::for_test()
@@ -691,7 +706,7 @@ fn leading_developer_is_system_turn() {
 #[test]
 fn leading_system_turn_opens_the_assistant_turn() {
     for leading in [
-        ChatMessage::developer("policy", None),
+        ChatMessage::developer("policy"),
         ChatMessage::system("policy"),
     ] {
         let mut request = ChatRequest {
@@ -716,14 +731,14 @@ fn leading_system_turn_opens_the_assistant_turn() {
     }
 }
 
-/// A deferred tool that a developer message declares waits for a tool search
+/// A deferred tool that a tool declaration carries waits for a tool search
 /// result like a deferred request tool, and is listed once, after the result.
 #[test]
-fn developer_deferred_tools_wait_for_tool_search() {
+fn declared_deferred_tools_wait_for_tool_search() {
     let weather = tool("get_weather", "Weather", json!({"type": "object"}), true);
     let mut messages = vec![
         ChatMessage::user("weather in Paris?"),
-        ChatMessage::developer("", Some(vec![weather])),
+        ChatMessage::tool_declaration(vec![weather]),
     ];
     let search = tool(
         "tool_search",
@@ -783,9 +798,12 @@ fn mid_system_advances_last_user_boundary_and_drops_old_reasoning() {
             ChatMessage::user("q1"),
             ChatMessage::assistant_blocks(vec![
                 AssistantContentBlock::Reasoning { text: "r1".into() },
-                AssistantContentBlock::Text { text: "a1".into() },
+                AssistantContentBlock::Text {
+                    text: "a1".into(),
+                    phase: None,
+                },
             ]),
-            ChatMessage::developer("old policy", None),
+            ChatMessage::developer("old policy"),
             ChatMessage::system("mid sys"),
         ],
         ..ChatRequest::for_test()
@@ -818,9 +836,12 @@ fn last_mid_system_omits_generation_prompt_when_disabled() {
             ChatMessage::user("q1"),
             ChatMessage::assistant_blocks(vec![
                 AssistantContentBlock::Reasoning { text: "r1".into() },
-                AssistantContentBlock::Text { text: "a1".into() },
+                AssistantContentBlock::Text {
+                    text: "a1".into(),
+                    phase: None,
+                },
             ]),
-            ChatMessage::developer("old policy", None),
+            ChatMessage::developer("old policy"),
             ChatMessage::system("mid sys"),
         ],
         ..ChatRequest::for_test()
@@ -872,9 +893,11 @@ fn joins_assistant_text_parts_with_reference_separator() {
             ChatMessage::assistant_blocks(vec![
                 AssistantContentBlock::Text {
                     text: "answer one".to_string(),
+                    phase: None,
                 },
                 AssistantContentBlock::Text {
                     text: "answer two".to_string(),
+                    phase: None,
                 },
             ]),
             ChatMessage::user("next"),

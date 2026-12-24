@@ -170,6 +170,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             self._config, req_status.req, resume_tokens=num_offloadable
         )
         candidate_keys: list[OffloadKey] = []
+        positions: list[int] = []
         key_chunks: list[KeyChunk] = []
         for group_idx, (group_config, group_state) in enumerate(
             zip(self._config.kv_group_configs, req_status.group_states)
@@ -195,12 +196,17 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
                 reachable_boundaries=boundaries,
             ):
                 candidate_keys.append(group_state.offload_keys[chunk_idx])
+                positions.append((chunk_idx + 1) * group_config.tokens_per_chunk)
                 key_chunks.append(KeyChunk(group_idx, chunk_idx))
 
         if not candidate_keys:
             return
 
-        store_output = sink.prepare_store(candidate_keys, req_status.make_req_context())
+        store_output = sink.prepare_store(
+            candidate_keys,
+            positions,
+            req_status.make_req_context(),
+        )
         if store_output is None:
             logger.debug("Request %s: preemption store declined", req_id)
             sink.record_allocation_failure()
@@ -216,7 +222,9 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             self._events_tracker,
             req_status,
             candidate_keys,
+            positions,
             key_chunks,
             store_output,
             sink,
+            write_candidate_block_ids=sink.write_candidate_block_ids,
         )

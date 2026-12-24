@@ -14,6 +14,9 @@ from vllm.model_executor.kernels.linear.mxfp8.Mxfp8LinearKernel import (
 from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
     RocmDotScaledMxfp8LinearKernel,
 )
+from vllm.model_executor.kernels.linear.requantization_source import (
+    FakeMxFp8LinearKernel,
+)
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     as_quantized_activation,
@@ -59,6 +62,10 @@ def mark_akr_linear(layer: torch.nn.Module | None) -> bool:
         holder, attr = qm, "kernel"
     prev = getattr(holder, attr, None)
     if not isinstance(prev, Mxfp8LinearKernel):
+        return False
+    # A requantization source only dequantizes weights. Its placeholder
+    # has no config and must not be replaced by a compute kernel.
+    if isinstance(prev, FakeMxFp8LinearKernel):
         return False
     ok, _ = AkrMxfp8LinearKernel.is_supported()
     if not ok:

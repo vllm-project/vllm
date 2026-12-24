@@ -225,7 +225,7 @@ def nvfp4_backend_supports_csf_scales(
     if (
         backend != NvFp4MoeBackend.B12X
         or _use_a16(backend, use_a16)
-        or kernel_config.b12x_moe_uncompressed_scales
+        or not kernel_config.compressed_scales_enabled(backend_default=True)
     ):
         return False
     from vllm.model_executor.layers.fused_moe.b12x import B12xExperts
