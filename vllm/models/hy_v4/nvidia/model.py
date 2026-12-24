@@ -360,6 +360,7 @@ class HYV4Model(nn.Module):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
+                prefix=maybe_prefix(prefix, "embed_tokens"),
             )
         else:
             self.embed_tokens = PPMissingLayer()
@@ -593,10 +594,7 @@ class HYV4Model(nn.Module):
         # Reload may replace parameters with kernel-specific tensors.
         params_dict = dict(self.named_parameters())
         expert_mapping = self.get_expert_mapping()
-        base_layer = (
-            "base_layer." if any(".base_layer." in name for name in params_dict) else ""
-        )
-        expert_prefix = f".experts.routed_experts.{base_layer}"
+        expert_prefix = ".experts.routed_experts."
         fused_mapping = (
             (".experts.gate_up_proj", f"{expert_prefix}w13_weight", ("w1", "w3")),
             (".experts.down_proj", f"{expert_prefix}w2_weight", ("w2",)),

@@ -158,7 +158,7 @@ def test_dspark_loads_all_local_eplb_redundant_experts(model_type):
 def test_eplb_registers_dspark_draft_when_supported(
     dspark_vllm_config, monkeypatch: pytest.MonkeyPatch, model_type
 ):
-    """Register DSpark MoE drafts only on platforms that support draft EPLB."""
+    """Register DSpark MoE drafts with EPLB."""
     dspark_vllm_config.speculative_config.draft_model_config.hf_config.model_type = (
         model_type
     )
@@ -188,23 +188,16 @@ def test_eplb_registers_dspark_draft_when_supported(
         load_dummy_weights=False,
     )
 
-    supports_draft_eplb = not current_platform.is_rocm()
-    assert registered is supports_draft_eplb
-    assert controller.state is not None
-    expected_calls = (
-        [
-            (
-                draft,
-                dspark_vllm_config.speculative_config.draft_model_config,
-                "dspark (draft)",
-            )
-        ]
-        if supports_draft_eplb
-        else []
-    )
+    assert registered
     assert isinstance(controller.state, FakeEplbState)
-    assert controller.state.add_model_calls == expected_calls
-    assert speculator.eplb_state is (controller.state if supports_draft_eplb else None)
+    assert controller.state.add_model_calls == [
+        (
+            draft,
+            dspark_vllm_config.speculative_config.draft_model_config,
+            "dspark (draft)",
+        )
+    ]
+    assert speculator.eplb_state is controller.state
 
 
 def test_eplb_skips_dspark_registration_with_dummy_weights(

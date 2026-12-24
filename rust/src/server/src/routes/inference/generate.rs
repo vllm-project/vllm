@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use futures::{StreamExt as _, TryStreamExt as _, future, pin_mut};
 use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, error, info};
-use vllm_chat::multimodal::MultimodalInput;
+use vllm_chat::multimodal::{MultimodalInput, RawMedia};
 use vllm_engine_core_client::protocol::multimodal::MmFeatureSpec;
 use vllm_llm::FinishReason;
 use vllm_text::{
@@ -74,7 +74,7 @@ pub async fn generate(
         }
         media.preprocessed = features;
     }
-    media.raw = body.content_parts.take().unwrap_or_default();
+    media.raw = RawMedia::Unexpanded(body.content_parts.take().unwrap_or_default());
     let has_content_parts = !media.raw.is_empty();
     let mm_cache = state.chat.mm_cache_pins();
     let mm_features = state
@@ -266,6 +266,7 @@ async fn generate_chunk_stream(
 
     while let Some(next) = stream.next().await {
         let (text, sampled, finished) = match next {
+            Ok(DecodedTextEvent::PrefillProgress(_)) => continue,
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: start_prompt_token_ids,
                 ..
@@ -715,11 +716,8 @@ mod tests {
         DecodedPositionLogprobs {
             entries: entries
                 .iter()
-                .map(|&(token_id, logprob, rank)| DecodedTokenLogprob {
-                    token_id,
-                    token: String::new(),
-                    logprob,
-                    rank,
+                .map(|&(token_id, logprob, rank)| {
+                    DecodedTokenLogprob::from_text(token_id, "", logprob, rank)
                 })
                 .collect(),
         }
@@ -796,11 +794,8 @@ mod tests {
     /// `bytes`.
     #[test]
     fn text_logprobs_keep_candidates_and_drop_bytes_for_placeholders() {
-        let entry = |token_id: u32, token: &str, logprob: f32| DecodedTokenLogprob {
-            token_id,
-            token: token.to_string(),
-            logprob,
-            rank: 1,
+        let entry = |token_id: u32, token: &str, logprob: f32| {
+            DecodedTokenLogprob::from_text(token_id, token, logprob, 1)
         };
         let logprobs = DecodedLogprobs {
             positions: vec![DecodedPositionLogprobs {
@@ -915,6 +910,7 @@ mod tests {
             weight_versions,
             routed_experts: Default::default(),
             aux_objects: None,
+            remaining_prefill_tokens: None,
             timestamps: Default::default(),
         }
     }
@@ -981,6 +977,18 @@ mod tests {
         .try_collect()
         .await
         .expect("collect chunks")
+    }
+
+    #[tokio::test]
+    async fn generate_chunk_stream_ignores_prefill_progress() {
+        let mut progress = stream_output(None, Vec::new(), None);
+        progress.remaining_prefill_tokens = Some(16);
+        let output = stream_output(Some(&[11]), vec![33], Some(FinishReason::Length));
+
+        let chunks = collect_chunks(vec![progress, output], true, None).await;
+
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].choices[0].token_ids, vec![33]);
     }
 
     #[tokio::test]
