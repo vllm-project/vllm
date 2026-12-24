@@ -14,6 +14,7 @@ meta:
   default_hardware: gb300
   hardware:
     gb300: verified
+    h200: verified
     mi350x: verified
 
 model:
@@ -90,11 +91,21 @@ variants:
     supported_hardware:
       - gb300
       - b300
+      - h200
       - mi350x
       - mi355x
     # 780 GB of MXFP8 weights (1x32 blocks, UE8M0 scales) x 1.2.
     vram_minimum_gb: 936
-    description: "MXFP8 checkpoint: linear weights in E4M3 with one UE8M0 scale per 32 values, loaded as stored (no requantization). Blackwell GPUs, or AMD Instinct MI350X / MI355X (gfx950) with AITER MXFP8 kernels."
+    description: "MXFP8 checkpoint: linear weights in E4M3 with one UE8M0 scale per 32 values, loaded as stored (no requantization). Blackwell GPUs, AMD Instinct MI350X / MI355X (gfx950) with AITER MXFP8 kernels, or H200 with Marlin MXFP8 W8A16 kernels."
+    hardware_overrides:
+      # 8x H200 (1128 GB) leaves about 39 GiB/GPU for KV after the
+      # 754B MXFP8 weights and multimodal activations, about 310K BF16-KV
+      # tokens (1.57x a 192K request). Cap the 1M default at 192K and keep
+      # BF16 KV (fp8 KV selects the SM100-only FLASHINFER_MLA_SPARSE backend).
+      h200:
+        extra_args:
+          - "--max-model-len"
+          - "196608"
 
 compatible_strategies:
   - single_node_tp
@@ -104,6 +115,19 @@ compatible_strategies:
   - pd_cluster
 
 hardware_overrides:
+  hopper:
+    # H200 has no native MXFP8 path: removing weight_block_size routes the
+    # checkpoint through the ModelOpt MXFP8 loader, and Marlin runs the MXFP8
+    # weights as W8A16 on Hopper. Keep the checkpoint's BF16 exclusions as
+    # compact wildcards.
+    extra_args:
+      - "--hf-overrides"
+      - '{"quantization_config":{"quant_method":"mxfp8","activation_scheme":"dynamic","fmt":"e4m3","scale_fmt":"ue8m0","modules_to_not_convert":["lm_head","*embed_tokens*","*norm*","*weights_proj*","*mlp.gate*","*eh_proj*","*loop_damp_gates*","*visual*"]}}'
+      - "--linear-backend"
+      - "marlin"
+      - "--moe-backend"
+      - "marlin"
+      - "--disable-flashinfer-autotune"
   blackwell:
     # NVFP4 KV cache on FlashInfer's sparse MLA kernels and the FlashInfer
     # gvr2 indexer top-k, as in the GB300 AgentX runs.
@@ -285,9 +309,11 @@ guide: |
   kernels; on AMD Instinct MI350X / MI355X it is FP8 on AITER's sparse MLA
   (`ROCM_AITER_MLA_SPARSE`).
 
-  The default checkpoint is **MXFP8**, which runs on Blackwell and on AMD Instinct MI350X /
-  MI355X (gfx950). One 4-GPU GB300 tray (TP4) holds the weights with room for KV cache; an
-  8-GPU B300 node runs TP8; an 8-GPU MI350X node runs DP8 + EP8.
+  The default checkpoint is **MXFP8**, which runs on Blackwell, on AMD Instinct MI350X /
+  MI355X (gfx950), or on H200 through the ModelOpt MXFP8 loader and Marlin W8A16
+  kernels. One 4-GPU GB300 tray (TP4) holds the weights with room for KV cache; an
+  8-GPU B300 node runs TP8; an 8-GPU MI350X node runs DP8 + EP8; an 8-GPU H200 node
+  runs TP8 with BF16 KV cache and a 192K context cap.
 
   A TP engine without expert parallelism decodes on GLM-5.4's specialized decode kernels;
   with data or expert parallelism the stock decode runs. On GB300 the presets cover the
@@ -298,9 +324,9 @@ guide: |
 
   - The `vllm/vllm-openai:glm54` image (NVIDIA) or `vllm/vllm-openai-rocm:glm54` (AMD):
     no vLLM release supports GLM-5.4 yet.
-  - **GPU:** Blackwell or AMD Instinct MI350X / MI355X. One 4-GPU GB300 tray (288 GB
-    each), one 8-GPU B300 node or one 8-GPU MI350X / MI355X node for the 780 GB of MXFP8
-    weights.
+  - **GPU:** Blackwell, AMD Instinct MI350X / MI355X, or 8× H200 (141 GB each). One
+    4-GPU GB300 tray (288 GB each), one 8-GPU B300 node, one 8-GPU MI350X / MI355X node,
+    or one 8-GPU H200 node for the 780 GB of MXFP8 weights.
 
   ## AMD Instinct MI350X / MI355X
 
@@ -324,6 +350,21 @@ guide: |
     implement it yet.
   - Each DP rank holds about 2.0M KV tokens (FP8) at the default
     `--gpu-memory-utilization`, about 1.9 concurrent 1M-token contexts.
+
+  ## NVIDIA H200
+
+  Verified on 8× H200 (TP8). The Hopper path cannot use the native MXFP8 DeepGEMM
+  kernels, so the recipe routes the same checkpoint through vLLM's ModelOpt MXFP8
+  loader by removing `weight_block_size` with `--hf-overrides` while keeping the
+  checkpoint's BF16 exclusions as compact wildcard patterns. Marlin's MXFP8 W8A16
+  linear and MoE kernels (`--linear-backend marlin --moe-backend marlin`) then serve
+  the 754B MXFP8 weights from HBM without requantizing them. The H200 override
+  keeps the BF16 KV cache and caps `--max-model-len` at 196,608 tokens; the 8-GPU
+  node holds the weights with about 39 GiB/GPU available for KV cache (about 310K
+  tokens, 1.57x a full 192K request). Do not set `--kv-cache-dtype fp8` on H200: an
+  explicit FP8 KV dtype selects the SM100-only `FLASHINFER_MLA_SPARSE` attention
+  backend. FlashInfer autotuning is disabled to keep startup short; CUDA graphs
+  still capture normally, so do not add `--enforce-eager` unless debugging.
 
   ## Reasoning modes
 
