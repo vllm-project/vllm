@@ -96,6 +96,14 @@ features:
           - "--speculative-config"
           - '{"method":"dflash","model":"Inferact/GLM-5.4-DFlash2","num_speculative_tokens":5,"draft_tensor_parallel_size":1,"attention_backend":"FLASH_ATTN","kv_cache_dtype":"auto","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
         hardware_overrides:
+          # One GB200 tray (NVFP4, TP4) runs out of memory for the KV cache with
+          # DFlash2 at the default --max-num-seqs, as MTP does on two trays.
+          gb200:
+            args:
+              - "--speculative-config"
+              - '{"method":"dflash","model":"Inferact/GLM-5.4-DFlash2","num_speculative_tokens":5,"draft_tensor_parallel_size":1,"attention_backend":"FLASH_ATTN","kv_cache_dtype":"auto","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+              - "--max-num-seqs"
+              - "16"
           amd:
             args:
               - "--speculative-config"
