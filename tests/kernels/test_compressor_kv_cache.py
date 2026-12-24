@@ -1714,7 +1714,9 @@ def test_v41_pcp_ring_links_match_request_positions(
     width = int(partition.token_counts.max())
     capacity = 8
     blocks = [1, (1 << 20) + 2]
-    max_num_segments = max(map(len, segments)) if use_active_segments else None
+    max_num_segments = (
+        int(partition.segment_counts.max()) if use_active_segments else None
+    )
     num_rows = (
         max_num_segments
         if max_num_segments is not None
@@ -1953,7 +1955,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
                 )
             )
 
-        max_num_segments = max(map(len, segments))
+        max_num_segments = int(partition.segment_counts.max())
         # Each rank's builder contributes its last-row candidates to a gather.
         candidates: list[torch.Tensor] = []
         _build_pcp_ring_metadata(
