@@ -36,6 +36,7 @@ class ECFileIOCompletion:
     queue_time: float
     transfer_time: float
     error: str | None = None
+    file_not_found: bool = False
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,7 @@ class _PendingJob:
     start_time: float | None = None
     transfer_time: float = 0.0
     error: str | None = None
+    file_not_found: bool = False
 
 
 class ECFileIOExecutor:
@@ -71,7 +73,7 @@ class ECFileIOExecutor:
         if n_read_threads <= 0 or n_write_threads <= 0:
             raise ValueError("filesystem I/O thread counts must be positive")
 
-        self._pool = DualQueueThreadPool(
+        self._pool: DualQueueThreadPool[int] = DualQueueThreadPool(
             n_read_threads=n_read_threads,
             n_write_threads=n_write_threads,
             thread_name_prefix="vllm_ec_fs",
@@ -183,6 +185,7 @@ class ECFileIOExecutor:
                     task_factory()
                 except Exception as exc:
                     with self._lock:
+                        job.file_not_found = isinstance(exc, FileNotFoundError)
                         job.error = f"{type(exc).__name__}: {exc}"
                     raise
                 finally:
@@ -258,6 +261,7 @@ class ECFileIOExecutor:
                     queue_time=job.start_time - job.submit_time,
                     transfer_time=job.transfer_time,
                     error=job.error,
+                    file_not_found=job.file_not_found,
                 )
             )
 

@@ -15,6 +15,7 @@ in every caller.
 
 import socket
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any, ClassVar, Self
@@ -197,6 +198,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             is_sender=init_info.is_sender,
             rank=init_info.rank,
         )
+        engine._apply_pause_config(init_info)
         engine._initialize(init_info, source)
         try:
             engine.send_weights()
@@ -233,19 +235,23 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
 
         executor: ThreadPoolExecutor | None = None
         init_future: Future[None] | None = None
-        if self.is_sender:
-            executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="m2n-weight-sync"
-            )
-            init_future = executor.submit(
-                self.client.init_weight_transfer_engine,
-                self._worker_init_info(init_info),
-            )
+        # Resumed once worker init is confirmed (so a failed resume still frees
+        # the communicators) or, on failure, in the `finally`.
+        pause = ExitStack()
         metadata_group: StatelessProcessGroup | None = None
         handle = None
         route_communicators: dict[int, Any] = {}
         route_streams: dict[int, torch.cuda.Stream] = {}
         try:
+            pause.enter_context(self._pause_for_init())
+            if self.is_sender:
+                executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="m2n-weight-sync"
+                )
+                init_future = executor.submit(
+                    self.client.init_weight_transfer_engine,
+                    self._worker_init_info(init_info),
+                )
             reservation = init_info.listen_socket
             try:
                 metadata_group = stateless_init_metadata_group(
@@ -327,7 +333,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
                 metadata_group, communicator_error, "communicator_init"
             )
 
-            self._sync_trainer_init_outcome(metadata_group, init_future)
+            self._sync_trainer_init_outcome(metadata_group, init_future, pause)
             logger.info(
                 "nccl_m2n trainer ready: %d parameters, %d transfer routes, "
                 "trainer ranks [0, %d), inference ranks [%d, %d)",
@@ -363,6 +369,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         finally:
             if executor is not None:
                 executor.shutdown(wait=False, cancel_futures=True)
+            pause.close()  # no-op if already resumed
 
         self._metadata_group = metadata_group
         self._handle = handle
@@ -373,8 +380,10 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         self,
         metadata_group: "StatelessProcessGroup",
         init_future: Future[None] | None,
+        pause: ExitStack,
     ) -> None:
-        """Require every trainer to observe rank zero's worker-init result."""
+        """Require every trainer to observe rank zero's worker-init result,
+        including resuming generation after init."""
         self._metadata_group = metadata_group
         if not self.is_sender:
             error, _, _ = self._receive_outcome()
@@ -387,6 +396,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         assert init_future is not None
         try:
             init_future.result()
+            pause.close()
         except BaseException as exc:
             self._publish_outcome(exc)
             raise
@@ -449,10 +459,14 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         )
         if not self._routes or (participates and self._handle is None):
             raise RuntimeError("nccl_m2n trainer engine is not initialized")
-        if self._send_weight_round(retry_finish=True):
-            self._send_weight_round(retry_finish=False)
+        # Held across a replay; resumed on success, left paused on failure.
+        with ExitStack() as pause:
+            if self._send_weight_round(retry_finish=True, pause=pause):
+                self._send_weight_round(retry_finish=False)
 
-    def _send_weight_round(self, *, retry_finish: bool) -> bool:
+    def _send_weight_round(
+        self, *, retry_finish: bool, pause: ExitStack | None = None
+    ) -> bool:
         """Run one complete update attempt; return whether to replay it."""
         if not self.is_sender:
             return self._follow_weight_round()
@@ -460,6 +474,8 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         reported_failure = False
         executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="m2n-sync")
         try:
+            if pause is not None:
+                pause.enter_context(self._pause_for_update())
             self.client.start_weight_update()
             update = executor.submit(
                 self.client.update_weights, {"names": [m.name for m in self._metas]}

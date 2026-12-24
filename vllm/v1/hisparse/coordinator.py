@@ -105,10 +105,7 @@ class HiSparseCoordinator:
         max_model_len: int,
         *,
         num_reprefillable_tokens: int,
-        import_step_tokens: int = 0,
     ) -> None:
-        # Spec decode step tokens an import needs beyond its sequence.
-        self.import_step_tokens = import_step_tokens
         self.num_reprefillable_tokens = num_reprefillable_tokens
         groups = kv_cache_config.kv_cache_groups
 
@@ -1160,7 +1157,6 @@ class HiSparseCoordinator:
 def get_hisparse_coordinator(
     kv_cache_manager: "KVCacheManager",
     *,
-    import_step_tokens: int | None = None,
     num_reprefillable_tokens: int | None = None,
 ) -> HiSparseCoordinator:
     """Return the coordinator shared by a KV cache manager's HiSparse groups.
@@ -1173,7 +1169,6 @@ def get_hisparse_coordinator(
         coordinator = getattr(manager, "coordinator", None)
         if coordinator is not None:
             assert isinstance(coordinator, HiSparseCoordinator)
-            assert import_step_tokens in (None, coordinator.import_step_tokens)
             assert num_reprefillable_tokens in (
                 None,
                 coordinator.num_reprefillable_tokens,
@@ -1184,7 +1179,6 @@ def get_hisparse_coordinator(
         managers,
         kv_cache_manager.max_model_len,
         num_reprefillable_tokens=num_reprefillable_tokens or 0,
-        import_step_tokens=import_step_tokens or 0,
     )
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")

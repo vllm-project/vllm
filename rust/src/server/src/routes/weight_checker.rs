@@ -22,11 +22,33 @@ pub(crate) enum WeightCheckerAction {
     Compare,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WeightCheckerModel {
+    #[default]
+    Target,
+    Draft,
+    Both,
+}
+
+impl WeightCheckerModel {
+    /// Name the Python worker expects; serde would encode the enum as a tuple.
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Target => "target",
+            Self::Draft => "draft",
+            Self::Both => "both",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct WeightCheckerRequest {
     action: WeightCheckerAction,
     #[serde(default)]
     baseline: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    model: WeightCheckerModel,
 }
 
 #[derive(Serialize)]
@@ -51,26 +73,32 @@ pub async fn weight_checker(
     Json(body): Json<WeightCheckerRequest>,
 ) -> Result<Json<WeightCheckerResponse>, ApiError> {
     let client = state.engine_core_client();
-    if body.action == WeightCheckerAction::Reset {
-        client
-            .collective_rpc(
-                "reset_weights",
-                None,
-                Vec::<JsonValue>::new(),
-                BTreeMap::<String, JsonValue>::new(),
-            )
-            .await
-            .map_err(|error| utility_call_error("reset_weights", error))?;
-        return Ok(Json(WeightCheckerResponse::Reset { status: "reset" }));
-    }
     if body.action == WeightCheckerAction::Compare && body.baseline.is_none() {
         return Err(invalid_request!(
             param = Some("baseline"),
             "action='compare' requires a 'baseline' object"
         ));
     }
+    check_weight_checker_conflict(
+        client,
+        body.model,
+        body.action == WeightCheckerAction::Reset,
+    )
+    .await?;
+    if body.action == WeightCheckerAction::Reset {
+        client
+            .collective_rpc(
+                "reset_weights",
+                None,
+                (body.model.as_str(),),
+                BTreeMap::<String, JsonValue>::new(),
+            )
+            .await
+            .map_err(|error| utility_call_error("reset_weights", error))?;
+        return Ok(Json(WeightCheckerResponse::Reset { status: "reset" }));
+    }
 
-    let checksums = weight_checksums(client).await?;
+    let checksums = weight_checksums(client, body.model).await?;
     let Some(baseline) = body.baseline.filter(|_| body.action == WeightCheckerAction::Compare)
     else {
         return Ok(Json(WeightCheckerResponse::Checksums { checksums }));
@@ -82,15 +110,42 @@ pub async fn weight_checker(
     }))
 }
 
+/// Check every worker before any of them changes its weights.
+pub(crate) async fn check_weight_checker_conflict(
+    client: &EngineCoreClient,
+    model: WeightCheckerModel,
+    reset: bool,
+) -> Result<(), ApiError> {
+    if model == WeightCheckerModel::Target {
+        return Ok(());
+    }
+    let conflicts = client
+        .collective_rpc(
+            "weight_checker_conflict",
+            None,
+            (model.as_str(), reset),
+            BTreeMap::<String, JsonValue>::new(),
+        )
+        .await
+        .map_err(|error| utility_call_error("weight_checker_conflict", error))?;
+    if let Some(message) = conflicts.iter().find_map(|c| c.as_str()) {
+        return Err(ApiError::Conflict {
+            message: message.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Merge every worker's weight checksums, rejecting duplicate keys.
 pub(crate) async fn weight_checksums(
     client: &EngineCoreClient,
+    model: WeightCheckerModel,
 ) -> Result<BTreeMap<String, String>, ApiError> {
     let workers = client
         .collective_rpc(
             "compute_weight_checksums",
             None,
-            Vec::<JsonValue>::new(),
+            (model.as_str(),),
             BTreeMap::<String, JsonValue>::new(),
         )
         .await
