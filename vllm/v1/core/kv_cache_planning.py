@@ -1519,6 +1519,67 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
     `plan_kv_cache`.
     """
 
+    def filter_kv_cache_layouts(
+        self,
+        vllm_config: VllmConfig,
+        candidates: Sequence[KVCacheLayout],
+        layer_configs: Sequence[KVCacheLayerConfig],
+    ) -> list[KVCacheLayout]:
+        """See `KVCacheConfigBuilder.filter_kv_cache_layouts`.
+
+        Enforces the default HMA and block-packing layout requirements.
+        """
+        supported_names = [layout.name for layout in candidates]
+        filtered = list(candidates)
+        # A block-compact layout means the block is densely packed in memory, so any
+        # mix of specs can re-interpret HNC with different sizes as long as the total
+        # number of bytes is the same. If not block-compact, each spec must agree on
+        # HNC to alias the same page (this aliasing is done by the Hybrid Memory
+        # Allocator, HMA). Specs without per-layer views lay out their own raw
+        # backing tensor.
+        view_configs = tuple(lc for lc in layer_configs if lc.spec.has_layer_views)
+        kv_cache_specs = [lc.spec for lc in view_configs]
+        hnc_shapes = {
+            (spec.num_heads, spec.num_states, spec.page_size_bytes)
+            for spec in kv_cache_specs
+        }
+        if len(hnc_shapes) > 1:
+            filtered = [m for m in filtered if m.is_block_compact]
+            if not filtered:
+                raise ValueError(
+                    "Specs with mixed HNC shapes need a block-compact layout, but "
+                    f"none is in the candidate layouts: {supported_names}."
+                )
+
+        # Self-addressed per-request rings (e.g. the kpool tail) are replicated
+        # state like Mamba and don't need a separate draft group.
+        dcp_sharding = {
+            lc.spec.dcp_sharded
+            for lc in view_configs
+            if isinstance(lc.spec, AttentionSpec)
+            and lc.manager_cls.uses_slot_mapping
+            and lc.spec.uses_slot_mapping
+        }
+        page_sizes = {spec.page_size_bytes for spec in kv_cache_specs}
+        is_hybrid = any(isinstance(spec, MambaSpec) for spec in kv_cache_specs)
+        if len(dcp_sharding) > 1 and len(page_sizes) > 1 and not is_hybrid:
+            # Sharded target and replicated draft caches need independent groups.
+            # Block-outer layouts can pack those groups without equalizing pages.
+            # Targets with linear-attention layers (MambaSpec: Mamba, KDA, GDN) are
+            # not narrowed to block-outer layouts: they keep a layer-compact layout,
+            # and page unification pads the draft's smaller pages up to the target's.
+            # Their state pages force large blocks (1536 tokens for Kimi-K3 at TP8)
+            # that packed attention caches cannot split into kernel blocks, and NIXL
+            # cannot transfer packed rows that hold the state.
+            filtered = [layout for layout in filtered if layout.is_block_outermost]
+            if not filtered:
+                raise ValueError(
+                    "DCP with a replicated draft and mixed KV page sizes requires "
+                    f"a block-outer KV cache layout; candidates: {supported_names}."
+                )
+
+        return filtered
+
     def get_kv_cache_groups(
         self,
         vllm_config: VllmConfig,

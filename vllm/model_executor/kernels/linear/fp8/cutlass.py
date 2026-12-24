@@ -30,6 +30,8 @@ from .block_base import Fp8BlockLinearKernel
 
 
 class CutlassFp8LinearKernel(Fp8LinearKernel):
+    backend = "cutlass"
+
     def __init__(
         self, c: Fp8LinearLayerConfig, layer_param_names: Sequence[str]
     ) -> None:
@@ -142,6 +144,8 @@ class CutlassFp8LinearKernel(Fp8LinearKernel):
 
 
 class CutlassFp8BlockLinearKernel(Fp8BlockLinearKernel):
+    backend = "cutlass"
+
     def __init__(self, config: Fp8LinearLayerConfig) -> None:
         super().__init__(config)
         act_scale_descriptor = config.activation_quant_key.scale

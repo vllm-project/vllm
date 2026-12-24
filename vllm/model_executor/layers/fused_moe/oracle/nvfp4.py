@@ -225,7 +225,7 @@ def nvfp4_backend_supports_csf_scales(
     if (
         backend != NvFp4MoeBackend.B12X
         or _use_a16(backend, use_a16)
-        or kernel_config.b12x_moe_uncompressed_scales
+        or not kernel_config.compressed_scales_enabled(backend_default=True)
     ):
         return False
     from vllm.model_executor.layers.fused_moe.b12x import B12xExperts
@@ -387,7 +387,9 @@ def convert_to_nvfp4_moe_kernel_format(
             w2_scale_2=w2_scale_2,
             a2_scale=a2_scale,
             is_act_and_mul=is_act_and_mul,
-            reorder_w13=use_a16 or csf_scales,
+            # Direct reload writes checkpoint half order at the original
+            # address. Normalize on each load, before the provider sees it.
+            reorder_w13=True,
         )
     elif nvfp4_backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL:
         (

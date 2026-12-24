@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingGroupConfig,
     OffloadingModelConfig,
     OffloadingParallelConfig,
+    get_bool_option,
 )
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
@@ -119,6 +120,14 @@ def build_offloading_config(
     engine_id = kv_transfer_config.engine_id
 
     parallel_config = vllm_config.parallel_config
+    if (
+        parallel_config.distributed_executor_backend == "external_launcher"
+        and parallel_config.data_parallel_size > 1
+    ):
+        # Each external-launcher process owns one DP engine.  TP ranks within
+        # that engine must share a region, while different DP engines need
+        # separate regions even when they receive the same base engine_id.
+        engine_id = f"{engine_id}_dp{parallel_config.data_parallel_index}"
     selected_groups = tuple(
         (group_id, kv_cache_config.kv_cache_groups[group_id])
         for group_id in get_offloading_group_ids(kv_cache_config)
@@ -157,6 +166,11 @@ def build_offloading_config(
 
     elif tokens_per_chunk is not None:
         tokens_per_chunk_int = int(tokens_per_chunk)
+        if tokens_per_chunk_int <= 0:
+            raise ValueError(
+                f"'block_size'={tokens_per_chunk_int} in kv_connector_extra_config "
+                "must be greater than 0."
+            )
 
         unique_tokens_per_block = set(group_tokens_per_block)
 
@@ -215,7 +229,7 @@ def build_offloading_config(
         vllm_config, kv_tp_replicas
     )
 
-    canonical_layout = bool(extra_config.get("canonical_layout", False))
+    canonical_layout = get_bool_option(extra_config, "canonical_layout", False)
 
     # Only canonical pages can be parallelism-invariant: they are
     # topology-free, so every config whose mappings derive portable, group by
@@ -360,6 +374,9 @@ def build_offloading_config(
             data_parallel_size=parallel_config.data_parallel_size,
             data_parallel_rank_local=parallel_config.data_parallel_rank_local,
             is_parallelism_agnostic=is_parallelism_agnostic,
+            per_rank_engine=(
+                parallel_config.distributed_executor_backend == "external_launcher"
+            ),
         ),
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
