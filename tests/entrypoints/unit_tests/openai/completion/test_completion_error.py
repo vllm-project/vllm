@@ -1082,6 +1082,7 @@ async def test_completion_stream_n_echo_logprobs_child_prefilled_later():
         stream=True,
     )
     response = await serving_completion.create_completion(request)
+    assert isinstance(response, AsyncGenerator)
     chunks = [chunk async for chunk in response]
 
     assert chunks[-1] == "data: [DONE]\n\n"

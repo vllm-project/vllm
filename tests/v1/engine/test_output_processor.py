@@ -2102,12 +2102,14 @@ def test_n_delta_keeps_prompt_logprobs_of_child_prefilled_later(flat_logprobs):
     # Step 1: only child 0 has finished its prefill.
     step((0, 10, True))
     first = queue.get_nowait()
+    assert isinstance(first, RequestOutput)
     assert [o.index for o in first.outputs] == [0]
     assert len(first.prompt_logprobs) == len(prompt_token_ids)
 
     # Step 2: child 0's second token and child 1's first token are merged.
     step((0, 11, False), (1, 20, True))
     merged = queue.get_nowait()
+    assert isinstance(merged, RequestOutput)
     assert [o.index for o in merged.outputs] == [0, 1]
     assert merged.prompt_logprobs is not None
     assert len(merged.prompt_logprobs) == len(prompt_token_ids)
