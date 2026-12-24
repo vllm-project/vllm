@@ -80,8 +80,8 @@ memchr = "2.8"
 memmap2 = "0.9"
 mimalloc = "0.1.52"
 mime = "0.3.17"
-minijinja = { version = "2.24", features = ["unstable_machinery", "json", "builtins", "loader", "loop_controls", "preserve_order", "fuel"] }
-minijinja-contrib = { version = "2.24", features = ["pycompat"] }
+minijinja = { version = "3.1", features = ["serde", "unstable_machinery", "json", "builtins", "loop_controls", "preserve_order", "fuel"] }
+minijinja-contrib = { version = "3.1", features = ["pycompat"] }
 native-tls-vendored = { package = "native-tls", version = "0.2.18", features = ["vendored"] }
 ndarray = { version = "0.17", features = ["serde"] }
 notify = "9"
@@ -113,7 +113,7 @@ rustix = "1.1.4"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde-json-fmt = "0.1.0"
 serde_default = "0.2.0"
-serde_json = { version = "1.0.145", features = ["preserve_order"] }
+serde_json = { version = "1.0.145", features = ["float_roundtrip", "preserve_order"] }
 serde_path_to_error = "0.1.20"
 serde_repr = "0.1.20"
 serde_tuple = "1.1.3"
