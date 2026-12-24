@@ -695,13 +695,9 @@ fn render_fake_message_content(
     message: &ChatMessage,
     placeholder: &str,
 ) -> vllm_chat::Result<String> {
-    match message {
-        ChatMessage::System { content }
-        | ChatMessage::Developer { content, .. }
-        | ChatMessage::User { content }
-        | ChatMessage::ToolResponse { content, .. }
-        | ChatMessage::Custom { content, .. } => render_fake_content(content, placeholder),
-        ChatMessage::Assistant { .. } => message.text_content(),
+    match message.content() {
+        Some(content) => render_fake_content(content, placeholder),
+        None => message.text_content(),
     }
 }
 
@@ -7459,10 +7455,43 @@ async fn skip_special_tokens_defaults_to_generation_config() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn non_stream_chat_image_url_reaches_engine_mm_features() {
+async fn non_stream_chat_retries_image_url_before_sending_mm_features() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::routing::get;
+    use base64::Engine as _;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let media = axum::Router::new().route(
+        "/image.png",
+        get({
+            let attempts = Arc::clone(&attempts);
+            async move || {
+                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return (StatusCode::SERVICE_UNAVAILABLE, Vec::new());
+                }
+                let png = base64::engine::general_purpose::STANDARD
+                    .decode(TINY_PNG_DATA_URI.split_once(',').unwrap().1)
+                    .unwrap();
+                (StatusCode::OK, png)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/image.png", listener.local_addr().unwrap());
+    let origin = tokio::spawn(async move { axum::serve(listener, media).await.unwrap() });
+
     let (app, engine_task) = test_app_with_backend_and_engine_request_check(
         Arc::new(FakeChatBackend::with_multimodal_model_info(
-            qwen_multimodal_model_info(),
+            qwen_multimodal_model_info_with_options(
+                Default::default(),
+                Default::default(),
+                &vllm_chat::multimodal::MediaAccess {
+                    allowed_domains: Some(vec!["127.0.0.1".to_string()]),
+                    fetch_max_retries: 1,
+                    ..Default::default()
+                },
+            ),
         )),
         |request| {
             let prompt_token_ids = decode_prompt_token_ids(request).expect("prompt token ids");
@@ -7502,7 +7531,7 @@ async fn non_stream_chat_image_url_reaches_engine_mm_features() {
                                 {
                                     "type": "image_url",
                                     "image_url": {
-                                        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                                        "url": url,
                                         "detail": "original"
                                     },
                                     "uuid": "image-1"
@@ -7517,6 +7546,8 @@ async fn non_stream_chat_image_url_reaches_engine_mm_features() {
         .await
         .expect("call app");
 
+    origin.abort();
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     engine_task.await.expect("mock engine task");
@@ -7677,12 +7708,15 @@ async fn render_fetches_loopback_media_host_only_when_listed() {
 
 /// `file:` URLs are read only under `--allowed-local-media-path`: a file under
 /// it renders as the same image sent inline, and one outside it is refused
-/// with Python's 400.
+/// with Python's 400, whose message leaves the path out.
 #[tokio::test]
 async fn render_reads_file_urls_only_under_allowed_local_media_path() {
     use base64::Engine as _;
 
-    let dir = tempfile::tempdir().unwrap();
+    // A leading dot in a path segment, as in `tempdir()`'s `.tmp` prefix,
+    // keeps `sanitize_message` from matching the path outside its listed
+    // roots (with `TMPDIR=/build`, say).
+    let dir = tempfile::Builder::new().prefix("media").tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
     let root = base.join("media");
     fs::create_dir(&root).unwrap();
@@ -7714,9 +7748,13 @@ async fn render_reads_file_urls_only_under_allowed_local_media_path() {
     let outside = format!("file://{}", base.join("outside.png").display());
     let (status, result) = render(&outside).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    // How much of the temporary directory's path is redacted differs by
+    // platform; the file name never shows.
     let message = result["error"]["message"].as_str().unwrap();
-    expect_test::expect!["local media path is not allowed: <dir>/outside.png"]
-        .assert_eq(&message.replace(&base.display().to_string(), "<dir>"));
+    assert!(
+        message.starts_with("local media path is not allowed: ") && !message.contains("outside"),
+        "{message}"
+    );
 
     // Without the flag no local file is read.
     let (status, result) = post_json(
@@ -14936,11 +14974,25 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn finish_weight_update_compares_weights_against_baseline() {
+    let conflict = "Weight checker requires a resident speculative draft model.";
     let (mut app, engine_task) = admin_app_with_utility_replies(vec![
         (json!(["finish_weight_update", null, [], {}]), json!([null])),
         (
             json!(["compute_weight_checksums", null, ["target"], {}]),
             json!([{"tp0:a": "1"}]),
+        ),
+        (
+            json!(["weight_checker_conflict", null, ["draft", false], {}]),
+            json!([null]),
+        ),
+        (json!(["finish_weight_update", null, [], {}]), json!([null])),
+        (
+            json!(["compute_weight_checksums", null, ["draft"], {}]),
+            json!([{"draft:tp0:a": "2"}]),
+        ),
+        (
+            json!(["weight_checker_conflict", null, ["both", false], {}]),
+            json!([null, conflict]),
         ),
     ])
     .await;
@@ -14956,6 +15008,27 @@ async fn finish_weight_update_compares_weights_against_baseline() {
         body,
         json!({"message": "Weight update finished", "match": false, "mismatches": ["tp0:a"]})
     );
+
+    let (status, body) = post_json(
+        &mut app,
+        "/finish_weight_update",
+        json!({"model": "draft", "baseline": {"draft:tp0:a": "2"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"message": "Weight update finished", "match": true, "mismatches": []})
+    );
+
+    let (status, body) = post_json(
+        &mut app,
+        "/finish_weight_update",
+        json!({"model": "both", "baseline": {"tp0:a": "1"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["message"], conflict);
     engine_task.abort_and_join().await;
 }
 
@@ -16436,6 +16509,8 @@ async fn weight_transfer_routes_reject_invalid_payloads_before_engine_calls() {
         ("/update_weights", r#"{"update_info":[{},null]}"#),
         ("/finish_weight_update", "{"),
         ("/finish_weight_update", r#"{"weight_version":1}"#),
+        ("/finish_weight_update", r#"{"model":"invalid"}"#),
+        ("/finish_weight_update", r#"{"model":null}"#),
         ("/update_weight_version", "{}"),
         ("/update_weight_version", r#"{"new_version":null}"#),
     ] {
@@ -18200,7 +18275,7 @@ async fn access_log_disabled_logs_nothing() {
     assert_eq!(lines, Vec::<String>::new());
 }
 
-/// Captures the `--log-error-stack` events as `LEVEL field=value ...`.
+/// Captures the server's ERROR events as `LEVEL field=value ...`.
 #[derive(Clone, Default)]
 struct ErrorLogCapture(Arc<std::sync::Mutex<Vec<String>>>);
 
@@ -18210,7 +18285,10 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorLogCapture {
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        if event.metadata().target() != "vllm_server::middleware::error_log" {
+        let metadata = event.metadata();
+        if *metadata.level() != tracing::Level::ERROR
+            || !metadata.target().starts_with("vllm_server::")
+        {
             return;
         }
         let mut line = event.metadata().level().to_string();
@@ -18260,6 +18338,13 @@ async fn error_log_lines(log_error_stack: bool) -> Vec<String> {
             .header("content-type", "application/json")
             .body(Body::from("{not json"))
             .expect("build request"),
+        // A message with a path, which only the unsanitized copy keeps.
+        Request::post("/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"model":"/mnt/models/missing","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .expect("build request"),
     ];
     for request in requests {
         let response = app.clone().oneshot(request).await.expect("call app");
@@ -18279,6 +18364,7 @@ async fn log_error_stack_logs_error_responses() {
             "ERROR message=Error response method=POST path=\"/v1/chat/completions\" status=404 error_type=\"NotFoundError\" error=\"The model `missing` does not exist. Valid aliases: test-model.\"",
             "ERROR message=Error response method=POST path=\"/v1/chat/completions\" status=400 error_type=\"Bad Request\" error=\"Failed to parse the request body as JSON: key must be a string at line 1 column 2\"",
             "ERROR message=Error response method=POST path=\"/v1/messages\" status=400 error_type=\"Bad Request\" error=\"Failed to parse the request body as JSON: key must be a string at line 1 column 2\"",
+            "ERROR message=Error response method=POST path=\"/v1/messages\" status=404 error_type=\"NotFoundError\" error=\"The model `/mnt/models/missing` does not exist. Valid aliases: test-model.\"",
         ]
     "#]].assert_debug_eq(&error_log_lines(true).await);
 }
@@ -18288,6 +18374,62 @@ async fn log_error_stack_logs_error_responses() {
 #[serial]
 async fn log_error_stack_disabled_logs_nothing() {
     assert_eq!(error_log_lines(false).await, Vec::<String>::new());
+}
+
+/// Every streaming route logs the error that ends a stream as it was before
+/// `sanitize_message`, without `--log-error-stack`. The client's copy has the
+/// path stripped, so the log is the only place left to read it.
+#[tokio::test]
+#[serial]
+async fn stream_errors_are_logged_unsanitized() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let chat = ChatLlm::from_shared_backend(
+        StreamErrorLlm::new(|| vllm_llm::Error::Remote {
+            message: "cannot open /opt/kv/shard.bin".to_string(),
+        }),
+        Arc::new(FakeChatBackend::new()),
+    );
+    let mut app = build_router_with_gates(
+        Arc::new(AppState::new(vec!["test-model".to_string()], chat)),
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+    let capture = ErrorLogCapture::default();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+
+    let messages = json!([{ "role": "user", "content": "hello" }]);
+    for (uri, mut body) in [
+        ("/v1/completions", json!({ "prompt": "hello" })),
+        ("/v1/chat/completions", json!({ "messages": messages })),
+        (
+            "/v1/messages",
+            json!({ "messages": messages, "max_tokens": 8 }),
+        ),
+        ("/v1/responses", json!({ "input": "hello" })),
+        (
+            "/inference/v1/generate",
+            json!({ "token_ids": [11, 22], "output_mode": "text", "sampling_params": {} }),
+        ),
+    ] {
+        body["model"] = json!("test-model");
+        body["stream"] = json!(true);
+        let (status, response) = post_json(&mut app, uri, body).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {response}");
+        let raw = response["raw"].as_str().expect("SSE body");
+        assert!(!raw.contains("/opt/kv"), "{uri}: {raw}");
+    }
+
+    let lines = capture.0.lock().expect("error log lock").clone();
+    expect_test::expect![[r#"
+        ERROR message=completion stream failed error=remote error: cannot open /opt/kv/shard.bin
+        ERROR message=chat stream failed error=remote error: cannot open /opt/kv/shard.bin
+        ERROR message=Error in Messages stream error=Messages stream failed: remote error: cannot open /opt/kv/shard.bin
+        ERROR message=responses stream failed error=remote error: cannot open /opt/kv/shard.bin
+        ERROR message=raw generate stream failed error=remote error: cannot open /opt/kv/shard.bin"#]].assert_eq(&lines.join("\n"));
 }
 
 /// Captures the events `--enable-log-outputs` logs, one `LEVEL field=value ...`

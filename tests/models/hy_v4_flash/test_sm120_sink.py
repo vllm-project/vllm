@@ -6,8 +6,14 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch import nn
 
-from vllm.models.hy_v4_flash.common.model import _EXPERT_WEIGHT, HYV4FlashModelMixin
+from vllm.config.load import LoadConfig
+from vllm.models.hy_v4_flash.common.model import (
+    _EXPERT_WEIGHT,
+    HYV4FlashForCausalLMMixin,
+    HYV4FlashModelMixin,
+)
 from vllm.models.hy_v4_flash.nvidia.sm120 import (
     FlashSM120Impl,
     FlashSM120SparseBackend,
@@ -49,6 +55,30 @@ def test_sm120_flash_backends_apply_sinks_under_the_shared_name() -> None:
             "gate_up_proj",
             "_scale_inv",
         ),
+        (
+            "layers.14.mlp.experts.gate_up_proj_packed",
+            None,
+            "gate_up_proj",
+            "_packed",
+        ),
+        (
+            "layers.14.mlp.experts.down_proj_packed",
+            None,
+            "down_proj",
+            "_packed",
+        ),
+        (
+            "layers.14.mlp.experts.gate_up_proj_scale",
+            None,
+            "gate_up_proj",
+            "_scale",
+        ),
+        (
+            "layers.14.mlp.experts.down_proj_scale",
+            None,
+            "down_proj",
+            "_scale",
+        ),
     ],
 )
 def test_expert_weight_names_cover_modelopt_nvfp4(
@@ -57,6 +87,42 @@ def test_expert_weight_names_cover_modelopt_nvfp4(
     match = _EXPERT_WEIGHT.fullmatch(name)
     assert match is not None
     assert match.groups()[1:] == (expert, projection, suffix)
+
+
+def test_weight_loading_session_exempts_unused_w4a8_weight_shape() -> None:
+    class _DummyExperts(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w13_weight_packed = nn.Parameter(
+                torch.empty(2, 4, 2, dtype=torch.int32), requires_grad=False
+            )
+            self.w2_weight_packed = nn.Parameter(
+                torch.empty(2, 2, 2, dtype=torch.int32), requires_grad=False
+            )
+            self.w13_weight_shape = nn.Parameter(torch.empty(2, 2), requires_grad=False)
+            self.w2_weight_shape = nn.Parameter(torch.empty(2, 2), requires_grad=False)
+
+    class _DummyModel(HYV4FlashForCausalLMMixin):
+        def __init__(self) -> None:
+            super().__init__()
+            self.experts = _DummyExperts()
+            self.model = SimpleNamespace(
+                loaded_parts={},
+                verify_loaded_parts=lambda: None,
+            )
+            self._weight_loading_depth = 0
+            self._seen_weights = set()
+            self._loaded_weights = set()
+            self._load_config = LoadConfig()
+
+    model = _DummyModel()
+    with model.weight_loading_session():
+        model._loaded_weights.update(
+            {
+                "experts.w13_weight_packed",
+                "experts.w2_weight_packed",
+            }
+        )
 
 
 def _verify_input_scales(experts: list[int], use_global_sf: bool) -> None:
