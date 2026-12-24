@@ -43,4 +43,7 @@ def __getattr__(name: str):
     module = _MODULES.get(name)
     if module is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    return getattr(importlib.import_module(f".{_platform()}.{module}", __name__), name)
+    platform = _platform()
+    if platform == "xpu" and module == "dspark":
+        raise NotImplementedError("Muse Spark DSpark is not supported on XPU.")
+    return getattr(importlib.import_module(f".{platform}.{module}", __name__), name)
