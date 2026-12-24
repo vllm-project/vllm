@@ -59,6 +59,7 @@ from vllm.model_executor.models.qwen3_vl import (
     Qwen3_VisionTransformer,
     Qwen3VLDummyInputsBuilder,
     Qwen3VLMultiModalProcessor,
+    Qwen3VLProcessingInfo,
 )
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -81,7 +82,7 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
+from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.utils.torch_utils import aux_stream, current_stream
@@ -91,10 +92,6 @@ from vllm.v1.kv_cache_interface import MambaSpec
 from ..common.hyperconnection import (
     is_hc_sequence_parallel_enabled,
     resolve_aux_hidden_state_source,
-)
-from ..common.multimodal import (
-    Qwen4ExpProcessingInfo,
-    get_qwen4_mm_item_num_patches,
 )
 from .hyperconnection import (
     BlockOutput,
@@ -1093,6 +1090,11 @@ class Qwen4ExpForCausalLM(
         return loader.load_weights(weights, mapper=mapper)
 
 
+class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
+    def get_hf_config(self) -> Qwen4ExpConfig:
+        return self.ctx.get_hf_config(Qwen4ExpConfig)
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     Qwen3VLMultiModalProcessor,
     info=Qwen4ExpProcessingInfo,
@@ -1210,11 +1212,6 @@ class Qwen4ExpForConditionalGeneration(
                 torch.zeros_like(embed, device=self.visual.device)
                 for embed in self.deepstack_input_embeds
             ]
-
-    def get_mm_item_num_patches(
-        self, modality: str, mm_item: MultiModalKwargsItem
-    ) -> int | None:
-        return get_qwen4_mm_item_num_patches(modality, mm_item)
 
     def embed_input_ids(
         self,

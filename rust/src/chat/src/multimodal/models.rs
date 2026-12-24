@@ -54,7 +54,7 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         registry.set_default_item_limit(model_type, MmModality::Video, 32);
     }
 
-    for model_type in ["glm53_flash", "glm5_next", "qwen4_exp", "qwen4_moe"] {
+    for model_type in ["glm53_flash", "glm5_next"] {
         registry.set_video_chunk_spec(
             model_type,
             VideoChunkSpec {

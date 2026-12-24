@@ -47,6 +47,7 @@ from vllm.model_executor.models.qwen3_next import (
 from vllm.model_executor.models.qwen3_vl import (
     Qwen3VLDummyInputsBuilder,
     Qwen3VLMultiModalProcessor,
+    Qwen3VLProcessingInfo,
 )
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -64,7 +65,6 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from ..common.multimodal import Qwen4ExpProcessingInfo
 from .gdn import Qwen4ExpCPUGatedDeltaNet
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .ple_layer import Qwen4ExpPLELayer
@@ -839,6 +839,11 @@ class Qwen4ExpForCausalLM(
             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
         )
         return loader.load_weights(weights, mapper=mapper)
+
+
+class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
+    def get_hf_config(self) -> Qwen4ExpConfig:
+        return self.ctx.get_hf_config(Qwen4ExpConfig)
 
 
 @MULTIMODAL_REGISTRY.register_processor(
