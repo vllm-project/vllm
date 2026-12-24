@@ -523,6 +523,7 @@ mod tests {
             tool_strict_level: ToolStrictLevel::Auto,
             parallel_tool_calls: false,
             answer: None,
+            commentary: None,
         };
         let with_think = tokenizer()
             .with_regular_token("<think>", 258)
