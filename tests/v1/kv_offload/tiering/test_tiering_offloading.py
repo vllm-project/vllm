@@ -5097,6 +5097,52 @@ def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():
     assert sec.submitted_stores == []
 
 
+@pytest.mark.parametrize("outcome", ["ready", "failed", "invalidated"])
+def test_recommit_checks_only_pending_writes(outcome):
+    class RecordingPrimary(CPUPrimaryTierOffloadingManager):
+        def lookup(self, key, req_context, *, record_sync=True):
+            checked.append(key)
+            return super().lookup(key, req_context, record_sync=record_sync)
+
+    checked = []
+    primary = RecordingPrimary(num_chunks=3, mmap_region=None)
+    mgr = TieringOffloadingManager(lock=threading.Lock(), primary_tier=primary)
+    head = _invalidate_request_ctx("head")
+    tail = ReqContext("tail")
+    for ctx in (head, tail, _CTX):
+        mgr.on_new_request(ctx)
+    trigger = StoreTrigger.ON_COMPUTE
+    keys = tuple(to_keys([1, 2, 3]))
+    positions = (16, 32, 48)
+    assert mgr.prepare_store(keys[:1], positions[:1], head, trigger=trigger)
+    mgr.complete_store(keys[:1], positions[:1], head, trigger=trigger)
+    assert mgr.prepare_store(keys[1:], positions[1:], tail, trigger=trigger)
+    plan = mgr.commit_hits(keys, positions, _CTX)
+    assert plan is not None and not plan.readable
+
+    checked.clear()
+    assert mgr.commit_hits(keys, positions, _CTX) == plan
+    assert checked == list(keys[1:])
+    mgr.complete_store(keys[1:2], positions[1:2], tail, trigger=trigger)
+    assert mgr.commit_hits(keys, positions, _CTX) == plan
+    ready = mgr.commit_hits(keys[:2], positions[:2], _CTX)
+    assert ready is not None and ready.readable and len(ready.sources) == 2
+    assert mgr.commit_hits(keys, positions, _CTX) == plan
+    if outcome == "invalidated":
+        mgr.on_request_finished(head)
+    else:
+        mgr.complete_store(
+            keys[2:], positions[2:], tail, trigger=trigger, success=outcome == "ready"
+        )
+    result = mgr.commit_hits(keys, positions, _CTX)
+    if outcome == "ready":
+        assert result is not None and result.readable
+        assert mgr.commit_hits(keys, positions, _CTX) == result
+    else:
+        assert result is None
+        assert primary.is_evictable(keys[1])
+
+
 def test_tiering_committed_load_reads_chunk_invalidated_after_commit():
     mgr, sec = _make_hint_tiering(2)
     step = ScheduleEndContext(
