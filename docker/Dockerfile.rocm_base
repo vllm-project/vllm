@@ -10,8 +10,8 @@ ARG TRITON_VERSION=3.8.0+git669b31ac.rocm10.1.0
 ARG FA_BRANCH="4a948e9c"
 ARG FA_REPO="https://github.com/Dao-AILab/flash-attention.git"
 # AMD's release wheel for tag v${AITER_VERSION}; AITER_BUILD is its commit and build date.
-ARG AITER_VERSION="0.1.32"
-ARG AITER_BUILD="3ac62c8.d20261214"
+ARG AITER_VERSION="0.1.33"
+ARG AITER_BUILD="a889e06.d20261221"
 ARG AITER_WHEEL_INDEX="https://rocm.frameworks.amd.com/whl-multi-arch/"
 ARG MORI_BRANCH="v1.2.4"
 ARG MORI_REPO="https://github.com/ROCm/mori.git"
