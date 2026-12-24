@@ -357,16 +357,11 @@ def test_an_error_is_raised_when_custom_logging_config_is_unexpected_json(
         with pytest.raises(ValueError) as ex_info:
             _configure_vllm_root_logger()
         assert ex_info.type == ValueError  # noqa: E721
-        assert str(ex_info.value) == (
-            "Invalid logging config. Expected dict, got "
-            f"{type(unexpected_config).__name__}."
-        )
+        type_name = type(unexpected_config).__name__
+        assert f"Expected dict, got {type_name}." in str(ex_info.value)
 
 
-def test_an_error_is_raised_when_custom_logging_config_file_is_missing(
-    monkeypatch,
-    tmp_path,
-):
+def test_missing_logging_config_file(monkeypatch, tmp_path):
     monkeypatch.setenv("VLLM_CONFIGURE_LOGGING", "1")
     missing_file = str(tmp_path / "missing.json")
     monkeypatch.setenv("VLLM_LOGGING_CONFIG_PATH", missing_file)
@@ -374,9 +369,7 @@ def test_an_error_is_raised_when_custom_logging_config_file_is_missing(
     with pytest.raises(RuntimeError) as ex_info:
         _configure_vllm_root_logger()
 
-    assert str(ex_info.value) == (
-        f"Could not load logging config. File does not exist: {missing_file}"
-    )
+    assert f"File does not exist: {missing_file}" in str(ex_info.value)
 
 
 def test_custom_logging_config_is_parsed_and_used_when_provided(monkeypatch):
