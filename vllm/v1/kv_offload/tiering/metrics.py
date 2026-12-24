@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import functools
 import time
+from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
@@ -61,6 +63,9 @@ class TieringMetricsTracker:
         self._primary_chunk_size = primary_chunk_size
         self._request_states: dict[str, _RequestMetricsState] = {}
         self._tier_states = [_TierState() for _ in tier_types]
+        # Load plans that pin each primary chunk. Requests with a common prefix
+        # pin the same chunks, which take room only once.
+        self._plan_pins: Counter[OffloadKey] = Counter()
         self._stats = OffloadingConnectorStats()
 
     @functools.cache  # noqa: B019
@@ -210,6 +215,16 @@ class TieringMetricsTracker:
         """Record primary chunks allocated for a promotion's deferred write."""
         self._tier_states[tier_idx].primary_write_chunk_count += chunk_count
 
+    def on_plan_pinned(self, keys: Iterable[OffloadKey]) -> None:
+        self._plan_pins.update(keys)
+
+    def on_plan_unpinned(self, keys: Iterable[OffloadKey]) -> None:
+        for key in keys:
+            self._plan_pins[key] -= 1
+            assert self._plan_pins[key] >= 0
+            if not self._plan_pins[key]:
+                del self._plan_pins[key]
+
     def record_backpressure(
         self,
         tiers: list[SecondaryTierManager],
@@ -343,6 +358,9 @@ class TieringMetricsTracker:
         )
 
     def _observe_active_transfer_stats(self, stats: OffloadingConnectorStats) -> None:
+        stats.set_gauge(
+            TieringOffloadingMetrics.PLAN_PINNED_CHUNKS, len(self._plan_pins)
+        )
         for tier_idx, state in enumerate(self._tier_states):
             labelvalues = self.tier_label(tier_idx)
             write_usage = (

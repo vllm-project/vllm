@@ -287,6 +287,12 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             ),
             labelnames=(TIER_LABEL,),
         )
+        metrics[TieringOffloadingMetrics.PLAN_PINNED_CHUNKS] = OffloadingGaugeMetadata(
+            documentation=(
+                "Number of primary-tier chunks held for requests whose load has "
+                "not started, for example while they wait for a promotion."
+            ),
+        )
         metrics[TieringOffloadingMetrics.DEFERRED_RELEASE_CHUNKS] = (
             OffloadingGaugeMetadata(
                 documentation=(
