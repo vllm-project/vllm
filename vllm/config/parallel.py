@@ -942,8 +942,7 @@ class ParallelConfig:
             "will be removed in v0.38.0. Use -tp.q_proj %d instead.",
             q_tp,
         )
-        if q_tp < tp:
-            self.tensor_parallel_group_sizes.setdefault(ParallelGroup.Q_PROJ, q_tp)
+        self.tensor_parallel_group_sizes.setdefault(ParallelGroup.Q_PROJ, q_tp)
 
     def for_group(self, group: ParallelGroup | None) -> GroupParallelConfig:
         """The sizes of the layers in parallelism group `group`: each its own, or
@@ -1034,6 +1033,7 @@ class ParallelConfig:
     def set_dcp_defaults(
         self,
         comm_backend: DCPCommBackend = "ag_rs",
+        q_replicate: bool = False,
     ) -> None:
         """Fill in the DCP options the user left unset.
 
@@ -1042,6 +1042,11 @@ class ParallelConfig:
         """
         if self.dcp_comm_backend is None:
             self.dcp_comm_backend = comm_backend
+        dcp = self.decode_context_parallel_size
+        if q_replicate and dcp > 1 and self.prefill_context_parallel_size == 1:
+            self.tensor_parallel_group_sizes.setdefault(
+                ParallelGroup.Q_PROJ, self.tensor_parallel_size // dcp
+            )
 
     @property
     def world_size_across_dp(self) -> int:

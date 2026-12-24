@@ -2266,14 +2266,17 @@ def _group_config(*, tp=None, pcp=None, dcp=None, model_pcp=1, model_dcp=1):
 
 
 def test_deprecated_dcp_q_replicate(monkeypatch):
-    def q_tp(**kwargs):
+    def q_tp(model_default=False, **kwargs):
         pc = _parallel_config(
             tensor_parallel_size=4, decode_context_parallel_size=2, **kwargs
         )
+        pc.set_dcp_defaults(q_replicate=model_default)
         return pc.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
 
     monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
     assert q_tp(dcp_q_replicate=True) == 2
+    assert q_tp(model_default=True) == 2
+    assert q_tp(model_default=True, dcp_q_replicate=False) == 4
     monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "0")
     assert q_tp(dcp_q_replicate=True) == 4
     monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "1")
