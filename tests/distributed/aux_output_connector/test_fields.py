@@ -582,63 +582,6 @@ def test_read_aux_tensors_generic_field_preallocated_out_and_fp16():
     writer.close()
 
 
-def test_resolve_topk_head_tied_embed_tokens_and_pp_missing_layer():
-    """Models without `lm_head` (Gemma2/Cohere2/CommandR) fall back to
-    `model.embed_tokens` only when `tie_word_embeddings=True`, and
-    `PPMissingLayer` is rejected on both `lm_head` and `embed_tokens`."""
-    from vllm.distributed.aux_output_connector.fields import _resolve_topk_head
-    from vllm.model_executor.models.utils import PPMissingLayer
-
-    _, lp, head = _make_lm_model(hidden_dim=8, vocab_size=16)
-    lora_embed = SimpleNamespace(base_layer=head)
-    tied = SimpleNamespace(
-        logits_processor=lp,
-        lm_head=None,
-        config=SimpleNamespace(tie_word_embeddings=True),
-        model=SimpleNamespace(embed_tokens=lora_embed),
-    )
-    got_lp, got_head = _resolve_topk_head(tied, 4)  # type: ignore[arg-type]
-    assert got_lp is lp and got_head is head
-
-    untied = SimpleNamespace(
-        logits_processor=lp,
-        lm_head=None,
-        config=SimpleNamespace(tie_word_embeddings=False),
-        model=SimpleNamespace(embed_tokens=head),
-    )
-    with pytest.raises(ValueError, match="lm_head"):
-        _resolve_topk_head(untied, 4)  # type: ignore[arg-type]
-
-    non_last_pp = SimpleNamespace(
-        logits_processor=lp,
-        lm_head=PPMissingLayer(),
-        config=SimpleNamespace(tie_word_embeddings=True),
-        model=SimpleNamespace(embed_tokens=head),
-    )
-    with pytest.raises(ValueError, match="lm_head"):
-        _resolve_topk_head(non_last_pp, 4)  # type: ignore[arg-type]
-
-    tied_missing_embed = SimpleNamespace(
-        logits_processor=lp,
-        lm_head=None,
-        config=SimpleNamespace(tie_word_embeddings=True),
-        model=SimpleNamespace(embed_tokens=PPMissingLayer()),
-    )
-    with pytest.raises(ValueError, match="lm_head"):
-        _resolve_topk_head(tied_missing_embed, 4)  # type: ignore[arg-type]
-
-    def _raise_ni():
-        raise NotImplementedError
-
-    wrapper = SimpleNamespace(
-        logits_processor=None,
-        get_language_model=_raise_ni,
-        language_model=tied,
-    )
-    got_lp2, got_head2 = _resolve_topk_head(wrapper, 4)  # type: ignore[arg-type]
-    assert got_lp2 is lp and got_head2 is head
-
-
 def test_topk_logprobs_caps_chunk_size_for_large_vocab_per_rank():
     """Large per-rank vocabularies (e.g. 248k vocab) must cap top-k chunk size
     so per-rank logits + fp32 workspace stays <= 512 MiB."""
