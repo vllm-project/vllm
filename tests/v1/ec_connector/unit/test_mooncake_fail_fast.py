@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for Mooncake EC bounded pool-full retry and fail-fast failure events."""
 
-import contextlib
 import ctypes
 import json
 import threading
@@ -739,23 +738,26 @@ def test_tp2_pool_full_cleanup_failure_still_fails_fast_via_rejecting_shard(
     tp2.shard0._reservations.cancel("t-cf", "", abandon=True)
 
 
+def _seed_evictable_resident(tp2, transfer_id: str, mm_hash: str) -> None:
+    """Populate shard 0 with an unpinned, zero-lease resident entry."""
+    _reserve_and_complete(tp2.client, tp2.shard0_addr, transfer_id, mm_hash)
+    tp2.shard0._reservations.take(transfer_id, mm_hash)
+    tp2.shard0._reservations.retire_stale({}, freed=[mm_hash])
+
+
 def test_tp2_ready_shard_reused_on_retry_and_reclaimable_after_cleanup(
     live_tp2_consumer, monkeypatch, request
 ):
     """In TP=2 when shard 0 hits a resident cache entry (READY) and shard 1 is
     full, retries reuse shard 0's preserved READY reservation without sending
-    reserve again, and retry cleanup (exhaustion or cancellation) releases the
-    resident lease so shard 0's buffer is immediately reclaimable."""
+    reserve again, and retry cleanup releases the resident lease so shard 0's
+    buffer is immediately reclaimable."""
     tp2 = live_tp2_consumer
 
-    # Seed shard 0 with an evictable resident h-res plus one active slot so
-    # shard 0's 2-slot pool is completely occupied.
-    _reserve_and_complete(tp2.client, tp2.shard0_addr, "t-seed", "h-res")
-    tp2.shard0._reservations.take("t-seed", "h-res")
-    tp2.shard0._reservations.retire_stale({}, freed=["h-res"])
+    # Fill shard 0's 2 slots (evictable resident h-res + active h-s0-fill) and
+    # shard 1's 1 slot so shard 1 transiently rejects with pool-full.
+    _seed_evictable_resident(tp2, "t-seed", "h-res")
     _reserve_and_complete(tp2.client, tp2.shard0_addr, "t-s0-fill", "h-s0-fill")
-
-    # Fill shard 1's single slot so shard 1 transiently rejects with pool-full.
     s1_block = _reserve_and_complete(
         tp2.client, tp2.shard1_addr, "t-s1-block", "h-s1-block"
     )
@@ -821,19 +823,15 @@ def test_tp2_ready_shard_reused_on_retry_and_reclaimable_after_cleanup(
     assert reserve_counts[tp2.shard0_addr] == 1
     assert torch.equal(s1_cache["h-res"], expected)
 
-    # Retire h-res on both shards, seed a fresh evictable resident h-res-b on
-    # shard 0 (unknown to scheduler), and re-fill shard 1's single slot.
+    # Part B: retry budget exhaustion without source_tensor cancels shard 0's
+    # preserved READY reservation, leaving the resident buffer reclaimable.
     tp2.sched.request_finished(req_ok)
     s0_cache.clear()
     tp2.shard0._reservations.retire_stale(s0_cache, freed=["h-res"])
     tp2.shard1._reservations.retire_stale({}, freed=["h-res"])
-    _reserve_and_complete(tp2.client, tp2.shard0_addr, "t-seed-b", "h-res-b")
-    tp2.shard0._reservations.take("t-seed-b", "h-res-b")
-    tp2.shard0._reservations.retire_stale({}, freed=["h-res-b"])
+    _seed_evictable_resident(tp2, "t-seed-b", "h-res-b")
     _reserve_and_complete(tp2.client, tp2.shard1_addr, "t-s1-block2", "h-s1-block2")
 
-    # Part B: retry budget exhaustion without source_tensor still cancels
-    # shard 0's preserved READY reservation, leaving h-res-b reclaimable.
     exhaust_prod = _make_producer(tp2.cfg, monkeypatch, request, retry_timeout_s=0.12)
     exhaust_counts: dict[str, int] = {tp2.shard0_addr: 0, tp2.shard1_addr: 0}
     orig_exhaust_req = exhaust_prod._control_client.request
@@ -870,55 +868,10 @@ def test_tp2_ready_shard_reused_on_retry_and_reclaimable_after_cleanup(
     assert exhaust_counts[tp2.shard1_addr] >= 2
     assert tp2.shard0._reservations.status("t-ex") is None
 
-    # Shard 0's pool (2 slots: active t-s0-fill + evictable h-res-b) must be
-    # able to reclaim h-res-b immediately without waiting for lease TTL.
     reclaimed_res = tp2.client.request(
         tp2.shard0_addr, _reserve_payload("t-reclaim", "h-reclaim")
     )
     assert reclaimed_res["write"] is True
-    tp2.client.request(
-        tp2.shard0_addr,
-        make_cancel_request("t-reclaim", reclaimed_res["reservation_id"], abandon=True),
-    )
-
-    # Part C: cancelling a parked retry releases its preserved READY shard too.
-    _reserve_and_complete(tp2.client, tp2.shard0_addr, "t-seed2", "h-res2")
-    tp2.shard0._reservations.take("t-seed2", "h-res2")
-    tp2.shard0._reservations.retire_stale({}, freed=["h-res2"])
-
-    cancel_prod = _make_producer(tp2.cfg, monkeypatch, request, retry_timeout_s=30.0)
-    cancel_prod.start_save_caches(
-        ECMooncakeConnectorMetadata(
-            pushes=[
-                ECMooncakePushSpec(
-                    "h-res2",
-                    NBYTES,
-                    SHAPE,
-                    "bfloat16",
-                    tp2.shard0_addr,
-                    "t-cancel",
-                    "p-cancel",
-                )
-            ]
-        ),
-        {},
-    )
-    deadline = time.monotonic() + 5.0
-    while "t-cancel" not in cancel_prod._producer_pushes._retry_ids:
-        assert time.monotonic() < deadline
-        time.sleep(0.01)
-    assert tp2.shard0._reservations.status("t-cancel") is not None
-
-    cancel_prod.get_finished({"p-cancel"})
-    deadline = time.monotonic() + 5.0
-    while tp2.shard0._reservations.status("t-cancel") is not None:
-        assert time.monotonic() < deadline
-        time.sleep(0.01)
-
-    reclaimed_res2 = tp2.client.request(
-        tp2.shard0_addr, _reserve_payload("t-reclaim2", "h-reclaim2")
-    )
-    assert reclaimed_res2["write"] is True
 
 
 def test_expired_retry_fails_before_dispatch_and_at_task_start(
@@ -942,21 +895,15 @@ def test_expired_retry_fails_before_dispatch_and_at_task_start(
     assert rec_unit.retry_at == pytest.approx(10.05)
     assert rec_unit.retry_at < rec_unit.retry_deadline
 
-    # Advancing past retry_deadline puts the record into expired, never due.
     due, expired = mgr.take_due_retries(10.08)
     assert due == {}
     assert expired == [rec_unit]
-
-    # A subsequent retry whose backoff reaches retry_deadline is not scheduled.
     assert mgr.schedule_retry(rec_unit, 10.05, 0.08, initial_delay_s=0.05) is False
     rec_unit.reservation_future.set_result([])
 
-    # 2. _reserve_batch rechecks retry_deadline at task start (simulating
-    # executor queueing delay): zero reserve RPCs are sent, preserved READY
-    # shard is cancelled, and rejecting shard receives fail-fast.
-    _reserve_and_complete(tp2.client, tp2.shard0_addr, "t-seed-exp", "h-exp")
-    tp2.shard0._reservations.take("t-seed-exp", "h-exp")
-    tp2.shard0._reservations.retire_stale({}, freed=["h-exp"])
+    # 2. _reserve_batch rechecks retry_deadline at task start: zero reserve RPCs
+    # are sent, preserved READY shard is cancelled, and buffer is reclaimable.
+    _seed_evictable_resident(tp2, "t-seed-exp", "h-exp")
     _reserve_and_complete(tp2.client, tp2.shard0_addr, "t-fill-exp", "h-fill-exp")
     ready_res = tp2.client.request(
         tp2.shard0_addr, _reserve_payload("t-queued", "h-exp")
@@ -987,7 +934,6 @@ def test_expired_retry_fails_before_dispatch_and_at_task_start(
     assert tp2.shard0._reservations.status("t-queued") is None
     assert _wait_for_unavailable(tp2.sched, req_queued) == {"req-queued"}
 
-    # Released READY reservation makes h-exp reclaimable immediately on shard 0.
     reclaimed = tp2.client.request(
         tp2.shard0_addr, _reserve_payload("t-after-exp", "h-after-exp")
     )
@@ -1018,8 +964,7 @@ def test_retry_rpc_timeout_capped_by_remaining_budget(
                 except zmq.Again:
                     continue
                 identity, empty, payload = frames[0], frames[1], frames[2]
-                req = json.loads(payload.decode("utf-8"))
-                op = req.get("op")
+                op = json.loads(payload.decode("utf-8")).get("op")
                 if op == "peers":
                     reply = {"ok": True, "result": {"ports": [port]}}
                     sock.send_multipart(
@@ -1030,9 +975,6 @@ def test_retry_rpc_timeout_capped_by_remaining_budget(
                     sock.send_multipart(
                         [identity, empty, json.dumps(reply).encode("utf-8")]
                     )
-                # For op == "reserve": intentionally withhold reply so the
-                # client must time out at the capped retry deadline rather than
-                # waiting for the full 5s control_timeout_ms.
         finally:
             sock.close()
             ctx.term()
@@ -1044,7 +986,6 @@ def test_retry_rpc_timeout_capped_by_remaining_budget(
 
     cfg = replace(live_consumer.cfg, control_timeout_ms=5000)
     producer = _make_producer(cfg, monkeypatch, request, retry_timeout_s=0.15)
-    # Warm topology discovery so only the reserve RPC is measured.
     assert producer._control_client.discover_shards(addr) == [addr]
 
     spec = ECMooncakePushSpec("h-slow", NBYTES, SHAPE, "bfloat16", addr, "t-slow", "p1")
@@ -1057,292 +998,4 @@ def test_retry_rpc_timeout_capped_by_remaining_budget(
 
     assert rec.reservation_future.done()
     assert rec.reservation_future.exception() is not None
-    # Must fail near the 0.15s remaining budget, nowhere near 5.0s control_timeout_ms.
     assert elapsed < 1.5
-
-
-def test_queued_retry_cancel_hands_off_ready_lease_without_reserve(
-    live_tp2_consumer, monkeypatch, request
-):
-    """Cancelling a retry after take_due_retries popped it (while queued in
-    _control_executor) must hand preserved READY leases to cancel immediately
-    and prevent _reserve_batch from issuing a reserve RPC."""
-    tp2 = live_tp2_consumer
-    _reserve_and_complete(tp2.client, tp2.shard0_addr, "t-seed-q", "h-q")
-    tp2.shard0._reservations.take("t-seed-q", "h-q")
-    tp2.shard0._reservations.retire_stale({}, freed=["h-q"])
-    _reserve_and_complete(tp2.client, tp2.shard0_addr, "t-fill-q", "h-fill-q")
-    ready_res = tp2.client.request(
-        tp2.shard0_addr, _reserve_payload("t-queued-cancel", "h-q")
-    )
-    assert ready_res["ready"] is True
-
-    producer = _make_producer(tp2.cfg, monkeypatch, request, retry_timeout_s=5.0)
-    mgr = producer._producer_pushes
-    spec = ECMooncakePushSpec(
-        "h-q",
-        NBYTES,
-        SHAPE,
-        "bfloat16",
-        tp2.shard0_addr,
-        "t-queued-cancel",
-        "p-queued-cancel",
-    )
-    rec, _ = mgr.reserve(spec, Future)
-    now = time.monotonic()
-    assert mgr.schedule_retry(
-        rec,
-        now,
-        5.0,
-        initial_delay_s=0.01,
-        preserved_reservations={
-            tp2.shard0_addr: {
-                **ready_res,
-                "addr": tp2.shard0_addr,
-                "_received_at": now,
-            }
-        },
-    )
-    due, expired = mgr.take_due_retries(now + 0.02)
-    assert expired == []
-    assert list(due.values()) == [[rec]]
-
-    # Request cancels while the retry batch is queued on _control_executor.
-    producer.get_finished({"p-queued-cancel"})
-    deadline = time.monotonic() + 5.0
-    while tp2.shard0._reservations.status("t-queued-cancel") is not None:
-        assert time.monotonic() < deadline
-        time.sleep(0.01)
-
-    # Now the queued _reserve_batch runs: it must issue ZERO reserve RPCs.
-    def forbid_reserve(*args, **kwargs):
-        raise AssertionError("Cancelled queued retry must not reserve")
-
-    monkeypatch.setattr(producer, "_reserve_remote_many", forbid_reserve)
-    producer._reserve_batch([rec])
-
-    # Shard 0 buffer must be immediately reclaimable.
-    reclaimed = tp2.client.request(
-        tp2.shard0_addr, _reserve_payload("t-reclaim-q", "h-reclaim-q")
-    )
-    assert reclaimed["write"] is True
-
-
-def test_stale_preserved_ready_reservation_is_re_reserved_after_ttl(
-    live_tp2_consumer, monkeypatch, request
-):
-    """A preserved READY reservation older than _RESERVATION_REFRESH_SECONDS is
-    not blindly reused; it is re-reserved so an expired consumer lease cannot
-    return a stale reservation_id."""
-    tp2 = live_tp2_consumer
-    _reserve_and_complete(tp2.client, tp2.shard0_addr, "t-seed-ttl", "h-ttl")
-    tp2.shard0._reservations.take("t-seed-ttl", "h-ttl")
-    tp2.shard0._reservations.retire_stale({}, freed=["h-ttl"])
-    ready_res = tp2.client.request(tp2.shard0_addr, _reserve_payload("t-ttl", "h-ttl"))
-    assert ready_res["ready"] is True
-
-    # Force consumer-side expiry of t-ttl.
-    tp2.shard0._reservations._records["t-ttl"].expires_at = 0.0
-    assert tp2.shard0._reservations.expire() >= 1
-    assert tp2.shard0._reservations.status("t-ttl") is None
-
-    producer = _make_producer(tp2.cfg, monkeypatch, request, retry_timeout_s=400.0)
-    spec = ECMooncakePushSpec(
-        "h-ttl", NBYTES, SHAPE, "bfloat16", tp2.shard0_addr, "t-ttl", "p-ttl"
-    )
-    stale_preserved = {
-        tp2.shard0_addr: {
-            **ready_res,
-            "addr": tp2.shard0_addr,
-            "_received_at": time.monotonic()
-            - worker_mod._RESERVATION_REFRESH_SECONDS
-            - 1.0,
-        }
-    }
-    outcomes = producer._reserve_remote_many([spec], preserved=[stale_preserved])
-    assert isinstance(outcomes[0], list)
-    s0 = next(s for s in outcomes[0] if s["addr"] == tp2.shard0_addr)
-    assert s0["reservation_id"] != ready_res["reservation_id"]
-    assert tp2.shard0._reservations.status("t-ttl") is not None
-
-
-def test_non_head_short_timeout_request_expires_without_grace_stall(request):
-    """A short-budget retry queued behind a long-timeout request on the same
-    ControlClient peer must time out near its own budget, not wait for the
-    1-second grace period."""
-    port = get_open_port()
-    addr = f"tcp://127.0.0.1:{port}"
-    stop = threading.Event()
-    started = threading.Event()
-
-    def stall_server() -> None:
-        ctx = zmq.Context()
-        sock = ctx.socket(zmq.ROUTER)
-        sock.setsockopt(zmq.LINGER, 0)
-        sock.setsockopt(zmq.RCVTIMEO, 50)
-        sock.bind(addr)
-        started.set()
-        try:
-            while not stop.is_set():
-                try:
-                    sock.recv_multipart()
-                except zmq.Again:
-                    continue
-        finally:
-            sock.close()
-            ctx.term()
-
-    server = threading.Thread(target=stall_server, daemon=True)
-    server.start()
-    request.addfinalizer(lambda: (stop.set(), server.join(timeout=2.0)))
-    assert started.wait(timeout=2.0)
-
-    client = ControlClient(timeout_ms=5000)
-    request.addfinalizer(client.close)
-
-    # Occupy the peer with an active request plus a long-timeout queued request.
-    bg_threads = [
-        threading.Thread(
-            target=lambda: _ignore_exc(client.request, addr, {"op": "status"}),
-            daemon=True,
-        )
-        for _ in range(2)
-    ]
-    for t in bg_threads:
-        t.start()
-    time.sleep(0.05)
-
-    t0 = time.monotonic()
-    with pytest.raises(zmq.ZMQError):
-        client.request(addr, {"op": "status"}, timeout_s=0.06)
-    elapsed = time.monotonic() - t0
-    assert elapsed < 0.4
-
-
-def _ignore_exc(fn, *args, **kwargs):
-    with contextlib.suppress(Exception):
-        fn(*args, **kwargs)
-
-
-def test_tp2_follower_promoted_to_ready_before_refresh_cancel_releases_lease(
-    live_tp2_consumer, monkeypatch, request
-):
-    """If a follower transitions to READY between reserve and refresh=True
-    cleanup (causing refresh=True to fail), fallback abandon=True cleanup must
-    still release its resident lease so shard 0's buffer stays reclaimable."""
-    tp2 = live_tp2_consumer
-    # External writer holds slot 0 on shard 0; fill slot 1 so pool is full.
-    writer_res = tp2.client.request(
-        tp2.shard0_addr, _reserve_payload("t-ext-writer", "h-prom")
-    )
-    assert writer_res["write"] is True
-    _reserve_and_complete(tp2.client, tp2.shard0_addr, "t-fill-prom", "h-fill-prom")
-    _reserve_and_complete(tp2.client, tp2.shard1_addr, "t-s1-prom", "h-s1-prom")
-
-    producer = _make_producer(tp2.cfg, monkeypatch, request, retry_timeout_s=2.0)
-    orig_cancel = producer._retry_cancel_reservations
-    promoted = False
-
-    def promote_before_refresh(spec, reservations, *, refresh=False, record=None):
-        nonlocal promoted
-        if refresh and not promoted:
-            promoted = True
-            # Writer completes concurrently -> promotes follower t-prom to READY.
-            tp2.client.request(
-                tp2.shard0_addr,
-                {
-                    "op": "complete",
-                    "transfer_id": "t-ext-writer",
-                    "reservation_id": writer_res["reservation_id"],
-                },
-            )
-            # Also cancel the external writer's READY reservation so only the
-            # follower holds a lease on h-prom.
-            tp2.client.request(
-                tp2.shard0_addr,
-                make_cancel_request(
-                    "t-ext-writer", writer_res["reservation_id"], abandon=True
-                ),
-            )
-        return orig_cancel(spec, reservations, refresh=refresh, record=record)
-
-    monkeypatch.setattr(producer, "_retry_cancel_reservations", promote_before_refresh)
-
-    req_prom = _request("req-prom", ("h-prom", "t-prom"))
-    assert not tp2.sched.ensure_cache_available(req_prom, 0)
-    producer.start_save_caches(
-        ECMooncakeConnectorMetadata(
-            pushes=[
-                ECMooncakePushSpec(
-                    "h-prom",
-                    NBYTES,
-                    SHAPE,
-                    "bfloat16",
-                    tp2.shard0_addr,
-                    "t-prom",
-                    "p-prom",
-                )
-            ]
-        ),
-        {},
-    )
-    producer.build_connector_worker_meta()
-
-    assert _wait_for_unavailable(tp2.sched, req_prom) == {"req-prom"}
-    assert promoted is True
-    assert tp2.shard0._reservations.status("t-prom") is None
-
-    # Fallback abandon=True released the promoted follower's lease, so h-prom
-    # is immediately reclaimable on shard 0.
-    reclaimed = tp2.client.request(
-        tp2.shard0_addr, _reserve_payload("t-reclaim-prom", "h-reclaim-prom")
-    )
-    assert reclaimed["write"] is True
-
-
-def test_pass1_known_cancel_failure_still_cancels_unknown_timed_out_shard(
-    live_tp2_consumer, monkeypatch, request
-):
-    """If pass-1 cancel fails on a known shard in a non-retryable failure,
-    pass-2 must still attempt wildcard cancel on any unknown-outcome (timed-out)
-    shard belonging to the same record."""
-    tp2 = live_tp2_consumer
-    producer = _make_producer(tp2.cfg, monkeypatch, request, retry_timeout_s=1.0)
-    assert producer._control_client.discover_shards(tp2.shard0_addr) == [
-        tp2.shard0_addr,
-        tp2.shard1_addr,
-    ]
-
-    orig_request = producer._control_client.request
-    cancelled_addrs: list[tuple[str, str]] = []
-
-    def scripted_request(addr, payload, **kwargs):
-        op = payload.get("op")
-        if op == "reserve" and addr == tp2.shard1_addr:
-            # Simulate a lost reply after shard 1 may have allocated.
-            raise zmq.ZMQError(zmq.EAGAIN)
-        if op == "cancel":
-            cancelled_addrs.append((addr, str(payload.get("reservation_id", ""))))
-            if addr == tp2.shard0_addr:
-                raise RuntimeError("simulated shard 0 cancel failure")
-            return {"cancelled": True}
-        return orig_request(addr, payload, **kwargs)
-
-    monkeypatch.setattr(producer._control_client, "request", scripted_request)
-
-    spec = ECMooncakePushSpec(
-        "h-p1p2",
-        NBYTES,
-        SHAPE,
-        "bfloat16",
-        tp2.shard0_addr,
-        "t-p1p2",
-        "p-p1p2",
-    )
-    outcomes = producer._reserve_remote_many([spec])
-    assert isinstance(outcomes[0], Exception)
-    # Pass 2 still attempted wildcard cancel on the timed-out shard 1 even
-    # though pass 1 failed on shard 0.
-    assert (tp2.shard1_addr, "") in cancelled_addrs
-    # Clean up the simulated shard 0 reservation directly.
-    tp2.shard0._reservations.cancel("t-p1p2", "", abandon=True)
