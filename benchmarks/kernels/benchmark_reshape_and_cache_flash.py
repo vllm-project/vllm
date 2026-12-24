@@ -1,21 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+r"""Benchmark reshape_and_cache_flash.
+
+Run the full FP8 token sweep with a 128 MiB destination:
+
+    python benchmarks/kernels/benchmark_reshape_and_cache_flash.py \
+        --kv-cache-dtype fp8 --num-heads 8 --num-blocks 4096
+"""
+
 import random
 import time
 
 import torch
 from tabulate import tabulate
 
-from vllm import _custom_ops as ops
 from vllm.logger import init_logger
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
     create_kv_caches_with_random_flash,
     set_random_seed,
-)
-from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
-    triton_reshape_and_cache_flash,
 )
 
 logger = init_logger(__name__)
@@ -54,6 +58,27 @@ def _make_packed_kv_caches(
     view = packed if permute is None else packed.permute(permute)
     key_cache, value_cache = view.split([head_size, v_head_size], dim=-1)
     return key_cache, value_cache
+
+
+def _make_fp8_kv_caches(
+    num_blocks: int,
+    block_size: int,
+    num_heads: int,
+    head_size: int,
+    kv_cache_layout: str,
+    device: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # The writer overwrites selected slots. Random FP8 initialization would
+    # require a full-size FP16 temporary just to populate the destination.
+    assert kv_cache_layout in ("NHD", "HND")
+    if kv_cache_layout == "NHD":
+        shape = (num_blocks, 2, block_size, num_heads, head_size)
+    else:
+        shape = (num_blocks, 2, num_heads, block_size, head_size)
+    cache = torch.zeros(shape, dtype=STR_DTYPE_TO_TORCH_DTYPE["fp8"], device=device)
+    if kv_cache_layout == "HND":
+        cache = cache.transpose(2, 3)
+    return cache[:, 0], cache[:, 1]
 
 
 def run_benchmark(
@@ -129,6 +154,10 @@ def run_benchmark(
             kv_cache_layout,
             device,
         )
+    elif kv_cache_dtype == "fp8":
+        key_cache, value_cache = _make_fp8_kv_caches(
+            num_blocks, block_size, num_heads, head_size, kv_cache_layout, device
+        )
     else:
         key_caches, value_caches = create_kv_caches_with_random_flash(
             num_blocks,
@@ -150,6 +179,8 @@ def run_benchmark(
     v_scale = (value.amax() / 64.0).to(torch.float32)
 
     if implementation == "cuda":
+        from vllm import _custom_ops as ops
+
         function_under_test = lambda: ops.reshape_and_cache_flash(
             key,  # noqa: F821
             value,  # noqa: F821
@@ -161,6 +192,10 @@ def run_benchmark(
             v_scale,
         )
     else:
+        from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+            triton_reshape_and_cache_flash,
+        )
+
         function_under_test = lambda: triton_reshape_and_cache_flash(
             key,  # noqa: F821
             value,  # noqa: F821
