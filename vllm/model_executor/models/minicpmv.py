@@ -80,8 +80,6 @@ from vllm.multimodal.processing import BaseDummyInputsBuilder
 from vllm.multimodal.processing.processor import (
     BaseMultiModalProcessor,
     BaseProcessingInfo,
-    MultiModalPromptUpdates,
-    PlaceholderFeaturesInfo,
     PromptReplacement,
     PromptUpdate,
     PromptUpdateDetails,
@@ -1002,48 +1000,6 @@ class MiniCPMVMultiModalProcessor(BaseMultiModalProcessor[_I]):
             **self.process_images(mm_data, mm_kwargs),
             **self.process_videos(mm_data, mm_kwargs),
         }
-
-    def _apply_prompt_updates(
-        self,
-        token_ids: list[int],
-        mm_prompt_updates: MultiModalPromptUpdates,
-    ) -> tuple[list[int], Mapping[str, list[PlaceholderFeaturesInfo]]]:
-        """Apply multi-modal prompt updates to token IDs."""
-        new_token_ids, match_result = self._apply_token_matches(
-            token_ids,
-            mm_prompt_updates,
-        )
-
-        # If the target does not consist of special tokens, it may be
-        # tokenized differently inside the prompt, so fall back to
-        # performing the updates on the decoded text.
-        if not all(
-            all(update_idx is not None for update_idx in update_idxs)
-            for update_idxs in match_result.values()
-        ):
-            new_token_ids, match_result = self._apply_prompt_updates_via_text(
-                token_ids,
-                mm_prompt_updates,
-            )
-
-        matched_updates = defaultdict[str, list[Sequence[ResolvedPromptUpdate]]](list)
-        for modality, update_idxs in match_result.items():
-            for item_idx, update_idx in enumerate(update_idxs):
-                assert update_idx is not None, (
-                    "Failed to apply prompt replacement for "
-                    f"mm_items[{modality!r}][{item_idx}]"
-                )
-
-                matched_updates[modality].append(
-                    [mm_prompt_updates[modality][item_idx][update_idx]]
-                )
-
-        placeholders = self._find_mm_placeholders(
-            new_token_ids,
-            dict(matched_updates),
-        )
-
-        return new_token_ids, placeholders
 
     def _call_hf_processor_on_prompts(
         self,
