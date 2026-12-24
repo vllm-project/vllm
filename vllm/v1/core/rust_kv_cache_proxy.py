@@ -5,6 +5,11 @@
 Isolates legacy `BlockPool`, `KVCacheCoordinator`, and `KVCacheBlock` object
 views needed by unmodified tests and legacy pool-only KV connectors so the core
 `rust_kv_cache_manager.py` module stays focused on the top-level contract.
+
+TODO: Migrate remaining external/legacy `BlockPool` connectors (e.g.
+`LMCacheMPConnector`'s `bind_block_pool(kv_cache_manager.block_pool)` and
+legacy `bind_gpu_block_pool` callers) and internal-access tests onto top-level
+`KVCacheManager` APIs so this compatibility module can be removed.
 """
 
 from __future__ import annotations
