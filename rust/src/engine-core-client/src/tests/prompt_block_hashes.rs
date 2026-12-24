@@ -70,7 +70,7 @@ struct VectorLora {
 
 /// Plain, LoRA, cache-salt and lookahead requests at several block sizes,
 /// against `Request.block_hashes` from the real `get_request_block_hasher`
-/// with `sha256` and `sha256_cbor`.
+/// with every `--prefix-caching-hash-algo`.
 #[test]
 fn prompt_block_hashes_match_python_engine() {
     let vectors: Vectors = serde_json::from_str(PYTHON_VECTORS).unwrap();

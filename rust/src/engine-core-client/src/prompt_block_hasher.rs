@@ -12,7 +12,7 @@
 //! - `hash_block_tokens`, `generate_block_hash_extra_keys` and
 //!   `get_request_block_hasher`:
 //!   <https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/kv_cache_utils.py>
-//! - `sha256` and `sha256_cbor`:
+//! - `sha256`, `sha256_cbor`, `xxhash` and `xxhash_cbor`:
 //!   <https://github.com/vllm-project/vllm/blob/main/vllm/utils/hashing.py>
 
 use std::borrow::Cow;
@@ -23,6 +23,7 @@ use foreign_types::ForeignType;
 use openssl::error::ErrorStack;
 use openssl::md::Md;
 use openssl::md_ctx::MdCtx;
+use xxhash_rust::xxh3::xxh3_128;
 
 use crate::protocol::handshake::PrefixHashConfig;
 use crate::protocol::request::BlockHash;
@@ -49,13 +50,22 @@ pub struct HashRequest<'a> {
 const PICKLE_FRAME_SIZE_TARGET: usize = 64 * 1024;
 
 /// How the engine serializes `(parent_hash, tuple(block_tokens), extra_keys)`
-/// before hashing it with SHA-256.
+/// before hashing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyEncoding {
-    /// `sha256`: `pickle.dumps(key, protocol=5)`.
+    /// `sha256` and `xxhash`: `pickle.dumps(key, protocol=5)`.
     Pickle,
-    /// `sha256_cbor`: `cbor2.dumps(key, canonical=True)`.
+    /// `sha256_cbor` and `xxhash_cbor`: `cbor2.dumps(key, canonical=True)`.
     Cbor,
+}
+
+/// How the engine hashes a serialized key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyDigest {
+    /// `sha256` and `sha256_cbor`.
+    Sha256,
+    /// `xxhash` and `xxhash_cbor`: `xxhash.xxh3_128_digest(key)`, big-endian.
+    Xxh3_128,
 }
 
 /// A Python value in a block's extra keys, limited to the kinds this frontend
@@ -98,6 +108,7 @@ impl<'a> RequestExtraKeys<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptBlockHasher {
     encoding: KeyEncoding,
+    digest: KeyDigest,
     block_size: usize,
     none_hash: Vec<u8>,
     num_lookahead_tokens: usize,
@@ -107,11 +118,11 @@ impl PromptBlockHasher {
     /// Return a hasher for the engine's config, or `None` when this frontend
     /// can't reproduce its hashes, in which case the engine hashes prompts.
     pub fn new(config: &PrefixHashConfig) -> Option<Self> {
-        // TODO: support `xxhash` and `xxhash_cbor` (XXH3-128 over the same
-        // encodings).
-        let encoding = match config.hash_algo.as_str() {
-            "sha256" => KeyEncoding::Pickle,
-            "sha256_cbor" => KeyEncoding::Cbor,
+        let (encoding, digest) = match config.hash_algo.as_str() {
+            "sha256" => (KeyEncoding::Pickle, KeyDigest::Sha256),
+            "sha256_cbor" => (KeyEncoding::Cbor, KeyDigest::Sha256),
+            "xxhash" => (KeyEncoding::Pickle, KeyDigest::Xxh3_128),
+            "xxhash_cbor" => (KeyEncoding::Cbor, KeyDigest::Xxh3_128),
             _ => return None,
         };
         let block_size = usize::try_from(config.hash_block_size).ok()?;
@@ -121,6 +132,7 @@ impl PromptBlockHasher {
         let supported = block_size > 0 && none_hash.len() < 256;
         supported.then_some(Self {
             encoding,
+            digest,
             block_size,
             none_hash,
             num_lookahead_tokens,
@@ -190,7 +202,10 @@ impl PromptBlockHasher {
                         encode_cbor_key(&mut key, &parent, &token_ids[start..end], &extra_keys)
                     }
                 }
-                parent = sha256(&key).ok()?.to_vec();
+                parent = match self.digest {
+                    KeyDigest::Sha256 => sha256(&key).ok()?.to_vec(),
+                    KeyDigest::Xxh3_128 => xxh3_128(&key).to_be_bytes().to_vec(),
+                };
                 Some(BlockHash(parent.clone()))
             })
             .collect()
@@ -508,7 +523,7 @@ pub(crate) mod tests {
             none_hash: BlockHash(vec![0; 32]),
             num_lookahead_tokens: 0,
         };
-        assert!(PromptBlockHasher::new(&config("xxhash", 16)).is_none());
+        assert!(PromptBlockHasher::new(&config("unknown", 16)).is_none());
         assert!(PromptBlockHasher::new(&config("sha256", 0)).is_none());
     }
 

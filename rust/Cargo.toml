@@ -183,6 +183,7 @@ vllm-tokenizer = { path = "src/tokenizer" }
 vllm-tracing = { path = "src/tracing" }
 winnow = { version = "1.0.2", features = ["simd"] }
 xgrammar-structural-tag = "0.5.1"
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 zeromq = { version = "0.7.0", default-features = false, features = [
     "tokio-runtime",
     "all-transport",

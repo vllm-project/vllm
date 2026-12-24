@@ -20,6 +20,7 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import regex as re
@@ -27,8 +28,12 @@ import regex as re
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from vllm.lora.request import LoRARequest
 from vllm.sampling_params import SamplingParams
-from vllm.utils.hashing import sha256, sha256_cbor
-from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.utils.hashing import sha256, sha256_cbor, xxhash, xxhash_cbor
+from vllm.v1.core.kv_cache_utils import (
+    DEFAULT_NONE_HASH_SEED,
+    get_request_block_hasher,
+    init_none_hash,
+)
 from vllm.v1.request import Request
 
 pytestmark = pytest.mark.cpu_test
@@ -47,11 +52,18 @@ VECTORS = (
 HASH_FNS: dict[str, Callable[[Any], bytes]] = {
     "sha256": sha256,
     "sha256_cbor": sha256_cbor,
+    "xxhash": xxhash,
+    "xxhash_cbor": xxhash_cbor,
 }
 
 # Token ids at every encoding-width boundary of both the pickle and CBOR
 # encodings.
 EDGE_TOKENS = [0, 1, 23, 24, 255, 256, 65535, 65536, 151_645, 0x7FFF_FFFF]
+
+# The xxhash algorithms reuse the key encodings that the SHA-256 cases pin, so
+# their cases only need block keys on each XXH3 length path: 17 to 128, 129 to
+# 240, 241 to 1024 and over 1024 bytes.
+XXHASH_CASES = {"plain_block_size_32", "plain_block_size_300", "lora_salt_lookahead_0"}
 
 
 def _case_inputs() -> list[dict[str, Any]]:
@@ -61,6 +73,8 @@ def _case_inputs() -> list[dict[str, Any]]:
         (1, [0, 300, 70000]),
         (3, EDGE_TOKENS),
         (24, list(range(100, 150))),
+        # Keys of 129 to 240 bytes, which XXH3 hashes on a path of its own.
+        (32, list(range(70_000, 70_070))),
         (300, [i * 7919 % 200_003 for i in range(650)]),
     ]
     extra_keys = [
@@ -99,7 +113,11 @@ def _case_inputs() -> list[dict[str, Any]]:
                         "prompt_token_ids": EDGE_TOKENS * 3 + [7, 8],
                     }
                 )
-    return cases
+    return [
+        case
+        for case in cases
+        if not case["hash_algo"].startswith("xxhash") or case["name"] in XXHASH_CASES
+    ]
 
 
 def _engine_block_hashes(case: dict[str, Any]) -> list[str]:
@@ -130,10 +148,9 @@ def _engine_block_hashes(case: dict[str, Any]) -> list[str]:
 
 
 def _engine_vectors() -> dict[str, Any]:
-    """Compute every vector with the engine's default NONE_HASH seed, which is
-    what an engine without PYTHONHASHSEED sends the frontend."""
-    saved_seed = os.environ.pop("PYTHONHASHSEED", None)
-    try:
+    """Compute every vector with the engine's default NONE_HASH seed, set
+    explicitly because the xxhash algorithms otherwise pick a random one."""
+    with patch.dict(os.environ, {"PYTHONHASHSEED": DEFAULT_NONE_HASH_SEED}):
         none_hashes: dict[str, str] = {}
         cases = []
         for hash_algo, hash_fn in HASH_FNS.items():
@@ -143,9 +160,6 @@ def _engine_vectors() -> dict[str, Any]:
                 if case["hash_algo"] == hash_algo:
                     case["block_hashes"] = _engine_block_hashes(case)
                     cases.append(case)
-    finally:
-        if saved_seed is not None:
-            os.environ["PYTHONHASHSEED"] = saved_seed
     return {"none_hashes": none_hashes, "cases": cases}
 
 
