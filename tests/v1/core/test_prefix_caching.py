@@ -1541,6 +1541,30 @@ def test_hisparse_admitted_async_loads_can_finish_with_nothing_running(
     assert output.num_scheduled_tokens.get("first", 0) > 0
 
 
+@pytest.mark.parametrize(
+    ("host_num_blocks", "num_tokens"),
+    # 40 tokens + a 5-token step fill 3 pages; 124 + 5 is capped at
+    # max_model_len (128), filling 8.
+    [(4, 40), (9, 124)],
+    ids=["room-in-last-page", "capped-at-max-model-len"],
+)
+def test_hisparse_import_counts_the_decode_step_once(
+    tmp_path, host_num_blocks, num_tokens
+):
+    """An import whose prompt and first spec decode step exactly fill the host
+    pool is admitted: the step is counted once, within max_model_len."""
+    matched_tokens = num_tokens - num_tokens % HISPARSE_BLOCK_SIZE
+    scheduler, _ = _make_hisparse_scheduler(
+        tmp_path, host_num_blocks, matched_tokens, num_speculative_tokens=4
+    )
+    request = make_request(
+        "import", list(range(num_tokens)), HISPARSE_BLOCK_SIZE, sha256
+    )
+    scheduler.add_request(request)
+    scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
 def test_hisparse_import_reservation_does_not_gate_local_admissions(tmp_path):
     """Like the GPU pool's, the host reservation only gates async loads; a
     local admission runs and can be preempted, so it cannot strand an import."""
@@ -2445,7 +2469,10 @@ def make_kv_cache_config_three_types(
 
 
 @pytest.mark.parametrize("draft_sharded", [True, False])
-def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded):
+@pytest.mark.parametrize(
+    "evicted_group", [None, 1, 2], ids=["intact", "draft", "mamba"]
+)
+def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded, evicted_group):
     """Prefix lookup must use each group's DCP size, not the process-wide one.
 
     Target MLA is sharded; draft MLA can opt out and Mamba stays replicated.
@@ -2527,6 +2554,21 @@ def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded):
     ]
 
     manager.free(req0)
+    if evicted_group is not None:
+        manager.block_pool.evict_blocks(
+            {computed_blocks.blocks[evicted_group][-1].block_id}
+        )
+    connector_blocks, local_hit, _, hit_diverged = (
+        manager.get_computed_blocks_for_connector(req1)
+    )
+    if evicted_group == 1:
+        # Draft KV cannot be restored by the Mamba-only transfer fast path.
+        assert local_hit == manager.get_computed_blocks(req1)[1] == 0
+        assert not hit_diverged
+    else:
+        assert local_hit == len(common_token_ids)
+        assert hit_diverged == (evicted_group == 2)
+    manager.truncate_computed_blocks(connector_blocks, local_hit)
     manager.free(req1)
 
 
@@ -6358,11 +6400,13 @@ def test_can_fit_full_sequence_swa_cap_admits_long_prompt(make_layer, num_blocks
     assert (blocks is not None) is fits
 
 
-@pytest.mark.parametrize(("reserved_blocks", "fits"), [(4, True), (10, False)])
-def test_full_sequence_admission_reserves_device_blocks_for_immediate_chunk(
+@pytest.mark.parametrize(
+    ("reserved_blocks", "fits"), [(2, True), (3, False), (10, False)]
+)
+def test_full_sequence_admission_preserves_reserved_device_blocks(
     reserved_blocks, fits
 ):
-    """Reservations constrain the current allocation, not the entire prompt."""
+    """The full prompt must fit beside other requests' reserved blocks."""
     block_size = 16
     config = KVCacheConfig(
         num_blocks=11,  # Ten usable blocks after the null block.

@@ -25,7 +25,7 @@ use super::developer::DeveloperRole;
 use super::error::TemplateError;
 use super::format::{
     ChatTemplateContentFormat, ChatTemplateContentFormatOption, ContentCapabilities, ProbeContext,
-    renders_tool_references,
+    none_effort_fallback, renders_tool_references,
 };
 use super::generation::{render_generation, rewrite_generation_blocks};
 use super::tojson::hf_tojson_filter;
@@ -207,6 +207,9 @@ pub(super) struct CompiledChatTemplate {
     developer_role: DeveloperRole,
     /// Whether the template renders `tool_reference` parts.
     renders_tool_references: bool,
+    /// The effort to use for `none` if the template cannot turn reasoning off
+    /// with it.
+    none_effort_fallback: Option<&'static str>,
 }
 
 /// How a template's content format is chosen.
@@ -216,6 +219,15 @@ enum ContentFormatSelection {
     /// Chosen per request from the template's capabilities, probed when the
     /// template is compiled.
     Auto(ContentCapabilities),
+}
+
+impl ContentFormatSelection {
+    fn content_format_for(&self, messages: &[ChatMessage]) -> ChatTemplateContentFormat {
+        match self {
+            Self::Configured(content_format) => *content_format,
+            Self::Auto(capabilities) => capabilities.content_format_for(messages),
+        }
+    }
 }
 
 impl CompiledChatTemplate {
@@ -250,11 +262,17 @@ impl CompiledChatTemplate {
             probe,
         );
         let renders_tool_references = renders_tool_references(&|ctx| render(&env, ctx), probe);
+        let none_effort_fallback = none_effort_fallback(
+            &|ctx| render(&env, ctx),
+            probe,
+            content_format.content_format_for(&[ChatMessage::user("")]),
+        );
         Ok(Self {
             env,
             content_format,
             developer_role,
             renders_tool_references,
+            none_effort_fallback,
         })
     }
 
@@ -266,10 +284,7 @@ impl CompiledChatTemplate {
 
     /// The content format to render `messages` with.
     pub fn content_format_for(&self, messages: &[ChatMessage]) -> ChatTemplateContentFormat {
-        match &self.content_format {
-            ContentFormatSelection::Configured(content_format) => *content_format,
-            ContentFormatSelection::Auto(capabilities) => capabilities.content_format_for(messages),
-        }
+        self.content_format.content_format_for(messages)
     }
 
     /// How developer messages reach this template.
@@ -281,6 +296,12 @@ impl CompiledChatTemplate {
     /// `content_format`: they reach it only as parts, in the `openai` format.
     pub fn renders_tool_references(&self, content_format: ChatTemplateContentFormat) -> bool {
         self.renders_tool_references && content_format == ChatTemplateContentFormat::OpenAi
+    }
+
+    /// The effort to use for `none` if this template cannot turn reasoning
+    /// off with it.
+    pub fn none_effort_fallback(&self) -> Option<&'static str> {
+        self.none_effort_fallback
     }
 }
 

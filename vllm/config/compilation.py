@@ -33,6 +33,19 @@ else:
 
 logger = init_logger(__name__)
 
+CUDAGRAPH_TUNING_SIZES = (8192, 4096, 2048)
+
+
+def cudagraph_tuning_decode_shape(config: VllmConfig) -> tuple[int, int]:
+    """Decode requests and query length, leaving room for one fresh prompt."""
+    scheduler = config.scheduler_config
+    max_reqs = scheduler.max_num_active_seqs or scheduler.max_num_seqs
+    query_len = (
+        config.uniform_decode_query_len if config.num_scheduled_spec_tokens else 1
+    )
+    max_decode = (min(CUDAGRAPH_TUNING_SIZES) - 1) // query_len
+    return min(31, max_reqs - 1, max_decode), query_len
+
 
 class CompilationMode(enum.IntEnum):
     """The compilation approach used for torch.compile-based compilation of the
@@ -101,14 +114,12 @@ def prefill_cudagraph_capture_grid(
 def varlen_decode_cudagraph_capture_grid(
     max_tokens: int, dense_head: bool = False
 ) -> list[int]:
-    """The token-count grid of adaptive verification's decode graphs: 1, 2, 4
-    (every count up to 32 with `dense_head`), then 4 sizes per doubling from 8
-    to 1024, every 128 up to 4096 and every 256 beyond. Adaptive verification
-    picks its verify budget from the captured sizes, so it needs a finer grid
-    than prefill."""
-    grid = set(range(1, 33)) if dense_head else {1, 2, 4}
-    low = 8
-    grid.add(low)
+    """The token-count grid of adaptive verification's decode graphs: every count
+    up to 4 (32 with `dense_head`), then 4 sizes per doubling up to 1024, every
+    128 up to 4096 and every 256 beyond. Adaptive verification picks its verify
+    budget from the captured sizes, so it needs a finer grid than prefill."""
+    grid = set(range(1, 33 if dense_head else 5))
+    low = 4
     while low < 1024:
         grid.update(range(low + low // 4, 2 * low + 1, low // 4))
         low *= 2
@@ -776,6 +787,11 @@ class CompilationConfig:
     It means the first several runs will be treated as warmup runs.
     Only after that, the execution will be recorded, and the recorded
     cudagraph will be used for subsequent runs."""
+    autotune_cudagraph_capture_sizes: bool = False
+    """Measure three mixed batches at startup to tune the maximum piecewise
+    CUDA graph size, using a candidate grid up to 8192 tokens."""
+    _cudagraph_sizes_resolved: bool = field(default=False, init=False, repr=False)
+    """A second config resolution sees generated sizes as well as user input."""
     cudagraph_capture_sizes: list[int] = None  # type: ignore[assignment]
     """Sizes to capture cudagraph.
     - None (default): capture sizes are inferred from vllm config.
@@ -993,6 +1009,8 @@ class CompilationConfig:
             "static_forward_context",
             "cudagraph_copy_inputs",
             "compile_mm_encoder",
+            "autotune_cudagraph_capture_sizes",
+            "_cudagraph_sizes_resolved",
         }
 
         if self.mode == CompilationMode.NONE:

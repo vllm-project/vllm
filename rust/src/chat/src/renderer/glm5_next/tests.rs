@@ -148,6 +148,21 @@ fn typed_requests_match_existing_hf_renderer() {
     }
 }
 
+/// The checkpoint templates render `none` as `Max`, so the HF probe finds a
+/// fallback, and the native renderer reports the same one.
+#[test]
+fn none_effort_fallback_matches_existing_hf_renderer() {
+    let native = Glm5NextChatRenderer::default().none_effort_fallback();
+    assert_eq!(native, Some("low"));
+    for (name, template) in CHECKPOINT_TEMPLATES {
+        assert_eq!(
+            hf_renderer(template).none_effort_fallback(),
+            native,
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn flash_media_matches_checkpoint_template() {
     let hf = hf_renderer(CHECKPOINT_TEMPLATES[1].1).with_multimodal(Some(MultimodalRenderInfo {

@@ -7,9 +7,9 @@ import mmap
 import socket
 import time
 import uuid
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, cast
 
 from kvcr import (
     DURATION_METRIC,
@@ -270,8 +270,15 @@ class _VllmKeyAdapter:
         raise NotImplementedError("Not used")
 
 
-# Job metadata, remaining blocks, aggregate success, and successful load keys.
-_JobState = tuple[TransferJob, int, bool, set[OffloadKey] | None]
+class _JobState(NamedTuple):
+    job: TransferJob
+    remaining_blocks: int
+    # Whether every block completed so far succeeded.
+    success: bool
+    # Keys loaded so far; None for a store.
+    successful_keys: set[OffloadKey] | None
+    # The request's key positions, held here because a job can outlive its request.
+    request_positions: dict[OffloadKey, int]
 
 
 # Held for the process lifetime after a startup failure that could not stop
@@ -497,6 +504,8 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         self._local_dram_mmap = local_mapping
         self._finished_jobs: list[JobResult] = []
         self._jobs_by_op: dict[OpHandle, _JobState] = {}
+        # End-token positions of each active request's keys, by req_id.
+        self._request_positions: dict[str, dict[OffloadKey, int]] = {}
 
     @override
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
@@ -533,11 +542,12 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         op_handle = self._kvcr.deliver(
             blocks, request_id=job_metadata.req_context.req_id
         )
-        self._jobs_by_op[op_handle] = (
+        self._jobs_by_op[op_handle] = _JobState(
             job_metadata,
             len(blocks),
-            True,
-            set(),
+            success=True,
+            successful_keys=set(),
+            request_positions=self._positions_of(job_metadata.req_context),
         )
 
     @override
@@ -567,11 +577,12 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 JobResult(job_id=job_metadata.job_id, success=False)
             )
             return
-        self._jobs_by_op[op_handle] = (
+        self._jobs_by_op[op_handle] = _JobState(
             job_metadata,
             len(blocks),
-            True,
-            None,
+            success=True,
+            successful_keys=None,
+            request_positions=self._positions_of(job_metadata.req_context),
         )
 
     @override
@@ -597,13 +608,12 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     def _poll_finished_jobs(self) -> list[JobResult]:
         results: list[JobResult] = []
-        completed_prefixes: list[tuple[list[ReqContext], int]] = []
-        last_req_id = None
+        completed_prefixes: list[tuple[dict[OffloadKey, int], int]] = []
         for op_handle, entries in self._kvcr.poll_completed():
             job_state = self._jobs_by_op.get(op_handle)
             if job_state is None:
                 continue
-            job, remaining, success, successful_keys = job_state
+            job, remaining, success, successful_keys, positions = job_state
             remaining -= len(entries)
             success = success and all(entry.success for entry in entries.values())
             if successful_keys is not None and (remaining > 0 or not success):
@@ -613,15 +623,11 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                     if entry.success
                 )
             if remaining > 0:
-                self._jobs_by_op[op_handle] = (
-                    job,
-                    remaining,
-                    success,
-                    successful_keys,
+                self._jobs_by_op[op_handle] = job_state._replace(
+                    remaining_blocks=remaining, success=success
                 )
                 continue
             self._jobs_by_op.pop(op_handle, None)
-            ctx = job.req_context
             end_token = max(
                 (
                     pos
@@ -631,15 +637,9 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 default=-1,
             )
             # Preserve ordering across requests, which may share prefix keys.
-            if ctx.req_id == last_req_id:
-                contexts, prev_end_token = completed_prefixes.pop()
-                if contexts[-1] is not ctx:
-                    contexts.append(ctx)
-                end_token = max(end_token, prev_end_token)
-            else:
-                contexts = [ctx]
-                last_req_id = ctx.req_id
-            completed_prefixes.append((contexts, end_token))
+            if completed_prefixes and completed_prefixes[-1][0] is positions:
+                end_token = max(end_token, completed_prefixes.pop()[1])
+            completed_prefixes.append((positions, end_token))
             results.append(
                 JobResult(
                     job_id=job.job_id,
@@ -647,21 +647,9 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                     successful_keys=successful_keys if not success else None,
                 )
             )
-        for contexts, end_token in completed_prefixes:
-            # Include earlier resident keys, even when only the tail transferred.
-            # TODO(#68678): Get prefix keys without ReqContext's key index.
-            if len(contexts) == 1:
-                keys = contexts[0].get_prefix_keys(end_token)
-            else:
-                # Distinct contexts for one request can cover overlapping prefixes.
-                positions = {
-                    key: pos
-                    for ctx in contexts
-                    for key in ctx.get_prefix_keys(end_token)
-                    if (pos := ctx.get_offload_key_position(key)) is not None
-                }
-                keys = sorted(positions, key=positions.__getitem__)
-            self._align_sequence(keys)
+        for positions, end_token in completed_prefixes:
+            # Include earlier keys, even when only the tail transferred.
+            self._align_prefix(positions, end_token)
         results.extend(self._framework_pin_adapter.take_pin_job_results())
         return results
 
@@ -685,11 +673,34 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             )
         return SecondaryTierRequestContext()
 
-    def _align_sequence(
+    def _positions_of(self, req_context: ReqContext) -> dict[OffloadKey, int]:
+        return self._request_positions.setdefault(req_context.req_id, {})
+
+    @override
+    def on_request_keys(
         self,
         keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> None:
+        self._positions_of(req_context).update(zip(keys, positions, strict=True))
+
+    def _align_prefix(
+        self,
+        positions: Mapping[OffloadKey, int],
+        end_token: int | None,
         use_current_time: bool = False,
     ) -> None:
+        """Align the keys that end at or before `end_token`, or all of them if it
+        is None, in token order."""
+        keys = sorted(
+            (
+                key
+                for key, position in positions.items()
+                if end_token is None or position <= end_token
+            ),
+            key=positions.__getitem__,
+        )
         if not keys:
             return
         self._kvcr.align_sequence(
@@ -716,8 +727,9 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 max(0, computed_tokens - in_flight),
                 max(prompt_tokens, num_tokens - 1),
             )
-        self._align_sequence(
-            req_context.get_prefix_keys(processed_tokens),
+        self._align_prefix(
+            self._request_positions.pop(req_context.req_id, {}),
+            processed_tokens,
             use_current_time=True,
         )
         self._kvcr.discard_hint(req_context.req_id)

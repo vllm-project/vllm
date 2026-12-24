@@ -10,6 +10,7 @@ from collections.abc import Iterator
 import pytest
 
 from vllm.v1.kv_offload.base import (
+    CommittedHits,
     CompletedTransfer,
     LookupResult,
     OffloadKey,
@@ -177,9 +178,20 @@ def test_commit_accepts_keys_the_index_dropped(manager, mapper):
         _write_file(mapper, key)
         assert _resolve(manager, key) is LookupResult.HIT
 
-    sources = manager.commit_hits(keys, [16, 32, 48], _CTX)
+    committed = manager.commit_hits(keys, [16, 32, 48], _CTX)
 
-    assert sources == dict.fromkeys(keys, CacheHitSource.DISK)
+    assert committed == CommittedHits(
+        dict.fromkeys(keys, CacheHitSource.DISK), readable=True
+    )
+
+
+def test_commit_is_not_readable_while_a_key_is_being_stored(manager):
+    key = _key(0)
+    assert manager.prepare_store([key], [16], _CTX, trigger=_TRIGGER)
+
+    committed = manager.commit_hits([key], [16], _CTX)
+
+    assert committed is not None and not committed.readable
 
 
 def test_reset_cache_drops_index_and_in_flight_stores(manager):

@@ -58,6 +58,13 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
         specialize_spec_tokens: bool = False,
         slot_mappings_buffer: torch.Tensor | None = None,
     ) -> None:
+        # Target tuning can change the shared prefill grid after draft setup.
+        if (
+            self.use_breakable_cg
+            and self.compilation_config.autotune_cudagraph_capture_sizes
+        ):
+            self.init_candidates()
+
         capture_descs = None
         if specialize_spec_tokens:
             speculative_config = self.vllm_config.speculative_config

@@ -31,10 +31,12 @@ from .attention import AttentionConfig, HiSparseConfig
 from .aux_output import AuxOutputConfig
 from .cache import QUANTIZED_MAMBA_SSM_DTYPES, CacheConfig
 from .compilation import (
+    CUDAGRAPH_TUNING_SIZES,
     CompilationConfig,
     CompilationMode,
     CUDAGraphCaptureDefaults,
     CUDAGraphMode,
+    cudagraph_tuning_decode_shape,
     decode_cudagraph_capture_shapes,
     validate_cudagraph_capture_grid,
 )
@@ -156,6 +158,8 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "Mistral5ForCausalLM",
         "Mistral5ForConditionalGeneration",
         "Mistral5MTP",
+        "MuseGlimmerForCausalLM",
+        "MuseGlimmerForConditionalGeneration",
         "MuseSparkForCausalLM",
         "MuseSparkForConditionalGeneration",
         "Step5ForCausalLM",
@@ -195,6 +199,8 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
                     "HYV4MTPModel",
                     "GlmMoeDsaForCausalLM",
                     "DeepseekV32MTPModel",
+                    "MuseGlimmerForCausalLM",
+                    "MuseGlimmerForConditionalGeneration",
                 }
             )
             | _QWEN3_5_ARCHITECTURES
@@ -3009,6 +3015,50 @@ class VllmConfig:
         # complete the remaining process.
         self.compilation_config.post_init_cudagraph_sizes()
 
+    def _cudagraph_tuning_unsupported_reason(self, explicit_sizes: bool) -> str | None:
+        if explicit_sizes:
+            return "explicit capture sizes take precedence"
+        config = self.compilation_config
+        mode = config.cudagraph_mode
+        if not config.use_breakable_cudagraph or not mode.has_piecewise_cudagraphs():
+            return "requires breakable piecewise CUDA graphs"
+        if self.scheduler_config.runner_type != "generate":
+            return "requires a generation model"
+        pc = self.parallel_config
+        if pc.pipeline_parallel_size > 1 or pc.prefill_context_parallel_size > 1:
+            return "pipeline and prefill context parallelism are unsupported"
+        if pc.enable_elastic_ep:
+            return "elastic EP can warm up only a subset of ranks"
+        max_width = max(CUDAGRAPH_TUNING_SIZES)
+        batch_limit = self.scheduler_config.max_num_batched_tokens
+        if min(batch_limit, self.model_config.max_model_len) < max_width:
+            return f"requires max_num_batched_tokens and max_model_len >= {max_width}"
+        spec = self.speculative_config
+        if spec is not None:
+            num_decode, _ = cudagraph_tuning_decode_shape(self)
+            num_reqs = num_decode + 1
+            if max_width + num_reqs * spec.max_num_new_slots_for_drafting > batch_limit:
+                return "the largest tuning batch leaves too few slots for drafting"
+            target_rows = spec.speculator_config.max_num_target_forward_tokens(
+                max_width, num_reqs
+            )
+            if target_rows > max_width:
+                return "drafting adds rows to the target forward"
+        splits = pc.data_parallel_size > 1 or pc.dbo_schedule == "all-reduce-overlap"
+        if pc.use_ubatching and splits and pc.dbo_prefill_token_threshold <= max_width:
+            return "mixed batches would run as microbatches"
+        return None
+
+    def update_prefill_cudagraph_sizes(self, sizes: list[int]) -> None:
+        """Apply the tuned prefill grid and recompute the union with decode sizes."""
+        self.compilation_config.prefill_cudagraph_capture_token_sizes = sizes
+        self._split_cudagraph_capture_sizes(
+            legacy_sizes=False,
+            target_query_lens=self.get_decode_cudagraph_query_lens(
+                self.uniform_decode_query_len
+            ),
+        )
+
     def _split_cudagraph_capture_sizes(
         self, legacy_sizes: bool, target_query_lens: dict[int, int]
     ) -> None:
@@ -3038,6 +3088,19 @@ class VllmConfig:
                 max_decode_requests,
             )
         )
+        if (
+            compilation_config.autotune_cudagraph_capture_sizes
+            and not compilation_config._cudagraph_sizes_resolved
+        ):
+            reason = self._cudagraph_tuning_unsupported_reason(
+                legacy_sizes or uses_split_sizes
+            )
+            if reason:
+                logger.info_once("Skipping CUDA graph tuning: %s", reason)
+                compilation_config.autotune_cudagraph_capture_sizes = False
+            else:
+                max_prefill_tokens = max(CUDAGRAPH_TUNING_SIZES)
+        compilation_config._cudagraph_sizes_resolved = True
         if legacy_sizes and not uses_split_sizes:
             logger.warning_once(
                 "cudagraph_capture_sizes and max_cudagraph_capture_size are "

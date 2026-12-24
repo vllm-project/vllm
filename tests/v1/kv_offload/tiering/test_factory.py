@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from vllm.v1.kv_offload.base import OffloadingKVEventsConfig
 from vllm.v1.kv_offload.tiering.base import ParentContext, SecondaryTierManager
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
@@ -137,6 +138,29 @@ def test_register_new_tier_type(tier_type):
     assert tier.cache_hit_source is CacheHitSource.HOST
 
 
+class _BaseOnlyTier(ExampleSecondaryTierManager):
+    """Base-only double: `__init__` runs the base class and skips the Example tier."""
+
+    def __init__(self, **kwargs):
+        SecondaryTierManager.__init__(self, **kwargs)
+
+
+@pytest.mark.parametrize("global_flag, events", [(False, None), (True, [])])
+def test_events_require_global_kv_events_flag(global_flag, events):
+    """Tier-level opt-in alone is not enough; the global flag gates events."""
+    parent_ctx, offloading_spec = _make_mock_args()
+    offloading_spec.kv_events_config = OffloadingKVEventsConfig(
+        enable_kv_cache_events=global_flag, self_describing_kv_events=False
+    )
+    SecondaryTierFactory._registry["base_only"] = lambda: _BaseOnlyTier
+
+    tier = SecondaryTierFactory.create_secondary_tier(
+        {"type": "base_only", "enable_kv_events": True}, parent_ctx, offloading_spec
+    )
+
+    assert tier.events == events
+
+
 # ---------------------------------------------------------------------------
 # Error paths
 # ---------------------------------------------------------------------------
@@ -148,6 +172,18 @@ def test_missing_tier_type_raises():
     tier_config: dict[str, str] = {}
 
     with pytest.raises(ValueError, match="must include 'type'"):
+        SecondaryTierFactory.create_secondary_tier(
+            tier_config, parent_ctx, offloading_spec
+        )
+
+
+@pytest.mark.parametrize("locality", ["local", ""])
+def test_invalid_locality_raises(locality):
+    """A locality that is not LOCAL or REMOTE → ValueError."""
+    parent_ctx, offloading_spec = _make_mock_args()
+    tier_config = {"type": "example", "locality": locality}
+
+    with pytest.raises(ValueError, match="Locality"):
         SecondaryTierFactory.create_secondary_tier(
             tier_config, parent_ctx, offloading_spec
         )

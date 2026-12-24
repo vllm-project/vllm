@@ -188,6 +188,7 @@ class CudaGraphManager:
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
         decode_request_sizes: Sequence[int] | None = None,
+        prefill_token_sizes: Sequence[int] | None = None,
     ):
         self.vllm_config = vllm_config
         self.decode_request_sizes = decode_request_sizes
@@ -229,16 +230,6 @@ class CudaGraphManager:
         self._max_full_descs_to_capture: int | None = None
         self._capture_mem_samples: list[int] | None = None
 
-        # (num_tokens, num_active_loras) -> token-keyed descriptors to try.
-        self._candidates: dict[tuple[int, int], list[BatchExecutionDescriptor]] = {}
-        # (query_len, num_active_loras, num_ubatches) -> uniform decode
-        # descriptors indexed by request count: entry n is the smallest graph
-        # that takes n requests.
-        self._decode_descs: dict[
-            tuple[int, int, int], list[BatchExecutionDescriptor]
-        ] = {}
-        self._capture_descs: dict[CUDAGraphMode, list[BatchExecutionDescriptor]] = {}
-
         # Breakable CUDA graph (PW CUDA graph without torch.compile)
         self.use_breakable_cg = (
             is_breakable_cudagraph_enabled(self.compilation_config)
@@ -246,12 +237,12 @@ class CudaGraphManager:
         )
         self.breakable_cg_runner: BreakableCUDAGraphWrapper | None = None
 
-        self._init_candidates()
+        self.init_candidates(prefill_token_sizes)
 
     def _build_lora_dispatch_map(self) -> tuple[dict[int, int], int]:
         """Precompute actual num_active_loras -> effective captured case.
 
-        Mirrors the num_tokens candidate expansion in `_init_candidates`:
+        Mirrors the num_tokens candidate expansion in `init_candidates`:
         every possible active-LoRA count is mapped ahead of time to the
         smallest captured case that can serve it, so `dispatch` is a plain
         dict lookup instead of a per-call bisect.
@@ -308,15 +299,26 @@ class CudaGraphManager:
             desc, num_ubatches=num_ubatches, uniform_token_count=uniform_token_count
         )
 
-    def _init_candidates(self) -> None:
+    def init_candidates(self, prefill_token_sizes: Sequence[int] | None = None) -> None:
         """Build the descriptors to capture and the dispatch tables."""
+        # (num_tokens, num_active_loras) -> token-keyed descriptors to try.
+        self._candidates: dict[tuple[int, int], list[BatchExecutionDescriptor]] = {}
+        # (query_len, num_active_loras, num_ubatches) -> uniform decode
+        # descriptors indexed by request count: entry n is the smallest graph
+        # that takes n requests.
+        self._decode_descs: dict[
+            tuple[int, int, int], list[BatchExecutionDescriptor]
+        ] = {}
+        self._capture_descs: dict[CUDAGraphMode, list[BatchExecutionDescriptor]] = {}
         if self.cudagraph_mode == CUDAGraphMode.NONE:
             return
 
         compilation_config = self.compilation_config
-        prefill_sizes = sorted(
-            compilation_config.prefill_cudagraph_capture_token_sizes or []
-        )
+        if prefill_token_sizes is None:
+            prefill_token_sizes = (
+                compilation_config.prefill_cudagraph_capture_token_sizes
+            )
+        prefill_sizes = sorted(prefill_token_sizes or [])
         # A batch never holds more than max_num_reqs * max_model_len tokens.
         max_num_tokens = self.max_num_reqs * self.vllm_config.model_config.max_model_len
         if prefill_sizes and prefill_sizes[-1] > max_num_tokens:
@@ -657,6 +659,7 @@ class CudaGraphManager:
                 runtime_mode=CUDAGraphMode.PIECEWISE,
                 key_fn=key_fn,
             )
+            self.breakable_cg_runner.graph_pool = self.pool
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         if not self.use_breakable_cg:
@@ -678,6 +681,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
+        prefill_token_sizes: Sequence[int] | None = None,
     ):
         super().__init__(
             vllm_config,
@@ -687,6 +691,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             lora_capture_cases=lora_capture_cases,
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
+            prefill_token_sizes=prefill_token_sizes,
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
