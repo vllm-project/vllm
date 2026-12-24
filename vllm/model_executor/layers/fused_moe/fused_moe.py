@@ -985,11 +985,16 @@ def invoke_fused_moe_wna16_triton_kernel(
         use_int4_w4a16
         and B_zp is not None
         and not use_td
+        and block_shape[1] >= 64  # slower than the generic path with 32
         and current_platform.is_rocm()
     ):
         from vllm.platforms.rocm import on_gfx11, on_gfx12x
 
-        use_rdna_awq_fast_path = on_gfx11() or on_gfx12x()
+        # On gfx11 the fast path is several times slower than the generic one with
+        # tiles of more than 16 rows.
+        use_rdna_awq_fast_path = on_gfx12x() or (
+            on_gfx11() and config["BLOCK_SIZE_M"] <= 16
+        )
     use_a32 = (
         use_rdna_awq_fast_path and config["BLOCK_SIZE_M"] >= 32 and A.stride(0) % 2 == 0
     )
@@ -1804,7 +1809,7 @@ def get_default_config(
             not use_moe_wna16_cuda
             and dtype == "int4_w4a16"
             and has_zp
-            and block_shape[1] in (32, 64, 128)
+            and block_shape[1] in (64, 128)
             and K % block_shape[1] == 0
             and current_platform.is_rocm()
         ):
@@ -1825,15 +1830,15 @@ def get_default_config(
                     config["BLOCK_SIZE_M"] = 32
                     config["BLOCK_SIZE_N"] = 128
                     config["num_stages"] = 2
-            elif on_gfx11():
+            elif on_gfx11() and M < 2048:
                 # One quantization group per K iteration (fast path in the
-                # kernel) on gfx11 (e.g. W7900).
-                config["BLOCK_SIZE_N"] = 64
+                # kernel). It only pays off with 16-row tiles on gfx11, and no
+                # longer beats the generic tiles for larger batches.
+                config["BLOCK_SIZE_M"] = min(16, config["BLOCK_SIZE_M"])
+                config["BLOCK_SIZE_N"] = 64 if M <= 40 else 128
                 config["BLOCK_SIZE_K"] = block_shape[1]
                 config["num_warps"] = 4
                 config["num_stages"] = 1
-                if config["BLOCK_SIZE_M"] > 16:
-                    config["waves_per_eu"] = 4
     else:
         # General defaults for bf16/fp16 and fp8 per-tensor.
         # Tile sizes scale with batch: small batches are memory-bound

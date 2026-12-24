@@ -203,10 +203,24 @@ def test_get_default_config_int4_w4a16_rocm_dispatch(
     assert cfg_m16["BLOCK_SIZE_K"] == 128
     assert cfg_m16["num_warps"] == 4
     assert cfg_m16["num_stages"] == 1
-    assert "waves_per_eu" not in cfg_m16
+    # gfx11 keeps 16-row tiles, and the generic tiles from M=2048.
+    for m, block_n in ((32, 64), (512, 128)):
+        cfg = get_default_config(
+            M=m,
+            E=8,
+            N=192,
+            K=256,
+            topk=2,
+            dtype="int4_w4a16",
+            block_shape=[0, 128],
+            has_zp=True,
+        )
+        assert cfg["BLOCK_SIZE_M"] == 16
+        assert cfg["BLOCK_SIZE_N"] == block_n
+        assert cfg["BLOCK_SIZE_K"] == 128
 
-    cfg_m32 = get_default_config(
-        M=32,
+    cfg_m2048 = get_default_config(
+        M=2048,
         E=8,
         N=192,
         K=256,
@@ -215,10 +229,7 @@ def test_get_default_config_int4_w4a16_rocm_dispatch(
         block_shape=[0, 128],
         has_zp=True,
     )
-    assert cfg_m32["BLOCK_SIZE_M"] == 32
-    assert cfg_m32["BLOCK_SIZE_N"] == 64
-    assert cfg_m32["BLOCK_SIZE_K"] == 128
-    assert cfg_m32["waves_per_eu"] == 4
+    assert cfg_m2048 == {"BLOCK_SIZE_M": 64, "GROUP_SIZE_M": 1, "SPLIT_K": 1}
 
     cfg_indivisible = get_default_config(
         M=32,
@@ -231,6 +242,19 @@ def test_get_default_config_int4_w4a16_rocm_dispatch(
         has_zp=True,
     )
     assert "BLOCK_SIZE_K" not in cfg_indivisible
+
+    # Group size 32 keeps the generic tiles.
+    cfg_g32 = get_default_config(
+        M=32,
+        E=8,
+        N=192,
+        K=256,
+        topk=2,
+        dtype="int4_w4a16",
+        block_shape=[0, 32],
+        has_zp=True,
+    )
+    assert "BLOCK_SIZE_K" not in cfg_g32
 
     # Asymmetric int4 (has_zp=True) on gfx12x.
     monkeypatch.setattr(rocm_platform, "on_gfx12x", lambda: True)
@@ -313,46 +337,40 @@ def test_invoke_wna16_wires_rdna_awq_fast_path_flags(
     eids = torch.zeros((2,), dtype=torch.int32)
     ntpp = torch.tensor([64], dtype=torch.int32)
 
-    fm_mod.invoke_fused_moe_wna16_triton_kernel(
-        a,
-        b,
-        c,
-        s,
-        zp,
-        w,
-        sids,
-        eids,
-        ntpp,
-        mul_routed_weight=True,
-        top_k=topk,
-        config={"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128},
-        compute_type=tl.bfloat16,
-        use_int8_w8a16=False,
-        use_int4_w4a16=True,
-        block_shape=[0, gs],
-    )
-    assert captured[-1]["USE_RDNA_AWQ_FAST_PATH"] is True
-    assert captured[-1]["USE_A32"] is True
+    def launch_flags(block_m: int, group_size: int = gs) -> tuple[bool, bool]:
+        fm_mod.invoke_fused_moe_wna16_triton_kernel(
+            a,
+            b,
+            c,
+            s,
+            zp,
+            w,
+            sids,
+            eids,
+            ntpp,
+            mul_routed_weight=True,
+            top_k=topk,
+            config={
+                "BLOCK_SIZE_M": block_m,
+                "BLOCK_SIZE_N": 128,
+                "BLOCK_SIZE_K": 128,
+            },
+            compute_type=tl.bfloat16,
+            use_int8_w8a16=False,
+            use_int4_w4a16=True,
+            block_shape=[0, group_size],
+        )
+        return captured[-1]["USE_RDNA_AWQ_FAST_PATH"], captured[-1]["USE_A32"]
 
-    # On non-RDNA (e.g. CDNA / CUDA), USE_RDNA_AWQ_FAST_PATH and USE_A32 stay False.
+    assert launch_flags(32) == (True, True)
+    assert launch_flags(32, group_size=32) == (False, False)
+
+    # gfx11 takes the fast path with 16-row tiles only.
     monkeypatch.setattr(rocm_platform, "on_gfx12x", lambda: False)
-    fm_mod.invoke_fused_moe_wna16_triton_kernel(
-        a,
-        b,
-        c,
-        s,
-        zp,
-        w,
-        sids,
-        eids,
-        ntpp,
-        mul_routed_weight=True,
-        top_k=topk,
-        config={"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128},
-        compute_type=tl.bfloat16,
-        use_int8_w8a16=False,
-        use_int4_w4a16=True,
-        block_shape=[0, gs],
-    )
-    assert captured[-1]["USE_RDNA_AWQ_FAST_PATH"] is False
-    assert captured[-1]["USE_A32"] is False
+    monkeypatch.setattr(rocm_platform, "on_gfx11", lambda: True)
+    assert launch_flags(16) == (True, False)
+    assert launch_flags(32) == (False, False)
+
+    # Other platforms (CDNA, CUDA) keep the generic path.
+    monkeypatch.setattr(rocm_platform, "on_gfx11", lambda: False)
+    assert launch_flags(16) == (False, False)
