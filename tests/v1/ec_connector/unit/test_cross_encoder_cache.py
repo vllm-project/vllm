@@ -876,6 +876,36 @@ def test_core_scheduler_loads_only_this_steps_images(monkeypatch):
         assert set(manager.num_embeds_by_hash) == {"a"}
         assert manager.num_free_slots == manager.cache_size - 4
         assert [len(query) for query in native.queries] == [1]
+
+        from vllm.v1.outputs import ECConnectorOutput, ModelRunnerOutput
+        from vllm.v1.request import RequestStatus
+
+        (conflicting,) = create_requests(
+            num_requests=1,
+            num_tokens=8,
+            mm_hashes_list=[["a"]],
+            mm_positions=[[PlaceholderRange(offset=0, length=8)]],
+            req_ids=["conflicting"],
+        )
+        scheduler.add_request(conflicting)
+        blocked = scheduler.schedule()
+        assert conflicting.request_id in scheduler.encoder_cache_mismatch_reqs
+        assert isinstance(blocked.ec_connector_metadata, ECMooncakeConnectorMetadata)
+        assert not blocked.ec_connector_metadata.store_loads
+        assert manager.get_cached_num_encoder_embeds(request, 0) is None
+        scheduler.update_from_output(blocked, ModelRunnerOutput(req_ids=[]))
+        assert conflicting.status == RequestStatus.FINISHED_ERROR
+        assert manager.num_free_slots == manager.cache_size - 4
+
+        scheduler.ec_connector.update_connector_output(
+            ECConnectorOutput(
+                ec_connector_worker_meta=ECMooncakeWorkerMetadata(
+                    store_copy_done=set(loads)
+                )
+            )
+        )
+        assert manager.get_cached_num_encoder_embeds(request, 0) == 4
+        assert request.request_id in scheduler.schedule().num_scheduled_tokens
     finally:
         scheduler.shutdown()
 
