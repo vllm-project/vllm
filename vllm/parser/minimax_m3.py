@@ -18,14 +18,19 @@ the argument and may nest: an element holding child elements becomes an
 object, or an array when its schema says so (the chat template renders list
 items as `<item>`). Arguments are emitted once the whole `<invoke>` is
 parsed. Reasoning is handled by `MiniMaxM3ReasoningParser`.
+
+Unmatched parameter closing tags are ignored. Open parameters are closed at
+their ancestor's closing tag or at the end of the invoke body.
 """
 
 from __future__ import annotations
 
 import functools
 import json
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from vllm.logger import init_logger
 from vllm.parser.engine.events import EventType
 from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.engine.parser_engine_config import (
@@ -40,12 +45,15 @@ from vllm.tool_parsers.utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.entrypoints.generate.base.protocol import ExtractedToolCallInformation
     from vllm.entrypoints.openai.chat_completion.protocol import (
         ChatCompletionRequest,
     )
     from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
     from vllm.tokenizers import TokenizerLike
     from vllm.tool_parsers.abstract_tool_parser import Tool
+
+logger = init_logger(__name__)
 
 NAMESPACE = "]<]minimax[>["
 TOOL_CALL_START = f"{NAMESPACE}<tool_call>"
@@ -58,7 +66,6 @@ NAME_END_DQ = '">'
 NAME_END_SQ = "'>"
 NAME_END_UNQUOTED = ">"
 ELEMENT_START = f"{NAMESPACE}<"
-ELEMENT_END_START = f"{NAMESPACE}</"
 MIXED_TEXT_FIELD = "$text"
 MAX_ELEMENT_DEPTH = 128
 
@@ -66,68 +73,89 @@ MAX_ELEMENT_DEPTH = 128
 _Element = str | list[tuple[str, "_Element"]]
 
 
-def _parse_element(text: str, pos: int, depth: int) -> tuple[str, _Element, int] | None:
-    """Parse the element starting at `pos`; `None` if malformed."""
-    if depth > MAX_ELEMENT_DEPTH:
-        return None
-    name_start = pos + len(ELEMENT_START)
-    name_end = text.find(">", name_start)
-    if name_end <= name_start:
-        return None
-    name = text[name_start:name_end]
-    if name.startswith("/") or not name.strip():
-        return None
+@dataclass(slots=True)
+class _OpenElement:
+    name: str
+    text_parts: list[str] = field(default_factory=list)
+    children: list[tuple[str, _Element]] = field(default_factory=list)
 
-    close_tag = f"{ELEMENT_END_START}{name}>"
-    pos = name_end + 1
-    text_parts: list[str] = []
-    children: list[tuple[str, _Element]] = []
-    while True:
-        marker = text.find(NAMESPACE, pos)
-        if marker < 0:
-            return None
-        text_parts.append(text[pos:marker])
-        if text.startswith(close_tag, marker):
-            pos = marker + len(close_tag)
-            break
-        if not text.startswith(ELEMENT_START, marker):
-            return None
-        child = _parse_element(text, marker, depth + 1)
-        if child is None:
-            return None
-        child_name, child_value, pos = child
-        children.append((child_name, child_value))
-
-    body_text = "".join(text_parts)
-    if not children:
-        return name, body_text, pos
-    if body_text.strip():
-        # Keep mixed text under a reserved field that no child uses.
-        field = MIXED_TEXT_FIELD
-        while any(child_name == field for child_name, _ in children):
-            field = "$" + field
-        children.append((field, body_text))
-    return name, children, pos
+    def finish(self) -> tuple[str, _Element]:
+        body_text = "".join(self.text_parts)
+        if not self.children:
+            return self.name, body_text
+        if body_text.strip():
+            # Keep mixed text under a reserved field that no child uses.
+            field_name = MIXED_TEXT_FIELD
+            child_names = {name for name, _ in self.children}
+            while field_name in child_names:
+                field_name = "$" + field_name
+            self.children.append((field_name, body_text))
+        return self.name, self.children
 
 
 def _parse_invoke_params(raw_args: str) -> list[tuple[str, _Element]]:
-    """Parse the parameter elements of one `<invoke>` body.
-
-    Parsing stops at the first malformed or unterminated element, keeping the
-    parameters before it.
-    """
+    """Parse one `<invoke>` body, repairing mismatched parameter tags."""
     params: list[tuple[str, _Element]] = []
+    stack: list[_OpenElement] = []
+    stray_closers = ancestor_repairs = end_repairs = 0
     pos = 0
+
+    def close_element() -> None:
+        element = stack.pop().finish()
+        target = stack[-1].children if stack else params
+        target.append(element)
+
     while True:
-        while pos < len(raw_args) and raw_args[pos].isspace():
-            pos += 1
-        if not raw_args.startswith(ELEMENT_START, pos):
-            return params
-        element = _parse_element(raw_args, pos, depth=1)
-        if element is None:
-            return params
-        name, value, pos = element
-        params.append((name, value))
+        if stack:
+            marker = raw_args.find(NAMESPACE, pos)
+            if marker < 0:
+                stack[-1].text_parts.append(raw_args[pos:])
+                end_repairs = len(stack)
+                while stack:
+                    close_element()
+                break
+            stack[-1].text_parts.append(raw_args[pos:marker])
+        else:
+            while pos < len(raw_args) and raw_args[pos].isspace():
+                pos += 1
+            marker = pos
+
+        if not raw_args.startswith(ELEMENT_START, marker):
+            break
+        name_start = marker + len(ELEMENT_START)
+        name_end = raw_args.find(">", name_start)
+        if name_end <= name_start:
+            break
+        name = raw_args[name_start:name_end]
+        pos = name_end + 1
+
+        if name.startswith("/"):
+            closing_name = name[1:]
+            for index in range(len(stack) - 1, -1, -1):
+                if stack[index].name == closing_name:
+                    ancestor_repairs += len(stack) - index - 1
+                    while len(stack) > index:
+                        close_element()
+                    break
+            else:
+                stray_closers += 1
+        elif not name.strip() or len(stack) >= MAX_ELEMENT_DEPTH:
+            break
+        else:
+            stack.append(_OpenElement(name))
+
+    if stray_closers or ancestor_repairs or end_repairs:
+        logger.warning(
+            "Repaired MiniMax M3 tool arguments (ignored closing tags: %d, "
+            "elements closed before ancestor: %d, elements closed at end: %d). "
+            "Kept %d parameters (up to eight names: %r).",
+            stray_closers,
+            ancestor_repairs,
+            end_repairs,
+            len(params),
+            [name[:64] for name, _ in params[:8]],
+        )
+    return params
 
 
 def _container_schema(schema: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
@@ -284,6 +312,22 @@ class MinimaxM3Parser(ParserEngine):
         # The M3 markers are non-special added tokens, so they decode with
         # special tokens skipped.
         return request
+
+    def extract_tool_calls(
+        self,
+        model_output: str,
+        request: ChatCompletionRequest | ResponsesRequest,
+    ) -> ExtractedToolCallInformation:
+        self._check_skip_tool_parsing(request)
+        _, content, tool_calls = self._single_pass_parse(model_output, [])
+        tool_calls.content = content
+        return tool_calls
+
+    def _flush_arg_converter(self, idx: int) -> str | None:
+        # Stream finalization can repeat the end event for an emitted invoke.
+        if not self._stream_arg_deltas and self._tool_slots[idx].streamed_json:
+            return None
+        return super()._flush_arg_converter(idx)
 
     def _convert_args(self, raw_args: str, partial: bool) -> str:
         func_name = next(

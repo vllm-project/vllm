@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import logging
 from typing import Any
 
 import pytest
@@ -224,6 +225,59 @@ def test_non_streaming_nested_tool_call(parser):
     tool_call = result.tool_calls[0]
     assert tool_call.function.name == "create_order"
     assert json.loads(tool_call.function.arguments) == ORDER_ARGUMENTS
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.parametrize(
+    ("params", "expected", "repair"),
+    [
+        pytest.param(
+            f"{NS}<shipping>{NS}<city>Montreal{NS}</shipping>"
+            f"{NS}<user_id>42{NS}</user_id>",
+            {"shipping": {"city": "Montreal"}, "user_id": 42},
+            "elements closed before ancestor: 1",
+            id="ancestor-close",
+        ),
+        pytest.param(
+            f"{NS}</stray>{NS}<note>a{NS}</stray>b{NS}</note>"
+            f"{NS}<user_id>42{NS}</user_id>",
+            {"note": "ab", "user_id": 42},
+            "ignored closing tags: 2",
+            id="stray-close",
+        ),
+        pytest.param(
+            f"{NS}<user_id>42{NS}</user_id>{NS}<shipping>{NS}<city>Montreal",
+            {"user_id": 42, "shipping": {"city": "Montreal"}},
+            "elements closed at end: 2",
+            id="invoke-end",
+        ),
+    ],
+)
+def test_recovers_malformed_arguments(
+    parser, params, expected, repair, streaming, caplog_vllm
+):
+    invoke = f'{NS}<invoke name="create_order">{params}'
+    chunks = [f"{NS}<tool_call>{invoke}", f"{NS}</invoke>{NS}</tool_call>"]
+    if streaming:
+        deltas = _feed(parser, chunks)
+        if (final := parser.finish_streaming()) is not None:
+            deltas.append(final)
+        tool_call = _collect_tool_calls(deltas)[0]
+        name, arguments = tool_call["name"], tool_call["arguments"]
+    else:
+        result = parser.extract_tool_calls("".join(chunks), request=None)
+        (tool_call,) = result.tool_calls
+        name, arguments = tool_call.function.name, tool_call.function.arguments
+
+    assert name == "create_order"
+    assert json.loads(arguments) == expected
+    (warning,) = [
+        message
+        for logger, level, message in caplog_vllm.record_tuples
+        if logger == "vllm.parser.minimax_m3" and level == logging.WARNING
+    ]
+    assert repair in warning
+    assert all(repr(name) in warning for name in expected)
 
 
 def test_non_streaming_without_tool_call_keeps_content(parser):
