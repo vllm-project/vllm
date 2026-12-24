@@ -303,8 +303,7 @@ class PrefillHoldPolicy:
         self._mix_fast = 0
         self._num_ranks: int | None = None
         self._clock = 0.0
-        # How long the current hold has lasted, or None when not holding. A
-        # period that ran prefill on any rank is not part of it.
+        # How long the current hold has lasted, or None when not holding.
         self._held: float | None = None
         self._rent = 0.0
         self._prev_queued = 0.0
@@ -364,11 +363,14 @@ class PrefillHoldPolicy:
         self._clock += period
         self._learn(parsed)
 
-        # With async scheduling a released step runs after the next hold has
-        # started; a period that ran prefill on any rank is not time held.
-        if self._held is not None and not any(r.done_tokens > 0.0 for r in parsed):
-            self._held += period
-            self._rent += self.ttft_weight * self._prev_queued * period
+        if self._held is not None:
+            # With async scheduling a released step finishes after the next hold
+            # has started. Count it as one decode step: a long prefill must not
+            # use up the hold, but every decision to wait has to advance it.
+            ran_prefill = any(r.done_tokens > 0.0 for r in parsed)
+            held = (self._t_dec or 0.0) if ran_prefill else period
+            self._held += held
+            self._rent += self.ttft_weight * self._prev_queued * held
 
         reason = self._decide(parsed)
         self.hold = reason in ("wait", "idle")

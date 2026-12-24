@@ -158,7 +158,7 @@ vllm serve $MODEL --data-parallel-size 8 --enable-expert-parallel \
 
 `--prefill-hold-ttft-weight` (default `1.0`) is the main control: it sets when a hold ends with a `cost` release. Higher values hold less (favouring TTFT), lower values hold longer (favouring ITL).
 
-`--prefill-hold-max-wait` (`T`, default `1.0`) is a backstop: a hold ends with a `deadline` release once it has lasted `T` seconds. Time spent running a released prefill step is not part of a hold. It bounds each hold, not a request's TTFT: a prompt that needs `k` steps to prefill can be held before each of them, up to about `k * T` in total.
+`--prefill-hold-max-wait` (`T`, default `1.0`) is a backstop: a hold ends with a `deadline` release once it has lasted `T` seconds. A released prefill step that finishes during the next hold counts as one decode step, however long it ran, so a `T` shorter than a decode step holds prefills for a single step. It bounds each hold, not a request's TTFT: a prompt that needs `k` steps to prefill can be held before each of them, up to about `k * T` in total.
 
 Tuning:
 

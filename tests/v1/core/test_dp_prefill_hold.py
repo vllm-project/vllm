@@ -261,9 +261,9 @@ def test_max_wait_bounds_each_hold():
     assert hold.update(_one_rank_queued(period=5.0)) == "wait"
 
 
-def test_async_released_step_is_not_time_held():
-    """With async scheduling a released prefill step runs after the next hold
-    has started: its period is neither time held nor rent."""
+def test_async_released_step_counts_as_one_decode_step():
+    """With async scheduling a released prefill step finishes after the next
+    hold has started: a long one must not use up the hold."""
     hold = _policy(1.0)
     _warm(hold, random.Random(0))
     hold.ttft_weight = 1e-9
@@ -273,11 +273,34 @@ def test_async_released_step_is_not_time_held():
     ]
     assert hold.update(mixed) == "wait"
     assert hold.update(mixed) == "wait"
-    assert hold._rent == 0.0
-    # Decode-only time under the hold counts.
+    assert hold._t_dec is not None
+    assert hold._rent == pytest.approx(2 * hold.ttft_weight * hold._t_dec)
+    # Decode-only time under the hold counts in full.
     assert hold.update(_one_rank_queued(period=0.6)) == "wait"
-    assert hold._rent > 0.0
     assert hold.update(_one_rank_queued(period=0.6)) == "deadline"
+
+
+@pytest.mark.parametrize("depth", [2, 3])
+@pytest.mark.parametrize("held_steps", [1, 2])
+def test_max_wait_sets_held_steps_at_any_queue_depth(held_steps, depth):
+    """`max_wait` allows the same number of held steps between two prefills
+    however many steps are in flight, down to a single one."""
+    hold = _alone_policy()
+    _run_alone(hold, 20)
+    hold.max_wait = (held_steps - 0.5) * T_DEC
+    hold.ttft_weight = 1e-9
+    released = [True] * depth
+    for _ in range(60):
+        # The step that just finished was scheduled `depth` decisions ago.
+        tokens = 2048 if released[-depth] else 0
+        extra = _extra_ms([tokens], ALONE_TRUTH) / 1e3 if tokens else 0.0
+        row = _row(done=1, period=T_DEC + extra, done_tokens=tokens, decodes=16)
+        hold.update([row._replace(work=1, x=2048, queued=1)])
+        released.append(not hold.hold)
+    cycle = held_steps + 1
+    tail = released[-6 * cycle :]
+    assert tail.count(True) == 6
+    assert tail == tail[:cycle] * 6
 
 
 def test_idle_n_avail_and_no_local_decode_boundaries():
