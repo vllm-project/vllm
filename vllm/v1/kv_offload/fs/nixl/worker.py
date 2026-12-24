@@ -50,6 +50,8 @@ _MIN_POLL_S = 20e-6
 _MAX_POLL_S = 200e-6
 # In-flight transfers not finished after this are given up as stuck.
 _STUCK_S = 60
+# NIXL states of a transfer that may still read or write its memory.
+_IN_FLIGHT = ("PROC", "PEND")
 
 
 @dataclass(slots=True)
@@ -386,7 +388,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                 )
                 x.posted_at = time.monotonic()
                 state = agent.transfer(x.handle)
-                if state == "PROC":
+                if state in _IN_FLIGHT:
                     return False
                 if state != "DONE":
                     raise RuntimeError(f"NIXL transfer state {state}")
@@ -402,7 +404,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
             state = self._agent.check_xfer_state(x.handle)
         except Exception as e:
             return self._abandon(x, f"NIXL transfer state unknown: {e}", e)
-        if state == "PROC":
+        if state in _IN_FLIGHT:
             if time.monotonic() - x.posted_at > _STUCK_S:
                 return self._abandon(x, f"NIXL transfer not done after {_STUCK_S} s")
             return False

@@ -77,6 +77,8 @@ class FakeNixlAgent:
         self.live: list[FakeXfer] = []
         self.fail: str | None = None
         self.hold = False
+        # State reported while a transfer is not done.
+        self.in_flight_state = "PROC"
         self.on_post: Callable[[FakeXfer], None] | None = None
         self.on_check: Callable[[FakeXfer], None] | None = None
         # Deregistrations of memory or files that a live transfer still uses.
@@ -165,7 +167,7 @@ class FakeNixlAgent:
             self.on_post(xfer)
         if not self.hold:
             self.complete(xfer)
-        return "PROC"
+        return self.in_flight_state
 
     def complete(self, xfer: FakeXfer | None = None) -> None:
         for x in [xfer] if xfer is not None else list(self.live):
@@ -189,7 +191,7 @@ class FakeNixlAgent:
         if self.on_check is not None:
             self.on_check(xfer)
         if not xfer.done:
-            return "PROC"
+            return self.in_flight_state
         return "DONE" if xfer.error is None else "ERR"
 
     def release_xfer_handle(self, xfer: FakeXfer) -> None:
@@ -723,6 +725,24 @@ def test_unpollable_or_stuck_store_is_abandoned_without_its_temp_files(
     w.shutdown()
     assert [t for t, _ in nixl.regs] == ["VRAM", "FILE"] and not nixl.dropped
     assert _files_under(tmp_path) == []
+
+
+def test_pending_transfer_is_in_flight(nixl, make_worker, kv_caches, tmp_path):
+    """A transfer NIXL reports as PEND may still read or write its blocks, so
+    it is neither released nor deregistered until it is done."""
+    w = make_worker(kv_caches)
+    nixl.hold = True
+    nixl.in_flight_state = "PEND"
+    ops = [FileOp(_block_ptr(kv_caches, 1), _PAGE_SIZE, 0)]
+    (store,) = _submit(w, [(str(tmp_path / "a.bin"), ops)], True)
+    _wait_until(lambda: len(nixl.live) == 1)
+    (xfer,) = nixl.posted
+    _wait_until(lambda: xfer.polls > 2)
+
+    assert not store.done() and xfer.releases == 0
+
+    nixl.complete()
+    assert store.result(timeout=_TIMEOUT_S) is None
 
 
 def test_failed_deregistration_stops_posting_without_pinning_the_kv_cache(

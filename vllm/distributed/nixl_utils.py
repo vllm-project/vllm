@@ -114,13 +114,15 @@ def get_nixl_version() -> str | None:
 @functools.cache
 def check_nixl_version(min_version: str) -> None:
     """Raise if the installed NIXL package is older than `min_version`."""
+    from importlib.metadata import version
+
     from packaging.version import Version
 
-    installed = get_nixl_version()
+    dist = _get_nixl_distribution()
+    installed = version(dist) if dist else None
     if installed is not None and Version(installed) < Version(min_version):
         raise RuntimeError(
-            f"NIXL >= {min_version} is required, but "
-            f"{_get_nixl_distribution()}=={installed} is installed"
+            f"NIXL >= {min_version} is required, but {dist}=={installed} is installed"
         )
 
 
