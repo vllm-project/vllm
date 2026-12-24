@@ -4895,9 +4895,11 @@ def test_tiering_promotion_restores_lease(monkeypatch, manager_lock):
     assert out is not None and out.evicted_keys == to_keys([4])
 
 
-def _make_hint_tiering(num_chunks: int):
+def _make_hint_tiering(num_chunks: int, store_threshold: int = 0):
     primary = CPUPrimaryTierOffloadingManager(
-        num_chunks=num_chunks, mmap_region=_mock_mmap_region(num_chunks)
+        num_chunks=num_chunks,
+        mmap_region=_mock_mmap_region(num_chunks),
+        store_threshold=store_threshold,
     )
     lock = threading.Lock()
     sec = MetricsSecondaryTierManager(
@@ -4918,6 +4920,27 @@ def _invalidate_request_ctx(req_id: str) -> ReqContext:
         req_id,
         kv_hints=KvHintsEnvelope("0.1", req_id, [action]),
     )
+
+
+def test_store_threshold_applies_to_stores_and_not_to_promotions():
+    mgr, sec = _make_hint_tiering(2, store_threshold=2)
+    stored, promoted = to_keys([1, 2])
+    trigger = StoreTrigger.ON_COMPUTE
+    for i in range(2):
+        ctx = ReqContext(f"store-{i}")
+        mgr.on_new_request(ctx)
+        output = mgr.prepare_store([stored], [16], ctx, trigger=trigger)
+        assert output is not None
+        assert output.keys_to_store == [stored] * i
+
+    sec.lookup_result = LookupResult.HIT
+    ctx = ReqContext("promotion")
+    mgr.on_new_request(ctx)
+    assert mgr.commit_hits([promoted], [16], ctx) is not None
+    mgr.on_schedule_end(ScheduleEndContext((), (), ()))
+    job = sec.submitted_loads.pop()
+    assert job.materialize()
+    assert list(job.keys) == [promoted]
 
 
 def test_shrinking_plan_drops_cancelled_promotion_positions():

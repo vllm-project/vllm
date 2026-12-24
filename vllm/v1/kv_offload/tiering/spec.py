@@ -384,10 +384,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         return metrics
 
     def __init__(self, config: OffloadingConfig):
-        if self._store_threshold(config.extra_config) >= 2:
-            raise ValueError(
-                "store_threshold is not supported for TieringOffloadingSpec"
-            )
         super().__init__(config)
         # Redeclare for mypy: parent sets this but `--follow-imports skip` hides it
         self._manager: OffloadingManager | None = None

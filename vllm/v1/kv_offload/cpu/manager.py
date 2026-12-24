@@ -483,13 +483,42 @@ class CPUOffloadingManager(OffloadingManager):
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
         return self._prepare_store(
-            keys,
+            self._admit_stores(keys, req_context, trigger),
             key_positions(keys, positions),
             req_context,
             allow_partial=True,
             record_stored=True,
             drain=drain,
         )
+
+    def _admit_stores(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+        trigger: StoreTrigger,
+    ) -> Sequence[OffloadKey]:
+        """The offered keys that may be stored.
+
+        A resident chunk is a request reuse even if its tracker entry was aged
+        out, so the threshold applies only to new store candidates. A
+        preemption spill passes it: the request loads its own KV on resume.
+        """
+        if self.counts is None:
+            return keys
+        state = self._get_request_cache_access(req_context)
+        self._record_accesses(keys, state.counted_keys)
+        admitted_keys: list[OffloadKey] = []
+        for key in keys:
+            if (
+                trigger is StoreTrigger.ON_PREEMPTION
+                or self.counts.get(key, 0) >= self.store_threshold
+                or self._policy.get(key) is not None
+            ):
+                admitted_keys.append(key)
+            elif key not in state.counted_keys:
+                self.stores_skipped_in_current_batch += 1
+        state.counted_keys.update(keys)
+        return admitted_keys
 
     def _prepare_store(
         self,
@@ -506,11 +535,6 @@ class CPUOffloadingManager(OffloadingManager):
         # engine has not run on_schedule_end.
         self._retention.sweep_expired()
         state = self._get_request_cache_access(req_context)
-        if self.counts is not None:
-            self._record_accesses(keys, state.counted_keys)
-        # Partition the original offer before admission filtering. Ready
-        # resident chunks are request reuses even if their tracker entry was
-        # aged out; the threshold applies only to new store candidates.
         keys_to_store: list[OffloadKey] = []
         ready_existing_keys: list[OffloadKey] = []
         pending_existing_keys: list[OffloadKey] = []
@@ -524,16 +548,6 @@ class CPUOffloadingManager(OffloadingManager):
                 ready_existing_keys.append(key)
             else:
                 pending_existing_keys.append(key)
-
-        if self.counts is not None:
-            admitted_keys: list[OffloadKey] = []
-            for key in keys_to_store:
-                if self.counts.get(key, 0) >= self.store_threshold:
-                    admitted_keys.append(key)
-                elif key not in state.counted_keys:
-                    self.stores_skipped_in_current_batch += 1
-            keys_to_store = admitted_keys
-            state.counted_keys.update(keys)
 
         new_store_misses = [
             key for key in keys_to_store if key not in state.store_miss_keys

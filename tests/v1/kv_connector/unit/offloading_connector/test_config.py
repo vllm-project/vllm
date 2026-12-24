@@ -1487,16 +1487,6 @@ def test_store_threshold_needs_a_tracker():
         )
 
 
-def test_tiering_rejects_store_threshold_first():
-    with pytest.raises(ValueError, match="store_threshold is not supported"):
-        _create_connector_spec(
-            spec_name="TieringOffloadingSpec",
-            cpu_bytes_to_use=1 << 20,
-            store_threshold=2,
-            max_tracker_size=0,
-        )
-
-
 @pytest.mark.parametrize(
     "spec_name,extra_config",
     [
