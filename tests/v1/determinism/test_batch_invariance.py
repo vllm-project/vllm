@@ -15,6 +15,7 @@ from utils import (
     _extract_step_logprobs,
     _prompt_with_tokens,
     _random_prompt,
+    skip_if_not_cuda,
     skip_if_not_cuda_alike,
     skip_unsupported,
 )
@@ -25,6 +26,7 @@ from vllm import LLM, SamplingParams
 from vllm.inputs import TokensPrompt
 from vllm.platforms import current_platform
 from vllm.transformers_utils.config import get_config
+from vllm.v1.metrics.reader import Counter
 
 
 @skip_unsupported
@@ -548,6 +550,71 @@ def test_gdn_long_prefill_whole_vs_chunked():
     (whole, whole_tokens), (chunked, chunked_tokens) = results
     assert whole_tokens == chunked_tokens
     assert torch.equal(whole, chunked), "logprobs differ"
+
+
+_LOOKUP_DRAFTERS = {
+    "ngram": {"method": "ngram", "num_speculative_tokens": 5, "prompt_lookup_max": 4},
+    "suffix": {"method": "suffix", "num_speculative_tokens": 8},
+}
+
+
+def _greedy_uncached_then_cached(speculative_config: dict | None):
+    """Greedy outputs of the same prompts, first uncached, then as cache hits."""
+    llm = LLM(
+        model=TEST_MODEL,
+        max_num_seqs=4,
+        gpu_memory_utilization=float(os.getenv("VLLM_GPU_MEMORY_UTILIZATION", "0.5")),
+        max_model_len=2048,
+        enable_prefix_caching=True,
+        speculative_config=speculative_config,
+        disable_log_stats=False,
+    )
+    sp = SamplingParams(temperature=0.0, max_tokens=48, ignore_eos=True, logprobs=5)
+    # Longer than one KV block, so the second pass hits the cache, and repetitive,
+    # so a lookup drafter has tokens to propose.
+    rules = " ".join(f"Rule {i}: answer with the given text only." for i in range(12))
+    sentences = (
+        "The quick brown fox jumps over the lazy dog near the old stone bridge.",
+        "Every request carries a tenant id, a query string and a list of filters.",
+        "The warehouse ships orders on weekdays between nine and five o'clock.",
+        "A hash table resolves collisions by chaining or by open addressing.",
+    )
+    prompts = [
+        f"Case {i}. {rules}\nRepeat this sentence five times, one per line.\n{s}\n"
+        for i, s in enumerate(sentences)
+    ]
+    try:
+        uncached = llm.generate(prompts, sp, use_tqdm=False)
+        cached = llm.generate(prompts, sp, use_tqdm=False)
+        assert all(out.num_cached_tokens for out in cached)
+        num_accepted = sum(
+            metric.value
+            for metric in llm.get_metrics()
+            if isinstance(metric, Counter)
+            and metric.name == "vllm:spec_decode_num_accepted_tokens"
+        )
+        return uncached, cached, num_accepted
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
+
+
+@skip_if_not_cuda
+@pytest.mark.parametrize("method", list(_LOOKUP_DRAFTERS))
+def test_lookup_drafter_and_cache_hit_match_plain_uncached_decode(method):
+    """An n-gram or suffix drafter and a prefix-cache hit leave greedy tokens and
+    logprobs as plain decoding of the uncached prompt gives them."""
+    reference, plain_cached, _ = _greedy_uncached_then_cached(None)
+    drafted, drafted_cached, num_accepted = _greedy_uncached_then_cached(
+        _LOOKUP_DRAFTERS[method]
+    )
+    assert num_accepted > 0
+    for outputs in (plain_cached, drafted, drafted_cached):
+        for output, ref in zip(outputs, reference):
+            logprobs, tokens = _extract_step_logprobs(output)
+            ref_logprobs, ref_tokens = _extract_step_logprobs(ref)
+            assert tokens == ref_tokens
+            assert torch.equal(logprobs, ref_logprobs)
 
 
 @skip_unsupported

@@ -151,6 +151,8 @@ Other models may also work, but these have been explicitly validated. If you enc
 !!! tip
     For more end-to-end RL recipes with zero train-inference mismatch (models, hardware and parallel configurations beyond the list above), see [zero-mismatch-rl](https://github.com/vllm-project/zero-mismatch-rl) first. The vLLM changes it relies on are being upstreamed to `main` gradually.
 
+Prefix caching and speculative decoding with the lookup drafters ([n-gram](speculative_decoding/n_gram.md) and [suffix](speculative_decoding/suffix.md)) are tested on `Qwen/Qwen3-1.7B`: greedy tokens and logprobs equal those of plain decoding of the uncached prompt. Drafters that run a draft model are not covered by that test.
+
 ## Implementation Details
 
 When batch invariance is enabled, vLLM:
