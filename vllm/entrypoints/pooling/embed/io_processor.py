@@ -682,9 +682,9 @@ class EmbedIOProcessor(PoolingIOProcessor):
             max_length = tok_params.max_truncation_tokens
         room = -1 if max_length is None else max_length - len(framed_ids)
         if mask is None or len(mask) != len(framed_ids) or room < 0:
-            render_params["prompts"] = TextPrompt(
-                prompt=task_prefix + prompt["prompt"]
-            ) | {k: v for k, v in prompt.items() if k != "prompt"}
+            prefixed_prompt = prompt.copy()
+            prefixed_prompt["prompt"] = task_prefix + prompt["prompt"]
+            render_params["prompts"] = prefixed_prompt
             return super().render(render_params)
 
         text_params = replace(
@@ -694,9 +694,12 @@ class EmbedIOProcessor(PoolingIOProcessor):
         text_ids = cast(TokensPrompt, text_input["prompts"])["prompt_token_ids"]
         num_tail = next((i for i, m in enumerate(reversed(mask)) if not m), 0)
         split = len(framed_ids) - num_tail
-        render_params["prompts"] = TokensPrompt(
-            prompt_token_ids=framed_ids[:split] + text_ids + framed_ids[split:]
-        ) | {k: v for k, v in prompt.items() if k != "prompt"}
+        prompt_options = {k: v for k, v in prompt.items() if k != "prompt"}
+        render_params["prompts"] = cast(
+            TokensPrompt,
+            prompt_options
+            | {"prompt_token_ids": framed_ids[:split] + text_ids + framed_ids[split:]},
+        )
         return super().render(render_params)
 
     def _enforce_cohere_max_tokens(self, ctx: PoolingServeContext) -> None:

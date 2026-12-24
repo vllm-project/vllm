@@ -28,7 +28,7 @@ from vllm.entrypoints.pooling.types import (
     PoolingServeContext,
 )
 from vllm.exceptions import VLLMValidationError
-from vllm.inputs import mm_input, tokens_input
+from vllm.inputs import TokensInput, mm_input, tokens_input
 from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
@@ -751,7 +751,7 @@ def test_cohere_truncate_start_keeps_prompt_and_normalizes_text(tmp_path):
     finally:
         renderer.shutdown()
 
-    token_ids = cast(list[int], prompt["prompt_token_ids"])
+    token_ids = cast(TokensInput, prompt)["prompt_token_ids"]
     assert tokenizer.convert_ids_to_tokens(token_ids) == [
         "[CLS]",
         "query",
