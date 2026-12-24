@@ -20,7 +20,7 @@ pub use backend::{
 pub use error::{Error, ErrorKind, Result};
 pub use event::{
     AssistantBlockKind, AssistantContentBlock, AssistantMessage, AssistantMessageExt,
-    AssistantToolCall, ChatEvent, ChatTokenUsage,
+    AssistantToolCall, ChatEvent, ChatTokenUsage, Phase,
 };
 use futures::{StreamExt, TryStreamExt as _};
 pub use llm_multimodal::MediaContentPart;
@@ -46,8 +46,8 @@ pub use renderer::{
 };
 pub use request::{
     AllowedToolsMode, ChatContent, ChatContentPart, ChatDocument, ChatMessage, ChatOptions,
-    ChatRequest, ChatRole, ChatTool, ChatToolChoice, GenerationPromptMode, ResolvedToolContext,
-    SamplingParams,
+    ChatRequest, ChatRole, ChatTool, ChatToolChoice, GenerationPromptMode, OperatorRole,
+    OperatorText, ResolvedToolContext, SamplingParams,
 };
 pub use stream::{ChatEventStream, ChatEventStreamTrait, CollectedAssistantMessage};
 pub use vllm_engine_core_client::protocol::multimodal::MmFeatures;
@@ -68,9 +68,10 @@ mod request;
 mod stream;
 
 use std::collections::HashMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Instant;
 
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::warn;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::MmFeatureSpec;
@@ -78,6 +79,7 @@ use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_llm::Llm;
 use vllm_metrics::{METRICS, RenderRequestType};
+use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{Prompt, TextLlm, TextRequest, TextRequestProcessor};
 
 /// Chat request preparation shared by inference and render-only frontends.
@@ -101,6 +103,9 @@ pub struct ChatRequestProcessor {
     /// `--mm-processor-cache-type shm`. Only requests submitted to that
     /// engine use it, since only its workers consume the shm handles.
     mm_processor_cache: Option<Arc<multimodal::MmProcessorCache>>,
+    /// One permit per request preparing media, which holds the fetched media
+    /// and processed tensors until its features are built.
+    media_permits: Semaphore,
 }
 
 static OUTPUT_GRAMMAR_SKIPPED_ONCE: Once = Once::new();
@@ -122,6 +127,7 @@ impl ChatRequestProcessor {
             reasoning_effort_map: HashMap::new(),
             exclude_tools_when_tool_choice_none: false,
             mm_processor_cache: None,
+            media_permits: Semaphore::new(Semaphore::MAX_PERMITS),
         }
     }
 
@@ -142,11 +148,21 @@ impl ChatRequestProcessor {
     }
 
     /// Rewrite the typed reasoning effort; `chat_template_kwargs` is left as-is.
+    ///
+    /// `none` without an entry, or mapped to `auto`, becomes the renderer's
+    /// fallback if it cannot turn reasoning off.
     fn map_reasoning_effort(&self, request: &mut ChatRequest) {
-        if let Some(EffortValue::String(effort)) = &mut request.chat_options.reasoning_effort
-            && let Some(mapped) = self.reasoning_effort_map.get(effort.as_str())
-        {
-            *effort = mapped.clone();
+        let Some(EffortValue::String(effort)) = &mut request.chat_options.reasoning_effort else {
+            return;
+        };
+        let mapped = match self.reasoning_effort_map.get(effort.as_str()).map(String::as_str) {
+            None | Some("auto") if effort == "none" => {
+                self.backend.chat_renderer().none_effort_fallback()
+            }
+            mapped => mapped,
+        };
+        if let Some(mapped) = mapped {
+            *effort = mapped.to_owned();
         }
     }
 
@@ -157,11 +173,22 @@ impl ChatRequestProcessor {
         self
     }
 
+    /// Configure how many requests may prepare media at once; unbounded by
+    /// default.
+    pub fn with_media_concurrency(mut self, media_concurrency: NonZeroUsize) -> Self {
+        self.media_permits = Semaphore::new(media_concurrency.get().min(Semaphore::MAX_PERMITS));
+        self
+    }
+
+    async fn acquire_media_permit(&self) -> SemaphorePermit<'_> {
+        (self.media_permits.acquire().await).expect("media permits are never closed")
+    }
+
     async fn finalize_rendered_prompt(
         &self,
         request: &ChatRequest,
         rendered: RenderedPrompt,
-        mm_cache: Option<&multimodal::MmProcessorCache>,
+        mm_cache: Option<&multimodal::MmCachePins>,
     ) -> Result<(Prompt, Option<MmFeatures>)> {
         let media_is_empty = match &rendered.media_order {
             Some(media_order) => media_order.is_empty(),
@@ -169,6 +196,11 @@ impl ChatRequestProcessor {
         };
         match self.model_dtype {
             Some(model_dtype) => {
+                let _permit = if media_is_empty {
+                    None
+                } else {
+                    Some(self.acquire_media_permit().await)
+                };
                 multimodal::finalize_rendered_prompt(
                     request,
                     rendered,
@@ -189,6 +221,7 @@ impl ChatRequestProcessor {
         &self,
         media: multimodal::MultimodalInput,
         token_ids: &mut Vec<u32>,
+        mm_cache: Option<&multimodal::MmCachePins>,
     ) -> Result<Option<MmFeatures>> {
         if media.is_empty() {
             return Ok(None);
@@ -201,26 +234,43 @@ impl ChatRequestProcessor {
         let mut features = info.prepare_preprocessed(preprocessed, token_ids.len())?;
         if !raw.is_empty() {
             let model_dtype = self.model_dtype.ok_or(Error::UnsupportedMultimodalRenderer)?;
-            info.append_multimodal(
-                &mut features,
-                raw,
-                token_ids,
-                model_dtype,
-                self.max_model_len,
-                self.mm_processor_cache.as_deref(),
-            )
-            .await?;
+            let _permit = self.acquire_media_permit().await;
+            match raw {
+                multimodal::RawMedia::Unexpanded(parts) => {
+                    info.append_multimodal(
+                        &mut features,
+                        parts,
+                        token_ids,
+                        model_dtype,
+                        self.max_model_len,
+                        mm_cache,
+                    )
+                    .await?;
+                }
+                multimodal::RawMedia::AtPlaceholders(items) => {
+                    info.append_raw_at_placeholders(
+                        &mut features,
+                        items,
+                        token_ids,
+                        model_dtype,
+                        self.max_model_len,
+                        mm_cache,
+                    )
+                    .await?;
+                }
+            }
         }
         Ok(Some(features))
     }
 
-    /// Render one request into a text request, also returning the rendered
-    /// prompt text when the request asked for it and the renderer produced
-    /// text.
+    /// Render one request into a text request. With `prompt_text_tokenizer`,
+    /// also return the rendered prompt text, decoded with that tokenizer when
+    /// the renderer produced token IDs.
     async fn prepare_text_request(
         &self,
         mut request: ChatRequest,
-        mm_cache: Option<&multimodal::MmProcessorCache>,
+        mm_cache: Option<&multimodal::MmCachePins>,
+        prompt_text_tokenizer: Option<DynTokenizer>,
     ) -> Result<(TextRequest, Option<String>)> {
         // Stamp before rendering so render and tokenize count toward TTFT/e2e.
         let arrival_time = vllm_llm::current_unix_timestamp_secs();
@@ -232,15 +282,20 @@ impl ChatRequestProcessor {
         {
             return Err(Error::UnsupportedRequestChatTemplate);
         }
-        let (mut rendered, request) = tokio::task::spawn_blocking(move || {
-            renderer.render(&request).map(|rendered| (rendered, request))
+        let (mut rendered, prompt_text, request) = tokio::task::spawn_blocking(move || {
+            let rendered = renderer.render(&request)?;
+            // Taken before media placeholders are expanded, like Python.
+            let prompt_text = prompt_text_tokenizer
+                .map(|tokenizer| match &rendered.prompt {
+                    Prompt::Text(text) => Ok(text.clone()),
+                    Prompt::TokenIds(token_ids) => tokenizer.decode(token_ids, false),
+                })
+                .transpose()?;
+            Ok::<_, Error>((rendered, prompt_text, request))
         })
         .await
         .map_err(|e| Error::ChatTemplate(format!("render task join error: {e}")))??;
         let chat_template_kwargs = std::mem::take(&mut rendered.effective_template_kwargs);
-        // Taken before media placeholders are expanded, like Python.
-        let prompt_text =
-            request.return_prompt_text.then(|| rendered.prompt.as_text().cloned()).flatten();
         let (prompt, mm_features) =
             self.finalize_rendered_prompt(&request, rendered, mm_cache).await?;
         let text_request = TextRequest {
@@ -289,34 +344,8 @@ impl ChatRequestProcessor {
         request.validate()?;
         self.map_reasoning_effort(&mut request);
         request.chat_options.normalize_template_kwargs()?;
-        let (text_request, _) = self.prepare_text_request(request, None).await?;
+        let (text_request, _) = self.prepare_text_request(request, None, None).await?;
         Ok(text_request)
-    }
-
-    /// Prepare one chat request without submitting it to an engine.
-    ///
-    /// The returned text request is already tokenized: the output processors
-    /// are initialized from the final prompt token IDs and their grammar, if
-    /// any, is applied to the request before it is handed to `text_processor`
-    /// again for lowering. The prompt is rendered once; each of the `n`
-    /// samples gets its own output processor, since parsing is stateful.
-    ///
-    /// Media goes through the shm multimodal processor cache, if any, so the
-    /// prepared request must be submitted to the engine whose workers consume
-    /// its shm handles.
-    pub async fn prepare(
-        &self,
-        request: ChatRequest,
-        n: NonZeroU32,
-        text_processor: &TextRequestProcessor,
-    ) -> Result<PreparedChatRequest> {
-        self.prepare_with_mm_cache(
-            request,
-            n,
-            text_processor,
-            self.mm_processor_cache.as_deref(),
-        )
-        .await
     }
 
     /// Like [`Self::prepare`], for a request returned to the client rather
@@ -330,15 +359,26 @@ impl ChatRequestProcessor {
         n: NonZeroU32,
         text_processor: &TextRequestProcessor,
     ) -> Result<PreparedChatRequest> {
-        self.prepare_with_mm_cache(request, n, text_processor, None).await
+        self.prepare(request, n, text_processor, None).await
     }
 
-    async fn prepare_with_mm_cache(
+    /// Prepare one chat request without submitting it to an engine.
+    ///
+    /// The returned text request is already tokenized: the output processors
+    /// are initialized from the final prompt token IDs and their grammar, if
+    /// any, is applied to the request before it is handed to `text_processor`
+    /// again for lowering. The prompt is rendered once; each of the `n`
+    /// samples gets its own output processor, since parsing is stateful.
+    ///
+    /// Media goes through the request's pins on the shm multimodal processor
+    /// cache, if any, so the prepared request must be submitted before they
+    /// drop to the engine whose workers consume its shm handles.
+    pub async fn prepare(
         &self,
         mut request: ChatRequest,
         n: NonZeroU32,
         text_processor: &TextRequestProcessor,
-        mm_cache: Option<&multimodal::MmProcessorCache>,
+        mm_cache: Option<&multimodal::MmCachePins>,
     ) -> Result<PreparedChatRequest> {
         request.validate()?;
         self.map_reasoning_effort(&mut request);
@@ -354,7 +394,9 @@ impl ChatRequestProcessor {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let (mut text_request, prompt_text) = self.prepare_text_request(request, mm_cache).await?;
+        let prompt_text_tokenizer = request.return_prompt_text.then(|| text_processor.tokenizer());
+        let (mut text_request, prompt_text) =
+            self.prepare_text_request(request, mm_cache, prompt_text_tokenizer).await?;
 
         // Initialize the output processors from the final prompt token IDs and
         // apply the output grammar to the request, if any. The processors of
@@ -395,8 +437,7 @@ pub struct PreparedChatRequest {
     pub text_request: TextRequest,
     /// Request-scoped processors for the decoded output, one per sample.
     pub output_processors: Vec<DynChatOutputProcessor>,
-    /// The rendered prompt text, when the request asked for it and the
-    /// renderer produced text.
+    /// The rendered prompt text, when the request asked for it.
     pub prompt_text: Option<String>,
 }
 
@@ -468,9 +509,21 @@ impl ChatLlm {
         self
     }
 
+    /// Set how many requests may prepare media at once.
+    pub fn with_media_concurrency(mut self, media_concurrency: NonZeroUsize) -> Self {
+        self.processor = self.processor.with_media_concurrency(media_concurrency);
+        self
+    }
+
     /// The shm multimodal processor cache, when enabled.
     pub fn mm_processor_cache(&self) -> Option<&multimodal::MmProcessorCache> {
         self.processor.mm_processor_cache.as_deref()
+    }
+
+    /// New pins on the shm multimodal processor cache, when enabled, for the
+    /// media of one request submitted to the engine.
+    pub fn mm_cache_pins(&self) -> Option<multimodal::MmCachePins> {
+        self.processor.mm_processor_cache.as_ref().map(|cache| cache.pins())
     }
 
     /// Override the effective model dtype used for multimodal tensor encoding.
@@ -521,10 +574,13 @@ impl ChatLlm {
     /// both, raw content expands only the tokens after the last feature range.
     /// Inline features without an encoder input are marked metadata-only and
     /// need an engine that allows missing multimodal embeddings.
+    ///
+    /// Raw content goes through `mm_cache`, as in [`ChatRequestProcessor::prepare`].
     pub async fn prepare_media(
         &self,
         media: impl Into<multimodal::MultimodalInput>,
         token_ids: &mut Vec<u32>,
+        mm_cache: Option<&multimodal::MmCachePins>,
     ) -> Result<Option<MmFeatures>> {
         let mut media = media.into();
         // A language-model-only server has no multimodal processor, but an
@@ -541,7 +597,7 @@ impl ChatLlm {
             return Ok(Some(media.preprocessed));
         }
         self.check_encoder_inputs(&mut media.preprocessed)?;
-        self.processor.prepare_media(media, token_ids).await
+        self.processor.prepare_media(media, token_ids, mm_cache).await
     }
 
     /// Mark inline features without an encoder input as metadata-only, and
@@ -588,11 +644,14 @@ impl ChatLlm {
         // Like Python's `render_chat`, record successful renders: templating,
         // multimodal preprocessing, tokenization, and the prompt length check.
         let render_start = Instant::now();
+        let mm_cache = self.mm_cache_pins();
         let PreparedChatRequest {
             text_request,
             output_processors,
             prompt_text,
-        } = self.processor.prepare(request, n, self.text.request_processor()).await?;
+        } = (self.processor)
+            .prepare(request, n, self.text.request_processor(), mm_cache.as_ref())
+            .await?;
         let request_id = text_request.request_id.clone();
         let prepared = self.text.request_processor().prepare(text_request)?;
         METRICS.renderer.observe_request_render_duration(
@@ -632,11 +691,94 @@ impl ChatLlm {
 
 #[cfg(test)]
 mod tests {
-    use thiserror_ext::AsReport;
+    use std::num::NonZeroU32;
 
-    use super::ParserSelection;
+    use thiserror_ext::AsReport;
+    use vllm_engine_core_client::protocol::dtype::ModelDtype;
+    use vllm_text::TextRequestProcessor;
+
+    use super::{
+        ChatContentPart, ChatMessage, ChatRequest, ChatRequestProcessor, ParserSelection,
+        load_model_backends,
+    };
     use crate::parser::reasoning::names;
     use crate::registry::{builtin, test_registry};
+
+    /// A prompt rendered as token IDs is reported as the text the renderer
+    /// wrote: control tokens kept, client text unchanged, and one placeholder
+    /// per image. The checkpoints cover the ways token IDs decode: byte-level
+    /// BPE, tiktoken, and SentencePiece-style byte fallback.
+    #[tokio::test]
+    async fn prompt_text_is_the_text_of_a_token_id_prompt() {
+        const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        // Spaces at both ends, NFC and NFD, a ZWJ sequence, a character split
+        // over several tokens, U+FFFD itself, control characters, and each
+        // checkpoint's own control-token spellings.
+        let text = "  \u{e9} e\u{301} 👩🏽\u{200d}💻 𒀀 \u{fffd}\0\r\n\t\t<|sep|><ctrl100><｜User｜> ";
+
+        for (model_id, has_image, expected) in [
+            (
+                "deepseek-ai/DeepSeek-V4.1-Flash",
+                true,
+                format!(
+                    "<｜begin▁of▁sentence｜><｜System｜>Be terse.<｜User｜>{text}\n\n\
+                     <｜deepseek_image｜><｜Assistant｜></think>"
+                ),
+            ),
+            (
+                "moonshotai/Kimi-K3",
+                true,
+                format!(
+                    "<|open|>message role=\"system\"<|sep|>Be terse.<|close|>message<|sep|><|end_of_msg|>\
+                     <|open|>message role=\"user\"<|sep|>{text}<|media_pad|><|close|>message<|sep|><|end_of_msg|>\
+                     <|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>"
+                ),
+            ),
+            (
+                "Amazon-FMR/Ergo",
+                false,
+                format!(
+                    "System<ctrl0>Be terse.<ctrl100>\nUser<ctrl0>{text}<ctrl100>\n\
+                     Assistant<ctrl0><ctrl1><ctrl2>"
+                ),
+            ),
+        ] {
+            let backends =
+                load_model_backends(model_id, Default::default(), &builtin()).await.unwrap();
+            let processor =
+                ChatRequestProcessor::new(backends.chat_backend, Some(ModelDtype::Float32), None);
+            let text_processor = TextRequestProcessor::new(backends.text_backend, 8192);
+            let mut parts = vec![ChatContentPart::text(text)];
+            parts.extend(has_image.then(|| ChatContentPart::image_url(PNG)));
+            let mut request = ChatRequest {
+                messages: vec![ChatMessage::system("Be terse."), ChatMessage::user(parts)],
+                return_prompt_text: true,
+                ..ChatRequest::for_test()
+            };
+            request
+                .chat_options
+                .template_kwargs
+                .insert("thinking".to_string(), false.into());
+
+            let prepared = processor
+                .prepare_for_render(request, NonZeroU32::MIN, &text_processor)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                prepared.prompt_text.as_deref(),
+                Some(expected.as_str()),
+                "{model_id}"
+            );
+            // The prompt itself holds the expanded image.
+            let features = prepared.text_request.mm_features.unwrap_or_default();
+            assert_eq!(features.len(), usize::from(has_image), "{model_id}");
+            assert!(
+                features.iter().all(|feature| feature.mm_position.length > 1),
+                "{model_id}"
+            );
+        }
+    }
 
     #[test]
     fn validate_parser_overrides_accepts_registered_names() {

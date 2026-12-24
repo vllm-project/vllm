@@ -110,6 +110,11 @@ that the JSON summary excludes.
   inherently ~0.5–1% (MegaMoE cross-rank sync, host engram reads).
 - `graph_vs_eager` may be nonzero for small batches where models branch on
   `is_current_stream_capturing()`; that's expected, not a bug.
+- **Serving may not replay a graph.** Every case here is timed as a CUDA
+  graph, but serving steps above the capture limits run eagerly and host-bound.
+  When explaining a serving regression, first run the server with
+  `--cudagraph-metrics` and check the eager share
+  ([how to read it](../../../docs/design/cuda_graphs.md#checking-cuda-graph-coverage)).
 - KV cache is zero-initialized (`--kv-init zeros`); random KV was within 3%.
 - Uniform DP only: every rank gets the same case; no idle ranks.
 - CUDA only: it hangs on ROCm (untested cause: likely the in-graph timing

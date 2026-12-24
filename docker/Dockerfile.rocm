@@ -208,7 +208,7 @@ RUN --mount=type=tmpfs,target=/tmp/lmcache-wheel \
 
 # DeepEP build stage. The stack sets ROCSHMEM_DIR via the TheRock SDK.
 FROM dev AS build_deepep
-ARG DEEPEP_BRANCH="0f63d3e9"
+ARG DEEPEP_BRANCH="e38ca42b"
 ARG DEEPEP_REPO="https://github.com/ROCm/DeepEP.git"
 ARG DEEPEP_NIC="cx7"
 
@@ -604,15 +604,19 @@ RUN --mount=type=bind,from=wheel,src=/dist,target=/dist \
     && unzip -Z1 /csrc/*.whl 'vllm/*.so' | sed "s|^|/out$sp/|" | xargs rm \
     && python3 -m compileall -q -j 0 -s /out -p / /out
 
+# Pure Python, shared by the serving and test images so CI runs the routes it serves.
+FROM runtime AS amd-kernels
+ARG AMD_KERNELS_REPO="https://github.com/Inferact/amd-kernels.git"
+ARG AMD_KERNELS_TAG="v20261222.00+e6a4e44"
+RUN pip install --no-cache-dir --no-deps --root /out \
+    "amd-kernels @ git+${AMD_KERNELS_REPO}@${AMD_KERNELS_TAG}"
+
 FROM runtime AS vllm-openai
 COPY --link --from=native /out /
 COPY --link --from=install /out /
+COPY --link --from=amd-kernels /out /
 COPY --link benchmarks /app/vllm/benchmarks
 COPY --link examples /app/vllm/examples
-ARG AMD_KERNELS_REPO="https://github.com/Inferact/amd-kernels.git"
-ARG AMD_KERNELS_TAG="v20261207.03+84f1871"
-RUN pip install --no-cache-dir --no-deps \
-    "amd-kernels @ git+${AMD_KERNELS_REPO}@${AMD_KERNELS_TAG}"
 ARG CI_ARCH
 LABEL ai.vllm.rocm.ci-arch=${CI_ARCH}
 ARG VLLM_VERSION
@@ -621,7 +625,7 @@ ENTRYPOINT ["vllm", "serve"]
 
 # Release check (cacheonly): vLLM imports offline and _C carries every arch of PYTORCH_ROCM_ARCH.
 FROM vllm-openai AS openai-smoke
-RUN --network=none so="$(python3 -c 'import os, vllm, vllm._C; print(os.path.dirname(vllm.__file__))')/_C.abi3.so" \
+RUN --network=none so="$(python3 -c 'import vllm._C; print(vllm._C.__file__)')" \
     && for a in $(echo "$PYTORCH_ROCM_ARCH" | tr ';' ' '); do \
          llvm-objdump --offloading "$so" | grep -qw "$a" || { echo "_C lacks $a" >&2; exit 1; }; done
 
@@ -667,6 +671,7 @@ RUN --mount=type=bind,source=.buildkite/scripts/hardware_ci/amd_ci_fault_trap.c,
 COPY --link --from=build_torchao /opt/quantization-deps /opt/quantization-deps
 COPY --link --from=native /out /
 COPY --link --from=install /out /
+COPY --link --from=amd-kernels /out /
 COPY --link --exclude=vllm --exclude=.git . /vllm-workspace/
 # Source under src/ so it does not shadow the installed package in tests.
 COPY --link vllm /vllm-workspace/src/vllm
@@ -679,7 +684,7 @@ RUN cp .buildkite/scripts/hardware_ci/amd_ci_fast_exit.py \
 
 FROM test AS test-smoke
 # torchao must stay off the default path (see build_torchao).
-RUN --network=none python3 -c "import vllm, vllm._C, vllm._rocm_C; print(vllm.__version__)" \
+RUN --network=none python3 -c "import torch, vllm._C; print(vllm.__version__, torch.ops._C.silu_and_mul, torch.ops._moe_C.topk_softmax)" \
     && python3 -c "import importlib.util as u; assert u.find_spec('torchao') is None, 'torchao is on the default path'" \
     && PYTHONPATH=/opt/quantization-deps python3 -c "import importlib.util as u; assert u.find_spec('torchao')"
 

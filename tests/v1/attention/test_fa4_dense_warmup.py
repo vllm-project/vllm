@@ -25,6 +25,7 @@ def _config():
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         model_config=SimpleNamespace(
             dtype=torch.bfloat16,
+            max_model_len=8192,
             rswa_window=None,
             hf_text_config=SimpleNamespace(attn_logit_softcapping=None),
         ),
@@ -34,7 +35,11 @@ def _config():
 @pytest.mark.parametrize("num_heads,num_kv_heads", [(8, 1), (16, 2)])
 def test_warmup_compiles_the_combine_of_split_calls(num_heads, num_kv_heads):
     """From an empty combine cache, the warmup's compiles cover the combine of
-    a split-key decode over a long context, which keys on the query heads."""
+    a split-key decode over a long context, which keys on the query heads, and
+    every width the combine picks from the split and row counts."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from vllm.utils.math_utils import cdiv
     from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
     from vllm.v1.attention.backends.flash_attn import _FA4_DENSE_ATTENTION_KERNEL
     from vllm.v1.kv_cache_interface import AttentionSpec
@@ -43,6 +48,7 @@ def test_warmup_compiles_the_combine_of_split_calls(num_heads, num_kv_heads):
     if not is_fa_version_supported(4):
         pytest.skip("FA4 is not available")
     from vllm.vllm_flash_attn.cute import interface
+    from vllm.vllm_flash_attn.cute.cute_dsl_utils import get_num_sms_for_selection
     from vllm.vllm_flash_attn.cute.interface import _flash_attn_fwd_combine
 
     head_size, page_size, num_keys = 512, 64, 8192
@@ -96,6 +102,37 @@ def test_warmup_compiles_the_combine_of_split_calls(num_heads, num_kv_heads):
         counted.compile_cache = cache  # type: ignore[attr-defined]
         with patch.object(interface, "_flash_attn_fwd_combine", counted):
             split = flash_attn_varlen_func(**args, num_splits=0)
+
+        # The combine calls of split calls with more rows, at split counts on
+        # each edge of the standard, one-wave and two-wave combines, up to past
+        # the most rows two waves take.
+        capability = current_platform.get_device_capability()
+        assert capability is not None
+        num_sms = get_num_sms_for_selection(
+            torch.accelerator.current_device_index(), capability.to_int()
+        )
+        with FakeTensorMode():
+            for num_splits in (2, 8, 9, 32, 33, 64, 65, 99, 100, 128, 129, 256):
+                for rows in range(1, cdiv((num_sms // 4 + 2) * 8, num_heads)):
+                    _flash_attn_fwd_combine(
+                        torch.empty(
+                            (num_splits, rows, num_heads, head_size),
+                            dtype=torch.float32,
+                            device="cuda",
+                        ),
+                        torch.empty(
+                            (num_splits, rows, num_heads),
+                            dtype=torch.float32,
+                            device="cuda",
+                        ),
+                        torch.empty(
+                            (rows, num_heads, head_size),
+                            dtype=torch.bfloat16,
+                            device="cuda",
+                        ),
+                        cu_seqlens=torch.empty((2,), dtype=torch.int32, device="cuda"),
+                        hd512_combine=True,
+                    )
         new = set(cache.cache) - compiled
     finally:
         cache.cache.clear()
