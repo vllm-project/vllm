@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import itertools
+
 import pytest
 import torch
 from torch._higher_order_ops import auto_functionalized
@@ -206,11 +208,11 @@ class QKRoPEKVCacheTestModel(torch.nn.Module):
         )[0]
 
         # Build attn metadata
-        attn_metadata = self.builder.build(
+        self.builder.build(
             common_prefix_len=0, common_attn_metadata=common_attn_metadata
         )
 
-        return attn_metadata
+        return common_attn_metadata
 
     def forward(
         self, qkv: torch.Tensor, positions: torch.Tensor
@@ -285,16 +287,24 @@ class QKRoPEStaticQKVCacheTestModel(QKRoPEKVCacheTestModel):
         AttentionBackendEnum.ROCM_AITER_FA,
     ],
 )
-@pytest.mark.parametrize("enable_rope_custom_op", [True, False])
-@pytest.mark.parametrize("enable_aiter_triton_rope", [True, False])
 @pytest.mark.parametrize("num_heads", [64])
 @pytest.mark.parametrize("num_kv_heads", [8])
 @pytest.mark.parametrize("head_size", [64])
 @pytest.mark.parametrize("block_size", [16])
-@pytest.mark.parametrize("is_neox", [True, False])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 # Fused RoPE+KV-cache kernels only rotate whole heads; partial rotary stays unfused.
-@pytest.mark.parametrize("rotary_ratio", [1.0, 0.5])
+# That rejection depends only on the cos/sin cache width, so partial rotary runs
+# with one set of RoPE flags instead of every combination.
+@pytest.mark.parametrize(
+    "enable_rope_custom_op, enable_aiter_triton_rope, is_neox, rotary_ratio",
+    [
+        *(
+            pytest.param(*flags, 1.0)
+            for flags in itertools.product([True, False], repeat=3)
+        ),
+        pytest.param(True, True, True, 0.5, id="partial_rotary"),
+    ],
+)
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
 # ROCM_ATTN layers switched to the interleaved V cache (by the QK-norm fusion)
 # must still get the same cache from the fused op as from the unfused write.
@@ -394,10 +404,8 @@ def test_rope_kvcache_fusion(
 
         with set_forward_context(None, vllm_config):
             forward_context = get_forward_context()
-            attn_metadata = model.build_attn_metadata(T)
-            forward_context.slot_mapping = {
-                model.layer_name: attn_metadata.slot_mapping
-            }
+            common = model.build_attn_metadata(T)
+            forward_context.slot_mapping = {model.layer_name: common.slot_mapping}
             q_unfused, k_unfused, v_unfused, dummy = model(qkv_unfused, pos_unfused)
             attn_layer = forward_context.no_compile_layers[model.layer_name]
             kv_cache_unfused = attn_layer.kv_cache
@@ -408,10 +416,8 @@ def test_rope_kvcache_fusion(
         with set_forward_context(None, vllm_config):
             model_fused = torch.compile(model, backend=backend)
             forward_context = get_forward_context()
-            attn_metadata = model_fused.build_attn_metadata(T)
-            forward_context.slot_mapping = {
-                model.layer_name: attn_metadata.slot_mapping
-            }
+            common = model_fused.build_attn_metadata(T)
+            forward_context.slot_mapping = {model.layer_name: common.slot_mapping}
             q_fused, k_fused, v_fused, dummy = model_fused(qkv, pos)
             attn_layer = forward_context.no_compile_layers[model.layer_name]
             kv_cache_fused = attn_layer.kv_cache
@@ -546,10 +552,8 @@ def test_rope_static_qquant_kvcache_fusion(
 
         with set_forward_context(None, vllm_config):
             forward_context = get_forward_context()
-            attn_metadata = model.build_attn_metadata(T)
-            forward_context.slot_mapping = {
-                model.layer_name: attn_metadata.slot_mapping
-            }
+            common = model.build_attn_metadata(T)
+            forward_context.slot_mapping = {model.layer_name: common.slot_mapping}
             q_unfused, k_unfused, v_unfused, dummy = model(qkv_unfused, pos_unfused)
             attn_layer = forward_context.no_compile_layers[model.layer_name]
             kv_cache_unfused = attn_layer.kv_cache
@@ -560,10 +564,8 @@ def test_rope_static_qquant_kvcache_fusion(
         with set_forward_context(None, vllm_config):
             model_fused = torch.compile(model, backend=backend)
             forward_context = get_forward_context()
-            attn_metadata = model_fused.build_attn_metadata(T)
-            forward_context.slot_mapping = {
-                model.layer_name: attn_metadata.slot_mapping
-            }
+            common = model_fused.build_attn_metadata(T)
+            forward_context.slot_mapping = {model.layer_name: common.slot_mapping}
             q_fused, k_fused, v_fused, dummy = model_fused(qkv, pos)
             attn_layer = forward_context.no_compile_layers[model.layer_name]
             kv_cache_fused = attn_layer.kv_cache
@@ -608,10 +610,8 @@ def test_rope_static_qquant_kvcache_fusion(
             with set_forward_context(None, vllm_config):
                 model_generic = torch.compile(model, backend=generic_backend)
                 forward_context = get_forward_context()
-                attn_metadata = model_generic.build_attn_metadata(T)
-                forward_context.slot_mapping = {
-                    model.layer_name: attn_metadata.slot_mapping
-                }
+                common = model_generic.build_attn_metadata(T)
+                forward_context.slot_mapping = {model.layer_name: common.slot_mapping}
                 model_generic(qkv, pos)
             # op_count reads the post-pass graph, so it also confirms the pass ran
             # (a no-op pass would raise instead of silently passing on count 0).

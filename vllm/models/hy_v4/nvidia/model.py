@@ -31,11 +31,13 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import (
     get_pp_group,
     tensor_model_parallel_all_reduce,
 )
+from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -46,7 +48,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.models.interfaces import SupportsLoRA, SupportsPP
+from vllm.model_executor.models.interfaces import (
+    MixtureOfExperts,
+    SupportsLoRA,
+    SupportsPP,
+)
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
@@ -67,7 +73,6 @@ from vllm.models.common.ops.sequence_parallel import (
 )
 from vllm.models.hy_v4.common.mrope import set_token_rope
 from vllm.models.hy_v4.common.sequence_parallel import (
-    IHC_SP_MIN_TOKENS,
     ihc_sequence_parallel_enabled,
 )
 from vllm.models.hy_v4.weight_utils import (
@@ -127,6 +132,7 @@ class HYV4DecoderLayer(nn.Module):
         prefix: str = "",
         topk_indices_buffer: torch.Tensor | None = None,
         ihc_sequence_parallel: bool = False,
+        kv_sharing_target_layer_name: str | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -154,6 +160,7 @@ class HYV4DecoderLayer(nn.Module):
             layer_idx=layer_idx,
             topk_indices_buffer=topk_indices_buffer,
             reduce_results=not self.defer_reduction,
+            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         if config.mlp_layer_types[layer_idx] == "dense":
@@ -171,6 +178,7 @@ class HYV4DecoderLayer(nn.Module):
                 config=config,
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
+                enable_eplb=vllm_config.parallel_config.enable_eplb,
                 reduce_results=not self.defer_reduction,
             )
             self.block_type = "moe"
@@ -358,6 +366,7 @@ class HYV4Model(nn.Module):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
+                prefix=maybe_prefix(prefix, "embed_tokens"),
             )
         else:
             self.embed_tokens = PPMissingLayer()
@@ -381,6 +390,7 @@ class HYV4Model(nn.Module):
         self.pp_buffers = pp_topk_buffers(
             config, self.topk_indices_buffer, sparse_layer_ids(config)
         )
+        self.ihc_sp_min_tokens = envs.VLLM_RESIDUAL_SP_MIN_TOKENS
         if self.enable_ihc:
             # iHC head layer: merge the residual channels into one stream.
             if get_pp_group().is_last_rank:
@@ -486,7 +496,7 @@ class HYV4Model(nn.Module):
     ) -> torch.Tensor | IntermediateTensors:
         full_num_tokens = positions.shape[-1]
         use_ihc_sequence_parallel = is_sequence_parallel_active(
-            self.ihc_sequence_parallel, full_num_tokens, IHC_SP_MIN_TOKENS
+            self.ihc_sequence_parallel, full_num_tokens, self.ihc_sp_min_tokens
         )
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
@@ -533,7 +543,7 @@ class HYV4Model(nn.Module):
                 hidden_states, residual = layer(positions, hidden_states, residual)
 
         if not get_pp_group().is_last_rank:
-            buffers = {k: v[: positions.shape[0]] for k, v in self.pp_buffers.items()}
+            buffers = {k: v[: positions.shape[-1]] for k, v in self.pp_buffers.items()}
             if self.enable_ihc:
                 # hidden_states is [num_tokens, hc, h]; flatten the channel dim
                 # for PP transfer (matches the 2D receive buffer).
@@ -570,8 +580,13 @@ class HYV4Model(nn.Module):
         param = params_dict[name]
         weight_loader = typing.cast(Callable[..., bool], param.weight_loader)
         loaded_local_expert = False
-        for expert_id in range(num_experts):
-            curr_expert_weight = loaded_weight[expert_id]
+        physical_to_logical_map = (
+            EplbState.build_initial_global_physical_to_logical_map(
+                num_experts, self.num_redundant_experts
+            )
+        )
+        for expert_id, logical_id in enumerate(physical_to_logical_map):
+            curr_expert_weight = loaded_weight[logical_id]
             success = weight_loader(
                 param,
                 curr_expert_weight,
@@ -590,10 +605,7 @@ class HYV4Model(nn.Module):
         # Reload may replace parameters with kernel-specific tensors.
         params_dict = dict(self.named_parameters())
         expert_mapping = self.get_expert_mapping()
-        base_layer = (
-            "base_layer." if any(".base_layer." in name for name in params_dict) else ""
-        )
-        expert_prefix = f".experts.routed_experts.{base_layer}"
+        expert_prefix = ".experts.routed_experts."
         fused_mapping = (
             (".experts.gate_up_proj", f"{expert_prefix}w13_weight", ("w1", "w3")),
             (".experts.down_proj", f"{expert_prefix}w2_weight", ("w2",)),
@@ -675,7 +687,7 @@ class HYV4Model(nn.Module):
         return loaded_params
 
 
-class HYV4ForCausalLM(nn.Module, SupportsPP, SupportsLoRA):
+class HYV4ForCausalLM(nn.Module, SupportsPP, SupportsLoRA, MixtureOfExperts):
     model_cls = HYV4Model
 
     hf_to_vllm_mapper = HYV4_MLP_MAPPER | WeightsMapper(
@@ -688,6 +700,8 @@ class HYV4ForCausalLM(nn.Module, SupportsPP, SupportsLoRA):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        if vllm_config.parallel_config.enable_elastic_ep:
+            raise NotImplementedError("HYV4 EPLB does not support Elastic EP.")
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         self.config = config
@@ -695,13 +709,19 @@ class HYV4ForCausalLM(nn.Module, SupportsPP, SupportsLoRA):
         if quant_config is not None:
             quant_config.packed_modules_mapping = self.packed_modules_mapping
 
-        parallel_config = vllm_config.parallel_config
-        eplb_config = parallel_config.eplb_config
-        self.num_redundant_experts = eplb_config.num_redundant_experts
-
         self.model = self.model_cls(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
+        self.expert_weights = []
+        self.moe_layers = self.model.moe_layers
+        self.num_moe_layers = self.model.num_moe_layers
+        self.num_expert_groups = self.model.num_expert_groups
+        self.num_logical_experts = self.model.num_logical_experts
+        self.num_routed_experts = self.model.num_routed_experts
+        self.num_shared_experts = config.n_shared_experts
+        self.num_physical_experts = self.model.num_physical_experts
+        self.num_local_physical_experts = self.model.num_local_physical_experts
+        self.num_redundant_experts = self.model.num_redundant_experts
         if get_pp_group().is_last_rank:
             # The head stays in the model dtype; ``enable_lm_head_fp32`` is
             # surfaced as ``head_dtype`` on the config (see HYV4Config), which

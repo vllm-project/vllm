@@ -124,7 +124,9 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
         return self.norm(self.hc_head(hidden))
 
 
-class HYV4FlashForCausalLM(HYV4FlashForCausalLMMixin, HYV4ForCausalLM):
+class HYV4FlashForCausalLM(  # unref: ignore[unused-class]
+    HYV4FlashForCausalLMMixin, HYV4ForCausalLM
+):
     model_cls = HYV4FlashModel
     supports_lora = False  # type: ignore[assignment]
     supports_pp = False  # type: ignore[assignment]
@@ -136,5 +138,8 @@ class HYV4FlashForCausalLM(HYV4FlashForCausalLMMixin, HYV4ForCausalLM):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         validate_platform()
+        # TODO: Wire up and validate EPLB for the ROCm MoE path before enabling it.
+        if vllm_config.parallel_config.enable_eplb:
+            raise ValueError("HYV4 Flash does not support EPLB on ROCm")
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.init_weight_loading(vllm_config)
