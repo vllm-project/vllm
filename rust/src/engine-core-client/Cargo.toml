@@ -46,6 +46,7 @@ clap.workspace = true
 expect-test.workspace = true
 hex.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
 
 [lints]
