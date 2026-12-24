@@ -30,6 +30,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBa
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
+from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -45,10 +46,15 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import get_attn_backend
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
+    KVCacheLayerConfig,
     KVCacheSpec,
-    SlidingWindowSpec,
     get_kv_quant_mode,
 )
 
@@ -105,21 +111,28 @@ def _largest_kernel_block_within(
     fallback: int,
     kv_cache_spec: KVCacheSpec | None = None,
     divisor_of: int | None = None,
+    layer_name: str | None = None,
 ) -> int:
-    """Largest supported kernel block size whose page fits in ``page_budget``.
+    """Largest supported kernel block size whose page fits in `page_budget`.
 
     A padded spec (e.g. skip-quant layer) that pads its page up to a large shared page
-    wastes ``page_budget - block*per_token`` bytes per block. Picking the largest kernel
-    block whose natural page still fits under ``page_budget`` minimizes that waste.
-    ``MultipleOf`` declarations are expanded to the largest aligned block that fits.
+    wastes `page_budget - block*per_token` bytes per block. Picking the largest kernel
+    block whose natural page still fits under `page_budget` minimizes that waste.
+    `MultipleOf` declarations are expanded to the largest aligned block that fits.
     Falls back to the smallest supported block when nothing fits.
 
-    With ``divisor_of``, prefer the largest fitting block that divides it, so the
-    page can be scaled to ``divisor_of`` by an integer ratio instead of padded.
+    With `divisor_of`, prefer the largest fitting block that divides it, so the
+    page can be scaled to `divisor_of` by an integer ratio instead of padded.
     """
     from vllm.v1.attention.backend import MultipleOf
 
-    sizes = attn_backend.get_supported_kernel_block_sizes(kv_cache_spec)
+    sizes = (
+        attn_backend.get_supported_kernel_block_sizes(kv_cache_spec)
+        if layer_name is None
+        else attn_backend.get_supported_kernel_block_sizes_for_layers(
+            kv_cache_spec, [layer_name]
+        )
+    )
     max_block_size = page_budget // per_token_bytes
     candidates = [s for s in sizes if isinstance(s, int)]
     candidates.extend(
@@ -152,6 +165,8 @@ def set_default_quant_scales(layer: nn.Module, register_buffer: bool = False) ->
         layer.register_buffer("_v_scale", torch.tensor(1.0, dtype=torch.float32))
         layer.register_buffer("_q_scale", torch.tensor(1.0, dtype=torch.float32))
         layer.register_buffer("_prob_scale", torch.tensor(1.0, dtype=torch.float32))
+        for name in ("_k_scale", "_v_scale", "_q_scale", "_prob_scale"):
+            set_weight_attrs(getattr(layer, name), {"dummy_weight_value": 1.0})
     else:
         layer._k_scale.fill_(1.0)
         layer._v_scale.fill_(1.0)
@@ -269,6 +284,7 @@ class Attention(nn.Module, AttentionLayerBase):
         attn_type: str = AttentionType.DECODER,
         kv_sharing_target_layer_name: str | None = None,
         mm_prefix_clamp_sliding_window: bool = False,
+        use_mm_prefix: bool = True,
         attn_backend: type[AttentionBackend] | None = None,
         head_size_v: int | None = None,
         query_pre_quantized: bool = False,
@@ -317,6 +333,13 @@ class Attention(nn.Module, AttentionLayerBase):
             and kv_cache_scheme.get("strategy") == "attn_head"
         )
 
+        if (
+            cache_config is not None
+            and sliding_window is not None
+            and cache_config.sliding_window_cache_dtype is not None
+        ):
+            kv_cache_dtype = cache_config.sliding_window_cache_dtype
+
         # Skip quantization for specified layers
         if cache_config is not None and cache_config.kv_cache_dtype_skip_layers:
             from vllm.model_executor.models.utils import extract_layer_index
@@ -362,7 +385,7 @@ class Attention(nn.Module, AttentionLayerBase):
 
         # NOTE: model_config may be None during certain tests
         model_config = vllm_config.model_config
-        self.use_mm_prefix = model_config is not None and model_config.is_mm_prefix_lm
+        self.use_mm_prefix = use_mm_prefix
 
         # During model initialization, the default dtype is set as the model
         # weight and activation dtype.
@@ -375,7 +398,11 @@ class Attention(nn.Module, AttentionLayerBase):
                 kv_cache_dtype,
                 use_mla=False,
                 has_sink=self.has_sink,
-                use_mm_prefix=self.use_mm_prefix,
+                use_mm_prefix=(
+                    use_mm_prefix
+                    and model_config is not None
+                    and model_config.is_mm_prefix_lm
+                ),
                 use_per_head_quant_scales=use_per_head_quant_scales,
                 attn_type=attn_type,
                 has_sliding_window=sliding_window is not None,
@@ -403,6 +430,15 @@ class Attention(nn.Module, AttentionLayerBase):
                 or self.attn_backend.get_name() == "TRITON_MLA"
             )
         ):
+            if (
+                vllm_config.model_config is not None
+                and vllm_config.model_config.is_hybrid
+            ):
+                raise ValueError(
+                    "Prefix caching with batch invariance is not supported for "
+                    "FLASHINFER/TRITON_MLA in hybrid Mamba models; pass "
+                    "--no-enable-prefix-caching."
+                )
             logger.warning_once(
                 "Disabling prefix caching for FLASHINFER/TRITON_MLA "
                 "with batch invariance, as it is not yet supported.",
@@ -534,6 +570,7 @@ class Attention(nn.Module, AttentionLayerBase):
         """
         if output_dtype is None:
             output_dtype = query.dtype
+        unquantized_query = None
         if self.query_quant is not None:
             # quantizing with a simple torch operation enables
             # torch.compile to fuse this into previous ops
@@ -549,6 +586,8 @@ class Attention(nn.Module, AttentionLayerBase):
                 self.impl.supports_quant_query_input
                 and query.dtype != current_platform.fp8_dtype()
             ):
+                if self.impl.requires_unquantized_query:
+                    unquantized_query = query.view(-1, self.num_heads, self.head_size)
                 query, _ = self.query_quant(query, self._q_scale)
 
         if output_shape is None:
@@ -586,6 +625,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 output,
                 self.layer_name,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
+                unquantized_query=unquantized_query,
             )
         else:
             # Skip this if sharing KV cache with an earlier attention layer.
@@ -606,14 +646,15 @@ class Attention(nn.Module, AttentionLayerBase):
                 output,
                 encoded,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
+                unquantized_query=unquantized_query,
             )
         return output.view(-1, hidden_size)
 
     def extra_repr(self) -> str:
-        s = f"head_size={self.impl.head_size}"  # type: ignore
-        s += f", num_heads={self.impl.num_heads}"  # type: ignore
-        s += f", num_kv_heads={self.impl.num_kv_heads}"  # type: ignore
-        s += f", scale={self.impl.scale}"  # type: ignore
+        s = f"head_size={self.impl.head_size}"
+        s += f", num_heads={self.impl.num_heads}"
+        s += f", num_kv_heads={self.impl.num_kv_heads}"
+        s += f", scale={self.impl.scale}"
         s += f", backend={self.impl.__class__.__name__}"
         return s
 
@@ -634,7 +675,7 @@ class Attention(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
         # Block size may get updated after model loading, refresh it
         block_size = vllm_config.cache_config.block_size
         # Encoder-only attention is prefill-only and keeps no autoregressive KV
@@ -653,56 +694,102 @@ class Attention(nn.Module, AttentionLayerBase):
             )
             # SW chooses its own block_size, decoupled from the user's
             # ``--block-size`` (which only constrains primary attention).
-            # When this SW layer is a padded spec (skip-quant: its page is
-            # padded up to ``skip_page_size_padded``), pick the largest kernel
+            # When this SW layer is a padded spec (skip-quant or a KV cache
+            # dtype recipe: its page is padded up to
+            # ``skip_page_size_padded``), pick the largest kernel
             # block that still fits the shared page so we waste fewer padding
             # bytes per block. Otherwise (page_size_padded is None) take the
             # primary block size when the backend can run it unsplit: if this
             # page does not divide the primary page, ``unify`` then pads it
-            # (padded pages cannot be split) instead of scaling a small block
+            # instead of scaling a small block
             # to a size coprime with the primary one, which inflates the
             # scheduler LCM (e.g. a 1024 B/token SWA draft next to a 1152
             # B/token MLA target: 1728 vs 1536 gives LCM 13824). Backends that
             # cannot run the primary block start from their smallest block and
             # ``unify`` scales it up by an integer ratio.
-            shared_page = vllm_config.cache_config.skip_page_size_padded
+            # ``skip_page_size_padded`` is sized from the target model alone;
+            # draft layers reconcile with target pages in ``unify`` instead.
+            shared_page = (
+                None
+                if self.is_draft_layer
+                else vllm_config.cache_config.skip_page_size_padded
+            )
+            # Without a shared page, prefer a block that divides the primary
+            # block: ``unify`` pads any other block's page, and a padded page
+            # disables fine-grained prefix-cache hits on this group.
+            divisor_of = None if shared_page else block_size
             # The backend owns its packing
             kv_cache_spec = self.attn_backend.customize_spec(
-                SlidingWindowSpec(
+                AttentionSpec(
                     block_size=1,
                     num_kv_heads=self.num_kv_heads,
                     head_size=self.head_size,
                     head_size_v=self.head_size_v,
                     dtype=self.kv_cache_torch_dtype,
                     kv_quant_mode=quant_mode,
-                    sliding_window=self.sliding_window,
                 )
             )
             sw_per_token = kv_cache_spec.real_page_size_bytes
+            if (
+                self.is_draft_layer
+                and (hybrid_page := vllm_config.cache_config.mamba_page_size_padded)
+                is not None
+                and sw_per_token * block_size > hybrid_page
+            ):
+                # A draft page larger than the hybrid page would pad every
+                # target page up to it. With a packed target KV dtype
+                # (UltraQuant, TurboQuant) the hybrid block is sized from the
+                # target alone, so fit the draft page inside the hybrid page.
+                shared_page = hybrid_page
             page_budget = shared_page or sw_per_token * block_size
-            # Without a shared page, prefer a block that divides the primary
-            # block: ``unify`` pads any other block's page, and a padded page
-            # disables fine-grained prefix-cache hits on this group.
             sw_block_size = _largest_kernel_block_within(
                 self.attn_backend,
                 sw_per_token,
                 page_budget,
                 block_size,
                 kv_cache_spec,
-                divisor_of=None if shared_page else block_size,
+                divisor_of=divisor_of,
+                layer_name=self.layer_name,
             )
-            return SlidingWindowSpec(
+            if self.is_draft_layer and shared_page is not None:
+                logger.info_once(
+                    "Draft sliding-window layers use %d-token blocks so their "
+                    "%d B page fits the %d B hybrid page (manager block %d).",
+                    sw_block_size,
+                    sw_block_size * sw_per_token,
+                    shared_page,
+                    block_size,
+                )
+            spec = AttentionSpec(
                 block_size=sw_block_size,
                 num_kv_heads=self.num_kv_heads,
                 head_size=self.head_size,
                 head_size_v=self.head_size_v,
                 dtype=self.kv_cache_torch_dtype,
                 kv_quant_mode=quant_mode,
-                sliding_window=self.sliding_window,
-                page_size_padded=shared_page,
+                page_size_padded=(
+                    None if shared_page == sw_block_size * sw_per_token else shared_page
+                ),
+            )
+            spec_config = vllm_config.speculative_config
+            if (
+                self.is_draft_layer
+                and spec_config is not None
+                and spec_config.speculator_config.projects_context_kv
+            ):
+                # The DFlash context-KV writer skips null block-table entries.
+                return DFlashSlidingWindowManager.layer_config(
+                    spec,
+                    sliding_window=self.sliding_window,
+                    num_speculative_tokens=vllm_config.num_speculative_tokens,
+                    max_in_flight_steps=vllm_config.max_concurrent_batches,
+                    num_lookahead_tokens=vllm_config.num_lookahead_tokens,
+                )
+            return SlidingWindowManager.layer_config(
+                spec, sliding_window=self.sliding_window
             )
         else:
-            return FullAttentionSpec(
+            spec = AttentionSpec(
                 block_size=block_size,
                 num_kv_heads=self.num_kv_heads,
                 head_size=self.head_size,
@@ -710,6 +797,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 dtype=self.kv_cache_torch_dtype,
                 kv_quant_mode=quant_mode,
             )
+            return FullAttentionManager.layer_config(spec)
 
 
 def get_attention_context(
@@ -808,6 +896,7 @@ def unified_attention_with_output(
     output_scale: torch.Tensor | None = None,
     output_block_scale: torch.Tensor | None = None,
     kv_cache_dummy_dep: torch.Tensor | None = None,
+    unquantized_query: torch.Tensor | None = None,
 ) -> None:
     # kv_cache_dummy_dep is not used but accepting it creates a data dependency
     # that ensures torch.compile preserves ordering between KV cache update and
@@ -826,6 +915,11 @@ def unified_attention_with_output(
         output=output,
         output_scale=output_scale,
         output_block_scale=output_block_scale,
+        **(
+            {"unquantized_query": unquantized_query}
+            if unquantized_query is not None
+            else {}
+        ),
     )
 
 

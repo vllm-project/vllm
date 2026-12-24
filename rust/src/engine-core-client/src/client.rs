@@ -10,7 +10,7 @@ use futures::future::join_all;
 use itertools::Itertools;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, trace};
 
@@ -18,7 +18,8 @@ use crate::client::imp::{ClientInner, run_abort_loop, run_output_dispatcher_loop
 use crate::client::readiness::{RecheckGuard, run_readiness_loop};
 use crate::coordinator::CoordinatorHandle;
 use crate::error::{Error, Result, bail_invalid_client_config};
-use crate::metrics::EngineSleepState;
+use crate::kv_events::{KvEventRelays, SequencedKvEventBatch};
+use crate::metrics::{EngineLoadReport, EngineSleepState};
 use crate::prompt_block_hasher::PromptBlockHasher;
 use crate::protocol::dtype::ModelDtype;
 use crate::protocol::handshake::EngineCoreReadyResponse;
@@ -28,12 +29,15 @@ use crate::protocol::utility::{CheckpointState, PauseMode, SleepLevel};
 use crate::runtime::{BackgroundShutdownRuntime, build_zmq_runtime};
 use crate::transport::{self, ConnectedEngine};
 
+mod health;
 pub(crate) mod imp;
 mod output_channel;
 mod readiness;
 mod state;
 mod stream;
 
+pub use health::NotReady;
+pub use state::RequestObserver;
 pub use stream::{EngineCoreOutputStream, EngineCoreStreamDelivery, EngineCoreStreamOutput};
 
 /// How the frontend acquires its request/response transport with Python
@@ -61,8 +65,9 @@ pub enum TransportMode {
         /// `engine_count` when frontends partition ranks across nodes (hybrid
         /// or external DP LB).
         data_parallel_size: usize,
-        /// Maximum time to wait for each startup phase to complete.
-        ready_timeout: Duration,
+        /// Maximum time to wait for each startup phase to complete, or `None`
+        /// to wait without limit.
+        ready_timeout: Option<Duration>,
         /// Optional explicit bind address for the input ROUTER socket.
         local_input_address: Option<String>,
         /// Optional explicit bind address for the output PULL socket.
@@ -86,8 +91,9 @@ pub enum TransportMode {
         /// Deployment-wide data-parallel size. This may be larger than
         /// `engine_count` when a supervisor partitions ranks across frontends.
         data_parallel_size: usize,
-        /// Maximum time to wait for all expected engines to register.
-        ready_timeout: Duration,
+        /// Maximum time to wait for all expected engines to register, or
+        /// `None` to wait without limit.
+        ready_timeout: Option<Duration>,
     },
 }
 
@@ -193,6 +199,10 @@ pub struct EngineCoreClientConfig {
     /// `SchedulerStats` nor request lifecycle events, so frontend metrics
     /// derived from them are not exported.
     pub engine_stats_enabled: bool,
+    /// Whether to assign each engine a private KV event address during the
+    /// handshake under [`TransportMode::HandshakeOwner`], so it publishes KV
+    /// events to this frontend.
+    pub assign_kv_event_addresses: bool,
 }
 
 impl EngineCoreClientConfig {
@@ -206,7 +216,7 @@ impl EngineCoreClientConfig {
                 engine_start_index: 0,
                 engine_count: 1,
                 data_parallel_size: 1,
-                ready_timeout: Duration::from_secs(30),
+                ready_timeout: Some(Duration::from_secs(30)),
                 local_input_address: None,
                 local_output_address: None,
             },
@@ -214,6 +224,7 @@ impl EngineCoreClientConfig {
             model_name: String::new(),
             client_index: 0,
             engine_stats_enabled: true,
+            assign_kv_event_addresses: false,
         }
     }
 
@@ -328,11 +339,15 @@ pub struct EngineCoreClient {
     runtime: BackgroundShutdownRuntime,
     // Background tasks
     output_task: AbortOnDropHandle<()>,
+    input_watch_task: AbortOnDropHandle<()>,
     dispatcher_task: AbortOnDropHandle<()>,
     abort_task: AbortOnDropHandle<()>,
     readiness_task: AbortOnDropHandle<()>,
     coordinator_output_task: Option<AbortOnDropHandle<()>>,
     coordinator_task: Option<AbortOnDropHandle<()>>,
+    /// KV event relays, each started on the ZMQ runtime by its rank's first
+    /// subscriber.
+    kv_event_relays: KvEventRelays,
 }
 
 impl EngineCoreClient {
@@ -383,6 +398,7 @@ impl EngineCoreClient {
                     local_input_address.as_deref(),
                     local_output_address.as_deref(),
                     enable_inproc_coordinator,
+                    config.assign_kv_event_addresses,
                     *ready_timeout,
                 )
                 .await?
@@ -423,6 +439,7 @@ impl EngineCoreClient {
     ) -> Result<Self> {
         validate_lora_capabilities(&connected.engines)?;
         let prompt_block_hasher = prompt_block_hasher(&connected.engines);
+        let kv_event_relays = KvEventRelays::new(&connected.engines);
         let (output_tx, output_rx) = mpsc::channel(64);
         let (abort_tx, abort_rx) = mpsc::unbounded_channel();
         let engines = connected.engines;
@@ -434,6 +451,13 @@ impl EngineCoreClient {
             config.engine_stats_enabled,
             &engines,
         ));
+        let input_watch_task =
+            AbortOnDropHandle::new(runtime.spawn(transport::run_input_watch_loop(
+                connected.input_recv,
+                connected.input_events,
+                engines.iter().map(|engine| engine.engine_id.clone()).collect(),
+                output_tx.clone(),
+            )));
         let output_task = AbortOnDropHandle::new(runtime.spawn(transport::run_output_loop(
             connected.output_socket,
             output_tx,
@@ -505,11 +529,13 @@ impl EngineCoreClient {
             profile_active: Mutex::new(false),
             runtime,
             output_task,
+            input_watch_task,
             dispatcher_task,
             abort_task,
             readiness_task,
             coordinator_output_task,
             coordinator_task,
+            kv_event_relays,
         })
     }
 
@@ -567,6 +593,18 @@ impl EngineCoreClient {
         self.engines.iter().map(|engine| &engine.ready_response).collect()
     }
 
+    /// Subscribe to the KV event batches that the engine of a data-parallel
+    /// rank publishes from now on. A subscriber that falls more than 1024
+    /// batches behind skips ahead, leaving a gap in the sequence numbers.
+    pub async fn subscribe_kv_events(
+        &self,
+        data_parallel_rank: u32,
+    ) -> Result<broadcast::Receiver<Arc<SequencedKvEventBatch>>> {
+        (self.kv_event_relays)
+            .subscribe(data_parallel_rank, self.runtime.handle())
+            .await
+    }
+
     /// Return the first engine's ready response.
     ///
     /// Per-engine fields such as `data_parallel_rank` should be read through
@@ -578,6 +616,23 @@ impl EngineCoreClient {
             .expect("engine core client requires at least one engine")
             .ready_response
     }
+
+    /// Whether every engine computes prompt logprobs. A request may go to any
+    /// engine, so one engine without them (e.g. under
+    /// `--kv-sharing-fast-prefill`) disables them for all.
+    pub fn supports_prompt_logprobs(&self) -> bool {
+        (self.engines.iter()).all(|engine| engine.ready_response.supports_prompt_logprobs)
+    }
+
+    /// The tightest engine-reported limit on the encoder cache tokens a
+    /// request's multimodal items may need together, if any engine has one.
+    pub fn max_mm_embeds_per_request(&self) -> Option<u64> {
+        self.engines
+            .iter()
+            .filter_map(|engine| engine.ready_response.max_mm_embeds_per_request)
+            .min()
+    }
+
     /// Return the engine-reported effective model dtype.
     pub fn model_dtype(&self) -> ModelDtype {
         self.engines
@@ -612,6 +667,18 @@ impl EngineCoreClient {
             .then_some(size)
     }
 
+    /// Return the tokens after each block that its prefix hash also covers, if
+    /// every engine hashes blocks and all report the same value.
+    pub fn num_hash_lookahead_tokens(&self) -> Option<u32> {
+        let tokens = (self.engines.iter())
+            .map(|engine| {
+                Some(engine.ready_response.prefix_hash_config.as_ref()?.num_lookahead_tokens)
+            })
+            .all_equal_value()
+            .ok()??;
+        u32::try_from(tokens).ok()
+    }
+
     /// Return the minimum engine-reported `max_model_len` across all engines.
     ///
     /// This is the auto-fitted value after KV cache profiling and may differ
@@ -642,6 +709,13 @@ impl EngineCoreClient {
     /// Return whether the connected engines record stats.
     pub fn engine_stats_enabled(&self) -> bool {
         self.config.engine_stats_enabled
+    }
+
+    /// Return the latest load of the connected engines, combined across
+    /// data-parallel engines. `None` when the engines do not record stats
+    /// (`--disable-log-stats`) or none has sent them yet.
+    pub fn load_report(&self) -> Option<EngineLoadReport> {
+        self.inner.load_report()
     }
 
     /// Return whether the client still considers the engine healthy.
@@ -722,13 +796,33 @@ impl EngineCoreClient {
     /// tokens, and the terminal output is delivered immediately together with
     /// any held-back outputs. The stream still yields every raw output in
     /// order; batching only reduces how often the consuming task is woken.
-    pub async fn call(&self, mut req: EngineCoreRequest) -> Result<EngineCoreOutputStream> {
+    pub async fn call(&self, req: EngineCoreRequest) -> Result<EngineCoreOutputStream> {
+        self.submit(req, None).await
+    }
+
+    /// Like [`Self::call`], with an observer that sees each of the request's
+    /// outputs as the client receives it and is dropped when the request
+    /// leaves the client. See [`RequestObserver`].
+    pub async fn call_observed(
+        &self,
+        req: EngineCoreRequest,
+        observer: Box<dyn RequestObserver>,
+    ) -> Result<EngineCoreOutputStream> {
+        self.submit(req, Some(observer)).await
+    }
+
+    async fn submit(
+        &self,
+        mut req: EngineCoreRequest,
+        observer: Option<Box<dyn RequestObserver>>,
+    ) -> Result<EngineCoreOutputStream> {
         req.client_index = self.config.client_index;
         req.validate()?;
         if req.block_hashes.is_none()
             && let Some(hasher) = &self.prompt_block_hasher
+            && let Some(hash_request) = req.to_hash_request()
         {
-            req.block_hashes = hasher.hash_request(&req);
+            req.block_hashes = hasher.hash(hash_request);
         }
         trace!(
             request_id = %req.request_id,
@@ -744,11 +838,14 @@ impl EngineCoreClient {
         let stream_interval = (req.sampling_params.as_ref())
             .and_then(|params| params.stream_interval)
             .unwrap_or(NonZeroU32::MIN);
+        let sample_logprobs_width =
+            (req.sampling_params.as_ref()).and_then(|params| params.sample_logprobs_width());
         let (engine_id, rx) = self.inner.register_request(
             request_id.clone(),
             lora_name,
             data_parallel_rank,
             stream_interval,
+            observer,
         )?;
 
         // Construct the output stream first before actually sending the request to the engine.
@@ -757,34 +854,30 @@ impl EngineCoreClient {
         let stream = EngineCoreOutputStream::new(
             request_id.clone(),
             engine_id.engine_index().unwrap_or(0),
+            sample_logprobs_width,
             self.abort_tx.clone(),
             rx,
         );
 
-        let result: Result<()> = async {
-            // The engine that receives it wakes the other ranks if they are idle.
-            if let Some(coordinator) = self.coordinator.as_ref() {
-                req.current_wave = coordinator.snapshot().current_wave;
-            }
-
-            debug!(
-                request_id = req.request_id,
-                ?engine_id,
-                "registered request to engine"
-            );
-
-            self.inner.send_request_to_engine(&engine_id, req).await?;
-            Ok(())
+        // The engine that receives it wakes the other ranks if they are idle.
+        if let Some(coordinator) = self.coordinator.as_ref() {
+            req.current_wave = coordinator.snapshot().current_wave;
         }
-        .await;
+
+        debug!(
+            request_id = req.request_id,
+            ?engine_id,
+            "registered request to engine"
+        );
+
+        let result = self.inner.send_request_to_engine(&engine_id, req, stream).await;
 
         // Failed to send the request to the engine, roll back the registration.
-        if let Err(error) = result {
+        if result.is_err() {
             self.inner.rollback_request(&request_id);
-            return Err(error);
         }
 
-        Ok(stream)
+        result
     }
 
     /// Abort currently in-flight requests by request ID.
@@ -983,6 +1076,16 @@ impl EngineCoreClient {
         self.call_utility_consensus("get_weight_version", ()).await
     }
 
+    /// Check that every engine can run the model now, as Python's
+    /// `AsyncLLM.check_health_generate`, waiting at most `timeout` for their
+    /// answers: an idle engine runs a forward probe before it answers.
+    pub async fn check_health_generate(
+        &self,
+        timeout: Duration,
+    ) -> std::result::Result<(), NotReady> {
+        self.inner.health_probes().check(&self.inner, timeout).await
+    }
+
     /// Return whether the engine is currently sleeping at any level.
     pub async fn is_sleeping(&self) -> Result<bool> {
         self.call_utility_consensus("is_sleeping", ()).await
@@ -1038,16 +1141,24 @@ impl EngineCoreClient {
     }
 
     /// Put the engine to sleep.
-    pub async fn sleep(&self, level: SleepLevel, mode: PauseMode) -> Result<()> {
+    pub async fn sleep(
+        &self,
+        level: SleepLevel,
+        mode: PauseMode,
+        reset_connector: bool,
+    ) -> Result<()> {
         let recheck = self.inner.readiness().withdraw_until_recheck();
-        self.inner.call_utility::<(), _>("sleep", (level, mode), Some(recheck)).await?;
+        self.inner
+            .call_utility::<(), _>("sleep", (level, mode, reset_connector), Some(recheck))
+            .await?;
         self.inner.record_sleep_state(EngineSleepState::Asleep(level));
         Ok(())
     }
 
     /// Release KV cache memory while keeping model weights resident.
-    pub async fn release_kv_cache_memory(&self) -> Result<()> {
-        self.call_utility::<(), _>("release_kv_cache_memory", ()).await?;
+    pub async fn release_kv_cache_memory(&self, reset_connector: bool) -> Result<()> {
+        self.call_utility::<(), _>("release_kv_cache_memory", (reset_connector,))
+            .await?;
         self.inner.record_sleep_state(EngineSleepState::KvCacheReleased);
         Ok(())
     }
@@ -1133,6 +1244,11 @@ impl EngineCoreClient {
     }
 
     /// Start profiling the engine.
+    ///
+    /// Fails with [`Error::ProfileAlreadyActive`] until [`Self::stop_profile`]
+    /// ends the current session, even after the engine stopped collecting at
+    /// `max_iterations`, and with [`Error::InvalidProfilePrefix`] for a prefix
+    /// that is not a safe file name part.
     pub async fn start_profile(
         &self,
         profile_prefix: Option<&str>,
@@ -1143,6 +1259,9 @@ impl EngineCoreClient {
         let mut active = self.profile_active.lock().await;
         if *active {
             return Err(Error::ProfileAlreadyActive);
+        }
+        if profile_prefix.is_some_and(|prefix| !valid_profile_prefix(prefix)) {
+            return Err(Error::InvalidProfilePrefix);
         }
 
         // A cancelled start may still reach the engine, so only a reported
@@ -1182,11 +1301,13 @@ impl EngineCoreClient {
             abort_tx,
             runtime,
             output_task,
+            input_watch_task,
             dispatcher_task,
             abort_task,
             readiness_task,
             coordinator_output_task,
             coordinator_task,
+            kv_event_relays,
             ..
         } = self;
 
@@ -1196,9 +1317,16 @@ impl EngineCoreClient {
 
         // Abort all client tasks first, then await them.
         // Note the aborting orders here.
-        let mut tasks = vec![readiness_task, abort_task, dispatcher_task, output_task];
+        let mut tasks = vec![
+            readiness_task,
+            abort_task,
+            dispatcher_task,
+            output_task,
+            input_watch_task,
+        ];
         tasks.extend(coordinator_task);
         tasks.extend(coordinator_output_task);
+        tasks.extend(kv_event_relays.into_tasks());
 
         tasks.iter().for_each(|t| t.abort());
         join_all(tasks).await;
@@ -1208,4 +1336,15 @@ impl EngineCoreClient {
         info!("engine-core client shut down");
         Ok(())
     }
+}
+
+/// Whether `prefix` is a safe trace file name prefix, as Python's
+/// `validate_profile_prefix` decides.
+pub(crate) fn valid_profile_prefix(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    (1..=128).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }

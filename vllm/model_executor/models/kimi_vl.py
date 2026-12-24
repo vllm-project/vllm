@@ -51,6 +51,7 @@ import torch
 from torch import nn
 from transformers import BatchFeature
 from transformers.activations import GELUActivation
+from transformers.image_transforms import to_pil_image
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
@@ -235,6 +236,17 @@ class KimiVLMultiModalProcessor(BaseMultiModalProcessor[KimiVLProcessingInfo]):
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
 
+    def _call_hf_processor(
+        self,
+        hf_data: Mapping[str, object],
+        hf_kwargs: Mapping[str, object],
+    ) -> BatchFeature:
+        # The checkpoint's remote-code image processor only accepts PIL images.
+        images: Any = hf_data.get("images")
+        if images:
+            hf_data = {**hf_data, "images": [to_pil_image(image) for image in images]}
+        return super()._call_hf_processor(hf_data, hf_kwargs)
+
     def _get_mm_fields_config(
         self,
         hf_inputs: BatchFeature,
@@ -344,8 +356,6 @@ class KimiVLForConditionalGeneration(
             self.language_model.make_empty_intermediate_tensors
         )
 
-        self.media_placeholder: int = self.config.media_placeholder_token_id
-
         self.model_config = model_config
 
     # -- SupportsEncoderCudaGraph protocol methods --
@@ -367,20 +377,6 @@ class KimiVLForConditionalGeneration(
             ],
             out_hidden_size=self.hidden_size,
         )
-
-    def get_encoder_cudagraph_budget_range(
-        self,
-        vllm_config,
-    ) -> tuple[int, int]:
-        # Min: estimated smallest possible encoder input.
-        # 224x224 image with patch_size=14 -> 16x16 patches, then merge
-        # kernel (2,2) -> 8x8 = 64 output tokens.
-        min_budget = 64
-        max_budget = min(
-            vllm_config.scheduler_config.max_num_batched_tokens,
-            self.model_config.max_model_len,
-        )
-        return (min_budget, max_budget)
 
     def _get_grid_hws(
         self,
@@ -488,7 +484,7 @@ class KimiVLForConditionalGeneration(
         buffers = self.vision_tower.prepare_encoder_metadata(
             grid_hws_list,
             max_batch_size=max_batch_size,
-            max_seqlen_override=token_budget,
+            max_seqlen_override=token_budget * kh * kw,
             device=device,
         )
         values = buffers | {"pixel_values": dummy_pixel_values}

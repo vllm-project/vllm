@@ -18,6 +18,7 @@ import threading
 import time
 import warnings
 from collections.abc import Callable, Iterable, MutableMapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack, contextmanager
 from multiprocessing import Process, get_context
 from pathlib import Path
@@ -27,6 +28,7 @@ import anthropic
 import cloudpickle
 import httpx
 import openai
+import psutil
 import pytest
 import requests
 import torch
@@ -50,12 +52,18 @@ from vllm.tokenizers import get_tokenizer
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.mem_constants import GB_bytes
 from vllm.utils.network_utils import get_open_port
+from vllm.utils.system_utils import _release_libgomp_threads
 from vllm.utils.torch_utils import (
+    available_cpu_count,
     set_random_seed,  # noqa: F401 - re-exported for use in test files
 )
 from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
 
 if TYPE_CHECKING:
+    from vllm.distributed.device_communicators.cuda_communicator import (
+        CudaCommunicator,
+    )
+    from vllm.distributed.parallel_state import GroupCoordinator
     from vllm.model_executor.kernels.linear import _KernelT
 
 logger = init_logger(__name__)
@@ -184,8 +192,8 @@ def _run_in_new_process_group(
 class RemoteVLLMServer:
     """Base class for launching vLLM server subprocesses for testing.
 
-    Subclasses must override ``_create_cli_subcommand`` and
-    ``_start_server``.
+    Subclasses must override `_create_cli_subcommand` and
+    `_start_server`.
     """
 
     DUMMY_API_KEY = "token-abc123"  # vLLM's OpenAI server does not need API key
@@ -309,7 +317,7 @@ class RemoteVLLMServer:
     def _shutdown(self) -> None:
         """Kill the server process tree and wait for GPU memory release.
 
-        Called from both ``__exit__`` (normal path) and ``__init__``
+        Called from both `__exit__` (normal path) and `__init__`
         (when the server fails to start). Must be safe to call even if
         the process is already dead.
         """
@@ -381,7 +389,7 @@ class RemoteVLLMServer:
     def _terminate_process_tree(self) -> None:
         """Kill the server process tree without waiting for GPU memory release.
 
-        Split out from ``_shutdown`` so that ``shutdown_many`` can run this
+        Split out from `_shutdown` so that `shutdown_many` can run this
         phase in parallel for sibling servers and then wait for GPU memory
         release once at the end.
         """
@@ -430,10 +438,10 @@ class RemoteVLLMServer:
     def shutdown_many(cls, servers: Sequence["RemoteVLLMServer"]) -> None:
         """Shut down multiple sibling servers and wait for GPU memory once.
 
-        Test fixtures that hold several ``RemoteVLLMServer`` instances at
-        once must NOT shut them down by calling each server's ``__exit__``
+        Test fixtures that hold several `RemoteVLLMServer` instances at
+        once must NOT shut them down by calling each server's `__exit__`
         sequentially: every server measures total GPU memory across all
-        visible devices in ``_wait_for_gpu_memory_release``, so the first
+        visible devices in `_wait_for_gpu_memory_release`, so the first
         server's wait blocks the full timeout because later sibling
         servers are still holding GPU memory.
 
@@ -483,14 +491,14 @@ class RemoteVLLMServer:
         """SIGKILL any processes still in the server's process group
         and wait for them to exit.
 
-        Because the server is launched with ``start_new_session=True``,
+        Because the server is launched with `start_new_session=True`,
         all its children (EngineCore, workers, etc.) share the same
         pgid. After the root process is killed, stragglers -- especially
         on ROCm where GPU contexts linger until the *process* exits --
         must be reaped explicitly.
 
-        Uses ``/proc`` to scan for pgid members so this works even after
-        the parent has been reaped (unlike ``psutil.Process.children``).
+        Uses `/proc` to scan for pgid members so this works even after
+        the parent has been reaped (unlike `psutil.Process.children`).
         """
         if pgid is None:
             return
@@ -736,7 +744,7 @@ class RemoteVLLMServer:
 
 
 class RemoteOpenAIServer(RemoteVLLMServer):
-    """Launches ``vllm serve`` for testing OpenAI-compatible endpoints."""
+    """Launches `vllm serve` for testing OpenAI-compatible endpoints."""
 
     def _get_process_termination_timeout(self) -> float:
         engine_timeout = get_engine_process_shutdown_timeout(
@@ -774,7 +782,7 @@ class RemoteOpenAIServer(RemoteVLLMServer):
 
 
 class RemoteLaunchRenderServer(RemoteVLLMServer):
-    """Launches ``vllm launch render`` for GPU-less serving tests."""
+    """Launches `vllm launch render` for GPU-less serving tests."""
 
     def _create_cli_subcommand(self):
         return ServeSubcommand()
@@ -817,6 +825,19 @@ class RemoteLaunchRenderServer(RemoteVLLMServer):
         self, timeout: float = 30.0, log_interval: float = 10.0
     ):
         pass  # No GPU used
+
+
+def find_server_process(server: RemoteVLLMServer, process_name: str) -> psutil.Process:
+    """Return the server's only descendant with `process_name` in its command line."""
+    processes = []
+    for p in psutil.Process(server.proc.pid).children(recursive=True):
+        # Skip descendants that already exited: cmdline() raises ZombieProcess
+        # if unreaped, NoSuchProcess if reaped. A dead target still fails below.
+        with contextlib.suppress(psutil.ZombieProcess, psutil.NoSuchProcess):
+            if process_name in " ".join(p.cmdline()):
+                processes.append(p)
+    assert len(processes) == 1, f"expected 1 {process_name} proc, found: {processes}"
+    return processes[0]
 
 
 class RemoteOpenAIServerCustom(RemoteOpenAIServer):
@@ -1197,6 +1218,7 @@ def compare_all_settings(
     method: str = "generate",
     max_wait_seconds: float | None = None,
     include_seeded_sampling: bool = True,
+    prompt: str = "Hello, my name is",
 ) -> None:
     """Launch API server with several different sets of arguments/environments
     and compare the results of the API calls with the first set of arguments.
@@ -1207,6 +1229,7 @@ def compare_all_settings(
         all_envs: A list of environment dictionaries to pass to the API server.
         include_seeded_sampling: Whether to include temperature=1.0 seeded
             sampling checks in the default generate comparison.
+        prompt: The prompt used for the comparison.
 
     """
     trust_remote_code = False
@@ -1234,7 +1257,6 @@ def compare_all_settings(
             can_force_load_format = False
             break
 
-    prompt = "Hello, my name is"
     token_ids = tokenizer(prompt).input_ids
     ref_results: list = []
     for i, (args, env) in enumerate(zip(all_args, all_envs)):
@@ -1355,6 +1377,17 @@ def _test_rendezvous_path(token: int | str) -> str:
     return f"{tempfile.gettempdir()}/vllm_dist_test_{token}"
 
 
+def cuda_communicator(group: "GroupCoordinator") -> "CudaCommunicator":
+    """Return `group.device_communicator`, checked to be a `CudaCommunicator`."""
+    from vllm.distributed.device_communicators.cuda_communicator import (
+        CudaCommunicator,
+    )
+
+    communicator = group.device_communicator
+    assert isinstance(communicator, CudaCommunicator)
+    return communicator
+
+
 def init_test_distributed_environment(
     tp_size: int,
     pp_size: int,
@@ -1373,18 +1406,12 @@ def init_test_distributed_environment(
         set_current_vllm_config,
     )
     from vllm.platforms import current_platform
-    from vllm.utils.network_utils import aiter_requires_tcp_store
 
     # get_open_port() closes its probe socket before the ranks bind, leaving
-    # the port unreserved, so prefer a file store as the executors do. This
+    # the port unreserved, so use a file store as the executors do. This
     # runs in every Ray worker, so the path must come from the shared token
     # rather than a per-call uuid4(), or each rank would get its own file.
-    if aiter_requires_tcp_store():
-        distributed_init_method = f"tcp://localhost:{distributed_init_port}"
-    else:
-        distributed_init_method = (
-            f"file://{_test_rendezvous_path(distributed_init_port)}"
-        )
+    distributed_init_method = f"file://{_test_rendezvous_path(distributed_init_port)}"
     backend = current_platform.dist_backend
 
     if data_parallel_size > 1:
@@ -1453,16 +1480,22 @@ def multi_process_parallel(
         ),
         **{env_var: "1" for env_var in current_platform.ray_noset_device_env_vars},
     }
-    ray.init(
-        runtime_env={
-            "env_vars": env_vars,
-        }
-    )
+    world_size = data_parallel_size * tp_size * pp_size
+    # One CPU per rank: Ray prestarts a worker process per CPU, and hundreds of
+    # them starve the next test's ray.init past its 30 s GCS startup timeout.
+    ray_init_kwargs = {"num_cpus": world_size}
+    # Ray only detects XPUs as GPU resources when dpctl is installed, so
+    # declare the available GPUs explicitly to avoid that dependency.
+    if current_platform.is_xpu():
+        ray_init_kwargs["num_gpus"] = current_platform.device_count()
+    # Ray's metrics export thread outlives ray.shutdown() and can crash the
+    # process at exit (ray-project/ray#69152); these clusters do not need it.
+    monkeypatch.setenv("RAY_enable_open_telemetry", "0")
+    ray.init(runtime_env={"env_vars": env_vars}, **ray_init_kwargs)
 
     distributed_init_port = get_open_port()
     # Separate port for the DP master group; only used when data_parallel_size > 1.
     data_parallel_master_port = get_open_port() if data_parallel_size > 1 else None
-    world_size = data_parallel_size * tp_size * pp_size
     try:
         refs = []
         for rank in range(world_size):
@@ -1501,7 +1534,7 @@ def assert_rocm_custom_allreduce_backend_state(
 ) -> None:
     from vllm.distributed.parallel_state import get_tp_group
 
-    device_communicator = get_tp_group().device_communicator
+    device_communicator = cuda_communicator(get_tp_group())
     aiter_ar_comm = device_communicator.aiter_ar_comm
     if use_aiter_custom_ar:
         assert aiter_ar_comm is not None, "AITER CustomAllreduce was not initialized."
@@ -1589,6 +1622,11 @@ def record_gpu_memory_usage_stats(
     return output
 
 
+# ROCm can keep a small runtime/driver footprint resident even after all model
+# allocations are gone. On MI300 this has been observed around 2.5 GiB.
+ROCM_IDLE_FOOTPRINT_BYTES = 4 * 1024**3
+
+
 def wait_for_gpu_memory_to_clear(
     *,
     devices: list[int],
@@ -1598,7 +1636,13 @@ def wait_for_gpu_memory_to_clear(
     stable_duration_s: float = 0,
     stable_tolerance_bytes: int = 512 * 1024**2,
     poll_interval_s: float = 5,
+    idle_bytes: int | None = None,
 ) -> None:
+    """Block until every device's used memory is below the threshold.
+
+    With `stable_duration_s`, the usage must also hold steady that long,
+    unless every device is at or below `idle_bytes`.
+    """
     assert threshold_bytes is not None or threshold_ratio is not None
     # HIP already applies device visibility; keep logical IDs and threshold keys.
     if not current_platform.is_rocm():
@@ -1612,23 +1656,71 @@ def wait_for_gpu_memory_to_clear(
     elif isinstance(threshold_ratio, dict):
         assert threshold_ratio.keys() == set(devices)
     if current_platform.is_rocm() and threshold_ratio is not None:
-        # ROCm can keep a small runtime/driver footprint resident even after
-        # all model allocations are gone. On MI300 this has been observed
-        # around 2.5 GiB, which is above a strict 1% idle threshold but nowhere
-        # near the amount of free memory needed by the next vLLM runner.
-        min_threshold_b = 4 * 1024**3
+        # The ROCm idle footprint is above a strict 1% idle threshold but
+        # nowhere near the amount of free memory needed by the next vLLM runner.
         if threshold_bytes is None:
             threshold_bytes = {}
         for device, ratio in threshold_ratio.items():
             threshold_bytes[device] = max(
-                threshold_bytes.get(device, 0), min_threshold_b if ratio < 0.05 else 0
+                threshold_bytes.get(device, 0),
+                ROCM_IDLE_FOOTPRINT_BYTES if ratio < 0.05 else 0,
             )
 
+    with ExitStack() as stack:
+        read_usage: Callable[[], dict[int, tuple[float, float]]] = functools.partial(
+            record_gpu_memory_usage_stats, devices=devices
+        )
+        if (
+            current_platform.is_rocm()
+            and not torch.cuda.is_initialized()
+            and envs.VLLM_WORKER_MULTIPROC_METHOD != "spawn"
+        ):
+            # HIP memory queries initialize HIP, which forces vLLM to spawn
+            # instead of fork its engine processes; query from a child instead.
+            # Spawn it: HIP may already be initialized outside torch, and a
+            # forked child can't use it.
+            pool = stack.enter_context(
+                ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"))
+            )
+            read_usage = functools.partial(_read_hip_memory_in_pool, pool, devices)
+        _poll_gpu_memory(
+            read_usage,
+            devices=devices,
+            threshold_bytes=threshold_bytes,
+            threshold_ratio=threshold_ratio,
+            timeout_s=timeout_s,
+            stable_duration_s=stable_duration_s,
+            stable_tolerance_bytes=stable_tolerance_bytes,
+            poll_interval_s=poll_interval_s,
+            idle_bytes=idle_bytes,
+        )
+
+
+def _read_hip_memory_in_pool(
+    pool: ProcessPoolExecutor, devices: list[int]
+) -> dict[int, tuple[float, float]]:
+    from tests.hip_memory import read_hip_memory_usage
+
+    return pool.submit(read_hip_memory_usage, devices).result()
+
+
+def _poll_gpu_memory(
+    read_usage: Callable[[], dict[int, tuple[float, float]]],
+    *,
+    devices: list[int],
+    threshold_bytes: dict[int, int] | None,
+    threshold_ratio: dict[int, float] | None,
+    timeout_s: float,
+    stable_duration_s: float,
+    stable_tolerance_bytes: int,
+    poll_interval_s: float,
+    idle_bytes: int | None,
+) -> None:
     start_time = time.time()
     stable_since: float | None = None
     stable_used_bytes: dict[int, int] | None = None
     while True:
-        output_raw = record_gpu_memory_usage_stats(devices=devices)
+        output_raw = read_usage()
         used_bytes_by_device = {
             device: int(gb_used * 2**30) for device, (gb_used, _) in output_raw.items()
         }
@@ -1679,7 +1771,12 @@ def wait_for_gpu_memory_to_clear(
 
         dur_s = time.time() - start_time
         if all_free:
-            if stable_duration_s <= 0:
+            # At the idle footprint nothing is left to release, so there is
+            # nothing for the stability window to wait for.
+            idle = idle_bytes is not None and all(
+                used_bytes_by_device[device] <= idle_bytes for device in devices
+            )
+            if stable_duration_s <= 0 or idle:
                 print(
                     f"Done waiting for free GPU memory on devices {devices=} "
                     f"({threshold=}) {dur_s=:.02f}"
@@ -1725,12 +1822,13 @@ def wait_for_memory_to_settle(
     threshold_ratio: float | dict[int, float] | None = 0.1,
     timeout_s: float = 240,
 ) -> None:
-    """Block until ROCm or XPU device VRAM usage drops below ``threshold_ratio``.
+    """Block until ROCm or XPU device VRAM usage drops below `threshold_ratio`.
 
     ROCm and XPU reclaims GPU memory more lazily than CUDA, so back-to-back model
     loads in a single test process can OOM the *next* engine/model startup
-    even after ``cleanup_dist_env_and_memory``. This gives the driver time to
-    actually release VRAM before the next allocation. No-op off ROCm.
+    even after `cleanup_dist_env_and_memory`. This gives the driver time to
+    actually release VRAM before the next allocation. On ROCm it returns at once
+    when the devices are at their idle footprint. No-op off ROCm and XPU.
     """
     if not current_platform.is_rocm() and not current_platform.is_xpu():
         return
@@ -1747,6 +1845,7 @@ def wait_for_memory_to_settle(
         timeout_s=timeout_s,
         stable_duration_s=2.0,
         poll_interval_s=1.0,
+        idle_bytes=ROCM_IDLE_FOOTPRINT_BYTES if current_platform.is_rocm() else None,
     )
 
 
@@ -1776,6 +1875,8 @@ def fork_new_process_for_each_test(func: Callable[_P, None]) -> Callable[_P, Non
             exc_file_path = exc_file.name
             delete_after.callback(os.remove, exc_file_path)
 
+            # A child cannot safely pause the parent's OpenMP pool at engine startup.
+            _release_libgomp_threads()
             pid = os.fork()
             print(f"Fork a new process to run a test {pid}")
             if pid == 0:
@@ -1787,11 +1888,7 @@ def fork_new_process_for_each_test(func: Callable[_P, None]) -> Callable[_P, Non
                 delete_after.pop_all()
                 try:
                     func(*args, **kwargs)
-                except Skipped as e:
-                    # convert Skipped to exit code 0
-                    print(str(e))
-                    os._exit(0)
-                except Exception as e:
+                except (Exception, Skipped) as e:
                     import traceback
 
                     tb_string = traceback.format_exc()
@@ -1799,10 +1896,11 @@ def fork_new_process_for_each_test(func: Callable[_P, None]) -> Callable[_P, Non
                     # Try to serialize the exception object first
                     exc_to_serialize: dict[str, Any]
                     try:
-                        # First, try to pickle the actual exception with
-                        # its traceback.
-                        exc_to_serialize = {"pickled_exception": e}
-                        # Test if it can be pickled
+                        # pytest's Skipped exception may fail to unpickle.
+                        if isinstance(e, Skipped):
+                            exc_to_serialize = {"skip_reason": str(e)}
+                        else:
+                            exc_to_serialize = {"pickled_exception": e}
                         cloudpickle.dumps(exc_to_serialize)
                     except (Exception, KeyboardInterrupt):
                         # Fall back to string-based approach.
@@ -1836,6 +1934,9 @@ def fork_new_process_for_each_test(func: Callable[_P, None]) -> Callable[_P, Non
                             open(exc_file_path, "rb") as f,
                         ):
                             exc_info = cloudpickle.load(f)
+
+                    if "skip_reason" in exc_info:
+                        pytest.skip(exc_info["skip_reason"])
 
                     if (
                         original_exception := exc_info.get("pickled_exception")
@@ -1877,6 +1978,8 @@ def _format_subprocess_exit(returncode: int) -> str:
 # child resolves `module.qualname` back to its own decorated form, instead of
 # launching another subprocess.
 _SPAWN_CHILD_ENV = "VLLM_TEST_SPAWN_CHILD"
+# Tells the spawn child to drop the `OMP_NUM_THREADS` the wrapper set for it.
+_SPAWN_CHILD_OMP_ENV = "VLLM_TEST_SPAWN_CHILD_OMP"
 
 
 def spawn_new_process_for_each_test(f: Callable[_P, None]) -> Callable[_P, None]:
@@ -1888,16 +1991,16 @@ def spawn_new_process_for_each_test(f: Callable[_P, None]) -> Callable[_P, None]
 
     The child resolves the test function by importing its module and looking
     it up by qualified name, rather than reconstructing it from a cloudpickle
-    blob. Pickling the function by value would also pickle its ``__globals__``
+    blob. Pickling the function by value would also pickle its `__globals__`
     by value — turning module-level singletons (e.g.
-    ``vllm.compilation.counter.compilation_counter``) into stale clones in
+    `vllm.compilation.counter.compilation_counter`) into stale clones in
     the child, so increments performed by the production code in the child
     would never be observable to the test.
 
     The child inherits the parent's stdout/stderr so its output (engine
     cores, NCCL, CUDA, ...) reaches the test runner live; the Python-level
-    traceback or skip reason is serialized to ``tb_file`` for propagation. A
-    native crash leaves ``tb_file`` empty — the diagnostic is then only in
+    traceback or skip reason is serialized to `tb_file` for propagation. A
+    native crash leaves `tb_file` empty — the diagnostic is then only in
     the inherited subprocess output.
     """
 
@@ -1921,7 +2024,7 @@ def spawn_new_process_for_each_test(f: Callable[_P, None]) -> Callable[_P, None]
             )
 
             child_script = (
-                "import sys, importlib, cloudpickle, traceback, json\n"
+                "import os, sys, importlib, cloudpickle, traceback, json\n"
                 "try:\n"
                 "    from _pytest.outcomes import Skipped\n"
                 "except ImportError:\n"
@@ -1931,6 +2034,10 @@ def spawn_new_process_for_each_test(f: Callable[_P, None]) -> Callable[_P, None]
                 "target = mod\n"
                 "for name in data['qualname'].split('.'):\n"
                 "    target = getattr(target, name)\n"
+                f"if os.environ.pop({_SPAWN_CHILD_OMP_ENV!r}, None):\n"
+                "    import torch\n"
+                "    torch.get_num_threads()\n"
+                "    os.environ.pop('OMP_NUM_THREADS', None)\n"
                 "try:\n"
                 "    target(*data['args'], **data['kwargs'])\n"
                 "except Skipped as exc:\n"
@@ -1947,6 +2054,13 @@ def spawn_new_process_for_each_test(f: Callable[_P, None]) -> Callable[_P, None]
             env = os.environ.copy()
             env["PYTHONPATH"] = repo_root + os.pathsep + env.get("PYTHONPATH", "")
             env[_SPAWN_CHILD_ENV] = "1"
+            # Size the child's torch CPU thread pool to the CPU quota (see conftest.py).
+            if (
+                sys.platform == "linux"
+                and "OMP_NUM_THREADS" not in env
+                and (cpus := available_cpu_count()) < len(os.sched_getaffinity(0))
+            ):
+                env["OMP_NUM_THREADS"] = env[_SPAWN_CHILD_OMP_ENV] = str(cpus)
 
             result = subprocess.run(
                 [sys.executable, "-c", child_script],
@@ -1981,18 +2095,14 @@ def create_new_process_for_each_test(
     """Creates a decorator that runs each test function in a new process.
 
     Args:
-        method: The process creation method. Can be either "spawn" or "fork".
-               If not specified, it defaults to "spawn" on ROCm and XPU
-               platforms and "fork" otherwise.
+        method: Defaults to "spawn" so earlier tests can initialize CUDA
+            without poisoning the child process. Pass "fork" to opt in.
 
     Returns:
         A decorator to run test functions in separate processes.
 
     """
-    if method is None:
-        method = "spawn" if requires_spawn_multiprocessing() else "fork"
-
-    assert method in ["spawn", "fork"], "Method must be either 'spawn' or 'fork'"
+    assert method in (None, "spawn", "fork"), "Method must be either 'spawn' or 'fork'"
 
     if method == "fork":
         return fork_new_process_for_each_test
@@ -2060,12 +2170,12 @@ def multi_gpu_marks(*, num_gpus: int):
     return [test_selector, test_skipif]
 
 
-def multi_gpu_test(*, num_gpus: int):
+def multi_gpu_test(*, num_gpus: int, method: Literal["spawn", "fork"] | None = None):
     """Decorate a test to be run only when multiple GPUs are available."""
     marks = multi_gpu_marks(num_gpus=num_gpus)
 
     def wrapper(f: Callable[_P, None]) -> Callable[_P, None]:
-        func = create_new_process_for_each_test()(f)
+        func = create_new_process_for_each_test(method)(f)
         for mark in reversed(marks):
             func = mark(func)
 
@@ -2305,3 +2415,17 @@ class TestFP8Layer(torch.nn.Module):
         self, y: torch.Tensor, bias: torch.Tensor | None = None
     ) -> torch.Tensor:
         return self.kernel.apply_weights(self, y, bias)
+
+
+def core_dumped_bytes(start: int, end: int) -> int:
+    """Bytes of [start, end) that a core dump may include (no `dd` VmFlag)."""
+    total, overlap = 0, 0
+    with open("/proc/self/smaps") as smaps:
+        for line in smaps:
+            fields = line.split()
+            if ":" not in fields[0]:
+                lo, hi = (int(value, 16) for value in fields[0].split("-"))
+                overlap = max(0, min(hi, end) - max(lo, start))
+            elif fields[0] == "VmFlags:" and "dd" not in fields[1:]:
+                total += overlap
+    return total

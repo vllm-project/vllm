@@ -5,13 +5,15 @@ use std::any::Any;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use openssl::error::ErrorStack;
+use openssl::hash::{MessageDigest, hash};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
 use tokio::time::{Duration, Instant, sleep_until};
 use tracing::warn;
 use vllm_chat::ChatLlm;
 use vllm_engine_core_client::EngineCoreClient;
+use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::runtime::BackgroundShutdownRuntime;
 use vllm_llm::{EngineCoreLlm, Llm};
 
@@ -20,6 +22,7 @@ use crate::lora::{
     LoadLoraError, LoadedLora, LoraDisabledError, LoraManager, LoraModelResolution, UnloadLoraError,
 };
 use crate::model_names::ServedModelNames;
+use crate::routes::decisions::NextTokenReads;
 use crate::runtime::build_request_runtime;
 use crate::server_info::{ServerInfoConfigFormat, ServerInfoSnapshot};
 
@@ -27,8 +30,11 @@ const SHUTDOWN_REFCOUNT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(crate) type ApiKeyHash = [u8; 32];
 
-pub(crate) fn hash_api_key(api_key: &str) -> ApiKeyHash {
-    Sha256::digest(api_key.as_bytes()).into()
+pub(crate) fn hash_api_key(api_key: &str) -> Result<ApiKeyHash, ErrorStack> {
+    let digest = hash(MessageDigest::sha256(), api_key.as_bytes())?;
+    let mut api_key_hash = [0; 32];
+    api_key_hash.copy_from_slice(&digest);
+    Ok(api_key_hash)
 }
 
 /// Shared router state for the minimal single-model OpenAI server.
@@ -62,6 +68,11 @@ pub struct AppState {
     /// Profiler mode that registers `/start_profile` and `/stop_profile`
     /// routes when present.
     pub profiler: Option<String>,
+    /// Whether the `Llm` is an [`EngineCoreLlm`] the server connected itself,
+    /// so routes and services that drive its engine-core client are served.
+    has_engine_core_client: bool,
+    /// How `/v1/decisions` reads the model, when it serves the endpoint.
+    decisions: Option<NextTokenReads>,
 }
 
 impl AppState {
@@ -92,6 +103,8 @@ impl AppState {
             model_path: None,
             request_runtime: OnceLock::new(),
             profiler: None,
+            has_engine_core_client: false,
+            decisions: None,
         }
     }
 
@@ -101,9 +114,27 @@ impl AppState {
         self
     }
 
+    /// Serve `/v1/decisions` with these reads.
+    pub(crate) fn with_decisions(mut self, decisions: Option<NextTokenReads>) -> Self {
+        self.decisions = decisions;
+        self
+    }
+
+    /// How `/v1/decisions` reads the model, when it serves the endpoint.
+    pub(crate) fn decisions(&self) -> Option<&NextTokenReads> {
+        self.decisions.as_ref()
+    }
+
     /// Set the `system_fingerprint` of chat and completion responses.
     pub fn with_system_fingerprint(mut self, system_fingerprint: Option<String>) -> Self {
         self.system_fingerprint = system_fingerprint;
+        self
+    }
+
+    /// Set the modalities whose `--default-mm-loras` adapter serves chat
+    /// requests that name no adapter. Call before loading any adapter.
+    pub fn with_default_mm_lora_modalities(mut self, modalities: Vec<MmModality>) -> Self {
+        self.lora_manager = self.lora_manager.with_default_mm_modalities(modalities);
         self
     }
 
@@ -122,6 +153,21 @@ impl AppState {
     /// Set the backend model path reported as `root` for base-model cards.
     pub fn with_model_path(mut self, model_path: String) -> Self {
         self.model_path = Some(model_path);
+        self
+    }
+
+    /// Mark the `Llm` as an [`EngineCoreLlm`] the server connected itself, so
+    /// routes and services that drive its engine-core client are served.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `Llm` is not an [`EngineCoreLlm`].
+    pub(crate) fn with_engine_core_client(mut self) -> Self {
+        assert!(
+            self.engine_core_llm().is_some(),
+            "the server's `Llm` is not an `EngineCoreLlm`"
+        );
+        self.has_engine_core_client = true;
         self
     }
 
@@ -146,13 +192,13 @@ impl AppState {
     }
 
     /// Configure API keys accepted by guarded HTTP routes.
-    pub fn with_api_keys(mut self, api_keys: Vec<String>) -> Self {
+    pub fn with_api_keys(mut self, api_keys: Vec<String>) -> Result<Self, ErrorStack> {
         self.api_key_hashes = api_keys
             .into_iter()
             .filter(|key| !key.is_empty())
             .map(|key| hash_api_key(&key))
-            .collect();
-        self
+            .collect::<Result<_, _>>()?;
+        Ok(self)
     }
 
     pub(crate) fn has_api_keys(&self) -> bool {
@@ -200,26 +246,47 @@ impl AppState {
 
     /// Resolve the requested model against one dynamic LoRA registry snapshot.
     pub async fn resolve_model_with_loras(&self, model_name: Option<&str>) -> LoraModelResolution {
-        self.lora_manager.resolve_model(self.base_model_names(), model_name).await
+        self.resolve_model_with_default_mm_loras(model_name, []).await
+    }
+
+    /// Like [`Self::resolve_model_with_loras`], but a request that names no
+    /// adapter takes the `--default-mm-loras` adapter of the media modality
+    /// it carries. Python applies these defaults on chat completions only.
+    pub async fn resolve_model_with_default_mm_loras(
+        &self,
+        model_name: Option<&str>,
+        media_modalities: impl IntoIterator<Item = MmModality>,
+    ) -> LoraModelResolution {
+        self.lora_manager
+            .resolve_model(self.base_model_names(), model_name, media_modalities)
+            .await
     }
 
     /// Load one dynamic LoRA adapter and register it as a public model name.
     ///
     /// Returns error if the engine was started without LoRA support.
     pub async fn load_lora(
-        &self,
+        self: &Arc<Self>,
         module: LoraModulePath,
         load_inplace: bool,
     ) -> Result<LoadedLora, LoadLoraError> {
         self.ensure_lora_enabled()?;
-        self.lora_manager
-            .load_lora(
-                self.engine_core_client(),
-                &self.served_model_names,
-                module,
-                load_inplace,
-            )
-            .await
+        // A load whose caller goes away runs to completion: the engines finish
+        // a sent `add_lora` regardless (utility calls are not cancellable), so
+        // the registry must record its outcome too.
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            (state.lora_manager)
+                .load_lora(
+                    state.engine_core_client(),
+                    &state.served_model_names,
+                    module,
+                    load_inplace,
+                )
+                .await
+        })
+        .await
+        .expect("the runtime cancels tasks only at shutdown")
     }
 
     /// Load one adapter from `--lora-modules` and register it as a public
@@ -265,15 +332,23 @@ impl AppState {
         (self.llm() as &dyn Any).downcast_ref()
     }
 
+    /// Whether the `Llm` is an [`EngineCoreLlm`] the server connected itself,
+    /// so routes and services that need its engine-core client can be served.
+    /// A provided `Llm` is opaque even when it is an `EngineCoreLlm`.
+    pub(crate) fn has_engine_core_client(&self) -> bool {
+        self.has_engine_core_client
+    }
+
     /// Return a reference to the underlying engine core client for utility
     /// calls.
     ///
     /// # Panics
     ///
-    /// Panics if the server does not run an [`EngineCoreLlm`], which cannot
-    /// happen yet: the server always builds its state around one.
+    /// Panics if the server does not run an [`EngineCoreLlm`]. Routes and
+    /// services that call this are only built when
+    /// [`Self::has_engine_core_client`] holds.
     pub(crate) fn engine_core_client(&self) -> &EngineCoreClient {
-        (self.engine_core_llm().expect("the server runs an `EngineCoreLlm`")).engine_core_client()
+        (self.engine_core_llm().expect("route requires an `EngineCoreLlm`")).engine_core_client()
     }
 
     /// Runtime used by middleware to isolate heavyweight request handlers from

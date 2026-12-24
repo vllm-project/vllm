@@ -14,15 +14,16 @@ use std::os::unix::net::UnixListener as StdUnixListener;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
+use anyhow::Context as _;
 use auto_enums::enum_derive;
-use openssl::ssl::SslContext;
 use socket2::Socket;
 use tls_listener::{AsyncAccept, AsyncListener};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tonic::transport::server::{Connected, TcpConnectInfo};
 use tracing::trace;
 
-use crate::{HttpListenerMode, tls};
+use crate::HttpListenerMode;
+use crate::tls::{self, ReloadableTls};
 
 /// Runtime listener type used by the OpenAI-compatible HTTP or gRPC server,
 /// which is either a TCP listener or a Unix-domain listener.
@@ -49,18 +50,20 @@ pub enum ListenerAddr {
 }
 
 impl Listener {
-    /// Bind or adopt the listener described by the frontend configuration.
+    /// Bind or adopt the `role` listener described by the frontend
+    /// configuration.
     ///
     /// For inherited sockets, the concrete listener kind is detected from the
     /// socket family of the supplied file descriptor.
-    pub async fn bind(mode: &HttpListenerMode) -> Result<Self> {
-        match mode {
+    pub async fn bind(role: &str, mode: &HttpListenerMode) -> anyhow::Result<Self> {
+        let listener = match mode {
             HttpListenerMode::BindTcp { host, port } => {
-                Ok(Self::Tcp(TcpListener::bind((host.as_str(), *port)).await?))
+                TcpListener::bind((host.as_str(), *port)).await.map(Self::Tcp)
             }
-            HttpListenerMode::BindUnix { path } => Ok(Self::Unix(UnixListener::bind(path)?)),
+            HttpListenerMode::BindUnix { path } => UnixListener::bind(path).map(Self::Unix),
             HttpListenerMode::InheritedFd { fd } => Self::from_inherited_fd(*fd),
-        }
+        };
+        listener.with_context(|| format!("failed to bind {role} listener on {mode}"))
     }
 
     /// Return a log-friendly local address string for either TCP or Unix
@@ -187,7 +190,7 @@ impl AsyncListener for Listener {
 /// A listener that may be either a plain TCP/UDS listener or a TLS listener over it.
 pub enum MaybeTlsListener {
     Plain(Listener),
-    Tls(tls_listener::TlsListener<Listener, SslContext>),
+    Tls(tls_listener::TlsListener<Listener, ReloadableTls>),
 }
 
 impl MaybeTlsListener {
@@ -196,10 +199,11 @@ impl MaybeTlsListener {
         Self::Plain(listener)
     }
 
-    /// Create a TLS listener over the given plain listener.
-    pub fn tls(listener: Listener, context: SslContext) -> Self {
+    /// Create a TLS listener over the given plain listener, reading its
+    /// certificate from a swappable cell so it can be hot-reloaded.
+    pub fn tls(listener: Listener, acceptor: ReloadableTls) -> Self {
         Self::Tls(
-            tls_listener::builder(context)
+            tls_listener::builder(acceptor)
                 .handshake_timeout(tls::TLS_HANDSHAKE_TIMEOUT)
                 .listen(listener),
         )
@@ -290,7 +294,7 @@ mod tests {
         socket.bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
         let fd = socket.into_raw_fd();
 
-        let listener = Listener::bind(&HttpListenerMode::InheritedFd { fd }).await.unwrap();
+        let listener = Listener::bind("test", &HttpListenerMode::InheritedFd { fd }).await.unwrap();
 
         assert!(matches!(listener, Listener::Tcp(_)));
     }
@@ -302,7 +306,7 @@ mod tests {
         socket.bind(&SockAddr::unix(&path).unwrap()).unwrap();
         let fd = socket.into_raw_fd();
 
-        let listener = Listener::bind(&HttpListenerMode::InheritedFd { fd }).await.unwrap();
+        let listener = Listener::bind("test", &HttpListenerMode::InheritedFd { fd }).await.unwrap();
 
         assert!(matches!(listener, Listener::Unix(_)));
         let _ = std::fs::remove_file(path);

@@ -1,17 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from __future__ import annotations
+
+import atexit
+import multiprocessing
+import threading
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from io import BytesIO
+from multiprocessing.connection import Connection
 
 import numpy as np
 import numpy.typing as npt
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.utils.import_utils import PlaceholderModule
 
 from .base import (
+    SampledFramesCharge,
     VideoSourceMetadata,
     VideoTargetMetadata,
+    charge_sampled_frames,
+    charging_sampled_frames,
     check_frame_pixel_limit,
 )
 
@@ -24,6 +36,103 @@ except ImportError:
 
 logger = init_logger(__name__)
 
+_DECODE_POOL: ProcessPoolExecutor | None = None
+_DECODE_POOL_LOCK = threading.Lock()
+
+
+def _get_decode_pool() -> ProcessPoolExecutor:
+    """Lazy spawn-context pool for OpenCV decode isolation."""
+    global _DECODE_POOL
+    with _DECODE_POOL_LOCK:
+        if _DECODE_POOL is None:
+            ctx = multiprocessing.get_context("spawn")
+            _DECODE_POOL = ProcessPoolExecutor(
+                max_workers=max(1, envs.VLLM_MEDIA_LOADING_THREAD_COUNT),
+                mp_context=ctx,
+            )
+        return _DECODE_POOL
+
+
+def _reset_decode_pool() -> None:
+    global _DECODE_POOL
+    with _DECODE_POOL_LOCK:
+        if _DECODE_POOL is not None:
+            _DECODE_POOL.shutdown(wait=False, cancel_futures=True)
+            _DECODE_POOL = None
+
+
+atexit.register(_reset_decode_pool)
+
+
+def _decode_with_budget(conn: Connection, fn, /, *args, **kwargs):
+    def charge(num_bytes: int) -> None:
+        conn.send_bytes(str(num_bytes).encode())
+        conn.recv_bytes()  # Wait for the request's budget before allocating frames.
+
+    with conn, charging_sampled_frames(SampledFramesCharge(charge)):
+        return fn(*args, **kwargs)
+
+
+def _run_in_opencv_decode_process(fn, /, *args, **kwargs):
+    """Run `fn` in the OpenCV decode process pool.
+
+    A native fault in the child (for example SIGSEGV inside OpenCV/FFmpeg)
+    breaks the pool instead of the API server process. Map that to a
+    `ValueError` so the request fails closed.
+    """
+    try:
+        pool = _get_decode_pool()
+        charge = SampledFramesCharge.current()
+        if charge is None:
+            return pool.submit(fn, *args, **kwargs).result()
+
+        parent, worker = multiprocessing.Pipe()
+        with parent, worker:
+            future = pool.submit(_decode_with_budget, worker, fn, *args, **kwargs)
+            # Opening the video can fail before the worker requests a charge.
+            while not future.done():
+                if parent.poll(0.1):
+                    charge(int(parent.recv_bytes()))
+                    parent.send_bytes(b"")
+                    break
+        return future.result()
+    except BrokenProcessPool as exc:
+        _reset_decode_pool()
+        raise ValueError(
+            "OpenCV video decoder terminated unexpectedly while decoding "
+            "the input. The request was rejected to keep the API server "
+            "process alive."
+        ) from exc
+
+
+def _decode_opencv_worker(
+    loader_cls,
+    data: bytes,
+    target: VideoTargetMetadata,
+    sampling_kwargs: dict,
+    *,
+    frame_recovery: bool = False,
+) -> tuple[npt.NDArray, VideoSourceMetadata, list[int], list[int]]:
+    cap = OpenCVVideoBackendMixin.open_video_capture(data)
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    check_frame_pixel_limit(width, height)
+    source = loader_cls._prepare_source(
+        OpenCVVideoBackendMixin.get_video_metadata(data, cap=cap)
+    )
+    frame_idx = loader_cls.compute_frames_index_to_sample(
+        source=source, target=target, **sampling_kwargs
+    )
+    # OpenCV reads each distinct index once.
+    charge_sampled_frames(len(set(frame_idx)), width, height)
+    frames, valid = loader_cls.read_frames(
+        cap,
+        frame_idx,
+        total_frames_num=source.total_frames_num,
+        frame_recovery=frame_recovery,
+    )
+    return frames, source, frame_idx, valid
+
 
 def decode_opencv(
     loader_cls,
@@ -33,24 +142,20 @@ def decode_opencv(
     *,
     frame_recovery: bool = False,
 ) -> tuple[npt.NDArray, VideoSourceMetadata, list[int], list[int]]:
-    cap = OpenCVVideoBackendMixin.open_video_capture(data)
-    check_frame_pixel_limit(
-        int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
-        int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
-    )
-    source = loader_cls._prepare_source(
-        OpenCVVideoBackendMixin.get_video_metadata(data)
-    )
-    frame_idx = loader_cls.compute_frames_index_to_sample(
-        source=source, target=target, **sampling_kwargs
-    )
-    frames, valid = loader_cls.read_frames(
-        cap,
-        frame_idx,
-        total_frames_num=source.total_frames_num,
+    """Decode video bytes with OpenCV in an isolated child process.
+
+    OpenCV's FFmpeg IO path can native-fault on malformed containers. Running
+    the decode out of process keeps those faults from terminating the API
+    server listener.
+    """
+    return _run_in_opencv_decode_process(
+        _decode_opencv_worker,
+        loader_cls,
+        data,
+        target,
+        sampling_kwargs,
         frame_recovery=frame_recovery,
     )
-    return frames, source, frame_idx, valid
 
 
 class OpenCVVideoBackendMixin:
@@ -69,7 +174,7 @@ class OpenCVVideoBackendMixin:
         return api_pref
 
     @classmethod
-    def open_video_capture(cls, data: bytes) -> "cv2.VideoCapture":
+    def open_video_capture(cls, data: bytes) -> cv2.VideoCapture:
         backend = cls.get_cv2_video_api()
         cap = cv2.VideoCapture(BytesIO(data), backend, [])
         if not cap.isOpened():
@@ -94,8 +199,11 @@ class OpenCVVideoBackendMixin:
         return count
 
     @staticmethod
-    def get_video_metadata(data: bytes) -> VideoSourceMetadata:
-        cap = OpenCVVideoBackendMixin.open_video_capture(data)
+    def get_video_metadata(
+        data: bytes, *, cap: cv2.VideoCapture | None = None
+    ) -> VideoSourceMetadata:
+        if cap is None:
+            cap = OpenCVVideoBackendMixin.open_video_capture(data)
         total_frames_num = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         original_fps = cap.get(cv2.CAP_PROP_FPS)
         if total_frames_num <= 0:
@@ -113,7 +221,7 @@ class OpenCVVideoBackendMixin:
         # may land mid-stream on corrupt files, so only trust it when the
         # stream really ends there. A one-frame tolerance keeps mere header
         # miscounts from being "corrected".
-        if cap.set(cv2.CAP_PROP_POS_AVI_RATIO, 1.0):
+        if total_frames_num > 1 and cap.set(cv2.CAP_PROP_POS_AVI_RATIO, 1.0):
             visible_frames = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
             at_stream_end = not cap.grab()
             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
@@ -150,7 +258,7 @@ class OpenCVVideoBackendMixin:
     @classmethod
     def _read_frames_with_recovery(
         cls,
-        cap: "cv2.VideoCapture",
+        cap: cv2.VideoCapture,
         frame_indices: list[int],
         total_frames: int,
     ) -> tuple[npt.NDArray, list[int], dict[int, int]]:
@@ -307,7 +415,7 @@ class OpenCVVideoBackendMixin:
     @classmethod
     def read_frames(
         cls,
-        cap: "cv2.VideoCapture",
+        cap: cv2.VideoCapture,
         frame_idx: list[int],
         total_frames_num: int,
         *,

@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import threading
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import timedelta
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import torch
 from torch.distributed import TCPStore
@@ -17,7 +21,7 @@ from vllm.distributed import (
     stateless_destroy_torch_distributed_process_group,
     stateless_init_torch_distributed_process_group,
 )
-from vllm.distributed.eplb.eplb_state import _commit_eplb_maps
+from vllm.distributed.eplb.eplb_communicator import NixlEplbCommunicator
 from vllm.distributed.utils import (
     allocate_group_ports,
     enter_steady_state,
@@ -27,6 +31,7 @@ from vllm.distributed.utils import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_ip
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.serial_utils import run_method
@@ -40,14 +45,13 @@ from vllm.v1.worker.sentinel.eplb_redistribute import (
 
 if TYPE_CHECKING:
     from vllm.distributed.parallel_state import GroupCoordinator
-    from vllm.v1.worker.gpu.model_runner import GPUModelRunner as GPUModelRunnerV2
     from vllm.v1.worker.gpu_worker import Worker
 
 logger = init_logger(__name__)
 
 # All2all backends that support fault-tolerant timeout + rank masking,
 # required for FT under DP+EP MoE deployments.
-FT_BACKEND_SET = frozenset({"deepep_low_latency", "nixl_ep"})
+FT_BACKEND_SET = frozenset({"deepep_low_latency", "nixl_ep", "mooncake_ep"})
 
 
 def _reinit_cpu_group(
@@ -58,7 +62,7 @@ def _reinit_cpu_group(
     size: int,
     timeout: timedelta | None = None,
 ) -> None:
-    """Rebuild a group's Gloo cpu_group over a port coordinated via ``store``"""
+    """Rebuild a group's Gloo cpu_group over a port coordinated via `store`"""
     # Rendezvous recovery groups on their actual leader hosts: DP replicas and
     # pipeline stages can span nodes independently of the deployment master.
     if rank == 0:
@@ -107,11 +111,14 @@ class WorkerSentinel:
             raise ValueError("Fault tolerance does not support MoE draft models yet.")
         if worker.parallel_config.prefill_context_parallel_size > 1:
             raise ValueError("Fault tolerance does not support PCP yet.")
-        if not worker.vllm_config.use_v2_model_runner:
-            raise ValueError(
-                "Fault tolerance requires the v2 model runner "
-                "(VLLM_USE_V2_MODEL_RUNNER=1)."
-            )
+        self._device_cleanup_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="FTDeviceCleanup"
+        )
+
+    def shutdown(self) -> None:
+        # Finish communicator retirement before distributed shutdown so global
+        # teardown cannot reach old NCCL groups before the cleanup aborts them.
+        self._device_cleanup_executor.shutdown(wait=True)
 
     def handle_command(self, ft_request: FaultToleranceRequest):
         """Dispatch an FT command by instruction name."""
@@ -128,7 +135,7 @@ class WorkerSentinel:
         groups = [get_dp_group(), get_tp_group(), get_pp_group()]
         if parallel_config.enable_expert_parallel:
             groups.append(get_ep_group())
-        if parallel_config.enable_eplb:
+        if parallel_config.enable_eplb and parallel_config.eplb_config.rebalance:
             groups.append(get_eplb_group())
         for group in groups:
             if group.world_size > 1:
@@ -136,6 +143,9 @@ class WorkerSentinel:
                 # GroupCoordinator caches cpu_timeout at init (None under FT
                 # startup); its cpu_all_reduce_ forwards it, so update both.
                 group.cpu_timeout = timeout
+
+    def pause(self, ft_request: FaultToleranceRequest):
+        self.worker.synchronize_device()
 
     def retry(self, ft_request: FaultToleranceRequest):
         torch.accelerator.synchronize()
@@ -148,7 +158,7 @@ class WorkerSentinel:
         round_key = params["recovery_round"]
         store = get_cached_tcp_store_client(master_ip, params["recovery_store_port"])
         self._clean_worker_state()
-        reset_eplb_async_state(self.worker.model_runner)
+        reset_eplb_async_state(self.worker.model_runner.eplb_state)
         if self.worker.parallel_config.data_parallel_size > 1:
             get_ep_all2all_manager().clean_buffers()
             world_size = self.worker.parallel_config.world_size
@@ -174,6 +184,7 @@ class WorkerSentinel:
 
             if (
                 self.worker.parallel_config.enable_eplb
+                and self.worker.parallel_config.eplb_config.rebalance
                 and not self.worker.model_runner.eep_eplb_suppressed
             ):
                 self._reinit_eplb_groups(store, round_key)
@@ -208,8 +219,51 @@ class WorkerSentinel:
         # group reinit; placement is fixed by the redistribution below.
         model_runner.eep_eplb_suppressed = True
         self.retry(ft_request)
+        eplb_state = model_runner.eplb_state
+        async_worker = eplb_state.async_worker
+        policy_process = eplb_state.policy_process
+        eplb_state.async_worker_stop.set()
+
+        def disconnect_eplb_peers() -> None:
+            eplb_state.stop_async_loop()
+            for ms in eplb_state.model_states.values():
+                if isinstance(ms.communicator, NixlEplbCommunicator):
+                    ms.communicator.disconnect_ranks(sorted(dead_ep_ranks))
+
+        def wait_for_eplb() -> None:
+            if policy_process is not None:
+                policy_process.close()
+            if async_worker is not None:
+                async_worker.join()
+            # Shutdown may have already closed the cleanup executor.
+            with suppress(RuntimeError):
+                self._device_cleanup_executor.submit(
+                    self._run_device_cleanup, [disconnect_eplb_peers]
+                )
+
+        threading.Thread(
+            target=wait_for_eplb, name="FTEplbCleanup", daemon=True
+        ).start()
+
+        if self.worker.parallel_config.all2all_backend == "nixl_ep":
+            newly_dead_ep_ranks = compute_dead_ep_ranks(
+                ft_request.params["newly_dead_dp_ranks"], tp_size, pcp_size
+            )
+            get_ep_all2all_manager().disconnect_failed_ranks(
+                sorted(newly_dead_ep_ranks)
+            )
 
         self._redistribute_experts(dead_ep_ranks)
+
+        groups = [get_dp_group(), get_ep_group()]
+        # Preserve static EPLB scale-down: disk reload needs no transfer group.
+        if eplb_config.rebalance:
+            groups.append(get_eplb_group())
+        retired = []
+        for group in groups:
+            if (cleanup := group.retire_device_collectives()) is not None:
+                retired.append(cleanup)
+        self._device_cleanup_executor.submit(self._run_device_cleanup, retired)
 
         logger.info(
             "[FT] Worker scale_down complete: dp_group_size=%d, "
@@ -218,6 +272,20 @@ class WorkerSentinel:
             ft_request.params["dp_group_rank"],
             sorted(dead_ep_ranks),
         )
+
+    def _run_device_cleanup(
+        self,
+        retired: Sequence[Callable[[], None]],
+    ) -> None:
+        device = self.worker.device
+        assert device is not None
+        current_platform.set_device(device)
+
+        for cleanup in retired:
+            try:
+                cleanup()
+            except Exception:
+                logger.exception("[FT] Failed to retire device communicator")
 
     def query_mask(self, ft_request: FaultToleranceRequest) -> dict:
         """Query the mask on a side stream."""
@@ -274,7 +342,7 @@ class WorkerSentinel:
             p2l, num_logical, num_local_experts
         )
         # p2l was updated in place; the commit derives l2p/lrc from it.
-        _commit_eplb_maps(eplb_model_state, p2l.cpu())
+        eplb_model_state._commit_eplb_maps(p2l.cpu())
         # Preserve physical expert IDs: slot ownership is unchanged by EPLB;
         # only the logical expert stored in each surviving slot changes.
 
@@ -297,6 +365,5 @@ class WorkerSentinel:
     def _clean_worker_state(self):
         model_runner = self.worker.model_runner
         model_runner.execute_model_state = None
-        runner = cast("GPUModelRunnerV2", model_runner)
-        for req_id in list(runner.req_states.req_id_to_index):
-            runner._remove_request(req_id)
+        for req_id in list(model_runner.req_states.req_id_to_index):
+            model_runner._remove_request(req_id)

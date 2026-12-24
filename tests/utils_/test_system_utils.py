@@ -25,7 +25,7 @@ def test_unique_filepath():
     temp_dir = tempfile.mkdtemp()
     path_fn = lambda i: Path(temp_dir) / f"file_{i}.txt"
     paths = set()
-    for i in range(10):
+    for _ in range(10):
         path = unique_filepath(path_fn)
         path.write_text("test")
         paths.add(path)
@@ -58,6 +58,7 @@ def test_numa_bind_cli_start_method(monkeypatch, start_method, numa_args, force_
     for check in (
         "is_in_ray_actor",
         "cuda_is_initialized",
+        "cuda_is_in_bad_fork",
         "xpu_is_initialized",
         "in_wsl",
     ):
@@ -129,3 +130,25 @@ raise SystemExit(1 if hung else proc.exitcode)
     env = os.environ | {"VLLM_WORKER_MULTIPROC_METHOD": "fork"}
     result = subprocess.run([sys.executable, "-c", script], env=env, timeout=120)
     assert result.returncode == 0
+
+
+def test_forked_test_can_use_openmp_after_parent_did():
+    """The test wrapper forks before the engine calls get_mp_context()."""
+    script = """
+import signal
+import torch
+from tests.utils import fork_new_process_for_each_test
+from vllm.utils.system_utils import get_mp_context
+
+@fork_new_process_for_each_test
+def run():
+    signal.alarm(30)
+    get_mp_context()
+    assert torch.ones(1024, 1024).sum().item() == 1024**2
+
+torch.set_num_threads(4)
+torch.ones(1024, 1024)
+run()
+"""
+    env = os.environ | {"VLLM_WORKER_MULTIPROC_METHOD": "fork"}
+    subprocess.run([sys.executable, "-c", script], env=env, timeout=120, check=True)

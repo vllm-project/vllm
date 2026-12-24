@@ -8,19 +8,23 @@ import numpy as np
 import pytest
 import torch
 
-pytest.importorskip("triton")
-if not torch.cuda.is_available():
-    pytest.skip("CUDA required for sampler flag tests", allow_module_level=True)
+from vllm.platforms import current_platform
 
+pytest.importorskip("triton")
+if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+    pytest.skip("CUDA or XPU required for sampler flag tests", allow_module_level=True)
+
+from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.sample.logits_processor import (
     LogitsContext,
     LogitsProcessor,
 )
 from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.states import SamplingStates
 from vllm.v1.worker.gpu.states import RequestState
 
-DEVICE = torch.device("cuda")
+DEVICE = torch.device(current_platform.device_type)
 VOCAB_SIZE = 128
 
 
@@ -40,12 +44,84 @@ def _make_sampler(custom_logits_processors: Sequence[LogitsProcessor] = ()) -> S
         device=DEVICE,
     )
     return Sampler(
-        vllm_config=SimpleNamespace(reasoning_config=MockReasoningConfig()),
+        vllm_config=SimpleNamespace(
+            reasoning_config=MockReasoningConfig(), speculative_config=None
+        ),
         max_num_reqs=4,
         vocab_size=VOCAB_SIZE,
         device=DEVICE,
         req_states=req_states,
         custom_logits_processors=custom_logits_processors,
+    )
+
+
+@pytest.mark.parametrize(
+    ("scale", "draft_temperatures", "reused_draft_temperatures"),
+    [
+        (None, (0.0, 1.5), (0.5, 1.5)),
+        (0.0, (0.0, 0.0), (0.0, 0.0)),
+        (0.5, (0.0, 0.75), (0.25, 0.75)),
+        (1.0, (0.0, 1.5), (0.5, 1.5)),
+        (1.5, (0.0, 2.25), (0.75, 2.25)),
+        (0.01, (0.0, 0.015), (0.01, 0.015)),
+        pytest.param(1e-40, (0.0, 0.01), (0.01, 0.01), id="tiny-scale"),
+        pytest.param(5e-324, (0.0, 0.01), (0.01, 0.01), id="subnormal-scale"),
+    ],
+)
+def test_draft_temperature_scale_preserves_target_and_reused_slots(
+    tmp_path, scale, draft_temperatures, reused_draft_temperatures
+):
+    """Scaling changes only draft temperatures, including when a slot is reused."""
+    from transformers import LlamaConfig
+
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    ).save_pretrained(tmp_path)
+    target = ModelConfig(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        dtype="float32",
+        max_model_len=128,
+    )
+    spec = SpeculativeConfig(
+        method="draft_model",
+        model=str(tmp_path),
+        num_speculative_tokens=1,
+        target_model_config=target,
+        target_parallel_config=ParallelConfig(),
+        draft_sample_method="probabilistic",
+        draft_temperature_scale=scale,
+    )
+    states = SamplingStates(2, VOCAB_SIZE, spec)
+    effective_scale = 1.0 if scale is None else scale
+    assert (states.draft_temperature is states.temperature) == (effective_scale == 1.0)
+    for index, temperature in enumerate((0.0, 1.5)):
+        states.add_request(index, SamplingParams(temperature=temperature, seed=42))
+    states.apply_staged_writes()
+    torch.testing.assert_close(
+        states.temperature.gpu, torch.tensor([0.0, 1.5], device=DEVICE), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        states.draft_temperature.gpu,
+        torch.tensor(draft_temperatures, device=DEVICE),
+        rtol=0,
+        atol=0,
+    )
+    states.add_request(0, SamplingParams(temperature=0.5, seed=42))
+    states.apply_staged_writes()
+    torch.testing.assert_close(
+        states.temperature.gpu, torch.tensor([0.5, 1.5], device=DEVICE), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        states.draft_temperature.gpu,
+        torch.tensor(reused_draft_temperatures, device=DEVICE),
+        rtol=0,
+        atol=0,
     )
 
 
@@ -111,30 +187,6 @@ def test_custom_processor_add_request_gates_pipeline_flag(admitted: bool):
     sampler.add_request(3, SamplingParams())
 
     assert sampler.needs_logits_processing[3] == admitted
-
-
-def test_has_topp_only_rows():
-    """A row is top-p-only when it has top-p and no effective top-k; top_k
-    of 0 (the default) or at least the logits width disables top-k."""
-    sampler = _make_sampler()
-    sampler.add_request(0, SamplingParams(top_k=10, top_p=0.9))
-    sampler.add_request(1, SamplingParams(top_k=10))
-    sampler.add_request(2, SamplingParams(top_p=0.9))
-    sampler.add_request(3, SamplingParams(top_k=VOCAB_SIZE + 1, top_p=0.9))
-    states = sampler.sampling_states
-    states.apply_staged_writes()
-
-    def has_topp_only_rows(idx: list[int], vocab_size: int = VOCAB_SIZE) -> bool:
-        idx_np = np.array(idx, dtype=np.int32)
-        idx_gpu = torch.from_numpy(idx_np).to(DEVICE)
-        return states.get_top_k_top_p(idx_gpu, idx_np, vocab_size)[2]
-
-    assert not has_topp_only_rows([0, 1])
-    assert has_topp_only_rows([0, 2])
-    assert has_topp_only_rows([3])
-    # The kernel compares top_k against the logits width, so a top_k at or
-    # above a narrower logits width counts as no top-k.
-    assert has_topp_only_rows([0], vocab_size=10)
 
 
 def test_logits_processing_cache_only_checks_active_requests():

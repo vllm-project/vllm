@@ -7,12 +7,13 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+use vllm_tracing::{LogFormatter, LogLevel};
 
 #[derive(Parser)]
 #[command(
     name = "vllm-bench",
     about = "Benchmark online serving throughput and offline multimodal preprocessing",
-    version = vllm_build_info::VERSION
+    version = vllm_build_info::version()
 )]
 struct Cli {
     #[command(flatten)]
@@ -41,11 +42,11 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Some(Command::MmProcessor(args)) => {
             let (timing_layer, timing_stats) = vllm_chat::mm_timing_layer();
-            vllm_tracing::init_tracing_with("Bench", timing_layer);
+            vllm_tracing::init_tracing_with("Bench", LogLevel::from_env(), timing_layer);
             runtime.block_on(vllm_bench::run_mm_processor(args, timing_stats))
         }
         None => {
-            vllm_tracing::init_tracing("Bench");
+            vllm_tracing::init_tracing("Bench", LogLevel::from_env(), LogFormatter::Text);
             runtime.block_on(vllm_bench::run(cli.args))
         }
     }

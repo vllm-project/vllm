@@ -3,13 +3,14 @@
 import copy
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from dataclasses import dataclass, replace
+from math import lcm
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import torch
 
 from vllm.config import VllmConfig
-from vllm.config.kv_transfer import KVTransferConfig
+from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -20,6 +21,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     KVConnectorTransferResults,
     KVConnectorWorkerMetadata,
+    KVLoadRange,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -30,7 +32,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 )
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
+from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 
@@ -39,16 +48,50 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+_K = TypeVar("_K")
+
+
+@dataclass(frozen=True)
+class ConnectorLoad:
+    connector_index: int
+    load_range: KVLoadRange
+    use_range_api: bool
+
+
+@dataclass(frozen=True)
+class RequestLoadPlan:
+    assignments: tuple[ConnectorLoad, ...]
+    is_async: bool
+    fallback_index: int
+    load_modes: tuple[bool, ...]
+    loaded_group_ids: tuple[int, ...] = ()
+
+    @property
+    def num_tokens(self) -> int:
+        return sum(a.load_range.num_tokens for a in self.assignments)
+
+    @property
+    def connector_indices(self) -> tuple[int, ...]:
+        return tuple(a.connector_index for a in self.assignments)
+
+
+@dataclass
+class AsyncLoadProgress:
+    unfinished_connector_indices: set[int]
+    has_error: bool = False
+    request_finished: bool = False
 
 
 @dataclass
 class MultiKVConnectorMetadata(KVConnectorMetadata):
     metadata: tuple[KVConnectorMetadata, ...]
     extra_async_saves: dict[str, int] | None = None
+    pending_async_loads: dict[str, tuple[int, ...]] | None = None
 
 
 @dataclass
@@ -69,6 +112,13 @@ class MultiKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
                 metadata_list.append(metadata1.aggregate(metadata2))
 
         return MultiKVConnectorWorkerMetadata(metadata=tuple(metadata_list))
+
+
+@dataclass
+class MultiKVConnectorHandshakeMetadata(KVConnectorHandshakeMetadata):
+    """One worker's handshake metadata, an entry per sub-connector."""
+
+    metadata: tuple[KVConnectorHandshakeMetadata | None, ...]
 
 
 @dataclass
@@ -133,10 +183,12 @@ class MultiKVConnectorPromMetrics(KVConnectorPromMetrics):
 class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     """A wrapper for using multiple KVConnectors at the same time.
 
-    The current logic is:
-    - Load KV from the first connector that advertises available tokens from
-      get_num_new_matched_tokens(), based on the order in the config.
+    The default logic is:
+    - Load KV from the first connector that advertises available tokens.
     - Save to all connectors.
+
+    With `load_policy=range_aware`, ordered connectors may load contiguous,
+    non-overlapping ranges of the same prefix.
     """
 
     @classmethod
@@ -179,6 +231,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             vllm_config=vllm_config, role=role, kv_cache_config=kv_cache_config
         )
 
+        assert vllm_config.kv_transfer_config is not None
+        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        load_policy = extra_config.get("load_policy")
+        if load_policy not in (None, "range_aware"):
+            raise ValueError(f"Unknown MultiConnector load_policy: {load_policy!r}")
+
         self._connectors: list[KVConnectorBase_V1] = []
         self._ktc_kv_transfer_config = []
         for connector_cls, temp_config in self._get_connector_classes_and_configs(
@@ -187,7 +245,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._connectors.append(connector_cls(temp_config, role, kv_cache_config))
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
-        assert vllm_config.kv_transfer_config is not None
+        self._range_load = load_policy == "range_aware"
+        self._scheduler_block_size = None
+        if self._range_load:
+            self._scheduler_block_size, _ = resolve_kv_cache_block_sizes(
+                kv_cache_config, vllm_config
+            )
         self._all_support_hma = MultiConnector.all_children_support_hma(
             vllm_config.kv_transfer_config
         )
@@ -199,11 +262,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # A mapping from request id to the index of the connector chosen to
         # load the request from (if any).
         self._requests_to_connector: dict[str, int] = {}
+        self._load_plans: dict[str, RequestLoadPlan] = {}
+        self._async_load_connectors_to_send: dict[str, tuple[int, ...]] = {}
+        self._async_load_progress: dict[str, AsyncLoadProgress] = {}
 
         # Keeps track of *additional* remaining async saves (beyond 1) to be
-        # finished per request. Not needed for async loads since we only allow
-        # a single connector to load.
-        # Propagated from scheduler to worker side via the connector metadata.
+        # finished per request. Propagated from scheduler to worker side via
+        # the connector metadata.
         self._extra_async_saves: dict[str, int] = {}
 
     @property
@@ -214,6 +279,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def supports_divergent_local_hybrid_hits(self) -> bool:
         return bool(self._connectors) and all(
             c.supports_divergent_local_hybrid_hits for c in self._connectors
+        )
+
+    @property
+    def supports_transfer_polling(self) -> bool:
+        return bool(self._connectors) and all(
+            c.supports_transfer_polling for c in self._connectors
         )
 
     @classmethod
@@ -234,18 +305,70 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 return False
         return True
 
+    @staticmethod
+    def _build_child_config(
+        parent: "KVTransferConfig", child: dict[str, Any]
+    ) -> "KVTransferConfig":
+        cfg: dict[str, Any] = {"engine_id": parent.engine_id, **child}
+        if parent.kv_connector_extra_config.get("load_policy") == "range_aware":
+            # Another child's range may complete this child's prefix hit,
+            # including the windows at its end.
+            cfg["kv_connector_extra_config"] = {
+                **child.get("kv_connector_extra_config", {}),
+                "range_aware_load": True,
+            }
+        return KVTransferConfig(**cfg)
+
+    @classmethod
+    def kv_cache_access(cls, kv_transfer_config: "KVTransferConfig") -> KVCacheAccess:
+        access = KVCacheAccess.IN_PROCESS
+        for conn_config in kv_transfer_config.kv_connector_extra_config.get(
+            "connectors", []
+        ):
+            child_config = cls._build_child_config(kv_transfer_config, conn_config)
+            access |= KVConnectorFactory.kv_cache_access(child_config)
+        return access
+
     @property
     def requires_kv_delivery(self) -> bool:
         return any(c.requires_kv_delivery for c in self._connectors)
 
+    @property
+    def has_unordered_loads(self) -> bool:
+        return any(c.has_unordered_loads for c in self._connectors)
+
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         children = [
-            KVTransferConfig(**{"engine_id": kv_transfer_config.engine_id, **c})
+            cls._build_child_config(kv_transfer_config, c)
             for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
         ]
         return bool(children) and all(
             KVConnectorFactory.get_connector_class(c).supports_sleep_mode(c)
+            for c in children
+        )
+
+    @classmethod
+    def only_restores_canonical_kv(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        children = [
+            cls._build_child_config(kv_transfer_config, c)
+            for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+        ]
+        return bool(children) and all(
+            KVConnectorFactory.get_connector_class(c).only_restores_canonical_kv(c)
+            for c in children
+        )
+
+    @classmethod
+    def requests_sliding_window_replay(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        children = [
+            cls._build_child_config(kv_transfer_config, c)
+            for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+        ]
+        return bool(children) and all(
+            KVConnectorFactory.get_connector_class(c).requests_sliding_window_replay(c)
             for c in children
         )
 
@@ -261,9 +384,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         ret: list[tuple[type[KVConnectorBaseType], VllmConfig]] = []
         for ktc in ktcs:
             temp_config = copy.copy(vllm_config)
-            engine_id = ktc.get("engine_id", vllm_config.kv_transfer_config.engine_id)
-            temp_config.kv_transfer_config = KVTransferConfig(
-                **ktc, engine_id=engine_id
+            temp_config.kv_transfer_config = cls._build_child_config(
+                vllm_config.kv_transfer_config, ktc
             )
             ret.append(
                 (
@@ -275,7 +397,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return ret
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: "KVCacheViews"):
         for c in self._connectors:
             c.register_kv_caches(kv_caches)
 
@@ -306,6 +428,15 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         assert isinstance(connector_metadata, MultiKVConnectorMetadata)
         if connector_metadata.extra_async_saves:
             self._extra_async_saves.update(connector_metadata.extra_async_saves)
+        if self._range_load and connector_metadata.pending_async_loads:
+            self._async_load_progress.update(
+                {
+                    req_id: AsyncLoadProgress(set(connector_ids))
+                    for req_id, connector_ids in (
+                        connector_metadata.pending_async_loads.items()
+                    )
+                }
+            )
         for c, cm in zip(self._connectors, connector_metadata.metadata):
             c.bind_connector_metadata(cm)
         super().bind_connector_metadata(connector_metadata)
@@ -363,6 +494,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for c in self._connectors:
             c.reset_capture_state()
 
+    def on_kv_cache_ready(self) -> None:
+        for c in self._connectors:
+            c.on_kv_cache_ready()
+
     def wait_for_layer_load(self, layer_name: str) -> None:
         for c in self._connectors:
             c.wait_for_layer_load(layer_name)
@@ -394,10 +529,49 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self, finished_req_ids: set[str]
     ) -> KVConnectorTransferResults:
         results = KVConnectorTransferResults()
-        for connector in self._connectors:
-            child_results = connector.get_transfer_results(finished_req_ids)
-            results.finished_recving.update(child_results.finished_recving)
-            results.failed_recving.update(child_results.failed_recving)
+        completed_loads: list[str] = []
+        if self._range_load:
+            for req_id in finished_req_ids:
+                progress = self._async_load_progress.get(req_id)
+                if progress is not None:
+                    # Request cancellation does not stop in-flight KV writes.
+                    progress.request_finished = True
+                    if not progress.unfinished_connector_indices:
+                        completed_loads.append(req_id)
+
+        for i, c in enumerate(self._connectors):
+            child_results = c.get_transfer_results(finished_req_ids)
+            results.kv_checksums.update(child_results.kv_checksums)
+            results.failed_sync_recving.update(child_results.failed_sync_recving)
+            if not self._range_load:
+                results.finished_recving.update(child_results.finished_recving)
+                results.failed_recving.update(child_results.failed_recving)
+            else:
+                for req_id in child_results.failed_recving:
+                    progress = self._async_load_progress.get(req_id)
+                    if (
+                        progress is not None
+                        and i in progress.unfinished_connector_indices
+                    ):
+                        progress.has_error = True
+                for req_id in child_results.finished_recving:
+                    progress = self._async_load_progress.get(req_id)
+                    if progress is not None:
+                        if i not in progress.unfinished_connector_indices:
+                            continue
+                        progress.unfinished_connector_indices.remove(i)
+                        if progress.unfinished_connector_indices:
+                            continue
+                        if progress.has_error:
+                            results.failed_recving.add(req_id)
+                        if progress.request_finished:
+                            completed_loads.append(req_id)
+                    elif req_id in child_results.failed_recving:
+                        results.failed_recving.add(req_id)
+                    results.finished_recving.add(req_id)
+            # Aggregate finished sending request ids - only include
+            # once we've drained the "extra" count (for cases where
+            # more than one connector is async-saving the same request).
             for req_id in child_results.finished_sending:
                 extra_pending = self._extra_async_saves.get(req_id)
                 if extra_pending is None:
@@ -408,6 +582,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                         del self._extra_async_saves[req_id]
                     else:
                         self._extra_async_saves[req_id] = extra_pending - 1
+        # Keep completed entries through this poll to suppress duplicate notices.
+        for req_id in completed_loads:
+            del self._async_load_progress[req_id]
         return results
 
     def get_block_ids_with_load_errors(self) -> set[int]:
@@ -463,35 +640,288 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     # Scheduler-side methods
     # ==============================
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
-        connector = self._connectors[self._requests_to_connector[request.request_id]]
+        if self._range_load:
+            return self._load_plans[request.request_id].loaded_group_ids
+        else:
+            connector_index = self._requests_to_connector[request.request_id]
+        connector = self._connectors[connector_index]
         return connector.get_loaded_kv_cache_group_ids(request)
+
+    def get_loaded_kv_cache_group_ids_for_prefix(
+        self, request: "Request", end_token: int
+    ) -> tuple[int, ...]:
+        if not self._range_load:
+            child = self._connectors[self._requests_to_connector[request.request_id]]
+            return child.get_loaded_kv_cache_group_ids_for_prefix(request, end_token)
+        return self._resolve_plan_for_prefix(request, end_token).loaded_group_ids
+
+    def _resolve_plan_for_prefix(
+        self, request: "Request", end_token: int
+    ) -> RequestLoadPlan:
+        plan = self._load_plans[request.request_id]
+        start = plan.assignments[0].load_range.start_token
+        if end_token != start + plan.num_tokens:
+            assignments = tuple(
+                replace(
+                    a,
+                    load_range=KVLoadRange(
+                        a.load_range.start_token,
+                        min(a.load_range.end_token, end_token),
+                    ),
+                )
+                for a in plan.assignments
+                if a.load_range.num_tokens and a.load_range.start_token < end_token
+            )
+            plan = replace(plan, assignments=assignments)
+            plan = self._assign_windows(request, plan) or self._single_load_plan(
+                request,
+                plan.fallback_index,
+                start,
+                end_token,
+                plan.load_modes,
+                validate_windows=True,
+            )
+        return plan
+
+    def _assign_windows(
+        self, request: "Request", plan: RequestLoadPlan
+    ) -> RequestLoadPlan | None:
+        groups = self._kv_cache_config.kv_cache_groups
+        full = {
+            i
+            for i, g in enumerate(groups)
+            if issubclass(g.manager_cls, FullAttentionManager)
+        }
+        windows = set(range(len(groups))) - full
+        # Like a window, a Mamba state or a ring buffer is restored whole at the
+        # end of the prefix, so it needs a full-attention range to end.
+        states = {
+            i
+            for i in windows
+            if issubclass(groups[i].manager_cls, (MambaManager, CircularBufferManager))
+        }
+        if (states and not full) or any(
+            not issubclass(groups[i].manager_cls, SlidingWindowManager)
+            for i in windows - states
+        ):
+            return None
+        if any(
+            not full.issubset(
+                self._connectors[a.connector_index].get_loaded_kv_cache_group_ids(
+                    request
+                )
+            )
+            or (windows and not a.use_range_api)
+            for a in plan.assignments
+        ):
+            return None
+        if not windows:
+            return replace(plan, loaded_group_ids=tuple(sorted(full)))
+
+        end = plan.assignments[0].load_range.start_token + plan.num_tokens
+        assignments = {a.connector_index: a for a in plan.assignments}
+        for i, child in enumerate(self._connectors):
+            if not child.supports_load_range or plan.load_modes[i] != plan.is_async:
+                continue
+            owned = windows.intersection(
+                child.get_loadable_window_group_ids(request, end)
+            )
+            if not owned:
+                continue
+            assignment = assignments.get(
+                i, ConnectorLoad(i, KVLoadRange(end, end), True)
+            )
+            assignments[i] = replace(
+                assignment,
+                load_range=replace(
+                    assignment.load_range,
+                    window_group_ids=tuple(sorted(owned)),
+                    window_end_token=end,
+                ),
+            )
+            windows -= owned
+            if not windows:
+                return replace(
+                    plan,
+                    assignments=tuple(assignments.values()),
+                    loaded_group_ids=tuple(range(len(groups))),
+                )
+        return None
+
+    def _single_load_plan(
+        self,
+        request: "Request",
+        index: int,
+        start: int,
+        end: int,
+        load_modes: tuple[bool, ...],
+        *,
+        validate_windows: bool = False,
+    ) -> RequestLoadPlan:
+        child = self._connectors[index]
+        loaded_groups = child.get_loaded_kv_cache_group_ids_for_prefix(request, end)
+        if validate_windows:
+            windows = child.get_loadable_window_group_ids(request, end)
+            loaded_groups = tuple(
+                group_id
+                for group_id in loaded_groups
+                if group_id in windows
+                or not issubclass(
+                    self._kv_cache_config.kv_cache_groups[group_id].manager_cls,
+                    (SlidingWindowManager, MambaManager, CircularBufferManager),
+                )
+            )
+        return RequestLoadPlan(
+            assignments=(ConnectorLoad(index, KVLoadRange(start, end), False),),
+            is_async=load_modes[index],
+            fallback_index=index,
+            load_modes=load_modes,
+            loaded_group_ids=loaded_groups,
+        )
+
+    def _effective_load_range_alignment(self, connector: KVConnectorBase_V1) -> int:
+        assert self._scheduler_block_size is not None
+        connector_alignment = connector.load_range_alignment
+        if connector_alignment is None:
+            return self._scheduler_block_size
+        if connector_alignment <= 0:
+            raise ValueError(
+                "Connector load_range_alignment must be positive, got "
+                f"{connector_alignment} for {connector.__class__.__name__}"
+            )
+        return lcm(self._scheduler_block_size, connector_alignment)
 
     def get_num_new_matched_tokens(
         self,
         request: "Request",
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
-        to_return = (0, False)
-        for i, c in enumerate(self._connectors):
-            toks, load_async = c.get_num_new_matched_tokens(
-                request, num_computed_tokens
+        if not self._range_load:
+            to_return = (0, False)
+            for i, c in enumerate(self._connectors):
+                toks, load_async = c.get_num_new_matched_tokens(
+                    request, num_computed_tokens
+                )
+                if toks is None:
+                    return (None, False)
+                if to_return[0] == 0 and toks > 0:
+                    self._requests_to_connector[request.request_id] = i
+                    to_return = (toks, load_async)
+            return to_return
+
+        req_id = request.request_id
+        self._load_plans.pop(req_id, None)
+        raw_matches = [
+            c.get_num_new_matched_tokens(request, num_computed_tokens)
+            for c in self._connectors
+        ]
+        if any(toks is None for toks, _ in raw_matches):
+            return (None, False)
+        matches = [
+            (toks, load_async) for toks, load_async in raw_matches if toks is not None
+        ]
+
+        covered = num_computed_tokens
+        ranges: dict[int, KVLoadRange] = {}
+        for i, ((toks, _), connector) in enumerate(zip(matches, self._connectors)):
+            endpoint = num_computed_tokens + toks
+            if endpoint <= covered or not connector.supports_load_range:
+                continue
+            alignment = self._effective_load_range_alignment(connector)
+            if ranges:
+                previous_connector = next(reversed(ranges))
+                alignment = lcm(
+                    alignment,
+                    self._effective_load_range_alignment(
+                        self._connectors[previous_connector]
+                    ),
+                )
+                if covered % alignment:
+                    aligned_covered = covered // alignment * alignment
+                    previous_range = ranges[previous_connector]
+                    if aligned_covered <= previous_range.start_token:
+                        continue
+                    ranges[previous_connector] = KVLoadRange(
+                        previous_range.start_token,
+                        aligned_covered,
+                    )
+                    covered = aligned_covered
+            elif covered % alignment:
+                continue
+            ranges[i] = KVLoadRange(covered, endpoint)
+            covered = endpoint
+
+        if not ranges:
+            return self._select_single_load(request, matches, num_computed_tokens)
+
+        terminal_connector = next(reversed(ranges))
+
+        if len(ranges) == 1 and all(
+            issubclass(g.manager_cls, FullAttentionManager)
+            for g in self._kv_cache_config.kv_cache_groups
+        ):
+            return self._select_single_load(request, matches, num_computed_tokens)
+
+        async_loads = tuple(i for i in ranges if matches[i][1])
+        if async_loads and len(async_loads) != len(ranges):
+            # A range request has one scheduler-level completion state. Mixing
+            # sync and async children can acknowledge tokens that a sync child
+            # has not loaded in the step where the request is parked.
+            return self._select_single_load(request, matches, num_computed_tokens)
+
+        longest_single = max(matches, key=lambda match: match[0])
+        if longest_single[0] > covered - num_computed_tokens:
+            return self._select_single_load(request, matches, num_computed_tokens)
+
+        prefix_plan = RequestLoadPlan(
+            assignments=tuple(
+                ConnectorLoad(i, load_range, True) for i, load_range in ranges.items()
+            ),
+            is_async=bool(async_loads),
+            fallback_index=terminal_connector,
+            load_modes=tuple(is_async for _, is_async in matches),
+        )
+        plan = self._assign_windows(request, prefix_plan)
+        if plan is None:
+            return self._select_single_load(request, matches, num_computed_tokens)
+        self._load_plans[req_id] = plan
+        return plan.num_tokens, plan.is_async
+
+    def _select_single_load(
+        self,
+        request: "Request",
+        matches: list[tuple[int, bool]],
+        num_computed_tokens: int,
+    ) -> tuple[int, bool]:
+        """Fall back to the connector with the longest complete prefix."""
+        chosen = max(range(len(matches)), key=lambda i: matches[i][0])
+        toks, load_async = matches[chosen]
+        if toks > 0:
+            self._load_plans[request.request_id] = self._single_load_plan(
+                request,
+                chosen,
+                num_computed_tokens,
+                num_computed_tokens + toks,
+                tuple(is_async for _, is_async in matches),
             )
-            # If there is a connector still looking up the matches,
-            # we return None to indicate that we are not done yet.
-            if toks is None:
-                return (None, False)
-            # The first connector that has new matched tokens will be assigned
-            # to this request.
-            if to_return[0] == 0 and toks > 0:
-                self._requests_to_connector[request.request_id] = i
-                to_return = (toks, load_async)
-        return to_return
+        return (toks, load_async) if toks > 0 else (0, False)
 
     def get_external_cache_hit_sources(
         self,
         request: "Request",
         num_external_tokens: int,
     ) -> dict[CacheHitSource, int]:
+        if self._range_load and num_external_tokens:
+            sources: dict[CacheHitSource, int] = {}
+            for assignment in self._load_plans[request.request_id].assignments:
+                if not assignment.load_range.num_tokens:
+                    continue
+                child = self._connectors[assignment.connector_index]
+                for source, count in child.get_external_cache_hit_sources(
+                    request, assignment.load_range.num_tokens
+                ).items():
+                    sources[source] = sources.get(source, 0) + count
+            return sources
         chosen_connector = self._requests_to_connector.get(request.request_id)
         if chosen_connector is None:
             return super().get_external_cache_hit_sources(request, num_external_tokens)
@@ -502,7 +932,34 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
-        chosen_connector = self._requests_to_connector.get(request.request_id, -1)
+        req_id = request.request_id
+        if self._range_load:
+            if num_external_tokens > 0:
+                start = self._load_plans[req_id].assignments[0].load_range.start_token
+                plan = self._resolve_plan_for_prefix(
+                    request, start + num_external_tokens
+                )
+                self._load_plans[req_id] = plan
+                if plan.is_async:
+                    self._async_load_connectors_to_send[req_id] = plan.connector_indices
+                assignments = {a.connector_index: a for a in plan.assignments}
+            else:
+                assignments = {}
+            for i, c in enumerate(self._connectors):
+                assignment = assignments.get(i)
+                if assignment is None:
+                    c.update_state_after_alloc(request, blocks, 0)
+                elif assignment.use_range_api:
+                    c.update_state_after_alloc_for_range(
+                        request, blocks, assignment.load_range
+                    )
+                else:
+                    c.update_state_after_alloc(
+                        request, blocks, assignment.load_range.num_tokens
+                    )
+            return
+
+        chosen_connector = self._requests_to_connector.get(req_id, -1)
         for i, c in enumerate(self._connectors):
             if i == chosen_connector:
                 # Forward call to the chosen connector (if any).
@@ -529,6 +986,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         if self._extra_async_saves:
             metadata.extra_async_saves = self._extra_async_saves
             self._extra_async_saves = {}
+        if self._range_load and self._async_load_connectors_to_send:
+            metadata.pending_async_loads = self._async_load_connectors_to_send
+            self._async_load_connectors_to_send = {}
         return metadata
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
@@ -553,29 +1013,45 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             connector_output.kv_connector_worker_meta = multi_connector_worker_meta
 
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
-        """Get the KVConnector handshake metadata from sub-connectors.
-        Returns the first non-None metadata from sub-connectors.
+        """Collect every sub-connector's handshake metadata, so that the
+        scheduler side can give each one only its own."""
+        metadata = tuple(c.get_handshake_metadata() for c in self._connectors)
+        if all(m is None for m in metadata):
+            return None
+        return MultiKVConnectorHandshakeMetadata(metadata=metadata)
+
+    def _sub_connector_handshake_metadata(
+        self, metadata: dict[_K, KVConnectorHandshakeMetadata], index: int
+    ) -> dict[_K, KVConnectorHandshakeMetadata]:
+        """Return the entries of `metadata` that sub-connector `index` reported.
+
+        If a subclass overrides `get_handshake_metadata` to report a single
+        sub-connector's metadata (e.g. Dynamo's `PdConnector`), every
+        sub-connector receives `metadata` unchanged.
         """
-        for c in self._connectors:
-            metadata = c.get_handshake_metadata()
-            if metadata is not None:
+        selected: dict[_K, KVConnectorHandshakeMetadata] = {}
+        for key, multi_metadata in metadata.items():
+            if not isinstance(multi_metadata, MultiKVConnectorHandshakeMetadata):
                 return metadata
-        return None
+            if (sub_metadata := multi_metadata.metadata[index]) is not None:
+                selected[key] = sub_metadata
+        return selected
 
     def set_xfer_handshake_metadata(
         self, metadata: dict[int, KVConnectorHandshakeMetadata]
     ) -> None:
-        """Set the KV connector handshake metadata for all sub-connectors.
-        This is needed to start the NIXL listener thread for NixlConnector.
-        """
-        for c in self._connectors:
-            c.set_xfer_handshake_metadata(metadata)
+        for i, c in enumerate(self._connectors):
+            c.set_xfer_handshake_metadata(
+                self._sub_connector_handshake_metadata(metadata, i)
+            )
 
     def set_xfer_handshake_metadata_pp_aware(
         self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
     ) -> None:
-        for c in self._connectors:
-            c.set_xfer_handshake_metadata_pp_aware(metadata)
+        for i, c in enumerate(self._connectors):
+            c.set_xfer_handshake_metadata_pp_aware(
+                self._sub_connector_handshake_metadata(metadata, i)
+            )
 
     def _aggregate_request_finished(
         self,
@@ -605,6 +1081,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._extra_async_saves[request.request_id] = async_saves - 1
 
         self._requests_to_connector.pop(request.request_id, None)
+        self._load_plans.pop(request.request_id, None)
+        self._async_load_connectors_to_send.pop(request.request_id, None)
 
         return async_saves > 0, kv_txfer_params
 

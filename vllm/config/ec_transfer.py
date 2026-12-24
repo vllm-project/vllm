@@ -2,13 +2,21 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import uuid
 from dataclasses import field
-from typing import Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, get_args
+
+import torch
 
 from vllm.config.utils import CompileFactors, config
+
+if TYPE_CHECKING:
+    from vllm.config.model import ModelConfig
 
 ECProducer = Literal["ec_producer", "ec_both"]
 ECConsumer = Literal["ec_consumer", "ec_both"]
 ECRole = Literal[ECProducer, ECConsumer]
+
+# Connectors that use the CPU shared region and therefore read ec_cpu_bytes.
+_EC_CPU_CONNECTORS = ("ECCPUConnector", "ECTieringConnector")
 
 
 @config
@@ -18,11 +26,11 @@ class ECTransferConfig:
     ec_connector: str | None = None
     """The EC connector for vLLM to transmit EC caches between vLLM instances.
 
-    Built-in options include ``ECExampleConnector`` (shared filesystem via
-    safetensors) and ``ECMooncakeConnector`` (Mooncake TransferEngine RDMA;
-    requires ``mooncake-transfer-engine`` and matching producer/consumer
-    ``ec_connector_extra_config``; see ``mooncake_ec_connector`` module docstring).
-    Set ``cross_encoder_cache`` in Mooncake extra config to reuse shared
+    Built-in options include `ECExampleConnector` (shared filesystem via
+    safetensors) and `ECMooncakeConnector` (Mooncake TransferEngine RDMA;
+    requires `mooncake-transfer-engine` and matching producer/consumer
+    `ec_connector_extra_config`; see `mooncake_ec_connector` module docstring).
+    Set `cross_encoder_cache` in Mooncake extra config to reuse shared
     Encoder outputs from Store before encoding, retaining P2P delivery.
     """
 
@@ -84,6 +92,51 @@ class ECTransferConfig:
                 f"is set, supported roles are {get_args(ECRole)}"
             )
 
+    def verify_with_model_config(self, model_config: "ModelConfig") -> None:
+        """Validate `ec_cpu_bytes` before the scheduler or workers start.
+
+        Both CPU-backed connectors require this value: `ECTieringConnector`
+        delegates to `ECCPUScheduler`, which creates the CPU shared region even
+        when no secondary tier is configured. Validate it here so a missing or
+        malformed size fails during config initialization instead of at
+        `/dev/shm` setup.
+        """
+        if self.ec_connector not in _EC_CPU_CONNECTORS:
+            return
+
+        missing = object()
+        cpu_bytes = self.ec_connector_extra_config.get("ec_cpu_bytes", missing)
+        if cpu_bytes is missing:
+            raise ValueError(
+                "ec_cpu_bytes must be specified in ec_connector_extra_config"
+            )
+
+        if isinstance(cpu_bytes, float) and not cpu_bytes.is_integer():
+            raise ValueError(
+                "ec_cpu_bytes must be specified as an integer byte count in "
+                "ec_connector_extra_config"
+            )
+
+        try:
+            cpu_bytes = int(cpu_bytes)
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                "ec_cpu_bytes must be specified as an integer byte count in "
+                "ec_connector_extra_config"
+            ) from error
+        if cpu_bytes <= 0:
+            raise ValueError(f"ec_cpu_bytes must be positive, got {cpu_bytes}")
+
+        block_size_bytes = (
+            model_config.get_inputs_embeds_size()
+            * torch.empty(0, dtype=model_config.dtype).element_size()
+        )
+        if cpu_bytes < block_size_bytes:
+            raise ValueError(
+                f"ec_cpu_bytes ({cpu_bytes}) is smaller than one encoder block "
+                f"({block_size_bytes} bytes)"
+            )
+
     @property
     def is_ec_transfer_instance(self) -> bool:
         return self.ec_connector is not None and self.ec_role in get_args(ECRole)
@@ -100,7 +153,7 @@ class ECTransferConfig:
     def is_encode_only(self) -> bool:
         """Whether this instance encodes but does not run the language model.
 
-        It allocates no KV cache either -- `GPUModelRunner.get_kv_cache_spec`
+        It allocates no KV cache either -- `GPUModelRunner.get_kv_cache_layer_configs`
         returns {} for it -- so it is the one role that can spend accelerator
         time and memory on frontend work.
         """

@@ -9,11 +9,13 @@ use serde_default::DefaultFromSerde;
 use serde_tuple::{Deserialize_tuple, Serialize_tuple};
 use serde_with::serde_as;
 
+use crate::prompt_block_hasher::{HashRequest, LoraKey};
 use crate::protocol::kv_hints::KvHintsEnvelope;
 use crate::protocol::multimodal::MmFeatures;
+use crate::protocol::pooling::EngineCorePoolingParams;
 use crate::protocol::sampling::EngineCoreSamplingParams;
 use crate::protocol::tensor::WireNdArray;
-use crate::protocol::{OpaqueValue, lora};
+use crate::protocol::{OpaqueValue, decode_msgpack, lora};
 use crate::{Error, Result};
 
 /// Request types are encoded as single-byte protocol constants so they can be
@@ -83,9 +85,7 @@ pub struct EngineCoreRequest {
     /// Multimodal features attached to the request.
     pub mm_features: Option<MmFeatures>,
     pub sampling_params: Option<EngineCoreSamplingParams>,
-    /// Pooling parameters are preserved in the schema but not yet strongly
-    /// typed.
-    pub pooling_params: Option<OpaqueValue>,
+    pub pooling_params: Option<EngineCorePoolingParams>,
     pub arrival_time: f64,
     #[serde(default)]
     pub lora_request: Option<lora::LoraRequest>,
@@ -149,7 +149,27 @@ pub struct EngineCoreRequest {
 #[serde(transparent)]
 pub struct BlockHash(#[serde_as(as = "serde_with::Bytes")] pub Vec<u8>);
 
+impl<'a> From<&'a lora::LoraRequest> for LoraKey<'a> {
+    fn from(lora: &'a lora::LoraRequest) -> Self {
+        Self {
+            name: &lora.lora_name,
+            path: &lora.lora_path,
+        }
+    }
+}
+
 impl EngineCoreRequest {
+    pub(crate) fn to_hash_request(&self) -> Option<HashRequest<'_>> {
+        Some(HashRequest {
+            token_ids: self.prompt_token_ids.as_ref()?.to_u32_vec()?.into(),
+            cache_salt: self.cache_salt.as_deref(),
+            lora: self.lora_request.as_ref().map(Into::into),
+            has_mm_features: self.mm_features.as_ref().is_some_and(|features| !features.is_empty()),
+            has_prompt_embeds: self.prompt_embeds.is_some(),
+            is_mixed_prompt: self.prompt_is_token_ids.is_some(),
+        })
+    }
+
     /// Validate fields intentionally not supported in the first-stage client.
     pub fn validate(&self) -> Result<()> {
         if self.prompt_embeds.is_some() {
@@ -178,6 +198,42 @@ impl EngineCoreRequest {
             ids.extract_aux_frame(&mut aux_frames, threshold);
         }
         aux_frames
+    }
+
+    /// Decode an add request from its payload frame and auxiliary frames
+    /// (`[payload, aux...]`, without the request-type frame), resolving the
+    /// arrays sent in auxiliary frames.
+    pub fn from_frames(frames: &[Bytes]) -> Result<Self> {
+        let payload = frames.first().ok_or_else(|| Error::ExtValueDecode {
+            message: "missing add request payload frame".to_string(),
+        })?;
+        let mut request: Self = decode_msgpack(payload)?;
+        request.resolve_aux_frames(frames)?;
+        Ok(request)
+    }
+
+    /// Resolve the arrays sent in auxiliary frames, the inverse of
+    /// [`Self::extract_aux_frames`].
+    fn resolve_aux_frames(&mut self, frames: &[Bytes]) -> Result<()> {
+        let resolve = |field: &str, result: std::result::Result<(), String>| {
+            result.map_err(|message| Error::ExtValueDecode {
+                message: format!("{field}: {message}"),
+            })
+        };
+        if let Some(ids) = &mut self.prompt_token_ids {
+            resolve("prompt_token_ids", ids.resolve_aux_frame(frames))?;
+        }
+        if let Some(features) = &mut self.mm_features {
+            for feature in features {
+                resolve("mm_features", feature.resolve_aux_frames(frames))?;
+            }
+        }
+        if let Some(params) = &mut self.sampling_params
+            && let Some(ids) = &mut params.prompt_logprob_token_ids
+        {
+            resolve("prompt_logprob_token_ids", ids.resolve_aux_frame(frames))?;
+        }
+        Ok(())
     }
 }
 
@@ -261,7 +317,7 @@ mod tests {
         let Value::Array(wire) = &array[1] else {
             panic!("expected ndarray tuple");
         };
-        assert_eq!(wire[0], Value::from("=u4"));
+        assert_eq!(wire[0], Value::from("uint32"));
         assert_eq!(wire[1], Value::from(vec![Value::from(3)]));
         let decoded: EngineCoreRequest = rmp_serde::from_slice(&encoded).unwrap();
         assert_eq!(decoded, request);
@@ -346,9 +402,11 @@ mod tests {
                     )),
                 },
                 mm_hash: None,
+                is_metadata_only: false,
             }]),
             ..EngineCoreRequest::default()
         };
+        let original = request.clone();
 
         let aux_frames = request.extract_aux_frames(AUX_FRAME_THRESHOLD);
 
@@ -376,6 +434,13 @@ mod tests {
             WireArrayData::AuxIndex(2)
         );
         assert!(request.extract_aux_frames(AUX_FRAME_THRESHOLD).is_empty());
+
+        // The engine side resolves them back into the original request.
+        let frames = [Bytes::from(encode_msgpack(&request).unwrap())]
+            .into_iter()
+            .chain(aux_frames)
+            .collect::<Vec<_>>();
+        assert_eq!(EngineCoreRequest::from_frames(&frames).unwrap(), original);
     }
 
     #[test]
@@ -389,15 +454,22 @@ mod tests {
             }),
             ..EngineCoreRequest::default()
         };
+        let original = request.clone();
 
         let aux_frames = request.extract_aux_frames(AUX_FRAME_THRESHOLD);
 
         assert_eq!(aux_frames.len(), 1);
         assert_eq!(aux_frames[0].len(), AUX_FRAME_THRESHOLD * 4);
-        let params = request.sampling_params.unwrap();
+        let params = request.sampling_params.as_ref().unwrap();
         assert_eq!(
-            params.prompt_logprob_token_ids.unwrap().data,
+            params.prompt_logprob_token_ids.as_ref().unwrap().data,
             WireArrayData::AuxIndex(1)
         );
+
+        let frames = [Bytes::from(encode_msgpack(&request).unwrap())]
+            .into_iter()
+            .chain(aux_frames)
+            .collect::<Vec<_>>();
+        assert_eq!(EngineCoreRequest::from_frames(&frames).unwrap(), original);
     }
 }
