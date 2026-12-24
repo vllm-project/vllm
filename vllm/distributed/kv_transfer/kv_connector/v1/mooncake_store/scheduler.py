@@ -257,6 +257,19 @@ class MooncakeStoreScheduler:
             or time.monotonic() >= deadline
         ):
             return False
+        kv_cache_manager = self._kv_cache_manager
+        if (
+            kv_cache_manager is not None
+            and kv_cache_manager.get_num_cached_tokens(request) >= end
+        ):
+            # Core floors a sub-block local hit before calling the connector.
+            # If the full local hit already covers this endpoint, the caller's
+            # partial-tail path can use it without waiting for the peer.
+            # get_num_cached_tokens() caps at request.num_tokens - 1 because
+            # the last token is always recomputed, so a hit ending exactly at
+            # request.num_tokens never takes this shortcut and conservatively
+            # stays on the existing wait path.
+            return False
         if self._boundary_state_group_ids and end % self._block_size == 0:
             # Retain the Mamba state without displacing another known fork.
             if other.shared_prefix_boundary not in (0, end):

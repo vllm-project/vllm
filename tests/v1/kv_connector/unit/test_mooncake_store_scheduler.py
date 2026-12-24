@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -2211,6 +2212,57 @@ def test_inflight_store_load_retries_the_local_prefix(
     assert local == (16 if outcome == "cached" else 0)
     expected = (0, False) if local else (16, True)
     assert scheduler.get_num_new_matched_tokens(sibling, local) == expected
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("store_scheduler", [250], indirect=True)
+def test_partial_hash_local_hit_does_not_wait_for_peer_load(
+    store_scheduler: MooncakeStoreScheduler,
+) -> None:
+    """A ready sub-block local hit covers the peer endpoint; keep it."""
+    scheduler = store_scheduler
+    init_none_hash(sha256)
+    cache = replace(_make_mamba_hybrid_kv_cache_config(), num_blocks=64)
+    cache.cache_hit_alignment_tokens = 4
+    cache.prefix_cache_retention_interval = 0
+    manager = KVCacheManager(
+        cache, max_model_len=64, scheduler_block_size=16, hash_block_size=4
+    )
+    scheduler.bind_kv_cache_manager(manager)
+    first = Request(
+        "first",
+        list(range(48)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=get_request_block_hasher(4, sha256),
+    )
+    sibling = Request(
+        "sibling",
+        list(range(44)) + [999, 998, 997, 996],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=get_request_block_hasher(4, sha256),
+    )
+    with patch.object(
+        scheduler.client, "lookup", return_value=MooncakeLookupResult(44)
+    ):
+        assert scheduler.get_num_new_matched_tokens(first, 0) == (44, True)
+        blocks = manager.allocate_slots(
+            first, 0, num_external_computed_tokens=44, delay_cache_blocks=True
+        )
+        assert blocks is not None
+        scheduler.update_state_after_alloc(
+            first, manager.get_blocks(first.request_id), 44
+        )
+        first.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        first.num_computed_tokens = 44
+        assert len(scheduler._loads) == 1
+
+        # Core presents the block-aligned local hit (32) to the connector.
+        assert scheduler.get_num_new_matched_tokens(sibling, 32) == (None, False)
+        manager.cache_blocks(first, 44)
+        assert manager.get_num_cached_tokens(sibling) == 44
+        assert scheduler.get_num_new_matched_tokens(sibling, 32) == (12, True)
 
 
 @pytest.mark.cpu_test
