@@ -385,8 +385,8 @@ class CommittedLoadPlan(NamedTuple):
 class RequestGroupState:
     offload_keys: Sequence[OffloadKey]
     block_ids: list[int] = field(default_factory=list)
-    # Number of offloaded chunks hit (including GPU prefix cache)
-    # when the request first started
+    # Chunks of the local prefix plus the offload hit adopted by Core when the
+    # request was first admitted, used to start the store cursor
     num_hit_chunks: int = 0
     # End (exclusive) of the chunks that the current complete-chunk lookup
     # confirmed as ready hits.
@@ -462,8 +462,9 @@ class RequestOffloadState:
     # number of hits in the GPU cache
     num_locally_computed_tokens: int = 0
     # Offload tokens beyond the locally computed prefix that this admission's
-    # own lookup confirmed readable from the offload tiers. 0 when lookup
-    # missed (e.g. when this connector cannot read the producer's tier).
+    # own lookup confirmed readable from the offload tiers and Core adopted.
+    # 0 when lookup missed (e.g. when this connector cannot read the
+    # producer's tier) or Core refused the hit.
     num_offload_hit_tokens: int = 0
     # In-flight job IDs. Per the connector's invariant, at any given time
     # this contains either a single load job, or one or more store jobs.

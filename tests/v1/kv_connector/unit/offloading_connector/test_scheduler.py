@@ -57,6 +57,9 @@ from vllm.config import (
     ParallelConfig,
     SpeculativeConfig,
 )
+from vllm.distributed.aux_output_connector.connector import (
+    InlineAuxOutputSchedulerConnector,
+)
 from vllm.distributed.kv_events import MEDIUM_CPU, BlockRemoved, BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
@@ -11624,6 +11627,43 @@ def test_prefix_absent_from_own_tier_still_stores_from_chunk_zero(request_runner
     [(_, job)] = jobs.items()
     assert isinstance(job.src_spec, GPULoadStoreSpec)
     assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+
+
+def test_refused_offload_hit_still_stores_recomputed_prefix(request_runner):
+    """A hit Core refuses after the lookup must not skip the recomputed store."""
+    block_size = 4
+    prompt_chunks = 3
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=16,
+        async_scheduling=False,
+    )
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(token_ids=list(range(prompt_chunks * block_size)))
+    req_status = runner.connector_scheduler._req_status["0"]
+    (group_state,) = req_status.group_states
+
+    # The connector's lookup confirms the first two prompt chunks in its tier.
+    hit_keys = set(group_state.offload_keys[:2])
+    runner.manager.lookup.side_effect = lambda key, req_context: (
+        LookupResult.HIT if key in hit_keys else LookupResult.MISS
+    )
+
+    # With no cached aux rows, Core's cap_external_hit refuses the offload hit
+    # and the request recomputes its prompt from token 0.
+    runner.scheduler.aux_output_connector = InlineAuxOutputSchedulerConnector(
+        runner.scheduler.kv_cache_manager, 0
+    )
+
+    output = runner.scheduler.schedule()
+
+    assert output.num_scheduled_tokens["0"] == prompt_chunks * block_size
+    [job_id] = output.kv_connector_metadata.store_jobs
+    assert runner.connector_scheduler._job_statuses[job_id].keys == tuple(
+        group_state.offload_keys
+    )
 
 
 def test_re_admission_lookup_miss_restores_prompt_store(request_runner):

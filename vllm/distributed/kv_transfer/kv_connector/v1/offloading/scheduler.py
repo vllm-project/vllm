@@ -1864,6 +1864,21 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if is_full_table:
                 for group_state in req_status.group_states:
                     group_state.block_ids.clear()
+                # Core can refuse or shorten the hit after the lookup. Only the
+                # adopted external tokens may advance the store cursor; a
+                # bounded replay moves execution without dropping the hit.
+                hit_tokens = req_status.num_offload_hit_tokens
+                if hit_tokens and not req_status.req.replay_start:
+                    adopted = max(
+                        req_status.req.num_computed_tokens
+                        - req_status.num_locally_computed_tokens,
+                        0,
+                    )
+                    if adopted < hit_tokens:
+                        req_status.num_offload_hit_tokens = adopted
+                        req_status.update_num_hit_chunks(
+                            req_status.num_locally_computed_tokens + adopted
+                        )
 
             if block_id_groups:
                 if self._running_freed_groups:
