@@ -26,6 +26,10 @@ There is no explicit lock.  Thread safety is achieved by ownership:
   the scheduler (get_nowait inside drain_results).  queue.SimpleQueue is
   thread-safe by design.
 
+* _first_live_generation is written by reset() under the manager lock and
+  read by the background thread without it.  A stale read only costs an
+  extra probe, whose results drain_results() discards.
+
 lookup() accumulates new keys in _lookup_batch without touching the queue.
 flush() is called once per step from the tier's on_schedule_end(), posting
 the entire batch as a single queue item so the background thread sees one
@@ -101,7 +105,7 @@ class AsyncLookupManager(ABC):
         # and recreates a key.
         self._next_generation = 0
         # Probes with an older generation were queued before the last reset().
-        self._reset_generation = 0
+        self._first_live_generation = 0
 
         # Accumulates (key, req_context, generation) triples during lookup().
         # Flushed as one queue item per step by flush().
@@ -286,7 +290,7 @@ class AsyncLookupManager(ABC):
         self._lookup_state.clear()
         self._req_keys.clear()
         self._lookup_batch.clear()
-        self._reset_generation = self._next_generation
+        self._first_live_generation = self._next_generation
         while True:
             try:
                 self._lookup_queue.get_nowait()
@@ -321,7 +325,9 @@ class AsyncLookupManager(ABC):
                 continue
 
             for req_context, entries in batches.values():
-                if entries[0][1] < self._reset_generation:
+                # reset() clears _lookup_batch, so a batch never mixes generations
+                # from before and after a reset. One entry represents the group.
+                if entries[0][1] < self._first_live_generation:
                     continue
                 keys = [key for key, _ in entries]
                 try:

@@ -272,11 +272,13 @@ class TestAsyncLookupManager:
         ctx_b = _ctx("req_b")
         probe_started = threading.Event()
         release_probe = threading.Event()
+        probed_requests: list[str] = []
 
         class PausedLookup(InMemoryLookupManager):
             def batch_lookup(
                 self, keys: list[OffloadKey], req_context: ReqContext
             ) -> list[bool]:
+                probed_requests.append(req_context.req_id)
                 hits = list(super().batch_lookup(keys, req_context))
                 probe_started.set()
                 if not release_probe.wait(timeout=5):
@@ -313,7 +315,7 @@ class TestAsyncLookupManager:
             release_probe.set()
             mgr.shutdown()
 
-        assert mgr.batch_lookup_calls == 2
+        assert probed_requests == ["req_a", "req_b" if reset else "req_c"]
 
     @pytest.mark.parametrize(
         "reclaim_at_shutdown", [False, True], ids=["flush", "shutdown"]
