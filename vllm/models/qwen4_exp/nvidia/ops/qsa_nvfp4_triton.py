@@ -271,11 +271,181 @@ def _qsa_nvfp4_splitk_kernel(
             tl.extra.cuda.gdc_launch_dependents()
 
 
+@triton.jit(
+    do_not_specialize=["num_requests", "num_cache_blocks"],
+    do_not_specialize_on_alignment=["positions_ptr", "token_to_req_ptr"],
+)
+def _qsa_nvfp4_kv_major_kernel(
+    q_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    indices_ptr,
+    positions_ptr,
+    block_table_ptr,
+    token_to_req_ptr,
+    output_ptr,
+    output_gate_ptr,
+    softmax_scale,
+    stride_q_row,
+    stride_q_head,
+    stride_kv_block,
+    stride_kv_token,
+    stride_kv_head,
+    stride_indices_row,
+    stride_table_req,
+    stride_output_row,
+    stride_output_head,
+    stride_output_gate_row,
+    stride_output_gate_head,
+    num_cache_blocks,
+    num_requests,
+    BLOCK_TOPK: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_TABLE_WIDTH: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NATIVE_E2M1: tl.constexpr,
+) -> None:
+    """Single-split `_qsa_nvfp4_splitk_kernel` with keys on the MMA M axis:
+    S^T = K Q^T and O^T = V^T P^T. In the split-K kernel the 8-head GQA group
+    is the M of m16n8k16 and is padded to 16, so half of its MMAs are wasted;
+    here the group is the native N = 8. Same tiles, dequant, and online softmax;
+    only the FP32 summation order of the softmax normalizer differs."""
+    HALF: tl.constexpr = HEAD_DIM // 2
+    row = tl.program_id(0)
+    kv_head = tl.program_id(1)
+    request = tl.load(token_to_req_ptr + row)
+    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+    position = tl.load(positions_ptr + row)
+    valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
+
+    head_offsets = tl.arange(0, BLOCK_M)
+    pair_offsets = tl.arange(0, HALF)
+    column_offsets = tl.arange(0, BLOCK_N)
+    first_head = kv_head * GROUP_SIZE
+    head_mask = head_offsets[None, :] < GROUP_SIZE
+    # Q^T halves, [HALF, BLOCK_M]; FP16 holds BF16 Q exactly in its normal range.
+    q_even_ptrs = (
+        q_ptr
+        + row * stride_q_row
+        + (first_head + head_offsets[None, :]) * stride_q_head
+        + 2 * pair_offsets[:, None]
+    )
+    query_even = tl.load(q_even_ptrs, mask=head_mask, other=0.0).to(tl.float16)
+    query_odd = tl.load(q_even_ptrs + 1, mask=head_mask, other=0.0).to(tl.float16)
+    score_scale = softmax_scale * 1.4426950408889634
+
+    max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
+    normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    acc_even = tl.zeros((HALF, BLOCK_M), dtype=tl.float32)
+    acc_odd = tl.zeros((HALF, BLOCK_M), dtype=tl.float32)
+
+    k_head_ptr = k_cache_ptr + kv_head * stride_kv_head
+    v_head_ptr = v_cache_ptr + kv_head * stride_kv_head
+    for tile in range(0, tl.cdiv(valid_count, BLOCK_N)):
+        columns = tile * BLOCK_N + column_offsets
+        selected_token = qsa_selected_tokens(
+            indices_ptr + row * stride_indices_row,
+            position,
+            columns,
+            BLOCK_TOPK,
+            COMPRESS_RATIO,
+        )
+        safe_token = tl.maximum(selected_token, 0)
+        valid = (request >= 0) & (request < num_requests) & (selected_token >= 0)
+        selected_page = safe_token // PAGE_SIZE
+        page_offset = safe_token % PAGE_SIZE
+        valid &= selected_page < PAGE_TABLE_WIDTH
+        physical_page = tl.load(
+            block_table_ptr
+            + safe_request * stride_table_req
+            + tl.minimum(selected_page, PAGE_TABLE_WIDTH - 1),
+            mask=valid,
+            other=-1,
+        )
+        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+        # int64: the block stride spans every layer of the KV pool.
+        token_offset = (
+            tl.maximum(physical_page, 0).to(tl.int64) * stride_kv_block
+            + page_offset * stride_kv_token
+        )
+        key_even, key_odd = _load_qat_rows(
+            k_head_ptr + token_offset, valid, HEAD_DIM, NATIVE_E2M1
+        )
+        value_even, value_odd = _load_qat_rows(
+            v_head_ptr + token_offset, valid, HEAD_DIM, NATIVE_E2M1
+        )
+        # [BLOCK_N, BLOCK_M]: keys on axis 0, so the softmax reduces over it.
+        scores = tl.dot(key_even, query_even) + tl.dot(key_odd, query_odd)
+        scores = tl.where(valid[:, None], scores * score_scale, -1.0e20)
+        next_max = tl.maximum(max_value, tl.max(scores, axis=0))
+        alpha = tl.math.exp2(max_value - next_max)
+        probabilities = tl.where(
+            valid[:, None], tl.math.exp2(scores - next_max[None, :]), 0.0
+        )
+        probabilities_fp16 = probabilities.to(tl.float16)
+        acc_even = tl.dot(
+            value_even.T, probabilities_fp16, acc=acc_even * alpha[None, :]
+        )
+        acc_odd = tl.dot(value_odd.T, probabilities_fp16, acc=acc_odd * alpha[None, :])
+        normalizer = normalizer * alpha + tl.sum(probabilities, axis=0)
+        max_value = next_max
+
+    has_values = normalizer > 0
+    inv_normalizer = 1.0 / tl.maximum(normalizer, 1.0e-20)
+    output_even = tl.where(
+        has_values[:, None], tl.trans(acc_even) * inv_normalizer[:, None], 0.0
+    )
+    output_odd = tl.where(
+        has_values[:, None], tl.trans(acc_odd) * inv_normalizer[:, None], 0.0
+    )
+    # BF16 attention-output rounding before the FP32 gate, as the split-K kernel.
+    normalized_output = tl.reshape(
+        tl.join(
+            output_even.to(output_ptr.dtype.element_ty),
+            output_odd.to(output_ptr.dtype.element_ty),
+        ),
+        (BLOCK_M, HEAD_DIM),
+    )
+    out_heads = first_head + head_offsets[:, None]
+    out_mask = head_offsets[:, None] < GROUP_SIZE
+    dim_offsets = tl.arange(0, HEAD_DIM)
+    output_gate = tl.load(
+        output_gate_ptr
+        + row * stride_output_gate_row
+        + out_heads * stride_output_gate_head
+        + dim_offsets[None, :],
+        mask=out_mask,
+        other=0.0,
+    ).to(tl.float32)
+    tl.store(
+        output_ptr
+        + row * stride_output_row
+        + out_heads * stride_output_head
+        + dim_offsets[None, :],
+        normalized_output.to(tl.float32) * tl.sigmoid(output_gate),
+        mask=out_mask,
+    )
+
+
 _NUM_WARPS = 4
 _CTAS_PER_SM = 3
 # Keeps split launches at 3 CTAs per SM; the single-split kernel is faster
 # uncapped.
 _SPLIT_MAX_REGISTERS = 168
+# Tuned on SM120. With 4 warps each takes 8 of the 32 keys on M, padded to 16 again.
+_KV_MAJOR_NUM_WARPS = 2
+_KV_MAJOR_NUM_STAGES = 4
+
+
+@functools.cache
+def _use_kv_major_kernel(group_size: int) -> bool:
+    """Single-split launches use `_qsa_nvfp4_kv_major_kernel` where the 8-head
+    group would be padded to MMA M = 16; tuned on SM120 only."""
+    return group_size == 8 and current_platform.is_device_capability(120)
 
 
 def _launch_config(
@@ -323,7 +493,7 @@ def _launch(
     warmup: bool = False,
 ) -> None:
     """Run (or, with TritonWarmupTensor inputs and `warmup`, only compile) the
-    split-K kernel and its merge."""
+    split-K kernel and its merge, or the key-major kernel where it applies."""
     BLOCK_N, NUM_SPLITS = config
     num_rows, NUM_QUERY_HEADS, HEAD_DIM = q.shape
     num_kv_heads = k.shape[2]
@@ -342,6 +512,43 @@ def _launch(
 
     def launcher(kernel, grid):
         return functools.partial(kernel.warmup, grid=grid) if warmup else kernel[grid]
+
+    if NUM_SPLITS == 1 and _use_kv_major_kernel(GROUP_SIZE):
+        launcher(_qsa_nvfp4_kv_major_kernel, (num_rows, num_kv_heads))(
+            q,
+            k,
+            v,
+            indices,
+            positions,
+            table,
+            token_to_req,
+            out,
+            gate,
+            HEAD_DIM**-0.5,
+            q.stride(0),
+            q.stride(1),
+            *k.stride()[:3],
+            indices.stride(0),
+            table.stride(0),
+            out.stride(0),
+            out.stride(1),
+            gate.stride(0),
+            gate.stride(1),
+            k.shape[0],
+            table.shape[0],
+            BLOCK_TOPK=indices.shape[1],
+            COMPRESS_RATIO=compress_ratio,
+            PAGE_SIZE=k.shape[1],
+            PAGE_TABLE_WIDTH=table.shape[1],
+            GROUP_SIZE=GROUP_SIZE,
+            HEAD_DIM=HEAD_DIM,
+            BLOCK_M=triton.next_power_of_2(GROUP_SIZE),
+            BLOCK_N=BLOCK_N,
+            NATIVE_E2M1=current_platform.has_device_capability(100),
+            num_warps=_KV_MAJOR_NUM_WARPS,
+            num_stages=_KV_MAJOR_NUM_STAGES,
+        )
+        return
 
     use_pdl = NUM_SPLITS > 1 and current_platform.is_arch_support_pdl()
     launcher(_qsa_nvfp4_splitk_kernel, (num_rows, num_kv_heads, NUM_SPLITS))(
