@@ -137,9 +137,15 @@ hint as the load it precedes: the keys are the chunks the load path reads for
 a load ending at the hinted prefix, named by that same chunk-range rule. A
 readable connector hands them to the manager. The tiering manager owns the
 hint's job (lookup, all-or-none commit, promotion, close) under a synthetic
-request id that no client request can mint; each tier sees the hint through the
-ordinary `on_new_request` / `on_request_finished` calls. A hint whose lookup
-keeps answering RETRY is dropped after a bounded wait.
+request id that no client request can mint; the synthetic context keeps the
+carrier's tier restriction and drops its `kv_hints`, so the carrier's retains
+are not applied again to the hint's request. Each tier sees the hint through
+the ordinary `on_new_request` / `on_request_finished` calls; a tier whose
+`on_new_request` raises is finished along with the tiers before it, and the
+error propagates. The manager probes each key once and re-probes only keys
+still answering RETRY without counting them as synchronous progress. A hint
+whose lookup keeps answering RETRY is dropped after a bounded wait. `applied`
+is counted at the tiering hand-over, not where hints are parsed.
 
 ## Where does my change go?
 

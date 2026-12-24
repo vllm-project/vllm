@@ -86,8 +86,9 @@ def parse_cpu_actions(
     back to `session_id`, and is skipped when neither names a lease. A
     `cpu.retain` without `ttl_s` gets `default_ttl_s`. An invalidate still
     needs an explicit `lease_id` or `scope`. A `cpu.prefetch` needs a
-    non-empty `block_hashes` list of hex strings. A release or invalidate drops
-    earlier retains of its lease.
+    non-empty `block_hashes` list of hex strings; a valid one is decoded but
+    not counted as applied, since only a tiering manager promotes. A release
+    or invalidate drops earlier retains of its lease.
     """
     actions = CPUActions()
     if envelope.protocol_version != KV_HINTS_PROTOCOL_VERSION:
@@ -120,8 +121,9 @@ def parse_cpu_actions(
                 logger.debug("Rejecting %s without valid block_hashes", action_type)
                 actions.record(action_type, OUTCOME_REJECTED)
                 continue
+            # Applied is counted where a manager acts on the hint; the CPU
+            # tier never promotes, so it records only rejections here.
             actions.prefetches.append(block_hashes)
-            actions.record(action_type, OUTCOME_APPLIED)
             continue
         if action_type == INVALIDATE_ACTION_TYPE and "scope" in action.payload:
             if action.payload["scope"] != "request" or "lease_id" in action.payload:
