@@ -113,6 +113,123 @@ if typing.TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# DeepSeek-V4.1-Flash-1214 routes non-BOS tokens into these experts — a 22
+# expert "BOS spine" across layers 15-37 — which collapses the next-token
+# distribution to the BOS-only prior on short prompts.
+# VLLM_DSV41_NON_BOS_EXPERT_GUARD masks their routing bias on every row but the
+# sequence-start BOS row, which must keep the pristine bias. The layer-36 /
+# expert-370 pair is deliberately absent. Port of sglang PR #58929; the defect
+# is checkpoint-level (vLLM issues #70767, #74618).
+_DSV41_1214_NON_BOS_EXPERT_MASK: dict[int, tuple[int, ...]] = {
+    15: (355,),
+    16: (3,),
+    18: (147,),
+    20: (180,),
+    21: (320,),
+    22: (121,),
+    23: (268,),
+    24: (339,),
+    25: (244,),
+    26: (170,),
+    27: (223,),
+    28: (7,),
+    29: (18, 243),
+    30: (50,),
+    31: (370,),
+    33: (332,),
+    34: (344,),
+    35: (282, 316, 364),
+    37: (290,),
+}
+_NON_BOS_MASK_PENALTY = -10000.0
+
+# A 1214 checkpoint in the path, as a standalone number: not 11214 or 12140.
+_DSV41_1214_NAME_RE = re.compile(r"(?:^|[^0-9])1214(?:$|[^0-9])")
+
+
+def _apply_dsv41_non_bos_guard(model: nn.Module) -> None:
+    """Mask the DeepSeek-V4.1-Flash-1214 BOS-spine experts' routing bias.
+
+    The masks are derived weights, not checkpoint state: each guarded layer's
+    gate gets `bias_non_bos` (the correction bias with the spine experts'
+    entries penalized) and `bias_alt` (the pristine bias), and the per-row
+    router picks between them by token id. Both are plain tensors on the gate
+    (never Parameters: a second registration of one would corrupt loading) and
+    are read via `getattr`, so an absent attribute means the guard is off.
+
+    Test configs sharing the 40-layer / 384-expert shape are why "auto" also
+    requires the checkpoint path to name 1214.
+    """
+    if envs.VLLM_DSV41_NON_BOS_EXPERT_GUARD.strip().lower() in (
+        "",
+        "0",
+        "false",
+        "off",
+    ):
+        return
+    config = model.config
+    if (
+        getattr(config, "num_hidden_layers", 0) != 40
+        or getattr(config, "n_routed_experts", 0) != 384
+    ):
+        logger.info_once(
+            "dsv41 non-BOS expert guard: skipped, config is not 40 layers x 384 experts"
+        )
+        return
+    if not getattr(model, "use_mega_moe", False):
+        # Only the MegaMoE routed path reads bias_non_bos / bias_alt. Say so
+        # rather than serve the spine experts while claiming to guard them.
+        logger.warning_once(
+            "dsv41 non-BOS expert guard: only the aiter_mega_moe routed path "
+            "implements it; guard left off"
+        )
+        return
+    if envs.VLLM_DSV41_NON_BOS_EXPERT_GUARD.strip().lower() == "auto":
+        name = getattr(config, "_name_or_path", "") or getattr(
+            config, "name_or_path", ""
+        )
+        if not _DSV41_1214_NAME_RE.search(str(name)):
+            logger.info_once(
+                "dsv41 non-BOS expert guard: skipped, checkpoint path %r is not "
+                "a 1214 checkpoint",
+                name,
+            )
+            return
+
+    masked = 0
+    for layer_id, expert_ids in _DSV41_1214_NON_BOS_EXPERT_MASK.items():
+        if not model.start_layer <= layer_id < model.end_layer:
+            continue
+        gate = model.layers[layer_id - model.start_layer].ffn.gate
+        bias = gate.e_score_correction_bias
+        if bias is None or bias.numel() != 384:
+            logger.warning_once(
+                "dsv41 non-BOS expert guard: layer %d has no 384-expert "
+                "correction bias; left unguarded",
+                layer_id,
+            )
+            continue
+        idx = torch.tensor(expert_ids, dtype=torch.long, device=bias.device)
+        masked_bias = bias.clone()
+        masked_bias.index_fill_(0, idx, _NON_BOS_MASK_PENALTY)
+        gate.bias_non_bos = masked_bias
+        # A plain tensor: the Parameter would register a second time on the
+        # gate and be loaded/processed twice.
+        gate.bias_alt = bias.detach()
+        gate.guard_token_id = 0
+        if gate.bias_vl is not None:
+            vl = gate.bias_vl
+            masked_vl = vl.clone()
+            masked_vl.index_fill_(0, idx, _NON_BOS_MASK_PENALTY)
+            gate.bias_vl_non_bos = masked_vl
+        masked += 1
+    logger.info_once(
+        "dsv41 non-BOS expert guard: masked the BOS-spine experts' routing bias "
+        "on %d of %d layers on this rank",
+        masked,
+        len(_DSV41_1214_NON_BOS_EXPERT_MASK),
+    )
+
 
 class DeepseekV4MoE(DeepseekV4MoEBase):
     # TODO: revert once https://github.com/ROCm/aiter/pull/6598 is in the
@@ -1838,6 +1955,7 @@ class DeepseekV41LLMForCausalLM(
 
     def process_weights_after_loading(self) -> None:
         self.model.finalize_mega_moe_weights()
+        _apply_dsv41_non_bos_guard(self.model)
         self.model.finalize_mhc_broadcast_weights()
         akr_hooks.run_post_load(self)
 

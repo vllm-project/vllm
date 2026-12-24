@@ -59,10 +59,13 @@ if dsv4_topk_platform_supported():
         input_ids_ptr,
         bias_vl_ptr,
         image_sentinel_lo,
+        bias_alt_ptr,
+        alt_token_id,
         NUM_EXPERTS: tl.constexpr,
         BLOCK_N: tl.constexpr,
         HAS_PADDING: tl.constexpr,
         HAS_VL: tl.constexpr,
+        HAS_ALT: tl.constexpr,
         launch_pdl: tl.constexpr,
     ):
         row = tl.program_id(0)
@@ -84,6 +87,16 @@ if dsv4_topk_platform_supported():
                 token_id < image_sentinel_lo + 5
             )
             bias = tl.where(is_image, bias_vl, bias)
+
+        if HAS_ALT:
+            # The sequence-start BOS row keeps the pristine correction bias;
+            # every other row keeps the masked one. See
+            # VLLM_DSV41_NON_BOS_EXPERT_GUARD.
+            token_id_alt = tl.load(input_ids_ptr + row).to(tl.int64)
+            bias_alt = tl.load(
+                bias_alt_ptr + expert_offsets, mask=expert_mask, other=0.0
+            ).to(tl.float32)
+            bias = tl.where(token_id_alt == alt_token_id, bias_alt, bias)
 
         if launch_pdl:
             tl.extra.cuda.gdc_wait()
@@ -140,6 +153,8 @@ def dsv4_topk(
     input_ids: torch.Tensor | None = None,
     bias_vl: torch.Tensor | None = None,
     image_sentinel_lo: int = 0,
+    bias_alt: torch.Tensor | None = None,
+    alt_token_id: int = -1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     num_tokens, num_experts = gating_output.shape
     if is_padding is not None:
@@ -156,6 +171,12 @@ def dsv4_topk(
         assert bias_vl.dtype == torch.float32 and bias_vl.is_contiguous()
         assert bias_vl.shape == (num_experts,)
         assert input_ids.is_contiguous()
+    has_alt = bias_alt is not None
+    if bias_alt is not None:
+        assert input_ids is not None, "bias_alt routing requires input_ids"
+        assert bias_alt.dtype == torch.float32 and bias_alt.is_contiguous()
+        assert bias_alt.shape == (num_experts,)
+        assert input_ids.is_contiguous()
     shape = (num_tokens, _TOPK)
     topk_weights = gating_output.new_empty(shape, dtype=torch.float32)
     topk_ids = gating_output.new_empty(shape, dtype=indices_dtype)
@@ -170,10 +191,13 @@ def dsv4_topk(
             input_ids,
             bias_vl,
             image_sentinel_lo,
+            bias_alt,
+            alt_token_id,
             NUM_EXPERTS=num_experts,
             BLOCK_N=triton.next_power_of_2(num_experts),
             HAS_PADDING=is_padding is not None,
             HAS_VL=has_vl,
+            HAS_ALT=has_alt,
             num_warps=1,
             launch_pdl=current_platform.is_arch_support_pdl(),
         )

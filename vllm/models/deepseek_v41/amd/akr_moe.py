@@ -65,6 +65,11 @@ def shared_takes_codes(m: int) -> bool:
 def router_topk(moe, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, bool] | None:
     """fp32 top-k weights, int32 expert ids and whether those ids are already
     EPLB physical slots, or None for the stock router."""
+    if getattr(getattr(moe, "gate", None), "bias_alt", None) is not None:
+        # A guarded layer (VLLM_DSV41_NON_BOS_EXPERT_GUARD) routes per row: the
+        # stock path masks the BOS-spine experts except on the BOS row. The
+        # amd_kernels router takes a single bias and cannot.
+        return None
     from vllm.model_executor.layers.fused_moe.router.base_router import (
         get_moe_padding_mask,
     )
@@ -232,6 +237,9 @@ def _router(moe):
         or not moe.renormalize
         # vision tokens pick experts with bias_vl, which the kernel lacks
         or (gate.bias_vl is not None and not _language_model_only())
+        # A guarded layer (VLLM_DSV41_NON_BOS_EXPERT_GUARD) routes per row; the
+        # kernel takes a single bias, so do not prepare one.
+        or getattr(gate, "bias_alt", None) is not None
     ):
         return None
     return prepare_router_topk(gate.weight.data, bias.data, moe.n_activated_experts)

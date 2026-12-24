@@ -981,6 +981,19 @@ class DeepseekV4MoE(nn.Module):
         input_ids: torch.Tensor | None,
         x_quant: QuantizedActivation | None = None,
     ) -> torch.Tensor:
+        # VLLM_DSV41_NON_BOS_EXPERT_GUARD: `bias_non_bos` / `bias_vl_non_bos`
+        # carry the masked bias, `bias_alt` the pristine one the sequence-start
+        # BOS row routes with. All absent unless the guard is on.
+        guard_bias = getattr(self.gate, "bias_non_bos", None)
+        guard_bias_vl = getattr(self.gate, "bias_vl_non_bos", None)
+        guard_alt = getattr(self.gate, "bias_alt", None)
+        guard_token_id = getattr(self.gate, "guard_token_id", -1)
+        bias_for_router = (
+            guard_bias if guard_bias is not None else self.gate.e_score_correction_bias
+        )
+        vl_for_router = (
+            guard_bias_vl if guard_bias_vl is not None else self.gate.bias_vl
+        )
         topk = None
         placed = False
         if self.akr_router is not None:
@@ -996,14 +1009,16 @@ class DeepseekV4MoE(nn.Module):
                 hidden_states=hidden_states,
                 gating_output=router_logits,
                 scoring_func=self.scoring_func,
-                e_score_correction_bias=self.gate.e_score_correction_bias,
+                e_score_correction_bias=bias_for_router,
                 topk=self.n_activated_experts,
                 renormalize=self.renormalize,
                 input_tokens=input_ids,
                 hash_indices_table=self.gate.tid2eid,
                 routed_scaling_factor=self.routed_scaling_factor,
-                bias_vl=self.gate.bias_vl,
+                bias_vl=vl_for_router,
                 image_sentinel_lo=self.image_sentinel_lo,
+                bias_alt=guard_alt,
+                alt_token_id=guard_token_id,
             )
         topk_weights, topk_ids = topk
         if x_quant is None:
