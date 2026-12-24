@@ -26,6 +26,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 )
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_fn,
+    causal_conv1d_gates_supported,
     causal_conv1d_update,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -294,9 +295,14 @@ class ShortConv(MambaBase, PluggableLayer):
         conv_output_list = []
 
         if has_prefill:
-            Bx_p = (B_p * x_p).transpose(0, 1)
-            Bx = causal_conv1d_fn(
-                Bx_p,
+            assert query_start_loc_p is not None
+            fused = self._fuse_prefill_gates(
+                x_p, B_p, C_p, conv_state, attn_metadata.checkpoint
+            )
+            # Fused: one kernel computes C * conv(B * x), rounded as below.
+            conv_input = (x_p if fused else B_p * x_p).transpose(0, 1)
+            conv_out = causal_conv1d_fn(
+                conv_input,
                 conv_weights,
                 self.conv.bias,
                 activation=None,
@@ -305,18 +311,17 @@ class ShortConv(MambaBase, PluggableLayer):
                 cache_indices=state_indices_tensor_p,
                 metadata=attn_metadata,
                 query_start_loc=query_start_loc_p,
+                gate_b=B_p.transpose(0, 1) if fused else None,
+                gate_c=C_p.transpose(0, 1) if fused else None,
             ).transpose(0, 1)[:num_prefill_tokens]
             if attn_metadata.checkpoint is not None:
-                assert query_start_loc_p is not None
                 self._checkpoint_exporter.export(
                     attn_metadata.checkpoint,
-                    raw_qkv=Bx_p.transpose(0, 1),
+                    raw_qkv=conv_input.transpose(0, 1),
                     conv_state=conv_state,
                     cu_seqlens=query_start_loc_p,
                 )
-
-            y = C_p * Bx
-            conv_output_list.append(y)
+            conv_output_list.append(conv_out if fused else C_p * conv_out)
 
         if has_decode:
             Bx_d = (B_d * x_d).contiguous()
@@ -355,6 +360,22 @@ class ShortConv(MambaBase, PluggableLayer):
 
         # Final linear projection
         output[:num_actual_tokens], _ = self.out_proj(hidden_states)
+
+    @staticmethod
+    def _fuse_prefill_gates(
+        x: torch.Tensor,
+        B: torch.Tensor,
+        C: torch.Tensor,
+        conv_state: torch.Tensor,
+        checkpoint,
+    ) -> bool:
+        # Fused only where validated (CUDA) and where the kernel's layout and
+        # bf16 contract holds; a checkpoint export needs the B * x tensor itself.
+        return (
+            current_platform.is_cuda()
+            and checkpoint is None
+            and causal_conv1d_gates_supported(x.T, B.T, C.T, conv_state)
+        )
 
     def get_cache_checkpoint_alignment(self) -> int | None:
         # The window ending at a checkpoint is a copy of its last inputs, so
