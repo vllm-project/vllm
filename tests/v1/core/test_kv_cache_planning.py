@@ -11,6 +11,8 @@ import vllm.v1.core.kv_cache_planning as kv_cache_planning
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from tests.v1.core.utils import (
     chunked_local_layer,
+    create_requests,
+    create_scheduler,
     full_layer,
     get_kv_cache_configs,
     mamba_layer,
@@ -51,6 +53,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseDeviceManager,
     HiSparseHotManager,
     MambaManager,
+    SinkFullAttentionManager,
     SlidingWindowManager,
 )
 from vllm.v1.hisparse.layout import (
@@ -2365,6 +2368,104 @@ def test_auto_fit_max_model_len_reserves_null_block():
     assert vllm_config.model_config.max_model_len == 63 * block_size
 
 
+def test_auto_fit_max_model_len_reserves_sink_blocks():
+    """Auto-fit (max_model_len=-1) must subtract reserved sink blocks alongside
+    the null block so requests near the fitted max_model_len remain schedulable.
+    """
+    block_size = 16
+    spec = new_kv_cache_spec(block_size=block_size)
+    layer = SinkFullAttentionManager.layer_config(spec, sink_len=128)
+    model_config = ModelConfig(max_model_len=2048)
+    model_config.original_max_model_len = -1
+    vllm_config = VllmConfig(model_config=model_config)
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+
+    # 33 total blocks = 1 null + 8 sink (128 / 16) + 24 usable -> 384 tokens.
+    planned, _ = plan_kv_cache(
+        vllm_config, [{"layer1": layer}], [33 * layer.spec.page_size_bytes]
+    )
+    max_len = vllm_config.model_config.max_model_len
+    assert planned.num_blocks == 33
+    assert max_len == 24 * block_size
+
+    scheduler = create_scheduler(
+        num_blocks=planned.num_blocks,
+        max_model_len=max_len,
+        kv_cache_layer_config=layer,
+    )
+    (request,) = create_requests(1, num_tokens=max_len - 1, max_tokens=1)
+    scheduler.add_request(request)
+    assert scheduler.schedule().total_num_scheduled_tokens == max_len - 1
+    assert scheduler.kv_cache_manager.get_num_free_blocks() == 0
+
+
+def test_plan_kv_cache_rejects_unservable_max_model_len_with_sink_blocks():
+    """An explicit max_model_len that only fits without subtracting reserved
+    sink blocks must be rejected at startup instead of stalling requests."""
+    block_size = 16
+    spec = new_kv_cache_spec(block_size=block_size)
+    layer = SinkFullAttentionManager.layer_config(spec, sink_len=128)
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+
+    # 33 blocks -> 1 null + 8 sink leaves 24 usable (< 32 needed for 512).
+    with pytest.raises(ValueError, match="max seq len"):
+        get_kv_cache_configs(
+            vllm_config, [{"layer1": layer}], [33 * spec.page_size_bytes]
+        )
+
+    # 41 blocks -> 41 - 1 - 8 = 32 usable -> accept.
+    configs = get_kv_cache_configs(
+        vllm_config, [{"layer1": layer}], [41 * spec.page_size_bytes]
+    )
+    assert configs[0].num_blocks == 41
+
+
+def test_plan_kv_cache_multiple_sink_groups_deduplicates_reserved_blocks():
+    """Multiple SinkFullAttentionManager groups share one BlockPool and reserve
+    the overlapping prefix [1, num_sink_block], so auto-fit uses the max."""
+    block_size = 16
+    spec = new_kv_cache_spec(block_size=block_size)
+    layer_big = SinkFullAttentionManager.layer_config(spec, sink_len=128)
+    layer_small = SinkFullAttentionManager.layer_config(spec, sink_len=64)
+    model_config = ModelConfig(max_model_len=2048)
+    model_config.original_max_model_len = -1
+    vllm_config = VllmConfig(model_config=model_config)
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+
+    # Each group gets 1 layer -> 1 + max(8, 4) = 9 reserved -> 24 usable total,
+    # shared by 2 groups -> 12 blocks/group -> 12 * 16 = 192 tokens.
+    layer_configs = [{"layer0": layer_big, "layer1": layer_small}]
+    bytes_per_block = kv_cache_planning._pool_bytes_per_block(
+        vllm_config, get_kv_cache_groups(vllm_config, layer_configs[0])
+    )
+    get_kv_cache_configs(vllm_config, layer_configs, [33 * bytes_per_block])
+    assert vllm_config.model_config.max_model_len == 12 * block_size
+
+
+def test_plan_kv_cache_sink_blocks_with_dcp():
+    """Sink reservation is not scaled down by DCP (reserves sink_len // block_size
+    blocks) even when AttentionSpec.dcp_sharded defaults to True.
+    """
+    block_size = 16
+    spec = new_kv_cache_spec(block_size=block_size)
+    assert spec.dcp_sharded is True
+    # sink_len == block_size == 16 would fail sink_len % (block_size * dcp) if sharded.
+    layer = SinkFullAttentionManager.layer_config(spec, sink_len=16)
+    model_config = ModelConfig(max_model_len=2048)
+    model_config.original_max_model_len = -1
+    vllm_config = VllmConfig(model_config=model_config)
+    vllm_config.parallel_config.decode_context_parallel_size = 2
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+
+    # 12 blocks -> 1 null + 1 sink = 10 usable -> 10 * 16 * 2 = 320 tokens under DCP=2.
+    planned, _ = plan_kv_cache(
+        vllm_config, [{"layer1": layer}], [12 * spec.page_size_bytes]
+    )
+    assert planned.num_blocks == 12
+    assert vllm_config.model_config.max_model_len == 10 * block_size * 2
+
+
 @pytest.mark.parametrize(
     ("method", "num_lookahead_tokens"),
     [("dflash", 4), ("dspark", 3), ("eagle", None)],
@@ -2668,3 +2769,30 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_no_room():
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=1)]
     with pytest.raises(ValueError, match="gpu_memory_utilization"):
         kv_cache_planning.finalize_extensible_kv_cache(vllm_config, config, measured)
+
+
+def test_finalize_extensible_kv_cache_refits_auto_max_model_len_with_sink_blocks():
+    """Post-warmup re-fit under extensible KV cache must also subtract reserved
+    sink blocks alongside the null block."""
+    from vllm.v1.worker.worker_base import CompilationTimes
+
+    spec = new_kv_cache_spec(block_size=16)
+    layer = SinkFullAttentionManager.layer_config(spec, sink_len=128)
+    model_config = ModelConfig(max_model_len=spec.block_size * 32)
+    model_config.original_max_model_len = -1
+    vllm_config = VllmConfig(model_config=model_config)
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    groups = [KVCacheGroup.from_layers({"layer.0": layer, "layer.1": layer})]
+    config = _single_stage_config(vllm_config, groups, 32)
+
+    # 17 measured blocks -> 17 - 1 (null) - 8 (sink) = 8 usable blocks.
+    measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=17)]
+    kv_cache_planning.finalize_extensible_kv_cache(vllm_config, config, measured)
+    assert vllm_config.model_config.max_model_len == spec.block_size * 8
+    assert config.num_blocks == 17
+
+    # 9 measured blocks -> 1 null + 8 sink leaves 0 usable blocks -> fail.
+    model_config.max_model_len = spec.block_size * 32
+    no_room = [CompilationTimes(0.0, 0.0, num_kv_blocks=9)]
+    with pytest.raises(ValueError, match="gpu_memory_utilization"):
+        kv_cache_planning.finalize_extensible_kv_cache(vllm_config, config, no_room)

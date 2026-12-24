@@ -1276,6 +1276,17 @@ def _auto_fit_max_model_len(
     )
 
 
+def _num_reserved_blocks(groups: Sequence[KVCacheGroup]) -> int:
+    """Null block plus any sink blocks permanently held back by BlockPool."""
+    # All non-host groups on a stage share one BlockPool and reserve prefix IDs
+    # [1, num_sink_block], so their union size is the maximum across groups.
+    sink_blocks = max(
+        (group.num_reserved_blocks for group in groups if not group.host_resident),
+        default=0,
+    )
+    return 1 + sink_blocks
+
+
 def _fit_and_check_kv_cache_memory(
     builder: KVCacheConfigBuilder,
     vllm_config: VllmConfig,
@@ -1367,12 +1378,14 @@ def plan_kv_cache(
             )
         stage_memory = [override * block_bytes for block_bytes in bytes_per_block]
 
-    # Reserve the null block BlockPool permanently holds back, so auto-fit and
-    # the capacity check both plan against usable blocks. Allocation below
-    # still uses the full memory.
+    # Reserve the null block and any sink blocks BlockPool permanently holds
+    # back, so auto-fit and the capacity check both plan against usable blocks.
+    # Allocation below still uses the full memory.
     check_memory = [
-        memory - block_bytes
-        for block_bytes, memory in zip(bytes_per_block, stage_memory)
+        memory - _num_reserved_blocks(groups) * block_bytes
+        for block_bytes, memory, groups in zip(
+            bytes_per_block, stage_memory, groups_per_stage
+        )
     ]
 
     _fit_and_check_kv_cache_memory(builder, vllm_config, groups_per_stage, check_memory)
@@ -1577,9 +1590,12 @@ def finalize_extensible_kv_cache(
     builder = get_kv_cache_config_builder(vllm_config)
     stages = kv_cache_config.pipeline_stages
     groups_per_stage = [kv_cache_config.stage_groups(stage.layers) for stage in stages]
-    # The null block is held back by the BlockPool, as in the capacity check of
-    # `plan_kv_cache`.
-    available_memory = [(num_blocks - 1) * stage.bytes_per_block for stage in stages]
+    # The null block and any sink blocks are held back by the BlockPool, as in
+    # the capacity check of `plan_kv_cache`.
+    available_memory = [
+        (num_blocks - _num_reserved_blocks(groups)) * stage.bytes_per_block
+        for stage, groups in zip(stages, groups_per_stage)
+    ]
     # A context length auto-fitted to the reserved capacity, before CUDA graphs
     # and warmup took their share, is fitted again to the measured one.
     _fit_and_check_kv_cache_memory(

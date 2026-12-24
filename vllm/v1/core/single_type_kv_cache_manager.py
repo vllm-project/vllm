@@ -166,6 +166,15 @@ class SingleTypeKVCacheManager(ABC):
         kv_shard_count = dcp_world_size if dcp_sharded else 1
         return cdiv(max_len, block_size * kv_shard_count)
 
+    @classmethod
+    def num_reserved_blocks(
+        cls,
+        config: ManagerConfig,
+        block_size: int,
+    ) -> int:
+        """Blocks permanently reserved in BlockPool at init (besides null)."""
+        return 0
+
     @property
     def has_positionally_stable_blocks(self) -> bool:
         """Whether positional offload scans can follow this block table.
@@ -3123,12 +3132,20 @@ class SinkFullAttentionManager(FullAttentionManager):
     class Params(SingleTypeKVCacheManager.Params):
         sink_len: int
 
+    @classmethod
+    def num_reserved_blocks(
+        cls,
+        config: ManagerConfig,
+        block_size: int,
+    ) -> int:
+        assert isinstance(config.params, SinkFullAttentionManager.Params)
+        sink_len = config.params.sink_len
+        assert sink_len > 0 and sink_len % block_size == 0
+        return sink_len // block_size
+
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
         super().__init__(kv_cache_group, **kwargs)
-        assert isinstance(self.manager_config.params, SinkFullAttentionManager.Params)
-        sink_len = self.manager_config.params.sink_len
-        assert sink_len > 0 and sink_len % self.block_size == 0
-        num_sink_block = sink_len // self.block_size
+        num_sink_block = self.num_reserved_blocks(self.manager_config, self.block_size)
         # StaticSinkAttention populates blocks [1, num_sink_block] once and
         # prepends them to every request's block table.
         self.block_pool.reserve_blocks(range(1, num_sink_block + 1))

@@ -889,6 +889,13 @@ class KVCacheGroup:
             self.manager_config, self.block_size, self.dcp_sharded, vllm_config
         )
 
+    @property
+    def num_reserved_blocks(self) -> int:
+        """Blocks permanently reserved in BlockPool for this group (besides null)."""
+        return self.manager_cls.num_reserved_blocks(
+            self.manager_config, self.block_size
+        )
+
     def max_num_blocks_per_req(
         self, vllm_config: VllmConfig, max_len: int | None = None
     ) -> int:
