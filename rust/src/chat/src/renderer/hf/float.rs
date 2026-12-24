@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! CPython spelling of the floats a chat template prints.
+//! CPython spelling of the floats a chat template prints, directly or through
+//! `tojson`.
 //!
 //! A deliberate exception to not emulating Python's floats in prompts: models
-//! mostly write a tool-call argument as `1e-05`, and printing it as MiniJinja's
-//! `0.00001` in the next turn's history loses the prefix cache from there on.
-//! The hooks see only values, so other floats a template prints are spelled the
-//! same way. `tojson` keeps the standard JSON spelling.
+//! mostly write a tool-call argument as `1e-05`, and printing it as `0.00001`
+//! in the next turn's history loses the prefix cache from there on. The hooks
+//! see only values, so other floats a template prints, such as those in a tool
+//! schema, are spelled the same way.
 
-use std::{fmt, slice};
+use std::fmt;
 
-use minijinja::formatting::{FormatStyle, format};
 use minijinja::value::ValueKind;
 use minijinja::{Error, Output, State, Value, escape_formatter};
+use serde_json::Number;
 
 /// Formatter for `{{ value }}`.
 pub(super) fn format_value(
@@ -32,6 +33,31 @@ pub(super) fn string(state: &State, value: &Value) -> Result<Value, Error> {
     // Also charges the template's fuel for the text of a container.
     let text = minijinja::filters::string(state, value)?;
     Ok(python_text(value).map_or(text, Value::from))
+}
+
+/// Python's `str` of a float, which `json.dumps` also writes.
+///
+/// `serde_json` picks the same digits as Python. Rust's own formatting, and
+/// with it MiniJinja's `'%s' | format`, does not when two shortest spellings
+/// are equally close: `1.0000076293945312` becomes `1.0000076293945313`.
+pub(super) fn float_text(number: &Number) -> String {
+    let text = number.to_string();
+    // Python pads the exponent to two digits and always signs it.
+    if let Some((mantissa, exponent)) = text.split_once('e') {
+        let (sign, digits) = match exponent.strip_prefix('-') {
+            Some(digits) => ('-', digits),
+            None => ('+', exponent.trim_start_matches('+')),
+        };
+        return format!("{mantissa}e{sign}{digits:0>2}");
+    }
+    // Python switches to an exponent below 1e-4, `serde_json` below 1e-5.
+    let (sign, digits) = text.strip_prefix('-').map_or(("", &*text), |digits| ("-", digits));
+    if let Some(digits) = digits.strip_prefix("0.0000") {
+        let (first, rest) = digits.split_at(1);
+        let point = if rest.is_empty() { "" } else { "." };
+        return format!("{sign}{first}{point}{rest}e-05");
+    }
+    text
 }
 
 /// The text of a value that is or contains a float.
@@ -60,9 +86,11 @@ impl fmt::Debug for PythonRepr {
         let Self(value) = self;
         match value.kind() {
             ValueKind::Number if !value.is_integer() => {
-                let text = format(FormatStyle::Printf, "%s", slice::from_ref(value))
-                    .map_err(|_| fmt::Error)?;
-                f.write_str(&text)
+                match f64::try_from(value.clone()).ok().and_then(Number::from_f64) {
+                    Some(number) => f.write_str(&float_text(&number)),
+                    // Infinity or NaN.
+                    None => fmt::Debug::fmt(value, f),
+                }
             }
             ValueKind::Seq if !value.is_tuple() => f
                 .debug_list()
@@ -92,6 +120,8 @@ mod tests {
             (0.0001, "0.0001"),
             (0.00001, "1e-05"),
             (0.00001234, "1.234e-05"),
+            (0.000099999, "9.9999e-05"),
+            (1.0000076293945312, "1.0000076293945312"),
             (-0.00000001, "-1e-08"),
             (9007199254740993.0, "9007199254740992.0"),
             (1e16, "1e+16"),

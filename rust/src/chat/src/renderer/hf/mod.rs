@@ -2324,15 +2324,14 @@ mod tests {
         assert_eq!(rendered, "get_weather|Paris|call_1|Sunny");
     }
 
-    /// The expected text is what Jinja2 renders, except for `tojson`, which
-    /// keeps the standard JSON spelling.
+    /// The expected text is what Jinja2 renders.
     #[test]
     fn chat_template_prints_history_argument_floats_like_python() {
         let request = sample_request(vec![ChatMessage::assistant_blocks(vec![
             AssistantContentBlock::ToolCall(crate::AssistantToolCall {
                 id: "call_1".to_string(),
                 name: "simulate".to_string(),
-                arguments: r#"{"dt": 1e-05, "count": 6.02e+23, "scale": 300000000.0, "steps": 3, "grid": [1.0, {"eps": 1e-08, "name": "it's"}]}"#.to_string(),
+                arguments: r#"{"dt": 1e-05, "count": 6.02e+23, "scale": 300000000.0, "steps": 3, "tie": 1.0000076293945312, "grid": [1.0, {"eps": 1e-08, "name": "it's"}]}"#.to_string(),
             }),
         ])]);
 
@@ -2345,11 +2344,12 @@ mod tests {
         .unwrap();
 
         expect![[r#"
-            dt: 1e-05 / 1e-05 / 0.00001
+            dt: 1e-05 / 1e-05 / 1e-05
             count: 6.02e+23 / 6.02e+23 / 6.02e+23
             scale: 300000000.0 / 300000000.0 / 300000000.0
             steps: 3 / 3 / 3
-            grid: [1.0, {'eps': 1e-08, 'name': "it's"}] / [1.0, {'eps': 1e-08, 'name': "it's"}] / [1.0, {"eps": 1e-8, "name": "it's"}]
+            tie: 1.0000076293945312 / 1.0000076293945312 / 1.0000076293945312
+            grid: [1.0, {'eps': 1e-08, 'name': "it's"}] / [1.0, {'eps': 1e-08, 'name': "it's"}] / [1.0, {"eps": 1e-08, "name": "it's"}]
         "#]].assert_eq(&rendered);
     }
 
