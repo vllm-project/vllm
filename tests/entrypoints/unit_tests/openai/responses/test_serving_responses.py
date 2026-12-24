@@ -694,6 +694,8 @@ async def test_online_renderer_responses_prompt_has_single_bos():
     result = await renderer.render_responses(ResponsesRequest(input=messages))
 
     assert not isinstance(result, ErrorResponse)
+    assert result.engine_input["type"] == "token"
+    assert chat_input["type"] == "token"
     prompt_token_ids = result.engine_input["prompt_token_ids"]
     bos_token_id = renderer.renderer.get_tokenizer().bos_token_id
     assert prompt_token_ids.count(bos_token_id) == 1
