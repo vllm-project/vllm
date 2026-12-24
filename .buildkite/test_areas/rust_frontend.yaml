@@ -104,6 +104,7 @@ steps:
   - tests/entrypoints/e2e/conftest.py
   - tests/entrypoints/e2e/openai/chat_completion
   commands:
+  - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/entrypoints/e2e/openai/chat_completion
   mirror:
