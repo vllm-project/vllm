@@ -589,6 +589,63 @@ def test_loop_pipeline_cuts_carry_cycle0_state_across_cycles():
     assert (cycles.kv_slots, coda.kv_slots) == (cycle0, ())
 
 
+def test_loop_moes_before_aux_taps_finalize_their_outputs():
+    """A MoE that feeds an aux hidden state tap (not a region boundary) gets no
+    next norm, so it does not leave its output open for a fused boundary that
+    `_stream` cannot read; the others keep theirs, and clearing the taps
+    restores them. The taps are the GLM-5.4 DFlash2 draft's: 82 is the coda's
+    region boundary and 106 the final norm's input."""
+    from types import SimpleNamespace
+
+    from vllm.models.glm_loop.common.layout import resolve_glm_loop_layout
+    from vllm.models.glm_loop.nvidia.model import GlmLoopModel
+
+    layout = resolve_glm_loop_layout(
+        SimpleNamespace(
+            loop_prelude_layers=26,
+            loop_layers=28,
+            loop_cycles=2,
+            loop_coda_layers=24,
+            index_topk=2048,
+            loop_swa_window=128,
+        )
+    )
+    slots = layout.effective_layers
+    assert layout.region_boundaries == (26, 54, 82) and slots == 106
+    layers = [
+        SimpleNamespace(input_layernorm=f"norm{i}", mlp_output_reduced=False)
+        for i in range(slots)
+    ]
+    model = SimpleNamespace(
+        loop_layout=layout,
+        start_layer=0,
+        end_layer=slots,
+        layers=layers,
+        pp_last=True,
+        norm="final",
+    )
+
+    def bind(aux):
+        model.aux_hidden_state_layers = aux
+        GlmLoopModel._bind_next_norms(model)
+        return {
+            slot: getattr(layers[slot], "_glm_loop_next_norm", None)
+            or getattr(layers[slot], "_glm_loop_region_norm", None)
+            for slot in range(slots)
+        }
+
+    stock = bind(())
+    assert all(stock[slot] is not None for slot in range(slots))
+    assert stock[81] == "norm82" and stock[105] == "final"
+
+    tapped = bind((82, 88, 94, 100, 106))
+    assert [slot for slot in range(slots) if tapped[slot] is None] == [87, 93, 99, 105]
+    assert tapped[81] == "norm82"
+    assert all(tapped[s] == stock[s] for s in range(slots) if tapped[s] is not None)
+
+    assert bind(()) == stock
+
+
 @pytest.mark.skipif(
     torch.accelerator.device_count() < 4, reason="PP2 and PP4 need 4 GPUs"
 )
@@ -952,6 +1009,36 @@ def test_loop_sparse_decode_no_less_accurate_than_flashmla(tokens, two_banks, he
     assert ours.mean() <= theirs.mean() * 1.05
     assert ours.max() <= theirs.max() * 1.5
     assert (lse.double() - ref_lse).abs().max() < 1e-4
+
+
+@pytest.mark.parametrize(
+    "tokens,nvfp4,plan",
+    [
+        (16, True, (4, 2)),
+        (24, True, (5, 1)),
+        # 28 5-CTA clusters fill every slot: 4 CTAs per token.
+        (28, True, (4, 1)),
+        # Past the 4-CTA clusters that run at once (36), 3 CTAs per token.
+        (40, True, (3, 1)),
+        (76, True, (2, 1)),
+        # Ten DFlash K7 requests: two waves of 3-CTA clusters, not one of 1.
+        (80, True, (3, 1)),
+        (120, True, (1, 1)),
+        # A CTA's shared memory holds 32 BF16-cache blocks only in 2 CTAs.
+        (120, False, (2, 1)),
+    ],
+)
+def test_loop_sparse_decode_plan_of_least_time(tokens, nvfp4, plan):
+    """With 8 live heads on GB200 the planner weighs every cluster size that
+    runs (3, 5, 6, 7 CTAs too): the plan whose waves of clusters take the least
+    time, a wave about `CTA_BLOCKS` plus its CTAs' key blocks (and
+    `FULL_WAVE_BLOCKS` for odd clusters filling every slot)."""
+    from vllm.models.glm_loop.nvidia.ops import sparse_decode as sd
+
+    # `active_clusters()` on GB200 (152 SMs).
+    limits = {1: 152, 2: 76, 3: 46, 4: 36, 5: 28, 6: 23, 7: 15, 8: 15, 16: 7}
+    row_bytes = sd.NVFP4_ROW_BYTES if nvfp4 else sd.ROW_BYTES
+    assert sd.plan_for(tokens, 8, limits, 2048 // sd.BLOCK, row_bytes) == plan
 
 
 @pytest.mark.parametrize(
@@ -2006,6 +2093,68 @@ def test_loop_head_mma_compiles_once_per_column_tile():
     for tokens in range(9, 17):
         head_mma.uk(weights, q[:tokens], query[:tokens])
     assert len(head_mma._compiled) - before <= 1
+
+
+# The TP8 attention projections of `ll_mxfp8.PROJECTION_TACTICS`, (N, K).
+_LL_MXFP8_PROJECTIONS = {
+    "fused_qkv_a": (2624, 6144),
+    "wq_b": (4096, 2048),
+    "q_b": (2048, 2048),
+    "o_proj": (6144, 2048),
+}
+
+
+@pytest.mark.parametrize(
+    "n, k", list(_LL_MXFP8_PROJECTIONS.values()), ids=list(_LL_MXFP8_PROJECTIONS)
+)
+def test_loop_ll_mxfp8_projections_pad_least_past_64_rows(n, k):
+    """Past 64 rows a TP8 projection's rows take the least multiple-of-8
+    activation tile that holds them in as many N tiles: the same CTAs, the
+    least padding."""
+    from vllm.models.glm_loop.nvidia.ops import ll_mxfp8
+
+    table = ll_mxfp8.PROJECTION_TACTICS[(n, k)]
+    for rows in range(65, 129):
+        # The entry `LowLatencyMxfp8` runs `rows` rows with.
+        _, tile, _ = next(entry for entry in table if rows <= entry[0])
+        tiles = -(-rows // tile)
+        assert tile == -(-rows // (8 * tiles)) * 8, (rows, tile)
+
+
+@pytest.mark.parametrize(
+    "n, k", list(_LL_MXFP8_PROJECTIONS.values()), ids=list(_LL_MXFP8_PROJECTIONS)
+)
+def test_loop_ll_mxfp8_projections_match_fp64_product(monkeypatch, n, k):
+    """On a TP8 projection's tactics, at the row counts either side of its range
+    edges past 64 rows, the low-latency MXFP8 GEMM of DeepGEMM-quantized rows
+    is the FP64 product of its FP8 operands up to BF16 rounding."""
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        per_token_group_quant_fp8_packed_for_deepgemm,
+    )
+    from vllm.models.glm_loop.nvidia.ops import ll_mxfp8
+
+    if not current_platform.is_device_capability_family(100):
+        pytest.skip("CuTe DSL kernels target SM100")
+    # The projection's tactics, as `ll_mxfp8.enable_projections` installs them.
+    monkeypatch.setitem(ll_mxfp8.TACTICS, (n, k), ll_mxfp8.PROJECTION_TACTICS[(n, k)])
+    torch.manual_seed(0)
+    # E4M3 weights and their UE8M0 scale per 32 values, packed as the DeepGEMM
+    # MXFP8 linear keeps them: byte b of int32 word g scales 32-block 4g + b.
+    w = (torch.randn(n, k, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    exponents = torch.randint(117, 122, (n, k // 32), device="cuda")
+    shifts = torch.arange(0, 32, 8, device="cuda")
+    w_scale = (exponents.view(n, k // 128, 4) << shifts).sum(-1).int()
+    scales = torch.exp2(exponents.double() - 127).repeat_interleave(32, 1)
+    w64 = w.double() * scales
+    plan = ll_mxfp8.LowLatencyMxfp8(w, w_scale)
+    for rows in (64, 65, 72, 73, 80, 81, 96, 97, 112, 113, 120, 121, 128):
+        x = (torch.randn(rows, k, device="cuda") * 2).bfloat16()
+        xq, xs = per_token_group_quant_fp8_packed_for_deepgemm(x, 128, use_ue8m0=True)
+        ref = _dequant_rows(xq, xs) @ w64.t()
+        out = plan(xq, xs).double()
+        # Rounding to BF16 moves each value by at most 2^-8 of it.
+        err = (out - ref).norm(dim=1) / ref.norm(dim=1)
+        assert err.max() <= 2**-8, (rows, err.max().item())
 
 
 # stock_forward: the attention runs the stock forward (e.g. on a BF16 cache),
@@ -3516,3 +3665,117 @@ def test_nvfp4_prefill_chunk_builder_and_shardq():
     assert wc.total_kv == 4 * 51
     assert wc.tok_starts is not None and wc.tok_starts.tolist() == [49, 89, 39, 79]
     assert wc.ws_starts.tolist() == [0, 51, 102, 153]
+
+
+def _nvfp4_rows(rows, g):
+    """`nvfp4_ds_mla` rows and their FP64 keys `[rows, 576]`."""
+    e2m1 = torch.tensor(
+        [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6],
+        dtype=torch.float64,
+        device="cuda",
+    )
+    cache = torch.zeros(rows, 352, dtype=torch.uint8, device="cuda")
+    cache[:, :256] = torch.randint(0, 256, (rows, 256), generator=g, device="cuda").to(
+        torch.uint8
+    )
+    rope = (torch.randn(rows, 64, generator=g, device="cuda") * 2).to(
+        torch.float8_e4m3fn
+    )
+    cache[:, 256:320] = rope.view(torch.uint8)
+    scales = (torch.rand(rows, 32, generator=g, device="cuda") * 0.4 + 0.05).to(
+        torch.float8_e4m3fn
+    )
+    block = torch.arange(32, device="cuda")
+    cache[:, 320 + 8 * (block % 4) + block // 4] = scales.view(torch.uint8)
+    codes = cache[:, :256].long()
+    latent = torch.stack([e2m1[codes & 0xF], e2m1[codes >> 4]], -1).flatten(1)
+    latent = latent * scales.double().repeat_interleave(16, 1)
+    return cache, torch.cat([latent, rope.double()], 1)
+
+
+# 80 tokens: one CTA per token (past the 2-CTA clusters that run at once).
+@pytest.mark.parametrize("tokens", [1, 4, 8, 80])
+@pytest.mark.parametrize("heads", [8, 16])
+@pytest.mark.parametrize("fp8_query", [False, True])
+@pytest.mark.parametrize("num_banks", [1, 2])
+def test_loop_sparse_decode_reads_nvfp4_rows(tokens, heads, fp8_query, num_banks):
+    """The decode kernel on `nvfp4_ds_mla` rows (E2M1 latent with E4M3 scales
+    per 16 dims, E4M3 RoPE), with a BF16 or per-tensor FP8 query, against FP64
+    attention over the dequantized cache, masked keys included; two banks (a
+    later-cycle layer's prefix and window) are one softmax over both."""
+    from vllm.models.glm_loop.nvidia.ops.sparse_decode import sparse_decode
+
+    if not current_platform.is_device_capability_family(100):
+        pytest.skip("CuTe DSL kernels target SM100")
+    g = torch.Generator(device="cuda").manual_seed(tokens * heads)
+    banks, keys, ids = [], [], []
+    for bank in range(num_banks):
+        cache, bank_keys = _nvfp4_rows(4096, g)
+        index = torch.randint(
+            0, 4096, (tokens, 2048 // (bank + 1)), generator=g, device="cuda"
+        )
+        index = index.int()
+        index[:, -7:] = -1
+        banks.append((cache, index))
+        keys.append(bank_keys[index.clamp(min=0).long()])
+        ids.append(index)
+    k, index = torch.cat(keys, 1), torch.cat(ids, 1)
+    query = (torch.randn(tokens, 16, 576, generator=g, device="cuda") * 0.3).bfloat16()
+    scale, q_scale = 576**-0.5, 0.05
+    if fp8_query:
+        q = (query.float() / q_scale).to(torch.float8_e4m3fn)
+        exact = q.double() * q_scale
+        softmax_scale = scale * q_scale
+    else:
+        q, exact, softmax_scale = query, query.double(), scale
+    out = torch.empty(tokens, 16, 512, device="cuda", dtype=torch.bfloat16)
+    lse = torch.empty(tokens, 16, device="cuda")
+    sparse_decode(
+        # 8 heads (TP8) come unpadded.
+        q[:, :heads].contiguous(), banks, softmax_scale, out, lse,
+        live_heads=heads if heads == 8 else None,
+    )  # fmt: skip
+
+    logits = torch.einsum("thd,twd->thw", exact[:, :heads], k) * scale
+    logits = logits.masked_fill((index < 0)[:, None], float("-inf"))
+    ref_lse = torch.logsumexp(logits, -1)
+    ref = torch.einsum(
+        "thw,twd->thd", torch.exp(logits - ref_lse[..., None]), k[..., :512]
+    )
+    error = (out[:, :heads].double() - ref).norm() / ref.norm()
+    assert error < 3e-3  # BF16 output rounding
+    assert (lse[:, :heads].double() - ref_lse).abs().max() < 1e-4
+
+
+@pytest.mark.parametrize("splits", [3, 5, 6, 7])
+@pytest.mark.parametrize("num_banks", [1, 2])
+def test_loop_sparse_decode_uneven_cluster_splits(splits, num_banks):
+    """With 8 live heads a token's cluster may have 3, 5, 6 or 7 CTAs, which
+    reduce uneven runs of the latent dims: against FP64 attention, every dim
+    of every head written."""
+    from vllm.models.glm_loop.nvidia.ops.sparse_decode import sparse_decode
+
+    if not current_platform.is_device_capability_family(100):
+        pytest.skip("CuTe DSL kernels target SM100")
+    g = torch.Generator(device="cuda").manual_seed(splits)
+    tokens, banks, keys = 8, [], []
+    for bank in range(num_banks):
+        cache, bank_keys = _nvfp4_rows(4096, g)
+        shape = (tokens, 2048 // (bank + 1))
+        index = torch.randint(0, 4096, shape, generator=g, device="cuda").int()
+        banks.append((cache, index))
+        keys.append(bank_keys[index.long()])
+    k = torch.cat(keys, 1)
+    q = (torch.randn(tokens, 8, 576, generator=g, device="cuda") * 0.3).bfloat16()
+    out = torch.full((tokens, 16, 512), float("nan"), device="cuda").bfloat16()
+    lse = torch.empty(tokens, 16, device="cuda")
+    scale = 576**-0.5
+    sparse_decode(q, banks, scale, out, lse, splits, live_heads=8, parts=1)
+
+    logits = torch.einsum("thd,twd->thw", q.double(), k) * scale
+    ref_lse = torch.logsumexp(logits, -1)
+    p = torch.exp(logits - ref_lse[..., None])
+    ref = torch.einsum("thw,twd->thd", p, k[..., :512])
+    error = (out[:, :8].double() - ref).norm() / ref.norm()
+    assert error < 3e-3  # BF16 output rounding
+    assert (lse[:, :8].double() - ref_lse).abs().max() < 1e-4

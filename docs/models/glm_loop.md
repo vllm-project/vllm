@@ -131,6 +131,27 @@ target's expanded execution schedule, and shares the target's embedding and LM
 head. A checkpoint must include `num_nextn_predict_layers` and its corresponding
 MTP weights. More than one speculative token reuses the trained MTP layers.
 
+GLM-5.4 also serves with DFlash2, using the public draft
+[`Inferact/GLM-5.4-DFlash2`](https://huggingface.co/Inferact/GLM-5.4-DFlash2):
+
+```bash
+vllm serve zai-org/GLM-5.4 \
+    --tensor-parallel-size 8 \
+    --speculative-config '{"model": "Inferact/GLM-5.4-DFlash2", "method": "dflash", "num_speculative_tokens": 7, "draft_tensor_parallel_size": 1, "attention_backend": "FLASH_ATTN", "kv_cache_dtype": "auto", "draft_sample_method": "probabilistic", "rejection_sample_method": "block"}'
+```
+
+The draft samples among its top 16 candidates at the request's temperature
+and passes its probabilities to block verification. It reads the target's
+residual stream at effective layers 82, 88, 94, 100 and 106 of the unrolled
+loop schedule (the looped layers count once per cycle; 106 is the final
+norm's input), runs its own sliding-window attention layers in a BF16 KV
+cache, and shares the target's embedding and LM head.
+`draft_tensor_parallel_size: 1` replicates the draft on every TP rank; it is
+required at TP8, where the draft's 12 KV heads do not split, and optional at
+TP4. With data and expert parallelism the draft runs on each rank as is.
+DFlash with prefill/decode disaggregation or context parallelism is not
+supported yet.
+
 Data parallelism with expert parallelism is supported, for example on four GPUs:
 
 ```bash
@@ -208,12 +229,32 @@ per stage. Pipeline parallelism runs without the specialized decode and does
 not support KV layer sharding.
 
 Sequence and context parallelism, DBO, EPLB (except with MegaMoE above),
-HiSparse, and speculative methods other than MTP are currently unsupported. Start with eager execution when validating a new checkpoint.
+HiSparse, and speculative methods other than MTP and DFlash are currently
+unsupported. Start with eager execution when validating a new checkpoint.
 
 TP query sharding (`sparse_mla_shard_q`) is disabled for GLM-5.4 because
 later-cycle attention reuses token-aligned top-k indices across its KV banks.
 KV layer sharding uses a fully allocated backing buffer, so it disables
 the extensible KV cache and sizes its capacity from profiling estimates.
+
+## Latency-specialized decode
+
+On SM100-family GPUs with TP2 or more (no data, expert or pipeline
+parallelism, no `VLLM_BATCH_INVARIANT`), decode steps of up to 128 tokens
+run fused kernels: the TP all-reduce fused with the next RMSNorm, small-M MoE
+kernels for MXFP8 and NVFP4 experts, sparse MLA decode kernels for the FP8
+and `nvfp4_ds_mla` caches, and low-latency MXFP8 projections. Each kernel runs
+only at the token counts where it is faster than the stock path.
+
+`--additional-config '{"decode_backend": "stock"}'` turns all of this off, and
+`"latency_specialized"` raises instead of falling back on an unsupported
+deployment (the default, `"auto"`, falls back). Individual kernels are switched
+off with their `--additional-config` keys, for example
+`{"glm_loop_sparse_mla": false}`: `glm_loop_small_m_moe`,
+`glm_loop_moe_ll_nvfp4`, `glm_loop_mega_moe_nv`, `glm_loop_sparse_mla`,
+`glm_loop_fused_banks`, `glm_loop_prologue_later_cycle`,
+`glm_loop_prologue_fp8w`, `glm_loop_ll_mxfp8`, `glm_loop_indexer_chain`,
+`glm_loop_pdl_audit` and `glm_loop_decode_topk`.
 
 ## FP8 MLA KV scales
 

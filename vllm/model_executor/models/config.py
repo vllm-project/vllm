@@ -397,14 +397,16 @@ class GlmLoopForCausalLMConfig(VerifyAndUpdateConfig):
                 "only the MegaMoE experts (--moe-backend deep_gemm_mega_moe, the "
                 "NVFP4 default) support it",
             )
-        if (
-            vllm_config.speculative_config is not None
-            and vllm_config.speculative_config.method != "mtp"
+        # DFlash drafts read aux hidden states of the target's forward
+        # (`set_aux_hidden_state_layers`) and keep their own attention layers
+        # in separate KV cache groups.
+        if vllm_config.speculative_config is not None and (
+            vllm_config.speculative_config.method not in ("mtp", "dflash")
         ):
             reject(
                 "--speculative-config",
                 vllm_config.speculative_config.method,
-                "only MTP speculative decoding is supported",
+                "only MTP and DFlash speculative decoding are supported",
             )
         if vllm_config.attention_config.hisparse_config is not None:
             reject(

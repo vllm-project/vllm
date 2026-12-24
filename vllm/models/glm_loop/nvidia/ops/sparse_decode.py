@@ -29,9 +29,9 @@ group's softmax overlaps the other's tensor-core work. Per block of a group:
   the E4M3 values of 4 keys x 8 dims per lane in registers.
 
 The CTAs then reduce the splits over distributed shared memory: each pushes
-its unnormalized outputs, by dims, into the CTA that reduces those dims (with
-8 or more splits the two groups merge first), so no combine kernel is
-launched.
+its unnormalized outputs, by dims, into the CTA that reduces those dims (runs
+of the 512 cut at multiples of 8, uneven with 3, 5, 6 or 7 CTAs; with 8 or
+more splits the two groups merge first), so no combine kernel is launched.
 
 A rank with 8 heads (TP8) pads them to the 16; `live_heads=8` then takes the
 keys (for `S`) and the latent dims (for `P V`) as the MMAs' M and the 8 heads
@@ -65,6 +65,11 @@ HEADS = 16
 DIM = 576  # latent 512 + RoPE 64
 LATENT = 512
 ROW_BYTES = 656  # 512 FP8, 4 FP32 scales, 64 BF16 RoPE values
+# nvfp4_ds_mla: 512 E2M1 (2 per byte, low nibble first), 64 E4M3 RoPE values,
+# 32 E4M3 scales (one per 16 latent dims, scale s at byte 8 (s & 3) + (s >> 2)).
+NVFP4_ROW_BYTES = 352
+NVFP4_ROPE = 256
+NVFP4_SCALES = 320
 BLOCK = 64  # keys per block
 GROUPS = 2
 WARPS = 8  # per group
@@ -78,6 +83,15 @@ PART_STRIDE = BLOCK + 8  # FP32 Q K^T chunk partials per head row
 LOG2E = 1.4426950408889634
 LN2 = 0.6931471805599453
 PART_TOKENS = 32  # tokens the two-cluster plan has slots for
+CLUSTERS = (2, 3, 4, 5, 6, 7, 8, 16)  # CTAs per cluster the planner weighs
+# A CTA's fixed cost (prologue, cluster reduction) in key blocks of its
+# pipeline, with 8 live heads and with 16 (GB200).
+CTA_BLOCKS = 3.4
+CTA_BLOCKS_16 = 4.5
+# What clusters of 3 or 5 CTAs cost a wave more, in blocks, when the waves
+# fill every slot (GB200: 46 3-CTA clusters 2.1 us more than 45, 28 5-CTA
+# clusters 2.9 us more than 27; 92 3-CTA clusters 5.9 us more than 91).
+FULL_WAVE_BLOCKS = 2
 # An empty slot of the parts' scratch: in its log2-sum half a NaN that the
 # kernel never stores (its NaNs are 0x7FC00000).
 EMPTY_SLOT = 0x7FC0DEAD00000000
@@ -89,6 +103,35 @@ def _e4m3x4_to_f16(word):
     code = "{ .reg .b16 lo,hi; mov.b32 {lo,hi},$2; "
     code += "cvt.rn.f16x2.e4m3x2 $0,lo; cvt.rn.f16x2.e4m3x2 $1,hi; }"
     return code, "=r,=r,r", (Uint32(word),)
+
+
+@asm((Uint32,) * 4, pure=True)
+def _e2m1x8_to_f16(word, scale):
+    """Eight E2M1 values (low nibble first) times the E4M3 byte `scale` as four
+    FP16x2 words, exactly (at most 5 significant bits, inside FP16's range)."""
+    code = "{ .reg .b8 b0,b1,b2,b3; .reg .b16 s,z; .reg .b32 t,f; "
+    code += "prmt.b32 t,$5,0,0x0000; mov.b32 {s,z},t; cvt.rn.f16x2.e4m3x2 f,s; "
+    code += "mov.b32 {b0,b1,b2,b3},$4; "
+    for i in range(4):
+        code += f"cvt.rn.f16x2.e2m1x2 t,b{i}; mul.rn.f16x2 ${i},t,f; "
+    code += "}"
+    return code, "=r,=r,=r,=r,r,r", (Uint32(word), Uint32(scale))
+
+
+@asm((Uint32, Uint32), pure=True)
+def _e4m3x4_to_bf16(word):
+    """Four E4M3 values (byte order) as two BF16x2 words, exactly."""
+    code = "{ .reg .b16 lo,hi,a,b,c,d; .reg .b32 x,y; .reg .f32 fa,fb,fc,fd; "
+    code += "mov.b32 {lo,hi},$2; cvt.rn.f16x2.e4m3x2 x,lo; cvt.rn.f16x2.e4m3x2 y,hi; "
+    code += "mov.b32 {a,b},x; mov.b32 {c,d},y; cvt.f32.f16 fa,a; cvt.f32.f16 fb,b; "
+    code += "cvt.f32.f16 fc,c; cvt.f32.f16 fd,d; "
+    code += "cvt.rn.bf16x2.f32 $0,fb,fa; cvt.rn.bf16x2.f32 $1,fd,fc; }"
+    return code, "=r,=r,r", (Uint32(word),)
+
+
+def _nvfp4_scale_byte(index):
+    """Byte offset of latent scale `index` (16 dims each) in an nvfp4 row."""
+    return NVFP4_SCALES + 8 * (index % 4) + index // 4
 
 
 @asm(Uint32, pure=True)
@@ -146,12 +189,19 @@ def _pow2_reciprocal(value):
     return code, "=f,r", (_float_bits_u(value),)
 
 
-@asm()
-def _bulk_copy(dst, src, barrier):
-    """One cache row from global into shared memory, counted on `barrier`."""
-    code = "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
-    code += f"[$0],[$1],{ROW_BYTES},[$2];"
-    return code, "r,l,r", (dst, src, barrier)
+def _bulk_copier(size):
+    @asm()
+    def copy(dst, src, barrier):
+        """One cache row from global into shared memory, counted on `barrier`."""
+        code = "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
+        code += f"[$0],[$1],{size},[$2];"
+        return code, "r,l,r", (dst, src, barrier)
+
+    return copy
+
+
+_bulk_copy = _bulk_copier(ROW_BYTES)
+_bulk_copy_nvfp4 = _bulk_copier(NVFP4_ROW_BYTES)
 
 
 @asm()
@@ -227,13 +277,45 @@ def _f32x4(pointer):
     )
 
 
+def _first_dim(split, splits):
+    """The first latent dim cluster CTA `split` of `splits` reduces."""
+    return 8 * (LATENT // 8 * split // splits)
+
+
+def _raw_bytes(row_bytes: int) -> int:
+    """The stages, at least the merge handoff's 64 KB plus its references."""
+    return max(
+        GROUPS * STAGES * BLOCK * row_bytes,
+        64 * 1024 + (WARPS * 32 * 32 + WARPS) * 4,
+    )
+
+
+def smem_bytes(splits: int, blocks: int, parts: int, row_bytes: int) -> int:
+    """Dynamic shared memory of a CTA of `splits` per cluster over `blocks`
+    key blocks per token in `parts` clusters, on `row_bytes` cache rows."""
+    part_blocks = -(-blocks // parts)
+    most = -(-part_blocks // splits)
+    smem = _raw_bytes(row_bytes) + GROUPS * 4 * HEADS * PART_STRIDE * 4
+    smem += GROUPS * 4 * HEADS * P_STRIDE * 2
+    smem += GROUPS * (3 * HEADS + 8 + 4 * BLOCK) * 4
+    return smem + most * BLOCK * 4 + splits * GROUPS * HEADS * 4 + 32 * 4 + 1024
+
+
 class _Kernel:
     def __init__(
         self, splits, widths, q_strides, out_strides, index_strides, scale,
         head_groups, live, maps=(None, None), parts=1, *, kv_scale_is_pow2=True,
+        nvfp4=False, fp8_q=False,
     ):  # fmt: skip
         self.splits = splits
+        # FP8 (E4M3) query, widened to BF16 exactly as it is staged; its
+        # per-tensor scale is part of `scale`.
+        self.fp8_q = fp8_q
         self.kv_scale_is_pow2 = kv_scale_is_pow2
+        # nvfp4_ds_mla rows: the latent's scales are folded into its FP16
+        # values, so every key's chunk scale is 1.
+        self.nvfp4 = nvfp4
+        self.row_bytes = NVFP4_ROW_BYTES if nvfp4 else ROW_BYTES
         # Clusters per token (1 or 2): each attends a contiguous run of the
         # blocks; two meet in `scratch`.
         self.parts = parts
@@ -245,7 +327,13 @@ class _Kernel:
         # Heads 0..live - 1 are real; the rest are padding nobody reads.
         self.live = live
         self.width1, self.width2 = widths
-        assert self.width1 % BLOCK == 0 and LATENT % splits == 0
+        assert self.width1 % BLOCK == 0
+        # 3, 5, 6 or 7 CTAs (8 live heads, one cluster per token) reduce runs
+        # of the latent dims cut at multiples of 8 (`_first_dim`), each at most
+        # `width` long.
+        self.even = LATENT % splits == 0
+        assert self.even or (live == 8 and parts == 1 and splits < 8)
+        self.width = 8 * -(-LATENT // 8 // splits)
         self.keys = self.width1 + self.width2
         self.blocks = -(-self.keys // BLOCK)
         self.blocks1 = self.width1 // BLOCK
@@ -254,19 +342,16 @@ class _Kernel:
         self.scale_log2 = scale * LOG2E
         part_blocks = -(-self.blocks // parts)
         self.most = -(-part_blocks // splits)
-        self.raw_bytes = GROUPS * STAGES * BLOCK * ROW_BYTES
+        self.raw_bytes = _raw_bytes(self.row_bytes)
         # With 8 or more splits the groups merge before the cluster reduction.
         self.merge = splits >= 8
         self.sources = splits * (1 if self.merge else GROUPS)
         # Received outputs and stats, then (merging) group 1's handoff at 64 KB.
-        received = HEADS * (LATENT * self.sources // splits + 2 * self.sources) * 4
+        received = HEADS * (self.width + 2) * self.sources * 4
         assert received <= (64 * 1024 if self.merge else self.raw_bytes)
         assert self.raw_bytes >= 64 * 1024 + (WARPS * 32 * 32 + WARPS) * 4
         assert self.raw_bytes >= HEADS * Q_STRIDE * 2
-        smem = self.raw_bytes + GROUPS * 4 * HEADS * PART_STRIDE * 4
-        smem += GROUPS * 4 * HEADS * P_STRIDE * 2
-        smem += GROUPS * (3 * HEADS + 8 + 4 * BLOCK) * 4
-        smem += self.most * BLOCK * 4 + splits * GROUPS * HEADS * 4 + 32 * 4 + 1024
+        smem = smem_bytes(splits, self.blocks, parts, self.row_bytes)
         assert smem <= SMEM_LIMIT, smem
         self.smem = smem
         # With 8 live heads (TP8) the MMAs take the keys (S) or the latent
@@ -275,7 +360,10 @@ class _Kernel:
         # Group 1 never has a second block: its stage 1 is free to receive
         # the cluster reduction while other CTAs still use their stages.
         self.spare_stage = (
-            self.merge and self.most // 2 <= 1 and received <= BLOCK * ROW_BYTES
+            self.merge
+            and self.most // 2 <= 1
+            and received <= BLOCK * self.row_bytes
+            and GROUPS * STAGES * BLOCK * self.row_bytes == self.raw_bytes
         )
 
     @cute.jit
@@ -336,7 +424,8 @@ class _Kernel:
         group, gwarp = warp // WARPS, warp % WARPS
         gtid = tid % GROUP_THREADS
         smem = cutlass.utils.SmemAllocator()
-        raw = alloc(smem, Uint8, (GROUPS, STAGES, BLOCK, ROW_BYTES), 128)
+        raw = alloc(smem, Uint8, (self.raw_bytes,), 128)
+        rb = self.row_bytes
         partial = alloc(smem, Float32, (GROUPS, 4, HEADS, PART_STRIDE), 128)
         probs = alloc(smem, Uint32, (GROUPS, 4, HEADS, P_STRIDE // 2), 128)
         row_max = alloc(smem, Float32, (GROUPS, HEADS), 16)
@@ -368,22 +457,33 @@ class _Kernel:
         # dims 16 (tid % 32).. (latent) and, for tid < 128, RoPE dims
         # 8 (tid % 8).. of head tid // 8.
         q_token, q_head = self.q_strides
-        q = q + Int64(head_group * HEADS * q_head * 2)
+        q_bytes = 1 if self.fp8_q else 2
+        q = q + Int64(head_group * HEADS * q_head * q_bytes)
         out = out + Int64(head_group * HEADS * self.out_strides[1] * 2)
-        staged = cute.recast_ptr(raw.iterator + BLOCK * ROW_BYTES, dtype=Uint32)
+        staged = cute.recast_ptr(raw.iterator + BLOCK * rb, dtype=Uint32)
         head = tid // 32
-        source = q + (token * q_token + head * q_head + 16 * (tid % 32)) * 2
-        words = list(load_words(source, count=4, mutable=True))
-        words += list(load_words(source + 16, count=4, mutable=True))
+        source = q + (token * q_token + head * q_head + 16 * (tid % 32)) * q_bytes
+        # With 8 live heads the query may have only those (no padded copy):
+        # the padding heads' rows are zeros nobody reads.
+        words = [Uint32(0)] * 8
+        if head < self.live:
+            if cutlass.const_expr(self.fp8_q):
+                codes = load_words(source, count=4, mutable=True)
+                words = [w for code in codes for w in _e4m3x4_to_bf16(code)]
+            else:
+                words = list(load_words(source, count=4, mutable=True))
+                words += list(load_words(source + 16, count=4, mutable=True))
         rope_head, rope_dim = tid // 8, LATENT + 8 * (tid % 8)
         rope = [Uint32(0)] * 4
-        if tid < HEADS * 8:
-            rope = list(
-                load_words(
-                    q + (token * q_token + rope_head * q_head + rope_dim) * 2,
-                    count=4, mutable=True,
-                )
-            )  # fmt: skip
+        if tid < self.live * 8:
+            rope_source = (
+                q + (token * q_token + rope_head * q_head + rope_dim) * q_bytes
+            )
+            if cutlass.const_expr(self.fp8_q):
+                rope_codes = load_words(rope_source, count=2, mutable=True)
+                rope = [w for code in rope_codes for w in _e4m3x4_to_bf16(code)]
+            else:
+                rope = list(load_words(rope_source, count=4, mutable=True))
 
         # This CTA's cache rows, -1 past the list or masked. A mapped bank's
         # indices are logical (token positions of the request) and go through
@@ -451,6 +551,10 @@ class _Kernel:
         qa = cute.make_rmem_tensor(cute.make_layout((9, 4)), Uint32)
         for i in cutlass.range_constexpr(9):
             dim = 128 * chunk + 16 * i + 4 * quad
+            if cutlass.const_expr(self.nvfp4):
+                # A lane's 4 bytes hold 8 dims: steps 2 j and 2 j + 1 take
+                # their first and last 4.
+                dim = 128 * chunk + 32 * (i // 2) + 8 * quad + 4 * (i % 2)
             if i == 8:
                 dim = LATENT + 16 * chunk + 4 * quad
             # Transposed, the fragments of heads `row + 8` are never used.
@@ -486,7 +590,7 @@ class _Kernel:
                     raw, rows, landed, group, b + 1, first, kv1, kv2, zero, gtid
                 )
             block = 2 * b + group
-            stage = raw.iterator + (group * STAGES + b % STAGES) * BLOCK * ROW_BYTES
+            stage = raw.iterator + (group * STAGES + b % STAGES) * BLOCK * rb
 
             if cutlass.const_expr(self.transposed):
                 # S^T = K Q^T: M is 16 keys (rows `row` and `row + 8` of the
@@ -498,40 +602,75 @@ class _Kernel:
                     t_latent = zeros((1, 4), Float32)
                     t_rope = zeros((1, 4), Float32)
                     keys = [32 * keyset + 16 * m + row + 8 * r for r in range(2)]
+                    pair = [(Uint32(0),) * 4] * 2
                     for i in cutlass.range_constexpr(9):
                         b_q = (qa[i, 0], qa[i, 2])
                         if i == 8:
-                            ka, kb = [
-                                load_words(
-                                    stage + keys[r] * ROW_BYTES + LATENT + 16
-                                    + 2 * (16 * chunk + 4 * quad),
-                                    shared=True,
-                                )
-                                for r in range(2)
-                            ]  # fmt: skip
+                            if cutlass.const_expr(self.nvfp4):
+                                ka, kb = [
+                                    _e4m3x4_to_bf16(
+                                        load_words(
+                                            stage + keys[r] * rb + NVFP4_ROPE
+                                            + 16 * chunk + 4 * quad,
+                                            count=1, shared=True,
+                                        )[0]
+                                    )
+                                    for r in range(2)
+                                ]  # fmt: skip
+                            else:
+                                ka, kb = [
+                                    load_words(
+                                        stage + keys[r] * rb + LATENT + 16
+                                        + 2 * (16 * chunk + 4 * quad),
+                                        shared=True,
+                                    )
+                                    for r in range(2)
+                                ]  # fmt: skip
                             mma_into(
                                 t_rope[0, None], (ka[0], kb[0], ka[1], kb[1]), b_q,
                                 bf16=True,
                             )  # fmt: skip
                         else:
-                            ka, kb = [
-                                _e4m3x4_to_f16(
-                                    load_words(
-                                        stage + keys[r] * ROW_BYTES + 128 * chunk
-                                        + 16 * i + 4 * quad,
-                                        count=1, shared=True,
-                                    )[0]
-                                )
-                                for r in range(2)
-                            ]  # fmt: skip
+                            if cutlass.const_expr(self.nvfp4):
+                                if cutlass.const_expr(i % 2 == 0):
+                                    index = 8 * chunk + 2 * (i // 2) + quad // 2
+                                    for r in cutlass.range_constexpr(2):
+                                        key_row = stage + keys[r] * rb
+                                        pair[r] = _e2m1x8_to_f16(
+                                            load_words(
+                                                key_row + 64 * chunk + 16 * (i // 2)
+                                                + 4 * quad,
+                                                count=1, shared=True,
+                                            )[0],
+                                            load_words(
+                                                key_row + _nvfp4_scale_byte(index),
+                                                count=1, shared=True,
+                                                word_type="u8",
+                                            )[0],
+                                        )  # fmt: skip
+                                ka = pair[0][2 * (i % 2) : 2 * (i % 2) + 2]
+                                kb = pair[1][2 * (i % 2) : 2 * (i % 2) + 2]
+                            else:
+                                ka, kb = [
+                                    _e4m3x4_to_f16(
+                                        load_words(
+                                            stage + keys[r] * rb + 128 * chunk
+                                            + 16 * i + 4 * quad,
+                                            count=1, shared=True,
+                                        )[0]
+                                    )
+                                    for r in range(2)
+                                ]  # fmt: skip
                             mma_into(
                                 t_latent[0, None], (ka[0], kb[0], ka[1], kb[1]), b_q
                             )
                     for r in cutlass.range_constexpr(2):
-                        key_scale_r = load_words(
-                            stage + keys[r] * ROW_BYTES + LATENT + 4 * chunk, count=1,
-                            shared=True, result_type=Float32, word_type="f32",
-                        )[0]  # fmt: skip
+                        key_scale_r = Float32(1.0)
+                        if cutlass.const_expr(not self.nvfp4):
+                            key_scale_r = load_words(
+                                stage + keys[r] * rb + LATENT + 4 * chunk, count=1,
+                                shared=True, result_type=Float32, word_type="f32",
+                            )[0]  # fmt: skip
                         top = cute.arch.fmax(top, key_scale_r)
                         if quad == 0:
                             store_words(
@@ -558,16 +697,42 @@ class _Kernel:
                 # S = Q K^T: the chunk's latent in FP16 times its scale, plus RoPE.
                 s_latent = zeros((4, 4), Float32)
                 s_rope = zeros((4, 4), Float32)
+                pairs = [(Uint32(0),) * 4] * 4
                 for i in cutlass.range_constexpr(9):
                     a = tuple(qa[i, h] for h in range(4))
                     for n in cutlass.range_constexpr(4):
-                        key_row = stage + (32 * keyset + 8 * n + row) * ROW_BYTES
+                        key_row = stage + (32 * keyset + 8 * n + row) * rb
                         if i == 8:
-                            kb = load_words(
-                                key_row + LATENT + 16 + 2 * (16 * chunk + 4 * quad),
-                                shared=True,
-                            )
+                            if cutlass.const_expr(self.nvfp4):
+                                (word,) = load_words(
+                                    key_row + NVFP4_ROPE + 16 * chunk + 4 * quad,
+                                    count=1, shared=True,
+                                )  # fmt: skip
+                                kb = _e4m3x4_to_bf16(word)
+                            else:
+                                kb = load_words(
+                                    key_row + LATENT + 16 + 2 * (16 * chunk + 4 * quad),
+                                    shared=True,
+                                )
                             mma_into(s_rope[n, None], a, kb, bf16=True)
+                        elif cutlass.const_expr(self.nvfp4):
+                            if cutlass.const_expr(i % 2 == 0):
+                                index = 8 * chunk + 2 * (i // 2) + quad // 2
+                                pairs[n] = _e2m1x8_to_f16(
+                                    load_words(
+                                        key_row + 64 * chunk + 16 * (i // 2) + 4 * quad,
+                                        count=1, shared=True,
+                                    )[0],
+                                    load_words(
+                                        key_row + _nvfp4_scale_byte(index),
+                                        count=1, shared=True, word_type="u8",
+                                    )[0],
+                                )  # fmt: skip
+                            mma_into(
+                                s_latent[n, None],
+                                a,
+                                pairs[n][2 * (i % 2) : 2 * (i % 2) + 2],
+                            )
                         else:
                             (word,) = load_words(
                                 key_row + 128 * chunk + 16 * i + 4 * quad,
@@ -578,14 +743,16 @@ class _Kernel:
                 top = Float32(0.0)
                 for n in cutlass.range_constexpr(4):
                     column = 32 * keyset + 8 * n + 2 * quad
-                    key_scales = [
-                        load_words(
-                            stage + (column + e) * ROW_BYTES + LATENT + 4 * chunk,
-                            count=1, shared=True, result_type=Float32,
-                            word_type="f32",
-                        )[0]
-                        for e in range(2)
-                    ]  # fmt: skip
+                    key_scales = [Float32(1.0), Float32(1.0)]
+                    if cutlass.const_expr(not self.nvfp4):
+                        key_scales = [
+                            load_words(
+                                stage + (column + e) * rb + LATENT + 4 * chunk,
+                                count=1, shared=True, result_type=Float32,
+                                word_type="f32",
+                            )[0]
+                            for e in range(2)
+                        ]  # fmt: skip
                     top = cute.arch.fmax(
                         top, cute.arch.fmax(key_scales[0], key_scales[1])
                     )
@@ -654,26 +821,49 @@ class _Kernel:
                         acc[n, e] = acc[n, e] * alphas[e // 2]
             matrix, r8 = lane // 8, lane % 8
             for kk in cutlass.range_constexpr(4):
-                vb = [[None, None], [None, None]]
+                vb: list[Any] = [[None, None], [None, None]]
                 for f in cutlass.range_constexpr(2):
-                    vwords = [
-                        load_words(
-                            stage
-                            + (16 * kk + 2 * quad + e + 8 * f) * ROW_BYTES
-                            + 64 * gwarp
-                            + 8 * row,
-                            shared=True,
-                        )
-                        for e in range(2)
-                    ]
                     pairs = []
-                    for half in cutlass.range_constexpr(2):
-                        for sel in (0x5140, 0x7362):
-                            pairs += list(
-                                _e4m3x4_to_f16(
-                                    _prmt(vwords[0][half], vwords[1][half], sel)
+                    if cutlass.const_expr(self.nvfp4):
+                        # Dims 64 gwarp + 8 row.. of the two keys (scale
+                        # 4 gwarp + row // 2), paired per dim.
+                        per_key = []
+                        for e in cutlass.range_constexpr(2):
+                            key_row = stage + (16 * kk + 2 * quad + e + 8 * f) * rb
+                            per_key.append(
+                                _e2m1x8_to_f16(
+                                    load_words(
+                                        key_row + 32 * gwarp + 4 * row,
+                                        count=1, shared=True,
+                                    )[0],
+                                    load_words(
+                                        key_row
+                                        + _nvfp4_scale_byte(4 * gwarp + row // 2),
+                                        count=1, shared=True, word_type="u8",
+                                    )[0],
                                 )
+                            )  # fmt: skip
+                        for w in cutlass.range_constexpr(4):
+                            for sel in (0x5410, 0x7632):
+                                pairs.append(_prmt(per_key[0][w], per_key[1][w], sel))
+                    else:
+                        vwords = [
+                            load_words(
+                                stage
+                                + (16 * kk + 2 * quad + e + 8 * f) * rb
+                                + 64 * gwarp
+                                + 8 * row,
+                                shared=True,
                             )
+                            for e in range(2)
+                        ]
+                        for half in cutlass.range_constexpr(2):
+                            for sel in (0x5140, 0x7362):
+                                pairs += list(
+                                    _e4m3x4_to_f16(
+                                        _prmt(vwords[0][half], vwords[1][half], sel)
+                                    )
+                                )
                     vb[f] = pairs
                 if cutlass.const_expr(self.transposed):
                     # Tile t's rows are dims 2 t and 2 t + 1 of the lane's 8.
@@ -704,12 +894,13 @@ class _Kernel:
                     for n in cutlass.range_constexpr(8):
                         mma_into(acc[n, None], a, (vb[0][n], vb[1][n]))
 
-        width = LATENT // self.splits
+        width = self.width
+        first_dim = _first_dim(split, self.splits)
         sources = self.sources
         received = cute.recast_ptr(raw.iterator, dtype=Float32)
         if cutlass.const_expr(self.spare_stage):
             received = cute.recast_ptr(
-                raw.iterator + (GROUPS * STAGES - 1) * BLOCK * ROW_BYTES, dtype=Float32
+                raw.iterator + (GROUPS * STAGES - 1) * BLOCK * rb, dtype=Float32
             )
         stats = received + sources * HEADS * width  # [source][max, sum][head]
         source = split * GROUPS + group
@@ -803,9 +994,10 @@ class _Kernel:
             if cutlass.const_expr(self.transposed):
                 # Lane (row, quad) holds dims 64 gwarp + 8 row + 2 t + r of
                 # heads 2 quad + hh (acc[t, 2 r + hh]).
+                owner = (self.splits * (8 * gwarp + row + 1) - 1) // (LATENT // 8)
                 for hh in cutlass.range_constexpr(2):
                     offset = (source * HEADS + 2 * quad + hh) * width
-                    offset = offset + start - owner * width
+                    offset = offset + start - _first_dim(owner, self.splits)
                     for c in cutlass.range_constexpr(2):
                         dims = [4 * c + k for k in range(4)]
                         _push4(
@@ -876,23 +1068,34 @@ class _Kernel:
                 received, coef, peaks, scratch, out, lse, token, part, split, tid
             )
         else:
+            dims = _first_dim(split + 1, self.splits) - first_dim
             for e in cutlass.range_constexpr(0, self.live * width, 2 * THREADS):
                 if e + 2 * tid < self.live * width:
                     head, dim = (e + 2 * tid) // width, (e + 2 * tid) % width
-                    pair = [Float32(0.0), Float32(0.0)]
-                    for i in cutlass.range_constexpr(sources):
-                        values = load_words(
-                            received + (i * HEADS + head) * width + dim, shared=True,
-                            result_type=Float32, word_type="f32",
-                        )  # fmt: skip
-                        for j in cutlass.range_constexpr(2):
-                            pair[j] = pair[j] + coef[i, head] * values[j]
-                    _store_bf16x2(
-                        out
-                        + (token * o_token + head * o_head + split * width + dim) * 2,
-                        pair[0],
-                        pair[1],
-                    )
+                    if cutlass.const_expr(self.even):
+                        self.write(received, coef, out, token, head, first_dim, dim)
+                    else:
+                        if dim < dims:
+                            self.write(received, coef, out, token, head, first_dim, dim)
+
+    @cute.jit
+    def write(self, received, coef, out, token, head, first_dim, dim):
+        """Dims `dim`, `dim + 1` of this CTA's run for `head`: the sources'
+        values merged by their coefficients, as BF16."""
+        pair = [Float32(0.0), Float32(0.0)]
+        for i in cutlass.range_constexpr(self.sources):
+            values = load_words(
+                received + (i * HEADS + head) * self.width + dim, shared=True,
+                result_type=Float32, word_type="f32",
+            )  # fmt: skip
+            for j in cutlass.range_constexpr(2):
+                pair[j] = pair[j] + coef[i, head] * values[j]
+        o_token, o_head = self.out_strides
+        _store_bf16x2(
+            out + (token * o_token + head * o_head + first_dim + dim) * 2,
+            pair[0],
+            pair[1],
+        )
 
     @cute.jit
     def merge_two(
@@ -1051,10 +1254,11 @@ class _Kernel:
         base = kv1
         if first + block >= self.blocks1:
             base = kv2
-        stage = raw.iterator + (group * STAGES + b % STAGES) * BLOCK * ROW_BYTES
+        rb = self.row_bytes
+        stage = raw.iterator + (group * STAGES + b % STAGES) * BLOCK * rb
         barrier = landed.iterator + group * STAGES + b % STAGES
         if gtid == 0:
-            cute.arch.mbarrier_arrive_and_expect_tx(barrier, BLOCK * ROW_BYTES)
+            cute.arch.mbarrier_arrive_and_expect_tx(barrier, BLOCK * rb)
         # A warp issues its bulk copies one lane at a time: eight per warp.
         lane = gtid % 32
         if lane < BLOCK // WARPS:
@@ -1062,10 +1266,9 @@ class _Kernel:
             index = rows[block, k]
             source = zero
             if index >= 0:
-                source = base + Int64(index) * ROW_BYTES
-            _bulk_copy(
-                shared_address(stage + k * ROW_BYTES), source, shared_address(barrier)
-            )
+                source = base + Int64(index) * rb
+            copy = _bulk_copy_nvfp4 if self.nvfp4 else _bulk_copy
+            copy(shared_address(stage + k * rb), source, shared_address(barrier))
 
 
 _compiled: dict[tuple, Any] = {}
@@ -1085,15 +1288,52 @@ def _exchange_slots(device: torch.device) -> torch.Tensor:
     return _slots[key]
 
 
-def plan_for(tokens: int, live: int) -> tuple[int, int]:
-    """(CTAs per cluster, clusters per token). With 8 live heads, once the
-    tokens outnumber the 8-CTA clusters that run at once, two 4-CTA clusters per
-    token, while all of them run at once, give a token 8 CTAs again."""
-    splits = splits_for(tokens)
-    limits = _active_clusters[torch.accelerator.current_device_index()]
-    if live == 8 and splits < 8 and 2 * tokens <= min(limits[4], 2 * PART_TOKENS):
-        return 4, 2
-    return splits, 1
+def active_clusters() -> dict[int, int]:
+    """Clusters of 1 to 8 and 16 CTAs of the current device that run at once
+    (a CTA's shared memory takes an SM)."""
+    device = torch.accelerator.current_device_index()
+    if device not in _active_clusters:
+        info = cutlass.utils.HardwareInfo()
+        limits = {size: info.get_max_active_clusters(size) for size in CLUSTERS}
+        limits[1] = torch.cuda.get_device_properties(device).multi_processor_count
+        _active_clusters[device] = limits
+    return _active_clusters[device]
+
+
+def plan_for(
+    tokens: int, live: int, limits: dict[int, int], blocks: int, row_bytes: int
+) -> tuple[int, int]:
+    """(CTAs per cluster, clusters per token) for `tokens` over `blocks` key
+    blocks each: of the cluster sizes in `limits` (`active_clusters`) whose
+    CTAs' shared memory holds their keys, the one whose waves of clusters take
+    the least time, a wave about `CTA_BLOCKS` plus its CTAs' blocks. So the
+    largest cluster of which every token's runs at once, unless more waves of
+    smaller blocks per CTA are faster (GB200, 8 live heads, 80 tokens: two
+    waves of 3-CTA clusters, 11 blocks a CTA, beat one wave of single CTAs, 32
+    blocks a CTA). With 8 live heads,
+    clusters of 3, 5, 6 and 7 CTAs, and two 4-CTA clusters per token (up to
+    `PART_TOKENS`), are plans too. Clusters of an odd size that fill every
+    slot of their waves cost `FULL_WAVE_BLOCKS` more per wave."""
+    plans = [(size, 1) for size in limits if live == 8 or LATENT % size == 0]
+    if live == 8 and tokens <= PART_TOKENS:
+        plans.append((4, 2))
+    fixed = CTA_BLOCKS if live == 8 else CTA_BLOCKS_16
+
+    def cost(plan: tuple[int, int]) -> tuple[float, int, int]:
+        splits, parts = plan
+        clusters = tokens * parts
+        waves = -(-clusters // limits[splits])
+        part_blocks = -(-blocks // parts)
+        most = -(-part_blocks // splits)  # blocks of the busiest CTA
+        full = splits % 2 == 1 < splits and clusters % limits[splits] == 0
+        wave = fixed + most + (FULL_WAVE_BLOCKS if full else 0)
+        # On a tie, one cluster per token, then the fewer CTAs to reduce.
+        return waves * wave, parts, splits
+
+    fits = [
+        (s, p) for s, p in plans if smem_bytes(s, blocks, p, row_bytes) <= SMEM_LIMIT
+    ]
+    return min(fits, key=cost)
 
 
 def _zero_row(device: torch.device) -> torch.Tensor:
@@ -1101,22 +1341,6 @@ def _zero_row(device: torch.device) -> torch.Tensor:
     if device not in _zero_rows:
         _zero_rows[device] = torch.zeros(ROW_BYTES, dtype=torch.uint8, device=device)
     return _zero_rows[device]
-
-
-def splits_for(tokens: int) -> int:
-    """CTAs per token: the largest cluster (up to 16 CTAs) of which every
-    token's runs at once. A GPC holds few 16-CTA clusters (7 on GB300), so
-    past that, smaller clusters beat a second wave."""
-    device = torch.accelerator.current_device_index()
-    if device not in _active_clusters:
-        info = cutlass.utils.HardwareInfo()
-        _active_clusters[device] = {
-            size: info.get_max_active_clusters(size) for size in (2, 4, 8, 16)
-        }
-    for splits in (16, 8, 4):
-        if tokens <= _active_clusters[device][splits]:
-            return splits
-    return 2
 
 
 def sparse_decode(
@@ -1132,7 +1356,8 @@ def sparse_decode(
     kv_scale_is_pow2: bool = True,
 ) -> None:
     """`out [T, H, 512]` (BF16) and `lse [T, H]` (FP32, natural log) of
-    `q [T, H, 576]` (BF16, H a multiple of 16) over the keys of one or two
+    `q [T, H, 576]` (BF16 or FP8, H a multiple of 16, or 8 with `live_heads`
+    8, where `out` and `lse` still have 16 head rows) over the keys of one or two
     `(kv, indices)` banks as one softmax: `kv` is a `fp8_ds_mla` cache
     whose rows are contiguous 656-byte records and `indices [T, width]`
     int32 row numbers into it (-1 masked). Each 16 heads are their own
@@ -1145,10 +1370,15 @@ def sparse_decode(
     token's request (`req_id [T]`), mapped through `block_table` in the
     kernel as `triton_convert_req_index_to_global_index` maps them."""
     tokens, heads = q.shape[:2]
-    head_groups = heads // HEADS
-    assert heads % HEADS == 0 and q.shape[2] == DIM and q.stride(-1) == 1
-    assert out.shape == (tokens, heads, LATENT) and out.stride(-1) == 1
-    assert lse.is_contiguous() and lse.shape == (tokens, heads)
+    fp8_q = q.dtype == torch.float8_e4m3fn
+    assert fp8_q or q.dtype == torch.bfloat16
+    # 8 live heads may come unpadded; `out` and `lse` keep the 16-head rows.
+    assert heads % HEADS == 0 or (heads == live_heads == HEADS // 2)
+    head_groups = max(1, heads // HEADS)
+    assert q.shape[2] == DIM and q.stride(-1) == 1
+    rows = head_groups * HEADS
+    assert out.shape == (tokens, rows, LATENT) and out.stride(-1) == 1
+    assert lse.is_contiguous() and lse.shape == (tokens, rows)
     assert 1 <= len(banks) <= 2
     maps: list[tuple | None] = []
     mapped: list[tuple[Int64, Int64]] = []
@@ -1169,19 +1399,27 @@ def sparse_decode(
         mapped.append((Int64(0), Int64(0)))
     kv1, index1 = banks[0][:2]
     kv2, index2 = banks[-1][:2]
+    nvfp4 = kv1.shape[-1] == NVFP4_ROW_BYTES
+    assert all(bank[0].shape[-1] == kv1.shape[-1] for bank in banks)
+    assert kv1.shape[-1] in (ROW_BYTES, NVFP4_ROW_BYTES)
     widths = (index1.shape[-1], index2.shape[-1] if len(banks) == 2 else 0)
     live = live_heads or HEADS
     assert live == HEADS or (live == 8 and head_groups == 1)
-    if splits is None and parts is None:
-        splits, parts = plan_for(tokens * head_groups, live)
-    splits = splits or splits_for(tokens * head_groups)
+    limits = active_clusters()
+    blocks = -(-sum(widths) // BLOCK)
+    row_bytes = NVFP4_ROW_BYTES if nvfp4 else ROW_BYTES
+    if splits is None:
+        # Given `parts`, the plan of 16 live heads (the same sums for 8).
+        heads_planned = HEADS if parts else live
+        plan = plan_for(tokens * head_groups, heads_planned, limits, blocks, row_bytes)
+        splits, parts = plan[0], parts or plan[1]
     parts = parts or 1
     assert parts == 1 or tokens <= PART_TOKENS
     scratch = _exchange_slots(q.device).data_ptr() if parts == 2 else 0
     key = (
         splits, widths, q.stride()[:2], out.stride()[:2],
         (index1.stride(0), index2.stride(0)), scale, head_groups, live,
-        tuple(maps), parts, kv_scale_is_pow2,
+        tuple(maps), parts, kv_scale_is_pow2, nvfp4, fp8_q,
     )  # fmt: skip
     args = (
         Int64(q.data_ptr()), Int64(kv1.data_ptr()), Int64(kv2.data_ptr()),
@@ -1203,6 +1441,8 @@ def sparse_decode(
             key[8],
             parts,
             kv_scale_is_pow2=kv_scale_is_pow2,
+            nvfp4=nvfp4,
+            fp8_q=fp8_q,
         )
         compiled = _compiled[key] = cute.compile(kernel, *args, st)
     compiled(*args, st)

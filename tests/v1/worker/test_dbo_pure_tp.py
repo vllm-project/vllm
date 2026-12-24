@@ -80,6 +80,21 @@ def test_explicit_dbo_schedule_is_kept():
     assert config.dbo_schedule == "dispatch-combine-overlap"
 
 
+@pytest.mark.parametrize("dbo", [False, True])
+def test_dflash_draft_at_tp1_reresolves_dbo_schedule(dbo):
+    """A TP-1 DFlash draft under a pure-TP target re-resolves the schedule for
+    its own topology; the target keeps all-reduce-overlap."""
+    from vllm.v1.worker.gpu.spec_decode.dflash.utils import draft_parallel_config
+
+    target = _parallel_config(tp=8, dbo=dbo)
+    assert target.dbo_schedule == "all-reduce-overlap"
+    draft = draft_parallel_config(target, 1)
+    assert draft.tensor_parallel_size == 1
+    assert draft.dbo_schedule == "dispatch-combine-overlap"
+    assert target.dbo_schedule == "all-reduce-overlap"
+    assert draft_parallel_config(target, 8) is target
+
+
 def _config(tp=4, dp=1, ep=False, spec=False, mm=False, enc_dec=False):
     return SimpleNamespace(
         model_config=SimpleNamespace(

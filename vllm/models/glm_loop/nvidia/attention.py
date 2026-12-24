@@ -12,6 +12,7 @@ as required by the trained architecture. Decode-only batches on the
 """
 
 import functools
+import inspect
 from collections.abc import Callable
 from copy import copy
 from dataclasses import replace
@@ -22,7 +23,7 @@ import torch
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -102,13 +103,46 @@ from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 from vllm.v1.worker.gpu.generic_kvp import get_generic_kvp
 from vllm.v1.worker.workspace import current_workspace_manager
 
-from .ops import gemv, head_mma, uv_quant
+from .ops import gemv, head_mma, ll_mxfp8, uv_quant
 from .ops.indexer_topk import decode_topk
 from .ops.sparse_decode import BLOCK as DECODE_BLOCK
 from .ops.sparse_decode import HEADS as DECODE_HEADS
 from .ops.sparse_decode import sparse_decode
+from .specialized_decode import sparse_mla, uk_mqa
+from .specialized_decode.config import decode_opt
 
 logger = init_logger(__name__)
+
+
+@functools.cache
+def _bf16_decode_topk_override():
+    """FP32 rows on `decode_topk`; BF16 rows (the paged MQA logits) of up to
+    8 rows on `decode_topk_dispatch`, which picks per row on the device
+    between the BF16 top-k and cooperative_topk's body; either falls back to
+    `cooperative_topk`."""
+    from .ops import decode_topk_bf16
+
+    decode_topk_bf16.precompile()
+    logger.info("GLM Loop indexer: BF16 decode top-k dispatch (glm_loop_decode_topk)")
+
+    def override(logits, row_ends, out, k) -> bool:
+        if logits.dtype == torch.bfloat16:
+            return decode_topk_bf16.decode_topk_dispatch(logits, row_ends, out, k)
+        return decode_topk(logits, row_ends, out, k)
+
+    return override
+
+
+def _decode_topk_override(vllm_config: VllmConfig):
+    """The indexer's decode top-k tried in place of `cooperative_topk`."""
+    if decode_opt(vllm_config, "glm_loop_decode_topk"):
+        return _bf16_decode_topk_override()
+    return decode_topk
+
+
+# Rows `_indexer_chain_forward` covers (past `sparse_mla.DISPATCH_SPARSE_ROWS` the
+# stock attention kernel, `forward_mqa` or `_sparse_decode`).
+_CHAIN_MAX_ROWS = 128
 
 _SparseBank = tuple[torch.Tensor, torch.Tensor, FlashMLASparseMetadata, bool, str]
 
@@ -230,6 +264,7 @@ def _run_sparse_attention(
     kv_scale_is_pow2: bool,
     *,
     row_start: int = 0,
+    scale: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     tokens = q.shape[0]
     rows_mode = shards is not None and shards.row_mode
@@ -270,16 +305,18 @@ def _run_sparse_attention(
         physical.append((rows, indices))
     heads = impl.num_heads
     tile = max(heads, DECODE_HEADS)
-    if q.shape[1] < tile:
-        q = torch.cat([q, q.new_zeros(tokens, tile - q.shape[1], q.shape[2])], 1)
-    out = q.new_empty((tokens, tile, impl.kv_lora_rank))
-    lse = torch.empty((tokens, tile), dtype=torch.float32, device=q.device)
     live = heads if heads == DECODE_HEADS // 2 else None
+    if live is None and q.shape[1] < tile:
+        padded = q.new_zeros(tokens, tile, q.shape[2])
+        padded[:, : q.shape[1]] = q
+        q = padded
+    out = q.new_empty((tokens, tile, impl.kv_lora_rank), dtype=torch.bfloat16)
+    lse = torch.empty((tokens, tile), dtype=torch.float32, device=q.device)
     fixed = envs.VLLM_BATCH_INVARIANT
     sparse_decode(
-        q[:, :tile],
+        q[:, : live or tile],
         physical,
-        impl.softmax_scale,
+        impl.softmax_scale if scale is None else scale,
         out,
         lse,
         splits=_BATCH_INVARIANT_DECODE_SPLITS if fixed else None,
@@ -340,6 +377,18 @@ class GlmLoopStepCache:
 # row_group_mask splits a packed query tile's heads in four groups: four
 # 16-head tokens share a 64-head tile, or two 64-head tokens the 128-head one.
 _PACKED_HEADS = {16: 64, 64: 128}
+
+
+@functools.cache
+def _packed_prefill_supported() -> bool:
+    """Whether this FlashMLA build's sparse prefill takes `row_group_mask`
+    (packed tiles); builds without it attend one token per tile."""
+    try:
+        params = inspect.signature(flash_mla_sparse_fwd).parameters
+    except (TypeError, ValueError):
+        return False
+    return "row_group_mask" in params
+
 
 # Up to this many tokens the indexer's [wk; weights_proj] BF16 projection runs
 # as the low-latency BF16 GEMM: 1.9 / 2.8 us at 4 / 32 tokens on GB300 against
@@ -425,6 +474,8 @@ class _Bf16Prefill:
             if (replicated and impl.dcp_world_size > 1)
             else _PACKED_HEADS.get(impl.num_heads)
         )
+        if not _packed_prefill_supported():
+            packed = None
         padded_heads = impl._compute_fp8_decode_padded_heads(impl.num_heads)
         # 64-head tokens pair up on SM100 in the two-CTA 128-head kernel up to
         # _PAIR_128_MAX_SEQ_LEN; past that, unpacked head64 avoids bitmap scan
@@ -451,10 +502,14 @@ class _Bf16Prefill:
         sliding_window: int | None = None,
         replicated: bool = False,
     ) -> "_Bf16Prefill | None":
+        # Set only when the impl reserved a BF16 prefill workspace: without one
+        # (a BF16 cache, or FP8 mixed-batch mode) prefill attends straight
+        # from the cache.
+        workspace = getattr(impl, "prefill_workspace_shape", None)
         if (
             md.num_prefills == 0
             or md.prefill_max_seq_len == 0
-            or impl.kv_cache_dtype not in ("fp8_ds_mla", "nvfp4_ds_mla")
+            or workspace is None
             or (impl.dcp_world_size > 1 and not replicated)
         ):
             return None
@@ -473,7 +528,7 @@ class _Bf16Prefill:
         max_rows = (
             impl.workspace_specs[2][0][0]
             if (replicated and impl.pcp_dcp_kv_gather)
-            else impl.prefill_workspace_shape[0]
+            else workspace[0]
         )
         if rows > max_rows:
             return None
@@ -777,6 +832,67 @@ class GlmLoopAttention(DeepseekV32Attention):
         # batch length (matching SGLang's loop_force_mla) so the indexer never
         # skips Top-K scoring on short pure-prefill batches.
         self._dense_mha_metadata_layer_name = ""
+        vllm_config = get_current_vllm_config()
+        sparse_mla._later[0] = bool(
+            decode_opt(vllm_config, "glm_loop_prologue_later_cycle")
+        )
+        sparse_mla._fp8w[0] = bool(decode_opt(vllm_config, "glm_loop_prologue_fp8w"))
+        self._mla_prologue = (
+            gemv.add_plan(self, lambda: sparse_mla.Prologue.build(self))
+            if sparse_mla.enabled(get_current_vllm_config())
+            and getattr(self, "indexer", None) is None
+            else None
+        )
+        if sparse_mla.enabled(get_current_vllm_config()) and (
+            hasattr(self.impl, "_forward_mqa_kernel")
+            or self.kv_cache_dtype == "nvfp4_ds_mla"
+        ):
+            sparse_mla.install(self.impl)
+        # `uk_mqa` in place of the stock W_UK bmm: with the FP8 MQA query in one
+        # kernel (also in place of `fused_q`'s MQA half; `max_rows("uk_mqa")`),
+        # or into the BF16 head-padded query (`max_rows("uk_mqa_absorb")`).
+        self._uk_mqa = (
+            gemv.add_plan(
+                self,
+                lambda: uk_mqa.UkMqa.build(
+                    self,
+                    fp8_query=self._fp8_query
+                    and isinstance(self.impl, FlashInferMLASparseImpl),
+                    absorbs=self._padded_query,
+                ),
+            )
+            if sparse_mla.enabled(get_current_vllm_config())
+            and not self.use_pcp
+            and not envs.VLLM_BATCH_INVARIANT
+            else None
+        )
+        # Decode steps of a layer with its own indexer on one critical path
+        # (`_indexer_chain_forward`); additional_config glm_loop_indexer_chain.
+        self._indexer_chain = (
+            sparse_mla.indexer_chain_enabled(get_current_vllm_config())
+            and sparse_mla.enabled(get_current_vllm_config())
+            and getattr(self, "indexer", None) is not None
+            and isinstance(self.impl, (FlashInferMLASparseImpl, FlashMLASparseImpl))
+        )
+        # W_UV written as o_proj's low-latency MXFP8 operand
+        # (`_uv_into_o_proj`), with the same flag.
+        self._uv_mx = sparse_mla.indexer_chain_enabled(
+            get_current_vllm_config()
+        ) and current_platform.is_device_capability_family(100)
+        if self._indexer_chain:
+            sparse_mla.prepare_logical()
+            # Zero MQA RoPE input of `fused_q`'s indexer-only call (its MQA
+            # half is discarded), and that half's output on the BF16 query path.
+            for name in ("_indexer_chain_q_pe", "_indexer_chain_rope_out"):
+                self.register_buffer(
+                    name,
+                    torch.zeros(
+                        (_CHAIN_MAX_ROWS, 4, self.qk_rope_head_dim),
+                        dtype=torch.bfloat16,
+                        device=self.rotary_emb.cos_sin_cache.device,
+                    ),
+                    persistent=False,
+                )
         # FP8 MLA KV stores each 128-value group's `amax / 448` where the GLM
         # writer and sparse decoder support it.
         self._kv_scale_is_pow2 = not (
@@ -801,6 +917,9 @@ class GlmLoopAttention(DeepseekV32Attention):
         )
         if not self._kv_scale_is_pow2:
             cast(FlashMLASparseImpl, self.impl).fp32_kv_scales = True
+        # fused_qkv_a, q_b and wq_b on the low-latency MXFP8 GEMM at up to 128 rows
+        # (`ll_mxfp8.PROJECTION_TACTICS`).
+        ll_mxfp8.enable_projections(self._vllm_config)
         self.loop_step_cache: GlmLoopStepCache | None = None
         self._q_c_kernels: tuple[Any, Any] | None = None
         self._mxfp8_prologue = False
@@ -907,7 +1026,7 @@ class GlmLoopAttention(DeepseekV32Attention):
             if self._q_c_kernels[1] is not None:
                 gemv.use(indexer.wq_b, "prequant")
         if has_indexer and current_platform.is_device_capability_family(100):
-            set_cooperative_override(decode_topk)
+            set_cooperative_override(_decode_topk_override(self._vllm_config))
         if isinstance(self.impl, FlashInferMLASparseImpl):
             return
         # Everything below configures FlashMLA head-padding and paired prefill.
@@ -941,6 +1060,7 @@ class GlmLoopAttention(DeepseekV32Attention):
         # 64 heads: eager prefill rows pair up in the 128-head kernel.
         self._pairs_prefill = (
             _PACKED_HEADS.get(impl.num_heads) == 128
+            and _packed_prefill_supported()
             and current_platform.is_device_capability_family(100)
             and not self._fp8_query
             and not self._batch_invariant_sparse
@@ -988,10 +1108,23 @@ class GlmLoopAttention(DeepseekV32Attention):
         rope_positions, rope_cache, indexer_rope_cache = self._get_rope_inputs(
             positions
         )
+        if (
+            self._indexer_chain
+            and wq_b_kernel is not None
+            and not self.skip_topk
+            and shards is None
+        ):
+            out = self._indexer_chain_forward(
+                hidden_states,
+                rope_positions,
+                rope_cache,
+                indexer_rope_cache,
+                q_b_kernel,
+                wq_b_kernel,
+            )
+            if out is not None:
+                return out
         qkv_lora = gemv.linear(self.fused_qkv_a_proj, hidden_states)
-        q_c, kv_c, k_pe = qkv_lora.split(
-            [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
-        )
         # Passing index K to the fused prologue clears the shared Top-K buffer.
         indexer = (
             self.indexer if wq_b_kernel is not None and not self.skip_topk else None
@@ -1000,8 +1133,11 @@ class GlmLoopAttention(DeepseekV32Attention):
             index_k, index_weights = indexer.project_keys_and_gates(hidden_states)
         else:
             index_k = index_weights = None
+        q_c, kv_c, k_pe = qkv_lora.split(
+            [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+        )
 
-        num_tokens = hidden_states.shape[0]
+        num_tokens = qkv_lora.shape[0]
         output = torch.empty(
             (num_tokens, self.num_local_heads * self.v_head_dim),
             dtype=hidden_states.dtype,
@@ -1027,6 +1163,48 @@ class GlmLoopAttention(DeepseekV32Attention):
             indexer_k_cache = indexer.k_cache.kv_cache if indexer else None
             indexer_slot = slot_mapping.get(indexer.k_cache.prefix) if indexer else None
 
+        pro_plan = self._mla_prologue.plan if self._mla_prologue is not None else None
+        if (
+            pro_plan is not None
+            and indexer is None
+            and shards is None
+            and not self.use_pcp
+            and mla_kv_cache is not None
+            and mla_slot is not None
+            and layer_attn_metadata is not None
+            and getattr(layer_attn_metadata, "num_prefills", 1) == 0
+            and 1 <= num_tokens <= sparse_mla.DISPATCH_PROLOGUE_ROWS[0]
+            and self._fp8_query
+            and self._kv_scale_is_pow2
+            and not self._batch_invariant_sparse
+            and qkv_lora.dtype == torch.bfloat16
+            and qkv_lora.stride(-1) == 1
+            and sparse_mla.Prologue.kv_rows_ok(mla_kv_cache)
+        ):
+            fi = self.impl if isinstance(self.impl, FlashInferMLASparseImpl) else None
+            if fi is None:
+                mqa = pro_plan.run(
+                    self, qkv_lora, rope_positions, rope_cache, mla_kv_cache, mla_slot
+                )
+                if self._paired_batch(layer_attn_metadata) or not self._mqa_and_values(
+                    mqa, output
+                ):
+                    self._sparse_indexer_and_attn(
+                        positions,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        mqa,
+                        output,
+                    )
+                return gemv.linear(self.o_proj, output)
+
         if self.use_pcp:
             # Pack kv_c and k_pe into one contiguous buffer so PCP gathers them
             # in a single collective without copying.
@@ -1043,6 +1221,20 @@ class GlmLoopAttention(DeepseekV32Attention):
             kv_c_out = torch.empty_like(kv_c)
             k_pe_out = torch.empty_like(k_pe)
             index_k_out = None
+        # q_c as the low-latency GEMM's MXFP8 operand when q_b and wq_b run it.
+        q_c_mx = (
+            ll_mxfp8.MX_INPUTS[0]
+            and num_tokens <= ll_mxfp8.MX_INPUT_ROWS
+            and not self._mxfp8_prologue
+            and not envs.VLLM_BATCH_INVARIANT
+            and all(
+                (mx := gemv.mx_plan(linear)) is not None and mx.handles(num_tokens)
+                for linear in (
+                    self.q_b_proj,
+                    *((indexer.wq_b,) if indexer is not None else ()),
+                )
+            )
+        )
 
         def norm_rope(part: str) -> tuple[torch.Tensor, torch.Tensor]:
             return norm_rope_quant(
@@ -1077,6 +1269,7 @@ class GlmLoopAttention(DeepseekV32Attention):
                 index_k_out=index_k_out,
                 kv_scale_is_pow2=self._kv_scale_is_pow2,
                 q_bf16=self._mxfp8_prologue,
+                q_mx=q_c_mx,
             )
 
         # The KV half (norms, RoPE, cache writes) overlaps q_b on a side
@@ -1235,7 +1428,7 @@ class GlmLoopAttention(DeepseekV32Attention):
                 q_nope, self.W_UK_T
             ):
                 gemv.head_matmul(q_nope, self.W_UK_T, query[:, :heads, :rank])
-            else:
+            elif not self._uk_mqa_absorb(q_nope, query[:, :heads, :rank]):
                 torch.bmm(
                     q_nope.transpose(0, 1),
                     self.W_UK_T,
@@ -1284,16 +1477,49 @@ class GlmLoopAttention(DeepseekV32Attention):
                     self._index_rope_interleave,
                 )
 
-        if prepare_mqa_query and not absorb_late:
+        uk_plan = (
+            self._uk_mqa_plan(q, rope_cache)
+            if prepare_mqa_query and not absorb_late
+            else None
+        )
+        if uk_plan is not None:
+            if indexer is not None:
+                # The indexer query: `fused_q`'s indexer half (its MQA half, a
+                # BF16 RoPE of q_pe, is discarded), beside the MQA query.
+                side.wait_stream(main)
+                with torch.cuda.stream(side):
+                    index_q_fp8, index_weights_out, _ = fused_q(
+                        rope_positions,
+                        q_pe,
+                        rope_cache,
+                        index_q,
+                        indexer_rope_cache,
+                        q_pe,
+                        self._q_scale,
+                        index_weights,
+                        indexer.softmax_scale,
+                        indexer.n_head**-0.5,
+                        has_indexer=True,
+                        index_rope_interleave=self._index_rope_interleave,
+                        quantize_mqa=False,
+                    )
+                for produced in (index_q_fp8, index_weights_out):
+                    produced.record_stream(main)
+            else:
+                index_q_fp8 = index_weights_out = None
+            mqa_q = self._uk_mqa_query(uk_plan, q, rope_positions, rope_cache)
+            # The FP8 query holds q_nope @ W_UK; attention reads only it.
+            ql_nope = q_nope
+        elif prepare_mqa_query and not absorb_late:
             ql_nope = torch.bmm(q_nope.transpose(0, 1), self.W_UK_T).transpose(0, 1)
         else:
             ql_nope = q_nope
 
-        if absorb_late and indexer is None:
+        if uk_plan is None and absorb_late and indexer is None:
             # Nothing to rope before the indexer: q_pe goes into the query later.
             index_q_fp8 = index_weights_out = None
             mqa_q = q_pe
-        else:
+        elif uk_plan is None:
             index_q_fp8, index_weights_out, mqa_q = fused_q(
                 rope_positions,
                 q_pe,
@@ -1334,6 +1560,452 @@ class GlmLoopAttention(DeepseekV32Attention):
         if shards is not None:
             shards.finish_attention()
         return gemv.linear(self.o_proj, output)
+
+    def _uk_mqa_plan(
+        self, q: torch.Tensor, rope_cache: torch.Tensor
+    ) -> uk_mqa.UkMqa | None:
+        """The `uk_mqa` plan where it covers this step's q_b output `q`
+        [rows, heads, 256]."""
+        plan = self._uk_mqa.plan if self._uk_mqa is not None else None
+        if plan is None or not plan.covers(q, self.W_UK_T, rope_cache):
+            return None
+        return plan
+
+    def _uk_mqa_query(
+        self,
+        plan: uk_mqa.UkMqa,
+        q: torch.Tensor,
+        rope_positions: torch.Tensor,
+        rope_cache: torch.Tensor,
+    ) -> torch.Tensor:
+        """The FP8 MQA query of `q`, bit for bit the stock bmm + `fused_q`'s."""
+        return plan.run(q, self.W_UK_T, rope_positions, rope_cache, self._q_scale)
+
+    def _uk_mqa_absorb(self, q_nope: torch.Tensor, out: torch.Tensor) -> bool:
+        """`W_UK` into the BF16 query slice `out` with `uk_mqa`, bit for bit the
+        stock `torch.bmm`; False (nothing launched) where it does not apply."""
+        plan = self._uk_mqa.plan if self._uk_mqa is not None else None
+        if plan is None or not plan.absorb_covers(q_nope, self.W_UK_T, out):
+            return False
+        uk_mqa.absorb(q_nope, self.W_UK_T, out)
+        return True
+
+    def _indexer_chain_applies(self, md: Any, num_tokens: int) -> bool:
+        """Whether `_indexer_chain_forward` covers this step: a decode-only
+        step of 1-128 rows with power-of-two KV scales, no context parallelism
+        or KV connector, on the FlashInfer FP8 query or the
+        FlashMLA BF16 head-padded query (e.g. NVFP4 KV)."""
+        forward_context = get_forward_context()
+        if (
+            md is None
+            or not isinstance(forward_context.attn_metadata, dict)
+            or self.use_pcp
+            or self.dcp_manager is not None
+            or self._mxfp8_prologue
+            or not self._kv_scale_is_pow2
+            or self._batch_invariant_sparse
+            or envs.VLLM_BATCH_INVARIANT
+            or not sparse_mla.ENABLED[0]
+            or getattr(md, "num_prefills", 1) != 0
+            or not 1 <= num_tokens <= _CHAIN_MAX_ROWS
+            or not 1 <= md.num_actual_tokens <= num_tokens
+            or md.num_decode_tokens != md.num_actual_tokens
+            or get_generic_kvp() is not None
+            or self.hisparse_cache is not None
+            # Its side-stream work is joined by later slots of the same graph;
+            # a piecewise (breakable) graph ends segments in between.
+            or forward_context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+        ):
+            return False
+        if self._fp8_query:
+            if self._padded_query or not isinstance(self.impl, FlashInferMLASparseImpl):
+                return False
+        elif not self._padded_query_chain(md, num_tokens):
+            return False
+        indexer = cast(GlmLoopIndexer, self.indexer)
+        idx_md = forward_context.attn_metadata.get(indexer.k_cache.prefix)
+        slot_mapping = forward_context.slot_mapping
+        return (
+            isinstance(idx_md, DeepseekV32IndexerMetadata)
+            and idx_md.prefill is None
+            and isinstance(slot_mapping, dict)
+            and slot_mapping.get(self.layer_name) is not None
+            and slot_mapping.get(indexer.k_cache.prefix) is not None
+            and not indexer.k_cache.uses_shuffled_layout
+            and self.topk_indices_buffer is not None
+            and indexer.topk_tokens == sparse_mla.TOPK
+        )
+
+    def _padded_query_chain(self, md: Any, num_tokens: int) -> bool:
+        """Whether the stock decode step assembles a BF16 head-padded query in
+        the step cache's buffer and attends it on FlashMLA sparse (with
+        `_sparse_decode` or `forward_mqa`), the query the chain then builds."""
+        mode = get_forward_context().cudagraph_runtime_mode
+        return (
+            self._padded_query
+            and isinstance(self.impl, FlashMLASparseImpl)
+            and self._should_prepare_mqa_query(md, mode)
+            and not self._paired_batch(md)
+            and self._bf16_prefill(md) is None
+            and self._query_buffer(num_tokens, md, mode) is not None
+        )
+
+    def _indexer_chain_logical(self, md: Any, kv_cache: torch.Tensor) -> bool:
+        """Whether this step's sparse MLA runs `sparse_mla.decode_logical`:
+        where the stock step dispatches `sparse_mla`'s kernel (up to
+        `DISPATCH_SPARSE_ROWS` rows) and converts its Top-K through the index
+        group. Elsewhere the step calls the stock `forward_mqa`."""
+        rows = md.num_actual_tokens
+        return (
+            rows <= sparse_mla.DISPATCH_SPARSE_ROWS[0]
+            and self.num_local_heads == sparse_mla.HEADS
+            and self.kv_lora_rank + self.qk_rope_head_dim == sparse_mla.QK_DIM
+            and sparse_mla.logical_covered(
+                self.impl,
+                kv_cache,
+                cast(torch.Tensor, self.topk_indices_buffer),
+                md,
+                rows,
+            )
+            and sparse_mla.group_conversion(self.impl, md, rows) is not None
+        )
+
+    def _indexer_chain_forward(
+        self,
+        hidden_states: torch.Tensor,
+        rope_positions: torch.Tensor,
+        rope_cache: torch.Tensor,
+        indexer_rope_cache: torch.Tensor,
+        q_b_kernel: Any,
+        wq_b_kernel: Any,
+    ) -> torch.Tensor | None:
+        """The decode step of a layer with its own indexer: the stock step's
+        kernels, values and cache writes, rearranged around one critical path:
+
+            main: q_a / kv_a -> q_c quant + Top-K reset -> wq_b -> indexer
+                  query RoPE / quant -> logits -> Top-K -> sparse MLA over the
+                  logical Top-K -> W_UV -> o_proj
+            side: index key / gates (beside q_a / kv_a) -> index-K and MLA
+                  cache rows -> q_b -> W_UK -> MQA query RoPE / quant
+
+        Where the stock step runs `sparse_mla`'s sparse kernel, this one maps
+        the logical Top-K through the block table in its index load (the same
+        cache rows as the physical ids), and the index group's physical ids
+        for its shared layers are converted on the group's stream after it,
+        joined by those layers' own waits; elsewhere the stock `forward_mqa`
+        converts and attends. None (nothing launched) where the stock step
+        must run."""
+        num_tokens = hidden_states.shape[0]
+        md, _, kv_cache, _ = get_attention_context(self.layer_name)
+        if not self._indexer_chain_applies(md, num_tokens):
+            return None
+        logical = self._fp8_query and self._indexer_chain_logical(md, kv_cache)
+        indexer = cast(GlmLoopIndexer, self.indexer)
+        impl = cast(FlashInferMLASparseImpl, self.impl)
+        slot_mapping = cast(dict, get_forward_context().slot_mapping)
+        mla_slot = slot_mapping[self.layer_name]
+        indexer_slot = slot_mapping[indexer.k_cache.prefix]
+        topk_buffer = cast(torch.Tensor, self.topk_indices_buffer)
+        num_actual = md.num_actual_tokens
+        impl.prepare_for_batch(md)
+
+        main = torch.cuda.current_stream()
+        side = _side_stream(hidden_states.device)
+        # Index key and gates (from BF16 x) beside q_a / kv_a.
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            index_k, index_weights = indexer.project_keys_and_gates(hidden_states)
+        qkv_lora = gemv.linear(self.fused_qkv_a_proj, hidden_states)
+        q_c, kv_c, k_pe = qkv_lora.split(
+            [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+        )
+        kv_c_out = torch.empty_like(kv_c)
+        k_pe_out = torch.empty_like(k_pe)
+        q_c_mx = (
+            ll_mxfp8.MX_INPUTS[0]
+            and num_tokens <= ll_mxfp8.MX_INPUT_ROWS
+            and all(
+                (mx := gemv.mx_plan(linear)) is not None and mx.handles(num_tokens)
+                for linear in (self.q_b_proj, indexer.wq_b)
+            )
+        )
+
+        def norm_rope(part: str) -> tuple[torch.Tensor, torch.Tensor]:
+            return norm_rope_quant(
+                rope_positions,
+                q_c,
+                self.q_a_layernorm.weight,
+                self.q_a_layernorm.variance_epsilon,
+                kv_c,
+                self.kv_a_layernorm.weight,
+                self.kv_a_layernorm.variance_epsilon,
+                k_pe,
+                rope_cache,
+                topk_buffer,
+                kv_c_out,
+                k_pe_out,
+                kv_cache,
+                mla_slot,
+                index_k=index_k,
+                index_k_layer_norm_w=indexer.k_norm.weight,
+                index_k_layer_norm_bias=indexer.k_norm.bias,
+                index_k_layer_norm_eps=indexer.k_norm.eps,
+                index_k_rope_cos_sin_cache=indexer_rope_cache,
+                indexer_k_cache=indexer.k_cache.kv_cache,
+                indexer_slot_mapping=indexer_slot,
+                indexer_cache_shuffled=False,
+                index_rope_interleave=self._index_rope_interleave,
+                mla_kv_cache_dtype=self.kv_cache_dtype,
+                mla_k_scale=self._k_scale,
+                part=part,
+                kv_scale_is_pow2=self._kv_scale_is_pow2,
+                q_bf16=False,
+                q_mx=q_c_mx,
+            )
+
+        # Index-K and MLA cache rows (side); q_c quant and the Top-K reset
+        # (main; its programs read no index key).
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            norm_rope("kv")
+            rows_ready = torch.cuda.Event()
+            rows_ready.record(side)
+        q_c_out, q_scale = norm_rope("q")
+        # The BF16 head-padded query (FlashMLA sparse), else the FP8 one.
+        padded = not self._fp8_query
+        heads, rank = self.num_local_heads, self.kv_lora_rank
+        # The MQA query (side), as the stock step computes it.
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            q = gemv.prequant_linear(self.q_b_proj, q_b_kernel, q_c_out, q_scale)
+            q = q.view(-1, self.num_local_heads, self.qk_head_dim)
+            q_nope, q_pe = q.split(
+                [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+            )
+            if padded:
+                mqa_q = cast(
+                    torch.Tensor,
+                    self._query_buffer(
+                        num_tokens, md, get_forward_context().cudagraph_runtime_mode
+                    ),
+                )
+                fused_q_into(
+                    rope_positions,
+                    q_pe,
+                    rope_cache,
+                    mqa_q[:, :heads, rank:],
+                    None,
+                    None,
+                    None,
+                    0.0,
+                    self._index_rope_interleave,
+                )
+                self._absorb_uk(q_nope, mqa_q[:, :heads, :rank])
+            elif (uk_plan := self._uk_mqa_plan(q, rope_cache)) is not None:
+                mqa_q = self._uk_mqa_query(uk_plan, q, rope_positions, rope_cache)
+            else:
+                ql_nope = torch.bmm(q_nope.transpose(0, 1), self.W_UK_T).transpose(0, 1)
+                _, _, mqa_q = fused_q(
+                    rope_positions,
+                    q_pe,
+                    rope_cache,
+                    None,
+                    None,
+                    ql_nope,
+                    self._q_scale,
+                    None,
+                    0.0,
+                    0.0,
+                    has_indexer=False,
+                    index_rope_interleave=self._index_rope_interleave,
+                    quantize_mqa=True,
+                )
+            query_ready = torch.cuda.Event()
+            query_ready.record(side)
+        # The indexer query (main): `fused_q`'s indexer half, beside a
+        # discarded 4-head MQA RoPE.
+        index_q = gemv.prequant_linear(indexer.wq_b, wq_b_kernel, q_c_out, q_scale)
+        index_q = index_q.view(-1, indexer.n_head, indexer.head_dim)
+        main.wait_event(rows_ready)
+        dummy = self._indexer_chain_q_pe[:num_tokens]
+        if padded:
+            # The stock step's `fused_q_into` (same weights scale), its MQA
+            # RoPE half on the zero dummy.
+            index_q_fp8, index_weights_out = fused_q_into(
+                rope_positions,
+                dummy,
+                rope_cache,
+                self._indexer_chain_rope_out[:num_tokens],
+                index_q,
+                indexer_rope_cache,
+                index_weights,
+                indexer.softmax_scale * indexer.n_head**-0.5,
+                self._index_rope_interleave,
+            )
+            assert index_q_fp8 is not None and index_weights_out is not None
+        else:
+            index_q_fp8, index_weights_out, _ = fused_q(
+                rope_positions,
+                dummy,
+                rope_cache,
+                index_q,
+                indexer_rope_cache,
+                dummy,
+                self._q_scale,
+                index_weights,
+                indexer.softmax_scale,
+                indexer.n_head**-0.5,
+                has_indexer=True,
+                index_rope_interleave=self._index_rope_interleave,
+                quantize_mqa=False,
+            )
+        # Allocated on one stream, used on the other.
+        for produced in (index_k, index_weights):
+            produced.record_stream(main)
+        if not padded:
+            mqa_q.record_stream(main)
+        for produced in (qkv_lora, kv_c_out, k_pe_out, q_c_out, q_scale):
+            produced.record_stream(side)
+        # Logits and Top-K (main), as the stock step runs them.
+        sparse_attn_indexer(
+            q_c_out,
+            indexer.k_cache.prefix,
+            indexer.k_cache.kv_cache,
+            index_q_fp8,
+            None,
+            None,
+            index_weights_out,
+            indexer.quant_block_size,
+            indexer.scale_fmt,
+            indexer.topk_tokens,
+            indexer.head_dim,
+            indexer.max_model_len,
+            indexer.max_total_seq_len,
+            topk_buffer,
+            skip_k_cache_insert=True,
+            use_pcp=False,
+            pcp_shard_decode_requests=False,
+            dense_mha_metadata_layer_name=self._dense_mha_metadata_layer_name,
+            dcp_rank=0,
+            dcp_world_size=1,
+            cp_kv_cache_interleave_size=(
+                self._vllm_config.parallel_config.cp_kv_cache_interleave_size
+            ),
+            skip_topk_buffer_clear=True,
+            topk_backend=indexer.indexer_op.topk_backend,
+            logits_dtype=indexer.indexer_op.logits_dtype,
+        )
+        impl.record_logical_topk_ready()
+        topk = topk_buffer[:num_actual]
+        if self._fp8_kv_needs_view:
+            kv_cache = kv_cache.view(current_platform.fp8_dtype())
+        main.wait_event(query_ready)
+        if padded:
+            # FlashMLA sparse over the head-padded query, as the stock step
+            # (`_sparse_indexer_and_attn`) attends a decode-only batch.
+            flashmla = cast(FlashMLASparseImpl, self.impl)
+            decoded = (
+                None
+                if self._flashmla_decode
+                and self._graph_only_query
+                and not self._rows_mode()
+                else _sparse_decode(
+                    flashmla,
+                    mqa_q,
+                    cast(FlashMLASparseMetadata, md),
+                    [
+                        (
+                            kv_cache,
+                            cast(torch.Tensor, flashmla.topk_indices_buffer)[
+                                :num_actual
+                            ],
+                            md,
+                            True,
+                            self.layer_name,
+                        )
+                    ],
+                    getattr(self, "loop_kv_shards", None),
+                    kv_scale_is_pow2=self._kv_scale_is_pow2,
+                )
+            )
+            if decoded is None:
+                decoded, _ = flashmla.forward_mqa(
+                    mqa_q[:num_actual], kv_cache, md, self
+                )
+            output = torch.empty(
+                (num_tokens, self.num_local_heads * self.v_head_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            self._project_values(decoded, output, num_actual)
+            return gemv.linear(self.o_proj, output)
+        group = None
+        if logical:
+            attn_out = sparse_mla.decode_logical(
+                impl, self, mqa_q[:num_actual], kv_cache, topk, md
+            )
+            assert attn_out is not None
+            # The shared layers' physical ids, converted after this layer's
+            # sparse kernel (beside W_UV and o_proj, not competing with it).
+            group = sparse_mla.group_conversion(impl, md, num_actual)
+            assert group is not None
+            attended = torch.Event()
+            attended.record(main)
+            _, block_stride_rows = flat_kv_row_view(
+                kv_cache.view(torch.float8_e4m3fn), md.block_size
+            )
+            sparse_mla.convert_group_topk(group, topk, md, block_stride_rows, attended)
+        else:
+            attn_out, group = self._nvfp4_one_bank(mqa_q, kv_cache, topk, md)
+            if attn_out is None:
+                with sparse_mla.single_bank():
+                    attn_out, _ = impl.forward_mqa(
+                        mqa_q[:num_actual], kv_cache, md, self
+                    )
+        output = torch.empty(
+            (num_tokens, self.num_local_heads * self.v_head_dim),
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+        # W_UV as the stock step runs it (the same bits as o_proj's operand).
+        heads = self.num_local_heads
+        # `sparse_decode`'s latent is head-padded at 8 heads.
+        latent = attn_out.view(num_actual, -1, self.kv_lora_rank)[:, :heads]
+        if not self._uv_into_o_proj(latent, output):
+            torch.bmm(
+                latent.transpose(0, 1),
+                self.W_UV,
+                out=output[:num_actual]
+                .view(num_actual, heads, self.v_head_dim)
+                .transpose(0, 1),
+            )
+        out = gemv.linear(self.o_proj, output)
+        if group is not None and group.num_layers <= 1:
+            # No shared layer of this group waits on the conversion: join it.
+            main.wait_event(group.physical_topk_ready)
+        return out
+
+    @eager_break_during_capture
+    def _mqa_and_values(self, mqa: torch.Tensor, output: torch.Tensor) -> bool:
+        """The one-bank decode attention of a fused-prologue step and its `W_UV`
+        on the head MMA (which can hand `o_proj` its FP8 codes), in place of the
+        stock step's `torch.bmm`. False where the stock step must run (a KV
+        connector): it then runs `_sparse_indexer_and_attn`."""
+        attn_metadata, _, kv_cache, _ = get_attention_context(self.layer_name)
+        if attn_metadata is None or get_generic_kvp() is not None:
+            return False
+        self.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
+        num_actual = attn_metadata.num_actual_tokens
+        if num_actual == 0:
+            output.zero_()
+            return True
+        if self._fp8_kv_needs_view:
+            kv_cache = kv_cache.view(current_platform.fp8_dtype())
+        attn_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
+            mqa[:num_actual], kv_cache, attn_metadata, self
+        )
+        self._project_values(attn_out, output, num_actual)
+        return True
 
     def _rows_mode(self) -> bool:
         shards = getattr(self, "loop_kv_shards", None)
@@ -1488,6 +2160,13 @@ class GlmLoopAttention(DeepseekV32Attention):
             and self._kv_scale_is_pow2
             and not use_flashinfer_direct
         ):
+            if sparse_mla.ENABLED[0] and flashinfer is not None:
+                sparse_mla.install(flashinfer)
+                with sparse_mla.single_bank():
+                    _stock_sparse_indexer_and_attn(
+                        self, *args, kv_c, k_pe, ql_nope, mqa_q, output
+                    )
+                return
             _stock_sparse_indexer_and_attn(
                 self, *args, kv_c, k_pe, ql_nope, mqa_q, output
             )
@@ -1551,10 +2230,25 @@ class GlmLoopAttention(DeepseekV32Attention):
             assert mqa_q is not None and mqa_q.dtype == torch.float8_e4m3fn, (
                 None if mqa_q is None else mqa_q.dtype
             )
-            attn_out, _ = flashinfer.forward_mqa(
-                mqa_q[:num_actual], kv_cache, attn_metadata, self
+            attn_out, group = self._nvfp4_one_bank(
+                mqa_q,
+                kv_cache,
+                cast(torch.Tensor, flashinfer.topk_indices_buffer)[:num_actual],
+                attn_metadata,
             )
+            if attn_out is None and sparse_mla.ENABLED[0]:
+                sparse_mla.install(flashinfer)
+                with sparse_mla.single_bank():
+                    attn_out, _ = flashinfer.forward_mqa(
+                        mqa_q[:num_actual], kv_cache, attn_metadata, self
+                    )
+            elif attn_out is None:
+                attn_out, _ = flashinfer.forward_mqa(
+                    mqa_q[:num_actual], kv_cache, attn_metadata, self
+                )
             self._project_values(attn_out, output, num_actual)
+            if group is not None and group.num_layers <= 1:
+                torch.cuda.current_stream().wait_event(group.physical_topk_ready)
             if self.use_pcp and num_actual < output.shape[0]:
                 output[num_actual:].zero_()
             if generic_kvp is not None:
@@ -1740,6 +2434,92 @@ class GlmLoopAttention(DeepseekV32Attention):
             logits_dtype=self.indexer.indexer_op.logits_dtype,
         )
 
+    def _absorb_uk(self, q_nope: torch.Tensor, out: torch.Tensor) -> None:
+        """`W_UK` into the query slice `out` with the stock decode step's
+        kernel choice (not batch-invariant)."""
+        fp8_heads = self._fp8_heads()
+        if fp8_heads is not None and head_mma.supported(q_nope):
+            head_mma.uk(fp8_heads, q_nope, out)
+        elif self._head_weights() and gemv.head_matmul_supported(q_nope, self.W_UK_T):
+            gemv.head_matmul(q_nope, self.W_UK_T, out)
+        elif not self._uk_mqa_absorb(q_nope, out):
+            torch.bmm(q_nope.transpose(0, 1), self.W_UK_T, out=out.transpose(0, 1))
+
+    def _nvfp4_banks(
+        self, q: torch.Tensor, banks: list[_SparseBank], num_actual: int
+    ) -> torch.Tensor | None:
+        """The latent of one softmax over the `nvfp4_ds_mla` `banks` of a
+        decode-only step with `sparse_decode` on the FP8 query, at 16 heads per
+        rank or 8 (TP8, read unpadded), or None. FlashInfer's prims_ts splits
+        two banks in two calls and a merge, and takes 2.2x as long at 8 heads; one
+        bank at 16 heads stays on it (9.6 vs 11 us at 16 rows)."""
+        impl = cast(FlashInferMLASparseImpl, self.impl)
+        heads = impl.num_heads
+        if not (
+            self.kv_cache_dtype == "nvfp4_ds_mla"
+            and (
+                heads == DECODE_HEADS // 2
+                or (len(banks) == 2 and heads % DECODE_HEADS == 0)
+            )
+            and impl.kv_lora_rank == 512
+            and q.dtype == torch.float8_e4m3fn
+            and q.shape[-1] == 576
+            and all(md.num_decode_tokens == num_actual for _, _, md, _, _ in banks)
+            and getattr(self, "loop_kv_shards", None) is None
+            and current_platform.is_device_capability_family(100)
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            return None
+        scale = impl.scale * self._q_scale_float * self._k_scale_float
+        out, _ = _run_sparse_attention(
+            cast(Any, impl), q[:num_actual], banks, None, True, scale=scale
+        )
+        return out
+
+    def _nvfp4_one_bank(
+        self, q: torch.Tensor, kv_cache: torch.Tensor, topk: torch.Tensor, md: Any
+    ) -> tuple[torch.Tensor | None, Any]:
+        """`_nvfp4_banks` over the layer's own bank on the logical Top-K. An
+        index leader also runs the group's physical Top-K conversion (which
+        FlashInfer's `forward_mqa` would run, for shared layers still on it),
+        or returns `(None, None)` where that cannot be scheduled here. Returns
+        the latent and the group, which the caller joins if no shared layer
+        waits on it."""
+        num_actual = topk.shape[0]
+        if getattr(md, "topk_start", 0):
+            return None, None
+        if getattr(self.impl, "index_group_index", 0):
+            # A shared layer: the leader's logical Top-K, mapped in the kernel.
+            out = self._nvfp4_banks(
+                q, [(kv_cache, topk, md, True, self.layer_name)], num_actual
+            )
+            group = cast(Any, self.impl).index_group
+            ready = getattr(group, "physical_topk_ready", None)
+            if (
+                out is not None
+                and ready is not None
+                and num_actual <= group.physical_topk_indices.shape[0]
+            ):
+                # Joins the leader's conversion as the stock shared layer does.
+                # Above the group's workspace rows, no step records it.
+                torch.cuda.current_stream().wait_event(ready)
+            return out, None
+        group = sparse_mla.group_conversion(self.impl, md, num_actual)
+        if group is None and getattr(self.impl, "index_group", None) is not None:
+            return None, None
+        out = self._nvfp4_banks(
+            q, [(kv_cache, topk, md, True, self.layer_name)], num_actual
+        )
+        if out is None or group is None:
+            return out, None
+        attended = torch.Event()
+        attended.record(torch.cuda.current_stream())
+        _, block_stride_rows = flat_kv_row_view(
+            kv_cache.view(torch.uint8), md.block_size
+        )
+        sparse_mla.convert_group_topk(group, topk, md, block_stride_rows, attended)
+        return out, group
+
     def _project_values(
         self, attn_out: torch.Tensor, output: torch.Tensor, num_actual: int
     ) -> None:
@@ -1767,6 +2547,8 @@ class GlmLoopAttention(DeepseekV32Attention):
             assert fp8_heads is not None
             gemv.set_prequantized(output, *head_mma.uv_quant(fp8_heads, x, rows))
             return
+        if self._uv_into_deepgemm(x, output, num_actual):
+            return
         if self._fused_values(x, output):
             return
         out = output[:num_actual].view(num_actual, heads, self.v_head_dim)
@@ -1782,8 +2564,76 @@ class GlmLoopAttention(DeepseekV32Attention):
             and gemv.head_matmul_supported(x, w_uv)
         ):
             gemv.head_matmul(x, w_uv, out)
-        else:
+        elif not self._uv_into_o_proj(x, output):
             torch.bmm(x.transpose(0, 1), w_uv, out=out.transpose(0, 1))
+
+    def _uv_into_o_proj(self, x: torch.Tensor, output: torch.Tensor) -> bool:
+        """`torch.bmm(x, W_UV)` into `output` as `head_mma.uv_mx` (the same
+        bits) that also writes `o_proj`'s low-latency MXFP8 operand (the codes
+        and scales the GEMM's quantize kernel would make) and hands it to the
+        next `gemv.linear` of `output` (`o_proj`), which then skips that
+        kernel. False (nothing launched) where `o_proj` would not take it."""
+        if not self._uv_mx or envs.VLLM_BATCH_INVARIANT:
+            return False
+        rows = output.shape[0]
+        mx = gemv.mx_plan(self.o_proj)
+        if (
+            mx is None
+            or not mx.handles(rows)
+            or not self._hands_codes_to_o_proj()
+            or output.dim() != 2
+            or output.dtype != torch.bfloat16
+            or not output.is_contiguous()
+            or not self._head_weights()
+            or output.shape[1] != x.shape[1] * self.W_UV.shape[2]
+            or not head_mma.uv_mx_supported(x, self.W_UV, rows)
+        ):
+            return False
+        codes, scales = head_mma.uv_mx(
+            self._uv_bf16_weights(), x, self.W_UV.shape[2], rows, output
+        )
+        gemv.set_prequantized(output, codes, scales, mx=True)
+        return True
+
+    def _uv_into_deepgemm(
+        self, x: torch.Tensor, output: torch.Tensor, num_actual: int
+    ) -> bool:
+        """Past the low-latency GEMM's rows (33-128), `W_UV` as `head_mma.uv_dg`
+        into `o_proj`'s DeepGEMM operand: the codes and scales `uv_quant`
+        (`_fused_values`) or `torch.bmm` plus DeepGEMM's quantize make, in
+        fewer us. False (nothing launched) where it does not apply."""
+        if not self._uv_mx or envs.VLLM_BATCH_INVARIANT:
+            return False
+        rows = output.shape[0]
+        mx = gemv.mx_plan(self.o_proj)
+        if (
+            (mx is not None and mx.handles(rows))
+            or not self._hands_codes_to_o_proj()
+            or (getattr(self, "use_pcp", False) and num_actual != rows)
+            or _prequantized_kernel(self.o_proj) is None
+            or output.dim() != 2
+            or output.dtype != torch.bfloat16
+            or not output.is_contiguous()
+            or not self._head_weights()
+            or output.shape[1] != x.shape[1] * self.W_UV.shape[2]
+            or not head_mma.uv_dg_supported(x, self.W_UV, rows)
+        ):
+            return False
+        codes, scales = head_mma.uv_dg(
+            self._uv_bf16_weights(), x, self.W_UV.shape[2], rows
+        )
+        gemv.set_prequantized(output, codes, scales)
+        return True
+
+    def _uv_bf16_weights(self) -> torch.Tensor:
+        """`W_UV` packed for `head_mma.uv_mx` (shared by the layers sharing
+        `kv_b_proj`); built after weight loading, outside graph capture."""
+        cache = self.kv_b_proj.__dict__
+        packed = cache.get("_glm_loop_uv_bf16")
+        if packed is None:
+            assert not torch.cuda.is_current_stream_capturing()
+            packed = cache["_glm_loop_uv_bf16"] = head_mma.pack_uv_bf16(self.W_UV)
+        return packed
 
     def _hands_codes_to_o_proj(self) -> bool:
         """Whether `W_UV` may hand `o_proj` its FP8 codes instead of writing
@@ -1808,10 +2658,23 @@ class GlmLoopAttention(DeepseekV32Attention):
         """`W_UV` of a prefill latent (or of the LSE merge of banks `x` and
         `b`) quantized for `o_proj` in one kernel; the codes go to
         `o_proj` through `gemv.set_prequantized`. False if it does not
-        apply."""
+        apply.
+
+        Nor where `o_proj` runs the low-latency MXFP8 GEMM (decode rows,
+        `ll_mxfp8.MX_INPUTS`): there the BF16 `bmm` (after `merge_banks` for
+        two banks) and the GEMM's own quantize are faster than this GEMM,
+        which then hands it DeepGEMM codes to re-lay out. GB300 chain, us per
+        layer at 4 / 32 rows (W_UV through o_proj, cold weights): one bank
+        14.1 / 15.3 -> 8.2 / 9.7, two banks 16.4 / 17.5 -> 11.0 / 12.8."""
+        o_proj = gemv.mx_plan(self.o_proj)
         if (
             envs.VLLM_BATCH_INVARIANT
             or x.shape[0] <= gemv.Fp8Gemv.MAX_TOKENS
+            or (
+                ll_mxfp8.MX_INPUTS[0]
+                and o_proj is not None
+                and o_proj.handles(x.shape[0])
+            )
             or not self._hands_codes_to_o_proj()
             or x.shape[0] != output.shape[0]
             or _prequantized_kernel(self.o_proj) is None
@@ -1861,6 +2724,10 @@ class GlmLoopAttention(DeepseekV32Attention):
             self.__dict__["_glm_loop_settled_heads"] = {
                 name: getattr(self, name).data for name in _HEAD_WEIGHTS
             }
+        # `head_mma.uv_mx`'s packed W_UV, which captured graphs read: refill.
+        packed = cache.get("_glm_loop_uv_bf16")
+        if packed is not None and self._head_weights():
+            packed.copy_(head_mma.pack_uv_bf16(self.W_UV))
 
     def _fp8_heads(self) -> head_mma.HeadWeights | None:
         """`W_UK` and `W_UV` on `kv_b_proj`'s FP8 weight (shared by the
@@ -1990,6 +2857,26 @@ class GlmLoopLaterCycleAttention(GlmLoopAttention):
         impl = cast(FlashMLASparseImpl | FlashInferMLASparseImpl, self.impl)
         self.loop_prefix_bank = impl.prepare_sparse_bank(topk_indices_buffer.shape[-1])
         self.loop_window_bank = impl.prepare_sparse_bank(window)
+        # Decode steps on the FlashInfer fp8_e4m3 cache or FlashMLA's nvfp4_ds_mla
+        # cache: both banks in one kernel (`glm_loop_fused_banks`).
+        nvfp4 = (
+            isinstance(impl, FlashMLASparseImpl)
+            and self.kv_cache_dtype == "nvfp4_ds_mla"
+        )
+        self._fused_banks = (
+            sparse_mla.fused_banks_enabled(self._vllm_config)
+            and (
+                nvfp4
+                or (
+                    isinstance(impl, FlashInferMLASparseImpl)
+                    and not impl.use_prims_ts
+                    and self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+                )
+            )
+            and impl.num_heads == sparse_mla.HEADS
+            and topk_indices_buffer.shape[-1] == sparse_mla.TOPK
+            and sparse_mla.prepare_banks(window, nvfp4)
+        )
 
     def get_kv_cache_config(self, vllm_config) -> KVCacheLayerConfig:
         config = super().get_kv_cache_config(vllm_config)
@@ -2146,6 +3033,14 @@ class GlmLoopLaterCycleAttention(GlmLoopAttention):
         )
 
     @eager_break_during_capture
+    def _mqa_and_values(self, mqa: torch.Tensor, output: torch.Tensor) -> bool:
+        """A later-cycle slot attends two banks (its source's top-k prefix and its
+        own window) in `_later_cycle_attn`, never the cycle-0 one-bank decode:
+        after the fused prologue (cache rows written, FP8 query in `mqa`) the
+        caller runs `_sparse_indexer_and_attn` with that query."""
+        return False
+
+    @eager_break_during_capture
     def _sparse_indexer_and_attn(
         self,
         positions: torch.Tensor,
@@ -2279,25 +3174,65 @@ class GlmLoopLaterCycleAttention(GlmLoopAttention):
             assert mqa_q.dtype == torch.float8_e4m3fn, mqa_q.dtype
             assert self.impl.topk_indices_buffer is not None
             q = mqa_q[:num_actual]
-            prefix_out, prefix_lse = self.impl.forward_sparse_bank(
-                self.loop_prefix_bank,
-                q,
-                source_kv_cache,
-                self.impl.topk_indices_buffer[:num_actual],
-                source_metadata,
-                via_index_group=False,
-                layer=self,
-                kv_layer=source_layer,
+            topk = self.impl.topk_indices_buffer[:num_actual]
+            window_ids = self._step_window_indices(attn_metadata)
+
+            def two_banks():
+                prefix = cast(Any, self.impl).forward_sparse_bank(
+                    self.loop_prefix_bank,
+                    q,
+                    source_kv_cache,
+                    topk,
+                    source_metadata,
+                    via_index_group=False,
+                    layer=self,
+                    kv_layer=source_layer,
+                )
+                window = cast(Any, self.impl).forward_sparse_bank(
+                    self.loop_window_bank,
+                    q,
+                    kv_cache,
+                    window_ids,
+                    attn_metadata,
+                    via_index_group=False,
+                    layer=self,
+                )
+                return prefix + window
+
+            latent = (
+                sparse_mla.decode_banks(
+                    self.impl,
+                    self,
+                    q,
+                    source_kv_cache,
+                    source_metadata,
+                    topk,
+                    source_layer,
+                    kv_cache,
+                    attn_metadata,
+                    window_ids,
+                )
+                if getattr(self, "_fused_banks", False)
+                and attn_metadata.num_decode_tokens == num_actual
+                and source_metadata.num_decode_tokens == num_actual
+                else None
             )
-            window_out, window_lse = self.impl.forward_sparse_bank(
-                self.loop_window_bank,
-                q,
-                kv_cache,
-                self._step_window_indices(attn_metadata),
-                attn_metadata,
-                via_index_group=False,
-                layer=self,
-            )
+            if latent is None:
+                latent = self._nvfp4_banks(
+                    q,
+                    [
+                        (source_kv_cache, topk, source_metadata, False,
+                         self.loop_source_layer_name),
+                        (kv_cache, window_ids, attn_metadata, False, self.layer_name),
+                    ],
+                    num_actual,
+                )  # fmt: skip
+            if latent is not None:
+                # One softmax over both banks; W_UV by the head MMA, which hands
+                # o_proj its FP8 codes where it can.
+                self._project_values(latent, output, num_actual)
+                return num_actual
+            prefix_out, prefix_lse, window_out, window_lse = two_banks()
             self._merge_and_project_banks(
                 prefix_out, prefix_lse, window_out, window_lse, output, num_actual
             )
@@ -2368,6 +3303,29 @@ class GlmLoopLaterCycleAttention(GlmLoopAttention):
         )
         if decoded is not None:
             self._project_values(decoded, output, num_actual)
+            return num_actual
+        latent = (
+            sparse_mla.decode_banks(
+                impl,
+                self,
+                q,
+                source_kv_cache,
+                source_metadata,
+                impl.topk_indices_buffer[:num_actual],
+                None,
+                kv_cache,
+                attn_metadata,
+                self._step_window_indices(attn_metadata),
+            )
+            if getattr(self, "_fused_banks", False)
+            and not (shards is not None and shards.row_mode)
+            and attn_metadata.num_decode_tokens == num_actual
+            and source_metadata.num_decode_tokens == num_actual
+            else None
+        )
+        if latent is not None:
+            # One softmax over both banks (the nvfp4_ds_mla cache).
+            self._project_values(latent, output, num_actual)
             return num_actual
 
         # The prefill kernel takes the head-padded query, or at least

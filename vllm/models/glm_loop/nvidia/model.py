@@ -555,12 +555,21 @@ class GlmLoopModel(DeepseekV32Model):
         self._region_betas: torch.Tensor | None = None
 
     def _bind_next_norms(self) -> None:
+        """Hand each slot's MoE the norm after it. A decode MoE may apply the
+        next slot's input RMSNorm, except where a region boundary transforms
+        the stream in between, and leave its output open for that norm's fused
+        boundary. The MoE right before an aux hidden state tap gets no norm and
+        finalizes its output, as `_stream` reads the stream there; at a region
+        boundary the region entry materializes the stream before the tap."""
         # Plain references, not submodules: a registered alias would come first
         # in named_parameters() and hide the norm's name from a later update.
+        aux = set(self.aux_hidden_state_layers)
         for slot in range(self.start_layer, self.end_layer - 1):
             nxt = self.layers[slot + 1]
             if slot + 1 not in self.loop_layout.region_boundaries:
-                self.layers[slot].__dict__["_glm_loop_next_norm"] = nxt.input_layernorm
+                self.layers[slot].__dict__["_glm_loop_next_norm"] = (
+                    None if slot + 1 in aux else nxt.input_layernorm
+                )
                 nxt._prev_mlp_reduced = getattr(
                     self.layers[slot], "mlp_output_reduced", False
                 )
@@ -570,8 +579,12 @@ class GlmLoopModel(DeepseekV32Model):
                     nxt.input_layernorm
                 )
         if self.loop_layout.coda_layers and self.pp_last:
-            last = self.layers[self.loop_layout.effective_layers - 1]
-            last.__dict__["_glm_loop_region_norm"] = self.norm
+            # Aux id `effective_layers` is the final norm's input.
+            effective = self.loop_layout.effective_layers
+            last = self.layers[effective - 1]
+            last.__dict__["_glm_loop_region_norm"] = (
+                None if effective in aux else self.norm
+            )
 
     def forward(
         self,
@@ -609,10 +622,16 @@ class GlmLoopModel(DeepseekV32Model):
             self.decode_boundaries.build()
         state = _GlmLoopState()
         mlp_reduced = False
+        aux_layers = self.aux_hidden_state_layers
+        aux_hidden_states: list[torch.Tensor] = []
         for slot in range(self.start_layer, self.end_layer):
             if slot in layout.region_boundaries:
                 hidden_states, residual, attn_in = self._enter_region(
                     slot, hidden_states, residual, state, mlp_reduced
+                )
+            if slot in aux_layers:
+                aux_hidden_states.append(
+                    self._stream(hidden_states, residual, mlp_reduced)
                 )
             layer = self.layers[slot]
             hidden_states, residual = layer(positions, hidden_states, residual, attn_in)
@@ -631,12 +650,46 @@ class GlmLoopModel(DeepseekV32Model):
             hidden_states, residual, _ = self._enter_region(
                 layout.first_coda_slot, hidden_states, residual, state, mlp_reduced
             )
+        if self.end_layer in aux_layers:
+            aux_hidden_states.append(self._stream(hidden_states, residual, mlp_reduced))
 
         if residual is None:
-            return cast(torch.Tensor, self.norm(hidden_states))
-        if mlp_reduced:
-            return cast(torch.Tensor, self.norm(hidden_states, residual)[0])
-        return final_norm(hidden_states, residual, self.norm)
+            out = cast(torch.Tensor, self.norm(hidden_states))
+        elif mlp_reduced:
+            out = cast(torch.Tensor, self.norm(hidden_states, residual)[0])
+        else:
+            out = final_norm(hidden_states, residual, self.norm)
+        if aux_hidden_states:
+            return out, aux_hidden_states  # type: ignore[return-value]
+        return out
+
+    def _stream(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        mlp_reduced: bool,
+    ) -> torch.Tensor:
+        """The residual stream that enters the next slot (or the final norm),
+        as a new tensor: the next layer may update its inputs in place. Aux
+        hidden state id i is this stream at slot i, so at a region boundary it
+        is the committed (post-beta) stream; id `effective_layers` is the input
+        of the final norm."""
+        if residual is None:
+            return hidden_states.clone()
+        if _normed[0] is hidden_states:
+            # A decode-sized MoE already added it into `residual` and applied
+            # the next slot's input norm to `hidden_states`.
+            return residual.clone()
+        if not isinstance(hidden_states, torch.Tensor):
+            raise TypeError(
+                "GLM Loop aux hidden state: the layer before the tap left its "
+                f"MoE output open ({type(hidden_states).__name__}); "
+                "_bind_next_norms should have kept it finalized"
+            )
+        if not mlp_reduced:
+            # Layer outputs are left un-reduced for the next fused norm.
+            hidden_states = tensor_model_parallel_all_reduce(hidden_states)
+        return hidden_states + residual
 
     def _enter_region(
         self,
@@ -771,6 +824,23 @@ _SLOT_RE = re.compile(r"^(.*\.layers\.)(\d+)(\..*)$")
 
 class GlmLoopForCausalLM(GlmMoeDsaForCausalLM, GlmLoopTextMRoPE):
     model_cls = GlmLoopModel
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        """Aux hidden state ids are effective slots, 0 to `effective_layers`
+        (the final norm's input): the looped region counts once per cycle.
+        The forward returns them in slot order, so they must be ascending."""
+        model = cast(GlmLoopModel, self.model)
+        effective = model.loop_layout.effective_layers
+        if list(layers) != sorted(set(layers)) or not all(
+            0 <= i <= effective for i in layers
+        ):
+            raise ValueError(
+                f"aux hidden state layers must be ascending ids in 0..{effective}, "
+                f"got {layers}"
+            )
+        super().set_aux_hidden_state_layers(layers)
+        # The MoEs before the taps finalize their outputs (`_bind_next_norms`).
+        model._next_norms_bound = False
 
     def set_moe_parameters(self):
         self.num_expert_groups = self.config.n_group

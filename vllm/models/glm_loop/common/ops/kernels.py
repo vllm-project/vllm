@@ -33,6 +33,32 @@ def _packed_ue8m0_quant(x, GROUPS: tl.constexpr):
 
 
 @triton.jit
+def _mx_quant(x):
+    """MXFP8 E4M3 codes of `x` `[GROUPS, 32]` and their UE8M0 exponents.
+
+    Matches `mxfp8_e4m3_quantize` bit-exactly: amax's exponent minus 8, plus
+    one when its mantissa exceeds 448's (1.75).
+    """
+    bits = tl.max(tl.abs(x), axis=1).to(tl.uint32, bitcast=True)
+    biased = (bits >> 23).to(tl.int32)
+    up = ((bits & 0x7FFFFF) > 0x600000).to(tl.int32)
+    exponent = tl.where(biased != 0, tl.minimum(tl.maximum(biased - 8 + up, 0), 254), 0)
+    inv_scale = ((254 - exponent) << 23).to(tl.float32, bitcast=True)
+    codes = tl.clamp(x * inv_scale[:, None], -448.0, 448.0).to(tl.float8e4nv)
+    return codes, exponent.to(tl.uint8)
+
+
+@triton.jit
+def _mx_swizzled_offsets(token, group):
+    """Byte offsets of the UE8M0 scales of `token` (< 128) and 32-blocks
+    `group` in the F8_128x4 layout."""
+    return (group // 4) * 512 + (token % 32) * 16 + (token // 32) * 4 + group % 4
+
+
+# The step's token count and the scale-row pitch are only compared and
+# multiplied: specializing them (== 1, % 16) would compile a variant at serving
+# time for every eager step size warmup did not share.
+@triton.jit(do_not_specialize=["num_tokens", "q_scale_mn"])
 def _norm_rope_kernel(
     num_tokens,
     pos_ptr,
@@ -102,6 +128,7 @@ def _norm_rope_kernel(
     USE_PDL: tl.constexpr,
     PID_OFFSET: tl.constexpr = 0,
     Q_BF16: tl.constexpr = False,
+    Q_MX: tl.constexpr = False,
 ):
     tok_idx = tl.program_id(0).to(tl.int64)
     pid = tl.program_id(1) + PID_OFFSET
@@ -115,7 +142,7 @@ def _norm_rope_kernel(
         if tok_idx >= num_tokens:
             # TMA padding rows of the packed scales; the last word row ends at
             # the last token.
-            if not Q_BF16:
+            if not Q_BF16 and not Q_MX:
                 tl.store(
                     q_scale_ptr + words * q_scale_mn + tok_idx,
                     0,
@@ -134,6 +161,16 @@ def _norm_rope_kernel(
         q_c = _rms_norm(q_c, q_c_w, q_rms_eps, Q_DIM).to(tl.bfloat16)
         if Q_BF16:
             tl.store(q_out_ptr + tok_idx * Q_DIM + q_block, q_c)
+        elif Q_MX:
+            # MXFP8 with F8_128x4 scales (the low-latency GEMM's operand).
+            mx_groups: tl.constexpr = Q_DIM // 32
+            codes, exponents = _mx_quant(
+                tl.reshape(q_c.to(tl.float32), (mx_groups, 32))
+            )
+            group = tl.arange(0, mx_groups)
+            q_off = group[:, None] * 32 + tl.arange(0, 32)[None, :]
+            tl.store(q_out_ptr + tok_idx * Q_DIM + q_off, codes)
+            tl.store(q_scale_ptr + _mx_swizzled_offsets(tok_idx, group), exponents)
         else:
             codes, packed = _packed_ue8m0_quant(
                 tl.reshape(q_c.to(tl.float32), (groups, 128)), groups
@@ -356,6 +393,7 @@ def norm_rope_quant(
     *,
     kv_scale_is_pow2: bool = True,
     q_bf16: bool = False,
+    q_mx: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """`fused_norm_rope` for a quantized MLA cache.
 
@@ -366,6 +404,9 @@ def norm_rope_quant(
     and packed UE8M0 per-128 scales, as `q_b_proj` and the indexer's
     `wq_b` would have computed from the BF16 `q_c`. With `q_bf16`, return
     the normalized BF16 rows and empty scales for shared MXFP8 quantization.
+    With `q_mx` (at most 128 tokens), return MXFP8 codes and F8_128x4 UE8M0
+    scales (uint8, padding rows unwritten), as
+    `mxfp8_e4m3_quantize(..., is_sf_swizzled_layout=True)` of the BF16 rows.
     Everything else is written as `fused_norm_rope` writes it.
     """
     num_tokens, q_dim = q_c.shape
@@ -378,9 +419,12 @@ def norm_rope_quant(
         dtype=torch.bfloat16 if q_bf16 else torch.float8_e4m3fn,
         device=device,
     )
+    assert not (q_bf16 and q_mx) and (not q_mx or num_tokens <= 128)
     q_scale = (
         torch.empty(0, dtype=torch.int32, device=device)
         if q_bf16
+        else torch.empty(128 * q_dim // 32, dtype=torch.uint8, device=device)
+        if q_mx
         else torch.empty_strided(
             (num_tokens, q_dim // 512), (1, scale_mn), dtype=torch.int32, device=device
         )
@@ -498,6 +542,7 @@ def norm_rope_quant(
         USE_PDL=use_pdl,
         PID_OFFSET=offset,
         Q_BF16=q_bf16,
+        Q_MX=q_mx,
         # fused_norm_rope's warp count, so the RMSNorm reductions round alike.
         num_warps=4,
         **pdl_kwargs,

@@ -1644,7 +1644,11 @@ class MegaMx:
         return self._key(tokens) in _compiled
 
     def warmup(self) -> None:
-        """Compile every token count (outside graph capture)."""
+        """Compile every token count (outside graph capture).
+
+        Runs in the model-level post-load hook, which the model loader calls
+        under the model's default dtype (BF16): the logits name their FP32
+        dtype, as `__call__` takes them."""
         device = self.w13.device
         for tokens in range(1, self.MAX_TOKENS + 1):
             self(
@@ -1652,7 +1656,7 @@ class MegaMx:
                 torch.full(
                     (tokens, HIDDEN // 32), 127, dtype=torch.uint8, device=device
                 ),
-                torch.zeros(tokens, EXPERTS, device=device),
+                torch.zeros(tokens, EXPERTS, dtype=torch.float32, device=device),
             )
 
     def __call__(

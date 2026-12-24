@@ -932,6 +932,7 @@ steps:
   - vllm/models/glm_loop/nvidia/ep_mega_moe.py
   - vllm/models/glm_loop/nvidia/ops/indexer_topk.py
   - vllm/models/glm_loop/nvidia/ops/sparse_decode.py
+  - vllm/models/glm_loop/nvidia/ops/ll_mxfp8.py
   - vllm/models/glm_loop/common/ops/kernels.py
   - tests/models/glm_loop/test_loop.py
   - tests/models/glm_loop/test_ep_mega_moe.py
@@ -965,6 +966,11 @@ steps:
       tests/models/glm_loop/test_loop.py::test_loop_prologue_emits_q_b_proj_input
       'tests/models/glm_loop/test_loop.py::test_loop_mtp_loads_weights_and_preserves_target_predictions[mxfp8]'
       tests/models/glm_loop/test_loop.py::test_loop_two_bank_decode_kernel_choice
+      tests/models/glm_loop/test_loop.py::test_loop_sparse_decode_reads_nvfp4_rows
+      tests/models/glm_loop/test_loop.py::test_loop_sparse_decode_plan_of_least_time
+      tests/models/glm_loop/test_loop.py::test_loop_sparse_decode_uneven_cluster_splits
+      tests/models/glm_loop/test_loop.py::test_loop_ll_mxfp8_projections_pad_least_past_64_rows
+      tests/models/glm_loop/test_loop.py::test_loop_ll_mxfp8_projections_match_fp64_product
     - pytest -v -s tests/kernels/attention/test_fused_mqa_topk.py
     - pytest -v -s tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
     - pytest -v -s tests/kernels/quantization/test_flashinfer_scaled_mm.py

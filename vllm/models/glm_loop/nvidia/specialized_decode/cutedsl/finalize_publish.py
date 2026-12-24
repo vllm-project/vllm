@@ -163,6 +163,26 @@ class _QuadFinalizePublishDeviceKernel:
         stage_state: cute.Tensor,
         contribution_mailbox_multicast_address: Int64,
     ) -> None:
+        self.publish(
+            routed_output,
+            expert_weights,
+            permuted_indices,
+            shared_output,
+            stage_state,
+            contribution_mailbox_multicast_address,
+        )
+
+    @cute.jit
+    def publish(
+        self,
+        routed_output: cute.Tensor,
+        expert_weights: cute.Tensor,
+        permuted_indices: cute.Tensor,
+        shared_output: cute.Tensor,
+        stage_state: cute.Tensor,
+        contribution_mailbox_multicast_address: Int64,
+    ):
+        """The kernel's body; returns the stage it published into."""
         block, _, _ = cute.arch.block_idx()
         tidx, _, _ = cute.arch.thread_idx()
         token = block // self.ctas_per_token
@@ -390,3 +410,76 @@ class _QuadFinalizePublishDeviceKernel:
         cute.arch.barrier()
         if cutlass.const_expr(self.enable_pdl):
             cute.arch.griddepcontrol_launch_dependents()
+        return stage
+
+
+class _FinalizePublishReduceDeviceKernel(_QuadFinalizePublishDeviceKernel):
+    """The two-shot finalize publish (`owner_capacity`) fused with the owner
+    reduce: after its stores, the last CTAs run `reducer.reduce` (the
+    two-shot owner reduce, `all_reduce_norm._OwnerReduceDeviceKernel`, built
+    for these 128-thread CTAs) on this rank's owned tokens. Every CTA stores
+    before any polls, and the polling CTAs (`ceil(M / tp) * hidden / 1024`)
+    are a small part of what the device holds at once, so every CTA runs."""
+
+    def __init__(self, *, reducer, **kwargs) -> None:
+        super().__init__(**kwargs)
+        if kwargs.get("owner_capacity") is None or reducer.threads != self.threads:
+            raise ValueError("the fused reduce needs the two-shot publish")
+        self.reducer = reducer
+
+    @cute.jit
+    def __call__(
+        self,
+        routed_output: cute.Tensor,
+        expert_weights: cute.Tensor,
+        permuted_indices: cute.Tensor,
+        shared_output: cute.Tensor,
+        stage_state: cute.Tensor,
+        contribution_mailbox_multicast_address: Int64,
+        contributions: cute.Tensor,
+        reduced_multicast: Int64,
+        m: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            routed_output,
+            expert_weights,
+            permuted_indices,
+            shared_output,
+            stage_state,
+            contribution_mailbox_multicast_address,
+            contributions,
+            reduced_multicast,
+            m,
+        ).launch(
+            grid=(m * self.ctas_per_token, 1, 1),
+            block=(self.threads, 1, 1),
+            smem=self.smem_size_in_bytes(),
+            stream=stream,
+            use_pdl=self.enable_pdl,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        routed_output: cute.Tensor,
+        expert_weights: cute.Tensor,
+        permuted_indices: cute.Tensor,
+        shared_output: cute.Tensor,
+        stage_state: cute.Tensor,
+        contribution_mailbox_multicast_address: Int64,
+        contributions: cute.Tensor,
+        reduced_multicast: Int64,
+        m: Int32,
+    ) -> None:
+        stage = self.publish(
+            routed_output,
+            expert_weights,
+            permuted_indices,
+            shared_output,
+            stage_state,
+            contribution_mailbox_multicast_address,
+        )
+        block, _, _ = cute.arch.block_idx()
+        tidx, _, _ = cute.arch.thread_idx()
+        self.reducer.reduce(contributions, reduced_multicast, m, stage, block, tidx)

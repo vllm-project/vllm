@@ -15,7 +15,7 @@ differs from DeepGEMM.
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -51,6 +51,9 @@ from vllm.models.glm_loop.nvidia.ops.cutedsl.primitives import (
     unpack_bf16,
     warp_max_abs,
 )
+
+if TYPE_CHECKING:
+    from .ll_mxfp8 import LowLatencyMxfp8
 
 GROUP = 128
 WARPS = 4
@@ -1030,10 +1033,57 @@ def _deep_gemm_weight(
     return params.weight, params.block_scale
 
 
+# The (N, K) of every low-latency MXFP8 plan, for `prepare_publish`.
+_mx_shapes: set[tuple[int, int]] = set()
+
+
+def prepare_publish(mailbox: Publish) -> None:
+    """Compile the low-latency MXFP8 GEMMs that publish into `mailbox` for
+    every plan's shape, outside graph capture (`ll_mxfp8.prepare_publish`)."""
+    if _mx_shapes:
+        from .ll_mxfp8 import prepare_publish as prepare
+
+        for n, k in sorted(_mx_shapes):
+            prepare(n, k, mailbox)
+
+
+def _mx_weight(
+    layer: torch.nn.Module,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """The DeepGEMM-prepared MXFP8 weight and packed scales of `layer`, if it
+    has them at a shape `ll_mxfp8` has tactics for."""
+    from vllm.models.glm_loop.nvidia.attention import _prequantized_kernel
+
+    from .ll_mxfp8 import supported
+
+    kernel = _prequantized_kernel(layer)
+    if (
+        kernel is None
+        or not getattr(kernel, "mxfp8_weight", False)
+        or layer.weight_block_size != [1, 32]
+    ):
+        return None
+    params = kernel._get_layer_params(layer)
+    weight, scale = params.weight, params.block_scale
+    n, k = weight.shape
+    if (
+        not supported(n, k)
+        or weight.stride() != (k, 1)
+        or scale.dtype != torch.int32
+        or scale.shape != (n, k // GROUP)
+        or scale.stride(0) != 1
+    ):
+        return None
+    return weight, scale
+
+
 # An activation already quantized by the kernel that produced it (the fused
-# reduce-scatter + RMSNorm): ``(x, codes, scales)``, taken by the next
-# ``linear`` call on that very tensor.
-_prequantized: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] = [None]
+# reduce-scatter + RMSNorm): ``(x, codes, scales, mx)``, taken by the next
+# ``linear`` call on that very tensor; ``mx`` marks MXFP8 codes with F8_128x4
+# scales, which only the low-latency GEMM (``ll_mxfp8``) reads.
+_prequantized: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool] | None] = [
+    None
+]
 
 
 # `(layer, mailbox, on_published)`: the next `prequant_linear` of `layer` that
@@ -1066,10 +1116,39 @@ def _mma_or_publish(
     return mma.mma(x, x_scale)
 
 
-def set_prequantized(x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor):
-    """Hand `x`'s DeepGEMM FP8 codes and packed scales to the next `linear`
-    of `x`."""
-    _prequantized[0] = (x, codes, scales)
+def _mx_or_publish(
+    layer: torch.nn.Module,
+    mx: "LowLatencyMxfp8",
+    x: torch.Tensor,
+    x_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """`mx(x, x_scale)`, publishing the rows if `publish_next` named `layer`.
+    Like the boundary that consumes them, on the current stream: a publish is
+    part of the collective, so never on a side stream."""
+    # F8_128x4 uint8 scales: `x` is the GEMM's own MXFP8 operand.
+    run = mx.mm if x_scale is not None and x_scale.dtype == torch.uint8 else mx
+    target = _publish_into[0]
+    if target is None or target[0] is not layer:
+        return run(x, x_scale)
+    _publish_into[0] = None
+    if (
+        not mx.publishes(x.shape[0], target[1])
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        # Not compiled for this mailbox (`prepare_publish`), and compiling
+        # would invalidate the capture: the boundary publishes the rows.
+        return run(x, x_scale)
+    out = run(x, x_scale, target[1])
+    target[2](out)
+    return out
+
+
+def set_prequantized(
+    x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, mx: bool = False
+):
+    """Hand `x`'s DeepGEMM FP8 codes and packed scales (or, with `mx`, its
+    MXFP8 codes and F8_128x4 scales) to the next `linear` of `x`."""
+    _prequantized[0] = (x, codes, scales, mx)
 
 
 def use(layer: torch.nn.Module, *kinds: str) -> None:
@@ -1079,10 +1158,21 @@ def use(layer: torch.nn.Module, *kinds: str) -> None:
     slot.kinds.update(kinds)
 
 
-def _build(layer: torch.nn.Module) -> "Fp8Gemv | None":
+def _build(layer: torch.nn.Module) -> "Fp8Gemv | LowLatencyMxfp8 | None":
     weight = _deep_gemm_weight(layer)
     if weight is None:
-        return None
+        # DeepGEMM MXFP8 linears at small M: the low-latency MXFP8 GEMM (`ll_mxfp8`;
+        # 1-32 rows, the attention projections up to 128).
+        kinds = layer.__dict__["_glm_loop_gemv"].kinds
+        mx = _mx_weight(layer) if kinds & {"linear", "prequant"} else None
+        if mx is None:
+            return None
+        from .ll_mxfp8 import LowLatencyMxfp8
+
+        low_latency = LowLatencyMxfp8(*mx)
+        low_latency.prepare()
+        _mx_shapes.add((mx[0].shape[0], mx[0].shape[1]))
+        return low_latency
     plan = Fp8Gemv(*weight)
     kinds = layer.__dict__["_glm_loop_gemv"].kinds
     plan.kinds = {kind for kind in kinds if plan.supports(kind)}
@@ -1099,13 +1189,19 @@ def _build(layer: torch.nn.Module) -> "Fp8Gemv | None":
 def plan(layer: torch.nn.Module, kind: str) -> "Fp8Gemv | None":
     slot = layer.__dict__.get("_glm_loop_gemv")
     gemv = slot.plan if slot is not None else None
-    return gemv if gemv is not None and kind in gemv.kinds else None
+    return gemv if isinstance(gemv, Fp8Gemv) and kind in gemv.kinds else None
 
 
 def mma_plan(layer: torch.nn.Module) -> "Fp8Gemv | None":
     slot = layer.__dict__.get("_glm_loop_gemv")
     gemv = slot.plan if slot is not None else None
-    return gemv if gemv is not None and gemv.has_mma else None
+    return gemv if isinstance(gemv, Fp8Gemv) and gemv.has_mma else None
+
+
+def mx_plan(layer: torch.nn.Module) -> "LowLatencyMxfp8 | None":
+    slot = layer.__dict__.get("_glm_loop_gemv")
+    gemv = slot.plan if slot is not None else None
+    return gemv if gemv is not None and not isinstance(gemv, Fp8Gemv) else None
 
 
 def linear(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
@@ -1114,6 +1210,13 @@ def linear(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
     pending, _prequantized[0] = _prequantized[0], None
     if envs.VLLM_BATCH_INVARIANT:
         return layer(x)[0]
+    if (mx := mx_plan(layer)) is not None and mx.handles(x.shape[0]):
+        if pending is not None and pending[0] is x:
+            # pending[3]: the GEMM's own operand (`ll_mxfp8.MX_INPUTS`)
+            return _mx_or_publish(layer, mx, pending[1], pending[2])
+        return _mx_or_publish(layer, mx, x.contiguous())
+    if pending is not None and pending[3]:
+        pending = None  # MXFP8 codes: the BF16 rows take the stock path
     if x.shape[0] in MMA_TOKENS or x.shape[0] in TILE_TOKENS:
         mma = mma_plan(layer)
         if mma is not None and mma.handles(x.shape[0]):
@@ -1121,7 +1224,10 @@ def linear(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
                 return _mma_or_publish(layer, mma, pending[1], pending[2])
             return _mma_or_publish(layer, mma, *_quant(x.contiguous()))
     few = x.shape[0] <= Fp8Gemv.MAX_TOKENS
-    if pending is not None and pending[0] is x and not few:
+    gemv = plan(layer, "linear") if few else None
+    # Without a BF16 GEMV (any count above it, or a layer without its plan)
+    # the layer quantizes `x` for DeepGEMM: take the boundary's identical codes.
+    if pending is not None and pending[0] is x and gemv is None:
         from vllm.models.glm_loop.nvidia.attention import (
             _apply_prequantized,
             _prequantized_kernel,
@@ -1131,7 +1237,6 @@ def linear(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
         if kernel is not None:
             return _apply_prequantized(layer, kernel, pending[1], pending[2])
         # Norm boundaries also write BF16 rows, which FlashInfer MXFP8 consumes.
-    gemv = plan(layer, "linear") if few else None
     if gemv is not None:
         return gemv("linear", x.contiguous())
     return layer(x)[0]
@@ -1142,11 +1247,18 @@ def prequant_linear(
 ) -> torch.Tensor:
     """The DeepGEMM linear `layer` on FP8 `x` with DeepGEMM's packed UE8M0
     `x_scale` (`kernel` is its DeepGEMM kernel), taking the GEMV at a few
-    tokens."""
+    tokens, or the low-latency MXFP8 GEMM. A uint8 `x_scale` marks MXFP8 `x`
+    with F8_128x4 scales, which only the latter takes (`ll_mxfp8.MX_INPUTS`)."""
     from vllm.models.glm_loop.nvidia.attention import _apply_prequantized
 
+    mx = mx_plan(layer)
+    if x_scale.dtype == torch.uint8:
+        assert mx is not None and mx.handles(x.shape[0])
+        return mx.mm(x, x_scale)
     if envs.VLLM_BATCH_INVARIANT:
         return _apply_prequantized(layer, kernel, x, x_scale)
+    if mx is not None and mx.handles(x.shape[0]):
+        return _mx_or_publish(layer, mx, x, x_scale)
     if x.shape[0] in MMA_TOKENS or x.shape[0] in TILE_TOKENS:
         mma = mma_plan(layer)
         if mma is not None and mma.handles(x.shape[0]):

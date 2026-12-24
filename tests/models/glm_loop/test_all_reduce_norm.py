@@ -227,6 +227,7 @@ def _region(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
     from vllm.distributed import get_tp_group
     from vllm.models.glm_loop.common.layout import compute_glm_loop_damp_beta
     from vllm.models.glm_loop.nvidia.specialized_decode.all_reduce_norm import (
+        GATE_EPS,
         Region,
         create_all_reduce_norm,
     )
@@ -256,15 +257,20 @@ def _region(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
             0.05 * torch.randn(1, HIDDEN, generator=same, device=device)
         ).bfloat16()
         gate.bias.data = torch.full((1,), 0.3, device=device).bfloat16()
-        for tokens in (1, 4, 16):
+        # Scale 0.02 gives rows of RMS ~0.1, as the model's loop entries have,
+        # where the gate norm's eps (FP32's, not BF16's) moves beta.
+        # 32 rows take the two-shot kernels (from `TWO_SHOT_ROWS`).
+        for tokens, scale in ((1, 1.0), (4, 1.0), (16, 1.0), (16, 0.02), (32, 0.02)):
             g = torch.Generator(device=device).manual_seed(100 * tokens + rank)
-            partial = torch.randn(tokens, HIDDEN, generator=g, device=device).bfloat16()
+            partial = (
+                scale * torch.randn(tokens, HIDDEN, generator=g, device=device)
+            ).bfloat16()
             same_g = torch.Generator(device=device).manual_seed(tokens)
             residual = (
-                4 * torch.randn(tokens, HIDDEN, generator=same_g, device=device)
+                4 * scale * torch.randn(tokens, HIDDEN, generator=same_g, device=device)
             ).bfloat16()
             start = (
-                4 * torch.randn(tokens, HIDDEN, generator=same_g, device=device)
+                4 * scale * torch.randn(tokens, HIDDEN, generator=same_g, device=device)
             ).bfloat16()
             parts = [torch.empty_like(partial) for _ in range(tp_size)]
             dist.all_gather(parts, partial, group=group)
@@ -305,7 +311,7 @@ def _region(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
                     stock = compute_glm_loop_damp_beta(gate, want)
                     exact = torch.sigmoid(
                         torch.nn.functional.rms_norm(
-                            want.double(), (HIDDEN,), eps=2.0**-7
+                            want.double(), (HIDDEN,), eps=GATE_EPS
                         )
                         @ gate.weight.double().T
                         + gate.bias.double()
@@ -359,6 +365,51 @@ def _gemv_publish(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
                 )
 
 
+@ray.remote(num_gpus=1, max_calls=1)
+def _nvfp4(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    from vllm import _custom_ops as ops
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.models.glm_loop.nvidia.specialized_decode.all_reduce_norm import (
+        create_all_reduce_norm,
+    )
+
+    with monkeypatch.context() as m, set_current_vllm_config(VllmConfig()):
+        m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        device = torch.device(f"cuda:{rank}")
+        torch.accelerator.set_device_index(device)
+        init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+        ensure_model_parallel_initialized(tp_size, pp_size)
+        op = create_all_reduce_norm(
+            hidden_size=HIDDEN,
+            max_num_tokens=64,
+            top_k=TOP_K,
+            eps=EPS,
+            device=device,
+            nvfp4=True,
+        )
+        assert op is not None
+        g = torch.Generator(device=device).manual_seed(rank)
+        weight = (1 + 0.2 * torch.randn(HIDDEN, generator=g, device=device)).bfloat16()
+        for tokens in (1, 9, 64):
+            # Large blocks reach the E4M3 scale's saturation at the larger
+            # global scale; an all-zero block takes the zero scale.
+            local = torch.randn(tokens, HIDDEN, generator=g, device=device)
+            local[:, :64] *= 50
+            local[0, 64:96] = 0
+            residual = torch.zeros(tokens, HIDDEN, device=device).bfloat16()
+            for global_scale in (1.0, 896.0):
+                gs = torch.tensor([global_scale], device=device)
+                normed, _, codes, scales = op(
+                    local.bfloat16(), residual, weight, nvfp4=gs
+                )
+                want_codes, want_scales = ops.scaled_fp4_quant(
+                    normed, gs, is_sf_swizzled_layout=False
+                )
+                want_scales = want_scales[:tokens].contiguous().view(torch.uint8)
+                assert torch.equal(codes, want_codes[:tokens].view(torch.uint8))
+                assert torch.equal(scales, want_scales.reshape(tokens, -1))
+
+
 @pytest.mark.skipif(
     not current_platform.is_device_capability_family(100), reason="Requires SM100"
 )
@@ -399,3 +450,14 @@ def test_loop_all_reduce_norm_matches_stock(monkeypatch):
     if torch.accelerator.device_count() < 4:
         pytest.skip("Requires four GPUs with NVLink multicast")
     multi_process_parallel(monkeypatch, 4, 1, _boundary)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100), reason="Requires SM100"
+)
+def test_loop_all_reduce_norm_nvfp4_matches_scaled_fp4_quant(monkeypatch):
+    """The boundary's NVFP4 quantization of its normalized rows (the NVFP4
+    routed experts' input) is `scaled_fp4_quant`'s, bit for bit."""
+    if torch.accelerator.device_count() < 4:
+        pytest.skip("Requires four GPUs with NVLink multicast")
+    multi_process_parallel(monkeypatch, 4, 1, _nvfp4)

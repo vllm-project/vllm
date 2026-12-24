@@ -425,3 +425,157 @@ def test_loop_decode_moe_norm_prologue_matches_stock(tokens, default_vllm_config
     assert (
         logits.double() - exact_logits
     ).abs().max() < 1e-3 * exact_logits.abs().max()
+
+
+E2M1 = [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6]
+
+
+def _dequant_fp4(codes, scales, global_scale):
+    """Packed E2M1 [..., n / 2] (low nibble first) with E4M3 scales per 16 to
+    FP64 [..., n] divided by the global scale."""
+    table = torch.tensor(E2M1, dtype=torch.float64, device=codes.device)
+    values = torch.stack([table[(codes & 0xF).long()], table[(codes >> 4).long()]], -1)
+    blocks = values.flatten(-2).unflatten(-1, (-1, 16))
+    sf = scales.view(torch.float8_e4m3fn).double()
+    return (blocks * sf[..., None]).flatten(-2) / global_scale
+
+
+def _quant_fp4(x):
+    """FP64 NVFP4 round trip (scale e4m3(amax / 6), E2M1 round to nearest)."""
+    table = torch.tensor(E2M1[:8], dtype=torch.float64, device=x.device)
+    blocks = x.unflatten(-1, (-1, 16))
+    sf = (blocks.abs().amax(-1) / 6).float().to(torch.float8_e4m3fn).double()
+    scaled = (blocks / torch.where(sf == 0, 1, sf)[..., None]).clamp(-6, 6)
+    nearest = (scaled.abs()[..., None] - table).abs().argmin(-1)
+    return (table[nearest] * scaled.sign() * sf[..., None]).flatten(-2)
+
+
+@pytest.mark.parametrize("tokens", [1, 4, 9, 16])
+def test_loop_mega_moe_nvfp4_error_within_stock(tokens):
+    """NVFP4 routed experts at TP4 (both the 1-4 and the 5-32 token kernels):
+    the same routes as PyTorch, and an error against FP64 (median, p99, max)
+    no larger than TRTLLM-Gen's on the same served weights."""
+    from flashinfer.fused_moe import trtllm_fp4_block_scale_moe
+    from flashinfer.fused_moe.core import RoutingMethodType
+    from flashinfer.tllm_enums import SfLayout
+
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
+        prepare_static_weights_for_trtllm_fp4_moe,
+    )
+    from vllm.models.glm_loop.nvidia.ops.mega_moe_nv import MegaNv
+
+    g = torch.Generator(device="cuda").manual_seed(tokens)
+
+    def rand(*shape, low, high):
+        return torch.rand(*shape, generator=g, device="cuda") * (high - low) + low
+
+    def randint(*shape):
+        return torch.randint(0, 256, shape, generator=g, device="cuda").to(torch.uint8)
+
+    w13 = randint(EXPERTS, 2 * INTER, HIDDEN // 2)  # [gate; up]
+    w13_s = rand(EXPERTS, 2 * INTER, HIDDEN // 16, low=0.25, high=0.75).to(FP8)
+    w2 = randint(EXPERTS, HIDDEN, INTER // 2)
+    w2_s = rand(EXPERTS, HIDDEN, INTER // 16, low=0.25, high=0.75).to(FP8)
+    w13_gs, w2_gs = rand(2, EXPERTS, low=400, high=600)
+    a1_gs = torch.tensor([100.0], device="cuda")
+    a2_gs = torch.tensor([50.0], device="cuda")
+    bias = rand(EXPERTS, low=-0.1, high=0.1)
+
+    def swap(w):
+        return torch.cat([w[:, INTER:], w[:, :INTER]], 1).contiguous()
+
+    w31, w31_s_served, w2_served, w2_s_served = (
+        prepare_static_weights_for_trtllm_fp4_moe(
+            swap(w13), w2, swap(w13_s).view(torch.uint8), w2_s.view(torch.uint8),
+            HIDDEN, INTER, EXPERTS, True,
+        )
+    )  # fmt: skip
+    gate_scale = 1 / (a1_gs * w13_gs)
+    linear_scale = gate_scale * a2_gs
+    out_scale = 1 / (a2_gs * w2_gs)
+    mega = MegaNv(w31, w31_s_served, w2_served, w2_s_served, bias, gate_scale,
+                  linear_scale, out_scale, scale=SCALE)  # fmt: skip
+
+    x = torch.randn(tokens, HIDDEN, generator=g, device="cuda").bfloat16()
+    codes, sf = ops.scaled_fp4_quant(x, a1_gs, is_sf_swizzled_layout=False)
+    codes = codes[:tokens].contiguous().view(torch.uint8)
+    sf = sf[:tokens].contiguous().view(torch.uint8)
+    logits = torch.randn(tokens, EXPERTS, generator=g, device="cuda")
+
+    rows, weights, _, ids = mega(codes, sf, logits)
+    rows = rows.float().view(tokens, TOP_K, HIDDEN)
+    ours = (rows * weights.float()[..., None]).sum(1)
+
+    stock_rows, stock_weights, permute = trtllm_fp4_block_scale_moe(
+        routing_logits=logits, routing_bias=bias, hidden_states=codes,
+        hidden_states_scale=sf.view(FP8).reshape(tokens, -1),
+        hidden_states_scale_layout=SfLayout.layout_linear,
+        gemm1_weights=w31, gemm1_weights_scale=w31_s_served.view(FP8),
+        gemm1_bias=None, gemm1_alpha=None, gemm1_beta=None,
+        gemm1_clamp_limit=None, gemm2_weights=w2_served,
+        gemm2_weights_scale=w2_s_served.view(FP8), gemm2_bias=None,
+        output1_scale_scalar=linear_scale, output1_scale_gate_scalar=gate_scale,
+        output2_scale_scalar=out_scale, num_experts=EXPERTS, top_k=TOP_K,
+        n_group=0, topk_group=0, intermediate_size=INTER, local_expert_offset=0,
+        local_num_experts=EXPERTS, routed_scaling_factor=SCALE,
+        routing_method_type=int(RoutingMethodType.DeepSeekV3), do_finalize=False,
+    )[:3]  # fmt: skip
+    stock_rows = stock_rows.float()[permute.long().view(tokens, TOP_K)]
+    stock = (stock_rows * stock_weights.float().view(tokens, TOP_K, 1)).sum(1)
+
+    ref_ids, ref_weights = _route(logits, bias)
+    order, ref_order = ids.long().sort(-1), ref_ids.sort(-1)
+    assert torch.equal(order.values, ref_order.values)
+
+    xd = _dequant_fp4(codes, sf, a1_gs.double())
+    ref = torch.zeros(tokens, HIDDEN, dtype=torch.float64, device="cuda")
+    for t in range(tokens):
+        for k, e in enumerate(ref_ids[t].tolist()):
+            gate, up = _dequant_fp4(w13[e], w13_s[e], w13_gs[e].double()).split(INTER)
+            act = _quant_fp4(F.silu(gate @ xd[t]) * (up @ xd[t]) * a2_gs.double())
+            row = _dequant_fp4(w2[e], w2_s[e], w2_gs[e].double()) @ act
+            ref[t] += ref_weights[t, k].double() * row / a2_gs.double()
+    ours_error, stock_error = _errors(ours, ref), _errors(stock, ref)
+    assert all(o <= s for o, s in zip(ours_error, stock_error)), (
+        ours_error,
+        stock_error,
+    )
+
+
+@pytest.mark.parametrize("rows", [9, 12, 16, 17, 32, 64])
+def test_loop_moe_front_matches_stock_gate_and_top8(rows):
+    """The fused MoE front's top-8 ids and weights: bitwise the stock gate
+    (`ll_bf16_gemm`) + `top8` where that gate runs split 6, and where it runs
+    split 8 (9, 12, 16 rows) the same experts but near-ties, with weights within
+    one BF16 ulp."""
+    from vllm.model_executor.kernels.linear.cute_dsl import ll_bf16
+    from vllm.models.glm_loop.nvidia.specialized_decode import moe_front
+    from vllm.models.glm_loop.nvidia.specialized_decode.ll_moe_nvfp4 import top8
+
+    if not current_platform.is_device_capability_family(100):
+        pytest.skip("CuTe DSL kernels target SM100")
+    g = torch.Generator(device="cuda").manual_seed(rows)
+    x = torch.randn(rows, 6144, generator=g, device="cuda").bfloat16()
+    w = (torch.randn(256, 6144, generator=g, device="cuda") * 0.02).bfloat16()
+    bias = torch.randn(256, generator=g, device="cuda") * 0.1
+    scale = 2.5
+
+    ids, weights, _ = moe_front.front(w, x, bias, scale)
+    logits = ll_bf16.ll_bf16_gemm(x, w)
+    stock_ids, stock_weights = top8(logits.contiguous(), bias, scale)
+    split = ll_bf16.ll_bf16_gemm_kernel.dispatch(M=rows, K=6144, N=256).split_k
+    if split == moe_front.SPLIT_K:
+        torch.testing.assert_close(ids, stock_ids, atol=0, rtol=0)
+        torch.testing.assert_close(weights, stock_weights, atol=0, rtol=0)
+        return
+    ids, order = ids.sort(-1)
+    stock_ids, stock_order = stock_ids.sort(-1)
+    same = (ids == stock_ids).all(-1)
+    assert same.float().mean() >= 0.9
+    torch.testing.assert_close(
+        weights.gather(-1, order)[same],
+        stock_weights.gather(-1, stock_order)[same],
+        atol=0,
+        rtol=2**-7,
+    )

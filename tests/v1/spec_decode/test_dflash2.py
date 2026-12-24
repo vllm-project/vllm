@@ -429,6 +429,7 @@ def _mock_draft_configs(monkeypatch, hf_config, dtype=torch.float32):
             backend_per_kind={},
         ),
         parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
         ),
@@ -576,6 +577,35 @@ def test_dflash2_conv_block_matches_query_layout(
         model = DFlash2Qwen3Model(vllm_config=vllm_config)
 
     assert model.layers[0].attention_conv.block_size == expected_block_size
+
+
+@pytest.mark.skip_global_cleanup
+def test_dflash2_layers_replicate_at_draft_tp1(monkeypatch):
+    """At `draft_tensor_parallel_size=1` under a TP target every rank holds the
+    whole draft layer, also where its KV heads do not split over the TP ranks
+    (the GLM-5.4 DFlash2 draft has 12 KV heads, for a TP8 target)."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.models.qwen3_dflash2 import DFlash2Qwen3Model
+
+    hf_config = _dflash2_hf_config(None, None, 5)
+    hf_config.hidden_size, hf_config.head_dim = 384, 16
+    hf_config.num_attention_heads, hf_config.num_key_value_heads = 24, 12
+    current_config, vllm_config = _mock_draft_configs(monkeypatch, hf_config)
+
+    class EightRanks:
+        rank_in_group = 3
+        world_size = 8
+
+    monkeypatch.setattr("vllm.distributed.parallel_state._TP", EightRanks())
+    with set_current_vllm_config(current_config), torch.device("meta"):
+        model = DFlash2Qwen3Model(vllm_config=vllm_config)
+
+    attn, mlp = model.layers[0].self_attn, model.layers[0].mlp
+    assert (attn.num_heads, attn.num_kv_heads) == (24, 12)
+    assert tuple(attn.qkv_proj.weight.shape) == ((24 + 2 * 12) * 16, 384)
+    assert tuple(attn.o_proj.weight.shape) == (384, 24 * 16)
+    assert tuple(mlp.gate_up_proj.weight.shape) == (2 * 512, 384)
+    assert tuple(mlp.down_proj.weight.shape) == (384, 512)
 
 
 @pytest.mark.skip_global_cleanup
@@ -999,3 +1029,90 @@ def test_top_k_tokens_stay_in_the_processor_vocabulary(default_vllm_config):
     _, ids = processor.get_top_k_tokens(head, hidden_states, 4)
     assert (ids < vocab_size).all()
     assert (processor.get_top_tokens(head, hidden_states) < vocab_size).all()
+
+
+def test_glm54_dflash2_checkpoint_config():
+    """The public GLM-5.4 DFlash2 draft's speculators config (as published,
+    minus the HF bookkeeping and with a generic verifier path): method
+    `dflash` with 7 tokens, the DFlash2 architecture with its conv and
+    selector, non-causal sliding windows, and the target's aux hidden states
+    at effective slots 82-106 of the 106-slot unrolled loop schedule (the coda
+    and the final norm's input)."""
+    from vllm.transformers_utils.configs.speculators.base import SpeculatorsConfig
+    from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+        get_eagle3_aux_layers_from_config,
+    )
+
+    config = {
+        "architectures": ["DFlash2DraftModel"],
+        "auto_map": {"": "config.DFlash2SpeculatorConfig"},
+        "aux_hidden_state_layer_ids": [82, 88, 94, 100, 106],
+        "block_size": 8,
+        "conv_group_size": 16,
+        "conv_kernel_size": 2,
+        "draft_vocab_size": 154880,
+        "dtype": "bfloat16",
+        "mask_token_id": 154856,
+        "sample_from_anchor": False,
+        "selector_rank": 256,
+        "selector_top_k": 16,
+        "sliding_window_non_causal": True,
+        "speculators_config": {
+            "algorithm": "dflash2",
+            "default_proposal_method": "greedy",
+            "proposal_methods": [
+                {
+                    "accept_tolerance": 0.0,
+                    "proposal_type": "greedy",
+                    "speculative_tokens": 7,
+                    "verifier_accept_k": 1,
+                }
+            ],
+            "verifier": {
+                "architectures": ["GlmLoopForConditionalGeneration"],
+                "name_or_path": "zai-org/GLM-5.4",
+            },
+        },
+        "speculators_model_type": "dflash2",
+        "target_hidden_size": None,
+        "tie_word_embeddings": False,
+        "transformer_layer_config": {
+            "architectures": ["Qwen3ForCausalLM"],
+            "head_dim": 64,
+            "hidden_size": 6144,
+            "intermediate_size": 12288,
+            "layer_types": ["sliding_attention"] * 5,
+            "model_type": "qwen3",
+            "num_attention_heads": 96,
+            "num_hidden_layers": 5,
+            "num_key_value_heads": 12,
+            "rms_norm_eps": 1e-05,
+            "rope_parameters": {"rope_theta": 8000000.0, "rope_type": "default"},
+            "sliding_window": 2048,
+            "use_sliding_window": True,
+            "vocab_size": 154880,
+        },
+    }
+
+    assert SpeculatorsConfig.extract_vllm_speculative_config(config) == {
+        "method": "dflash",
+        "num_speculative_tokens": 7,
+    }
+    hf_config = SpeculatorsConfig(
+        **SpeculatorsConfig.extract_transformers_pre_trained_config(config)
+    )
+    assert hf_config.architectures == ["DFlash2DraftModel"]
+    assert hf_config.dflash_config == {
+        "mask_token_id": 154856,
+        "target_layer_ids": [81, 87, 93, 99, 105],
+        "sample_from_anchor": False,
+        "causal": False,
+        "conv_kernel_size": 2,
+        "conv_group_size": 16,
+        "selector_rank": 256,
+        "selector_top_k": 16,
+    }
+    spec_config = SimpleNamespace(
+        draft_model_config=SimpleNamespace(hf_config=hf_config)
+    )
+    assert get_eagle3_aux_layers_from_config(spec_config) == (82, 88, 94, 100, 106)
