@@ -6,7 +6,7 @@ import json
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 import torch
@@ -39,10 +39,16 @@ from vllm.entrypoints.scale_out.token_in_token_out.serving import ServingTokens
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.exceptions import GenerationError
 from vllm.logprobs import Logprob
+from vllm.multimodal.cache import (
+    LruKeyReplicatedReceiverCache,
+    LruKeyReplicatedSenderCache,
+)
 from vllm.multimodal.inputs import (
     MultiModalBatchedField,
+    MultiModalFeatureSpec,
     MultiModalFieldElem,
     MultiModalKwargsItem,
+    MultiModalKwargsItems,
     PlaceholderRange,
 )
 from vllm.outputs import CompletionOutput, RequestOutput, SamplingMask
@@ -50,6 +56,7 @@ from vllm.renderers import renderer_from_config
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import SamplingParams
+from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.metrics.stats import RequestSpecDecodeMetrics
 
@@ -371,7 +378,186 @@ async def test_serve_tokens_rejects_invalid_shm_handle_before_engine_handoff():
     validated_item, validated_hash = cache.validate_input_item.call_args.args
     assert validated_hash == "image_A"
     assert validated_item["address"].data == 224
+    cache.touch_sender_cache_item.assert_not_called()
     engine.generate.assert_not_called()
+
+
+def _make_mm_cache_pair(item_bytes: int, max_items: int):
+    mm_config = MultiModalConfig(
+        mm_processor_cache_gb=(item_bytes * max_items) / GiB_bytes
+    )
+    model_config = MagicMock()
+    model_config.get_multimodal_config.return_value = mm_config
+    return (
+        LruKeyReplicatedSenderCache(model_config),
+        LruKeyReplicatedReceiverCache(model_config),
+    )
+
+
+def _make_dummy_mm_item(num_bytes: int) -> MultiModalKwargsItem:
+    return MultiModalKwargsItem(
+        {
+            "pixel_values": MultiModalFieldElem(
+                data=torch.zeros(num_bytes, dtype=torch.uint8),
+                field=MultiModalBatchedField(),
+            )
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_build_engine_input_touches_p0_cache_for_mm_hashes_only_lookups():
+    """Lookup-by-key `features` (`mm_hashes` without inline data) must touch P0
+    so P0 and P1 evict the same LRU entries on subsequent inserts (#77554)."""
+    item_bytes = 1024
+    sender_cache, receiver_cache = _make_mm_cache_pair(item_bytes, max_items=4)
+    items = {
+        color: _make_dummy_mm_item(item_bytes)
+        for color in ("red", "green", "blue", "yellow", "white")
+    }
+    for color in ("red", "green", "blue", "yellow"):
+        sender_cache.get_and_update_item((items[color], ()), color)
+        receiver_cache.get_and_update_item(items[color], color)
+
+    engine = _mock_engine()
+    serving = _build_serving_tokens(engine)
+    serving.online_renderer.renderer.mm_processor = MagicMock()
+    serving.online_renderer.renderer._mm_processor_cache = sender_cache
+
+    by_key_request = GenerateRequest(
+        token_ids=[1, 2, 3, 4],
+        sampling_params=SamplingParams(max_tokens=1),
+        model=MODEL_NAME,
+        features=MultiModalFeatures(
+            mm_hashes={"image": ["red"]},
+            mm_placeholders={"image": [PlaceholderRangeInfo(offset=0, length=2)]},
+        ),
+    )
+    await serving.build_engine_input(by_key_request)
+
+    # Mirror the engine (P1) lookup for the same mm_hashes-only request.
+    receiver_cache.get_and_update_features(
+        [
+            MultiModalFeatureSpec(
+                data=None,
+                modality="image",
+                identifier="red",
+                mm_position=PlaceholderRange(offset=0, length=2),
+                mm_hash="red",
+            )
+        ]
+    )
+
+    # Insert a fifth item into both caches; both must evict "green" (not "red").
+    sender_cache.get_and_update_item((items["white"], ()), "white")
+    receiver_cache.get_and_update_item(items["white"], "white")
+
+    assert sender_cache.is_cached_item("red")
+    assert not sender_cache.is_cached_item("green")
+    assert receiver_cache.get_and_update_item(None, "red") is items["red"]
+
+
+@pytest.mark.asyncio
+async def test_build_engine_input_touches_only_key_lookups_in_offset_order():
+    """Touch only `item is None` lookups in placeholder-offset order and release
+    sender touches afterwards (required for SHM sender caches)."""
+    engine = _mock_engine()
+    serving = _build_serving_tokens(engine)
+    cache = MagicMock()
+    serving.online_renderer.renderer.mm_processor = MagicMock()
+    serving.online_renderer.renderer._mm_processor_cache = cache
+
+    inline_item = _make_dummy_mm_item(64)
+    request = GenerateRequest(
+        token_ids=[1] * 30,
+        sampling_params=SamplingParams(max_tokens=1),
+        model=MODEL_NAME,
+        features=MultiModalFeatures(
+            mm_hashes={
+                "image": ["img_cached", "img_inline"],
+                "audio": ["aud_cached"],
+            },
+            mm_placeholders={
+                "image": [
+                    PlaceholderRangeInfo(offset=10, length=4),
+                    PlaceholderRangeInfo(offset=20, length=4),
+                ],
+                "audio": [PlaceholderRangeInfo(offset=2, length=3)],
+            },
+            kwargs_data={
+                "image": [None, encode_mm_kwargs_item(inline_item)],
+                "audio": [None],
+            },
+        ),
+    )
+
+    await serving.build_engine_input(request)
+
+    assert cache.touch_sender_cache_item.call_args_list == [
+        call("aud_cached"),
+        call("img_cached"),
+    ]
+    cache.release_sender_touches.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_build_engine_input_touches_features_before_content_parts_insert():
+    """When a request combines key-only `features` with new `content_parts`,
+    P0 must touch the `features` keys before rendering `content_parts` inserts
+    new items, matching P1's touch-all-before-insert order."""
+    item_bytes = 1024
+    sender_cache, _ = _make_mm_cache_pair(item_bytes, max_items=4)
+    items = {
+        color: _make_dummy_mm_item(item_bytes)
+        for color in ("red", "green", "blue", "yellow", "white")
+    }
+    for color in ("red", "green", "blue", "yellow"):
+        sender_cache.get_and_update_item((items[color], ()), color)
+
+    engine = _mock_engine()
+    serving = _build_serving_tokens(engine)
+    serving.online_renderer.renderer.mm_processor = MagicMock()
+    serving.online_renderer.renderer._mm_processor_cache = sender_cache
+
+    async def fake_render_cmpl_async(prompts, *, skip_mm_cache=False):
+        sender_cache.get_and_update_item((items["white"], ()), "white")
+        return [
+            {
+                "type": "multimodal",
+                "prompt_token_ids": [5, 6],
+                "mm_kwargs": MultiModalKwargsItems({"image": [items["white"]]}),
+                "mm_hashes": {"image": ["white"]},
+                "mm_placeholders": {"image": [PlaceholderRange(offset=0, length=1)]},
+            }
+        ]
+
+    serving.online_renderer.renderer.render_cmpl_async = AsyncMock(  # type: ignore[method-assign]
+        side_effect=fake_render_cmpl_async
+    )
+
+    request = GenerateRequest(
+        token_ids=[1, 2, 3, 4],
+        sampling_params=SamplingParams(max_tokens=1),
+        model=MODEL_NAME,
+        features=MultiModalFeatures(
+            mm_hashes={"image": ["red"]},
+            mm_placeholders={"image": [PlaceholderRangeInfo(offset=0, length=2)]},
+        ),
+        content_parts=[{"type": "image_url", "url": "data:image/png;base64,AA=="}],
+    )
+
+    with patch(
+        "vllm.entrypoints.scale_out.token_in_token_out.serving."
+        "AsyncMultiModalItemTracker"
+    ) as mock_tracker_cls:
+        tracker = mock_tracker_cls.return_value
+        tracker.create_parser.return_value = MagicMock()
+        tracker.resolve_items = AsyncMock(return_value=({"image": [object()]}, None))
+        await serving.build_engine_input(request)
+
+    assert sender_cache.is_cached_item("red")
+    assert sender_cache.is_cached_item("white")
+    assert not sender_cache.is_cached_item("green")
 
 
 @pytest.mark.asyncio
