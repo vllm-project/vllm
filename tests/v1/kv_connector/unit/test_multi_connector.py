@@ -1046,12 +1046,52 @@ def test_shortened_fallback_validates_mooncake_window(adopted):
         config, KVConnectorRole.SCHEDULER, _range_cache("bounded")
     )
     request = create_request(num_tokens=97, do_remote_prefill=True)
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params.update(
+        remote_bootstrap_addr="localhost:12345", transfer_id="transfer"
+    )
     assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
     assert connector.get_loaded_kv_cache_group_ids_for_prefix(request, 96) == (0, 1)
     pd = connector.sub_connectors[1]
     assert pd.get_loaded_kv_cache_group_ids(request) == (0, 1)
     assert pd.get_loadable_window_group_ids(request, adopted) == ()
     assert connector.get_loaded_kv_cache_group_ids_for_prefix(request, adopted) == (0,)
+
+
+@pytest.mark.cpu_test
+def test_hybrid_range_rejects_truncated_state_before_allocation():
+    # A missing bounded-replay window normally rounds the hit down from
+    # 95 to 80. The state at 95 cannot be replayed from that boundary.
+    from tests.v1.kv_connector.unit.offloading_connector.utils import mamba_layer
+
+    cache = _range_cache("bounded")
+    layer = mamba_layer(
+        block_size=16,
+        shapes=((1, 1),),
+        dtypes=(torch.float32,),
+        enable_prefix_caching=True,
+    )
+    cache.kv_cache_groups.append(make_kv_cache_group(["gdn"], layer))
+    config = _range_config([{"endpoint": 95, "groups": [0, 2]}])
+    config.cache_config.enable_prefix_caching = True
+    scheduler = create_scheduler(config, num_blocks=1000, kv_cache_config=cache)
+    request = create_request(num_tokens=128)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert output.scheduled_new_reqs[0].num_computed_tokens == 0
+    assert isinstance(scheduler.connector, MultiConnector)
+    child = scheduler.connector.sub_connectors[0]
+    assert isinstance(child, RangeTransport)
+    assert child.loads == [0]
+    # Mamba stops at the last reusable boundary before the prompt end.
+    first = output.num_scheduled_tokens[request.request_id]
+    assert first == 112
+    step = create_model_runner_output([request])
+    step.sampled_token_ids = [[]]  # Intermediate prefill chunk, no sampled token.
+    scheduler.update_from_output(output, step)
+    last = scheduler.schedule()
+    assert last.num_scheduled_tokens[request.request_id] == 16
+    assert first + last.num_scheduled_tokens[request.request_id] == 128
 
 
 @pytest.mark.parametrize("token_budget", [16, 64, 256])
@@ -2186,10 +2226,15 @@ def test_multi_connector_overrides_all_base_methods(mc):
         "update_state_after_alloc_for_range",
         # MultiConnector coordinates range loaders, but is not itself one.
         "get_loadable_window_group_ids",
+        "get_num_new_matched_attention_tokens",
     }
 
     assert not mc.supports_load_range
     assert mc.get_loadable_window_group_ids(create_request(num_tokens=160), 96) == ()
+    assert (
+        mc.get_num_new_matched_attention_tokens(create_request(num_tokens=160), 0)
+        is None
+    )
 
     base_members = {
         name for name in dir(KVConnectorBase_V1) if not name.startswith("_")

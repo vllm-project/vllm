@@ -163,19 +163,29 @@ class MooncakeStoreCoordinator:
             key=lambda g: not issubclass(g.manager_cls, FullAttentionManager)
         )
         self.attention_groups = attention_groups
+        self.full_attention_groups = [
+            g
+            for g in attention_groups
+            if issubclass(g.manager_cls, FullAttentionManager)
+        ]
+        self.full_group_ids = frozenset(
+            i for group in self.full_attention_groups for i in group.group_ids
+        )
 
     def find_longest_cache_hit(
         self,
         block_hashes: Sequence[BlockHash],
         max_length: int,
         cached_block_pool: ExternalCachedBlockPool,
+        *,
+        full_only: bool = False,
     ) -> tuple[tuple[list[bool], ...], int]:
         """Returns `(load_mask_per_group, hit_length)`. `mask[g][i]` is True iff
         group `g` populates physical block `i` (e.g. SWA and Mamba tail-only);
         recv-side callers skip False slots.
         """
         blocks_per_group, hit_length = self._find_hit_blocks(
-            block_hashes, max_length, cached_block_pool
+            block_hashes, max_length, cached_block_pool, full_only=full_only
         )
         masks = tuple(
             [blk is not cached_block_pool.null_block for blk in blocks]
@@ -296,6 +306,8 @@ class MooncakeStoreCoordinator:
         block_hashes: Sequence[BlockHash],
         max_length: int,
         cached_block_pool: ExternalCachedBlockPool,
+        *,
+        full_only: bool = False,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         """Converge registered managers' hits as in HybridKVCacheCoordinator."""
         alignment_tokens = (
@@ -303,8 +315,11 @@ class MooncakeStoreCoordinator:
             if self.enable_partial_hash_hits
             else self.lcm_block_size
         )
-        if len(self.attention_groups) == 1:
-            manager_config, block_size, group_ids = self.attention_groups[0]
+        groups = self.full_attention_groups if full_only else self.attention_groups
+        if not groups:
+            return tuple([] for _ in self.kv_cache_groups), 0
+        if len(groups) == 1:
+            manager_config, block_size, group_ids = groups[0]
             manager_cls = manager_config.manager_cls
             hit_blocks, hit_length = manager_cls.find_longest_cache_hit(
                 block_hashes=block_hashes,  # type: ignore[arg-type]
@@ -325,14 +340,14 @@ class MooncakeStoreCoordinator:
         hit_length = max_length
         hit_blocks_by_group: list[list[KVCacheBlock] | None] = [None] * num_groups
 
-        is_simple_hybrid = len(self.attention_groups) == 2 and issubclass(
-            self.attention_groups[0].manager_cls, FullAttentionManager
+        is_simple_hybrid = len(groups) == 2 and issubclass(
+            groups[0].manager_cls, FullAttentionManager
         )
 
         while True:
             curr_hit_length = hit_length
 
-            for manager_config, block_size, group_ids in self.attention_groups:
+            for manager_config, block_size, group_ids in groups:
                 manager_cls = manager_config.manager_cls
                 first_group_id = group_ids[0]
                 cached = hit_blocks_by_group[first_group_id]
@@ -361,7 +376,7 @@ class MooncakeStoreCoordinator:
         # Truncate full-attention hit_blocks to final converged length;
         # other specs already trim themselves inside their hit logic. cdiv keeps
         # the partial tail block when hit_length is not block-aligned.
-        for group in self.attention_groups:
+        for group in groups:
             if not issubclass(group.manager_cls, FullAttentionManager):
                 continue
             num_blocks = cdiv(hit_length, group.block_size)

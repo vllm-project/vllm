@@ -9,7 +9,7 @@ Wire format (REQ/REP over IPC):
 
     Request: [msg_type: bytes] [payload_frames...]
 
-      msg_type == LOOKUP_MSG:
+      msg_type == LOOKUP_MSG or LOOKUP_FULL_ONLY_MSG (full attention only):
           frame 1: num_tokens (u32 big-endian, 4 bytes); the worker derives
                    the aligned lookup length
           frame 2: hash_len (u16 big-endian, 2 bytes) — byte length of each
@@ -40,6 +40,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
 
 # Request message-type tags. Frame 0 of every request.
 LOOKUP_MSG: bytes = b"lookup"
+LOOKUP_FULL_ONLY_MSG: bytes = b"lookup_full_only"
 RESET_MSG: bytes = b"reset"
 
 # Single-byte response status codes for admin commands.

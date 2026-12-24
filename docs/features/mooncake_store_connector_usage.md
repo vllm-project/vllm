@@ -176,6 +176,70 @@ buffers. Sleep mode is governed by `MooncakeConnector`'s checks. Leave
 `MOONCAKE_GLOBAL_SEGMENT_SIZE` unset so only the store config mounts the CPU
 segment.
 
+#### Piecewise Store and P/D prefix loading
+
+By default, `MultiConnector` loads from the first connector with a cache hit.
+To let the decoder load a Store prefix and receive the remaining prompt KV
+from the prefiller, enable the `range_aware` load policy and put
+`MooncakeStoreConnector` before `MooncakeConnector` on both engines. The
+decoder configuration is:
+
+```json
+{
+    "kv_connector": "MultiConnector",
+    "kv_role": "kv_consumer",
+    "kv_connector_extra_config": {
+        "load_policy": "range_aware",
+        "connectors": [
+            {
+                "kv_connector": "MooncakeStoreConnector",
+                "kv_role": "kv_consumer"
+            },
+            {
+                "kv_connector": "MooncakeConnector",
+                "kv_role": "kv_consumer"
+            }
+        ]
+    }
+}
+```
+
+On the prefiller, use the same connector order with outer and
+`MooncakeConnector` roles set to `kv_producer`, and the Store role set to
+`kv_both`.
+
+For example, if Store covers tokens `[0, 1024)` and the prefiller covers
+`[0, 1056)`, the decoder loads `[0, 1024)` from Store and receives
+`[1024, 1056)` from the prefiller. Range requests carry source block offsets,
+so a shortened endpoint does not select the prefiller's tail by mistake.
+Boundaries between sources must be scheduler-block aligned; the final
+endpoint may be partial.
+
+Piecewise P/D loading supports ordinary full-attention and sliding-window
+groups with PCP=DCP=1. Store supplies full-attention ranges; a P/D source can
+separately supply an entire SWA window at its original prefill endpoint.
+
+For hybrid models with prefix-cached recurrent state (e.g. GDN), configure
+the decoder with the two connectors in the order above and asynchronous
+Store loads. With a valid remote prefill, Store matches full attention alone:
+it need not have a state checkpoint at the split. The prefiller supplies
+the remaining attention pages and the complete state at the prefill endpoint.
+For example, for a 97-token prompt and a 64-token Store hit, the decoder
+loads attention for tokens `[0, 64)` from Store and `[64, 96)` plus state
+`h(96)` from the prefiller. With all 96 attention tokens in Store, the
+prefiller sends only the state. Decode waits for both loads before computing
+the last token. A state at a later endpoint cannot replace an earlier one.
+
+Without a valid state source, Store lookup requires a joint hit across groups.
+Pure recurrent models, speculative hybrid decoding, unsupported layouts and
+context parallelism use the single-source path. Both P/D endpoints must run
+this range protocol: range requests use a distinct wire representation so
+an older producer rejects them instead of silently selecting the wrong blocks.
+Ordinary single-source requests retain their existing wire format.
+
+If ranges cannot be composed at aligned boundaries, MultiConnector falls back
+to the single connector with the longest available prefix.
+
 To also offload newly completed decode KV blocks, add the following extra
 configuration to the decoder's `MooncakeStoreConnector` entry.
 

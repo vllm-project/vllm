@@ -71,6 +71,14 @@ class TransferRegion(msgspec.Struct, frozen=True, array_like=True):
         return self.base_addr + offset
 
 
+class MooncakeRangeRequest(msgspec.Struct):
+    """Explicit source offsets; legacy peers reject this instead of copying a suffix."""
+
+    transfer_id: TransferId
+    block_ids: list[list[int]]
+    start_blocks: list[int | None]
+
+
 class MooncakeXferMetadata(
     msgspec.Struct,
     omit_defaults=True,  # type: ignore[call-arg]
@@ -79,7 +87,7 @@ class MooncakeXferMetadata(
     remote_port: int
     remote_tp_size: int
     remote_tp_rank: int
-    req_blocks: dict[ReqId, tuple[TransferId, list[list[int]]]]
+    req_blocks: dict[ReqId, tuple[TransferId, list[list[int]]] | MooncakeRangeRequest]
     regions: list[TransferRegion]
     remote_pp_size: int = 1
     # Random per register_kv_caches, so ids never repeat across restarts.

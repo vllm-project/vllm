@@ -661,6 +661,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         plan = self._load_plans[request.request_id]
         start = plan.assignments[0].load_range.start_token
         if end_token != start + plan.num_tokens:
+            if self._kv_cache_config.has_mamba_layers:
+                # The state's endpoint is fixed. The scheduler must recompute.
+                return replace(plan, loaded_group_ids=())
             assignments = tuple(
                 replace(
                     a,
@@ -791,6 +794,43 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return lcm(self._scheduler_block_size, connector_alignment)
 
+    def _lookup_with_remote_state(
+        self, request: "Request", start: int
+    ) -> list[tuple[int | None, bool]] | None:
+        """Use an attention-only hit only when the peer owns the final state."""
+        if (
+            len(self._connectors) != 2
+            or request.num_tokens != request.num_prompt_tokens
+        ):
+            return None
+        prefix, peer = self._connectors
+        if not prefix.supports_load_range or not peer.supports_load_range:
+            return None
+        if start % self._effective_load_range_alignment(prefix):
+            return None
+        count, is_async = peer.get_num_new_matched_tokens(request, start)
+        if not count or not is_async:
+            return None
+        end = start + count
+        groups = self._kv_cache_config.kv_cache_groups
+        full = {
+            i for i, g in enumerate(groups) if g.manager_cls is FullAttentionManager
+        }
+        if not full or not full.issubset(prefix.get_loaded_kv_cache_group_ids(request)):
+            return None
+        if not (set(range(len(groups))) - full).issubset(
+            peer.get_loadable_window_group_ids(request, end)
+        ):
+            return None
+        match = prefix.get_num_new_matched_attention_tokens(request, start)
+        if match is None:
+            return None
+        tokens, async_load = match
+        # Never choose a standalone attention prefix over the complete peer.
+        if tokens is not None:
+            tokens = min(tokens, count) if async_load else 0
+        return [(tokens, async_load), (count, True)]
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",
@@ -811,10 +851,20 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
         req_id = request.request_id
         self._load_plans.pop(req_id, None)
-        raw_matches = [
-            c.get_num_new_matched_tokens(request, num_computed_tokens)
-            for c in self._connectors
-        ]
+        raw_matches = None
+        if self._kv_cache_config.has_mamba_layers:
+            raw_matches = self._lookup_with_remote_state(request, num_computed_tokens)
+        if raw_matches is not None and raw_matches[0][0] == 0:
+            return self._select_single_load(
+                request,
+                [(0, False), (raw_matches[1][0] or 0, True)],
+                num_computed_tokens,
+            )
+        if raw_matches is None:
+            raw_matches = [
+                c.get_num_new_matched_tokens(request, num_computed_tokens)
+                for c in self._connectors
+            ]
         if any(toks is None for toks, _ in raw_matches):
             return (None, False)
         matches = [
@@ -939,6 +989,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 plan = self._resolve_plan_for_prefix(
                     request, start + num_external_tokens
                 )
+                assert plan.num_tokens == num_external_tokens
                 self._load_plans[req_id] = plan
                 if plan.is_async:
                     self._async_load_connectors_to_send[req_id] = plan.connector_indices

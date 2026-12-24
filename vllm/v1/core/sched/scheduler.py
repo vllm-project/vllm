@@ -1339,7 +1339,12 @@ class Scheduler(SchedulerInterface):
                             # a hit ending one token short of one would
                             # retire the block the replay starts in. A load
                             # that carries the window replays nothing.
-                            ext_tokens -= ext_tokens % self.block_size
+                            # A recurrent state cannot be moved back to a
+                            # different endpoint to replay a missing window.
+                            if self.has_mamba_layers:
+                                ext_tokens = 0
+                            else:
+                                ext_tokens -= ext_tokens % self.block_size
                             load_kv_async = load_kv_async and ext_tokens > 0
 
                         if partial_tail and ext_tokens > partial_tail:
