@@ -12,16 +12,17 @@ from vllm import SamplingParams
 from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.config.model import LogprobsMode
 from vllm.platforms import current_platform
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.watermarking import GumbelWatermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.watermarking.spec_decode import (
     _resolve_watermark_key,
     watermarked_rejection_sample,
 )
+from vllm.v1.worker.gpu.sample import topk_topp_triton
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.sample.states import SamplingStates
+from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.worker.gpu.sample.watermark import philox_gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.fly import compute_fly_entropy
@@ -2226,6 +2227,8 @@ def test_topk_rejection_sample_matches_reference(
     """Top-k-first rejection sampling matches apply_top_k_top_p + rejection_sample
     bit-for-bit across dtypes, tie/NaN/-inf edge rows, and mixed greedy/sampling
     batches without host-device synchronization."""
+    if not topk_topp_triton.is_supported(vocab_size):
+        pytest.skip("topk_topp_triton is not supported on this device/vocab_size")
     torch.manual_seed(42)
     num_reqs = 10
     num_spec = 4
@@ -2372,10 +2375,14 @@ def _make_real_rejection_sampler(
     return RejectionSampler(sampler, spec_cfg, DEVICE)
 
 
-def test_rejection_sampler_topk_first_end_to_end_and_fallbacks():
+def test_rejection_sampler_topk_first_end_to_end_and_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+):
     """Verify RejectionSampler._verify selects the top-k-first path on eligible
     batches, matches the full-vocab fallback bit-for-bit, and falls back
     whenever unsupported sampling features are active."""
+    if not topk_topp_triton.is_supported(VOCAB_SIZE):
+        pytest.skip("topk_topp_triton is not supported on this device")
     torch.manual_seed(7)
     num_spec = 4
     num_reqs = 4
@@ -2473,6 +2480,84 @@ def test_rejection_sampler_topk_first_end_to_end_and_fallbacks():
     assert get_topk_first_n_keep(rej, logits[:5], None, one_idx) == 20
     draft_cache = _draft_logits(torch.zeros((1, num_spec, VOCAB_SIZE), device=DEVICE))
     assert get_topk_first_n_keep(rej, logits[:5], draft_cache, one_idx) == 0
+    assert get_topk_first_n_keep(rej, logits[:5].cpu(), None, one_idx) == 0
+    assert (
+        get_topk_first_n_keep(
+            rej,
+            torch.empty((5, 1), device=DEVICE, dtype=logits.dtype),
+            None,
+            one_idx,
+        )
+        == 0
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(topk_topp_triton, "is_supported", lambda _vocab: False)
+        assert get_topk_first_n_keep(rej, logits[:5], None, one_idx) == 0
+
+    # At vocab_size == 1 << 20, apply_top_k_top_p falls back to PyTorch which
+    # keeps tied top-k maxima; topk_rejection_sampler must also fall back.
+    large_vocab = 1 << 20
+    rej_large = _make_real_rejection_sampler(
+        vocab_size=large_vocab, num_spec=1, max_num_reqs=1
+    )
+    rej_large.sampler.add_request(0, SamplingParams(temperature=1.0, top_k=1, seed=0))
+    rej_large.sampler.apply_staged_writes()
+    large_logits = torch.full(
+        (2, large_vocab), -10.0, device=DEVICE, dtype=torch.float32
+    )
+    large_logits[:, 7] = 5.0
+    large_logits[:, 11] = 5.0
+    assert get_topk_first_n_keep(rej_large, large_logits, None, one_idx) == 0
+    large_draft = torch.tensor([0, 11], device=DEVICE, dtype=torch.int64)
+    large_pos = torch.tensor([0, 1], device=DEVICE, dtype=torch.int64)
+    large_cu = torch.tensor([0, 2], device=DEVICE, dtype=torch.int32)
+    large_idx = torch.tensor([0], device=DEVICE, dtype=torch.int32)
+    large_exp_idx = torch.tensor([0, 0], device=DEVICE, dtype=torch.int32)
+    large_exp_local = torch.tensor([0, 1], device=DEVICE, dtype=torch.int32)
+    large_seq_ub = np.array([4], dtype=np.int32)
+    large_processed, large_sampled, large_num = rej_large._verify(
+        large_logits.clone(),
+        None,
+        large_draft,
+        large_pos,
+        large_cu,
+        large_idx,
+        one_idx,
+        large_exp_idx,
+        large_exp_local,
+        large_seq_ub,
+    )
+    # PyTorch fallback keeps both tied maxima (IDs 7 and 11) and masks others.
+    assert torch.isfinite(large_processed[0, 7])
+    assert torch.isfinite(large_processed[0, 11])
+    assert int(torch.isfinite(large_processed[0]).sum().item()) == 2
+    ref_large_processed = rej_large.sampler.apply_sampling_params(
+        large_logits.clone(),
+        large_exp_idx,
+        large_idx,
+        one_idx,
+        large_pos,
+        large_draft,
+        large_exp_local,
+        large_seq_ub,
+    )
+    ref_large_sampled, ref_large_num = rejection_sample(
+        ref_large_processed,
+        None,
+        large_draft,
+        large_cu,
+        large_pos,
+        large_idx,
+        large_exp_idx,
+        large_exp_local,
+        rej_large.sampler.sampling_states.temperature.gpu,
+        rej_large.sampler.sampling_states.seeds.gpu,
+        1,
+        use_fp64=rej_large.sampler.use_fp64_gumbel,
+    )
+    assert torch.equal(large_num, ref_large_num)
+    n_large = int(ref_large_num[0].item())
+    assert torch.equal(large_sampled[0, :n_large], ref_large_sampled[0, :n_large])
 
     rej_mask = _make_real_rejection_sampler(return_sampling_mask=True)
     rej_mask.sampler.add_request(0, SamplingParams(temperature=0.8, top_k=20))
