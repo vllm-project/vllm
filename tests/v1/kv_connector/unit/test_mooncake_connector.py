@@ -4325,11 +4325,19 @@ def test_far_scheduler_and_guards():
     from vllm.distributed.kv_transfer.kv_connector.utils import ForwardAnchoredSends
 
     sched = _far_mc_sched()
-    sched.add_request(_far_mc_req(1, 150))
+    r_chunk = _far_mc_req(1, 150)
+    sched.add_request(r_chunk)
+    # Unarmed prefill chunk (1 of 3) must not block prefix-cache reset.
+    assert r_chunk.request_id in sched.schedule().num_scheduled_tokens
+    assert not sched.connector.get_armed_send_req_ids()
+    assert sched.reset_prefix_cache(reset_running_requests=True)
     metas = [sched.schedule().kv_connector_metadata for _ in range(3)]
     assert metas[0].reqs_to_send == {"id-1": ("xfer-1", [])}
     assert [m.reqs_to_arm for m in metas[:2]] == [{}, {}]
     assert len(metas[2].reqs_to_arm["id-1"][1][0]) == 10
+    assert sched.connector.get_armed_send_req_ids() == {"id-1"}
+    with pytest.raises(RuntimeError):
+        sched.reset_prefix_cache(reset_running_requests=True)
 
     r_ok, r_ab = _far_mc_req(2, 20), _far_mc_req(3, 20)
     sched.add_request(r_ok)
@@ -4342,23 +4350,29 @@ def test_far_scheduler_and_guards():
     assert meta.reqs_to_commit == {"xfer-2"} and meta.reqs_not_processed == {"xfer-3"}
     assert meta.reqs_to_send == {} and {"id-2", "id-3"} <= set(sched.requests)
 
-    # Async scheduling fences preemption & rejects mid-flight prefix reset.
+    # Async scheduling leaves defer_block_free off for non-FAR requests while
+    # scoping preemption & prefix-cache reset guards to armed requests.
     fenced = _far_mc_sched(num_blocks=5, async_sched=True)
-    fenced.add_request(create_request(request_id=1, num_tokens=16, max_tokens=8))
+    assert not fenced.defer_block_free
+    r_decode = create_request(request_id=1, num_tokens=16, max_tokens=8)
+    fenced.add_request(r_decode)
+    assert r_decode.request_id in fenced.schedule().num_scheduled_tokens
+    assert not fenced.connector.get_armed_send_req_ids()
+    assert fenced.reset_prefix_cache(reset_running_requests=True)
+
     pf = _far_mc_req(2, 48)
     fenced.add_request(pf)
-    assert (
-        fenced.defer_block_free and fenced.schedule().kv_connector_metadata.reqs_to_arm
-    )
+    assert fenced.schedule().kv_connector_metadata.reqs_to_arm
+    assert fenced.connector.get_armed_send_req_ids() == {pf.request_id}
     with pytest.raises(RuntimeError):
         fenced.reset_prefix_cache(reset_running_requests=True)
-    fenced.schedule()
+    assert not fenced.schedule().num_scheduled_tokens
     assert pf.status == RequestStatus.RUNNING
 
     # Pull connector & HiSparse disable FAR; arm() clips DCP/SWA & skips sync/checksum.
     pull = _far_mc_sched(conn="MooncakePullConnector")
     pull.add_request(_far_mc_req(4, 20))
-    assert not pull.connector.sends_kv_before_finish
+    assert not pull.connector.connector_scheduler.far.enabled
     assert pull.schedule().kv_connector_metadata.reqs_to_arm == {}
     assert not ForwardAnchoredSends(
         SimpleNamespace(hisparse_host_num_blocks=16), True
@@ -4615,7 +4629,9 @@ def test_far_hybrid_mla_mamba_falls_back_to_request_finished():
         sched = create_scheduler(
             cfg, num_blocks=10000, kv_cache_config=kv_cfg, hash_block_size=bs
         )
-    assert not sched.connector.sends_kv_before_finish
+    assert isinstance(sched.connector, MooncakeConnector)
+    assert sched.connector.connector_scheduler is not None
+    assert not sched.connector.connector_scheduler.far.enabled
     req = _far_mc_req(4, 150)
     sched.add_request(req)
     assert req.num_prompt_tokens == 149

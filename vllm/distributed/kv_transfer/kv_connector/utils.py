@@ -6,6 +6,7 @@ import math
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -1157,6 +1158,10 @@ class ForwardAnchoredSends:
         )
         self._pending: dict[str, Request] = {}
         self._armed: set[str] = set()
+
+    @property
+    def armed_req_ids(self) -> AbstractSet[str]:
+        return self._armed
 
     def track(self, request: "Request") -> None:
         if self.enabled and request.max_tokens == 1 and not request.resumable:

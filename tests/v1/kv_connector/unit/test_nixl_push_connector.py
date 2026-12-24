@@ -2331,7 +2331,7 @@ class TestFarPush:
         cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True))
         with patch.object(push_scheduler, "current_platform", cuda):
             sched = create_scheduler(cfg, num_blocks=10000)
-        assert sched.defer_block_free
+        assert not sched.defer_block_free and sched.connector is not None
         reqs = []
         for i, n in ((1, 150), (2, 20), (3, 20)):
             r = create_request(request_id=i, num_tokens=n, do_remote_decode=True)
@@ -2349,6 +2349,7 @@ class TestFarPush:
         assert len(metas) == 3
         assert [m.push_armed_blocks for m in metas[:2]] == [{}, {}]
         assert len(metas[2].push_armed_blocks["id-1"][0][0]) == 10
+        assert sched.connector.get_armed_send_req_ids() == {"id-1"}
 
         sched.add_request(reqs[1])
         sched.add_request(reqs[2])
@@ -2357,6 +2358,7 @@ class TestFarPush:
         assert {"id-2", "id-3"} <= set(out.kv_connector_metadata.push_armed_blocks)
         sched.finish_requests(reqs[2].request_id, RequestStatus.FINISHED_ABORTED)
         sched.update_from_output(out, create_model_runner_output([reqs[1]]))
+        assert sched.connector.get_armed_send_req_ids() == {"id-1"}
         meta = sched.schedule().kv_connector_metadata
         assert isinstance(meta, NixlConnectorMetadata)
         assert set(meta.reqs_to_send) == {"id-2"} and "id-3" in meta.reqs_not_processed

@@ -205,15 +205,13 @@ class Scheduler(SchedulerInterface):
             kv_load_failure_policy = kv_transfer_config.kv_load_failure_policy
             self.recompute_kv_load_failures = kv_load_failure_policy == "recompute"
 
-            # With overlapping batches (async scheduling or PP), fence block
-            # frees and preemption on in-flight steps when a connector may load
-            # into freed blocks without ordering against compute writes, or a
-            # producer may send KV before the request finishes.
+            # With overlapping batches (async scheduling or PP), a step may
+            # still be writing a freed request's KV blocks. A connector that
+            # receives KV can reallocate and fill those blocks via a load that
+            # isn't ordered against that write, so defer freeing them.
             multiple_inflight_batches = self.vllm_config.max_concurrent_batches > 1
             if multiple_inflight_batches and (
-                kv_transfer_config.is_kv_consumer
-                or self.connector.has_unordered_loads
-                or self.connector.sends_kv_before_finish
+                kv_transfer_config.is_kv_consumer or self.connector.has_unordered_loads
             ):
                 self.defer_block_free = True
             # HiSparse keeps reading a released page until the pool reuses it,
@@ -1016,8 +1014,13 @@ class Scheduler(SchedulerInterface):
                     else:
                         preempted_req = self.running[-1]
 
-                    # A deferred free will not help with immediate allocation.
-                    if not self._request_blocks_can_be_freed(preempted_req):
+                    # A deferred free will not help with immediate allocation,
+                    # and an armed pre-finish KV send keeps its blocks pinned.
+                    if not self._request_blocks_can_be_freed(preempted_req) or (
+                        self.connector is not None
+                        and preempted_req.request_id
+                        in self.connector.get_armed_send_req_ids()
+                    ):
                         break
 
                     if self.policy == SchedulingPolicy.PRIORITY:
@@ -3835,15 +3838,13 @@ class Scheduler(SchedulerInterface):
         is no running requests taking KV cache.
         """
         if reset_running_requests:
-            if getattr(self.connector, "sends_kv_before_finish", False) is True and any(
-                not self._request_blocks_can_be_freed(r)
-                or (r.max_tokens == 1 and r.num_in_flight_tokens > 0)
-                for r in self.running
-            ):
-                raise RuntimeError(
-                    "Failed to reset KV cache while requests with in-flight "
-                    "forward-anchored KV sends are running."
-                )
+            if self.connector is not None:
+                armed_req_ids = self.connector.get_armed_send_req_ids()
+                if any(r.request_id in armed_req_ids for r in self.running):
+                    raise RuntimeError(
+                        "Failed to reset KV cache while requests with in-flight "
+                        "forward-anchored KV sends are running."
+                    )
             # For logging.
             timestamp = time.monotonic()
             # Invalidate all the current running requests KV's by pushing them to

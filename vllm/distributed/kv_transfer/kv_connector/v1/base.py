@@ -42,6 +42,7 @@ The class provides the following primitives:
 import enum
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
+from collections.abc import Set as AbstractSet
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -276,16 +277,6 @@ class KVConnectorBase_V1(ABC):
         completed, including the drafter. Defaults to the consumer role.
         """
         return self._kv_transfer_config.is_kv_consumer
-
-    @property
-    def sends_kv_before_finish(self) -> bool:
-        """Whether this connector may send a request's KV before
-        `request_finished()`, right after the step that wrote it.
-
-        With overlapping batches, the scheduler then defers block frees and
-        skips KV-pressure preemption for requests that have a step in flight.
-        """
-        return False
 
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
@@ -886,6 +877,14 @@ class KVConnectorBase_V1(ABC):
     def has_pending_block_frees(self) -> bool:
         """Whether pending transfers can release blocks instead of preemption."""
         return False
+
+    def get_armed_send_req_ids(self) -> AbstractSet[str]:
+        """Return request IDs whose KV blocks are armed for a pre-finish send.
+
+        The scheduler must not preempt or reset running requests in this set
+        before `request_finished()` commits or cancels their send.
+        """
+        return frozenset()
 
     def has_pending_push_work(self) -> bool:
         """Return True if the connector has push-mode work that requires

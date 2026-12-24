@@ -12,6 +12,7 @@ and worker classes; the connector classes here only forward calls.
 * `NixlConnector` – backward-compatible alias for `NixlPullConnector`.
 """
 
+from collections.abc import Set as AbstractSet
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -473,11 +474,11 @@ class NixlPushConnector(NixlBaseConnector):
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 
-    @property
-    def sends_kv_before_finish(self) -> bool:
+    def get_armed_send_req_ids(self) -> AbstractSet[str]:
         return (
-            self.connector_scheduler is not None
-            and self.connector_scheduler.far.enabled
+            self.connector_scheduler.far.armed_req_ids
+            if self.connector_scheduler is not None
+            else frozenset()
         )
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:

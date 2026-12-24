@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
 from collections.abc import Callable, Iterable
+from collections.abc import Set as AbstractSet
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from math import lcm
@@ -336,10 +337,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     @property
     def has_unordered_loads(self) -> bool:
         return any(c.has_unordered_loads for c in self._connectors)
-
-    @property
-    def sends_kv_before_finish(self) -> bool:
-        return any(c.sends_kv_before_finish for c in self._connectors)
 
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
@@ -1137,6 +1134,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
     def has_pending_block_frees(self) -> bool:
         return any(c.has_pending_block_frees() for c in self._connectors)
+
+    def get_armed_send_req_ids(self) -> AbstractSet[str]:
+        armed: set[str] = set()
+        for c in self._connectors:
+            armed.update(c.get_armed_send_req_ids())
+        return armed
 
     def has_pending_push_work(self) -> bool:
         return any(c.has_pending_push_work() for c in self._connectors)
