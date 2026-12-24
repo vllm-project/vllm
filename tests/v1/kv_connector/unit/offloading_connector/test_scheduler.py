@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, call, patch
 import msgspec
 import pytest
 import torch
+from transformers import OPTConfig
 
 from tests.v1.kv_connector.unit.offloading_connector.test_config import (
     _make_kv_cache_config,
@@ -33,6 +34,10 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     release_worker_region_on_shutdown,
     sliding_window_layer,
     to_keys,
+)
+from tests.v1.kv_connector.unit.test_nixl_simple_cpu_offload import (
+    NIXL_WRAPPER_PATCH,
+    FakeNixlWrapper,
 )
 from tests.v1.kv_connector.unit.utils import (
     EOS_TOKEN_ID,
@@ -54,6 +59,10 @@ from vllm.config import (
 )
 from vllm.distributed.kv_events import MEDIUM_CPU, BlockRemoved, BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+    MultiConnector,
+    MultiKVConnectorMetadata,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
     scheduler as scheduler_module,
 )
@@ -149,7 +158,9 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -3312,11 +3323,17 @@ def test_partial_tail_round_trip_serves_mamba_checkpoint(cow_on_completion_step)
 
 
 def _make_tiering_engine_scheduler(
-    secondary_tiers: list[dict[str, Any]], num_workers: int = 1
+    secondary_tiers: list[dict[str, Any]],
+    num_workers: int = 1,
+    num_blocks: int = 64,
+    model: str = "facebook/opt-125m",
+    **extra_config: Any,
 ):
     """A real engine scheduler whose OffloadingConnector runs the real
     TieringOffloadingSpec manager; tests play the workers' reports."""
-    vllm_config = create_vllm_config(block_size=4, max_num_batched_tokens=64)
+    vllm_config = create_vllm_config(
+        model=model, block_size=4, max_num_batched_tokens=64
+    )
     vllm_config.parallel_config.world_size = num_workers
     vllm_config.scheduler_config.async_scheduling = False
     vllm_config.kv_transfer_config = KVTransferConfig(
@@ -3326,6 +3343,7 @@ def _make_tiering_engine_scheduler(
             "spec_name": "TieringOffloadingSpec",
             "cpu_bytes_to_use": 16 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
             "secondary_tiers": secondary_tiers,
+            **extra_config,
         },
     )
     worker_region = None
@@ -3339,7 +3357,7 @@ def _make_tiering_engine_scheduler(
 
         block_size = vllm_config.cache_config.block_size
         kv_cache_config = KVCacheConfig(
-            num_blocks=64,
+            num_blocks=num_blocks,
             kv_cache_tensors=[],
             kv_cache_groups=[
                 scheduler_kv_cache_group(
@@ -3356,7 +3374,7 @@ def _make_tiering_engine_scheduler(
         worker_region = create_worker_offload_region(vllm_config, kv_cache_config)
     try:
         scheduler = create_scheduler(
-            vllm_config, num_blocks=64, kv_cache_config=kv_cache_config
+            vllm_config, num_blocks=num_blocks, kv_cache_config=kv_cache_config
         )
     except Exception:
         if worker_region is not None:
@@ -3410,6 +3428,264 @@ def _report_jobs(scheduler, output, job_ids: set[int], *, fatal: bool = False) -
             ),
         ),
     )
+
+
+class RecordingLRUCachePolicy(LRUCachePolicy):
+    """LRU that records each chunk leaving or rejoining the eviction order."""
+
+    def __init__(self, cache_capacity: int):
+        super().__init__(cache_capacity)
+        self.transitions: list[str] = []
+
+    def mark_non_evictable(self, key: OffloadKey) -> None:
+        super().mark_non_evictable(key)
+        self.transitions.append("pin")
+
+    def mark_evictable(self, key: OffloadKey) -> None:
+        super().mark_evictable(key)
+        self.transitions.append("unpin")
+
+
+@pytest.mark.parametrize(
+    "secondary_tiers", [[], [{"type": "example"}]], ids=["cpu", "cpu_and_secondary"]
+)
+def test_waiting_cpu_hit_is_not_pinned(secondary_tiers, tmp_path, monkeypatch):
+    """A CPU hit the free GPU blocks cannot hold is not committed, so the
+    request waits without pinning its chunks; the load commits once it fits."""
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
+    )
+    model = tmp_path / "model"
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(model)
+    scheduler, manager = _make_tiering_engine_scheduler(
+        secondary_tiers,
+        num_blocks=12,
+        model=str(model),
+        eviction_policy="RecordingLRUCachePolicy",
+        cache_policy_module_path=__name__,
+    )
+
+    policy = manager.primary_tier._policy
+    assert isinstance(policy, RecordingLRUCachePolicy)
+    transitions = policy.transitions
+
+    def schedule() -> tuple[SchedulerOutput, tuple[int, int]]:
+        transitions.clear()
+        output = scheduler.schedule()
+        return output, (transitions.count("pin"), transitions.count("unpin"))
+
+    try:
+        # The blocker leaves too few free GPU blocks for the reader.
+        blocker = create_request(request_id=1, num_tokens=32, block_size=4)
+        scheduler.add_request(blocker)
+        output, _ = schedule()
+        scheduler.update_from_output(output, create_model_runner_output([blocker]))
+
+        reader = create_request(request_id=2, num_tokens=17, block_size=4)
+        keys = [make_offload_key(h, 0) for h in reader.block_hashes]
+        positions = [4 * (i + 1) for i in range(len(keys))]
+        assert len(keys) == 4
+        writer = ReqContext("writer")
+        trigger = StoreTrigger.ON_COMPUTE
+        manager.on_new_request(writer)
+        stored = manager.prepare_store(keys, positions, writer, trigger=trigger)
+        assert stored is not None
+        manager.complete_store(keys, positions, writer, trigger=trigger)
+        manager.on_request_finished(writer)
+        # Finish the cascade, so that only the reader's plan can hold pins.
+        for _ in range(2):
+            manager.on_schedule_end(
+                ScheduleEndContext(
+                    new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+                )
+            )
+        assert not manager.has_pending_work()
+
+        scheduler.add_request(reader)
+        pins_and_unpins = []
+        for _ in range(3):
+            output, counts = schedule()
+            pins_and_unpins.append(counts)
+            assert reader.status is RequestStatus.WAITING
+            scheduler.update_from_output(output, create_model_runner_output([blocker]))
+        assert pins_and_unpins == [(0, 0), (0, 0), (0, 0)]
+
+        # Once the hit fits, the step that schedules its load commits it.
+        scheduler.finish_requests(blocker.request_id, RequestStatus.FINISHED_ABORTED)
+        output, counts = schedule()
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        ((job_id, job),) = meta.load_jobs.items()
+        assert job.req_id == reader.request_id
+        assert isinstance(job.src_spec, CPULoadStoreSpec)
+        assert isinstance(stored.store_spec, CPULoadStoreSpec)
+        assert job.src_spec.chunk_ids.tolist() == stored.store_spec.chunk_ids.tolist()
+        assert counts == (4, 0)
+
+        _report_jobs(scheduler, output, {job_id})
+        assert all(manager.primary_tier.is_evictable(key) for key in keys)
+    finally:
+        scheduler.shutdown()
+
+
+def test_waiting_secondary_hit_is_promoted_then_not_pinned(tmp_path, monkeypatch):
+    """A hit held only by the secondary tier is committed while the free GPU
+    blocks cannot hold it, so it is promoted as the request waits. Once it is
+    readable in CPU, the request waits without pinning its chunks."""
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
+    )
+    model = tmp_path / "model"
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(model)
+    scheduler, manager = _make_tiering_engine_scheduler(
+        [{"type": "example"}],
+        num_blocks=12,
+        model=str(model),
+        eviction_policy="RecordingLRUCachePolicy",
+        cache_policy_module_path=__name__,
+    )
+
+    policy = manager.primary_tier._policy
+    assert isinstance(policy, RecordingLRUCachePolicy)
+    transitions = policy.transitions
+
+    def schedule() -> tuple[SchedulerOutput, tuple[int, int]]:
+        transitions.clear()
+        output = scheduler.schedule()
+        return output, (transitions.count("pin"), transitions.count("unpin"))
+
+    try:
+        # The blocker leaves too few free GPU blocks for the reader.
+        blocker = create_request(request_id=1, num_tokens=32, block_size=4)
+        scheduler.add_request(blocker)
+        output, _ = schedule()
+        scheduler.update_from_output(output, create_model_runner_output([blocker]))
+
+        reader = create_request(request_id=2, num_tokens=17, block_size=4)
+        keys = [make_offload_key(h, 0) for h in reader.block_hashes]
+        assert len(keys) == 4
+        secondary = manager.secondary_tiers[0]
+        assert isinstance(secondary, ExampleSecondaryTierManager)
+        secondary.chunks.update(dict.fromkeys(keys, True))
+
+        scheduler.add_request(reader)
+        pins_and_unpins = []
+        for _ in range(5):
+            output, counts = schedule()
+            pins_and_unpins.append(counts)
+            assert reader.status is RequestStatus.WAITING
+            scheduler.update_from_output(output, create_model_runner_output([blocker]))
+        # The first steps promote; the later ones wait without pinning.
+        assert pins_and_unpins[2:] == [(0, 0)] * 3
+        ctx = ReqContext("check")
+        assert all(
+            manager.primary_tier.lookup(key, ctx) is LookupResult.HIT for key in keys
+        )
+    finally:
+        scheduler.shutdown()
+
+
+@patch(NIXL_WRAPPER_PATCH, FakeNixlWrapper)
+def test_waiting_remote_prefill_does_not_pin_cpu_hit(tmp_path, monkeypatch):
+    """P/D decode with MultiConnector(NIXL, OffloadingConnector): NIXL supplies
+    the KV. A request waiting for GPU blocks does not commit its CPU hit; once
+    it fits, the commit pins it and NIXL winning the load releases it."""
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
+    )
+    model = tmp_path / "model"
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(model)
+    vllm_config = create_vllm_config(
+        model=str(model),
+        block_size=4,
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "NixlConnector", "kv_role": "kv_both"},
+                {
+                    "kv_connector": "OffloadingConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {
+                        "spec_name": "TieringOffloadingSpec",
+                        "cpu_bytes_to_use": 16
+                        * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+                        "secondary_tiers": [],
+                        "eviction_policy": "RecordingLRUCachePolicy",
+                        "cache_policy_module_path": __name__,
+                    },
+                },
+            ]
+        },
+    )
+    vllm_config.scheduler_config.async_scheduling = False
+    scheduler = create_scheduler(vllm_config, num_blocks=12)
+    multi = scheduler.connector
+    assert isinstance(multi, MultiConnector)
+    offloading = multi._connectors[1]
+    assert isinstance(offloading, OffloadingConnector)
+    assert offloading.connector_scheduler is not None
+    manager = offloading.connector_scheduler.manager
+    assert isinstance(manager, TieringOffloadingManager)
+
+    policy = manager.primary_tier._policy
+    assert isinstance(policy, RecordingLRUCachePolicy)
+    transitions = policy.transitions
+
+    def schedule() -> tuple[SchedulerOutput, tuple[int, int]]:
+        transitions.clear()
+        output = scheduler.schedule()
+        return output, (transitions.count("pin"), transitions.count("unpin"))
+
+    try:
+        # The blocker leaves too few free GPU blocks for the reader.
+        blocker = create_request(request_id=1, num_tokens=32, block_size=4)
+        scheduler.add_request(blocker)
+        output, _ = schedule()
+        scheduler.update_from_output(output, create_model_runner_output([blocker]))
+
+        reader = create_request(
+            request_id=2, num_tokens=17, block_size=4, do_remote_prefill=True
+        )
+        keys = [make_offload_key(h, 0) for h in reader.block_hashes]
+        positions = [4 * (i + 1) for i in range(len(keys))]
+        assert len(keys) == 4
+        writer = ReqContext("writer")
+        trigger = StoreTrigger.ON_COMPUTE
+        manager.on_new_request(writer)
+        assert (
+            manager.prepare_store(keys, positions, writer, trigger=trigger) is not None
+        )
+        manager.complete_store(keys, positions, writer, trigger=trigger)
+        manager.on_request_finished(writer)
+        manager.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+            )
+        )
+
+        scheduler.add_request(reader)
+        pins_and_unpins = []
+        for _ in range(3):
+            output, counts = schedule()
+            pins_and_unpins.append(counts)
+            assert reader.status is RequestStatus.WAITING
+            scheduler.update_from_output(output, create_model_runner_output([blocker]))
+        assert pins_and_unpins == [(0, 0), (0, 0), (0, 0)]
+
+        # NIXL wins the load; the CPU plan is dropped without a load.
+        scheduler.finish_requests(blocker.request_id, RequestStatus.FINISHED_ABORTED)
+        output, counts = schedule()
+        assert multi._requests_to_connector[reader.request_id] == 0
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, MultiKVConnectorMetadata)
+        offload_meta = meta.metadata[1]
+        assert isinstance(offload_meta, OffloadingConnectorMetadata)
+        assert not offload_meta.load_jobs
+        assert counts == (4, 4)
+        assert all(manager.primary_tier.is_evictable(key) for key in keys)
+    finally:
+        scheduler.shutdown()
 
 
 @pytest.mark.parametrize("promotes", [True, False])
@@ -5947,6 +6223,89 @@ def test_swa_retry_keeps_internal_null_block_in_store_spec(request_runner):
     assert job.src_spec.block_indices == [0]
 
 
+@pytest.mark.parametrize("copy_completes_in_step", [True, False])
+def test_windowed_chunk_events_match_across_restore(
+    request_runner, copy_completes_in_step: bool
+):
+    """One step evicts a windowed chunk and stores it again from a request that
+    holds fewer of its blocks. Each removal names the hashes that its own store
+    announced, whether or not the new store is published with the old removal."""
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=64,
+        async_scheduling=False,
+        blocks_per_chunk=4,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["swa"],
+                sliding_window_layer(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                    sliding_window=2 * block_size,
+                ),
+            )
+        ],
+    )
+    runner.connector_scheduler.manager = CPUOffloadingManager(
+        num_chunks=2, enable_events=True
+    )
+    publisher = MagicMock()
+    runner.scheduler.kv_event_publisher = publisher
+    running_copies: set[int] = set()
+
+    def step(prompts: Iterable[int] = (), copies_complete: bool = True) -> None:
+        """Run a step with a new request per prompt; each stores one chunk."""
+        for prompt in prompts:
+            runner.new_request(token_ids=[prompt] * (4 * block_size + 1))
+        output = runner.scheduler.schedule()
+        metadata = output.kv_connector_metadata
+        assert isinstance(metadata, OffloadingConnectorMetadata)
+        running_copies.update(metadata.store_jobs)
+        completed_jobs = dict.fromkeys(running_copies, 1) if copies_complete else {}
+        running_copies.difference_update(completed_jobs)
+        runner.scheduler.update_from_output(
+            output,
+            create_model_runner_output(
+                runner.scheduler.running,
+                kv_connector_worker_meta=OffloadingWorkerMetadata(
+                    completed_jobs=completed_jobs
+                ),
+            ),
+        )
+
+    step([1])
+    step([2])
+    # Prompt 3 evicts the chunk of prompt 1. The GPU prefix hit of the second
+    # request with prompt 1 holds only the window, blocks 2 and 3.
+    step([3, 1], copies_complete=copy_completes_in_step)
+    step()
+    step([4])
+    step([5])
+
+    hashes = [
+        maybe_convert_block_hash(block_hash)
+        for block_hash in runner.scheduler.requests["0"].block_hashes[:4]
+    ]
+    events = [
+        event
+        for publish_call in publisher.publish.call_args_list
+        for event in publish_call.args[0].events
+        if event.medium == MEDIUM_CPU and hashes[3] in event.block_hashes
+    ]
+    assert [(type(event), event.block_hashes) for event in events] == [
+        (BlockStored, hashes),
+        (BlockRemoved, hashes),
+        (BlockStored, hashes[2:]),
+        (BlockRemoved, hashes[2:]),
+    ]
+    restored = events[2]
+    assert restored.parent_block_hash == hashes[1]
+    assert (restored.block_size, restored.token_ids) == (block_size, [])
+
+
 @pytest.mark.parametrize("async_scheduling", [True, False])
 def test_two_groups_different_block_sizes(request_runner, async_scheduling: bool):
     tokens_per_hash = 4
@@ -7637,6 +7996,212 @@ def test_failed_load_ends_or_reruns_its_request(
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
+def test_failed_load_with_local_prefix_stores_recomputed_chunks(
+    request_runner, async_scheduling: bool
+):
+    """A failed load that keeps a local prefix stores the recomputed suffix.
+
+    The surviving prefix was already stored, so the cursor is lowered to that
+    prefix and only the recomputed suffix is offered again.
+    """
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=async_scheduling,
+    )
+    runner.scheduler.recompute_kv_load_failures = True
+    runner.new_request(token_ids=[0] * block_size * 4)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(0, 1, 2, 3))
+
+    handler = runner.offloading_spec.handler
+    runner.scheduler.kv_cache_manager.evict_blocks(
+        {
+            block_id
+            for block_id, gpu_block in runner.gpu_blocks.items()
+            if gpu_block.request_block_offset >= 2
+        }
+    )
+    runner.new_request(token_ids=[0] * (block_size * 4 + 1))
+    request = runner.scheduler.requests[str(runner.req_id)]
+    runner.manager.lookup.return_value = LookupResult.HIT
+    handler.fail_loads = True
+    runner.run(decoded_tokens=[], expected_loaded=(2, 3))
+
+    assert request.num_computed_tokens == block_size * 2
+    handler.fail_loads = False
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(2, 3))
+    assert request.status == RequestStatus.FINISHED_STOPPED
+    assert request.num_output_tokens == 1
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "fs_partial_failure",
+        "success",
+        "cpu_partial_failure",
+        "full_fallback",
+    ],
+)
+def test_async_load_outcome_stores_recomputed_suffix(
+    request_runner, async_scheduling: bool, case: str
+):
+    """A truncated async load must store a recomputed suffix the tier dropped.
+
+    The store cursor skips the planned hit when the load is scheduled. A
+    failed load that leaves a nonzero GPU prefix does not look up the cache
+    again, so the cursor is lowered to that prefix and the recomputed suffix
+    is offered again. `prepare_store` keeps a chunk the tier still holds. A
+    successful load still skips chunks that remain readable. A full failure
+    still restarts from token 0 and stores the recomputed prefix.
+    """
+    block_size = 4
+    prefix_tokens = 24
+    local_tokens = 16
+    prefix = [1] * prefix_tokens
+    prompt = prefix + [2]
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=async_scheduling,
+    )
+    runner.scheduler.recompute_kv_load_failures = True
+
+    stored_keys: set = set()
+    prefix_keys: list = []
+    recording_prefix = True
+
+    def store_offered_keys(keys, positions, req_context, trigger, **_):
+        keys = list(keys)
+        stored_keys.update(keys)
+        if recording_prefix:
+            prefix_keys.extend(key for key in keys if key not in prefix_keys)
+        return generate_store_output(keys)
+
+    def store_keys_still_held(keys, positions, req_context, trigger, **_):
+        new_keys = [key for key in keys if key not in stored_keys]
+        stored_keys.update(new_keys)
+        return generate_store_output(new_keys)
+
+    runner.manager.prepare_store.side_effect = store_offered_keys
+
+    runner.new_request(token_ids=prefix)
+    # Keep the request alive so its prefix block IDs can be read before finish.
+    runner.run(decoded_tokens=[0])
+    prefix_block_ids = runner.scheduler.kv_cache_manager.get_block_ids(
+        str(runner.req_id)
+    )[0]
+    assert len(prefix_block_ids) >= prefix_tokens // block_size
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_stored=tuple(range(prefix_tokens // block_size)),
+    )
+    recording_prefix = False
+    assert len(prefix_keys) == prefix_tokens // block_size
+
+    if case == "full_fallback":
+        runner.scheduler.reset_prefix_cache()
+        expected_loaded = tuple(range(prefix_tokens // block_size))
+        expected_recomputed = expected_loaded
+        fail_load = True
+        # A failed load drops the unreadable prefix, so recompute stores it.
+        stored_keys.clear()
+        runner.manager.prepare_store.side_effect = store_offered_keys
+    else:
+        runner.scheduler.kv_cache_manager.evict_blocks(
+            set(prefix_block_ids[local_tokens // block_size :])
+        )
+        expected_loaded = tuple(
+            range(local_tokens // block_size, prefix_tokens // block_size)
+        )
+        fail_load = case != "success"
+        if case == "fs_partial_failure":
+            # The filesystem tier drops unreadable chunks, so they must be
+            # stored again after the suffix is recomputed.
+            stored_keys.difference_update(prefix_keys[local_tokens // block_size :])
+            expected_recomputed = expected_loaded
+            runner.manager.prepare_store.side_effect = store_offered_keys
+        elif case == "cpu_partial_failure":
+            # CPU keeps the chunks, so offering them again must not store them.
+            expected_recomputed = ()
+            runner.manager.prepare_store.side_effect = store_keys_still_held
+        else:
+            # A successful load leaves the hit chunks readable and skipped.
+            expected_recomputed = ()
+            runner.manager.prepare_store.side_effect = store_offered_keys
+
+    runner.manager.lookup.return_value = LookupResult.HIT
+    runner.offloading_spec.handler.fail_loads = fail_load
+    runner.new_request(token_ids=prompt)
+    request = runner.scheduler.requests[str(runner.req_id)]
+    runner.run(decoded_tokens=[], expected_loaded=expected_loaded)
+
+    if fail_load:
+        expected_computed = 0 if case == "full_fallback" else local_tokens
+        assert request.num_computed_tokens == expected_computed
+        runner.offloading_spec.handler.fail_loads = False
+        runner.run(
+            decoded_tokens=[EOS_TOKEN_ID],
+            expected_stored=expected_recomputed,
+        )
+    else:
+        runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=())
+
+    assert request.status == RequestStatus.FINISHED_STOPPED
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_sync_load_does_not_reoffer_chunks_stored_in_its_step(
+    request_runner, async_scheduling: bool
+):
+    """A sync load skips the hit before the same step offers stores.
+
+    The load step can compute and store past the hit. The cursor must stay
+    past those chunks, so the next step does not offer them again.
+    """
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=async_scheduling,
+    )
+    config = runner.connector_scheduler.config
+    runner.connector_scheduler.config = config._replace(sync_load_budget_bytes=1 << 30)
+    offered: list = []
+
+    def store_offered_keys(keys, positions, req_context, trigger, **_):
+        keys = list(keys)
+        offered.extend(keys)
+        return generate_store_output(keys)
+
+    runner.manager.prepare_store.side_effect = store_offered_keys
+    runner.new_request(token_ids=[0] * block_size * 3)
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(0, 1, 2))
+    prefix_keys = list(offered)
+    assert len(prefix_keys) == 3
+
+    runner.scheduler.reset_prefix_cache()
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(3)
+    runner.manager.lookup.return_value = LookupResult.HIT
+    offered.clear()
+    runner.new_request(token_ids=[0] * block_size * 4)
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_loaded=(0, 1, 2),
+        expected_stored=(3,),
+        expected_flushed=(0, 1, 2),
+    )
+    assert offered
+    assert set(offered).isdisjoint(prefix_keys)
+    assert len(offered) == len(set(offered))
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
 def test_max_offload_tokens_validation(request_runner, async_scheduling: bool):
     """Validates max_offload_tokens: type coercion, boundary values, and capping.
 
@@ -8016,8 +8581,7 @@ def test_reset_cache(request_runner, async_scheduling: bool):
     # Record job counter to verify the reset counter is set correctly.
     job_counter_before_reset = runner.connector_scheduler._job_counter
 
-    # After update_state_after_alloc, the ON_COMPUTE progress is advanced to
-    # skip the loaded prefix; reset_cache must bring it back to 0.
+    # update_state_after_alloc must have advanced ON_COMPUTE progress past 0.
     on_compute = _on_compute(runner.connector_scheduler)
     for req_status in runner.connector_scheduler._req_status.values():
         for idx in range(len(req_status.group_states)):

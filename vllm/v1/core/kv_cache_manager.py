@@ -3,9 +3,9 @@
 
 import itertools
 from array import array
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import Literal, NamedTuple, overload
 
 from vllm.distributed.kv_events import (
     BlockRemoved,
@@ -23,6 +23,7 @@ from vllm.v1.core.kv_cache_coordinator import (
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    BlockHashWithGroupId,
     KVCacheBlock,
     KVCacheBlockCopy,
     trim_null_head,
@@ -164,6 +165,19 @@ class KVCacheBlocks:
     def new_empty(self) -> "KVCacheBlocks":
         """Creates a new KVCacheBlocks instance with no blocks."""
         return KVCacheBlocks(tuple(() for _ in range(len(self.blocks))))
+
+
+class BlockHashInfo(NamedTuple):
+    """Prefix-cache hash metadata for a physical KV cache block.
+
+    Used by KV connectors to inspect block hashes without accessing
+    `BlockPool` internals.
+    """
+
+    block_id: int
+    block_hash: BlockHashWithGroupId | None
+    secondary_hashes: tuple[BlockHashWithGroupId, ...] = ()
+    num_tokens: int | None = None
 
 
 class KVCacheManager:
@@ -326,9 +340,49 @@ class KVCacheManager:
         their remaining blocks by as many."""
         return self.coordinator.num_recyclable_hit_blocks(new_computed_blocks.blocks)
 
+    def get_cached_block_id(self, block_hash: BlockHash, group_id: int) -> int | None:
+        """Return a cached block ID for `(block_hash, group_id)`, or None."""
+        blocks = self.block_pool.get_cached_block(block_hash, [group_id])
+        return blocks[0].block_id if blocks else None
+
+    def is_block_unmaterialized(self, block_id: int) -> bool:
+        """Return whether `block_id` was cached in the current step and does not
+        yet hold materialized contents before forward()."""
+        return self.block_pool.is_block_unmaterialized(self.block_pool.blocks[block_id])
+
     def has_cached_block(self, block_hash: BlockHash, group_id: int) -> bool:
         """Return whether `block_hash` is currently prefix-cached in `group_id`."""
-        return self.block_pool.get_cached_block(block_hash, [group_id]) is not None
+        return self.get_cached_block_id(block_hash, group_id) is not None
+
+    def get_block_hash_info(self, block_id: int) -> BlockHashInfo:
+        """Return prefix-cache hash metadata for `block_id`."""
+        pool = self.block_pool
+        block = pool.blocks[block_id]
+        aliases = pool.cached_block_hashes_by_block.get(block_id)
+        return BlockHashInfo(
+            block_id=block_id,
+            block_hash=block.block_hash,
+            secondary_hashes=tuple(aliases) if aliases else (),
+            num_tokens=block.block_hash_num_tokens,
+        )
+
+    def iter_free_block_hashes(self, max_blocks: int) -> Iterator[BlockHashInfo]:
+        """Yield hash metadata for up to `max_blocks` free blocks in eviction order."""
+        if max_blocks <= 0:
+            return
+        pool = self.block_pool
+        aliases = pool.cached_block_hashes_by_block
+        for block in itertools.islice(
+            pool.free_block_queue.iter_blocks_after(None), max_blocks
+        ):
+            bid = block.block_id
+            secondary = aliases.get(bid) if aliases else None
+            yield BlockHashInfo(
+                block_id=bid,
+                block_hash=block.block_hash,
+                secondary_hashes=tuple(secondary) if secondary else (),
+                num_tokens=block.block_hash_num_tokens,
+            )
 
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.
@@ -882,6 +936,13 @@ class KVCacheManager:
         """Release refcounts on GPU blocks by block ID."""
         pool = self.block_pool
         pool.free_blocks(pool.blocks[bid] for bid in block_ids)
+
+    def deprioritize_block_ids(self, block_ids: Iterable[int]) -> None:
+        """Move free cached GPU blocks ahead of normal LRU blocks for eviction."""
+        pool = self.block_pool
+        pool.deprioritize_blocks(
+            b for bid in block_ids if (b := pool.blocks[bid]).block_hash is not None
+        )
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         """Evict blocks from the prefix cache by their block IDs.
