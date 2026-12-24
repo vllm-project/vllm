@@ -268,7 +268,7 @@ def test_av_calibration_padding_mask_contract(monkeypatch):
 
     # 3. Second AV calibration (e.g. extensible-KV recalibration) flips the
     #    same buffer back to logical-active without recapturing.
-    recal_batch = _build_dummy_batch(
+    recalibrated_batch = _build_dummy_batch(
         monkeypatch,
         uniform_desc,
         [4, 4],
@@ -278,8 +278,10 @@ def test_av_calibration_padding_mask_contract(monkeypatch):
         input_buffers=shared_buffers,
         num_dummy_reqs=2,
     )
-    assert recal_batch.is_padding.data_ptr() == shared_buffers.is_padding.data_ptr()
-    assert recal_batch.is_padding.tolist() == [False] * 8 + [True] * 2
+    assert (
+        recalibrated_batch.is_padding.data_ptr() == shared_buffers.is_padding.data_ptr()
+    )
+    assert recalibrated_batch.is_padding.tolist() == [False] * 8 + [True] * 2
 
     # 4. Memory profiling (is_profile=True) preserves all-False behavior.
     prof_batch = _build_dummy_batch(
