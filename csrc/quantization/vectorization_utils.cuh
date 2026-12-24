@@ -32,10 +32,7 @@ __device__ inline void vectorize_with_alignment(
   // fast path when input and output are both fully aligned. The vector
   // load/store below go through vec_n_t<T, VEC_SIZE>, declared
   // __align__(VEC_SIZE * sizeof(T)), so each side must be aligned to its
-  // own vector width. out is NOT generally co-aligned with in: e.g.
-  // reshape_and_cache_flash writes KV-cache rows whose byte offset is a
-  // multiple of head_size, which for head sizes that are not a multiple
-  // of VEC_SIZE puts some rows off the vector-width boundary.
+  // own vector width. out is NOT generally co-aligned with in.
   bool can_vec = ((addr & (WIDTH - 1)) == 0) &&
                  ((out_addr & (OUT_WIDTH - 1)) == 0) &&
                  ((len & (VEC_SIZE - 1)) == 0);

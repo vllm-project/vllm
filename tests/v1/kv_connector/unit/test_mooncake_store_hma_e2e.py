@@ -27,6 +27,7 @@ from tests.v1.kv_connector.unit.test_mooncake_store_worker import (
     _ADDR1,
     _rank_local_db,
 )
+from tests.v1.kv_connector.unit.utils import as_pipeline_stage, as_single_stage
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
     worker as mooncake_store_worker,
 )
@@ -53,10 +54,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
     KVCacheStoreSendingThread,
 )
 from vllm.distributed.utils import get_pp_indices
-from vllm.v1.core.kv_cache_planning import (
-    _project_kv_cache_groups_to_worker,
-    get_kv_cache_config_from_groups,
-)
+from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -178,7 +176,7 @@ def _build_worker_with_dict_store(vllm_config, kv_cache_config, store):
             mock_pcp.return_value.world_size = 1
             mock_dcp.return_value.world_size = 1
             worker = mooncake_store_worker.MooncakeStoreWorker(
-                vllm_config, kv_cache_config=kv_cache_config
+                vllm_config, kv_cache_config=as_single_stage(kv_cache_config)
             )
     return worker
 
@@ -382,18 +380,9 @@ def test_hybrid_mamba_values_hold_only_group_states():
         _minimal_vllm_config(cache_block_size=16), cfg, _DictStore()
     )
     kv_caches = allocate_kv_cache(cfg, torch.device("cpu"), KVCacheLayout.LBNHC)
-    # Like a Mamba backend, view each layer's page as its two states, here
-    # with a gap between them.
-    for name in ("M0", "M1"):
-        page_view = kv_caches[name]
-        kv_caches[name] = [
-            page_view[..., :128].view(torch.float32),
-            page_view[..., 136:160].view(torch.float16),
-        ]
     _register_with_fake_threads(worker, kv_caches)
 
-    states = [state for name in ("M0", "M1") for state in kv_caches[name]]
-    state_lens = [state[0].numel() * state.element_size() for state in states]
+    states = [kv_caches[name] for name in ("M0", "M1")]
     attn_db, mamba_db = worker.token_dbs
     attn_layout, mamba_layout = attn_db.store_layout, mamba_db.store_layout
     assert attn_layout.prepare_values([(0, 16)], [2], [0])[1] == [[page] * num_layers]
@@ -404,13 +393,13 @@ def test_hybrid_mamba_values_hold_only_group_states():
     chunk_addrs, chunk_sizes, _ = mamba_layout.prepare_values([(0, 16)], [2], [0])
     addrs, sizes = chunk_addrs[0], chunk_sizes[0]
     saved = [ctypes.string_at(addr, size) for addr, size in zip(addrs, sizes)]
-    # The value is each state of block 2 in turn.
+    # Each layer contributes both packed states of block 2.
     assert saved == [
         state[2].contiguous().view(torch.int8).numpy().tobytes() for state in states
     ]
 
     # Clobber block 2 of every layer slot, then load the saved value: only the
-    # Mamba states come back; the gap, the padding and slot A2 keep the clobber.
+    # Mamba states come back; the padding and slot A2 keep the clobber.
     def block_2(addr, length):
         start = addr - raw.data_ptr() + 2 * page
         return slice(start, start + length)
@@ -418,10 +407,9 @@ def test_hybrid_mamba_values_hold_only_group_states():
     for name in ("A0", "A1", "A2"):
         raw[block_2(kv_caches[name].data_ptr(), page)] = 7
     expected = raw.clone()
-    for state, length in zip(states, state_lens):
-        expected[block_2(state.data_ptr(), length)] = before[
-            block_2(state.data_ptr(), length)
-        ]
+    for state in states:
+        contents = block_2(state.data_ptr(), mamba.spec.state_content_size_bytes)
+        expected[contents] = before[contents]
     for addr, data in zip(addrs, saved):
         ctypes.memmove(addr, data, len(data))
     assert torch.equal(raw, expected)
@@ -589,24 +577,17 @@ _INDEXER = AttentionSpec(
 _PP_MODELS = ["dense", "two_specs", "attn_mamba", "longcat"]
 
 
-def _pp_groups(model: str, layers: range) -> list:
-    """KV cache groups of `model` on the PP stage holding `layers`. Groups are
-    formed over the whole model, so every stage has each of them."""
+def _pp_groups(model: str) -> list:
+    """KV cache groups of `model`, formed over the whole model."""
+    layers = range(_PP_NUM_LAYERS)
     if model == "attn_last":
         # Like Nemotron-H at a large PP size: the attention group has no layers
         # on the stages that hold only Mamba layers.
         last = _PP_NUM_LAYERS - 1
-        whole = [
+        return [
             make_kv_cache_group([f"layers.{last}.attn"], _ATTN),
             make_kv_cache_group([f"layers.{i}.mamba" for i in range(last)], _MAMBA),
         ]
-        stage = {
-            name: KVCacheLayerConfig(group.manager_config, spec)
-            for group in whole
-            for name, spec in group.kv_cache_specs.items()
-            if int(name.split(".")[1]) in layers
-        }
-        return _project_kv_cache_groups_to_worker(whole, stage)
     if model == "dense":
         return [make_kv_cache_group([f"layers.{i}.attn" for i in layers], _ATTN)]
     if model == "longcat":
@@ -645,14 +626,27 @@ def _pp_stage(
 ):
     """Worker and KV caches of one PP stage of a `store_pp_size=2` instance,
     through the planner's real layout."""
-    groups = _pp_groups(model, range(*get_pp_indices(_PP_NUM_LAYERS, rank, pp_size)))
+    whole = _pp_groups(model)
+    stage_layers = [
+        {
+            name
+            for group in whole
+            for name in group.layer_names
+            if mooncake_store_worker._decoder_layer_index(name)
+            in range(*get_pp_indices(_PP_NUM_LAYERS, stage, pp_size))
+        }
+        for stage in range(pp_size)
+    ]
+    groups = [group.for_layers(stage_layers[rank]) for group in whole]
     cfg, kv_caches = _plan_kv_caches(groups, layout, num_blocks, model)
     vllm_config = _minimal_vllm_config(cache_block_size=16)
     vllm_config.parallel_config.pipeline_parallel_size = pp_size
     vllm_config.parallel_config.rank = rank
     vllm_config.model_config.get_total_num_hidden_layers.return_value = _PP_NUM_LAYERS
     vllm_config.kv_transfer_config.kv_connector_extra_config = {"store_pp_size": 2}
-    worker = _build_worker_with_dict_store(vllm_config, cfg, store or _DictStore())
+    worker = _build_worker_with_dict_store(
+        vllm_config, as_pipeline_stage(cfg, whole, stage_layers), store or _DictStore()
+    )
     _register_with_fake_threads(worker, kv_caches)
     return worker, kv_caches
 
@@ -711,7 +705,7 @@ def test_store_pp_size_objects_hold_the_same_bytes_at_every_pp_size(
     for rank in range(2):
         stages |= _stored_objects(_pp_stage(model, stage_layout, 2, rank), block)
 
-    assert len(whole) == 2 * len(_pp_groups(model, range(_PP_NUM_LAYERS)))
+    assert len(whole) == 2 * len(_pp_groups(model))
     assert {key: b"".join(value) for key, value in whole.items()} == {
         key: b"".join(value) for key, value in stages.items()
     }

@@ -109,6 +109,21 @@ def test_single_prompt_priority(llm: LLM):
     assert len(outputs) == 1
 
 
+@pytest.mark.parametrize(
+    "tokenization_kwargs", [{"truncate_prompt_tokens": -1}, {"truncation": True}]
+)
+def test_truncation_leaves_room_for_output(llm: LLM, tokenization_kwargs):
+    """Truncating an over-long prompt must leave room to generate a token."""
+    max_model_len = llm.model_config.max_model_len
+    (output,) = llm.generate(
+        "hi " * (2 * max_model_len),
+        SamplingParams(temperature=0, max_tokens=1),
+        tokenization_kwargs=tokenization_kwargs,
+    )
+    assert len(output.prompt_token_ids) == max_model_len - 1
+    assert len(output.outputs[0].token_ids) == 1
+
+
 def test_max_model_len(vllm_runner):
     max_model_len = 20
     with vllm_runner(

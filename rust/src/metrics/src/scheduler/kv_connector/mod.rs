@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::buckets::BucketConfig;
 use crate::{EngineLabels, SchedulerSeriesConfig};
 
+mod hf3fs;
 mod hisparse;
 mod mooncake;
 mod mooncake_store;
@@ -25,6 +26,8 @@ mod offloading;
 mod simple_cpu_offload;
 mod umbp;
 
+use hf3fs::Hf3fsMetrics;
+pub use hf3fs::Hf3fsStats;
 use hisparse::HiSparseMetrics;
 pub use hisparse::HiSparseStats;
 use mooncake::MooncakeTransferMetrics;
@@ -52,6 +55,8 @@ pub struct MultiConnectorStats {
     pub nixl_push: Option<NixlStats>,
     #[serde(rename = "MooncakeConnector")]
     pub mooncake_transfer: Option<MooncakeTransferStats>,
+    #[serde(rename = "MooncakePullConnector")]
+    pub mooncake_pull: Option<MooncakeTransferStats>,
     #[serde(rename = "MooncakeStoreConnector")]
     pub mooncake: Option<MooncakeStats>,
     #[serde(rename = "UMBPStoreConnector")]
@@ -62,6 +67,8 @@ pub struct MultiConnectorStats {
     pub offloading: Option<OffloadingStats>,
     #[serde(rename = "HiSparseConnector")]
     pub hisparse: Option<HiSparseStats>,
+    #[serde(rename = "HF3FSKVConnector")]
+    pub hf3fs: Option<Hf3fsStats>,
     /// Child connector payloads without a Rust telemetry implementation.
     #[serde(flatten)]
     pub other: BTreeMap<String, OpaqueValue>,
@@ -87,6 +94,7 @@ pub enum KvConnectorStats {
     /// After `SimpleCpuOffload`, whose payloads share its envelope.
     Offloading(OffloadingStats),
     HiSparse(HiSparseStats),
+    Hf3fs(Hf3fsStats),
     Multi(Box<MultiConnectorStats>),
     Other(BTreeMap<String, OpaqueValue>),
 }
@@ -102,6 +110,7 @@ pub(super) struct KvConnectorMetrics {
     simple_cpu_offload: SimpleCpuOffloadMetrics,
     offloading: OffloadingMetrics,
     hisparse: HiSparseMetrics,
+    hf3fs: Hf3fsMetrics,
 }
 
 /// One engine's KV connector recording. The families stay unresolved, since
@@ -127,6 +136,7 @@ impl KvConnectorMetrics {
             simple_cpu_offload: SimpleCpuOffloadMetrics::register(registry),
             offloading: OffloadingMetrics::register(registry),
             hisparse: HiSparseMetrics::register(registry, buckets),
+            hf3fs: Hf3fsMetrics::register(registry),
         }
     }
 
@@ -139,10 +149,11 @@ impl KvConnectorMetrics {
                 "NixlConnector" | "NixlPullConnector" | "NixlPushConnector" => {
                     self.nixl.record(labels, &NixlStats::default())
                 }
-                "MooncakeConnector" => {
+                "MooncakeConnector" | "MooncakePullConnector" => {
                     self.mooncake_transfer.record(labels, &MooncakeTransferStats::default())
                 }
                 "OffloadingConnector" => self.offloading.create_series(labels),
+                "HF3FSKVConnector" => self.hf3fs.record(labels, &Hf3fsStats::default()),
                 _ => {}
             }
         }
@@ -164,6 +175,7 @@ impl KvConnectorMetrics {
             }
             KvConnectorStats::Offloading(stats) => self.offloading.record(labels, stats),
             KvConnectorStats::HiSparse(stats) => self.hisparse.record(labels, stats),
+            KvConnectorStats::Hf3fs(stats) => self.hf3fs.record(labels, stats),
             KvConnectorStats::Multi(stats) => self.record_multi(labels, stats),
             KvConnectorStats::Other(_) => {}
         }
@@ -173,7 +185,9 @@ impl KvConnectorMetrics {
         for nixl in [&stats.nixl, &stats.nixl_pull, &stats.nixl_push].into_iter().flatten() {
             self.nixl.record(labels, nixl);
         }
-        if let Some(mooncake_transfer) = &stats.mooncake_transfer {
+        for mooncake_transfer in
+            [&stats.mooncake_transfer, &stats.mooncake_pull].into_iter().flatten()
+        {
             self.mooncake_transfer.record(labels, mooncake_transfer);
         }
         if let Some(mooncake) = &stats.mooncake {
@@ -190,6 +204,9 @@ impl KvConnectorMetrics {
         }
         if let Some(hisparse) = &stats.hisparse {
             self.hisparse.record(labels, hisparse);
+        }
+        if let Some(hf3fs) = &stats.hf3fs {
+            self.hf3fs.record(labels, hf3fs);
         }
     }
 }
@@ -469,6 +486,47 @@ mod tests {
             vllm:nixl_xfer_time_seconds_count{model_name="model",engine="0"} 0
             vllm:nixl_xfer_time_seconds_sum{model_name="model",engine="0"} 0.0"#]]
         .assert_eq(&connector_series);
+    }
+
+    /// `MooncakePullConnector` reports the same payload as `MooncakeConnector`
+    /// into the same families: its series exist from startup when it is
+    /// configured, and a MultiConnector child payload under its class name is
+    /// recorded.
+    #[test]
+    fn mooncake_pull_connector_feeds_mooncake_transfer_metrics() {
+        let metrics = Metrics::new();
+        let kv_connectors = ["MooncakePullConnector".to_owned()];
+        let handles = metrics.scheduler.resolve_handles(
+            "model",
+            0,
+            SchedulerSeriesConfig {
+                kv_connectors: &kv_connectors,
+                kv_cache_metrics: false,
+            },
+        );
+        let failed_recvs = || {
+            metrics
+                .render()
+                .unwrap()
+                .lines()
+                .filter(|line| line.starts_with("vllm:mooncake_num_failed_recvs_total"))
+                .join("\n")
+        };
+        expect![[r#"vllm:mooncake_num_failed_recvs_total{model_name="model",engine="0"} 0"#]]
+            .assert_eq(&failed_recvs());
+
+        let payload = serde_json::json!({
+            "MooncakePullConnector": {
+                "transfer_duration": [0.5], "bytes_transferred": [4096], "num_descriptors": [2],
+                "num_failed_transfers": [], "num_failed_recvs": [1, 1], "num_kv_expired_reqs": []
+            },
+        });
+        let stats: KvConnectorStats =
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&payload).unwrap()).unwrap();
+        handles.kv_connector.record(&stats);
+
+        expect![[r#"vllm:mooncake_num_failed_recvs_total{model_name="model",engine="0"} 2"#]]
+            .assert_eq(&failed_recvs());
     }
 
     /// Records one MultiConnector payload into Mooncake and NIXL metrics.
