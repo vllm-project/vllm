@@ -96,11 +96,11 @@ variants:
       - mi355x
     # 780 GB of MXFP8 weights (1x32 blocks, UE8M0 scales) x 1.2.
     vram_minimum_gb: 936
-    description: "MXFP8 checkpoint: linear weights in E4M3 with one UE8M0 scale per 32 values, loaded as stored (no requantization). Blackwell GPUs, AMD Instinct MI350X / MI355X (gfx950) with AITER MXFP8 kernels, or H200 with Marlin MXFP8 W8A16 kernels."
+    description: "MXFP8 checkpoint: linear weights in E4M3 with one UE8M0 scale per 32 values, loaded as stored (no requantization). Blackwell GPUs, AMD Instinct MI350X / MI355X (gfx950) with AITER MXFP8 kernels, or H200 with Humming MXFP8 W8A16 kernels."
     hardware_overrides:
-      # 8x H200 (1128 GB) leaves about 39 GiB/GPU for KV after the
-      # 754B MXFP8 weights and multimodal activations, about 310K BF16-KV
-      # tokens (1.57x a 192K request). Cap the 1M default at 192K and keep
+      # 8x H200 (1128 GB) leaves about 38 GiB/GPU for KV after the
+      # 754B MXFP8 weights and multimodal activations, about 300K BF16-KV
+      # tokens (1.53x a 192K request). Cap the 1M default at 192K and keep
       # BF16 KV (fp8 KV selects the SM100-only FLASHINFER_MLA_SPARSE backend).
       h200:
         extra_args:
@@ -117,16 +117,16 @@ compatible_strategies:
 hardware_overrides:
   hopper:
     # H200 has no native MXFP8 path: removing weight_block_size routes the
-    # checkpoint through the ModelOpt MXFP8 loader, and Marlin runs the MXFP8
+    # checkpoint through the ModelOpt MXFP8 loader, and Humming runs the MXFP8
     # weights as W8A16 on Hopper. Keep the checkpoint's BF16 exclusions as
     # compact wildcards.
     extra_args:
       - "--hf-overrides"
       - '{"quantization_config":{"quant_method":"mxfp8","activation_scheme":"dynamic","fmt":"e4m3","scale_fmt":"ue8m0","modules_to_not_convert":["lm_head","*embed_tokens*","*norm*","*weights_proj*","*mlp.gate*","*eh_proj*","*loop_damp_gates*","*visual*"]}}'
       - "--linear-backend"
-      - "marlin"
+      - "humming"
       - "--moe-backend"
-      - "marlin"
+      - "humming"
       - "--disable-flashinfer-autotune"
   blackwell:
     # NVFP4 KV cache on FlashInfer's sparse MLA kernels and the FlashInfer
@@ -310,7 +310,7 @@ guide: |
   (`ROCM_AITER_MLA_SPARSE`).
 
   The default checkpoint is **MXFP8**, which runs on Blackwell, on AMD Instinct MI350X /
-  MI355X (gfx950), or on H200 through the ModelOpt MXFP8 loader and Marlin W8A16
+  MI355X (gfx950), or on H200 through the ModelOpt MXFP8 loader and Humming W8A16
   kernels. One 4-GPU GB300 tray (TP4) holds the weights with room for KV cache; an
   8-GPU B300 node runs TP8; an 8-GPU MI350X node runs DP8 + EP8; an 8-GPU H200 node
   runs TP8 with BF16 KV cache and a 192K context cap.
@@ -356,12 +356,12 @@ guide: |
   Verified on 8× H200 (TP8). The Hopper path cannot use the native MXFP8 DeepGEMM
   kernels, so the recipe routes the same checkpoint through vLLM's ModelOpt MXFP8
   loader by removing `weight_block_size` with `--hf-overrides` while keeping the
-  checkpoint's BF16 exclusions as compact wildcard patterns. Marlin's MXFP8 W8A16
-  linear and MoE kernels (`--linear-backend marlin --moe-backend marlin`) then serve
+  checkpoint's BF16 exclusions as compact wildcard patterns. Humming's MXFP8 W8A16
+  linear and MoE kernels (`--linear-backend humming --moe-backend humming`) then serve
   the 754B MXFP8 weights from HBM without requantizing them. The H200 override
   keeps the BF16 KV cache and caps `--max-model-len` at 196,608 tokens; the 8-GPU
-  node holds the weights with about 39 GiB/GPU available for KV cache (about 310K
-  tokens, 1.57x a full 192K request). Do not set `--kv-cache-dtype fp8` on H200: an
+  node holds the weights with about 38 GiB/GPU available for KV cache (about 300K
+  tokens, 1.53x a full 192K request). Do not set `--kv-cache-dtype fp8` on H200: an
   explicit FP8 KV dtype selects the SM100-only `FLASHINFER_MLA_SPARSE` attention
   backend. FlashInfer autotuning is disabled to keep startup short; CUDA graphs
   still capture normally, so do not add `--enforce-eager` unless debugging.
