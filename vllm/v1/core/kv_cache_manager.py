@@ -375,7 +375,8 @@ class KVCacheManager:
         return self.get_cached_block_id(block_hash, group_id) is not None
 
     def get_block_hash_info(self, block_id: int) -> BlockHashInfo:
-        """Return prefix-cache hash metadata for `block_id`."""
+        """Return prefix-cache hash metadata for `block_id`. An evicted block has
+        it only with `BlockPool.keep_evicted_keys`."""
         pool = self.block_pool
         block = pool.blocks[block_id]
         aliases = pool.cached_block_hashes_by_block.get(block_id)
@@ -387,7 +388,11 @@ class KVCacheManager:
         )
 
     def iter_free_block_hashes(self, max_blocks: int) -> Iterator[BlockHashInfo]:
-        """Yield hash metadata for up to `max_blocks` free blocks in eviction order."""
+        """Yield hash metadata for up to `max_blocks` free blocks in eviction order.
+
+        A caller that stores them must set `BlockPool.keep_evicted_keys` first, or
+        evicted blocks come without their hashes.
+        """
         if max_blocks <= 0:
             return
         pool = self.block_pool

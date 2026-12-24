@@ -489,24 +489,60 @@ class SnapshotCache:
     def iter_eviction_candidates(
         self, limit: int, pool: BlockPool
     ) -> Iterator[KVCacheBlock]:
-        """Prefer current victims for lazy offload. Eviction can expose new
-        candidates as children disappear or the last shared reference drops.
-        """
-        gids = self.pool_gids[pool]
-        # Bound work even when earlier candidates are all active or shared.
-        candidates = itertools.islice(self.eviction, limit)
-        blocks = itertools.chain.from_iterable(
-            node.own_blocks(self.layout, gids) for node in candidates
-        )
-        seen = set()
-        for block in itertools.islice(blocks, limit):
-            if not block.ref_cnt and block.cache_ref_cnt == 1:
-                seen.add(block.block_id)
+        """Offer up to `limit` idle blocks of `pool` for lazy offload, close to the
+        order in which eviction releases them."""
+        holds: dict[int, int] = {}
+        # Bound work even when the next candidates are all active or shared.
+        next_holds = self._next_holds(limit, self.pool_gids[pool])
+        for block in itertools.islice(next_holds, 4 * limit):
+            if block.ref_cnt:
+                continue
+            left = holds.get(block.block_id, block.cache_ref_cnt) - 1
+            holds[block.block_id] = left
+            if not left:
                 yield block
+                limit -= 1
+                if not limit:
+                    return
         # Shared blocks and pinned paths can still be reclaimed under pressure.
         idle = pool.iter_cached_idle_blocks()
-        unseen = (block for block in idle if block.block_id not in seen)
-        yield from itertools.islice(unseen, limit - len(seen))
+        rest = (block for block in idle if holds.get(block.block_id) != 0)
+        yield from itertools.islice(rest, limit)
+
+    def _next_holds(
+        self, limit: int, gids: Sequence[int] | None
+    ) -> Iterator[KVCacheBlock]:
+        """The holds that evicting each candidate drops, then those of the ancestors
+        it leaves without children. Each goes from its end, as the pool reuses them.
+        With `gids`, only the holds of those groups."""
+        if gids is None:
+            gids = self.layout.cacheable_group_ids
+        state_ids = [i for i, gid in enumerate(self.layout.state_groups) if gid in gids]
+        lru = self.eviction.lru
+        passed = set()
+        lost_children: dict[Snapshot, int] = {}
+        for node in itertools.islice(self.eviction, limit):
+            passed.add(node)
+            state = node.state
+            childless = lost_children.get(node, 0) == len(node.children)
+            while True:
+                if state:
+                    for i in reversed(state_ids):
+                        yield from reversed(state[i])
+                if not childless:
+                    break
+                for gid in reversed(gids):
+                    yield from reversed(node.blocks[gid])
+                parent = node.parent
+                if parent is None or parent.pins:
+                    break
+                num_children = len(parent.children)
+                if num_children > 1 or parent in lru:
+                    lost = lost_children[parent] = lost_children.get(parent, 0) + 1
+                    if lost < num_children or (parent in lru and parent not in passed):
+                        break
+                node = parent
+                state = None if node in passed else node.state
 
     def evict(self, num_blocks: int, pool: BlockPool) -> Released:
         """Choose and evict victims that free blocks of `pool`, until

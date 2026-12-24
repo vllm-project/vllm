@@ -724,6 +724,71 @@ def test_skipping_covered_snapshots_matches_full_scans(
     assert runs[0] == runs[1]
 
 
+@pytest.mark.parametrize("layout", ["fa", "mamba", "conv", "kimi"])
+def test_lazy_stores_see_ancestors_in_the_order_they_are_reused(layout: str):
+    """Evicting the end of a conversation makes its earlier snapshots the next to
+    go. A store must see them before the ends of newer conversations."""
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=200)
+    system = list(range(33))
+    for turn in (32, 64):
+        for start in (1000, 2000, 3000):
+            _run(scheduler, _request([*system, *range(start, start + turn)]))
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    num_blocks = pool.get_num_free_blocks()
+    offered = [info.block_id for info in manager.iter_free_block_hashes(num_blocks)]
+    taken = [pool.get_new_blocks(1)[0] for _ in range(num_blocks)]
+    assert offered == [block.block_id for block in taken]
+    pool.free_blocks(taken)
+
+
+def test_lazy_stores_see_an_ancestor_that_stays_longer_in_its_own_turn():
+    """Evicting the end of a conversation does not reach a prefix that is in use,
+    or that was used again later."""
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=100)
+    for start in (1000, 2000, 3000):
+        for turn in (33, 65):
+            _run(scheduler, _request(list(range(start, start + turn))))
+    _run(scheduler, _request(list(range(1000, 1033))))
+    scheduler.add_request(_request(list(range(2000, 2033)), max_tokens=40))
+    for _ in range(20):
+        _step(scheduler)
+    cache = _cache(scheduler)
+    assert any(node.pins and node.children for node in cache.nodes.values())
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    num_blocks = pool.get_num_free_blocks()
+    offered = [info.block_id for info in manager.iter_free_block_hashes(num_blocks)]
+    taken = [pool.get_new_blocks(1)[0] for _ in range(num_blocks)]
+    assert offered == [block.block_id for block in taken]
+    pool.free_blocks(taken)
+
+
+@pytest.mark.parametrize("layout", ["fa", "swa", "swa+mamba", "kimi"])
+def test_a_full_lazy_scan_offers_every_idle_block_once(layout: str):
+    for scheduler in _pressure_trace(layout, 1, None):
+        pool = scheduler.kv_cache_manager.block_pool
+        num_blocks = pool.get_num_free_blocks()
+        offered = [block.block_id for block in pool.iter_idle_blocks(num_blocks)]
+        assert len(set(offered)) == len(offered) == num_blocks
+
+
+@pytest.mark.parametrize("layout", ["fa", "mamba", "swa", "conv", "kimi"])
+def test_copying_blocks_does_not_change_what_lazy_stores_see(layout: str):
+    """A store holds the blocks it copies for a while. If that moved them behind
+    others, it would copy the whole cache with nothing evicted."""
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=200)
+    for start in range(1000, 9000, 1000):
+        _run(scheduler, _request(list(range(start, start + 65)), max_tokens=34))
+    manager = scheduler.kv_cache_manager
+    limit = manager.block_pool.free_block_queue.num_free_blocks + 12
+    offered = [info.block_id for info in manager.iter_free_block_hashes(limit)]
+    manager.touch_block_ids(offered[-12:])
+    manager.free_block_ids(offered[-12:])
+    again = [info.block_id for info in manager.iter_free_block_hashes(limit)]
+    assert again == offered
+
+
 def test_lazy_offload_sees_superseded_state_before_older_idle_blocks():
     scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
     _turn(scheduler, [1000] * 37)
@@ -1107,10 +1172,27 @@ def test_lazy_offload_sees_only_blocks_of_its_pool():
         pool.touch(blocks)
         pool.free_blocks(blocks)
         held = pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
-        assert list(pool.iter_idle_blocks(1)) == blocks[:1]
+        # A conversation is reused from its end.
+        assert list(pool.iter_idle_blocks(len(blocks))) == blocks[::-1]
         idle = {id(block) for block in pool.iter_cached_idle_blocks()}
         assert {id(b) for b in pool.iter_idle_blocks(len(pool.blocks))} == idle
         pool.free_blocks(held)
+
+
+def test_evicted_keys_stay_in_the_pool_whose_store_reads_them():
+    scheduler, kv_pool, state_pool = _split_pools()
+    kv_pool.keep_evicted_keys = True
+    tokens = [1] * (4 * BS + 1)
+    victim = _turn(scheduler, tokens)
+    assert victim.state
+    kv, state = victim.blocks[0], victim.state[0]
+    keys = [kv_pool.block_keys(block) for block in kv]
+    kv_pool.get_new_blocks(kv_pool.free_block_queue.num_free_blocks + 1)
+    assert not victim.alive
+    assert _match(scheduler, tokens) == (0, 0)
+    # The last block was reused, and the others can still be stored.
+    assert [kv_pool.block_keys(block) for block in kv[:-1]] == keys[:-1]
+    assert not any(state_pool.block_keys(block) for block in state)
 
 
 def test_window_pool_learns_that_a_step_starts():
