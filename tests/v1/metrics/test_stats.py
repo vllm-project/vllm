@@ -10,6 +10,11 @@ from vllm.v1.metrics.iteration_workload import (
     QueuedWorkload,
     ScheduledWorkload,
 )
+from vllm.v1.metrics.spec_decode import (
+    SpecDecodingLogging,
+    SpecDecodingProm,
+    SpecDecodingStats,
+)
 from vllm.v1.metrics.stats import (
     IterationStats,
     LoRARequestStates,
@@ -21,11 +26,6 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
-from vllm.v1.spec_decode.metrics import (
-    SpecDecodingLogging,
-    SpecDecodingProm,
-    SpecDecodingStats,
-)
 
 
 @pytest.mark.parametrize(
