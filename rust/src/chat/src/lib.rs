@@ -20,7 +20,7 @@ pub use backend::{
 pub use error::{Error, ErrorKind, Result};
 pub use event::{
     AssistantBlockKind, AssistantContentBlock, AssistantMessage, AssistantMessageExt,
-    AssistantToolCall, ChatEvent, ChatTokenUsage,
+    AssistantToolCall, ChatEvent, ChatTokenUsage, Phase,
 };
 use futures::{StreamExt, TryStreamExt as _};
 pub use llm_multimodal::MediaContentPart;
@@ -46,8 +46,8 @@ pub use renderer::{
 };
 pub use request::{
     AllowedToolsMode, ChatContent, ChatContentPart, ChatDocument, ChatMessage, ChatOptions,
-    ChatRequest, ChatRole, ChatTool, ChatToolChoice, GenerationPromptMode, ResolvedToolContext,
-    SamplingParams,
+    ChatRequest, ChatRole, ChatTool, ChatToolChoice, GenerationPromptMode, OperatorRole,
+    OperatorText, ResolvedToolContext, SamplingParams,
 };
 pub use stream::{ChatEventStream, ChatEventStreamTrait, CollectedAssistantMessage};
 pub use vllm_engine_core_client::protocol::multimodal::MmFeatures;
@@ -234,15 +234,30 @@ impl ChatRequestProcessor {
         if !raw.is_empty() {
             let model_dtype = self.model_dtype.ok_or(Error::UnsupportedMultimodalRenderer)?;
             let _permit = self.acquire_media_permit().await;
-            info.append_multimodal(
-                &mut features,
-                raw,
-                token_ids,
-                model_dtype,
-                self.max_model_len,
-                mm_cache,
-            )
-            .await?;
+            match raw {
+                multimodal::RawMedia::Unexpanded(parts) => {
+                    info.append_multimodal(
+                        &mut features,
+                        parts,
+                        token_ids,
+                        model_dtype,
+                        self.max_model_len,
+                        mm_cache,
+                    )
+                    .await?;
+                }
+                multimodal::RawMedia::AtPlaceholders(items) => {
+                    info.append_raw_at_placeholders(
+                        &mut features,
+                        items,
+                        token_ids,
+                        model_dtype,
+                        self.max_model_len,
+                        mm_cache,
+                    )
+                    .await?;
+                }
+            }
         }
         Ok(Some(features))
     }
