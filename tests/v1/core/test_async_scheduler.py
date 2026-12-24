@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
@@ -443,6 +444,144 @@ def test_prefill_coalescing_releases_follower_when_leader_finishes_early():
     assert not scheduler._coalescing_started
 
 
+@pytest.mark.parametrize("hold_steps,cache_aware", [(0, False), (2, False), (2, True)])
+def test_prefill_coalescing_reserves_admission_slot(hold_steps: int, cache_aware: bool):
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        enable_prefix_caching=True,
+        max_num_seqs=2,
+        max_num_batched_tokens=2048,
+        max_model_len=2048,
+        long_prefill_token_threshold=96,
+        cache_aware_admission_window=8 if cache_aware else 0,
+        cache_aware_admission_threshold=0,
+    )
+    scheduler.scheduler_config.prefill_coalescing_max_steps = hold_steps
+    leader, follower = create_requests(
+        2, 1024, max_tokens=500, ignore_eos=True, same_prompt=True
+    )
+    later_length = 512 if cache_aware else 31
+    later = create_requests(
+        2, later_length, max_tokens=500, req_ids=["unused", "later"]
+    )[1]
+    if cache_aware:
+        warm = create_requests(
+            2, later_length, max_tokens=1, req_ids=["unused-warm", "warm-later"]
+        )[1]
+        scheduler.add_request(warm)
+        PipelinedEngine(scheduler, queue_size=2).run()
+    scheduler.add_request(leader)
+    scheduler.add_request(follower)
+    if not cache_aware:
+        scheduler.add_request(later)
+
+    def add_warm_request(step, engine):
+        if step == 1 and cache_aware:
+            cache = engine.scheduler.kv_cache_manager
+            assert cache.get_num_cached_tokens(later) > cache.get_num_cached_tokens(
+                follower
+            )
+            engine.scheduler.add_request(later)
+
+    engine = PipelinedEngine(scheduler, queue_size=2)
+    engine.run(before_step=add_warm_request)
+
+    assert engine.first_scheduled_step[follower.request_id] == hold_steps
+    assert engine.first_scheduled_step[later.request_id] > hold_steps
+
+
+@pytest.mark.parametrize(
+    "params", [{"prompt_logprobs": 1}, {"skip_reading_prefix_cache": True}]
+)
+def test_prefill_coalescing_skips_requests_without_cache_reads(params):
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        enable_prefix_caching=True,
+        max_num_batched_tokens=2048,
+        long_prefill_token_threshold=96,
+    )
+    scheduler.scheduler_config.prefill_coalescing_max_steps = 8
+    leader = create_requests(1, 1024, max_tokens=1, same_prompt=True)[0]
+    follower = create_requests(
+        1,
+        1024,
+        same_prompt=True,
+        req_ids=["follower"],
+        sampling_params=SamplingParams(max_tokens=1, **params),
+    )[0]
+    for request in (leader, follower):
+        scheduler.add_request(request)
+
+    assert scheduler.schedule().num_scheduled_tokens[follower.request_id] == 96
+
+
+def test_prefill_coalescing_skips_requests_with_complete_cache_hit():
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        enable_prefix_caching=True,
+        max_num_batched_tokens=2048,
+        max_model_len=2048,
+        long_prefill_token_threshold=96,
+    )
+    warm = create_requests(1, 1024, max_tokens=1, same_prompt=True, req_ids=["warm"])[0]
+    scheduler.add_request(warm)
+    PipelinedEngine(scheduler, queue_size=2).run()
+
+    scheduler.scheduler_config.prefill_coalescing_max_steps = 8
+    leader = create_requests(1, 1024, same_prompt=True, prompt_logprobs=1)[0]
+    follower = create_requests(
+        1, 1024, max_tokens=1, same_prompt=True, req_ids=["follower"]
+    )[0]
+    scheduler.add_request(leader)
+    scheduler.add_request(follower)
+
+    assert scheduler.schedule().num_scheduled_tokens[follower.request_id] == 16
+
+
+def test_prefill_coalescing_releases_slot_when_follower_aborts():
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        enable_prefix_caching=True,
+        max_num_seqs=2,
+        max_num_batched_tokens=2048,
+        long_prefill_token_threshold=96,
+    )
+    scheduler.scheduler_config.prefill_coalescing_max_steps = 12
+    leader, follower = create_requests(2, 1024, max_tokens=1, same_prompt=True)
+    later = create_requests(2, 31, max_tokens=1, req_ids=["unused", "later"])[1]
+    for request in (leader, follower, later):
+        scheduler.add_request(request)
+    first = scheduler.schedule()
+    assert set(first.num_scheduled_tokens) == {leader.request_id}
+    scheduler.update_from_output(first, _make_model_runner_output(first))
+
+    scheduler.finish_requests(follower.request_id, RequestStatus.FINISHED_ABORTED)
+
+    assert later.request_id in scheduler.schedule().num_scheduled_tokens
+
+
+@pytest.mark.parametrize("num_blocks,first_step", [(40, 0), (128, 2)])
+def test_prefill_coalescing_respects_kv_headroom(num_blocks: int, first_step: int):
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        enable_prefix_caching=True,
+        max_num_seqs=4,
+        max_model_len=768,
+        max_num_batched_tokens=192,
+        long_prefill_token_threshold=64,
+        num_blocks=num_blocks,
+    )
+    scheduler.scheduler_config.prefill_coalescing_max_steps = 2
+    leader, follower = create_requests(2, 512, max_tokens=1, same_prompt=True)
+    for request in (leader, follower):
+        scheduler.add_request(request)
+
+    engine = PipelinedEngine(scheduler, queue_size=2)
+    engine.run()
+
+    assert engine.first_scheduled_step[follower.request_id] == first_step
+
+
 class PipelinedEngine:
     """Drive a real AsyncScheduler like EngineCore.step_with_batch_queue:
     schedule until the batch queue is full, then process the oldest step's
@@ -483,10 +622,13 @@ class PipelinedEngine:
         # Sequence position each (globally unique) token was sampled for.
         self.emitted_position: dict[int, int] = {}
         self.step_idx = 0
+        self.first_scheduled_step: dict[str, int] = {}
         self._next_token = 1000
 
     def _schedule(self) -> bool:
         scheduler_output = self.scheduler.schedule()
+        for req_id in scheduler_output.num_scheduled_tokens:
+            self.first_scheduled_step.setdefault(req_id, self.step_idx)
         self.step_idx += 1
         # Snapshot what NewRequestData serializes at schedule time (both new
         # and resumed requests for the V2 runner).

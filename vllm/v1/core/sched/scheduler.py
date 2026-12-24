@@ -1278,6 +1278,7 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+            num_coalescing_held = 0
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
@@ -1309,17 +1310,46 @@ class Scheduler(SchedulerInterface):
                 request = request_queue.peek_request()
                 request_id = request.request_id
 
+                # Keep an admission slot for each coalesced request until it runs.
+                if (
+                    request_queue is self.waiting
+                    and self._coalescing_started
+                    and request_id not in self._coalescing_started
+                    and num_running + len(self._coalescing_started)
+                    >= self.max_num_active_reqs
+                ):
+                    if num_coalescing_held == len(self._coalescing_started):
+                        break
+                    # A reserved request may be further back after cache-aware
+                    # reordering. Keep capacity-blocked requests in queue order.
+                    step_skipped_waiting.appendleft(self.waiting.pop_request())
+                    continue
+
                 if (
                     coalescing_leaders
                     and request_queue is self.waiting
                     and request.status == RequestStatus.WAITING
                     and not request.num_computed_tokens
+                    and self.kv_cache_manager.prefix_cache_lookup_enabled(request)
                     and self._coalescing_key(request) in coalescing_leaders
                 ):
-                    first = self._coalescing_started.setdefault(
-                        request_id, self.current_step
+                    first = self._coalescing_started.get(request_id, self.current_step)
+                    cacheable_tokens = (
+                        request.get_max_cache_hit_length()
+                        // self.block_size
+                        * self.block_size
                     )
-                    if self.current_step - first < hold_steps:
+                    if (
+                        self.current_step - first < hold_steps
+                        and self.kv_cache_manager.get_num_cached_tokens(request)
+                        < cacheable_tokens
+                        # Do not defer based on KV that might become reusable.
+                        and self._request_remaining_blocks(request)
+                        + self._inflight_prefill_reserved_blocks()
+                        <= self.kv_cache_manager.get_num_free_blocks()
+                    ):
+                        self._coalescing_started[request_id] = first
+                        num_coalescing_held += 1
                         skip_request(request_queue)
                         continue
 

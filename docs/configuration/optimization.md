@@ -618,6 +618,11 @@ For detailed information on available backends, their feature support, and how t
 
 When prefix caching is enabled, `--prefill-coalescing-max-steps` allows an FCFS
 scheduler to give a matching prompt time to finish building locally reusable KV.
-It applies while a matching prefill is making progress and keeps unrelated
-waiting requests eligible. A value of zero keeps immediate admission. Higher
-values may reduce repeated prefill work at the cost of additional queue time.
+The scheduler defers a request only while a matching prefill is making progress
+and there is enough free KV capacity for the in-flight prefills and the waiting
+prompt, without counting on a future cache hit. Each deferred request reserves
+an admission slot, so later waiting requests can use the remaining slots. The
+step limit applies to coalescing deferral. Ordinary token and KV limits still
+apply to admission. The policy applies to local KV and is disabled when a KV
+connector is configured. A value of zero disables coalescing. Higher values
+can reduce repeated prefill work at the cost of holding slots longer.

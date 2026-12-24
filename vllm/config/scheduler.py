@@ -103,9 +103,9 @@ class SchedulerConfig:
     """
 
     prefill_coalescing_max_steps: int = Field(default=0, ge=0)
-    """Maximum scheduling steps a waiting request may defer its chunked
-    prefill while an identical prompt builds reusable local KV. Applies to
-    FCFS with prefix caching. Zero disables this experimental policy."""
+    """Maximum scheduling steps the coalescing policy defers a waiting request
+    while an identical prompt builds reusable local KV. Deferred requests hold
+    admission slots. Applies to FCFS with prefix caching. Zero disables it."""
 
     long_prefill_token_threshold: int = Field(default=0, ge=0)
     """For chunked prefill, a request is considered long if the prompt is
