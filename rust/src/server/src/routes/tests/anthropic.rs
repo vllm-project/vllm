@@ -776,6 +776,133 @@ async fn messages_report_text_and_stop_reason() {
     }
 }
 
+/// An app whose model has a context window of `max_model_len` tokens and whose
+/// engine answers one request with `output`, cut at the `max_tokens` it was sent.
+async fn app_with_context_window(
+    max_model_len: usize,
+    backend: FakeChatBackend,
+    output: &str,
+) -> (axum::Router, MockEngineTask) {
+    let mut ready = default_ready_response();
+    ready.max_model_len = max_model_len as u64;
+    let mut output = token_ids(output);
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+        ready,
+        Arc::new(backend),
+        |state| state,
+        move |dealer, push| {
+            boxed_test_future(async move {
+                let request = decode_add_request(&recv_engine_message(dealer).await);
+                output.truncate(request.sampling_params.as_ref().unwrap().max_tokens as usize);
+                send_outputs(
+                    push,
+                    engine_outputs_for_request(
+                        &request.request_id,
+                        vec![(output, Some(EngineCoreFinishReason::Length))],
+                    ),
+                )
+                .await;
+            })
+        },
+    )
+    .await;
+    (build_router(state), engine_task)
+}
+
+/// Claude Code compacts the conversation when an error matches
+/// `prompt is too long[^0-9]*(\d+)\s*tokens?\s*>\s*(\d+)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn prompts_over_the_context_window_are_reported_like_anthropic() {
+    let prompt_len = token_ids("user: Hi\nassistant:").len();
+    let mut errors = Vec::new();
+    // The second window holds the prompt but no output token.
+    for max_model_len in [prompt_len - 1, prompt_len] {
+        let (mut app, _engine_task) =
+            app_with_context_window(max_model_len, FakeChatBackend::new(), "").await;
+        for stream in [false, true] {
+            let mut body = messages_request();
+            body["max_tokens"] = json!(1);
+            body["stream"] = json!(stream);
+            let (status, error) = post_json(&mut app, "/v1/messages", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+            errors.push(error.to_string());
+        }
+    }
+    expect_test::expect![[r#"
+        {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 19 tokens > 18 maximum"}}
+        {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 19 tokens > 18 maximum"}}
+        {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 19 tokens > 18 maximum"}}
+        {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 19 tokens > 18 maximum"}}"#]].assert_eq(&errors.join("\n"));
+}
+
+/// Output cut by the context window has its own stop reason. `max_tokens` means
+/// that the reply used up the limit of the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_tell_a_full_context_window_from_max_tokens() {
+    let prompt_len = token_ids("user: Hi\nassistant:").len();
+    for (room, max_tokens, output_tokens, stop_reason) in [
+        (8, 9, 8, "model_context_window_exceeded"),
+        (8, 8, 8, "max_tokens"),
+        (8, 7, 7, "max_tokens"),
+    ] {
+        for stream in [false, true] {
+            let (app, engine_task) =
+                app_with_context_window(prompt_len + room, FakeChatBackend::new(), "a long answer")
+                    .await;
+            let mut body = messages_request();
+            body["max_tokens"] = json!(max_tokens);
+            body["stream"] = json!(stream);
+            let response = call_messages(&app, body).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            engine_task.await.unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let (stop, usage) = if stream {
+                let events = sse_json_payloads(text);
+                let delta = &events[events.len() - 2];
+                (
+                    delta["delta"]["stop_reason"].clone(),
+                    delta["usage"].clone(),
+                )
+            } else {
+                let message: serde_json::Value = serde_json::from_str(text).unwrap();
+                (message["stop_reason"].clone(), message["usage"].clone())
+            };
+            assert_eq!(stop, stop_reason, "stream={stream}: {text}");
+            assert_eq!(usage["output_tokens"], output_tokens);
+        }
+    }
+}
+
+/// A tool call cut by the context window comes back with an empty input, like
+/// one cut by `max_tokens`, instead of failing the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn context_window_keeps_truncated_tool_calls() {
+    let backend = || FakeChatBackend::with_model_id("moonshotai/Kimi-K2.5");
+    let mut body = messages_request();
+    body["tools"] = json!([weather_tool()]);
+    let (mut app, _engine_task) =
+        test_app_with_backend_and_stream_output_specs(Arc::new(backend()), Vec::new()).await;
+    let mut count_body = body.clone();
+    count_body.as_object_mut().unwrap().remove("max_tokens");
+    let (_, count) = post_json(&mut app, "/v1/messages/count_tokens", count_body).await;
+    let prompt_len = count["input_tokens"].as_u64().unwrap() as usize;
+    let output = KIMI_OUTPUT_WITH_TRUNCATED_TOOL_CALL;
+
+    let max_model_len = prompt_len + token_ids(output).len();
+    let (mut app, engine_task) = app_with_context_window(max_model_len, backend(), output).await;
+    body["max_tokens"] = json!(max_model_len);
+    let (status, message) = post_json(&mut app, "/v1/messages", body).await;
+    engine_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{message}");
+    assert_eq!(message["stop_reason"], "model_context_window_exceeded");
+    assert_eq!(message["content"][1]["name"], "get_weather");
+    assert_eq!(message["content"][1]["input"], json!({}));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn messages_preserve_reasoning_blocks_and_usage() {

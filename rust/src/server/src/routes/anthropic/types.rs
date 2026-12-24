@@ -333,6 +333,7 @@ pub(super) struct StopDelta {
 pub(super) enum MessagesStopReason {
     EndTurn,
     MaxTokens,
+    ModelContextWindowExceeded,
     StopSequence,
     ToolUse,
 }
@@ -342,6 +343,7 @@ impl MessagesStopReason {
         match self {
             Self::EndTurn => "end_turn",
             Self::MaxTokens => "max_tokens",
+            Self::ModelContextWindowExceeded => "model_context_window_exceeded",
             Self::StopSequence => "stop_sequence",
             Self::ToolUse => "tool_use",
         }
