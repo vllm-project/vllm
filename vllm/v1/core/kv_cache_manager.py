@@ -149,12 +149,10 @@ class KVCacheBlocks:
     def get_num_hashed_blocks_per_group(self) -> tuple[int, ...]:
         """Return the number of non-null hashed blocks in each KV cache group."""
         return tuple(
-            len(
-                [
-                    block
-                    for block in group
-                    if block.block_hash is not None and not block.is_null
-                ]
+            sum(
+                1
+                for block in group
+                if block.block_hash is not None and not block.is_null
             )
             for group in self.blocks
         )
@@ -1175,9 +1173,7 @@ class KVCacheManager:
                 assert start_token % mgr.block_size == 0
                 start_idx = start_token // mgr.block_size
                 blocks = mgr.req_to_blocks[request_id]
-                mgr.new_block_ids.extend(
-                    blk.block_id for blk in blocks[start_idx:] if blk.block_id != 0
-                )
+                mgr.new_block_ids.extend(blk.block_id for blk in blocks[start_idx:])
 
     def take_kv_cache_block_copies(
         self,

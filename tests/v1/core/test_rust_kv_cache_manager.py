@@ -3146,11 +3146,11 @@ def test_prefix_caching_suite_on_rust_manager(monkeypatch, test_name: str):
     getattr(tpc, test_name)()
 
 
-def test_rust_partial_tail_rehash_and_zeroing_skip_null_parity():
+def test_rust_partial_tail_rehash_and_zeroing_parity():
     """Regression parity for:
     1) FullAttentionManager registering a secondary partial tail hash when a
        preempted request re-admits on another request's full blocks;
-    2) record_blocks_for_zeroing skipping null_block (block 0) on SWA groups.
+    2) record_blocks_for_zeroing matching Python on SWA groups with null blocks.
     """
     pytest.importorskip("vllm._rust_kv_cache")
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
@@ -3295,7 +3295,7 @@ def test_rust_partial_tail_rehash_and_zeroing_skip_null_parity():
     assert rs_res == py_res
     assert len(rs_res[0]) == 1 and rs_res[1] == (80, 0) and len(rs_res[2]) == 1
 
-    def run_zeroing_skip_null(mgr_cls):
+    def run_zeroing_parity(mgr_cls):
         cfg = KVCacheConfig(
             num_blocks=32,
             kv_cache_tensors=[],
@@ -3339,10 +3339,9 @@ def test_rust_partial_tail_rehash_and_zeroing_skip_null_parity():
         mgr.record_blocks_for_zeroing("r0", 0)
         return mgr.take_new_block_ids()
 
-    py_zero = run_zeroing_skip_null(KVCacheManager)
-    rs_zero = run_zeroing_skip_null(RustKVCacheManager)
+    py_zero = run_zeroing_parity(KVCacheManager)
+    rs_zero = run_zeroing_parity(RustKVCacheManager)
     assert rs_zero == py_zero
-    assert 0 not in rs_zero
 
 
 @dataclass

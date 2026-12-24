@@ -617,10 +617,8 @@ pub(crate) fn record_table_blocks_for_zeroing(
         );
     }
     let start_idx = start_token / block_size;
-    for &block_id in table.live_from(start_idx) {
-        if block_id != 0 {
-            outputs.push_new_block_id(group_id, block_id);
-        }
+    for &block_id in table.blocks.get(start_idx..).unwrap_or(&[]) {
+        outputs.push_new_block_id(group_id, block_id);
     }
     Ok(())
 }
