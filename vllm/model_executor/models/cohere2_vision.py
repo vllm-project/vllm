@@ -48,7 +48,6 @@ from vllm.transformers_utils.processors.patch_embedding import (
 )
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
-from .clip import BasePatchMultiModalProcessor
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsMultiModal,
@@ -62,6 +61,7 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
+from .vision import BasePatchMultiModalProcessor
 
 
 class Cohere2VisionImagePixelInputs(TensorSchema):

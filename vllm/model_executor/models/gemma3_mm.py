@@ -43,7 +43,6 @@ from vllm.transformers_utils.processors.patch_embedding import (
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from ..layers.fusion.mm_input_norm import build_mm_input_norm
-from .clip import BasePatchMultiModalProcessor
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsEncoderCudaGraph,
@@ -58,6 +57,7 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
+from .vision import BasePatchMultiModalProcessor
 
 logger = init_logger(__name__)
 

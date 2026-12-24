@@ -40,7 +40,6 @@ from vllm.transformers_utils.processors.bagel import BagelProcessor
 from vllm.transformers_utils.processors.patch_embedding import patch_shape
 from vllm.utils.tensor_schema import TensorSchema
 
-from .clip import BasePatchMultiModalProcessor
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsLoRA,
@@ -55,6 +54,7 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
+from .vision import BasePatchMultiModalProcessor
 
 logger = init_logger(__name__)
 
@@ -65,9 +65,12 @@ class BagelImagePixelInputs(TensorSchema):
     - c: Number of channels (3)
     - h: Height of each image
     - w: Width of each image
+    - n: Number of patches per image
+    - d: Flattened patch size
     """
 
     type: Literal["pixel_values"]
+    # Raw (bn, c, h, w) or packed (bn, n, d), with bn optionally split.
     pixel_values: torch.Tensor
 
 

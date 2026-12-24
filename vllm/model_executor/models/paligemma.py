@@ -39,7 +39,6 @@ from vllm.transformers_utils.processors.patch_embedding import (
 )
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
-from .clip import BasePatchMultiModalProcessor
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsLoRA,
@@ -54,7 +53,7 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-from .vision import get_vision_encoder_info
+from .vision import BasePatchMultiModalProcessor, get_vision_encoder_info
 
 
 class PaliGemmaImagePixelInputs(TensorSchema):

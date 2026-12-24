@@ -13,7 +13,6 @@ from transformers import PreTrainedConfig
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.models.clip import BasePatchMultiModalProcessor
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.siglip import SiglipVisionModel
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -48,6 +47,7 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
+from .vision import BasePatchMultiModalProcessor
 
 if TYPE_CHECKING:
     from vllm.v1.worker.encoder_cudagraph_defs import (

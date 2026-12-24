@@ -58,7 +58,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.processors.patch_embedding import patch_shape
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
-from .clip import BasePatchMultiModalProcessor, CLIPVisionModel
+from .clip import CLIPVisionModel
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsMultiModal,
@@ -73,6 +73,7 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
+from .vision import BasePatchMultiModalProcessor
 
 # Cannot find the following 2 numbers from hf config.
 _IMAGE_TOKEN_ID = 32044

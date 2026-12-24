@@ -62,15 +62,12 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 
 from ..layers.fusion.mm_input_norm import IdentityInputNorm, build_mm_input_norm
-from .clip import (
-    BasePatchMultiModalProcessor,
-    dual_encoder_has_text_tokens,
-    merge_dual_encoder_text_and_vision,
-)
+from .clip import dual_encoder_has_text_tokens, merge_dual_encoder_text_and_vision
 from .interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsQuant
 from .interfaces_base import default_pooling_type
 from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
 from .vision import (
+    BasePatchMultiModalProcessor,
     VisionEncoderInfo,
     VisionFeatureSelectStrategy,
     VisionFeatureSelectStrategyStr,

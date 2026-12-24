@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import cached_property
-from typing import Annotated, Literal, TypeVar
+from typing import Annotated, Literal
 
 import torch
 import torch.nn as nn
@@ -42,7 +42,6 @@ from vllm.multimodal.parse import (
 )
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
-    BaseMultiModalProcessor,
     BaseProcessingInfo,
     ProcessorInputs,
     PromptIndexTargets,
@@ -52,9 +51,7 @@ from vllm.multimodal.processing import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.processors.patch_embedding import (
-    PatchConfig,
     patch_shape,
-    patchify_inputs,
     patchify_pixels,
 )
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
@@ -63,6 +60,7 @@ from .interfaces import MultiModalEmbeddings, SupportsMultiModal
 from .interfaces_base import default_pooling_type
 from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
 from .vision import (
+    BasePatchMultiModalProcessor,
     VisionEncoderInfo,
     VisionFeatureSelectStrategy,
     VisionFeatureSelectStrategyStr,
@@ -226,34 +224,6 @@ class CLIPDummyInputsBuilder(BaseDummyInputsBuilder[CLIPProcessingInfo]):
         }
 
 
-_I = TypeVar("_I", bound=BaseProcessingInfo)
-
-
-class BasePatchMultiModalProcessor(BaseMultiModalProcessor[_I]):
-    """Pack image patches after model-specific preprocessing and before caching."""
-
-    def _get_patch_config(self) -> PatchConfig | None:
-        return self.info.get_hf_config().vision_config
-
-    def _finalize_hf_mm_data(
-        self,
-        hf_data: Mapping[str, object],
-        hf_kwargs: Mapping[str, object],
-        passthrough_data: Mapping[str, object],
-        processed_data: BatchFeature | None = None,
-    ) -> BatchFeature:
-        data = super()._finalize_hf_mm_data(
-            hf_data, hf_kwargs, passthrough_data, processed_data
-        )
-        if not data:
-            return data
-        config = self._get_patch_config()
-        if config is None:
-            return data
-        size = getattr(self.info.get_hf_config(), "force_image_size", None)
-        return patchify_inputs(data, config, image_size=size)
-
-
 class CLIPMultiModalProcessor(BasePatchMultiModalProcessor[CLIPProcessingInfo]):
     @cached_property
     def image_token_id(self) -> int:
@@ -358,6 +328,8 @@ class CLIPVisionEmbeddings(nn.Module):
 
         self.class_embedding = nn.Parameter(torch.randn(self.embed_dim))
 
+        # Each row packs one non-overlapping patch in (channel, height, width)
+        # order, matching the flattened Conv2d kernels in the checkpoint.
         self.patch_embedding = nn.Linear(
             config.num_channels * self.patch_size**2, self.embed_dim, bias=False
         )

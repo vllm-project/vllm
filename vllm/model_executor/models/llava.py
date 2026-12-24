@@ -50,7 +50,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.processors.patch_embedding import PatchConfig, patch_shape
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
-from .clip import BasePatchMultiModalProcessor, CLIPVisionModel
+from .clip import CLIPVisionModel
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsEagle,
@@ -70,6 +70,7 @@ from .utils import (
     maybe_prefix,
 )
 from .vision import (
+    BasePatchMultiModalProcessor,
     get_num_selected_vision_tokens,
     get_vision_encoder_info,
     normalize_patch_pixels,

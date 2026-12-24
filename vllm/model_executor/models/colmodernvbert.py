@@ -35,7 +35,6 @@ from vllm.multimodal.processing import (
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.hf import HfTokenizer
 
-from .clip import BasePatchMultiModalProcessor
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsLateInteraction,
@@ -45,6 +44,7 @@ from .interfaces_base import default_pooling_type
 from .modernbert import ModernBertEmbeddings, ModernBertLayer
 from .siglip import SiglipVisionModel
 from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
+from .vision import BasePatchMultiModalProcessor
 
 # ---------------------------------------------------------------------------
 # Connector: pixel shuffle + simple linear projection

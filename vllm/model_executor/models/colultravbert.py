@@ -51,7 +51,6 @@ from vllm.transformers_utils.processors.patch_embedding import (
 )
 from vllm.utils.tensor_schema import TensorShape
 
-from .clip import BasePatchMultiModalProcessor
 from .idefics3 import (
     Idefics3DummyInputsBuilder,
     Idefics3ImagePixelInputs,
@@ -66,6 +65,7 @@ from .interfaces import (
 from .interfaces_base import default_pooling_type
 from .siglip import SiglipVisionModel
 from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
+from .vision import BasePatchMultiModalProcessor
 
 
 class UltraBertAttention(nn.Module):

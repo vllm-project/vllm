@@ -4,12 +4,12 @@
 import itertools
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Generic, Literal, Protocol, TypeAlias, TypeVar
 
 import torch
 import torch.nn.functional as F
-from transformers import PreTrainedConfig
+from transformers import BatchFeature, PreTrainedConfig
 
 from vllm.config import MultiModalConfig, get_current_vllm_config_or_none
 from vllm.distributed import (
@@ -19,7 +19,12 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
 )
 from vllm.logger import init_logger
+from vllm.multimodal.processing import BaseMultiModalProcessor, BaseProcessingInfo
 from vllm.platforms import current_platform
+from vllm.transformers_utils.processors.patch_embedding import (
+    PatchConfig,
+    patchify_inputs,
+)
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -84,6 +89,34 @@ def get_vision_encoder_info(hf_config: VisionLanguageConfig) -> VisionEncoderInf
 
     msg = f"Unsupported vision config: {type(hf_config.vision_config)}"
     raise NotImplementedError(msg)
+
+
+_I = TypeVar("_I", bound=BaseProcessingInfo)
+
+
+class BasePatchMultiModalProcessor(BaseMultiModalProcessor[_I]):
+    """Pack image patches after model-specific preprocessing and before caching."""
+
+    def _get_patch_config(self) -> PatchConfig | None:
+        return self.info.get_hf_config().vision_config
+
+    def _finalize_hf_mm_data(
+        self,
+        hf_data: Mapping[str, object],
+        hf_kwargs: Mapping[str, object],
+        passthrough_data: Mapping[str, object],
+        processed_data: BatchFeature | None = None,
+    ) -> BatchFeature:
+        data = super()._finalize_hf_mm_data(
+            hf_data, hf_kwargs, passthrough_data, processed_data
+        )
+        if not data:
+            return data
+        config = self._get_patch_config()
+        if config is None:
+            return data
+        size = getattr(self.info.get_hf_config(), "force_image_size", None)
+        return patchify_inputs(data, config, image_size=size)
 
 
 def iter_vision_weights(
