@@ -51,8 +51,10 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         events_tracker: OffloadingEventsTracker,
     ):
         super().__init__(config, events_tracker)
-        # req_id -> last known total computed tokens before preemption resets it.
-        self._last_computed_tokens: dict[ReqId, int] = {}
+        # req_id -> (previous-step pre-advance horizon, last known total
+        # computed tokens) before preemption resets it. One entry, so every
+        # lifecycle site covers both values.
+        self._horizons: dict[ReqId, tuple[int, int]] = {}
         # Bound by the scheduler once its KV cache manager exists.
         self._cached_block_ids: CachedBlockIds | None = None
 
@@ -67,22 +69,20 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         num_cached_tokens: int,
     ) -> None:
         req_id = req_status.req.request_id
-        self._last_computed_tokens[req_id] = max(
-            self._last_computed_tokens.get(req_id, 0),
-            num_cached_tokens,
-        )
+        prev, last = self._horizons.get(req_id, (0, 0))
+        self._horizons[req_id] = (prev, max(last, num_cached_tokens))
 
     @override
     def on_request_removed(self, req_id: ReqId) -> None:
-        self._last_computed_tokens.pop(req_id, None)
+        self._horizons.pop(req_id, None)
 
     @override
     def on_request_restarted(self, req_id: ReqId) -> None:
-        self._last_computed_tokens.pop(req_id, None)
+        self._horizons.pop(req_id, None)
 
     @override
     def reset(self) -> None:
-        self._last_computed_tokens.clear()
+        self._horizons.clear()
 
     @override
     def first_live_chunk_idx(
@@ -102,7 +102,8 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         finished = scheduler_output.finished_req_ids or ()
 
         for req_id in preempted:
-            computed_tokens = self._last_computed_tokens.pop(req_id, 0)
+            # Missing entry -> (0, 0): every chunk is the tail, so all warm.
+            prev_horizon, computed_tokens = self._horizons.pop(req_id, (0, 0))
             if req_id in new_req_ids:
                 # Cache-reset same-step reload; GPU blocks are already replaced.
                 continue
@@ -124,7 +125,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             committed_tokens = min(computed_tokens, committed_cap)
             if committed_tokens <= 0:
                 continue
-            self._offer_preempted(req_status, committed_tokens, sink)
+            self._offer_preempted(req_status, committed_tokens, prev_horizon, sink)
 
         for req_id, num_sched in scheduler_output.num_scheduled_tokens.items():
             if req_id in finished or (
@@ -134,14 +135,16 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             req_status = req_states.get(req_id)
             if req_status is None:
                 continue
-            self._last_computed_tokens[req_id] = (
-                req_status.req.num_computed_tokens + num_sched
+            self._horizons[req_id] = (
+                req_status.req.num_computed_tokens,
+                req_status.req.num_computed_tokens + num_sched,
             )
 
     def _offer_preempted(
         self,
         req_status: RequestOffloadState,
         computed_tokens: int,
+        prev_horizon: int,
         sink: StoreJobSink,
     ) -> None:
         req_id = req_status.req.request_id
@@ -172,6 +175,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         candidate_keys: list[OffloadKey] = []
         positions: list[int] = []
         key_chunks: list[KeyChunk] = []
+        record_steps: list[int | None] = []
         for group_idx, (group_config, group_state) in enumerate(
             zip(self._config.kv_group_configs, req_status.group_states)
         ):
@@ -196,8 +200,17 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
                 reachable_boundaries=boundaries,
             ):
                 candidate_keys.append(group_state.offload_keys[chunk_idx])
-                positions.append((chunk_idx + 1) * group_config.tokens_per_chunk)
+                end = (chunk_idx + 1) * group_config.tokens_per_chunk
+                positions.append(end)
                 key_chunks.append(KeyChunk(group_idx, chunk_idx))
+                # The bulk was scheduled through the step before the last
+                # one; a chunk past that was written by the last forward,
+                # which is still in flight at the same-step submission.
+                record_steps.append(
+                    sink.current_step - 1
+                    if end > prev_horizon
+                    else sink.current_step - 2
+                )
 
         if not candidate_keys:
             return
@@ -224,6 +237,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             candidate_keys,
             positions,
             key_chunks,
+            record_steps,
             store_output,
             sink,
             write_candidate_block_ids=sink.write_candidate_block_ids,

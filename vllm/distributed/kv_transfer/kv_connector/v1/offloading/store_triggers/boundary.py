@@ -17,7 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
     StoreJobSink,
 )
 from vllm.utils.math_utils import round_down
-from vllm.v1.kv_offload.base import GPULoadStoreSpec
+from vllm.v1.kv_offload.base import GPULoadStoreSpec, StoreTrigger
 from vllm.v1.request import RequestStatus
 
 
@@ -163,6 +163,15 @@ def build_aligned_boundary_store_jobs(
                 # this step. A handoff can be produced by this step's CoW.
                 fenced_block_ids=None if finished_source else [block_id],
                 deferred_fence_block_ids=[block_id] if finished_source else None,
+                # A finished source's final forward is done; a handoff's
+                # bytes may come from this step's CoW, still in flight at
+                # the submission; preemption's states were written by the
+                # last forward, in flight at the same-step submission.
+                record_step=(
+                    sink.current_step - 1
+                    if finished_source or sink.trigger is StoreTrigger.ON_PREEMPTION
+                    else sink.current_step
+                ),
             )
             events_tracker.record_store(
                 req,

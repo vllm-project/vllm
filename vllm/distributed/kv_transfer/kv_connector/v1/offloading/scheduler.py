@@ -190,11 +190,31 @@ class _StoreJobSink:
     """The store-job intake of one handler in one scheduler step."""
 
     def __init__(
-        self, scheduler: "OffloadingConnectorScheduler", trigger: StoreTrigger
+        self,
+        scheduler: "OffloadingConnectorScheduler",
+        trigger: StoreTrigger,
+        submission_offset: int = 0,
     ):
         self._scheduler = scheduler
         self._trigger = trigger
+        self._submission_offset = submission_offset
+        # The step whose data the jobs of this sink copy, unless a handler
+        # makes a job for older data.
+        self.current_step = scheduler._current_step
         self.jobs: dict[int, TransferJob] = {}
+
+    @property
+    def trigger(self) -> StoreTrigger:
+        return self._trigger
+
+    @property
+    def bucketing_step(self) -> int:
+        """The step the store rule is evaluated at when splitting an offer.
+
+        Equals the step the worker submits this sink's jobs at, by
+        construction: the offset is the handler-declared submission delay.
+        """
+        return self._scheduler._current_step + self._submission_offset
 
     def prepare_store(
         self,
@@ -246,6 +266,7 @@ class _StoreJobSink:
         *,
         fenced_block_ids: list[int] | None = None,
         deferred_fence_block_ids: list[int] | None = None,
+        record_step: int | None,
     ) -> None:
         job_id = self._scheduler._track_store_job(
             req_id,
@@ -255,7 +276,10 @@ class _StoreJobSink:
             deferred_fence_block_ids=deferred_fence_block_ids,
         )
         self.jobs[job_id] = TransferJob(
-            req_id=req_id, src_spec=src_spec, dst_spec=dst_spec
+            req_id=req_id,
+            src_spec=src_spec,
+            dst_spec=dst_spec,
+            record_step=record_step,
         )
 
 
@@ -373,6 +397,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         # Job ID counter shared by loads and stores.
         self._job_counter: int = 0
+        # Engine step counter, bumped once per build_connector_meta(). Store
+        # jobs carry the step that wrote their data, so the worker can tell
+        # how far behind the compute stream they are.
+        self._current_step: int = 0
         # Threshold value for stale jobs. All job ids >= _stale_job_threshold are
         # active jobs.
         self._stale_job_threshold: int = 0
@@ -1819,6 +1847,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             src_spec=src_spec,
             dst_spec=dst_spec,
             sync=sync_load,
+            record_step=None,
         )
         # a load can only be issued when no other jobs are pending.
         assert not req_status.transfer_jobs
@@ -2089,6 +2118,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
     ) -> KVConnectorMetadata:
         # Every step reaches here, including the empty steps a held fence
         # keeps the engine taking when no request is left.
+        self._current_step += 1
         if (
             self._reset_fence
             and time.monotonic() - self._reset_fence_since > _RESET_FENCE_WARN_S
@@ -2144,7 +2174,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             # offered no chunks, so it issues no store, and no GPU block is
             # fenced for a transfer that would never happen.
             for handler in self._store_handlers.values():
-                sink = _StoreJobSink(self, handler.trigger)
+                sink = _StoreJobSink(self, handler.trigger, handler.submission_offset)
                 handler.build_store_jobs(scheduler_output, self._req_status, sink)
                 store_jobs |= sink.jobs
 
@@ -2162,6 +2192,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             store_jobs=store_jobs,
             jobs_to_flush=self._current_batch_jobs_to_flush,
             offloading_enabled=self._offloading_enabled,
+            current_step=self._current_step,
         )
 
         # A finished request outlives its schedule slot while a handler still

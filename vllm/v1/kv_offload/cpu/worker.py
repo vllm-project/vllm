@@ -476,6 +476,8 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         job_id: int,
         device_ptrs: DevicePointers,
         cpu_spec: BlockIDsLoadStoreSpec,
+        *,
+        wait_for_compute: bool,
     ) -> bool:
         if self._fatal is not None:
             return False
@@ -504,7 +506,10 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         # the step that allocates it for the load and cannot retract zeroing
         # shipped in an earlier step for a since-reallocated block; with async
         # scheduling nothing else orders that zeroing against this copy.
-        stream.wait_for_compute()
+        # A store the caller says needs no order against the compute stream
+        # skips the wait.
+        if not self.device_to_cpu or wait_for_compute:
+            stream.wait_for_compute()
         if self._transfers:
             last_transfer: Transfer = self._transfers[-1]
             # assure job will start only after the previous one completes
@@ -752,11 +757,18 @@ class CPUOffloadingWorker(OffloadingWorker):
         return self._endpoint.is_ready()
 
     def submit_store(
-        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+        self,
+        job_id: int,
+        device_ptrs: DevicePointers,
+        dst_spec: LoadStoreSpec,
+        *,
+        wait_for_compute: bool = True,
     ) -> bool:
         """Async device -> CPU."""
         assert isinstance(dst_spec, BlockIDsLoadStoreSpec)
-        return self._store_handler.transfer_async(job_id, device_ptrs, dst_spec)
+        return self._store_handler.transfer_async(
+            job_id, device_ptrs, dst_spec, wait_for_compute=wait_for_compute
+        )
 
     def submit_load(
         self,
@@ -768,7 +780,9 @@ class CPUOffloadingWorker(OffloadingWorker):
         """Async CPU -> device."""
         assert isinstance(src_spec, BlockIDsLoadStoreSpec)
         handler = self._expedited_load_handler if expedited else self._load_handler
-        return handler.transfer_async(job_id, device_ptrs, src_spec)
+        return handler.transfer_async(
+            job_id, device_ptrs, src_spec, wait_for_compute=True
+        )
 
     def get_finished(self) -> list[TransferResult]:
         return (

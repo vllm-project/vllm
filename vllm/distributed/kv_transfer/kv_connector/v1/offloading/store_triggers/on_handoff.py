@@ -42,6 +42,10 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
         events_tracker: OffloadingEventsTracker,
     ):
         super().__init__(config, events_tracker)
+        # This handler exists only when ON_PREEMPTION is not configured, so
+        # the worker's same-step sweep never runs: wait_for_save defers every
+        # store job to the next step's start_kv_transfers.
+        self.submission_offset = 1
         self._cow_source_groups = frozenset(
             group_config.group_idx
             for group_config in config.kv_group_configs
@@ -197,4 +201,7 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                 ),
                 store_output.store_spec,
                 fenced_block_ids=source_blocks,
+                # The current step's span can reach a partial tail, and a
+                # CoW can produce it; keep the fence for the whole job.
+                record_step=sink.current_step,
             )

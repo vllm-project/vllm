@@ -324,6 +324,7 @@ def test_swa_offload_window_covers_unaligned_hit(
     )
     config = SimpleNamespace(
         num_hash_lookahead_tokens=0,
+        max_concurrent_batches=1,
         speculative_config=None,
         kv_transfer_config=None,
         cache_config=SimpleNamespace(
@@ -751,7 +752,9 @@ def _store_jobs(
     scheduler: OffloadingConnectorScheduler, scheduler_output: Any
 ) -> dict[int, TransferJob]:
     handler = _on_compute(scheduler)
-    sink = scheduler_module._StoreJobSink(scheduler, StoreTrigger.ON_COMPUTE)
+    sink = scheduler_module._StoreJobSink(
+        scheduler, StoreTrigger.ON_COMPUTE, handler.submission_offset
+    )
     handler.build_store_jobs(scheduler_output, scheduler._req_status, sink)
     return sink.jobs
 
@@ -11632,7 +11635,7 @@ def test_prefix_absent_from_own_tier_still_stores_from_chunk_zero(request_runner
     runner = request_runner(
         block_size=block_size,
         num_gpu_blocks=16,
-        async_scheduling=False,
+        async_scheduling=True,
         blocks_per_chunk=blocks_per_chunk,
     )
     runner.manager.prepare_store.side_effect = (
@@ -11656,10 +11659,15 @@ def test_prefix_absent_from_own_tier_still_stores_from_chunk_zero(request_runner
     output.num_scheduled_tokens["0"] = tokens_per_chunk
     jobs = _store_jobs(runner.connector_scheduler, output)
 
-    assert len(jobs) == 1
-    [(_, job)] = jobs.items()
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+    assert len(jobs) == 2
+    [(_, cold), (_, warm)] = jobs.items()
+    assert isinstance(cold.src_spec, GPULoadStoreSpec)
+    assert isinstance(warm.src_spec, GPULoadStoreSpec)
+    # Chunks 0-1 completed a step before the build; chunk 2 completes this
+    # step's scheduled span, so at the default lag the offer splits cold/warm.
+    assert cold.src_spec.block_ids.tolist() == [1, 2, 3, 4]
+    assert warm.src_spec.block_ids.tolist() == [5, 6]
+    assert warm.record_step == cold.record_step + 1
 
 
 def test_re_admission_lookup_miss_restores_prompt_store(request_runner):
@@ -11671,7 +11679,7 @@ def test_re_admission_lookup_miss_restores_prompt_store(request_runner):
     runner = request_runner(
         block_size=block_size,
         num_gpu_blocks=16,
-        async_scheduling=False,
+        async_scheduling=True,
         blocks_per_chunk=blocks_per_chunk,
     )
     runner.manager.prepare_store.side_effect = (
@@ -11702,10 +11710,15 @@ def test_re_admission_lookup_miss_restores_prompt_store(request_runner):
     output.num_scheduled_tokens["0"] = tokens_per_chunk
     jobs = _store_jobs(runner.connector_scheduler, output)
 
-    assert len(jobs) == 1
-    [(_, job)] = jobs.items()
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+    assert len(jobs) == 2
+    [(_, cold), (_, warm)] = jobs.items()
+    assert isinstance(cold.src_spec, GPULoadStoreSpec)
+    assert isinstance(warm.src_spec, GPULoadStoreSpec)
+    # Chunks 0-1 completed a step before the build; chunk 2 completes this
+    # step's scheduled span, so at the default lag the offer splits cold/warm.
+    assert cold.src_spec.block_ids.tolist() == [1, 2, 3, 4]
+    assert warm.src_spec.block_ids.tolist() == [5, 6]
+    assert warm.record_step == cold.record_step + 1
 
 
 @pytest.mark.parametrize("external_hit", [False, True])
@@ -11718,7 +11731,7 @@ def test_local_gpu_prefix_hit_still_stores_prefix(request_runner, external_hit):
     runner = request_runner(
         block_size=block_size,
         num_gpu_blocks=16,
-        async_scheduling=False,
+        async_scheduling=True,
         blocks_per_chunk=blocks_per_chunk,
     )
     runner.manager.prepare_store.side_effect = (
@@ -11749,10 +11762,15 @@ def test_local_gpu_prefix_hit_still_stores_prefix(request_runner, external_hit):
     output.num_scheduled_tokens["0"] = tokens_per_chunk
     jobs = _store_jobs(runner.connector_scheduler, output)
 
-    assert len(jobs) == 1
-    [(_, job)] = jobs.items()
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+    assert len(jobs) == 2
+    [(_, cold), (_, warm)] = jobs.items()
+    assert isinstance(cold.src_spec, GPULoadStoreSpec)
+    assert isinstance(warm.src_spec, GPULoadStoreSpec)
+    # Chunks 0-1 completed a step before the build; chunk 2 completes this
+    # step's scheduled span, so at the default lag the offer splits cold/warm.
+    assert cold.src_spec.block_ids.tolist() == [1, 2, 3, 4]
+    assert warm.src_spec.block_ids.tolist() == [5, 6]
+    assert warm.record_step == cold.record_step + 1
 
 
 def test_cache_reset_clears_the_recorded_offload_hit(request_runner):
@@ -11764,7 +11782,7 @@ def test_cache_reset_clears_the_recorded_offload_hit(request_runner):
     runner = request_runner(
         block_size=block_size,
         num_gpu_blocks=16,
-        async_scheduling=False,
+        async_scheduling=True,
         blocks_per_chunk=blocks_per_chunk,
     )
     runner.manager.prepare_store.side_effect = (
@@ -11795,7 +11813,49 @@ def test_cache_reset_clears_the_recorded_offload_hit(request_runner):
     output.num_scheduled_tokens["0"] = tokens_per_chunk
     jobs = _store_jobs(runner.connector_scheduler, output)
 
-    assert len(jobs) == 1
-    [(_, job)] = jobs.items()
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+    assert len(jobs) == 2
+    [(_, cold), (_, warm)] = jobs.items()
+    assert isinstance(cold.src_spec, GPULoadStoreSpec)
+    assert isinstance(warm.src_spec, GPULoadStoreSpec)
+    # Chunks 0-1 completed a step before the build; chunk 2 completes this
+    # step's scheduled span, so at the default lag the offer splits cold/warm.
+    assert cold.src_spec.block_ids.tolist() == [1, 2, 3, 4]
+    assert warm.src_spec.block_ids.tolist() == [5, 6]
+    assert warm.record_step == cold.record_step + 1
+
+
+# ---------------------------------------------------------------------------
+# The step number of a store job
+# ---------------------------------------------------------------------------
+
+
+def test_every_engine_step_has_a_new_step_number(request_runner):
+    """Empty steps count too: a fence can keep the engine stepping."""
+    runner = request_runner(block_size=4, num_gpu_blocks=10, async_scheduling=False)
+
+    steps = []
+    for _ in range(3):
+        scheduler_output = runner.scheduler.schedule()
+        metadata = scheduler_output.kv_connector_metadata
+        assert isinstance(metadata, OffloadingConnectorMetadata)
+        steps.append(metadata.current_step)
+
+    assert steps == [1, 2, 3]
+
+
+def test_finished_drain_stamp_uses_the_finish_age_proof():
+    """A finished request's drain is stamped with the finish proof: its final
+    forward ran at most `lag` steps before the build, so the copy drops the
+    fence even when it is flushed in the build step."""
+    scheduler = _make_dense_drain_scheduler()
+    # The handler keeps its own config copy from construction.
+    handler = _on_compute(scheduler)
+    handler._config = handler._config._replace(store_lag=2)
+    _finish_drain_request(scheduler, num_chunks=2)
+
+    output = SchedulerOutput.make_empty()
+    output.finished_req_ids = {"req"}
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [job] = meta.store_jobs.values()
+    assert job.record_step == scheduler._current_step - 2
