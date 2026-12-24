@@ -12,7 +12,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
-from vllm.v1.attention.ops.pcp import QueryPartition, RankSegments, zigzag_partition
+from vllm.v1.attention.ops.pcp import QueryPartition, RankSegments, zigzag_chunks
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -72,6 +72,7 @@ class PCPManager:
         moe_gathers_tokens: bool = False,
     ) -> None:
         self.pcp_world_size = pcp_world_size
+        self._zigzag_chunks = zigzag_chunks(pcp_world_size)[:, None]
         self.pcp_rank = pcp_rank
         self.device = device
         self.dcp_world_size = dcp_world_size
@@ -223,23 +224,24 @@ class PCPManager:
         # Keep decodes first and each split prefill's first chunk full-sized.
         order = np.argsort(is_prefilling, kind="stable")
         world = self.pcp_world_size
-        partition = zigzag_partition(
-            num_scheduled_tokens, world, request_order=order, pad=True
-        )
-        whole = ~is_prefilling[order]
-        if not self.shard_decode_requests:
-            # DCP peers need identical rows. Replicate a prefill if the last
-            # chunk (rank zero's late chunk) would be empty.
-            whole |= partition.lengths[0, :, 1] == 0
-        lens = num_scheduled_tokens[order[whole]]
-        partition.offsets[:, whole, 0] = 0
-        partition.lengths[:, whole, 1] = 0
-        partition.lengths[:, whole, 0] = lens
+        query_lens = num_scheduled_tokens[order, None]
+        chunk_lens = (query_lens + 2 * world - 1) // (2 * world)
+        whole = ~is_prefilling[order, None]
+        # A whole request is a single chunk 0. Its other chunks are empty.
         if self.shard_decode_requests:
             # Zero-token requests consume no round-robin ownership slot.
-            owners = (np.cumsum(lens > 0) - 1) % world
-            partition.lengths[:, whole, 0] *= np.arange(world)[:, None] == owners
-        return partition
+            owners = (np.cumsum(query_lens > 0, axis=0, dtype=np.int32) - 1) % world
+            whole_chunks = np.abs(self._zigzag_chunks - owners)
+        else:
+            # DCP peers need identical rows. Replicate a prefill if the last
+            # chunk (rank zero's late chunk) would be empty.
+            whole |= (2 * world - 1) * chunk_lens >= query_lens
+            whole_chunks = self._zigzag_chunks // world
+        chunks = np.where(whole, whole_chunks, self._zigzag_chunks)
+        chunk_lens = np.where(whole, query_lens, chunk_lens)
+        offsets = np.minimum(chunks * chunk_lens, query_lens)
+        lengths = np.minimum(query_lens - offsets, chunk_lens)
+        return QueryPartition(order, offsets, lengths)
 
     def _build_batch_partition(
         self,
@@ -259,25 +261,21 @@ class PCPManager:
                 f"batch: {padded_num_tokens} < {largest}."
             )
 
-        # Rank-major gather includes graph padding. Restore from the first
-        # occurrence of each token, so only rank zero writes replicated KV.
-        tokens = partition.token_ids(query_start_loc_np)
+        # Rank-major gather includes graph padding, which repeats token zero.
+        # Restoring in reverse keeps each token's first occurrence, so only rank
+        # zero writes replicated KV.
         size = padded_num_tokens * self.pcp_world_size
+        indices = np.zeros(size + int(query_start_loc_np[-1]), dtype=np.int64)
+        padded_gather_idx, hidden_restore_idx = indices[:size], indices[size:]
         valid = np.arange(padded_num_tokens) < counts[:, None]
-        slots = np.flatnonzero(valid)
-        padded_gather_idx = np.zeros(size, dtype=np.int64)
-        padded_gather_idx[slots] = tokens
-        hidden_restore_idx = np.full(int(query_start_loc_np[-1]), size, dtype=np.int64)
-        np.minimum.at(hidden_restore_idx, tokens, slots)
+        padded_gather_idx[valid.ravel()] = partition.token_ids(query_start_loc_np)
+        hidden_restore_idx[padded_gather_idx[::-1]] = np.arange(size)[::-1]
         gathered_kv_write_mask = np.zeros(size, dtype=np.bool_)
         gathered_kv_write_mask[hidden_restore_idx] = True
 
-        self._hidden_restore_idx = async_tensor_h2d(
-            hidden_restore_idx, device=self.device
-        )
-        self._padded_gather_idx = async_tensor_h2d(
-            padded_gather_idx, device=self.device
-        )
+        device_indices = async_tensor_h2d(indices, device=self.device)
+        self._padded_gather_idx = device_indices[:size]
+        self._hidden_restore_idx = device_indices[size:]
         self._gathered_kv_write_mask = async_tensor_h2d(
             gathered_kv_write_mask, device=self.device
         )
