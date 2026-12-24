@@ -34,6 +34,8 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
     registry
         // Kimi K3.1 ships K3's vision tower and preprocessing unchanged.
         .alias_model_type("kimi_k31", "kimi_k3")
+        // GLM-5.4 ships GLM-5.3-Flash's processor and media tokens unchanged.
+        .alias_model_type("glm_loop", "glm5_next")
         // Qwen4 MoE ships Qwen4Exp's vision tower and preprocessing unchanged.
         .alias_model_type("qwen4_moe", "qwen4_exp")
         // Qwen2.5-VL ships Qwen2-VL's preprocessing unchanged; the vision
