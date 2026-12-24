@@ -96,11 +96,8 @@ steps:
     - tests/v1/attention/test_dcp_shardq.py
   working_dir: "/vllm-workspace/"
   commands:
-    - >-
-      pytest -v -s
-      tests/v1/attention/test_shardq.py
-      tests/v1/attention/test_dcp_shardq.py
-      -k 'builder_selects or dsa_layer'
+    - pytest -v -s tests/v1/attention/test_shardq.py -k builder_selects
+    - pytest -v -s tests/v1/attention/test_dcp_shardq.py::test_dsa_layer_runs_dcp_prefill_as_shardq
 
 - label: ":nvidia: (B200) V1 Attention"
   key: v1-attention-b200
