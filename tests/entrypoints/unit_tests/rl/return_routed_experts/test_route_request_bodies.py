@@ -50,6 +50,7 @@ def post(client, path, body):
         "/abort_requests",
         "/init_weight_transfer_engine",
         "/update_weights",
+        "/weight_checker",
         "/collective_rpc",
     ],
 )
@@ -69,11 +70,24 @@ def test_non_object_body_is_rejected(client, path, body):
         ("/update_weights", {"update_info": 1}),
         ("/update_weights", {"update_info": [1, 2]}),
         ("/update_weights", {"update_info": "x"}),
+        ("/finish_weight_update", []),
+        ("/finish_weight_update", 1),
+        ("/finish_weight_update", "x"),
+        ("/finish_weight_update", {"model": None}),
+        ("/finish_weight_update", {"model": None, "baseline": {"k": "v"}}),
+        ("/finish_weight_update", {"model": "invalid"}),
+        ("/finish_weight_update", {"weight_version": 1}),
+        ("/weight_checker", {"action": "checksum", "model": None}),
+        ("/weight_checker", {"action": "checksum", "model": "invalid"}),
+        ("/weight_checker", {"action": "compare", "baseline": {"k": 1}}),
     ],
 )
 def test_invalid_field_is_rejected_before_the_engine(client, path, body):
     # Reaching the engine would also abort an in-progress weight update.
-    assert post(client, path, body).status_code == 400
+    response = post(client, path, body)
+    assert response.status_code == 400
+    if isinstance(body, dict) and "model" in body:
+        assert response.json()["error"]["param"] == "body.model"
     assert client.app.state.engine_client.calls == []
 
 
@@ -94,8 +108,20 @@ def test_invalid_field_is_rejected_before_the_engine(client, path, body):
             {},
             "shutdown_weight_transfer_engine",
         ),
+        ("/finish_weight_update", {}, "finish_weight_update"),
+        (
+            "/finish_weight_update",
+            {"weight_version": "v1"},
+            "finish_weight_update",
+        ),
+        ("/weight_checker", {"action": "reset"}, "collective_rpc"),
     ],
 )
 def test_valid_body_reaches_the_engine(client, path, body, engine_call):
     assert post(client, path, body).status_code == 200
     assert client.app.state.engine_client.calls == [engine_call]
+
+
+def test_finish_weight_update_accepts_omitted_body(client):
+    assert client.post("/finish_weight_update").status_code == 200
+    assert client.app.state.engine_client.calls == ["finish_weight_update"]
