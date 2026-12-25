@@ -130,12 +130,14 @@ from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.utils.flashinfer import has_flashinfer
 
 from ..common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
+from .ops.ag_gemm import ag_gemm
 from .ops.fused_norm_quant import (
     FP8_DTYPE,
     gemma_add_rms_norm,
     gemma_add_rms_norm_quant,
 )
-from .sequence_parallel import CudaSPFusion, ResidualSPModelMixin, ag_gemm, gemm_rs
+from .ops.gemm_rs import gemm_rs
+from .sequence_parallel import CudaSPFusion, ResidualSPModelMixin
 
 
 def _norm_quant_key(linear: nn.Module) -> QuantKey | None:

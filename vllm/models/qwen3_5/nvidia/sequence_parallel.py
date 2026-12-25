@@ -11,14 +11,9 @@ import vllm.envs as envs
 from vllm.config import CompilationMode, CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
-from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.models.common.ops.sequence_parallel import (
     _has_fused_all_gather_matmul,
-    can_sp_all_gather_matmul,
     is_sequence_parallel_active,
-    sp_all_gather,
-    sp_all_gather_matmul,
-    sp_reduce_scatter,
 )
 
 
@@ -52,48 +47,6 @@ def _get_sp_fusion() -> CudaSPFusion:
     )
     dist.all_reduce(supported, op=dist.ReduceOp.MIN, group=tp.cpu_group)
     return CudaSPFusion(bool(supported[0]), bool(supported[1]))
-
-
-def ag_gemm(
-    linear: ColumnParallelLinear,
-    x: torch.Tensor,
-    num_tokens: int,
-    fused: bool,
-) -> torch.Tensor:
-    if fused and can_sp_all_gather_matmul(x, linear.weight):
-        output = sp_all_gather_matmul(x, linear.weight)[:num_tokens]
-        if linear.bias is not None and not linear.skip_bias_add:
-            output = output + linear.bias
-        return output
-    output, _ = linear(sp_all_gather(x)[:num_tokens])
-    return output
-
-
-def gemm_rs(linear: RowParallelLinear, x: torch.Tensor, fused: bool) -> torch.Tensor:
-    weight = linear.weight
-    if (
-        fused
-        and x.dtype == weight.dtype == torch.bfloat16
-        and weight.ndim == 2
-        and not torch.cuda.is_current_stream_capturing()
-    ):
-        tp = get_tp_group()
-        pad = (-x.shape[0]) % tp.world_size
-        if pad:
-            x = torch.nn.functional.pad(x, (0, 0, 0, pad))
-        output = torch.ops.symm_mem.fused_matmul_reduce_scatter(
-            x.contiguous(),
-            weight.t(),
-            "sum",
-            scatter_dim=0,
-            group_name=tp.device_group.group_name,
-        )
-        if linear.bias is not None and not linear.skip_bias_add:
-            output = output + linear.bias
-        return output
-
-    bias = linear.bias if linear.tp_rank == 0 and not linear.skip_bias_add else None
-    return sp_reduce_scatter(linear.quant_method.apply(linear, x, bias=bias))
 
 
 def _use_residual_sequence_parallel(vllm_config: VllmConfig) -> bool:
