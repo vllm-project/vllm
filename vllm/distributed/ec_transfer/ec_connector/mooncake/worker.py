@@ -646,6 +646,8 @@ class ECMooncakeWorker:
             else:
                 encoder_cache[spec.mm_hash] = tensor
                 self._completed_loads.add(spec.transfer_id)
+                if self.is_producer:
+                    self._bind_push_source(tensor, spec.mm_hash)
 
         # After the loads, so one dispatched before the finish is dropped too.
         dropped = []
