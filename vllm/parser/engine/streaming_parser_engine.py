@@ -140,9 +140,11 @@ class StreamingParserEngine:
                     else:
                         logger.warning(
                             "token_id_terminals entry %r (%r) did not resolve to a "
-                            "single token ID in the tokenizer vocabulary; falling "
-                            "back to text matching. Multi-token terminals are not "
-                            "supported in token_id_terminals.",
+                            "single token ID in the tokenizer vocabulary and will be "
+                            "ignored. Multi-token terminals are not supported in "
+                            "token_id_terminals. If no entries resolve, parsing falls "
+                            "back to text matching; otherwise unresolved terminals "
+                            "are treated as plain content.",
                             terminal_name,
                             token_text,
                         )
