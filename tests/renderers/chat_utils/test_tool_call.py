@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import warnings
-from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
+from tests.config_utils import create_test_model_config
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.renderers.chat_utils import ConversationMessage
 from vllm.renderers.chat_utils.chat_message import (
@@ -182,7 +182,7 @@ def test_parse_chat_messages_does_not_mutate_caller_tool_calls(container_type):
             "tool_calls": container_type(raw_calls),
         }
     ]
-    model_config = cast(Any, SimpleNamespace(multimodal_config=None))
+    model_config = create_test_model_config()
 
     conversation, _, _ = parse_chat_messages(
         messages,
@@ -220,7 +220,7 @@ def test_parse_chat_messages_keeps_chat_request_model_dump_warning_free():
             }
         ],
     )
-    model_config = cast(Any, SimpleNamespace(multimodal_config=None))
+    model_config = create_test_model_config()
 
     parse_chat_messages(req.messages, model_config, content_format="string")
 

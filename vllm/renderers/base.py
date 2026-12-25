@@ -687,6 +687,7 @@ class BaseRenderer(ABC, Generic[_T]):
             tool_choice=chat_params.tool_choice,
             parallel_tool_calls=chat_params.parallel_tool_calls,
             response_format=chat_params.response_format,
+            allow_tool_call_argument_embeds=chat_params.allow_tool_call_argument_embeds,
         )
 
     def validate_chat_template(

@@ -153,6 +153,9 @@ class _BaseChatParams:
     response_format: Any | None = None
     """Request-level response format for renderers that need API metadata."""
 
+    allow_tool_call_argument_embeds: bool = False
+    """Whether prior assistant tool calls may carry argument embeddings."""
+
 
 @dataclass(frozen=True, slots=True)
 class RawChatParams(_BaseChatParams):

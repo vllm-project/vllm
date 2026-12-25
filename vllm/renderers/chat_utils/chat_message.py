@@ -3,7 +3,7 @@
 import json
 import types
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from functools import partial
 from typing import Any, Final, TypeAlias, Union, cast, get_args, get_origin
 
@@ -12,6 +12,7 @@ from openai.types.chat import (
     ChatCompletionContentPartImageParam,
     ChatCompletionContentPartInputAudioParam,
     ChatCompletionContentPartRefusalParam,
+    ChatCompletionMessageToolCallParam,
     ChatCompletionToolMessageParam,
 )
 from openai.types.responses import ResponseInputImageParam
@@ -344,14 +345,41 @@ _TEXT_CONTENT_PART_TYPES = TEXT_PART_TYPES | {"tool_reference"}
 _MEDIA_CONTENT_PART_KEYS = frozenset(MM_PARSER_MAP) - _TEXT_CONTENT_PART_TYPES
 
 
+def _has_argument_embeds(call: object) -> bool:
+    return (
+        isinstance(call, dict)
+        and isinstance(function := call.get("function"), dict)
+        and function.get("prompt_embeds") is not None
+    )
+
+
+def has_tool_call_argument_embeds(messages: Sequence[object]) -> bool:
+    return any(
+        _has_argument_embeds(call)
+        for msg in messages
+        if isinstance(msg, dict) and isinstance(calls := msg.get("tool_calls"), list)
+        for call in calls
+    )
+
+
+def reject_tool_call_argument_embeds(messages: Sequence[object], context: str) -> None:
+    if has_tool_call_argument_embeds(messages):
+        raise VLLMValidationError(
+            f"Tool call argument embeddings are not supported {context}.",
+            parameter="tool_calls",
+        )
+
+
 def has_non_text_content(messages: Any) -> bool:
-    """Whether any message has non-text content or reasoning.
+    """Whether any message has non-text content, reasoning, or tool arguments.
 
     Only list content is inspected, so validated chat content that is a
     one-shot iterator is never consumed.
     """
     if not isinstance(messages, list):
         return False
+    if has_tool_call_argument_embeds(messages):
+        return True
     for msg in messages:
         if isinstance(msg, dict):
             for field in ("reasoning", "reasoning_content"):
@@ -603,6 +631,69 @@ def _strip_claude_code_billing_header(
     return out
 
 
+class ToolCallArgumentMarker(str):
+    """A prompt-embeds placeholder that the template must render once."""
+
+
+def _replace_tool_call_argument_embeds(
+    calls: list[ChatCompletionMessageToolCallParam],
+    tracker: BaseMultiModalItemTracker,
+    allow_embeds: bool,
+) -> None:
+    for i, call in enumerate(calls):
+        if not _has_argument_embeds(call):
+            if (
+                isinstance(call, dict)
+                and isinstance(function := call.get("function"), dict)
+                and "prompt_embeds" in function
+            ):
+                function = dict(function)
+                del function["prompt_embeds"]
+                calls[i] = {**call, "function": function}
+            continue
+        if not allow_embeds or call["type"] != "function":
+            raise VLLMValidationError(
+                "Tool call argument embeddings require a function call on "
+                "/v1/chat/completions with the Hugging Face renderer.",
+                parameter="tool_calls",
+            )
+        function = dict(call["function"])
+        embeds = function.pop("prompt_embeds")
+        try:
+            values = json.loads(function["arguments"])
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise VLLMValidationError(
+                "Embedded tool call arguments require a JSON object string.",
+                parameter="tool_calls",
+            ) from exc
+        if (
+            not isinstance(embeds, dict)
+            or not embeds
+            or not isinstance(values, dict)
+            or any(values.get(key) != "" for key in embeds)
+        ):
+            raise VLLMValidationError(
+                "Each key of `function.prompt_embeds` must name an empty string "
+                "argument.",
+                parameter="tool_calls",
+            )
+        parser = tracker.create_parser()
+        # Number markers in argument order, the order templates render them in.
+        for key in values:
+            if key not in embeds:
+                continue
+            data = embeds[key]
+            if not data or not isinstance(data, str):
+                raise VLLMValidationError(
+                    _PROMPT_EMBEDS_MISSING_DATA_ERROR, parameter="tool_calls"
+                )
+            values[key] = ToolCallArgumentMarker(
+                make_prompt_embeds_placeholder(tracker.get_num_items("prompt_embeds"))
+            )
+            parser.parse_prompt_embeds(data)
+        calls[i] = {**call, "function": {**function, "arguments": values}}
+
+
 def _copy_tool_calls(tool_calls: Iterable[Any]) -> list[Any]:
     """Copy assistant `tool_calls` entries and their `function` dicts.
 
@@ -626,8 +717,13 @@ def parse_chat_message_content(
     interleave_strings: bool,
     mm_processor_kwargs: dict[str, Any] | None = None,
     normalize_for_jinja: bool = True,
+    *,
+    allow_tool_call_argument_embeds: bool = False,
 ) -> list[ConversationMessage]:
     role = message["role"]
+    if role != "assistant" and "tool_calls" in message:
+        reject_tool_call_argument_embeds([message], "on non-assistant messages")
+
     content = message.get("content")
     reasoning = message.get("reasoning")
 
@@ -676,7 +772,11 @@ def parse_chat_message_content(
             # It's needed only if downstream code doesn't strictly
             # follow the OpenAI spec.
             if "tool_calls" in parsed_msg and parsed_msg["tool_calls"] is not None:
-                result_msg["tool_calls"] = _copy_tool_calls(parsed_msg["tool_calls"])
+                calls = _copy_tool_calls(parsed_msg["tool_calls"])
+                _replace_tool_call_argument_embeds(
+                    calls, mm_tracker, allow_tool_call_argument_embeds
+                )
+                result_msg["tool_calls"] = calls
             # Include reasoning if present for interleaved thinking.
             if reasoning is not None:
                 result_msg["reasoning"] = cast(str, reasoning)
@@ -796,6 +896,25 @@ def _postprocess_messages(messages: list[ConversationMessage]) -> None:
                     function["arguments"] = {}
 
 
+def _reject_reserved_placeholder_in_tool_calls(
+    conversation: list[ConversationMessage], model_config: ModelConfig
+) -> None:
+    """Apply the text-part check to decoded tool-call names and arguments."""
+    if not model_config.enable_prompt_embeds:
+        return
+    for message in conversation:
+        if not isinstance(calls := message.get("tool_calls"), list):
+            continue
+        for call in calls:
+            function = call["function"]
+            arguments = {
+                key: "" if isinstance(value, ToolCallArgumentMarker) else value
+                for key, value in function["arguments"].items()
+            }
+            plain_call = {**call, "function": {**function, "arguments": arguments}}
+            _reject_reserved_placeholder_in_text(repr(plain_call), model_config)
+
+
 def parse_chat_messages(
     messages: list[ChatCompletionMessageParam],
     model_config: ModelConfig,
@@ -803,6 +922,8 @@ def parse_chat_messages(
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
     mm_processor_kwargs: dict[str, Any] | None = None,
     normalize_for_jinja: bool = True,
+    *,
+    allow_tool_call_argument_embeds: bool = False,
 ) -> tuple[
     list[ConversationMessage],
     MultiModalDataDict | None,
@@ -826,11 +947,13 @@ def parse_chat_messages(
             ),
             mm_processor_kwargs=mm_processor_kwargs,
             normalize_for_jinja=normalize_for_jinja,
+            allow_tool_call_argument_embeds=allow_tool_call_argument_embeds,
         )
 
         conversation.extend(sub_messages)
 
     _postprocess_messages(conversation)
+    _reject_reserved_placeholder_in_tool_calls(conversation, model_config)
 
     mm_data, mm_uuids = mm_tracker.resolve_items()
 
@@ -844,6 +967,8 @@ async def parse_chat_messages_async(
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
     mm_processor_kwargs: dict[str, Any] | None = None,
     normalize_for_jinja: bool = True,
+    *,
+    allow_tool_call_argument_embeds: bool = False,
 ) -> tuple[
     list[ConversationMessage],
     MultiModalDataDict | None,
@@ -867,11 +992,13 @@ async def parse_chat_messages_async(
             ),
             mm_processor_kwargs=mm_processor_kwargs,
             normalize_for_jinja=normalize_for_jinja,
+            allow_tool_call_argument_embeds=allow_tool_call_argument_embeds,
         )
 
         conversation.extend(sub_messages)
 
     _postprocess_messages(conversation)
+    _reject_reserved_placeholder_in_tool_calls(conversation, model_config)
 
     mm_data, mm_uuids = await mm_tracker.resolve_items()
 
