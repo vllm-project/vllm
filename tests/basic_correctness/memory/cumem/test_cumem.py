@@ -770,3 +770,74 @@ def test_cudagraph_pool_sleep(level):
     weight.fill_(2.0)  # Level 2 discards weights; emulate the reload.
     held[0].replay()
     assert torch.equal(held[1], torch.full_like(x, 5.0))
+
+
+@pytest.mark.parametrize("reuse", [False, True], ids=["copy", "reuse"])
+@create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
+@pytest.mark.skipif(current_platform.is_xpu(), reason="Uses the CuMem allocator")
+def test_reuse_cpu_backup(reuse, monkeypatch):
+    """With `reuse_cpu_backup_tags`, a sleep after a wake-up skips the
+    device-to-host copy of allocations whose backup is still valid. Other tags
+    are always copied. Invalidating the backups makes the next sleep copy
+    again; a write that is not followed by an invalidation is lost on the next
+    sleep/wake-up, which is why the option is opt-in."""
+    allocator = _get_allocator()
+    n = 1 << 20
+    with allocator.use_memory_pool("weights"):
+        x = torch.arange(n, device=DEVICE_TYPE, dtype=torch.int32)
+    with allocator.use_memory_pool("runtime"):
+        y = torch.arange(n, device=DEVICE_TYPE, dtype=torch.int32)
+    expected = torch.arange(n, device=DEVICE_TYPE, dtype=torch.int32)
+    size = {
+        tag: sum(d.handle[1] for d in allocator.pointer_to_data.values() if d.tag == tag)
+        for tag in ("weights", "runtime")
+    }
+    assert size["weights"] > 0 and size["runtime"] > 0
+
+    copied: list[int] = []
+    original_copy = cumem.CuMemAllocator._copy
+
+    def counting_copy(src_ptr: int, dst_ptr: int, nbytes: int) -> None:
+        copied.append(nbytes)
+        original_copy(src_ptr, dst_ptr, nbytes)
+
+    monkeypatch.setattr(cumem.CuMemAllocator, "_copy", staticmethod(counting_copy))
+    allocator.reuse_cpu_backup_tags = ("weights",) if reuse else ()
+
+    def sleep_copied_bytes() -> int:
+        copied.clear()
+        allocator.sleep(offload_tags=("weights", "runtime"))
+        return sum(copied)
+
+    both = size["weights"] + size["runtime"]
+    # The first sleep has no backup to reuse.
+    assert sleep_copied_bytes() == both
+    allocator.wake_up()
+    assert torch.equal(x, expected) and torch.equal(y, expected)
+
+    # Unchanged weights: their backup is reused, the runtime state is copied.
+    assert sleep_copied_bytes() == (size["runtime"] if reuse else both)
+    allocator.wake_up()
+    assert torch.equal(x, expected) and torch.equal(y, expected)
+
+    # A weight write followed by an invalidation (as reload_weights does).
+    x.add_(1)
+    allocator.invalidate_cpu_backups(("weights",))
+    assert sleep_copied_bytes() == both
+    allocator.wake_up()
+    assert torch.equal(x, expected + 1)
+
+    # Without an invalidation, a reused backup restores the previous contents.
+    x.add_(1)
+    sleep_copied_bytes()
+    allocator.wake_up()
+    assert torch.equal(x, expected + (1 if reuse else 2))
+
+    # Discarding an allocation drops its backup and its validity.
+    allocator.discard(("weights",))
+    assert all(
+        d.cpu_backup_tensor is None and not d.cpu_backup_valid
+        for d in allocator.pointer_to_data.values()
+        if d.tag == "weights"
+    )
+    allocator.wake_up()

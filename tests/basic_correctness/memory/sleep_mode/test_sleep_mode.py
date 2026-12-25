@@ -88,6 +88,45 @@ def test_end_to_end(model: str):
     assert output[0].outputs[0].text == output3[0].outputs[0].text
 
 
+def _weights_backup_state(worker) -> list[bool]:
+    allocator = get_mem_allocator_instance()
+    return [
+        d.cpu_backup_valid
+        for d in allocator.pointer_to_data.values()
+        if d.tag == "weights" and d.cpu_backup_tensor is not None
+    ]
+
+
+@create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
+def test_sleep_reuse_cpu_backup(monkeypatch):
+    """`sleep_reuse_cpu_backup` skips the second weights copy, keeps outputs
+    identical across sleep/wake-up, and a weight reload invalidates the backup."""
+    # collective_rpc with a local function
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    llm = LLM(
+        "vllm/tiny-random-LlamaForCausalLM",
+        enable_sleep_mode=True,
+        sleep_reuse_cpu_backup=True,
+    )
+    prompt = "How are you?"
+    sampling_params = SamplingParams(temperature=0, max_tokens=10)
+    text = llm.generate(prompt, sampling_params)[0].outputs[0].text
+
+    for _ in range(2):
+        llm.sleep(level=1)
+        llm.wake_up()
+        assert llm.generate(prompt, sampling_params)[0].outputs[0].text == text
+    valid = llm.collective_rpc(_weights_backup_state)[0]
+    assert valid and all(valid)
+
+    llm.collective_rpc("reload_weights")
+    valid = llm.collective_rpc(_weights_backup_state)[0]
+    assert valid and not any(valid)
+    llm.sleep(level=1)
+    llm.wake_up()
+    assert llm.generate(prompt, sampling_params)[0].outputs[0].text == text
+
+
 def _model_state(worker) -> dict[str, list]:
     state = vars(worker.model_runner.model_state)
     return {k: v.tolist() for k, v in state.items() if isinstance(v, torch.Tensor)}

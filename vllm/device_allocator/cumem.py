@@ -130,6 +130,11 @@ class CuMemAllocator:
     def __init__(self):
         self.pointer_to_data: dict[int, AllocationData] = {}
         self.current_tag: str = CuMemAllocator.default_tag
+        # Tags whose offload may reuse a still-valid CPU backup instead of
+        # copying the allocation to host again. Empty by default. Only safe for
+        # allocations whose contents do not change while awake (serving-only
+        # weights); see `invalidate_cpu_backups`.
+        self.reuse_cpu_backup_tags: tuple[str, ...] = ()
         self.allocator_and_pools: dict[str, list[Any]] = {}
         # Creating strong references to the two callbacks here to prevent
         # these ephemeral bound-method objects being garbage collected.
@@ -329,6 +334,7 @@ class CuMemAllocator:
 
         total_bytes = 0
         backup_bytes = 0
+        reused_bytes = 0
         has_policy_conflict = False
         discarded = discardable_allocations(self.allocator_and_pools, discardable)
 
@@ -341,14 +347,17 @@ class CuMemAllocator:
             total_bytes += data.handle[1]
             if offload:
                 backup_bytes += data.handle[1]
+                if self._can_reuse_cpu_backup(data):
+                    reused_bytes += data.handle[1]
             self._put_to_sleep(ptr, data, offload)
 
         logger.info(
             "CuMemAllocator: sleep freed %.2f GiB memory in total, of which "
-            "%.2f GiB is backed up in CPU and the rest %.2f GiB is discarded "
-            "directly.",
+            "%.2f GiB is backed up in CPU (%.2f GiB reusing an existing backup "
+            "without a copy) and the rest %.2f GiB is discarded directly.",
             total_bytes / 1024**3,
             backup_bytes / 1024**3,
+            reused_bytes / 1024**3,
             (total_bytes - backup_bytes) / 1024**3,
         )
 
@@ -361,15 +370,36 @@ class CuMemAllocator:
         gc.collect()
         torch.accelerator.empty_cache()
 
+    def _can_reuse_cpu_backup(self, data: AllocationData) -> bool:
+        return (
+            data.tag in self.reuse_cpu_backup_tags
+            and data.cpu_backup_valid
+            and data.cpu_backup_tensor is not None
+        )
+
+    def invalidate_cpu_backups(self, tags: tuple[str, ...] | None = None) -> None:
+        """Mark CPU backups as stale, so the next sleep copies again.
+
+        Call this after writing into allocations whose tag is in
+        `reuse_cpu_backup_tags` while awake (e.g. a weight reload or update).
+        `None` invalidates the backups of every tag.
+        """
+        for data in self.pointer_to_data.values():
+            if tags is None or data.tag in tags:
+                data.cpu_backup_valid = False
+
     def _put_to_sleep(self, ptr: int, data: AllocationData, offload: bool) -> None:
         if offload:
-            if data.cpu_backup_tensor is None:
-                data.cpu_backup_tensor = self._create_cpu_backup(data.handle[1])
-            cpu_ptr = data.cpu_backup_tensor.data_ptr()
-            self._copy(ptr, cpu_ptr, data.handle[1])
+            if not self._can_reuse_cpu_backup(data):
+                if data.cpu_backup_tensor is None:
+                    data.cpu_backup_tensor = self._create_cpu_backup(data.handle[1])
+                cpu_ptr = data.cpu_backup_tensor.data_ptr()
+                self._copy(ptr, cpu_ptr, data.handle[1])
+                data.cpu_backup_valid = True
         elif data.cpu_backup_tensor is not None:
             self._release_cpu_backup(data.cpu_backup_tensor)
             data.cpu_backup_tensor = None
+            data.cpu_backup_valid = False
         try:
             self._unmap_and_release(data.handle)
         finally:
