@@ -332,6 +332,7 @@ class EncoderCudaGraphManager:
             logger.info("Encoder CUDA graph capture skipped: no supported modalities.")
             return
 
+        self.clear()
         self.graph_pool = graph_pool
 
         num_graphs = self.get_num_graphs_to_capture()
@@ -344,16 +345,20 @@ class EncoderCudaGraphManager:
                 num_graphs,
             )
 
-        for path, budgets in self.path_token_budgets.items():
-            for token_budget in sorted(budgets, reverse=True):
-                if token_budget == 0:
-                    continue
-                for axis_keys in itertools.product(*self._capture_axes):
-                    self._capture_budget_graph(
-                        token_budget,
-                        path=path,
-                        axis_keys=axis_keys,
-                    )
+        try:
+            for path, budgets in self.path_token_budgets.items():
+                for token_budget in sorted(budgets, reverse=True):
+                    if token_budget == 0:
+                        continue
+                    for axis_keys in itertools.product(*self._capture_axes):
+                        self._capture_budget_graph(
+                            token_budget,
+                            path=path,
+                            axis_keys=axis_keys,
+                        )
+        except BaseException:
+            self.clear()
+            raise
 
         logger.info(
             "Encoder CUDA graph capture complete. Captured %d graphs across %d paths.",
