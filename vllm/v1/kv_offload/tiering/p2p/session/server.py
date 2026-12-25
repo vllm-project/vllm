@@ -532,8 +532,12 @@ class ServerRole:
         keys: Iterable[OffloadKey],
         parent: ParentManager,
     ) -> None:
-        for key in keys:
-            result = parent.lookup(key, lookup.ctx)
+        keys = list(keys)
+        if not keys:
+            return
+        results = parent.lookup(keys, lookup.ctx)
+        assert len(results) == len(keys), "lookup must answer every key"
+        for key, result in zip(keys, results):
             if result is LookupResult.RETRY:
                 lookup.pending.add(key)
                 continue
