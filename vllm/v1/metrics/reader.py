@@ -23,9 +23,9 @@ class Metric:
 
 @dataclass
 class Counter(Metric):
-    """A monotonically increasing integer counter."""
+    """A monotonically increasing counter, integer or fractional."""
 
-    value: int
+    value: int | float
 
 
 # Counters labeled with 'position', collected as one `Vector` each.
@@ -118,8 +118,14 @@ def get_metrics_snapshot() -> list[Metric]:
                     )
             else:
                 for s in samples:
+                    # Counter values are normally float64, but custom
+                    # collectors may supply ints. Keep fractional counters
+                    # (e.g. accumulated seconds) intact.
+                    value = s.value
+                    if isinstance(value, float) and value.is_integer():
+                        value = int(value)
                     collected.append(
-                        Counter(name=metric.name, labels=s.labels, value=int(s.value))
+                        Counter(name=metric.name, labels=s.labels, value=value)
                     )
 
         elif metric.type == "histogram":
