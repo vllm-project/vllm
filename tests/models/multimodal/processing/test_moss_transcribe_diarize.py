@@ -8,9 +8,14 @@ import pytest
 
 from vllm.config.speech_to_text import SpeechToTextConfig, SpeechToTextParams
 from vllm.model_executor.models.interfaces import SupportsTranscription
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import PreTrainedTokenizerFast
+
 from vllm.model_executor.models.moss_transcribe_diarize import (
     DEFAULT_MOSS_TRANSCRIBE_DIARIZE_PROMPT,
     MossTranscribeDiarizeForConditionalGeneration,
+    _get_required_token_id,
 )
 
 
@@ -307,3 +312,14 @@ def test_streaming_parser_preserves_complete_prefix_before_malformed_segment(coa
             segments.extend(parser.process_delta(delta, finished=False))
 
     assert [segment.text for segment in segments] == ["Complete"]
+
+
+def test_get_required_token_id_rejects_unk_fallback():
+    backend = Tokenizer(WordLevel({"<unk>": 0, "known": 1}, unk_token="<unk>"))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="<unk>")
+
+    assert _get_required_token_id(tokenizer, "known") == 1
+    assert _get_required_token_id(tokenizer, "<unk>") == 0
+
+    with pytest.raises(ValueError, match="missing required token '<\\|im_start\\|>'"):
+        _get_required_token_id(tokenizer, "<|im_start|>")
