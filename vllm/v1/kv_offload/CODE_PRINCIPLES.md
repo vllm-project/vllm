@@ -63,6 +63,10 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
   component's private fields. Per-deployment choice is config, not a new API.
 - Do not bind core to a concrete implementation when a state or positional
   check expresses the same fix.
+- Cross-step compute ordering travels as an opaque `ComputeFence` recorded
+  before forward and consumed at transfer submission; each backend owns its
+  wait mechanism, and compute-unit copy paths return `None` to keep
+  submission-time ordering.
 
 ## API stability
 

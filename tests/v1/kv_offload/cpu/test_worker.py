@@ -1263,7 +1263,12 @@ def test_load_waits_for_pending_compute_stream_writes(default_vllm_config) -> No
     expected = torch.full((page_size_bytes,), sentinel, dtype=torch.int8)
 
     try:
-        for trial in range(3):
+        cases = (
+            (False, False),  # regular unfenced (submission-time ordering)
+            (True, False),  # expedited unfenced
+            (False, True),  # regular fenced (prerecorded compute fence)
+        )
+        for trial, (expedited, use_fence) in enumerate(cases):
             gpu_tensor.fill_(0x11)
             torch.accelerator.synchronize()
 
@@ -1279,8 +1284,7 @@ def test_load_waits_for_pending_compute_stream_writes(default_vllm_config) -> No
                 block_indices=(0,),
             )
             device_ptrs = resolve_device_pointers(gpu_spec, kv_caches)
-            expedited = trial == 1
-            fence = None if expedited else worker.record_compute_fence()
+            fence = worker.record_compute_fence() if use_fence else None
             assert worker.submit_load(
                 trial + 1,
                 CPULoadStoreSpec(loaded_blocks),
@@ -1386,15 +1390,17 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
         "device_to_cpu",
         "pinned",
         "page_size",
+        "has_triton",
         "expected_compute_units",
         "expect_batch_copy",
     ),
     [
-        (CudaRuntime, False, True, 32 * 1024, False, True),
-        (CudaRuntime, False, False, 16 * 1024, False, True),
-        (CudaRuntime, True, True, 16 * 1024, False, True),
-        (CudaRuntime, False, True, 16 * 1024, True, False),
-        (RocmRuntime, False, True, 64 * 1024, True, True),
+        (CudaRuntime, False, True, 32 * 1024, True, False, True),
+        (CudaRuntime, False, False, 16 * 1024, True, False, True),
+        (CudaRuntime, True, True, 16 * 1024, True, False, True),
+        (CudaRuntime, False, True, 16 * 1024, False, False, True),
+        (CudaRuntime, False, True, 16 * 1024, True, True, False),
+        (RocmRuntime, False, True, 64 * 1024, True, True, True),
     ],
 )
 def test_runtime_may_use_compute_units_selection(
@@ -1403,13 +1409,14 @@ def test_runtime_may_use_compute_units_selection(
     device_to_cpu: bool,
     pinned: bool,
     page_size: int,
+    has_triton: bool,
     expected_compute_units: bool,
     expect_batch_copy: bool,
 ) -> None:
     """CUDA small-page pinned Triton loads and ROCm batch copies (no PreferCE)
     set `may_use_compute_units=True` and record no fence; CUDA DMA copies leave
     it `False`."""
-    monkeypatch.setattr(cuda_module, "HAS_TRITON", True)
+    monkeypatch.setattr(cuda_module, "HAS_TRITON", has_triton)
     monkeypatch.setattr(
         cuda_module.triton,
         "next_power_of_2",
@@ -1596,6 +1603,10 @@ def test_cuda_fenced_load_ordering_against_post_fence_compute(
             fence = engine.record_compute_fence()
             assert (fence is None) is (not expect_overlap)
             torch.cuda._sleep(sleep_cycles)
+            if not expect_overlap:
+                # Overwrite destination after the sleep so an early Triton copy
+                # loses to this fill instead of relying only on probe timing.
+                dst.fill_(0x22)
             compute_end.record()
 
             # Submit on the compute stream (matching post_forward) so a
