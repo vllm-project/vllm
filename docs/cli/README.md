@@ -307,9 +307,7 @@ See [vllm run-batch](./run-batch.md) for the full reference of all available arg
 
 ## preload
 
-Launch a lightweight, zero-CUDA `WeightVault` keepalive server that holds
-exported VMM/memfd file descriptors over a local Unix socket so restarting
-vLLM engines map post-processed weights zero-copy without reloading from disk.
+Launch a lightweight, zero-CUDA `WeightVault` keepalive server that holds exported VMM/memfd file descriptors over a local Unix socket so restarting vLLM engines map post-processed weights zero-copy without reloading from disk.
 
 ```bash
 # Start the zero-CUDA WeightVault
@@ -320,11 +318,9 @@ vllm serve Qwen/Qwen4-35B-A3B --tensor-parallel-size 4 \
     --load-format ipc_cache
 ```
 
-Pass `--weight-cache-socket-dir` to override the directory holding the vault
-Unix socket.
+Pass `--weight-cache-socket-dir` to override the directory holding the vault Unix socket.
 
-See [Fast Start](../features/fast_start.md) for the architecture overview, and
-[vllm preload](./preload.md) for the full reference of available arguments.
+See [Fast Start](../features/fast_start.md) for the architecture overview, and [vllm preload](./preload.md) for the full reference of available arguments.
 
 ## More Help
 

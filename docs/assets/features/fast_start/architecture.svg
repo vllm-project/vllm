@@ -43,7 +43,7 @@
 
   <!-- Cold Start Arrow -->
   <line x1="190" y1="92" x2="190" y2="148" stroke="#D97706" stroke-width="2.2" stroke-dasharray="5,4" marker-end="url(#arr-amber)"/>
-  <text x="200" y="112" class="font" font-size="11" font-weight="600" fill="#B45309">Cold start</text>
+  <text x="200" y="112" class="font" font-size="11" font-weight="600" fill="#B45309">Slow cold start</text>
 
   <!-- Node A: Engine -->
   <g filter="url(#card-shadow)">
@@ -53,12 +53,12 @@
   <text x="171" y="204" text-anchor="middle" class="font" font-size="11.5" font-weight="600" fill="#3B82F6">Donor</text>
 
   <!-- Node A: Cold Deposit (dashed, once) & Warm Restart (solid, repeatable) -->
-  <line x1="122" y1="220" x2="122" y2="278" stroke="#D97706" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arr-amber)"/>
-  <text x="112" y="255" text-anchor="end" class="font" font-size="11" font-weight="600" fill="#B45309">put (once)</text>
+  <line x1="114" y1="220" x2="114" y2="278" stroke="#D97706" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arr-amber)"/>
+  <text x="104" y="255" text-anchor="end" class="font" font-size="11" font-weight="600" fill="#B45309">put (once)</text>
 
-  <line x1="176" y1="284" x2="176" y2="226" stroke="#059669" stroke-width="2.8" marker-end="url(#arr-green)"/>
-  <rect x="186" y="240" width="116" height="24" rx="12" fill="#D1FAE5"/>
-  <text x="244" y="256" text-anchor="middle" class="font" font-size="11" font-weight="700" fill="#047857">↻ get (restart)</text>
+  <line x1="166" y1="284" x2="166" y2="226" stroke="#059669" stroke-width="2.8" marker-end="url(#arr-green)"/>
+  <rect x="174" y="240" width="134" height="24" rx="12" fill="#D1FAE5"/>
+  <text x="241" y="256" text-anchor="middle" class="font" font-size="11" font-weight="700" fill="#047857">↻ get (fast restart)</text>
 
   <!-- Node A: WeightVault -->
   <g filter="url(#card-shadow)">
@@ -79,12 +79,12 @@
   <text x="709" y="204" text-anchor="middle" class="font" font-size="11.5" font-weight="600" fill="#7C3AED">Receiver → Donor</text>
 
   <!-- Node B: Cold Deposit (dashed, once) & Warm Restart (solid, repeatable) -->
-  <line x1="660" y1="220" x2="660" y2="278" stroke="#D97706" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arr-amber)"/>
-  <text x="650" y="255" text-anchor="end" class="font" font-size="11" font-weight="600" fill="#B45309">put (once)</text>
+  <line x1="652" y1="220" x2="652" y2="278" stroke="#D97706" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arr-amber)"/>
+  <text x="642" y="255" text-anchor="end" class="font" font-size="11" font-weight="600" fill="#B45309">put (once)</text>
 
-  <line x1="714" y1="284" x2="714" y2="226" stroke="#059669" stroke-width="2.8" marker-end="url(#arr-green)"/>
-  <rect x="724" y="240" width="116" height="24" rx="12" fill="#D1FAE5"/>
-  <text x="782" y="256" text-anchor="middle" class="font" font-size="11" font-weight="700" fill="#047857">↻ get (restart)</text>
+  <line x1="704" y1="284" x2="704" y2="226" stroke="#059669" stroke-width="2.8" marker-end="url(#arr-green)"/>
+  <rect x="712" y="240" width="134" height="24" rx="12" fill="#D1FAE5"/>
+  <text x="779" y="256" text-anchor="middle" class="font" font-size="11" font-weight="700" fill="#047857">↻ get (fast restart)</text>
 
   <!-- Node B: WeightVault -->
   <g filter="url(#card-shadow)">
@@ -100,8 +100,8 @@
   <text x="911" y="201" text-anchor="middle" class="font" font-size="11" font-weight="600" fill="#8B5CF6">...</text>
 
   <!-- ==================== CROSS-NODE BRIDGE ==================== -->
-  <rect x="328" y="156" width="224" height="24" rx="12" fill="#E0F2FE"/>
-  <text x="440" y="172" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#0369A1">Replicate · ModelShare (RDMA)</text>
+  <rect x="314" y="156" width="252" height="24" rx="12" fill="#E0F2FE"/>
+  <text x="440" y="172" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#0369A1">Fast replicate · ModelShare (RDMA)</text>
   <line x1="296" y1="194" x2="578" y2="194" stroke="#0284C7" stroke-width="3.6" marker-end="url(#arr-sky)"/>
 
   <!-- Optional Warmup Cache -->

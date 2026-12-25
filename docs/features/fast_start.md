@@ -1,8 +1,6 @@
 # Fast Start
 
-vLLM speeds up engine startup along two complementary axes by reusing
-post-processed, sharded GPU weights instead of reloading and re-quantizing
-checkpoints from disk:
+vLLM speeds up engine startup along two complementary axes by reusing post-processed, sharded GPU weights instead of reloading and re-quantizing checkpoints from disk:
 
 | Mechanism | Scope | Transport | Primary Use Case |
 | --- | --- | --- | --- |
@@ -13,19 +11,11 @@ checkpoints from disk:
 
 ## Same-Host IPC Restart (`WeightVault`)
 
-`vllm preload` launches a single-process, **zero-CUDA** `WeightVault` server
-that holds exported CUDA/HIP VMM (GPU) and Linux memfd (pinned CPU) file
-descriptors across engine restarts.
+`vllm preload` launches a single-process, **zero-CUDA** `WeightVault` server that holds exported CUDA/HIP VMM (GPU) and Linux memfd (pinned CPU) file descriptors across engine restarts.
 
-- **One-time cold deposit**: on a cache miss, the engine loads and
-  post-processes weights from disk, rebinds them into VMM/memfd storages in
-  place, and sends the FDs to `WeightVault` once (`put`).
-- **Repeatable zero-copy restarts**: on every subsequent restart (even after a
-  crash), the engine validates `WeightCacheKey`, accounts for externally held
-  weight memory in its GPU budget, and maps the resident FDs directly (`get`).
-- **Zero-CUDA keepalive**: `WeightVault` holds only OS file descriptors (no
-  CUDA context, no model code); stopping it releases all GPU memory
-  immediately.
+- **One-time cold deposit**: on a cache miss, the engine loads and post-processes weights from disk, rebinds them into VMM/memfd storages in place, and sends the FDs to `WeightVault` once (`put`).
+- **Repeatable zero-copy restarts**: on every subsequent restart (even after a crash), the engine validates `WeightCacheKey`, accounts for externally held weight memory in its GPU budget, and maps the resident FDs directly (`get`).
+- **Zero-CUDA keepalive**: `WeightVault` holds only OS file descriptors (no CUDA context, no model code); stopping it releases all GPU memory immediately.
 
 ### Quick Start
 
@@ -53,19 +43,11 @@ See [vllm preload](../cli/preload.md) for the full CLI reference.
 
 ## Cross-Node Engine Replication (`ModelShare`)
 
-`ModelShare` replicates post-processed GPU weights directly from a live donor
-engine to a starting receiver engine over RDMA, optionally syncing warmup
-caches (compiled artifacts and FlashInfer autotune tables).
+`ModelShare` replicates post-processed GPU weights directly from a live donor engine to a starting receiver engine over RDMA, optionally syncing warmup caches (compiled artifacts and FlashInfer autotune tables).
 
-- **Dual-role scale-out (`Receiver → Donor`)**: `export` defaults to `true`, so
-  once a receiver finishes warmup it automatically starts serving downstream
-  replicas (`Node A → Node B → Node C ...`).
-- **Direct GPU-to-GPU RDMA**: peers authenticate over TCP JSON with a shared
-  secret, verify `WeightCacheKey`, and transfer weights via Mooncake RDMA with
-  async overlap during model initialization.
-- **Warmup cache sync**: setting `warmup_cache_stores` (e.g. `["mooncake"]`)
-  pushes and pulls compilation artifacts and FlashInfer autotune tables across
-  nodes.
+- **Dual-role scale-out (`Receiver → Donor`)**: `export` defaults to `true`, so once a receiver finishes warmup it automatically starts serving downstream replicas (`Node A → Node B → Node C ...`).
+- **Direct GPU-to-GPU RDMA**: peers authenticate over TCP JSON with a shared secret, verify `WeightCacheKey`, and transfer weights via Mooncake RDMA with async overlap during model initialization.
+- **Warmup cache sync**: setting `warmup_cache_stores` (e.g. `["mooncake"]`) pushes and pulls compilation artifacts and FlashInfer autotune tables across nodes.
 
 ### Quick Start (Chained Replication)
 
@@ -102,8 +84,7 @@ vllm serve Qwen/Qwen4-35B-A3B \
 
 ## Combining `WeightVault` and `ModelShare`
 
-Use both together so existing hosts get zero-copy local restarts **and** act as
-live RDMA donors for scaling-out hosts:
+Use both together so existing hosts get zero-copy local restarts **and** act as live RDMA donors for scaling-out hosts:
 
 ```bash
 # Node A: local zero-copy restart via WeightVault + RDMA donor for new nodes
@@ -123,15 +104,7 @@ vllm serve Qwen/Qwen4-35B-A3B \
 ## Requirements and Limitations
 
 - **Platforms**: CUDA and ROCm on Linux (VMM and memfd support required).
-- **Parallelism**: supports TP, PP, DP, and EP; speculative EAGLE draft models
-  are supported as a separate `WeightVault` role (`draft`).
-- **Fingerprint matching**: `WeightCacheKey` must match across checkpoint
-  metadata, parallelism, dtype, quantization, kernel backends, and vLLM
-  version.
-- **Unsupported features**: EPLB, elastic EP, Engram `peer_group_size > 0`,
-  quantization methods without `supports_pre_processed_weights`, and sleep mode
-  (with `model_share` export).
-- **Security**: `WeightVault` restricts its local Unix socket directory/file to
-  the owning user (`0700`/`0600`, `SO_PEERCRED`); `ModelShare` authenticates
-  cross-node JSON control messages with a shared secret (`token` /
-  `token_file`).
+- **Parallelism**: supports TP, PP, DP, and EP; speculative EAGLE draft models are supported as a separate `WeightVault` role (`draft`).
+- **Fingerprint matching**: `WeightCacheKey` must match across checkpoint metadata, parallelism, dtype, quantization, kernel backends, and vLLM version.
+- **Unsupported features**: EPLB, elastic EP, Engram `peer_group_size > 0`, quantization methods without `supports_pre_processed_weights`, and sleep mode (with `model_share` export).
+- **Security**: `WeightVault` restricts its local Unix socket directory/file to the owning user (`0700`/`0600`, `SO_PEERCRED`); `ModelShare` authenticates cross-node JSON control messages with a shared secret (`token` / `token_file`).
