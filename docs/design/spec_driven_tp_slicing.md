@@ -65,33 +65,50 @@ Shared TP logic           Match shards across ranks
 Connectors                NIXL                 Mooncake
 ```
 
-**The [cache spec][vllm.v1.kv_cache_interface.KVCacheSpec] describes what a rank holds.**
-Its [`slice_for_tp_transfer`][vllm.v1.kv_cache_interface.KVCacheSpec.slice_for_tp_transfer]
-method exposes a named view for each independently partitioned component.
-Dimension 1 always marks the axis TP partitions. It can mean KV heads for
-attention, channels for a GDN convolution, or heads for the recurrent
-state. Each rank owns a contiguous slice of that logical axis or a
-replica of one. The corresponding bytes need not be contiguous in memory.
-Views preserve the original storage offsets and strides, so
-describing a page requires no data movement.
+### Following `k0` from P0 to D0
 
-**The shared TP logic decides which bytes go where.**
+In the GDN example, `k0` follows both `q0` and `q1` on P0, but only
+`q0` on D0. Suppose `q0`, `q1` and `k0` each occupy 32 bytes.
+
+**The [cache spec][vllm.v1.kv_cache_interface.KVCacheSpec] describes what a rank holds.**
+[`slice_for_tp_transfer`][vllm.v1.kv_cache_interface.KVCacheSpec.slice_for_tp_transfer]
+exposes a named view for each component without moving data. P0's
+`conv/k` view spans `k0` and `k1`. D0's `conv/k` view spans only `k0`.
+
+Dimension 1 of each view is the TP axis. Here it represents convolution
+channels. For attention or recurrent state it represents heads. Each rank
+owns a contiguous slice of that logical axis or a replica of one. The
+corresponding bytes need not be contiguous in memory.
+
+**The shared TP logic matches shards and locates their bytes.**
 [`pair_shards`][vllm.distributed.kv_transfer.kv_connector.utils.pair_shards]
-matches components by name and pairs slices that cover the same logical
-state. If several senders hold the same slice, each receiver needs just
-one copy. [`contiguous_byte_ranges`][vllm.distributed.kv_transfer.kv_connector.utils.contiguous_byte_ranges]
-uses the strides on both sides to determine whether a pair maps to one
-contiguous range or several.
+matches the two views by name and pairs the first half of P0's `conv/k`
+with all of D0's `conv/k`. Both cover the same channels. If several
+senders hold the same slice, each receiver needs just one copy.
+
+[`contiguous_byte_ranges`][vllm.distributed.kv_transfer.kv_connector.utils.contiguous_byte_ranges]
+uses the views' storage offsets and strides to find ranges contiguous on
+both sides. For `k0` it returns one range, `(64, 32, 32)`. The first two
+values are byte offsets within the source and destination pages. The
+third is the number of bytes to transfer.
 
 **The connectors move the bytes.** [NIXL](https://docs.vllm.ai/en/latest/features/nixl_connector_compatibility/)
-and [Mooncake](https://docs.vllm.ai/en/latest/features/mooncake_connector_usage/) combine the ranges
-for one block with the physical block IDs for a request. Each connector
-owns its transfer protocol and checks which layouts it supports.
+and [Mooncake](https://docs.vllm.ai/en/latest/features/mooncake_connector_usage/)
+combine the range with the request's physical block IDs. For example,
+the same range applies to both block pairs below.
+
+```text
+P0 block 17 + 64 bytes  ---- 32 bytes ---->  D0 block 5 + 32 bytes
+P0 block 23 + 64 bytes  ---- 32 bytes ---->  D0 block 9 + 32 bytes
+```
+
+Each connector controls its transfer protocol and checks which layouts
+it supports. Neither needs to know what `conv/k` means.
 
 ## What changes when a cache format changes?
 
 Suppose a GDN backend interleaves the convolution channels by time step.
-The bytes for `conv/q` now occur in several runs. D0 still needs `q0`,
+The bytes for `k0` now occur in several runs. D0 still needs `q0`,
 `k0`, `v0` and `R0`. Only the byte ranges change.
 
 The spec describes the new strides. The shared logic derives the new
