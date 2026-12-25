@@ -4,6 +4,9 @@
 //! Fast GPT-2 byte-level detokenization that writes into a single `Vec<u8>`,
 //! avoiding the `Vec<String>` / `String::join` assembly in fastokens' generic
 //! `Decoder::decode` pipeline.
+//!
+//! It also maps raw bytes to their byte-level vocabulary key
+//! ([`encode_byte_level`]); fastokens keeps its own table private.
 
 /// Reverse GPT-2 byte-to-unicode mapping: codepoint → original byte. The GPT-2
 /// table only emits codepoints in U+0000..U+0143, so a flat array suffices.
@@ -114,6 +117,27 @@ fn push_token_bytes(token: &str, bytes: &mut Vec<u8>) {
     }
 }
 
+/// GPT-2 byte-to-unicode mapping, the inverse of [`CHAR_TO_BYTE`].
+const BYTE_TO_CHAR: [char; 256] = build_byte_to_char();
+
+const fn build_byte_to_char() -> [char; 256] {
+    let mut table = ['\0'; 256];
+    let mut cp = 0;
+    while cp < CHAR_TO_BYTE.len() {
+        if let Some(b) = CHAR_TO_BYTE[cp] {
+            table[b as usize] = char::from_u32(cp as u32).unwrap();
+        }
+        cp += 1;
+    }
+    table
+}
+
+/// Byte-level encode raw bytes: the vocabulary key a byte-level BPE model
+/// stores for them.
+pub(crate) fn encode_byte_level(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| BYTE_TO_CHAR[b as usize]).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +224,21 @@ mod tests {
         // in a raw token instead of decoding to bytes 0x20 and 0xE9.
         assert_eq!(decode_byte_level(["\u{120}x\n"]), "\u{120}x\n");
         assert_eq!(decode_byte_level(["\ncafé"]), "\ncafé");
+    }
+
+    #[test]
+    fn encode_byte_level_matches_gpt2_table() {
+        let byte_to_char = build_byte_to_char_ref();
+        for b in 0u8..=255 {
+            assert_eq!(
+                encode_byte_level(&[b]),
+                byte_to_char[b as usize].to_string()
+            );
+        }
+        let bytes = "é I'\n".as_bytes();
+        assert_eq!(
+            decode_byte_level([encode_byte_level(bytes).as_str()]),
+            "é I'\n"
+        );
     }
 }
