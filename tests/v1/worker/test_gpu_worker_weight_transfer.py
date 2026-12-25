@@ -401,11 +401,12 @@ def test_missing_engine_raises():
         Worker.start_weight_update(worker)
 
 
-def test_finish_keep_incomplete_until_confirmed():
+@pytest.mark.parametrize("verify_model", ["target", "both"])
+def test_finish_verify_model_keeps_target_incomplete_until_confirmed(verify_model):
     engine = _RecordingEngine()
     worker = _make_worker(engine)
     Worker.start_weight_update(worker)
-    Worker.finish_weight_update(worker, keep_incomplete=True)
+    Worker.finish_weight_update(worker, verify_model=verify_model)
 
     assert worker._weight_update_active is False
     assert worker.model_runner.target_hook_calls == 1
@@ -419,28 +420,58 @@ def test_finish_keep_incomplete_until_confirmed():
     assert not Worker.has_incomplete_weight_update(worker)
 
 
-def test_finish_rejects_keep_incomplete_for_draft_update(monkeypatch):
+@pytest.mark.parametrize("verify_model", ["draft", "both"])
+def test_finish_verify_model_keeps_draft_incomplete_until_confirmed(
+    monkeypatch, verify_model
+):
     engine = _RecordingEngine()
     engine.supports_draft_weight_update = True
     worker = _make_worker(engine)
     monkeypatch.setattr(worker, "_set_draft_weight_update_target", lambda: None)
 
     Worker.start_draft_weight_update(worker)
-    with pytest.raises(RuntimeError, match="only supported for target"):
-        Worker.finish_weight_update(worker, keep_incomplete=True)
+    Worker.finish_weight_update(worker, verify_model=verify_model)
+    assert engine.finished
+    assert worker._weight_update_active is False
+    assert worker._incomplete_weight_updates == {True}
 
-    # Rejected before physical finish: session stays active and incomplete.
+    Worker.confirm_weight_update(worker)
+    assert not Worker.has_incomplete_weight_update(worker)
+
+
+def test_finish_rejects_mismatched_verify_model_before_finish(monkeypatch):
+    # Draft update cannot be verified with model="target".
+    engine = _RecordingEngine()
+    engine.supports_draft_weight_update = True
+    worker = _make_worker(engine)
+    monkeypatch.setattr(worker, "_set_draft_weight_update_target", lambda: None)
+
+    Worker.start_draft_weight_update(worker)
+    with pytest.raises(RuntimeError, match="does not cover the active draft"):
+        Worker.finish_weight_update(worker, verify_model="target")
     assert not engine.finished
     assert worker._weight_update_active is True
     assert Worker.has_incomplete_weight_update(worker)
 
-    # Normal draft finish without keep_incomplete still succeeds.
-    Worker.finish_weight_update(worker)
+    # Finishing the same draft session with verify_model="draft" still works.
+    Worker.finish_weight_update(worker, verify_model="draft")
     assert engine.finished
+    assert Worker.has_incomplete_weight_update(worker)
+    Worker.confirm_weight_update(worker)
     assert not Worker.has_incomplete_weight_update(worker)
 
+    # Target update cannot be verified with model="draft".
+    engine = _RecordingEngine()
+    worker = _make_worker(engine)
+    Worker.start_weight_update(worker)
+    with pytest.raises(RuntimeError, match="does not cover the active target"):
+        Worker.finish_weight_update(worker, verify_model="draft")
+    assert not engine.finished
+    assert worker._weight_update_active is True
+    assert Worker.has_incomplete_weight_update(worker)
 
-def test_confirm_preserves_active_and_unrelated_draft_incomplete():
+
+def test_confirm_preserves_active_and_other_model_incomplete(monkeypatch):
     # Confirm during an active session must not clear the in-flight update.
     worker = _make_worker(_RecordingEngine())
     Worker.start_weight_update(worker)
@@ -451,7 +482,17 @@ def test_confirm_preserves_active_and_unrelated_draft_incomplete():
     worker = _make_worker(_RecordingEngine())
     worker._incomplete_weight_updates.add(True)
     Worker.start_weight_update(worker)
-    Worker.finish_weight_update(worker, keep_incomplete=True)
+    Worker.finish_weight_update(worker, verify_model="target")
     Worker.confirm_weight_update(worker)
     assert worker._incomplete_weight_updates == {True}
-    assert Worker.has_incomplete_weight_update(worker)
+
+    # Confirming draft does not clear an unrelated incomplete target.
+    engine = _RecordingEngine()
+    engine.supports_draft_weight_update = True
+    worker = _make_worker(engine)
+    monkeypatch.setattr(worker, "_set_draft_weight_update_target", lambda: None)
+    worker._incomplete_weight_updates.add(False)
+    Worker.start_draft_weight_update(worker)
+    Worker.finish_weight_update(worker, verify_model="draft")
+    Worker.confirm_weight_update(worker)
+    assert worker._incomplete_weight_updates == {False}

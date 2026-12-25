@@ -10,7 +10,9 @@ use serde_json::Value as JsonValue;
 use vllm_metrics::METRICS;
 
 use crate::error::{ApiError, invalid_request};
-use crate::routes::weight_checker::{WeightCheckerModel, mismatches, weight_checksums};
+use crate::routes::rl::weight_checker::{
+    WeightCheckerModel, check_weight_checker_conflict, mismatches, weight_checksums,
+};
 use crate::state::AppState;
 use crate::utils::Json;
 use crate::utils::utility_call_error;
@@ -25,10 +27,30 @@ pub(crate) struct UpdateWeightsRequest {
     update_info: Option<JsonValue>,
 }
 
+impl UpdateWeightsRequest {
+    /// The backend-specific update info: one JSON object for every worker, or
+    /// a list of per-worker objects.
+    fn into_update_info(self) -> Result<JsonValue, ApiError> {
+        self.update_info
+            .filter(|info| {
+                info.is_object()
+                    || info.as_array().is_some_and(|items| items.iter().all(JsonValue::is_object))
+            })
+            .ok_or_else(|| {
+                invalid_request!(
+                    param = Some("update_info"),
+                    "'update_info' must be a JSON object or a list of per-worker JSON objects",
+                )
+            })
+    }
+}
+
 #[derive(Default, Deserialize)]
 pub(crate) struct FinishWeightUpdateRequest {
     weight_version: Option<String>,
     baseline: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    model: WeightCheckerModel,
 }
 
 #[derive(Deserialize)]
@@ -101,6 +123,25 @@ pub async fn shutdown_weight_transfer_engine(
     }))
 }
 
+/// Stage the next weight version while the engines keep serving.
+pub async fn stage_weights(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<UpdateWeightsRequest>,
+) -> Result<Json<MessageResponse>, ApiError> {
+    let update_info = body.into_update_info()?;
+
+    let _recorder = METRICS.api_server.record_weight_operation("stage");
+    state
+        .engine_core_client()
+        .stage_weights(update_info)
+        .await
+        .map_err(|error| utility_call_error("stage_weights", error))?;
+
+    Ok(Json(MessageResponse {
+        message: "Weights staged",
+    }))
+}
+
 /// Start a weight update transaction.
 pub async fn start_weight_update(
     State(state): State<Arc<AppState>>,
@@ -138,18 +179,7 @@ pub async fn update_weights(
     State(state): State<Arc<AppState>>,
     Json(body): Json<UpdateWeightsRequest>,
 ) -> Result<Json<MessageResponse>, ApiError> {
-    let update_info = body
-        .update_info
-        .filter(|info| {
-            info.is_object()
-                || info.as_array().is_some_and(|items| items.iter().all(JsonValue::is_object))
-        })
-        .ok_or_else(|| {
-            invalid_request!(
-                param = Some("update_info"),
-                "'update_info' must be a JSON object or a list of per-worker JSON objects",
-            )
-        })?;
+    let update_info = body.into_update_info()?;
 
     let _recorder = METRICS.api_server.record_weight_operation("update");
     state
@@ -172,44 +202,56 @@ pub async fn finish_weight_update(
     let request = body.map(|Json(request)| request).unwrap_or_default();
 
     let client = state.engine_core_client();
-    let _recorder = METRICS.api_server.record_weight_operation("finish");
     if request.baseline.is_some() {
-        client
-            .collective_rpc(
-                "finish_weight_update",
-                None,
-                Vec::<JsonValue>::new(),
-                BTreeMap::from([("keep_incomplete".to_string(), JsonValue::Bool(true))]),
-            )
-            .await
-            .map_err(|error| utility_call_error("finish_weight_update", error))?;
-    } else {
-        client
-            .finish_weight_update()
-            .await
-            .map_err(|error| utility_call_error("finish_weight_update", error))?;
+        check_weight_checker_conflict(client, request.model, false).await?;
     }
-
+    {
+        // The comparison below is not part of the operation.
+        let _recorder = METRICS.api_server.record_weight_operation("finish");
+        if request.baseline.is_some() {
+            client
+                .collective_rpc(
+                    "finish_weight_update",
+                    None,
+                    Vec::<JsonValue>::new(),
+                    BTreeMap::from([(
+                        "verify_model".to_string(),
+                        JsonValue::String(request.model.as_str().to_string()),
+                    )]),
+                )
+                .await
+                .map_err(|error| utility_call_error("finish_weight_update", error))?;
+        } else {
+            client
+                .finish_weight_update()
+                .await
+                .map_err(|error| utility_call_error("finish_weight_update", error))?;
+            if let Some(version) = &request.weight_version {
+                client
+                    .set_weight_version(version)
+                    .await
+                    .map_err(|error| utility_call_error("set_weight_version", error))?;
+            }
+        }
+    }
     let mismatches = match request.baseline {
         Some(baseline) => Some(mismatches(
-            &weight_checksums(client, WeightCheckerModel::Target).await?,
+            &weight_checksums(client, request.model).await?,
             &baseline,
         )),
         None => None,
     };
     let matched = mismatches.as_ref().map(Vec::is_empty);
-    if matched != Some(false) {
-        if matched == Some(true) {
-            client
-                .collective_rpc(
-                    "confirm_weight_update",
-                    None,
-                    Vec::<JsonValue>::new(),
-                    BTreeMap::<String, JsonValue>::new(),
-                )
-                .await
-                .map_err(|error| utility_call_error("confirm_weight_update", error))?;
-        }
+    if matched == Some(true) {
+        client
+            .collective_rpc(
+                "confirm_weight_update",
+                None,
+                Vec::<JsonValue>::new(),
+                BTreeMap::<String, JsonValue>::new(),
+            )
+            .await
+            .map_err(|error| utility_call_error("confirm_weight_update", error))?;
         if let Some(version) = request.weight_version {
             client
                 .set_weight_version(&version)

@@ -85,20 +85,21 @@ def server_url():
 
 class TestSingleGPU:
     @pytest.mark.parametrize(
-        "payload",
+        "path,payload",
         [
-            {},
-            {"action": "frobnicate"},
-            {"action": "compare"},
-            {"action": "checksum", "model": "invalid"},
-            [],
-            None,
+            ("/weight_checker", {}),
+            ("/weight_checker", {"action": "frobnicate"}),
+            ("/weight_checker", {"action": "compare"}),
+            ("/weight_checker", {"action": "checksum", "model": "invalid"}),
+            ("/weight_checker", {"action": "checksum", "model": None}),
+            ("/weight_checker", []),
+            ("/weight_checker", None),
+            ("/finish_weight_update", {"model": "invalid"}),
+            ("/finish_weight_update", {"model": None}),
         ],
     )
-    def test_invalid_request_returns_400(self, server_url, payload):
-        response = requests.post(
-            f"{server_url}/weight_checker", json=payload, timeout=10
-        )
+    def test_invalid_request_returns_400(self, server_url, path, payload):
+        response = requests.post(f"{server_url}{path}", json=payload, timeout=10)
         assert response.status_code == 400, response.text
         assert health(server_url) == 200
 
@@ -108,6 +109,13 @@ class TestSingleGPU:
             response = weight_checker(server_url, action, model="both")
             assert response.status_code == 409, response.text
             assert "resident speculative draft model" in response.text
+        finish_resp = requests.post(
+            f"{server_url}/finish_weight_update",
+            json={"baseline": target, "model": "draft"},
+            timeout=10,
+        )
+        assert finish_resp.status_code == 409, finish_resp.text
+        assert "resident speculative draft model" in finish_resp.text
         assert checksums(server_url) == target
 
     def test_checksum_is_stable_and_compare_reports_differences(self, server_url):
@@ -129,6 +137,16 @@ class TestSingleGPU:
     def test_reset_changes_weights_and_reload_restores_them(self, server_url):
         reset_reload_and_compare(server_url)
         assert ok(gen(server_url))
+
+
+def _incomplete_flags(url: str) -> list[str]:
+    resp = requests.post(
+        f"{url}/collective_rpc",
+        json={"method": "has_incomplete_weight_update"},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    return [str(flag).lower() for flag in resp.json()["results"]]
 
 
 @pytest.mark.skipif(
@@ -162,17 +180,7 @@ def test_ipc_weight_transfer_restores_reset_weights():
         assert requests.get(f"{url}/weight_info", timeout=10).json() == {
             "weight_version": "v1"
         }
-
-        def incomplete_flags() -> list[str]:
-            resp = requests.post(
-                f"{url}/collective_rpc",
-                json={"method": "has_incomplete_weight_update"},
-                timeout=10,
-            )
-            resp.raise_for_status()
-            return [str(flag).lower() for flag in resp.json()["results"]]
-
-        assert incomplete_flags() == ["false"]
+        assert _incomplete_flags(url) == ["false"]
 
         client.finish_weight_update = partial(  # type: ignore[method-assign]
             HTTPVLLMWeightSyncClient.finish_weight_update,
@@ -189,7 +197,7 @@ def test_ipc_weight_transfer_restores_reset_weights():
         assert requests.get(f"{url}/weight_info", timeout=10).json() == {
             "weight_version": "v1"
         }
-        assert incomplete_flags() == ["true"]
+        assert _incomplete_flags(url) == ["true"]
 
         with torch.no_grad():
             trainer_model.model.norm.weight.copy_(orig_norm)
@@ -197,7 +205,7 @@ def test_ipc_weight_transfer_restores_reset_weights():
         assert requests.get(f"{url}/weight_info", timeout=10).json() == {
             "weight_version": "v2"
         }
-        assert incomplete_flags() == ["false"]
+        assert _incomplete_flags(url) == ["false"]
 
 
 @multi_gpu_test(num_gpus=2)
@@ -352,9 +360,21 @@ def test_eagle_reset_and_recover(eagle_checkpoints):
     with paused_eagle_server(eagle_checkpoints) as (url, baseline, shared):
         target_keys = {key for key in baseline if not key.startswith("draft:")}
         draft_keys = baseline.keys() - target_keys
+        draft_baseline = {key: baseline[key] for key in draft_keys}
         target_shared = {key.removeprefix("draft:") for key in shared}
         target_client = HTTPVLLMWeightSyncClient(url)
-        draft_client = DraftWeightSyncClient(url)
+
+        def verify_draft(verify_baseline, verify_model):
+            client = DraftWeightSyncClient(url)
+            client.finish_weight_update = partial(  # type: ignore[method-assign]
+                client.finish_weight_update,
+                baseline=verify_baseline,
+                model=verify_model,
+            )
+            return client
+
+        draft_verify_client = verify_draft(draft_baseline, "draft")
+        both_verify_client = verify_draft(baseline, "both")
         draft_with_shared = nn.ModuleDict(
             {
                 **dict(draft.named_children()),
@@ -364,11 +384,15 @@ def test_eagle_reset_and_recover(eagle_checkpoints):
         )
         for model, reset_keys, restore in [
             ("target", target_keys | shared, [(target_client, target)]),
-            ("draft", draft_keys | target_shared, [(draft_client, draft_with_shared)]),
+            (
+                "draft",
+                draft_keys | target_shared,
+                [(draft_verify_client, draft_with_shared)],
+            ),
             (
                 "both",
                 baseline.keys(),
-                [(target_client, target), (draft_client, draft)],
+                [(target_client, target), (both_verify_client, draft)],
             ),
         ]:
             weight_checker(url, "reset", model=model).raise_for_status()
@@ -376,3 +400,16 @@ def test_eagle_reset_and_recover(eagle_checkpoints):
             for client, module in restore:
                 send_ipc_weights(client, module)
             assert_mismatches(url, baseline, set())
+
+        orig_fc = draft.fc.weight.detach().clone()
+        try:
+            with torch.no_grad():
+                draft.fc.weight.add_(1)
+            with pytest.raises(RuntimeError, match=r"draft:.*fc\.weight"):
+                send_ipc_weights(draft_verify_client, draft)
+            assert _incomplete_flags(url) == ["true"]
+        finally:
+            with torch.no_grad():
+                draft.fc.weight.copy_(orig_fc)
+            send_ipc_weights(draft_verify_client, draft)
+            assert _incomplete_flags(url) == ["false"]

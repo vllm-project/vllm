@@ -7,6 +7,9 @@ package vllm;
 import "google/protobuf/struct.proto";
 
 
+// A request that fails ends with a non-OK status. If the engine reported the
+// error, the status details hold a `google.rpc.ErrorInfo` with domain `vllm.ai`
+// and metadata `source: engine`, plus `code` when the engine gave one.
 service Inference {
   // Generates text given a prompt
   rpc Generate (GenerateRequest) returns (GenerateResponse) {}
