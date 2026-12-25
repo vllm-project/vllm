@@ -109,7 +109,7 @@ rmpv = { version = "1.3.1", features = ["with-serde"] }
 rustc-hash = "1.1.0"
 rustix = "1.1.4"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
-serde-json-fmt = "0.1.0"
+serde-json-fmt = "0.2.0"
 serde_default = "0.2.0"
 serde_json = { version = "1.0.145", features = ["float_roundtrip", "preserve_order"] }
 serde_path_to_error = "0.1.20"
