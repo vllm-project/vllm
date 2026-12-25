@@ -1719,7 +1719,10 @@ def test_lazy_cpu_store_recovers_an_evicted_conversation():
         while scheduler.requests or offload.has_pending_stores():
             simulate_store_completion(offload, _store(scheduler))
     assert _hit(scheduler, tokens) == 0
-    request = _start(scheduler, _request(tokens))
+    scheduler.add_request(request := _request(tokens))
+    # The load first waits for the stores of what it would evict.
+    for _ in range(2):
+        simulate_store_completion(offload, _store(scheduler))
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     _step(scheduler, finished_recving={request.request_id})
     assert _step(scheduler).scheduled_new_reqs[0].num_computed_tokens == 320

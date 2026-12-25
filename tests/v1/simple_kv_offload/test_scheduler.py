@@ -1493,6 +1493,111 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
     gpu_pool.free_blocks(fillers)
 
 
+def _put_on_cpu(fix: SchedulerFixture, num_blocks: int) -> Request:
+    """Lazily offload a new request of `num_blocks`, then evict it from the GPU."""
+    sched, gpu_pool = fix.scheduler, fix.gpu_block_pool
+    req = make_request(num_blocks=num_blocks)
+    gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, req, num_blocks))
+    fillers = _flush_old_blocks_to_lru_head(
+        gpu_pool, num_filler_blocks=gpu_pool.get_num_free_blocks() - num_blocks
+    )
+    num_stored = 0
+    while num_stored < num_blocks:
+        meta = sched.build_connector_meta(make_scheduler_output({}))
+        assert meta.store_gpu_blocks
+        num_stored += len(meta.store_gpu_blocks)
+        simulate_store_completion(sched, meta.store_event)
+        # Stored blocks go back to the head; evict them to reach the rest.
+        fillers += gpu_pool.get_new_blocks(len(meta.store_gpu_blocks))
+    gpu_pool.free_blocks(fillers)
+    return req
+
+
+def test_lazy_load_does_not_evict_last_copies() -> None:
+    """Lazy: a CPU load that needs more than one step's window evicts blocks with a
+    CPU copy, and the older blocks without one are offloaded first."""
+    fix = make_scheduler(num_cpu_blocks=64, num_gpu_blocks=64, lazy=True)
+    sched, gpu_pool = fix.scheduler, fix.gpu_block_pool
+    load = 2 * sched._target_free
+    req, copied = _put_on_cpu(fix, load), _put_on_cpu(fix, load)
+
+    # Free queue: `load` cached blocks without a CPU copy, then `load` with one.
+    not_copied = make_request(num_blocks=load)
+    for cached in (not_copied, copied):
+        gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, cached, load))
+    fillers = _flush_old_blocks_to_lru_head(
+        gpu_pool, num_filler_blocks=gpu_pool.get_num_free_blocks() - 2 * load
+    )
+
+    hit_tokens, _ = sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
+    assert hit_tokens == load * BLOCK_SIZE
+    load_blocks = gpu_pool.get_new_blocks(load)
+    sched.update_state_after_alloc(
+        req, KVCacheBlocks(blocks=(load_blocks,)), num_external_tokens=hit_tokens
+    )
+    meta = sched.build_connector_meta(make_scheduler_output({req.request_id: 1}))
+    simulate_store_completion(sched, meta.store_event)
+    assert _cpu_hit_tokens(sched, not_copied) == load * BLOCK_SIZE
+    gpu_pool.free_blocks(fillers)
+
+
+@pytest.mark.parametrize(("num_gpu_blocks", "num_cpu_blocks"), [(128, 256), (25, 29)])
+def test_lazy_load_waits_for_bounded_stores(
+    num_gpu_blocks: int, num_cpu_blocks: int
+) -> None:
+    """Lazy: when no block has a CPU copy, a CPU hit offloads a bounded number of
+    them, and lookups that repeat while the request waits add none. Once they are
+    stored the load fits, even if the CPU cannot hold a copy of every GPU block."""
+    fix = make_scheduler(
+        num_cpu_blocks=num_cpu_blocks, num_gpu_blocks=num_gpu_blocks, lazy=True
+    )
+    sched, gpu_pool = fix.scheduler, fix.gpu_block_pool
+    load = 2 * sched._target_free
+    req = _put_on_cpu(fix, load)
+    num_free = gpu_pool.get_num_free_blocks()
+    not_copied = make_request(num_blocks=num_free)
+    gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, not_copied, num_free))
+
+    num_pinned = []
+    for _ in range(3):
+        sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
+        num_pinned.append(num_free - gpu_pool.get_num_free_blocks())
+    assert num_pinned[0] and num_pinned == num_pinned[:1] * 3
+
+    meta = sched.build_connector_meta(make_scheduler_output({}))
+    simulate_store_completion(sched, meta.store_event)
+    assert not sched._store_event_to_reqs
+    sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
+    assert gpu_pool.get_num_free_blocks() >= load
+
+
+def test_lazy_stores_keep_the_copies_they_walk_past() -> None:
+    """Lazy: stores into a full CPU evict the copy of a block that is far from GPU
+    eviction, not the older copy of a block that the GPU evicts next."""
+    fix = make_scheduler(num_cpu_blocks=2 * 8 + 1, num_gpu_blocks=64, lazy=True)
+    sched, gpu_pool = fix.scheduler, fix.gpu_block_pool
+    target = sched._target_free
+    assert target == 8
+    near_eviction, cpu_only = _put_on_cpu(fix, target // 2), _put_on_cpu(fix, target)
+
+    # Free queue: half a window with old CPU copies, then half without any.
+    not_copied = make_request(num_blocks=target // 2)
+    for cached in (near_eviction, not_copied):
+        gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, cached, target // 2))
+    fillers = _flush_old_blocks_to_lru_head(
+        gpu_pool, num_filler_blocks=gpu_pool.get_num_free_blocks() - target
+    )
+    sched.cpu_block_pool.get_new_blocks(target // 2)  # no uncached CPU blocks left
+    meta = sched.build_connector_meta(make_scheduler_output({}))
+    assert len(meta.store_gpu_blocks) == target // 2
+    simulate_store_completion(sched, meta.store_event)
+
+    for kept in (near_eviction, not_copied):
+        assert _cpu_hit_tokens(sched, kept) == target // 2 * BLOCK_SIZE
+    assert _cpu_hit_tokens(sched, cpu_only) < target * BLOCK_SIZE
+    gpu_pool.free_blocks(fillers)
+
+
 # ---------------------------------------------------------------------------
 # Test 3: LRU eviction order
 # ---------------------------------------------------------------------------
