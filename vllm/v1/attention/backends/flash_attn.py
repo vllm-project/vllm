@@ -1749,7 +1749,7 @@ class FlashAttentionImpl(AttentionImpl):
         num_context_prefills = attn_metadata.num_prefill_reqs
         num_decode_tokens = attn_metadata.num_decode_tokens
         num_context_prefill_tokens = attn_metadata.num_prefill_tokens
-        split_dcp_context = not group_query and should_split_fa2_dcp_context_attention(
+        split_dcp_context = should_split_fa2_dcp_context_attention(
             self.vllm_flash_attn_version,
             max_seqlen_q,
             num_reqs,
@@ -1784,7 +1784,7 @@ class FlashAttentionImpl(AttentionImpl):
                 k_descale,
                 v_descale,
                 attn_metadata.max_num_splits,
-                self.num_heads,
+                num_heads,
                 self.dcp_world_size,
                 num_decodes,
                 num_context_prefills,
