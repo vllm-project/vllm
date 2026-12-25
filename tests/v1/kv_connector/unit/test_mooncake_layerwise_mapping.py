@@ -73,10 +73,9 @@ class BlockMappingTests(unittest.TestCase):
             with self.subTest(num_spec=num_spec):
                 # Scratch slots must be excluded before compacting nulls.
                 src_scratch = [30, 0, 32][:num_spec]
-                dst_scratch = [40, 0, 42][:num_spec]
                 result = mapping._build_state_block_slice(
                     [0, 12, 0, 13] + src_scratch,
-                    [0, 23] + dst_scratch,
+                    [23],
                     token_end=543,
                     null_block=0,
                     num_speculative_blocks=num_spec,
@@ -87,7 +86,7 @@ class BlockMappingTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "missing"):
                     mapping._build_state_block_slice(
                         [13] + src_scratch,
-                        [22, 23] + dst_scratch,
+                        [22, 23],
                         token_end=543,
                         null_block=0,
                         num_speculative_blocks=num_spec,
@@ -95,7 +94,7 @@ class BlockMappingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing"):
             mapping._build_state_block_slice(
                 [30, 31, 32],
-                [23, 40, 41, 42],
+                [23],
                 token_end=543,
                 null_block=0,
                 num_speculative_blocks=3,
