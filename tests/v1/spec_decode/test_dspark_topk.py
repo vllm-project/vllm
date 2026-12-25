@@ -627,3 +627,47 @@ def test_fused_topk_walk_greedy_with_confidence_head():
     expected = reference.model.markov_embed(prev).float().sum(-1)
     for spec in paths:
         torch.testing.assert_close(spec.draft_token_confidence_probs[:batch], expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_fused_topk_walk_clears_candidates_across_draft_lengths():
+    """Walks of different draft lengths share the cached-ids rows, so a longer
+    walk after a shorter one still clears every earlier candidate."""
+    batch = 5
+    fused = _topk_speculator(batch, 1.0, False, fused=True)
+    reference = _topk_speculator(batch, 1.0, False, fused=True)
+    walk = fused._topk_walk
+    assert walk is not None and fused.draft_logits is not None
+    n_spec = fused.num_speculative_steps
+    final = fused.model.base_logits.clone()
+
+    def run(spec, logits: torch.Tensor, steps: int) -> None:
+        spec._topk_walk.num_steps = steps
+        values, ids = logits.view(batch, n_spec, -1)[:, :steps].topk(
+            spec._draft_topk, dim=-1
+        )
+
+        def head(x):
+            return x.view(batch, n_spec)[:, :steps].reshape(-1)
+
+        spec._topk_walk.sample(
+            values,
+            ids,
+            spec.input_buffers.input_ids[spec._anchor_idx],
+            head(spec.sample_idx_mapping),
+            head(spec.sample_pos),
+            spec.temperature,
+            spec.seeds,
+            spec.draft_tokens,
+            spec.draft_logits,
+            spec.use_fp64_gumbel,
+        )
+
+    run(fused, final.roll(1, dims=0), n_spec)
+    run(fused, final.roll(2, dims=0), n_spec // 2)
+    run(fused, final, n_spec)
+    run(reference, final, n_spec)
+
+    assert reference.draft_logits is not None
+    assert torch.equal(fused.draft_logits.values, reference.draft_logits.values)
+    torch.testing.assert_close(fused.draft_tokens, reference.draft_tokens)
