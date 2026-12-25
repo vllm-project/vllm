@@ -119,6 +119,7 @@ class ThreadedWatchDog(WatchDog):
                 try:
                     handler(reason)
                 except Exception as e:
+
                     def _handler_name(handler):
                         for attr in ("__qualname__", "__name__"):
                             name = getattr(handler, attr, None)
@@ -126,7 +127,7 @@ class ThreadedWatchDog(WatchDog):
                                 return name
                         func = getattr(handler, "func", None)
                         if callable(func) and func is not handler:
-                            return f"partial({_handler_name(func, 2)})"
+                            return f"partial({_handler_name(func)})"
                         return type(handler).__name__
 
                     name = _handler_name(handler)
