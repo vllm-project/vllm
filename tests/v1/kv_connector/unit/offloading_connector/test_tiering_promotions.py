@@ -219,7 +219,13 @@ def test_resent_prompt_larger_than_the_cpu_tier_loads_what_fits(prompt_chunks):
     _run("full", prompt_chunks, CAPACITY_CHUNKS * BS, resend=True)
 
 
-def test_oversized_hit_is_looked_up_only_to_the_cpu_tier_capacity():
+@pytest.mark.parametrize(
+    "layout,expected_hit_tokens",
+    [("full", 48), ("full/full", 24), ("full/swa2", 40)],
+)
+def test_oversized_hit_is_looked_up_only_to_the_cpu_tier_capacity(
+    layout, expected_hit_tokens
+):
     """The walk stops at what one load can read, so its hit commits as is."""
     commit_hits = TieringOffloadingManager.commit_hits
     committed = []
@@ -229,7 +235,7 @@ def test_oversized_hit_is_looked_up_only_to_the_cpu_tier_capacity():
         return commit_hits(self, keys, *args, **kwargs)
 
     with patch.object(TieringOffloadingManager, "commit_hits", record_commit_hits):
-        _run("full", 16, CAPACITY_CHUNKS * BS)
+        _run(layout, 16, expected_hit_tokens)
     assert max(committed) == CAPACITY_CHUNKS
 
 

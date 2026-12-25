@@ -2094,7 +2094,7 @@ class TieringOffloadingManager(OffloadingManager):
         )
         # A load reads every key from the primary tier.
         return RequestOffloadingContext(
-            policy=policy, max_load_keys=self.primary_tier._num_chunks
+            policy=policy, max_load_keys=self.primary_tier.num_chunks
         )
 
     @override
