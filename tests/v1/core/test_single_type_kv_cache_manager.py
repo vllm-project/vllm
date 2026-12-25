@@ -6,7 +6,7 @@ import random
 import pytest
 import torch
 
-from tests.v1.core.utils import new_kv_cache_group, new_mamba_layer
+from tests.v1.core.utils import new_kv_cache_group
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
@@ -103,32 +103,6 @@ def test_mamba_speculative_block_relocation_requires_exclusive_ownership():
     block_pool.touch((pinned_block,))
     with pytest.raises(AssertionError, match="exclusively owned and unhashed"):
         manager._relocate_speculative_block([pinned_block], 0)
-
-
-def test_mamba_admission_skips_null_padding():
-    """Only the final state of a Mamba hit can consume a free block."""
-    layer = new_mamba_layer(
-        enable_prefix_caching=True, num_speculative_blocks=0, block_size=4
-    )
-    pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=4)
-    manager = MambaManager(
-        new_kv_cache_group(["layer"], layer),
-        block_pool=pool,
-        enable_caching=True,
-        kv_cache_group_id=0,
-        scheduler_block_size=4,
-    )
-
-    class PaddedHit(list[KVCacheBlock]):
-        def __iter__(self):
-            raise AssertionError("admission scanned the Mamba prefix")
-
-    (state,) = pool.get_new_blocks(1)
-    hit = PaddedHit([pool.null_block, pool.null_block, state])
-    # One block for the next token, plus the hit only when it is idle.
-    assert manager.get_num_blocks_to_allocate("r", 13, hit, 12, 12, 13) == 1
-    pool.free_blocks([state])
-    assert manager.get_num_blocks_to_allocate("r", 13, hit, 12, 12, 13) == 2
 
 
 def test_mamba_retirement_crosses_null_gaps():

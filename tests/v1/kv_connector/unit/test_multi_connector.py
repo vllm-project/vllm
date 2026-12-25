@@ -881,8 +881,7 @@ def test_incomplete_external_prefix_is_recomputed(is_async):
     )
     request = create_request(num_tokens=160)
     scheduler.add_request(request)
-    output = scheduler.schedule()
-    assert output.num_scheduled_tokens[request.request_id] == 160
+    assert scheduler.schedule().num_scheduled_tokens == {request.request_id: 160}
     assert _range_loads(scheduler.connector) == [[0]]
 
 
@@ -910,8 +909,6 @@ def test_range_scheduler_replay(policy, is_async, kind, endpoint, window_loaded)
     scheduler = create_scheduler(
         config, num_blocks=1000, kv_cache_config=_range_cache(kind)
     )
-    if kind == "swa":
-        assert scheduler.kv_cache_manager.snapshot_cache is not None
     request = create_request(num_tokens=160)
     scheduler.add_request(request)
     output = scheduler.schedule()

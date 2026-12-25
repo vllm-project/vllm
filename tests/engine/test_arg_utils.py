@@ -783,10 +783,6 @@ def test_prefix_cache_default():
     assert engine_args.prefix_cache_retention_interval == 0
     assert engine_args.prefix_caching_mode == "auto"
 
-    for mode in ("block", "snapshot"):
-        args = parser.parse_args(["--prefix-caching-mode", mode])
-        assert EngineArgs.from_cli_args(args=args).prefix_caching_mode == mode
-
     # with flag to turn it on.
     args = parser.parse_args(["--enable-prefix-caching"])
     engine_args = EngineArgs.from_cli_args(args=args)

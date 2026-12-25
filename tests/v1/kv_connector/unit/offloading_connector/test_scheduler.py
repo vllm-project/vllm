@@ -10260,8 +10260,7 @@ def test_sliding_window_cache_reset_next_to_full_attention(
         block_size=block_size,
         num_gpu_blocks=100,
         async_scheduling=async_scheduling,
-        # The runner reads a block's position after its ID can be reused. Block
-        # mode reuses each ID for the same position.
+        # The runner needs each block ID to be reused for the same position.
         prefix_caching_mode="block",
         kv_cache_groups=[
             make_kv_cache_group(

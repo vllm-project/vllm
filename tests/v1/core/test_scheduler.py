@@ -9451,7 +9451,6 @@ def test_ec_connector_waits_for_embeddings_in_prefix_replay(
         ec_role="ec_consumer",
     )
     scheduler.prefix_replay_tokens = replay_tokens
-    # The synthetic replay window is separate from the cached attention group.
     scheduler.prefix_replay_group_ids = (1,)
     if not local_hit:
         connector = scheduler.connector

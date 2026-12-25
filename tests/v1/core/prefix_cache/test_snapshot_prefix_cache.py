@@ -27,7 +27,6 @@ from vllm.utils.collection_utils import chunk_list
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
-    KVCacheBlock,
     get_request_block_hasher,
     hash_block_tokens,
     init_none_hash,
@@ -368,17 +367,26 @@ def _resumable(cache: SnapshotCache) -> list[int]:
     return sorted(node.position for node in cache.nodes.values() if node.resumable)
 
 
-def test_pressure_on_one_pool_keeps_snapshots_that_share_their_window_there():
-    """Each has a convolution state of its own, but in the other pool."""
-    scheduler, _, pool = _split_pools("conv", gid=2, retention_interval=None)
-    cache = _cache(scheduler)
-    _run(scheduler, _request(list(range(6 * BS + 1))))
-    before = _resumable(cache)
-    assert before == [BS * i for i in range(1, 7)]
-    taken = pool.get_new_blocks(pool.free_block_queue.num_free_blocks + 1)
-    assert _resumable(cache) == before[:-1]
-    pool.free_blocks(taken)
-    check_cache(cache, quiescent=True)
+@pytest.mark.parametrize(
+    ("layout", "pressed", "ends"),
+    [("tails", 0, range(96, 145, 48)), ("conv", 1, range(16, 145, 16))],
+)
+def test_pressure_on_one_pool_evicts_no_more_than_needed(layout, pressed, ends):
+    """In `tails`, the last snapshot shares a block with an older one, but has one to
+    itself. In `conv`, each has a state of its own, but in the other pool."""
+    scheduler, *pools = _split_pools(
+        layout,
+        gid=2,
+        match_unit=BS,
+        max_num_batched_tokens=3 * BS,
+        retention_interval=None,
+    )
+    _run(scheduler, _request(range(9 * BS + 1)))
+    before = _resumable(_cache(scheduler))
+    assert before == [*ends]
+    pools[pressed].free_blocks(_take(pools[pressed]))
+    assert _resumable(_cache(scheduler)) == before[:-1]
+    _check(scheduler, quiescent=True)
 
 
 def test_attention_pool_frees_a_conversation_from_its_end():
@@ -415,21 +423,6 @@ def test_attention_pool_takes_the_partial_block_of_an_older_turn():
         _turn(scheduler, range(n * BS + 1))
     _take(kv_pool, 2)
     assert _resumable(_cache(scheduler)) == [4 * BS, 7 * BS]
-
-
-def test_attention_pool_evicts_no_more_than_needed():
-    """The last snapshot shares a block with an older one, but has one to itself."""
-    scheduler, kv_pool, _ = _split_pools(
-        "tails",
-        gid=2,
-        match_unit=BS,
-        max_num_batched_tokens=3 * BS,
-        retention_interval=None,
-    )
-    _run(scheduler, _request(range(9 * BS + 1)))
-    before = _resumable(_cache(scheduler))
-    _take(kv_pool)
-    assert _resumable(_cache(scheduler)) == before[:-1]
 
 
 def test_attention_pool_in_use_costs_one_conversation():
@@ -474,6 +467,20 @@ def test_miss_reads_few_blocks():
             hit = _cache(scheduler).match(_request(tokens).block_hashes, n * BS, n * BS)
         assert hit[1:] == (None, 0, num_cached * BS)
         assert lookup.call_count <= 2 * n.bit_length()
+
+
+def test_admission_reads_only_the_last_state_of_a_hit():
+    """A long Mamba hit is null blocks up to its state, which takes a free block only
+    when it is idle."""
+    manager = _scheduler("mamba").kv_cache_manager.coordinator.single_type_managers[1]
+    pool = manager.block_pool
+    (state,) = pool.get_new_blocks(1)
+    not_iterable = type("Hit", (list,), {"__iter__": None})
+    hit = not_iterable([pool.null_block] * 2 + [state])
+    end = 3 * BS
+    assert manager.get_num_blocks_to_allocate("r", end + 1, hit, end, end, end + 1) == 1
+    pool.free_blocks([state])
+    assert manager.get_num_blocks_to_allocate("r", end + 1, hit, end, end, end + 1) == 2
 
 
 @pytest.mark.parametrize(("layout", "gid"), [("mamba", 0), ("swa", 1), ("tails", 2)])
@@ -593,22 +600,6 @@ class _CountingLRU(SnapshotLRU):
         for node in super().__iter__():
             self.visits += 1
             yield node
-
-
-def _commit_windows(
-    scheduler: Scheduler, ends: Sequence[int]
-) -> tuple[Request, list[KVCacheBlock], list[KVCacheBlock]]:
-    """Commit snapshots that end after each block count in `ends`. Return the
-    active request and its blocks."""
-    pool = scheduler.kv_cache_manager.block_pool
-    n = ends[-1]
-    req = _request(list(range(n * BS)))
-    fa, swa = pool.get_new_blocks(n), pool.get_new_blocks(n)
-    for gid, blocks in enumerate((fa, swa)):
-        pool.cache_full_blocks(req, blocks, 0, n, BS, gid, materialized=True)
-    for i in ends:
-        _cache(scheduler).commit(req, i * BS, (fa, swa))
-    return req, fa, swa
 
 
 def test_eviction_does_not_revisit_a_long_session():

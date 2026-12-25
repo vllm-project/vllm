@@ -328,8 +328,7 @@ async def test_metrics_exist(
     for sample in cache_config_samples:
         assert sample.labels.get("kv_cache_size_tokens") not in (None, "None", "")
         assert sample.labels.get("kv_cache_max_concurrency") not in (None, "None", "")
-        # The resolved mode, not the "auto" default.
-        assert sample.labels.get("prefix_caching_mode") == "block"
+        assert sample.labels.get("prefix_caching_mode") == "block"  # not "auto"
 
 
 @pytest.mark.asyncio
