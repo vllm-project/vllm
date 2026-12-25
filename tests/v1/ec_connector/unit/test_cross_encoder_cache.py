@@ -845,7 +845,7 @@ def store_admission_scheduler(monkeypatch, request):
     instance = scheduler.ECMooncakeScheduler(config)
     manager = EncoderCacheManager(16, enable_events=True)
     instance.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
-    instance.bind_store_load_reservation(manager)
+    instance.bind_encoder_cache_reservation(manager.reserve_loads)
     try:
         yield instance, manager
     finally:

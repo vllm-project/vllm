@@ -686,3 +686,129 @@ def test_reservation_is_hidden_until_completion(success):
     manager.free(owner)
     manager.free(other)
     assert manager.num_freeable_slots == 4
+
+
+@pytest.mark.parametrize("success", [True, False])
+@pytest.mark.parametrize("cancelled", ["owner", "peer", "both", "neither"])
+def test_shared_loads_keep_io_holds_until_siblings_settle(success, cancelled):
+    """Cancellation cannot free in-flight loads or another request's result."""
+    from tests.v1.core.utils import create_requests
+
+    owner, peer = create_requests(
+        num_requests=2,
+        num_tokens=12,
+        mm_hashes_list=[["a", "b"], ["a"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=0, length=2),
+                PlaceholderRange(offset=2, length=3),
+            ],
+            [PlaceholderRange(offset=0, length=2)],
+        ],
+        req_ids=["owner", "peer"],
+    )
+    manager = EncoderCacheManager(10, enable_events=True)
+    owning = manager.reserve_loads(owner, [0, 1])
+    sharing = manager.reserve_loads(peer, [0])
+    assert owning is not None and sharing is not None
+    assert manager.num_free_slots == manager.num_freeable_slots == 5
+    assert not manager.request_cached_ids
+    assert not manager.check_and_update_cache(owner, 0)
+    assert manager.get_cached_num_encoder_embeds(owner, 0, include_pending=True) == 2
+    if cancelled in {"owner", "both"}:
+        manager.free(owner)
+    if cancelled in {"peer", "both"}:
+        manager.free(peer)
+    owning["a"](success)
+    sharing["a"](success)
+    assert manager.num_freeable_slots == 5
+    assert set(manager.request_cached_ids) <= {"owner", "peer"}
+    owning["b"](success)
+    expected = set()
+    if success:
+        if cancelled not in {"owner", "both"}:
+            expected.add("owner")
+        if cancelled not in {"peer", "both"}:
+            expected.add("peer")
+    assert set(manager.request_cached_ids) == expected
+    assert len(manager.take_events()) == (2 if success else 0)
+    manager.free(owner)
+    manager.free(peer)
+    assert manager.num_freeable_slots == 10
+    assert manager.num_free_slots == (5 if success else 10)
+    if success:
+        assert manager.get_cached_num_encoder_embeds(owner, 0) == 2
+    else:
+        assert (
+            manager.get_cached_num_encoder_embeds(owner, 0, include_pending=True)
+            is None
+        )
+    assert not manager.get_freed_mm_hashes()
+
+
+def test_load_group_pins_existing_targets_before_eviction():
+    """Admitting a new sibling must not evict a group's already-ready target."""
+    from tests.v1.core.utils import create_requests
+
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=12,
+        mm_hashes_list=[["new", "ready", "victim"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=0, length=2),
+                PlaceholderRange(offset=2, length=2),
+                PlaceholderRange(offset=4, length=2),
+            ]
+        ],
+    )
+    manager = EncoderCacheManager(4)
+    manager.allocate(request, 1)
+    manager.allocate(request, 2)
+    manager.free(request)
+    releases = manager.reserve_loads(request, [0, 1])
+    assert releases is not None
+    assert manager.get_freed_mm_hashes() == ["victim"]
+    assert manager.get_cached_num_encoder_embeds(request, 1) == 2
+    assert manager.num_free_slots == manager.num_freeable_slots == 0
+    releases["ready"](True)
+    manager.free_encoder_input(request, 1)
+    assert manager.num_freeable_slots == 0
+    releases["new"](False)
+    assert manager.num_free_slots == 2
+    assert manager.num_freeable_slots == 4
+    assert (
+        manager.get_cached_num_encoder_embeds(request, 0, include_pending=True) is None
+    )
+    assert manager.get_cached_num_encoder_embeds(request, 1) == 2
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_late_load_completion_does_not_restore_cancelled_request(reset):
+    """A cancelled load cannot attach references to a resumed or reset request."""
+    from tests.v1.core.utils import create_requests
+
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=12,
+        mm_hashes_list=[["a"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=2)]],
+    )
+    manager = EncoderCacheManager(4, enable_events=True)
+    old = manager.reserve_loads(request, [0])
+    assert old is not None
+    manager.free(request)
+    if reset:
+        manager.reset()
+        manager.take_events()
+    current = manager.reserve_loads(request, [0])
+    assert current is not None
+    old["a"](True)
+    assert not manager.get_cached_input_ids(request)
+    assert manager.num_freeable_slots == 2
+    current["a"](True)
+    assert manager.get_cached_input_ids(request) == {0}
+    assert manager.num_free_slots == manager.num_freeable_slots == 2
+    assert len(manager.take_events()) == 1
+    manager.free(request)
+    assert manager.num_freeable_slots == 4

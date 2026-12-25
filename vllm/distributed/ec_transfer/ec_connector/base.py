@@ -46,6 +46,11 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 
+EncoderCacheReservation = Callable[
+    ["Request", list[int]], dict[str, Callable[[bool], None]] | None
+]
+
+
 class ECConnectorRole(enum.Enum):
     # Connector running in the scheduler process
     SCHEDULER = 0
@@ -273,6 +278,10 @@ class ECConnectorBase(ABC):
         self, query: Callable[["Request", int], int | None]
     ) -> None:
         """Provide a read-only query for each input's cached embedding count."""
+        return
+
+    def bind_encoder_cache_reservation(self, reserve: EncoderCacheReservation) -> None:
+        """Bind Manager-owned load admission and completion callbacks."""
         return
 
     def set_waiting_lora_blocked(self, is_blocked: Callable[["Request"], bool]) -> None:
