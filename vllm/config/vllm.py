@@ -3860,7 +3860,6 @@ class VllmConfig:
             "prefill context parallelism is enabled": (
                 parallel.prefill_context_parallel_size > 1
             ),
-            "block verification is enabled": spec.rejection_sample_method == "block",
             "FLy (or its synthetic cost overlay) is configured": (
                 spec.rejection_sample_method != "standard"
                 and spec.fly_window_size is not None

@@ -2053,7 +2053,6 @@ def test_batch_sharded_sampling_rejects_return_sampling_mask():
             {},
             "prefill context parallelism is enabled",
         ),
-        ({}, {"rejection_sample_method": "block"}, "block verification is enabled"),
         ({}, {"rejection_sample_method": "fly"}, "FLy .* is configured"),
         (
             {},

@@ -832,6 +832,9 @@ class VocabShardedVerifier:
         reason = None
         if not isinstance(rejection_sampler, RejectionSampler):
             reason = "the model uses a custom rejection sampler"
+        elif rejection_sampler.use_block_verification:
+            # Its cumulative acceptance ratios sum residuals over whole rows.
+            reason = "block verification reads gathered logits"
         elif not hasattr(model, "compute_logits_local"):
             reason = f"{type(model).__name__} does not implement compute_logits_local"
         else:
