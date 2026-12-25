@@ -14,11 +14,12 @@ from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
 from .op import exp
-from .utils import FLA_CHUNK_SIZE, is_cdna3
+from .utils import FLA_CHUNK_SIZE, check_shared_mem, is_cdna3
 
+BK_LIST = [32, 64, 128] if check_shared_mem() else [32, 64]
 _KKT_STOCK = [
     triton.Config({"BK": BK}, num_warps=num_warps, num_stages=num_stages)
-    for BK in [32, 64, 128]
+    for BK in BK_LIST
     for num_warps in [2, 4, 8]
     for num_stages in [2, 3, 4]
 ]
