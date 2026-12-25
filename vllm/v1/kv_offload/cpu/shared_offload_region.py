@@ -258,16 +258,20 @@ def _libc_madvise() -> Callable[[int, int, int], int]:
     return madvise_fn
 
 
+def _hugetlbfs_allocation_error(length: int) -> RuntimeError:
+    return RuntimeError(
+        f"Could not allocate {length} bytes for the CPU KV offload "
+        "region from HugeTLB pages. Reserve enough hugepages on the "
+        "host and allow them in the container."
+    )
+
+
 def _truncate_file(fd: int, length: int, *, use_hugetlbfs: bool) -> None:
     try:
         os.ftruncate(fd, length)
     except OSError as e:
         if use_hugetlbfs:
-            raise RuntimeError(
-                f"Could not allocate {length} bytes for the CPU KV offload "
-                "region from HugeTLB pages. Reserve enough hugepages on the "
-                "host and allow them in the container."
-            ) from e
+            raise _hugetlbfs_allocation_error(length) from e
         raise
 
 
@@ -496,12 +500,19 @@ class SharedOffloadRegion:
                 self._mmap_offset = (-base) % thp_alignment
                 self._map_segments()
             elif single:
-                self.mmap_obj = mmap.mmap(
-                    self.fd,
-                    self.mapped_size_bytes,
-                    flags=mmap.MAP_SHARED,
-                    prot=mmap.PROT_READ | mmap.PROT_WRITE,
-                )
+                try:
+                    self.mmap_obj = mmap.mmap(
+                        self.fd,
+                        self.mapped_size_bytes,
+                        flags=mmap.MAP_SHARED,
+                        prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                    )
+                except OSError as e:
+                    if use_hugetlbfs:
+                        raise _hugetlbfs_allocation_error(
+                            self.mapped_size_bytes
+                        ) from e
+                    raise
             else:
                 reservation = os.memfd_create("vllm_offload_reservation")
                 try:

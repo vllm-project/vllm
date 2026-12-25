@@ -121,6 +121,7 @@ def test_validate_rejects_non_hugetlbfs_mount(tmp_path, monkeypatch):
         "_get_mount_info",
         lambda _: MountInfo(str(tmp_path), "tmpfs", ()),
     )
+    monkeypatch.setattr(memory_module, "_get_statfs_info", lambda _: None)
 
     with pytest.raises(ValueError, match="must be backed by hugetlbfs"):
         config.validate()
@@ -139,6 +140,11 @@ def test_validate_rejects_mount_page_size_mismatch(tmp_path, monkeypatch):
         "_get_mount_info",
         lambda _: MountInfo(str(tmp_path), "hugetlbfs", ("pagesize=2M",)),
     )
+    monkeypatch.setattr(
+        memory_module,
+        "_get_statfs_info",
+        lambda _: (memory_module._HUGETLBFS_MAGIC, HUGEPAGE_2MB),
+    )
 
     with pytest.raises(ValueError, match="does not match hugetlbfs mount"):
         config.validate()
@@ -156,6 +162,11 @@ def test_validate_accepts_matching_hugetlbfs_mount(tmp_path, monkeypatch):
         memory_module,
         "_get_mount_info",
         lambda _: MountInfo(str(tmp_path), "hugetlbfs", ("pagesize=2M",)),
+    )
+    monkeypatch.setattr(
+        memory_module,
+        "_get_statfs_info",
+        lambda _: (memory_module._HUGETLBFS_MAGIC, HUGEPAGE_2MB),
     )
 
     config.validate()
@@ -282,3 +293,26 @@ def test_cpu_offloading_spec_accepts_memory_config_keys():
         "cpu_memory_path",
         "cpu_hugepage_block_size",
     } <= CPUOffloadingSpec.extra_config_keys
+
+
+def test_validate_prefers_statfs_over_hidden_mountinfo_entry(
+    tmp_path, monkeypatch
+):
+    config = CPUOffloadMemoryConfig.from_extra_config(
+        {
+            "cpu_memory_backend": "hugetlbfs",
+            "cpu_memory_path": str(tmp_path),
+            "cpu_hugepage_block_size": "2MB",
+        }
+    )
+    monkeypatch.setattr(
+        memory_module,
+        "_get_mount_info",
+        lambda _: MountInfo(str(tmp_path), "hugetlbfs", ("pagesize=2M",)),
+    )
+    monkeypatch.setattr(
+        memory_module, "_get_statfs_info", lambda _: (0xEF53, 4096)
+    )
+
+    with pytest.raises(ValueError, match="must be backed by hugetlbfs"):
+        config.validate()

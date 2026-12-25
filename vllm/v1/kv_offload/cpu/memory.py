@@ -159,31 +159,36 @@ def _validate_hugetlbfs_directory(directory: str, expected_page_size: int) -> No
         )
 
     mount_info = _get_mount_info(real_path)
-    if mount_info is not None and mount_info.fs_type != "hugetlbfs":
-        raise ValueError(
-            "cpu_memory_path for cpu_memory_backend='hugetlbfs' must be backed "
-            f"by hugetlbfs; found filesystem type {mount_info.fs_type!r} at "
-            f"{mount_info.mount_point!r}"
-        )
-    mount_page_size = (
-        _get_hugetlbfs_page_size(mount_info) if mount_info is not None else None
-    )
-    if mount_page_size is None:
-        statfs_info = _get_statfs_info(real_path)
-        if statfs_info is None:
-            raise ValueError(
-                "Could not determine filesystem type and page size for "
-                f"cpu_memory_path {directory!r}; /proc/self/mountinfo is "
-                "unavailable or incomplete and statfs failed"
-            )
-        fs_type, statfs_page_size = statfs_info
+    statfs_info = _get_statfs_info(real_path)
+    if statfs_info is not None:
+        # statfs sees the visible mount even when mountinfo has stacked
+        # entries for the same mount point.
+        fs_type, mount_page_size = statfs_info
         if fs_type != _HUGETLBFS_MAGIC:
             raise ValueError(
                 "cpu_memory_path for cpu_memory_backend='hugetlbfs' must be backed "
                 f"by hugetlbfs; found filesystem type 0x{fs_type:x} at "
                 f"{real_path!r}"
             )
-        mount_page_size = statfs_page_size
+    elif mount_info is not None:
+        if mount_info.fs_type != "hugetlbfs":
+            raise ValueError(
+                "cpu_memory_path for cpu_memory_backend='hugetlbfs' must be backed "
+                f"by hugetlbfs; found filesystem type {mount_info.fs_type!r} at "
+                f"{mount_info.mount_point!r}"
+            )
+        mount_page_size = _get_hugetlbfs_page_size(mount_info)
+        if mount_page_size is None:
+            raise ValueError(
+                "Could not determine hugetlbfs page size for cpu_memory_path "
+                f"{directory!r}; mountinfo has no pagesize option and statfs failed"
+            )
+    else:
+        raise ValueError(
+            "Could not determine filesystem type and page size for "
+            f"cpu_memory_path {directory!r}; /proc/self/mountinfo is "
+            "unavailable or incomplete and statfs failed"
+        )
     if mount_page_size != expected_page_size:
         raise ValueError(
             "cpu_hugepage_block_size does not match hugetlbfs mount page size: "
@@ -247,7 +252,7 @@ def _get_mount_info(path: str) -> MountInfo | None:
         mount_point = os.path.realpath(_decode_mountinfo_path(fields[4]))
         if not _path_is_under(real_path, mount_point):
             continue
-        if len(mount_point) <= best_match_len:
+        if len(mount_point) < best_match_len:
             continue
 
         options: list[str] = []

@@ -1865,3 +1865,21 @@ def test_hugetlbfs_region_rounds_mapping_and_keeps_logical_view(iid, tmp_path):
         assert region.mapped_size_bytes == 2 << 20
         assert region.base_tensor.numel() == PAGE_SIZE
         assert os.path.getsize(mmap_path) == 2 << 20
+
+
+def test_hugetlbfs_mmap_enomem_raises_actionable_error(iid, tmp_path, monkeypatch):
+    def fail_mmap(*args, **kwargs):
+        raise OSError(errno.ENOMEM, "No space left on device")
+
+    monkeypatch.setattr(region_module.mmap, "mmap", fail_mmap)
+    mmap_path = str(tmp_path / "vllm_offload_hugetlb.mmap")
+
+    with pytest.raises(RuntimeError, match="HugeTLB pages"):
+        _make_region(
+            iid,
+            num_chunks=1,
+            cpu_page_size=PAGE_SIZE,
+            mmap_path=mmap_path,
+            use_hugetlbfs=True,
+            hugepage_size=2 << 20,
+        )
