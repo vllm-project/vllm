@@ -7,12 +7,14 @@ use vllm_tokenizer::DecodedText;
 use winnow::ascii::multispace0 as ws0;
 use winnow::combinator::{alt, delimited, eof, repeat, seq, terminated};
 use winnow::prelude::*;
-use winnow::stream::Partial;
+use winnow::stream::{Partial, Stream};
 use winnow::token::{literal, rest, take_until};
 use xgrammar_structural_tag::format::Format;
 
 use super::parameters::ToolSchemas;
-use super::utils::{MarkerScanState, parse_buffered_event, safe_text_len, take_until_marker};
+use super::utils::{
+    MarkerStream as _, Scan, incomplete, parse_buffered_event, safe_text_len, scan_markers,
+};
 use super::{JsonStyle, Result, ToolCallDelta, ToolParser, ToolParserError, ToolParserOutput};
 use crate::output_grammar::{self, OutputGrammarContext};
 use crate::tool::Tool;
@@ -90,8 +92,23 @@ type HyInput<'i> = Partial<&'i str>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HyMode {
     Text,
-    ToolBlock { tool_call_end_scan: MarkerScanState },
+    ToolBlock { end_scan: ToolCallEndScan },
     Done,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ToolCallEndScan {
+    scan_start: usize,
+    /// Offset within the current tool-call body immediately after an unclosed
+    /// `<arg_value...>` start marker, if any.
+    open_arg_value_at: Option<usize>,
+}
+
+impl ToolCallEndScan {
+    fn reset(&mut self) {
+        self.scan_start = 0;
+        self.open_arg_value_at = None;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,7 +170,7 @@ impl HyToolParser {
             }
             HyEvent::ToolBlockStart => {
                 self.mode = HyMode::ToolBlock {
-                    tool_call_end_scan: MarkerScanState::default(),
+                    end_scan: ToolCallEndScan::default(),
                 };
             }
             HyEvent::ToolCall { name, raw_params } => {
@@ -202,9 +219,25 @@ impl ToolParser for HyToolParser {
 
     fn finish(&mut self) -> Result<ToolParserOutput> {
         let mut output = ToolParserOutput::default();
-        match self.mode {
+        match &self.mode {
             HyMode::Text => output.push_text(self.buffer.take()),
-            HyMode::ToolBlock { .. } => {
+            HyMode::ToolBlock { end_scan } => {
+                if let Some(open_at) = end_scan.open_arg_value_at {
+                    let unclosed_before_end = self
+                        .buffer
+                        .text
+                        .trim_start_matches([' ', '\t', '\r', '\n'])
+                        .strip_prefix(self.markers.tool_call_start.as_str())
+                        .and_then(|body| body.get(open_at..))
+                        .is_some_and(|rest| rest.contains(&self.markers.tool_call_end));
+                    if unclosed_before_end {
+                        return Err(parsing_failed!(
+                            "unclosed {} before {}",
+                            self.markers.arg_value_start,
+                            self.markers.tool_call_end
+                        ));
+                    }
+                }
                 return Err(ToolParserError::IncompleteToolCall {
                     parser: self.dialect.label(),
                 });
@@ -231,9 +264,7 @@ fn parse_next_hy_event(
 ) -> ModalResult<HyEvent> {
     match mode {
         HyMode::Text => parse_text_event(input, markers),
-        HyMode::ToolBlock { tool_call_end_scan } => {
-            parse_tool_block_event(input, tool_call_end_scan, markers, dialect)
-        }
+        HyMode::ToolBlock { end_scan } => parse_tool_block_event(input, end_scan, markers, dialect),
         HyMode::Done => ignored_rest_event(input),
     }
 }
@@ -265,13 +296,13 @@ fn safe_text_event(input: &mut HyInput<'_>, markers: &HyToolMarkers) -> ModalRes
 /// Parse one event inside a HY tool block.
 fn parse_tool_block_event(
     input: &mut HyInput<'_>,
-    tool_call_end_scan: &mut MarkerScanState,
+    end_scan: &mut ToolCallEndScan,
     markers: &HyToolMarkers,
     dialect: HyDialect,
 ) -> ModalResult<HyEvent> {
     alt((
         |input: &mut HyInput<'_>| tool_block_end_event(input, markers),
-        |input: &mut HyInput<'_>| tool_call_event(input, tool_call_end_scan, markers, dialect),
+        |input: &mut HyInput<'_>| tool_call_event(input, end_scan, markers, dialect),
     ))
     .parse_next(input)
 }
@@ -286,17 +317,14 @@ fn tool_block_end_event(input: &mut HyInput<'_>, markers: &HyToolMarkers) -> Mod
 /// Parse a complete HY tool-call block.
 fn tool_call_event(
     input: &mut HyInput<'_>,
-    tool_call_end_scan: &mut MarkerScanState,
+    end_scan: &mut ToolCallEndScan,
     markers: &HyToolMarkers,
     dialect: HyDialect,
 ) -> ModalResult<HyEvent> {
-    let (body,) = seq!(
-        _: ws0,
-        _: literal(markers.tool_call_start.as_str()),
-        take_until_marker(markers.tool_call_end.as_str(), tool_call_end_scan),
-        _: literal(markers.tool_call_end.as_str()),
-    )
-    .parse_next(input)?;
+    let _: &str = ws0.parse_next(input)?;
+    let _: &str = literal(markers.tool_call_start.as_str()).parse_next(input)?;
+    let body = take_tool_call_body(input, end_scan, markers)?;
+    let _: &str = literal(markers.tool_call_end.as_str()).parse_next(input)?;
     let mut body_input = body;
     let (name, params) = parse_tool_call_body(&mut body_input, markers, dialect)?;
     let raw_params = parse_tool_call_params(params, markers)?;
@@ -305,6 +333,55 @@ fn tool_call_event(
         name: name.trim().to_string(),
         raw_params,
     })
+}
+
+/// Take a HY tool-call body up to the first closing tool-call marker outside
+/// any `<arg_value...>` element, resuming from the last scan checkpoint.
+fn take_tool_call_body<'i>(
+    input: &mut HyInput<'i>,
+    end_scan: &mut ToolCallEndScan,
+    markers: &HyToolMarkers,
+) -> ModalResult<&'i str> {
+    if input.eof_offset() == 0 {
+        return incomplete();
+    }
+
+    let start = input.offset();
+    loop {
+        let from = start + end_scan.scan_start;
+        if end_scan.open_arg_value_at.is_some() {
+            match scan_markers(input, &[markers.arg_value_end.as_str()], from)? {
+                Scan::Found { at, .. } => {
+                    end_scan.scan_start = (at - start) + markers.arg_value_end.len();
+                    end_scan.open_arg_value_at = None;
+                }
+                Scan::Pending(at) | Scan::Clear(at) => {
+                    end_scan.scan_start = at - start;
+                    return incomplete();
+                }
+            }
+        } else {
+            let search = [
+                markers.arg_value_start.as_str(),
+                markers.tool_call_end.as_str(),
+            ];
+            match scan_markers(input, &search, from)? {
+                Scan::Found { at, index: 0 } => {
+                    let body_offset = (at - start) + markers.arg_value_start.len();
+                    end_scan.scan_start = body_offset;
+                    end_scan.open_arg_value_at = Some(body_offset);
+                }
+                Scan::Found { at, .. } => {
+                    end_scan.reset();
+                    return Ok(input.next_slice(at - start));
+                }
+                Scan::Pending(at) | Scan::Clear(at) => {
+                    end_scan.scan_start = at - start;
+                    return incomplete();
+                }
+            }
+        }
+    }
 }
 
 /// Parse a complete HY tool-call body according to its dialect.
@@ -856,5 +933,162 @@ mod tests {
                 "{dialect:?} streaming"
             );
         }
+    }
+
+    #[test]
+    fn hy_v3_preserves_embedded_tool_call_end_in_arg_value() {
+        let tools = [Tool {
+            name: "write_file".to_string(),
+            description: None,
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "text": { "type": "string" }
+                }
+            }),
+            strict: None,
+            defer_loading: None,
+        }];
+        let expected = json!({
+            "path": "notes.txt",
+            "text": "The call ends with </tool_call:opensource> and then stops.",
+        });
+        let input = concat!(
+            "<tool_calls:opensource>\n",
+            "<tool_call:opensource>write_file<tool_sep:opensource>\n",
+            "<arg_key:opensource>path</arg_key:opensource>\n",
+            "<arg_value:opensource>notes.txt</arg_value:opensource>\n",
+            "<arg_key:opensource>text</arg_key:opensource>\n",
+            "<arg_value:opensource>The call ends with </tool_call:opensource> and then stops.</arg_value:opensource>\n",
+            "</tool_call:opensource>\n",
+            "</tool_calls:opensource>",
+        );
+
+        let mut parser = HyToolParser::new(&tools, ":opensource", HyDialect::V3);
+        let output = parser.parse_complete(input).unwrap();
+        assert_eq!(output.normal_text(), "");
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(output.calls()[0].name.as_deref(), Some("write_file"));
+        assert_eq!(parsed_arguments(&output, 0), expected);
+
+        let whole = input.chars().count();
+        for chunk_size in [1, 3, 7, whole] {
+            let mut parser = HyToolParser::new(&tools, ":opensource", HyDialect::V3);
+            let output = collect_stream(&mut parser, &split_by_chars(input, chunk_size));
+            assert_eq!(output.normal_text(), "");
+            assert_eq!(output.calls().len(), 1);
+            assert_eq!(output.calls()[0].name.as_deref(), Some("write_file"));
+            assert_eq!(
+                parsed_arguments(&output, 0),
+                expected,
+                "chunk_size={chunk_size}"
+            );
+        }
+    }
+
+    #[test]
+    fn hy_v3_and_v4_preserve_embedded_tool_call_end_in_parallel_calls() {
+        let tools = [Tool {
+            name: "write_file".to_string(),
+            description: None,
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "text": { "type": "string" }
+                }
+            }),
+            strict: None,
+            defer_loading: None,
+        }];
+        let expected = [
+            json!({
+                "path": "docs.md",
+                "text": "Example: <arg_value>nested</tool_call> end",
+            }),
+            json!({
+                "path": "second.md",
+                "text": "plain",
+            }),
+        ];
+        let cases = [
+            (
+                HyDialect::V3,
+                concat!(
+                    "<tool_calls>\n",
+                    "<tool_call>write_file<tool_sep>\n",
+                    "<arg_key>path</arg_key><arg_value>docs.md</arg_value>\n",
+                    "<arg_key>text</arg_key><arg_value>Example: <arg_value>nested</tool_call> end</arg_value>\n",
+                    "</tool_call>\n",
+                    "<tool_call>write_file<tool_sep>\n",
+                    "<arg_key>path</arg_key><arg_value>second.md</arg_value>\n",
+                    "<arg_key>text</arg_key><arg_value>plain</arg_value>\n",
+                    "</tool_call>\n",
+                    "</tool_calls>",
+                ),
+            ),
+            (
+                HyDialect::V4,
+                concat!(
+                    "<tool_calls>",
+                    "<tool_call>write_file",
+                    "<arg_key>path</arg_key><arg_value>docs.md</arg_value>",
+                    "<arg_key>text</arg_key><arg_value>Example: <arg_value>nested</tool_call> end</arg_value>",
+                    "</tool_call>",
+                    "<tool_call>write_file",
+                    "<arg_key>path</arg_key><arg_value>second.md</arg_value>",
+                    "<arg_key>text</arg_key><arg_value>plain</arg_value>",
+                    "</tool_call>",
+                    "</tool_calls>",
+                ),
+            ),
+        ];
+
+        for (dialect, input) in cases {
+            let output = HyToolParser::new(&tools, "", dialect).parse_complete(input).unwrap();
+            assert_eq!(output.calls().len(), 2, "{dialect:?} complete");
+            for (index, want) in expected.iter().enumerate() {
+                assert_eq!(output.calls()[index].name.as_deref(), Some("write_file"));
+                assert_eq!(
+                    parsed_arguments(&output, index),
+                    *want,
+                    "{dialect:?} complete[{index}]"
+                );
+            }
+
+            for chunk_size in [1, 5, 11] {
+                let mut parser = HyToolParser::new(&tools, "", dialect);
+                let output = collect_stream(&mut parser, &split_by_chars(input, chunk_size));
+                assert_eq!(
+                    output.calls().len(),
+                    2,
+                    "{dialect:?} chunk_size={chunk_size}"
+                );
+                for (index, want) in expected.iter().enumerate() {
+                    assert_eq!(output.calls()[index].name.as_deref(), Some("write_file"));
+                    assert_eq!(
+                        parsed_arguments(&output, index),
+                        *want,
+                        "{dialect:?} chunk_size={chunk_size}[{index}]"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hy_v3_truncated_arg_after_embedded_tool_call_end_is_incomplete() {
+        let mut parser = HyToolParser::new(&test_tools(), "", HyDialect::V3);
+        parser
+            .parse_chunk(
+                "<tool_calls><tool_call>get_weather<tool_sep>\
+                 <arg_key>city</arg_key><arg_value>has </tool_call> text</arg_value>\
+                 <arg_key>date</arg_key><arg_value>2026-",
+            )
+            .unwrap();
+
+        let error = parser.finish().unwrap_err();
+        expect!["incomplete HY3 tool call"].assert_eq(&error.to_report_string());
     }
 }
