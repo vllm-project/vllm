@@ -406,6 +406,12 @@ class Executor(ABC):
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         assert lora_request.lora_int_id > 0, "lora_id must be greater than 0."
+        if "weights" in self.sleeping_tags:
+            raise RuntimeError(
+                "Cannot load LoRA adapter while model weights are asleep. "
+                "Call wake_up() (or wake_up(tags=['weights'])) before "
+                "loading LoRA adapters."
+            )
         return all(self.collective_rpc("add_lora", args=(lora_request,)))
 
     def remove_lora(self, lora_id: int) -> bool:
