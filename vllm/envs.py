@@ -159,8 +159,6 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_LINEAR: bool = True
     VLLM_ROCM_USE_AITER_LINEAR_HIPBMM: bool = False
     VLLM_ROCM_USE_AITER_MOE: bool = True
-    VLLM_ROCM_FUSED_EP_MXFP8_MOE: bool = False
-    VLLM_ROCM_FUSED_EP_MXFP8_MOE_MAX_ROWS: int = 256
     VLLM_FP8_MOE_REQUANT: Literal["none", "mxfp4"] = "none"
     VLLM_FP8_MOE_REQUANT_ACT: Literal["a8w4", "a4w4", "a16w4"] = "a8w4"
     VLLM_ROCM_AITER_MOE_DISPATCH_POLICY: int = 0
@@ -1454,15 +1452,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ROCM_USE_AITER_MOE": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_MOE", "True").lower() in ("true", "1")
-    ),
-    # ROCm GLM-5.4 DP8 x EP8 with the amd_kernels MXFP8 MoE: run dispatch,
-    # experts and combine as one amd_kernels launch per MoE call while the
-    # largest DP rank has at most _MAX_ROWS tokens (else the staged path).
-    "VLLM_ROCM_FUSED_EP_MXFP8_MOE": lambda: bool(
-        int(os.getenv("VLLM_ROCM_FUSED_EP_MXFP8_MOE", "0"))
-    ),
-    "VLLM_ROCM_FUSED_EP_MXFP8_MOE_MAX_ROWS": lambda: int(
-        os.getenv("VLLM_ROCM_FUSED_EP_MXFP8_MOE_MAX_ROWS", "256")
     ),
     # Activation dtype for the Kimi-K3 SiTU MXFP4 MoE (AITER FlyDSL SiTUv2):
     # auto (= a4w4), a4w4, a8w4 or a16w4. Legacy 1/0 mean a4w4/a16w4.

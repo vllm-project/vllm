@@ -632,6 +632,9 @@ class FusedMoEExperts(ABC):
     # Tensors this object allocates that its kernels read.
     kept_constants: tuple[str, ...] = ()
 
+    # ROCm: dispatch, experts and combine in one launch (fused_ep_mxfp8_moe.py).
+    fused_ep: Any = None
+
     def keep_constants(self, layer: torch.nn.Module, prefix: str = "_experts_") -> None:
         """Point `kept_constants` at tensors kept on `layer` (as `prefix +
         name.lstrip("_")`), refilled in place: every post-load rerun builds a
@@ -1723,21 +1726,9 @@ class FusedMoEKernelModularImpl:
             a fused consumer.
 
         """
-        # ROCm GLM-5.4 DEP8 (VLLM_ROCM_FUSED_EP_MXFP8_MOE=1): dispatch, experts
-        # and combine in one cross-rank launch; None selects the staged path
-        # below on every rank (fused_ep_mxfp8_moe.py).
-        fused_ep = getattr(self.fused_experts, "fused_ep", None)
+        fused_ep = self.fused_experts.fused_ep
         if fused_ep is not None:
-            fused_ep_out = fused_ep.maybe_apply(
-                self,
-                hidden_states,
-                w1,
-                w2,
-                topk_weights,
-                topk_ids,
-                expert_map,
-                apply_router_weight_on_input,
-            )
+            fused_ep_out = fused_ep.maybe_apply(hidden_states, topk_weights, topk_ids)
             if fused_ep_out is not None:
                 return fused_ep_out
 

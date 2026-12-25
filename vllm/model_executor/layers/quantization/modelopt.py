@@ -1659,18 +1659,10 @@ class ModelOptMxFp8FusedMoE(FusedMoEMethodBase):
                 prepare_mxfp8_moe_weights_for_amd_kernels,
             )
             from vllm.model_executor.layers.fused_moe.experts.fused_ep_mxfp8_moe import (  # noqa: E501
-                attach_fused_ep,
-                fused_ep_requested,
-                fused_w13_scale,
+                make_fused_ep,
             )
 
-            # The fused EP kernel reads the same w13/w2/w2-scale bytes as the
-            # bridge; only its w13 scales need their own layout.
-            w13_scale_fused = (
-                fused_w13_scale(layer.w13_weight_scale)
-                if fused_ep_requested()
-                else None
-            )
+            fused_ep = make_fused_ep(self.moe, layer)
             w13, w2, w13_scale, w2_scale = (
                 prepare_mxfp8_moe_weights_for_amd_kernels(
                     layer.w13_weight,
@@ -1694,8 +1686,7 @@ class ModelOptMxFp8FusedMoE(FusedMoEMethodBase):
                 routing_tables=layer._expert_routing_tables(),
             )
             self.moe_kernel.fused_experts.keep_constants(layer)
-            if w13_scale_fused is not None:
-                attach_fused_ep(self.moe_kernel, self.moe, w13_scale_fused)
+            self.moe_kernel.fused_experts.fused_ep = fused_ep
             return
 
         w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
