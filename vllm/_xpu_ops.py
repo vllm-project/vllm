@@ -18,7 +18,20 @@ from vllm.utils.torch_utils import direct_register_custom_op
 logger = init_logger(__name__)
 
 _DEEPKLOX_AVAILABLE = mayiuse_deepklox()
+
 if _DEEPKLOX_AVAILABLE:
+    from deepklox import (
+        GDN_PREFILL_CHECKPOINT_ALIGNMENT as _DEEPKLOX_GDN_CHECKPOINT_ALIGNMENT,
+    )
+    from deepklox import (
+        causal_conv1d_prepare_weight as _deepklox_prepare_conv_weight,
+    )
+    from deepklox import causal_conv1d_update as _deepklox_causal_conv1d_update
+    from deepklox import causal_conv1d_varlen as _deepklox_causal_conv1d_varlen
+    from deepklox import (
+        causal_conv1d_varlen_update as _deepklox_causal_conv1d_varlen_update,
+    )
+    from deepklox import chunk_gated_delta_rule as _deepklox_chunk_gated_delta_rule
     from deepklox import flash_mla_sparse_fwd as _deepklox_flash_mla_sparse_fwd
     from deepklox import flash_mla_with_kvcache as _deepklox_flash_mla_with_kvcache
     from deepklox import fp8_fp4_mqa_logits as _deepklox_fp8_fp4_mqa_logits
@@ -31,6 +44,15 @@ if _DEEPKLOX_AVAILABLE:
     from deepklox import fp8_fp4_sparse_mqa_logits as _deepklox_sparse_mqa_logits
     from deepklox import (
         fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert as _deepklox_qnorm_rope_kv_insert,  # noqa: E501
+    )
+    from deepklox import (
+        gated_delta_rule_decode as _deepklox_gated_delta_rule_decode,
+    )
+    from deepklox import (
+        gated_delta_rule_verify as _deepklox_gated_delta_rule_verify,
+    )
+    from deepklox import (
+        gated_delta_rule_verify_state_size as _deepklox_gdn_verify_state_size,
     )
     from deepklox import (
         get_paged_sparse_mqa_logits_metadata as _deepklox_paged_sparse_mqa_meta,
@@ -53,6 +75,15 @@ else:
     _mhc_pre = torch.ops._xpu_C.mhc_pre
     _mhc_pre_delayed = None  # type: ignore[assignment]
     _mhc_fused_post_pre_delayed = None  # type: ignore[assignment]
+    _DEEPKLOX_GDN_CHECKPOINT_ALIGNMENT = None  # type: ignore[assignment]
+    _deepklox_prepare_conv_weight = None  # type: ignore[assignment]
+    _deepklox_causal_conv1d_update = None  # type: ignore[assignment]
+    _deepklox_causal_conv1d_varlen = None  # type: ignore[assignment]
+    _deepklox_causal_conv1d_varlen_update = None  # type: ignore[assignment]
+    _deepklox_chunk_gated_delta_rule = None  # type: ignore[assignment]
+    _deepklox_gated_delta_rule_decode = None  # type: ignore[assignment]
+    _deepklox_gated_delta_rule_verify = None  # type: ignore[assignment]
+    _deepklox_gdn_verify_state_size = None  # type: ignore[assignment]
     _deepklox_flash_mla_sparse_fwd = None  # type: ignore[assignment]
     _deepklox_flash_mla_with_kvcache = None  # type: ignore[assignment]
     _deepklox_fp8_fp4_mqa_logits = None  # type: ignore[assignment]
@@ -62,6 +93,9 @@ else:
     _deepklox_sparse_mqa_logits = None  # type: ignore[assignment]
     _deepklox_paged_sparse_mqa_meta = None  # type: ignore[assignment]
     _deepklox_sparse_mqa_meta = None  # type: ignore[assignment]
+
+if TYPE_CHECKING:
+    from vllm.v1.attention.backends.xpu_gdn_attn import DeepKloXGDNSpecMetadata
 
 # Only DeepKLOX's MHC kernels accept norm_weight/norm_eps; the
 # vllm-xpu-kernels fallback does not.
@@ -229,14 +263,705 @@ def _fused_add_nemotron_layer_norm_impl(
 SYCL_GDN_CHECKPOINT_ALIGNMENT = 64
 
 
+def _deepklox_conv_state_sd(self) -> torch.Tensor:
+    """Return the bound conv state as the [slots, width - 1, dim] view."""
+    from vllm.model_executor.layers.mamba.mamba_utils import (
+        is_conv_state_dim_first,
+    )
+
+    conv_state = self.kv_cache[0]
+    if not is_conv_state_dim_first():
+        conv_state = conv_state.transpose(-1, -2)
+    width = self.conv1d.weight.size(-1)
+    return conv_state[..., : width - 1].transpose(-1, -2)
+
+
+def _deepklox_gdn_replay_log(self) -> torch.Tensor | None:
+    """View every slot's conv-state region as fp32 for verify replay logs."""
+    conv = self.kv_cache[0]
+    log = getattr(self, "_deepklox_gdn_log", None)
+    if log is not None and log.data_ptr() == conv.data_ptr():
+        return log
+    for view in (conv, conv.transpose(-1, -2)):
+        if view[0].is_contiguous() and view[0].numel() % 2 == 0:
+            try:
+                log = view.flatten(1).view(torch.float32)
+            except RuntimeError:
+                continue
+            if log.data_ptr() == conv.data_ptr():
+                self._deepklox_gdn_log = log
+                return log
+    return None
+
+
+def _deepklox_gdn_verify_supported(self, width: int) -> bool:
+    """Whether the replay-log verify can serve `width` tokens per request."""
+    from vllm.model_executor.layers.mamba.mamba_utils import (
+        is_conv_state_dim_first,
+    )
+
+    if (
+        not _DEEPKLOX_AVAILABLE
+        or self.kv_cache[1].dtype not in (torch.bfloat16, torch.float32)
+        or self.head_k_dim != 128
+        or self.head_v_dim not in (64, 128, 256)
+        or not 1 <= width <= 8
+    ):
+        return False
+    conv_width = self.kv_cache[0].size(-1 if is_conv_state_dim_first() else -2)
+    if conv_width < self.conv1d.weight.size(-1) + width - 2:
+        return False
+    log = _deepklox_gdn_replay_log(self)
+    assert _deepklox_gdn_verify_state_size is not None
+    state_size = _deepklox_gdn_verify_state_size(
+        self.num_v_heads // self.tp_size, self.head_v_dim
+    )
+    return log is not None and log.size(1) >= state_size
+
+
+def _can_use_deepklox_gdn(
+    self,
+    projected_states_qkvz: torch.Tensor,
+    projected_states_ba: torch.Tensor,
+    attn_metadata,
+) -> bool:
+    """Whether DeepKLOX can consume the scheduler's GDN state metadata."""
+    is_prefill = attn_metadata.num_prefills > 0
+    is_decode = attn_metadata.num_decodes > 0
+    is_spec = (
+        attn_metadata.num_spec_decodes > 0
+        and attn_metadata.spec_sequence_masks is not None
+    )
+    if (
+        not _DEEPKLOX_AVAILABLE
+        or self.gqa_interleaved_layout
+        or not (is_prefill or is_decode or is_spec)
+        or projected_states_qkvz.device.type != "xpu"
+        or projected_states_qkvz.dtype != torch.bfloat16
+        or projected_states_ba.dtype != torch.bfloat16
+        or self.kv_cache[0].dtype != torch.bfloat16
+        or self.head_k_dim % 64 != 0
+        or self.head_v_dim % 64 != 0
+    ):
+        return False
+    if is_spec:
+        if getattr(attn_metadata, "deepklox_spec", None) is None and not getattr(
+            attn_metadata, "deepklox_spec_pending", False
+        ):
+            return False
+        if getattr(attn_metadata, "deepklox_replay", None) is None:
+            return False
+        width = attn_metadata.spec_state_indices_tensor.size(1)
+        if not _deepklox_gdn_verify_supported(self, width):
+            return False
+    elif (
+        attn_metadata.spec_sequence_masks is not None
+        or attn_metadata.num_spec_decodes != 0
+    ):
+        return False
+    state_dtype = self.kv_cache[1].dtype
+    # DeepKLOX prefill takes a bf16 state only up to head_k_dim 128.
+    if is_prefill and state_dtype == torch.bfloat16 and self.head_k_dim > 128:
+        return False
+    return state_dtype in (torch.bfloat16, torch.float32)
+
+
+def _deepklox_gdn_dt_bias_f32(self) -> torch.Tensor:
+    """Cache fp32 dt_bias to avoid per-call conversion in DeepKLOX."""
+    dt_bias = getattr(self, "_deepklox_dt_bias_f32", None)
+    if dt_bias is None:
+        dt_bias = self.dt_bias.detach().float().contiguous()
+        self._deepklox_dt_bias_f32 = dt_bias
+    return dt_bias
+
+
+def _deepklox_decode_state_indices(attn_metadata, batch_size: int) -> torch.Tensor:
+    """Map int32 decode slots with null slot 0 -> -1, shared across layers."""
+    cached = getattr(attn_metadata, "_deepklox_decode_slots", None)
+    if cached is not None and cached.size(0) == batch_size:
+        return cached
+    state_indices = attn_metadata.non_spec_state_indices_tensor
+    if state_indices is None:
+        raise RuntimeError("DeepKLOX GDN decode requires state indices")
+    state_indices = state_indices[:batch_size].to(torch.int32).contiguous()
+    state_indices = torch.where(state_indices > 0, state_indices, -1)
+    attn_metadata._deepklox_decode_slots = state_indices
+    return state_indices
+
+
+def _deepklox_gdn_spec_decode(
+    self,
+    core_attn_out: torch.Tensor,
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    spec: "DeepKloXGDNSpecMetadata",
+    conv_state: torch.Tensor,
+    conv_weights: torch.Tensor,
+    prepared_weight: torch.Tensor,
+    dt_bias_f32: torch.Tensor,
+    ssm_state: torch.Tensor,
+    split_kwargs: dict,
+    split_qkv: Callable[..., tuple[torch.Tensor, ...]],
+    zero_from: int | None = None,
+) -> None:
+    """Verify draft tokens via DeepKLOX replay-log verify."""
+    token_indices = spec.token_indices
+    if token_indices is None:
+        core_attn_out[spec.num_tokens if zero_from is None else zero_from :].zero_()
+        spec_qkv = mixed_qkv[: spec.num_tokens].contiguous()
+        spec_a = a[: spec.num_tokens]
+        spec_b = b[: spec.num_tokens]
+    else:
+        core_attn_out.zero_()
+        spec_qkv = mixed_qkv.index_select(0, token_indices)
+        spec_a = a.index_select(0, token_indices)
+        spec_b = b.index_select(0, token_indices)
+    assert _deepklox_causal_conv1d_update is not None
+    assert _deepklox_gated_delta_rule_verify is not None
+    convolved = _deepklox_causal_conv1d_update(
+        spec_qkv,
+        conv_state,
+        conv_weights,
+        self.conv1d.bias,
+        self.activation,
+        conv_state_indices=spec.conv_state_indices,
+        num_accepted_tokens=spec.num_accepted_tokens,
+        query_start_loc=spec.query_start_loc,
+        weight_tap_major=prepared_weight,
+        **split_kwargs,
+    )
+    query, key, value = split_qkv(convolved)
+    direct_out = None
+    if token_indices is None and core_attn_out.is_contiguous():
+        direct_out = core_attn_out[: spec.num_tokens].unsqueeze(0)
+    assert spec.state_slots is not None
+    output = _deepklox_gated_delta_rule_verify(
+        query.unsqueeze(0),
+        key.unsqueeze(0),
+        value.unsqueeze(0),
+        state=ssm_state,
+        state_slots=spec.state_slots,
+        A_log=self.A_log,
+        a=spec_a.unsqueeze(0),
+        dt_bias=dt_bias_f32,
+        b=spec_b.unsqueeze(0),
+        output=direct_out,
+        verify_state=_deepklox_gdn_replay_log(self),
+        log_slots=spec.log_slots,
+        num_replay=spec.num_replay,
+        cu_seqlens=spec.query_start_loc,
+        use_qk_l2norm=True,
+    )
+    if token_indices is None:
+        if direct_out is None:
+            core_attn_out[: spec.num_tokens].copy_(output.squeeze(0))
+    else:
+        core_attn_out.index_copy_(0, token_indices, output.squeeze(0))
+
+
+def _deepklox_gdn_pure_decode(
+    self,
+    core_attn_out: torch.Tensor,
+    z: torch.Tensor | None,
+    projected_states_qkvz: torch.Tensor,
+    projected_states_ba: torch.Tensor,
+    attn_metadata,
+) -> bool:
+    """Decode-only fast path with layout glue folded into DeepKLOX kernels."""
+    batch_size = attn_metadata.num_decodes
+    num_actual_tokens = attn_metadata.num_actual_tokens
+    qkvz, ba = projected_states_qkvz, projected_states_ba
+    if (
+        batch_size <= 0
+        or batch_size > num_actual_tokens
+        or qkvz.stride(-1) != 1
+        or ba.stride(-1) != 1
+        or not core_attn_out.is_contiguous()
+        or (z is not None and not z.is_contiguous())
+    ):
+        return False
+    assert _deepklox_prepare_conv_weight is not None
+    assert _deepklox_causal_conv1d_varlen_update is not None
+    assert _deepklox_gated_delta_rule_decode is not None
+    conv_state = _deepklox_conv_state_sd(self)
+    element_bytes = conv_state.element_size()
+    if (
+        conv_state.stride(-1) != 1
+        or conv_state.stride(0) * element_bytes % 64 != 0
+        or conv_state.stride(1) * element_bytes % 16 != 0
+        or conv_state.data_ptr() % 64 != 0
+    ):
+        return False
+    prepared_weight = getattr(self, "_deepklox_conv_tap_major", None)
+    if prepared_weight is None:
+        conv_weights = self.conv1d.weight.view(
+            self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+        )
+        prepared_weight = _deepklox_prepare_conv_weight(conv_weights)
+        self._deepklox_conv_tap_major = prepared_weight
+
+    rows = batch_size
+    state_indices = _deepklox_decode_state_indices(attn_metadata, rows)
+    num_key_heads = self.num_k_heads // self.tp_size
+    num_value_heads = self.num_v_heads // self.tp_size
+    key_width = num_key_heads * self.head_k_dim
+    value_width = num_value_heads * self.head_v_dim
+    dtype, device = qkvz.dtype, qkvz.device
+
+    z_offset = 2 * key_width + value_width
+    if z is not None:
+        z[:rows].view(rows, value_width).copy_(
+            qkvz[:rows, z_offset : z_offset + value_width]
+        )
+    gates = torch.empty(2, rows, 1, num_value_heads, dtype=dtype, device=device)
+    gates.view(2, rows, num_value_heads).copy_(
+        ba[:rows, : 2 * num_value_heads].view(rows, 2, num_value_heads).transpose(0, 1)
+    )
+    b, a = gates[0], gates[1]
+    query = torch.empty(
+        rows, 1, num_key_heads, self.head_k_dim, dtype=dtype, device=device
+    )
+    key = torch.empty_like(query)
+    value = torch.empty(
+        rows, 1, num_value_heads, self.head_v_dim, dtype=dtype, device=device
+    )
+    _deepklox_causal_conv1d_varlen_update(
+        [
+            qkvz[:rows, :key_width],
+            qkvz[:rows, key_width : 2 * key_width],
+            qkvz[:rows, 2 * key_width : 2 * key_width + value_width],
+        ],
+        conv_state,
+        prepared_weight,
+        conv_state_indices=state_indices,
+        bias=self.conv1d.bias,
+        activation=self.activation,
+        out=[query.view(rows, -1), key.view(rows, -1), value.view(rows, -1)],
+    )
+    _deepklox_gated_delta_rule_decode(
+        query,
+        key,
+        value,
+        state=None,
+        A_log=self.A_log.contiguous(),
+        a=a,
+        dt_bias=_deepklox_gdn_dt_bias_f32(self),
+        b=b,
+        output=core_attn_out[:rows].view(rows, 1, num_value_heads, self.head_v_dim),
+        initial_state=self.kv_cache[1],
+        initial_state_indices=state_indices,
+        output_state_indices=state_indices,
+        use_qk_l2norm=True,
+    )
+    # Rows past the batch (graph padding) must stay zero.
+    core_attn_out[rows:].zero_()
+    if z is not None:
+        z[rows:].zero_()
+    return True
+
+
+def _deepklox_gdn_checkpointed_prefill(
+    self,
+    plan,
+    checkpoint,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    initial_state: torch.Tensor,
+    ssm_state: torch.Tensor,
+    state_indices: torch.Tensor,
+    output: torch.Tensor | None,
+) -> torch.Tensor:
+    """Two-pass DeepKLOX prefill split at each row's internal checkpoint."""
+    assert _deepklox_chunk_gated_delta_rule is not None
+    num_pass1_seqs = plan.pass1_cu_seqlens.numel() - 1
+    finals = initial_state.new_empty(
+        (num_pass1_seqs + plan.pass2_initial_rows.numel(), *initial_state.shape[1:])
+    )
+    if output is None:
+        output = torch.empty_like(value)
+    gdn_kwargs = dict(
+        output_final_state=True,
+        use_fused_gdn_gating=True,
+        A_log=self.A_log.contiguous(),
+        dt_bias=self.dt_bias.contiguous(),
+        use_qk_l2norm_in_kernel=True,
+    )
+    head = slice(0, plan.num_pass1_tokens)
+    _deepklox_chunk_gated_delta_rule(
+        query[head],
+        key[head],
+        value[head],
+        g=a[head],
+        beta=b[head],
+        initial_state=initial_state,
+        initial_state_indices=plan.pass1_initial_rows,
+        cu_seqlens=plan.pass1_cu_seqlens,
+        output=output[head],
+        output_state=finals[:num_pass1_seqs],
+        **gdn_kwargs,
+    )
+    tokens = plan.pass2_token_indices
+    if tokens is None:
+        tail = slice(plan.num_pass1_tokens, query.size(0))
+        tail_query, tail_key, tail_value, tail_a, tail_b = (
+            x[tail] for x in (query, key, value, a, b)
+        )
+        tail_output = output[tail]
+    else:
+        tail_query, tail_key, tail_value, tail_a, tail_b = (
+            x.index_select(0, tokens) for x in (query, key, value, a, b)
+        )
+        tail_output = None
+    tail_output, _ = _deepklox_chunk_gated_delta_rule(
+        tail_query,
+        tail_key,
+        tail_value,
+        g=tail_a,
+        beta=tail_b,
+        initial_state=finals[:num_pass1_seqs],
+        initial_state_indices=plan.pass2_initial_rows,
+        cu_seqlens=plan.pass2_cu_seqlens,
+        output=tail_output,
+        output_state=finals[num_pass1_seqs:],
+        **gdn_kwargs,
+    )
+    if tokens is not None:
+        output.index_copy_(0, tokens, tail_output)
+    slots = torch.cat(
+        (
+            state_indices,
+            checkpoint.state_indices[plan.checkpoint_row_offset :].to(torch.int64),
+            plan.null_slot,
+        )
+    )
+    ssm_state.index_copy_(0, slots.index_select(0, plan.final_slot_sources), finals)
+    return output
+
+
+def _deepklox_gdn_attention_core_xpu(
+    self,
+    core_attn_out: torch.Tensor,
+    z: torch.Tensor | None,
+    projected_states_qkvz: torch.Tensor,
+    projected_states_ba: torch.Tensor,
+    attn_metadata,
+) -> None:
+    """Run GDN with DeepKLOX prefill, decode, and speculative verify kernels."""
+    from vllm.model_executor.layers.mamba.mamba_utils import (
+        is_conv_state_dim_first,
+    )
+    from vllm.v1.attention.backends.xpu_gdn_attn import (
+        XPUGDNAttentionMetadata,
+        deepklox_spec_metadata,
+    )
+
+    num_actual_tokens = attn_metadata.num_actual_tokens
+    if (
+        attn_metadata.num_spec_decodes == 0
+        and attn_metadata.num_prefills == 0
+        and _deepklox_gdn_pure_decode(
+            self,
+            core_attn_out,
+            z,
+            projected_states_qkvz,
+            projected_states_ba,
+            attn_metadata,
+        )
+    ):
+        return
+    qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
+    z_size = self.value_dim // self.tp_size
+    mixed_qkv, output_gate = projected_states_qkvz[:num_actual_tokens].split(
+        [qkv_size, z_size],
+        dim=-1,
+    )
+    if z is not None:
+        z[:num_actual_tokens].copy_(output_gate.reshape_as(z[:num_actual_tokens]))
+        # Eager-SP pad rows: a garbage gate makes norm(0) * silu(z) NaN.
+        z[num_actual_tokens:].zero_()
+    b, a = (
+        projected_states_ba[:num_actual_tokens]
+        .unflatten(-1, (2, -1))
+        .transpose(0, 1)
+        .contiguous()
+        .unbind(0)
+    )
+
+    conv_state = self.kv_cache[0]
+    if not is_conv_state_dim_first():
+        conv_state = conv_state.transpose(-1, -2)
+    ssm_state = self.kv_cache[1]
+    assert _deepklox_prepare_conv_weight is not None
+    assert _deepklox_causal_conv1d_varlen_update is not None
+    assert _deepklox_gated_delta_rule_decode is not None
+    assert _deepklox_causal_conv1d_varlen is not None
+    assert _deepklox_chunk_gated_delta_rule is not None
+    conv_weights = self.conv1d.weight.view(
+        self.conv1d.weight.size(0),
+        self.conv1d.weight.size(2),
+    )
+    num_key_heads = self.num_k_heads // self.tp_size
+    num_value_heads = self.num_v_heads // self.tp_size
+    split_kwargs = {
+        "apply_qkv_split": False,
+        "num_q_heads": num_key_heads,
+        "num_k_heads": num_key_heads,
+        "num_v_heads": num_value_heads,
+        "head_q_dim": self.head_k_dim,
+        "head_k_dim": self.head_k_dim,
+        "head_v_dim": self.head_v_dim,
+        "apply_l2norm": False,
+    }
+    prepared_weight = getattr(self, "_deepklox_conv_tap_major", None)
+    if prepared_weight is None:
+        prepared_weight = _deepklox_prepare_conv_weight(conv_weights)
+        self._deepklox_conv_tap_major = prepared_weight
+    dt_bias_f32 = _deepklox_gdn_dt_bias_f32(self)
+
+    def split_qkv(
+        convolved: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        query, key, value = convolved.split(
+            [
+                num_key_heads * self.head_k_dim,
+                num_key_heads * self.head_k_dim,
+                num_value_heads * self.head_v_dim,
+            ],
+            dim=-1,
+        )
+        query = query.reshape(-1, num_key_heads, self.head_k_dim).contiguous()
+        key = key.reshape(-1, num_key_heads, self.head_k_dim).contiguous()
+        value = value.reshape(-1, num_value_heads, self.head_v_dim).contiguous()
+        return query, key, value
+
+    non_spec_token_indices = None
+    out_offset = 0
+    if attn_metadata.num_spec_decodes == 0:
+        # Rows past the batch (graph padding) must stay zero.
+        core_attn_out[num_actual_tokens:].zero_()
+    else:
+        spec = deepklox_spec_metadata(attn_metadata)
+        assert spec is not None
+        mixed = attn_metadata.num_prefills > 0 or attn_metadata.num_decodes > 0
+        _deepklox_gdn_spec_decode(
+            self,
+            core_attn_out,
+            mixed_qkv,
+            a,
+            b,
+            spec,
+            conv_state,
+            conv_weights,
+            prepared_weight,
+            dt_bias_f32,
+            ssm_state,
+            split_kwargs,
+            split_qkv,
+            zero_from=num_actual_tokens if mixed else None,
+        )
+        if not mixed:
+            return
+        if spec.token_indices is None:
+            # The spec rows lead the batch, so the rest is one contiguous slice.
+            out_offset = spec.num_tokens
+            mixed_qkv = mixed_qkv[out_offset:]
+            a = a[out_offset:]
+            b = b[out_offset:]
+        else:
+            non_spec_token_indices = attn_metadata.non_spec_token_indx.to(torch.int64)
+            mixed_qkv = mixed_qkv.index_select(0, non_spec_token_indices)
+            a = a.index_select(0, non_spec_token_indices)
+            b = b.index_select(0, non_spec_token_indices)
+
+    conv_state_sd = conv_state[..., : conv_weights.size(1) - 1].transpose(-1, -2)
+    element_bytes = conv_state_sd.element_size()
+    native_conv_state = conv_state_sd
+    if (
+        conv_state_sd.stride(-1) != 1
+        or conv_state_sd.stride(0) * element_bytes % 64 != 0
+        or conv_state_sd.stride(1) * element_bytes % 16 != 0
+        or conv_state_sd.data_ptr() % 64 != 0
+    ):
+        native_conv_state = conv_state_sd.contiguous()
+
+    batch_size = attn_metadata.num_decodes
+    if batch_size > 0:
+        state_indices = _deepklox_decode_state_indices(attn_metadata, batch_size)
+        convolved = _deepklox_causal_conv1d_varlen_update(
+            mixed_qkv[:batch_size].contiguous(),
+            native_conv_state,
+            prepared_weight,
+            conv_state_indices=state_indices,
+            bias=self.conv1d.bias,
+            activation=self.activation,
+        )
+        if native_conv_state is not conv_state_sd:
+            conv_state_sd.copy_(native_conv_state)
+        query, key, value = split_qkv(convolved)
+        output, _ = _deepklox_gated_delta_rule_decode(
+            query.unsqueeze(1),
+            key.unsqueeze(1),
+            value.unsqueeze(1),
+            state=None,
+            A_log=self.A_log.contiguous(),
+            a=a[:batch_size].unsqueeze(1).contiguous(),
+            dt_bias=dt_bias_f32,
+            b=b[:batch_size].unsqueeze(1).contiguous(),
+            initial_state=ssm_state,
+            initial_state_indices=state_indices,
+            output_state_indices=state_indices,
+            use_qk_l2norm=True,
+        )
+        if non_spec_token_indices is None:
+            core_attn_out[out_offset : out_offset + batch_size].copy_(output.squeeze(1))
+        else:
+            core_attn_out.index_copy_(
+                0, non_spec_token_indices[:batch_size], output.squeeze(1)
+            )
+
+    if attn_metadata.num_prefills > 0:
+        query_start_loc = attn_metadata.prefill_query_start_loc
+        state_indices = attn_metadata.prefill_state_indices
+        has_initial_state = attn_metadata.prefill_has_initial_state
+        if (
+            query_start_loc is None
+            or state_indices is None
+            or has_initial_state is None
+        ):
+            raise RuntimeError("DeepKLOX GDN prefill requires prefill state metadata")
+        query_start_loc = query_start_loc.to(torch.int32).contiguous()
+        state_indices = state_indices.to(torch.int32).contiguous()
+        has_initial_state = has_initial_state.contiguous()
+
+        qkv_segments = mixed_qkv[batch_size:].split(
+            [
+                num_key_heads * self.head_k_dim,
+                num_key_heads * self.head_k_dim,
+                num_value_heads * self.head_v_dim,
+            ],
+            dim=-1,
+        )
+        query, key, value = _deepklox_causal_conv1d_varlen(
+            qkv_segments,
+            prepared_weight,
+            query_start_loc,
+            conv_states=native_conv_state,
+            cache_indices=state_indices,
+            has_initial_state=has_initial_state,
+            bias=self.conv1d.bias,
+            activation=self.activation,
+        )
+        if native_conv_state is not conv_state_sd:
+            conv_state_sd.copy_(native_conv_state)
+        query = query.view(-1, num_key_heads, self.head_k_dim)
+        key = key.view(-1, num_key_heads, self.head_k_dim)
+        value = value.view(-1, num_value_heads, self.head_v_dim)
+        prefill_out = None
+        if non_spec_token_indices is None:
+            prefill_out = core_attn_out[out_offset + batch_size : num_actual_tokens]
+            if not prefill_out.is_contiguous():
+                prefill_out = None
+        state_indices_long = state_indices.to(torch.int64)
+        initial_state = ssm_state.index_select(0, state_indices_long).contiguous()
+        initial_state.masked_fill_(
+            ~has_initial_state[:, None, None, None],
+            0,
+        )
+        checkpoint_plan = (
+            attn_metadata.deepklox_checkpoint_plan
+            if isinstance(attn_metadata, XPUGDNAttentionMetadata)
+            else None
+        )
+        if checkpoint_plan is not None:
+            assert attn_metadata.checkpoint is not None
+            assert attn_metadata.non_spec_query_start_loc is not None
+            output = _deepklox_gdn_checkpointed_prefill(
+                self,
+                checkpoint_plan,
+                attn_metadata.checkpoint,
+                query,
+                key,
+                value,
+                a[batch_size:],
+                b[batch_size:],
+                initial_state,
+                ssm_state,
+                state_indices_long,
+                prefill_out,
+            )
+            self._checkpoint_exporter.export(
+                attn_metadata.checkpoint,
+                raw_qkv=mixed_qkv,
+                conv_state=conv_state[..., : conv_weights.size(1) - 1],
+                cu_seqlens=attn_metadata.non_spec_query_start_loc,
+            )
+        elif attn_metadata.checkpoint is not None and (
+            attn_metadata.flashinfer_checkpoint_plan is None
+        ):
+            raise RuntimeError("GDN prefill checkpoints need a DeepKLOX plan")
+        else:
+            native_plan = attn_metadata.flashinfer_checkpoint_plan
+            state_checkpoints = None
+            if native_plan is not None:
+                from vllm.v1.worker.workspace import current_workspace_manager
+
+                (state_checkpoints,) = current_workspace_manager().get_simultaneous(
+                    self._checkpoint_buffer_spec
+                )
+                state_checkpoints = state_checkpoints[: native_plan.num_checkpoints]
+            output, final_state = _deepklox_chunk_gated_delta_rule(
+                query,
+                key,
+                value,
+                g=a[batch_size:],
+                beta=b[batch_size:],
+                initial_state=initial_state,
+                output_final_state=True,
+                cu_seqlens=query_start_loc.to(torch.int64),
+                use_fused_gdn_gating=True,
+                A_log=self.A_log.contiguous(),
+                dt_bias=self.dt_bias.contiguous(),
+                use_qk_l2norm_in_kernel=True,
+                output=prefill_out,
+                state_checkpoints=state_checkpoints,
+                checkpoint_cu_starts=(
+                    None if native_plan is None else native_plan.cu_starts
+                ),
+                checkpoint_every_n_tokens=(
+                    0 if native_plan is None else native_plan.every_n_tokens
+                ),
+            )
+            ssm_state.index_copy_(0, state_indices_long, final_state)
+            if native_plan is not None:
+                assert attn_metadata.checkpoint is not None
+                assert attn_metadata.non_spec_query_start_loc is not None
+                self._checkpoint_exporter.export(
+                    attn_metadata.checkpoint,
+                    raw_qkv=mixed_qkv,
+                    conv_state=conv_state[..., : conv_weights.size(1) - 1],
+                    cu_seqlens=attn_metadata.non_spec_query_start_loc,
+                    recurrent_checkpoint=state_checkpoints,
+                    recurrent_state=ssm_state,
+                    recurrent_rows=native_plan.rows,
+                )
+        if non_spec_token_indices is not None:
+            core_attn_out.index_copy_(0, non_spec_token_indices[batch_size:], output)
+        elif prefill_out is None:
+            core_attn_out[out_offset + batch_size : num_actual_tokens].copy_(output)
+
+
 def _gdn_attention_core_xpu_impl(
     core_attn_out: torch.Tensor,
-    z: torch.Tensor,
+    z: torch.Tensor | None,
     projected_states_qkvz: torch.Tensor,
     projected_states_ba: torch.Tensor,
     layer_name: str,
 ) -> None:
-    """Custom op wrapping the XPU SYCL GDN kernel for torch.compile."""
+    """Custom op wrapping the XPU GDN kernel (DeepKLOX or SYCL) for torch.compile."""
     from vllm.forward_context import get_forward_context
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
@@ -245,6 +970,14 @@ def _gdn_attention_core_xpu_impl(
     attn_metadata_raw = forward_context.attn_metadata
 
     if attn_metadata_raw is None:
+        if self._exports_checkpoints and _DEEPKLOX_GDN_CHECKPOINT_ALIGNMENT is not None:
+            from vllm.v1.worker.workspace import current_workspace_manager
+
+            # Size the checkpoint workspace while profiling; it is locked later.
+            current_workspace_manager().get_simultaneous(self._checkpoint_buffer_spec)
+        core_attn_out.zero_()
+        if z is not None:
+            z.zero_()
         return
 
     assert isinstance(attn_metadata_raw, dict)
@@ -283,6 +1016,28 @@ def _gdn_attention_core_xpu_impl(
     conv_weights = self.conv1d.weight.view(
         self.conv1d.weight.size(0), self.conv1d.weight.size(2)
     )
+
+    if _can_use_deepklox_gdn(
+        self,
+        projected_states_qkvz,
+        projected_states_ba,
+        attn_metadata,
+    ):
+        logger.info_once("Using DeepKLOX fused GDN kernels for prefill/decode/MTP.")
+        _deepklox_gdn_attention_core_xpu(
+            self,
+            core_attn_out,
+            z,
+            projected_states_qkvz,
+            projected_states_ba,
+            attn_metadata,
+        )
+        return
+    # Only the DeepKLOX path writes every row of the torch.empty output.
+    core_attn_out.zero_()
+    if z is None:
+        # The SYCL kernel always writes the gate; the caller does not read it.
+        z = torch.empty_like(core_attn_out)
 
     # Only passed when set, so kernels without checkpoint support still work.
     checkpoint_kwargs: dict[str, torch.Tensor] = {}

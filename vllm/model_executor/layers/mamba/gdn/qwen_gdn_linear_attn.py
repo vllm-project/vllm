@@ -301,8 +301,12 @@ def fused_mtp_decode_impl() -> Callable[..., torch.Tensor]:
 
 
 def xpu_gdn_kernel_available() -> bool:
-    """Whether vllm-xpu-kernels was built with the fused SYCL GDN op."""
-    return hasattr(torch.ops._xpu_C, "gdn_attention")
+    """Whether an XPU fused GDN backend (vllm-xpu-kernels or DeepKLOX) is available."""
+    if hasattr(torch.ops._xpu_C, "gdn_attention"):
+        return True
+    from vllm._xpu_ops import _DEEPKLOX_AVAILABLE
+
+    return _DEEPKLOX_AVAILABLE
 
 
 def _aiter_flydsl_unsupported_reasons(
@@ -1134,17 +1138,19 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 from vllm._xpu_ops import SYCL_GDN_CHECKPOINT_ALIGNMENT
 
                 self._checkpoint_alignment = SYCL_GDN_CHECKPOINT_ALIGNMENT
-        if (
-            self._checkpoint_alignment is not None
-            and self.gdn_prefill_backend != "sycl"
-            and not current_platform.is_cpu()
-        ):
-            self._max_num_batched_tokens = (
-                vllm_config.scheduler_config.max_num_batched_tokens
-            )
-            self._checkpoint_exporter = MambaPrefillCheckpointExporter(
-                state_len=self.conv_kernel_size - 1
-            )
+        if self._checkpoint_alignment is not None and not current_platform.is_cpu():
+            needs_exporter = self.gdn_prefill_backend != "sycl"
+            if not needs_exporter:
+                from vllm._xpu_ops import _DEEPKLOX_AVAILABLE
+
+                needs_exporter = _DEEPKLOX_AVAILABLE
+            if needs_exporter:
+                self._max_num_batched_tokens = (
+                    vllm_config.scheduler_config.max_num_batched_tokens
+                )
+                self._checkpoint_exporter = MambaPrefillCheckpointExporter(
+                    state_len=self.conv_kernel_size - 1
+                )
         # Decodes must take the same kernels with or without prefills alongside.
         self.enable_packed_recurrent_decode = (
             envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE
@@ -1315,7 +1321,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.head_v_dim,
             self.head_k_dim,
         )
-        if self.gdn_prefill_backend != "flashinfer":
+        uses_grid_checkpoints = self.gdn_prefill_backend == "flashinfer"
+        if not uses_grid_checkpoints and self.gdn_prefill_backend == "sycl":
+            from vllm._xpu_ops import _DEEPKLOX_GDN_CHECKPOINT_ALIGNMENT
+
+            uses_grid_checkpoints = _DEEPKLOX_GDN_CHECKPOINT_ALIGNMENT is not None
+        if not uses_grid_checkpoints:
             # One state per sequence, in the cache dtype.
             return (
                 (self.vllm_config.scheduler_config.max_num_seqs, *state_shape),
