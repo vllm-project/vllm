@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Compare the with and without prefix caching."""
+"""Prefix cache behavior and implementation tests.
+
+Use the make_manager fixture for shared behavior so pytest exercises both
+backends. Use make_python_manager for HiSparse and Python internals.
+"""
 
 import copy
 import gc
@@ -38,8 +42,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
 )
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import (
-    MultiModalFeatureSpec,
-    MultiModalKwargsItem,
     PlaceholderRange,
 )
 from vllm.sampling_params import SamplingParams
@@ -54,7 +56,6 @@ from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
     get_block_hash,
     get_group_id,
-    get_request_block_hasher,
     hash_block_tokens,
     init_none_hash,
     make_block_hash_with_group_id,
@@ -78,19 +79,23 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupRole,
     KVCacheLayerConfig,
     KVCacheSpecKind,
-    MambaSpec,
     MLAAttentionSpec,
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
-from .utils import mamba_layer, new_kv_cache_group, sliding_window_layer
+from .kv_cache_test_utils import (
+    _make_hybrid_kv_cache_config,
+    _mamba_layer,
+    _replace_group,
+    _swa_layer,
+    make_kv_cache_config,
+    make_python_manager,
+    make_request,
+)
+from .utils import new_kv_cache_group, sliding_window_layer
 
 pytestmark = pytest.mark.cpu_test
-
-
-def _swa_layer(sliding_window: int, **spec_kwargs) -> KVCacheLayerConfig:
-    return sliding_window_layer(AttentionSpec(**spec_kwargs), sliding_window)
 
 
 def _dflash_layer(
@@ -103,16 +108,6 @@ def _dflash_layer(
     )
 
 
-def _mamba_layer(
-    enable_prefix_caching: bool = False, num_speculative_blocks: int = 0, **spec_kwargs
-) -> KVCacheLayerConfig:
-    return mamba_layer(
-        MambaSpec(**spec_kwargs),
-        enable_prefix_caching=enable_prefix_caching,
-        num_speculative_blocks=num_speculative_blocks,
-    )
-
-
 @pytest.fixture(autouse=True)
 def _auto_init_hash_fn(request):
     hash_fn: Callable
@@ -121,100 +116,6 @@ def _auto_init_hash_fn(request):
     else:
         hash_fn = sha256
     init_none_hash(hash_fn)
-
-
-def make_request(
-    request_id: str,
-    prompt_token_ids: list[int],
-    block_size: int,
-    hash_fn: Callable,
-    mm_positions: list[PlaceholderRange] | None = None,
-    mm_hashes: list[str] | None = None,
-    prompt_logprobs: int | None = None,
-    cache_salt: str | None = None,
-    lora_request: LoRARequest | None = None,
-    num_hash_lookahead_tokens: int = 0,
-    session_id: str | None = None,
-    sampling_params: SamplingParams | None = None,
-):
-    mm_features = []
-    if mm_positions is not None:
-        for j, position in enumerate(mm_positions):
-            identifier = mm_hashes[j] if mm_hashes else f"hash_{j}"
-            mm_feature = MultiModalFeatureSpec(
-                data=MultiModalKwargsItem.dummy(),
-                mm_position=position,
-                identifier=identifier,
-                modality="image",
-            )
-            mm_features.append(mm_feature)
-
-    if sampling_params is None:
-        sampling_params = SamplingParams(max_tokens=17, prompt_logprobs=prompt_logprobs)
-    sampling_params.update_from_generation_config({}, eos_token_id=100)
-
-    return Request(
-        request_id=request_id,
-        prompt_token_ids=prompt_token_ids,
-        mm_features=mm_features if mm_features else None,
-        sampling_params=sampling_params,
-        pooling_params=None,
-        lora_request=lora_request,
-        cache_salt=cache_salt,
-        block_hasher=get_request_block_hasher(
-            block_size, hash_fn, num_hash_lookahead_tokens
-        ),
-        session_id=session_id,
-    )
-
-
-def make_kv_cache_manager(
-    kv_cache_config: KVCacheConfig, vllm_config: VllmConfig | None = None, **kwargs
-) -> KVCacheManager:
-    """Build a `KVCacheManager`, deriving `scheduler_block_size` from the
-    config (LCM of group block sizes) unless explicitly provided. This mirrors
-    `resolve_kv_cache_block_sizes` for the non-context-parallel case used by
-    these tests, so callers don't have to pass it at every site. With
-    `vllm_config`, a HiSparseConnector builds the HiSparse coordinator."""
-    kwargs.setdefault(
-        "scheduler_block_size",
-        lcm(*(g.block_size for g in kv_cache_config.kv_cache_groups)),
-    )
-    if "retention_interval" in kwargs:
-        kv_cache_config = replace(
-            kv_cache_config,
-            prefix_cache_retention_interval=kwargs.pop("retention_interval"),
-        )
-    num_reprefillable_tokens = kwargs.pop("num_reprefillable_tokens", None)
-    manager = KVCacheManager(kv_cache_config, **kwargs)
-    if kv_cache_config.hisparse_host_num_blocks is not None:
-        if vllm_config is not None:
-            HiSparseConnector(
-                vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
-            ).bind_kv_cache_manager(manager)
-        else:
-            get_hisparse_coordinator(
-                manager, num_reprefillable_tokens=num_reprefillable_tokens
-            )
-    return manager
-
-
-def make_kv_cache_config(block_size: int, num_blocks: int) -> KVCacheConfig:
-    return KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer"],
-                AttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            )
-        ],
-    )
 
 
 HISPARSE_BLOCK_SIZE = 16
@@ -301,7 +202,7 @@ def make_hisparse_kv_cache_manager(
     **config_kwargs,
 ) -> KVCacheManager:
     config = make_hisparse_kv_cache_config(num_blocks, host_num_blocks, **config_kwargs)
-    return make_kv_cache_manager(
+    return make_python_manager(
         config,
         vllm_config,
         max_model_len=max_model_len,
@@ -1794,7 +1695,7 @@ def test_hisparse_mamba_prefix_hit_leaves_a_writable_tail():
             ),
         )
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         config, max_model_len=128, enable_caching=True, hash_block_size=4
     )
     producer = make_request("producer", list(range(21)), 4, sha256)
@@ -1817,7 +1718,7 @@ def test_hisparse_mamba_prefix_hit_leaves_a_writable_tail():
 @pytest.mark.parametrize("lookahead", [0, 1])
 def test_hisparse_events_report_host_and_device_placement(lookahead):
     """Host publication and eviction must not advertise device KV."""
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         make_hisparse_kv_cache_config(32, 16),
         max_model_len=128,
         enable_caching=True,
@@ -1862,9 +1763,9 @@ def test_hisparse_events_report_host_and_device_placement(lookahead):
     assert removed.group_idx == 0
 
 
-def test_mamba_boundary_handoffs_do_not_pin_obsolete_blocks():
+def test_mamba_boundary_handoffs_do_not_pin_obsolete_blocks(make_manager):
     """Draining unused connector offers must not retain old recurrent states."""
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         KVCacheConfig(
             num_blocks=16,
             kv_cache_tensors=[],
@@ -2573,12 +2474,12 @@ def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded, evicted_gro
 
 
 @pytest.mark.parametrize("dcp", [1, 2, 4])
-def test_block_ids_for_computed_tokens_use_dcp_block_size(dcp):
+def test_block_ids_for_computed_tokens_use_dcp_block_size(make_manager, dcp):
     """The block ids handed to a KV connector cover the computed tokens in
     DCP-scaled blocks and leave out the lookahead block, which a receiver
     allocated without lookahead does not have."""
     block_size = 16 * dcp
-    manager = KVCacheManager(
+    manager = make_manager(
         make_kv_cache_config(16, 64),
         max_model_len=8192,
         enable_caching=True,
@@ -2600,7 +2501,7 @@ def test_block_ids_for_computed_tokens_use_dcp_block_size(dcp):
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
 def test_prefill(hash_fn):
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         make_kv_cache_config(block_size, 11),
         max_model_len=8192,
         enable_caching=True,
@@ -2731,11 +2632,11 @@ def test_prefill(hash_fn):
     )
 
 
-def test_extend_cached_prefix():
+def test_extend_cached_prefix(make_manager):
     """Probes only the blocks after the given prefix, and stops before the last
     token, which is always recomputed."""
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(block_size, 20),
         max_model_len=8192,
         enable_caching=True,
@@ -2763,7 +2664,7 @@ def test_extend_cached_prefix():
 
 def test_prefill_hybrid_model():
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         make_kv_cache_config_hybrid_model(block_size, 21, 2),
         max_model_len=8192,
         enable_caching=True,
@@ -2929,10 +2830,10 @@ def test_prefill_hybrid_model():
     )
 
 
-def test_prefill_hybrid_model_hash_lookahead():
+def test_prefill_hybrid_model_hash_lookahead(make_manager):
     """All groups reuse only boundaries whose finalized lookahead matches."""
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config_hybrid_model(block_size, 31, 3),
         max_model_len=8192,
         enable_caching=True,
@@ -2992,79 +2893,6 @@ def _test_partial_request_hit(
     manager.free(req)
 
 
-def _replace_group(
-    config: KVCacheConfig, group_id: int, block_size: int | None = None, **changes
-) -> None:
-    """Rebuild a group with a new block size and manager config fields."""
-    group = config.kv_cache_groups[group_id]
-    block_size = group.block_size if block_size is None else block_size
-    config.kv_cache_groups[group_id] = replace(
-        group,
-        kv_cache_specs={
-            name: replace(spec, block_size=block_size)
-            for name, spec in group.kv_cache_specs.items()
-        },
-        manager_config=group.manager_config.replace_params(**changes),
-        block_size=block_size,
-    )
-
-
-def _make_hybrid_kv_cache_config(
-    block_size: int, num_blocks: int, spec_types: list[str]
-) -> KVCacheConfig:
-    """Create a KVCacheConfig with the specified spec types.
-
-    Args:
-        block_size: The block size for KV cache.
-        num_blocks: The number of blocks in the KV cache.
-        spec_types: List of spec type strings. Supported types:
-            - "full": full attention
-            - "sliding_window": sliding window with window=2*block_size
-            - "sliding_window_large": sliding window with window=4*block_size
-            - "mamba": MambaSpec in prefix-caching ("align") mode
-
-    """
-    spec_map = {
-        "full": lambda: AttentionSpec(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
-        ),
-        "sliding_window": lambda: _swa_layer(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
-            sliding_window=2 * block_size,
-        ),
-        "sliding_window_large": lambda: _swa_layer(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
-            sliding_window=4 * block_size,
-        ),
-        "mamba": lambda: _mamba_layer(
-            block_size=block_size,
-            shapes=((1, 1),),
-            dtypes=(torch.float32,),
-            enable_prefix_caching=True,
-        ),
-    }
-
-    kv_cache_groups = [
-        new_kv_cache_group([f"layer{i}"], spec_map[spec_type]())
-        for i, spec_type in enumerate(spec_types)
-    ]
-
-    return KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[],
-        kv_cache_groups=kv_cache_groups,
-    )
-
-
 # Test cases covering various combinations of KV cache spec types:
 # - Varying number of groups (2, 3, or 4)
 # - 0, 1, or 2 full attention groups
@@ -3118,7 +2946,7 @@ _HYBRID_MODEL_TEST_CASES = [
 
 
 @pytest.mark.parametrize("spec_types", _HYBRID_MODEL_TEST_CASES)
-def test_prefill_hybrid_model_combinations(spec_types: list[str]):
+def test_prefill_hybrid_model_combinations(make_manager, spec_types: list[str]):
     """Test prefix caching with hybrid models containing various combinations of
     KV cache spec types.
 
@@ -3136,7 +2964,7 @@ def test_prefill_hybrid_model_combinations(spec_types: list[str]):
     num_blocks = 10 * num_groups
 
     kv_cache_config = _make_hybrid_kv_cache_config(block_size, num_blocks, spec_types)
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -3191,7 +3019,7 @@ def test_prefill_hybrid_model_combinations(spec_types: list[str]):
     manager.free(req1)
 
 
-def test_prefill_hybrid_model_mamba_align():
+def test_prefill_hybrid_model_mamba_align(make_manager):
     """Test that MambaManager.cache_blocks() handles null blocks.
 
     Regression test for https://github.com/vllm-project/vllm/issues/34361.
@@ -3206,7 +3034,7 @@ def test_prefill_hybrid_model_mamba_align():
     kv_cache_config = _make_hybrid_kv_cache_config(
         block_size, num_blocks, ["full", "mamba"]
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -3232,7 +3060,7 @@ def test_prefill_hybrid_model_mamba_align():
 
 
 @pytest.mark.parametrize("same_step_hits", [True, False])
-def test_sliding_window_same_step_hits(same_step_hits: bool):
+def test_sliding_window_same_step_hits(make_manager, same_step_hits: bool):
     """A request whose prompt another request scheduled in the same step
     prefills hits that request's blocks before they are computed. Attention
     windows (the default) take the hit at once; a state one launch writes and
@@ -3252,7 +3080,7 @@ def test_sliding_window_same_step_hits(same_step_hits: bool):
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -3281,7 +3109,7 @@ def test_sliding_window_same_step_hits(same_step_hits: bool):
         )
 
 
-def test_sliding_window_same_step_duplicate_keeps_warm_hit():
+def test_sliding_window_same_step_duplicate_keeps_warm_hit(make_manager):
     """Deferral tracks physical block_ids, not hashes: if a request skips cache
     reads and publishes a same-step duplicate with the same hash as an older
     warm block, a hit on the warm block still proceeds while a hit on the
@@ -3301,7 +3129,7 @@ def test_sliding_window_same_step_duplicate_keeps_warm_hit():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -3370,7 +3198,7 @@ def test_sliding_window_same_step_duplicate_keeps_warm_hit():
     )
 
 
-def test_hybrid_cache_mamba_align_shared_prefix_detection():
+def test_hybrid_cache_mamba_align_shared_prefix_detection(make_manager):
     """Test shared prefix detection heuristic for mamba align cache mode
 
     HybridKVCacheCoordinator returns num_uncached_common > 0 when a shared
@@ -3378,7 +3206,7 @@ def test_hybrid_cache_mamba_align_shared_prefix_detection():
     enforces scheduling aligned with the common prefix.
     """
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         _make_hybrid_kv_cache_config(block_size, 30, ["full", "mamba"]),
         max_model_len=8192,
         enable_caching=True,
@@ -3443,7 +3271,7 @@ def test_hybrid_cache_mamba_align_shared_prefix_detection():
     manager.free(req_2)
 
 
-def test_hybrid_model_mamba_align_with_dynamic_draft_tokens():
+def test_hybrid_model_mamba_align_with_dynamic_draft_tokens(make_manager):
     """Regression test for https://github.com/vllm-project/vllm/issues/39271.
 
     With suffix decoding enabled, the number of proposed draft token may
@@ -3456,7 +3284,7 @@ def test_hybrid_model_mamba_align_with_dynamic_draft_tokens():
     kv_cache_config = _make_hybrid_kv_cache_config(
         block_size, num_blocks, ["full", "mamba"]
     )
-    manager = KVCacheManager(
+    manager = make_manager(
         kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -3495,7 +3323,7 @@ def test_hybrid_model_mamba_align_with_dynamic_draft_tokens():
     manager.free(req0)
 
 
-def test_prefill_plp():
+def test_prefill_plp(make_manager):
     """Test prefill with APC and some prompt logprobs (plp) requests.
 
     1. Schedule plp request and validate APC block allocation
@@ -3503,7 +3331,7 @@ def test_prefill_plp():
     3. Schedule plp request; no hit should occur; validate blocks
     """
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(block_size, 11),
         max_model_len=8192,
         enable_caching=True,
@@ -3608,9 +3436,9 @@ def test_prefill_plp():
     manager.free(req2)
 
 
-def test_decode():
+def test_decode(make_manager):
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(block_size, 11),
         max_model_len=8192,
         enable_caching=True,
@@ -3671,9 +3499,9 @@ def test_decode():
     )
 
 
-def test_evict():
+def test_evict(make_manager):
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(block_size, 11),
         max_model_len=8192,
         enable_caching=True,
@@ -3730,9 +3558,9 @@ def test_evict():
     assert manager.block_pool.free_block_queue.num_free_blocks == 7
 
 
-def test_hybrid_eviction_keeps_a_prefix_every_group_can_hit():
+def test_hybrid_eviction_keeps_a_prefix_every_group_can_hit(make_manager):
     """Evicting half the cached blocks should preserve half the prefix."""
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config_hybrid_model(16, 28, sliding_window_blocks=2),
         max_model_len=8192,
         hash_block_size=16,
@@ -3749,7 +3577,7 @@ def test_hybrid_eviction_keeps_a_prefix_every_group_can_hit():
     assert manager.get_computed_blocks(replay)[1] == 64
 
 
-def test_hybrid_eviction_preserves_swa_positions_after_chunked_prefill():
+def test_hybrid_eviction_preserves_swa_positions_after_chunked_prefill(make_manager):
     """A skipped SWA prefix must not shift its blocks relative to FA."""
     config = make_kv_cache_config(block_size=32, num_blocks=16)
     swa = _swa_layer(
@@ -3760,7 +3588,7 @@ def test_hybrid_eviction_preserves_swa_positions_after_chunked_prefill():
         dtype=torch.float32,
     )
     config.kv_cache_groups.append(new_kv_cache_group(["swa"], swa))
-    manager = make_kv_cache_manager(config, max_model_len=8192, hash_block_size=16)
+    manager = make_manager(config, max_model_len=8192, hash_block_size=16)
     prompt = list(range(129))
     req = make_request("0", prompt, 16, sha256)
     assert manager.allocate_slots(req, 64) is not None
@@ -3777,12 +3605,12 @@ def test_hybrid_eviction_preserves_swa_positions_after_chunked_prefill():
     assert manager.get_computed_blocks(replay)[1] == 96
 
 
-def test_hash_block_correct_reuse():
+def test_hash_block_correct_reuse(make_manager):
     """This tests when a previously cached block is reused as a new block,
     its hash metadata should be correctly reset.
     """
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(16, 2),
         max_model_len=8192,
         enable_caching=True,
@@ -3817,12 +3645,12 @@ def test_hash_block_correct_reuse():
     assert manager.block_pool.blocks[blocks.blocks[0][0].block_id].block_hash is None
 
 
-def test_computed_blocks_not_evicted():
+def test_computed_blocks_not_evicted(make_manager):
     """Test that the computed blocks are not evicted when getting new blocks
     for a request if there are any other free blocks.
     """
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(block_size, 3),
         max_model_len=8192,
         enable_caching=True,
@@ -3881,10 +3709,10 @@ def test_computed_blocks_not_evicted():
     [(0, None, False, 0), (5, None, False, 4), (5, 0, False, 4), (5, None, True, 4)],
 )
 def test_fixed_token_scores_reuse_only_unscored_prefix(
-    start, prompt_logprobs, for_connector, expected_hit
+    make_manager, start, prompt_logprobs, for_connector, expected_hit
 ):
     block_size = 4
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(block_size, 8),
         max_model_len=32,
         enable_caching=True,
@@ -3943,8 +3771,8 @@ def test_prefix_cache_hit_limit(kwargs, expected_limit):
     assert request.skip_reading_external_kv == (expected_limit is not None)
 
 
-def test_attention_free_request_has_no_blocks_to_release():
-    manager = make_kv_cache_manager(
+def test_attention_free_request_has_no_blocks_to_release(make_manager):
+    manager = make_manager(
         KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[]),
         max_model_len=128,
         enable_caching=False,
@@ -3956,10 +3784,10 @@ def test_attention_free_request_has_no_blocks_to_release():
     assert manager.pop_blocks_for_free(req) == []
 
 
-def test_basic_prefix_caching_disabled():
+def test_basic_prefix_caching_disabled(make_manager):
     """This tests that the prefix caching is disabled."""
     block_size = 4
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(block_size, 5),
         max_model_len=8192,
         enable_caching=False,
@@ -4133,10 +3961,10 @@ def test_cache_blocks_multi_group():
     )
 
 
-def test_mm_prefix_caching():
+def test_mm_prefix_caching(make_manager):
     """This tests that the multi-modal prefix caching is correct."""
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(block_size, 11),
         max_model_len=8192,
         enable_caching=True,
@@ -4238,12 +4066,12 @@ def test_mm_prefix_caching():
     assert num_computed_tokens == 3 * 16
 
 
-def test_cache_key_salting():
+def test_cache_key_salting(make_manager):
     """This tests that cache salts are applied during hashing and the cache
     is separated cache as expected.
     """
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(block_size, 11),
         max_model_len=8192,
         enable_caching=True,
@@ -4325,14 +4153,14 @@ def test_cache_key_salting():
     )
 
 
-def test_prefill_not_enough_free_blocks_with_computed_blocks():
+def test_prefill_not_enough_free_blocks_with_computed_blocks(make_manager):
     """This is a unit test that tests the correctness of the allocate_slots
     when there is not enough free blocks. Specifically, when a request
     has computed blocks but cannot be allocated due to not enough free blocks,
     the computed blocks should not be touched.
     """
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(block_size, 11),
         max_model_len=8192,
         enable_caching=True,
@@ -4405,7 +4233,7 @@ def test_prefill_not_enough_free_blocks_with_computed_blocks():
 
 def test_reset_prefix_cache():
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         make_kv_cache_config(block_size, 11),
         max_model_len=8192,
         enable_caching=True,
@@ -4446,10 +4274,10 @@ def test_reset_prefix_cache():
     assert all([blk.block_hash is None for blk in manager.block_pool.blocks])
 
 
-def test_prefix_cache_stats_disabled():
+def test_prefix_cache_stats_disabled(make_manager):
     """Test that prefix_cache_stats is None when collect_stats is False."""
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(block_size, 11),
         max_model_len=8192,
         enable_caching=True,
@@ -4515,7 +4343,7 @@ def test_maybe_evict_cached_block():
 
 
 @pytest.mark.parametrize("blocks_to_cache", [2, 3, 10])
-def test_kv_cache_events(blocks_to_cache: int):
+def test_kv_cache_events(make_manager, blocks_to_cache: int):
     block_size = 16
     num_blocks = blocks_to_cache + 1
 
@@ -4523,7 +4351,7 @@ def test_kv_cache_events(blocks_to_cache: int):
     # Should see a single block stored event with a blocks_to_cache number of
     # block hashes
     # take_events should reset the kv_event_queue
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(block_size, num_blocks),
         max_model_len=8192,
         enable_caching=True,
@@ -4541,11 +4369,11 @@ def test_kv_cache_events(blocks_to_cache: int):
     assert (
         len(block.block_hashes)
         == blocks_to_cache
-        == len(manager.block_pool.cached_block_hash_to_block)
+        == sum(manager.has_cached_block(h, 0) for h in req0.block_hashes)
     )
     assert len(block.token_ids) == block.block_size * len(block.block_hashes)
     assert block.kv_cache_spec_kind == KVCacheSpecKind.FULL_ATTENTION.value
-    assert len(manager.block_pool.kv_event_queue) == 0
+    assert manager.take_events() == []
 
     stored_block_hash = block.block_hashes
 
@@ -4566,7 +4394,7 @@ def test_kv_cache_events(blocks_to_cache: int):
     assert (
         len(events[-1].block_hashes)
         == blocks_to_cache
-        == len(manager.block_pool.cached_block_hash_to_block)
+        == sum(manager.has_cached_block(h, 0) for h in req1.block_hashes)
     )
 
     # All Blocks Cleared
@@ -4576,7 +4404,7 @@ def test_kv_cache_events(blocks_to_cache: int):
     events = manager.take_events()
 
     assert isinstance(events[-1], AllBlocksCleared)
-    assert len(manager.block_pool.cached_block_hash_to_block) == 0
+    assert not any(manager.has_cached_block(h, 0) for h in req1.block_hashes)
 
 
 def test_null_parent_block_hash():
@@ -4647,13 +4475,13 @@ def test_null_parent_block_hash():
 
 
 @pytest.mark.parametrize("blocks_to_cache", [2, 3, 10])
-def test_kv_cache_events_with_lora(blocks_to_cache: int):
+def test_kv_cache_events_with_lora(make_manager, blocks_to_cache: int):
     """Test BlockStored events contain correct lora_id when using LoRA requests."""
     block_size = 16
     num_blocks = blocks_to_cache + 1
 
     # Create KVCacheManager with events enabled
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(block_size, num_blocks),
         max_model_len=8192,
         enable_caching=True,
@@ -4711,7 +4539,7 @@ def test_block_stored_event_group_idx(group_id: int):
     block_size = 4
     num_tokens = block_size * 2
 
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         make_kv_cache_config_three_types(block_size, num_blocks=5),
         max_model_len=8192,
         enable_caching=True,
@@ -4759,10 +4587,10 @@ def test_block_stored_event_group_idx(group_id: int):
     )
 
 
-def test_block_stored_event_session_id():
+def test_block_stored_event_session_id(make_manager):
     block_size = 4
     session_id = "agent-session-1"
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(block_size, num_blocks=5),
         max_model_len=8192,
         enable_caching=True,
@@ -4785,10 +4613,10 @@ def test_block_stored_event_session_id():
     assert events[0].session_id == session_id
 
 
-def test_session_id_does_not_affect_prefix_cache_identity():
+def test_session_id_does_not_affect_prefix_cache_identity(make_manager):
     block_size = 4
     prompt_token_ids = list(range(block_size * 2 + 1))
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(block_size, num_blocks=8),
         max_model_len=8192,
         enable_caching=True,
@@ -4835,7 +4663,7 @@ def test_block_stored_event_group_idx_multiple_groups():
     block_size = 4
     num_tokens = block_size * 2
 
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         KVCacheConfig(
             num_blocks=5,
             kv_cache_tensors=[],
@@ -4912,7 +4740,7 @@ def test_block_stored_event_group_idx_multiple_groups():
 def test_block_stored_event_group_idx_out_of_bounds(monkeypatch):
     """Out-of-range group_idx events are returned without metadata annotation."""
     block_size = 4
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         make_kv_cache_config(block_size, num_blocks=5),
         max_model_len=8192,
         enable_caching=True,
@@ -5121,10 +4949,10 @@ def test_emit_cached_block_events_zero_cached():
     ],
 )
 def test_hash_lookahead_identical_prompt_hit(
-    lookahead: int, num_prompt_tokens: int, expected_blocks: int
+    make_manager, lookahead: int, num_prompt_tokens: int, expected_blocks: int
 ):
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(block_size, num_blocks=10),
         max_model_len=8192,
         enable_caching=True,
@@ -5148,10 +4976,12 @@ def test_hash_lookahead_identical_prompt_hit(
 
 
 @pytest.mark.parametrize("lookahead", [1, 3])
-def test_sparse_retention_keeps_the_lookahead_replay_boundary(lookahead: int):
+def test_sparse_retention_keeps_the_lookahead_replay_boundary(
+    make_manager, lookahead: int
+):
     """A resend reaches only the blocks whose lookahead tokens are known."""
     block_size, num_tokens = 16, 66
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config_hybrid_model(block_size, 64, 2),
         max_model_len=1024,
         enable_caching=True,
@@ -5175,9 +5005,9 @@ def test_sparse_retention_keeps_the_lookahead_replay_boundary(lookahead: int):
 
 
 @pytest.mark.parametrize("lookahead", [1, 2])
-def test_kv_events_reconstruct_lookahead_block_hashes(lookahead: int):
+def test_kv_events_reconstruct_lookahead_block_hashes(make_manager, lookahead: int):
     block_size = 2
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(block_size, num_blocks=20),
         max_model_len=8192,
         enable_caching=True,
@@ -5224,6 +5054,88 @@ def test_kv_events_reconstruct_lookahead_block_hashes(lookahead: int):
     assert reconstructed_hashes == request.block_hashes
 
 
+@pytest.mark.parametrize("enable_caching", [True, False])
+def test_hybrid_free_preserves_reusable_prefix(make_manager, enable_caching):
+    """Evict the tail across groups so both can still serve the same prefix."""
+    # Nine usable blocks hold exactly 96 tokens across the two groups.
+    config = _make_hybrid_kv_cache_config(16, 10, ["full", "sliding_window"])
+    _replace_group(config, 1, block_size=32)
+    manager = make_manager(
+        config, max_model_len=256, hash_block_size=16, enable_caching=enable_caching
+    )
+    tokens = list(range(96))
+    req = make_request("source", tokens, 16, sha256)
+    assert manager.allocate_slots(req, 96) is not None
+    req.num_computed_tokens = 96
+    assert manager.get_num_free_blocks() == 0
+    manager.free(req)
+
+    manager.new_step_starts()
+    replay = make_request("replay", tokens + [96], 16, sha256)
+    assert manager.get_num_cached_tokens(replay) == (96 if enable_caching else 0)
+    other = make_request("other", list(range(200, 296)), 16, sha256)
+    assert manager.allocate_slots(other, 32) is not None
+    assert manager.get_num_cached_tokens(replay) == (64 if enable_caching else 0)
+
+    other.num_computed_tokens = 32
+    assert manager.allocate_slots(other, 64) is not None
+    other.num_computed_tokens = 96
+    manager.remove_skipped_blocks(other.request_id, 96)
+    full, window = manager.get_block_ids(other.request_id)
+    popped = manager.pop_blocks_for_free(other)
+    # Two skipped window blocks were already released.
+    assert manager.get_num_free_blocks() == 2
+    assert len(popped) == 7
+    assert {b.block_id for b in popped} == {*full, window[-1]}
+    if enable_caching:
+        assert {b.block_id for b in popped[:2]} == {full[-1], window[-1]}
+    manager.free_blocks(popped)
+    assert manager.get_num_free_blocks() == 9
+
+
+@pytest.mark.parametrize("deferred_free", [False, True])
+def test_mamba_same_step_preemption_discards_checkpoint(make_manager, deferred_free):
+    """Preemption before execution must roll back the detached checkpoint."""
+    config = _make_hybrid_kv_cache_config(16, 32, ["full", "mamba"])
+    _replace_group(
+        config,
+        1,
+        block_size=64,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=16,
+    )
+    manager = make_manager(
+        config, max_model_len=256, hash_block_size=16, enable_caching=True
+    )
+    free = manager.get_num_free_blocks()
+    tokens = list(range(56))
+    req = make_request("preempt", tokens, 16, sha256)
+    manager.new_step_starts()
+    assert manager.allocate_slots(req, num_new_tokens=56) is not None
+    # Four attention blocks, one Mamba block and a checkpoint at token 48.
+    assert manager.get_num_free_blocks() == free - 6
+    assert manager.has_cached_block(req.block_hashes[2], 1)
+
+    manager.evict_uncomputed_blocks(req.request_id, req.num_computed_tokens)
+    req.status = RequestStatus.PREEMPTED
+    if deferred_free:
+        popped = manager.pop_blocks_for_free(req)
+        assert len(popped) == 5
+        assert manager.get_num_free_blocks() == free - len(popped)
+        manager.free_blocks(popped)
+    else:
+        manager.free(req)
+
+    assert manager.take_mamba_prefill_checkpoints() == ({}, [])
+    assert manager.take_boundary_state_offloads() == {}
+    assert manager.get_num_free_blocks() == free
+    manager.new_step_starts()
+    retry = make_request("retry", tokens, 16, sha256)
+    assert manager.get_num_cached_tokens_per_group(retry) == (0, 0)
+    assert manager.allocate_slots(retry, num_new_tokens=56) is not None
+    assert manager.get_num_free_blocks() == free - 6
+
+
 @pytest.mark.parametrize(
     "lookahead,prompt_len,expected_boundary",
     [
@@ -5235,7 +5147,12 @@ def test_kv_events_reconstruct_lookahead_block_hashes(lookahead: int):
 @pytest.mark.parametrize("checkpoint_blocks", [0, 1])
 @pytest.mark.parametrize("full_block_size", [64, 128])
 def test_lookahead_checkpoint_has_available_hash(
-    lookahead, prompt_len, expected_boundary, checkpoint_blocks, full_block_size
+    make_manager,
+    lookahead,
+    prompt_len,
+    expected_boundary,
+    checkpoint_blocks,
+    full_block_size,
 ):
     """Prefill checkpoints must be reusable at the boundary their hash proves."""
     config = _make_hybrid_kv_cache_config(64, 100, ["full", "mamba", "full"])
@@ -5247,7 +5164,7 @@ def test_lookahead_checkpoint_has_available_hash(
         num_prefill_checkpoint_blocks=checkpoint_blocks,
         prefill_checkpoint_alignment=64 if checkpoint_blocks else None,
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         config,
         max_model_len=4096,
         enable_caching=True,
@@ -5294,7 +5211,7 @@ def test_hash_lookahead_hybrid_mamba_hits_partial_prompt_boundary():
     token_ids = list(range(1249))
     config = _make_hybrid_kv_cache_config(hash_block_size, 200, ["full", "mamba"])
     _replace_group(config, 1, block_size=mamba_block_size)
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         config,
         max_model_len=8192,
         enable_caching=True,
@@ -5339,7 +5256,7 @@ def test_hash_lookahead_hybrid_mamba_hits_partial_prompt_boundary():
 @pytest.mark.parametrize("lookahead", [0, 1, 2])
 @pytest.mark.parametrize("diverge_offset", [0, 1, 2])
 def test_mamba_partial_hit_requires_matching_lookahead_tokens(
-    lookahead: int, diverge_offset: int
+    make_manager, lookahead: int, diverge_offset: int
 ):
     """A partial Mamba hit at boundary b also needs tokens [b, b + lookahead)."""
     hash_block_size = 16
@@ -5347,7 +5264,7 @@ def test_mamba_partial_hit_requires_matching_lookahead_tokens(
     prompt_len = 1249
     config = _make_hybrid_kv_cache_config(hash_block_size, 200, ["full", "mamba"])
     _replace_group(config, 1, block_size=mamba_block_size)
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         config,
         max_model_len=8192,
         enable_caching=True,
@@ -5390,7 +5307,7 @@ def test_mamba_partial_hit_requires_matching_lookahead_tokens(
     assert num_computed == (boundary if diverge_offset >= lookahead else 0)
 
 
-def test_hash_lookahead_grouped_swa_siblings_use_same_cache_mask():
+def test_hash_lookahead_grouped_swa_siblings_use_same_cache_mask(make_manager):
     """Equal-spec SWA groups retain the same hash-ready segment tails."""
     block_size = 8
     swa_spec = _swa_layer(
@@ -5417,7 +5334,7 @@ def test_hash_lookahead_grouped_swa_siblings_use_same_cache_mask():
             new_kv_cache_group(["swa_mtp"], swa_spec),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -5478,7 +5395,7 @@ def test_different_block_size():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -5525,7 +5442,7 @@ def test_different_block_size():
     assert num_computed_tokens == 4 * 16
 
 
-def test_hybrid_cache_blocks_swa_tail_window_only():
+def test_hybrid_cache_blocks_swa_tail_window_only(make_manager):
     """Within each lcm-aligned segment, SWA's `find_longest_cache_hit` only
     returns the trailing `ceil((sliding_window - 1) / block_size)` blocks
     (its right-to-left scan stops once a contiguous match is found). Blocks
@@ -5562,7 +5479,7 @@ def test_hybrid_cache_blocks_swa_tail_window_only():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -5599,7 +5516,7 @@ def test_hybrid_cache_blocks_swa_tail_window_only():
 
 @pytest.mark.parametrize(("num_shared_tokens", "num_held_blocks"), [(32, 3), (40, 2)])
 def test_dflash_drafter_hit_needs_cached_drafter_kv_only_in_its_window(
-    num_shared_tokens, num_held_blocks
+    make_manager, num_shared_tokens, num_held_blocks
 ):
     """A DFlash drafter group backs only each prefill's tail, and a later
     request's hit needs cached drafter blocks only in the window before that
@@ -5632,7 +5549,7 @@ def test_dflash_drafter_hit_needs_cached_drafter_kv_only_in_its_window(
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -5673,12 +5590,12 @@ def test_dflash_drafter_hit_needs_cached_drafter_kv_only_in_its_window(
         full_sequence_must_fit=True,
     )
     assert blocks is not None
-    held = [b for b in manager.coordinator.get_blocks("1")[1] if not b.is_null]
+    held = [b for b in manager.get_blocks("1").blocks[1] if not b.is_null]
     # The 44-token request's tail from block 8, except blocks the hit left null.
     assert len(held) == num_held_blocks
 
 
-def test_hybrid_cache_blocks_clamped_to_lcm():
+def test_hybrid_cache_blocks_clamped_to_lcm(make_manager):
     """HybridKVCacheCoordinator.cache_blocks() clamps to scheduler_block_size.
     Chunks past the last lcm-aligned boundary can never participate in a
     cache hit (find_longest_cache_hit always returns lcm-aligned hits), so
@@ -5711,7 +5628,7 @@ def test_hybrid_cache_blocks_clamped_to_lcm():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -5745,7 +5662,7 @@ def test_hybrid_cache_blocks_clamped_to_lcm():
     )
 
 
-def test_hybrid_local_kv_retention_interval_aligns_in_manager():
+def test_hybrid_local_kv_retention_interval_aligns_in_manager(make_manager):
     """Verify fixed intervals retain sparse tails plus the latest replay tail."""
     block_size = 8
     kv_cache_config = KVCacheConfig(
@@ -5773,7 +5690,7 @@ def test_hybrid_local_kv_retention_interval_aligns_in_manager():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -5816,7 +5733,9 @@ def test_hybrid_local_kv_retention_interval_aligns_in_manager():
         (-32, "non-negative"),
     ],
 )
-def test_hybrid_local_kv_retention_interval_rejects_invalid(interval, expected_match):
+def test_hybrid_local_kv_retention_interval_rejects_invalid(
+    make_manager, interval, expected_match
+):
     """A retention interval that is negative or not a multiple of
     scheduler_block_size errors out at construction time."""
     block_size = 8
@@ -5846,7 +5765,7 @@ def test_hybrid_local_kv_retention_interval_rejects_invalid(interval, expected_m
         ],
     )
     with pytest.raises(ValueError, match=expected_match):
-        make_kv_cache_manager(
+        make_manager(
             kv_cache_config=kv_cache_config,
             max_model_len=8192,
             enable_caching=True,
@@ -5855,9 +5774,9 @@ def test_hybrid_local_kv_retention_interval_rejects_invalid(interval, expected_m
         )
 
 
-def test_zero_retention_is_ignored_for_full_attention():
+def test_zero_retention_is_ignored_for_full_attention(make_manager):
     kv_cache_config = make_kv_cache_config(block_size=16, num_blocks=10)
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -5867,10 +5786,10 @@ def test_zero_retention_is_ignored_for_full_attention():
     assert manager.coordinator.retention_interval == 0
 
 
-def test_positive_retention_rejects_full_attention():
+def test_positive_retention_rejects_full_attention(make_manager):
     kv_cache_config = make_kv_cache_config(block_size=16, num_blocks=10)
     with pytest.raises(ValueError, match="no sliding-window"):
-        make_kv_cache_manager(
+        make_manager(
             kv_cache_config,
             max_model_len=8192,
             enable_caching=True,
@@ -5890,12 +5809,12 @@ def test_positive_retention_rejects_full_attention():
 )
 @pytest.mark.parametrize("retention_interval", [None, 0, 16, 64, -16])
 def test_mamba_retention_interval_only_allows_zero_or_none(
-    group_types, retention_interval
+    make_manager, group_types, retention_interval
 ):
     """Mamba and hybrid Mamba models only allow 0 or None retention_interval."""
     kv_cache_config = _make_hybrid_kv_cache_config(16, 100, group_types)
     if retention_interval in (0, None):
-        manager = make_kv_cache_manager(
+        manager = make_manager(
             kv_cache_config,
             max_model_len=8192,
             enable_caching=True,
@@ -5905,7 +5824,7 @@ def test_mamba_retention_interval_only_allows_zero_or_none(
         assert manager.coordinator.retention_interval == retention_interval
     else:
         with pytest.raises(ValueError, match="must be 0 or None"):
-            make_kv_cache_manager(
+            make_manager(
                 kv_cache_config,
                 max_model_len=8192,
                 enable_caching=True,
@@ -5914,7 +5833,7 @@ def test_mamba_retention_interval_only_allows_zero_or_none(
             )
 
 
-def test_hybrid_local_kv_retention_interval_survives_recycling():
+def test_hybrid_local_kv_retention_interval_survives_recycling(make_manager):
     """Verify retained local checkpoints are reused after block recycling."""
     hash_block_size = 4
     kv_cache_config = KVCacheConfig(
@@ -5963,7 +5882,7 @@ def test_hybrid_local_kv_retention_interval_survives_recycling():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=4096,
         enable_caching=True,
@@ -5997,7 +5916,7 @@ def test_hybrid_local_kv_retention_interval_survives_recycling():
     assert [len(blocks) for blocks in computed_blocks.blocks] == [4, 16, 128, 256]
 
 
-def test_hybrid_local_kv_retention_latest_only_reuses_replay_boundary():
+def test_hybrid_local_kv_retention_latest_only_reuses_replay_boundary(make_manager):
     """Latest-only retention keeps the resend and the extension boundaries."""
     block_size = 8
     kv_cache_config = KVCacheConfig(
@@ -6025,7 +5944,7 @@ def test_hybrid_local_kv_retention_latest_only_reuses_replay_boundary():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -6077,7 +5996,7 @@ def test_hybrid_local_kv_retention_latest_only_reuses_replay_boundary():
     assert len(computed_blocks.blocks[1]) == 0
 
 
-def test_hybrid_local_kv_retention_mtp_reuses_latest_boundary():
+def test_hybrid_local_kv_retention_mtp_reuses_latest_boundary(make_manager):
     """Sparse MTP retention keeps the latest hash-ready SWA tail."""
     block_size = 8
     kv_cache_config = KVCacheConfig(
@@ -6105,7 +6024,7 @@ def test_hybrid_local_kv_retention_mtp_reuses_latest_boundary():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -6143,7 +6062,7 @@ def test_hybrid_local_kv_retention_mtp_reuses_latest_boundary():
     assert [len(blocks) for blocks in computed_blocks.blocks] == [3, 12]
 
 
-def test_hybrid_mamba_retention_mtp_resend_of_aligned_prompt():
+def test_hybrid_mamba_retention_mtp_resend_of_aligned_prompt(make_manager):
     """An aligned resend and its extension reuse the same Mamba checkpoint."""
     block_size = 32
     num_spec = 3
@@ -6172,7 +6091,7 @@ def test_hybrid_mamba_retention_mtp_resend_of_aligned_prompt():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -6226,12 +6145,12 @@ def test_hybrid_mamba_retention_mtp_resend_of_aligned_prompt():
     assert num_computed_tokens == 3 * block_size
 
 
-def test_hybrid_mamba_retention_lookahead_keeps_last_prompt_boundary():
+def test_hybrid_mamba_retention_lookahead_keeps_last_prompt_boundary(make_manager):
     """Sparse retention keeps the last boundary covered by lookahead hashes."""
     block_size = 32
     kv_cache_config = _make_hybrid_kv_cache_config(block_size, 100, ["full", "mamba"])
     _replace_group(kv_cache_config, 1, num_speculative_blocks=1)
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -6348,7 +6267,9 @@ def test_block_lookup_cache_multi_blocks_per_key():
         (partial(_dflash_layer, num_speculative_tokens=2), 44, False),
     ],
 )
-def test_can_fit_full_sequence_swa_cap_admits_long_prompt(make_layer, num_blocks, fits):
+def test_can_fit_full_sequence_swa_cap_admits_long_prompt(
+    make_manager, make_layer, num_blocks, fits
+):
     """Admission reserves the full request's peak holding, not one chunk's."""
     block_size = 16
     sliding_window = 4 * block_size  # 64 tokens
@@ -6381,7 +6302,7 @@ def test_can_fit_full_sequence_swa_cap_admits_long_prompt(make_layer, num_blocks
         ],
     )
 
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         config,
         max_model_len=max_model_len,
         # Single (sync) batch in flight, so in-flight tokens == batched tokens.
@@ -6404,7 +6325,7 @@ def test_can_fit_full_sequence_swa_cap_admits_long_prompt(make_layer, num_blocks
     ("reserved_blocks", "fits"), [(2, True), (3, False), (10, False)]
 )
 def test_full_sequence_admission_preserves_reserved_device_blocks(
-    reserved_blocks, fits
+    make_manager, reserved_blocks, fits
 ):
     """The full prompt must fit beside other requests' reserved blocks."""
     block_size = 16
@@ -6423,7 +6344,7 @@ def test_full_sequence_admission_preserves_reserved_device_blocks(
             )
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         config, max_model_len=128, enable_caching=True, hash_block_size=block_size
     )
     request = make_request("chunk", list(range(128)), block_size, sha256)
@@ -6438,7 +6359,7 @@ def test_full_sequence_admission_preserves_reserved_device_blocks(
     assert (blocks is not None) is fits
 
 
-def test_can_fit_full_sequence_full_attention_still_gates_oversized():
+def test_can_fit_full_sequence_full_attention_still_gates_oversized(make_manager):
     """The cap only loosens the SWA group; a prompt that exceeds the
     full-attention pool capacity must still be rejected."""
     block_size = 16
@@ -6474,7 +6395,7 @@ def test_can_fit_full_sequence_full_attention_still_gates_oversized():
         ],
     )
 
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         config,
         max_model_len=max_model_len,
         # Single (sync) batch in flight, so in-flight tokens == batched tokens.
@@ -6515,7 +6436,7 @@ def test_can_fit_full_sequence_hisparse_caps_device_pages():
     )
 
 
-def test_cache_hit_local_and_external():
+def test_cache_hit_local_and_external(make_manager):
     # Regression test for #33775: when a request hits the local prefix cache
     # in one KV cache group and needs external (connector) blocks in another,
     # the external allocation of an earlier group must not evict the local
@@ -6525,18 +6446,14 @@ def test_cache_hit_local_and_external():
     kv_cache_config = make_kv_cache_config_hybrid_model(block_size, 31, 100)
     del kv_cache_config.kv_cache_groups[2:]
     req_id = "test"
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
         hash_block_size=block_size,
     )
 
-    top_blocks = []
-    head = manager.block_pool.free_block_queue.fake_free_list_head
-    for _ in range(10):
-        top_blocks.append(head.next_free_block)
-        head = head.next_free_block
+    top_blocks = _take_free_blocks(manager, 10)
     cache_hit = KVCacheBlocks((top_blocks[:5], top_blocks[5:]))
 
     manager.allocate_slots(
@@ -6560,11 +6477,8 @@ def _take_free_blocks(manager: KVCacheManager, num_blocks: int) -> list[KVCacheB
     cache-hit blocks left behind by a previous (e.g. preempted) request, and
     sitting at the head guarantees a later group's external `get_new_blocks`
     would contend for them on unpatched code (issue #33775)."""
-    blocks: list[KVCacheBlock] = []
-    head = manager.block_pool.free_block_queue.fake_free_list_head
-    for _ in range(num_blocks):
-        head = head.next_free_block
-        blocks.append(head)
+    blocks = manager.block_pool.free_block_queue.get_all_free_blocks()[:num_blocks]
+    assert len(blocks) == num_blocks
     return blocks
 
 
@@ -6621,12 +6535,12 @@ def _cross_group_cache_hit(
     return request
 
 
-def _make_two_phase_manager(num_groups: int) -> KVCacheManager:
+def _make_two_phase_manager(make_manager, num_groups: int) -> KVCacheManager:
     assert num_groups in (2, 3)
     block_size = 16
     kv_cache_config = make_kv_cache_config_hybrid_model(block_size, 31, 100)
     del kv_cache_config.kv_cache_groups[num_groups:]
-    return make_kv_cache_manager(
+    return make_manager(
         kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -6634,24 +6548,24 @@ def _make_two_phase_manager(num_groups: int) -> KVCacheManager:
     )
 
 
-def test_cache_hit_local_and_external_three_groups():
+def test_cache_hit_local_and_external_three_groups(make_manager):
     # Scenario 1 (issue #33775): SWA + full attention with *three* KV cache
     # groups (1 full + 2 sliding-window). A local prefix hit in some groups
     # combined with external (connector) blocks in others must not let one
     # group's external `get_new_blocks` evict another group's not-yet-touched
     # cache-hit blocks, which would hand the same physical block out twice.
-    manager = _make_two_phase_manager(num_groups=3)
+    manager = _make_two_phase_manager(make_manager, num_groups=3)
     _cross_group_cache_hit(manager, "test", num_groups=3)
     _assert_no_double_allocation(manager, "test")
 
 
-def test_cache_hit_local_and_external_three_groups_preempt_and_reallocate():
+def test_cache_hit_local_and_external_three_groups_preempt_and_reallocate(make_manager):
     # Scenario 2: the same 3-group hybrid config, but the request is preempted
     # (freed) and then reallocated. After the free, the coordinator must treat
     # the request as new again so external blocks are re-allocated, and the
     # two-phase ordering must still prevent cross-group double allocation when
     # reallocating against the now-evictable cache-hit blocks.
-    manager = _make_two_phase_manager(num_groups=3)
+    manager = _make_two_phase_manager(make_manager, num_groups=3)
 
     request = _cross_group_cache_hit(manager, "test", num_groups=3)
     _assert_no_double_allocation(manager, "test")
@@ -6671,10 +6585,10 @@ def test_cache_hit_local_and_external_three_groups_preempt_and_reallocate():
     assert manager.get_blocks("test").get_block_ids() != ([], [], [])
 
 
-def test_cache_hit_local_and_external_two_groups_preempt_and_reallocate():
+def test_cache_hit_local_and_external_two_groups_preempt_and_reallocate(make_manager):
     # Scenario 3: the minimal 2-group hybrid config (1 full + 1 sliding-window)
     # exercised through the same preempt -> reallocate cycle as scenario 2.
-    manager = _make_two_phase_manager(num_groups=2)
+    manager = _make_two_phase_manager(make_manager, num_groups=2)
 
     request = _cross_group_cache_hit(manager, "test", num_groups=2)
     _assert_no_double_allocation(manager, "test")
@@ -6687,7 +6601,7 @@ def test_cache_hit_local_and_external_two_groups_preempt_and_reallocate():
     assert manager.get_blocks("test").get_block_ids() != ([], [])
 
 
-def test_swa_free_split_keeps_cached_tail_ahead_of_scratch():
+def test_swa_free_split_keeps_cached_tail_ahead_of_scratch(make_manager):
     """Dense retention: freeing an SWA request must place its
     uncached scratch blocks at the front of the free queue (recycled first)
     and keep its cached checkpoint blocks at the back (retained for prefix
@@ -6718,7 +6632,7 @@ def test_swa_free_split_keeps_cached_tail_ahead_of_scratch():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -6790,7 +6704,7 @@ def _make_pure_swa_manager(block_size, sliding_window, num_blocks=100, **kwargs)
             ),
         ],
     )
-    return make_kv_cache_manager(
+    return make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -6981,14 +6895,14 @@ def test_mamba_reachable_block_mask_pins_shared_prefix():
     assert retained(0, None) == {14}
 
 
-def test_mamba_align_siblings_hit_committed_boundary_in_one_step():
+def test_mamba_align_siblings_hit_committed_boundary_in_one_step(make_manager):
     """Requests that hit a Mamba state committed in an earlier step must not
     defer each other. Re-caching that boundary through the prompt-tail path
     used to mark its hash as cached in the current step, so every sibling
     sharing the boundary was refused until the next step and siblings ran one
     per engine step (e.g. many reads over one shared prompt)."""
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         _make_hybrid_kv_cache_config(block_size, 200, ["full", "mamba"]),
         max_model_len=8192,
         enable_caching=True,
@@ -7019,7 +6933,7 @@ def test_mamba_align_siblings_hit_committed_boundary_in_one_step():
         assert new_blocks is not None, f"sibling {i} was deferred"
 
 
-def test_mamba_shared_prefix_reuse_under_zero_retention():
+def test_mamba_shared_prefix_reuse_under_zero_retention(make_manager):
     """Full cross-request Marconi flow: a partial shared prefix cached by the
     detecting request must stay reusable by a later request under
     `prefix_cache_retention_interval=0`. Without the pin the junction is
@@ -7028,7 +6942,7 @@ def test_mamba_shared_prefix_reuse_under_zero_retention():
     block_size = 16
 
     def last_req_hit(retention, pin):
-        manager = make_kv_cache_manager(
+        manager = make_manager(
             _make_hybrid_kv_cache_config(block_size, 200, ["full", "mamba"]),
             max_model_len=8192,
             enable_caching=True,
@@ -7070,14 +6984,16 @@ def test_mamba_shared_prefix_reuse_under_zero_retention():
 
 
 @pytest.mark.parametrize("lookahead", [0, 1])
-def test_mamba_sparse_retention_caches_decode_resume_state_on_free(lookahead):
+def test_mamba_sparse_retention_caches_decode_resume_state_on_free(
+    make_manager, lookahead
+):
     """Sparse retention caches only the latest decode-crossed Mamba state, once
     the request is freed, so the next turn replaying the output hits there."""
     block_size = 16
     kv_cache_config = _make_hybrid_kv_cache_config(block_size, 200, ["full", "mamba"])
     # Lookahead hashes come with MTP, which also reserves speculative blocks.
     _replace_group(kv_cache_config, 1, num_speculative_blocks=lookahead)
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -7134,7 +7050,7 @@ def test_mamba_sparse_retention_caches_decode_resume_state_on_free(lookahead):
 @pytest.mark.parametrize("lookahead", [0, 1])
 @pytest.mark.parametrize("fa_block_size,dcp", [(16, 1), (16, 8), (128, 1)])
 def test_mamba_decode_retains_only_latest_common_boundary(
-    fa_block_size, dcp, lookahead
+    make_manager, fa_block_size, dcp, lookahead
 ):
     """A replay reaches the last full attention boundary after newer, unusable
     Mamba boundaries were crossed, without holding their intermediate states."""
@@ -7143,7 +7059,7 @@ def test_mamba_decode_retains_only_latest_common_boundary(
     _replace_group(config, 0, block_size=fa_block_size)
     _replace_group(config, 1, num_speculative_blocks=lookahead)
     alignment = lcm(fa_block_size * dcp, mamba_block_size)
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         config,
         max_model_len=1024,
         enable_caching=True,
@@ -7237,12 +7153,12 @@ def test_mamba_decode_common_boundary_capacity_reservation(
     )
 
 
-def test_mamba_decode_free_skips_null_common_boundary_without_empty_event():
+def test_mamba_decode_free_skips_null_common_boundary_without_empty_event(make_manager):
     """A resumed prefill that skips past a common boundary leaves a null slot
     there; freeing the request must not emit an empty BlockStored event."""
     config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
     _replace_group(config, 0, block_size=64)
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         config,
         max_model_len=1024,
         enable_caching=True,
@@ -7268,7 +7184,9 @@ def test_mamba_decode_free_skips_null_common_boundary_without_empty_event():
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
-def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(async_scheduling):
+def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(
+    make_manager, async_scheduling
+):
     """A resumed prefill over [0, 95) runs in one pass with prompt=50. Under
     retention_interval=0, neither the skipped block-0 end (64) nor the
     transient resumed position (80) may be cached; only the reusable prompt
@@ -7284,7 +7202,7 @@ def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(async_schedulin
         num_prefill_checkpoint_blocks=1,
         prefill_checkpoint_alignment=hash_block_size,
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -7526,7 +7444,7 @@ def test_mamba_reachable_block_mask_ignores_dcp():
     assert get_mask(dcp_world_size=16) == mask_no_dcp
 
 
-def test_swa_shared_prefix_reuse_under_zero_retention():
+def test_swa_shared_prefix_reuse_under_zero_retention(make_manager):
     """Pinning a shared-prefix junction preserves its SWA window under retention=0."""
     block_size = 16
 
@@ -7534,7 +7452,7 @@ def test_swa_shared_prefix_reuse_under_zero_retention():
         config = _make_hybrid_kv_cache_config(
             block_size, 200, ["full", "sliding_window"]
         )
-        manager = make_kv_cache_manager(
+        manager = make_manager(
             config,
             max_model_len=8192,
             enable_caching=True,
@@ -7623,7 +7541,7 @@ def test_get_unhashed_block_ids_all_groups():
     assert blocks.get_unhashed_block_ids_all_groups() == [[1, 4], []]
 
 
-def test_full_report_with_dcp_uses_effective_block_size():
+def test_full_report_with_dcp_uses_effective_block_size(make_manager):
     """Full KV cache report must use the DCP-effective block size when
     emitting BlockStored events for cached prefix blocks. Using the raw
     physical page size triggers an assertion in resolve_block_hashes()
@@ -7632,7 +7550,7 @@ def test_full_report_with_dcp_uses_effective_block_size():
     dcp_size = 8
     effective_block_size = physical_block_size * dcp_size
 
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config(physical_block_size, num_blocks=8),
         max_model_len=8192,
         scheduler_block_size=effective_block_size,
@@ -7672,8 +7590,10 @@ def test_full_report_with_dcp_uses_effective_block_size():
 
 
 @pytest.mark.parametrize("prompt_len", [1, 2, 3, 4, 5])
-def test_short_prompt_with_multi_token_lookahead_has_no_partial_hit(prompt_len):
-    manager = make_kv_cache_manager(
+def test_short_prompt_with_multi_token_lookahead_has_no_partial_hit(
+    make_manager, prompt_len
+):
+    manager = make_manager(
         _make_hybrid_kv_cache_config(8, 32, ["full", "mamba"]),
         max_model_len=64,
         enable_caching=True,
@@ -7689,9 +7609,9 @@ def test_short_prompt_with_multi_token_lookahead_has_no_partial_hit(prompt_len):
     assert hit == 0
 
 
-def test_estimate_cached_tokens_tracks_hashed_prefix_of_each_group():
+def test_estimate_cached_tokens_tracks_hashed_prefix_of_each_group(make_manager):
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         make_kv_cache_config_hybrid_model(
             block_size, num_blocks=50, sliding_window_blocks=2
         ),
@@ -7737,13 +7657,13 @@ def _run_mamba_finished_request(
     return hit
 
 
-def test_mamba_deprioritize_superseded_state():
+def test_mamba_deprioritize_superseded_state(make_manager):
     """States two or more turns behind the latest tip are deprioritized across
     all Mamba groups (evicted after uncached blocks but before normal
     LRU-cached blocks), while the immediate predecessor stays in normal LRU as
     a rollback fallback."""
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         _make_hybrid_kv_cache_config(block_size, 60, ["full", "mamba", "mamba"]),
         max_model_len=8192,
         enable_caching=True,
@@ -7788,11 +7708,11 @@ def test_mamba_deprioritize_superseded_state():
     assert pool.get_cached_block(older.block_hashes[1], [0, 1, 2]) is not None
 
 
-def test_mamba_deprioritize_keeps_shared_prefix_junction():
+def test_mamba_deprioritize_keeps_shared_prefix_junction(make_manager):
     """Shared-prefix junction states keep normal LRU order even when multiple
     later turns advance past them."""
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         _make_hybrid_kv_cache_config(block_size, 50, ["full", "mamba"]),
         max_model_len=8192,
         enable_caching=True,
@@ -7819,11 +7739,11 @@ def test_mamba_deprioritize_keeps_shared_prefix_junction():
     assert pool.get_cached_block(writer.block_hashes[1], [1]) is not None
 
 
-def test_mamba_deprioritize_skips_referenced_state():
+def test_mamba_deprioritize_skips_referenced_state(make_manager):
     """A superseded state still referenced by another reader is left untouched
     and returns to normal LRU when released."""
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         _make_hybrid_kv_cache_config(block_size, 50, ["full", "mamba"]),
         max_model_len=8192,
         enable_caching=True,
@@ -7857,7 +7777,7 @@ def test_mamba_deprioritize_preempted_request_keeps_old_state(status):
     """A preempted or aborted request does not deprioritize earlier states and
     cleans up its tracked hit/tip metadata."""
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         _make_hybrid_kv_cache_config(block_size, 50, ["full", "mamba"]),
         max_model_len=8192,
         enable_caching=True,
@@ -7894,11 +7814,11 @@ def test_mamba_deprioritize_preempted_request_keeps_old_state(status):
     assert pool.get_cached_block(turn1.block_hashes[1], [1]) is not None
 
 
-def test_mamba_deprioritize_preserves_shared_fork_fallback():
+def test_mamba_deprioritize_preserves_shared_fork_fallback(make_manager):
     """A cached fork state (A -> B and A -> C) is treated as a shared branch
     point and keeps normal LRU order when either branch advances."""
     block_size = 16
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         _make_hybrid_kv_cache_config(block_size, 80, ["full", "mamba"]),
         max_model_len=8192,
         enable_caching=True,
@@ -7968,6 +7888,7 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback():
     ],
 )
 def test_mamba_sync_external_hit_fits_its_prediction(
+    make_manager,
     num_local_tokens,
     num_external_tokens,
     num_new_tokens,
@@ -7988,7 +7909,7 @@ def test_mamba_sync_external_hit_fits_its_prediction(
         changes["prefill_checkpoint_alignment"] = block_size
     for group_index in (1, 2):
         _replace_group(config, group_index, **changes)
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         config,
         max_model_len=4096,
         enable_caching=True,
@@ -8041,7 +7962,7 @@ def test_mamba_sync_external_hit_fits_its_prediction(
     pool.free_blocks(filler)
 
 
-def _sparse_swa_kv_cache_manager(num_blocks: int = 200) -> KVCacheManager:
+def _sparse_swa_kv_cache_manager(make_manager, num_blocks: int = 200) -> KVCacheManager:
     spec = {"num_kv_heads": 1, "head_size": 1, "dtype": torch.float32}
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
@@ -8058,7 +7979,7 @@ def _sparse_swa_kv_cache_manager(num_blocks: int = 200) -> KVCacheManager:
             ),
         ],
     )
-    return make_kv_cache_manager(
+    return make_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -8071,7 +7992,14 @@ def _prefill_sparse_swa_in_chunks(
     manager, request, chunks, computed_blocks=None, num_hit=0
 ):
     """Allocate `chunks` and assert every step's conv history stays backed."""
-    conv_manager = manager.coordinator.single_type_managers[1]
+    group = manager.kv_cache_config.kv_cache_groups[1]
+    cap = group.manager_cls.max_admission_blocks(
+        group.manager_config,
+        group.block_size,
+        max_in_flight_tokens=manager.max_model_len,
+        max_model_len=manager.max_model_len,
+    )
+    assert cap is not None
     start = num_hit
     for num_new_tokens in chunks:
         blocks = manager.allocate_slots(
@@ -8082,20 +8010,20 @@ def _prefill_sparse_swa_in_chunks(
             full_sequence_must_fit=True,
         )
         assert blocks is not None
-        conv_blocks = conv_manager.req_to_blocks[request.request_id]
+        conv_blocks = manager.get_blocks(request.request_id).blocks[1]
         for position in range(max(start - 3, 0), start):
             assert not conv_blocks[position // 4].is_null, position
         num_held_blocks = sum(not block.is_null for block in conv_blocks)
-        assert num_held_blocks <= conv_manager.max_admission_blocks_per_request
+        assert num_held_blocks <= cap
         start += num_new_tokens
         request.num_computed_tokens = start
-    return conv_manager.req_to_blocks[request.request_id]
+    return conv_blocks
 
 
 @pytest.mark.parametrize("chunks", [(100,), (13, 51, 36), (97, 3)])
 @pytest.mark.parametrize("follow_up", [list(range(100)), list(range(150))])
-def test_sparse_swa_reuses_prompt_prefix(chunks, follow_up):
-    manager = _sparse_swa_kv_cache_manager()
+def test_sparse_swa_reuses_prompt_prefix(make_manager, chunks, follow_up):
+    manager = _sparse_swa_kv_cache_manager(make_manager)
     request = make_request("0", list(range(100)), 4, sha256)
     computed_blocks, _, _ = manager.get_computed_blocks(request)
     _prefill_sparse_swa_in_chunks(manager, request, chunks, computed_blocks)
@@ -8106,8 +8034,8 @@ def test_sparse_swa_reuses_prompt_prefix(chunks, follow_up):
     assert num_hit_tokens == 96
 
 
-def test_sparse_swa_reuses_shared_prefix_junction():
-    manager = _sparse_swa_kv_cache_manager()
+def test_sparse_swa_reuses_shared_prefix_junction(make_manager):
+    manager = _sparse_swa_kv_cache_manager(make_manager)
     req0 = make_request("0", list(range(100)), 4, sha256)
     computed_blocks, _, _ = manager.get_computed_blocks(req0)
     _prefill_sparse_swa_in_chunks(manager, req0, (100,), computed_blocks)
@@ -8126,8 +8054,8 @@ def test_sparse_swa_reuses_shared_prefix_junction():
     assert num_hit_tokens == 64
 
 
-def test_sparse_swa_resumes_a_hit_from_a_backed_tail():
-    manager = _sparse_swa_kv_cache_manager()
+def test_sparse_swa_resumes_a_hit_from_a_backed_tail(make_manager):
+    manager = _sparse_swa_kv_cache_manager(make_manager)
     request = make_request("0", list(range(100)), 4, sha256)
     computed_blocks, _, _ = manager.get_computed_blocks(request)
     conv_blocks = _prefill_sparse_swa_in_chunks(
@@ -8135,7 +8063,7 @@ def test_sparse_swa_resumes_a_hit_from_a_backed_tail():
     )
     assert [i for i, b in enumerate(conv_blocks) if not b.is_null] == [15, 23, 24]
     manager.free(request)
-    assert manager.block_pool.get_usage() == 0
+    assert manager.usage == 0
 
     follower = make_request("1", list(range(140)), 4, sha256)
     computed_blocks, num_hit_tokens, _ = manager.get_computed_blocks(follower)
@@ -8146,17 +8074,16 @@ def test_sparse_swa_resumes_a_hit_from_a_backed_tail():
     assert not conv_blocks[23].is_null
 
 
-def test_sparse_swa_load_backs_the_rows_before_its_hit():
-    manager = _sparse_swa_kv_cache_manager()
-    conv_manager = manager.coordinator.single_type_managers[1]
+def test_sparse_swa_load_backs_the_rows_before_its_hit(make_manager):
+    manager = _sparse_swa_kv_cache_manager(make_manager)
     request = make_request("0", list(range(164)), 4, sha256)
-    free_blocks = manager.block_pool.get_num_free_blocks()
+    free_blocks = manager.get_num_free_blocks()
     assert manager.allocate_slots(request, 100, num_external_computed_tokens=64)
-    conv_blocks = conv_manager.req_to_blocks[request.request_id]
+    conv_blocks = manager.get_blocks(request.request_id).blocks[1]
     backed = [i for i, block in enumerate(conv_blocks) if not block.is_null]
     assert backed == [15, 39, 40]
     num_full_attention_blocks = 11
-    assert free_blocks - manager.block_pool.get_num_free_blocks() == (
+    assert free_blocks - manager.get_num_free_blocks() == (
         num_full_attention_blocks + len(backed)
     )
 
@@ -8196,7 +8123,7 @@ def test_kv_cache_manager_encapsulation_helpers():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=1024,
         enable_caching=True,

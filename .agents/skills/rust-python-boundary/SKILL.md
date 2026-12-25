@@ -65,6 +65,10 @@ change.
   buffers, or deliberately read-only views (`#[pyclass(frozen)]`). Python
   callers use the adapter's top-level API; when they need a new operation, add
   a top-level method instead of a facade that reaches into core structures.
+- Specify who owns each result and how long it stays valid. Test that mutable
+  snapshots are independent, including repeated selections from a packed
+  buffer. Bind live views to one admission so reusing a request ID cannot
+  expose a later request. Test both growth and release.
 
 ## Errors
 
@@ -97,5 +101,7 @@ change.
 
 - Test core invariants in Rust (`cargo test -p vllm-<name>`). Test parity with
   the Python implementation from Python.
-- Update the `.pyi` stub in the same change as any `#[pymethods]` signature;
-  the build does not check one against the other.
+- Update the `.pyi` stub with each `#[pymethods]` change. Rebuild and compare
+  the compiled extension's public members and signatures with the stub
+  (for KV cache, run `test_native_extension_matches_stub`). Check types and
+  ownership separately since runtime signatures omit annotations.

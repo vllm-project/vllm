@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from tests.v1.core.test_prefix_caching import make_kv_cache_manager, make_request
+from tests.v1.core.kv_cache_test_utils import make_python_manager, make_request
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.utils.hashing import sha256
@@ -139,7 +139,7 @@ def make_full_mamba_manager(
         full_block_size * dcp_world_size,
         mamba_block_size,
     )
-    return make_kv_cache_manager(
+    return make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -397,7 +397,7 @@ def test_hybrid_mamba_align_partial_hash_hit():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -472,7 +472,7 @@ def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -1075,7 +1075,7 @@ def test_external_mamba_hit_same_block_uses_running_cow_on_continue():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -1150,7 +1150,7 @@ def test_boundary_state_offloads_returns_cow_target():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -1198,7 +1198,7 @@ def test_boundary_state_offloads_returns_cow_target():
     manager.free(req0)
 
 
-def test_finished_partial_tail_uses_table_source_once():
+def test_finished_partial_tail_uses_table_source_once(make_manager):
     """A finish without another allocation hands off the unchanged table block."""
     hash_block_size = 2
     block_size = 2 * hash_block_size
@@ -1226,7 +1226,7 @@ def test_finished_partial_tail_uses_table_source_once():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -1247,7 +1247,7 @@ def test_finished_partial_tail_uses_table_source_once():
 
     # A table state that advanced beyond the boundary is unsafe and is
     # consumed without producing a handoff.
-    advanced_manager = make_kv_cache_manager(
+    advanced_manager = make_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -1338,7 +1338,7 @@ def test_boundary_state_offload_dropped_when_request_freed_before_drain():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -1385,7 +1385,7 @@ def test_boundary_state_offloads_block_aligned_prompt():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -1409,7 +1409,7 @@ def test_boundary_state_offloads_block_aligned_prompt():
     assert manager.take_boundary_state_offloads() == {}
 
 
-def test_truncate_computed_blocks_preserves_sparse_prefix_positions():
+def test_truncate_computed_blocks_preserves_sparse_prefix_positions(make_manager):
     """truncate_computed_blocks slices each group by its own block size,
     keeps null placeholders in the retained prefix, and leaves the original
     lookup result untouched (pure view, no refcount changes)."""
@@ -1438,7 +1438,7 @@ def test_truncate_computed_blocks_preserves_sparse_prefix_positions():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -1493,7 +1493,7 @@ def test_truncate_computed_blocks_allows_short_mamba_group_only():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -1556,7 +1556,7 @@ def test_hybrid_mamba_partial_tail_owner_continue_preserves_later_hit():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -1606,7 +1606,7 @@ def test_hybrid_mamba_partial_tail_owner_continue_preserves_later_hit():
     )
 
 
-def test_hybrid_mamba_moved_partial_entry_defers_same_step_hit():
+def test_hybrid_mamba_moved_partial_entry_defers_same_step_hit(make_manager):
     """The owner's move re-arms the same-step guard: the moved entry is
     filled by this step's copy, and chained same-step copies read stale
     sources, so a request hitting it in the move step must be deferred."""
@@ -1636,7 +1636,7 @@ def test_hybrid_mamba_moved_partial_entry_defers_same_step_hit():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -1695,7 +1695,7 @@ def test_hybrid_full_attention_partial_hash_hit_uses_cow():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -1769,7 +1769,7 @@ def test_hybrid_partial_hit_cow_target_starts_uncached():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -1852,7 +1852,7 @@ def test_hybrid_partial_hash_truncates_full_attention_hit_length():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -1926,7 +1926,7 @@ def test_cow_retained_blocks_returned_for_release():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -2103,7 +2103,7 @@ def test_mamba_partial_tail_hits_hash_ready_boundary():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -2166,7 +2166,7 @@ def test_mamba_coarse_checkpoint_retained_at_hash_ready_boundary():
         ],
         prefix_cache_retention_interval=0,
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -2238,7 +2238,7 @@ def test_hybrid_sliding_window_group_disables_partial_hash_hits():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -2312,7 +2312,7 @@ def test_resolved_cache_hit_alignment_matches_coordinator(with_sliding_window):
     kv_cache_config = KVCacheConfig(
         num_blocks=64, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
     )
-    coordinator = make_kv_cache_manager(
+    coordinator = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -2373,7 +2373,7 @@ def test_opted_out_scratch_group_keeps_partial_hash_hits():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -2431,7 +2431,7 @@ def test_kpool_tail_supports_128_token_partial_hash_hits():
             ),
         ],
     )
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
@@ -2617,7 +2617,7 @@ def test_retention_snapshots_handed_off_with_exact_block_ids():
     append-only."""
     hash_block_size = 2
     block_size = 4
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=_snapshot_offload_kv_cache_config(hash_block_size, block_size),
         max_model_len=8192,
         enable_caching=True,
@@ -2655,7 +2655,7 @@ def test_snapshot_handoff_dense_default_retention():
     prefix-cache retention interval."""
     hash_block_size = 2
     block_size = 4
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config=_snapshot_offload_kv_cache_config(hash_block_size, block_size),
         max_model_len=8192,
         enable_caching=True,
@@ -2699,11 +2699,11 @@ def _run_chunked_prefill(manager, req, chunk_size, num_chunks):
         yield drain_boundary_state_offloads(manager).get(req.request_id, [])
 
 
-def test_boundary_state_offer_includes_more_mamba_groups_than_two():
+def test_boundary_state_offer_includes_more_mamba_groups_than_two(make_manager):
     """One offer batch carries one exact block entry per mamba group."""
     block_size = 8
     num_mamba_groups = 3
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config=KVCacheConfig(
             num_blocks=200,
             kv_cache_tensors=[],
@@ -2743,7 +2743,7 @@ def test_boundary_state_offer_includes_more_mamba_groups_than_two():
     assert {boundary for _, _, boundary in entries} == {block_size}
 
 
-def test_boundary_states_offered_past_prompt_for_resumed_prefill():
+def test_boundary_states_offered_past_prompt_for_resumed_prefill(make_manager):
     """The core offers every committed boundary, including past
     `num_prompt_tokens`. A resumed request re-prefills its generated tokens
     and every group re-saves them, so filtering on the original prompt length
@@ -2751,7 +2751,7 @@ def test_boundary_states_offered_past_prompt_for_resumed_prefill():
     stores; only the connector knows where its save window ends."""
     block_size = 8
     prompt_len = block_size
-    manager = make_kv_cache_manager(
+    manager = make_manager(
         kv_cache_config=_snapshot_offload_kv_cache_config(
             hash_block_size=block_size, block_size=block_size, num_blocks=200
         ),

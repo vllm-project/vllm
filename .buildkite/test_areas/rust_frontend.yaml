@@ -289,8 +289,14 @@ steps:
     VLLM_WORKER_MULTIPROC_METHOD: spawn
   source_file_dependencies:
   - rust/
+  - tools/build_rust.py
   - vllm/benchmarks/
   - vllm/entrypoints/openai/
+  - vllm/v1/core/block_pool.py
+  - vllm/v1/core/kv_cache_
+  - vllm/v1/core/rust_kv_cache_
+  - vllm/v1/core/single_type_kv_cache_manager.py
+  - vllm/v1/kv_cache_interface.py
   - vllm/v1/worker/gpu/sample/topk_topp_
   - tests/utils.py
   - tests/benchmarks/test_serve_cli.py
@@ -302,7 +308,7 @@ steps:
   commands:
   - pytest -v -s tests/benchmarks/test_serve_cli.py
   - pytest -v -s tests/v1/sample/test_logprobs_e2e.py -k "test_prompt_logprobs_e2e_server"
-  - pytest -v -s tests/v1/core/prefix_cache/test_hybrid_prefix_cache_hit_rate.py
+  - VLLM_USE_RUST_KV_CACHE_MANAGER=1 pytest -v -s tests/v1/core/prefix_cache/test_hybrid_prefix_cache_hit_rate.py
   - pytest -v -s tests/v1/determinism/test_online_batch_invariance.py
   - pytest -v -s tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
   mirror:

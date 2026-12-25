@@ -1,6 +1,6 @@
 ---
 name: rust-kv-cache-manager
-description: "Boundary rules and development workflow for `RustKVCacheManager` (`rust/src/kv-cache/` and `vllm/v1/core/rust_kv_cache_manager.py`). Use when changing `KVCacheManager`, `Scheduler` KV cache calls, `KVCacheCoordinator`, `BlockPool`, `SingleTypeKVCacheManager`, or the Rust KV cache crate."
+description: "Keep Python and Rust KV cache behavior in sync. Use when changing allocation, prefix caching, eviction, BlockPool, cache policies, Scheduler KV cache calls, or either KVCacheManager backend."
 ---
 
 # Rust KV Cache Manager
@@ -40,19 +40,37 @@ self.kv_cache_manager.coordinator.cache_checkpoints(req, start)
 self._kv_transfer_req_ids = self.kv_cache_manager.block_pool.kv_transfer_req_ids
 ```
 
-## Keeping Python and Rust in Parity
+## Changing behavior in either backend
 
-- **Exact observable equivalence.** Any change to allocation, free-queue
-  eviction order, prefix-cache lookup, refcounts, KV events, or step outputs in
-  Python must be mirrored in `rust/src/kv-cache/`. Preserve per-group execution
-  order on shared `BlockPool` mutations (e.g. `cache_blocks_on_free` before
-  each group's `free`).
-- **Fail closed on unsupported modes.** If a new layout or opt-in mode is not
-  yet implemented natively, gate it in `RustKVCacheManager.is_supported()` so
-  `create_rust_kv_cache_manager` falls back cleanly to Python.
-- **Test at scheduler-step granularity.** Add differential tests comparing
-  Python and Rust `KVCacheManager` on full free-queue order, outputs, and
-  same-step preemption before draining pending checkpoints/CoW copies.
+1. Identify what a caller can observe. Internal refactors with unchanged
+   behavior need no matching rewrite. When a supported policy gains an
+   option, exercise its non-default value even if the manager API is unchanged.
+2. In `tests/v1/core/`, use the `make_manager` fixture for shared behavior.
+   Run both pytest IDs (`python` and `rust`). Use `make_python_manager` for
+   Python internals and unsupported layouts such as HiSparse. Never add a
+   compatibility proxy just to run a Python implementation test on Rust.
+3. For a new shared API, update both managers and `KVCacheManagerProtocol`.
+4. For unsupported configurations, update `unsupported_reason()` and verify
+   forced Rust rejects them while `auto` falls back to Python.
+5. Run the affected manager and scheduler differential tests. For step-level
+   changes, include same-step preemption before draining checkpoints and
+   CoW copies. Replay failures by pytest node ID (including seed) and use the
+   recent operations in the failure report to reduce them to a regression.
+
+### Comparing results
+
+Assert the expected outcome independently on each backend. Physical block
+IDs are local to a pool. Check which positions share a block, when it can
+be reused, and which prefix survives eviction. A lockstep test that feeds
+the same IDs back to both pools assumes matching allocation order. If that
+changes, replay the operation using each pool's own IDs.
+
+Keep order when it affects block positions or event replay. For unordered
+data such as secondary hash aliases, compare contents including duplicates.
+Normalize only the operation and field with unspecified order. For example,
+`evict_uncomputed_blocks` evicts a set per group. Compare the group sequence
+and event counts within that call. Sorting the entire event stream could
+hide a removal that crossed a store.
 
 ## Build and Verify
 
@@ -71,5 +89,7 @@ cp rust/target/release/lib_rust_kv_cache.so vllm/_rust_kv_cache.abi3.so
 Run the parity and differential fuzz suite:
 
 ```bash
-HF_HUB_OFFLINE=1 .venv/bin/python -m pytest -x tests/v1/core/test_rust_kv_cache_manager.py
+.venv/bin/python -m pytest -x tests/v1/core/test_prefix_caching.py \
+  tests/v1/core/test_kv_cache_manager_parity.py \
+  tests/v1/core/test_rust_kv_cache_manager.py
 ```

@@ -25,9 +25,9 @@ intermediate block-list allocations) becomes a noticeable share of step latency.
 
 The design is guided by four architectural goals:
 
-1. **Drop-in behavioral parity**: match Python `KVCacheManager` on every
-   observable effect (allocation, free-queue eviction order, prefix lookup,
-   refcounts, CoW copies, Mamba state lifecycle, KV events, and metrics).
+1. **Drop-in behavioral parity**: preserve the semantics of allocation,
+   eviction policy, prefix lookup, refcounts, CoW copies, Mamba
+   state lifecycle, KV events, and metrics.
 2. **Strict `KVCacheManager` boundary**: callers only invoke top-level
    `KVCacheManager` methods; `kv_cache_manager.py` stays unmodified and
    `scheduler.py` only selects the manager factory.
@@ -125,25 +125,22 @@ The boundary between Python and Rust follows three rules:
     - Core errors map centrally to standard Python exceptions without panicking,
       and caller-side Python exceptions propagate unchanged.
 
-### 3. Structural Alignment with Python
+### 3. Block allocation and eviction
 
-During the dual-implementation phase, `vllm-kv-cache` intentionally mirrors
-Python's decomposition:
+The Rust implementation uses two main components:
 
 - A unified `BlockPool` (contiguous arena + intrusive LRU free queue +
   per-group prefix hash index, with atomic batch mutations on error).
 - A `KVCacheCoordinator` coordinating multi-group prefix reconciliation and
   two-phase block adoption over independent `SingleTypeManager` policy modules
   (with capability sub-traits for prefix caching and skip eviction).
-- Exact preservation of shared `BlockPool` mutation order across hybrid groups
-  (per-group cache-on-free before release, tail-first interleaved hybrid free,
-  per-group event ordering), because any free-queue divergence compounds into
-  different eviction victims and prefix hits on later steps.
 
-Keeping this 1:1 correspondence makes upstream Python policy changes easy to
-mirror and simplifies differential debugging; deeper internal restructurings
-(such as enum dispatch or request-indexed arenas) are intentionally deferred to
-follow-up work.
+Block IDs are local to a pool. Two backends may assign different IDs to
+the same logical block. Each must preserve block positions and sharing
+across requests, and keep a block alive until its last user releases it.
+Eviction order matters when it changes which prefixes survive. For example,
+hybrid groups release the tail first so earlier tokens remain reusable
+under memory pressure.
 
 ### 4. Fail-Closed Backend Selection
 
@@ -188,18 +185,28 @@ sequenceDiagram
 
 ## Verification
 
-Correctness rests on three layers:
+Use the [`make_manager` fixture](../../tests/v1/core/conftest.py) anywhere
+under `tests/v1/core/` to run shared behavior tests on both backends.
+Use [`make_python_manager`](../../tests/v1/core/kv_cache_test_utils.py) for
+Python internals and unsupported layouts such as HiSparse. For unsupported
+layouts, also verify that forced Rust rejects the layout and `auto` falls
+back to Python.
+[`test_rust_kv_cache_manager.py`](../../tests/v1/core/test_rust_kv_cache_manager.py)
+checks the manager API, compiled PyO3 signatures, and Rust-specific contracts.
 
-1. **Rust core tests** (`cargo test -p vllm-kv-cache`): test pure-Rust
-   invariants (atomic rollback, block-table invariants, lazy reads) without
-   Python.
-2. **Python parity & contract tests**
-   ([`test_rust_kv_cache_manager.py`](../../tests/v1/core/test_rust_kv_cache_manager.py)):
-   run the existing prefix-caching suite on `RustKVCacheManager`, verify every
-   supported policy, hybrid model layout, KV event stream, connector API, and
-   boundary contract side-by-side against Python, and run lockstep differential
-   fuzzing at both manager and `Scheduler`/`AsyncScheduler` step granularity.
-3. **Public-API microbenchmark**
-   ([`benchmark_kv_cache_manager.py`](../../benchmarks/benchmark_kv_cache_manager.py)):
-   compares Python and Rust metadata latency across single-group and hybrid
-   layouts.
+[`test_kv_cache_manager_parity.py`](../../tests/v1/core/test_kv_cache_manager_parity.py)
+replays the same seeded operations on both managers and on synchronous and
+asynchronous schedulers. Some traces pass the same physical IDs back to
+both managers for pinning and eviction. Their exact ID checks help locate
+the first divergence while the allocators follow the same policy. An ID
+difference alone does not establish a behavioral regression.
+
+The eviction check compares the hashes and token counts that would be
+evicted at each position, including uncached slots. Secondary hash aliases
+can appear in any order. Within one `evict_uncomputed_blocks` call, removals
+in the same group can also appear in any order. The tests preserve group
+order and count every removal, including duplicates.
+
+Run `cargo test -p vllm-kv-cache` in the Rust workspace for core invariants.
+The [public-API microbenchmark](../../benchmarks/benchmark_kv_cache_manager.py)
+compares metadata latency across single-group and hybrid layouts.

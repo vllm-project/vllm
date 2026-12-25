@@ -135,14 +135,12 @@ def test_scheduler_stats_report_host_pool_usage():
 
 def test_hisparse_host_residency_reported_as_hisparse_metrics():
     """Host blocks sample into HiSparse's own residency metrics."""
-    from tests.v1.core.test_prefix_caching import (
-        make_hisparse_kv_cache_config,
-        make_kv_cache_manager,
-    )
+    from tests.v1.core.kv_cache_test_utils import make_python_manager
+    from tests.v1.core.test_prefix_caching import make_hisparse_kv_cache_config
     from tests.v1.core.utils import create_requests
 
     collector = KVCacheMetricsCollector(sample_rate=1.0)
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         make_hisparse_kv_cache_config(2, 2),
         max_model_len=128,
         enable_caching=True,
