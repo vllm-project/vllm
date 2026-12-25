@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.distributed.ec_transfer.ec_connector.base import ECLookupResult
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
     ECCPUWorkerMetadata,
@@ -294,10 +295,27 @@ class ECCPUScheduler:
             self._transport = ZmqClientTransport()
 
     def has_cache_item(self, identifier: str) -> bool:
+        return self.lookup_cache_item(identifier) is ECLookupResult.HIT
+
+    def lookup_cache_item(self, identifier: str) -> ECLookupResult:
+        """Check whether to reload, recompute, or wait for a local CPU save."""
         if not self._is_consumer:
-            return False
+            return ECLookupResult.MISS
         entry = self._cache.get(identifier)
-        return entry is not None and entry.ready
+        # A reset invalidates the entry even if a transfer still holds its blocks.
+        if entry is None or entry.stale:
+            return ECLookupResult.MISS
+        if entry.ready:
+            return ECLookupResult.HIT
+
+        # In local ec_both mode the GPU can evict an embedding before the
+        # worker confirms the CPU copy is ready. A miss would allow a second
+        # encode. Defer until update_connector_output marks the entry ready.
+        if self._is_producer and not self._nixl_enabled:
+            return ECLookupResult.HIT_PENDING
+
+        # P2P transfers have their own retry logic in _nixl_consumer_admit.
+        return ECLookupResult.MISS
 
     def get_cache_publication_rows(
         self, request: "Request", input_id: int
@@ -445,7 +463,7 @@ class ECCPUScheduler:
                 self._republish_candidates[request] = candidates
 
         if not self._nixl_enabled:
-            return True  # CPU offload never blocks.
+            return True  # Local saves are checked per input during scheduling.
         first = self._first_in_batch
         self._first_in_batch = False
         if not self._is_consumer:
