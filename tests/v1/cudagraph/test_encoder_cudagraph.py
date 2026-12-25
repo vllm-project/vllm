@@ -2426,3 +2426,670 @@ class TestQwen3OmniAudioEncoderCudaGraphReplay:
         for out, ref in zip(result, expected):
             torch.testing.assert_close(out, ref, rtol=0, atol=0)
             assert out.untyped_storage().nbytes() == out.numel() * out.element_size()
+
+
+# ---------------------------------------------------------------------------
+# Qwen2-Audio encoder
+# ---------------------------------------------------------------------------
+
+
+def _make_qwen2_audio_host(device: torch.device, dtype: torch.dtype):
+    from transformers.models.qwen2_audio import (
+        Qwen2AudioConfig,
+        Qwen2AudioEncoderConfig,
+    )
+
+    from vllm.model_executor.models.qwen2_audio import (
+        Qwen2AudioEncoder,
+        Qwen2AudioForConditionalGeneration,
+        Qwen2AudioMultiModalProjector,
+    )
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    class _Qwen2AudioHost(Qwen2AudioForConditionalGeneration):
+        def __init__(self, audio_tower, multi_modal_projector, config):
+            torch.nn.Module.__init__(self)
+            self.audio_tower = audio_tower
+            self.multi_modal_projector = multi_modal_projector
+            self.config = config
+
+        def get_max_frames_per_video(self) -> int:
+            raise AssertionError("Qwen2-Audio only supports audio")
+
+        def get_mm_lora_token_counts(self, **kwargs: object) -> tuple[int, int | None]:
+            raise AssertionError("Encoder CUDA graph tests do not use MM LoRA")
+
+    audio_config = Qwen2AudioEncoderConfig(
+        num_mel_bins=128,
+        d_model=128,
+        encoder_layers=2,
+        encoder_attention_heads=2,
+        encoder_ffn_dim=256,
+        max_source_positions=1500,
+    )
+    text_config = {"hidden_size": 96}
+    torch.manual_seed(0)
+    with set_default_torch_dtype(dtype), torch.device(device):
+        audio_tower = Qwen2AudioEncoder(audio_config)
+        projector = Qwen2AudioMultiModalProjector(
+            audio_config.d_model, text_config["hidden_size"]
+        )
+    audio_tower.requires_grad_(False)
+    projector.requires_grad_(False)
+    for param in (*audio_tower.parameters(), *projector.parameters()):
+        param.normal_(0.0, 0.05)
+    config = Qwen2AudioConfig(
+        audio_config=audio_config.to_dict(),
+        text_config=text_config,
+    )
+    return _Qwen2AudioHost(audio_tower.eval(), projector.eval(), config)
+
+
+def _make_qwen2_audio_mm_kwargs(
+    feature_lens: list[int], device: torch.device, dtype: torch.dtype
+) -> dict[str, Any]:
+    num_audios = len(feature_lens)
+    input_features = torch.randn(num_audios, 128, 3000, device=device, dtype=dtype)
+    mask = torch.arange(3000)[None, :] < torch.tensor(feature_lens)[:, None]
+    return {
+        "input_features": input_features,
+        "feature_attention_mask": mask.to(dtype=torch.long),
+    }
+
+
+class TestQwen2AudioEncoderCudaGraph:
+    """Host-side logic of the Qwen2-Audio audio tower integration."""
+
+    @pytest.fixture(autouse=True)
+    def _host(self, dist_init):
+        self.host = _make_qwen2_audio_host(torch.device("cpu"), torch.float32)
+        self.tower = self.host.audio_tower
+
+    def test_metadata_pads_with_empty_sequences(self):
+        metadata = self.tower.prepare_encoder_metadata(
+            [250, 100], max_num_seqs=5, max_seqlen_override=1500
+        )
+        assert metadata["cu_seqlens"].tolist() == [0, 250, 350, 350, 350, 350]
+        assert metadata["max_seqlen"].item() == 1500
+
+    def test_item_specs_match_encoder_output_lengths(self):
+        from vllm.model_executor.models.qwen2_audio import (
+            _get_feat_extract_output_lengths,
+        )
+
+        feature_lens = [3000, 1001, 250, 37]
+        mm_kwargs = _make_qwen2_audio_mm_kwargs(
+            feature_lens, torch.device("cpu"), torch.float32
+        )
+        specs = self.host.get_encoder_cudagraph_item_specs(mm_kwargs)
+        _, expected = _get_feat_extract_output_lengths(torch.tensor(feature_lens))
+        assert [s.input_size for s in specs] == feature_lens
+        assert [s.output_tokens for s in specs] == expected.tolist()
+
+    def test_select_items_slices_features_per_item(self):
+        feature_lens = [3000, 250, 37]
+        mm_kwargs = _make_qwen2_audio_mm_kwargs(
+            feature_lens, torch.device("cpu"), torch.float32
+        )
+        selected = self.host.select_encoder_cudagraph_items(mm_kwargs, [2, 0])
+        assert selected["feature_attention_mask"].sum(-1).tolist() == [37, 3000]
+        torch.testing.assert_close(
+            selected["input_features"],
+            mm_kwargs["input_features"][[2, 0]],
+            rtol=0,
+            atol=0,
+        )
+
+    @pytest.mark.parametrize("token_budget", [64, 512, 2048])
+    def test_capture_buffers_cover_any_replay(self, token_budget):
+        max_batch_size = 8
+        capture = self.host.prepare_encoder_cudagraph_capture_inputs(
+            token_budget, max_batch_size, 0, torch.device("cpu"), torch.float32
+        )
+        max_items = min(max_batch_size, token_budget)
+        assert capture.values["hidden_states"].shape == (
+            2 * token_budget + max_items,
+            128,
+        )
+        # Worst case: max_items clips where every clip has an odd pre-pool length.
+        out_lens = [1] * (max_items - 1) + [token_budget - max_items + 1]
+        token_lens = [2 * o + 1 for o in out_lens]
+        assert sum(token_lens) <= capture.values["hidden_states"].shape[0]
+        replay = self.tower.prepare_encoder_metadata(token_lens)
+        assert replay["cu_seqlens"].numel() <= capture.values["cu_seqlens"].numel()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+class TestQwen2AudioEncoderCudaGraphReplay:
+    """Graph replay matches the eager Qwen2-Audio tower on the same inputs."""
+
+    @pytest.fixture(autouse=True)
+    def _host(self, dist_init, workspace_init):
+        self.device = torch.device("cuda", 0)
+        self.dtype = torch.bfloat16
+        self.host = _make_qwen2_audio_host(self.device, self.dtype)
+        self.mgr = _make_manager_for_gpu(
+            cast(Any, self.host), [64, 512, 1024], 8, self.device, self.dtype
+        )
+        self.mgr.capture(graph_pool=current_platform.graph_pool_handle())
+
+    def _eager(self, mm_kwargs: dict[str, Any]) -> list[torch.Tensor]:
+        audio_input = self.host._parse_and_validate_audio_input(**mm_kwargs)
+        assert audio_input is not None
+        out = self.host._process_audio_input(audio_input)
+        return list(out)
+
+    def test_audio_modality_is_graphed(self):
+        assert self.mgr.config.modalities == ["audio"]
+        assert self.mgr.supports_batch(
+            "audio", _make_qwen2_audio_mm_kwargs([100], self.device, self.dtype)
+        )
+
+    @pytest.mark.parametrize(
+        "feature_lens",
+        [[100], [37], [3000, 250, 37], [1600, 801, 100, 99, 51, 23, 15, 7]],
+    )
+    def test_replay_matches_eager(self, feature_lens):
+        mm_kwargs = _make_qwen2_audio_mm_kwargs(feature_lens, self.device, self.dtype)
+        expected = self._eager(mm_kwargs)
+        misses = self.mgr.graph_misses
+        result = self.mgr.execute(mm_kwargs)
+        assert self.mgr.graph_misses == misses
+        assert result is not None and len(result) == len(expected)
+        for out, ref in zip(result, expected):
+            torch.testing.assert_close(out, ref, atol=2e-3, rtol=1.6e-2)
+
+    def test_replay_does_not_read_stale_rows(self):
+        big = _make_qwen2_audio_mm_kwargs([3000, 1000], self.device, self.dtype)
+        small = _make_qwen2_audio_mm_kwargs([250], self.device, self.dtype)
+        self.mgr.execute(big)
+        result = self.mgr.execute(small)
+        assert result is not None
+        torch.testing.assert_close(
+            result[0], self._eager(small)[0], atol=2e-3, rtol=1.6e-2
+        )
+
+    @pytest.mark.parametrize("feature_lens", [[3000, 3000], [100, 250] * 5])
+    def test_oversized_batch_falls_back_to_eager(self, feature_lens):
+        """Overflow preserves clip order, independent storage, and output lifetime."""
+        mm_kwargs = _make_qwen2_audio_mm_kwargs(feature_lens, self.device, self.dtype)
+        expected = self._eager(mm_kwargs)
+        misses = self.mgr.graph_misses
+        result = self.mgr.execute(mm_kwargs)
+        assert self.mgr.graph_misses == misses + len(feature_lens)
+        assert result is not None and len(result) == len(expected)
+        self.mgr.execute(_make_qwen2_audio_mm_kwargs([100], self.device, self.dtype))
+        for out, ref in zip(result, expected):
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+            assert out.untyped_storage().nbytes() == out.numel() * out.element_size()
+
+
+# ---------------------------------------------------------------------------
+# Nemotron-Parse encoder
+# ---------------------------------------------------------------------------
+
+
+def _make_nemotron_parse_host(
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    mm_device_do_normalize: bool = False,
+):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fusion.mm_input_norm import (
+        FusedMMInputNorm,
+        IdentityInputNorm,
+    )
+    from vllm.model_executor.models.nemotron_parse import (
+        NemotronParseForConditionalGeneration,
+        RadioWithNeck,
+    )
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    class _NemotronParseHost(NemotronParseForConditionalGeneration):
+        def __init__(self, encoder, input_norm, config):
+            torch.nn.Module.__init__(self)
+            self.encoder = encoder
+            self.input_norm = input_norm
+            self.config = config
+            self.vision_config = config.encoder
+
+        def get_max_frames_per_video(self) -> int:
+            raise AssertionError("Nemotron-Parse only supports images")
+
+        def get_mm_lora_token_counts(self, **kwargs: object) -> tuple[int, int | None]:
+            raise AssertionError("Encoder CUDA graph tests do not use MM LoRA")
+
+    # Small fixed canvas (64x64, patch_size=16 -> (64/16)*(64/64)+1 = 5 tokens/img).
+    # RadioWithNeck uses fixed 1280/3840->1024 neck projections (vit_huge + 3 teachers);
+    # keep 2 transformer layers for fast unit tests.
+    encoder_args = {
+        "model": "vit_huge_patch16_224",
+        "cpe_max_size": 64,
+        "cls_token_per_teacher": True,
+        "teachers": [{"name": "t0"}, {"name": "t1"}, {"name": "t2"}],
+    }
+    config = SimpleNamespace(
+        image_size=(64, 64),
+        encoder=SimpleNamespace(patch_size=16, args=encoder_args),
+        decoder=SimpleNamespace(d_model=1024),
+    )
+    torch.manual_seed(0)
+    with set_default_torch_dtype(dtype), torch.device(device):
+        encoder = RadioWithNeck(config=config)
+        encoder.model_encoder.encoder.layer = encoder.model_encoder.encoder.layer[:2]
+        input_norm = (
+            FusedMMInputNorm(
+                image_mean=(0.48145466, 0.4578275, 0.40821073),
+                image_std=(0.26862954, 0.26130258, 0.27577711),
+                rescale_factor=1.0 / 255.0,
+            )
+            if mm_device_do_normalize
+            else IdentityInputNorm()
+        )
+    encoder.requires_grad_(False)
+    for param in encoder.parameters():
+        param.normal_(0.0, 0.02)
+    return _NemotronParseHost(encoder.eval(), input_norm, config)
+
+
+def _make_nemotron_parse_mm_kwargs(
+    num_images: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    uint8: bool = False,
+) -> dict[str, Any]:
+    if uint8:
+        pixel_values = torch.randint(
+            0, 256, (num_images, 3, 64, 64), device=device, dtype=torch.uint8
+        )
+    else:
+        pixel_values = torch.randn(num_images, 3, 64, 64, device=device, dtype=dtype)
+    return {"pixel_values": pixel_values}
+
+
+class TestNemotronParseEncoderCudaGraph:
+    """Host-side logic of the Nemotron-Parse vision encoder integration."""
+
+    @pytest.fixture(autouse=True)
+    def _host(self, dist_init):
+        self.host = _make_nemotron_parse_host(
+            torch.device("cpu"), torch.float32, mm_device_do_normalize=True
+        )
+
+    def test_config_uses_item_multiple_budget(self):
+        cfg = self.host.get_encoder_cudagraph_config()
+        assert cfg.modalities == ["image"]
+        assert cfg.out_hidden_size == 1024
+        assert cfg.paths["default"].min_token_budget == 5
+
+    def test_item_specs_and_select_items(self):
+        mm_kwargs = _make_nemotron_parse_mm_kwargs(
+            3, torch.device("cpu"), torch.float32, uint8=True
+        )
+        specs = self.host.get_encoder_cudagraph_item_specs(mm_kwargs)
+        assert [(s.input_size, s.output_tokens) for s in specs] == [(5, 5)] * 3
+        selected = self.host.select_encoder_cudagraph_items(mm_kwargs, [2, 0])
+        torch.testing.assert_close(
+            selected["pixel_values"],
+            mm_kwargs["pixel_values"][[2, 0]],
+            rtol=0,
+            atol=0,
+        )
+
+    @pytest.mark.parametrize("num_images", [1, 2, 4])
+    def test_capture_inputs_preserve_uint8_dtype(self, num_images):
+        capture = self.host.prepare_encoder_cudagraph_capture_inputs(
+            num_images * 5, 4, 0, torch.device("cpu"), torch.bfloat16
+        )
+        assert capture.values["pixel_values"].shape == (num_images, 3, 64, 64)
+        assert capture.values["pixel_values"].dtype == torch.uint8
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+@pytest.mark.parametrize("mm_device_do_normalize", [False, True])
+class TestNemotronParseEncoderCudaGraphReplay:
+    """Graph replay matches the eager Nemotron-Parse encoder on bf16 and uint8."""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, dist_init, workspace_init, mm_device_do_normalize):
+        self.device = torch.device("cuda", 0)
+        self.dtype = torch.bfloat16
+        self.uint8 = mm_device_do_normalize
+        self.host = _make_nemotron_parse_host(
+            self.device, self.dtype, mm_device_do_normalize=mm_device_do_normalize
+        )
+        self.mgr = _make_manager_for_gpu(
+            cast(Any, self.host), [5, 10, 20], 4, self.device, self.dtype
+        )
+        self.mgr.capture(graph_pool=current_platform.graph_pool_handle())
+
+    def _eager(self, mm_kwargs: dict[str, Any]) -> list[torch.Tensor]:
+        image_input = self.host._parse_and_validate_image_input(**mm_kwargs)
+        assert image_input is not None
+        out = self.host._process_image_input(image_input)
+        return [out[i] for i in range(out.shape[0])]
+
+    @pytest.mark.parametrize("num_images", [1, 2, 3, 4])
+    def test_replay_matches_eager(self, num_images):
+        mm_kwargs = _make_nemotron_parse_mm_kwargs(
+            num_images, self.device, self.dtype, uint8=self.uint8
+        )
+        expected = self._eager(mm_kwargs)
+        misses = self.mgr.graph_misses
+        result = self.mgr.execute(mm_kwargs)
+        assert self.mgr.graph_misses == misses
+        assert result is not None and len(result) == num_images
+        for out, ref in zip(result, expected):
+            torch.testing.assert_close(out, ref, atol=2e-3, rtol=1.6e-2)
+
+    def test_oversized_batch_falls_back_to_eager(self):
+        mm_kwargs = _make_nemotron_parse_mm_kwargs(
+            5, self.device, self.dtype, uint8=self.uint8
+        )
+        expected = self._eager(mm_kwargs)
+        misses = self.mgr.graph_misses
+        result = self.mgr.execute(mm_kwargs)
+        assert self.mgr.graph_misses == misses + 5
+        assert result is not None and len(result) == 5
+        for out, ref in zip(result, expected):
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+            assert out.untyped_storage().nbytes() == out.numel() * out.element_size()
+
+
+# ---------------------------------------------------------------------------
+# PaddleOCR-VL vision encoder
+# ---------------------------------------------------------------------------
+
+_PADDLEOCR_DEVICE = torch.device("cuda")
+_PADDLEOCR_DTYPE = torch.float32
+_PADDLEOCR_PATCH_SIZE = 14
+_PADDLEOCR_MAX_BATCH_SIZE = 4
+
+_PADDLEOCR_BATCH_SMALL = [(1, 2, 2), (1, 4, 2)]
+_PADDLEOCR_BATCH_MIXED = [(1, 4, 6), (1, 8, 4), (1, 2, 2)]
+_PADDLEOCR_BATCH_FULL = [(1, 10, 8), (1, 4, 4), (1, 2, 6), (1, 2, 2)]
+
+
+def _make_paddleocr_vl_model(attn_backend=None):
+    from transformers.models.paddleocr_vl.configuration_paddleocr_vl import (
+        PaddleOCRVLConfig,
+    )
+
+    from vllm.config import MultiModalConfig, get_current_vllm_config
+    from vllm.model_executor.models.paddleocr_vl import (
+        PaddleOCRVLForConditionalGeneration,
+        Projector,
+        SiglipVisionModel,
+    )
+
+    config = PaddleOCRVLConfig(
+        vision_config={
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "image_size": 56,
+            "patch_size": _PADDLEOCR_PATCH_SIZE,
+        },
+        text_config={"hidden_size": 32},
+    )
+    vllm_config = get_current_vllm_config()
+    old_model_config = vllm_config.model_config
+    if attn_backend is not None:
+        vllm_config.model_config = cast(
+            Any,
+            SimpleNamespace(
+                multimodal_config=MultiModalConfig(mm_encoder_attn_backend=attn_backend)
+            ),
+        )
+    old_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(_PADDLEOCR_DTYPE)
+    try:
+        with torch.device(_PADDLEOCR_DEVICE):
+            model = object.__new__(PaddleOCRVLForConditionalGeneration)
+            torch.nn.Module.__init__(model)
+            model.config = config
+            model.visual = SiglipVisionModel(config.vision_config)
+            model.mlp_AR = Projector(config.text_config, config.vision_config)
+    finally:
+        torch.set_default_dtype(old_dtype)
+        vllm_config.model_config = old_model_config
+
+    if attn_backend is not None:
+        assert model.visual.vision_model.encoder.attn_backend == attn_backend
+
+    torch.manual_seed(0)
+    for param in model.parameters():
+        torch.nn.init.normal_(param, std=0.05)
+    return model.eval()
+
+
+def _make_paddleocr_mm_kwargs(
+    grids: list[tuple[int, int, int]],
+) -> dict[str, torch.Tensor]:
+    num_patches = sum(t * h * w for t, h, w in grids)
+    return {
+        "pixel_values": torch.randn(
+            num_patches,
+            3,
+            _PADDLEOCR_PATCH_SIZE,
+            _PADDLEOCR_PATCH_SIZE,
+            device=_PADDLEOCR_DEVICE,
+            dtype=_PADDLEOCR_DTYPE,
+        ),
+        "image_grid_thw": torch.tensor(grids, dtype=torch.long),
+    }
+
+
+def _copy_paddleocr_replay_buffers(
+    buffers: dict[str, torch.Tensor], replay: dict[str, torch.Tensor | None]
+) -> None:
+    for key, buf in buffers.items():
+        src = replay.get(key)
+        if src is None:
+            continue
+        if src.ndim == 0:
+            buf.copy_(src)
+        else:
+            EncoderCudaGraphManager._copy_padded_buffer(buf, src)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="Vision rotary embeddings and CUDA graphs require CUDA or ROCm.",
+)
+class TestPaddleOCRVLEncoderCudaGraph:
+    """Encoder CUDA graph parity, guard, and budget tests for PaddleOCR-VL."""
+
+    @pytest.mark.parametrize(
+        "grids",
+        [_PADDLEOCR_BATCH_SMALL, _PADDLEOCR_BATCH_MIXED, _PADDLEOCR_BATCH_FULL],
+    )
+    @torch.inference_mode()
+    def test_cudagraph_forward_matches_eager(self, dist_init, grids):
+        """Graph forward matches eager forward and direct visual + projector calls."""
+        model = _make_paddleocr_vl_model()
+        torch.manual_seed(1)
+        mm_kwargs = _make_paddleocr_mm_kwargs(grids)
+
+        eager = model.encoder_eager_forward(mm_kwargs)
+        # Direct visual() with encoder_metadata=None shares prepare_encoder_metadata().
+        direct_vis = model.visual(
+            mm_kwargs["pixel_values"], image_grid_thw=mm_kwargs["image_grid_thw"]
+        )
+        per_image = direct_vis.split([t * h * w for t, h, w in grids])
+        direct_proj = torch.cat(
+            model.mlp_AR(per_image, mm_kwargs["image_grid_thw"]), dim=0
+        )
+
+        replay = model.prepare_encoder_cudagraph_replay_buffers(
+            mm_kwargs, _PADDLEOCR_MAX_BATCH_SIZE, _PADDLEOCR_MAX_BATCH_SIZE
+        ).values
+        graph = model.encoder_cudagraph_forward(dict(replay))
+
+        num_tokens = sum(t * (h // 2) * (w // 2) for t, h, w in grids)
+        assert eager.shape == (
+            num_tokens,
+            model.config.get_text_config().hidden_size,
+        )
+        torch.testing.assert_close(direct_proj, eager, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(graph, eager, atol=1e-4, rtol=1e-4)
+
+    @torch.inference_mode()
+    def test_padded_capture_replay_matches_eager(self, dist_init):
+        """Captured graph padded to a larger budget replays smaller batches cleanly."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        model = _make_paddleocr_vl_model(AttentionBackendEnum.TRITON_ATTN)
+        token_budget = 64
+        capture = model.prepare_encoder_cudagraph_capture_inputs(
+            token_budget,
+            _PADDLEOCR_MAX_BATCH_SIZE,
+            _PADDLEOCR_MAX_BATCH_SIZE,
+            _PADDLEOCR_DEVICE,
+            _PADDLEOCR_DTYPE,
+        ).values
+        buffers = dict(capture)
+
+        model.encoder_cudagraph_forward(dict(buffers))
+        torch.accelerator.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = model.encoder_cudagraph_forward(dict(buffers))
+        assert output.shape[0] == token_budget
+
+        torch.manual_seed(1)
+        for grids in (_PADDLEOCR_BATCH_MIXED, _PADDLEOCR_BATCH_FULL):
+            mm_kwargs = _make_paddleocr_mm_kwargs(grids)
+            eager = model.encoder_eager_forward(mm_kwargs)
+            replay = model.prepare_encoder_cudagraph_replay_buffers(
+                mm_kwargs, _PADDLEOCR_MAX_BATCH_SIZE, _PADDLEOCR_MAX_BATCH_SIZE
+            ).values
+            _copy_paddleocr_replay_buffers(buffers, replay)
+            graph.replay()
+            torch.testing.assert_close(
+                output[: eager.shape[0]], eager, atol=1e-4, rtol=1e-4
+            )
+
+    def test_unsupported_attn_backend_raises(self, dist_init):
+        """Non-capturable ViT attention backends raise a clear ValueError."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        model = _make_paddleocr_vl_model(AttentionBackendEnum.TORCH_SDPA)
+        with pytest.raises(ValueError, match="cudagraph_mm_encoder is not supported"):
+            model.get_encoder_cudagraph_config()
+
+    def test_dynamic_fp8_attn_raises(self, dist_init, monkeypatch):
+        """Dynamic FP8 ViT attention mutates host amax state and must be rejected."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        model = _make_paddleocr_vl_model(AttentionBackendEnum.TRITON_ATTN)
+        # Default / static FP8 (_fp8_dynamic_scale=False) is allowed.
+        cfg = model.get_encoder_cudagraph_config()
+        assert cfg.modalities == ["image"]
+
+        monkeypatch.setattr(
+            model.visual.vision_model.encoder.layers[0].self_attn.attn,
+            "_fp8_dynamic_scale",
+            True,
+        )
+        with pytest.raises(ValueError, match="dynamic FP8"):
+            model.get_encoder_cudagraph_config()
+
+    def test_budget_range_uses_min_pixels(self, dist_init):
+        """Default min_pixels=147384 sets min_budget=188 and skips tiny buckets."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        model = _make_paddleocr_vl_model(AttentionBackendEnum.TRITON_ATTN)
+
+        def _make_cfg(mm_processor_kwargs: dict[str, Any]):
+            return SimpleNamespace(
+                compilation_config=SimpleNamespace(
+                    encoder_cudagraph_token_budgets=[],
+                    encoder_cudagraph_max_vision_items_per_batch=0,
+                    encoder_cudagraph_max_frames_per_batch=None,
+                    encoder_cudagraph_max_token_budget=5120,
+                ),
+                scheduler_config=SimpleNamespace(max_num_batched_tokens=5120),
+                model_config=SimpleNamespace(
+                    model=None,
+                    max_model_len=131072,
+                    trust_remote_code=False,
+                    multimodal_config=SimpleNamespace(
+                        mm_processor_kwargs=mm_processor_kwargs,
+                        mm_encoder_tp_mode="replicate",
+                        get_limit_per_prompt=lambda _mod: 0,
+                    ),
+                ),
+                parallel_config=SimpleNamespace(tensor_parallel_size=1),
+            )
+
+        default_cfg = _make_cfg({})
+        assert model.get_encoder_cudagraph_budget_range(cast(Any, default_cfg)) == (
+            188,
+            5120,
+        )
+        mgr = EncoderCudaGraphManager(
+            cast(Any, default_cfg), _PADDLEOCR_DEVICE, _PADDLEOCR_DTYPE, model
+        )
+        assert mgr.token_budgets[0] == 188
+        assert mgr.max_batch_size == 27
+
+        # Explicit mm_processor_kwargs overrides min_pixels cleanly.
+        assert model.get_encoder_cudagraph_budget_range(
+            cast(Any, _make_cfg({"min_pixels": 50176}))
+        ) == (64, 5120)
+        assert model.get_encoder_cudagraph_budget_range(
+            cast(Any, _make_cfg({"size": {"shortest_edge": 50176}}))
+        ) == (64, 5120)
+
+    @torch.inference_mode()
+    def test_budget_overflow_fallback_and_continuous_replay(self, dist_init):
+        """Manager hits graph on continuous small replays and falls back on overflow."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        model = _make_paddleocr_vl_model(AttentionBackendEnum.TRITON_ATTN)
+        mock_cfg = SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                encoder_cudagraph_token_budgets=[16],
+                encoder_cudagraph_max_vision_items_per_batch=_PADDLEOCR_MAX_BATCH_SIZE,
+                encoder_cudagraph_max_frames_per_batch=None,
+                encoder_cudagraph_max_token_budget=16,
+            ),
+            model_config=SimpleNamespace(
+                multimodal_config=SimpleNamespace(
+                    mm_encoder_tp_mode="replicate",
+                    get_limit_per_prompt=lambda _mod: 0,
+                )
+            ),
+            parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        )
+        mgr = EncoderCudaGraphManager(
+            cast(Any, mock_cfg), _PADDLEOCR_DEVICE, _PADDLEOCR_DTYPE, model
+        )
+        capture_stream = torch.cuda.Stream()
+        with torch.cuda.stream(capture_stream):
+            mgr.capture(current_platform.graph_pool_handle())
+        capture_stream.synchronize()
+        assert mgr.is_captured()
+
+        # Continuous replays within budget [16] must hit the captured graph.
+        for seed in (10, 11):
+            torch.manual_seed(seed)
+            mm_small = _make_paddleocr_mm_kwargs(_PADDLEOCR_BATCH_SMALL)
+            eager = model.encoder_eager_forward(mm_small)
+            out = torch.cat(mgr.execute(mm_small), dim=0)
+            torch.testing.assert_close(out, eager, atol=1e-4, rtol=1e-4)
+        assert mgr.graph_hits == 2 * len(_PADDLEOCR_BATCH_SMALL)
+        assert mgr.graph_misses == 0
+
+        # Batch exceeding max budget [16] (30 tokens) must fall back cleanly to eager.
+        torch.manual_seed(12)
+        mm_big = _make_paddleocr_mm_kwargs(_PADDLEOCR_BATCH_FULL)
+        eager_big = model.encoder_eager_forward(mm_big)
+        out_big = torch.cat(mgr.execute(mm_big), dim=0)
+        torch.testing.assert_close(out_big, eager_big, atol=1e-4, rtol=1e-4)
+        assert mgr.graph_misses == len(_PADDLEOCR_BATCH_FULL)

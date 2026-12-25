@@ -100,6 +100,7 @@ from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
     KVConnectorOutput,
+    LogprobsLists,
     LogprobsTensors,
     ModelRunnerOutput,
     SamplingMaskLists,
@@ -2349,6 +2350,107 @@ def test_long_prefill_threshold_floored_by_fair_share():
     assert output.num_scheduled_tokens[short_req.request_id] == 10
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_prefill_progress_reports_each_partial_chunk(enabled: bool):
+    """Each chunk that samples nothing reports the remaining prefill work."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=16, max_model_len=256, enable_prefill_progress=enabled
+    )
+    request = create_requests(num_requests=1, num_tokens=64, max_tokens=2)[0]
+    scheduler.add_request(request)
+
+    def step(token_ids: list[int]) -> list[tuple[list[int], int | None]]:
+        outputs = scheduler.update_from_output(
+            scheduler.schedule(),
+            ModelRunnerOutput(
+                req_ids=[request.request_id], sampled_token_ids=[token_ids]
+            ),
+        )
+        return [
+            (output.new_token_ids, output.remaining_prefill_tokens)
+            for batch in outputs.values()
+            for output in batch.outputs
+        ]
+
+    progress = [step([]) for _ in range(3)]
+    assert progress == ([[([], 48)], [([], 32)], [([], 16)]] if enabled else [[]] * 3)
+    assert step([7]) == [([7], None)]
+
+
+def test_prefill_progress_is_throttled():
+    """Reports are 1/32 of the prompt apart, except when the work left grows."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=16, max_model_len=1024, enable_prefill_progress=True
+    )
+    request = create_requests(num_requests=1, num_tokens=640, max_tokens=2)[0]
+    scheduler.add_request(request)
+
+    def step() -> list[int | None]:
+        outputs = scheduler.update_from_output(
+            scheduler.schedule(),
+            ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]]),
+        )
+        return [o.remaining_prefill_tokens for b in outputs.values() for o in b.outputs]
+
+    assert [step() for _ in range(5)] == [[624], [], [592], [], [560]]
+
+    scheduler.running.remove(request)
+    scheduler._preempt_request(request, 0.0)
+    assert [step() for _ in range(3)] == [[624], [], [592]]
+
+
+def test_stale_first_token_carries_no_prefill_progress():
+    """A first token delivered after a preemption must not report requeued work."""
+    scheduler = create_scheduler(async_scheduling=True, enable_prefill_progress=True)
+    request = create_requests(num_requests=1, num_tokens=64, max_tokens=2)[0]
+    scheduler.add_request(request)
+    scheduler_output = scheduler.schedule()
+    scheduler.running.remove(request)
+    scheduler._preempt_request(request, 0.0)
+
+    outputs = scheduler.update_from_output(
+        scheduler_output,
+        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[7]]),
+    )
+    [output] = outputs[request.client_index].outputs
+    assert output.new_token_ids == [7]
+    assert output.remaining_prefill_tokens is None
+
+
+def test_standalone_prefill_progress_is_counted_in_packed_logprobs():
+    """A progress-only output must still be part of the packed logprobs batch."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=16, max_model_len=256, enable_prefill_progress=True
+    )
+    decoding = create_requests(
+        1,
+        num_tokens=8,
+        req_ids=["decoding"],
+        sampling_params=SamplingParams(logprobs=0),
+    )[0]
+    prefilling = create_requests(1, num_tokens=64, req_ids=["prefilling"])[0]
+    scheduler.add_request(decoding)
+    scheduler.add_request(prefilling)
+
+    outputs = scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=[decoding.request_id, prefilling.request_id],
+            sampled_token_ids=[[7], []],
+            logprobs=LogprobsLists(
+                np.array([[7]], dtype=np.int32),
+                np.array([[-0.1]], dtype=np.float32),
+                np.array([1], dtype=np.int32),
+            ),
+        ),
+    )
+
+    client_outputs = outputs[decoding.client_index]
+    assert [o.remaining_prefill_tokens for o in client_outputs.outputs] == [None, 56]
+    assert client_outputs.packed_logprobs is not None
+    assert client_outputs.packed_logprobs.cu_num_generated_tokens == [0, 1]
+
+
 def test_update_from_output_routes_sampling_masks_by_request():
     """Each request receives the sampler row at its own batch index."""
     scheduler = create_scheduler()
@@ -2810,6 +2912,61 @@ def test_schedule_concurrent_batches(
         pooler_output=[],
     )
     scheduler.update_from_output(scheduler_output1, model_runner_output)
+
+
+def test_full_sequence_admission_covers_the_first_decode_step():
+    """Admission counts the first spec decode step, so a request whose step
+    needs a block the pool lacks waits instead of being preempted after its
+    prefill runs."""
+    scheduler = create_scheduler(
+        block_size=16,
+        num_blocks=7,  # Six usable blocks after the null block.
+        max_num_batched_tokens=64,
+        max_model_len=96,
+        enable_prefix_caching=False,
+        num_speculative_tokens=3,
+    )
+
+    def step():
+        output = scheduler.schedule()
+        req_ids = list(output.num_scheduled_tokens)
+        sampled = [
+            scheduler.requests[req_id].num_computed_tokens
+            >= scheduler.requests[req_id].num_tokens
+            for req_id in req_ids
+        ]
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=[[7] if s else [] for s in sampled],
+            ),
+        )
+        scheduler.update_draft_token_ids(
+            DraftTokenIds(req_ids, [[7, 7, 7] if s else [] for s in sampled])
+        )
+
+    # Two decodes take two blocks each and keep room in their last block.
+    for request in create_requests(
+        num_requests=2, num_tokens=17, max_tokens=12, req_ids=["d0", "d1"]
+    ):
+        scheduler.add_request(request)
+    while any(
+        r.num_computed_tokens < r.num_prompt_tokens for r in scheduler.requests.values()
+    ):
+        step()
+
+    [request] = create_requests(
+        num_requests=1, num_tokens=30, max_tokens=4, req_ids=["v"]
+    )
+    scheduler.add_request(request)
+    for _ in range(100):
+        if not scheduler.requests:
+            break
+        step()
+
+    assert not scheduler.requests
+    assert request.num_preemptions == 0
 
 
 @pytest.mark.parametrize("enable_chunked_prefill", [True, False])
@@ -8308,6 +8465,7 @@ def test_unavailable_encoder_input_fails_the_request_as_retryable():
     # `request_finished` reports (delay_free, params) for the request teardown.
     scheduler.ec_connector.request_finished.return_value = (False, None)
     scheduler.ec_connector.take_events.return_value = ()
+    scheduler.ec_connector.take_evictable_items.return_value = ()
 
     scheduler_output = scheduler.schedule()
     outputs = scheduler.update_from_output(
