@@ -431,7 +431,7 @@ impl ClientInner {
 
     /// Resolve and remove requests together so a reused ID cannot change
     /// which request we abort between lookup and removal.
-    pub(super) async fn abort_requests(&self, ids: AbortIds<'_>) -> Result<()> {
+    pub(super) async fn abort_requests(&self, ids: AbortIds<'_>) -> Result<usize> {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
@@ -450,6 +450,7 @@ impl ClientInner {
             }
         };
         trace!(?ids, ?batch.by_engine, pending = batch.pending.len(), "sending abort request ids");
+        let aborted = batch.pending.len() + batch.by_engine.values().map(Vec::len).sum::<usize>();
 
         // Finish every send even if the caller stops waiting for the result.
         if !batch.by_engine.is_empty() {
@@ -467,7 +468,7 @@ impl ClientInner {
             done.await
                 .map_err(|_| client_closed!("Add task ended before sending Abort"))??;
         }
-        Ok(())
+        Ok(aborted)
     }
 
     /// Shut down by closing all active request streams and utility calls with a

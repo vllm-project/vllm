@@ -1101,7 +1101,7 @@ async fn abort_by_external_id_during_generate_submission() {
         llm.generate(sample_generate_request(&ids[0], 4)),
         llm.abort(&ids),
     );
-    aborted.unwrap();
+    assert_eq!(aborted.unwrap(), 1);
     let mut stream = stream.unwrap();
 
     let add = recv_engine_message(&mut dealer).await;
@@ -1251,7 +1251,9 @@ async fn abort_by_external_id_aborts_all_internal_requests() {
     assert_eq!(stream_1.next().await.unwrap().unwrap().token_ids, vec![7]);
     assert_eq!(stream_2.next().await.unwrap().unwrap().token_ids, vec![8]);
 
-    llm.abort(&["req-dup-abort".to_string()]).await.unwrap();
+    let ids = ["req-dup-abort".to_string()];
+    assert_eq!(llm.abort(&ids).await.unwrap(), 2);
+    assert_eq!(llm.abort(&ids).await.unwrap(), 0);
 
     // Both internal requests the external id expanded into are finalized with a
     // clean abort terminal.
