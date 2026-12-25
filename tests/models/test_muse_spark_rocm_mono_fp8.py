@@ -68,15 +68,25 @@ class Rank:
     and as their exact bf16 dequantization."""
 
     def __init__(
-        self, kind: str, S: int, rank: int, next_rope: bool, ring1: int = 0
+        self,
+        kind: str,
+        S: int,
+        rank: int,
+        next_rope: bool,
+        ring1: int = 0,
+        bf16_row: int = 0,
+        last: bool = False,
+        attn: str = "",
     ) -> None:
         from vllm.models.muse_spark.amd.mono.kernels import k3, k5
 
         self.kind, self.S, self.rank, self.next_rope = kind, S, rank, next_rope
-        self.ring1 = ring1
+        self.ring1, self.bf16_row, self.last = ring1, bf16_row, last
+        self.attn = attn
         self.mod = k3 if kind == "k3" else k5
         dev = torch.device("cuda")
         g = torch.Generator(device=dev).manual_seed(1234)
+        g_cpu = torch.Generator().manual_seed(1234)
 
         def rn(*shape, scale=1.0, dtype=torch.bfloat16):
             return (torch.randn(*shape, device=dev, generator=g) * scale).to(dtype)
@@ -90,9 +100,17 @@ class Rank:
             return q, scale, deq
 
         def mxfp4(rows, k):
-            data = torch.randint(0, 256, (EL, rows, k // 2), dtype=torch.uint8)
+            data = torch.randint(
+                0, 256, (EL, rows, k // 2), dtype=torch.uint8, generator=g_cpu
+            )
             scales = torch.full((EL, rows, k // 32), 120, dtype=torch.uint8)
             return data.to(dev), scales.to(dev)
+
+        def expert_weights(rows, k):
+            """MXFP4 data and scales, or bf16 rows `bf16_row` elements apart."""
+            if not bf16_row:
+                return mxfp4(rows, k)
+            return rn(EL, rows, bf16_row, scale=0.02)[..., :k], None
 
         self.dense = {
             "pre": fp8_weight(DM // W, HID),
@@ -123,8 +141,10 @@ class Rank:
         else:
             # Route every token to this rank's experts (they read the pooler output).
             self.bias[rank * EL : (rank + 1) * EL] += 4.0
-        self.experts = (*mxfp4(2 * INTER, DM), *mxfp4(DM, INTER))
-        self.replicas = (*mxfp4(2 * INTER, DM), *mxfp4(DM, INTER))
+        self.experts, self.replicas = (
+            (*expert_weights(2 * INTER, DM), *expert_weights(DM, INTER))
+            for _ in range(2)
+        )
         self.attn_o, self.attn_g = rn(S, QROWS), rn(S, QROWS)
         self.stream_in = rn(S, HID, dtype=torch.float32)
         self.part_in = rn(S, DM, scale=0.5)  # HM's output, HB's input
@@ -170,7 +190,11 @@ class Rank:
         }
 
     def _build(self, fp8: bool, kv_fp8: bool):
-        extra = {"ring1": self.ring1} if self.ring1 else {}
+        extra: dict = {}
+        if self.kind == "k3":
+            extra = dict(
+                ring1=self.ring1, bf16_row=self.bf16_row, last=self.last, attn=self.attn
+            )
         key = self.mod.build_vllm(
             S=self.S, W=W, next_rope=self.next_rope, fp8=fp8, kv_fp8=kv_fp8, **extra
         )
@@ -241,7 +265,9 @@ class Rank:
             self.w_pren,
         )
         hb_w = (wpp, self.w_pff, self.alpha, self.beta, self.w_in, wq)
-        ptr = lambda ts: tuple(t.data_ptr() for t in ts)  # noqa: E731
+        if self.last:  # no next layer: its norm, QKV and KV are not read
+            hb_w, kv = (*hb_w[:4], None, None), (0,) * len(kv)
+        ptr = lambda ts: tuple(0 if t is None else t.data_ptr() for t in ts)  # noqa: E731
         stream = torch.cuda.current_stream()
         launcher = self.launchers[fp8, kv_fp8]
         bf16, f32 = torch.bfloat16, torch.float32
@@ -419,12 +445,13 @@ def test_fp8_kv_insert_matches_the_stock_insert(
     assert torch.equal(got["kv"], expected)
 
 
+@pytest.mark.parametrize("bf16_row", [0, DM + 128])
 @pytest.mark.parametrize("S", K3_ROWS)
-def test_fp8_dense_k3_ep_ring1_runs_the_copies(S) -> None:
+def test_fp8_dense_k3_ep_ring1_runs_the_copies(S, bf16_row) -> None:
     """EP ring1: with rank r + 1 the busiest rank, rank r runs one of its
     experts from its copies. The FP8 build matches the bf16 one, and the copies
     are what it reads (other copy data moves its outputs)."""
-    r = Rank("k3", S, 3, True, ring1=1)
+    r = Rank("k3", S, 3, True, ring1=1, bf16_row=bf16_row)
     own = r.own_slots(r.launch(False)) | r.own_slots(r.launch(True))
     ref, fp8 = r.launch(False, own), r.launch(True, own)
     assert ref["timed_out"] == 0 and fp8["timed_out"] == 0
@@ -436,7 +463,7 @@ def test_fp8_dense_k3_ep_ring1_runs_the_copies(S) -> None:
 
     w2 = r.replicas[2]
     saved = w2.clone()
-    w2.copy_(torch.randint_like(w2, 0, 256))
+    w2.copy_(w2.flip(1) if bf16_row else torch.randint_like(w2, 0, 256))
     moved = r.launch(True, own)
     w2.copy_(saved)
     assert moved["timed_out"] == 0
@@ -465,12 +492,18 @@ def _scratch_pairs(r: Rank, name: str, n: int, width: int) -> torch.Tensor:
     return words.contiguous().view(torch.bfloat16).view(n, width)
 
 
+# MXFP4 experts, or bf16 with this row stride (dense, and as vLLM's ROCm MoE padding
+# leaves them)
+@pytest.mark.parametrize("bf16_row", [0, DM, DM + 128])
 @pytest.mark.parametrize("S", K3_ROWS)
-def test_k3_routed_expert_outputs_match_the_reference(S) -> None:
+def test_k3_routed_expert_outputs_match_the_reference(S, bf16_row) -> None:
     """Every local pick's gate_up output a = silu(g) u and down output
     z = w_post (a w2^T) match a torch reference built from the launch's own h_raw
-    and routing (the experts are MXFP4)."""
-    r = Rank("k3", S, 3 * S // 8 % W, True)
+    and routing."""
+    r = Rank("k3", S, 3 * S // 8 % W, True, bf16_row=bf16_row)
+    # Every token also takes the rank's last expert: padded, part of it lies above
+    # 2^31 bytes.
+    r.bias[r.rank * EL + EL - 1] += 2.0
     own = r.own_slots(r.launch(False))
     res = r.launch(False, own)
     assert res["timed_out"] == 0
@@ -480,6 +513,7 @@ def test_k3_routed_expert_outputs_match_the_reference(S) -> None:
     local = (rid // EL) == r.rank
     assert local.any()
     used = sorted({int(e) for e in rid[local].tolist()})
+    assert r.rank * EL + EL - 1 in used
     par = (TAG & 1) * S * DM * 2
     off = r.play["hraw"][0] + par
     hraw = res["peer"][r.rank].view(torch.uint8)[off : off + S * DM * 2]
@@ -495,18 +529,113 @@ def test_k3_routed_expert_outputs_match_the_reference(S) -> None:
     else:
         z_got = _scratch_pairs(r, "z", P, DM)
     w13, w13s, w2, w2s = r.experts
+
+    def weight(data, scales, el):
+        return data[el].float() if bf16_row else _mxfp4_dequant(data[el], scales[el])
+
     for e in used:
         el = e - r.rank * EL
         ps = [p for p in range(P) if int(rid[p]) == e]
         x = h[[p // TOPK for p in ps]]
-        w = _mxfp4_dequant(w13[el], w13s[el])
+        w = weight(w13, w13s, el)
         g = (x @ w[:INTER].T).bfloat16().float()
         u = (x @ w[INTER:].T).bfloat16().float()
         a = (torch.nn.functional.silu(g).bfloat16().float() * u).bfloat16()
-        y = (a.float() @ _mxfp4_dequant(w2[el], w2s[el]).T).bfloat16().float()
+        y = (a.float() @ weight(w2, w2s, el).T).bfloat16().float()
         z = (y * r.w_post.float()).bfloat16()
         assert _rel(a_got[ps], a) < 1e-2, e
         assert _rel(z_got[ps], z) < 1e-2, e
+
+
+@pytest.mark.parametrize("bf16_row", [0, DM + 128])
+@pytest.mark.parametrize("S", K3_ROWS)
+def test_k3_last_layer_build_ends_with_the_same_stream(S, bf16_row) -> None:
+    """The build for the model's last layer returns the stream of the full
+    launch, and neither reads the next layer's weights and KV cache (null
+    pointers here) nor writes its outputs."""
+    out = {}
+    for last in (False, True):
+        r = Rank("k3", S, 3 * S // 8 % W, True, bf16_row=bf16_row, last=last)
+        own = r.own_slots(r.launch(True))
+        out[last] = r.launch(True, own)
+        assert out[last]["timed_out"] == 0
+    assert _rel(out[True]["stream"], out[False]["stream"]) < 1e-6
+    assert _rel(out[True]["part"], out[False]["part"]) < 1e-6
+    for name in ("xn", "q", "g", "kv"):
+        assert out[False][name].float().norm() > 0
+        assert not out[True][name].any(), name
+
+
+# The builds of the model's first (sliding window) and last (full attention) layers.
+@pytest.mark.parametrize("attn, last", [("swa", False), ("full", True)])
+@pytest.mark.parametrize("S", K3_ROWS)
+def test_k3_fused_attention_with_bf16_experts_matches_the_unfused_build(
+    S, attn, last
+) -> None:
+    """The launch that runs the attention itself matches the unfused one given a
+    torch reference of the attention output: the router scores, of which both take
+    the top 8, and with the same experts the outputs."""
+    from vllm.models.muse_spark.amd.mono.kernels import attn_frag as af
+
+    kw = dict(bf16_row=DM + 128, last=last)
+    plain = Rank("k3", S, 3 * S // 8 % W, False, **kw)
+    fused = Rank("k3", S, 3 * S // 8 % W, False, attn=attn, **kw)
+    dev, nreq, blocks, scale = plain.w_o.device, S // af.NQ, 4, 0.125
+    g = torch.Generator(device=dev).manual_seed(5)
+
+    def rn(*shape):
+        return torch.randn(*shape, device=dev, generator=g).bfloat16()
+
+    q = rn(S, QROWS)
+    kv = rn(nreq * blocks, af.HKV, af.BS, 2 * af.HD)
+    table = torch.arange(nreq * blocks, dtype=torch.int32, device=dev)
+    table = table.view(nreq, blocks)
+    seq_lens = torch.tensor([61, 43][:nreq], dtype=torch.int32, device=dev)
+    want = torch.zeros(S, af.NH, af.HD, device=dev)
+    for r in range(nreq):
+        keys = kv[table[r].long()].transpose(1, 2).flatten(0, 1).float()
+        for t in range(af.NQ):
+            row, n = r * af.NQ + t, int(seq_lens[r]) - af.NQ + t + 1
+            for h in range(af.NH):
+                k, v = keys[:n, h // af.QPK].split(af.HD, dim=-1)
+                qh = q[row].view(af.NH, af.HD)[h].float()
+                want[row, h] = torch.softmax(k @ qh * scale, dim=0) @ v
+    plain.attn_o.copy_(want.view(S, QROWS))
+
+    part = torch.zeros(af.part_bytes() // 4, dtype=torch.int32, device=dev)
+    out, one = torch.zeros_like(q), torch.ones(1, device=dev)
+    words = af.vllm_desc(q, kv, table, seq_lens, out, part, nreq, scale, one, one)
+    desc = torch.zeros(af.table_words(), dtype=torch.int64, device=dev)
+    row = desc[LAYER * af.DESC_WORDS :][: af.DESC_WORDS]
+    row.copy_(torch.tensor(words, dtype=torch.int64))
+    fused.attn_o = row
+
+    def run(r):
+        own = r.own_slots(r.launch(False))
+        part.zero_()  # its tag is the same in every launch here
+        res = r.launch(False, own)
+        assert res["timed_out"] == 0
+        return res
+
+    scores = []
+    for r in (plain, fused):
+        off = r.play["logit"][0] // 4 + (TAG & 1) * E * S * 2
+        words = run(r)["peer"][r.rank, off : off + E * S * 2].view(E, S, 2)[..., 0]
+        logits = words.contiguous().view(torch.float32).T
+        scores.append(torch.sigmoid(logits) + r.bias)
+        rid = r.scratch[r.slay["route"][0] // 4 :][: S * TOPK].view(S, TOPK).long()
+        top = scores[-1].topk(TOPK, dim=1).indices
+        assert torch.equal(rid.sort(dim=1).values, top.sort(dim=1).values)
+    assert (scores[1] - scores[0]).abs().max() < 5e-3
+
+    # Eight experts for every token, by more than the scores' range: rounding of the
+    # attention output decides between two close scores.
+    for r in (plain, fused):
+        r.bias[r.rank * EL : r.rank * EL + TOPK] += 2.0
+    res = [run(plain), run(fused)]
+    for name in ("stream", "part") if last else OUTPUTS["k3"]:
+        assert res[0][name].float().norm() > 0, name
+        assert _rel(res[1][name], res[0][name]) < 1e-2, name
 
 
 def _exec_plan(used: list[int], ring1: bool) -> dict[int, tuple[int, int, int]]:

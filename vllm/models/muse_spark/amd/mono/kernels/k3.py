@@ -40,7 +40,7 @@ threads, everything between two attention cores:
            to every rank's peer buffer
     route  every CTA routes every token (identical top-8), the local experts' picks
     C, D   gate_up / down of the local experts: MXFP4 weights in vLLM's shuffled layouts,
-           decoded in registers, bf16 MFMA
+           decoded in registers, or row-major bf16 weights (bf16_row); bf16 MFMA
     E      per-pick post-expert norm and weighted sum -> the EP partial, reduce-scattered to
            the block owner, summed in rank order, all-gathered (part_out: the partial).
            16 rows with EP ring1 (in-stream combine): the down tasks push their z rows and
@@ -50,7 +50,8 @@ threads, everything between two attention cores:
     G      post-FFN norm, gated residual, the next layer's input norm -> stream (fp32) and
            the next attention input (bf16)
     QKV    the next layer's qkv + gate GEMV (K in eighths); the owners finish whole heads:
-           qk-norm, RoPE (next_rope), q out, bf16 K / V into vLLM's LBHNC KV cache
+           qk-norm, RoPE (next_rope), q out, bf16 K / V into vLLM's LBHNC KV cache.
+           The model's last layer (`last`) ends at G with the residual stream
 
 Peer regions are double buffered by tag parity; tag = epoch * 64 + layer + 1 with the
 epoch bumped in lockstep by every rank once per forward.
@@ -111,6 +112,7 @@ from .dev import (
     uniform,
     wave_incl_scan,
     wave_max_i32,
+    xshfl,
 )
 
 HID = 8192
@@ -380,6 +382,56 @@ def mx_chunk(ok, w, ws, rbase, k, c, lane, g, r, nbytes, sbytes):
     return ops + [ld_i32_if(ok, ws, sdw, sbytes)]
 
 
+def bf_chunk(ok, w, rbase, ld, c, lane, nbytes):
+    """Rows rbase .. rbase + 16 x K chunk c (256) of a bf16 weight w, rows ld apart: 8 dwordx4,
+    each 4 rows x 256 B (8 whole 128 B lines). Of a K half's 4 loads, load i holds rows
+    4 ((lane / 4) % 4) + i, the 16 B pieces 4 (lane / 16) + lane % 4. `ok` false: zeros, no
+    access."""
+    out = []
+    for h2 in range_constexpr(2):
+        for i in range_constexpr(4):
+            row = rbase + 4 * ((lane // 4) % 4) + i
+            kk = FCH * c + KCH * h2 + 32 * (lane // 16) + 8 * (lane % 4)
+            out.append(ld_vec_if(ok, w, (row * ld + kk) // 2, 4, nbytes, CM_NT))
+    return out
+
+
+def quad_transpose(x, lane):
+    """x[i] (4 words) of lane 4 q + p -> x[p] of lane 4 q + i: 4 loads x the 4 lanes of a quad,
+    in two rounds of a DPP move selected into its partner (no ds_bpermute)."""
+    for off in (1, 2):
+        lo = (lane & off) == 0
+        hi = (lane & off) != 0
+        y = list(x)
+        for i in range(4):
+            if not i & off:
+                u, v = x[i], x[i | off]
+                y[i] = [lo.select(a, xshfl(b, off)) for a, b in zip(u, v)]
+                y[i | off] = [hi.select(b, xshfl(a, off)) for a, b in zip(u, v)]
+        x = y
+    return x
+
+
+def bf_mma(ops, base, bl, brow, lane, acc, c, rows, row0=0):
+    """bf_chunk's K chunk c (ops[base ..]) x B: 8 MFMA steps, B column n = LDS row row0 + n (at
+    most rows - 1, as fp4_mma). Step qq of a K half: lane l = row l % 16, K 32 (l / 16) + 8 qq."""
+    t = fx.min(row0 + lane % 16, rows - 1)
+    for h2 in range_constexpr(2):
+        loads = [[ops[base + 4 * h2 + i][j] for j in range(4)] for i in range(4)]
+        steps = quad_transpose(loads, lane)
+        for qq in range_constexpr(4):
+            kk = FCH * c + KCH * h2 + 32 * (lane // 16) + 8 * qq
+            b = fx.Vector(
+                fx.ptr_load(
+                    bl + (t * brow + kk) // 2,
+                    result_type=fx.Vector.make_type(4, fx.Int32),
+                )
+            ).bitcast(fx.BFloat16)
+            a = fx.Vector.from_elements(steps[qq], fx.Int32).bitcast(fx.BFloat16)
+            acc = mfma_bf16(a, b, acc)
+    return acc
+
+
 def dn_loads(w2, w2s, w_post, etab, task, lane, wave, ok, nv=None, rep: tuple = ()):
     """Task (u, j)'s w2 operands for this wave (expert etab[u], u clamped below nv;
     rep: (w2r, w2sr), rank r + 1's experts for exec slots >= EL (ring1))."""
@@ -460,6 +512,11 @@ class Build:
     # per-step placement of some of rank r + 1's used experts onto rank r, from
     # copies of rank r + 1's experts (EP ring1)
     ring1: int = 0
+    # row-major bf16 expert weights [E, 2 INTER, DM] / [E, DM, INTER] (no scales): their row
+    # stride in elements; 0: MXFP4
+    bf16_row: int = 0
+    # the model's last layer: ends at the FFN boundary (stream_out), no next norm and QKV
+    last: bool = False
 
 
 def _lay(items):
@@ -594,6 +651,16 @@ def build(key: Build):
 
     # gate_up: the two 16-row halves of a task in separate MFMA passes
     GUSPLIT = S == 16
+    WBF = key.bf16_row > 0
+    LAST = key.last
+    assert not WBF or (key.bf16_row >= DM and key.bf16_row % 64 == 0), key.bf16_row
+    # bf16 experts: a task's weights are 4 times an MXFP4 task's, too many registers for whole
+    # tasks in flight, so a wave reads and multiplies them in K steps (256 K a tile), one
+    # task's steps in registers. The first gate_up step loads during the h norm.
+    GSTEPS = 4 if GUSPLIT else 2  # K steps of a gate_up task a wave
+    DSTEPS = 2  # of a down task
+    BF13_BYTES = EL * 2 * INTER * key.bf16_row * 2
+    BF2_BYTES = EL * DM * key.bf16_row * 2
     W13_BYTES = EL * 2 * INTER * (DM // 2)
     W13S_BYTES = EL * 2 * INTER * (DM // 32)
     # stage A: a KQ-CTA group (K parts) covers RT pre-proj rows and EG router experts
@@ -757,6 +824,8 @@ def build(key: Build):
         + (f"_fa{key.attn}" if key.attn else "")
         + ("_f8" if key.fp8 else "")
         + (f"_ring{RING1}" if RING1 else "")
+        + ("_bf16" if WBF else "")
+        + ("_last" if LAST else "")
     )
     # e4m3 qkvg / pooler / unpooler (W8A16): f8_tile_load tiles, the B operand in the same
     # K permutation, row scales on each tile's partial before the cross-wave reduction.
@@ -1373,6 +1442,54 @@ def build(key: Build):
                 )
         return ops
 
+    def bf_task(w, rep, rt, t1, task):
+        """bf16 experts: (in range, weight base, local expert, row group) of task (u, j)."""
+        ok = task < t1
+        task = ok.select(task, fx.Int32(0))
+        e = uniform(fx.ptr_load(rt["uexp"] + (task >> 8)))
+        if const_expr(rep):
+            isr = e >= EL
+            w = isr.select(rep[0], w)
+            e = isr.select(e - EL, e)
+        return ok, w, e, task & 255
+
+    def gu_step(lane, wave, info, i):
+        """bf16 experts: K step i of the gate_up task `info` for this wave."""
+        ok, w, e, j = info
+        ops = []
+        for rg in [wave // 4] if GUSPLIT else [0, 1]:
+            c = 4 * (wave % 4) + i if GUSPLIT else 2 * wave + i
+            rbase = e * (2 * INTER) + rg * INTER + j * 16
+            ops += bf_chunk(ok, w, rbase, key.bf16_row, c, lane, BF13_BYTES)
+        return ops
+
+    def dn_step(w_post, lane, wave, info, i):
+        """bf16 experts: K step i of the down task `info` for this wave; the last step carries
+        the epilogue's w_post pair (dn_loads)."""
+        ok, w, e, j = info
+        rbase = e * DM + j * 16
+        ops = bf_chunk(ok, w, rbase, key.bf16_row, 2 * wave + i, lane, BF2_BYTES)
+        if i == DSTEPS - 1:
+            ops.append(ld_i32_if(ok, w_post, 8 * j + lane % 8, DM * 2))
+        return ops
+
+    def bf_steps(step, ops, task, chunk0, bl, brow, lane, row0, tiles):
+        """A task's K steps from the slots `ops` (`tiles` 16-row tiles a step, K chunks
+        chunk0 ..); each slot is refilled with the next task's step as soon as its operands
+        are used. Returns the tiles' partials and the slots."""
+        info, step = step
+        ops = list(ops)
+        accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(tiles)]
+        nxt = None
+        for i in range(len(ops)):
+            for h in range(tiles):
+                accs[h] = bf_mma(
+                    ops[i], 8 * h, bl, brow, lane, accs[h], chunk0 + i, S, row0
+                )
+            nxt = info(task + 1) if nxt is None else nxt
+            ops[i] = step(nxt, i)
+        return accs, ops
+
     @traced
     def load_h_norm(hv, wv, tid, lane, wave, hl, tok, need=None):
         """Rstd per token from the full h_raw, h = bf16(h_raw rstd w) -> LDS. `need`
@@ -1441,8 +1558,20 @@ def build(key: Build):
         gpu.barrier()
 
     @traced
-    def gu_compute(ops, task, it, scratch, tag, rt, tid, lane, wave, hl, red):
-        if const_expr(GUSPLIT):
+    def gu_compute(
+        ops, task, it, scratch, tag, rt, tid, lane, wave, hl, red, step=None
+    ):
+        if const_expr(WBF):
+            c0 = 4 * (wave % 4) if GUSPLIT else 2 * wave
+            accs, ops = bf_steps(
+                step, ops, task, c0, hl, HROW, lane, 0, 1 if GUSPLIT else 2
+            )
+            par = (it & 1) * (len(accs) * WAVES * 64 * 4)
+            for h in range_constexpr(len(accs)):
+                fx.ptr_store(
+                    accs[h], red + (par + h * WAVES * 64 * 4 + (wave * 64 + lane) * 4)
+                )
+        elif const_expr(GUSPLIT):
             acc = fx.Vector.filled(4, 0.0, fx.Float32)
             for i in range_constexpr(4):
                 acc = fp4_mma(
@@ -1487,9 +1616,9 @@ def build(key: Build):
                         us = us + fx.ptr_load(red + (off + WAVES * 64 * 4))
                 gb = bf16_round(gs)
                 ub = bf16_round(us)
-                sg = bf16_round(
-                    gb / (fx.Float32(1.0) + hw_exp2(gb * fx.Float32(-LOG2E)))
-                )
+                sg = gb / (fx.Float32(1.0) + hw_exp2(gb * fx.Float32(-LOG2E)))
+                if const_expr(not WBF):  # bf16 experts: silu stays fp32
+                    sg = bf16_round(sg)
                 av.append(sg * ub)
             if k >= 0:
                 pick = tt * TOPK + k
@@ -1499,6 +1628,7 @@ def build(key: Build):
                     pick * (INTER // 2) + j * 8 + rp,
                     bf16_pair(av[0], av[1]),
                 )
+        return ops
 
     @traced
     def dn_build_picks(rt, u0, u1, tid):
@@ -1584,7 +1714,21 @@ def build(key: Build):
 
     @traced
     def dn_compute_c(
-        ops, task, it, pf, ubase, scratch, tag, rt, tid, lane, wave, al, red, span
+        ops,
+        task,
+        it,
+        pf,
+        ubase,
+        scratch,
+        tag,
+        rt,
+        tid,
+        lane,
+        wave,
+        al,
+        red,
+        span,
+        step=None,
     ):
         """Compact-A down task: B column n = pick n of the task's expert. span =
         (tsplit, t0, t1, bid[, ptab, zst]): this CTA's task range [t0, t1), the first
@@ -1599,13 +1743,19 @@ def build(key: Build):
         rowb = (h == 0).select(fx.Int32(0), fit.select(n0, fx.Int32(0)))
         nv = (h == 0).select(n0, n1)
         acc = fx.Vector.filled(4, 0.0, fx.Float32)
-        for i in range_constexpr(2):
-            acc = fp4_mma(
-                ops, 3 * i, al, AROW, lane, acc, 2 * wave + i, task & 1, S, rowb
-            )
+        if const_expr(WBF):
+            wpw = ops[DSTEPS - 1][8]
+            (acc,), nxt = bf_steps(step, ops, task, 2 * wave, al, AROW, lane, rowb, 1)
+        else:
+            wpw = ops[6]
+            for i in range_constexpr(2):
+                acc = fp4_mma(
+                    ops, 3 * i, al, AROW, lane, acc, 2 * wave + i, task & 1, S, rowb
+                )
         par = (it & 1) * (WAVES * 64 * 4)
         fx.ptr_store(acc, red + (par + (wave * 64 + lane) * 4))
-        nxt = pf() if pf is not None else None
+        if const_expr(not WBF):
+            nxt = pf() if pf is not None else None
         gpu.barrier()
         if const_expr(INSTREAM):
             _tsp, ta_, tb_, _bid, ptab, zst = span
@@ -1620,7 +1770,6 @@ def build(key: Build):
             pk = fx.ptr_load(rt["upk"] + (h * S + fx.min(n, S - 1)))
             tt = pk >> 3
             k = pk & 7
-            wpw = ops[6]
             zv = []
             for h2 in range_constexpr(2):
                 rr = 2 * rp + h2
@@ -2167,7 +2316,7 @@ def build(key: Build):
         wpf = ld_i32(w_pff, c // 2)
         al = ld_vec(alpha, c, 2)
         be = ld_vec(beta, c, 2)
-        wi = ld_i32(w_in, c // 2)
+        wi = None if LAST else ld_i32(w_in, c // 2)
         z0 = fx.Float32(0.0)
         z1 = fx.Float32(0.0)
         if live:
@@ -2197,28 +2346,29 @@ def build(key: Build):
         q4 = butterfly(b0 * b0 + b1 * b1, (1, 2, 4, 8))
         if live & (pp == 0):
             put4(tag, scratch, "ssg4", tt, bid, q1, q2, q3, q4)
-        if live:
-            pw = bf16_pair(a0 * bf_lo(wi), a1 * bf_hi(wi))
-            qw = bf16_pair(b0 * bf_lo(wi), b1 * bf_hi(wi))
-            # dword (c % 8) / 2 of the 16 B unit (tt, c / 8), in the order stage_qkv8_f1's
-            # MFMA B operands read them: one contiguous run a load
-            for region, w in (("xn", pw), ("xn2", qw)):
-                bo.buffer_store(
-                    w,
-                    rsrc(scratch + fx.Int64(lay[region][0])),
-                    pq_unit(c, tt) * 4 + (c % 8) // 2,
-                    cache_modifier=CM_DEV,
-                )
-        rocdl.s_waitcnt(vmcnt=0, expcnt=0, lgkmcnt=0)
-        gpu.barrier()
-        if tid == 0:
-            mb_put(tag, scratch + fx.Int64(lay["xnf"][0]), bid, fx.Int32(1))
+        if const_expr(not LAST):
+            if live:
+                pw = bf16_pair(a0 * bf_lo(wi), a1 * bf_hi(wi))
+                qw = bf16_pair(b0 * bf_lo(wi), b1 * bf_hi(wi))
+                # dword (c % 8) / 2 of the 16 B unit (tt, c / 8), in the order stage_qkv8_f1's
+                # MFMA B operands read them: one contiguous run a load
+                for region, w in (("xn", pw), ("xn2", qw)):
+                    bo.buffer_store(
+                        w,
+                        rsrc(scratch + fx.Int64(lay[region][0])),
+                        pq_unit(c, tt) * 4 + (c % 8) // 2,
+                        cache_modifier=CM_DEV,
+                    )
+            rocdl.s_waitcnt(vmcnt=0, expcnt=0, lgkmcnt=0)
+            gpu.barrier()
+            if tid == 0:
+                mb_put(tag, scratch + fx.Int64(lay["xnf"][0]), bid, fx.Int32(1))
         return z0, z1, a0, a1, be, wi
 
     @traced
     def stage_g_f2(stream_out, xn_out, tid, bid, rsl, z0, z1, a0, a1, be, wi):
-        """Stage G after the norm round: the residual stream and xn_out (no reader in
-        the launch, so it runs after QKV's K-eighth puts)."""
+        """Stage G after the norm round: the residual stream and, but for the last layer,
+        xn_out (no reader in the launch, so it runs after QKV's K-eighth puts)."""
         tid = fresh(tid)
         pp = tid % 16
         tt = fx.min(tid // 16, S - 1)
@@ -2237,10 +2387,11 @@ def build(key: Build):
                 rsrc(stream_out),
                 tt * HID + c,
             )
-        r2 = fx.ptr_load(rsl + (S + tt))
-        if live:
-            xw = bf16_pair((s0 * r2) * bf_lo(wi), (s1 * r2) * bf_hi(wi))
-            bo.buffer_store(xw, rsrc(xn_out), (tt * HID + c) // 2)
+        if const_expr(not LAST):
+            r2 = fx.ptr_load(rsl + (S + tt))
+            if live:
+                xw = bf16_pair((s0 * r2) * bf_lo(wi), (s1 * r2) * bf_hi(wi))
+                bo.buffer_store(xw, rsrc(xn_out), (tt * HID + c) // 2)
 
     # ------------------------------------------------------------ stage O: o-norm x gate, o_proj, push
     # with the fused attention, the CTAs that take no part in its split issue their o_proj
@@ -2860,6 +3011,11 @@ def build(key: Build):
         t0 = bid * nu
         t1 = t0 + nu
         last = t1 - 1
+        if const_expr(WBF):
+            inf = bf_task(w13, rep, rt, t1, t0)
+            q = [gu_step(lane, wave, inf, 0)]
+            hv, wv = h_wait_issue(own_peer, w_pren, tag, health, tid, rank)
+            return [q], hv, wv, t0, t1, last
         q = [gu_loads(w13, w13s, rt, t0, lane, wave, t0 < t1, rep)]
         hv, wv = h_wait_issue(own_peer, w_pren, tag, health, tid, rank)
         q = q + [
@@ -3127,27 +3283,63 @@ def build(key: Build):
                 rep13,
             )
         gu_ld = lambda t: gu_loads(w13, w13s, rt, t, lane, wave, t < t1, rep13)
+        gu_st = (partial(bf_task, w13, rep13, rt, t1), partial(gu_step, lane, wave))
         need = None
         if const_expr(ER):
             # 16 rows: the h norm skips the tokens this CTA's tasks do not use, with
             # the first gate_up tile already in flight
             need = h_need(rt, t0, t1, lane)
-            q = [gu_ld(t0 + d) for d in range(PF_GU)]
+            if const_expr(WBF):
+                inf = gu_st[0](t0)
+                q = [[gu_st[1](inf, 0)]]
+            else:
+                q = [gu_ld(t0 + d) for d in range(PF_GU)]
         load_h_norm(hv, wv, tid, lane, wave, sc_.h.ptr, tok, need)
+        if const_expr(WBF):
+            inf = gu_st[0](t0)
+            q = [q[0] + [gu_st[1](inf, i) for i in range(1, GSTEPS)]]
         gu_c = lambda ops, t, i: gu_compute(
             ops, t, i, scratch, tag, rt, tid, lane, wave, sc_.h.ptr, sc_.red.ptr
         )
-        task_ring(gu_ld, gu_c, q, t0, fx.Int32(0), t1, UNR)
+        if const_expr(WBF):
+            gu_b = lambda ops, t, i, pf: gu_compute(
+                ops,
+                t,
+                i,
+                scratch,
+                tag,
+                rt,
+                tid,
+                lane,
+                wave,
+                sc_.h.ptr,
+                sc_.red.ptr,
+                gu_st,
+            )
+            task_ring_pf(gu_ld, gu_b, q, t0, fx.Int32(0), t1)
+        else:
+            task_ring(gu_ld, gu_c, q, t0, fx.Int32(0), t1, UNR)
         dn_ld = lambda t: dn_loads(
             w2, w2s, w_post, rt["uexp"], t, lane, wave, t < t1, rep=rep2
         )
-        dq = [dn_ld(t0)]
+        dn_st = (
+            partial(bf_task, w2, rep2, rt, t1),
+            partial(dn_step, w_post, lane, wave),
+        )
+        if const_expr(WBF):
+            inf = dn_st[0](t0)
+            dq = [dn_st[1](inf, 0)]
+        else:
+            dq = [dn_ld(t0)]
         gpu.barrier()
         u0 = t0 >> 8
         u1 = last >> 8
         dn_build_picks(rt, u0, u1, tid)
         load_ac(scratch, tag, health, rt, False, sd.a.ptr, tid)
-        dq = dq + [dn_ld(t0 + d) for d in range(1, PF_DN)]
+        if const_expr(WBF):
+            dq = [dq + [dn_st[1](inf, i) for i in range(1, DSTEPS)]]
+        else:
+            dq = dq + [dn_ld(t0 + d) for d in range(1, PF_DN)]
         if tid < 2 * S:
             fx.ptr_store(fx.Float32(0.0), rt["ssacc"] + tid)
         gpu.barrier()
@@ -3174,6 +3366,7 @@ def build(key: Build):
             sd.a.ptr,
             sd.red.ptr,
             span,
+            dn_st,
         )
         if const_expr(INSTREAM):
             dq, task, it = task_ring_pf(dn_ld, dn_cpf, dq, t0, fx.Int32(0), tsplit)
@@ -3200,9 +3393,11 @@ def build(key: Build):
             )
         else:
             dn_c = lambda ops, t, i: dn_cpf(ops, t, i, None)
-            dq, task, it = task_ring(dn_ld, dn_c, dq, t0, fx.Int32(0), tsplit, UNR)
+            ring = task_ring_pf if WBF else lambda ld, c, *a: task_ring(ld, c, *a, UNR)
+            dn_r = dn_cpf if WBF else dn_c
+            dq, task, it = ring(dn_ld, dn_r, dq, t0, fx.Int32(0), tsplit)
             dn_switch(scratch, tag, health, rt, tsplit, u0, u1, sd.a.ptr, tid)
-            task_ring(dn_ld, dn_c, dq, task, it, t1, UNR)
+            ring(dn_ld, dn_r, dq, task, it, t1)
             gpu.barrier()
             # post_expert_proj weights in flight before the all-reduce wait (pp_early: before
             # the final stage's polls too)
@@ -3226,7 +3421,8 @@ def build(key: Build):
             sf.mm.ptr,
             sf.red.ptr,
         )
-        qo = q8_loads(w_qkvg, bid, lane, wave, 0, QPF)
+        if const_expr(not LAST):
+            qo = q8_loads(w_qkvg, bid, lane, wave, 0, QPF)
         rsl = rl.rs.ptr
         gz = stage_g_f1(
             own_peer,
@@ -3254,48 +3450,51 @@ def build(key: Build):
             PRE_EPS,
             bid,
             rsl + 2 * S,
-            part=1,
+            part=0 if LAST else 1,
         )
-        qo = qo + q8_loads(w_qkvg, bid, lane, wave, QPF, NQT)
-        accp, accq = stage_qkv8_f1(qo, scratch, tag, health, tid, bid, lane, wave)
-        tok_rstd2(
-            scratch,
-            "ssg4",
-            tag,
-            health,
-            tid,
-            lane,
-            rsl,
-            POST_EPS,
-            PRE_EPS,
-            bid,
-            rsl + 2 * S,
-            part=2,
-        )
-        stage_qkv8_f2(
-            accp,
-            accq,
-            rsl,
-            scratch,
-            q_out,
-            g_out,
-            k_cache,
-            v_cache,
-            slots,
-            cos_sin,
-            pos,
-            k_scale,
-            v_scale,
-            tag,
-            health,
-            tid,
-            bid,
-            lane,
-            wave,
-            sq.red.ptr,
-            sq.own.ptr,
-            lambda: stage_g_f2(stream_out, xn_out, tid, bid, rsl, *gz),
-        )
+        if const_expr(LAST):
+            stage_g_f2(stream_out, xn_out, tid, bid, rsl, *gz)
+        else:
+            qo = qo + q8_loads(w_qkvg, bid, lane, wave, QPF, NQT)
+            accp, accq = stage_qkv8_f1(qo, scratch, tag, health, tid, bid, lane, wave)
+            tok_rstd2(
+                scratch,
+                "ssg4",
+                tag,
+                health,
+                tid,
+                lane,
+                rsl,
+                POST_EPS,
+                PRE_EPS,
+                bid,
+                rsl + 2 * S,
+                part=2,
+            )
+            stage_qkv8_f2(
+                accp,
+                accq,
+                rsl,
+                scratch,
+                q_out,
+                g_out,
+                k_cache,
+                v_cache,
+                slots,
+                cos_sin,
+                pos,
+                k_scale,
+                v_scale,
+                tag,
+                health,
+                tid,
+                bid,
+                lane,
+                wave,
+                sq.red.ptr,
+                sq.own.ptr,
+                lambda: stage_g_f2(stream_out, xn_out, tid, bid, rsl, *gz),
+            )
         if (bid == 0) & (tid < P):
             bo.buffer_store(
                 fx.ptr_load(rt["rid"] + tid),
@@ -3428,12 +3627,13 @@ def build(key: Build):
             (w_pre_s, w_pp_s, w_qkvg_s) if F8 else (),
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
-    if NO_LSV:
+    if NO_LSV or WBF:
         # The IR load/store vectorizer merges neighbouring kernel-argument loads into
         # 8-16 dword scalar tuples. Under the kernel's SGPR pressure those tuples are
         # spilled to VGPR lanes and read back with v_readlane, while single 2-dword
         # argument loads are instead re-issued next to their uses. That trade favours
-        # the 8-row build; at 16 rows the re-issued loads sit on the critical path.
+        # the 8-row build; at 16 rows the re-issued loads sit on the critical path. The bf16
+        # expert builds need the scalar registers at 16 rows too.
         launch.compile_hints["llvm_options"] = {
             **launch.compile_hints.get("llvm_options", {}),
             "amdgpu-load-store-vectorizer": False,
@@ -3442,11 +3642,22 @@ def build(key: Build):
     return _BUILDS[key]
 
 
-def build_vllm(S=8, W=8, next_rope=True, attn="", fp8=False, kv_fp8=False, ring1=0):
+def build_vllm(
+    S=8,
+    W=8,
+    next_rope=True,
+    attn="",
+    fp8=False,
+    kv_fp8=False,
+    ring1=0,
+    bf16_row=0,
+    last=False,
+):
     """The K3 build vLLM launches for S rows (8 / 16) of a TP = EP = 8 group; next_rope: the next
     layer has RoPE; attn = "swa" / "full": this layer's verify attention fused at the head; fp8:
     e4m3 qkvg / pooler / unpooler weights with fp32 row scales (W8A16); kv_fp8: e4m3 KV cache;
-    ring1: per-step placement onto copies of rank r + 1's experts."""
+    ring1: per-step placement onto copies of rank r + 1's experts; bf16_row: bf16 experts with
+    this row stride (0: MXFP4); last: the model's last layer (only stream_out and part_out are written)."""
     assert W == 8 and S in (8, 16), (S, W)
     assert ring1 in (0, 1), ring1
     return Build(
@@ -3456,4 +3667,6 @@ def build_vllm(S=8, W=8, next_rope=True, attn="", fp8=False, kv_fp8=False, ring1
         fp8=bool(fp8),
         kv_fp8=bool(kv_fp8),
         ring1=int(ring1),
+        bf16_row=int(bf16_row),
+        last=bool(last),
     )
