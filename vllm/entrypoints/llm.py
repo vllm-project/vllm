@@ -427,16 +427,11 @@ class LLM(
         self._cached_model_inspection: str | None = None
 
     def shutdown(self) -> None:
-        """Release the engine's resources.
+        """Shut down the engine and release its resources.
 
-        Offline usage that creates and destroys many ``LLM`` instances in one
-        process should call this (or use the ``LLM`` as a context manager) so
-        the multiprocess front-end ``gc.freeze()`` is undone deterministically.
-        See gh #48229.
+        Called automatically on exit when the `LLM` is used as a context manager.
         """
-        llm_engine = getattr(self, "llm_engine", None)
-        if llm_engine is not None:
-            llm_engine.shutdown()
+        self.llm_engine.shutdown()
 
     def __enter__(self) -> "LLM":
         return self

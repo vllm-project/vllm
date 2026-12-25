@@ -140,17 +140,8 @@ def test_invalid_profile_controls_rejected_before_engine_core_dispatch(kwargs):
 
 
 def test_offline_multiprocess_frontend_heap_freeze_lifecycle(monkeypatch):
-    """Offline multiprocess freezes the front-end heap and thaws on teardown.
-
-    Regression guard for gh #48229. In multiprocess mode the EngineCore child
-    and the online server both freeze their heaps, but the offline front-end
-    process (the one running step()) was never frozen, so its oldest-generation
-    GC pauses could grow over long runs. Building a multiprocess ``LLM`` must
-    leave the driver process with a frozen heap; explicit teardown (via the
-    context manager here) must unfreeze it, so repeatedly creating and
-    destroying offline ``LLM`` instances in one process does not strand each
-    frozen heap.
-    """
+    """The process running `step()` keeps its startup heap out of GC scans, and
+    gives it back on teardown so that repeated `LLM` lifecycles do not leak."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
     gc.collect()
     before = gc.get_freeze_count()

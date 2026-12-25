@@ -173,23 +173,11 @@ class LLMEngine:
         # Don't keep the dummy data in memory
         self.reset_mm_cache()
 
-        # Initialized on every path so shutdown()/the finalizer are always safe.
-        self._frozen_gc_heap = False
         self._heap_unfreezer: weakref.finalize | None = None
         if multiprocess_mode:
-            # In multiprocess mode the EngineCore child freezes its own heap
-            # (EngineCore.__init__), but this front-end process is never
-            # frozen -- unlike the online server, which freezes it from the
-            # serve lifespan. Freeze it here, after warmup, so oldest-
-            # generation GC pauses in the process that runs step() do not grow
-            # over long-lived runs.
+            # The EngineCore process freezes its own heap; this one runs step().
             freeze_gc_heap()
-            self._frozen_gc_heap = True
-            # Backstop unfreeze for callers that drop the engine without an
-            # explicit shutdown(). The callback holds no reference to self, so
-            # it never pins the frozen engine graph; it runs on collection in
-            # the acyclic case and otherwise at interpreter exit. shutdown() is
-            # the deterministic path.
+            # Also covers engines dropped without shutdown().
             self._heap_unfreezer = weakref.finalize(self, gc.unfreeze)
 
     @classmethod
@@ -600,29 +588,15 @@ class LLMEngine:
             remove_bytecode_hooks(model)
 
     def shutdown(self, timeout: float | None = None) -> None:
-        """Tear down the engine and release its resources.
-
-        Undoes the multiprocess front-end ``gc.freeze()`` from ``__init__``
-        (gh #48229) and shuts down the ``EngineCore`` client. Safe to call
-        more than once. Offline callers that repeatedly build and drop
-        ``LLM`` instances in one process should call this (directly or via the
-        ``LLM`` context manager) so each frozen front-end heap is released
-        deterministically instead of stranded in the permanent GC generation.
+        """Unfreeze this process's GC heap and shut down the `EngineCore`.
 
         Args:
-            timeout: Optional shutdown timeout forwarded to the ``EngineCore``
-                client.
+            timeout: Seconds to wait for the `EngineCore` to exit.
 
         """
-        if getattr(self, "_frozen_gc_heap", False):
-            self._frozen_gc_heap = False
-            if self._heap_unfreezer is not None:
-                self._heap_unfreezer.detach()
-                self._heap_unfreezer = None
-            gc.unfreeze()
-        engine_core = getattr(self, "engine_core", None)
-        if engine_core is not None:
-            engine_core.shutdown(timeout=timeout)
+        if self._heap_unfreezer is not None:
+            self._heap_unfreezer()
+        self.engine_core.shutdown(timeout=timeout)
 
     def __del__(self):
         dp_group = getattr(self, "dp_group", None)
