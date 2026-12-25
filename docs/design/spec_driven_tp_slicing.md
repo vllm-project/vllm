@@ -13,31 +13,34 @@ Consider a [Gated DeltaNet (GDN) layer](../../vllm/model_executor/layers/mamba/g
 with TP1 on prefill and TP2 on decode. Each decode rank needs exactly
 half the bytes in the prefill page. **Which half?**
 
-GDN stores its recurrent state after the convolution states for Q, K
-and V. In this example, **Mamba state (M)** refers to that recurrent
-state. Each rank needs its share of **every component**. In this
-channel-first layout, the subscripts identify the destination ranks.
+A GDN page stores the **convolution state** followed by the recurrent
+**Mamba state**. The convolution state holds the input history for three
+sets of channels, exposed as `conv/q`, `conv/k` and `conv/v`. Each rank
+needs its share of all three and of the Mamba state.
+
+In this channel-first layout, the digits identify the destination ranks.
 The gaps show which parts of the source page each rank skips.
 
 ```text
-                         Convolution             Mamba state
+                conv/q      conv/k      conv/v    Mamba state
              +-----+-----+-----+-----+-----+-----+-----+-----+
-P0   TP1     | Q0  | Q1  | K0  | K1  | V0  | V1  | M0  | M1  |
+P0   TP1     | q0  | q1  | k0  | k1  | v0  | v1  | M0  | M1  |
              +-----+-----+-----+-----+-----+-----+-----+-----+
-D0   TP2     | Q0  |     | K0  |     | V0  |     | M0  |     |
-D1   TP2     |     | Q1  |     | K1  |     | V1  |     | M1  |
+D0   TP2     | q0  |     | k0  |     | v0  |     | M0  |     |
+D1   TP2     |     | q1  |     | k1  |     | v1  |     | M1  |
              +-----+-----+-----+-----+-----+-----+-----+-----+
 ```
 
 The cells have different sizes. In the [TP slicing test](../../tests/v1/kv_connector/unit/test_tp_slicing.py),
-Q, K and V have 8, 8 and 16 channels, each holding three FP16 values.
+`conv/q`, `conv/k` and `conv/v` have 8, 8 and 16 channels respectively.
+Each channel stores three FP16 values.
 The Mamba state has eight heads of eight FP32 values each.
 
 ```text
-Bytes                     Q     K     V     M     Total
-P0                       48    48    96   256       448
-First half of P0         48    48    96    32       224
-What D0 needs            24    24    48   128       224
+Bytes              conv/q  conv/k  conv/v  Mamba state  Total
+P0                     48      48      96          256    448
+First half of P0       48      48      96           32    224
+What D0 needs          24      24      48          128    224
 ```
 
 Copying the first 224 bytes to D0 silently substitutes 96 bytes of D1's
@@ -62,7 +65,7 @@ move those bytes.
 
 ```text
             Attention                    GDN
-             KV heads           Q, K, V, Mamba state
+             KV heads          Conv state + Mamba state
                  |                        |
                  +------------+-----------+
                               |
@@ -94,8 +97,8 @@ that interval can be scattered in physical memory.
 
 For ordinary attention, the default `{"": cache}` exposes the heads in a
 `[blocks, heads, states, bytes]` view. For packed state, `MultiComponentSpec`
-recursively splits the page. GDN supplies the channel counts of `q`, `k`
-and `v` to [`create_conv_temporal_state_spec`](../../vllm/model_executor/layers/mamba/mamba_utils.py).
+recursively splits the page. GDN passes the three convolution channel
+counts to [`create_conv_temporal_state_spec`](../../vllm/model_executor/layers/mamba/mamba_utils.py).
 The helper uses the key `temporal` for the Mamba state. Dimension 1
 indexes channels in each convolution view and heads in the Mamba state
 view. The pairing code only uses component names to match views across
@@ -115,9 +118,9 @@ and heads for the last.
 
 | View key | P0 width | Width per D rank | Shard width | D0 takes | D1 takes |
 | --- | ---: | ---: | ---: | --- | --- |
-| `conv/q` | 8 | 4 | 4 | Q0 | Q1 |
-| `conv/k` | 8 | 4 | 4 | K0 | K1 |
-| `conv/v` | 16 | 8 | 8 | V0 | V1 |
+| `conv/q` | 8 | 4 | 4 | q0 | q1 |
+| `conv/k` | 8 | 4 | 4 | k0 | k1 |
+| `conv/v` | 16 | 8 | 8 | v0 | v1 |
 | `temporal` | 8 | 4 | 4 | M0 | M1 |
 
 Number the shards on each side in rank order, then in order within a
