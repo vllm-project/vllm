@@ -83,7 +83,13 @@ def test_pynccl():
     distributed_run(worker_fn, 2)
 
 
-def test_retired_communicator_preserves_checkpoint_and_sleep_hooks():
+def test_retired_communicator_preserves_checkpoint_and_sleep_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from types import SimpleNamespace
+
+    from vllm.distributed import parallel_state
+
     group = torch.distributed.ProcessGroup(0, 1)
     original = CudaCommunicator(
         group,
@@ -98,9 +104,19 @@ def test_retired_communicator_preserves_checkpoint_and_sleep_hooks():
         communicator.checkpoint_prepare()
         communicator.checkpoint_restore()
         communicator.suspend()
-        communicator.suspend(include_workspaces=False)
         communicator.resume()
-        communicator.resume(include_workspaces=False)
+
+        monkeypatch.setattr("torch.accelerator.synchronize", lambda: None)
+        monkeypatch.setattr(parallel_state, "_device_comms_state", "active")
+        monkeypatch.setattr(
+            parallel_state,
+            "_groups",
+            {"dp:test": lambda: SimpleNamespace(device_communicator=communicator)},
+        )
+        parallel_state.suspend_device_comms()
+        parallel_state.resume_device_comms()
+        parallel_state.checkpoint_prepare_distributed_state(suspend_comms=True)
+        parallel_state.checkpoint_restore_distributed_state(resume_comms=True)
 
         with pytest.raises(RuntimeError, match="Device collectives.*retired"):
             communicator.all_reduce(torch.ones(1))
@@ -766,3 +782,27 @@ def test_pynccl_stream_comms_lifo_and_partial_suspend_recovery():
     assert not main._suspended and all(
         not sc._suspended for sc in main._stream_comms.values()
     )
+
+    # Stream resume failure after main resumes stays retryable on a second resume().
+    events.clear()
+    main.nccl.ncclCommSuspend.side_effect = lambda *_: events.append("main.suspend")
+    s2 = main._stream_comms[2]
+    assert isinstance(s2.nccl, Mock)
+    fail_once = [True]
+
+    def s2_resume(*_):
+        if fail_once[0]:
+            fail_once[0] = False
+            raise RuntimeError("s2 resume failed")
+        events.append("s2.resume")
+
+    s2.nccl.ncclCommResume.side_effect = s2_resume
+    main.suspend()
+    events.clear()
+    with pytest.raises(RuntimeError, match="s2 resume failed"):
+        main.resume()
+    assert not main._suspended and not main._stream_comms[1]._suspended
+    assert s2._suspended
+    main.resume()
+    assert events == ["main.resume", "s1.resume", "s2.resume"]
+    assert not s2._suspended

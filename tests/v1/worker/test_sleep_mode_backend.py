@@ -30,6 +30,10 @@ def _make_sleep_worker(monkeypatch, *, enable_nccl_comm_suspend: bool):
 
     from torch import nn
 
+    from vllm.distributed import parallel_state
+    from vllm.distributed.device_communicators.base_device_communicator import (
+        DeviceCommunicatorBase,
+    )
     from vllm.model_executor.model_loader.base_loader import bind_model_loader
     from vllm.v1.worker.gpu_worker import Worker
 
@@ -45,9 +49,27 @@ def _make_sleep_worker(monkeypatch, *, enable_nccl_comm_suspend: bool):
         def discard(self, tags: tuple[str, ...]) -> None:
             calls.append(("backend.discard", tuple(tags)))
 
+    class FakeComm(DeviceCommunicatorBase):
+        def checkpoint_prepare(self) -> None:
+            calls.append(("comm.checkpoint_prepare", None))
+
+        def checkpoint_restore(self) -> None:
+            calls.append(("comm.checkpoint_restore", None))
+
+        def _suspend_workspaces(self) -> None:
+            calls.append(("comms.ws_suspend", None))
+
+        def _resume_workspaces(self) -> None:
+            calls.append(("comms.ws_resume", None))
+
+        def _suspend_comm(self) -> None:
+            calls.append(("comms.suspend", None))
+
+        def _resume_comm(self) -> None:
+            calls.append(("comms.resume", None))
+
     worker = object.__new__(Worker)
     worker._sleep_mode_backend = Backend()
-    worker._device_comms_state = "active"
     model = nn.Module()
     bind_model_loader(
         model,
@@ -70,17 +92,16 @@ def _make_sleep_worker(monkeypatch, *, enable_nccl_comm_suspend: bool):
         kv_transfer_config=None,
     )
 
+    comm = FakeComm.__new__(FakeComm)
     monkeypatch.setattr("torch.accelerator.synchronize", lambda: None)
     monkeypatch.setattr("torch.accelerator.get_memory_info", lambda: (0, 0))
+    monkeypatch.setattr(parallel_state, "_device_comms_state", "active")
     monkeypatch.setattr(
-        "vllm.v1.worker.gpu_worker.suspend_device_comms",
-        lambda: calls.append(("comms.suspend", None)),
+        parallel_state,
+        "_groups",
+        {"tp:0": lambda: SimpleNamespace(device_communicator=comm)},
     )
-    monkeypatch.setattr(
-        "vllm.v1.worker.gpu_worker.resume_device_comms",
-        lambda: calls.append(("comms.resume", None)),
-    )
-    return worker, calls
+    return worker, calls, comm
 
 
 @pytest.mark.parametrize("enable_nccl_comm_suspend", [True, False])
@@ -88,7 +109,7 @@ def test_worker_drives_communicator_suspension(monkeypatch, enable_nccl_comm_sus
     """Comm walkers run around sleep/wake only when explicitly enabled, and a
     staged wake-up resumes communicators once. The model's loader is told
     before memory is freed and after it is restored."""
-    worker, calls = _make_sleep_worker(
+    worker, calls, comm = _make_sleep_worker(
         monkeypatch, enable_nccl_comm_suspend=enable_nccl_comm_suspend
     )
 
@@ -99,9 +120,11 @@ def test_worker_drives_communicator_suspension(monkeypatch, enable_nccl_comm_sus
     expected: list[tuple[str, object]] = [
         ("loader.on_sleep", 1),
         ("backend.suspend", set()),
+        ("comms.ws_suspend", None),
         ("comms.suspend", None),
         ("backend.resume", ("weights",)),
         ("comms.resume", None),
+        ("comms.ws_resume", None),
         ("loader.on_wake_up", ("weights",)),
         ("backend.resume", ("kv_cache",)),
         ("loader.on_wake_up", ("kv_cache",)),
@@ -112,14 +135,15 @@ def test_worker_drives_communicator_suspension(monkeypatch, enable_nccl_comm_sus
 
 
 def test_worker_retries_failed_comm_suspend_and_resume(monkeypatch):
-    """Failed suspend/resume transitions stay retryable and reversible."""
+    """Failed suspend/resume transitions stay retryable and reversible via
+    the shared `parallel_state` suspension state."""
     from unittest.mock import Mock
 
-    worker, _ = _make_sleep_worker(monkeypatch, enable_nccl_comm_suspend=True)
+    worker, calls, comm = _make_sleep_worker(monkeypatch, enable_nccl_comm_suspend=True)
     suspend = Mock(side_effect=[RuntimeError, None, RuntimeError, None, None])
     resume = Mock(side_effect=[RuntimeError, None, None, RuntimeError, None])
-    monkeypatch.setattr("vllm.v1.worker.gpu_worker.suspend_device_comms", suspend)
-    monkeypatch.setattr("vllm.v1.worker.gpu_worker.resume_device_comms", resume)
+    comm._suspend_comm = suspend  # type: ignore[method-assign]
+    comm._resume_comm = resume  # type: ignore[method-assign]
 
     # Failed suspend -> retry succeeds; repeated sleep skips comms.
     with pytest.raises(RuntimeError):
@@ -147,6 +171,8 @@ def test_worker_retries_failed_comm_suspend_and_resume(monkeypatch):
     worker.sleep(level=1)
     worker.wake_up()
     assert (suspend.call_count, resume.call_count) == (5, 5)
+    assert sum(1 for c in calls if c[0] == "comms.ws_suspend") == 5
+    assert sum(1 for c in calls if c[0] == "comms.ws_resume") == 3
 
 
 @pytest.mark.parametrize(
@@ -163,7 +189,7 @@ def test_worker_checkpoint_lifecycle_suspends_comms_once_in_lifo_order(
     connector, including KV-only checkpoints, with no duplicate sleep/wake calls."""
     from types import SimpleNamespace
 
-    worker, calls = _make_sleep_worker(
+    worker, calls, comm = _make_sleep_worker(
         monkeypatch, enable_nccl_comm_suspend=enable_nccl_comm_suspend
     )
     kv_group = SimpleNamespace(
@@ -176,14 +202,6 @@ def test_worker_checkpoint_lifecycle_suspends_comms_once_in_lifo_order(
     monkeypatch.setattr(
         "vllm.v1.worker.gpu_worker.get_kv_transfer_group", lambda: kv_group
     )
-    monkeypatch.setattr(
-        "vllm.v1.worker.gpu_worker.checkpoint_prepare_distributed_state",
-        lambda *, suspend_comms=False: calls.append(("dist.prepare", suspend_comms)),
-    )
-    monkeypatch.setattr(
-        "vllm.v1.worker.gpu_worker.checkpoint_restore_distributed_state",
-        lambda *, resume_comms=False: calls.append(("dist.restore", resume_comms)),
-    )
 
     if release_weights:
         worker.sleep(level=2, suspend_comms=not enable_nccl_comm_suspend)
@@ -195,13 +213,39 @@ def test_worker_checkpoint_lifecycle_suspends_comms_once_in_lifo_order(
         worker.wake_up(tags=["weights"])
     worker.wake_up(tags=["kv_cache"])
 
-    assert not any(c[0].startswith("comms.") for c in calls)
-    assert [c for c in calls if c[0].startswith(("kv.", "dist."))] == [
+    expected = [
         ("kv.prepare", None),
-        ("dist.prepare", enable_nccl_comm_suspend),
-        ("dist.restore", enable_nccl_comm_suspend),
+        ("comm.checkpoint_prepare", None),
+        *(
+            [("comms.suspend", None), ("comms.resume", None)]
+            if enable_nccl_comm_suspend
+            else []
+        ),
+        ("comm.checkpoint_restore", None),
         ("kv.restore", None),
     ]
+    assert [c for c in calls if c[0].startswith(("kv.", "comm.", "comms."))] == expected
+
+    # If checkpoint_prepare fails partway through suspending comms (or after
+    # suspending comms), wake_up() still recovers via shared parallel_state.
+    if release_weights and enable_nccl_comm_suspend:
+        from unittest.mock import Mock
+
+        calls.clear()
+        orig_suspend = comm._suspend_comm
+        comm._suspend_comm = Mock(side_effect=RuntimeError("suspend failed"))  # type: ignore[method-assign]
+        worker.sleep(level=2, suspend_comms=False)
+        with pytest.raises(RuntimeError, match="suspend failed"):
+            worker.checkpoint_prepare()
+        comm._suspend_comm = orig_suspend  # type: ignore[method-assign]
+        worker.wake_up()
+        worker.wake_up()  # already active -> no-op
+        assert [c for c in calls if c[0].startswith(("kv.", "comm.", "comms."))] == [
+            ("kv.prepare", None),
+            ("comm.checkpoint_prepare", None),
+            ("comms.resume", None),
+            ("comms.ws_resume", None),
+        ]
 
 
 def test_unknown_backend_raises():

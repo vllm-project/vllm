@@ -363,14 +363,19 @@ def test_worker_termination_reaps_real_processes():
             proc.close()
 
 
-def test_kv_first_partial_wake_then_sleep_preserves_parent_noop(executor):
+@pytest.mark.parametrize("checkpoint_flashinfer", [False, True])
+def test_kv_first_partial_wake_then_sleep_preserves_parent_noop(
+    executor, checkpoint_flashinfer
+):
     obj, calls = executor
+    obj._checkpoint_flashinfer = checkpoint_flashinfer
     obj._use_nccl_suspend = True
     obj.collective_rpc = Mock()
     obj.sleep()
     obj.wake_up(["kv_cache"])
     assert obj.sleeping_tags == {"weights"}
-    assert ("sleep", 1) in calls
+    expected_sleep = ("sleep", 1, False) if checkpoint_flashinfer else ("sleep", 1)
+    assert expected_sleep in calls
     before = list(calls)
     rpc_count = obj.collective_rpc.call_count
     obj.sleep()

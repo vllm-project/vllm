@@ -12,7 +12,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from datetime import timedelta
 from fnmatch import filter as fnmatch_filter
 from types import NoneType
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -280,11 +280,6 @@ class Worker(WorkerBase):
 
         # Resolved lazily on first sleep/wake; persists worker-process state.
         self._sleep_mode_backend: SleepModeBackend | None = None
-        # Tracks sleep-owned communicator suspension only; checkpoint hooks
-        # pair their own suspend/resume independently.
-        self._device_comms_state: Literal["active", "transitioning", "suspended"] = (
-            "active"
-        )
 
         # Set on the worker that times engine iterations.
         self.iteration_timer = make_iteration_timer(vllm_config, rank)
@@ -382,14 +377,8 @@ class Worker(WorkerBase):
         if extensible_kv_cache is not None:
             extensible_kv_cache.release_physical()
         self.sleep_mode_backend.suspend(discardable)
-        if (
-            suspend_comms
-            and self.vllm_config.model_config.enable_nccl_comm_suspend
-            and self._device_comms_state != "suspended"
-        ):
-            self._device_comms_state = "transitioning"
+        if suspend_comms and self.vllm_config.model_config.enable_nccl_comm_suspend:
             suspend_device_comms()
-            self._device_comms_state = "suspended"
 
         torch.accelerator.synchronize()
         deadline = time.monotonic() + (5.0 if current_platform.is_rocm() else 0)
@@ -417,10 +406,8 @@ class Worker(WorkerBase):
             extensible_kv_cache.recommit()
         if has_kv_transfer_group() and wake_kv_cache:
             get_kv_transfer_group().restore_kv_caches()
-        if self._device_comms_state != "active":
-            self._device_comms_state = "transitioning"
+        if self.vllm_config.model_config.enable_nccl_comm_suspend:
             resume_device_comms()
-            self._device_comms_state = "active"
 
         self.synchronize_device()
 

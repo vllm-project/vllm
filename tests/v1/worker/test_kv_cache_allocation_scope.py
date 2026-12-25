@@ -118,7 +118,6 @@ def test_kv_wake_does_not_run_model_runner_recovery() -> None:
             sleep_mode_backend=SimpleNamespace(resume=lambda tags: None),
             model_runner=runner,
             synchronize_device=lambda: None,
-            _device_comms_state="active",
             vllm_config=SimpleNamespace(
                 model_config=SimpleNamespace(enable_nccl_comm_suspend=False)
             ),
