@@ -97,6 +97,7 @@ if TYPE_CHECKING:
 _REQUIRED_ROUTER_CAPABILITIES = ROUTER_HINT_CAPABILITIES
 # KVCR bounds its progress cleanup at 5s and thread join at 10s.
 _FAILED_CLOSE_TIMEOUT_S = 15.0
+_FAILED_CLOSE_RETRY_S = 0.1
 
 logger = init_logger(__name__)
 
@@ -773,7 +774,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                     )
                     self._kvcr_close_timed_out.set()
                     return
-                time.sleep(0.001)
+                time.sleep(_FAILED_CLOSE_RETRY_S)
         self._kvcr_stopped.set()
 
     @override
