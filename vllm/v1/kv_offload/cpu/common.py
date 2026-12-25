@@ -28,15 +28,22 @@ class CPUOffloadingMetrics:
     )
 
 
+# Declares the fields for serializers. `init=False` keeps the constructor
+# below, which converts the IDs to int32 arrays. `eq=False` because a
+# generated `__eq__` cannot compare arrays.
+@dataclass(init=False, eq=False)
 class CPULoadStoreSpec(BlockIDsLoadStoreSpec):
     """Spec for loading/storing KV chunks to/from CPU memory.
 
-    The inherited block_ids field holds chunk indices into the
+    The block_ids field holds chunk indices into the
     CPU cache (not GPU block IDs). The chunk_ids alias exposes
     the same array under the name used by the tiering layer. Mixed CPU layouts
     additionally carry one slot index per rank and key; replicated keys repeat
     the same index across ranks.
     """
+
+    block_ids: np.ndarray
+    rank_chunk_ids: np.ndarray | None
 
     def __init__(
         self, block_ids: list[int], rank_chunk_ids: list[list[int]] | None = None
