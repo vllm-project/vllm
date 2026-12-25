@@ -293,7 +293,7 @@ def build_response_output_items(
                 content=[
                     ResponseReasoningTextContent(text=reasoning, type="reasoning_text")
                 ],
-                status=None,
+                status="completed" if content or tool_calls else last_item_status,
             )
         )
 

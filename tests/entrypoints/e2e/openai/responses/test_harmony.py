@@ -176,6 +176,7 @@ async def test_max_tokens(client: OpenAI, model_name: str):
     assert response is not None
     assert response.status == "incomplete"
     assert response.incomplete_details.reason == "max_output_tokens"
+    assert response.output[-1].status == "incomplete"
 
 
 def _output_text_logprobs(response) -> list:
