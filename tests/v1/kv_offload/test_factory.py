@@ -310,7 +310,7 @@ def test_cpu_mixed_groups_pack_split_slices_into_aligned_slots(monkeypatch):
 
 
 class KeyCountingPolicy(LRUCachePolicy):
-    counts_slots = False
+    """A subclass that does not set counts_slots, so it may evict by keys."""
 
 
 def test_cpu_mixed_groups_need_a_slot_counting_policy(monkeypatch):

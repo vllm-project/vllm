@@ -281,10 +281,12 @@ class CPUOffloadingSpec(OffloadingSpec):
         mixed_layout = (
             not config.replicated_layout
             and any(g.replicated_layout for g in config.groups)
-            and CachePolicyFactory.get_cache_policy_cls(
-                self.extra_config.get("eviction_policy", "lru"),
-                self.extra_config.get("cache_policy_module_path"),
-            ).counts_slots
+            and vars(
+                CachePolicyFactory.get_cache_policy_cls(
+                    self.extra_config.get("eviction_policy", "lru"),
+                    self.extra_config.get("cache_policy_module_path"),
+                )
+            ).get("counts_slots", False)
         )
         self.replicated_layout = (
             config.replicated_layout or mixed_layout

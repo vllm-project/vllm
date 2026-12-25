@@ -62,7 +62,8 @@ class CachePolicy(ABC):
     """
 
     # True if evict(n) frees at least n slots, where a key can own several
-    # slots. Otherwise the CPU tier uses one slot per key.
+    # slots. Otherwise the CPU tier uses one slot per key. Each class sets it
+    # itself, because a subclass does not inherit it.
     counts_slots: ClassVar[bool] = False
 
     def __init__(self, cache_capacity: int) -> None:
