@@ -794,3 +794,73 @@ def test_end_marker_in_string_arg_special_and_subtoken_streaming(
         "text": expected_text
     }
     assert rec_echo.other_content in ("", None)
+
+
+def test_unescaped_apostrophe_with_echo_and_inner_end_marker(
+    lfm2_tokenizer: TokenizerLike,
+):
+    """Regression test for unescaped inner apostrophes combined with echoed
+    call bodies or inner <|tool_call_end|> markers (both non-streaming,
+    single-chunk streaming, and multi-chunk streaming)."""
+    import json
+
+    cls = ToolParserManager.get_tool_parser("lfm2")
+
+    # 1. Unescaped apostrophe + echoed call body + trailing prose
+    echoed_apostrophe = (
+        f"{TOOL_CALL_START}[f(a='don't stop')]{TOOL_CALL_END}"
+        f"[f(a='don't stop')]{TOOL_CALL_END}Done."
+    )
+    content_ns, calls_ns = run_tool_extraction(
+        cls(lfm2_tokenizer), echoed_apostrophe, streaming=False
+    )
+    assert content_ns == "Done."
+    assert len(calls_ns) == 1
+    assert calls_ns[0].function.name == "f"
+    assert json.loads(calls_ns[0].function.arguments) == {"a": "don't stop"}
+
+    # Single-chunk streaming
+    rec_one = run_tool_extraction_streaming(
+        cls(lfm2_tokenizer), [echoed_apostrophe], assert_one_tool_per_delta=False
+    )
+    assert len(rec_one.tool_calls) == 1
+    assert json.loads(rec_one.tool_calls[0].function.arguments) == {"a": "don't stop"}
+    assert rec_one.other_content.strip() == "Done."
+
+    # 4-char chunk streaming (after special start token)
+    tail_echoed = echoed_apostrophe[len(TOOL_CALL_START) :]
+    chunks_4 = [
+        TOOL_CALL_START,
+        *(tail_echoed[i : i + 4] for i in range(0, len(tail_echoed), 4)),
+    ]
+    rec_4 = run_tool_extraction_streaming(
+        cls(lfm2_tokenizer), chunks_4, assert_one_tool_per_delta=False
+    )
+    assert len(rec_4.tool_calls) == 1
+    assert json.loads(rec_4.tool_calls[0].function.arguments) == {"a": "don't stop"}
+    assert rec_4.other_content.strip() == "Done."
+
+    # 2. Unescaped apostrophe + <|tool_call_end|> in the same string value
+    unescaped_with_marker = (
+        f"{TOOL_CALL_START}[f(a='it's {TOOL_CALL_END} y')]{TOOL_CALL_END}Done."
+    )
+    content_m, calls_m = run_tool_extraction(
+        cls(lfm2_tokenizer), unescaped_with_marker, streaming=False
+    )
+    assert content_m == "Done."
+    assert len(calls_m) == 1
+    assert json.loads(calls_m[0].function.arguments) == {"a": f"it's {TOOL_CALL_END} y"}
+
+    tail_m = unescaped_with_marker[len(TOOL_CALL_START) :]
+    chunks_m = [
+        TOOL_CALL_START,
+        *(tail_m[i : i + 3] for i in range(0, len(tail_m), 3)),
+    ]
+    rec_m = run_tool_extraction_streaming(
+        cls(lfm2_tokenizer), chunks_m, assert_one_tool_per_delta=False
+    )
+    assert len(rec_m.tool_calls) == 1
+    assert json.loads(rec_m.tool_calls[0].function.arguments) == {
+        "a": f"it's {TOOL_CALL_END} y"
+    }
+    assert rec_m.other_content.strip() == "Done."

@@ -39,7 +39,7 @@ logger = init_logger(__name__)
 
 TOOL_CALL_START = "<|tool_call_start|>"
 TOOL_CALL_END = "<|tool_call_end|>"
-_STRING_CLOSER_FOLLOWERS = frozenset({",", ")", "]", "}", ":", "'", '"'})
+_STRING_CLOSER_FOLLOWERS = frozenset({",", ")", "]", "}", ":"})
 
 
 class Lfm2ToolParser(ToolParser):
@@ -77,6 +77,15 @@ class Lfm2ToolParser(ToolParser):
         # call body after the first <|tool_call_end|> while still
         # allowing legitimate post-call prose through.
         self._trailing_emitted: str = ""
+        # Incremental scanner state for streaming <|tool_call_end|> detection
+        # so long argument values containing <|tool_call_end|> are never
+        # re-scanned from the beginning on every delta.
+        self._stream_scan_text: str = ""
+        self._stream_scan_body_start: int = -1
+        self._stream_scan_pos: int = 0
+        self._stream_scan_quote: str | None = None
+        self._stream_scan_depths: tuple[int, int] = (0, 0)
+        self._stream_end_idx: int = -1
 
     def adjust_request(
         self, request: ChatCompletionRequest | ResponsesRequest
@@ -111,54 +120,187 @@ class Lfm2ToolParser(ToolParser):
         return tool_call
 
     @staticmethod
-    def _find_tool_call_end(text: str, start: int = 0) -> int:
+    def _advance_end_scan(
+        text: str,
+        pos: int,
+        quote: str | None,
+        depths: tuple[int, int] = (0, 0),
+        *,
+        final: bool,
+    ) -> tuple[int, str | None, tuple[int, int], int]:
+        """Advance quote-aware scan for ``<|tool_call_end|>`` from ``(pos, quote)``.
+
+        Tracks ``(paren_depth, container_depth)`` outside string literals (where
+        ``container_depth`` counts nested ``[...]``/``{...}`` inside a call,
+        excluding the outer ``[...]`` wrapper). When ``final=False`` (live
+        streaming), stops before any ambiguous trailing token/quote prefix at
+        the end of ``text`` so the returned checkpoint can be resumed in O(1)
+        when more text arrives.
+        """
+        n = len(text)
+        paren_depth, container_depth = depths
+        while pos < n:
+            if quote is not None:
+                q_char = quote[0]
+                next_q = text.find(q_char, pos)
+                next_bs = text.find("\\", pos)
+                if next_bs != -1 and (next_q == -1 or next_bs < next_q):
+                    if not final and next_bs + 1 >= n:
+                        pos = next_bs
+                        break
+                    pos = next_bs + 2
+                    continue
+                if next_q == -1:
+                    pos = n
+                    break
+                pos = next_q
+                if len(quote) == 3:
+                    if text.startswith(quote, pos):
+                        quote = None
+                        pos += 3
+                        continue
+                    if not final and pos + 3 > n and quote.startswith(text[pos:]):
+                        break
+                    pos += 1
+                    continue
+                # Single-character quote: require a syntactic closer follower
+                # (matching escape_nested_quotes_in_strings) so unescaped inner
+                # apostrophes/quotes do not toggle quote state.
+                k = pos + 1
+                while k < n and text[k].isspace():
+                    k += 1
+                if k >= n:
+                    if not final:
+                        break
+                    quote = None
+                    pos += 1
+                    continue
+                follower = text[k]
+                if follower in _STRING_CLOSER_FOLLOWERS:
+                    # If closing the string here would immediately close the
+                    # top-level call `func(...)` via `)`, the outer `[...]`
+                    # list grammar requires `,` or `]` after that `)`. This
+                    # prevents nested inner `')` (e.g. `mul_symbol='\,'))"`)
+                    # from falsely closing the outer string.
+                    if follower == ")" and paren_depth == 1 and container_depth == 0:
+                        m = k + 1
+                        while m < n and text[m].isspace():
+                            m += 1
+                        if m >= n:
+                            if not final:
+                                break
+                            quote = None
+                        elif text[m] in (",", "]"):
+                            quote = None
+                    else:
+                        quote = None
+                pos += 1
+                continue
+
+            ch = text[pos]
+            if ch == "<":
+                if text.startswith(TOOL_CALL_END, pos):
+                    return pos, None, (paren_depth, container_depth), pos
+                if (
+                    not final
+                    and pos + len(TOOL_CALL_END) > n
+                    and TOOL_CALL_END.startswith(text[pos:])
+                ):
+                    break
+                pos += 1
+                continue
+            if ch in ("'", '"'):
+                if text.startswith(ch * 3, pos):
+                    quote = ch * 3
+                    pos += 3
+                    continue
+                if not final and pos + 3 > n and (ch * 3).startswith(text[pos:]):
+                    break
+                quote = ch
+                pos += 1
+                continue
+            if ch == "(":
+                paren_depth += 1
+                pos += 1
+                continue
+            if ch == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+                pos += 1
+                continue
+            if ch in ("[", "{"):
+                if paren_depth > 0:
+                    container_depth += 1
+                pos += 1
+                continue
+            if ch in ("]", "}"):
+                if paren_depth > 0 and container_depth > 0:
+                    container_depth -= 1
+                pos += 1
+                continue
+
+            pos += 1
+
+        return pos, quote, (paren_depth, container_depth), -1
+
+    @classmethod
+    def _find_tool_call_end(cls, text: str, start: int = 0) -> int:
         """Find the first `<|tool_call_end|>` at or after `start` that lies
         outside any Python string literal."""
-        if text.find(TOOL_CALL_END, start) == -1:
+        first_marker = text.find(TOOL_CALL_END, start)
+        if first_marker == -1:
             return -1
+        lstripped = text[start:].lstrip()
+        if lstripped and not lstripped.startswith("["):
+            return first_marker
+        _, _, _, found = cls._advance_end_scan(text, start, None, (0, 0), final=True)
+        return found
 
-        def _scan(require_closer_follower: bool) -> int:
-            quote: str | None = None
-            i = start
-            n = len(text)
-            while i < n:
-                ch = text[i]
-                if quote is not None:
-                    if ch == "\\":
-                        i += 2
-                        continue
-                    if text.startswith(quote, i):
-                        end_q = i + len(quote)
-                        if require_closer_follower and len(quote) == 1:
-                            k = end_q
-                            while k < n and text[k].isspace():
-                                k += 1
-                            if k < n and text[k] not in _STRING_CLOSER_FOLLOWERS:
-                                i += 1
-                                continue
-                        quote = None
-                        i = end_q
-                        continue
-                    i += 1
-                    continue
+    def _find_tool_call_end_streaming(
+        self,
+        previous_text: str,
+        current_text: str,
+        body_start: int,
+    ) -> tuple[int, bool]:
+        """Incrementally locate the closing ``<|tool_call_end|>`` during
+        streaming in O(len(delta_text)) amortized time."""
+        lstripped = current_text[body_start:].lstrip()
+        if lstripped and not lstripped.startswith("["):
+            end_idx = current_text.find(TOOL_CALL_END, body_start)
+            has_prev = end_idx != -1 and len(previous_text) >= end_idx + len(
+                TOOL_CALL_END
+            )
+            return end_idx, has_prev
 
-                if text.startswith(TOOL_CALL_END, i):
-                    return i
-                if ch in ("'", '"'):
-                    if text.startswith(ch * 3, i):
-                        quote = ch * 3
-                        i += 3
-                    else:
-                        quote = ch
-                        i += 1
-                    continue
-                i += 1
-            return -1
+        if self._stream_scan_body_start != body_start or not current_text.startswith(
+            self._stream_scan_text
+        ):
+            self._stream_scan_text = ""
+            self._stream_scan_body_start = body_start
+            self._stream_scan_pos = body_start
+            self._stream_scan_quote = None
+            self._stream_scan_depths = (0, 0)
+            self._stream_end_idx = -1
 
-        pos = _scan(require_closer_follower=False)
-        if pos != -1:
-            return pos
-        return _scan(require_closer_follower=True)
+        if self._stream_end_idx == -1:
+            pos, quote, depths, found = self._advance_end_scan(
+                current_text,
+                self._stream_scan_pos,
+                self._stream_scan_quote,
+                self._stream_scan_depths,
+                final=False,
+            )
+            self._stream_scan_pos = pos
+            self._stream_scan_quote = quote
+            self._stream_scan_depths = depths
+            self._stream_end_idx = found
+
+        self._stream_scan_text = current_text
+        end_idx = self._stream_end_idx
+        has_end_in_previous = end_idx != -1 and len(previous_text) >= end_idx + len(
+            TOOL_CALL_END
+        )
+        return end_idx, has_end_in_previous
 
     @classmethod
     def _strip_echo(cls, raw_after: str) -> str:
@@ -331,16 +473,10 @@ class Lfm2ToolParser(ToolParser):
             # streamed via the no-start-token branch above.
             leading_content = current_text[len(previous_text) : start_idx]
 
-        end_idx = self._find_tool_call_end(current_text, body_start)
-        has_end_in_current = end_idx != -1
-        has_end_in_previous = (
-            TOOL_CALL_START in previous_text
-            and self._find_tool_call_end(
-                previous_text,
-                previous_text.find(TOOL_CALL_START) + len(TOOL_CALL_START),
-            )
-            != -1
+        end_idx, has_end_in_previous = self._find_tool_call_end_streaming(
+            previous_text, current_text, body_start
         )
+        has_end_in_current = end_idx != -1
 
         # Compute trailing content (after <|tool_call_end|>) not yet
         # streamed. LFM2 frequently echoes the tool call body again
