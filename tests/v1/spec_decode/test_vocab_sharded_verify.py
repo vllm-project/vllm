@@ -17,10 +17,10 @@ import pytest
 import torch
 
 from vllm.sampling_params import _MAX_TEMP
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
 from vllm.v1.worker.gpu.sample.min_p import apply_min_p
+from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.worker.gpu.spec_decode import vocab_sharded_verify as vsv
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample

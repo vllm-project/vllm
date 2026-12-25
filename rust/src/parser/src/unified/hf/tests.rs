@@ -180,7 +180,7 @@ fn message(events: &[UnifiedParserEvent]) -> Value {
     let mut calls: BTreeMap<usize, (String, String)> = BTreeMap::new();
     for event in events {
         match event {
-            UnifiedParserEvent::Text(text) => content.push_str(text),
+            UnifiedParserEvent::Text { text: piece, .. } => content.push_str(&piece.text),
             UnifiedParserEvent::Reasoning(piece) => reasoning.push_str(&piece.text),
             UnifiedParserEvent::ToolCall(delta) => {
                 let call = calls.entry(delta.tool_index).or_default();
@@ -445,17 +445,25 @@ fn gemma4_streams_text_and_starts_calls_at_the_opener() {
             (
                 "<channel|>Sure",
                 [
-                    Text(
-                        "Sure",
-                    ),
+                    Text {
+                        text: DecodedText {
+                            text: "Sure",
+                            attributions: [],
+                        },
+                        phase: None,
+                    },
                 ],
             ),
             (
                 ". <|tool_call>call:get_weather",
                 [
-                    Text(
-                        ".",
-                    ),
+                    Text {
+                        text: DecodedText {
+                            text: ".",
+                            attributions: [],
+                        },
+                        phase: None,
+                    },
                 ],
             ),
             (
@@ -700,6 +708,28 @@ fn tools_convert_string_arguments() {
 }
 
 #[test]
+fn array_arguments_keep_their_string_items() {
+    let tools = [Tool {
+        name: "run".to_string(),
+        description: None,
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "inputs": {"type": "array", "items": {"type": "string"}},
+                "either": {"type": ["array", "string"]},
+            },
+        }),
+        strict: None,
+        defer_loading: None,
+    }];
+    let text = "<|tool_call>call:run{either:[<|\"|>[2]<|\"|>],inputs:[<|\"|>[1]<|\"|>,<|\"|>x<|\"|>],other:[<|\"|>null<|\"|>]}<tool_call|>";
+    assert_eq!(
+        message(&parse_events(&compile(gemma4_template()), &tools, "", &[text]).unwrap()),
+        json!({"tool_calls": [{"name": "run", "arguments": {"either": ["[2]"], "inputs": ["[1]", "x"], "other": ["null"]}}]})
+    );
+}
+
+#[test]
 fn stripped_reasoning_whitespace_keeps_its_tokens() {
     let template = compile(gemma4_template());
     let mut parser = HfUnifiedParser::new(template, &[], tokenizer());
@@ -711,6 +741,7 @@ fn stripped_reasoning_whitespace_keeps_its_tokens() {
             text: c.to_string(),
             attributions: [TokenAttribution {
                 token_id: u32::try_from(index).unwrap(),
+                position: 0,
                 anchor: TokenAnchor::Visible { byte_offset: 0 },
             }]
             .into_iter()
@@ -746,7 +777,7 @@ fn reset_returns_uncommitted_text() {
             &mut output,
         )
         .unwrap();
-    assert_eq!(parser.reset(), "<|tool_call>call:f{a:<|\"|>x");
+    assert_eq!(parser.reset().text, "<|tool_call>call:f{a:<|\"|>x");
 }
 
 #[test]

@@ -7,12 +7,10 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 import torch
 from pydantic import ConfigDict, Field, model_validator
 
-from vllm import envs
 from vllm.config.kernel import MEGA_MOE_BACKENDS, KernelConfig
 from vllm.config.utils import CompileFactors, config, get_compile_factors
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
-from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig
@@ -160,14 +158,6 @@ class LoRAConfig:
                 f"max_cpu_loras ({self.max_cpu_loras}) must be >= "
                 f"max_loras ({self.max_loras})."
             )
-        if envs.VLLM_LORA_ENABLE_DUAL_STREAM and not current_platform.is_cuda_alike():
-            raise ValueError("Dual CUDA streams are only supported on CUDA platforms.")
-        if envs.VLLM_LORA_ENABLE_DUAL_STREAM and self.fully_sharded_loras:
-            logger.warning_once(
-                "fully_sharded_loras isn't compatible with "
-                "VLLM_LORA_ENABLE_DUAL_STREAM, set VLLM_LORA_ENABLE_DUAL_STREAM=False"
-            )
-            envs.VLLM_LORA_ENABLE_DUAL_STREAM = False
         if self.max_expert_lora_rank is not None:
             logger.warning_once(
                 "max_expert_lora_rank=%d limits routed MoE expert slots. "
