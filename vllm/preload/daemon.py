@@ -10,7 +10,6 @@ import socket
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -29,22 +28,16 @@ from vllm.preload.protocol import (
     WeightCacheUnavailableError,
     check_ipc_quant_support,
     ensure_private_socket_dir,
-    get_current_device_uuid,
     get_vault_socket_path,
     verify_peer_is_owner,
     verify_socket_owner,
 )
 from vllm.preload.utils import (
-    build_weight_cache_key,
     collect_tensors,
     export_model_attrs,
     exported_weight_bytes,
-    format_daemon_role,
 )
 from vllm.preload.weight_seed.utils import build_manifest, manifest_dtype
-
-if TYPE_CHECKING:
-    from vllm.config import LoadConfig, ModelConfig, VllmConfig
 
 logger = init_logger(__name__)
 _CLIENT_TIMEOUT_S = 10.0
@@ -268,40 +261,9 @@ def _materialize_for_vault(model: nn.Module, target: VaultTarget) -> None:
     )
 
 
-def vault_target_from_config(
-    vllm_config: "VllmConfig",
-    model_config: "ModelConfig",
-    load_config: "LoadConfig | None" = None,
-) -> VaultTarget | None:
-    """Return a `VaultTarget` if `ipc_cache` is configured and a local vault exists."""
-    load_config = load_config or vllm_config.load_config
-    if load_config is None or load_config.load_format != "ipc_cache":
-        return None
-    extra = load_config.model_loader_extra_config or {}
-    is_draft = bool(extra.get("is_draft", False))
-    socket_path: str | None = extra.get("socket_path")
-    socket_dir: str | None = extra.get("socket_dir")
-    path = socket_path or get_vault_socket_path(socket_dir)
-    if not os.path.exists(path):
-        return None
-    return VaultTarget(
-        socket_path=path,
-        slot=(get_current_device_uuid(), format_daemon_role(is_draft)),
-        cache_key=build_weight_cache_key(vllm_config, model_config, is_draft=is_draft),
-        strict_perms=socket_path is None and socket_dir is None,
-        timeout_s=float(extra.get("state_timeout_s", 300.0)),
-    )
-
-
-def deposit_if_vault_enabled(
-    model: nn.Module,
-    vllm_config: "VllmConfig",
-    model_config: "ModelConfig",
-    load_config: "LoadConfig",
-) -> None:
+def deposit_to_vault(model: nn.Module, target: VaultTarget) -> None:
     """Materialize a loaded model into VMM/memfd and deposit into Vault."""
-    target = vault_target_from_config(vllm_config, model_config, load_config)
-    if target is None:
+    if not os.path.exists(target.socket_path):
         return
     try:
         _materialize_for_vault(model, target)

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Read-only GPU weight loader backed by a local zero-CUDA WeightVault."""
+"""GPU weight loader backed by a local zero-CUDA WeightVault."""
 
+import dataclasses
 from copy import copy
 
 import torch
@@ -12,11 +13,12 @@ from vllm.config.load import LoadConfig
 from vllm.distributed import get_pp_group
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.utils import (
     build_model_from_processed_weights,
     get_draft_load_config,
 )
-from vllm.preload.daemon import vault_rpc
+from vllm.preload.daemon import VaultTarget, deposit_to_vault, vault_rpc
 from vllm.preload.ipc_backends.base import rebuild_entries, record_bytes
 from vllm.preload.protocol import (
     CacheConfigMismatchError,
@@ -69,6 +71,13 @@ class IpcWeightCacheLoader(BaseModelLoader):
         self.role = format_daemon_role(self.is_draft)
         self.charge_key = f"{self.socket_path}#{self.role}"
 
+    def _default_loader(self) -> DefaultModelLoader:
+        return DefaultModelLoader(
+            dataclasses.replace(
+                self.load_config, load_format="auto", model_loader_extra_config={}
+            )
+        )
+
     def get_external_weight_memory(self, vllm_config: VllmConfig) -> int:
         total = self._query_memory()
         if (
@@ -83,15 +92,15 @@ class IpcWeightCacheLoader(BaseModelLoader):
         return total
 
     def download_model(self, model_config: ModelConfig) -> None:
-        return None
+        self._default_loader().download_model(model_config)
 
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         raise NotImplementedError("ipc_cache does not support weight reload")
 
     @instrument(span_name="Load model")
-    def load_model(  # type: ignore[override]
+    def load_model(
         self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
-    ) -> nn.Module | None:
+    ) -> nn.Module:
         check_weight_cache_loader_support(
             vllm_config, model_config, is_draft=self.is_draft
         )
@@ -103,9 +112,20 @@ class IpcWeightCacheLoader(BaseModelLoader):
         except (WeightCacheUnavailableError, CacheConfigMismatchError) as e:
             if not self.fallback:
                 raise
-            logger.warning("Weight vault miss/unusable (%s); falling back", e)
+            logger.warning("Weight vault miss/unusable (%s); loading from disk", e)
             record_external_weight_fallback(self.charge_key)
-            return None
+            model = self._default_loader().load_model(vllm_config, model_config, prefix)
+            deposit_to_vault(
+                model,
+                VaultTarget(
+                    socket_path=self.socket_path,
+                    slot=(get_current_device_uuid(), self.role),
+                    cache_key=cache_key,
+                    strict_perms=self._strict_perms,
+                    timeout_s=self.state_timeout_s,
+                ),
+            )
+            return model
 
         model = build_model_from_processed_weights(
             vllm_config,

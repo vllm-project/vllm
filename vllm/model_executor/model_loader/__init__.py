@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import dataclasses
 from typing import Literal
 
 from torch import nn
@@ -154,43 +153,12 @@ def get_model(
     prefix: str = "",
     load_config: LoadConfig | None = None,
 ) -> nn.Module:
-    load_config = load_config or vllm_config.load_config
-    model_config = model_config or vllm_config.model_config
-    if load_config.load_format not in ("ipc_cache", "model_share"):
-        return get_model_loader(load_config).load_model(
-            vllm_config=vllm_config, model_config=model_config, prefix=prefix
-        )
-    if load_config.load_format == "ipc_cache" and (
-        model := IpcWeightCacheLoader(load_config).load_model(
-            vllm_config, model_config, prefix
-        )
-    ):
-        return model
-    share_cfg = vllm_config.model_share_config
-    try_share = load_config.load_format == "model_share" or bool(
-        share_cfg and share_cfg.peers and model_config is vllm_config.model_config
+    loader = get_model_loader(load_config or vllm_config.load_config)
+    if model_config is None:
+        model_config = vllm_config.model_config
+    return loader.load_model(
+        vllm_config=vllm_config, model_config=model_config, prefix=prefix
     )
-    model = (
-        ModelShareLoader(load_config).load_model(vllm_config, model_config, prefix)
-        if try_share
-        else None
-    )
-    if model is None:
-        local_cfg = dataclasses.replace(
-            load_config, load_format="auto", model_loader_extra_config={}
-        )
-        model = DefaultModelLoader(local_cfg).load_model(
-            vllm_config, model_config, prefix
-        )
-    elif load_config.load_format == "ipc_cache":
-        from vllm.preload.model_share import wait_for_async_model_load
-
-        wait_for_async_model_load(model)
-    if load_config.load_format == "ipc_cache":
-        from vllm.preload.daemon import deposit_if_vault_enabled
-
-        deposit_if_vault_enabled(model, vllm_config, model_config, load_config)
-    return model
 
 
 __all__ = [
