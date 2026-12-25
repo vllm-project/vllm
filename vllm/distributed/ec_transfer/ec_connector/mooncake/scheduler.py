@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
@@ -20,7 +20,6 @@ import torch
 
 from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorMetadata,
-    EncoderCacheReservation,
 )
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     get_encoder_output_width,
@@ -94,14 +93,11 @@ class ECMooncakeScheduler:
         self._cross_encoder_cache = config.cross_encoder_cache
         self._store_loading: StoreLoadScheduler | None = None
         self._store_lookup_client = None
-        self._store_misses: dict[str, set[str]] = {}
-        self._store_load_reservation: EncoderCacheReservation | None = None
-        self._encoder_cache_query: Callable[[Any, int], int | None] = (
-            lambda request, index: None
-        )
         if config.cross_encoder_cache and config.is_producer:
             self._store_loading = StoreLoadScheduler(
                 config.store_read_buffer_bytes,
+                self._describe_store_input,
+                self._lookup_store,
             )
         self._is_producer = config.is_producer
         self._is_consumer = config.is_consumer
@@ -397,70 +393,25 @@ class ECMooncakeScheduler:
             return f"{prefix}:{index}"
         return None
 
-    def prepare_encoder_inputs(
-        self,
-        request: Any,
-        input_ids: list[int],
-        blocked_input_id: int | None = None,
-    ) -> bool:
-        if self._store_loading is not None:
-            if blocked_input_id is not None and self._store_loading.pending(
-                request.mm_features[blocked_input_id].identifier
-            ):
-                input_ids = [*input_ids, blocked_input_id]
-            expected = {
-                request.mm_features[index].identifier: self._encoder_output_spec(
-                    request, index
-                )
-                for index in input_ids
-                if request.mm_features[index].modality == "image"
-                and (
-                    self._store_loading.pending(request.mm_features[index].identifier)
-                    or self._encoder_cache_query(request, index)
-                    != request.get_num_encoder_embeds(index)
-                )
-            }
-            misses = self._store_misses.setdefault(request.request_id, set())
-            candidates = self._store_loading.lookup_candidates(
-                request.request_id,
-                {key: spec for key, spec in expected.items() if key not in misses},
+    def get_async_load_scheduler(self) -> StoreLoadScheduler | None:
+        return self._store_loading
+
+    def _describe_store_input(self, request: Any, index: int) -> TensorSpec | None:
+        if request.mm_features[index].modality == "image":
+            return self._encoder_output_spec(request, index)
+        return None
+
+    def _lookup_store(self, expected: Mapping[str, TensorSpec]) -> set[str]:
+        try:
+            if self._store_lookup_client is None:
+                self._store_lookup_client = create_mooncake_embedding_lookup_client()
+            namespace = build_embedding_namespace(self._vllm_config)
+            exists = self._store_lookup_client.batch_exists(
+                [make_embedding_key(namespace, key) for key in expected]
             )
-            if candidates:
-                try:
-                    if self._store_lookup_client is None:
-                        self._store_lookup_client = (
-                            create_mooncake_embedding_lookup_client()
-                        )
-                    namespace = build_embedding_namespace(self._vllm_config)
-                    exists = self._store_lookup_client.batch_exists(
-                        [make_embedding_key(namespace, key) for key in candidates]
-                    )
-                except (EmbeddingStoreOperationError, OSError):
-                    exists = [False] * len(candidates)
-                misses.update(
-                    key for key, hit in zip(candidates, exists, strict=True) if not hit
-                )
-            expected = {
-                key: spec for key, spec in expected.items() if key not in misses
-            }
-
-            def reserve(
-                identifiers: set[str],
-            ) -> dict[str, Callable[[bool], None]] | None:
-                if self._store_load_reservation is None:
-                    return None
-                return self._store_load_reservation(
-                    request,
-                    [
-                        i
-                        for i in input_ids
-                        if request.mm_features[i].identifier in identifiers
-                    ],
-                )
-
-            if not self._store_loading.ensure(request.request_id, expected, reserve):
-                return False
-        return True
+        except (EmbeddingStoreOperationError, OSError):
+            return set()
+        return {key for key, hit in zip(expected, exists, strict=True) if hit}
 
     def ensure_cache_available(self, request: Any, num_computed_tokens: int) -> bool:
         if self._is_producer:
@@ -514,12 +465,6 @@ class ECMooncakeScheduler:
                 self._note_awaiting_push(mm_hash, waiting_id, request.request_id, now)
                 all_ready = False
         return all_ready
-
-    def bind_encoder_cache_query(self, query: Callable[[Any, int], int | None]) -> None:
-        self._encoder_cache_query = query
-
-    def bind_encoder_cache_reservation(self, reserve: EncoderCacheReservation) -> None:
-        self._store_load_reservation = reserve
 
     def _prepare_push_spec(self, request: Any, index: int) -> None:
         params = getattr(request, "ec_transfer_params", None) or {}
@@ -632,7 +577,14 @@ class ECMooncakeScheduler:
         if self._store_loading is not None:
             self._local_cache.update(
                 self._store_loading.complete(
-                    meta.store_read_results, meta.store_copy_done
+                    {
+                        **{
+                            key: False
+                            for key, hit in meta.store_read_results.items()
+                            if not hit
+                        },
+                        **dict.fromkeys(meta.store_copy_done, True),
+                    }
                 )
             )
         for transfer_id in meta.loaded:
@@ -670,7 +622,6 @@ class ECMooncakeScheduler:
         return unneeded
 
     def request_finished(self, request: Any) -> tuple[bool, dict[str, Any] | None]:
-        self._store_misses.pop(request.request_id, None)
         if self._store_loading is not None:
             self._store_loading.request_finished(request.request_id)
         unneeded = self._unneeded_loads(request) if self._is_consumer else []
@@ -722,7 +673,6 @@ class ECMooncakeScheduler:
         dispatch and drain worker I/O before resetting scheduling state.
         """
         self._local_cache.clear()
-        self._store_misses.clear()
         if self._store_loading is not None:
             self._store_loading.reset()
         self._transfers.invalidate_local(time.monotonic())

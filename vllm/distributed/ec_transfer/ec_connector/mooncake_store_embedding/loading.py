@@ -6,9 +6,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 import torch
+
+from vllm.distributed.ec_transfer.ec_connector.async_loading import ECAsyncLoadScheduler
 
 from .data import StoreLoadSpec as StoreLoadSpec
 from .data import TensorSpec, make_embedding_key
@@ -18,6 +20,9 @@ from .store_client import (
     EmbeddingStoreOperationError,
     MooncakeEmbeddingStoreClient,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.request import Request
 
 
 def _read_embedding(client, namespace, spec):
@@ -29,158 +34,59 @@ def _read_embedding(client, namespace, spec):
         return False
 
 
-@dataclass
-class _Read:
-    load_id: str
-    spec: StoreLoadSpec
-    waiters: set[str] = field(default_factory=set)
-    releases: dict[str, Callable[[bool], None]] = field(default_factory=dict)
-
-
-class StoreLoadScheduler:
-    """Schedule Store reads and report their terminal GPU-copy results."""
+class StoreLoadScheduler(ECAsyncLoadScheduler[TensorSpec]):
+    """Fit admitted Store reads into the registered CPU staging buffer."""
 
     def __init__(
         self,
         buffer_bytes: int,
+        describe: Callable[[Request, int], TensorSpec | None],
+        lookup: Callable[[Mapping[str, TensorSpec]], set[str]],
     ) -> None:
+        super().__init__()
         self._buffer_bytes = buffer_bytes
-        self._sequence = 0
-        self._entries: dict[str, _Read] = {}
-        self._tried: dict[str, set[str]] = {}
-        self._starts: dict[str, StoreLoadSpec] = {}
+        self._describe = describe
+        self._lookup = lookup
+        self._ranges: dict[str, StoreLoadSpec] = {}
 
-    def ensure(
-        self,
-        request_id: str,
-        expected: Mapping[str, TensorSpec],
-        reserve: Callable[[set[str]], dict[str, Callable[[bool], None]] | None],
-    ) -> bool:
-        """Admit a GPU group, then dispatch reads as CPU ranges become available."""
-        # Keep this request's active prefix intact until its I/O completes.
-        if any(request_id in entry.waiters for entry in self._entries.values()):
-            return False
-        new: dict[str, _Read] = {}
-        tried = self._tried.setdefault(request_id, set())
-        shared = set(expected) & self._entries.keys()
-        if shared:
-            for identifier in shared:
-                entry = self._entries[identifier]
-                if entry.spec.output != expected[identifier]:
-                    raise ValueError("Conflicting Store output specifications")
-                entry.waiters.add(request_id)
-                tried.add(identifier)
-        for identifier, output in expected.items():
-            if identifier in tried:
-                continue
-            tried.add(identifier)
-            size = _MOONCAKE_TENSOR_HEADER.size + output.nbytes
-            if size > self._buffer_bytes:
-                continue
-            load_id = str(self._sequence)
-            self._sequence += 1
-            spec = StoreLoadSpec(identifier, output, -1, request_id)
-            self._entries[identifier] = _Read(load_id, spec, {request_id})
-            new[identifier] = self._entries[identifier]
-        # Admit each group once, including groups made entirely of shared reads.
-        if new or (
-            shared
-            and not any(
-                request_id in self._entries[identifier].releases
-                for identifier in shared
-            )
-        ):
-            releases = reserve(set(new) | shared)
-            if releases is None:
-                for identifier in new:
-                    del self._entries[identifier]
-            else:
-                for identifier, release in releases.items():
-                    self._entries[identifier].releases[request_id] = release
-        return not any(identifier in self._entries for identifier in expected)
+    def describe_input(self, request: Request, input_id: int) -> TensorSpec | None:
+        return self._describe(request, input_id)
 
-    def lookup_candidates(self, request_id, expected):
-        tried = self._tried.get(request_id, ())
-        return [
-            key for key in expected if key not in tried and key not in self._entries
-        ]
+    def lookup(self, expected: Mapping[str, TensorSpec]) -> set[str]:
+        return self._lookup(expected)
 
-    def pending(self, identifier: str) -> bool:
-        return identifier in self._entries
+    def can_load(self, spec: TensorSpec) -> bool:
+        return _MOONCAKE_TENSOR_HEADER.size + spec.nbytes <= self._buffer_bytes
 
-    def complete(self, results: Mapping[str, bool], copied: set[str]) -> set[str]:
-        loaded = set()
-        for identifier, entry in tuple(self._entries.items()):
-            if entry.load_id in copied:
-                self._drop(identifier, success=True)
-                loaded.add(identifier)
-            elif entry.load_id in results and not results[entry.load_id]:
-                self._drop(identifier)
-        return loaded
+    def discard_load(self, load_id: str) -> None:
+        self._ranges.pop(load_id, None)
 
-    def _drop(self, identifier: str, *, success: bool = False) -> None:
-        entry = self._entries.pop(identifier)
-        self._starts.pop(entry.load_id, None)
-        assert entry.releases
-        # Publish or roll back the owning reservation before notifying sharers.
-        for release in entry.releases.values():
-            release(success)
-
-    def request_finished(self, request_id: str) -> None:
-        self._tried.pop(request_id, None)
-        for identifier, entry in tuple(self._entries.items()):
-            if entry.spec.request_id != request_id:
-                release = entry.releases.pop(request_id, None)
-                if release is not None:
-                    release(False)
-            entry.waiters.discard(request_id)
-            if not entry.waiters and (
-                entry.spec.offset < 0 or entry.load_id in self._starts
-            ):
-                self._starts.pop(entry.load_id, None)
-                self._drop(identifier)
-
-    def _dispatch(self) -> None:
-        """Dispatch in arrival order, letting active I/O drain for a blocked head."""
-        active = sorted(
-            (entry for entry in self._entries.values() if entry.spec.offset >= 0),
-            key=lambda entry: entry.spec.offset,
-        )
+    def metadata(self) -> dict[str, StoreLoadSpec]:
+        active = sorted(self._ranges.values(), key=lambda spec: spec.offset)
+        starts = {}
         for entry in self._entries.values():
-            if entry.spec.offset >= 0:
+            if entry.dispatched:
                 continue
-            size = _MOONCAKE_TENSOR_HEADER.size + entry.spec.output.nbytes
+            size = _MOONCAKE_TENSOR_HEADER.size + entry.spec.nbytes
             offset = 0
             for other in active:
-                if offset + size <= other.spec.offset:
+                if offset + size <= other.offset:
                     break
                 offset = (
-                    other.spec.offset
-                    + _MOONCAKE_TENSOR_HEADER.size
-                    + other.spec.output.nbytes
+                    other.offset + _MOONCAKE_TENSOR_HEADER.size + other.output.nbytes
                 )
             if offset + size > self._buffer_bytes:
                 break
-            entry.spec = replace(entry.spec, offset=offset)
-            self._starts[entry.load_id] = entry.spec
-            active.append(entry)
-            active.sort(key=lambda item: item.spec.offset)
-
-    def metadata(self) -> dict[str, StoreLoadSpec]:
-        self._dispatch()
-        starts = dict(self._starts)
-        for key in starts:
-            del self._starts[key]
+            spec = StoreLoadSpec(entry.identifier, entry.spec, offset, entry.request_id)
+            self._ranges[entry.load_id] = starts[entry.load_id] = spec
+            entry.dispatched = True
+            active.append(spec)
+            active.sort(key=lambda item: item.offset)
         return starts
 
-    def has_pending(self) -> bool:
-        return bool(self._entries)
-
     def reset(self) -> None:
-        """Clear scheduling state at a paused, drained reset boundary."""
-        self._entries.clear()
-        self._tried.clear()
-        self._starts.clear()
+        super().reset()
+        self._ranges.clear()
 
 
 class StoreLoadWorker:

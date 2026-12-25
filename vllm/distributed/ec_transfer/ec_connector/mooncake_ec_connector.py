@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.ec_transfer.ec_connector.base import (
@@ -12,7 +11,6 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorMetadata,
     ECConnectorRole,
     ECConnectorWorkerMetadata,
-    EncoderCacheReservation,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
     ECMooncakeConnectorMetadata,
@@ -26,6 +24,9 @@ if TYPE_CHECKING:
     import torch
 
     from vllm.config import VllmConfig
+    from vllm.distributed.ec_transfer.ec_connector.async_loading import (
+        ECAsyncLoadScheduler,
+    )
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ECConnectorOutput
     from vllm.v1.request import Request
@@ -100,26 +101,9 @@ class ECMooncakeConnector(ECConnectorBase):
         assert self._scheduler is not None
         self._scheduler.update_state_after_alloc(request, index)
 
-    def prepare_encoder_inputs(
-        self,
-        request: Request,
-        input_ids: list[int],
-        blocked_input_id: int | None = None,
-    ) -> bool:
+    def get_async_load_scheduler(self) -> ECAsyncLoadScheduler[Any] | None:
         assert self._scheduler is not None
-        return self._scheduler.prepare_encoder_inputs(
-            request, input_ids, blocked_input_id
-        )
-
-    def bind_encoder_cache_query(
-        self, query: Callable[[Request, int], int | None]
-    ) -> None:
-        assert self._scheduler is not None
-        self._scheduler.bind_encoder_cache_query(query)
-
-    def bind_encoder_cache_reservation(self, reserve: EncoderCacheReservation) -> None:
-        assert self._scheduler is not None
-        self._scheduler.bind_encoder_cache_reservation(reserve)
+        return self._scheduler.get_async_load_scheduler()
 
     def update_state_after_free(self, request: Request, index: int) -> None:
         assert self._scheduler is not None
