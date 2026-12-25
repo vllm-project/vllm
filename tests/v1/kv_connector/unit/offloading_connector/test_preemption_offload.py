@@ -109,16 +109,18 @@ def test_store_trigger_config_and_allowed_specs(tmp_path):
                 )
             )
 
-    # TieringOffloadingSpec and FSOffloadingSpec only allow on_compute.
-    with pytest.raises(ValueError, match="Invalid store_trigger"):
-        TieringOffloadingSpec(
-            make_offloading_config(
-                spec_name="TieringOffloadingSpec",
-                cpu_bytes_to_use=1024 * 1024,
-                extra_config={"store_trigger": "on_preemption"},
-            )
+    # TieringOffloadingSpec also allows on_preemption.
+    tiering_spec = TieringOffloadingSpec(
+        make_offloading_config(
+            spec_name="TieringOffloadingSpec",
+            cpu_bytes_to_use=1024 * 1024,
+            extra_config={"store_trigger": "on_preemption"},
         )
+    )
+    assert tiering_spec.store_triggers == (StoreTrigger.ON_PREEMPTION,)
+    assert tiering_spec.offload_prompt_only is False
 
+    # FSOffloadingSpec still only allows on_compute.
     with pytest.raises(ValueError, match="Invalid store_trigger"):
         FSOffloadingSpec(
             make_offloading_config(
