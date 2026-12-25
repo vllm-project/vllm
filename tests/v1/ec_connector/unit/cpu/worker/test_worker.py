@@ -642,9 +642,11 @@ def test_start_load_caches_works_on_all_ranks(make_worker, tp_rank, pcp_rank):
 
 @_requires_swap_blocks_batch
 @_requires_accelerator
-def test_save_then_load_round_trips_bytes(make_worker):
+@pytest.mark.parametrize("collect_stats", [True, False])
+def test_save_then_load_round_trips_bytes(make_worker, collect_stats):
     """Full producer→mmap→consumer byte path in one shot."""
     worker = make_worker()
+    worker.set_collect_stats(collect_stats)
     n_blocks = 3
     block_ids = [5, 1, 6]
 
@@ -662,6 +664,8 @@ def test_save_then_load_round_trips_bytes(make_worker):
     assert out.shape == src.shape
     assert out.dtype == src.dtype
     assert torch.equal(out.cpu(), src.cpu())
+    if not collect_stats:
+        assert worker.get_ec_connector_stats() is None
 
 
 # ── memory lifetime across in-flight copies ─────────────────────────────────
@@ -669,7 +673,8 @@ def test_save_then_load_round_trips_bytes(make_worker):
 
 @_requires_swap_blocks_batch
 @_requires_cuda_alike
-def test_save_survives_encoder_cache_free_before_copy_runs(make_worker):
+@pytest.mark.parametrize("collect_stats", [True, False])
+def test_save_survives_encoder_cache_free_before_copy_runs(make_worker, collect_stats):
     """The bytes handed to `save_caches` must reach the mmap intact even when
     the caller drops its `encoder_cache` reference before the copy has run.
 
@@ -688,6 +693,7 @@ def test_save_survives_encoder_cache_free_before_copy_runs(make_worker):
     memory blocks the host until it lands, which would hide the hazard.
     """
     worker = make_worker(pin_memory_available=True)
+    worker.set_collect_stats(collect_stats)
     _warm_up_stream_pools(worker)
     worker._region.blocks.fill_(0x5A)
 
@@ -730,7 +736,10 @@ def test_save_survives_encoder_cache_free_before_copy_runs(make_worker):
 
 @_requires_swap_blocks_batch
 @_requires_cuda_alike
-def test_load_buffer_survives_eviction_while_consumer_read_is_queued(make_worker):
+@pytest.mark.parametrize("collect_stats", [True, False])
+def test_load_buffer_survives_eviction_while_consumer_read_is_queued(
+    make_worker, collect_stats
+):
     """A loaded encoder cache entry must keep its bytes for a consumer already
     queued on the compute stream, even after the entry is dropped and another
     load is dispatched.
@@ -742,6 +751,7 @@ def test_load_buffer_survives_eviction_while_consumer_read_is_queued(make_worker
     the compute stream.
     """
     worker = make_worker(pin_memory_available=True)
+    worker.set_collect_stats(collect_stats)
     _warm_up_stream_pools(worker)
     a_blocks, b_blocks = [4, 5], [6, 7]
     for block_idx, fill in zip(a_blocks + b_blocks, (0x11, 0x12, 0x21, 0x22)):
@@ -901,6 +911,113 @@ def test_get_ec_connector_stats_returns_none_when_empty(make_worker):
     assert worker.get_ec_connector_stats() is None
 
 
+def test_collect_stats_false_skips_encoder_timing_events(make_worker, monkeypatch):
+    worker = make_worker()
+    acquire = MagicMock(side_effect=AssertionError("must not acquire timing events"))
+    monkeypatch.setattr(worker, "_acquire_event", acquire)
+
+    worker.set_collect_stats(False)
+    with worker.time_encoder_forward():
+        pass
+
+    acquire.assert_not_called()
+    assert not worker._encoder_events
+    assert worker.get_ec_connector_stats() is None
+
+
+def test_collect_stats_false_clears_queued_encoder_events_and_stats(make_worker):
+    worker = make_worker()
+    worker._encoder_events.append((Mock(), Mock()))
+    worker._inflight_saves.append(
+        _fake_completed_transfer(completions=["h"], num_bytes=1024, elapsed_ms=1.0)
+    )
+    worker.build_connector_worker_meta()
+    assert not worker._stats.is_empty()
+
+    worker.set_collect_stats(False)
+
+    assert not worker._encoder_events
+    assert worker._stats.is_empty()
+    assert worker.get_ec_connector_stats() is None
+
+    # Repeated calls with the same state must be a no-op (no per-step reset).
+    stats_data = worker._stats.data
+    worker.set_collect_stats(False)
+    assert worker._stats.data is stats_data
+
+
+def test_collect_stats_false_skips_transfer_timing_events_and_stats(
+    make_worker, monkeypatch
+):
+    from contextlib import nullcontext
+
+    from vllm.distributed.ec_transfer.ec_connector.cpu import worker as worker_mod
+
+    worker = make_worker()
+    worker.set_collect_stats(False)
+    monkeypatch.setattr(worker_mod.logger, "isEnabledFor", lambda level: False)
+
+    fake_stream = Mock()
+    acquired_flags: list[bool] = []
+
+    def fake_acquire_event(*, enable_timing: bool = True):
+        acquired_flags.append(enable_timing)
+        ev = Mock()
+        ev.query.return_value = True
+        return ev
+
+    monkeypatch.setattr(worker, "_acquire_event", fake_acquire_event)
+    monkeypatch.setattr(worker, "_submit_transfer", MagicMock())
+    monkeypatch.setattr(
+        worker_mod.current_platform, "current_stream", lambda: MagicMock()
+    )
+    monkeypatch.setattr(worker_mod.current_platform, "stream", lambda s: nullcontext())
+
+    bufs = Mock()
+    worker._save_bufs = bufs
+    worker._save_stream = fake_stream
+    worker._save_count = 1
+    worker._save_bytes = 512
+    worker._save_mm_hashes = ["h1"]
+
+    worker.flush_saves()
+
+    # Only a single non-timing completion event is acquired (no start_event).
+    assert acquired_flags == [False]
+    assert len(worker._inflight_saves) == 1
+    transfer = worker._inflight_saves[0]
+    assert transfer.start_event is None
+    transfer.end_event.record.assert_called_once_with(fake_stream)
+
+    worker_meta = worker.build_connector_worker_meta()
+    assert worker_meta is not None
+    assert worker_meta.completed_saves == ["h1"]
+    assert worker.get_ec_connector_stats() is None
+    assert len(worker._sync_event_pool) == 1
+    assert len(worker._event_pool) == 0
+
+
+def test_collect_stats_false_preserves_debug_timing_without_stats(
+    make_worker, monkeypatch
+):
+    from vllm.distributed.ec_transfer.ec_connector.cpu import worker as worker_mod
+
+    worker = make_worker()
+    worker.set_collect_stats(False)
+    monkeypatch.setattr(worker_mod.logger, "isEnabledFor", lambda level: True)
+
+    assert worker._should_record_timing() is True
+    worker._inflight_saves.append(
+        _fake_completed_transfer(completions=["h"], num_bytes=1024, elapsed_ms=2.5)
+    )
+
+    worker_meta = worker.build_connector_worker_meta()
+    assert worker_meta is not None
+    assert worker_meta.completed_saves == ["h"]
+    assert worker.get_ec_connector_stats() is None
+    assert worker._stats.is_empty()
+
+
 # ── lifecycle ────────────────────────────────────────────────────────────────
 
 
@@ -985,7 +1102,8 @@ def test_shutdown_calls_region_cleanup_and_swallows_errors(caplog_vllm, monkeypa
 
 @_requires_swap_blocks_batch
 @_requires_accelerator
-def test_e2e_scheduler_worker_save_then_load(make_worker, monkeypatch):
+@pytest.mark.parametrize("collect_stats", [True, False])
+def test_e2e_scheduler_worker_save_then_load(make_worker, monkeypatch, collect_stats):
     """Full pipeline: scheduler allocates blocks, worker saves a GPU tensor to
     mmap via flush_saves, the worker's completion report marks the entry ready,
     the worker loads from mmap back to GPU, and the result matches the original.
@@ -1011,6 +1129,7 @@ def test_e2e_scheduler_worker_save_then_load(make_worker, monkeypatch):
     width = 4 * _HIDDEN_DIM
     config.ec_transfer_config.mm_encoder_output_widths = {"image": width}
     scheduler = ECCPUScheduler(config)
+    scheduler.set_collect_stats(collect_stats)
 
     # -- Step 1: scheduler allocates, worker saves --
     n_tokens = 2
@@ -1036,6 +1155,8 @@ def test_e2e_scheduler_worker_save_then_load(make_worker, monkeypatch):
 
     scheduler.update_state_after_alloc(_Request(), 0)
     meta_save = scheduler.build_connector_meta(scheduler_output=None)
+    assert meta_save.collect_stats is collect_stats
+    worker.set_collect_stats(meta_save.collect_stats)
     assert "img_001" in meta_save.saves
 
     encoder_cache = {"img_001": src}
@@ -1057,6 +1178,8 @@ def test_e2e_scheduler_worker_save_then_load(make_worker, monkeypatch):
     # -- Step 3: scheduler emits load, worker loads --
     scheduler.update_state_after_alloc(_Request(), 0)
     meta_load = scheduler.build_connector_meta(scheduler_output=None)
+    assert meta_load.collect_stats is collect_stats
+    worker.set_collect_stats(meta_load.collect_stats)
     assert meta_load.load_blocks_sorted
     assert "img_001" in meta_load.loads
     _, load_blocks, shape = meta_load.loads["img_001"]
@@ -1071,6 +1194,9 @@ def test_e2e_scheduler_worker_save_then_load(make_worker, monkeypatch):
     assert out.shape == src.shape
     assert out.dtype == src.dtype
     assert torch.equal(out.cpu(), src.cpu())
+    if not collect_stats:
+        assert scheduler.get_ec_connector_stats() is None
+        assert worker.get_ec_connector_stats() is None
 
     scheduler.shutdown()
 

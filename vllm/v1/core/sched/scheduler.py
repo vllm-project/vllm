@@ -19,6 +19,7 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorBase,
     ECConnectorMetadata,
     ECConnectorRole,
+    ECLookupResult,
 )
 from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
@@ -237,6 +238,7 @@ class Scheduler(SchedulerInterface):
             self.ec_connector = ECConnectorFactory.create_connector(
                 config=self.vllm_config, role=ECConnectorRole.SCHEDULER
             )
+            self.ec_connector.set_collect_stats(self.collect_stats)
 
         num_gpu_blocks = self.cache_config.num_gpu_blocks
         assert num_gpu_blocks is not None and num_gpu_blocks > 0
@@ -1021,8 +1023,9 @@ class Scheduler(SchedulerInterface):
                     else:
                         preempted_req = self.running[-1]
 
-                    # A deferred free will not help with immediate allocation.
-                    if not self._request_blocks_can_be_freed(preempted_req):
+                    if not self._request_blocks_can_be_freed(
+                        preempted_req
+                    ) or not self._connector_allows_preemption(preempted_req):
                         break
 
                     if self.policy == SchedulingPolicy.PRIORITY:
@@ -1890,6 +1893,10 @@ class Scheduler(SchedulerInterface):
                 )
             }
         )
+        if self.ec_connector is not None:
+            self.encoder_cache_manager.evict_unreferenced(
+                self.ec_connector.take_evictable_items()
+            )
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
@@ -1964,6 +1971,7 @@ class Scheduler(SchedulerInterface):
                 req_ids=block_state_req_ids,
                 resolve_block_ids=self.kv_cache_manager.get_block_ids,
                 boundary_state_offloads=boundary_state_offloads,
+                has_inflight_sync_kv_loads=bool(self._sync_kv_load_blocks),
             )
 
         kv_cache_block_copies, cow_retained_blocks = (
@@ -2084,6 +2092,9 @@ class Scheduler(SchedulerInterface):
         if not self.needs_kv_cache_zeroing:
             return None
         return new_block_ids_to_zero or None
+
+    def _connector_allows_preemption(self, request: Request) -> bool:
+        return self.connector is None or self.connector.can_preempt(request.request_id)
 
     def _preempt_request(
         self, request: Request, timestamp: float, drop_stale_output: bool = False
@@ -2590,25 +2601,26 @@ class Scheduler(SchedulerInterface):
 
             # Earlier allocations may evict a runner hit. If the connector
             # still needs to fetch it, retry admission on the next step.
-            needs_readmission = (
+            defer = (
                 i in cached_inputs
                 and self.ec_connector is not None
                 and self.ec_connector.requires_encoder_cache_readmission(request, i)
             )
-            load_from_connector = (
-                not needs_readmission
-                and self.ec_connector is not None
-                and self.ec_connector.has_cache_item(item_identifier)
-            )
+            load_from_connector = False
+            if self.ec_connector is not None and not defer:
+                result = self.ec_connector.lookup_cache_item(item_identifier)
+                load_from_connector = result is ECLookupResult.HIT
+                defer = result is ECLookupResult.HIT_PENDING
+
             # External loads need cache space but consume no encoder compute.
-            if needs_readmission or not self.encoder_cache_manager.can_allocate(
+            if defer or not self.encoder_cache_manager.can_allocate(
                 request,
                 i,
                 num_encoder_embeds if load_from_connector else encoder_compute_budget,
                 num_embeds_to_schedule,
                 pending_evictions=pending_evictions,
             ):
-                # The encoder cache is full or the encoder budget is exhausted.
+                # The input is pending or there is insufficient cache or compute.
                 # NOTE(woosuk): We assume that the encoder input tokens should
                 # be processed altogether, as the encoder usually uses
                 # bidirectional attention.
@@ -3839,6 +3851,10 @@ class Scheduler(SchedulerInterface):
         is no running requests taking KV cache.
         """
         if reset_running_requests:
+            if not all(self._connector_allows_preemption(r) for r in self.running):
+                raise RuntimeError(
+                    "Cannot reset KV cache while a connector prevents preemption."
+                )
             # For logging.
             timestamp = time.monotonic()
             # Invalidate all the current running requests KV's by pushing them to
