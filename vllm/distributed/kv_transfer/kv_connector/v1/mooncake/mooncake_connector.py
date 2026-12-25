@@ -1172,7 +1172,6 @@ class MooncakeConnectorScheduler:
             kv_cache_config,
             enabled=self.is_kv_producer
             and not self._layerwise
-            and not self._has_mamba
             and not vllm_config.kv_transfer_config.enable_kv_checksum
             and current_platform.is_cuda_alike(),
         )
