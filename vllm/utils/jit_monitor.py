@@ -19,6 +19,8 @@ Currently monitors:
   (via `knobs.runtime.jit_post_compile_hook`)
 - TileLang `@tilelang.jit` first-time compilations
 - FlyDSL `MlirCompiler.compile` calls
+- DeepGEMM JIT cache artifacts under `DG_JIT_CACHE_DIR`
+  (via `check_deep_gemm_jit_cache`)
 """
 
 import contextlib
@@ -27,6 +29,7 @@ import importlib
 import os
 from collections.abc import Generator, Mapping
 from contextlib import suppress
+from pathlib import Path
 from typing import Any, Literal, cast
 
 from vllm.logger import init_logger
@@ -39,10 +42,13 @@ JitMonitorMode = Literal["warn", "error"]
 _active: bool = False
 _mode: JitMonitorMode = "warn"
 _verbose: bool = False
+_triton_hook_installed: bool = False
 _cutedsl_hook_installed: bool = False
 _flydsl_hook_installed: bool = False
 _tilelang_hook_installed: bool = False
 _tilelang_jitimpl_compile_depth: int = 0
+_deep_gemm_cache_dir: str | None = None
+_deep_gemm_cache_snapshot: set[str] | None = None
 
 
 def is_active() -> bool:
@@ -77,6 +83,7 @@ def activate(*, mode: JitMonitorMode = "warn", verbose: bool = False) -> None:
     _setup_triton_jit_hook()
     _setup_cutedsl_jit_hook()
     _setup_flydsl_jit_hook()
+    _setup_deep_gemm_jit_cache_monitor()
 
     # Refer to #51159. tilelang ships broken symbols
     # on rocm.
@@ -89,6 +96,22 @@ def activate(*, mode: JitMonitorMode = "warn", verbose: bool = False) -> None:
         "inference will use mode=%s.",
         mode,
     )
+
+
+def deactivate() -> None:
+    """Disable JIT compilation monitoring and clear captured snapshots.
+
+    Safe to call when the monitor is already inactive. Hooks already installed
+    in third-party runtimes stay installed but only this module's state is
+    reset; call `activate()` to arm monitoring again.
+    """
+    global _active, _mode, _verbose
+    global _deep_gemm_cache_dir, _deep_gemm_cache_snapshot
+    _active = False
+    _mode = "warn"
+    _verbose = False
+    _deep_gemm_cache_dir = None
+    _deep_gemm_cache_snapshot = None
 
 
 # ------------------------------------------------------------------
@@ -125,6 +148,8 @@ def _handle_jit_event(
     fn_name: str,
     detail: str | None = None,
 ) -> None:
+    if not _active:
+        return
     message = (
         "%s %s during inference: %s%s. "
         "This causes a latency spike; consider extending warmup "
@@ -240,7 +265,8 @@ def _log_triton_jit_compile(fn_name: str, kwargs) -> None:
 
 def _setup_triton_jit_hook() -> None:
     """Register a jit_post_compile_hook that warns on compilation."""
-    if not HAS_TRITON:
+    global _triton_hook_installed
+    if not HAS_TRITON or _triton_hook_installed:
         return
     from triton import knobs
     from triton.runtime import jit as _triton_jit
@@ -276,6 +302,7 @@ def _setup_triton_jit_hook() -> None:
         return None
 
     knobs.runtime.jit_post_compile_hook = _on_jit_compile
+    _triton_hook_installed = True
 
 
 # ------------------------------------------------------------------
@@ -593,6 +620,71 @@ def _setup_tilelang_jit_hook() -> None:
         jit_impl_cls.compile = _compile_with_monitor
 
     _tilelang_hook_installed = True
+
+
+# ------------------------------------------------------------------
+# DeepGEMM JIT cache monitor
+# ------------------------------------------------------------------
+
+
+def _deep_gemm_cache_files(cache_dir: str) -> set[str]:
+    """Return files currently under `cache_dir` as relative POSIX paths."""
+    root = Path(cache_dir)
+    if not root.is_dir():
+        return set()
+    return {
+        path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()
+    }
+
+
+def _log_deep_gemm_jit_compile(artifact: str, detail: str | None = None) -> None:
+    _handle_jit_event(
+        backend="DeepGEMM",
+        event="JIT compilation",
+        fn_name=artifact,
+        detail=detail,
+    )
+
+
+def _setup_deep_gemm_jit_cache_monitor() -> None:
+    """Snapshot `DG_JIT_CACHE_DIR` so newly compiled kernels can be found.
+
+    DeepGEMM compiles kernels in its C++ JIT and exposes no Python compile
+    hook, so the monitor compares this snapshot against the cache directory
+    when `check_deep_gemm_jit_cache()` is called.
+    """
+    global _deep_gemm_cache_dir, _deep_gemm_cache_snapshot
+    cache_dir = os.environ.get("DG_JIT_CACHE_DIR", "").strip()
+    if not cache_dir:
+        logger.debug("DG_JIT_CACHE_DIR is unset; skipping DeepGEMM JIT cache monitor.")
+        _deep_gemm_cache_dir = None
+        _deep_gemm_cache_snapshot = None
+        return
+    _deep_gemm_cache_dir = os.path.abspath(cache_dir)
+    _deep_gemm_cache_snapshot = _deep_gemm_cache_files(_deep_gemm_cache_dir)
+
+
+def check_deep_gemm_jit_cache() -> list[str]:
+    """Report DeepGEMM JIT cache artifacts added since `activate()`.
+
+    Returns the newly observed cache-relative artifact paths in sorted order.
+    Repeated calls only report artifacts that appeared since the previous
+    call. When monitoring is inactive or `DG_JIT_CACHE_DIR` was unset at
+    activation, this is a no-op returning an empty list.
+    """
+    if not _active or _deep_gemm_cache_dir is None or _deep_gemm_cache_snapshot is None:
+        return []
+
+    current = _deep_gemm_cache_files(_deep_gemm_cache_dir)
+    new_artifacts = sorted(current - _deep_gemm_cache_snapshot)
+    _deep_gemm_cache_snapshot.update(current)
+    if not new_artifacts:
+        return []
+
+    detail = f"cache_dir={_deep_gemm_cache_dir}" if _verbose else None
+    for artifact in new_artifacts:
+        _log_deep_gemm_jit_compile(artifact, detail)
+    return new_artifacts
 
 
 @contextlib.contextmanager
