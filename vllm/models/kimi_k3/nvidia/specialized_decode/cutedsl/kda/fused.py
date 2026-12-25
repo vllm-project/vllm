@@ -113,9 +113,10 @@ class KdaFused:
 
     @cute.jit
     def __call__(self, *args):
+        *args, pdl = args
         grid = (self.split, self.heads, args[0].shape[0] // self.tokens)
         cluster = (self.split, 1, 1) if self.split > 1 else None
-        launch(self.kernel, args, grid, THREADS, cluster, min_blocks_per_mp=2)
+        launch(self.kernel, args, grid, THREADS, cluster, pdl=pdl, min_blocks_per_mp=2)
 
     @cute.kernel
     def kernel(self, args):

@@ -19,6 +19,7 @@ pub mod smart_turn;
 
 use std::path::{Path, PathBuf};
 
+use openssl::hash::{MessageDigest, hash};
 use thiserror::Error;
 
 /// Where the supported model files come from. Callers download them; this crate
@@ -50,6 +51,8 @@ pub enum TurnDetectionError {
         #[source]
         source: std::io::Error,
     },
+    #[error("failed to compute the model checksum")]
+    Digest(#[from] openssl::error::ErrorStack),
     /// The file is not the pinned one.
     #[error("checksum mismatch for {}: expected {expected}, got {actual}", path.display())]
     Checksum {
@@ -69,8 +72,7 @@ pub(crate) fn read_model(path: &Path, sha256: Option<&'static str>) -> Result<Ve
         source,
     })?;
     if let Some(expected) = sha256 {
-        use sha2::{Digest, Sha256};
-        let actual: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        let actual = hex::encode(hash(MessageDigest::sha256(), &bytes)?);
         if actual != expected {
             return Err(TurnDetectionError::Checksum {
                 path: path.to_owned(),

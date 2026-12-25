@@ -138,7 +138,7 @@ if TYPE_CHECKING:
     VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
     VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
     VLLM_SKIP_P2P_CHECK: bool = True
-    VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine"] = "auto"
+    VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine", "mori_io"] = "auto"
     VLLM_DISABLED_KERNELS: list[str] = []
     VLLM_USE_HW_AGNOSTIC: bool = False
     VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE: bool = True
@@ -309,7 +309,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_FP8_MFMA_PAGE_ATTN: bool = False
     VLLM_ALLREDUCE_USE_SYMM_MEM: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
-    VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
+    VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = True
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_STARTUP_TIMING_DIR: str | None = None
@@ -1207,12 +1207,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Queue size for fastsafetensors ParallelLoader pipelined weight
     # loading. Peak load-time VRAM is roughly
-    # model_weights + (1 + queue_size) * shard_size.
+    # model_weights + (2 + queue_size) * chunk_size, where a chunk is a
+    # shard, or part of one for shards over 5 GiB.
     # Default 0 preserves the non-pipelined memory footprint so this
     # change does not shrink the loadable-model envelope. Set to 1
     # (or higher) to overlap producing the next shard's device buffer
     # with the consumer copying the current shard into model params,
-    # at the cost of `queue_size` extra shard-sized buffers resident
+    # at the cost of `queue_size` extra chunk-sized buffers resident
     # at peak during loading.
     "VLLM_FASTSAFETENSORS_QUEUE_SIZE": lambda: int(
         os.getenv("VLLM_FASTSAFETENSORS_QUEUE_SIZE", "0")
@@ -1317,10 +1318,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # over NVLink, or SDMA engines over xGMI on ROCm gfx950. It needs each PP
     # chain's GPUs directly connected: on one node, or with CUDA across nodes in
     # one multi-node NVLink domain with an IMEX channel. It fails startup
-    # without. "auto" uses copy engines when every rank can, and NCCL otherwise;
-    # on ROCm it keeps NCCL.
+    # without. "mori_io" (ROCm, needs MoRI) writes them into receive slots
+    # pre-registered on the next stage with MoRI-IO: over xGMI on one node, over
+    # RDMA across nodes, for any PP size. "auto" uses copy engines when every
+    # rank can, and NCCL otherwise; on ROCm it keeps NCCL.
     "VLLM_PP_TRANSPORT": env_with_choices(
-        "VLLM_PP_TRANSPORT", "auto", ["auto", "nccl", "copy_engine"]
+        "VLLM_PP_TRANSPORT", "auto", ["auto", "nccl", "copy_engine", "mori_io"]
     ),
     # List of quantization kernels that should be disabled, used for testing
     # and performance comparisons. Currently only affects MPLinearKernel
@@ -2222,11 +2225,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ALLREDUCE_USE_FLASHINFER": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER", "1"))
     ),
-    # Whether to use FlashInfer's single-node PCIe CUDA-IPC all-reduce.
-    # This backend has a strict single-stream contract and is opt-in while its
-    # integration is being qualified.
+    # Whether to use FlashInfer's single-node PCIe CUDA-IPC all-reduce for small
+    # messages. On by default where auto-detected as supported (single-node PCIe
+    # P2P GPUs of compute capability 12.0); otherwise falls back to another
+    # backend. Set to 0 to disable.
     "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": lambda: bool(
-        int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "0"))
+        int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "1"))
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(

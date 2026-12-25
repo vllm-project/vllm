@@ -5,10 +5,14 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+vendored-openssl = ["openssl/vendored"]
+
 [dependencies]
+hex.workspace = true
 matrixmultiply.workspace = true
+openssl.workspace = true
 realfft.workspace = true
-sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

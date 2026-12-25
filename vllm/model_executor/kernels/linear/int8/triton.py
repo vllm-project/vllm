@@ -21,6 +21,8 @@ from .base import (
 
 
 class TritonInt8LinearKernel(Int8LinearKernel):
+    backend = "triton"
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
