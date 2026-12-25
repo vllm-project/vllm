@@ -29,7 +29,7 @@ Model runner                          Model runner
 
 ## Where should a fused kernel begin and end?
 
-Consider DeepSeek V4. The [model registry](../contributing/model/registration.md) maps the architecture to the `vllm.models.deepseek_v4` package. When vLLM asks for `DeepseekV4ForCausalLM`, the package selects a class for the current platform. To see why the choice belongs at the model level, follow three fusion decisions in the decoder.
+Consider DeepSeek V4. The [model registry](../contributing/model/registration.md) maps the architecture to the `vllm.models.deepseek_v4` package. When vLLM asks for `DeepseekV4ForCausalLM`, the package selects a class for the current platform.
 
 ### Preparing queries and updating the KV cache
 
@@ -76,23 +76,6 @@ Now layer `i` must return enough information to finish its own computation. It p
 Should the fusion also include the RMSNorm that prepares the attention input? The NVIDIA decoder passes the RMSNorm weights to its TileLang mHC implementation. Intel XPU calls RMSNorm separately. On AMD, the decoder can fold RMSNorm into mHC when the selected kernels support the model's hidden size, or run it separately.
 
 Flat Model lets the author change the kernel, the values returned by each layer and the loop over layers together.
-
-### Fusing most of a decoder layer
-
-DeepSeek V4 Pro has an optional AMD decode path that goes further. For eligible decode batches on CDNA 4 GPUs with eight-way tensor parallelism, the `--monokernel` path uses two persistent kernels for most of the layer's work. Each kernel performs several stages of computation in a single launch.
-
-```text
-First kernel       Mix residuals, prepare queries and update the KV cache
-      |
-      v
-vLLM               Run the compressor and, where needed, the indexer
-      |
-      v
-Second kernel      Compute attention, combine results across GPUs,
-                   run the mixture of experts and combine its results
-```
-
-The second kernel spans attention, communication and expert computation. A shared forward pass that always called attention and the experts separately would have to make an exception for this path. Here the AMD decoder can select it for eligible steps and keep its regular implementation for other batches. The NVIDIA and XPU decoders need no changes.
 
 ## What stays common?
 
