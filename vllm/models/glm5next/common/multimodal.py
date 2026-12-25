@@ -47,7 +47,11 @@ from vllm.model_executor.models.vision import (
     is_vit_use_data_parallel,
 )
 from vllm.multimodal.cache import BaseMultiModalProcessorCache
-from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
+from vllm.multimodal.inputs import (
+    MultiModalKwargsItem,
+    MultiModalKwargsItems,
+    PlaceholderRange,
+)
 from vllm.multimodal.parse import ImageSize
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
@@ -700,6 +704,14 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         )
         merge_unit = vision_config.spatial_merge_size**2
         return max(max_frame_tokens, max_patches_per_chunk // merge_unit)
+
+    def get_mm_item_num_patches(
+        self, modality: str, mm_item: MultiModalKwargsItem
+    ) -> int | None:
+        elem = mm_item.get(f"{modality}_grid_thw")
+        if elem is None or not isinstance(elem.data, torch.Tensor):
+            return None
+        return int(elem.data.prod(-1).sum().item())
 
     def _get_max_video_vision_tokens(self, max_pixels: int, max_frames: int) -> int:
         processor = self.get_hf_processor().image_processor

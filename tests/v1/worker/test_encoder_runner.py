@@ -52,6 +52,7 @@ def test_encoder_graph_configuration(enabled, enforce_eager, supported, expected
     config = MagicMock()
     config.model_config.enforce_eager = enforce_eager
     config.model_config.dtype = torch.float32
+    config.model_config.multimodal_config = None
     config.model_config.get_inputs_embeds_size.return_value = HIDDEN
     config.scheduler_config.max_num_batched_tokens = 8
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE

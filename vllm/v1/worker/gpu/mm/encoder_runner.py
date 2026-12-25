@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -11,11 +11,7 @@ import torch
 
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
-from vllm.model_executor.models.interfaces import (
-    SupportsMultiModal,
-    supports_multimodal_encoder_tp_data,
-    supports_realtime,
-)
+from vllm.model_executor.models.interfaces import SupportsMultiModal, supports_realtime
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import (
@@ -33,7 +29,6 @@ from vllm.v1.worker.utils import (
 )
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
     from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 
 logger = init_logger(__name__)
@@ -50,7 +45,8 @@ class EncoderRunner:
         device: torch.device,
         cudagraph_manager: "EncoderCudaGraphManager | None" = None,
         enable_timing: bool = False,
-        vllm_config: "VllmConfig | None" = None,
+        max_patches_per_chunk: int | None = None,
+        item_size_fn: Callable[[str, MultiModalKwargsItem], int | None] | None = None,
     ):
         self.model = model
         self.max_num_tokens = max_num_tokens
@@ -61,19 +57,8 @@ class EncoderRunner:
         self.is_realtime = supports_realtime(model)
         self.cudagraph_manager = cudagraph_manager
         self.enable_timing = enable_timing
-        self.max_patches_per_chunk: int | None = None
-        if (
-            vllm_config is not None
-            and (mm_config := vllm_config.model_config.multimodal_config) is not None
-            and mm_config.mm_encoder_max_patches_per_chunk is not None
-        ):
-            max_patches = mm_config.mm_encoder_max_patches_per_chunk
-            if (
-                mm_config.mm_encoder_tp_mode == "data"
-                and supports_multimodal_encoder_tp_data(model)
-            ):
-                max_patches *= vllm_config.parallel_config.tensor_parallel_size
-            self.max_patches_per_chunk = max_patches
+        self.max_patches_per_chunk = max_patches_per_chunk
+        self.item_size_fn = item_size_fn
         self.encoder_timing_registry: dict[str, EncoderTimingStats] = {}
         self._timing_lock = threading.Lock()
 
@@ -225,7 +210,7 @@ class EncoderRunner:
             device=self.device,
             pin_memory=PIN_MEMORY,
             max_tokens_per_batch=self.max_patches_per_chunk,
-            item_size_fn=self.model.get_mm_item_num_patches,
+            item_size_fn=self.item_size_fn,
             max_items_per_batch=self._get_max_items_per_batch(),
         ):
             cg_manager = self.cudagraph_manager

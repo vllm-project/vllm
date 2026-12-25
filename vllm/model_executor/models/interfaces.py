@@ -299,15 +299,6 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
         """
         ...
 
-    def get_mm_item_num_patches(
-        self,
-        modality: str,
-        mm_item: "MultiModalKwargsItem",
-    ) -> int | None:
-        """Return the native patch count of `mm_item` for encoder chunk
-        micro-batching, or `None` to fall back to the merged token count."""
-        return None
-
     def configure_mm_token_handling(self, vocab_size: int, mm_token_ids: list[int]):
         """Check if any multimodal tokens are out of vocabulary. If so, we will
         explicitly mask all multimodal tokens out when computing text embeddings,
