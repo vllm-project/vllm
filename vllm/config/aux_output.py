@@ -24,12 +24,6 @@ class AuxOutputConfig:
     """Store the final hidden states (LM-head input) in shared objects under
     `object_key_prefix`."""
 
-    aux_hidden_state_layer_ids: list[int] | None = Field(default=None, min_length=1)
-    """Export auxiliary hidden states as `[rows, layers, hidden_size]`.
-    IDs use the model's EAGLE layer-boundary convention, in ascending order.
-    Requires a model supporting auxiliary hidden-state capture and PP=1.
-    """
-
     return_topk_logprobs: int | None = Field(default=None, gt=0)
     """Store the top-`k` next-token IDs (`topk_token_ids`, int32 `[k]`) and
     log-probabilities (`topk_logprobs`, float32 `[k]`, log-softmax of the raw
@@ -54,12 +48,6 @@ class AuxOutputConfig:
 
     @model_validator(mode="after")
     def _check_object_key_prefix(self) -> Self:
-        layers = self.aux_hidden_state_layer_ids
-        if layers is not None and (min(layers) < 0 or layers != sorted(set(layers))):
-            raise ValueError(
-                "aux_hidden_state_layer_ids must be nonnegative, unique, "
-                "and in ascending order."
-            )
         prefix = self.object_key_prefix
         if prefix is not None and not (prefix and "/" not in prefix):
             raise ValueError("object_key_prefix must be non-empty and without '/'.")
@@ -76,8 +64,6 @@ class AuxOutputConfig:
         fields: list[str] = []
         if self.enable_return_hidden_states:
             fields.append("hidden_states")
-        if self.aux_hidden_state_layer_ids is not None:
-            fields.append("aux_hidden_states")
         if self.return_topk_logprobs is not None:
             fields.append("topk_logprobs")
         return frozenset(fields)

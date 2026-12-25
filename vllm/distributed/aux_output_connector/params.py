@@ -24,6 +24,13 @@ def check_object_request_n(vllm_config: VllmConfig, params: SamplingParams) -> N
         raise _unsupported("n > 1", "n")
 
 
+def aux_output_window(params: SamplingParams) -> tuple[int, int | None] | None:
+    """Resolve an explicit window; `None` preserves the legacy prompt offset."""
+    if params.aux_output_start is None and params.aux_output_end is None:
+        return None
+    return params.aux_output_start or 0, params.aux_output_end
+
+
 def prepare_object_request(vllm_config: VllmConfig, request: EngineCoreRequest) -> None:
     """Check a request on an engine that delivers objects, and fold its cache
     salt with the key prefix so that its prefix-cache hits stay in its scope.
@@ -32,12 +39,15 @@ def prepare_object_request(vllm_config: VllmConfig, request: EngineCoreRequest) 
     config = vllm_config.aux_output_config
     params = request.sampling_params
     key_prefix = config.object_key_prefix
-    windowed = params is not None and params.aux_output_range != (0, None)
+    windowed = params is not None and aux_output_window(params) is not None
     if key_prefix is None or not config.enabled or params is None:
         if windowed:
             raise VLLMValidationError(
-                "aux_output_range requires auxiliary object-store delivery",
-                parameter="aux_output_range",
+                "aux_output_start/aux_output_end require "
+                "auxiliary object-store delivery",
+                parameter="aux_output_start"
+                if params is not None and params.aux_output_start is not None
+                else "aux_output_end",
             )
         return
     if params.stop:

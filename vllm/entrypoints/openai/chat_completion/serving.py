@@ -772,7 +772,6 @@ class OpenAIServingChat(GenerateBaseServing):
                             logprobs=logprobs,
                             finish_reason=finish_reason,
                             stop_reason=output.stop_reason,
-                            aux_objects=output.aux_objects,
                             token_ids=(
                                 as_list(output.token_ids) if include_token_ids else None
                             ),
@@ -1050,7 +1049,6 @@ class OpenAIServingChat(GenerateBaseServing):
                     else None
                 ),
                 routed_experts=routed_experts_b64,
-                aux_objects=output.aux_objects,
                 weight_versions=(
                     output.weight_versions if request.return_weight_versions else None
                 ),

@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -22,15 +21,12 @@ from vllm.distributed.aux_output_connector.connector import (
     AuxOutputConnectorMetadata,
 )
 from vllm.distributed.aux_output_connector.fields import (
-    AUX_HIDDEN_STATES,
     FIELD_BINDERS,
     HIDDEN_STATES,
     TOPK_LOGPROBS,
     TOPK_TOKEN_IDS,
     AuxFieldCapturer,
     FieldCaptureContext,
-    _snapshot_aux_hidden_states,
-    configure_aux_hidden_state_export,
 )
 from vllm.distributed.aux_output_connector.object_store import (
     AuxObjectWriter,
@@ -601,7 +597,6 @@ def test_worker_window_copies_selected_rows_in_a_mixed_batch(dist_init):
         cache_config=CacheConfig(enable_prefix_caching=True),
         aux_output_config=AuxOutputConfig(
             enable_return_hidden_states=True,
-            aux_hidden_state_layer_ids=[0, 2],
             object_key_prefix="window",
             object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
         ),
@@ -620,7 +615,6 @@ def test_worker_window_copies_selected_rows_in_a_mixed_batch(dist_init):
     batch = InputBatch.make_dummy(2, 16, InputBuffers(2, 16, torch.device("cpu")))
     first, off = batch.req_ids
     hidden = torch.arange(64).reshape(16, 4).to(torch.bfloat16)
-    aux = [hidden + 64, hidden + 128]
     span = ("window/@none/tail-test", 3, 6)
     worker.begin_step(
         AuxOutputConnectorMetadata(
@@ -635,7 +629,7 @@ def test_worker_window_copies_selected_rows_in_a_mixed_batch(dist_init):
     )
     try:
         pending = worker.prepare_output(
-            batch, FieldCaptureContext(hidden_states=hidden, aux_hidden_states=aux)
+            batch, FieldCaptureContext(hidden_states=hidden)
         )
         assert pending is not None
         assert pending.copy_slices == [slice(3, 6)]
@@ -656,45 +650,9 @@ def test_worker_window_copies_selected_rows_in_a_mixed_batch(dist_init):
         got, _, positions = read_aux_tensors(store, [span], HIDDEN_STATES, timeout_s=5)
         assert torch.equal(got, hidden[3:6])
         assert positions.tolist() == [3, 4, 5]
-        got_aux, _, aux_positions = read_aux_tensors(
-            store, [span], AUX_HIDDEN_STATES, timeout_s=5
-        )
-        assert torch.equal(got_aux, torch.stack(aux, dim=1)[3:6])
-        np.testing.assert_array_equal(aux_positions, positions)
         assert set(store.objects) == {span[0]}
     finally:
         worker.close()
-
-
-def test_aux_hidden_snapshot_preserves_layer_order_and_owns_its_storage():
-    states = [torch.full((5, 4), i, dtype=torch.bfloat16) for i in (1, 2)]
-    tensors, meta = _snapshot_aux_hidden_states(
-        3, FieldCaptureContext(aux_hidden_states=states), layer_ids=(0, 2)
-    )
-    got = tensors[AUX_HIDDEN_STATES].view(torch.bfloat16)
-    assert torch.equal(got, torch.stack(states, dim=1)[:3])
-    assert json.loads(meta["aux_hidden_state_layer_ids"]) == [0, 2]
-    assert meta["aux_hidden_states_dtype"] == "bfloat16"
-    states[0].zero_()
-    assert torch.equal(got[:, 0], torch.ones((3, 4), dtype=torch.bfloat16))
-    with pytest.raises(ValueError, match="configured layers"):
-        _snapshot_aux_hidden_states(
-            3, FieldCaptureContext(aux_hidden_states=states[:1]), layer_ids=(0, 2)
-        )
-    with pytest.raises(ValueError, match="scheduled rows"):
-        _snapshot_aux_hidden_states(
-            6, FieldCaptureContext(aux_hidden_states=states), layer_ids=(0, 2)
-        )
-
-
-def test_aux_hidden_export_rejects_models_without_layer_taps():
-    config = create_test_vllm_config(
-        aux_output_config=AuxOutputConfig(
-            aux_hidden_state_layer_ids=[1], object_key_prefix="aux"
-        )
-    )
-    with pytest.raises(ValueError, match="SupportsEagle3"):
-        configure_aux_hidden_state_export(torch.nn.Linear(4, 4), config)
 
 
 def test_topk_logprobs_caps_chunk_size_for_large_vocab_per_rank():

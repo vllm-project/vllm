@@ -1018,11 +1018,6 @@ class OpenAIServingCompletion(GenerateBaseServing):
                                 logprobs=logprobs,
                                 finish_reason=finish_reason,
                                 stop_reason=stop_reason,
-                                aux_objects=(
-                                    output.aux_objects
-                                    if finish_reason is not None
-                                    else None
-                                ),
                                 prompt_token_ids=prompt_token_ids_to_return,
                                 token_ids=(
                                     ([] if echo_only else as_list(output.token_ids))
@@ -1260,7 +1255,6 @@ class OpenAIServingCompletion(GenerateBaseServing):
                         else None
                     ),
                     routed_experts=routed_experts_b64,
-                    aux_objects=output.aux_objects,
                     weight_versions=(
                         output.weight_versions
                         if request.return_weight_versions

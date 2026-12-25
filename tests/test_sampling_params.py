@@ -317,18 +317,39 @@ def test_extra_args_preserves_custom_objects_and_shared_containers():
     assert params.extra_args["first"] is params.extra_args["second"]
 
 
-@pytest.mark.parametrize("window", [None, (0, 0), (7, None), (7, 19), [7, 19]])
-def test_aux_output_range_survives_sampling_params_serialization(window):
+@pytest.mark.parametrize(
+    "start,end",
+    [
+        (None, None),
+        (None, 0),
+        (None, 19),
+        (0, None),
+        (7, None),
+        (7, 19),
+        (7, 7),
+        (7, 0),
+    ],
+)
+def test_aux_output_bounds_survive_sampling_params_serialization(start, end):
+    """Scalar bounds retain defaults and opt-out values through engine transport."""
     import msgspec
 
-    params = SamplingParams.from_optional(aux_output_range=window)
+    params = SamplingParams.from_optional(aux_output_start=start, aux_output_end=end)
     decoded = msgspec.msgpack.decode(
         msgspec.msgpack.encode(params), type=SamplingParams
     )
-    assert decoded.aux_output_range == (tuple(window) if window is not None else None)
+    assert (decoded.aux_output_start, decoded.aux_output_end) == (start, end)
+    decoded_json = msgspec.json.decode(
+        msgspec.json.encode({"aux_output_start": start, "aux_output_end": end}),
+        type=SamplingParams,
+    )
+    assert (decoded_json.aux_output_start, decoded_json.aux_output_end) == (start, end)
 
 
-@pytest.mark.parametrize("window", [(-1, 2), (3, 2), (True, 4), (0, 1.5), (0,), "bad"])
-def test_aux_output_range_rejects_invalid_bounds(window):
-    with pytest.raises(VLLMValidationError, match="aux_output_range"):
-        SamplingParams(aux_output_range=window)
+@pytest.mark.parametrize(
+    "start,end",
+    [(-1, 2), (3, 2), (True, 4), (0, 1.5), (None, -1), (0, False), ("bad", None)],
+)
+def test_aux_output_bounds_reject_invalid_values(start, end):
+    with pytest.raises(VLLMValidationError, match="aux_output_(start|end)"):
+        SamplingParams(aux_output_start=start, aux_output_end=end)

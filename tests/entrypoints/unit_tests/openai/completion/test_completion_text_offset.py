@@ -800,50 +800,6 @@ def _serving() -> OpenAIServingCompletion:
     return serving
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("objects", [None, [], [("scope/window", 10, 12)]])
-async def test_aux_objects_match_in_full_and_final_stream_choice(objects):
-    final = _output("!", [2], finished=True)
-    final.outputs[0].aux_objects = objects
-    request = CompletionRequest(model="m", prompt="Hi", max_tokens=4)
-    serving = _serving()
-    full = serving.request_output_to_completion_response(
-        [final],
-        request,
-        "r",
-        0,
-        "m",
-        None,
-        RequestResponseMetadata(request_id="r"),
-    )
-    expected = full.model_dump(mode="json")["choices"][0]["aux_objects"]
-    assert full.choices[0].aux_objects == objects
-
-    async def results():
-        yield 0, _output("abc", [0], finished=False)
-        yield 0, final
-
-    request.stream = True
-    choices = []
-    async for line in serving.completion_stream_generator(
-        request,
-        [tokens_input([9], prompt="Hi")],
-        results(),
-        "r",
-        0,
-        "m",
-        num_prompts=1,
-        tokenizer=None,
-        request_metadata=RequestResponseMetadata(request_id="r"),
-    ):
-        data = line.removeprefix("data: ").strip()
-        if data != "[DONE]":
-            choices.extend(json.loads(data)["choices"])
-    assert len(choices) == 2
-    assert choices[0].get("aux_objects") is None
-    assert choices[-1].get("aux_objects") == expected
-
-
 def test_echo_falls_back_without_backend_decoder():
     tokenizer = Mock(spec=["backend_tokenizer", "decode", "all_special_ids", "is_fast"])
     tokenizer.backend_tokenizer = object()

@@ -41,10 +41,7 @@ from vllm.compilation.wrapper import (
 )
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
-from vllm.distributed.aux_output_connector.fields import (
-    FieldCaptureContext,
-    configure_aux_hidden_state_export,
-)
+from vllm.distributed.aux_output_connector.fields import FieldCaptureContext
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
     get_aux_output_connector,
@@ -470,8 +467,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
                 if self.pp_handler is not None:
                     self.pp_handler.configure_aux_hidden_state_relay(self.model)
-            if configure_aux_hidden_state_export(self.model, self.vllm_config):
-                self.use_aux_hidden_state_outputs = True
             if isinstance(self.speculator, DraftModelSpeculator):
                 with self.draft_context(), self.jit_warmup_registry.activate():
                     self.speculator.load_model(self.model)
@@ -1128,12 +1123,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     attn_metadata=attn_metadata,
                     slot_mappings=slot_mappings_by_layer,
                     last_hidden_states=spec_hidden_states,
-                    aux_hidden_states=(
-                        aux_hidden_states
-                        if self.speculative_config is not None
-                        and self.speculative_config.uses_aux_hidden_states
-                        else None
-                    ),
+                    aux_hidden_states=aux_hidden_states,
                     num_sampled=torch.ones(
                         input_batch.num_reqs, dtype=torch.int32, device=self.device
                     ),
@@ -2518,10 +2508,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         pending_aux_output = None
         if self.aux_output_connector is not None:
             pending_aux_output = self.aux_output_connector.prepare_output(
-                input_batch,
-                FieldCaptureContext(
-                    hidden_states=hidden_states, aux_hidden_states=aux_hidden_states
-                ),
+                input_batch, FieldCaptureContext(hidden_states=hidden_states)
             )
 
         num_drafted_tokens_per_req, num_verified_tokens_per_req = (
@@ -2593,12 +2580,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     attn_metadata,
                     slot_mappings_by_layer,
                     spec_hidden_states,
-                    (
-                        aux_hidden_states
-                        if self.speculative_config is not None
-                        and self.speculative_config.uses_aux_hidden_states
-                        else None
-                    ),
+                    aux_hidden_states,
                     num_sampled,
                     num_rejected,
                     self.req_states.last_sampled_tokens,

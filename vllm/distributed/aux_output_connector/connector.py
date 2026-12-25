@@ -20,6 +20,7 @@ from vllm.distributed.aux_output_connector.object_store import (
     aux_salt_dir,
     client_cache_salt,
 )
+from vllm.distributed.aux_output_connector.params import aux_output_window
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     get_routed_experts_bytes_per_token,
@@ -686,10 +687,10 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         if state is None:
             salt_dir = aux_salt_dir(client_cache_salt(request.cache_salt))
             assert request.sampling_params is not None
-            window = request.sampling_params.aux_output_range
-            windowed = window != (0, None)
+            window = aux_output_window(request.sampling_params)
+            windowed = window is not None
             start, end = (
-                (window or (0, 0)) if windowed else (self._emit_start(request), None)
+                window if window is not None else (self._emit_start(request), None)
             )
             state = _ObjectRequest(
                 request, salt_dir, start, windowed=windowed, emit_end=end
@@ -796,9 +797,9 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
 
     def max_cache_hit(self, request: Request) -> int:
         assert request.sampling_params is not None
-        window = request.sampling_params.aux_output_range
-        if window != (0, None):
-            if window is None or window[0] == window[1]:
+        window = aux_output_window(request.sampling_params)
+        if window is not None:
+            if window[1] is not None and window[1] <= window[0]:
                 return request.num_tokens - 1
             return min(window[0], request.num_tokens - 1)
         return min(self._before_dropped(request), request.num_tokens - 1)
@@ -808,7 +809,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
     ) -> int:
         num_hit = num_local + num_external
         assert request.sampling_params is not None
-        if request.sampling_params.aux_output_range != (0, None):
+        if aux_output_window(request.sampling_params) is not None:
             return num_external if num_hit <= self.max_cache_hit(request) else 0
         hashed = len(request.block_hashes) * self._hash_block_size
         usable = num_hit % self._object_size == 0 and num_hit <= min(

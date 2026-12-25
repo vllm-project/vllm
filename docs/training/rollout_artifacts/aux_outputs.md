@@ -46,9 +46,9 @@ Requests without a salt share one scope across the engine, directory `@none`. Re
 | --- | --- |
 | `cache_salt` | The scope (an existing request field, top-level on every route). Without it the request is in the scope of all requests without a salt. |
 | `routed_experts_prompt_start` | How many leading positions the client already holds rows for, `0 <= S <= prompt length` (default 0). It also sets where inline rows start. |
-| `aux_output_range` | `SamplingParams` absolute collection interval `[start, end)` shared by all enabled object fields; `(0, None)` preserves full collection, `None` or an empty interval opts out. See [collection windows](#per-request-collection-windows). |
+| `aux_output_start` / `aux_output_end` | `SamplingParams` absolute collection interval `[start, end)` shared by all enabled object fields; omitted or null bounds preserve defaults, `end=0` opts out. See [collection windows](#per-request-collection-windows). |
 
-`routed_experts_prompt_start` is a `SamplingParams` field, accepted on `POST /inference/v1/generate` (inside `sampling_params`), top-level on the OpenAI routes, and by the offline `LLM` API. The listing is returned there and offline, and on the Python OpenAI routes as described below. With `object_key_prefix` configured, every request is rejected with a validation error (`VLLMValidationError`) with `n > 1` (send each sample as its own request), with `stop` strings (the frontend would end the request before the engine returns its listing; use `stop_token_ids`), and as a streaming-input request. The input processor rejects `n > 1`, since the engine core receives each sample as its own request; the engine core rejects the other two and returns the error to the client.
+`routed_experts_prompt_start` is a `SamplingParams` field, accepted on `POST /inference/v1/generate` (inside `sampling_params`), top-level on the OpenAI routes, and by the offline `LLM` API. The listing is returned there and offline; the OpenAI routes return none. With `object_key_prefix` configured, every request is rejected with a validation error (`VLLMValidationError`) with `n > 1` (send each sample as its own request), with `stop` strings (the frontend would end the request before the engine returns its listing; use `stop_token_ids`), and as a streaming-input request. The input processor rejects `n > 1`, since the engine core receives each sample as its own request; the engine core rejects the other two and returns the error to the client.
 
 The final output of a request that stops or is aborted (the last chunk when streaming) carries `aux_objects`, in order of `start`. With the default collection range, the entries cover `[S, num_tokens - 1)` for a stopped request without a gap or an overlap, one key per span. They include the spans the request took from the prefix cache, so the first entry is the object that holds position `S` and can start before it. A non-default window instead lists only its intersection with the computed positions, using private objects; opt-out requests list no objects. A key is listed whether its write has landed, is pending, or was dropped. A stopped request with nothing to list gets an empty listing.
 
@@ -105,7 +105,7 @@ Example, span 16. Turn 1, `routed_experts_prompt_start` 0: a 40-token prompt and
 ## Per-request collection windows
 
 With auxiliary object-store delivery enabled, set
-`SamplingParams(aux_output_range=(start, end))` to collect only absolute token
+`SamplingParams(aux_output_start=start, aux_output_end=end)` to collect only absolute token
 positions `[start, end)`. Position `p` processes token `p` and predicts token
 `p + 1`; one window can include both prompt and generated positions.
 
@@ -114,36 +114,38 @@ positions `[start, end)`. Position `p` processes token `p` and predicts token
 full = SamplingParams(max_tokens=32)
 
 # Collect absolute prediction positions 1000 through 1031 if reached.
-window = SamplingParams(max_tokens=1056, aux_output_range=(1000, 1032))
+window = SamplingParams(max_tokens=1056, aux_output_start=1000, aux_output_end=1032)
 
 # Collect from position 128 until the request ends.
-suffix = SamplingParams(max_tokens=32, aux_output_range=(128, None))
+suffix = SamplingParams(max_tokens=32, aux_output_start=128)
 
 # Generate without exporting auxiliary rows.
-off = SamplingParams(max_tokens=32, aux_output_range=None)
+off = SamplingParams(max_tokens=32, aux_output_end=0)
 ```
 
-The default `(0, None)` preserves shared-object delivery and
-`routed_experts_prompt_start`. Other ranges override that legacy prompt offset.
-`None` or an empty range such as `(0, 0)` or `(10, 10)` opts out. A request that
-ends before its window returns an empty `aux_objects` listing. Windows apply to all enabled
-fields together, including hidden states, routed experts and top-k logprobs.
-Non-default ranges, including `None`, require enabled object-store delivery;
-they are rejected when auxiliary outputs are disabled or routed experts use
-inline delivery.
+Omitted or `None` bounds preserve full collection and the legacy
+`routed_experts_prompt_start`. Specifying either bound overrides that offset;
+an omitted start becomes zero, and an omitted end means the end of the sequence.
+Set `aux_output_end=0` to disable collection, even with a nonzero start. Equal
+bounds also opt out. Other nonzero ends must be at least the start; both bounds
+must be nonnegative integers. A request that ends before its window returns an
+empty `aux_objects` listing. Windows apply to all enabled fields together,
+including hidden states, routed experts and top-k logprobs. Explicit bounds
+require enabled object-store delivery; they are rejected when auxiliary outputs
+are disabled or routed experts use inline delivery.
 Use the existing `read_aux_fields(_batch)` APIs to read the listed objects;
 no hidden-state tensors are attached to generation responses.
 
 The bounds are not offsets from the start of generated output. If the prompt
 has `P` tokens, output token `j` (zero-based) is predicted by row `P - 1 + j`.
 To collect prediction rows for output tokens `[a, b)`, request
-`aux_output_range=(P - 1 + a, P - 1 + b)`. The last generated token is not
+`aux_output_start=P - 1 + a, aux_output_end=P - 1 + b`. The last generated token is not
 fed through the model unless generation continues, so its own input row is
 not part of the returned rows.
 
 For an OPD teacher scoring context `x` followed by student response `y`, submit
 the token IDs of `x + y`, enable final hidden states, and use
-`SamplingParams(max_tokens=1, aux_output_range=(len(x) - 1, len(x) + len(y) - 1))`
+`SamplingParams(max_tokens=1, aux_output_start=len(x) - 1, aux_output_end=len(x) + len(y) - 1)`
 for nonempty `x` and `y`. These rows predict exactly the tokens of `y`; the extra
 sampled teacher token is outside the selected range. Reconstruct full-vocabulary
 logits with the matching checkpoint's output head and logits processing, or use
@@ -162,36 +164,6 @@ are optimistic: D2H conservatively includes the possible window intersection
 until rejection counts settle. Stored rows are clipped to the accepted window.
 A completed finite window releases its run's row buffers after publication.
 Windowing does not skip model computation or field-binder GPU work.
-
-## OpenAI-compatible HTTP routes
-
-The Python server accepts `aux_output_range` as a top-level extension on
-`POST /v1/completions` and `POST /v1/chat/completions`. Enable the desired fields
-and object store through the server's `--aux-output-config`. For example, with
-that configuration enabled:
-
-```bash
-curl http://localhost:8000/v1/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"Qwen/Qwen3-0.6B","prompt":[100,200,300,400],
-       "max_tokens":4,"aux_output_range":[1,3]}'
-```
-
-With the OpenAI Python client, pass the extension through
-`extra_body={"aux_output_range": [1, 3]}`. Omitting it preserves full collection;
-JSON `null` or an empty range opts out. Non-default ranges require enabled
-object-store delivery and are rejected with beam search.
-
-Each final choice carries `aux_objects` as `[key, start, end]` entries. In an SSE
-stream, only the choice's terminal chunk carries the listing. An empty list
-means no objects were collected; `null` means no listing is available. Read
-the tensors through the configured object store using the readers below; the
-HTTP response does not embed hidden-state or raw top-k tensors. Ordinary OpenAI
-`logprobs` are separate from the auxiliary raw top-k fields. Store writes can
-still be pending when the response arrives.
-
-This extension is not implemented on the Rust OpenAI frontend. The dedicated
-`/inference/v1/generate` route accepts the range inside `sampling_params`.
 
 ## Release
 
@@ -226,69 +198,10 @@ On Mooncake: `"mode": "standalone-store"` and `"global_segment_size": 0` in the 
 
 ## Configuration
 
-### Windowed hidden states for draft training
-
-Models implementing `SupportsEagle3` can export selected intermediate hidden
-states through the same object-store channel as final hidden states and raw
-top-k logprobs. For example, on Qwen3 with at least three decoder layers:
-
-```python
-from vllm import LLM, SamplingParams
-from vllm.config import AuxOutputConfig
-
-llm = LLM(
-    model="Qwen/Qwen3-4B",
-    enable_prefix_caching=True,
-    async_scheduling=True,
-    aux_output_config=AuxOutputConfig(
-        object_key_prefix="draft-training",
-        aux_hidden_state_layer_ids=[1, 2, 3],
-        enable_return_hidden_states=True,
-        return_topk_logprobs=128,
-    ),
-)
-params = SamplingParams(max_tokens=1056, aux_output_range=(1000, 1032))
-```
-
-Configure a reachable Mooncake store (the default), or supply a custom
-`AuxObjectStore`, before running this example. Choose a fresh key prefix for
-each engine deployment. The example selects absolute sequence positions,
-not generated-token offsets.
-
-Layer IDs follow the model's EAGLE capture convention. For Qwen3, `0` is
-the embedding boundary and `i + 1` is the residual output after decoder layer
-`i`, before the final output norm. IDs must be nonnegative, unique and ascending;
-the last boundary is `num_hidden_layers`. These tensors retain the model's
-auxiliary-tap semantics, which can differ across architectures. They are stored
-as `aux_hidden_states` with shape `[rows, layers, hidden_size]`; object metadata
-`aux_hidden_state_layer_ids` records the ordered IDs as a JSON list.
-
-The separate `hidden_states` field is the LM-head input, which for Qwen3 is
-already output-normalized. Do not apply the output norm to it again. Training
-consumers can flatten the auxiliary layer axis and use the final hidden states
-to compute teacher distributions, or consume `topk_logprobs` and
-`topk_token_ids` directly. The top-k probabilities come from raw logits, before
-sampling temperature and truncation. Hidden state at absolute sequence position
-`p` predicts token `p + 1`; consumers must preserve this alignment.
-
-All enabled fields share `aux_output_range`, using absolute positions in the
-prompt-plus-output sequence and a half-open interval. Read `aux_hidden_states`
-using `read_aux_tensors` or `read_aux_tensors_batch`, as for other fields.
-Auxiliary-layer export requires PP=1. With an auxiliary-state drafter, the
-exported layer IDs must exactly match its configured taps; export reuses those
-tensors without changing the drafter's layout. No extra capture runs when the
-export option is unset. Export alone does not require an EAGLE3 drafter:
-`SupportsEagle3` is the target model's layer-tap interface. A drafter that does
-not consume auxiliary hidden states receives `None` for that argument; export
-retains the auxiliary tensors independently. With export enabled, windowing
-reduces CPU copies and stored rows, but does not skip model tap collection, GPU snapshots or extra
-top-k computation outside the window.
-
 | `AuxOutputConfig` field | Meaning |
 | --- | --- |
 | `enable_return_routed_experts` | Capture routed experts. |
 | `enable_return_hidden_states` | Store final LM-head inputs as `hidden_states`; requires `object_key_prefix`. |
-| `aux_hidden_state_layer_ids` | Store ordered auxiliary layer taps as `aux_hidden_states`; requires `object_key_prefix`. Changes the model computation graph. |
 | `return_topk_logprobs` | Store raw top-k logprobs and token IDs; requires `object_key_prefix`. |
 | `object_key_prefix` | Delivers every request's rows as objects instead of inline, scoped by `cache_salt`. Non-empty, without `/`; the first segment of every key. |
 | `object_store` | `"mooncake"` (default), or the qualified name of a class implementing `AuxObjectStore`, `create` included ([the store](#the-store)). |
@@ -312,4 +225,7 @@ MoE models whose routers the capture binds run with the default configuration; D
 | A span cached but never computed | A request preempted in the same schedule that allocated and cached blocks for it (base vLLM keeps them cached with no KV) | A later request that hits them lists keys nobody wrote and is masked. | Avoid preemption, as above. |
 | Rows computed over KV that failed to load | Under `recompute`, or under `fail` for a request preempted or aborted with a step in flight before the failure was reported (asynchronous scheduling) | Objects of those positions can be written and listed, or a listing can name a key nobody writes (masked). | Keep the default `fail` policy. |
 
-Not supported: prefix replay and pipeline parallelism (refused at startup); prefill/decode disaggregation, LMCache, LMCache-MP and HF3FS (not checked at startup); and OpenAI window parameters and listings on the Rust frontend (which also does not reject `n > 1`).
+Not supported: prefix replay and pipeline parallelism (refused at startup); prefill/decode disaggregation, LMCache, LMCache-MP and HF3FS (not checked at startup); and, with `object_key_prefix` set, listings on the OpenAI routes, which return none (the Rust frontend does not reject `n > 1`).
+
+Collection windows are configured through Python `SamplingParams`; this change
+does not add OpenAI HTTP window parameters.
