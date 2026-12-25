@@ -284,7 +284,8 @@ class FreeKVCacheBlockQueue:
         #
         # The implementation guaranteed that the fake head and tail
         # are NEVER got popped, so we could safely assume each real blocks
-        # in the queue has prev and next blocks.
+        # in the queue has prev and next blocks. Compare with the tail to stop:
+        # snapshot mode links it to the idle cached blocks.
         self.fake_free_list_head = KVCacheBlock(block_id=-1)
         self.fake_free_list_tail = KVCacheBlock(block_id=-1)
         # First block inserted via append/append_n (the cached/evict-last tail).
@@ -531,19 +532,7 @@ class FreeKVCacheBlockQueue:
             A list of free blocks.
 
         """
-        ret = []
-        if self.fake_free_list_head.next_free_block is None:
-            raise RuntimeError(
-                "next_free_block of fake_free_list_head should always exist"
-            )
-        # Start from the first block
-        curr_block: KVCacheBlock = self.fake_free_list_head.next_free_block
-        # As long as next_free_block is available, we haven't reached to
-        # the fake tail yet.
-        while curr_block.next_free_block is not None:
-            ret.append(curr_block)
-            curr_block = curr_block.next_free_block
-        return ret
+        return list(self.iter_blocks_after(None))
 
     def iter_blocks_after(
         self,

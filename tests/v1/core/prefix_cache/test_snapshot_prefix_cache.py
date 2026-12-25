@@ -364,6 +364,22 @@ def _split_pools(
     return scheduler, own_pool, pool
 
 
+def test_links_of_the_free_queue_lead_to_idle_cached_blocks():
+    """LMCache's lazy offload walks the queue like this, up to a block without a
+    successor, to see which blocks are reused next."""
+    scheduler, *pools = _split_pools()
+    _turn(scheduler, range(4 * BS + 1))
+    for pool in pools:
+        walked = []
+        block = pool.free_block_queue.fake_free_list_head.next_free_block
+        while block.next_free_block is not None:
+            walked.append(block.block_id)
+            block = block.next_free_block
+        idle = [*pool.iter_cached_idle_blocks()]
+        blocks = [*pool.free_block_queue.get_all_free_blocks(), *idle]
+        assert idle and [i for i in walked if i >= 0] == [b.block_id for b in blocks]
+
+
 def _resumable(cache: SnapshotCache) -> list[int]:
     return sorted(node.position for node in cache.nodes.values() if node.resumable)
 
@@ -1057,18 +1073,15 @@ def test_a_failed_load_does_not_cost_others_their_cache(layout: str, case: str):
 
 
 @pytest.mark.parametrize(
-    ("name", "lazy", "problem"),
+    ("name", "problem"),
     [
-        (None, False, None),
-        ("SimpleCPUOffloadConnector", False, None),
-        # LMCache's lazy offload stores the blocks it finds in the pool's free
-        # queue. A snapshot's idle blocks are not there.
-        ("SimpleCPUOffloadConnector", True, "lmcache.mp.lazy_offload"),
-        ("ExampleConnector", False, r"MultiConnector\).*#supported"),
+        (None, None),
+        ("SimpleCPUOffloadConnector", None),
+        ("ExampleConnector", r"MultiConnector\).*#supported"),
     ],
 )
-def test_connector_support_selects_the_mode(name, lazy, problem):
-    extra = {"lmcache.mp.lazy_offload": lazy}
+def test_connector_support_selects_the_mode(name, problem):
+    extra = {}
     for child in (name, "MultiConnector"):
         config = dict(kv_connector=child, kv_connector_extra_config=extra)
         extra = {"connectors": [config | {"kv_role": "kv_both"}]}

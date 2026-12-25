@@ -75,9 +75,15 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         cache = self.snapshot_cache
         cache.pools, cache.pool_gids = pools, {}
         for gid in self.layout.cacheable_group_ids:
-            pools[gid].prefix_cache = cache
-            pools[gid].make_room = self._make_room
-            cache.pool_gids.setdefault(pools[gid], []).append(gid)
+            pool = pools[gid]
+            pool.prefix_cache = cache
+            pool.make_room = self._make_room
+            cache.pool_gids.setdefault(pool, []).append(gid)
+            # LMCache's lazy offload follows the links of the free queue to find the
+            # blocks to store. Lead them on to the idle blocks that the cache holds.
+            # TODO: drop once lmcache uses `KVCacheManager.iter_free_block_hashes`.
+            tail = pool.free_block_queue.fake_free_list_tail
+            tail.next_free_block = pool.cached_idle_queue.fake_free_list_head
 
     def _make_room(self, pool: BlockPool, num_blocks: int) -> None:
         """The pool knows when it has enough, the cache what to evict."""
