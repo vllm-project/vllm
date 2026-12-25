@@ -16,6 +16,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     finalize_model_weights,
 )
+from vllm.model_executor.offloader import get_offloader
 
 from .meta import (
     SKIP_LOAD_TENSORS,
@@ -331,6 +332,7 @@ def _check_requantization_source_fully_loaded(
 def finalize_layerwise_reload(model: torch.nn.Module, model_config: ModelConfig):
     finalize_layerwise_processing(model, model_config)
     finalize_model_weights(model)
+    get_offloader().refresh_after_reload()
 
 
 def _finalize_attention_layer(
@@ -478,8 +480,11 @@ def _copy_and_restore_kernel_tensors(layer: torch.nn.Module, info: LayerReloadin
     parameters, buffers = info.kernel_tensors
     non_persistent = info.kernel_non_persistent_buffers
     loaded_tensor_names = {name for name, _ in info.loaded_weights}
+    offloader = get_offloader()
     for name, param in parameters.items():
-        param.data.copy_(getattr(layer, name))
+        src = getattr(layer, name)
+        if not offloader.copy_param_for_reload(param, src):
+            param.data.copy_(src)
     for name, buffer in buffers.items():
         if name not in layer._buffers:
             continue

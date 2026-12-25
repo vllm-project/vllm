@@ -9,6 +9,7 @@ CUDA graph compatibility. Events allow the copy stream to join CUDA
 graph captures, ensuring H2D copies are properly captured.
 """
 
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Generator
 from dataclasses import dataclass
@@ -175,6 +176,9 @@ class PrefetchOffloader(BaseOffloader):
         self.module_offloaders: list[_ModuleOffloader] = []
         self.buffer_pool: StaticBufferPool | None = None
         self.total_offloaded_bytes = 0
+        self._param_to_offloader: dict[
+            int, tuple[weakref.ReferenceType[nn.Parameter], _BaseParamOffloader]
+        ] = {}
 
     def wrap_modules(
         self,
@@ -369,9 +373,16 @@ class PrefetchOffloader(BaseOffloader):
         )
 
         # Assign buffer slots and point parameters to GPU buffers
+        self._param_to_offloader.clear()
         for idx, offloader in enumerate(self.module_offloaders):
             slot_idx = idx % self.prefetch_step
             offloader.assign_buffer_slot(self.buffer_pool, slot_idx)
+            for param_offloader in offloader._param_offloaders.values():
+                param = param_offloader._param
+                self._param_to_offloader[id(param)] = (
+                    weakref.ref(param),
+                    param_offloader,
+                )
 
         # Collect offloaded bytes
         for offloader in self.module_offloaders:
@@ -387,6 +398,26 @@ class PrefetchOffloader(BaseOffloader):
         )
 
         # Start initial prefetches
+        self.refresh_after_reload()
+
+    def copy_param_for_reload(self, param: nn.Parameter, src: torch.Tensor) -> bool:
+        entry = self._param_to_offloader.get(id(param))
+        if entry is None:
+            return False
+        param_ref, param_offloader = entry
+        if param_ref() is not param:
+            return False
+        cpu_storage = param_offloader._cpu_storage
+        assert cpu_storage is not None, "CPU storage not initialized"
+        # Wait for any in-flight H2D reads from _cpu_storage on copy_stream
+        # before overwriting _cpu_storage in place.
+        self.sync_prev_onload()
+        cpu_storage.copy_(src)
+        return True
+
+    def refresh_after_reload(self) -> None:
+        if not self.module_offloaders or self.buffer_pool is None:
+            return
         for i in range(min(self.prefetch_step, len(self.module_offloaders))):
             self.module_offloaders[i].start_onload_to_static()
 

@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Generator
 from typing import TYPE_CHECKING
 
+import torch
 import torch.nn as nn
 
 import vllm.envs as envs
@@ -105,6 +106,19 @@ class BaseOffloader(ABC):
 
     def _start_prefetch(self, layer_idx: int) -> None:  # noqa: B027
         """Start layer prefetch. Override in subclasses."""
+        pass
+
+    def copy_param_for_reload(self, param: nn.Parameter, src: torch.Tensor) -> bool:
+        """Copy reloaded weights for an offloaded parameter into its backing
+        storage, if managed by this offloader.
+
+        Returns True when the offloader stored `src` (so `param.data` itself
+        must not be overwritten directly).
+        """
+        return False
+
+    def refresh_after_reload(self) -> None:  # noqa: B027
+        """Refresh any prefetched device buffers after weights are reloaded."""
         pass
 
 
