@@ -40,6 +40,17 @@ from vllm.v1.request import Request, RequestStatus
 logger = init_logger(__name__)
 
 
+@dataclass(slots=True)
+class KVAllocationFailure:
+    """Optional, per-call output for the scheduler's waiting loop.
+
+    A positive shortfall refers to the allocation that failed, including
+    reservations and watermark. Zero means no capacity failure was reported.
+    """
+
+    shortfall: int = 0
+
+
 @dataclass
 class KVCacheBlocks:
     """The allocation result of KVCacheManager, work as the interface between
@@ -598,6 +609,7 @@ class KVCacheManager:
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
         num_decode_step_tokens: int = 0,
+        failure: KVAllocationFailure | None = None,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -629,6 +641,8 @@ class KVCacheManager:
                 full-sequence check must fit within (free blocks - reserved_blocks).
             has_scheduled_reqs: Whether any requests are already scheduled to run
                 this step, controls whether watermark is applied.
+            failure: Optional output for a block shortfall. Reset on each call.
+                Other allocation failures leave the shortfall at zero.
             skip_zeroing_group_ids: Groups whose external-token blocks will be
                 written by an async load and must not be zeroed concurrently.
             num_decode_step_tokens: Slots the first decode step adds past the
@@ -685,6 +699,8 @@ class KVCacheManager:
             A list of new allocated blocks.
 
         """
+        if failure is not None:
+            failure.shortfall = 0
         # A step may need no slots of its own while still adopting computed
         # tokens: an async KV load, or a chunk that ends inside the replayed
         # range of a hit (SWA bounded replay).
@@ -770,6 +786,8 @@ class KVCacheManager:
                 self.block_pool.get_num_free_blocks() - reserved_blocks
             )
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
+                if failure is not None:
+                    failure.shortfall = full_sequence_shortfall
                 return None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
@@ -823,6 +841,8 @@ class KVCacheManager:
                 available_blocks - watermark_blocks,
             )
         ):
+            if failure is not None:
+                failure.shortfall = deficit
             return None
 
         if (

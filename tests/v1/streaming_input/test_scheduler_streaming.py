@@ -1013,3 +1013,60 @@ def test_overflow_update_is_dropped_and_session_resumes():
     assert dropped_output.finish_reason == FinishReason.LENGTH
     assert resumed_output.new_token_ids == [13]
     assert list(session.all_token_ids)[-4:] == [40, 41, 42, 13]
+
+
+@pytest.mark.parametrize("tokens", [64, 176, 304, 305, 320])
+def test_reclaim_only_if_waiter_can_fit_this_step(tokens: int):
+    """With one decode in progress, reclaiming the parked stream gives 19 blocks."""
+    scheduler = create_scheduler(num_blocks=33)
+    parked = DummyRequest("parked", prompt_token_ids=[1] * 192)
+    active = DummyRequest("active", resumable=False, prompt_token_ids=[2] * 192)
+    scheduler.add_request(parked)
+    scheduler.add_request(active)
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=["parked", "active"], sampled_token_ids=[[STOP_TOKEN], [42]]
+        ),
+    )
+
+    scheduler.add_request(
+        DummyRequest("waiter", resumable=False, prompt_token_ids=[3] * tokens)
+    )
+    scheduled = scheduler.schedule()
+    # Active needs 13 of 32 usable blocks. With parked resident only 7 remain.
+    fits = tokens <= 19 * 16
+    reclaim = fits and tokens > 7 * 16
+    assert scheduled.preempted_req_ids == ({"parked"} if reclaim else set())
+    assert ("waiter" in scheduled.num_scheduled_tokens) == fits
+    assert parked.num_computed_tokens == (0 if reclaim else 192)
+    scheduler.update_from_output(
+        scheduled, _stop_output(*scheduled.num_scheduled_tokens)
+    )
+    if not fits:
+        retry = scheduler.schedule()
+        assert retry.num_scheduled_tokens == {"waiter": tokens}
+        assert not retry.preempted_req_ids
+        scheduler.update_from_output(retry, _stop_output("waiter"))
+
+    scheduler.add_request(DummyRequest("parked", prompt_token_ids=[4] * 64))
+    resumed = scheduler.schedule()
+    assert resumed.num_scheduled_tokens == {"parked": 256 if reclaim else 64}
+    assert list(parked.all_token_ids) == [1] * 192 + [4] * 64
+
+
+def test_reclaim_requires_enough_blocks_across_sessions():
+    scheduler = create_scheduler(num_blocks=9)
+    for i in range(3):
+        scheduler.add_request(DummyRequest(str(i), prompt_token_ids=[i] * 32))
+    scheduler.update_from_output(scheduler.schedule(), _stop_output("0", "1", "2"))
+    scheduler.add_request(
+        DummyRequest("waiter", resumable=False, prompt_token_ids=[4] * 96)
+    )
+    scheduled = scheduler.schedule()
+    assert scheduled.num_scheduled_tokens == {"waiter": 96}
+    assert len(scheduled.preempted_req_ids or ()) == 2
+    assert scheduler.num_waiting_for_streaming_input == 3
+    scheduler.finish_requests(list(scheduler.requests), RequestStatus.FINISHED_ABORTED)
+    assert scheduler.num_waiting_for_streaming_input == 0
+    assert scheduler.kv_cache_manager.get_num_free_blocks() == 8

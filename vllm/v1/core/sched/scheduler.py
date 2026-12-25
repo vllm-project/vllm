@@ -44,7 +44,11 @@ from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
 )
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_manager import (
+    KVAllocationFailure,
+    KVCacheBlocks,
+    KVCacheManager,
+)
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
@@ -1186,6 +1190,7 @@ class Scheduler(SchedulerInterface):
 
             step_skipped_waiting: deque[Request] = deque()
             step_skipped_kv_holding: deque[Request] = deque()
+            failure = KVAllocationFailure()
             step_skipped_async_kv: deque[Request] = deque()
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
@@ -1667,6 +1672,7 @@ class Scheduler(SchedulerInterface):
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_tokens_past_hit,
+                    failure=failure,
                     num_new_computed_tokens=num_new_local_computed_tokens,
                     new_computed_blocks=new_computed_blocks,
                     num_lookahead_tokens=effective_lookahead_tokens,
@@ -1695,7 +1701,9 @@ class Scheduler(SchedulerInterface):
                     if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
-                    if not self._try_reclaim_streaming_kv(request, scheduled_timestamp):
+                    if not failure.shortfall or not self._try_reclaim_streaming_kv(
+                        request, scheduled_timestamp, failure.shortfall
+                    ):
                         break
                     # Retry the head. The victim now has no computed tokens.
                     continue
@@ -2150,6 +2158,7 @@ class Scheduler(SchedulerInterface):
         self,
         request: Request,
         timestamp: float,
+        shortfall: int,
     ) -> bool:
         """Reclaim one idle session without ending its stream."""
         # A skipped session may already be in deferred_waiting. Visit each
@@ -2171,6 +2180,22 @@ class Scheduler(SchedulerInterface):
         ]
         if not candidates:
             return False
+
+        # Running requests can release KV on a future step. If even freeing
+        # every candidate cannot admit the head now, keep their history.
+        # Count references as an upper bound: shared and null blocks can
+        # overestimate the gain, but can never rule out a feasible retry.
+        # A custom reclaimer may provide extra capacity on the next attempt.
+        if self.running and self.kv_cache_manager.reclaim_blocks is None:
+            remaining = shortfall
+            for candidate in candidates:
+                blocks = self.kv_cache_manager.get_blocks(candidate.request_id)
+                remaining -= sum(map(len, blocks.blocks))
+                if remaining <= 0:
+                    break
+            else:
+                return False
+
         # Prefer paused sessions, then lower priority and more recent arrivals.
         victim = max(
             candidates,
