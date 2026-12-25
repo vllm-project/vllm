@@ -625,7 +625,9 @@ class FlexibleArgumentParser(ArgumentParser):
         flattened list with argparse like pattern.
 
         Supports both flat configs and nested YAML structures. A `false` value
-        becomes `--no-<key>` if `parser` (default: this parser) defines it.
+        becomes `--no-<key>` if `parser` (default: this parser) defines it. A
+        list repeats an `append` flag per item and is passed as one JSON string
+        to a flag that takes JSON.
 
         Flat config example:
         ```yaml
@@ -676,7 +678,15 @@ class FlexibleArgumentParser(ArgumentParser):
                 elif (no_key := f"--no-{key}".replace("_", "-")) in option_strings:
                     processed_args.append(no_key)
             elif isinstance(value, list):
-                if value:
+                if not value:
+                    continue
+                action = option_strings.get(f"--{key}".replace("_", "-"))
+                if isinstance(action, argparse._AppendAction):
+                    for item in value:
+                        processed_args += ["--" + key, str(item)]
+                elif action is not None and action.type is json.loads:
+                    processed_args += ["--" + key, json.dumps(value)]
+                else:
                     processed_args.append("--" + key)
                     for item in value:
                         processed_args.append(str(item))

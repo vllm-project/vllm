@@ -90,6 +90,23 @@ def test_config_false_turns_off_serve_flag(vllm_parser, tmp_path, key):
     assert args.enable_prefix_caching is False
 
 
+def test_config_lists_for_repeated_and_json_flags(vllm_parser, tmp_path):
+    """YAML lists work for `--middleware` (repeated) and CORS (JSON) flags."""
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model: Qwen/Qwen3-0.6B\n"
+        "middleware: [a.b, c.d]\n"
+        "allowed-origins: ['http://a.example', 'http://b.example']\n"
+        "allowed_methods: [GET, POST]\n"
+    )
+
+    args = vllm_parser.parse_args(["serve", "--config", str(config_file)])
+
+    assert args.middleware == ["a.b", "c.d"]
+    assert args.allowed_origins == ["http://a.example", "http://b.example"]
+    assert args.allowed_methods == ["GET", "POST"]
+
+
 def test_logging_config_cli_args(serve_parser):
     args = serve_parser.parse_args(
         [

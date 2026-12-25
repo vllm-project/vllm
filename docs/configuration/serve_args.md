@@ -25,6 +25,13 @@ uvicorn-log-level: "info"
 
 Boolean flags take `true` or `false`. `false` turns a flag off, like `--no-<flag>` on the command line.
 
+Arguments that take several values, such as `middleware` or `allowed-origins`, take a YAML list:
+
+```yaml
+middleware: [my_app.auth_middleware, my_app.log_middleware]
+allowed-origins: ["https://app.example.com"]
+```
+
 To use the above config file:
 
 ```bash
