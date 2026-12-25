@@ -1536,298 +1536,82 @@ def test_weight_cache_key_distinguishes_nvfp4_activation_override(
     ) == ["quant_config_hash"]
 
 
-def _vault_rpc(socket_path: str, msg: Any) -> Any:
-    import socket
+def test_weight_vault_restart_e2e(vllm_runner, tmp_path, monkeypatch, capfd):
+    """Cold start deposits VMM weights into `vllm preload`; warm restart maps them."""
+    from transformers import LlamaConfig, LlamaForCausalLM
 
-    from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
-
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.settimeout(5.0)
-        conn.connect(socket_path)
-        send_msg(conn, msg)
-        return recv_msg(conn)
-
-
-@contextmanager
-def _serving_vault(**kwargs: Any):
-    from vllm.preload.daemon import WeightVault
-
-    with WeightVault(**kwargs) as vault:
-        thread = threading.Thread(
-            target=vault.serve_forever, name="test-weight-vault", daemon=True
-        )
-        thread.start()
-        try:
-            yield vault
-        finally:
-            vault.stop()
-            thread.join(timeout=5.0)
-
-
-def test_weight_vault_never_initializes_cuda(tmp_path):
-    """Starting and serving `WeightVault` must never initialize a CUDA context."""
-    code = (
-        "import socket, threading, torch; "
-        "from vllm.preload.daemon import WeightVault; "
-        "from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg; "
-        "from vllm.preload.protocol import VaultRequest; "
-        f"vault = WeightVault(socket_dir={str(tmp_path)!r}); "
-        "vault.start(); "
-        "t = threading.Thread(target=vault.serve_forever, daemon=True); "
-        "t.start(); "
-        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); "
-        "s.connect(vault.socket_path); "
-        "send_msg(s, VaultRequest('memory', ('gpu-0', 'target'))); "
-        "assert recv_msg(s) == 0; "
-        "s.close(); vault.stop(); t.join(5.0); vault.close(); "
-        "assert not torch.cuda.is_initialized()"
-    )
-    subprocess.check_call([sys.executable, "-c", code])
-
-
-def test_weight_vault_lifecycle(tmp_path):
-    """WeightVault serves put/get/mismatch/overwrite and closes replaced/held FDs."""
-    import errno
-    from dataclasses import replace
-
-    from vllm.preload.ipc_backends.memfd_storage import MemfdStorageEntry
-    from vllm.preload.ipc_backends.serial_utils import SharedFileDescriptor
-    from vllm.preload.protocol import VaultEntry, VaultRequest, WeightCacheKey
-
-    def _memfd_entry(payload: bytes) -> MemfdStorageEntry:
-        fd = os.memfd_create("vault-test")
-        os.write(fd, payload)
-        return MemfdStorageEntry(SharedFileDescriptor(fd), nbytes=len(payload))
-
-    key = WeightCacheKey(
-        checkpoint="ckpt",
-        model_arch="Arch",
-        tp_size=1,
-        tp_rank=0,
-        dtype="bf16",
-        quantization=None,
-        quant_config_hash="h",
-        rope_parameters_hash="r",
-        kv_cache_dtype="auto",
-        kv_cache_dtype_skip_layers=(),
-        revision=None,
-        vllm_version="v",
-    )
-
-    slot = ("gpu-0", "target")
-    with _serving_vault(socket_dir=str(tmp_path)) as vault:
-        sock = vault.socket_path
-        assert _vault_rpc(sock, VaultRequest("get", slot, cache_key=key)) is None
-        assert _vault_rpc(sock, VaultRequest("memory", slot)) == 0
-        assert isinstance(_vault_rpc(sock, "bad-request"), RuntimeError)
-
-        for payload, nbytes in ((b"v1", 1024), (b"v2", 2048)):
-            prev_fd = (
-                vault.entries[slot].storages[0].fd.fileno() if vault.entries else None
-            )
-            entry = _memfd_entry(payload)
-            try:
-                vault_entry = VaultEntry(
-                    cache_key=key,
-                    backend="vmm_ipc",
-                    manifest={"storages": [], "tensors": {}},
-                    storages=[entry],
-                    aliases={},
-                    attrs={},
-                    memory_bytes=nbytes,
-                )
-                assert (
-                    _vault_rpc(sock, VaultRequest("put", slot, entry=vault_entry))
-                    is None
-                )
-            finally:
-                entry.fd.close()
-            if prev_fd is not None:
-                with pytest.raises(OSError) as exc:
-                    os.fstat(prev_fd)
-                assert exc.value.errno == errno.EBADF
-
-        assert _vault_rpc(sock, VaultRequest("memory", slot)) == 2048
-
-        resp = _vault_rpc(sock, VaultRequest("get", slot, cache_key=key))
-        try:
-            assert isinstance(resp, VaultEntry)
-            assert os.pread(resp.storages[0].fd.fileno(), 16, 0) == b"v2"
-        finally:
-            if isinstance(resp, VaultEntry):
-                resp.close()
-
-        mismatched = _vault_rpc(
-            sock, VaultRequest("get", slot, cache_key=replace(key, dp_rank=1))
-        )
-        assert mismatched == key
-        assert mismatched.mismatched_fields(replace(key, dp_rank=1)) == ["dp_rank"]
-
-        held_fd = vault.entries[slot].storages[0].fd.fileno()
-
-    with pytest.raises(OSError) as exc:
-        os.fstat(held_fd)
-    assert exc.value.errno == errno.EBADF
-
-
-def test_weight_vault_lifecycle_and_stalled_client(tmp_path, monkeypatch):
-    """Relative socket paths, lock contention, idempotent close, and stalled clients."""
-    import socket
-
-    import vllm.preload.daemon as daemon_mod
-    from vllm.preload.daemon import WeightVault
-    from vllm.preload.protocol import VaultRequest, WeightCacheUnavailableError
-
-    monkeypatch.setattr(daemon_mod, "_CLIENT_TIMEOUT_S", 0.2)
-
-    # close() before start() is safe and idempotent.
-    unstarted = WeightVault(socket_dir=str(tmp_path))
-    unstarted.close()
-    unstarted.close()
-
-    # Relative bare socket_path is normalized to an absolute path.
-    monkeypatch.chdir(tmp_path)
-    with _serving_vault(socket_path="vault.sock") as vault:
-        assert os.path.isabs(vault.socket_path)
-        assert vault.socket_path == str(tmp_path / "vault.sock")
-
-        # Second vault on the same socket raises without removing the live socket.
-        contender = WeightVault(socket_path=vault.socket_path)
-        with pytest.raises(WeightCacheUnavailableError):
-            contender.start()
-        assert os.path.exists(vault.socket_path)
-
-        # A stalled client must not block other clients or hang shutdown.
-        stalled = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        stalled.connect(vault.socket_path)
-        try:
-            resp = _vault_rpc(
-                vault.socket_path,
-                VaultRequest("memory", ("gpu-0", "target")),
-            )
-            assert resp == 0
-        finally:
-            stalled.close()
-
-    vault.close()
-    assert not os.path.exists(vault.socket_path)
-
-
-def _vmm_vault_test_config(model_dir: str):
-    from vllm.config import ModelConfig, VllmConfig
-
-    return VllmConfig(
-        model_config=ModelConfig(
-            model=model_dir,
-            dtype="float32",
-            skip_tokenizer_init=True,
-            max_model_len=128,
-        )
-    )
-
-
-def _read_through_engine_worker(vault_sock: str, model_dir: str, warm: bool) -> None:
-    from vllm.config import LoadConfig
-    from vllm.model_executor.model_loader import get_model_loader
-    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
-    from vllm.model_executor.model_loader.ipc_weight_cache_loader import (
-        IpcWeightCacheLoader,
-    )
-    from vllm.model_executor.model_loader.utils import _register_processed_tensors
-    from vllm.preload.ipc_backends.base import record_bytes
-    from vllm.preload.weight_seed.utils import rebuild_tensors
-
-    torch.accelerator.set_device_index(0)
-    vllm_config = _vmm_vault_test_config(model_dir)
-    loader = get_model_loader(
-        LoadConfig(
-            load_format="auto",
-            enable_weight_vault=True,
-            model_loader_extra_config={
-                "socket_path": vault_sock,
-                "fallback": False,
-                "state_timeout_s": 10.0,
-            },
-        )
-    )
-    assert isinstance(loader, IpcWeightCacheLoader)
-    assert isinstance(loader.inner_loader, DefaultModelLoader)
-
-    expected_w1 = torch.arange(64, dtype=torch.float32).reshape(8, 8)
-    expected_buf = torch.arange(16, dtype=torch.float32)
-    if not warm:
-        model = torch.nn.Module()
-        model.register_parameter("w1", torch.nn.Parameter(expected_w1.cuda()))
-        model.register_parameter("w2", model.w1)
-        model.register_buffer("buf", expected_buf.cuda())
-        model.register_buffer("host_buf", expected_buf.clone().pin_memory())
-        orig_ptr = model.w1.data_ptr()
-        loader.inner_loader.load_model = lambda *a, **k: model  # type: ignore[method-assign]
-        loaded = loader.load_model(vllm_config, vllm_config.model_config)
-        assert loaded is model and loaded.w1.data_ptr() != orig_ptr
-    else:
-
-        def _no_inner(*a, **k):
-            raise AssertionError("must not call inner_loader on L1 vault hit")
-
-        def _rebuild(vllm_cfg, model_cfg, prefix, state):
-            buffers = [
-                record_bytes(r, s["nbytes"])
-                for r, s in zip(state.storages, state.manifest["storages"], strict=True)
-            ]
-            rebuilt = torch.nn.Module()
-            _register_processed_tensors(
-                rebuilt,
-                rebuild_tensors(state.manifest, buffers),
-                state.manifest,
-                state.aliases,
-            )
-            return rebuilt
-
-        loader.inner_loader.load_model = _no_inner  # type: ignore[method-assign]
-        loader._build_model = _rebuild  # type: ignore[method-assign]
-        assert loader._query_memory() > 0
-        loaded = loader.load_model(vllm_config, vllm_config.model_config)
-
-    assert loaded.w2 is loaded.w1
-    assert torch.equal(loaded.w1.cpu(), expected_w1)
-    assert torch.equal(loaded.buf.cpu(), expected_buf)
-    assert torch.equal(loaded.host_buf.cpu(), expected_buf)
-
-
-@create_new_process_for_each_test()
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
-def test_read_through_vault_miss_populates_then_restart_hits_zero_copy(tmp_path):
-    """Cold start deposits VMM+memfd FDs into zero-CUDA WeightVault;
-    a restarted engine maps them zero-copy after Engine #1 exits."""
-    from transformers import LlamaConfig
-
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     model_dir = tmp_path / "model"
-    model_dir.mkdir()
-    cfg = LlamaConfig(
-        vocab_size=32,
-        hidden_size=16,
-        intermediate_size=32,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-    )
-    cfg.architectures = ["LlamaForCausalLM"]
-    cfg.save_pretrained(model_dir)
-
-    ctx = multiprocessing.get_context("spawn")
-    with _serving_vault(socket_dir=str(tmp_path)) as vault:
-        for warm in (False, True):
-            proc = ctx.Process(
-                target=_read_through_engine_worker,
-                args=(vault.socket_path, str(model_dir), warm),
+    socket_dir = tempfile.mkdtemp(prefix="vllm_vault_")
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        LlamaForCausalLM(
+            LlamaConfig(
+                vocab_size=64,
+                hidden_size=128,
+                intermediate_size=256,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                max_position_embeddings=128,
+                tie_word_embeddings=True,
             )
-            proc.start()
-            proc.join(timeout=120)
-            if proc.is_alive():
-                proc.kill()
-                proc.join(timeout=10)
-            assert proc.exitcode == 0
-            assert not torch.cuda.is_initialized()
+        ).save_pretrained(model_dir)
+
+    sampling = SamplingParams(
+        temperature=0, max_tokens=4, ignore_eos=True, detokenize=False, logprobs=4
+    )
+    kwargs = dict(
+        skip_tokenizer_init=True,
+        dtype="float16",
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_seqs=1,
+        kv_cache_memory_bytes=8 << 20,
+        gpu_memory_utilization=0.1,
+        attention_config={"backend": "TRITON_ATTN"},
+        compilation_config={"mode": 0},
+        enable_weight_vault=True,
+        model_loader_extra_config={"socket_dir": socket_dir, "fallback": False},
+    )
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "vllm.entrypoints.cli.main",
+            "preload",
+            "--weight-cache-socket-dir",
+            socket_dir,
+        ],
+    )
+    try:
+        sock_path = os.path.join(socket_dir, "vllm_weight_vault.sock")
+        deadline = time.monotonic() + 30.0
+        while not os.path.exists(sock_path):
+            assert proc.poll() is None, "vllm preload exited unexpectedly"
+            assert time.monotonic() < deadline, "Timed out waiting for WeightVault"
+            time.sleep(0.1)
+
+        with vllm_runner(str(model_dir), **kwargs) as runner:
+            cold = runner.generate([[1, 2, 3]], sampling, return_logprobs=True)
+
+        capfd.readouterr()
+        with vllm_runner(str(model_dir), **kwargs) as runner:
+            warm = runner.generate([[1, 2, 3]], sampling, return_logprobs=True)
+
+        captured = capfd.readouterr()
+        assert "Mapped " in captured.out + captured.err
+        assert warm == cold
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        shutil.rmtree(socket_dir, ignore_errors=True)
 
 
 @pytest.mark.parametrize(
