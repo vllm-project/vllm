@@ -153,7 +153,6 @@ def test_kv_connector_rejects_expandable_segments(monkeypatch, kv_connector):
 
 
 def test_kv_connector_allows_expandable_segments_with_sleep_mode(monkeypatch):
-    """PyTorch bypasses expandable segments for the CuMem sleep-mode pool."""
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     _build_config(kv_connector="MooncakeConnector", enable_sleep_mode=True)
 

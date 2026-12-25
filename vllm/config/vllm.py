@@ -1535,8 +1535,8 @@ class VllmConfig:
         # pins memory, so we conservatively reject the combination whenever
         # any KV connector is configured.
         #
-        # PyTorch bypasses expandable segments for pools with a custom
-        # allocator (pytorch/pytorch#169491), including the CuMem KV cache pool.
+        # CuMem is exempt because PyTorch skips expandable segments
+        # for pools with a custom allocator.
         if "expandable_segments:True" not in os.environ.get(
             "PYTORCH_CUDA_ALLOC_CONF", ""
         ):
