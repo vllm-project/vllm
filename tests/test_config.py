@@ -164,11 +164,11 @@ def test_dspark_refuses_unsupported_draft_quantization(architecture, field, valu
         ),
         target_model_config=SimpleNamespace(hf_config=hf_config, architectures=[]),
         dspark_draft_topk=None,
+        dspark_tree_num_drafts=None,
+        dspark_tree_beam_widths=None,
         use_confidence_head=None,
         quantization=None,
         draft_lm_head_quantization=None,
-        dspark_tree_num_drafts=None,
-        dspark_tree_beam_widths=None,
         num_speculative_tokens=7,
     )
     setattr(spec, field, value)
@@ -208,14 +208,14 @@ def test_dspark_target_lm_head_quantization_needs_tp2_on_gfx950(
             tensor_parallel_size=tp_size, enable_elastic_ep=elastic_ep
         ),
         dspark_draft_topk=None,
+        dspark_tree_num_drafts=None,
+        dspark_tree_beam_widths=None,
         use_confidence_head=None,
         quantization=None,
         draft_lm_head_quantization=QuantizationConfigArgs(
             lm_head="fp8_per_channel"
         ).lm_head,
         target_lm_head_quantization="fp8",
-        dspark_tree_num_drafts=None,
-        dspark_tree_beam_widths=None,
         num_speculative_tokens=7,
     )
     refusal = pytest.raises(ValueError, match="target_lm_head_quantization")

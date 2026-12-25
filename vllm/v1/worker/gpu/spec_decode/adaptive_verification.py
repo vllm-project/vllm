@@ -14,6 +14,7 @@ import vllm.envs as envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
@@ -95,6 +96,7 @@ def _assign_draft_token_budget_kernel(
     NUM_STEPS: tl.constexpr,
     BLOCK_REQS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    IS_CUMULATIVE: tl.constexpr = False,
 ):
     # Survival probabilities are non-negative, so their float bits order like
     # the values; ineligible slots store -1 to rank below every real draft.
@@ -113,7 +115,9 @@ def _assign_draft_token_budget_kernel(
             # Sanitize non-finite / out-of-range confidences and canonicalize
             # -0.0 -> +0.0 so int32 bit-order binary search stays in [0, 1.0].
             prob = tl.where((prob == prob) & (prob > 0.0), tl.minimum(prob, 1.0), 0.0)
-            survival = survival * prob + 0.0
+            # Tree mode passes pre-multiplied ancestor-closed cumulative
+            # arrival probabilities S(u) ordered non-increasingly.
+            survival = prob + 0.0 if IS_CUMULATIVE else survival * prob + 0.0
             bits = tl.where(step < capacity, survival.to(tl.int32, bitcast=True), -1)
             tl.store(survival_ptr + reqs * NUM_STEPS + step, bits, mask=mask)
     tl.debug_barrier()
@@ -159,14 +163,17 @@ def assign_draft_token_budget(
     draft_budget: int,
     survival: torch.Tensor,
     *,
+    is_cumulative: bool = False,
     tie_offset: int = 0,
 ) -> None:
     """Admit the globally best `draft_budget` draft slots, in place.
 
     Every (request, step) slot is scored by its survival probability, the running
-    product of that request's per-position confidences, and the highest scores win.
-    Survival only decreases along a request, so the winners are always a prefix of
-    each request's steps and only per-request counts are needed.
+    product of that request's per-position confidences (or directly by
+    pre-multiplied monotone cumulative tree arrival probabilities when
+    `is_cumulative=True`), and the highest scores win. Survival only decreases
+    along each request's physical node order, so the winners always form a
+    connected rooted prefix and only per-request counts are needed.
 
     `capacities` enters holding each request's scheduled draft count (which bounds its
     eligible slots) and leaves holding the admitted count. The caller only calls this
@@ -189,6 +196,7 @@ def assign_draft_token_budget(
         NUM_STEPS=num_steps,
         BLOCK_REQS=256,
         BLOCK_SIZE=1024,
+        IS_CUMULATIVE=is_cumulative,
         num_warps=8,
     )
 
@@ -199,21 +207,41 @@ class _LiveTimingSlot:
 
     verify_start: torch.Event
     verify_end: torch.Event
+    commit_start: torch.Event
+    commit_end: torch.Event
     draft_start: torch.Event
     draft_end: torch.Event
+    actual_commit_tokens_cpu: torch.Tensor
     pred_verify_ms: float = 0.0
     pred_verify_base_ms: float = 0.0
     pred_verify_ctx_ms: float = 0.0
     pred_draft_ms: float = 0.0
     pred_draft_base_ms: float = 0.0
     pred_draft_ctx_ms: float = 0.0
+    commit_num_reqs: int = 0
     skipped_drafts: bool = False
     verify_recorded: bool = False
+    commit_recorded: bool = False
     armed: bool = False
 
     @classmethod
     def create(cls, device: torch.device) -> "_LiveTimingSlot":
-        return cls(*(torch.Event(enable_timing=True, device=device) for _ in range(4)))
+        def _ev() -> torch.Event:
+            return torch.Event(enable_timing=True, device=device)
+
+        return cls(
+            verify_start=_ev(),
+            verify_end=_ev(),
+            commit_start=_ev(),
+            commit_end=_ev(),
+            draft_start=_ev(),
+            draft_end=_ev(),
+            actual_commit_tokens_cpu=torch.zeros(
+                1,
+                dtype=torch.int32,
+                pin_memory=current_platform.is_pin_memory_available(),
+            ),
+        )
 
 
 class UndraftedConfidence:
@@ -293,6 +321,7 @@ class _BatchDraftBudget(NamedTuple):
     num_sampling_requests: int = 0
     ctx_lens_np: np.ndarray | None = None
     draft_active_ms: float = 0.0
+    num_decode_commit_reqs: int = 0
     is_mixed_prefill: bool = False
     mixed_hurdle_rate: float = 0.0
 
@@ -324,19 +353,24 @@ class AdaptiveVerificationManager:
         *,
         is_tp_rank_0: bool = True,
         supports_skip_drafts: bool = False,
+        is_tree_mode: bool = False,
+        dp_size: int = 1,
     ) -> None:
         """Initialize all host-side runtime/calibration fields cleanly."""
+        self.is_tree_mode = bool(is_tree_mode)
         self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
         self._cost_surface: CostSurface2D | None = None
         self._cudagraph_limit = 0
         self._capture_sizes: tuple[int, ...] = ()
         self._batch_budget: _BatchDraftBudget | None = None
+        self._dp_size = max(1, int(dp_size))
         self._is_tp_rank_0 = is_tp_rank_0
         self.supports_skip_drafts = supports_skip_drafts
         self._kappa_verify = 1.0
         self._kappa_ctx = 1.0
         self._kappa_draft = 1.0
         self._kappa_draft_ctx = 1.0
+        self._kappa_commit = 1.0
         self._live_step_count = 0
         self._live_sync_step = 0
         self._live_slots: list[_LiveTimingSlot] = []
@@ -350,6 +384,8 @@ class AdaptiveVerificationManager:
         self._skip_probe_warmup_steps = 0
         self._verify_probe_pending = False
         self._mean_survival_ema: np.ndarray | None = None
+        self._cold_prior: np.ndarray | None = None
+        self._cold_prior_gpu: torch.Tensor | None = None
         self._tie_step = 0
         self._available_draft_slots: np.ndarray = np.empty(0, dtype=np.int32)
         self._copy_events: list[torch.Event] | None = None
@@ -366,6 +402,12 @@ class AdaptiveVerificationManager:
         self._stale_slots: list[np.ndarray] = []
         self._undrafted: UndraftedConfidence | None = None
 
+    @property
+    def pending_draft_budget(self) -> int | None:
+        return (
+            self._batch_budget.draft_budget if self._batch_budget is not None else None
+        )
+
     def __init__(
         self,
         req_states: "RequestState",
@@ -375,6 +417,8 @@ class AdaptiveVerificationManager:
         copy_admitted_drafts_to_host: bool = False,
         max_concurrent_batches: int = 2,
         supports_skip_drafts: bool = False,
+        is_tree_mode: bool = False,
+        dp_size: int = 1,
     ):
         self.req_states = req_states
         self.num_speculative_steps = req_states.num_speculative_steps
@@ -390,7 +434,15 @@ class AdaptiveVerificationManager:
         self._init_runtime_state(
             is_tp_rank_0=get_tp_group().rank_in_group == 0,
             supports_skip_drafts=supports_skip_drafts,
+            is_tree_mode=is_tree_mode,
+            dp_size=dp_size,
         )
+        if self.is_tree_mode and self.num_speculative_steps > 0:
+            # Tree slots store cumulative arrival probabilities S(u), not all-1.
+            self._cold_prior = 0.8 ** np.arange(
+                self.num_speculative_steps, dtype=np.float32
+            )
+            self._cold_prior_gpu = torch.from_numpy(self._cold_prior).to(device)
         if self._is_tp_rank_0:
             self._live_slots = [
                 _LiveTimingSlot.create(device)
@@ -454,14 +506,33 @@ class AdaptiveVerificationManager:
         self._stale_idx = 0
         self._early_exit_params_set_this_step = False
         for slot in self._stale_confidences:
-            slot.np.fill(1.0)
+            slot.np[:] = self._cold_prior_val()
+
+    def _cold_prior_val(self) -> np.ndarray | float:
+        return self._cold_prior if self._cold_prior is not None else 1.0
+
+    def _reset_gpu_confidence_row(self, req_idx: int) -> None:
+        if (
+            self._cold_prior_gpu is not None
+            and self._confidence_probs.device == self._cold_prior_gpu.device
+        ):
+            self._confidence_probs[req_idx].copy_(self._cold_prior_gpu)
+        elif self._cold_prior is not None:
+            async_tensor_h2d(self._cold_prior, out=self._confidence_probs[req_idx])
+        else:
+            self._confidence_probs[req_idx].fill_(1.0)
 
     def warmup_budget_kernel(self) -> None:
         """JIT the draft-budget kernel so the first binding step doesn't compile."""
         capacities = self._batch_draft_capacity[:1].fill_(self.num_speculative_steps)
         idx_mapping = torch.zeros(1, dtype=torch.int64, device=capacities.device)
         assign_draft_token_budget(
-            self._confidence_probs, idx_mapping, capacities, 1, self._draft_survival
+            self._confidence_probs,
+            idx_mapping,
+            capacities,
+            1,
+            self._draft_survival,
+            is_cumulative=self.is_tree_mode,
         )
 
     def enable_draft_early_exit(self, early_exit: "DraftEarlyExit") -> None:
@@ -507,7 +578,7 @@ class AdaptiveVerificationManager:
                 )
                 self._stale_slots[slot_idx] = np.zeros(0, dtype=np.intp)
         if resets:
-            self._stale_confidences[slot_idx].np[resets] = 1.0
+            self._stale_confidences[slot_idx].np[resets] = self._cold_prior_val()
             if self._undrafted is not None:
                 self._stale_num_drafted[slot_idx].np[resets] = (
                     self.num_speculative_steps
@@ -522,16 +593,17 @@ class AdaptiveVerificationManager:
         self._gpu_valid_steps[req_idx] = self.num_speculative_steps
         if self._undrafted is not None:
             self._undrafted.reset(req_idx)
+        cold = self._cold_prior_val()
         for i, buf in enumerate(self._stale_confidences):
             if not self._stale_synced or self._stale_synced[i]:
-                buf.np[req_idx].fill(1.0)
+                buf.np[req_idx] = cold
                 if self._undrafted is not None:
                     self._stale_num_drafted[i].np[req_idx] = self.num_speculative_steps
                 self._stale_observed[i][req_idx] = False
                 self._stale_valid_steps[i][req_idx] = self.num_speculative_steps
             else:
                 self._pending_resets[i].append(req_idx)
-        self._confidence_probs[req_idx].fill_(1.0)
+        self._reset_gpu_confidence_row(req_idx)
         self._available_draft_slots[req_idx] = self.num_speculative_steps
 
     def set_draft_availability(self, slots: np.ndarray, num_drafts: int) -> None:
@@ -572,7 +644,18 @@ class AdaptiveVerificationManager:
                 eff_max_model_len - decode_width - 1,
             ),
         )
-        l0 = min(64, l1)
+        page_size = max(1, int(kv_block_size))
+        if not self.is_tree_mode:
+            l0 = min(64, l1)
+        elif l1 > 2 * page_size:
+            # Anchor L0 two tokens before a KV page boundary so startup tree
+            # commit probes exercise cross-page writes without collapsing l1-l0.
+            l0 = max(
+                page_size - 2,
+                (min(max(64, page_size), l1) // page_size) * page_size - 2,
+            )
+        else:
+            l0 = min(64, l1 // 4)
 
         caps: list[tuple[int, int, int]] = (
             [
@@ -928,12 +1011,20 @@ class AdaptiveVerificationManager:
         """Consume a completed timing slot without blocking the host."""
         if not slot.armed:
             return
+        had_commit = slot.commit_recorded
         ready = slot.draft_end.query()
         slot.armed = False
         slot.verify_recorded = False
+        if had_commit:
+            slot.commit_recorded = False
         if not ready:
             return
         actual_v = float(slot.verify_start.elapsed_time(slot.verify_end))
+        actual_c = (
+            float(slot.commit_start.elapsed_time(slot.commit_end))
+            if had_commit
+            else 0.0
+        )
         actual_d = float(slot.draft_start.elapsed_time(slot.draft_end))
         self._live_step_count += 1
         if self._live_step_count <= _LIVE_EMA_WARMUP_STEPS:
@@ -950,6 +1041,15 @@ class AdaptiveVerificationManager:
             self._kappa_verify = _update_kappa_ema(
                 self._kappa_verify, actual_v, slot.pred_verify_ms
             )
+        if had_commit and self._cost_surface is not None:
+            pred_c = float(
+                self._cost_surface.estimate_commit_ms(
+                    slot.commit_num_reqs,
+                    float(slot.actual_commit_tokens_cpu.item()),
+                    kappa_commit=1.0,
+                )
+            )
+            self._kappa_commit = _update_kappa_ema(self._kappa_commit, actual_c, pred_c)
         if not slot.skipped_drafts:
             if slot.pred_draft_ctx_ms > 0.0:
                 self._kappa_draft, self._kappa_draft_ctx = _update_kappa_pair_ema(
@@ -976,6 +1076,7 @@ class AdaptiveVerificationManager:
         skipped_drafts: bool = False,
         *,
         context_lens: np.ndarray | None = None,
+        tree_verify: bool | None = None,
     ) -> None:
         """Start non-blocking same-stream timing for a real target forward."""
         if self.cost_tables is None or num_reqs <= 0 or num_tokens <= 0:
@@ -999,12 +1100,14 @@ class AdaptiveVerificationManager:
                 self._kappa_ctx,
                 self._kappa_draft,
                 self._kappa_draft_ctx,
+                self._kappa_commit,
             ) = get_tp_group().broadcast_object(
                 (
                     self._kappa_verify,
                     self._kappa_ctx,
                     self._kappa_draft,
                     self._kappa_draft_ctx,
+                    self._kappa_commit,
                 ),
                 src=0,
             )
@@ -1012,6 +1115,7 @@ class AdaptiveVerificationManager:
             self._active_live_slot = None
             return
 
+        use_ord_zero = not tree_verify if tree_verify is not None else None
         if (surface := self._cost_surface) is not None:
             base_arr, ctx_arr = surface.estimate_verify_components(
                 num_reqs,
@@ -1019,6 +1123,7 @@ class AdaptiveVerificationManager:
                 0,
                 mean_context_len,
                 context_lens=context_lens,
+                use_ordinary_zero=use_ord_zero,
             )
             draft_base_ms, draft_ctx_ms, draft_skip_ms = (
                 surface.estimate_draft_components(
@@ -1041,6 +1146,7 @@ class AdaptiveVerificationManager:
                 mean_context_len,
                 context_lens=context_lens,
                 apply_kappa=False,
+                use_ordinary_zero=use_ord_zero,
             )
             slot.pred_verify_ms = float(verify_ms[0])
             slot.pred_verify_base_ms = slot.pred_verify_ms
@@ -1048,8 +1154,10 @@ class AdaptiveVerificationManager:
             slot.pred_draft_ms = draft_skip_ms if skipped_drafts else draft_active_ms
             slot.pred_draft_base_ms = slot.pred_draft_ms
             slot.pred_draft_ctx_ms = 0.0
+        slot.commit_num_reqs = 0
         slot.skipped_drafts = skipped_drafts
         slot.verify_recorded = False
+        slot.commit_recorded = False
         slot.armed = False
         slot.verify_start.record()
         self._active_live_slot = slot
@@ -1059,6 +1167,25 @@ class AdaptiveVerificationManager:
         if slot is not None:
             slot.verify_end.record()
             slot.verify_recorded = True
+
+    def record_live_commit_start(self, num_decode_reqs: int) -> None:
+        """Start dedicated timing pair for deferred tree KV commit & compaction."""
+        slot = self._active_live_slot
+        if slot is None or not slot.verify_recorded:
+            return
+        slot.commit_num_reqs = int(num_decode_reqs)
+        slot.commit_start.record()
+
+    def record_live_commit_end(self, commit_path_len: torch.Tensor) -> None:
+        slot = self._active_live_slot
+        if slot is not None and slot.verify_recorded:
+            slot.commit_end.record()
+            slot.commit_recorded = True
+            # Non-blocking same-stream scalar D2H lands before draft_end,
+            # giving _poll_live_timing_slot the exact realized committed token
+            # count A even after DP refill or mixed-batch masking.
+            realized_a = commit_path_len.sum(dtype=torch.int32).reshape(1)
+            slot.actual_commit_tokens_cpu.copy_(realized_a, non_blocking=True)
 
     def record_live_draft_start(self) -> None:
         slot = self._active_live_slot
@@ -1083,6 +1210,7 @@ class AdaptiveVerificationManager:
         context_lens: np.ndarray | None = None,
         apply_kappa: bool = True,
         use_cudagraph: bool = True,
+        use_ordinary_zero: bool | None = None,
     ) -> tuple[np.ndarray, float, float]:
         """Return (verify_ms[0..max_draft_budget], draft_active_ms, draft_skip_ms)."""
         kappa_v = self._kappa_verify if apply_kappa else 1.0
@@ -1099,6 +1227,7 @@ class AdaptiveVerificationManager:
                 kappa_ctx=kappa_c,
                 context_lens=context_lens,
                 use_cudagraph=use_cudagraph,
+                use_ordinary_zero=use_ordinary_zero,
             )
             draft_active, draft_skip = surface.estimate_draft_ms(
                 num_reqs,
@@ -1154,6 +1283,7 @@ class AdaptiveVerificationManager:
         *,
         scheduler_skip_drafts: bool,
         num_spec_tokens_to_schedule: int,
+        tree_verify: bool | None = None,
     ) -> bool:
         """Decide DP=1 adaptive draft bypass and arm live verify timing."""
         early_exit_updated = self._early_exit_params_set_this_step
@@ -1250,6 +1380,7 @@ class AdaptiveVerificationManager:
                     else (scheduler_skip_drafts or av_skip_drafts)
                 ),
                 context_lens=input_batch.num_computed_tokens_np,
+                tree_verify=tree_verify,
             )
         else:
             self.abort_live_timing()
@@ -1375,7 +1506,11 @@ class AdaptiveVerificationManager:
             )
         valid_cols = np.arange(max_valid)[None, :] < slot_valid[:, None]
         stale_confidences = np.where(valid_cols, stale_confidences, 0.0)
-        survival = np.cumprod(stale_confidences, axis=1, dtype=np.float32)
+        survival = (
+            stale_confidences
+            if self.is_tree_mode
+            else np.cumprod(stale_confidences, axis=1, dtype=np.float32)
+        )
         if len(slots) == 1 and self._mean_survival_ema is not None:
             ema = np.minimum.accumulate(self._mean_survival_ema[:max_valid])
             survival = np.where(valid_cols, 0.5 * survival + 0.5 * ema[None, :], 0.0)
@@ -1402,9 +1537,9 @@ class AdaptiveVerificationManager:
         rate_bypass = float(num_sampling_requests) / max(
             float(verify_ms[0]) + draft_skip_ms, 1e-6
         )
-        # Non-skipping AV can always choose g = 0 in get_num_tokens(); include
-        # that option in rate_active so zero-cost drafters (draft_active ~=
-        # draft_skip) never enter skip_drafts without genuine draft savings.
+        # Include g=0 (active drafter, zero verified drafts) in the Bellman
+        # active curve so zero-cost drafters (draft_active == draft_skip) never
+        # pay skip hysteresis or probe blackout for zero latency savings.
         rate_active = float(num_sampling_requests) / max(
             float(verify_ms[0]) + draft_active_ms, 1e-6
         )
@@ -1417,12 +1552,23 @@ class AdaptiveVerificationManager:
             expected_active = float(num_sampling_requests) + np.cumsum(
                 scores, dtype=np.float64
             )
+            commit_active = (
+                self._cost_surface.estimate_commit_ms(
+                    num_sampling_requests,
+                    expected_active,
+                    kappa_commit=self._kappa_commit,
+                )
+                if self.is_tree_mode
+                else 0.0
+            )
             rate_active = max(
                 rate_active,
                 float(
                     np.max(
                         expected_active
-                        / np.maximum(verify_ms[1:] + draft_active_ms, 1e-6)
+                        / np.maximum(
+                            verify_ms[1:] + commit_active + draft_active_ms, 1e-6
+                        )
                     )
                 ),
             )
@@ -1490,6 +1636,8 @@ class AdaptiveVerificationManager:
         scheduled_tokens: np.ndarray,
         scheduled_drafts: np.ndarray,
         slots: np.ndarray,
+        *,
+        decode_graph_eligible: bool | None = None,
     ) -> int:
         """Token count once the draft budget is trimmed to fit."""
         assert self.cost_tables is not None
@@ -1506,7 +1654,9 @@ class AdaptiveVerificationManager:
         scheduled_drafts = np.minimum(
             raw_scheduled_drafts, self._available_draft_slots[slots]
         )
-        scheduled_drafts = np.where(is_decode_req, scheduled_drafts, 0)
+        scheduled_drafts = np.where(is_decode_req, scheduled_drafts, 0).astype(
+            np.int32, copy=False
+        )
         self._ensure_stale_synced(self._stale_idx)
         stale_confidences = np.nan_to_num(
             self._stale_confidences[self._stale_idx].np[slots],
@@ -1527,7 +1677,11 @@ class AdaptiveVerificationManager:
         # Dynamic-K transition & cross-batch absence: never read unwritten tail
         # columns from earlier requests into survival scores or the column EMA.
         stale_confidences = np.where(valid_cols, stale_confidences, 0.0)
-        survival_probability = np.cumprod(stale_confidences, axis=1, dtype=np.float32)
+        survival_probability = (
+            stale_confidences
+            if self.is_tree_mode
+            else np.cumprod(stale_confidences, axis=1, dtype=np.float32)
+        )
         valid = col_idx < scheduled_drafts[:, None]
         valid_obs = valid & valid_cols
         num_draft_reqs = int(np.count_nonzero(scheduled_drafts > 0))
@@ -1540,7 +1694,7 @@ class AdaptiveVerificationManager:
             ema = np.where(
                 col_counts > 0,
                 col_means if ema is None else 0.75 * ema + 0.25 * col_means,
-                1.0 if ema is None else ema,
+                self._cold_prior_val() if ema is None else ema,
             ).astype(np.float32)
             self._mean_survival_ema = ema
             if num_draft_reqs == 1:
@@ -1564,7 +1718,8 @@ class AdaptiveVerificationManager:
             scores = np.sort(survival_probability[valid])[::-1][:max_draft_budget]
         sampling_mask = ctx_lens_np + num_non_draft_tokens >= prefill_lens_np
         num_sampling_requests = int(np.count_nonzero(sampling_mask))
-        draft_cum_gain = np.concatenate(([0.0], np.cumsum(scores, dtype=np.float64)))
+        cum_scores = np.cumsum(scores, dtype=np.float64)
+        draft_cum_gain = np.concatenate(([0.0], cum_scores))
         expected_accepted = num_sampling_requests + draft_cum_gain
         has_prefill = bool(np.any(~is_decode_req))
         # Matches model_runner's decode_graph_eligible rule: a mixed batch with
@@ -1573,12 +1728,34 @@ class AdaptiveVerificationManager:
         mixed_non_decode_graph = bool(
             np.any(~is_decode_req & ~((num_non_draft_tokens == 1) & (ctx_lens_np > 0)))
         )
+        # Under DP>1, decode-graph-eligible batches with drafts vote
+        # tree_verify=True to stay in synced FULL tree graphs even when G=0,
+        # but only while FULL graphs can cover the G=0 base batch; mixed
+        # prefill or larger batches run piecewise/eager ordinary decode at G=0
+        # with no tree KV commit.
+        if decode_graph_eligible is None:
+            decode_graph_eligible = not mixed_non_decode_graph
+        cg_limit = (
+            self._cost_surface.cudagraph_limit
+            if self._cost_surface is not None
+            else self._cudagraph_limit
+        )
+        force_tree_zero = (
+            self.is_tree_mode
+            and self._dp_size > 1
+            and max_draft_budget > 0
+            and decode_graph_eligible
+            and num_non_draft_tokens_total == num_reqs
+            and cg_limit > 0
+            and num_non_draft_tokens_total <= cg_limit
+        )
         verify_ms, draft_active_ms, _ = self._estimate_step_costs(
             num_reqs,
             num_non_draft_tokens_total,
             max_draft_budget,
             context_lens=ctx_lens_np,
             use_cudagraph=not mixed_non_decode_graph,
+            use_ordinary_zero=(False if force_tree_zero else None),
         )
         if has_prefill and max_draft_budget > 0 and num_sampling_requests > 0:
             # Price mixed-batch drafts against the sampling cohort's own optimal
@@ -1594,17 +1771,50 @@ class AdaptiveVerificationManager:
                 max_draft_budget,
                 context_lens=dec_ctx_lens,
                 use_cudagraph=True,
+                use_ordinary_zero=(False if force_tree_zero else None),
             )
-            dec_rates = expected_accepted / (dec_draft_ms + dec_verify_ms)
+            dec_costs = dec_draft_ms + dec_verify_ms
+            marginal_ms = np.maximum(0.0, verify_ms - verify_ms[0])
+            if self.is_tree_mode and self._cost_surface is not None:
+                num_decode_commit_reqs = int(np.count_nonzero(is_decode_req))
+                commit_start = 0 if force_tree_zero else 1
+                expected_commit = float(num_decode_commit_reqs) + (
+                    draft_cum_gain if force_tree_zero else cum_scores
+                )
+                commit_arr = np.zeros_like(verify_ms)
+                commit_arr[commit_start:] = self._cost_surface.estimate_commit_ms(
+                    num_decode_commit_reqs,
+                    expected_commit,
+                    kappa_commit=self._kappa_commit,
+                )
+                dec_costs = dec_costs + commit_arr
+                marginal_ms = marginal_ms + np.maximum(0.0, commit_arr - commit_arr[0])
+            dec_rates = expected_accepted / dec_costs
             early_exit_budget = int(np.argmax(dec_rates))
             step_rate = float(dec_rates[early_exit_budget])
-            marginal_ms = np.maximum(0.0, verify_ms - verify_ms[0])
             draft_budget = int(np.argmax(draft_cum_gain - step_rate * marginal_ms))
             draft_stop_threshold = float(
                 dec_draft_ms / self.num_speculative_steps * step_rate
             )
         else:
-            tokens_per_ms = expected_accepted / (draft_active_ms + verify_ms)
+            costs = draft_active_ms + verify_ms
+            if (
+                self.is_tree_mode
+                and max_draft_budget > 0
+                and self._cost_surface is not None
+            ):
+                num_decode_commit_reqs = int(np.count_nonzero(is_decode_req))
+                commit_start = 0 if force_tree_zero else 1
+                expected_commit = float(num_decode_commit_reqs) + (
+                    draft_cum_gain if force_tree_zero else cum_scores
+                )
+                costs = costs.copy()
+                costs[commit_start:] += self._cost_surface.estimate_commit_ms(
+                    num_decode_commit_reqs,
+                    expected_commit,
+                    kappa_commit=self._kappa_commit,
+                )
+            tokens_per_ms = expected_accepted / costs
             draft_budget = int(np.argmax(tokens_per_ms))
             step_rate = float(tokens_per_ms[draft_budget])
             if int(scheduled_drafts.sum()) == 0 and num_sampling_requests > 0:
@@ -1686,10 +1896,11 @@ class AdaptiveVerificationManager:
             num_sampling_requests=num_sampling_requests,
             ctx_lens_np=ctx_lens_np,
             draft_active_ms=draft_active_ms,
+            num_decode_commit_reqs=int(np.count_nonzero(is_decode_req)),
             is_mixed_prefill=bool(
                 has_prefill and max_draft_budget > 0 and num_sampling_requests > 0
             ),
-            mixed_hurdle_rate=float(
+            mixed_hurdle_rate=(
                 step_rate
                 if (has_prefill and max_draft_budget > 0 and num_sampling_requests > 0)
                 else 0.0
@@ -1714,6 +1925,7 @@ class AdaptiveVerificationManager:
             or batch_desc.cg_mode != CUDAGraphMode.FULL
             or batch_desc.max_query_len is None
             or num_tokens >= batch_desc.num_tokens
+            or (self.is_tree_mode and not batch_desc.tree_verify)
         ):
             return num_tokens
         drafts = batch_budget.eligible_drafts
@@ -1733,35 +1945,74 @@ class AdaptiveVerificationManager:
             and self._cost_surface.has_active_token_cost_in_graph(batch_desc.num_tokens)
             and peer_active > 0
         )
-        if self._cost_surface is None or not has_active_verify:
+        commit_reqs = (
+            batch_budget.num_decode_commit_reqs
+            if batch_budget.num_decode_commit_reqs > 0
+            else int(np.count_nonzero(drafts > 0))
+        )
+        flat_monotone_safe = (
+            not has_active_verify
+            and not batch_budget.is_mixed_prefill
+            and (
+                not self.is_tree_mode
+                or self._cost_surface is None
+                or batch_budget.num_sampling_requests <= commit_reqs
+                or self._cost_surface.commit_per_tok_ms <= 0.0
+            )
+        )
+        if self._cost_surface is None or flat_monotone_safe:
             new_budget = max_graph_budget
         elif (
             batch_budget.draft_cum_gain is None
             or batch_budget.num_sampling_requests <= 0
             or len(batch_budget.draft_cum_gain) <= max_graph_budget
         ):
-            new_budget = min(
-                max_graph_budget, max(budget, peer_active - num_non_draft_tokens)
+            new_budget = (
+                min(max_graph_budget, max(budget, peer_active - num_non_draft_tokens))
+                if has_active_verify
+                else max_graph_budget
             )
         else:
-            # Up to peer_active is hidden behind the bottleneck DP rank; above
-            # peer_active, price residual within-bucket cost continuously using
-            # the same objective as get_num_tokens (Dinkelbach marginal hurdle
-            # for mixed prefill, whole-batch throughput for pure decode).
-            free_budget = min(
-                max_graph_budget, max(budget, peer_active - num_non_draft_tokens)
-            )
+            # Evaluate the full [budget .. max_graph_budget] interval using the
+            # same objective as get_num_tokens (Dinkelbach marginal hurdle for
+            # mixed prefill, whole-batch throughput for pure decode). Peer
+            # occupancy flattens target verify up to free_budget but never
+            # hides per-token tree KV commit cost.
             verify_ms, draft_active_ms, _ = self._estimate_step_costs(
                 drafts.shape[0],
                 num_non_draft_tokens,
                 max_graph_budget,
                 context_lens=batch_budget.ctx_lens_np,
                 use_cudagraph=True,
+                use_ordinary_zero=(False if self.is_tree_mode else None),
             )
             gain_slice = batch_budget.draft_cum_gain[budget : max_graph_budget + 1]
-            eff_verify = np.maximum(verify_ms[budget:], verify_ms[free_budget])
+            if has_active_verify:
+                free_budget = min(
+                    max_graph_budget, max(budget, peer_active - num_non_draft_tokens)
+                )
+                eff_verify = np.maximum(verify_ms[budget:], verify_ms[free_budget])
+            else:
+                eff_verify = np.full(
+                    len(gain_slice),
+                    float(verify_ms[max_graph_budget]),
+                    dtype=np.float64,
+                )
+            commit_arr: np.ndarray | float = (
+                self._cost_surface.estimate_commit_ms(
+                    commit_reqs,
+                    float(commit_reqs) + gain_slice,
+                    kappa_commit=self._kappa_commit,
+                )
+                if self.is_tree_mode
+                else 0.0
+            )
             if batch_budget.is_mixed_prefill and batch_budget.mixed_hurdle_rate > 0.0:
                 marginal_ms = np.maximum(0.0, eff_verify - eff_verify[0])
+                if isinstance(commit_arr, np.ndarray):
+                    marginal_ms = marginal_ms + np.maximum(
+                        0.0, commit_arr - commit_arr[0]
+                    )
                 obj = (gain_slice - gain_slice[0]) - (
                     batch_budget.mixed_hurdle_rate * marginal_ms
                 )
@@ -1773,7 +2024,7 @@ class AdaptiveVerificationManager:
                     else draft_active_ms
                 )
                 rates = (batch_budget.num_sampling_requests + gain_slice) / (
-                    eff_draft + eff_verify
+                    eff_draft + eff_verify + commit_arr
                 )
                 new_budget = budget + int(np.argmax(rates))
             new_budget = get_tp_group().broadcast_object(new_budget, src=0)
@@ -1890,6 +2141,8 @@ class AdaptiveVerificationManager:
             if draft_budget == 0:
                 admitted_np = np.zeros(num_reqs, dtype=np.int32)
             elif batch_budget.uniform_probe_one:
+                # Wake probe: guarantee 1 verified draft per eligible request
+                # (rotating start index when capped) so stale banks get labels.
                 elig_idx = np.flatnonzero(eligible_drafts > 0)
                 if draft_budget < len(elig_idx):
                     start = self._tie_step % len(elig_idx)
@@ -1926,6 +2179,7 @@ class AdaptiveVerificationManager:
                 capacities,
                 draft_budget,
                 self._draft_survival,
+                is_cumulative=self.is_tree_mode,
                 tie_offset=tie_step % max(1, num_reqs),
             )
             # Equal totals alone do not ensure identical request boundaries.
@@ -1983,6 +2237,8 @@ def maybe_create_adaptive_verification_manager(
     target_layer_names: set[str] | None = None,
     additional_attn_cg_support: tuple[AttentionCGSupport, str | None] | None = None,
     copy_admitted_drafts_to_host: bool = False,
+    is_tree_mode: bool = False,
+    dp_size: int = 1,
 ) -> AdaptiveVerificationManager | None:
     if not enable_adaptive_verification:
         return None
@@ -2038,4 +2294,6 @@ def maybe_create_adaptive_verification_manager(
         copy_admitted_drafts_to_host=copy_admitted_drafts_to_host,
         max_concurrent_batches=vllm_config.max_concurrent_batches,
         supports_skip_drafts=supports_skip_drafts,
+        is_tree_mode=is_tree_mode,
+        dp_size=dp_size,
     )

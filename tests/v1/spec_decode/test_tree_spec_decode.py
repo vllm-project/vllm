@@ -40,6 +40,19 @@ CUDA_AVAILABLE = torch.cuda.is_available()
 requires_cuda = pytest.mark.skipif(not CUDA_AVAILABLE, reason="Requires CUDA GPU")
 
 
+@pytest.fixture(autouse=True)
+def _single_rank_tp_group(monkeypatch):
+    from vllm.v1.worker.gpu.spec_decode import adaptive_verification as av_mod
+
+    group = SimpleNamespace(
+        world_size=1,
+        rank_in_group=0,
+        broadcast_object=lambda obj, src=0: obj,
+        broadcast=lambda t, src=0: t,
+    )
+    monkeypatch.setattr(av_mod, "get_tp_group", lambda: group)
+
+
 def _ancestor_masks_from_parents(parents: list[int]) -> list[int]:
     masks: list[int] = []
     for u, p in enumerate(parents):
@@ -871,10 +884,23 @@ def test_dspark_tree_fail_closed_validation():
             _make_spec(dspark_tree_num_drafts=None, dspark_tree_beam_widths=(3, 2))
         )
 
-    # Adaptive verification rejected in PR-2.
-    with pytest.raises(ValueError, match="enable_adaptive_verification"):
+    # Adaptive verification is unlocked in PR-3 (for effective pool_size <= 64).
+    DSparkSpeculatorConfig.apply_options(_make_spec(enable_adaptive_verification=True))
+    # Wide beams with pool_size > 64 remain allowed for Fixed-Tree but are
+    # rejected for Tree-AV (fused single-CTA calibration kernel cap).
+    wide_fixed = _make_spec(
+        dspark_tree_num_drafts=62,
+        dspark_tree_beam_widths=(5, 5, 5, 5, 5, 5),
+        enable_adaptive_verification=False,
+    )
+    DSparkSpeculatorConfig.apply_options(wide_fixed)
+    with pytest.raises(ValueError, match="pool_size <= 64"):
         DSparkSpeculatorConfig.apply_options(
-            _make_spec(enable_adaptive_verification=True)
+            _make_spec(
+                dspark_tree_num_drafts=62,
+                dspark_tree_beam_widths=(5, 5, 5, 5, 5, 5),
+                enable_adaptive_verification=True,
+            )
         )
 
     # HF default dspark_draft_topk rejected even when CLI option is None.
@@ -1070,6 +1096,17 @@ def test_topk_log_probs_cancellation_free_bf16_and_literal_full_cg_dispatch():
     assert tree_hit.cg_mode == CUDAGraphMode.FULL and tree_hit.tree_verify is True
     assert mixed_prefill_miss.cg_mode == CUDAGraphMode.NONE
     assert ord_hit.cg_mode == CUDAGraphMode.FULL and ord_hit.tree_verify is False
+
+    # 3. TreeRejectionSampler accepts enable_adaptive_verification keyword.
+    sampler_stub = SimpleNamespace()
+    v_off = TreeRejectionSampler(
+        sampler_stub, 4, 12, torch.device("cpu"), enable_adaptive_verification=False
+    )
+    v_on = TreeRejectionSampler(
+        sampler_stub, 4, 12, torch.device("cpu"), enable_adaptive_verification=True
+    )
+    assert v_off.enable_adaptive_verification is False
+    assert v_on.enable_adaptive_verification is True
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -1277,26 +1314,21 @@ def test_tree_attn_smem_budget_clamps_stages_and_tiles(monkeypatch):
     # 99 KiB (101376 B, e.g. SM120): standard GQA-128 keeps full 3-stage speed;
     # MQA-256 clamps stages to 2; wide M=256 shrinks block_kv tile to 32.
     assert _select_tree_attn_tile_and_stages(64, 128, 2, 101376) == (64, None)
-    cfg_mqa = _select_tree_attn_tile_and_stages(64, 256, 2, 101376)
-    assert cfg_mqa == (32, 2)
-    assert (
-        _estimate_tree_attn_smem_bytes(64, cfg_mqa[0], 256, 2, cfg_mqa[1])
-        <= 101376 - 4096
-    )
+    bkv_mqa, ns_mqa = _select_tree_attn_tile_and_stages(64, 256, 2, 101376)
+    assert (bkv_mqa, ns_mqa) == (32, 2)
+    assert _estimate_tree_attn_smem_bytes(64, bkv_mqa, 256, 2, ns_mqa) <= 101376 - 4096
 
-    cfg_shrink = _select_tree_attn_tile_and_stages(256, 128, 2, 101376)
-    assert cfg_shrink == (32, 1)
+    bkv_shrink, ns_shrink = _select_tree_attn_tile_and_stages(256, 128, 2, 101376)
+    assert (bkv_shrink, ns_shrink) == (32, 1)
     assert (
-        _estimate_tree_attn_smem_bytes(256, cfg_shrink[0], 128, 2, cfg_shrink[1])
+        _estimate_tree_attn_smem_bytes(256, bkv_shrink, 128, 2, ns_shrink)
         <= 101376 - 4096
     )
 
     # 64 KiB budget: MQA-256 fits at 1 stage; unsupported M=64, D=512 returns None.
-    cfg_64 = _select_tree_attn_tile_and_stages(64, 256, 2, 65536)
-    assert cfg_64 == (32, 1)
-    assert (
-        _estimate_tree_attn_smem_bytes(64, cfg_64[0], 256, 2, cfg_64[1]) <= 65536 - 4096
-    )
+    bkv_64, ns_64 = _select_tree_attn_tile_and_stages(64, 256, 2, 65536)
+    assert (bkv_64, ns_64) == (32, 1)
+    assert _estimate_tree_attn_smem_bytes(64, bkv_64, 256, 2, ns_64) <= 65536 - 4096
     assert _select_tree_attn_tile_and_stages(64, 512, 2, 65536) is None
     assert _select_tree_attn_tile_and_stages(128, 512, 2, 101376) is None
     assert _select_tree_attn_tile_and_stages(16, 128, 2, 8192) is None
@@ -1317,12 +1349,11 @@ def test_tree_attn_smem_budget_clamps_stages_and_tiles(monkeypatch):
     impl.num_kv_heads = 1
     impl.head_size = 512
     monkeypatch.setattr(tree_attn_mod, "_device_max_shared_mem_bytes", lambda _: 65536)
-    smem_layer = torch.nn.Module()
-    smem_layer.kv_sharing_target_layer_name = None
-    smem_layer.use_mm_prefix = False
-    smem_layer.kv_cache_update_bypass = False
     with pytest.raises(ValueError, match="shared-memory budget"):
-        impl.validate_spec_tree_verify(smem_layer, torch.bfloat16)
+        impl.validate_spec_tree_verify(
+            SimpleNamespace(kv_sharing_target_layer_name=None, use_mm_prefix=False),
+            torch.bfloat16,
+        )
 
     # Launch path also fails closed before invoking Triton if called directly.
     monkeypatch.setattr(
@@ -1429,6 +1460,7 @@ def test_dspark_resolve_tree_layout_nested_draft_vocab_size():
     spec = SimpleNamespace(
         dspark_tree_num_drafts=5,
         dspark_tree_beam_widths=(3, 2),
+        enable_adaptive_verification=False,
         draft_model_config=SimpleNamespace(
             hf_config=SimpleNamespace(
                 vocab_size=32000,
@@ -1581,6 +1613,7 @@ def test_markov_tree_parent_cap_prevents_wide_beam_oom():
     spec = SimpleNamespace(
         dspark_tree_num_drafts=11,
         dspark_tree_beam_widths=(5, 20, 60, MAX_TREE_DRAFTS + 1),
+        enable_adaptive_verification=False,
         draft_model_config=SimpleNamespace(
             hf_config=SimpleNamespace(
                 vocab_size=32000,
@@ -1594,9 +1627,26 @@ def test_markov_tree_parent_cap_prevents_wide_beam_oom():
 
 def test_validate_tree_runner_config_rejects_rswa_and_dcp():
     """validate_tree_runner_config fails closed on R-SWA and DCP > 1."""
+    from vllm.v1.attention.backend import AttentionType
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
     from vllm.v1.worker.gpu.spec_decode.tree_core import validate_tree_runner_config
 
-    def _cfg(*, rswa_window: int | None = None, dcp_size: int = 1):
+    impl = TritonAttentionImpl.__new__(TritonAttentionImpl)
+    impl.attn_type = AttentionType.DECODER
+    impl.kv_cache_dtype = "auto"
+    impl.kv_sharing_target_layer_name = None
+    impl.sinks = None
+    impl.alibi_slopes = None
+    impl.chunk_lookback = -1
+    impl.num_heads = 8
+    impl.num_kv_heads = 2
+    impl.head_size = 128
+    dummy_layer = SimpleNamespace(
+        kv_sharing_target_layer_name=None, use_mm_prefix=False
+    )
+    impl.validate_spec_tree_verify(dummy_layer, torch.bfloat16)
+
+    def _runner_cfg(*, rswa_window=None, dcp_size=1):
         return SimpleNamespace(
             parallel_config=SimpleNamespace(
                 pipeline_parallel_size=1,
@@ -1610,11 +1660,11 @@ def test_validate_tree_runner_config_rejects_rswa_and_dcp():
             cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
         )
 
-    validate_tree_runner_config(_cfg())
+    validate_tree_runner_config(_runner_cfg())
     with pytest.raises(ValueError, match="R-SWA"):
-        validate_tree_runner_config(_cfg(rswa_window=1024))
+        validate_tree_runner_config(_runner_cfg(rswa_window=1024))
     with pytest.raises(ValueError, match="DCP"):
-        validate_tree_runner_config(_cfg(dcp_size=2))
+        validate_tree_runner_config(_runner_cfg(dcp_size=2))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -1824,6 +1874,2882 @@ def test_fused_add_topk_log_probs_extreme_finite_negatives():
     assert lp_b[0, 0, 0].item() == pytest.approx(0.0, abs=1e-6)
 
 
+def _score_candidate_edges_ref(
+    topv: torch.Tensor,
+    k_ch: int,
+    cell_base: int,
+    calib_slope: torch.Tensor,
+    calib_intercepts: torch.Tensor,
+    cell_offset_by_req: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact PyTorch reference oracle for tree edge calibration (test-only)."""
+    import torch.nn.functional as F
+
+    valid = torch.isfinite(topv)
+    log_q = torch.where(valid, topv, torch.full_like(topv, -1.0)).clamp_max(0.0)
+    one_minus_q = (-torch.expm1(log_q)).clamp_min(1.0e-38)
+    feat = (log_q - torch.log(one_minus_q)).clamp(-12.0, 12.0)
+    feat = torch.where(valid, feat, torch.zeros_like(feat))
+
+    ranks = torch.arange(
+        cell_base, cell_base + k_ch, dtype=torch.int64, device=topv.device
+    )
+    if cell_offset_by_req is not None:
+        off = cell_offset_by_req.to(torch.int64)
+        while off.ndim < topv.ndim:
+            off = off.unsqueeze(-1)
+        cell_idx = ranks + off
+    else:
+        cell_idx = ranks
+    betas = calib_intercepts[cell_idx]
+    if calib_slope.numel() > 1 and cell_offset_by_req is not None:
+        bank_idx = (cell_offset_by_req > 0).to(torch.int64)
+        slope = calib_slope[bank_idx]
+        while slope.ndim < topv.ndim:
+            slope = slope.unsqueeze(-1)
+    else:
+        slope = calib_slope[0] if calib_slope.ndim > 0 else calib_slope
+    z = slope * feat + betas
+    raw_pred = torch.where(valid, torch.sigmoid(z), torch.full_like(z, 0.5))
+
+    eff_pred = torch.where(valid, raw_pred, torch.zeros_like(raw_pred))
+    sib_sum = eff_pred.sum(dim=-1, keepdim=True).clamp_min(1.0)
+    pred_simplex = eff_pred / sib_sum
+    pred_out = raw_pred
+    log_alpha = torch.where(
+        sib_sum > 1.0,
+        torch.log(pred_simplex.clamp_min(1.0e-38)),
+        F.logsigmoid(z),
+    ).clamp_max(0.0)
+    log_alpha = torch.where(valid, log_alpha, torch.full_like(log_alpha, float("-inf")))
+    cells = torch.where(
+        valid,
+        cell_idx.expand_as(topv).to(torch.int32),
+        torch.full_like(topv, -1, dtype=torch.int32),
+    )
+    return log_alpha, feat, pred_out, cells
+
+
+def _calibrate_and_permute_tree_ref(
+    all_raw_edge_lp: torch.Tensor,
+    all_toks: torch.Tensor,
+    all_par: torch.Tensor,
+    top_pidx: torch.Tensor,
+    calib_slope: torch.Tensor,
+    calib_intercepts: torch.Tensor,
+    step_specs: tuple[tuple[int, int, int, int, int], ...],
+    d2t_scatter_index: torch.Tensor | None = None,
+    *,
+    cell_offset_by_req: torch.Tensor | None = None,
+):
+    """Exact PyTorch reference oracle for post-selection calibration & permutation."""
+    from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import (
+        _finalize_tree_proposal,
+    )
+    from vllm.v1.worker.gpu.spec_decode.tree_core import TreeSpecProposal
+
+    B = all_toks.shape[0]
+    pool_calib_scores: list[torch.Tensor] = []
+    pool_feats: list[torch.Tensor] = []
+    pool_preds: list[torch.Tensor] = []
+    pool_cells: list[torch.Tensor] = []
+
+    cell_base = 0
+    for depth_idx, (_, n_par, k_ch, pool_off, _) in enumerate(step_specs):
+        span = n_par * k_ch
+        raw_slice = all_raw_edge_lp[:, pool_off : pool_off + span]
+        topv = raw_slice if depth_idx == 0 else raw_slice.view(B, n_par, k_ch)
+        calib_edge_lp, feat_s, pred_s, cell_s = _score_candidate_edges_ref(
+            topv,
+            k_ch,
+            cell_base,
+            calib_slope,
+            calib_intercepts,
+            cell_offset_by_req=cell_offset_by_req,
+        )
+        cell_base += k_ch
+        if depth_idx == 0:
+            cand_calib_lp = calib_edge_lp
+        else:
+            cum_so_far = torch.cat(pool_calib_scores, dim=1)
+            par_idx = all_par[:, pool_off : pool_off + span]
+            par_calib_lp = torch.gather(cum_so_far, 1, par_idx)
+            cand_calib_lp = torch.minimum(
+                par_calib_lp + calib_edge_lp.reshape(B, span), par_calib_lp
+            )
+            cand_calib_lp = torch.nan_to_num(
+                cand_calib_lp,
+                nan=float("-inf"),
+                neginf=float("-inf"),
+                posinf=0.0,
+            ).clamp_max(0.0)
+        pool_calib_scores.append(cand_calib_lp)
+        pool_feats.append(feat_s.reshape(B, span))
+        pool_preds.append(pred_s.reshape(B, span))
+        pool_cells.append(cell_s.reshape(B, span))
+
+    all_calib_scores = torch.cat(pool_calib_scores, dim=1)
+    top_calib_lp = torch.gather(all_calib_scores, 1, top_pidx)
+    perm = torch.argsort(-top_calib_lp, dim=-1, stable=True)
+    final_pidx = torch.gather(top_pidx, 1, perm)
+    final_lp = torch.gather(top_calib_lp, 1, perm)
+    prop = _finalize_tree_proposal(
+        all_toks, all_par, final_pidx, final_lp, d2t_scatter_index
+    )
+    return TreeSpecProposal(
+        draft_tokens=prop.draft_tokens,
+        parent_indices=prop.parent_indices,
+        node_scores=prop.node_scores,
+        node_features=torch.gather(torch.cat(pool_feats, dim=1), 1, final_pidx),
+        node_edge_preds=torch.gather(torch.cat(pool_preds, dim=1), 1, final_pidx),
+        node_cell_ids=torch.gather(torch.cat(pool_cells, dim=1), 1, final_pidx),
+    )
+
+
+@requires_cuda
+def test_calibrated_tree_physical_permutation_exact_prefix_optimality():
+    """Calibrated tree keeps PR-2 set, permutes nodes by survival, stays valid."""
+    from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import (
+        _topk_log_probs,
+        build_compact_markov_tree,
+        markov_tree_pool_and_cells,
+    )
+
+    torch.manual_seed(2026)
+    device = torch.device("cuda")
+    B, K_blk, V = 3, 4, 32
+    beam_widths = (3, 2, 2)
+    num_drafts = 8
+    _, num_cells = markov_tree_pool_and_cells(beam_widths)
+    embed_w = torch.randn((V, 8), device=device) * 0.1
+    bias_w = torch.randn((8, V), device=device) * 0.1
+    anchor_ids = torch.randint(0, V, (B,), device=device)
+    base_logits = torch.randn((B, K_blk, V), device=device) * 2.0
+    base_logits[2, 2, :] = float("-inf")
+
+    raw_prop = build_compact_markov_tree(
+        base_logits,
+        anchor_ids,
+        lambda ids: embed_w[ids],
+        lambda emb: emb @ bias_w,
+        num_drafts=num_drafts,
+        beam_widths=beam_widths,
+    )
+    slope = torch.tensor([0.85], dtype=torch.float32, device=device)
+    intercepts = torch.zeros(num_cells, dtype=torch.float32, device=device)
+    intercepts[0] = -1.5
+    intercepts[1] = 1.2
+    calib_prop = build_compact_markov_tree(
+        base_logits,
+        anchor_ids,
+        lambda ids: embed_w[ids],
+        lambda emb: emb @ bias_w,
+        num_drafts=num_drafts,
+        beam_widths=beam_widths,
+        calib_slope=slope,
+        calib_intercepts=intercepts,
+    )
+    assert calib_prop.node_scores is not None
+    assert calib_prop.node_features is not None
+    assert calib_prop.node_edge_preds is not None
+    assert calib_prop.node_cell_ids is not None
+    assert torch.isfinite(calib_prop.node_scores).all()
+    assert torch.isfinite(calib_prop.node_features).all()
+    assert torch.isfinite(calib_prop.node_edge_preds).all()
+
+    for b in range(B):
+        assert sorted(calib_prop.draft_tokens[b].cpu().tolist()) == sorted(
+            raw_prop.draft_tokens[b].cpu().tolist()
+        )
+        par = calib_prop.parent_indices[b].cpu().tolist()
+        assert par[0] == -1
+        for u in range(1, num_drafts + 1):
+            assert 0 <= par[u] < u, f"Broken closure at b={b}, u={u}: {par}"
+        scores = calib_prop.node_scores[b].cpu().tolist()
+        for i in range(len(scores) - 1):
+            assert scores[i] >= scores[i + 1] - 1e-6
+        for c, f, p in zip(
+            calib_prop.node_cell_ids[b].cpu().tolist(),
+            calib_prop.node_features[b].cpu().tolist(),
+            calib_prop.node_edge_preds[b].cpu().tolist(),
+            strict=True,
+        ):
+            if c < 0:
+                assert f == 0.0 and p == pytest.approx(0.5)
+
+    # BF16 dominant logits [32, 22] give log-odds ~10.0; [32, 18] clamps at 12.0.
+    dom_topv, _ = _topk_log_probs(
+        torch.tensor([[32.0, 22.0]], dtype=torch.bfloat16, device=device), k=2
+    )
+    _, dom_feat, _, _ = _score_candidate_edges_ref(
+        dom_topv,
+        k_ch=2,
+        cell_base=0,
+        calib_slope=torch.tensor([1.0], dtype=torch.float32, device=device),
+        calib_intercepts=torch.zeros(2, dtype=torch.float32, device=device),
+    )
+    assert dom_feat[0, 0].item() == pytest.approx(10.0, abs=1e-2)
+    sat_topv, _ = _topk_log_probs(
+        torch.tensor([[32.0, 18.0]], dtype=torch.bfloat16, device=device), k=2
+    )
+    _, sat_feat, _, _ = _score_candidate_edges_ref(
+        sat_topv,
+        k_ch=2,
+        cell_base=0,
+        calib_slope=torch.tensor([1.0], dtype=torch.float32, device=device),
+        calib_intercepts=torch.zeros(2, dtype=torch.float32, device=device),
+    )
+    assert sat_feat[0, 0].item() == pytest.approx(12.0, abs=1e-4)
+
+
+@requires_cuda
+def test_is_cumulative_tree_budget_commit_cost_and_live_timing(monkeypatch):
+    """IS_CUMULATIVE budget, tree commit surface, G=0 split, refill guard, EMA."""
+    import numpy as np
+
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.async_utils import StepTimingSample
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.spec_decode import adaptive_verification as av_mod
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+        AdaptiveVerificationManager,
+        assign_draft_token_budget,
+        build_cost_surface_2d,
+    )
+
+    class _DummyTP:
+        world_size = 1
+        rank_in_group = 0
+
+        def broadcast_object(self, obj, src: int = 0):
+            return obj
+
+        def broadcast(self, t, src: int = 0):
+            return t
+
+    monkeypatch.setattr(av_mod, "get_tp_group", lambda: _DummyTP())
+
+    device = torch.device("cuda")
+    scores = torch.tensor(
+        [
+            [0.95, 0.85, 0.72, 0.60, 0.40, 0.20],
+            [0.50, 0.30, 0.15, 0.08, 0.04, 0.01],
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    idx_mapping = torch.tensor([0, 1], dtype=torch.int64, device=device)
+    capacities = torch.tensor([6, 6], dtype=torch.int32, device=device)
+    survival = torch.empty(12, dtype=torch.int32, device=device)
+    assign_draft_token_budget(
+        scores, idx_mapping, capacities, 5, survival, is_cumulative=True
+    )
+    assert capacities.cpu().tolist() == [4, 1]
+
+    # Build 2D surface with distinct ordinary (tree_verify=False) vs tree verify
+    # latencies AND commit timings: commit_ms = 0.2 + 0.02*B + 0.01*A.
+    samples = []
+    for b, t, a in (
+        (1, 1, 0),
+        (1, 8, 2),
+        (1, 8, 5),
+        (8, 8, 0),
+        (8, 64, 16),
+        (8, 64, 40),
+        (16, 16, 0),
+        (16, 128, 32),
+        (16, 128, 64),
+    ):
+        is_tree = t > b
+        fwd_ms = (1.2 + 0.03 * b) if not is_tree else (2.5 + 0.05 * b + 0.01 * t)
+        samples.append(
+            StepTimingSample(
+                forward_ms=fwd_ms,
+                drafter_ms=0.6 + 0.01 * b,
+                num_target_tokens=t,
+                num_reqs=b,
+                full_cudagraph=True,
+                context_len=1022,
+                skip_drafts=False,
+                commit_ms=(0.2 + 0.02 * b + 0.01 * a) if is_tree else 0.0,
+                committed_tokens=a,
+                tree_verify=is_tree,
+            )
+        )
+    draft_active = np.array([0.6 + 0.01 * b for b in range(17)], dtype=np.float64)
+    surface = build_cost_surface_2d(
+        samples, draft_active, max_num_reqs=16, cudagraph_limit=128
+    )
+    assert surface is not None
+    assert surface.ordinary_verify_ms is not None
+    # G=0 uses un-smeared ordinary decode cost; G>=1 uses tree verify surface.
+    v_curve = surface.estimate_verify_ms(8, 8, 4, mean_context_len=1022.0)
+    assert v_curve[0] == pytest.approx(1.2 + 0.03 * 8, rel=1e-4)
+    assert v_curve[1] >= 2.5 + 0.05 * 8
+    # Explicit use_ordinary_zero=False returns tree verify latency even at G=0.
+    v_tree_zero = surface.estimate_verify_ms(
+        8, 8, 0, mean_context_len=1022.0, use_ordinary_zero=False
+    )
+    assert v_tree_zero[0] > 2.5
+    assert surface.estimate_commit_ms(8, 40) == pytest.approx(
+        0.2 + 0.02 * 8 + 0.01 * 40, rel=1e-3
+    )
+
+    req_states = SimpleNamespace(
+        max_num_reqs=4,
+        max_num_batched_tokens=64,
+        num_speculative_steps=6,
+        device=device,
+        req_id_to_index={"r0": 0, "r1": 1},
+        num_computed_tokens_np=np.array([1022, 1022, 0, 0], dtype=np.int32),
+        prefill_len=SimpleNamespace(np=np.array([10, 10, 0, 0], dtype=np.int32)),
+    )
+    qsl = torch.zeros(5, dtype=torch.int32, device=device)
+    mgr = AdaptiveVerificationManager(
+        req_states=req_states,
+        query_start_loc=qsl,
+        num_bonus_tokens=1,
+        max_total_logits=64,
+        is_tree_mode=True,
+    )
+    mgr._cost_surface = surface
+    mgr.cost_tables = (draft_active[:5], np.ones(65, dtype=np.float64))
+    mgr._stale_confidences[mgr._stale_idx].np[:2].fill(0.0)
+    num_toks = mgr.get_num_tokens(
+        np.array([7, 7], dtype=np.int32),
+        np.array([6, 6], dtype=np.int32),
+        np.array([0, 1], dtype=np.int32),
+    )
+    assert num_toks == 2
+    assert mgr.pending_draft_budget == 0
+    ordinary_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=16,
+        num_reqs=4,
+        max_query_len=7,
+        tree_verify=False,
+    )
+    assert (
+        mgr.refill_draft_budget(
+            ordinary_desc,
+            dp_sync_state=SimpleNamespace(max_unpadded_tokens=0),
+            num_tokens=2,
+            decode_graph_eligible=True,
+        )
+        == 2
+    )
+
+    class FakeEvent:
+        def __init__(self, ms: float):
+            self._ms = ms
+
+        def query(self) -> bool:
+            return True
+
+        def elapsed_time(self, other: FakeEvent) -> float:
+            return other._ms
+
+    mgr._live_step_count = 10
+    mgr._kappa_verify = 1.0
+    mgr._kappa_commit = 1.0
+    mgr._kappa_draft = 1.0
+    slot = SimpleNamespace(
+        verify_start=FakeEvent(0.0),
+        verify_end=FakeEvent(20.0),
+        commit_start=FakeEvent(0.0),
+        commit_end=FakeEvent(2.0 * (0.2 + 0.02 * 2 + 0.01 * 10)),
+        draft_start=FakeEvent(0.0),
+        draft_end=FakeEvent(4.0),
+        pred_verify_ms=10.0,
+        pred_verify_base_ms=10.0,
+        pred_verify_ctx_ms=0.0,
+        pred_draft_ms=2.0,
+        pred_draft_base_ms=2.0,
+        pred_draft_ctx_ms=0.0,
+        commit_num_reqs=2,
+        actual_commit_tokens_cpu=torch.tensor([10], dtype=torch.int32),
+        skipped_drafts=False,
+        verify_recorded=True,
+        commit_recorded=True,
+        armed=True,
+    )
+    mgr._poll_live_timing_slot(slot)
+    assert mgr._kappa_verify == pytest.approx(1.057, abs=2e-3)
+    assert mgr._kappa_commit == pytest.approx(1.057, abs=2e-3)
+    assert mgr._kappa_draft == pytest.approx(1.057, abs=2e-3)
+
+
+@requires_cuda
+def test_tree_av_logprobs_unequal_admission_slicing():
+    """AV-trimmed tree batches attach device cu_num_logits for exact slicing."""
+    from vllm.v1.worker.gpu.spec_decode.tree_core import TreeRejectionSampler
+
+    device = torch.device("cuda")
+    vocab = 16
+    parents = torch.tensor(
+        [[-1, 0, 1, 2], [-1, 0, 0, 2]], dtype=torch.int32, device=device
+    )
+    input_ids = torch.tensor([9, 5, 3, 7], dtype=torch.int32, device=device)
+    logits = torch.full((4, vocab), -10.0, dtype=torch.float32, device=device)
+    logits[0, 11] = 10.0
+    logits[1, 7] = 10.0
+    logits[2, 1] = 10.0
+    logits[3, 14] = 10.0
+
+    class _StubSampler:
+        compute_nans = False
+        logprobs_mode = "raw_logprobs"
+        logprob_token_ids_state = None
+        req_states = SimpleNamespace(
+            prefill_len=SimpleNamespace(
+                gpu=torch.tensor([1, 1], dtype=torch.int32, device=device)
+            )
+        )
+        sampling_states = SimpleNamespace(
+            max_num_logprobs=2,
+            num_logprobs=SimpleNamespace(
+                np=[2, 2], gpu=torch.tensor([2, 2], dtype=torch.int32, device=device)
+            ),
+            logprob_token_ids=None,
+        )
+
+        def get_logprobs_dims(self, idx_mapping_np):
+            return 2, 0
+
+        def sample(self, lg, *args, return_logprobs=False, **kwargs):
+            toks = lg.argmax(dim=-1).to(torch.int64)
+            return toks, (lg if return_logprobs else None)
+
+    verifier = TreeRejectionSampler(
+        sampler=_StubSampler(),
+        max_num_reqs=4,
+        num_rows=4,
+        device=device,
+        enable_adaptive_verification=True,
+    )
+    batch = SimpleNamespace(
+        num_reqs=2,
+        input_ids=input_ids,
+        positions=torch.tensor([5, 8, 9, 9], dtype=torch.int64, device=device),
+        logits_indices=torch.arange(4, dtype=torch.int64, device=device),
+        cu_num_logits=torch.tensor([0, 1, 4], dtype=torch.int32, device=device),
+        cu_num_logits_np=torch.tensor([0, 4, 8], dtype=torch.int32).numpy(),
+        query_start_loc=torch.tensor([0, 1, 4], dtype=torch.int32, device=device),
+        seq_lens=torch.tensor([6, 11], dtype=torch.int32, device=device),
+        seq_lens_cpu_upper_bound=torch.tensor([6, 11], dtype=torch.int32),
+        idx_mapping=torch.tensor([0, 1], dtype=torch.int64, device=device),
+        idx_mapping_np=[0, 1],
+        expanded_idx_mapping=torch.tensor(
+            [0, 1, 1, 1], dtype=torch.int64, device=device
+        ),
+        expanded_local_pos=torch.tensor([0, 0, 1, 2], dtype=torch.int32, device=device),
+        spec_tree_parents=parents,
+        spec_tree_path=None,
+        spec_tree_path_len=None,
+    )
+    out = verifier(logits, batch)
+    assert out.logprobs_tensors is not None
+    lp_cpu = out.logprobs_tensors.to_cpu_nonblocking()
+    torch.accelerator.synchronize()
+    assert lp_cpu.cu_num_generated_tokens_tensor is not None
+    assert lp_cpu.cu_num_generated_tokens_tensor.tolist() == [0, 1, 4]
+    lists = lp_cpu.tolists()
+    assert lists.cu_num_generated_tokens == [0, 1, 4]
+    assert [row[0] for row in lists.slice_request(0, 1).logprob_token_ids] == [11]
+    assert [row[0] for row in lists.slice_request(1, 2).logprob_token_ids] == [7, 14]
+
+
+@requires_cuda
+def test_tree_irls_genuine_refit_fp64_parity_strided_slots_and_reset():
+    """Branching IRLS refit matches exact dense FP64 solve, handles stride & reset."""
+    import numpy as np
+
+    from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
+        OnlineAcceptanceEstimator,
+    )
+
+    torch.manual_seed(99)
+    device = torch.device("cuda")
+    batch = 32
+    m_drafts = 12
+    num_cells = 8
+    max_path_len = 6
+    max_num_reqs = 64
+
+    parents_list = [-1] + [max(0, (u - 1) // 2) for u in range(1, m_drafts + 1)]
+    parents = (
+        torch.tensor(parents_list, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .repeat(batch, 1)
+        .contiguous()
+    )
+    path = torch.zeros((batch, max_path_len), dtype=torch.int32, device=device)
+    path_len = torch.ones(batch, dtype=torch.int32, device=device)
+    for b in range(batch):
+        cur = 0
+        chain = [0]
+        target_depth = b % (max_path_len - 1)
+        for _ in range(target_depth):
+            children = [u for u in range(1, m_drafts + 1) if parents_list[u] == cur]
+            if not children:
+                break
+            cur = children[b % len(children)]
+            chain.append(cur)
+        path_len[b] = len(chain)
+        path[b, : len(chain)] = torch.tensor(chain, dtype=torch.int32, device=device)
+
+    slots_base = torch.arange(0, batch * 2, 2, dtype=torch.int64, device=device)
+    padded_slots = torch.cat(
+        [slots_base, torch.tensor([-1, -1], dtype=torch.int64, device=device)]
+    )
+    strided_buf = torch.full(
+        (padded_slots.shape[0] * 3,), -99, dtype=torch.int64, device=device
+    )
+    strided_buf[::3] = padded_slots
+    strided_idx = strided_buf[::3]
+    assert strided_idx.stride(0) == 3
+
+    feats = torch.randn((batch + 2, m_drafts), dtype=torch.float32, device=device)
+    preds = torch.sigmoid(feats)
+    cells = (
+        (torch.arange(m_drafts, dtype=torch.int32, device=device) % num_cells)
+        .unsqueeze(0)
+        .repeat(batch + 2, 1)
+        .contiguous()
+    )
+
+    gpu_est = OnlineAcceptanceEstimator(
+        max_num_reqs=max_num_reqs,
+        num_speculative_steps=m_drafts,
+        num_cells=num_cells,
+        device=device,
+        max_path_len=max_path_len,
+    )
+    slope_ptr = gpu_est.slope.data_ptr()
+    intercepts_ptr = gpu_est.intercepts.data_ptr()
+
+    valid_mask = strided_idx >= 0
+    valid_slots = strided_idx[valid_mask]
+    gpu_est.features[valid_slots] = feats[valid_mask]
+    gpu_est.predictions[valid_slots] = preds[valid_mask]
+    gpu_est.cell_ids[valid_slots] = cells[valid_mask]
+    torch.testing.assert_close(gpu_est.features[slots_base].cpu(), feats[:batch].cpu())
+    assert torch.equal(gpu_est.cell_ids[slots_base].cpu(), cells[:batch].cpu())
+
+    gpu_est.clear_slot(1)
+    assert torch.all(gpu_est.cell_ids[1] == -1)
+
+    rows = m_drafts + 1
+    cu_logits = torch.arange(
+        0, (batch + 1) * rows, rows, dtype=torch.int32, device=device
+    )
+    total_toks = batch * rows
+    positions = torch.full((total_toks,), 16, dtype=torch.int64, device=device)
+    logits_indices = torch.arange(total_toks, dtype=torch.int64, device=device)
+    prefill_len = torch.full((max_num_reqs,), 8, dtype=torch.int32, device=device)
+
+    steps_to_refit = min(
+        gpu_est.WARMUP_REFIT_INTERVAL,
+        max(
+            gpu_est.MIN_OBS_REFIT_STEPS,
+            (gpu_est.OBS_REFIT_BUDGET + batch - 1) // batch,
+        ),
+    )
+    pre_steps = steps_to_refit - 1
+    for _ in range(pre_steps):
+        assert not gpu_est.step_tree(
+            slots_base,
+            cu_logits,
+            parents,
+            path,
+            path_len,
+            positions,
+            logits_indices,
+            prefill_len,
+        )
+
+    assert gpu_est._refits == 0
+    # Independent exact Python/FP64 reference accumulation for on-path masking.
+    ref_info = np.zeros((num_cells, 3), dtype=np.float64)
+    ref_grad = np.zeros((num_cells, 2), dtype=np.float64)
+    ref_cnt = np.zeros(num_cells, dtype=np.float64)
+    feats_np = feats[:batch].cpu().numpy().astype(np.float64)
+    preds_np = preds[:batch].cpu().numpy().astype(np.float64)
+    cells_np = cells[:batch].cpu().numpy()
+    path_np = path.cpu().numpy()
+    plen_np = path_len.cpu().numpy()
+    for b in range(batch):
+        on_path = {0} | {int(path_np[b, d]) for d in range(1, int(plen_np[b]))}
+        for k in range(m_drafts):
+            j = k + 1
+            if parents_list[j] not in on_path:
+                continue
+            c = int(cells_np[b, k])
+            y = 1.0 if j in on_path else 0.0
+            f = feats_np[b, k]
+            p = preds_np[b, k]
+            w = max(p * (1.0 - p), 1.0e-4)
+            r = y - p
+            ref_info[c, 0] += w * f * f
+            ref_info[c, 1] += w * f
+            ref_info[c, 2] += w
+            ref_grad[c, 0] += r * f
+            ref_grad[c, 1] += r
+            ref_cnt[c] += 1.0
+
+    np.testing.assert_allclose(
+        gpu_est.counts.cpu().numpy(), ref_cnt * pre_steps, atol=1e-4
+    )
+    np.testing.assert_allclose(
+        gpu_est.info.cpu().numpy(), ref_info * pre_steps, atol=1e-3, rtol=1e-3
+    )
+    np.testing.assert_allclose(
+        gpu_est.grad.cpu().numpy(), ref_grad * pre_steps, atol=1e-3, rtol=1e-3
+    )
+    assert float(gpu_est.counts.sum().item()) < pre_steps * batch * m_drafts * 0.6
+
+    info_r = ref_info * steps_to_refit
+    grad_r = ref_grad * steps_to_refit
+    cnt_r = ref_cnt * steps_to_refit
+    l2 = gpu_est.TREE_L2
+    damp = gpu_est.DAMPING_OBSERVATIONS
+    H = np.zeros((1 + num_cells, 1 + num_cells), dtype=np.float64)
+    H[0, 0] = info_r[:, 0].sum() + l2
+    for c in range(num_cells):
+        H[0, c + 1] = info_r[c, 1]
+        H[c + 1, 0] = info_r[c, 1]
+        H[c + 1, c + 1] = info_r[c, 2] + l2
+    g = np.zeros(1 + num_cells, dtype=np.float64)
+    g[0] = grad_r[:, 0].sum()
+    g[1:] = grad_r[:, 1]
+    delta_raw = np.linalg.solve(H, g)
+    total_n = cnt_r.sum()
+    step_w = float(np.clip(delta_raw[0] * (total_n / (total_n + damp)), -0.5, 0.5))
+    exp_slope = float(np.clip(1.0 + step_w, 0.05, 4.0))
+    eff_step_w = exp_slope - 1.0
+    exp_bias = np.zeros(num_cells, dtype=np.float64)
+    for c in range(num_cells):
+        sb = (grad_r[c, 1] - info_r[c, 1] * eff_step_w) / (info_r[c, 2] + l2)
+        sb *= cnt_r[c] / (cnt_r[c] + damp)
+        sb = float(np.clip(sb, -1.0, 1.0))
+        exp_bias[c] = float(np.clip(0.0 + sb, -6.0, 4.0))
+
+    assert gpu_est.step_tree(
+        slots_base,
+        cu_logits,
+        parents,
+        path,
+        path_len,
+        positions,
+        logits_indices,
+        prefill_len,
+    )
+    assert gpu_est._refits == 1
+    assert not np.allclose(gpu_est.intercepts.cpu().numpy(), 0.0)
+    assert float(gpu_est.slope.item()) == pytest.approx(exp_slope, abs=1e-4)
+    np.testing.assert_allclose(gpu_est.intercepts.cpu().numpy(), exp_bias, atol=1e-4)
+    assert float(gpu_est.info.abs().sum().item()) == 0.0
+    assert float(gpu_est.grad.abs().sum().item()) == 0.0
+    assert float(gpu_est.counts.sum().item()) == 0.0
+
+    gpu_est.reset_state()
+    assert gpu_est.slope.data_ptr() == slope_ptr
+    assert gpu_est.intercepts.data_ptr() == intercepts_ptr
+    assert float(gpu_est.slope.item()) == 1.0
+    assert float(gpu_est.intercepts.abs().sum().item()) == 0.0
+    assert float(gpu_est.features.abs().sum().item()) == 0.0
+    assert torch.all(gpu_est.predictions == 0.5)
+    assert torch.all(gpu_est.cell_ids == -1)
+    assert gpu_est._steps_since_refit == 0 and gpu_est._refits == 0
+
+
+def _tp2_tree_irls_worker(rank: int, world_size: int, port: int, result_queue):
+    import os
+
+    import torch.distributed as dist
+
+    from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
+        OnlineAcceptanceEstimator,
+    )
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        device = torch.device("cuda:0")
+
+        class _GlooTPGroup:
+            def __init__(self, r: int, ws: int):
+                self.rank_in_group = r
+                self.world_size = ws
+
+            def broadcast(self, tensor: torch.Tensor, src: int = 0) -> torch.Tensor:
+                tmp = tensor.cpu()
+                dist.broadcast(tmp, src=src)
+                tensor.copy_(tmp)
+                return tensor
+
+        tp = _GlooTPGroup(rank, world_size)
+        est = OnlineAcceptanceEstimator(
+            max_num_reqs=8,
+            num_speculative_steps=4,
+            num_cells=4,
+            device=device,
+            max_path_len=4,
+        )
+        if rank == 1:
+            est.slope.fill_(1.9)
+            est.intercepts.fill_(-2.5)
+        idx = torch.tensor([0, 1], dtype=torch.int64, device=device)
+        feats = torch.tensor(
+            [[1.0, -0.5, 0.2, -1.0], [0.8, 0.1, -0.4, 0.5]],
+            dtype=torch.float32,
+            device=device,
+        )
+        preds = torch.sigmoid(feats)
+        cells = torch.tensor(
+            [[0, 1, 2, 3], [0, 1, 2, 3]], dtype=torch.int32, device=device
+        )
+        est.features[idx] = feats
+        est.predictions[idx] = preds
+        est.cell_ids[idx] = cells
+        parents = torch.tensor(
+            [[-1, 0, 0, 1, 2], [-1, 0, 0, 1, 2]], dtype=torch.int32, device=device
+        )
+        path = torch.tensor(
+            [[0, 2, 4, 0], [0, 1, 0, 0]], dtype=torch.int32, device=device
+        )
+        path_len = torch.tensor([3, 2], dtype=torch.int32, device=device)
+        cu_logits = torch.tensor([0, 5, 10], dtype=torch.int32, device=device)
+        positions = torch.full((10,), 10, dtype=torch.int64, device=device)
+        logits_indices = torch.arange(10, dtype=torch.int64, device=device)
+        prefill_len = torch.full((8,), 4, dtype=torch.int32, device=device)
+        for _ in range(est.WARMUP_REFIT_INTERVAL):
+            est.step_tree(
+                idx,
+                cu_logits,
+                parents,
+                path,
+                path_len,
+                positions,
+                logits_indices,
+                prefill_len,
+                tp_group=tp,
+            )
+        result_queue.put(
+            (rank, est.slope.cpu().tolist(), est.intercepts.cpu().tolist())
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+@requires_cuda
+def test_tree_irls_tp2_refit_broadcast_convergence():
+    """TP2 rank-0 refit broadcasts identical (slope, intercepts) to perturbed rank 1."""
+    import socket
+
+    import torch.multiprocessing as mp
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    mp.spawn(_tp2_tree_irls_worker, args=(2, port, q), nprocs=2, join=True)
+    res = dict((r, (s, b)) for r, s, b in (q.get(), q.get()))
+    assert res[0] == res[1]
+    assert res[0][0] != [1.9] and res[0][1] != [-2.5] * 4
+
+
+def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
+    """Verify DP active-probe voting, ratio=2 target+draft cleanup sentinels,
+    extensible committed-capacity probe gating, and mixed-prefill draft zeroing."""
+    import numpy as np
+
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+    from vllm.v1.worker.gpu import dp_utils
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+        AdaptiveVerificationManager,
+        CostSurface2D,
+    )
+
+    class _StubCgm:
+        def dispatch(self, num_reqs, num_tokens, uniform_token_count, **kwargs):
+            return BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.FULL,
+                num_tokens=num_tokens,
+                num_reqs=num_reqs,
+                uniform_token_count=uniform_token_count,
+                tree_verify=bool(kwargs.get("tree_verify", False)),
+            )
+
+    class _StubDPGroup:
+        dead_dp_ranks = set()
+
+        def cpu_all_reduce_(self, tensor):
+            tensor[:, 1] = tensor[:, 0]
+
+    orig_dp = dp_utils.get_dp_group
+    orig_skip = dp_utils.should_skip_dp_coordination
+    try:
+        dp_utils.get_dp_group = lambda: _StubDPGroup()
+        dp_utils.should_skip_dp_coordination = lambda: False
+        desc_active, sync_active = dp_utils.sync_cudagraph_and_dp_padding(
+            _StubCgm(),
+            BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.FULL, num_tokens=12, num_reqs=1, tree_verify=True
+            ),
+            num_reqs=1,
+            num_tokens=12,
+            uniform_token_count=12,
+            dp_size=2,
+            dp_rank=0,
+            tree_verify=True,
+            is_dp_idle=False,
+        )
+        assert desc_active.tree_verify is True
+        assert sync_active is not None and sync_active.tree_verify is True
+
+        class _PiecewiseCgm:
+            def dispatch(self, num_reqs, num_tokens, uniform_token_count, **kwargs):
+                return BatchExecutionDescriptor(
+                    cg_mode=CUDAGraphMode.PIECEWISE,
+                    num_tokens=num_tokens,
+                    num_reqs=num_reqs,
+                    uniform_token_count=uniform_token_count,
+                    tree_verify=False,
+                )
+
+        desc_pw, sync_pw = dp_utils.sync_cudagraph_and_dp_padding(
+            _PiecewiseCgm(),
+            BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.PIECEWISE,
+                num_tokens=24,
+                num_reqs=2,
+                tree_verify=False,
+            ),
+            num_reqs=2,
+            num_tokens=24,
+            uniform_token_count=None,
+            dp_size=2,
+            dp_rank=0,
+            tree_verify=True,
+            is_dp_idle=False,
+        )
+        assert desc_pw.cg_mode == CUDAGraphMode.PIECEWISE
+        assert desc_pw.tree_verify is False
+        assert sync_pw is not None and sync_pw.tree_verify is True
+    finally:
+        dp_utils.get_dp_group = orig_dp
+        dp_utils.should_skip_dp_coordination = orig_skip
+
+    from vllm.v1.worker.gpu.async_utils import StepTimingCollector
+
+    stc = StepTimingCollector()
+    with stc.collect() as collected:
+        stc.discard()
+        stc.forward_end()
+        stc.drafter_start()
+        stc.drafter_end()
+    assert collected == []
+
+    from vllm.v1.worker.gpu import model_runner as mr_mod
+
+    spec_32 = AttentionSpec(
+        block_size=32, num_kv_heads=2, head_size=4, dtype=torch.float32
+    )
+    t_grp = SimpleNamespace(kv_cache_spec=spec_32, layer_names=["target_l0"])
+    d_grp = SimpleNamespace(kv_cache_spec=spec_32, layer_names=["draft_l0"])
+    zeroer_calls: list[tuple[list, list[int], int, list[int]]] = []
+
+    class _SpyZeroer:
+        def __init__(
+            self,
+            device,
+            *,
+            attn_groups_iter,
+            kernel_block_sizes,
+            static_forward_context,
+            num_blocks,
+        ):
+            self._groups = list(attn_groups_iter)
+            self._kbs = list(kernel_block_sizes)
+            self._num_blocks = num_blocks
+
+        def zero_block_ids(self, block_ids: list[int]) -> None:
+            zeroer_calls.append(
+                (self._groups, self._kbs, self._num_blocks, list(block_ids))
+            )
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.device = torch.device("cpu")
+    runner.kv_block_zeroer = None
+    runner.extensible_kv_cache = SimpleNamespace(num_committed_blocks=4)
+    runner.kv_cache_config = SimpleNamespace(
+        num_blocks=8,
+        kv_cache_groups=[
+            KVCacheGroup({"target_l0": spec_32}, FullAttentionManager.config(), 32)
+        ],
+        num_blocks_per_group=lambda n: [n],
+    )
+    runner.kernel_block_sizes = [16]
+    runner.max_model_len = 64
+    runner.block_tables = SimpleNamespace(
+        input_block_tables=[torch.zeros((4, 8), dtype=torch.int32)],
+        block_sizes=[16],
+        _slot_mapping_enabled=[True],
+    )
+    runner.attn_groups = [[t_grp]]
+    runner.speculator = SimpleNamespace(attn_groups=[[d_grp]])
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    assert not runner._can_stage_dummy_writable_blocks(2, 4, 14)
+    assert runner._can_stage_dummy_writable_blocks(1, 4, 0)
+
+    orig_zeroer = mr_mod.KVBlockZeroer
+    try:
+        mr_mod.KVBlockZeroer = _SpyZeroer
+        runner._zero_probe_blocks(1, 6)
+        assert len(zeroer_calls) == 1
+        groups_seen, kbs_seen, total_seen, ids_seen = zeroer_calls[0]
+        assert groups_seen == [t_grp, d_grp]
+        assert kbs_seen == [16]
+        assert total_seen == 8
+        assert ids_seen == [1, 2, 3]
+        installed_ids: list[list[int]] = []
+        runner.kv_block_zeroer = SimpleNamespace(
+            zero_block_ids=lambda ids: installed_ids.append(list(ids))
+        )
+        runner._zero_probe_blocks(1, 3)
+        assert installed_ids == [[1, 2]]
+        assert len(zeroer_calls) == 1
+    finally:
+        mr_mod.KVBlockZeroer = orig_zeroer
+
+    from vllm.v1.worker.gpu.input_batch import (
+        InputBatch,
+        InputBuffers,
+    )
+    from vllm.v1.worker.gpu.spec_decode.probe_kv_utils import (
+        set_dummy_probe_context,
+    )
+
+    spec_16 = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=4, dtype=torch.float32
+    )
+    het_bufs = InputBuffers(
+        max_num_reqs=4, max_num_tokens=16, device=torch.device("cpu")
+    )
+    bt_zero = torch.zeros((4, 8), dtype=torch.int32)
+    bt_zero_tables = SimpleNamespace(
+        input_block_tables=[bt_zero],
+        block_sizes=[16],
+        _slot_mapping_enabled=[True],
+    )
+    grp_16 = [KVCacheGroup({"t0": spec_16}, FullAttentionManager.config(), 16)]
+    batch_zero = InputBatch.make_dummy(
+        num_reqs=2, num_tokens=8, input_buffers=het_bufs, is_padding=False
+    )
+    eff_z, touched_z = set_dummy_probe_context(
+        batch_zero,
+        bt_zero_tables,
+        context_len=0,
+        num_kv_blocks_per_group=[5],
+        max_model_len=64,
+        kv_cache_groups=grp_16,
+        avoid_null_block=True,
+    )
+    assert eff_z == 0 and touched_z == 3
+    assert bt_zero[:2, 0].tolist() == [1, 2]
+    bt_small = torch.zeros((4, 8), dtype=torch.int32)
+    bt_small_tables = SimpleNamespace(
+        input_block_tables=[bt_small],
+        block_sizes=[16],
+        _slot_mapping_enabled=[True],
+    )
+    batch_small = InputBatch.make_dummy(
+        num_reqs=2, num_tokens=8, input_buffers=het_bufs, is_padding=False
+    )
+    assert set_dummy_probe_context(
+        batch_small,
+        bt_small_tables,
+        context_len=14,
+        num_kv_blocks_per_group=[2],
+        max_model_len=64,
+        kv_cache_groups=grp_16,
+        avoid_null_block=True,
+    ) == (0, -1)
+    assert torch.count_nonzero(bt_small).item() == 0
+
+    bt_het_t = torch.zeros((4, 8), dtype=torch.int32)
+    bt_het_d = torch.zeros((4, 8), dtype=torch.int32)
+    het_zeroed: list[list[int]] = []
+    het_runner = GPUModelRunner.__new__(GPUModelRunner)
+    het_runner.device = torch.device("cpu")
+    het_runner.kv_block_zeroer = SimpleNamespace(
+        zero_block_ids=lambda ids: het_zeroed.append(list(ids))
+    )
+    het_runner.extensible_kv_cache = None
+    het_runner.max_model_len = 128
+    het_runner.kv_cache_config = SimpleNamespace(
+        num_blocks=12,
+        kv_cache_groups=[
+            KVCacheGroup({"ht0": spec_16}, FullAttentionManager.config(), 16),
+            KVCacheGroup({"hd0": spec_32}, FullAttentionManager.config(), 32),
+        ],
+        num_blocks_per_group=lambda n: [n, n],
+    )
+    het_runner.block_tables = SimpleNamespace(
+        input_block_tables=[bt_het_t, bt_het_d],
+        block_sizes=[16, 32],
+        _slot_mapping_enabled=[True, True],
+    )
+    assert het_runner._can_stage_dummy_writable_blocks(2, 4, 46, extra_write_tokens=7)
+    het_batch = InputBatch.make_dummy(
+        num_reqs=2,
+        num_tokens=8,
+        input_buffers=het_bufs,
+        max_query_len=12,
+        is_padding=False,
+    )
+    het_ranges: dict[int, int] = {}
+    eff_het, touched_het = set_dummy_probe_context(
+        het_batch,
+        het_runner.block_tables,
+        context_len=46,
+        num_kv_blocks_per_group=[12, 12],
+        max_model_len=128,
+        kv_cache_groups=het_runner.kv_cache_config.kv_cache_groups,
+        avoid_null_block=True,
+        extra_write_tokens=7,
+        touched_pool0_ranges=het_ranges,
+    )
+    # 2 pool-0 groups share 11 non-null blocks: ht0 owns [1, 6), hd0 owns [6, 12).
+    assert eff_het == 46 and touched_het == 8
+    assert sorted(bt_het_t[:2, 2:4].flatten().tolist()) == [1, 2, 3, 4]
+    assert sorted(bt_het_d[:2, 1:2].flatten().tolist()) == [6, 7]
+    assert set(bt_het_t[:2, :2].flatten().tolist()) == {5}
+    assert set(bt_het_d[:2, :1].flatten().tolist()).issubset({8, 9, 10, 11})
+    assert set(bt_het_t[:2, :4].flatten().tolist()).isdisjoint(
+        set(bt_het_d[:2, :2].flatten().tolist())
+    )
+    het_runner._zero_probe_blocks(1, touched_het, ranges=dict(het_ranges))
+    assert het_zeroed == [[1, 2, 3, 4, 6, 7]]
+
+    mgr = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    mgr._init_runtime_state(is_tp_rank_0=True, is_tree_mode=True)
+    mgr.num_speculative_steps = 3
+    mgr.num_bonus_tokens = 1
+    mgr._max_total_logits = 64
+    mgr._available_draft_slots = np.full(2, 3, dtype=np.int32)
+    mgr._stale_idx = 0
+    mgr._stale_synced = [True]
+    mgr._gpu_confidence_observed = np.ones(2, dtype=np.bool_)
+    mgr._stale_observed = [np.ones(2, dtype=np.bool_)]
+    mgr._gpu_valid_steps = np.full(2, 3, dtype=np.int32)
+    mgr._stale_valid_steps = [np.full(2, 3, dtype=np.int32)]
+    mgr._stale_confidences = [
+        SimpleNamespace(
+            np=np.array(
+                [[1.0, 1.0, 1.0], [0.9, 0.2, 0.1]],
+                dtype=np.float32,
+            )
+        )
+    ]
+    mgr.req_states = SimpleNamespace(
+        req_id_to_index={"prefill_req": 0, "decode_req": 1},
+        num_computed_tokens_np=np.array([4, 10], dtype=np.int32),
+        prefill_len=SimpleNamespace(np=np.array([6, 6], dtype=np.int32)),
+    )
+    mgr._cost_surface = CostSurface2D(
+        req_grid=np.array([2], dtype=np.int64),
+        token_grid=np.array([3, 4, 5, 6], dtype=np.int64),
+        base_grid_ms=np.array([[1.0, 1.05, 5.0, 9.0]], dtype=np.float64),
+        ref_context_len=0.0,
+        ctx_slope_per_req_tok_ms=0.0,
+        draft_active_ms=np.array([0.0, 0.2, 0.2], dtype=np.float64),
+        draft_skip_ms=np.zeros(3, dtype=np.float64),
+        cudagraph_limit=64,
+    )
+    mgr.cost_tables = (
+        mgr._cost_surface.draft_active_ms,
+        np.array([0.0, 0.5, 0.8, 1.0, 1.05, 5.0, 9.0], dtype=np.float64),
+    )
+
+    from dataclasses import replace
+
+    total_toks = mgr.get_num_tokens(
+        np.array([4, 3], dtype=np.int32),
+        np.array([2, 2], dtype=np.int32),
+        np.array([0, 1], dtype=np.int32),
+    )
+    bb = mgr._batch_budget
+    assert bb is not None
+    assert bb.eligible_drafts.tolist() == [0, 2]
+    assert bb.raw_total_drafts == 4
+    assert bb.draft_budget == 1
+    assert total_toks == (2 + 1) + 1
+
+    mgr._cost_surface = replace(mgr._cost_surface, commit_per_tok_ms=0.20)
+    mgr.get_num_tokens(
+        np.array([4, 3], dtype=np.int32),
+        np.array([2, 2], dtype=np.int32),
+        np.array([0, 1], dtype=np.int32),
+    )
+    assert mgr._batch_budget is not None and mgr._batch_budget.draft_budget == 1
+
+    mgr._cost_surface = replace(mgr._cost_surface, commit_per_tok_ms=0.25)
+    mgr.get_num_tokens(
+        np.array([4, 3], dtype=np.int32),
+        np.array([2, 2], dtype=np.int32),
+        np.array([0, 1], dtype=np.int32),
+    )
+    assert mgr._batch_budget is not None and mgr._batch_budget.draft_budget == 0
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("widths", "num_drafts", "use_d2t"),
+    [
+        ((3, 3, 2, 2, 2), 1, False),
+        ((3, 3, 2, 2, 2), 11, False),
+        ((3, 3, 2, 2, 2), 15, True),
+        ((4, 4, 4, 4, 4), 62, True),
+    ],
+)
+def test_fused_tree_calibration_kernel_differential_parity(widths, num_drafts, use_d2t):
+    """Fused Triton calibration kernel matches exact PyTorch oracle across M=1..62."""
+    from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import (
+        MAX_FUSED_TREE_AV_POOL_SIZE,
+        _calibrate_and_permute_tree_triton,
+        markov_tree_pool_and_cells,
+        markov_tree_step_specs,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(42)
+    step_specs = markov_tree_step_specs(widths)
+    p_total, num_cells = markov_tree_pool_and_cells(widths)
+    B = 4
+
+    all_par = torch.full((B, p_total), -1, dtype=torch.int64, device=device)
+    for depth_idx, (_, n_par, k_ch, pool_off, _) in enumerate(step_specs):
+        if depth_idx == 0:
+            continue
+        prev_off = step_specs[depth_idx - 1][3]
+        par_ids = torch.arange(prev_off, prev_off + n_par, device=device)
+        all_par[:, pool_off : pool_off + n_par * k_ch] = (
+            par_ids.unsqueeze(-1).expand(n_par, k_ch).reshape(1, -1)
+        )
+
+    all_toks = torch.randint(0, 64, (B, p_total), dtype=torch.int64, device=device)
+    all_raw = -torch.rand((B, p_total), dtype=torch.float32, device=device) * 3.0 - 0.01
+    all_raw[0, :4] = torch.tensor([-1e-5, -1e-5, -0.5, -2.0], device=device)
+    all_raw[1, 1] = float("-inf")
+    all_raw[1, 3] = float("nan")
+    c0 = step_specs[0][2]
+    all_raw[2, :c0] = float("-inf")
+    all_raw[3, 0] = -105.0
+    all_raw[3, 1] = -104.0
+
+    topo_edge = torch.nan_to_num(
+        all_raw, nan=float("-inf"), neginf=float("-inf"), posinf=0.0
+    ).clamp_max(0.0)
+    topo_cum = topo_edge.clone()
+    for depth_idx, (_, n_par, k_ch, pool_off, _) in enumerate(step_specs):
+        if depth_idx == 0:
+            continue
+        span = n_par * k_ch
+        par_lp = torch.gather(topo_cum, 1, all_par[:, pool_off : pool_off + span])
+        topo_cum[:, pool_off : pool_off + span] = torch.minimum(
+            par_lp + topo_edge[:, pool_off : pool_off + span], par_lp
+        )
+    top_pidx = torch.argsort(-topo_cum, dim=-1, stable=True)[:, :num_drafts]
+    assert top_pidx.stride(0) == p_total
+
+    slope = torch.tensor([1.15], dtype=torch.float32, device=device)
+    intercepts = torch.linspace(
+        -0.8, 0.9, num_cells, dtype=torch.float32, device=device
+    )
+    d2t = (
+        torch.arange(1000, 1064, dtype=torch.int64, device=device) if use_d2t else None
+    )
+
+    ref = _calibrate_and_permute_tree_ref(
+        all_raw, all_toks, all_par, top_pidx, slope, intercepts, step_specs, d2t
+    )
+    assert p_total <= MAX_FUSED_TREE_AV_POOL_SIZE
+    out_toks = torch.empty((B, num_drafts + 3), dtype=torch.int32, device=device)[
+        :, :num_drafts
+    ]
+    out_pars = torch.empty((B, num_drafts + 4), dtype=torch.int32, device=device)[
+        :, : num_drafts + 1
+    ]
+    out_scores = torch.empty((B, num_drafts + 2), dtype=torch.float32, device=device)[
+        :, :num_drafts
+    ]
+    got = _calibrate_and_permute_tree_triton(
+        all_raw,
+        all_toks,
+        all_par,
+        top_pidx,
+        slope,
+        intercepts,
+        widths,
+        d2t,
+        out_draft_tokens=out_toks,
+        out_parents=out_pars,
+        out_node_scores=out_scores,
+    )
+    assert got.draft_tokens.data_ptr() == out_toks.data_ptr()
+    assert torch.equal(got.draft_tokens.to(torch.int64), ref.draft_tokens)
+    assert torch.equal(got.parent_indices, ref.parent_indices)
+    assert torch.equal(got.node_cell_ids, ref.node_cell_ids)
+    assert torch.allclose(got.node_scores, ref.node_scores, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(got.node_features, ref.node_features, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(
+        got.node_edge_preds, ref.node_edge_preds, atol=1e-5, rtol=1e-5
+    )
+
+
+@requires_cuda
+def test_fused_tree_calibration_finite_endpoint_underflow_and_p64_cap():
+    """Verify extreme BF16/FP32 boundaries and explicit pool_size > 64 rejection."""
+    from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import (
+        _calibrate_and_permute_tree_triton,
+        _topk_log_probs,
+        build_compact_markov_tree,
+        markov_tree_pool_and_cells,
+        markov_tree_step_specs,
+    )
+
+    device = torch.device("cuda")
+    m_min = torch.finfo(torch.bfloat16).min
+
+    widths_s = (2,)
+    _, n_cells_s = markov_tree_pool_and_cells(widths_s)
+    slope_s = torch.tensor([0.5], dtype=torch.float32, device=device)
+    beta_s = torch.zeros((n_cells_s,), dtype=torch.float32, device=device)
+    base_bf16 = torch.tensor(
+        [[[0.0, m_min], [m_min, 0.0]]], dtype=torch.bfloat16, device=device
+    )
+    prop_bf16 = build_compact_markov_tree(
+        base_bf16,
+        torch.zeros((1,), dtype=torch.int64, device=device),
+        lambda ids: torch.zeros((ids.shape[0], 4), dtype=torch.bfloat16, device=device),
+        lambda emb: torch.zeros((emb.shape[0], 2), dtype=torch.bfloat16, device=device),
+        num_drafts=3,
+        beam_widths=widths_s,
+        calib_slope=slope_s,
+        calib_intercepts=beta_s,
+    )
+    pars_bf16 = prop_bf16.parent_indices[0].cpu().tolist()
+    toks_bf16 = prop_bf16.draft_tokens[0].cpu().tolist()
+    root_children = [toks_bf16[u - 1] for u in range(1, 4) if pars_bf16[u] == 0]
+    assert sorted(root_children) == [0, 1]
+
+    row_bf16 = torch.tensor([[1.125e36, m_min]], dtype=torch.bfloat16, device=device)
+    topv_end, _ = _topk_log_probs(row_bf16, 2)
+    assert torch.isfinite(topv_end[0, 1]) and float(topv_end[0, 1].item()) < -3.4e38
+    specs_s = markov_tree_step_specs(widths_s)
+    p_s = markov_tree_pool_and_cells(widths_s)[0]
+    all_raw_end = torch.full((1, p_s), -1.0, dtype=torch.float32, device=device)
+    all_raw_end[0, :2] = topv_end[0]
+    all_toks_end = torch.arange(p_s, dtype=torch.int64, device=device).unsqueeze(0)
+    all_par_end = torch.tensor([[-1, -1, 0, 0, 1, 1]], dtype=torch.int64, device=device)
+    top_pidx_end = torch.tensor([[0, 1, 2]], dtype=torch.int64, device=device)
+    slope_end = torch.tensor([0.05], dtype=torch.float32, device=device)
+    beta_end = torch.zeros((n_cells_s,), dtype=torch.float32, device=device)
+    ref_end = _calibrate_and_permute_tree_ref(
+        all_raw_end,
+        all_toks_end,
+        all_par_end,
+        top_pidx_end,
+        slope_end,
+        beta_end,
+        specs_s,
+    )
+    got_end = _calibrate_and_permute_tree_triton(
+        all_raw_end,
+        all_toks_end,
+        all_par_end,
+        top_pidx_end,
+        slope_end,
+        beta_end,
+        widths_s,
+    )
+    assert torch.equal(got_end.draft_tokens, ref_end.draft_tokens)
+    assert torch.equal(got_end.parent_indices, ref_end.parent_indices)
+    assert torch.allclose(got_end.node_scores, ref_end.node_scores, atol=1e-5)
+
+    all_raw_uf = torch.full((1, p_s), -1.0, dtype=torch.float32, device=device)
+    all_toks_uf = torch.tensor(
+        [[10, 20, 30, 40, 50, 60]], dtype=torch.int64, device=device
+    )
+    beta_uf = torch.tensor(
+        [-104.5, -103.5, -5.0, -5.0], dtype=torch.float32, device=device
+    )
+    top_pidx_uf = torch.tensor([[0, 1]], dtype=torch.int64, device=device)
+    got_uf = _calibrate_and_permute_tree_triton(
+        all_raw_uf,
+        all_toks_uf,
+        all_par_end,
+        top_pidx_uf,
+        torch.tensor([1.0], device=device),
+        beta_uf,
+        widths_s,
+    )
+    assert got_uf.draft_tokens[0].tolist() == [20, 10]
+    assert torch.all(got_uf.node_scores == 0.0)
+
+    # Calibrated build explicitly rejects pool_size > 64 (Fixed-Tree still allows it).
+    widths_95 = (5, 5, 5, 5, 5, 5)
+    p_95, n_cells_95 = markov_tree_pool_and_cells(widths_95)
+    assert p_95 == 95
+    base_95 = torch.randn((2, 7, 32), dtype=torch.bfloat16, device=device)
+    with pytest.raises(ValueError, match="pool_size <= 64"):
+        build_compact_markov_tree(
+            base_95,
+            torch.zeros((2,), dtype=torch.int64, device=device),
+            lambda ids: torch.zeros(
+                (ids.shape[0], 4), dtype=torch.bfloat16, device=device
+            ),
+            lambda emb: torch.zeros(
+                (emb.shape[0], 32), dtype=torch.bfloat16, device=device
+            ),
+            num_drafts=62,
+            beam_widths=widths_95,
+            calib_slope=torch.tensor([1.1], device=device),
+            calib_intercepts=torch.zeros(n_cells_95, device=device),
+        )
+
+
+@requires_cuda
+def test_fused_tree_calibration_cudagraph_live_refit_and_padded_replay():
+    """CUDA-graph-captured fused calibration reads live in-place refit weights."""
+    from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import (
+        build_compact_markov_tree,
+        markov_tree_pool_and_cells,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(7)
+    widths = (3, 3, 2, 2, 2)
+    num_drafts = 15
+    _, num_cells = markov_tree_pool_and_cells(widths)
+    B_pad, K_blk, V, H = 4, len(widths) + 1, 32, 16
+
+    embed_w = torch.randn((V, H), dtype=torch.float32, device=device) * 0.1
+    bias_w = torch.randn((H, V), dtype=torch.float32, device=device) * 0.1
+    base_logits = torch.randn((B_pad, K_blk, V), dtype=torch.float32, device=device)
+    anchor_ids = torch.randint(0, V, (B_pad,), dtype=torch.int64, device=device)
+    slope = torch.tensor([1.0], dtype=torch.float32, device=device)
+    intercepts = torch.zeros(num_cells, dtype=torch.float32, device=device)
+
+    out_toks = torch.empty((B_pad, num_drafts), dtype=torch.int32, device=device)
+    out_pars = torch.empty((B_pad, num_drafts + 1), dtype=torch.int32, device=device)
+    out_scores = torch.empty((B_pad, num_drafts), dtype=torch.float32, device=device)
+    out_feats = torch.empty((B_pad, num_drafts), dtype=torch.float32, device=device)
+    out_preds = torch.empty((B_pad, num_drafts), dtype=torch.float32, device=device)
+    out_cells = torch.empty((B_pad, num_drafts), dtype=torch.int32, device=device)
+
+    def run_once():
+        return build_compact_markov_tree(
+            base_logits,
+            anchor_ids,
+            lambda ids: embed_w[ids],
+            lambda emb: emb @ bias_w,
+            num_drafts=num_drafts,
+            beam_widths=widths,
+            calib_slope=slope,
+            calib_intercepts=intercepts,
+            out_draft_tokens=out_toks,
+            out_parents=out_pars,
+            out_node_scores=out_scores,
+            out_node_features=out_feats,
+            out_node_edge_preds=out_preds,
+            out_node_cell_ids=out_cells,
+        )
+
+    run_once()
+    torch.accelerator.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        run_once()
+
+    g.replay()
+    torch.accelerator.synchronize()
+    scores_before = out_scores[:2].clone()
+    preds_before = out_preds[:2].clone()
+
+    slope.fill_(1.8)
+    intercepts.fill_(-1.5)
+    g.replay()
+    torch.accelerator.synchronize()
+    assert not torch.allclose(out_scores[:2], scores_before)
+    assert not torch.allclose(out_preds[:2], preds_before)
+
+    eager = build_compact_markov_tree(
+        base_logits,
+        anchor_ids,
+        lambda ids: embed_w[ids],
+        lambda emb: emb @ bias_w,
+        num_drafts=num_drafts,
+        beam_widths=widths,
+        calib_slope=slope,
+        calib_intercepts=intercepts,
+    )
+    assert torch.equal(out_toks.to(torch.int64), eager.draft_tokens)
+    assert torch.equal(out_pars, eager.parent_indices)
+    assert torch.equal(out_cells, eager.node_cell_ids)
+    assert torch.allclose(out_scores, eager.node_scores, atol=1e-5, rtol=1e-5)
+
+
+@requires_cuda
+def test_tree_estimator_temperature_regime_isolation_and_obs_budget():
+    """Greedy/stochastic cells stay isolated and obs-budget refit triggers cleanly."""
+    from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
+        OnlineAcceptanceEstimator,
+    )
+    from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import (
+        build_compact_markov_tree,
+        markov_tree_pool_and_cells,
+    )
+
+    torch.manual_seed(77)
+    device = torch.device("cuda")
+    widths = (3, 2, 2)
+    _, base_cells = markov_tree_pool_and_cells(widths)
+    num_drafts = 8
+    B, K_blk, V = 2, 4, 32
+    embed_w = torch.randn((V, 8), device=device) * 0.1
+    bias_w = torch.randn((8, V), device=device) * 0.1
+    anchor_ids = torch.randint(0, V, (B,), device=device)
+    base_logits = torch.randn((B, K_blk, V), device=device) * 2.0
+
+    slope = torch.tensor([0.9], dtype=torch.float32, device=device)
+    intercepts = torch.zeros(2 * base_cells, dtype=torch.float32, device=device)
+    intercepts[:base_cells] = 0.5
+    intercepts[base_cells:] = -1.2
+    temps = torch.tensor([0.0, 1.0], dtype=torch.float32, device=device)
+
+    prop = build_compact_markov_tree(
+        base_logits,
+        anchor_ids,
+        lambda ids: embed_w[ids],
+        lambda emb: emb @ bias_w,
+        num_drafts=num_drafts,
+        beam_widths=widths,
+        calib_slope=slope,
+        calib_intercepts=intercepts,
+        temperature_by_state=temps,
+        base_num_cells=base_cells,
+    )
+    assert prop.node_cell_ids is not None
+    assert int(prop.node_cell_ids[0].max().item()) < base_cells
+    assert int(prop.node_cell_ids[1].min().item()) >= base_cells
+    assert float(prop.node_scores[0].mean().item()) > float(
+        prop.node_scores[1].mean().item()
+    )
+
+    est = OnlineAcceptanceEstimator(
+        max_num_reqs=64,
+        num_speculative_steps=num_drafts,
+        num_cells=2 * base_cells,
+        device=device,
+        max_path_len=K_blk + 1,
+    )
+    slots = torch.arange(32, dtype=torch.int32, device=device)
+    cu = torch.arange(
+        0, 33 * (num_drafts + 1), num_drafts + 1, dtype=torch.int32, device=device
+    )
+    pars = (
+        torch.arange(-1, num_drafts, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .repeat(32, 1)
+    )
+    path = torch.zeros((32, K_blk + 1), dtype=torch.int32, device=device)
+    plen = torch.ones((32,), dtype=torch.int32, device=device)
+    pos = torch.full((32 * (num_drafts + 1),), 16, dtype=torch.int64, device=device)
+    lidx = torch.arange(32 * (num_drafts + 1), dtype=torch.int64, device=device)
+    pref = torch.full((64,), 8, dtype=torch.int32, device=device)
+    est.features[slots] = 1.0
+    est.predictions[slots] = 0.7
+    est.cell_ids[slots] = base_cells
+    for _ in range(7):
+        assert not est.step_tree(slots, cu, pars, path, plen, pos, lidx, pref)
+    assert est.step_tree(slots, cu, pars, path, plen, pos, lidx, pref)
+    assert float(est.intercepts[:base_cells].abs().max().item()) == 0.0
+    assert float(est.intercepts[base_cells].item()) < 0.0
+
+    est._refits = est.WARMUP_REFITS
+    steady_steps = est.OBS_REFIT_BUDGET_STEADY // 32
+    for _ in range(steady_steps - 1):
+        assert not est.step_tree(slots, cu, pars, path, plen, pos, lidx, pref)
+    assert est.step_tree(slots, cu, pars, path, plen, pos, lidx, pref)
+
+
+def test_commit_model_two_point_fit_and_l0_large_page_size(monkeypatch):
+    """2-point commit fit retains slope and L0 anchor stays well below L1."""
+    from vllm.v1.worker.gpu.async_utils import StepTimingSample
+    from vllm.v1.worker.gpu.spec_decode import adaptive_verification as av_mod
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+        AdaptiveVerificationManager,
+    )
+    from vllm.v1.worker.gpu.spec_decode.cost_surface import (
+        _fit_nonnegative_commit_model,
+    )
+
+    monkeypatch.setattr(
+        av_mod,
+        "get_tp_group",
+        lambda: SimpleNamespace(
+            world_size=1,
+            rank_in_group=0,
+            broadcast_object=lambda obj, src=0: obj,
+            broadcast=lambda t, src=0: t,
+        ),
+    )
+
+    samples = [
+        StepTimingSample(
+            1.0, 0.2, 16, 4, True, commit_ms=0.10, committed_tokens=8, tree_verify=True
+        ),
+        StepTimingSample(
+            2.0, 0.2, 64, 4, True, commit_ms=0.30, committed_tokens=28, tree_verify=True
+        ),
+    ]
+    c0, c_b, c_a = _fit_nonnegative_commit_model(samples)
+    assert c0 >= 0.0 and c_b >= 0.0 and c_a > 0.005
+
+    req_states = SimpleNamespace(
+        max_num_batched_tokens=512,
+        max_num_reqs=16,
+        max_model_len=256,
+        num_speculative_steps=7,
+        device=torch.device("cpu"),
+    )
+    av = AdaptiveVerificationManager(
+        req_states,
+        torch.zeros(17, dtype=torch.int32),
+        num_bonus_tokens=1,
+        max_total_logits=512,
+        is_tree_mode=True,
+    )
+    batches = list(
+        av.batches_to_profile([16, 64], kv_block_size=128, committed_kv_blocks=64)
+    )
+    ctx_lens = {int(b.get("context_len", 0)) for b in batches}
+    assert min(ctx_lens) < max(ctx_lens)
+    assert max(ctx_lens) - min(ctx_lens) >= 128
+
+
+@requires_cuda
+def test_tree_irls_zero_label_recovery_and_cross_bank_censored_decay(monkeypatch):
+    """Bypass wake forces a probe and idle bank cells relax without lockout."""
+    import numpy as np
+
+    from vllm.v1.worker.gpu.spec_decode import adaptive_verification as av_mod
+    from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
+        OnlineAcceptanceEstimator,
+    )
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+        AdaptiveVerificationManager,
+        CostSurface2D,
+    )
+
+    monkeypatch.setattr(
+        av_mod,
+        "get_tp_group",
+        lambda: SimpleNamespace(
+            world_size=1,
+            rank_in_group=0,
+            broadcast_object=lambda obj, src=0: obj,
+            broadcast=lambda t, src=0: t,
+        ),
+    )
+    device = torch.device("cuda")
+    req_states = SimpleNamespace(
+        max_num_batched_tokens=512,
+        max_num_reqs=8,
+        max_model_len=1024,
+        num_speculative_steps=11,
+        device=device,
+        req_id_to_index={f"r{i}": i for i in range(4)},
+        num_computed_tokens_np=np.full(8, 256, dtype=np.int32),
+        prefill_len=SimpleNamespace(np=np.full(8, 32, dtype=np.int32)),
+    )
+    av = AdaptiveVerificationManager(
+        req_states,
+        torch.zeros(9, dtype=torch.int32, device=device),
+        num_bonus_tokens=1,
+        max_total_logits=512,
+        is_tree_mode=True,
+    )
+    assert av._cold_prior is not None
+    assert float(av._cold_prior.sum()) < 5.0
+    assert np.all(np.diff(av._cold_prior) < 0.0)
+
+    av.cost_tables = (np.ones(9), np.linspace(1.0, 20.0, 512))
+    av._cost_surface = CostSurface2D(
+        req_grid=np.array([1.0, 8.0]),
+        token_grid=np.array([4.0, 64.0]),
+        base_grid_ms=np.array([[2.0, 20.0], [2.0, 20.0]]),
+        ref_context_len=64.0,
+        ctx_slope_per_req_tok_ms=0.0,
+        draft_active_ms=np.full(9, 1.0),
+        draft_skip_ms=np.zeros(9),
+        cudagraph_limit=64,
+    )
+    for s in av._stale_confidences:
+        s.np.fill(0.01)
+    av._skipping_drafts = True
+    av._consecutive_skipped_steps = av._skip_probe_interval
+    assert av.should_skip_next_drafts(4, np.arange(4, dtype=np.int32), 4) is False
+    assert av._verify_probe_pending is True
+    av.get_num_tokens(
+        np.full(4, 12, dtype=np.int32),
+        np.full(4, 11, dtype=np.int32),
+        np.arange(4, dtype=np.int32),
+    )
+    assert av._batch_budget is not None and av._batch_budget.draft_budget == 4
+    assert av._verify_probe_pending is False
+
+    # 2-Bank cross-bank relaxation: Bank 0 receives observations while Bank 1
+    # has total_n == 0 with a negative intercept; Bank 1 MUST still relax
+    # toward 0.0 (no permanent cross-bank starvation lockout).
+    est = OnlineAcceptanceEstimator(
+        max_num_reqs=4,
+        num_speculative_steps=4,
+        num_cells=8,
+        device=device,
+        num_banks=2,
+        max_path_len=4,
+    )
+    est.intercepts.copy_(
+        torch.tensor(
+            [-3.0, -4.0, 0.0, 0.0, -4.0, -2.0, 0.0, 0.0],
+            dtype=torch.float32,
+            device=device,
+        )
+    )
+    est.info[0] = torch.tensor([1.0, 0.5, 1.0], device=device)
+    est.grad[0] = torch.tensor([0.2, 0.5], device=device)
+    est.counts[0] = 20.0
+    est._refit()
+    # Censored cell in active Bank 0 decays; idle Bank 1 (total_n == 0) is
+    # preserved untouched so one temperature regime cannot erase another.
+    assert float(est.intercepts[1].item()) == pytest.approx(-4.0 * 0.98, abs=1e-5)
+    assert float(est.intercepts[4].item()) == pytest.approx(-4.0, abs=1e-5)
+    assert float(est.intercepts[5].item()) == pytest.approx(-2.0, abs=1e-5)
+    assert float(est.intercepts[6].item()) == 0.0
+
+
+@requires_cuda
+def test_tree_irls_fp32_saturation_non_collapse_and_two_bank_routing():
+    """FP32 sigmoid saturation cannot collapse slope; 2-bank uses unscaled logit(q)."""
+    from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
+        OnlineAcceptanceEstimator,
+    )
+    from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import (
+        _calibrate_and_permute_tree_triton,
+        markov_tree_pool_and_cells,
+        markov_tree_step_specs,
+    )
+
+    device = torch.device("cuda")
+    widths = (3, 2, 2)
+    p_total, base_cells = markov_tree_pool_and_cells(widths)
+    num_drafts = 8
+    B, K_blk, V = 3, 4, 32
+
+    est = OnlineAcceptanceEstimator(
+        max_num_reqs=8,
+        num_speculative_steps=num_drafts,
+        num_cells=2 * base_cells,
+        device=device,
+        num_banks=2,
+        max_path_len=K_blk + 1,
+    )
+    assert est.slope.shape == (2,)
+    slots = torch.arange(2, dtype=torch.int32, device=device)
+    feats = torch.full((2, num_drafts), 12.0, dtype=torch.float32, device=device)
+    preds = torch.ones((2, num_drafts), dtype=torch.float32, device=device)
+    cells = torch.zeros((2, num_drafts), dtype=torch.int32, device=device)
+    est.features[slots] = feats
+    est.predictions[slots] = preds
+    est.cell_ids[slots] = cells
+    cu = torch.tensor(
+        [0, num_drafts + 1, 2 * (num_drafts + 1)], dtype=torch.int32, device=device
+    )
+    pars = (
+        torch.arange(-1, num_drafts, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .repeat(2, 1)
+    )
+    path = torch.zeros((2, K_blk + 1), dtype=torch.int32, device=device)
+    plen = torch.ones((2,), dtype=torch.int32, device=device)
+    pos = torch.full((2 * (num_drafts + 1),), 16, dtype=torch.int64, device=device)
+    lidx = torch.arange(2 * (num_drafts + 1), dtype=torch.int64, device=device)
+    pref = torch.full((8,), 8, dtype=torch.int32, device=device)
+    est.step_tree(slots, cu, pars, path, plen, pos, lidx, pref)
+    assert float(est.info[0, 0].item()) >= 2.0 * 1e-4 * 144.0 - 1e-5
+    est._refit()
+    assert float(est.slope[0].item()) >= 0.5 - 1e-6
+    assert float(est.slope[1].item()) == pytest.approx(1.0, abs=1e-6)
+
+    torch.manual_seed(11)
+    step_specs = markov_tree_step_specs(widths, max_parents=num_drafts)
+    p_eff = step_specs[-1][3] + step_specs[-1][1] * step_specs[-1][2]
+    all_par = torch.full((B, p_eff), -1, dtype=torch.int64, device=device)
+    for depth_idx, (_, n_par, k_ch, pool_off, _) in enumerate(step_specs):
+        if depth_idx == 0:
+            continue
+        prev_off = step_specs[depth_idx - 1][3]
+        par_ids = torch.arange(prev_off, prev_off + n_par, device=device)
+        all_par[:, pool_off : pool_off + n_par * k_ch] = (
+            par_ids.unsqueeze(-1).expand(n_par, k_ch).reshape(1, -1)
+        )
+    all_raw = -torch.rand((B, p_eff), dtype=torch.float32, device=device) * 3.0 - 0.05
+    all_toks = torch.randint(0, V, (B, p_eff), dtype=torch.int64, device=device)
+    top_pidx = (
+        torch.arange(num_drafts, dtype=torch.int64, device=device)
+        .unsqueeze(0)
+        .repeat(B, 1)
+    )
+    slopes = torch.tensor([1.2, 0.7], dtype=torch.float32, device=device)
+    intercepts = torch.zeros(2 * base_cells, dtype=torch.float32, device=device)
+    intercepts[:base_cells] = 0.6
+    intercepts[base_cells:] = -0.3
+    cell_off = torch.tensor(
+        [0, base_cells, base_cells], dtype=torch.int32, device=device
+    )
+    temps = torch.tensor([0.0, 0.2, 1.5], dtype=torch.float32, device=device)
+
+    prop_gpu = _calibrate_and_permute_tree_triton(
+        all_raw,
+        all_toks,
+        all_par,
+        top_pidx,
+        slopes,
+        intercepts,
+        widths,
+        max_parents=num_drafts,
+        temperature_by_state=temps,
+        base_num_cells=base_cells,
+    )
+    prop_ref = _calibrate_and_permute_tree_ref(
+        all_raw,
+        all_toks,
+        all_par,
+        top_pidx,
+        slopes,
+        intercepts,
+        step_specs,
+        cell_offset_by_req=cell_off,
+    )
+    assert prop_gpu.node_features is not None and prop_gpu.node_edge_preds is not None
+    assert float(prop_gpu.node_features.abs().max().item()) <= 12.0 + 1e-5
+    assert torch.allclose(prop_gpu.node_scores, prop_ref.node_scores, atol=1e-4)
+    assert torch.allclose(prop_gpu.node_edge_preds, prop_ref.node_edge_preds, atol=1e-4)
+    assert torch.allclose(prop_gpu.node_features, prop_ref.node_features, atol=1e-4)
+    root_child_mask = prop_gpu.parent_indices[:, 1:] == 0
+    for b_idx in range(B):
+        # Simplex normalization constrains arrival probabilities (node_scores),
+        # while node_edge_preds keeps unnormalized one-vs-rest sigmoid(z) for IRLS.
+        sib_sum = float(
+            prop_gpu.node_scores[b_idx][root_child_mask[b_idx]].sum().item()
+        )
+        assert sib_sum <= 1.0 + 1e-5
+
+    # Verify fused direct scatter with strided req_idx_mapping & -1 padding guard.
+    strided_buf = torch.full((B * 3,), -99, dtype=torch.int64, device=device)
+    strided_buf[::3] = torch.tensor([5, -1, 2], dtype=torch.int64, device=device)
+    strided_map = strided_buf[::3]
+    state_temps = torch.zeros(8, dtype=torch.float32, device=device)
+    state_temps[5], state_temps[2] = 0.0, 1.5
+    est.reset_state()
+    sentinel = torch.full((num_drafts,), 7.5, dtype=torch.float32, device=device)
+    est.features[0].copy_(sentinel)
+    _calibrate_and_permute_tree_triton(
+        all_raw,
+        all_toks,
+        all_par,
+        top_pidx,
+        slopes,
+        intercepts,
+        widths,
+        max_parents=num_drafts,
+        req_idx_mapping=strided_map,
+        temperature_by_state=state_temps,
+        base_num_cells=base_cells,
+        scatter_obs_by_req_idx=True,
+        out_node_features=est.features,
+        out_node_edge_preds=est.predictions,
+        out_node_cell_ids=est.cell_ids,
+    )
+    assert torch.equal(est.features[0], sentinel)
+    torch.testing.assert_close(
+        est.features[5], prop_gpu.node_features[0], atol=1e-5, rtol=1e-5
+    )
+    torch.testing.assert_close(
+        est.features[2], prop_gpu.node_features[2], atol=1e-5, rtol=1e-5
+    )
+    assert torch.equal(est.cell_ids[5], prop_gpu.node_cell_ids[0])
+    assert torch.equal(est.cell_ids[2], prop_gpu.node_cell_ids[2])
+
+
+def test_tree_av_mixed_chunked_prefill_opportunity_cost_pricing(monkeypatch):
+    """Mixed chunked-prefill prices tree drafts by decode opportunity cost."""
+    import numpy as np
+
+    from vllm.v1.worker.gpu.spec_decode import adaptive_verification as av_mod
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+        AdaptiveVerificationManager,
+        CostSurface2D,
+    )
+
+    monkeypatch.setattr(
+        av_mod,
+        "get_tp_group",
+        lambda: SimpleNamespace(
+            world_size=1,
+            rank_in_group=0,
+            broadcast_object=lambda obj, src=0: obj,
+            broadcast=lambda t, src=0: t,
+        ),
+    )
+    req_states = SimpleNamespace(
+        max_num_batched_tokens=8192,
+        max_num_reqs=32,
+        max_model_len=16384,
+        num_speculative_steps=11,
+        device=torch.device("cpu"),
+        req_id_to_index={**{f"d{i}": i for i in range(16)}, "pre": 16},
+        num_computed_tokens_np=np.array([256] * 16 + [0], dtype=np.int32),
+        prefill_len=SimpleNamespace(np=np.array([32] * 16 + [8192], dtype=np.int32)),
+    )
+    av = AdaptiveVerificationManager(
+        req_states,
+        torch.zeros(33, dtype=torch.int32),
+        num_bonus_tokens=1,
+        max_total_logits=8192,
+        is_tree_mode=True,
+    )
+    av.cost_tables = (np.ones(33), np.ones(8192))
+    av._cost_surface = CostSurface2D(
+        req_grid=np.array([1.0, 17.0]),
+        token_grid=np.array([17.0, 4096.0, 4300.0]),
+        base_grid_ms=np.array([[3.0, 45.0, 65.4], [3.5, 50.0, 70.4]]),
+        ref_context_len=64.0,
+        ctx_slope_per_req_tok_ms=0.0,
+        draft_active_ms=np.full(33, 0.5),
+        draft_skip_ms=np.zeros(33),
+        cudagraph_limit=17,
+        tail_slope_ms_per_tok=0.1,
+    )
+    scheduled = np.array([12] * 16 + [4096], dtype=np.int32)
+    drafts = np.array([11] * 16 + [0], dtype=np.int32)
+    slots = np.arange(17, dtype=np.int32)
+
+    for s in av._stale_confidences:
+        s.np[:16].fill(0.10)
+    av.get_num_tokens(scheduled, drafts, slots)
+    assert av._batch_budget is not None and av._batch_budget.draft_budget == 0
+
+    for s in av._stale_confidences:
+        s.np[:16].fill(0.85)
+    av.get_num_tokens(scheduled, drafts, slots)
+    assert av._batch_budget is not None and av._batch_budget.draft_budget > 0
+
+
+@requires_cuda
+def test_dp_zero_draft_run_tree_verify_commits_root_kv():
+    """Regression: DP>1 G=0 bucket-aligned FULL tree_verify=True MUST invoke
+    TreeRejectionSampler and emit path_len==1 so root KV commits to paged cache."""
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.spec_decode.tree_core import TreeRejectionSampler
+
+    device = torch.device("cuda")
+    vocab = 16
+    num_reqs = 2
+    logits = torch.full((num_reqs, vocab), -10.0, dtype=torch.float32, device=device)
+    logits[0, 5] = 10.0
+    logits[1, 9] = 10.0
+
+    class _StubSampler:
+        compute_nans = False
+        logprobs_mode = "raw_logprobs"
+        logprob_token_ids_state = None
+        req_states = SimpleNamespace(
+            prefill_len=SimpleNamespace(
+                gpu=torch.tensor([1, 1], dtype=torch.int32, device=device)
+            )
+        )
+
+        def get_logprobs_dims(self, idx_mapping_np):
+            return None
+
+        def sample(self, lg, *args, return_logprobs=False, **kwargs):
+            return lg.argmax(dim=-1).to(torch.int64), None
+
+        def __call__(self, *args, **kwargs):
+            raise AssertionError(
+                "Ordinary sampler must NOT run when run_tree_verify=True"
+            )
+
+    stub_sampler = _StubSampler()
+    verifier = TreeRejectionSampler(
+        sampler=stub_sampler,
+        max_num_reqs=4,
+        num_rows=4,
+        device=device,
+        enable_adaptive_verification=True,
+    )
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.device = device
+    runner.batch_sharder = None
+    runner.masked_token_ids = None
+    runner.spec_tree_inputs = SimpleNamespace()
+    runner.tree_rejection_sampler = verifier
+    runner.sampler = stub_sampler
+    runner.rejection_sampler = None
+    runner.model_state = SimpleNamespace(
+        select_sample_hidden_states=lambda h, b: h[b.logits_indices],
+        compute_sample_logits=lambda h: logits,
+        num_new_sampled_tokens_per_step=1,
+    )
+    runner.req_states = SimpleNamespace(
+        prefill_len=SimpleNamespace(
+            gpu=torch.tensor([1, 1], dtype=torch.int32, device=device)
+        )
+    )
+
+    # num_draft_tokens == 0 (qlen == 1 per request), yet run_tree_verify == True!
+    batch = SimpleNamespace(
+        num_reqs=num_reqs,
+        num_draft_tokens=0,
+        input_ids=torch.tensor([3, 4], dtype=torch.int32, device=device),
+        positions=torch.tensor([5, 8], dtype=torch.int64, device=device),
+        logits_indices=torch.arange(num_reqs, dtype=torch.int64, device=device),
+        cu_num_logits=torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
+        cu_num_logits_np=torch.tensor([0, 1, 2], dtype=torch.int32).numpy(),
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
+        seq_lens=torch.tensor([6, 9], dtype=torch.int32, device=device),
+        seq_lens_cpu_upper_bound=torch.tensor([6, 9], dtype=torch.int32),
+        idx_mapping=torch.tensor([0, 1], dtype=torch.int64, device=device),
+        idx_mapping_np=[0, 1],
+        expanded_idx_mapping=torch.tensor([0, 1], dtype=torch.int64, device=device),
+        expanded_local_pos=torch.tensor([0, 0], dtype=torch.int32, device=device),
+        spec_tree_parents=torch.tensor(
+            [[-1, 0, 1, 2], [-1, 0, 1, 2]], dtype=torch.int32, device=device
+        ),
+        spec_tree_path=None,
+        spec_tree_path_len=None,
+    )
+    hidden = torch.zeros((num_reqs, 4), dtype=torch.float32, device=device)
+    out, num_sampled, num_rejected = runner.sample(
+        hidden, batch, None, run_tree_verify=True
+    )
+    assert batch.spec_tree_path is not None
+    assert batch.spec_tree_path_len is not None
+    assert batch.spec_tree_path[:, 0].cpu().tolist() == [0, 0]
+    assert batch.spec_tree_path_len.cpu().tolist() == [1, 1]
+    assert out.sampled_token_ids[:, 0].cpu().tolist() == [5, 9]
+    assert num_sampled.cpu().tolist() == [1, 1]
+    assert num_rejected.cpu().tolist() == [0, 0]
+
+    # Actually execute deferred KV commit for G=0 root-only paths and verify
+    # root K/V lands at logical positions 5 and 8 while all other slots stay 0.
+    k_tree = torch.randn((num_reqs, 2, 64), dtype=torch.bfloat16, device=device)
+    v_tree = torch.randn((num_reqs, 2, 64), dtype=torch.bfloat16, device=device)
+    key_cache = torch.zeros((4, 16, 2, 64), dtype=torch.bfloat16, device=device)
+    value_cache = torch.zeros_like(key_cache)
+    block_table = torch.tensor([[1], [2]], dtype=torch.int32, device=device)
+    commit_accepted_tree_kv(
+        k_tree=k_tree,
+        v_tree=v_tree,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        block_table=block_table,
+        query_start_loc=batch.query_start_loc,
+        seq_lens=batch.seq_lens,
+        accepted_path=batch.spec_tree_path,
+        accepted_path_len=batch.spec_tree_path_len,
+    )
+    assert torch.equal(key_cache[1, 5], k_tree[0])
+    assert torch.equal(value_cache[1, 5], v_tree[0])
+    assert torch.equal(key_cache[2, 8], k_tree[1])
+    assert torch.equal(value_cache[2, 8], v_tree[1])
+    key_cache[1, 5] = 0
+    key_cache[2, 8] = 0
+    value_cache[1, 5] = 0
+    value_cache[2, 8] = 0
+    assert torch.count_nonzero(key_cache).item() == 0
+    assert torch.count_nonzero(value_cache).item() == 0
+
+
+def test_dp_forced_tree_zero_pricing_and_uniform_probe_wake():
+    """DP>1 prices G=0 as tree+root commit; probe wake gives 1 child per req."""
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+        AdaptiveVerificationManager,
+    )
+    from vllm.v1.worker.gpu.spec_decode.cost_surface import CostSurface2D
+
+    # 1. DP>1 forced-tree G=0 pricing: ordinary_verify_ms is much faster (2ms)
+    # than tree verify (10ms + 2ms root commit). Under DP=1, G=0 beats G=1 on
+    # low scores; under DP=2, G=0 also pays tree+root commit (12ms), so G>=1 wins!
+    surf = CostSurface2D(
+        req_grid=np.array([1.0, 2.0]),
+        token_grid=np.array([2.0, 4.0, 10.0]),
+        base_grid_ms=np.array([[10.0, 10.0, 10.0], [10.0, 10.0, 10.0]]),
+        ref_context_len=64.0,
+        ctx_slope_per_req_tok_ms=0.0,
+        draft_active_ms=np.zeros(3),
+        draft_skip_ms=np.zeros(3),
+        cudagraph_limit=10,
+        commit_base_ms=2.0,
+        commit_per_req_ms=0.0,
+        commit_per_tok_ms=0.0,
+        ordinary_verify_ms=np.array([2.0, 2.0, 2.0]),
+    )
+
+    def _make_tree_mgr(confs: np.ndarray, dp_size: int) -> AdaptiveVerificationManager:
+        mgr = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+        mgr._init_runtime_state(dp_size=dp_size, is_tree_mode=True)
+        mgr.num_speculative_steps = confs.shape[1]
+        mgr._available_draft_slots = np.full(
+            confs.shape[0], confs.shape[1], dtype=np.int32
+        )
+        mgr._stale_confidences = [SimpleNamespace(np=confs)]  # type: ignore[list-item]
+        mgr._stale_synced = [True]
+        mgr._gpu_confidence_observed = np.ones(confs.shape[0], dtype=np.bool_)
+        mgr._stale_observed = [np.ones(confs.shape[0], dtype=np.bool_)]
+        mgr._gpu_valid_steps = np.full(confs.shape[0], confs.shape[1], dtype=np.int32)
+        mgr._stale_valid_steps = [
+            np.full(confs.shape[0], confs.shape[1], dtype=np.int32)
+        ]
+        mgr._stale_idx = 0
+        mgr.req_states = SimpleNamespace(
+            req_id_to_index={"r0": 0, "r1": 1},
+            num_computed_tokens_np=np.array([64, 64], dtype=np.int32),
+            prefill_len=SimpleNamespace(np=np.array([16, 16], dtype=np.int32)),
+            device=torch.device("cpu"),
+        )
+        mgr.cost_tables = (np.zeros(3), np.full(32, 10.0))
+        mgr._cost_surface = surf
+        mgr._max_total_logits = 1 << 20
+        mgr.num_bonus_tokens = 1
+        mgr._batch_draft_capacity = torch.empty(4, dtype=torch.int32)
+        mgr._cu_num_logits = torch.empty(5, dtype=torch.int32)
+        mgr.query_start_loc = torch.empty(5, dtype=torch.int32)
+        mgr._copy_admitted_drafts_to_host = True
+        return mgr
+
+    sched2 = np.array([4, 4], dtype=np.int32)
+    drafts2 = np.array([3, 3], dtype=np.int32)
+    slots2 = np.array([0, 1], dtype=np.int32)
+    low_confs = np.array([[0.30, 0.05, 0.01], [0.30, 0.05, 0.01]], dtype=np.float32)
+    mgr_dp1 = _make_tree_mgr(low_confs, dp_size=1)
+    assert mgr_dp1.get_num_tokens(sched2, drafts2, slots2) == 2
+    assert mgr_dp1.pending_draft_budget == 0
+
+    mgr_dp2 = _make_tree_mgr(low_confs, dp_size=2)
+    assert mgr_dp2.get_num_tokens(sched2, drafts2, slots2) > 2
+    assert mgr_dp2.pending_draft_budget is not None and mgr_dp2.pending_draft_budget > 0
+
+    # Outside the FULL graph ceiling (or with no FULL graphs), DP>1 runs
+    # piecewise/eager ordinary decode at G=0 with no tree commit, so G=0 must
+    # use ordinary-zero pricing rather than forced tree-verify + root commit.
+    for limit in (1, 0):
+        mgr_dp2_large = _make_tree_mgr(low_confs, dp_size=2)
+        mgr_dp2_large._cost_surface = CostSurface2D(
+            req_grid=surf.req_grid,
+            token_grid=surf.token_grid,
+            base_grid_ms=surf.base_grid_ms,
+            ref_context_len=surf.ref_context_len,
+            ctx_slope_per_req_tok_ms=surf.ctx_slope_per_req_tok_ms,
+            draft_active_ms=surf.draft_active_ms,
+            draft_skip_ms=surf.draft_skip_ms,
+            cudagraph_limit=limit,
+            commit_base_ms=surf.commit_base_ms,
+            commit_per_req_ms=surf.commit_per_req_ms,
+            commit_per_tok_ms=surf.commit_per_tok_ms,
+            ordinary_verify_ms=surf.ordinary_verify_ms,
+        )
+        assert mgr_dp2_large.get_num_tokens(sched2, drafts2, slots2) == 2
+        assert mgr_dp2_large.pending_draft_budget == 0
+
+    # Mixed batch with a fresh 1-token prompt (computed=0) is not FULL
+    # decode-graph eligible even below cudagraph_limit, so DP>1 must price G=0
+    # as ordinary decode (no forced tree verify/commit); a 1-token extension
+    # with prior context remains eligible and keeps forced-tree pricing.
+    sched_mix = np.array([4, 1], dtype=np.int32)
+    drafts_mix = np.array([3, 0], dtype=np.int32)
+    for explicit_eligible in (False, None):
+        mgr_dp2_fresh = _make_tree_mgr(low_confs, dp_size=2)
+        mgr_dp2_fresh.req_states.num_computed_tokens_np = np.array(
+            [64, 0], dtype=np.int32
+        )
+        mgr_dp2_fresh.req_states.prefill_len = SimpleNamespace(
+            np=np.array([16, 1], dtype=np.int32)
+        )
+        assert (
+            mgr_dp2_fresh.get_num_tokens(
+                sched_mix,
+                drafts_mix,
+                slots2,
+                decode_graph_eligible=explicit_eligible,
+            )
+            == 2
+        )
+        assert mgr_dp2_fresh.pending_draft_budget == 0
+
+    mgr_dp2_ext = _make_tree_mgr(low_confs, dp_size=2)
+    mgr_dp2_ext.req_states.num_computed_tokens_np = np.array([64, 1], dtype=np.int32)
+    mgr_dp2_ext.req_states.prefill_len = SimpleNamespace(
+        np=np.array([16, 2], dtype=np.int32)
+    )
+    assert mgr_dp2_ext.get_num_tokens(sched_mix, drafts_mix, slots2) > 2
+    assert (
+        mgr_dp2_ext.pending_draft_budget is not None
+        and mgr_dp2_ext.pending_draft_budget > 0
+    )
+
+    # 2. _verify_probe_pending guarantees 1 root child per eligible request even
+    # when one request has much higher scores than the other.
+    skew_confs = np.array([[0.95, 0.90, 0.85], [0.05, 0.02, 0.01]], dtype=np.float32)
+    mgr_probe = _make_tree_mgr(skew_confs, dp_size=1)
+    mgr_probe._cost_surface = CostSurface2D(
+        req_grid=np.array([1.0, 2.0]),
+        token_grid=np.array([2.0, 4.0, 10.0]),
+        base_grid_ms=np.array([[100.0, 100.0, 100.0], [100.0, 100.0, 100.0]]),
+        ref_context_len=64.0,
+        ctx_slope_per_req_tok_ms=0.0,
+        draft_active_ms=np.zeros(3),
+        draft_skip_ms=np.zeros(3),
+        cudagraph_limit=10,
+        ordinary_verify_ms=np.array([1.0, 1.0, 1.0]),
+    )
+    mgr_probe._verify_probe_pending = True
+    total_toks = mgr_probe.get_num_tokens(sched2, drafts2, slots2)
+    assert total_toks == 4  # 2 roots + 2 probe drafts
+    assert mgr_probe._batch_budget is not None
+    assert mgr_probe._batch_budget.uniform_probe_one is True
+    cu_logits, qsl, budget, admitted = mgr_probe.reallocate_drafts(
+        torch.tensor([0, 1], dtype=torch.int64)
+    )
+    assert budget == 2
+    assert admitted is not None
+    assert admitted.wait().tolist() == [1, 1]
+    assert cu_logits.tolist() == [0, 2, 4]
+    assert qsl[:3].tolist() == [0, 2, 4]
+
+
+def test_estimator_clear_slot_invalidates_valid_and_probe_rotation(monkeypatch):
+    """F4b: clear_slot zeros valid mask; F5: sparse wake probe rotates across reqs."""
+    from vllm.v1.worker.gpu.spec_decode import acceptance_estimator as ae_mod
+    from vllm.v1.worker.gpu.spec_decode import adaptive_verification as av_mod
+    from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
+        OnlineAcceptanceEstimator,
+    )
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+        AdaptiveVerificationManager,
+    )
+    from vllm.v1.worker.gpu.spec_decode.cost_surface import CostSurface2D
+
+    if not hasattr(ae_mod.triton, "next_power_of_2"):
+        monkeypatch.setattr(
+            ae_mod.triton,
+            "next_power_of_2",
+            lambda n: 1 if n <= 1 else 1 << (int(n) - 1).bit_length(),
+            raising=False,
+        )
+    monkeypatch.setattr(
+        av_mod,
+        "get_tp_group",
+        lambda: SimpleNamespace(broadcast_object=lambda obj, src=0: obj),
+    )
+
+    est = OnlineAcceptanceEstimator(
+        max_num_reqs=4, num_speculative_steps=3, device=torch.device("cpu")
+    )
+    est.valid[1].fill_(True)
+    est.clear_slot(1)
+    assert not est.valid[1].any().item()
+
+    # Sparse wake probe with max_draft_budget=1 across 3 eligible reqs rotates.
+    confs = np.full((3, 2), 0.01, dtype=np.float32)
+    mgr = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    mgr._init_runtime_state(is_tree_mode=True, dp_size=1)
+    mgr.num_speculative_steps = 2
+    mgr.num_bonus_tokens = 1
+    mgr._max_total_logits = 4  # 3 bonus + 1 draft budget max!
+    mgr._available_draft_slots = np.full(3, 2, dtype=np.int32)
+    mgr.req_states = SimpleNamespace(
+        num_computed_tokens_np=np.array([64, 64, 64], dtype=np.int32),
+        prefill_len=SimpleNamespace(np=np.array([16, 16, 16], dtype=np.int32)),
+        device=torch.device("cpu"),
+    )
+    mgr._stale_confidences = [SimpleNamespace(np=confs)]  # type: ignore[list-item]
+    mgr._stale_synced = [True]
+    mgr._gpu_confidence_observed = np.ones(3, dtype=np.bool_)
+    mgr._stale_observed = [np.ones(3, dtype=np.bool_)]
+    mgr._gpu_valid_steps = np.full(3, 2, dtype=np.int32)
+    mgr._stale_valid_steps = [np.full(3, 2, dtype=np.int32)]
+    mgr._stale_idx = 0
+    mgr._batch_draft_capacity = torch.zeros(3, dtype=torch.int32)
+    mgr._cu_num_logits = torch.zeros(4, dtype=torch.int32)
+    mgr.query_start_loc = torch.zeros(4, dtype=torch.int32)
+    mgr._copy_admitted_drafts_to_host = True
+    mgr._admitted_drafts_cpu = torch.zeros(3, dtype=torch.int32)
+    mgr.cost_tables = (np.zeros(4), np.ones(10))
+    mgr._cost_surface = CostSurface2D(
+        req_grid=np.array([1.0, 3.0]),
+        token_grid=np.array([3.0, 4.0, 9.0]),
+        base_grid_ms=np.array([[10.0, 11.0, 12.0], [10.0, 11.0, 12.0]]),
+        ref_context_len=64.0,
+        ctx_slope_per_req_tok_ms=0.0,
+        draft_active_ms=np.zeros(4),
+        draft_skip_ms=np.zeros(4),
+        cudagraph_limit=9,
+        ordinary_verify_ms=np.array([1.0, 1.0, 1.0, 1.0]),
+    )
+    sched = np.array([3, 3, 3], dtype=np.int32)
+    drafts = np.array([2, 2, 2], dtype=np.int32)
+    slots = np.array([0, 1, 2], dtype=np.int32)
+    seen_admitted: list[list[int]] = []
+    for _ in range(3):
+        mgr._verify_probe_pending = True
+        assert mgr.get_num_tokens(sched, drafts, slots) == 4
+        _, _, budget, admitted = mgr.reallocate_drafts(
+            torch.tensor([0, 1, 2], dtype=torch.int64)
+        )
+        assert budget == 1 and admitted is not None
+        seen_admitted.append(admitted.wait().tolist())
+    assert seen_admitted == [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+
+
+def test_tree_eager_ordinary_stitch_monotone_and_legacy_fallback():
+    """Eager tree surface stays >= ordinary eager and monotone across
+    t_lo, far tail (> t_hi), single-B, no-eager-tree, and capture_sizes=None."""
+    from vllm.v1.worker.gpu.async_utils import StepTimingSample
+    from vllm.v1.worker.gpu.spec_decode.cost_surface import build_cost_surface_2d
+
+    # Reachable probe shapes: K=3 (rows=4), Bmax=16, Tmax=128, caps=[1,2,4,8].
+    def _build_reachable(ord_fn, tree_fn, caps: list[int] | None = None):
+        rows = 4
+        s_list: list[StepTimingSample] = []
+        # FULL ordinary (T==B) and FULL tree (B < T <= min(8, B*rows))
+        for b in (1, 2, 4, 8):
+            s_list.append(
+                StepTimingSample(
+                    ord_fn(b, b), 0.2, b, b, True, context_len=64, tree_verify=False
+                )
+            )
+        for cap, bs in ((4, (1, 2)), (8, (2, 4))):
+            for b in bs:
+                s_list.append(
+                    StepTimingSample(
+                        tree_fn(b, cap),
+                        0.2,
+                        cap,
+                        b,
+                        True,
+                        context_len=64,
+                        tree_verify=True,
+                    )
+                )
+        # Over-width ordinary eager (T > B * rows, tree_verify=False)
+        for b, ts in ((1, (5, 8, 9)), (16, (96, 128))):
+            for t in ts:
+                s_list.append(
+                    StepTimingSample(
+                        ord_fn(b, t),
+                        0.2,
+                        t,
+                        b,
+                        False,
+                        context_len=64,
+                        tree_verify=False,
+                    )
+                )
+        # Decode-width tree eager above cg_limit=8 (9..64, tree_verify=True)
+        for t, bs in ((9, (3, 9)), (12, (3, 12)), (32, (8, 16)), (64, (16,))):
+            for b in bs:
+                is_tree = t > b and t <= b * rows
+                s_list.append(
+                    StepTimingSample(
+                        tree_fn(b, t) if is_tree else ord_fn(b, t),
+                        0.2,
+                        t,
+                        b,
+                        False,
+                        context_len=64,
+                        tree_verify=is_tree,
+                    )
+                )
+        return build_cost_surface_2d(
+            s_list, np.full(17, 0.2), 16, 8, capture_sizes=caps
+        )
+
+    # 1. Noisy tree eager measured slightly BELOW ordinary (-0.3ms): must never
+    # dip across t_lo=9 and pointwise == vector.
+    surf_noise = _build_reachable(
+        lambda b, t: 1.0 + 0.1 * t,
+        lambda b, t: 0.7 + 0.1 * t,
+        caps=[1, 2, 4, 8],
+    )
+    assert surf_noise is not None and surf_noise.eager_ordinary_grid is not None
+    v_cross = surf_noise.estimate_verify_ms(3, 7, 3, 64.0, use_cudagraph=False)
+    assert np.all(np.diff(v_cross) >= -1e-9), v_cross
+    for g in range(1, 4):
+        pt = surf_noise.estimate_verify_ms(
+            3, 7 + g, 0, 64.0, use_cudagraph=False, use_ordinary_zero=False
+        )[0]
+        assert float(pt) == pytest.approx(float(v_cross[g]), abs=1e-9)
+
+    # 2. Far tail (T > t_hi=64) where ordinary curves steeper: G>=1 tree must
+    # stay >= G=0 ordinary with exact delta_hi.
+    surf_tail = _build_reachable(
+        lambda b, t: 1.0 + 0.2 * t + 0.04 * max(t - 64, 0),
+        lambda b, t: 2.0 + 0.2 * t + 0.04 * max(t - 64, 0),
+        caps=[1, 2, 4, 8],
+    )
+    assert surf_tail is not None
+    v_tail = surf_tail.estimate_verify_ms(4, 119, 2, 64.0, use_cudagraph=False)
+    assert float(v_tail[1]) > float(v_tail[0]) + 0.2, v_tail
+    assert np.all(np.diff(v_tail) >= -1e-9), v_tail
+
+    # 3. Legacy capture_sizes=None (full_graph_lines is None) uses the same
+    # eager evaluator instead of collapsing below ordinary G=0.
+    surf_legacy = _build_reachable(
+        lambda b, t: 1.0 + 0.2 * t,
+        lambda b, t: 3.0 + 0.2 * t,
+        caps=None,
+    )
+    assert surf_legacy is not None and surf_legacy.full_graph_lines is None
+    v_leg = surf_legacy.estimate_verify_ms(2, 6, 2, 64.0, use_cudagraph=False)
+    assert np.all(np.diff(v_leg) >= -1e-9), v_leg
+    assert float(v_leg[1]) >= float(v_leg[0]) + 1.5
+
+    # 4. No eager tree samples (cg_limit >= max_decode_tokens): clean fallback.
+    no_tree_eager = [
+        StepTimingSample(2.0, 0.2, 1, 1, True, context_len=64, tree_verify=False),
+        StepTimingSample(3.0, 0.2, 4, 4, True, context_len=64, tree_verify=False),
+        StepTimingSample(4.0, 0.2, 4, 1, True, context_len=64, tree_verify=True),
+        StepTimingSample(6.0, 0.2, 8, 4, True, context_len=64, tree_verify=True),
+        StepTimingSample(7.0, 0.2, 5, 1, False, context_len=64, tree_verify=False),
+        StepTimingSample(10.0, 0.2, 16, 4, False, context_len=64, tree_verify=False),
+    ]
+    surf_no_te = build_cost_surface_2d(
+        no_tree_eager, np.full(5, 0.2), 4, 8, capture_sizes=[4, 8]
+    )
+    assert surf_no_te is not None
+    v_no_te = surf_no_te.estimate_verify_ms(2, 6, 2, 64.0, use_cudagraph=False)
+    assert np.all(np.isfinite(v_no_te)) and np.all(np.diff(v_no_te) >= -1e-9)
+
+    # 5. Pure decode above cg_limit (Bmax=11, caps=[1,2,4,8]): G=0 is in eager
+    # mode and must use eager_ordinary_grid instead of cross-mode 1D diagonal
+    # extrapolation (which made G=0=8.0ms > G=1=5.3ms and drafted at 0 gain).
+    bmax11_samples: list[StepTimingSample] = []
+    for b in (1, 2, 4, 8):
+        bmax11_samples.append(
+            StepTimingSample(
+                1.0 + 0.1 * b, 0.0, b, b, True, context_len=64, tree_verify=False
+            )
+        )
+    for cap, bs in ((2, (1,)), (4, (1, 2)), (8, (2, 4))):
+        for b in bs:
+            bmax11_samples.append(
+                StepTimingSample(
+                    1.0 + 0.1 * cap + 0.2,
+                    0.0,
+                    cap,
+                    b,
+                    True,
+                    context_len=64,
+                    tree_verify=True,
+                )
+            )
+    for b, t, is_tree in (
+        (1, 5, False),
+        (1, 8, False),
+        (1, 9, False),
+        (9, 9, False),
+        (3, 9, True),
+        (11, 12, True),
+        (11, 44, True),
+        (11, 64, False),
+        (11, 128, False),
+    ):
+        bmax11_samples.append(
+            StepTimingSample(
+                4.0 + 0.1 * t + (0.2 if is_tree else 0.0),
+                0.0,
+                t,
+                b,
+                False,
+                context_len=64,
+                tree_verify=is_tree,
+            )
+        )
+    surf_b11 = build_cost_surface_2d(
+        bmax11_samples, np.zeros(12), 11, 8, capture_sizes=[1, 2, 4, 8]
+    )
+    assert surf_b11 is not None
+    for b in (9, 10, 11):
+        v_b = surf_b11.estimate_verify_ms(b, b, 2, 64.0, use_cudagraph=True)
+        assert float(v_b[0]) == pytest.approx(4.0 + 0.1 * b, abs=1e-5), (b, v_b)
+        assert float(v_b[1]) > float(v_b[0]), (b, v_b)
+
+
+def test_tree_dp_refill_mixed_and_commit_objectives(monkeypatch):
+    """DP refill preserves mixed Dinkelbach & flat-graph commit
+    objectives, and forced-tree G=0 + non-unit kappa_commit."""
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.dp_utils import DPSyncState
+    from vllm.v1.worker.gpu.spec_decode import adaptive_verification as av_mod
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+        AdaptiveVerificationManager,
+    )
+    from vllm.v1.worker.gpu.spec_decode.cost_surface import CostSurface2D
+
+    monkeypatch.setattr(
+        av_mod,
+        "get_tp_group",
+        lambda: SimpleNamespace(broadcast_object=lambda obj, src=0: obj),
+    )
+
+    def _mk_mgr(confs, ctx, prefill_len, surface, cap_sizes, *, kappa_commit=1.0):
+        mgr = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+        mgr._init_runtime_state(is_tree_mode=True, dp_size=2)
+        mgr.num_speculative_steps = confs.shape[1]
+        mgr.num_bonus_tokens = 1
+        mgr._max_total_logits = 16
+        mgr._available_draft_slots = np.full(
+            confs.shape[0], confs.shape[1], dtype=np.int32
+        )
+        mgr.req_states = SimpleNamespace(
+            num_computed_tokens_np=np.asarray(ctx, dtype=np.int32),
+            prefill_len=SimpleNamespace(np=np.asarray(prefill_len, dtype=np.int32)),
+            device=torch.device("cpu"),
+        )
+        mgr._stale_confidences = [SimpleNamespace(np=confs)]  # type: ignore[list-item]
+        mgr._stale_synced = [True]
+        mgr._gpu_confidence_observed = np.ones(confs.shape[0], dtype=np.bool_)
+        mgr._stale_observed = [np.ones(confs.shape[0], dtype=np.bool_)]
+        mgr._gpu_valid_steps = np.full(confs.shape[0], confs.shape[1], dtype=np.int32)
+        mgr._stale_valid_steps = [
+            np.full(confs.shape[0], confs.shape[1], dtype=np.int32)
+        ]
+        mgr._stale_idx = 0
+        mgr.cost_tables = (np.zeros(5), np.ones(16))
+        mgr._cost_surface = surface
+        mgr._cudagraph_limit = max(cap_sizes)
+        mgr._capture_sizes = tuple(cap_sizes)
+        mgr._kappa_commit = kappa_commit
+        return mgr
+
+    # 1. Flat graph + mixed finishing 1-token prefill (S=2 > D=1, c_A=2.0):
+    # G=0 rate=2/3 > G=1 rate=2.5/4; refill must NOT blindly jump to G=1!
+    surf_flat = CostSurface2D(
+        req_grid=np.array([1.0, 2.0]),
+        token_grid=np.array([1.0, 4.0]),
+        base_grid_ms=np.array([[1.0, 1.0], [1.0, 1.0]]),
+        ref_context_len=64.0,
+        ctx_slope_per_req_tok_ms=0.0,
+        draft_active_ms=np.zeros(5),
+        draft_skip_ms=np.zeros(5),
+        cudagraph_limit=4,
+        commit_per_tok_ms=2.0,
+        pad_cost_ratio=1.0,
+        full_graph_lines={
+            4: (np.array([1.0, 2.0]), np.array([1.0, 1.0]), 0.0),
+        },
+    )
+    mgr_a = _mk_mgr(
+        np.array([[0.5], [0.0]], dtype=np.float32),
+        [64, 1],
+        [16, 2],
+        surf_flat,
+        [4],
+    )
+    t_a = mgr_a.get_num_tokens(
+        np.array([2, 1], dtype=np.int32),
+        np.array([1, 0], dtype=np.int32),
+        np.array([0, 1], dtype=np.int32),
+        decode_graph_eligible=True,
+    )
+    assert t_a == 2
+    desc4 = SimpleNamespace(
+        cg_mode=CUDAGraphMode.FULL, num_tokens=4, max_query_len=2, tree_verify=True
+    )
+    dp_a = DPSyncState(
+        num_tokens_across_dp=np.array([4, 4], dtype=np.int32),
+        uniform_token_count=None,
+        max_query_len=2,
+        eager=False,
+        num_reqs=2,
+        max_unpadded_tokens=2,
+        tree_verify=True,
+    )
+    assert mgr_a.refill_draft_budget(desc4, dp_a, t_a, decode_graph_eligible=True) == 2
+
+    # 2. Mixed 1-token unfinished chunk (S=D=1) with active-token slope:
+    # V(B=1,T)=0.2+0.8T, V(B=2,T)=2.4+0.8T, c_A=0.1 -> R*=1/1.1.
+    # With peer_active=2 (no free verify), refill keeps G=0; with peer_active=3
+    # (peer hides +0.8ms verify), marginal cost is only +0.05ms commit -> G=1!
+    surf_mix = CostSurface2D(
+        req_grid=np.array([1.0, 2.0]),
+        token_grid=np.array([1.0, 4.0]),
+        base_grid_ms=np.array([[1.0, 3.4], [3.2, 5.6]]),
+        ref_context_len=64.0,
+        ctx_slope_per_req_tok_ms=0.0,
+        draft_active_ms=np.zeros(5),
+        draft_skip_ms=np.zeros(5),
+        cudagraph_limit=4,
+        commit_per_tok_ms=0.1,
+        pad_cost_ratio=0.0,
+        full_graph_lines={
+            4: (np.array([1.0, 2.0]), np.array([0.2, 2.4]), 0.8),
+        },
+    )
+    mgr_b = _mk_mgr(
+        np.array([[0.5], [0.0]], dtype=np.float32),
+        [64, 1],
+        [16, 3],
+        surf_mix,
+        [4],
+    )
+    t_b = mgr_b.get_num_tokens(
+        np.array([2, 1], dtype=np.int32),
+        np.array([1, 0], dtype=np.int32),
+        np.array([0, 1], dtype=np.int32),
+        decode_graph_eligible=True,
+    )
+    assert t_b == 2
+    assert mgr_b.refill_draft_budget(desc4, dp_a, t_b, decode_graph_eligible=True) == 2
+    dp_b_free = DPSyncState(
+        num_tokens_across_dp=np.array([4, 4], dtype=np.int32),
+        uniform_token_count=None,
+        max_query_len=2,
+        eager=False,
+        num_reqs=2,
+        max_unpadded_tokens=3,
+        tree_verify=True,
+    )
+    assert (
+        mgr_b.refill_draft_budget(desc4, dp_b_free, t_b, decode_graph_eligible=True)
+        == 3
+    )
+
+    # 3. Pure-decode free=0 with forced-tree G=0 (ordinary_verify_ms much lower
+    # than tree G=0) and non-unit kappa_commit:
+    # V_tree(T)=6 + 2*T (G=0->10, G=1->12), ordinary_verify_ms=1.0,
+    # commit_base=5.0, kappa_commit=2.0 -> commit=10.0.
+    # G=1 requires score > 4/(10+5*kappa): 0.2667 at kappa=1 vs 0.20 at kappa=2.
+    # At score=0.23: kappa=2 picks G=1 (2.23/22 > 2/20), while omitting kappa
+    # (kappa=1: 2.23/17 < 2/15) OR using ordinary G=0 (2/11 > 2.23/22) picks 0!
+    surf_forced = CostSurface2D(
+        req_grid=np.array([1.0, 2.0]),
+        token_grid=np.array([2.0, 4.0]),
+        base_grid_ms=np.array([[10.0, 14.0], [10.0, 14.0]]),
+        ref_context_len=64.0,
+        ctx_slope_per_req_tok_ms=0.0,
+        draft_active_ms=np.zeros(5),
+        draft_skip_ms=np.zeros(5),
+        cudagraph_limit=4,
+        ordinary_verify_ms=np.array([1.0, 1.0, 1.0]),
+        commit_base_ms=5.0,
+        pad_cost_ratio=0.0,
+        full_graph_lines={
+            4: (np.array([1.0, 2.0]), np.array([6.0, 6.0]), 2.0),
+        },
+    )
+    mgr_c = _mk_mgr(
+        np.array([[0.23], [0.0]], dtype=np.float32),
+        [64, 64],
+        [16, 16],
+        surf_forced,
+        [4],
+        kappa_commit=2.0,
+    )
+    mgr_c.get_num_tokens(
+        np.array([2, 2], dtype=np.int32),
+        np.array([1, 1], dtype=np.int32),
+        np.array([0, 1], dtype=np.int32),
+        decode_graph_eligible=True,
+    )
+    assert mgr_c._batch_budget is not None
+    mgr_c._batch_budget = mgr_c._batch_budget._replace(draft_budget=0)
+    assert mgr_c.refill_draft_budget(desc4, dp_a, 2, decode_graph_eligible=True) == 3
+
+
+def test_tree_builder_scatter_obs_contract_validation():
+    """scatter_obs_by_req_idx=True validates mapping, buffer presence,
+    dimensions/strides, slot capacity vs temperature, B=0, and calibration."""
+    from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import (
+        _calibrate_and_permute_tree_triton,
+        build_compact_markov_tree,
+    )
+
+    def _call(B=1, **kw):
+        return _calibrate_and_permute_tree_triton(
+            torch.zeros((B, 6), dtype=torch.float32),
+            torch.zeros((B, 6), dtype=torch.int64),
+            torch.full((B, 6), -1, dtype=torch.int64),
+            torch.arange(2, dtype=torch.int64).unsqueeze(0).expand(B, 2),
+            torch.ones(2, dtype=torch.float32),
+            torch.zeros(4, dtype=torch.float32),
+            (2,),
+            scatter_obs_by_req_idx=True,
+            **kw,
+        )
+
+    f8 = torch.zeros((8, 2), dtype=torch.float32)
+    p8 = torch.zeros((8, 2), dtype=torch.float32)
+    c8 = torch.zeros((8, 2), dtype=torch.int32)
+    m1 = torch.tensor([5], dtype=torch.int64)
+    temps8 = torch.zeros(8, dtype=torch.float32)
+
+    # Missing mapping, non-int32/int64 mapping (e.g. complex64), missing buffers
+    with pytest.raises(ValueError, match="req_idx_mapping"):
+        _call(out_node_features=f8, out_node_edge_preds=p8, out_node_cell_ids=c8)
+    with pytest.raises(ValueError, match="int32/int64"):
+        _call(
+            req_idx_mapping=torch.zeros(1, dtype=torch.complex64),
+            out_node_features=f8,
+            out_node_edge_preds=p8,
+            out_node_cell_ids=c8,
+        )
+    with pytest.raises(ValueError, match="preallocated"):
+        _call(req_idx_mapping=m1)
+    with pytest.raises(ValueError, match="preallocated"):
+        _call(req_idx_mapping=m1, out_node_features=f8, out_node_edge_preds=p8)
+    # Short columns (< M), overlapping rows, fewer rows than temperature_by_state
+    with pytest.raises(ValueError, match="non-overlapping 2D"):
+        _call(
+            req_idx_mapping=m1,
+            out_node_features=torch.zeros((8, 1), dtype=torch.float32),
+            out_node_edge_preds=p8,
+            out_node_cell_ids=c8,
+        )
+    with pytest.raises(ValueError, match="non-overlapping 2D"):
+        overlap = torch.zeros(4, dtype=torch.float32).as_strided((3, 2), (1, 1))
+        _call(
+            req_idx_mapping=m1,
+            out_node_features=overlap,
+            out_node_edge_preds=p8,
+            out_node_cell_ids=c8,
+        )
+    with pytest.raises(ValueError, match="fewer state rows"):
+        _call(
+            req_idx_mapping=m1,
+            temperature_by_state=temps8,
+            out_node_features=torch.zeros((2, 2), dtype=torch.float32),
+            out_node_edge_preds=p8,
+            out_node_cell_ids=c8,
+        )
+    # B=0 with valid preallocated buffers succeeds without launching kernel
+    prop0 = _call(
+        B=0,
+        req_idx_mapping=torch.empty(0, dtype=torch.int64),
+        temperature_by_state=temps8,
+        out_node_features=f8,
+        out_node_edge_preds=p8,
+        out_node_cell_ids=c8,
+    )
+    assert prop0.draft_tokens.shape == (0, 2)
+    # Host metadata capacity checks on calib_intercepts / base_num_cells / slope
+    with pytest.raises(ValueError, match="base_num_cells"):
+        _call(
+            base_num_cells=-1,
+            req_idx_mapping=m1,
+            out_node_features=f8,
+            out_node_edge_preds=p8,
+            out_node_cell_ids=c8,
+        )
+    with pytest.raises(ValueError, match="bank overlap"):
+        _call(
+            base_num_cells=2,
+            req_idx_mapping=m1,
+            temperature_by_state=temps8,
+            out_node_features=f8,
+            out_node_edge_preds=p8,
+            out_node_cell_ids=c8,
+        )
+    with pytest.raises(ValueError, match="calib_intercepts"):
+        _call(
+            base_num_cells=4,
+            req_idx_mapping=m1,
+            temperature_by_state=temps8,
+            out_node_features=f8,
+            out_node_edge_preds=p8,
+            out_node_cell_ids=c8,
+        )
+    with pytest.raises(ValueError, match="calib_slope"):
+        _calibrate_and_permute_tree_triton(
+            torch.zeros((1, 6), dtype=torch.float32),
+            torch.zeros((1, 6), dtype=torch.int64),
+            torch.full((1, 6), -1, dtype=torch.int64),
+            torch.arange(2, dtype=torch.int64).unsqueeze(0),
+            torch.empty(0, dtype=torch.float32),
+            torch.zeros(4, dtype=torch.float32),
+            (2,),
+        )
+    # Public entrypoint fails fast when scatter_obs_by_req_idx=True without calib
+    with pytest.raises(ValueError, match="calib_slope"):
+        build_compact_markov_tree(
+            torch.zeros((1, 2, 8), dtype=torch.float32),
+            torch.zeros((1,), dtype=torch.int64),
+            lambda x: x,
+            lambda x: torch.zeros((x.shape[0], 8)),
+            num_drafts=2,
+            beam_widths=(2,),
+            scatter_obs_by_req_idx=True,
+        )
+
+
+@requires_cuda
+def test_tree_builder_scatter_obs_oob_and_bank_isolation():
+    """GPU OOB positive/negative req_idx_mapping leaves all non-target
+    rows untouched and safely defaults OOB rows to greedy bank 0."""
+    from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import (
+        _calibrate_and_permute_tree_triton,
+        markov_tree_pool_and_cells,
+        markov_tree_step_specs,
+    )
+
+    device = torch.device("cuda")
+    widths = (4, 4, 4, 4)
+    m_drafts = 15
+    step_specs = markov_tree_step_specs(widths, max_parents=m_drafts)
+    p_total = step_specs[-1][3] + step_specs[-1][1] * step_specs[-1][2]
+    _, base_cells = markov_tree_pool_and_cells(widths)
+    obs_rows = 4
+    batch = 3
+
+    # Valid rooted parent table by depth (depth 0 -> -1, depth d -> depth d-1).
+    par_list: list[int] = []
+    prev_off = -1
+    for depth_idx, (_, n_par, k_ch, pool_off, _) in enumerate(step_specs):
+        for p_i in range(n_par):
+            parent_pidx = -1 if depth_idx == 0 else prev_off + p_i
+            par_list.extend([parent_pidx] * k_ch)
+        prev_off = pool_off
+    assert len(par_list) == p_total
+
+    import math
+
+    all_par = (
+        torch.tensor(par_list, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .expand(batch, p_total)
+        .contiguous()
+    )
+    # Use -log(4) so bank 0 simplex-normalizes to 0.25 while bank 1 stays
+    # strictly below simplex cap at ~0.148135 (clearly separating both banks).
+    all_lp = torch.full(
+        (batch, p_total), -math.log(4.0), dtype=torch.float32, device=device
+    )
+    all_tok = (
+        torch.arange(batch * p_total, dtype=torch.int32, device=device)
+        .view(batch, p_total)
+        .contiguous()
+    )
+    top_pidx = (
+        torch.arange(m_drafts, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .expand(batch, m_drafts)
+        .contiguous()
+    )
+    # Distinct greedy (bank 0) vs stochastic (bank 1) parameters; use strided
+    # non-contiguous slope to cover `.contiguous()` normalization in launch.
+    slope = torch.tensor([1.0, 99.0, 0.5, 99.0], dtype=torch.float32, device=device)[
+        ::2
+    ]
+    assert not slope.is_contiguous()
+    intercepts = torch.cat(
+        [
+            torch.full((base_cells,), 0.8, dtype=torch.float32, device=device),
+            torch.full((base_cells,), -1.2, dtype=torch.float32, device=device),
+        ]
+    )
+    # Physical tail temperatures > 0 to prove OOB positive index does NOT read tail
+    temp_full = torch.tensor(
+        [0.0, 0.7, 0.0, 0.0, 0.9, 0.9, 0.9, 0.9], dtype=torch.float32, device=device
+    )
+    obs_feat_full = torch.full(
+        (obs_rows + 4, m_drafts), -77.0, dtype=torch.float32, device=device
+    )
+    obs_pred_full = torch.full(
+        (obs_rows + 4, m_drafts), -88.0, dtype=torch.float32, device=device
+    )
+    obs_cid_full = torch.full(
+        (obs_rows + 4, m_drafts), -99, dtype=torch.int32, device=device
+    )
+    req_idx = torch.tensor([1, 6, -1], dtype=torch.int64, device=device)
+
+    prop = _calibrate_and_permute_tree_triton(
+        all_lp,
+        all_tok,
+        all_par,
+        top_pidx,
+        slope,
+        intercepts,
+        widths,
+        max_parents=m_drafts,
+        req_idx_mapping=req_idx,
+        temperature_by_state=temp_full[:obs_rows],
+        base_num_cells=base_cells,
+        scatter_obs_by_req_idx=True,
+        out_node_features=obs_feat_full[:obs_rows],
+        out_node_edge_preds=obs_pred_full[:obs_rows],
+        out_node_cell_ids=obs_cid_full[:obs_rows],
+    )
+    torch.accelerator.synchronize()
+
+    # Exact PyTorch reference oracle: row 0 -> stochastic bank, rows 1/2 -> greedy bank.
+    ref = _calibrate_and_permute_tree_ref(
+        all_lp,
+        all_tok.to(torch.int64),
+        all_par.to(torch.int64),
+        top_pidx.to(torch.int64),
+        slope.contiguous(),
+        intercepts,
+        step_specs,
+        cell_offset_by_req=torch.tensor(
+            [base_cells, 0, 0], dtype=torch.int64, device=device
+        ),
+    )
+
+    # All non-target rows (0, 2, 3 and physical tail 4..7) remain untouched sentinels.
+    untouched = [0, 2, 3, 4, 5, 6, 7]
+    assert torch.all(obs_feat_full[untouched] == -77.0)
+    assert torch.all(obs_pred_full[untouched] == -88.0)
+    assert torch.all(obs_cid_full[untouched] == -99)
+
+    # In-bounds slot 1 matches reference features, edge preds, and cell IDs exactly.
+    assert torch.allclose(obs_feat_full[1], ref.node_features[0], atol=1e-4)
+    assert torch.allclose(obs_pred_full[1], ref.node_edge_preds[0], atol=1e-4)
+    assert torch.equal(obs_cid_full[1], ref.node_cell_ids[0])
+    assert torch.all(obs_cid_full[1] >= base_cells)
+    assert torch.all(obs_cid_full[1] < 2 * base_cells)
+
+    # All 3 rows match reference scores; OOB rows [6, -1] select greedy bank (~0.25)
+    # while valid stochastic row 0 stays strictly lower (~0.148135).
+    assert torch.allclose(prop.node_scores, ref.node_scores, atol=1e-5)
+    assert torch.allclose(prop.node_scores[1], prop.node_scores[2], atol=1e-6)
+    assert float(prop.node_scores[1, 0]) == pytest.approx(0.25, abs=1e-4)
+    assert float(prop.node_scores[0, 0]) == pytest.approx(0.148135, abs=1e-4)
+    assert float(prop.node_scores[1, 0]) > float(prop.node_scores[0, 0]) + 0.05
+
+
 @requires_cuda
 def test_spec_tree_inputs_runtime_flags_single_specialization():
     """Runtime (is_dummy, has_prefill_len) flags handle all 4 combos,
@@ -2014,7 +4940,9 @@ def test_validate_tree_target_attention_layers_requires_explicit_backend_opt_in(
     impl.num_kv_heads = 2
     impl.head_size = 128
 
-    vllm_cfg = SimpleNamespace(model_config=SimpleNamespace(is_mm_prefix_lm=False))
+    vllm_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(is_mm_prefix_lm=False, rswa_window=None)
+    )
 
     def _run_with(backend_cls):
         layer = SimpleNamespace(
@@ -2286,10 +5214,8 @@ def test_warmup_kernels_runs_mixed_prefill_tree_decode_step(monkeypatch):
 
 
 def test_dspark_hash_factors_unchanged_without_tree_and_class_defaults():
-    """Non-tree DSpark hash_factors must match upstream (enable_av, draft_tp),
-    and DSparkSpeculator.__new__ must expose safe None class defaults."""
-    from types import SimpleNamespace
-
+    """Non-tree DSpark hash_factors matches upstream (enable_av, draft_tp),
+    and DSparkSpeculator.__new__ exposes safe None class defaults."""
     from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
@@ -2302,25 +5228,15 @@ def test_dspark_hash_factors_unchanged_without_tree_and_class_defaults():
         )
     )
     assert cfg_linear.hash_factors() == [True, 4]
-
-    cfg_tree = DSparkSpeculatorConfig(
-        SimpleNamespace(
-            enable_adaptive_verification=False,
-            draft_tensor_parallel_size=1,
-            dspark_tree_num_drafts=15,
-            dspark_tree_beam_widths=[5, 4, 3],
-        )
-    )
-    assert cfg_tree.hash_factors() == [False, 1, 15, [5, 4, 3]]
-
     bare = DSparkSpeculator.__new__(DSparkSpeculator)
     assert bare.tree_spec_config is None
     assert bare.tree_parents_out is None
+    assert bare.tree_acceptance_estimator is None
 
 
 def test_flash_attention_backend_explicit_tree_opt_in_and_fail_closed(monkeypatch):
-    """FlashAttentionBackend opts in via cls.__dict__, subclasses do not inherit,
-    and FlashAttentionImpl.validate_spec_tree_verify fails closed on bypass/FP8."""
+    """FlashAttentionBackend opts in via cls.__dict__ and fails closed on
+    bypass/DCP/FP8."""
     from vllm.platforms import current_platform
     from vllm.v1.attention.backend import AttentionType
     from vllm.v1.attention.backends.flash_attn import (
@@ -2347,10 +5263,11 @@ def test_flash_attention_backend_explicit_tree_opt_in_and_fail_closed(monkeypatc
     impl.alibi_slopes = None
     impl.dcp_world_size = 1
 
-    layer = torch.nn.Module()
-    layer.kv_sharing_target_layer_name = None
-    layer.use_mm_prefix = False
-    layer.kv_cache_update_bypass = False
+    layer = SimpleNamespace(
+        kv_sharing_target_layer_name=None,
+        use_mm_prefix=False,
+        kv_cache_update_bypass=False,
+    )
     impl.validate_spec_tree_verify(layer, torch.bfloat16)
 
     layer.kv_cache_update_bypass = True
@@ -2363,11 +5280,10 @@ def test_flash_attention_backend_explicit_tree_opt_in_and_fail_closed(monkeypatc
         impl.validate_spec_tree_verify(layer, torch.bfloat16)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@requires_cuda
 def test_flash_attention_impl_hybrid_tree_forward_and_commit_parity():
     """FlashAttentionImpl dispatches tree-verify steps to Dual-Plane Triton on
-    its native [num_blocks, num_kv_heads, block_size, 2*head_size] KV cache
-    and commits only the winning path without polluting rejected siblings."""
+    its native KV cache layout and commits only the winning path."""
     from vllm.v1.attention.backend import AttentionType
     from vllm.v1.attention.backends.flash_attn import (
         FlashAttentionImpl,
@@ -2443,7 +5359,6 @@ def test_flash_attention_impl_hybrid_tree_forward_and_commit_parity():
     )
     assert torch.equal(kv_cache, kv_cache_orig)
 
-    # Compare bit-exact against direct Dual-Plane Triton call on the same view.
     k_view, v_view = kv_cache.transpose(1, 2).split(head_size, dim=-1)
     out_ref = torch.empty_like(q)
     triton_dual_plane_tree_attention(
@@ -2462,7 +5377,6 @@ def test_flash_attention_impl_hybrid_tree_forward_and_commit_parity():
     )
     assert torch.equal(out_fa_hybrid, out_ref)
 
-    # Deferred path-only commit crosses page boundary 15 -> 16 cleanly.
     accepted_path = torch.tensor([[0, 2, 3, 0, 0]], dtype=torch.int32, device=device)
     accepted_path_len = torch.tensor([3], dtype=torch.int32, device=device)
     impl.commit_accepted_tree_kv(
@@ -2493,8 +5407,12 @@ def test_flash_attention_builder_tree_verify_first_does_not_poison_aot_swa(
         cache_config=SimpleNamespace(block_size=16, cache_dtype="auto"),
     )
     builder.model_config = builder.vllm_config.model_config
-    builder.cache_config = SimpleNamespace(cache_dtype="auto")
+    builder.cache_config = builder.vllm_config.cache_config
     builder.use_doc_segments = False
+    builder.kv_cache_dtype = torch.bfloat16
+    builder.block_size = 16
+    builder.mm_prefix_query_ranges_np = None
+    builder.rswa_window = None
     builder.aot_schedule = True
     builder.aot_sliding_window = None
     builder.use_full_cuda_graph = False
@@ -2503,11 +5421,14 @@ def test_flash_attention_builder_tree_verify_first_does_not_poison_aot_swa(
     builder.num_heads_q = 8
     builder.num_heads_kv = 2
     builder.headdim = 64
-    builder.kv_cache_dtype = torch.bfloat16
-    builder.block_size = 16
+    builder.headdim_v = 64
     builder.dcp_world_size = 1
-    builder.mm_prefix_query_ranges_np = None
-    builder.rswa_window = None
+    builder.dcp_local_seq_lens = None
+    builder.fa_version = 3
+    builder.use_cascade = False
+    builder.cascade_attention_enabled = False
+    builder.supports_mm_prefix = False
+    builder._scheduler_metadata = None
     builder._tree_softmax_segm_output = None
     builder._tree_softmax_segm_max = None
     builder._tree_softmax_segm_expsum = None
@@ -2541,24 +5462,54 @@ def test_flash_attention_builder_tree_verify_first_does_not_poison_aot_swa(
             spec_tree_ancestor_masks=(
                 torch.ones((1, 4), dtype=torch.int64) if with_tree else None
             ),
-            mm_req_doc_ranges=None,
-            rswa_prefix_lens=None,
             encoder_seq_lens=None,
             encoder_seq_lens_cpu=None,
             dcp_local_seq_lens=None,
+            mm_req_doc_ranges=None,
+            rswa_prefix_lens=None,
         )
 
-    # First build() is a tree-verify step -> aot_sliding_window stays None.
     meta_tree = builder.build(0, _common(with_tree=True))
     assert meta_tree.spec_tree_ancestor_masks is not None
     assert builder.aot_sliding_window is None
     assert swa_calls == []
 
-    # Next non-tree build() resolves SWA config cleanly.
     meta_normal = builder.build(0, _common(with_tree=False))
     assert meta_normal.spec_tree_ancestor_masks is None
     assert builder.aot_sliding_window == (4096, 0)
     assert swa_calls == [1]
+
+
+def test_tree_estimator_per_bank_warmup_independent():
+    """Bank 0 exhausting WARMUP_REFITS must not starve Bank 1 (T>0) warmup."""
+    from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
+        OnlineAcceptanceEstimator,
+    )
+
+    est = OnlineAcceptanceEstimator(
+        max_num_reqs=4,
+        num_speculative_steps=2,
+        device=torch.device("cpu"),
+        num_banks=2,
+        num_cells=4,
+    )
+    calls = 0
+
+    def _fake_refit() -> None:
+        nonlocal calls
+        calls += 1
+
+    est._refit = _fake_refit  # type: ignore[method-assign]
+    for _ in range(3):
+        assert est._maybe_refit(use_warmup=True, num_reqs=64, bank_obs_counts=(64, 0))
+        for _ in range(OnlineAcceptanceEstimator.WARMUP_REFIT_INTERVAL - 1):
+            est._maybe_refit(use_warmup=True, num_reqs=1, bank_obs_counts=(1, 0))
+    assert est._bank_refits[0] >= OnlineAcceptanceEstimator.WARMUP_REFITS
+    assert est._bank_refits[1] == 0
+    before = calls
+    assert est._maybe_refit(use_warmup=True, num_reqs=64, bank_obs_counts=(0, 64))
+    assert calls == before + 1
+    assert est._bank_refits[1] == 1
 
 
 def test_dspark_resolve_num_spec_tokens_preserves_inkling2_and_speculators():

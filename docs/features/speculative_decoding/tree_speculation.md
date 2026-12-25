@@ -58,10 +58,15 @@ automatically. Passing a conflicting `num_speculative_tokens` raises a
   as DiffKV or RDNA overrides do not inherit opt-in) and an `AttentionImplBase`
   implementation providing the four deferred-commit methods
   (`validate_spec_tree_verify`, `tree_scratch_bytes`, `allocate_tree_scratch`,
-  `commit_accepted_tree_kv`). Composite or delegating multi-variant attention
-  implementations are rejected. Target models must use a `ModelState` subclass
-  that explicitly declares `supports_spec_tree_verify = True` in its own class
-  namespace (`DefaultModelState`; hybrid recurrent/Mamba models fail closed).
+  `commit_accepted_tree_kv`), unless the model state explicitly provides
+  model-level grouped tree KV management by attaching a `TreeKV` implementation
+  to `ModelState.tree_kv` (`validate_tree_kv`, `tree_kv_scratch_bytes`,
+  `allocate_tree_kv_scratch`, `commit_accepted_tree_kv`).
+  Composite or delegating multi-variant attention implementations without
+  model-level grouped KV support are rejected. Target models must use a
+  `ModelState` subclass that explicitly declares
+  `supports_spec_tree_verify = True` in its own class namespace
+  (`DefaultModelState`; hybrid recurrent/Mamba models fail closed).
 - **Attention backend envelope (CUDA `FLASH_ATTN` / `TRITON_ATTN`)**: Causal
   decoder attention with unquantized FP16/BF16 KV cache; no attention sinks,
   KV sharing, `kv_cache_update_bypass`, ALiBi, or R-SWA.
@@ -69,12 +74,38 @@ automatically. Passing a conflicting `num_speculative_tokens` raises a
   checkpoint with a trained `block_size` and non-recurrent Markov head
   (`draft_sample_method` must remain deterministic,
   `rejection_sample_method="standard"`, no `dspark_draft_topk`). Watermarking,
-  batch-sharded sampling, custom logits processors, custom samplers, structured
-  outputs, pipeline parallelism (`PP > 1`), prefill/decode context parallelism
-  (`PCP > 1` / `DCP > 1`), multi-ubatch execution, KV transfer connectors, and
-  path-dependent sampling parameters (e.g., frequency/presence/repetition
-  penalties) fail closed.
-- **Fixed-budget mode**: On this slice alone (`#73224`), combining
-  `dspark_tree_num_drafts` with `enable_adaptive_verification=true` is rejected
-  at startup; adaptive tree verification is layered on top in a dedicated
-  follow-up.
+  batch-sharded sampling, custom logits processors, custom samplers,
+  structured outputs, pipeline parallelism (`PP > 1`), prefill/decode context
+  parallelism (`PCP > 1` / `DCP > 1`), multi-ubatch execution, KV transfer
+  connectors, and path-dependent sampling parameters (e.g.,
+  frequency/presence/repetition penalties) fail closed at request validation.
+- **Adaptive tree verification**: Combine `dspark_tree_num_drafts` with
+  `enable_adaptive_verification: true` to trim verified tree prefixes across
+  concurrency and sampling regimes. Adaptive tree verification requires
+  `FULL`-capable varlen decode graphs and an effective Markov candidate pool
+  size `<= 64`.
+
+## Adaptive Tree Verification
+
+Fixed-width tree speculation verifies all `M` draft nodes for every request,
+which can improve low-concurrency latency on memory-bound regimes but increases
+verification and deferred KV-commit cost under high concurrency or
+high-temperature sampling.
+
+Enabling [adaptive verification](adaptive_verification.md) alongside tree
+speculation scores each candidate node by its calibrated root-to-node survival
+probability (`IS_CUMULATIVE` mode), trims requests to connected ancestor-closed
+prefixes using the 2D live cost surface (including deferred KV-commit cost),
+and updates a two-bank (greedy vs. stochastic) FP32 online IRLS calibrator
+using 64-bit on-path ancestor bitmaps so unreachable subtrees under rejected
+parents are never mislabeled:
+
+```bash
+vllm serve Qwen/Qwen3-8B \
+  --speculative-config '{
+    "method": "dspark",
+    "model": "deepseek-ai/dspark_qwen3_8b_block7",
+    "dspark_tree_num_drafts": 15,
+    "enable_adaptive_verification": true
+  }'
+```

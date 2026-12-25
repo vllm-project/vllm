@@ -85,14 +85,17 @@ class BaseSpeculator(ABC):
 
     num_query_per_req: int = 1
     supports_mm_inputs: bool = False
+    enable_adaptive_verification: bool = False
+    draft_token_confidence_probs: torch.Tensor | None = None
+    # Optional persistent tree metadata populated by tree-capable speculators.
+    tree_spec_config: Any = None
+    tree_parents_out: torch.Tensor | None = None
     # True for drafters (e.g. DFlash-family) that read only aux_hidden_states
     # when available, allowing tree compaction to skip unused final hidden rows.
     consumes_only_aux_hidden_states: bool = False
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
-    # Per-request tree parent indices produced by tree speculators.
-    tree_parents_out: torch.Tensor | None = None
 
     @abstractmethod
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
@@ -152,6 +155,17 @@ class BaseSpeculator(ABC):
     def reset_state(self) -> None:
         """Forget anything learned across requests, called after the warmup
         requests have finished. No-op by default."""
+        return
+
+    def step_tree_estimator(
+        self,
+        input_batch: InputBatch,
+        prefill_len: torch.Tensor,
+        *,
+        num_eligible_reqs: int | None = None,
+        bank_obs_counts: tuple[int, ...] | None = None,
+    ) -> None:
+        """Fold the verified tree step into the online estimator. No-op by default."""
         return
 
     def update_max_model_len(self, max_model_len: int) -> None:

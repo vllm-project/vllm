@@ -61,6 +61,7 @@ def test_prompt_tail_keeps_decode_graph_bound(monkeypatch, eligible, expected_bo
         encoder_cache=None,
         pcp_manager=None,
         is_encoder_decoder=False,
+        adaptive_verification=None,
         spec_tree_inputs=None,
     )
     runner.gather_batch_req_state.return_value = (
@@ -95,11 +96,12 @@ def _build_dummy_batch(
         lora_config=None,
         is_encoder_decoder=False,
         pcp_manager=None,
+        adaptive_verification=None,
         spec_tree_inputs=None,
+        _dummy_opts=None,
+        _probe_mamba_plan=None,
         max_model_len=max_model_len,
         max_num_reqs=max_num_reqs,
-        _dummy_is_padding=None,
-        _probe_mamba_plan=None,
         input_buffers=InputBuffers(
             max_num_reqs=max_num_reqs,
             max_num_tokens=batch_desc.num_tokens,
@@ -353,6 +355,7 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
     runner.cp_interleave = 1
     runner.cache_config = SimpleNamespace(enable_prefix_caching=True)
     parallel_config = SimpleNamespace(
+        data_parallel_size=1,
         decode_context_parallel_size=1,
         cp_kv_cache_interleave_size=1,
     )
@@ -669,7 +672,9 @@ def test_capture_model_excludes_adaptive_verification_profiling_cache(
         num_speculative_steps=0,
         num_bonus_tokens=1,
         supports_skip_drafts=False,
-        batches_to_profile=lambda sizes, **kwargs: [{"num_tokens": n} for n in sizes],
+        batches_to_profile=lambda sizes, **kwargs: [
+            {"num_tokens": n, "num_reqs": n, "context_len": 0} for n in sizes
+        ],
         set_initial_cost_curves=lambda timings, **kwargs: curves.append(timings),
     )
     total, cached = 16 << 30, [0]

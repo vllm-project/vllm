@@ -199,8 +199,7 @@ def _update_kappa_pair_ema(
 
 
 def _layer_sliding_window(layer_obj: Any, group_reach: int) -> int | None:
-    impl = getattr(layer_obj, "impl", None)
-    sw = getattr(impl, "sliding_window", None)
+    sw = layer_obj.impl.sliding_window if layer_obj is not None else None
     if isinstance(sw, tuple) and sw:
         if sw[0] is not None and int(sw[0]) > 0:
             return int(sw[0])
@@ -267,6 +266,10 @@ class CostSurface2D:
     draft_ctx_slope_per_req_tok_ms: float = 0.0
     draft_ctx_serial_reqs: np.ndarray | None = None
     draft_ctx_serial_slopes: np.ndarray | None = None
+    ordinary_verify_ms: np.ndarray | None = None  # [max_num_reqs + 1] G=0 verify
+    commit_base_ms: float = 0.0
+    commit_per_req_ms: float = 0.0
+    commit_per_tok_ms: float = 0.0
     ctx_windows: CtxWindows = ()
     draft_ctx_windows: CtxWindows = ()
     swa_ctx_slope_ms: float = 0.0
@@ -280,6 +283,7 @@ class CostSurface2D:
     #   eager_base_grid = (req_grid, tok_grid, base_grid_ms, tail_slope)
     full_graph_lines: dict[int, FullGraphLine] | None = None
     eager_base_grid: BaseGrid2D | None = None
+    eager_ordinary_grid: BaseGrid2D | None = None
     _full_caps: tuple[int, ...] = field(default=(), init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -347,10 +351,135 @@ class CostSurface2D:
                 )
         return out
 
+    def _eval_eager_base(self, num_reqs: int, ts_eager: np.ndarray) -> np.ndarray:
+        """Evaluate eager verify base latency, keeping tree eager >= ordinary
+        eager and continuous across both support boundaries `[t_lo, t_hi]`."""
+        if self.eager_base_grid is None:
+            return self._eval_2d_grid(
+                self.req_grid,
+                self.token_grid,
+                self.base_grid_ms,
+                num_reqs,
+                ts_eager,
+                cudagraph_limit=self.cudagraph_limit,
+                step_below_limit=False,
+                pad_cost_ratio=self.pad_cost_ratio,
+                tail_slope=self.tail_slope_ms_per_tok,
+            )
+        e_req, e_tok, e_grid, e_slope = self.eager_base_grid
+        if (
+            self.eager_ordinary_grid is None
+            or self.eager_base_grid is self.eager_ordinary_grid
+            or len(e_tok) == 0
+            or len(e_req) == 0
+        ):
+            return self._eval_2d_grid(
+                e_req,
+                e_tok,
+                e_grid,
+                num_reqs,
+                ts_eager,
+                cudagraph_limit=0,
+                step_below_limit=False,
+                pad_cost_ratio=0.0,
+                tail_slope=e_slope,
+                extrapolate_below=True,
+            )
+        eo_req, eo_tok, eo_grid, eo_slope = self.eager_ordinary_grid
+        ord_vals = self._eval_2d_grid(
+            eo_req,
+            eo_tok,
+            eo_grid,
+            num_reqs,
+            ts_eager,
+            cudagraph_limit=0,
+            step_below_limit=False,
+            pad_cost_ratio=0.0,
+            tail_slope=eo_slope,
+            extrapolate_below=True,
+        )
+        t_lo = float(e_tok[0])
+        t_hi = float(e_tok[-1])
+        b_anchor = int(np.clip(num_reqs, int(e_req[0]), int(e_req[-1])))
+        bounds = np.array([t_lo, t_hi], dtype=np.float64)
+        tree_bounds = self._eval_2d_grid(
+            e_req,
+            e_tok,
+            e_grid,
+            b_anchor,
+            bounds,
+            cudagraph_limit=0,
+            step_below_limit=False,
+            pad_cost_ratio=0.0,
+            tail_slope=e_slope,
+        )
+        ord_bounds = self._eval_2d_grid(
+            eo_req,
+            eo_tok,
+            eo_grid,
+            b_anchor,
+            bounds,
+            cudagraph_limit=0,
+            step_below_limit=False,
+            pad_cost_ratio=0.0,
+            tail_slope=eo_slope,
+            extrapolate_below=True,
+        )
+        delta_lo = max(0.0, float(tree_bounds[0] - ord_bounds[0]))
+        delta_hi = max(0.0, float(tree_bounds[1] - ord_bounds[1]))
+        if float(num_reqs) < float(e_req[0]) or float(num_reqs) > float(e_req[-1]):
+            return ord_vals + delta_lo
+        out = np.empty_like(ts_eager, dtype=np.float64)
+        below = ts_eager < t_lo
+        above = ts_eager > t_hi
+        mid = ~(below | above)
+        if below.any():
+            out[below] = ord_vals[below] + delta_lo
+        if mid.any():
+            tree_mid = self._eval_2d_grid(
+                e_req,
+                e_tok,
+                e_grid,
+                num_reqs,
+                ts_eager[mid],
+                cudagraph_limit=0,
+                step_below_limit=False,
+                pad_cost_ratio=0.0,
+                tail_slope=e_slope,
+            )
+            out[mid] = np.maximum(ord_vals[mid], tree_mid)
+        if above.any():
+            out[above] = ord_vals[above] + delta_hi
+        return out
+
     def _eval_base_ms(
         self, num_reqs: int, ts: np.ndarray, use_cudagraph: bool
     ) -> np.ndarray:
         if self.full_graph_lines is None or not self._full_caps:
+            if not use_cudagraph and self.eager_base_grid is not None:
+                return self._eval_eager_base(num_reqs, ts)
+            if (
+                use_cudagraph
+                and self.cudagraph_limit > 0
+                and self.eager_base_grid is not None
+                and (ts > self.cudagraph_limit).any()
+            ):
+                out = np.empty_like(ts, dtype=np.float64)
+                in_cg = ts <= self.cudagraph_limit
+                if in_cg.any():
+                    out[in_cg] = self._eval_2d_grid(
+                        self.req_grid,
+                        self.token_grid,
+                        self.base_grid_ms,
+                        num_reqs,
+                        ts[in_cg],
+                        cudagraph_limit=self.cudagraph_limit,
+                        step_below_limit=True,
+                        pad_cost_ratio=self.pad_cost_ratio,
+                        tail_slope=self.tail_slope_ms_per_tok,
+                    )
+                out[~in_cg] = self._eval_eager_base(num_reqs, ts[~in_cg])
+                return out
             return self._eval_2d_grid(
                 self.req_grid,
                 self.token_grid,
@@ -387,33 +516,7 @@ class CostSurface2D:
 
         eager_mask = ~full_mask
         if eager_mask.any():
-            ts_eager = ts[eager_mask]
-            if self.eager_base_grid is not None:
-                e_req, e_tok, e_grid, e_slope = self.eager_base_grid
-                out[eager_mask] = self._eval_2d_grid(
-                    e_req,
-                    e_tok,
-                    e_grid,
-                    num_reqs,
-                    ts_eager,
-                    cudagraph_limit=0,
-                    step_below_limit=False,
-                    pad_cost_ratio=0.0,
-                    tail_slope=e_slope,
-                    extrapolate_below=True,
-                )
-            else:
-                out[eager_mask] = self._eval_2d_grid(
-                    self.req_grid,
-                    self.token_grid,
-                    self.base_grid_ms,
-                    num_reqs,
-                    ts_eager,
-                    cudagraph_limit=self.cudagraph_limit,
-                    step_below_limit=False,
-                    pad_cost_ratio=self.pad_cost_ratio,
-                    tail_slope=self.tail_slope_ms_per_tok,
-                )
+            out[eager_mask] = self._eval_eager_base(num_reqs, ts[eager_mask])
         return out
 
     def _ctx_delta_ms(
@@ -435,6 +538,24 @@ class CostSurface2D:
                 mean_context_len, self.ref_context_len, windows
             )
         return slope * eff
+
+    def estimate_commit_ms(
+        self,
+        num_decode_reqs: int,
+        committed_tokens: float | np.ndarray,
+        kappa_commit: float = 1.0,
+    ) -> float | np.ndarray:
+        """Predict deferred tree KV commit + compaction latency for `(B, A)`."""
+        base = self.commit_base_ms + self.commit_per_req_ms * float(num_decode_reqs)
+        if isinstance(committed_tokens, np.ndarray):
+            raw = base + self.commit_per_tok_ms * committed_tokens.astype(
+                np.float64, copy=False
+            )
+            return np.maximum(raw * kappa_commit, 0.0)
+        return max(
+            (base + self.commit_per_tok_ms * float(committed_tokens)) * kappa_commit,
+            0.0,
+        )
 
     def _eval_serial_slope(self, ts: np.ndarray) -> np.ndarray:
         """Step-evaluated per-CUDA-graph single-request serial slope gamma(T_cg)."""
@@ -468,6 +589,7 @@ class CostSurface2D:
         *,
         context_lens: np.ndarray | None = None,
         use_cudagraph: bool = True,
+        use_ordinary_zero: bool | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return `(base_ms, ctx_ms)` vectors for G = 0..max_draft_budget."""
         ts = np.arange(
@@ -476,6 +598,38 @@ class CostSurface2D:
             dtype=np.float64,
         )
         base_ms = self._eval_base_ms(num_reqs, ts, use_cudagraph)
+        if use_ordinary_zero is not False:
+            full_cap_max = (
+                min(self.cudagraph_limit, self._full_caps[-1])
+                if self.cudagraph_limit > 0 and self._full_caps
+                else (self._full_caps[-1] if self._full_caps else self.cudagraph_limit)
+            )
+            zero_is_eager = (not use_cudagraph) or (
+                full_cap_max > 0 and num_non_draft_tokens > full_cap_max
+            )
+            if zero_is_eager and self.eager_ordinary_grid is not None:
+                eo_req, eo_tok, eo_grid, eo_slope = self.eager_ordinary_grid
+                base_ms = base_ms.copy()
+                base_ms[0] = float(
+                    self._eval_2d_grid(
+                        eo_req,
+                        eo_tok,
+                        eo_grid,
+                        num_reqs,
+                        np.array([float(num_non_draft_tokens)], dtype=np.float64),
+                        cudagraph_limit=0,
+                        step_below_limit=False,
+                        pad_cost_ratio=0.0,
+                        tail_slope=eo_slope,
+                        extrapolate_below=True,
+                    )[0]
+                )
+            elif self.ordinary_verify_ms is not None and (
+                num_non_draft_tokens == num_reqs
+            ):
+                ord_idx = min(max(0, num_reqs), len(self.ordinary_verify_ms) - 1)
+                base_ms = base_ms.copy()
+                base_ms[0] = float(self.ordinary_verify_ms[ord_idx])
         split_swa = self.swa_split_fitted and bool(self.ctx_windows)
         use_two_regime = (
             use_cudagraph and self.ctx_serial_tokens is not None
@@ -549,6 +703,7 @@ class CostSurface2D:
         kappa_ctx: float | None = None,
         context_lens: np.ndarray | None = None,
         use_cudagraph: bool = True,
+        use_ordinary_zero: bool | None = None,
     ) -> np.ndarray:
         """Predict target verification latency for G = 0..max_draft_budget."""
         base_ms, ctx_ms = self.estimate_verify_components(
@@ -558,6 +713,7 @@ class CostSurface2D:
             mean_context_len,
             context_lens=context_lens,
             use_cudagraph=use_cudagraph,
+            use_ordinary_zero=use_ordinary_zero,
         )
         k_ctx = kappa_verify if kappa_ctx is None else kappa_ctx
         return np.maximum(base_ms * kappa_verify + ctx_ms * k_ctx, 1e-6)
@@ -836,7 +992,7 @@ def _solve_work_span_dp(
 
 
 def _fit_two_regime_ctx_params(
-    verify_by_ctx: Mapping[tuple[int, int, bool], Mapping[int, list[float]]],
+    verify_by_ctx: Mapping[tuple[Any, ...], Mapping[int, list[float]]],
     ref_ctx: int,
     ctx_windows: CtxWindows,
     capture_sizes: Sequence[int] | None = None,
@@ -862,7 +1018,8 @@ def _fit_two_regime_ctx_params(
 
     deltas: list[tuple[int, int, float, float, float, float, float]] = []
     beta_cands: list[float] = []
-    for (b, t, full_cg), cmap in sorted(verify_by_ctx.items()):
+    for key, cmap in sorted(verify_by_ctx.items()):
+        b, t, full_cg = int(key[0]), int(key[1]), bool(key[2])
         if not full_cg or ref_ctx not in cmap or b <= 0:
             continue
         h = max(cmap)
@@ -1003,7 +1160,6 @@ def _fit_full_graph_lines(
         cap = next((c for c in sorted_caps if c >= t), t)
         by_cap[cap].append((b, t, float(np.median(vals))))
 
-    # Pass 1: collect within-bucket centered sums of squares and capped pooled slope.
     cap_stats: dict[
         int, tuple[np.ndarray, np.ndarray, np.ndarray, float, float, bool]
     ] = {}
@@ -1045,7 +1201,6 @@ def _fit_full_graph_lines(
 
     d_pool = pool_slope_sum / pool_w_sum if pool_w_sum > 1e-9 else 0.0
 
-    # Pass 2: shrink noisy narrow-bucket slopes toward d_pool and enforce a_C >= 0.
     lines: dict[int, FullGraphLine] = {}
     identified_caps: set[int] = set()
     prev_cap: int | None = None
@@ -1059,7 +1214,6 @@ def _fit_full_graph_lines(
             )
         else:
             slope = 0.0
-        # Physical bound: V_C(B, 0) = a_C(B) >= 0 at every observed anchor.
         max_phys_slope = float(np.min(y_col / np.maximum(t_col, 1.0)))
         slope = min(slope, max(0.0, max_phys_slope))
         if slope < 1e-10:
@@ -1226,6 +1380,38 @@ def _build_2d_base_grid(
     return req_grid, tok_grid, base_grid_ms, tail_slope
 
 
+def _fit_nonnegative_commit_model(
+    samples: list[StepTimingSample],
+) -> tuple[float, float, float]:
+    """Fit non-negative `(c0, c_b, c_a)` for `commit_ms ~= c0 + c_b*B + c_a*A`."""
+    grouped: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
+    for s in samples:
+        if s.tree_verify and s.commit_ms > 0.0 and s.committed_tokens > 0:
+            grouped[(s.num_reqs, s.committed_tokens)].append(s.commit_ms)
+    if not grouped:
+        return 0.0, 0.0, 0.0
+    pts = [(b, a, float(np.median(v))) for (b, a), v in sorted(grouped.items())]
+    ys = np.array([y for _, _, y in pts], dtype=np.float64)
+    X = np.array([[1.0, float(b), float(a)] for b, a, _ in pts], dtype=np.float64)
+    best_rss = float("inf")
+    best_coef = np.array([max(0.0, float(np.median(ys))), 0.0, 0.0], dtype=np.float64)
+    for mask in range(1, 8):
+        cols = [j for j in range(3) if (mask >> j) & 1]
+        if len(cols) > len(pts):
+            continue
+        sol, _, _, _ = np.linalg.lstsq(X[:, cols], ys, rcond=None)
+        if np.any(sol < -1e-12):
+            continue
+        coef = np.zeros(3, dtype=np.float64)
+        coef[cols] = np.maximum(sol, 0.0)
+        resid = ys - X @ coef
+        rss = float(np.dot(resid, resid))
+        if rss < best_rss:
+            best_rss = rss
+            best_coef = coef
+    return float(best_coef[0]), float(best_coef[1]), float(best_coef[2])
+
+
 def build_cost_surface_2d(
     samples: list[StepTimingSample],
     draft_active_table: np.ndarray,
@@ -1245,30 +1431,55 @@ def build_cost_surface_2d(
 
     full_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
     eager_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
-    verify_by_ctx: defaultdict[tuple[int, int, bool], defaultdict[int, list[float]]] = (
-        defaultdict(lambda: defaultdict(list))
-    )
-    draft_by_ctx: defaultdict[tuple[int, int, bool], defaultdict[int, list[float]]] = (
-        defaultdict(lambda: defaultdict(list))
-    )
+    eager_tree_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
+    eager_ordinary_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
+    verify_by_ctx: defaultdict[
+        tuple[int, int, bool, bool], defaultdict[int, list[float]]
+    ] = defaultdict(lambda: defaultdict(list))
+    draft_by_ctx: defaultdict[
+        tuple[int, int, bool, bool], defaultdict[int, list[float]]
+    ] = defaultdict(lambda: defaultdict(list))
     skip_draft_groups: defaultdict[int, list[float]] = defaultdict(list)
+    ordinary_groups: defaultdict[int, list[float]] = defaultdict(list)
 
     for s in samples:
         if s.full_cudagraph and s.skip_drafts:
             skip_draft_groups[s.num_reqs].append(s.drafter_ms)
+        if (
+            not s.tree_verify
+            and s.context_len == ref_ctx
+            and s.num_target_tokens == s.num_reqs
+        ):
+            ordinary_groups[s.num_reqs].append(s.forward_ms)
+
+    has_tree_ref = any(
+        s.tree_verify and s.context_len == ref_ctx for s in verify_samples
+    )
+    separate_ordinary = bool(has_tree_ref and ordinary_groups)
+
     for s in verify_samples:
         full_cg = bool(s.full_cudagraph)
-        verify_by_ctx[(s.num_reqs, s.num_target_tokens, full_cg)][s.context_len].append(
-            s.forward_ms
-        )
-        draft_by_ctx[(s.num_reqs, s.num_target_tokens, full_cg)][s.context_len].append(
-            s.drafter_ms
-        )
+        tree_v = bool(s.tree_verify)
+        verify_by_ctx[(s.num_reqs, s.num_target_tokens, full_cg, tree_v)][
+            s.context_len
+        ].append(s.forward_ms)
+        draft_by_ctx[(s.num_reqs, s.num_target_tokens, full_cg, tree_v)][
+            s.context_len
+        ].append(s.drafter_ms)
         if full_cg:
-            if s.context_len == ref_ctx:
+            if s.context_len == ref_ctx and (not separate_ordinary or tree_v):
                 full_obs[(s.num_reqs, s.num_target_tokens)].append(s.forward_ms)
         elif s.context_len <= ref_ctx:
             eager_obs[(s.num_reqs, s.num_target_tokens)].append(s.forward_ms)
+            if separate_ordinary:
+                if tree_v:
+                    eager_tree_obs[(s.num_reqs, s.num_target_tokens)].append(
+                        s.forward_ms
+                    )
+                else:
+                    eager_ordinary_obs[(s.num_reqs, s.num_target_tokens)].append(
+                        s.forward_ms
+                    )
 
     if not full_obs and not eager_obs:
         return None
@@ -1277,22 +1488,37 @@ def build_cost_surface_2d(
         return None
 
     full_graph_lines: dict[int, FullGraphLine] | None = None
-    eager_base_grid: BaseGrid2D | None = None
+    eager_ordinary_grid: BaseGrid2D | None = (
+        _build_2d_base_grid(eager_ordinary_obs)
+        if separate_ordinary and eager_ordinary_obs
+        else None
+    )
+    if separate_ordinary and eager_tree_obs:
+        eager_base_grid: BaseGrid2D | None = _build_2d_base_grid(eager_tree_obs)
+    elif eager_ordinary_grid is not None:
+        # No eager tree probes (e.g. cg_limit >= max_decode_tokens): reuse the
+        # ordinary eager surface rather than fabricating unmeasured tree delta.
+        eager_base_grid = eager_ordinary_grid
+    elif capture_sizes and full_obs and eager_obs:
+        eager_base_grid = _build_2d_base_grid(eager_obs)
+    else:
+        eager_base_grid = None
     pad_cost_ratio = 1.0
     if capture_sizes and full_obs:
         full_graph_lines, identified_caps = _fit_full_graph_lines(
             full_obs, capture_sizes
         )
         pad_cost_ratio = _summarize_pad_cost_ratio(full_graph_lines, identified_caps)
-        if eager_obs:
-            eager_base_grid = _build_2d_base_grid(eager_obs)
 
     # Fallback / legacy combined 2D grid (keeping eager tail separated above
     # cudagraph_limit when FULL observations exist).
     combined_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
     for key, vals in full_obs.items():
         combined_obs[key].extend(vals)
-    for (b, t), vals in eager_obs.items():
+    eager_combined = (
+        eager_tree_obs if (separate_ordinary and eager_tree_obs) else eager_obs
+    )
+    for (b, t), vals in eager_combined.items():
         if not full_obs or cudagraph_limit <= 0 or t > cudagraph_limit:
             combined_obs[(b, t)].extend(vals)
     req_grid, tok_grid, base_grid_ms, tail_slope = _build_2d_base_grid(
@@ -1337,6 +1563,20 @@ def build_cost_surface_2d(
     else:
         draft_skip_ms = np.zeros(max_num_reqs + 1, dtype=np.float64)
 
+    ordinary_verify_ms = (
+        _build_1d_cost_table(
+            max_num_reqs,
+            [(b, float(np.median(v))) for b, v in sorted(ordinary_groups.items())],
+            cudagraph_limit=cudagraph_limit,
+            floor=1e-6,
+        )
+        if separate_ordinary
+        else None
+    )
+
+    commit_base_ms, commit_per_req_ms, commit_per_tok_ms = (
+        _fit_nonnegative_commit_model(samples)
+    )
     return CostSurface2D(
         req_grid=req_grid,
         token_grid=tok_grid,
@@ -1350,6 +1590,10 @@ def build_cost_surface_2d(
         draft_ctx_slope_per_req_tok_ms=draft_ctx_slope,
         draft_ctx_serial_reqs=draft_ctx_serial_reqs,
         draft_ctx_serial_slopes=draft_ctx_serial_slopes,
+        ordinary_verify_ms=ordinary_verify_ms,
+        commit_base_ms=commit_base_ms,
+        commit_per_req_ms=commit_per_req_ms,
+        commit_per_tok_ms=commit_per_tok_ms,
         ctx_windows=ctx_windows,
         draft_ctx_windows=draft_ctx_windows,
         swa_ctx_slope_ms=swa_ctx_slope,
@@ -1364,4 +1608,5 @@ def build_cost_surface_2d(
         ),
         full_graph_lines=full_graph_lines,
         eager_base_grid=eager_base_grid,
+        eager_ordinary_grid=eager_ordinary_grid,
     )
