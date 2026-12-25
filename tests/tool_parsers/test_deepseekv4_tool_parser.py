@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 from xgrammar import StructuralTag
 
+from tests.tool_parsers.utils import run_tool_extraction_streaming
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedFunction,
     ChatCompletionNamedToolChoiceParam,
@@ -146,6 +147,30 @@ def test_extract_tool_calls():
         "location": "Beijing",
         "unit": "celsius",
     }
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_self_closing_invoke_preserves_the_next_call(streaming):
+    chunks = [
+        f'{TC_START}\n{INV_START}submit"',
+        "/",
+        ">\n",
+        f'{INV_START}get_weather">\n',
+        f'{PARAM_START}location" string="true">SF{PARAM_END}\n',
+        f"{INV_END}\n{TC_END}",
+    ]
+    parser = make_parser()
+    if streaming:
+        result = run_tool_extraction_streaming(parser, chunks)
+        assert not result.other_content
+    else:
+        result = parser.extract_tool_calls("".join(chunks), make_request())
+        assert result.content is None
+
+    assert [
+        (tc.function.name, json.loads(tc.function.arguments))
+        for tc in result.tool_calls
+    ] == [("submit", {}), ("get_weather", {"location": "SF"})]
 
 
 def test_function_calls_wrapper_is_not_recognized():

@@ -99,6 +99,36 @@ async def test_derender_chat_roundtrip(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server",
+    [["--enable-auto-tool-choice", "--tool-call-parser", "deepseek_v4"]],
+    indirect=True,
+)
+async def test_derender_self_closing_invoke(client, tokenizer):
+    text = (
+        '<｜DSML｜tool_calls>\n<｜DSML｜invoke name="submit"/>\n</｜DSML｜tool_calls>'
+    )
+    resp = await client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "model": MODEL_NAME,
+            "generate_response": _make_generate_response(_encode(tokenizer, text)),
+            "chat_request": {
+                "model": MODEL_NAME,
+                "messages": [{"role": "user", "content": "Submit."}],
+                "tools": [{"type": "function", "function": {"name": "submit"}}],
+            },
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    choice = resp.json()["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert not choice["message"]["content"]
+    (call,) = choice["message"]["tool_calls"]
+    assert call["function"] == {"name": "submit", "arguments": "{}"}
+
+
+@pytest.mark.asyncio
 async def test_derender_chat_passes_stop_reason_through(client):
     """The coupled server reports the stop string or token id that ended
     generation; derender must carry the generate value through unchanged."""

@@ -439,6 +439,9 @@ Supported models:
 
 Flags: `--enable-auto-tool-choice --tool-call-parser deepseek_v4 --reasoning-parser deepseek_v4`
 
+The DeepSeek V3.2, V4, and V4.1 parsers accept self-closing DSML calls for tools without arguments.
+For example, V4 parses `<｜DSML｜invoke name="submit"/>` as a call to `submit` with arguments `{}`.
+
 ### DeepSeek-V4.1 Models (`deepseek_v41`)
 
 Supported models:
