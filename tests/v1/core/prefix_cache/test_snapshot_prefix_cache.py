@@ -105,6 +105,11 @@ LAYOUTS = {
     # Hits can end inside a Mamba block.
     "mamba32": [FA, _mamba(32)],
     "dflash": [FA, DFLASH],
+    "two drafters": [
+        FA,
+        DFLASH,
+        _group(DFlashSlidingWindowManager, sliding_window=90, num_speculative_tokens=3),
+    ],
     "swa+dflash": [FA, SWA, DFLASH],
     "mamba+dflash": [FA, MAMBA, DFLASH],
     "mamba-only": [MAMBA],
@@ -1334,6 +1339,37 @@ def test_lookup_skips_positions_that_need_a_missing_draft_block():
         assert _hit(scheduler, range(97)) == 64
     # Two to find the gap, one for the window below it.
     assert sum(call.args[1] == 1 for call in lookup.call_args_list) == 3
+
+
+@pytest.mark.parametrize("layout", ["dflash", "swa+dflash", "mamba+dflash"])
+def test_old_drafter_windows_go_before_the_last_turn(layout: str):
+    """A drafter reads only the window before the end of a request, so eviction must
+    take the windows of old turns before what the next turn resumes from."""
+    scheduler = _scheduler(layout)
+    for num_tokens in (64, 128, 192):
+        _run(scheduler, _request(range(num_tokens)))
+    _take(scheduler.kv_cache_manager.block_pool, 6)
+    assert _hit(scheduler, range(200)) == 192
+
+
+def test_the_end_of_a_conversation_goes_with_its_drafter_blocks():
+    """Without the attention at the end, the drafter blocks there are of no use. They
+    must go before the attention below."""
+    scheduler = _scheduler("dflash")
+    _run(scheduler, _request(range(193)))
+    _take(scheduler.kv_cache_manager.block_pool, 2)
+    assert _hit(scheduler, range(200)) == 176
+
+
+def test_superseded_states_go_before_older_drafter_blocks():
+    """The state of two turns ago is worth less than the drafter blocks of any turn."""
+    scheduler = _scheduler("mamba+dflash")
+    for num_tokens in (64, 128, 192):
+        _run(scheduler, _request(range(num_tokens)))
+    first_turn = [*range(64), *range(1000, 1100)]
+    assert _hit(scheduler, first_turn) == 64
+    _take(scheduler.kv_cache_manager.block_pool)
+    assert _hit(scheduler, first_turn) == 48
 
 
 @pytest.mark.parametrize("mode", ["snapshot", "block"])

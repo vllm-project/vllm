@@ -37,15 +37,11 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
                 in_ranges.update(
                     b.block_hash for b in node.blocks[gid][step - 1 :: step]
                 )
-        for gid in layout.cacheable_group_ids:
+        assert not any(node.blocks[gid] for gid in layout.tail_groups)
+        for gid in layout.prefix_group_ids:
             for block in node.blocks[gid]:
                 holds[id(block)] += 1
                 assert get_group_id(block.block_hash) == gid
-        for gid in layout.tail_groups:
-            for block in node.blocks[gid]:
-                num_tokens = block.block_hash_num_tokens or 0
-                assert parent.position < num_tokens <= node.position
-        for gid in layout.prefix_group_ids:
             size = layout.block_sizes[gid]
             for i, block in enumerate(node.blocks[gid], node.start[gid] + 1):
                 if i * size <= node.position:
@@ -82,10 +78,24 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
     if not layout.pending_group_ids:
         assert not cache.eviction.deprioritized
     for pool in dict.fromkeys(cache.pools):
-        assert all(block.cache_ref_cnt == holds[id(block)] for block in pool.blocks)
+        for block in pool.blocks:
+            # Cached drafter blocks belong to no snapshot.
+            is_draft = block.block_hash and (
+                get_group_id(block.block_hash) in layout.tail_groups
+            )
+            assert block.cache_ref_cnt == (1 if is_draft else holds[id(block)])
         idle = [b for b in pool.blocks if not (b.ref_cnt or b.is_null)]
         held = [id(block) for block in idle if block.cache_ref_cnt]
         assert sorted(map(id, pool.iter_cached_idle_blocks())) == sorted(held)
+        # Its drafter blocks are listed in the order they went idle.
+        drafts = {
+            block.block_id
+            for block in pool.iter_cached_idle_blocks()
+            if get_group_id(block.block_hash) in layout.tail_groups
+        }
+        listed = cache.idle_drafts[pool]
+        assert all(listed[i] == pool.blocks[i].idle_since for i in drafts)
+        assert list(listed.values()) == sorted(listed.values())
         # A lazy store is offered every idle block once.
         num_free = pool.get_num_free_blocks()
         assert num_free == len(idle), "lost block"

@@ -244,6 +244,9 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
                 cache.commit(request, end, self.get_blocks(rid), kv_only=True)
         self._end_request(request)
         tables = [m.pop_blocks_for_free(rid) for m in self.single_type_managers]
+        if self.layout.tail_groups:
+            # Drafter blocks age with the attention blocks next to them.
+            return self._order_blocks_for_free(tables)
         return list(chain.from_iterable(reversed(trim_null_head(t)) for t in tables))
 
     def _end_request(self, request: Request) -> None:

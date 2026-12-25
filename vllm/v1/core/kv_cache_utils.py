@@ -163,8 +163,11 @@ class KVCacheBlock:
     block_id: int
     # Reference count.
     ref_cnt: int = 0
-    # Direct snapshot references, independent of active requests.
+    # Snapshots that hold it, or 1 for a cached drafter block, independent of active
+    # requests.
     cache_ref_cnt: int = field(default=0, kw_only=True, compare=False)
+    # When it last went idle, in a pool with drafter blocks: see `SnapshotCache`.
+    idle_since: int = field(default=0, repr=False, compare=False, kw_only=True)
     # Deferred frees may contain blocks from multiple pools. Weak to avoid ref cycles.
     pool: "weakref.ref[BlockPool] | None" = field(
         default=None, repr=False, compare=False, kw_only=True

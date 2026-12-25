@@ -347,6 +347,8 @@ class BlockPool:
         )
         # Appended per block below: much cheaper than packing the group id each time.
         group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
+        cache = self.prefix_cache
+        is_draft = cache is not None and kv_cache_group_id in cache.layout.tail_groups
         for i, blk in enumerate(new_full_blocks):
             # Some blocks may be null or masked out when enabling sparse attention
             # like sliding window attention, or Mamba models with prefix caching.
@@ -370,6 +372,9 @@ class BlockPool:
             # Both a fresh block and a promoted tail now have no primary key.
             blk.set_block_hash(block_hash_with_group_id, num_hash_tokens)
             self.cached_block_hash_to_block.insert(block_hash_with_group_id, blk)
+            if is_draft:
+                # No snapshot holds it.
+                blk.cache_ref_cnt = 1
             if not materialized:
                 self._unmaterialized_block_ids.add(blk.block_id)
             if new_hashes is not None:
@@ -861,7 +866,7 @@ class BlockPool:
     def release_cache_held(
         self, blocks: list[KVCacheBlock], keep_keys: bool = False
     ) -> None:
-        """Return idle blocks after their last snapshot releases them."""
+        """Return idle blocks that the prefix cache no longer holds."""
         for block in blocks:
             assert not block.ref_cnt and not block.cache_ref_cnt
             self.cached_idle_queue.remove(block)
@@ -1032,6 +1037,8 @@ class BlockPool:
                     blocks_to_evict_last.append(block)
 
         self.cached_idle_queue.append_n(held)
+        if self.prefix_cache is not None and self.prefix_cache.layout.tail_groups:
+            self.prefix_cache.note_idle(self, held)
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)
         # Blocks to reuse last are appended to the end of the free queue.
