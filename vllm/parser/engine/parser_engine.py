@@ -820,22 +820,19 @@ class ParserEngine(Parser):
             return input_ids
 
         end_id = self._reasoning_end_token_id
-        if end_id is not None:
-            for i in range(len(input_ids) - 1, -1, -1):
-                if input_ids[i] == end_id:
-                    return input_ids[i + 1 :]
-
-        end_ids = self._reasoning_end_token_ids
+        end_ids = self._reasoning_end_token_ids or (
+            frozenset({end_id}) if end_id is not None else frozenset()
+        )
         if end_ids:
-            turn_start = 0
             boundary_ids = self._turn_boundary_token_ids
-            for i in range(len(input_ids) - 1, -1, -1):
-                if input_ids[i] in boundary_ids:
-                    turn_start = i + 1
-                    break
+            stop = len(input_ids)
+            if stop > 0 and input_ids[stop - 1] in boundary_ids:
+                stop -= 1
+            turn_start = rfind_tokens(input_ids, boundary_ids, 0, stop) + 1
             for i in range(turn_start, len(input_ids)):
-                if input_ids[i] in end_ids:
-                    return input_ids[i:]
+                token_id = input_ids[i]
+                if token_id in end_ids:
+                    return input_ids[i + 1 :] if token_id == end_id else input_ids[i:]
         return input_ids
 
     def get_streaming_fallback_content(

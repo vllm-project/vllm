@@ -242,14 +242,12 @@ class KimiK2Parser(ParserEngine):
             return input_ids
 
         end_id = self._end_token_id
-        if end_id is not None and end_id in input_ids:
-            end_idx = len(input_ids) - 1 - input_ids[::-1].index(end_id)
-            return input_ids[end_idx + 1 :]
-
         tool_section_id = self._tool_section_start_token_id
-        if tool_section_id is not None and tool_section_id in input_ids:
-            section_idx = len(input_ids) - 1 - input_ids[::-1].index(tool_section_id)
-            return input_ids[section_idx:]
+        for i, token_id in enumerate(input_ids):
+            if end_id is not None and token_id == end_id:
+                return input_ids[i + 1 :]
+            if tool_section_id is not None and token_id == tool_section_id:
+                return input_ids[i:]
 
         return []
 
