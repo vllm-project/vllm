@@ -95,6 +95,7 @@ class MultiModalBudget:
                 mm_counts=dict.fromkeys(active_modalities, 1),
             )
             self._chunked_modalities: set[str] = set()
+            unsplit_chunked_toks: dict[str, int] = {}
             if (
                 mm_config is not None
                 and (
@@ -112,6 +113,9 @@ class MultiModalBudget:
                             )
                         )
                     ) is not None:
+                        unsplit_chunked_toks[modality] = all_mm_max_toks_per_item[
+                            modality
+                        ]
                         all_mm_max_toks_per_item[modality] = min(
                             all_mm_max_toks_per_item[modality], max_tokens_per_chunk
                         )
@@ -144,6 +148,14 @@ class MultiModalBudget:
             scheduler_config,
             active_mm_max_toks_per_item,
         )
+        # Allow two adjacent chunks to overlap a chunked-prefill window so the
+        # scheduler does not truncate prefill steps at chunk boundaries.
+        for modality in self._chunked_modalities:
+            chunk_toks = active_mm_max_toks_per_item[modality]
+            two_chunk_toks = min(unsplit_chunked_toks[modality], 2 * chunk_toks)
+            encoder_cache_size = max(encoder_cache_size, two_chunk_toks)
+            if chunk_toks <= scheduler_config.max_num_batched_tokens:
+                encoder_compute_budget = max(encoder_compute_budget, two_chunk_toks)
 
         self.encoder_compute_budget = encoder_compute_budget
         self.encoder_cache_size = encoder_cache_size
@@ -309,6 +321,8 @@ class MultiModalBudget:
             return []
 
         modality, dummy_mm_item = dummy_mm_inputs[0]
+        if modality in self._chunked_modalities:
+            return []
         num_profile_items = max(self.mm_max_items_per_batch[modality], 1)
         encoder_budget = self.get_encoder_budget()
         info = self.processor.info
