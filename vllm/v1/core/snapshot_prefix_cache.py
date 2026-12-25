@@ -88,8 +88,8 @@ class SnapshotCache:
             positions = root.positions
         i = bisect_right(positions, end)
         while i:
-            position = positions[i - 1]
-            i = bisect_left(positions, position)
+            i -= 1
+            position = positions[i]
             node = self.nodes.get(layout.key(block_hashes, position))
             if node is None or not node.resumable:
                 continue
@@ -382,7 +382,10 @@ class SnapshotCache:
             if node is None:
                 parent = parent or self._root(request)
                 node = self.nodes[key] = Snapshot(key, parent, position)
-                insort((parent.root or parent).positions, position)
+                root = parent.root or parent
+                if not root.num_at[position]:
+                    insort(root.positions, position)
+                root.num_at[position] += 1
             old = node.blocks
             blocks, start, need = found
             node.load = self._pending_load(request)
@@ -855,7 +858,10 @@ class SnapshotCache:
                 root = node.root
                 assert root is not None
                 if root.positions:
-                    del root.positions[bisect_left(root.positions, node.position)]
+                    root.num_at[node.position] -= 1
+                    if not root.num_at[node.position]:
+                        i = bisect_left(root.positions, node.position)
+                        del root.positions[i], root.num_at[node.position]
                 parent.children.remove(node.key)
                 for key in node.children:
                     self._absorb(self.nodes[key], node)

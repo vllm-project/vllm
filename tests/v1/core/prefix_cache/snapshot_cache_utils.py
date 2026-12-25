@@ -74,7 +74,8 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
     assert set(in_ranges.values()) <= {1}, "two nodes have the same prefix"
     assert set(positions) == set(cache.roots.values())
     for key, root in cache.roots.items():
-        assert root.key == key and root.positions == sorted(positions[root])
+        assert root.key == key and root.num_at == Counter(positions[root])
+        assert root.positions == sorted(root.num_at)
     uses = [node.last_use for node in cache.eviction.lru]
     assert uses == sorted(uses), "LRU out of recency order"
     if not layout.pending_group_ids:
