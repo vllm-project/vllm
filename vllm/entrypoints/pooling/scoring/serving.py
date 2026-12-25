@@ -165,7 +165,7 @@ class ServingScores(PoolingServing):
 
         results: list[RerankResult] = []
         for idx, final_res in enumerate(final_res_batch):
-            classify_res = ScoringRequestOutput.from_base(final_res)
+            score = ScoringRequestOutput.from_base(final_res).outputs.score
 
             rerank_document = None
             if return_documents:
@@ -180,16 +180,13 @@ class ServingScores(PoolingServing):
             result = RerankResult(
                 index=idx,
                 document=rerank_document,
-                relevance_score=classify_res.outputs.score,
+                relevance_score=score if math.isfinite(score) else None,
             )
             results.append(result)
 
-        # sort by relevance, then return the top n if set. Non-finite scores
-        # are returned as null, so rank them last; NaN would scramble the sort.
+        # sort by relevance with null scores last, then return the top n if set
         results.sort(
-            key=lambda x: (
-                x.relevance_score if math.isfinite(x.relevance_score) else -math.inf
-            ),
+            key=lambda x: -math.inf if x.relevance_score is None else x.relevance_score,
             reverse=True,
         )
         if top_n < len(documents):

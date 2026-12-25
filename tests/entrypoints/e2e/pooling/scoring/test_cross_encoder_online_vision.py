@@ -163,7 +163,7 @@ def _call_rerank(server: RemoteOpenAIServer, **payload) -> RerankResponse:
     return RerankResponse.model_validate(response.json())
 
 
-def _sorted_rerank_scores(rerank: RerankResponse) -> list[float]:
+def _sorted_rerank_scores(rerank: RerankResponse) -> list[float | None]:
     """Relevance scores ordered by the document index the API reports."""
     return [r.relevance_score for r in sorted(rerank.results, key=lambda x: x.index)]
 
@@ -350,6 +350,7 @@ class TestScoreApiMixedDocument:
             backend,
             "text_vs_text_plus_image",
         )
+        assert score.data[0].score is not None
         assert TEXT_VS_TEXT < score.data[0].score < TEXT_VS_IMAGE
 
 

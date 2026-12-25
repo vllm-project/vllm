@@ -39,8 +39,12 @@ class ServingClassification(PoolingServing):
             classify_res = ClassificationOutput.from_base(final_res.outputs)
 
             probs = classify_res.probs
-            predicted_index = int(np.argmax(probs))
-            label = id2label.get(predicted_index)
+            # Non-finite probs are returned as null, so they can't be the label.
+            finite = np.isfinite(probs)
+            label = None
+            if finite.any():
+                predicted_index = int(np.argmax(np.where(finite, probs, -np.inf)))
+                label = id2label.get(predicted_index)
 
             item = ClassificationData(
                 index=idx,

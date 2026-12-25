@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import json
 import math
 
 import pytest
@@ -14,11 +13,14 @@ from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.pooling.classify.protocol import (
     ClassificationCompletionRequest,
+    ClassificationResponse,
 )
 from vllm.entrypoints.pooling.classify.serving import ServingClassification
 from vllm.entrypoints.pooling.scoring.protocol import (
     RerankRequest,
+    RerankResponse,
     ScoreQueriesDocumentsRequest,
+    ScoreResponse,
 )
 from vllm.entrypoints.pooling.scoring.serving import ServingScores
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
@@ -27,7 +29,7 @@ from vllm.renderers.hf import HfRenderer
 from vllm.tokenizers.hf import get_cached_tokenizer
 from vllm.v1.engine.input_processor import InputProcessor
 
-# The engine gives each document the score of the word it contains.
+# The engine returns the score of each of these words in the prompt.
 SCORES = {"low": 0.25, "nan": math.nan, "high": 0.75, "inf": math.inf, "mid": 0.5}
 
 
@@ -47,10 +49,10 @@ class _CrossEncoderEngine:
         return self._result(request_id, prompt["prompt_token_ids"])
 
     async def _result(self, request_id: str, token_ids: list[int]):
-        score = next(self.scores[i] for i in token_ids if i in self.scores)
+        scores = [self.scores[i] for i in token_ids if i in self.scores]
         yield PoolingRequestOutput(
             request_id=request_id,
-            outputs=PoolingOutput(torch.tensor([score])),
+            outputs=PoolingOutput(torch.tensor(scores)),
             prompt_token_ids=token_ids,
             num_cached_tokens=0,
             finished=True,
@@ -105,8 +107,8 @@ async def test_rerank_ranks_non_finite_scores_last_as_null(
     response = await serving_scores(request)
 
     assert response.status_code == 200
-    results = json.loads(response.body)["results"]
-    assert [(r["index"], r["relevance_score"]) for r in results] == expected
+    results = RerankResponse.model_validate_json(response.body).results
+    assert [(r.index, r.relevance_score) for r in results] == expected
 
 
 @pytest.mark.asyncio
@@ -119,19 +121,25 @@ async def test_score_serializes_non_finite_scores_as_null(cross_encoder_serving)
     response = await serving_scores(request)
 
     assert response.status_code == 200
-    scores = [d["score"] for d in json.loads(response.body)["data"]]
-    assert scores == [0.75, None, None]
+    data = ScoreResponse.model_validate_json(response.body).data
+    assert [d.score for d in data] == [0.75, None, None]
 
 
 @pytest.mark.asyncio
-async def test_classify_serializes_non_finite_probs_as_null(cross_encoder_serving):
+async def test_classify_ignores_non_finite_probs_in_label(cross_encoder_serving):
     _, serving_classification = cross_encoder_serving
+    hf_config = serving_classification.model_config.hf_config
+    hf_config.id2label = {0: "A", 1: "B", 2: "C"}
     request = ClassificationCompletionRequest(
-        model="model", input=["high", "nan", "inf"]
+        model="model", input=["low nan high", "high inf low", "nan inf nan"]
     )
 
     response = await serving_classification(request)
 
     assert response.status_code == 200
-    probs = [d["probs"] for d in json.loads(response.body)["data"]]
-    assert probs == [[0.75], [None], [None]]
+    data = ClassificationResponse.model_validate_json(response.body).data
+    assert [(d.label, d.probs) for d in data] == [
+        ("C", [0.25, None, 0.75]),
+        ("A", [0.75, None, 0.25]),
+        (None, [None, None, None]),
+    ]
