@@ -172,6 +172,32 @@ def test_threshold_against_the_measured_checkpoints(caplog, value, warns):
     assert warned is warns
 
 
+@pytest.mark.parametrize(
+    "kv_cache_dtype, value, warns",
+    [
+        # Qwen2.5-1.5B-Instruct (316): fp8 caches collapsed, int8 held
+        ("fp8", 316.0, True),
+        ("fp8_per_token_head", 316.0, True),
+        ("int8_per_token_head", 316.0, False),
+        # CPU simulation: int8 kept 52/60 at 474 (bias scaled), and 21/60 and
+        # 28/60 on Qwen2-Math-1.5B and its Instruct model (512)
+        ("int8_per_token_head", 474.0, True),
+        ("int8_per_token_head", 512.0, True),
+    ],
+)
+def test_threshold_per_cache_dtype(caplog, kv_cache_dtype, value, warns):
+    model = _Model(_FusedAttention(_bias_with(value)))
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        stat = check_key_bias_under_quantized_kv(model, kv_cache_dtype)
+    assert stat == value
+    warned = any(
+        r.levelname == "WARNING" and r.name == "vllm.v1.worker.kv_key_bias_preflight"
+        for r in caplog.records
+    )
+    assert warned is warns
+
+
 def test_skipped_when_the_cache_is_not_quantized_or_layer_zero_is_skipped():
     model = _Model(_FusedAttention(_bias_with(250.0)))
     assert check_key_bias_under_quantized_kv(model, "auto") is None

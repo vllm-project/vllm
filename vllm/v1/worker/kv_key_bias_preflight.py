@@ -33,6 +33,7 @@ The check only warns. It changes no behaviour. It is skipped when the cache
 is not quantized, when layer 0 is already in the skip list, or when the first
 attention layer has no key bias. It is also skipped when that layer's
 attention op resolved an unquantized cache, as a skipped layer type does.
+Under `int8_per_token_head` it warns above 470 (`KEY_BIAS_WARN_THRESHOLDS`).
 """
 
 from __future__ import annotations
@@ -50,6 +51,18 @@ KEY_BIAS_WARN_THRESHOLD: float = 30.0
 
 Measured: collapsed 91.5 to 354, the four below 30 held, StableLM-2-1.6B
 lost most at 36 (module docstring). A constant, as the check only warns.
+"""
+
+KEY_BIAS_WARN_THRESHOLDS: dict[str, float] = {"int8_per_token_head": 470.0}
+"""Cache dtypes whose threshold is not `KEY_BIAS_WARN_THRESHOLD`.
+
+`int8_per_token_head` rounds each head in steps of its largest value / 127,
+so it tolerates a larger bias. Qwen2.5-1.5B-Instruct (316) kept 97.0% of
+retrieval answers under it. A CPU simulation scaled that model's layer-0
+key bias: int8 kept 52 of 60 answers at 474 and 26 of 60 at 553 (60 of 60
+unquantized). Qwen2-Math-1.5B and its Instruct model (512) kept 21 and 28
+of 60 in the same simulation. So 470 warns at 474 and on both Qwen2-Math
+models.
 """
 
 
@@ -264,19 +277,25 @@ def check_key_bias_under_quantized_kv(
     model: torch.nn.Module,
     kv_cache_dtype: str,
     kv_cache_dtype_skip_layers: Iterable[str] = (),
-    threshold: float = KEY_BIAS_WARN_THRESHOLD,
+    threshold: float | None = None,
 ) -> float | None:
     """Warn once when a quantized KV cache meets a large layer-0 key bias.
 
     The check applies when the cache dtype is a quantized one, layer 0 is not
     in the skip list, and the first attention layer has a key bias. It then
-    reads the slowest-band statistic and warns if it exceeds `threshold`.
+    reads the slowest-band statistic and warns if it exceeds `threshold`
+    (by default the dtype's entry in `KEY_BIAS_WARN_THRESHOLDS`, otherwise
+    `KEY_BIAS_WARN_THRESHOLD`).
 
     Returns the statistic that was read, or None when the check did not
     apply, so callers and tests can see what the model measured.
     """
     if kv_cache_dtype in ("auto", "bfloat16", "float16", "half", "float32"):
         return None
+    if threshold is None:
+        threshold = KEY_BIAS_WARN_THRESHOLDS.get(
+            kv_cache_dtype, KEY_BIAS_WARN_THRESHOLD
+        )
     if _layer_zero_skipped(kv_cache_dtype_skip_layers):
         return None
     # a multimodal model's vision tower can be registered before its language
