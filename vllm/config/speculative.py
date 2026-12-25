@@ -860,6 +860,9 @@ class SpeculativeConfig:
             # Ripple's DFlash2 drafter is the one with NoPE layers.
             hf_config.update({"architectures": ["DFlash2RicursiveDraftModel"]})
             return hf_config
+        if initial_architecture == "LingV3ForCausalLMDSparkMLA":
+            # A standalone Ling draft can share its model_type with an MTP target.
+            return hf_config
         if initial_architecture == "Gemma4DSparkModel":
             # Normalize the Gemma4 DSpark draft's config keys to DSpark's.
             if (
@@ -1848,6 +1851,9 @@ class SpeculativeConfig:
         """
         enable_ep = target_parallel_config.enable_expert_parallel
         if draft_model_config is not None:
+            # TODO: Support scaling the target and MoE draft together with Elastic EP.
+            if draft_model_config.is_moe and target_parallel_config.enable_elastic_ep:
+                raise ValueError("Elastic EP does not support MoE draft models.")
             enable_ep = enable_ep and draft_model_config.is_moe
 
         draft_parallel_config = ParallelConfig(
