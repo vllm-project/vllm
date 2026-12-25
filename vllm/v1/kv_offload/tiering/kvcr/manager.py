@@ -95,6 +95,8 @@ if TYPE_CHECKING:
 
 
 _REQUIRED_ROUTER_CAPABILITIES = ROUTER_HINT_CAPABILITIES
+# KVCR bounds its progress cleanup at 5s and thread join at 10s.
+_FAILED_CLOSE_TIMEOUT_S = 15.0
 
 logger = init_logger(__name__)
 
@@ -522,6 +524,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         self._failed_load_req_ids: set[str] = set()
         self._kvcr_failed = False
         self._kvcr_stopped = threading.Event()
+        self._kvcr_close_timed_out = threading.Event()
         self._kvcr_close_thread: threading.Thread | None = None
 
     @override
@@ -754,6 +757,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     def _close_failed_kvcr(self) -> None:
         """Wait for native KVCR work to stop before releasing primary memory."""
+        deadline = time.monotonic() + _FAILED_CLOSE_TIMEOUT_S
         while True:
             try:
                 self._kvcr.close()
@@ -761,6 +765,14 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             except Exception:
                 # close() re-raises the stored progress error after quiescence;
                 # once closed, its next call returns normally.
+                if time.monotonic() >= deadline:
+                    logger.error(
+                        "KVCR did not become quiescent within %.1fs after "
+                        "progress failure; primary memory remains held",
+                        _FAILED_CLOSE_TIMEOUT_S,
+                    )
+                    self._kvcr_close_timed_out.set()
+                    return
                 time.sleep(0.001)
         self._kvcr_stopped.set()
 
@@ -778,10 +790,13 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
     @override
     def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
         if not self._kvcr_failed and (hint := req_context.kv_hints) is not None:
-            self._kvcr.submit_hint(
-                request_id=req_context.req_id,
-                hints=hint,
-            )
+            try:
+                self._kvcr.submit_hint(
+                    request_id=req_context.req_id,
+                    hints=hint,
+                )
+            except Exception:
+                self._finished_jobs.extend(self._mark_kvcr_failed("hint submission"))
         return SecondaryTierRequestContext()
 
     def _positions_of(self, req_context: ReqContext) -> dict[OffloadKey, int]:
@@ -857,6 +872,11 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             or self._framework_pin_adapter.has_active_pins()
             or (self._kvcr_failed and not self._kvcr_stopped.is_set())
         ):
+            if self._kvcr_close_timed_out.is_set():
+                raise RuntimeError(
+                    "KVCR did not stop native operations after progress failure; "
+                    "primary memory remains held"
+                )
             drained = self._poll_finished_jobs()
             if drained:
                 self._finished_jobs.extend(drained)

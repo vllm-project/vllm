@@ -909,6 +909,67 @@ def test_kvcr_stats_failure_fails_inflight_jobs(monkeypatch):
     assert [(job.job_id, job.success) for job in results] == [(21, False)]
 
 
+def test_kvcr_hint_failure_latches_without_raising(monkeypatch):
+    """A pre-latch hint failure enters the same failure path as polling."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+    key = OffloadKey(b"k0")
+    tier.submit_store(_store_job(41, ReqContext(req_id="store"), key, 2))
+    kvcr.completed.clear()
+    hint_calls = 0
+
+    def submit_hint_raises(*args, **kwargs):
+        nonlocal hint_calls
+        hint_calls += 1
+        raise RuntimeError("progress loop died")
+
+    monkeypatch.setattr(kvcr, "submit_hint", submit_hint_raises)
+    hint = KvHintsEnvelope(protocol_version="0.1", message_id="msg", actions=[])
+    tier.on_new_request(ReqContext(req_id="hinted", kv_hints=hint))
+    assert hint_calls == 1
+
+    results = list(tier.get_finished_jobs())
+    assert [(job.job_id, job.success) for job in results] == [(41, False)]
+    tier.on_new_request(ReqContext(req_id="hinted-again", kv_hints=hint))
+    assert hint_calls == 1
+    assert tier.lookup(key, ReqContext(req_id="lookup")) is LookupResult.MISS
+    tier.drain_jobs()
+
+
+def test_kvcr_close_timeout_keeps_memory_held_and_drain_raises(monkeypatch):
+    """A non-quiescent KVCR is bounded by the close deadline."""
+    monkeypatch.setattr(kvcr_manager, "_FAILED_CLOSE_TIMEOUT_S", 0.05)
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+    key = OffloadKey(b"k0")
+    tier.submit_load(_job(51, ReqContext(req_id="load"), key, 2))
+    kvcr.completed.clear()
+    close_calls = 0
+
+    def close_never_finishes():
+        nonlocal close_calls
+        close_calls += 1
+        raise RuntimeError("not quiescent after close")
+
+    monkeypatch.setattr(kvcr, "close", close_never_finishes)
+
+    def poll_raises():
+        raise RuntimeError("progress thread died")
+
+    monkeypatch.setattr(kvcr, "poll_completed", poll_raises)
+    (result,) = tier.get_finished_jobs()
+    assert not result.success
+    deferred_release = result.deferred_release
+    assert deferred_release is not None
+
+    with pytest.raises(RuntimeError, match="did not stop native operations"):
+        tier.drain_jobs()
+    assert close_calls > 0
+    assert not deferred_release.is_set()
+    with pytest.raises(RuntimeError, match="did not stop native operations"):
+        tier.shutdown()
+
+
 def test_kvcr_poll_failure_holds_active_pin_until_close(monkeypatch):
     """A pin fails only after KVCR cleanup releases the primary memory."""
     kvcr = RecordingKVCR()
