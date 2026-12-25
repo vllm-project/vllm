@@ -5,7 +5,7 @@ meta:
   provider: "Qwen"
   description: "Qwen4 multimodal MoE (35B with 3B active, plus 20B N-gram embeddings and 2B MTP) with a native NVFP4 KV cache, built-in MTP and a 1M-token context window"
   date_added: 2026-12-04
-  date_updated: 2026-12-15
+  date_updated: 2026-12-23
   tasks:
     - multimodal
     - text
@@ -17,6 +17,9 @@ meta:
     m890: bf16
     810e: bf16
     bw1100: w8a8
+    bw1100_144gb: fp8_hcu
+  supported_variants:
+    bw1100_144gb: [fp8_hcu]
   hardware:
     b300: verified
     b200: verified
@@ -30,6 +33,7 @@ meta:
     m890: verified
     810e: verified
     bw1100: verified
+    bw1100_144gb: verified
   related_recipes:
     - "Qwen/Qwen3.8-Flash-Next"
     - "Qwen/Qwen3.6-35B-A3B"
@@ -88,7 +92,7 @@ features:
         args:
           - "--speculative-config"
           - '{"method":"mtp","num_speculative_tokens":3}'
-      bw1100:
+      hcu:
         args:
           - "--speculative-config"
           - '{"method":"mtp","num_speculative_tokens":2,"index_share_for_mtp_iteration":true}'
@@ -241,6 +245,44 @@ variants:
         extra_env:
           GPU_MAX_HW_QUEUES: "4"
           PYTORCH_ALLOC_CONF: "pinned_max_round_threshold_mb:1024"
+  fp8_hcu:
+    model_id: "Qwen/Qwen4-35B-A3B-FP8"
+    precision: fp8
+    label: "FP8 (HYGON)"
+    vram_minimum_gb: 48
+    description: "Official Qwen FP8 checkpoint, unmodified, on the Hygon HCU/DTK image: 39.7 GB model and 20.5 GB N-gram table"
+    supported_hardware: [bw1100_144gb]
+    supported_frontends: [python]
+    tp: 1
+    hardware_overrides:
+      bw1100_144gb:
+        docker_image: "harbor.sourcefind.cn:5443/hcu/admin/base/custom:vllm0.33.0-dtk2610-qwen4-35b-a3b-channel-w8a8-slimquant-1210"
+        docker_entrypoint: vllm
+        docker_serve_command: serve
+        docker_run:
+          detach: true
+        install:
+          pip: false
+          docker:
+            vllm_version: "0.33.0"
+            note: "Official HCU/DTK 2610 release image with vLLM 0.33.0 and the HCU plugin; the image tag names the W8A8 checkpoint but also loads the official FP8 one."
+        extra_args:
+          - "--tokenizer-mode"
+          - "qwen4"
+          - "--gpu-memory-utilization"
+          - "0.85"
+          - "--max-num-batched-tokens"
+          - "8192"
+          - "--max-num-seqs"
+          - "32"
+          - "--safetensors-load-strategy"
+          - "eager"
+          - "--kv-cache-dtype"
+          - "fp8_e4m3"
+          - "--attention-config.indexer_kv_dtype"
+          - "fp8"
+          - "--attention-backend"
+          - "FLASH_ATTN"
 
 default_strategy: single_node_tp
 
@@ -332,6 +374,17 @@ notes:
       included in the Docker command. The 47 GB weight-size hint does not
       include KV cache, graphs or runtime workspaces.
 
+  - title: "BW1100 144 GB with the official FP8 checkpoint"
+    when: { hardware: [bw1100_144gb], variants: [fp8_hcu] }
+    body: |
+      One BW1100 with 144 GB HBM serves the unmodified
+      `Qwen/Qwen4-35B-A3B-FP8` checkpoint at TP1 on the Python frontend,
+      with an FP8 (E4M3) K/V cache and MTP at 2 draft tokens. The vLLM
+      0.28.1 HCU image can't serve this model: it registers no `qwen4`
+      tool-call parser and startup fails with
+      `invalid tool call parser: qwen4`; use the vLLM 0.33.0 image in the
+      Docker command.
+
 troubleshooting:
   - title: "engine input registration timed out after 600s"
     when: { hardware: [dgx_spark_gb10] }
@@ -384,7 +437,7 @@ guide: |
 
   - **Hardware:** one NVIDIA GPU, such as H200 or datacenter Blackwell (B200,
     B300, GB200, GB300), one AMD MI350X or MI355X, one Hygon BW1100 HCU
-    (96 GB, W8A8), one Zhenwu M890 PPU, or two Zhenwu 810E PPUs
+    (96 GB, W8A8, or 144 GB, FP8), one Zhenwu M890 PPU, or two Zhenwu 810E PPUs
     (TP2 with expert parallelism); H100 and DGX Spark (GB10) fit
     the FP8 checkpoint.
     GPU-resident weights take 39.7 GB (FP8) or 72.7 GB (BF16).
@@ -432,7 +485,8 @@ guide: |
     1,500-token prompt at concurrency 1, for 0.6 GiB of graph memory.
   - **Zhenwu:** M890 (TP1) serves BF16 and FP8 on the Zhenwu PPU image.
     810E (TP2 with expert parallelism) offers BF16 only.
-  - **Hygon:** BW1100 (TP1) serves W8A8 on the HCU/DTK image.
+  - **Hygon:** BW1100 (TP1) serves W8A8 on the HCU/DTK image; the 144 GB
+    BW1100 also serves the official FP8 checkpoint on the same image.
 
   ## Client usage
 
