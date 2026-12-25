@@ -59,6 +59,8 @@ MAX_TOKENS = 2048
 # Stage 1 of the pre-quantized prefill routes: AITER's MXMOE gemm1 writes sorted-order
 # MXFP4 rows, which the FlyDSL stage 2 reads by sorted position.
 _SORTED_ROWS_STAGE1 = "flydsl_mxmoe_g1_a4w4_128x256x256"
+# It needs two of its 256-wide K tiles; narrower models keep the other pair.
+_SORTED_ROWS_MIN_HIDDEN = 512
 
 
 class StageKernels(NamedTuple):
@@ -514,7 +516,9 @@ def _native_routes_experts(
     # sorting then uses the gemm1 kernel's row block.
     sorted_rows_block_m = (
         _sorted_rows_block_m()
-        if prequant_scale is not None and block_m in (64, 128)
+        if prequant_scale is not None
+        and block_m in (64, 128)
+        and hidden >= _SORTED_ROWS_MIN_HIDDEN
         else None
     )
     if sorted_rows_block_m is not None:
