@@ -6,16 +6,16 @@ import errno
 import fcntl
 import os
 import socket
+from collections.abc import Callable
 from contextlib import suppress
-from typing import Any
 
 from vllm.logger import init_logger
-from vllm.preload.ipc_backends.serial_utils import (
-    SharedFileDescriptor,
-    recv_msg,
-    send_msg,
-)
+from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
 from vllm.preload.protocol import (
+    VaultEntry,
+    VaultRequest,
+    VaultResponse,
+    VaultSlot,
     WeightCacheKey,
     WeightCacheUnavailableError,
     ensure_private_socket_dir,
@@ -25,13 +25,6 @@ from vllm.preload.protocol import (
 
 logger = init_logger(__name__)
 _CLIENT_TIMEOUT_S = 10.0
-
-
-def _close_entry(entry: dict[str, Any] | None) -> None:
-    for s in (entry or {}).get("storages", ()):
-        if isinstance(fd := getattr(s, "fd", None), SharedFileDescriptor):
-            with suppress(OSError):
-                fd.close()
 
 
 class WeightVault:
@@ -46,7 +39,12 @@ class WeightVault:
         self.socket_path = os.path.abspath(raw)
         auto = socket_path is None and socket_dir is None
         self.strict_perms = auto if strict_perms is None else strict_perms
-        self.entries: dict[tuple[str, str], dict[str, Any]] = {}
+        self.entries: dict[VaultSlot, VaultEntry] = {}
+        self._handlers: dict[str, Callable[[VaultRequest], VaultResponse]] = {
+            "put": self._put,
+            "get": self._get,
+            "memory": self._memory,
+        }
         self._server: socket.socket | None = None
         self._lock_fd: int | None = None
         self._stopped = False
@@ -105,7 +103,7 @@ class WeightVault:
             with suppress(OSError):
                 self._server.close()
         while self.entries:
-            _close_entry(self.entries.popitem()[1])
+            self.entries.popitem()[1].close()
         if self._lock_fd is not None:
             with suppress(OSError):
                 os.unlink(self.socket_path)
@@ -114,47 +112,41 @@ class WeightVault:
         self._server = self._lock_fd = None
 
     def handle_connection(self, conn: socket.socket) -> None:
-        request: Any = None
+        req: VaultRequest | None = None
         with conn:
             try:
                 conn.settimeout(_CLIENT_TIMEOUT_S)
                 verify_peer_is_owner(conn)
-                request = recv_msg(conn)
-                send_msg(conn, self._dispatch(request))
+                raw = recv_msg(conn)
+                assert isinstance(raw, VaultRequest)
+                req = raw
+                send_msg(conn, self._handlers[req.op](req))
             except (ConnectionError, EOFError, TimeoutError):
                 logger.warning("Weight vault client disconnected or timed out")
             except Exception as e:
                 logger.exception("Error handling weight vault client; continuing")
                 with suppress(OSError):
-                    send_msg(conn, {"status": "error", "message": str(e)})
+                    send_msg(conn, RuntimeError(str(e)))
             finally:
-                _close_entry(request if isinstance(request, dict) else None)
+                if (
+                    req is not None
+                    and req.entry is not None
+                    and self.entries.get(req.slot) is not req.entry
+                ):
+                    req.entry.close()
 
-    def _dispatch(self, request: Any) -> dict[str, Any]:
-        req = request if isinstance(request, dict) else {}
-        gpu_uuid, role = req.get("gpu_uuid"), req.get("role", "target")
-        if not isinstance(gpu_uuid, str) or not isinstance(role, str):
-            return {"status": "error", "message": "Missing gpu_uuid or role"}
-        key, entry = (gpu_uuid, role), self.entries.get((gpu_uuid, role))
-        match req.get("cmd"):
-            case "put_state":
-                _close_entry(self.entries.pop(key, None))
-                self.entries[key] = {k: v for k, v in req.items() if k != "cmd"}
-                req.clear()
-                return {"status": "ok"}
-            case "get_state":
-                if entry is None:
-                    return {"status": "miss"}
-                if not isinstance(ck := req.get("cache_key"), WeightCacheKey):
-                    return {"status": "error", "message": "Missing cache_key"}
-                if diff := entry["cache_key"].mismatched_fields(ck):
-                    return {"status": "mismatch", "fields": diff}
-                return {**entry, "status": "ok"}
-            case "get_memory":
-                mem = entry["memory_bytes"] if entry else 0
-                return {"status": "ok", "memory_bytes": mem, "gpu_uuid": gpu_uuid}
-            case "evict":
-                _close_entry(self.entries.pop(key, None))
-                return {"status": "ok", "evicted": entry is not None}
-            case cmd:
-                return {"status": "error", "message": f"Unknown command {cmd!r}"}
+    def _put(self, req: VaultRequest) -> None:
+        assert req.entry is not None
+        if (old := self.entries.pop(req.slot, None)) is not None:
+            old.close()
+        self.entries[req.slot] = req.entry
+
+    def _get(self, req: VaultRequest) -> VaultEntry | WeightCacheKey | None:
+        entry = self.entries.get(req.slot)
+        if entry is None:
+            return None
+        return entry if entry.cache_key == req.cache_key else entry.cache_key
+
+    def _memory(self, req: VaultRequest) -> int:
+        entry = self.entries.get(req.slot)
+        return entry.memory_bytes if entry is not None else 0

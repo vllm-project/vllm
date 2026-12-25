@@ -6,7 +6,6 @@ import dataclasses
 import gc
 import socket
 from copy import copy
-from typing import Any
 
 import torch
 import torch.nn as nn
@@ -22,7 +21,6 @@ from vllm.model_executor.model_loader.utils import (
     build_model_from_processed_weights,
     get_draft_load_config,
 )
-from vllm.preload.ipc_backends import IPC_BACKENDS
 from vllm.preload.ipc_backends.base import StorageRecord, rebuild_entries, record_bytes
 from vllm.preload.ipc_backends.memfd_storage import collect_shared_host_entries
 from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
@@ -30,6 +28,10 @@ from vllm.preload.ipc_backends.vmm_ipc import VmmIPCBackend
 from vllm.preload.model_share import wait_for_async_model_load
 from vllm.preload.protocol import (
     CacheConfigMismatchError,
+    VaultEntry,
+    VaultRequest,
+    VaultResponse,
+    VaultSlot,
     WeightCacheKey,
     WeightCacheState,
     WeightCacheUnavailableError,
@@ -62,7 +64,7 @@ _CONNECT_TIMEOUT_S = 5.0
 _STATE_TIMEOUT_S = 300.0
 
 
-def _materialize_for_vault(model: nn.Module) -> dict[str, Any]:
+def _materialize_for_vault(model: nn.Module, cache_key: WeightCacheKey) -> VaultEntry:
     """Move `model`'s weights into VMM/memfd storages, rebind in place, and export."""
     wait_for_async_model_load(model)
     check_ipc_quant_support(model)
@@ -99,14 +101,15 @@ def _materialize_for_vault(model: nn.Module) -> dict[str, Any]:
                 buf.untyped_storage(), offset, view["shape"], view["stride"]
             )
 
-    return {
-        "backend": "vmm_ipc",
-        "memory_bytes": exported_weight_bytes(records),
-        "storages": [backend.export_storage(rec) for rec in records],
-        "manifest": manifest,
-        "aliases": aliases,
-        "attrs": attrs,
-    }
+    return VaultEntry(
+        cache_key=cache_key,
+        backend="vmm_ipc",
+        manifest=manifest,
+        storages=[backend.export_storage(rec) for rec in records],
+        aliases=aliases,
+        attrs=attrs,
+        memory_bytes=exported_weight_bytes(records),
+    )
 
 
 class IpcWeightCacheLoader(BaseModelLoader):
@@ -236,71 +239,64 @@ class IpcWeightCacheLoader(BaseModelLoader):
         )
         return model
 
+    def _slot(self) -> VaultSlot:
+        return (get_current_device_uuid(), self.role)
+
     def _query_memory(self) -> int:
         try:
-            resp = self._rpc("get_memory", timeout=self.connect_timeout_s)
-        except (WeightCacheUnavailableError, ConnectionError, OSError) as e:
+            resp = self._rpc(
+                VaultRequest("memory", self._slot()),
+                timeout=self.connect_timeout_s,
+            )
+        except WeightCacheUnavailableError as e:
             if not self.fallback:
                 raise
             logger.warning(
                 "Cannot query weight vault memory (%s); assuming 0 external bytes", e
             )
             return 0
-        if resp.get("status") != "ok":
-            raise WeightCacheUnavailableError(
-                f"Weight vault rejected memory query: {resp.get('message', resp)}"
-            )
-        memory_bytes = int(resp["memory_bytes"])
-        record_external_weight_charge(self.charge_key, memory_bytes)
-        return memory_bytes
+        assert isinstance(resp, int)
+        record_external_weight_charge(self.charge_key, resp)
+        return resp
 
     def _get_state(self, cache_key: WeightCacheKey) -> WeightCacheState | None:
-        resp = self._rpc("get_state", timeout=self.state_timeout_s, cache_key=cache_key)
-        status = resp.get("status")
-        if status == "miss":
+        resp = self._rpc(
+            VaultRequest("get", self._slot(), cache_key=cache_key),
+            timeout=self.state_timeout_s,
+        )
+        if resp is None:
             return None
-        if status == "mismatch":
+        if isinstance(resp, WeightCacheKey):
+            fields = resp.mismatched_fields(cache_key)
             raise CacheConfigMismatchError(
-                f"WeightCacheKey mismatch on fields: {resp['fields']}"
+                f"WeightCacheKey mismatch on fields: {fields}"
             )
-        if status != "ok":
-            raise WeightCacheUnavailableError(
-                f"Weight vault error: {resp.get('message', resp)}"
-            )
-        local_uuid = get_current_device_uuid()
-        if resp["gpu_uuid"] != local_uuid:
-            raise CacheConfigMismatchError(
-                f"Vault GPU {resp['gpu_uuid']} != engine GPU {local_uuid}"
-            )
-        if (backend := resp.get("backend")) not in IPC_BACKENDS:
-            raise CacheConfigMismatchError(
-                f"weight_cache_backend mismatch: unsupported backend {backend!r}"
-            )
+        assert isinstance(resp, VaultEntry)
         try:
             records = rebuild_entries(
-                resp["storages"], torch.accelerator.current_device_index()
+                resp.storages, torch.accelerator.current_device_index()
             )
         except (OSError, ValueError) as e:
             raise WeightCacheUnavailableError(str(e)) from e
         return WeightCacheState(
-            manifest=resp["manifest"],
+            manifest=resp.manifest,
             storages=records,
-            aliases=resp["aliases"],
-            attrs=resp["attrs"],
+            aliases=resp.aliases,
+            attrs=resp.attrs,
         )
 
     def _put_model(self, model: nn.Module, cache_key: WeightCacheKey) -> None:
-        payload = _materialize_for_vault(model)
-        resp = self._rpc(
-            "put_state", timeout=self.state_timeout_s, cache_key=cache_key, **payload
-        )
-        if resp.get("status") != "ok":
-            raise WeightCacheUnavailableError(
-                f"Weight vault rejected put_state: {resp.get('message', resp)}"
+        entry = _materialize_for_vault(model, cache_key)
+        try:
+            self._rpc(
+                VaultRequest("put", self._slot(), entry=entry),
+                timeout=self.state_timeout_s,
             )
-        memory_bytes = payload["memory_bytes"]
-        num_tensors = len(payload["manifest"]["tensors"])
-        del payload
+        finally:
+            entry.close()
+        memory_bytes = entry.memory_bytes
+        num_tensors = len(entry.manifest["tensors"])
+        del entry
         gc.collect()
         torch.accelerator.empty_cache()
         record_external_weight_charge(self.charge_key, memory_bytes)
@@ -336,36 +332,20 @@ class IpcWeightCacheLoader(BaseModelLoader):
             load_config=self.load_config,
         )
 
-    def _connect(self, timeout: float) -> socket.socket:
+    def _rpc(self, req: VaultRequest, *, timeout: float) -> VaultResponse:
         try:
             verify_socket_owner(self.socket_path, strict_perms=self._strict_perms)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.settimeout(timeout)
+                conn.connect(self.socket_path)
+                send_msg(conn, req)
+                resp = recv_msg(conn)
         except OSError as e:
             raise WeightCacheUnavailableError(
-                f"Weight vault socket {self.socket_path} is unavailable: {e}"
+                f"Weight vault RPC {req.op!r} failed on {self.socket_path}: {e}"
             ) from e
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        try:
-            sock.connect(self.socket_path)
-        except OSError as e:
-            sock.close()
+        if isinstance(resp, Exception):
             raise WeightCacheUnavailableError(
-                f"Cannot connect to weight vault at {self.socket_path}: {e}"
-            ) from e
-        return sock
-
-    def _rpc(self, cmd: str, *, timeout: float, **payload: Any) -> dict[str, Any]:
-        request = {
-            "cmd": cmd,
-            "gpu_uuid": get_current_device_uuid(),
-            "role": self.role,
-            **payload,
-        }
-        try:
-            with self._connect(timeout) as conn:
-                send_msg(conn, request)
-                return recv_msg(conn)
-        except (ConnectionError, OSError) as e:
-            raise WeightCacheUnavailableError(
-                f"Weight vault RPC {cmd!r} failed on {self.socket_path}: {e}"
-            ) from e
+                f"Weight vault rejected {req.op!r}: {resp}"
+            )
+        return resp

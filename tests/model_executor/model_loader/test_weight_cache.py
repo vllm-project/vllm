@@ -1536,7 +1536,7 @@ def test_weight_cache_key_distinguishes_nvfp4_activation_override(
     ) == ["quant_config_hash"]
 
 
-def _vault_rpc(socket_path: str, msg: dict[str, Any]) -> dict[str, Any]:
+def _vault_rpc(socket_path: str, msg: Any) -> Any:
     import socket
 
     from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
@@ -1570,14 +1570,15 @@ def test_weight_vault_never_initializes_cuda(tmp_path):
         "import socket, threading, torch; "
         "from vllm.preload.daemon import WeightVault; "
         "from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg; "
+        "from vllm.preload.protocol import VaultRequest; "
         f"vault = WeightVault(socket_dir={str(tmp_path)!r}); "
         "vault.start(); "
         "t = threading.Thread(target=vault.serve_forever, daemon=True); "
         "t.start(); "
         "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); "
         "s.connect(vault.socket_path); "
-        "send_msg(s, {'cmd': 'get_memory', 'gpu_uuid': 'gpu-0', 'role': 'target'}); "
-        "assert recv_msg(s)['memory_bytes'] == 0; "
+        "send_msg(s, VaultRequest('memory', ('gpu-0', 'target'))); "
+        "assert recv_msg(s) == 0; "
         "s.close(); vault.stop(); t.join(5.0); vault.close(); "
         "assert not torch.cuda.is_initialized()"
     )
@@ -1585,13 +1586,13 @@ def test_weight_vault_never_initializes_cuda(tmp_path):
 
 
 def test_weight_vault_lifecycle(tmp_path):
-    """WeightVault serves put/get/mismatch/overwrite/evict and closes replaced FDs."""
+    """WeightVault serves put/get/mismatch/overwrite and closes replaced/held FDs."""
     import errno
     from dataclasses import replace
 
     from vllm.preload.ipc_backends.memfd_storage import MemfdStorageEntry
     from vllm.preload.ipc_backends.serial_utils import SharedFileDescriptor
-    from vllm.preload.protocol import WeightCacheKey
+    from vllm.preload.protocol import VaultEntry, VaultRequest, WeightCacheKey
 
     def _memfd_entry(payload: bytes) -> MemfdStorageEntry:
         fd = os.memfd_create("vault-test")
@@ -1613,40 +1614,32 @@ def test_weight_vault_lifecycle(tmp_path):
         vllm_version="v",
     )
 
+    slot = ("gpu-0", "target")
     with _serving_vault(socket_dir=str(tmp_path)) as vault:
         sock = vault.socket_path
-        base = {"gpu_uuid": "gpu-0", "role": "target"}
-        assert _vault_rpc(sock, {"cmd": "get_state", "cache_key": key, **base}) == {
-            "status": "miss"
-        }
-        assert _vault_rpc(sock, {"cmd": "get_memory", **base}) == {
-            "status": "ok",
-            "memory_bytes": 0,
-            "gpu_uuid": "gpu-0",
-        }
+        assert _vault_rpc(sock, VaultRequest("get", slot, cache_key=key)) is None
+        assert _vault_rpc(sock, VaultRequest("memory", slot)) == 0
+        assert isinstance(_vault_rpc(sock, "bad-request"), RuntimeError)
 
         for payload, nbytes in ((b"v1", 1024), (b"v2", 2048)):
             prev_fd = (
-                vault.entries[("gpu-0", "target")]["storages"][0].fd.fileno()
-                if vault.entries
-                else None
+                vault.entries[slot].storages[0].fd.fileno() if vault.entries else None
             )
             entry = _memfd_entry(payload)
             try:
-                assert _vault_rpc(
-                    sock,
-                    {
-                        "cmd": "put_state",
-                        "cache_key": key,
-                        "backend": "vmm_ipc",
-                        "memory_bytes": nbytes,
-                        "storages": [entry],
-                        "manifest": {"storages": [], "tensors": {}},
-                        "aliases": {},
-                        "attrs": {},
-                        **base,
-                    },
-                ) == {"status": "ok"}
+                vault_entry = VaultEntry(
+                    cache_key=key,
+                    backend="vmm_ipc",
+                    manifest={"storages": [], "tensors": {}},
+                    storages=[entry],
+                    aliases={},
+                    attrs={},
+                    memory_bytes=nbytes,
+                )
+                assert (
+                    _vault_rpc(sock, VaultRequest("put", slot, entry=vault_entry))
+                    is None
+                )
             finally:
                 entry.fd.close()
             if prev_fd is not None:
@@ -1654,26 +1647,27 @@ def test_weight_vault_lifecycle(tmp_path):
                     os.fstat(prev_fd)
                 assert exc.value.errno == errno.EBADF
 
-        resp = _vault_rpc(sock, {"cmd": "get_state", "cache_key": key, **base})
+        assert _vault_rpc(sock, VaultRequest("memory", slot)) == 2048
+
+        resp = _vault_rpc(sock, VaultRequest("get", slot, cache_key=key))
         try:
-            assert resp["status"] == "ok"
-            assert os.pread(resp["storages"][0].fd.fileno(), 16, 0) == b"v2"
+            assert isinstance(resp, VaultEntry)
+            assert os.pread(resp.storages[0].fd.fileno(), 16, 0) == b"v2"
         finally:
-            for storage in resp.get("storages", ()):
-                storage.fd.close()
+            if isinstance(resp, VaultEntry):
+                resp.close()
 
-        assert _vault_rpc(
-            sock, {"cmd": "get_state", "cache_key": replace(key, dp_rank=1), **base}
-        ) == {"status": "mismatch", "fields": ["dp_rank"]}
+        mismatched = _vault_rpc(
+            sock, VaultRequest("get", slot, cache_key=replace(key, dp_rank=1))
+        )
+        assert mismatched == key
+        assert mismatched.mismatched_fields(replace(key, dp_rank=1)) == ["dp_rank"]
 
-        held_fd = vault.entries[("gpu-0", "target")]["storages"][0].fd.fileno()
-        assert _vault_rpc(sock, {"cmd": "evict", **base}) == {
-            "status": "ok",
-            "evicted": True,
-        }
-        with pytest.raises(OSError) as exc:
-            os.fstat(held_fd)
-        assert exc.value.errno == errno.EBADF
+        held_fd = vault.entries[slot].storages[0].fd.fileno()
+
+    with pytest.raises(OSError) as exc:
+        os.fstat(held_fd)
+    assert exc.value.errno == errno.EBADF
 
 
 def test_weight_vault_lifecycle_and_stalled_client(tmp_path, monkeypatch):
@@ -1682,7 +1676,7 @@ def test_weight_vault_lifecycle_and_stalled_client(tmp_path, monkeypatch):
 
     import vllm.preload.daemon as daemon_mod
     from vllm.preload.daemon import WeightVault
-    from vllm.preload.protocol import WeightCacheUnavailableError
+    from vllm.preload.protocol import VaultRequest, WeightCacheUnavailableError
 
     monkeypatch.setattr(daemon_mod, "_CLIENT_TIMEOUT_S", 0.2)
 
@@ -1709,9 +1703,9 @@ def test_weight_vault_lifecycle_and_stalled_client(tmp_path, monkeypatch):
         try:
             resp = _vault_rpc(
                 vault.socket_path,
-                {"cmd": "get_memory", "gpu_uuid": "gpu-0", "role": "target"},
+                VaultRequest("memory", ("gpu-0", "target")),
             )
-            assert resp == {"status": "ok", "memory_bytes": 0, "gpu_uuid": "gpu-0"}
+            assert resp == 0
         finally:
             stalled.close()
 

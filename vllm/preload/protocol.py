@@ -18,8 +18,9 @@ import socket
 import stat
 import struct
 import tempfile
+from contextlib import suppress
 from dataclasses import dataclass, fields
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import torch
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
@@ -30,7 +31,11 @@ from vllm.config.utils import normalize_value
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.platforms import current_platform
 from vllm.preload.ipc_backends.base import StorageRecord
-from vllm.preload.ipc_backends.serial_utils import _LEN_STRUCT, _recv_exact
+from vllm.preload.ipc_backends.serial_utils import (
+    _LEN_STRUCT,
+    SharedFileDescriptor,
+    _recv_exact,
+)
 from vllm.utils.hashing import safe_hash
 
 SOCKET_DIR_TEMPLATE = "vllm_weight_cache_{uid}"
@@ -456,6 +461,37 @@ class WeightCacheState(NamedTuple):
     """Duplicate (tied) weight names aliased to their canonical tensor."""
     attrs: dict[str, bool]
     """Python-side flags set by load_weights, e.g. EAGLE ownership flags."""
+
+
+VaultSlot = tuple[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class VaultEntry:
+    cache_key: WeightCacheKey
+    backend: str
+    manifest: dict[str, Any]
+    storages: list[Any]
+    aliases: dict[str, str]
+    attrs: dict[str, bool]
+    memory_bytes: int
+
+    def close(self) -> None:
+        for storage in self.storages:
+            if isinstance(fd := getattr(storage, "fd", None), SharedFileDescriptor):
+                with suppress(OSError):
+                    fd.close()
+
+
+@dataclass(frozen=True, slots=True)
+class VaultRequest:
+    op: Literal["put", "get", "memory"]
+    slot: VaultSlot
+    entry: VaultEntry | None = None
+    cache_key: WeightCacheKey | None = None
+
+
+VaultResponse = VaultEntry | WeightCacheKey | int | None | Exception
 
 
 def send_json(sock: socket.socket, obj: Any) -> None:
