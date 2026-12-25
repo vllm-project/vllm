@@ -36,6 +36,9 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self.sample_src_positions = torch.zeros(
             self.max_num_reqs, dtype=torch.int64, device=device
         )
+        self._draft_prefill_delta = torch.zeros(
+            self.max_num_reqs, dtype=torch.int32, device=device
+        )
 
         self.inputs_embeds: torch.Tensor | None = None
 
@@ -256,6 +259,12 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 input_batch.idx_mapping, num_reqs_padded=num_reqs
             )
 
+        rope_state = self._mrope_rope_state()
+        if rope_state is not None and hasattr(self, "_draft_prefill_delta"):
+            self._draft_prefill_delta.copy_(
+                rope_state.prefill_delta.gpu[: self.max_num_reqs]
+            )
+
         self._run_multi_step_decode(
             input_batch,
             num_rejected,
@@ -376,7 +385,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         if rope_state is None:
             return None
         idx_mapping = self.idx_mapping[:num_reqs]
-        delta = rope_state.prefill_delta.gpu[idx_mapping.clamp(min=0)].to(torch.int64)
+        delta_src = getattr(self, "_draft_prefill_delta", None)
+        if delta_src is None:
+            delta_src = rope_state.prefill_delta.gpu
+        delta = delta_src[idx_mapping.clamp(min=0)].to(torch.int64)
         base = self.input_buffers.positions[:num_reqs].to(torch.int64)
         positions = (base + delta).clamp(min=0).unsqueeze(0).expand(
             rope_state.num_dims, num_reqs
