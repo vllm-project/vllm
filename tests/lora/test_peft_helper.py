@@ -258,3 +258,35 @@ def test_peft_helper_invalid_rank_pattern(bad_rank):
             target_modules=["q_proj"],
             rank_pattern={"q_proj": bad_rank},
         )
+
+
+@pytest.mark.parametrize("bad_alpha", [[], None, "16", True, {"v": 16}])
+def test_peft_helper_non_numeric_lora_alpha(bad_alpha):
+    """Regression test for #73220: a non-numeric `lora_alpha` in
+    adapter_config.json must raise a clear ValueError instead of an unhandled
+    TypeError from the `alpha / rank` division in `_scaling`."""
+    with pytest.raises(ValueError, match="`lora_alpha` must be a number"):
+        PEFTHelper.from_dict(
+            {"r": 8, "lora_alpha": bad_alpha, "target_modules": ["q_proj"]}
+        )
+
+
+@pytest.mark.parametrize("bad_alpha", [[], None, "64", False])
+def test_peft_helper_non_numeric_alpha_pattern(bad_alpha):
+    with pytest.raises(ValueError, match="alpha_pattern"):
+        PEFTHelper.from_dict(
+            {
+                "r": 8,
+                "lora_alpha": 16,
+                "target_modules": ["q_proj"],
+                "alpha_pattern": {"q_proj": bad_alpha},
+            }
+        )
+
+
+@pytest.mark.parametrize("alpha", [16, 16.0, 0])
+def test_peft_helper_numeric_lora_alpha_accepted(alpha):
+    peft_helper = PEFTHelper.from_dict(
+        {"r": 8, "lora_alpha": alpha, "target_modules": ["q_proj"]}
+    )
+    assert peft_helper.vllm_lora_scaling_factor == alpha / 8

@@ -111,6 +111,18 @@ class PEFTHelper:
                     f"LoRA rank for `{key}` in `rank_pattern` must be a positive "
                     f"integer, got {rank}."
                 )
+        # `_scaling` divides by the rank, so a non-numeric `lora_alpha` would
+        # otherwise fail with an unhandled TypeError instead of a ValueError.
+        if not self._is_number(self.lora_alpha):
+            raise ValueError(
+                f"LoRA `lora_alpha` must be a number, got {self.lora_alpha!r}."
+            )
+        for key, alpha in self.alpha_pattern.items():
+            if not self._is_number(alpha):
+                raise ValueError(
+                    f"LoRA alpha for `{key}` in `alpha_pattern` must be a "
+                    f"number, got {alpha!r}."
+                )
         # PEFT adds the classification head to modules_to_save whenever it
         # loads a SEQ_CLS or TOKEN_CLS adapter, even if the config omits it.
         if self.task_type in ("SEQ_CLS", "TOKEN_CLS"):
@@ -123,6 +135,11 @@ class PEFTHelper:
         if self.use_rslora:
             logger.info_once("Loading LoRA weights trained with rsLoRA.")
         self.vllm_lora_scaling_factor = self._scaling(self.r, self.lora_alpha)
+
+    @staticmethod
+    def _is_number(value: object) -> bool:
+        # bool is an int subclass but is not a meaningful scaling value.
+        return isinstance(value, int | float) and not isinstance(value, bool)
 
     def _scaling(self, rank: int, alpha: float) -> float:
         if self.use_rslora:
