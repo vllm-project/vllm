@@ -8,7 +8,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from functools import partial
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -1057,6 +1057,7 @@ def _connector_scheduler(
     *,
     role: str = "kv_both",
     remote_state: bool = True,
+    connector: type = _Connector,
     **kwargs,
 ) -> Scheduler:
     """`load` maps a request and its local hit to the number of tokens that the
@@ -1065,8 +1066,8 @@ def _connector_scheduler(
     extra["supports_divergent_local_hybrid_hits"] = remote_state
     scheduler = _scheduler(
         layout,
-        kv_connector=_Connector.__name__,
-        kv_connector_module_path=__name__,
+        kv_connector=connector.__name__,
+        kv_connector_module_path=connector.__module__,
         kv_role=role,
         kv_connector_extra_config=extra,
         **kwargs,
@@ -1132,30 +1133,17 @@ def test_a_failed_load_does_not_cost_others_their_cache(layout: str, case: str):
     assert _hit(scheduler, conversation + [1]) == hit
 
 
-@pytest.mark.parametrize(
-    ("name", "problem"),
-    [
-        (None, None),
-        ("SimpleCPUOffloadConnector", None),
-        ("ExampleConnector", r"MultiConnector\).*#supported"),
-    ],
-)
-def test_connector_support_selects_the_mode(name, problem):
-    extra = {}
-    for child in (name, "MultiConnector"):
-        config = dict(kv_connector=child, kv_connector_extra_config=extra)
-        extra = {"connectors": [config | {"kv_role": "kv_both"}]}
-    config = pd_utils.create_vllm_config(
-        kv_connector="MultiConnector" if name else None,
-        kv_connector_extra_config=extra,
-        disable_hybrid_kv_cache_manager=False,
-    )
+@pytest.mark.parametrize("name", ["SimpleCPUOffloadConnector", "ExampleConnector"])
+def test_connectors_need_block_mode_only_for_speculative_decoding(name: str):
+    config = pd_utils.create_vllm_config(kv_connector=name)
     cache = config.cache_config
-    assert cache.prefix_caching_mode == ("block" if problem else "auto")
-    if problem:
-        cache.prefix_caching_mode = "snapshot"
-        with pytest.raises(ValueError, match=problem):
-            config._verify_prefix_caching_mode()
+    assert cache.prefix_caching_mode == "auto"
+    config.speculative_config = Mock()
+    config._verify_prefix_caching_mode()
+    assert cache.prefix_caching_mode == "block"
+    cache.prefix_caching_mode = "snapshot"
+    with pytest.raises(ValueError, match=f"speculative decoding with {name}"):
+        config._verify_prefix_caching_mode()
 
 
 @pytest.mark.parametrize("layout", ["fa", "mamba", "kimi", "mamba32"])
@@ -1188,6 +1176,26 @@ def test_pd_decode_evicts_the_previous_state_first():
     _take(scheduler.kv_cache_manager.block_pool)
     assert _resumable(cache) == [112, 144]
     assert _hit(scheduler, other.all_token_ids) == 112
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+@pytest.mark.parametrize("layout", ["fa", "mamba-only", "swa-only"])
+def test_connector_for_a_single_group(layout: str, mode: str):
+    """It gets the blocks of the one group, and what it loads can be hit."""
+    scheduler = _connector_scheduler(
+        layout,
+        lambda _, local: (64 - local, False),
+        connector=pd_utils.MockKVConnector,
+        mode=mode,
+    )
+    scheduler.connector.request_finished = Mock(return_value=(False, None))
+    request = _request(range(100))
+    stats = request.prefill_stats
+    _run(scheduler, request)
+    assert stats.num_external_cached_tokens == 64
+    (_, block_ids), _ = scheduler.connector.request_finished.call_args
+    assert len(block_ids) == 7 and all(isinstance(i, int) for i in block_ids)
+    assert _hit(scheduler, [*range(100), 1]) == 96
 
 
 def test_pd_decode_extends_only_kv():

@@ -9855,6 +9855,8 @@ def _create_hybrid_mamba_connector_scheduler(
         cache_config=CacheConfig(
             block_size=block_size,
             enable_prefix_caching=True,
+            # These tests evict states alone. Snapshots go together with their KV.
+            prefix_caching_mode="block",
         ),
         kv_transfer_config=KVTransferConfig(
             kv_connector="MockKVConnector",

@@ -153,7 +153,7 @@ Without memory pressure, hits usually match block mode. On hybrid and sliding-wi
 | `--prefix-match-unit` and sub-block Mamba checkpoints | yes |
 | Prefill context parallelism | yes |
 | Decode context parallelism | yes. Neither mode supports it for a target with sliding-window or chunked local attention |
-| KV connectors | only multi-group (`SupportsHMA`) connectors, without speculative decoding |
+| KV connectors | yes, except with speculative decoding |
 | Other group types (e.g. HiSparse, R-SWA) | no |
 
 ## Example workloads

@@ -1565,17 +1565,13 @@ class VllmConfig:
         if cache.prefix_caching_mode == "block" or not cache.enable_prefix_caching:
             return
         transfer = self.kv_transfer_config
-        if transfer is None or not transfer.kv_connector:
-            return
-        from vllm.distributed.kv_transfer.kv_connector.factory import (
-            KVConnectorFactory,
-        )
-
-        if self.speculative_config is None and KVConnectorFactory.supports_hma_config(
-            transfer
+        if (
+            transfer is None
+            or not transfer.kv_connector
+            or self.speculative_config is None
         ):
             return
-        unsupported = f"KV connectors ({transfer.kv_connector})"
+        unsupported = f"speculative decoding with {transfer.kv_connector}"
         if cache.prefix_caching_mode == "snapshot":
             raise ValueError(
                 f"--prefix-caching-mode snapshot does not support {unsupported}; "
