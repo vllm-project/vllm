@@ -1,6 +1,8 @@
 # `torch.compile` integration
 
-In vLLM's V1 architecture, `torch.compile` is enabled by default and is a critical part of the framework. This document gives a simple walk-through example to show how to understand the `torch.compile` usage.
+This guide follows a Llama model that uses vLLM's `torch.compile` integration.
+New models such as Qwen3.5 on NVIDIA GPUs capture CUDA graphs directly
+from the forward pass. See [CUDA Graphs](cuda_graphs.md) for that path.
 
 Throughout the example, we will run a common Llama model, and turn on debug level logging to show all the details. The command to be used is `VLLM_LOGGING_LEVEL=DEBUG vllm serve meta-llama/Llama-3.2-1B`.
 
@@ -247,22 +249,19 @@ Unfortunately, because auto-tuning takes quite a long time (from seconds to minu
 
 ## Cudagraph Capture
 
-vLLM's V1 architecture uses piecewise cudagraph that aligns with the piecewise compilation. The full computation graph is split as mentioned above, and we only capture the cudagraph for the piece of graph between attention operations (including the first graph before any attention operation, and the last graph after all the attention operation). This is based on a common observation: computation between attentions are usually token-wise and easy to deal with for cudagraph; while the attention operation is non-trivial to be cudagraph compatible. Thus, by running the attention operation in eager mode while the rest operations in cudagraph, we keep the flexibility of the attention operation.
+For the compiled model in this example, vLLM can use the boundaries
+between compiled subgraphs to capture piecewise CUDA graphs. When attention
+is a splitting operation, vLLM replays the compiled work before attention,
+calls attention eagerly, then replays the work that consumes its output.
+Attention writes into a preallocated buffer so the next graph can read
+from the same address on every replay.
 
-The piecewise cudagraph also has fine-grained memory management. The purpose is to only exclude the attention kernel from cudagraph, while keeping all the rest modules and the memory allocation operations in the cudagraph. This is why the attention operation in V1 has the output tensor as the input of the attention.
+Models using [breakable CUDA graphs](cuda_graphs.md#how-piecewise-replay-works-without-compilation)
+mark these boundaries directly in the forward pass. Both paths use the
+same [capture size settings](cuda_graphs.md#usage-guide).
 
-The cudagraphs are captured and managed by the compiler backend, and replayed when the batch size has corresponding cudagraph captured. The caller of the model (model runner) only needs to make sure it manages the input buffers correctly. All of the intermediate buffers are managed automatically by the compiler backend.
-
-By default, vLLM will try to determine a set of sizes to capture cudagraph. You can also override it using the config `cudagraph_capture_sizes`:
-
-```bash
-vllm serve meta-llama/Llama-3.2-1B \
-  --compilation-config '{"cudagraph_capture_sizes": [1, 2, 4, 8]}'
-```
-
-Then it will only capture cudagraph for the specified sizes. It can be useful to have fine-grained control over the cudagraph capture.
-
-With model runner V2, `cudagraph_capture_sizes` and `max_cudagraph_capture_size` are deprecated. Two independent pairs set the graphs instead, and setting one never changes the other:
+Model Runner V2 deprecates `cudagraph_capture_sizes` and
+`max_cudagraph_capture_size`. It uses two independent sets of sizes.
 
 - `prefill_cudagraph_capture_token_sizes` and `max_prefill_cudagraph_capture_tokens`, in **tokens**: graphs for batches with a prefill, and for any batch whose requests have different query lengths.
 - `decode_cudagraph_capture_request_sizes` and `max_decode_cudagraph_capture_requests`, in **requests**: FULL graphs for uniform decode batches, whose requests all have the same query length `q` (1 + `num_speculative_tokens` for the target model; K or K + 1 for DSpark, DFlash and multi-module MTP drafters). A graph of `n` requests holds `n * q` tokens.
@@ -282,4 +281,7 @@ vllm serve meta-llama/Llama-3.2-1B \
 
 ### Full Cudagraph capture
 
-It is possible to include attention as part of the cudagraph if using an attention backend that is cudagraph compatible. This can improve performance in some cases such as decode speed for smaller models or MOEs. See [CUDA Graphs](cuda_graphs.md) for more details.
+When the attention backend supports the batch shape, the runner can capture
+the entire forward pass, including attention, in one CUDA graph. See
+[configuration and runtime modes](cuda_graphs.md#configuration-and-runtime-modes)
+for how vLLM chooses between full and piecewise replay.

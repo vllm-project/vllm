@@ -1,262 +1,326 @@
 # CUDA Graphs
 
-This write-up introduces the new CUDA Graphs modes in vLLM v1 beyond previous [torch.compile integration](torch_compile.md). To summarize, we:
+A CUDA graph records GPU work so the CPU can launch it again with a single
+replay. This is especially useful during decode, when launching many small
+kernels can take as much time as running them.
 
-1. Added flexible `cudagraph_mode` configuration
-2. Made full CUDA Graphs support orthogonal to compilation
-3. Introduced a central controller that picks the desired runtime mode and CUDA Graphs per batch automatically
+New models such as Qwen3.5 on NVIDIA GPUs use **breakable CUDA graphs**
+by default. vLLM captures GPU work directly from the model's forward pass
+without running `torch.compile`. It can replay the entire forward pass or
+leave selected operations, such as attention, free to run different kernels
+on each step.
 
-In this document we will discuss the:
+Two batches each have five requests and 15 new tokens. Why might vLLM pad
+one to 18 tokens and replay the whole forward pass, but pad the other to
+16 and run attention separately?
 
-* [Motivation](#motivation)
-* [CUDA Graphs modes](#cudagraphmodes)
-* [Detailed design](#detailed-design)
-* [Example usage of the different CUDA Graphs modes](#usage-guide)
-* [Vision Encoder (ViT) CUDA Graphs](cuda_graphs_multimodal.md)
+The answer depends on **what the graph captured** and **which parts of the
+batch can change at replay**. This page follows the target model's decoder
+through [Model Runner V2 (MRV2)](model_runner_v2.md). Vision encoders have
+[a separate capture path](cuda_graphs_multimodal.md).
 
-!!! note
-    In this document, we refer to pure decode (`max_query_len=1`) or speculative decode (`max_query_len =1+num_spec_tokens`) as **uniform decode** batches, and the opposite would be **non-uniform** batches (i.e., prefill or mixed prefill-decode batches).
+## What stays fixed during replay?
 
-!!! note
-    The following contents are mostly based on the last commit of <https://github.com/vllm-project/vllm/pull/20059>.
+Consider one layer with a projection on each side of attention. During
+capture, vLLM runs the Python code that launches the GPU operations. The
+graph records the operations and the memory addresses they use. On replay,
+the GPU reads new values from those same addresses. Python decisions made
+during capture do not run again.
 
-## Motivation
-
-Initial piecewise compilation was built to allow piecewise cudagraph capture, excluding cudagraph-unsupported operations (mainly attention). This allowed some speedup from cudagraphs while maintaining compatibility with all attention backends. We later added support for "full cudagraphs" by not compiling piecewise, so that we could further reduce the latency in cases where attention supported cudagraphs. However, this tight coupling between compilation and cudagraph capture led to an all-or-nothing experience with little flexibility. Many attention backends also weren’t ready for unified "full" CUDA Graphs capture (e.g., only FlashAttention 3 supports it currently) or only support CUDA Graphs for pure decode batches (e.g., Flashinfer, FlashMLA, and Mamba, etc.). That led to confusing performance/compatibility tradeoffs, inconsistent CUDA Graphs support, and increasingly complex code structure.
-
-This led us to seek a more fine-grained CUDA Graphs solution with the following features:
-
-* Explicitly aware of CUDA Graphs for prefill/mixed or (uniform-)decode batch and capture them separately.
-* Separate CUDAGraph capture logic from compilation (as much as feasible) for feature orthogonality, which suggest:
-    * Capturing piecewise and full cudagraphs using the same compiled graph, and
-    * Full cudagraph capture without compilation.
-* Dispatch between full and piecewise cudagraph at runtime depending on batch composition.
-* Centralized control of CUDAGraph behavior for reduced code complexity and allowed more extendibility.
-
-These features allow the most flexibility for cudagraph capture and compilation for all kinds of startup/performance tradeoffs and feature support.
-
-## `CudagraphModes`
-
-[CUDAGraphMode][vllm.config.compilation.CUDAGraphMode] is the single knob you tune in `CompilationConfig.cudagraph_mode`:
-
-* `NONE` — turn CUDA Graphs off. Good for debugging.
-* `PIECEWISE` —  a single-mode strategy (and past default). It is the most flexible: attention or other CUDA Graphs-incompatible operations stay eager, everything else goes into CUDA Graphs. Requires piecewise compilation.
-* `FULL` — a single-mode strategy, which only captures full CUDA Graphs for non-uniform batches, then uniform-decode batches reuse the CUDA Graph of non-uniform batch of the same batch_size, since they are compatible; can be good for small models or workloads with small prompts.
-* `FULL_DECODE_ONLY` — full CUDA Graph for uniform decode, no cudagraph for prefill/mixed etc.; suitable for decode instances in a P/D setup where prefill is not as important, this way we can save the memory needed for `PIECEWISE` CUDA Graphs.
-* `FULL_AND_PIECEWISE` — (default mode) full CUDA Graph for uniform decode, piecewise CUDA Graphs for others; generally the most performant setting, especially for low latency with small models or MoEs, but also requires the most memory and takes the longest to capture.
-
-Defaults: If you’re on v1 with piecewise compilation, we default to `FULL_AND_PIECEWISE` for better performance, (for pooling models, it's still `PIECEWISE`). Otherwise, e.g. if piecewise compilation unavailable, we default to `NONE`.
-
-While `NONE` , `PIECEWISE`, and `FULL` are single-mode configurations and simply equivalent to past implementations of eager execution, piecewise CUDA Graphs, and full CUDA Graphs respectively, `FULL_DECODE_ONLY` and `FULL_AND_PIECEWISE` are newly appended dual-mode configurations, which require dispatching to switch between concrete runtime modes according to runtime batches dynamically.
-
-!!! note
-    Here, the single-modes `NONE`, `PIECEWISE`, and `FULL` are treated as the runtime modes for CUDA Graphs dispatching. If using a dual-mode, the dispatcher will always dispatch to one of its member modes (plus a potential `NONE` if no suitable CUDA Graph available), depending on the batch composition.
-
-!!! note
-    Not all CUDA Graph modes are compatible with every attention backend. We automatically "downgrade" modes to the closest supported mode. For example, if a backend only supports CUDA Graphs for pure decode/uniform batches, we convert `FULL` to `FULL_AND_PIECEWISE` if piecewise compilation is enabled, and `FULL_DECODE_ONLY` otherwise.
-
-## Detailed Design
-
-### Overview
-
-The new CUDA Graphs logic is built on top of piecewise compilation and supports dual CUDA Graphs runtime mode switching. The system contains the following core components:
-
-* [CUDAGraphWrapper][vllm.compilation.cuda_graph.CUDAGraphWrapper]: wrapper that handles CUDAGraph capture & replay on the wrapped callable
-* [CudaGraphManager][vllm.v1.worker.gpu.cudagraph_utils.CudaGraphManager]: the central controller that captures a runner's CUDA Graphs and handles dispatching between them.
-* [CUDAGraphMode][vllm.config.compilation.CUDAGraphMode]: enum describing the supported and runtime modes (introduced above).
-* [BatchDescriptor][vllm.forward_context.BatchDescriptor], serving as a unique representation of the runtime batch used for dispatching.
-
-See the following figures for a quick comparison between the previous and current design patterns of CUDA Graphs with inductor compilation. We can see that previously the CUDA Graphs logic and compilation logic were tightly coupled into the vllm `PiecewiseBackend`, and CUDA Graphs was implicitly dispatched by `batch_size` idly. Now the CUDA Graphs logic is separated into the `CUDAGraphWrapper` class, responsible for both full and piecewise CUDA Graphs abilities, and dispatching is **explicitly** done via **runtime mode** plus the `BatchDescriptor` as the **dispatch key** via `CudagraphDispatcher`.
-
-**Before:**
-
-![previous_design](../assets/design/cuda_graphs/previous_design.png)
-
-**After:**
-
-![new_design](../assets/design/cuda_graphs/current_design.png)
-
-### `BatchDescriptor`
-
-[BatchDescriptor][vllm.forward_context.BatchDescriptor] is a component within `ForwardContext`, alongside the CUDA Graphs runtime modes, serving as the core structure for dispatching keys at runtime. The prototype is:
-
-```python
-class BatchDescriptor(NamedTuple):
-    num_tokens: int
-    num_reqs: int
-    uniform: bool = False
+```text
+                           captured once
+                 +------------------------------+
+                 |                              |
+input buffer --> projection --> attention --> projection --> output buffer
+     ^                                                            |
+     |                                                            v
+write new values                                           read new results
 ```
 
-where `num_tokens` can be the padded token length, and `uniform` indicates if all the requests have the same query lengths. Many attention backends only support full cudagraphs when the batches are uniform; pure decode batches are uniform but may not be query length 1 (i.e. `num_tokens == num_reqs`), this occurs in the validation pass of spec-decode where "decode" batches will have a query length of  `1+num_spec_tokens`.
+For example, the token IDs and positions can change on every step. The
+runner writes them into persistent buffers before replay. If attention
+chooses a different kernel for a prompt chunk than for a decode token,
+changing those buffer contents alone cannot change the captured kernel.
 
-The goal of this structure is to uniquely identify a (padded) batch with minimal possible items corresponding to a CUDA Graphs item.
+### How piecewise replay works without compilation
 
-!!! note
-    The prototype of `BatchDescriptor` may be extended for more general situations in the future, e.g., include more items, like `uniform_query_len` to support multiple different uniform decode lengths settings (<https://github.com/vllm-project/vllm/pull/23679>), or other modifications needed to support CUDA Graphs for models whose inputs are not necessarily token length aware (for example, some multi-modal inputs).
+The model author marks operations that need to make a fresh decision on
+each step with
+[`@eager_break_during_capture`][vllm.compilation.breakable_cudagraph.eager_break_during_capture].
+During piecewise capture, vLLM ends the current graph at each marked
+operation, runs the operation eagerly and starts a new graph. It saves
+the eager call alongside the graph segments, in order.
 
-### `CudaGraphManager`
+```text
+                    projection        attention         projection
+                         |                |                  |
+FULL                [-------------- one graph -------------------]
 
-A [CudaGraphManager][vllm.v1.worker.gpu.cudagraph_utils.CudaGraphManager] captures the CUDA Graphs of one runner and dispatches each batch to one of them. Uniform decode batches take graphs keyed by request count (`decode_cudagraph_capture_request_sizes`), and other batches take graphs keyed by token count (`prefill_cudagraph_capture_token_sizes`).
-
-Its `dispatch()` method takes the batch's shape and returns the graph to run it with: a uniform decode batch takes the smallest decode graph of its query length that covers it, and any other batch takes the smallest compatible token-keyed graph. If no graph fits, it returns a descriptor with `CUDAGraphMode.NONE` for eager execution.
-
-### `CUDAGraphWrapper`
-
-A [CUDAGraphWrapper][vllm.compilation.cuda_graph.CUDAGraphWrapper] instance wraps a runnable and simply mimics the runnable with appended CUDA Graphs abilities. Each wrapper instance is bound to a specific `runtime_mode`, which is restricted to `PIECEWISE` and `FULL` mode, and takes responsibility for capturing/replaying and passing through (directly calling) the runnable.  At runtime, each wrapper would:
-
-1. inspect the runtime_mode and batch_descriptor(dispatching key) from the global forward context.
-2. If runtime_mode is `NONE` or runtime_mode does not match the mode of the wrapper, just call the runnable directly.
-3. Otherwise, i.e., the runtime_mode matches the mode of the wrapper, the wrapper will perform CUDA Graphs capture (if key does not exist, create
-a new entry and cache it) or replay (if key exists in the cache).
-
-The above steps are based on the assumption that the CUDA Graphs wrapper would directly trust what’s in the forward context (controlled by the manager). This lets us simplify and centralize the logic, reducing the complexity as well as the risk of mismatched state between the wrappers and the dispatcher. It also allows reusing the wrapper class for both `FULL` and `PIECEWISE` runtime modes. See the implementation [here](https://github.com/vllm-project/vllm/blob/f751e50b7a2aae3110d83ed0d88202fc91b3e78a/vllm/compilation/cuda_graph.py#L106).
-
-#### Nested Wrapper design
-
-The core mechanism of making a full CUDA Graphs and piecewise CUDA Graphs coexist and compatible is the nested CUDA Graphs wrapper design, building on top of piecewise compilation with only a single piecewise FX graph.  We wrap a FULL mode wrapper outside the entire model for the full CUDA Graphs functionality; meanwhile, each piecewise backend is wrapped via a `PIECEWISE` mode wrapper inside the compilation.
-
-The flow chart below should clearly describe how it works.
-![wrapper_flow](../assets/design/cuda_graphs/wrapper_flow.png)
-
-Therefore, for a `FULL` runtime mode, it is safe to capture/replay a full CUDA Graph since the piecewise wrapper is not activated. The situation is similar for `PIECEWISE` mode, as there are no conflicts between the `FULL` mode wrapper and `PIECEWISE` mode wrappers.  For the `NONE` runtime mode, both `FULL` and `PIECEWISE` wrappers would not be activated, so we simply fall through to eager execution.
-
-### Full CUDA Graph capturing & warm-up
-
-`CudaGraphManager` uses runtime mode `NONE` for warmup and `FULL` for its own FULL capture; the in-model wrappers are PIECEWISE-scoped, so they run eagerly inside it. For full CUDA Graph capture, we explicitly capture different cases (i.e., prefill/mixed batch or uniform_decode batch) by properly setting attention metadata to make sure the underlying attention backends launch the desired kernel routines. To distinguish prefill/mixed batch or uniform_decode batch, the most important property is the `max_query_len` in attn_metadata (true for most attention backends). We set it to the desired `uniform_query_len` for uniform_decode otherwise we make it just the `num_tokens` for a non-uniform_decode batch.
-
-The CUDA Graphs wrapper no longer manages the warm-up logic. The warm-up process is now controlled directly by the GPU model runner, where the `NONE` runtime mode is assigned to play an eager execution for warm-up. When warming up for a full CUDA Graph, it is also important to explicitly run attention during the warmup `dummy_run` call.
-
-## CUDA Graphs Compatibility of Attention Backends
-
-To signal the CUDA Graphs compatibility of the attention backends, we introduce a new enum type [AttentionCGSupport][vllm.v1.attention.backend.AttentionCGSupport], which is an enum type that tracks the capability of the attention backend to support CUDA Graphs. The value is sorted in the order of the capability, i.e., `ALWAYS`> `UNIFORM_BATCH`> `UNIFORM_SINGLE_TOKEN_DECODE`> `NEVER`.
-
-```python
-class AttentionCGSupport(enum.Enum):
-    """Constants for the CUDA Graphs support of the attention backend"""
-
-    ALWAYS = 3
-    """CUDA Graphs always supported; supports mixed-prefill-decode"""
-    UNIFORM_BATCH = 2
-    """CUDA Graphs supported for batches that only contain query lengths that are
-    the same, this can be used for spec-decode 
-        i.e. "decodes" are 1 + num_speculative_tokens"""
-    UNIFORM_SINGLE_TOKEN_DECODE = 1
-    """CUDA Graphs supported for batches that only contain query_len==1 decodes"""
-    NEVER = 0
-    """NO CUDA Graphs support"""
+PIECEWISE capture   [  graph A  ]     eager call       [  graph B  ]
+                         |                |                  |
+PIECEWISE replay    replay A  ---->  call attention  ---->  replay B
+                                          |
+                                 current step's metadata
 ```
 
-Suppose we have hybrid attention backends (e.g., in mamba mixer models). In that case, we seek the minimum capability of all backends to determine the final capability of the model, and we might resolve the incompatible CUDA Graphs mode by downgrading the mode to the best fit one. For example, downgrading `FULL` mode to `FULL_AND_PIECEWISE` mode if the minimum capability is `UNIFORM_BATCH`, or `PIECEWISE` mode if the minimum capability is `NEVER` for -O3 compilation mode. For the complete fallback policy, please see the code for [this][vllm.config.compilation.CompilationConfig.resolve_cudagraph_mode_and_sizes].
+The eager call runs on every replay and can choose a kernel using the
+current attention metadata. Its output must land in the buffer that graph B
+recorded as its input. Returning a newly allocated tensor from Python would
+leave graph B reading the old address.
 
-Variable-length decode batches, where each request carries a different number of query tokens read from the device `query_start_loc` (as in adaptive verification), are declared separately and not ordered against the enum: `AttentionMetadataBuilder.get_varlen_cudagraph_max_query_len()` returns the largest per-request query length a FULL decode graph can replay. It returns `None` for builders reporting `ALWAYS`, which replay any batch, and for builders that cannot replay variable-length batches; FlashInfer returns `1 + num_speculative_tokens` when its TRTLLM-GEN varlen decode path is active. Batches with a prefill never replay these graphs.
+For a model author, this determines where to place a break. Put any Python
+work needed on every step inside the eager call. For example, when a layer
+also transfers KV cache, place `@eager_break_during_capture` outside
+`@maybe_transfer_kv_layer` so the wait and save hooks run on every piecewise
+replay. The decorator does not split a `FULL` capture.
 
-The following table lists backends that support full CUDA Graphs at the time of writing.
+**CUDA graph replay and model compilation are separate decisions.** On the
+breakable path, vLLM sets `CompilationConfig.mode` to `NONE` and can still
+use `cudagraph_mode=FULL_AND_PIECEWISE`. The model architecture and
+platform determine the default capture path. Models that use
+[`torch.compile`](torch_compile.md#cudagraph-capture) can also replay
+piecewise graphs around operations excluded by the compiler.
 
-| Attention Backend | cudagraph_support | Comments |
-| :---------------- | :---------------- | :------- |
-| FlashAttention v2 | `UNIFORM_BATCH` | Actually `ALWAYS` but workaround to fallback to `FULL_AND_PIECEWISE` for performance reason |
-| FlashAttention v3 | `ALWAYS` | has unified routine for both batches, so `FULL` mode is good |
-| Triton Attention | `ALWAYS` | prefer `FULL_AND_PIECEWISE` since it has different kernels for prefill/mixed and pure decode batches |
-| AITER FlashAttention | `UNIFORM_BATCH` | |
-| FlashInfer | `UNIFORM_SINGLE_TOKEN_DECODE` | Will be set to `UNIFORM_BATCH` when using TRTLLM attention on Blackwell |
-| FlashMLA | `UNIFORM_BATCH` | |
-| FlashInferMLA | `UNIFORM_BATCH` | |
-| FlashInferMLASparse | `UNIFORM_BATCH` | |
-| AITER MLA | `UNIFORM_SINGLE_TOKEN_DECODE` | |
-| CUTLASS MLA | `UNIFORM_SINGLE_TOKEN_DECODE` | |
-| Mamba attention | `UNIFORM_SINGLE_TOKEN_DECODE` | |
+## How the runner chooses a graph
 
-Unlisted backends are all declared as `NEVER`.
+The **query length** is the number of new tokens a request contributes to
+this forward pass. Ordinary decode usually contributes one token per request.
+In speculative decoding, the target model can process that token and two
+proposed tokens together. This gives each request a query length of
+`q = 1 + 2 = 3`.
+
+Suppose the runner uses `FULL_AND_PIECEWISE` on a single GPU. For uniform
+decode, attention expects a fixed number of positions per request. The
+runner captures full graphs for several **request counts** at that query
+length. The projections on either side of attention operate on individual
+tokens, so their graphs only need a **total token count**.
+
+```text
+FULL decode, q = 3        2 requests     4 requests     6 requests
+                              |              |              |
+                          6 tokens       12 tokens      18 tokens
+
+PIECEWISE                 8 tokens       16 tokens      24 tokens
+```
+
+The runner pads each batch to fit a captured size. The extra positions do
+no useful work. Here is how the two 15-token batches fit.
+
+```text
+                 New tokens per request
+                           |
+           +---------------+----------------+
+           |                                |
+     [3, 3, 3, 3, 3]                 [11, 1, 1, 1, 1]
+      uniform decode                 prompt chunk + decode
+           |                                |
+     5 requests at q = 3             15 tokens
+           |                                |
+     pad to 6 requests               pad to 16 tokens
+           |                                |
+     FULL (18 tokens)                PIECEWISE (16 tokens)
+```
+
+For uniform decode, the runner first looks for a graph captured with the
+same `q` and enough room for all the requests. That graph takes priority
+even though the 16-token piecewise graph would need less padding.
+
+The mixed batch includes an 11-token prompt chunk. The 18-token graph
+expects three positions per request, so it cannot handle that chunk.
+The 16-token piecewise graph works because attention runs eagerly with
+the actual request boundaries.
+
+**A decode batch can also use a prefill graph.** With seven requests at
+`q = 3`, the largest full decode graph is too small. The 21 tokens fit the
+24-token piecewise graph. With nine requests, the 27 tokens exceed both
+limits and the runner executes the forward pass without graph replay.
+
+## Configuration and runtime modes
+
+[`CUDAGraphMode`][vllm.config.compilation.CUDAGraphMode] determines which
+graphs vLLM prepares. The runner selects `FULL` or `PIECEWISE` for each
+step that fits a captured graph. If no compatible graph fits, the step
+runs in `NONE`.
+
+| `cudagraph_mode` | Dedicated decode graphs | Graphs shared across batch types |
+| --- | --- | --- |
+| `NONE` | None | None |
+| `PIECEWISE` | None | Piecewise, sized by tokens |
+| `FULL` | None | Full, sized by tokens |
+| `FULL_DECODE_ONLY` | Full | None |
+| `FULL_AND_PIECEWISE` | Full | Piecewise, sized by tokens |
+
+With `FULL`, even uniform decode uses the shared token sizes. With
+`FULL_DECODE_ONLY`, a decode batch that outgrows the dedicated graphs has
+no piecewise fallback. The default [optimization level](optimization_levels.md)
+`-O2` requests `FULL_AND_PIECEWISE`. Model and backend constraints can
+change the effective mode.
+
+### What the attention backend must support
+
+A full graph must be valid for every attention layer it captures. For a
+model with multiple attention backends, vLLM uses the most restrictive
+[`AttentionCGSupport`][vllm.v1.attention.backend.AttentionCGSupport] reported
+by their metadata builders for the current configuration.
+
+| Support level | Batches eligible for full capture |
+| --- | --- |
+| `ALWAYS` | Including prefill and mixed batches |
+| `UNIFORM_BATCH` | Decode with equal query lengths, including multi-token verification |
+| `UNIFORM_SINGLE_TOKEN_DECODE` | Decode with one token per request |
+| `NEVER` | None |
+
+A backend limited to uniform decode cannot use a shared `FULL` graph for
+mixed batches. vLLM can select a dedicated decode mode instead. Some
+combinations fail at startup, such as requesting `FULL` with a backend
+that reports `NEVER`. See
+[`resolve_cudagraph_mode_and_sizes`][vllm.config.compilation.CompilationConfig.resolve_cudagraph_mode_and_sizes]
+for the resolution rules.
+
+With adaptive verification, requests in one decode batch can have different
+query lengths. A backend can separately declare a
+[maximum query length for variable-length replay][vllm.v1.attention.backend.AttentionMetadataBuilder.get_varlen_cudagraph_max_query_len].
+The target model then uses full decode graphs sized by total tokens and
+checks the per-request bound. A prompt chunk does not qualify just because
+it fits that bound.
+
+### Capture and dispatch in MRV2
+
+Each runner has a [`CudaGraphManager`][vllm.v1.worker.gpu.cudagraph_utils.CudaGraphManager].
+It builds a set of
+[`BatchExecutionDescriptor`][vllm.v1.worker.gpu.cudagraph_utils.BatchExecutionDescriptor]
+objects describing the runtime mode, padded capacity and shape constraints
+of each graph.
+
+```text
+Startup    resolve modes and sizes --> warm up and capture
+                                                |
+                                         available graphs
+                                                |
+                                                v
+Each step  scheduled requests -------------> dispatch
+                                                |
+                                         fill input buffers
+                                                |
+                          +---------------------+-------------------+
+                          |                     |                   |
+                         FULL               PIECEWISE              NONE
+                     replay once       replay and call Python    run model
+```
+
+- **At startup**, the manager warms up selected shapes without replay. It
+  captures piecewise graphs first, then full graphs, largest shapes first
+  within each mode. This lets later captures reuse space in the graph pool.
+- **At dispatch**, the manager checks the batch against the captured shapes.
+  LoRA specialization and the number of microbatches can constrain a match.
+  Data-parallel ranks may need to agree on a larger padded size.
+- **At execution**, the manager replays a full graph directly. For breakable
+  piecewise execution, the
+  [wrapper][vllm.compilation.breakable_cudagraph.BreakableCUDAGraphWrapper]
+  runs the saved sequence of graph segments and eager calls. In `NONE`,
+  the runner calls the model without replay. The model may still be compiled.
 
 ## Usage guide
 
-Now the CLI is directly using the uppercase string of cudagraph_mode for compilation_config: `--compilation-config '{"cudagraph_mode": "..."}'`, where `...` should be one of `NONE`, `PIECEWISE`, `FULL`, `FULL_DECODE_ONLY`, and `FULL_AND_PIECEWISE`. Note that all `PIECEWISE` related modes require piecewise compilation, and all `FULL` related modes need CUDA Graphs support of attention backends. For example:
+To choose your own capture sizes, pass a
+[`CompilationConfig`][vllm.config.compilation.CompilationConfig] to `LLM` or use
+`--compilation-config` with `vllm serve`. The following example sets the two
+size lists from the walkthrough. The model and speculative decoding settings
+determine the query lengths.
 
 ```bash
-vllm serve --model meta-llama/Llama-3.1-8B-Instruct --compilation-config '{"cudagraph_mode": "FULL_AND_PIECEWISE"}'
+vllm serve Qwen/Qwen3.5-0.8B \
+    --cudagraph-metrics \
+    --compilation-config '{
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "decode_cudagraph_capture_request_sizes": [2, 4, 6],
+        "prefill_cudagraph_capture_token_sizes": [8, 16, 24]
+    }'
 ```
 
-### Python examples
+To use the platform's default spacing, set `max_decode_cudagraph_capture_requests`
+and `max_prefill_cudagraph_capture_tokens` instead of explicit lists.
+`max_decode_cudagraph_capture_tokens` also limits the token cost of each
+dedicated decode graph. For example, a budget of 15 tokens allows at most
+five requests at `q = 3`, even if the request limit is six.
+
+For an offline run, enable statistics explicitly. This example captures
+only full decode graphs. The mixed batch in the walkthrough would run
+without replay.
 
 ```python
-import os
-os.environ.setdefault("VLLM_LOGGING_LEVEL", "DEBUG")
+from vllm import LLM
 
-import vllm
-from vllm.config import CUDAGraphMode
-
-compilation_config = {"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE"}
-model = vllm.LLM(
-    model="meta-llama/Llama-3.1-8B-Instruct",
-    dtype="auto",
-    compilation_config=compilation_config,
-)
-sampling_params = vllm.SamplingParams(
-    temperature=0,  # greedy decoding
-    max_tokens=1024,
-)
-outputs = model.generate(
-    ["My name is John and"],
-    sampling_params=sampling_params,
+llm = LLM(
+    model="Qwen/Qwen3.5-0.8B",
+    compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY"},
+    disable_log_stats=False,
+    cudagraph_metrics=True,
 )
 ```
-
-### Piecewise compilation and full graph custom passes (attention fusion)
-
-Unfortunately, some custom compile passes have to see the whole graph to be effective and hence aren't compatible with piecewise compilation. This includes `AttnQuantFusionPass`. As a short-term solution, we automatically disable piecewise compilation (by setting `splitting_ops=[]`) when attention fusion is enabled. We use CUDA Graph modes `FULL` or `FULL_DECODE_ONLY` (depending on backend support). However, this leads to another optimization incompatibility and confusing performance tradeoffs.
-
-Long term, we've added the ability to partition the graph in Inductor instead of right after Dynamo. It can be enabled with `CompilationConfig.use_inductor_graph_partition=True` but is currently experimental and only available with `torch>=2.9`. This also increases compilation time as it has to compile the whole graph and cannot reuse piecewise compilation artifacts. Once vLLM supports 2.9, we plan to make this the default approach as it will also speed up piecewise cudagraph capture.
 
 ## Checking CUDA graph coverage
 
-A step that replays no CUDA graph runs eagerly: every kernel is launched from Python, so the step is usually bound by host time and can take several times longer than a graph replay. When serving throughput stops scaling with concurrency, check how the steps actually ran before profiling kernels. Start the server with `--cudagraph-metrics`. Every stats logging interval (`VLLM_LOG_STATS_INTERVAL`, 10 s by default), the server then logs one summary of the target model's forward steps:
+With `--cudagraph-metrics`, vLLM logs a summary of target-model forward
+steps each statistics interval. Here is a sample summary for the four
+steps in the walkthrough with a decode budget of 8,192 tokens. The
+`Batch` column describes the scheduled work and `Mode` describes how the
+runner executed it. A mixed batch appears under `prefill`.
 
 ```text
-CUDA graphs: 88 steps, 100.0% eager (configured FULL_AND_PIECEWISE, PIECEWISE prefill graphs up to 512 tokens, FULL decode graphs up to 128 requests):
-| Mode | Batch   | Steps | Share | Avg tokens | Max tokens | Padding |
-| ---- | ------- | ----- | ----- | ---------- | ---------- | ------- |
-| NONE | decode  | 83    | 94.3% | 768        | 768        | 0.0%    |
-| NONE | prefill | 5     | 5.7%  | 6243       | 8097       | 0.0%    |
-5 of 5 eager steps had more tokens than max_prefill_cudagraph_capture_tokens=512.
+CUDA graphs: 4 steps, 25.0% eager (configured FULL_AND_PIECEWISE, PIECEWISE prefill graphs up to 24 tokens, FULL decode graphs up to 6 requests within 8192 tokens):
+| Mode      | Batch   | Steps | Share | Avg tokens | Max tokens | Padding |
+| --------- | ------- | ----- | ----- | ---------- | ---------- | ------- |
+| FULL      | decode  | 1     | 25.0% | 15         | 15         | 16.7%   |
+| PIECEWISE | decode  | 1     | 25.0% | 21         | 21         | 12.5%   |
+| PIECEWISE | prefill | 1     | 25.0% | 15         | 15         | 6.2%    |
+| NONE      | decode  | 1     | 25.0% | 27         | 27         | 0.0%    |
+1 of 1 eager steps had more tokens than max_prefill_cudagraph_capture_tokens=24.
 ```
 
-This interval comes from Qwen4-35B-A3B with MTP (`num_speculative_tokens=3`) on H200, at 192 concurrent requests with prefill graphs limited to 512 tokens.
+- **Padding** is the fraction of padded capacity unused by real tokens.
+  The first step uses 15 of 18 positions, so padding is `3 / 18 = 16.7%`.
+  Average and maximum token counts exclude padding and include draft tokens.
+- **`PIECEWISE` decode** can be a successful fallback. In this example the
+  seven-request batch exceeds the six-request limit. Increasing that limit
+  could let it use a full graph.
+- **`NONE`** means no replay. Here 27 tokens exceed the shared limit of 24.
+  Increasing that limit could cover the step with a piecewise graph.
+  Steps within the limits can also run without replay, for example when
+  an encoder-decoder model schedules new encoder inputs.
 
-* **Batch:** `decode` steps hold no prefill and can replay a FULL decode graph. `prefill` steps hold at least one prompt chunk, so only the prefill graphs fit them.
-* **Mode:** the graph mode the step replayed. `NONE` means it ran eagerly.
-* **Avg tokens** and **Max tokens:** the tokens the target model ran, before padding, speculative tokens included. At query length `q`, a decode step of `n` requests holds `n * q` tokens.
-* **Padding:** the share of a graph's tokens that are padding, spent on rows that do no work.
+Use `VLLM_LOGGING_LEVEL=DEBUG` to see step counts by padded size. If a
+frequent batch wastes many positions, add a capture size near that batch.
+Compare startup time, graph memory and KV cache capacity before and after
+changing the sizes. More graphs can leave less memory for the KV cache.
 
-The configured limits are those of [Cudagraph Capture](torch_compile.md#cudagraph-capture). What to look at:
+### Prometheus metrics
 
-* **`NONE` rows** are the usual cause of a throughput plateau. A step with more tokens than `max_prefill_cudagraph_capture_tokens` fits no prefill graph. If it is also a decode step, it exceeded the FULL decode graph limits too. The last line of the summary counts these steps. In the example, the 768-token decode batches (192 requests × 4 tokens) exceed both the 128-request decode limit and the 512-token prefill limit. Raising `max_prefill_cudagraph_capture_tokens` to 2048 lets them replay PIECEWISE graphs. Long prompt chunks near `max_num_batched_tokens` often stay eager, which costs little while their share is small.
-* **`NONE` steps within the limits** ran eagerly for another reason, for example when the batch schedules encoder inputs of an encoder-decoder model.
-* **`PIECEWISE` decode rows** are decode batches above the FULL decode graph limits (`max_decode_cudagraph_capture_requests`, `max_decode_cudagraph_capture_tokens`), replaying the prefill graphs instead. This is usually cheap. Wider FULL decode graphs cost graph memory, which comes out of the KV cache.
-* **High padding** means the captured sizes are coarse around the batch sizes the workload hits. Explicit `prefill_cudagraph_capture_token_sizes` or `decode_cudagraph_capture_request_sizes` can fit them better.
+When statistics logging is enabled, the server exposes two metrics on
+`/metrics` even without `--cudagraph-metrics`. Both have `runtime_mode` and
+`batch` labels and cover the target model's forward pass only.
 
-Any change to capture sizes moves graph memory and startup time, so compare the `Graph capturing finished in ... secs, took ... GiB` line and the KV cache size before and after. With `VLLM_LOGGING_LEVEL=DEBUG`, each interval also logs the step count for every padded size. The `LLM` class disables stats logging by default; pass `disable_log_stats=False` together with `cudagraph_metrics=True`.
+- `vllm:cudagraph_step_tokens` is a histogram of unpadded tokens per step.
+  Its `_count` counts steps and its `_sum` counts tokens.
+- `vllm:cudagraph_padding_tokens_total` counts tokens added to fit captured
+  sizes or align data-parallel ranks.
 
-The server also exports the same steps on `/metrics` whenever stats logging is enabled, without `--cudagraph-metrics`, labeled by `runtime_mode` and `batch` as in the summary. Like the summary, they cover the target model's forward only, not drafter or encoder graphs:
-
-* `vllm:cudagraph_step_tokens` (histogram): unpadded tokens per step. `_count` counts steps and `_sum` their tokens; the buckets show how many steps exceeded a capture limit.
-* `vllm:cudagraph_padding_tokens_total` (counter): padding tokens added to fit steps to the captured sizes, or to the largest data-parallel rank's step.
-
-Being cumulative, they map onto benchmark phases after the fact: scrape them before and after each run, or query the time range of each run. For example, the share of eager steps, and the eager steps over a run with more tokens than `max_prefill_cudagraph_capture_tokens=2048`:
+To measure the fraction of steps that ran without replay over the last minute,
+use the step counts.
 
 ```promql
 sum(rate(vllm:cudagraph_step_tokens_count{runtime_mode="NONE"}[1m]))
   / sum(rate(vllm:cudagraph_step_tokens_count[1m]))
+```
 
+To count steps without replay above a 2,048-token limit over a benchmark
+interval, subtract the cumulative bucket at that limit from the total.
+
+```promql
 sum(increase(vllm:cudagraph_step_tokens_count{runtime_mode="NONE"}[$range]))
   - sum(increase(vllm:cudagraph_step_tokens_bucket{runtime_mode="NONE", le="2048.0"}[$range]))
 ```
 
-The `le` value must be a bucket boundary. For a limit that is not one, such as 1536, add it with `--custom-histogram-buckets` (family `iteration_tokens`, which also sets the buckets of `vllm:iteration_tokens_total`).
-
-## About the Performance
-
-See the following links for examples:
-
-* [20059#issuecomment-3160858458](https://github.com/vllm-project/vllm/pull/20059#issuecomment-3160858458)
-* [20059#issuecomment-3188735226](https://github.com/vllm-project/vllm/pull/20059#issuecomment-3188735226)
-* [20059#issuecomment-3219888738](https://github.com/vllm-project/vllm/pull/20059#issuecomment-3219888738)
+The `le` value must match a bucket boundary. To add a boundary, use
+`--custom-histogram-buckets` with the `iteration_tokens` family. This also
+sets the buckets for `vllm:iteration_tokens_total`.
