@@ -1550,3 +1550,214 @@ def test_b12x_mxfp8_grouped_o_proj_matches_emulation_compile_and_graph():
         > 0.999
     )
     graph.reset()
+
+
+@pytest.mark.parametrize(
+    (
+        "groups",
+        "out_per_group",
+        "tokens",
+        "hpg",
+        "nope",
+        "rope",
+        "op_present",
+        "expect_fast",
+    ),
+    [
+        (1, 1024, 1, 8, 448, 64, True, True),
+        (1, 1024, 2, 8, 448, 64, True, False),
+        (2, 1024, 1, 8, 448, 64, True, True),
+        (2, 1024, 2, 8, 448, 64, True, True),
+        (2, 1024, 3, 8, 448, 64, True, False),
+        (4, 1024, 1, 8, 448, 64, True, False),
+        (8, 1024, 1, 8, 448, 64, True, False),
+        (2, 1024, 1, 4, 448, 64, True, False),
+        (2, 1024, 1, 8, 448, 64, False, False),
+    ],
+)
+def test_b12x_mxfp8_bmm_inv_rope_sm120_fast_path_dispatch(
+    monkeypatch,
+    groups: int,
+    out_per_group: int,
+    tokens: int,
+    hpg: int,
+    nope: int,
+    rope: int,
+    op_present: bool,
+    expect_fast: bool,
+) -> None:
+    import vllm.model_executor.kernels.linear.mxfp8.b12x_bmm as b12x_bmm_mod
+
+    fake_c = (
+        types.SimpleNamespace(dsv41_fused_inv_rope_wo_a_sm120=lambda *args: "fast_op")
+        if op_present
+        else types.SimpleNamespace()
+    )
+    monkeypatch.setattr(torch.ops, "_C", fake_c)
+
+    called: list[str] = []
+    monkeypatch.setattr(
+        b12x_bmm_mod.ops,
+        "dsv41_fused_inv_rope_wo_a_sm120",
+        lambda *args, **kwargs: (
+            called.append("sm120_fast")
+            or torch.zeros((tokens, groups, out_per_group), dtype=torch.bfloat16)
+        ),
+    )
+
+    class FakeRows:
+        def __init__(self, values, scale_rows, scale_mma):
+            self.values = values
+
+    fake_shared = types.SimpleNamespace(
+        MXFP8Rows=FakeRows,
+        quantize_wo_a_input_inv_rope_mxfp8=lambda *args, **kwargs: FakeRows(
+            torch.zeros((tokens, hpg * (nope + rope), groups)), None, None
+        ),
+        wo_a_dense_gemm_mxfp8=lambda *args, **kwargs: (
+            called.append("b12x_mma")
+            or torch.zeros((tokens, out_per_group, groups), dtype=torch.bfloat16)
+        ),
+    )
+    monkeypatch.setattr(
+        b12x_bmm_mod, "_get_b12x_wo_mxfp8", lambda: (object(), fake_shared)
+    )
+    monkeypatch.setattr(
+        b12x_bmm_mod, "current_stream", lambda: types.SimpleNamespace(cuda_stream=0)
+    )
+
+    head_dim = nope + rope
+    in_features = hpg * head_dim
+    o = torch.zeros((tokens, groups * hpg, head_dim), dtype=torch.bfloat16)
+    pos = torch.zeros((tokens,), dtype=torch.int64)
+    cs = torch.zeros((16, rope), dtype=torch.float32)
+    values_grd = torch.zeros(
+        (groups, out_per_group, in_features), dtype=torch.float8_e4m3fn
+    )
+    scale_rows = torch.zeros(
+        (groups, out_per_group, in_features // 32), dtype=torch.float8_e8m0fnu
+    )
+    scale_mma_base = torch.zeros((groups, 1, 1, 32, 4, 4), dtype=torch.float8_e8m0fnu)
+
+    out = b12x_bmm_mod._b12x_mxfp8_bmm_inv_rope(
+        o, pos, cs, values_grd, scale_rows, scale_mma_base, hpg, nope, rope
+    )
+    assert out.shape == (tokens, groups, out_per_group)
+    assert called == ["sm120_fast" if expect_fast else "b12x_mma"]
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("n_groups", [1, 2])
+def test_b12x_mxfp8_sm120_fused_inv_rope_wo_a_matches_emulation_compile_and_graph(
+    n_groups: int,
+) -> None:
+    supported, reason = B12xMxfp8BmmLinearKernel.is_supported()
+    if not supported:
+        pytest.skip(reason)
+    if not hasattr(torch.ops._C, "dsv41_fused_inv_rope_wo_a_sm120"):
+        pytest.skip("SM120 dsv41_fused_inv_rope_wo_a_sm120 op not compiled")
+
+    from vllm.model_executor.kernels.linear.mxfp8.emulation import (
+        EmulationMxfp8LinearKernel,
+    )
+    from vllm.models.deepseek_v4.nvidia.ops.o_proj import deep_gemm_fp8_o_proj
+
+    torch.manual_seed(2027 + n_groups)
+    heads_per_group, nope_dim, rope_dim, o_lora_rank = 8, 448, 64, 256
+    head_dim = nope_dim + rope_dim
+    group_k = heads_per_group * head_dim
+    n_total = n_groups * o_lora_rank
+
+    raw_w = (torch.randn((n_total, group_k), device="cuda") * 0.05).to(
+        torch.float8_e4m3fn
+    )
+    raw_s = torch.randint(
+        122, 129, (n_total, group_k // 32), dtype=torch.uint8, device="cuda"
+    )
+    cos_sin = torch.randn((128, rope_dim), dtype=torch.float32, device="cuda")
+
+    def build_wo_a(kernel_cls):
+        cfg = Mxfp8LinearLayerConfig(
+            weight_shape=(n_total, group_k), bmm_batch_size=n_groups
+        )
+        kernel = kernel_cls(cfg)
+        mod = torch.nn.Module()
+        mod.bmm_batch_size = n_groups
+        mod.weight = torch.nn.Parameter(raw_w.clone(), requires_grad=False)
+        mod.weight_scale = torch.nn.Parameter(raw_s.clone(), requires_grad=False)
+        mod.quant_method = types.SimpleNamespace(
+            apply=lambda layer, x, bias=None: kernel.apply_weights(layer, x, bias)
+        )
+        kernel.process_weights_after_loading(mod)
+        return mod
+
+    ref_wo_a = build_wo_a(EmulationMxfp8LinearKernel)
+    b12x_wo_a = build_wo_a(B12xMxfp8BmmLinearKernel)
+    b12x_wo_a.b12x_warmup_provider.get_b12x_warmup_unit(
+        b12x_wo_a, (1, 2, 4), torch.bfloat16
+    ).compile()
+
+    kw = dict(
+        n_groups=n_groups,
+        heads_per_group=heads_per_group,
+        nope_dim=nope_dim,
+        rope_dim=rope_dim,
+        o_lora_rank=o_lora_rank,
+        einsum_recipe=(1, 1, 32),
+        tma_aligned_scales=True,
+    )
+
+    # Dynamic compiled graph crossing fast-path (T=1, 2) and b12x MMA (T=4)
+    compiled_fn = torch.compile(
+        lambda o_t, p_t: deep_gemm_fp8_o_proj(
+            o_t, p_t, cos_sin, b12x_wo_a, lambda flat: flat, **kw
+        ),
+        fullgraph=True,
+        dynamic=True,
+    )
+    for tokens in (1, 2, 4):
+        o_t = torch.randn(
+            (tokens, n_groups * heads_per_group, head_dim),
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        pos_t = torch.arange(tokens, dtype=torch.int64, device="cuda") * 2
+        ref = deep_gemm_fp8_o_proj(
+            o_t, pos_t, cos_sin, ref_wo_a, lambda flat: flat, **kw
+        )
+        got_eager = deep_gemm_fp8_o_proj(
+            o_t, pos_t, cos_sin, b12x_wo_a, lambda flat: flat, **kw
+        )
+        got_comp = compiled_fn(o_t, pos_t)
+        torch.testing.assert_close(got_comp, got_eager, atol=0, rtol=0)
+        cos = torch.nn.functional.cosine_similarity(
+            ref.float().flatten(), got_eager.float().flatten(), dim=0
+        ).item()
+        min_cos = 0.9999 if (tokens == 1 or (tokens == 2 and n_groups == 2)) else 0.999
+        assert cos > min_cos
+
+    # CUDA Graph capture & allocation-free replay at T=1
+    o_g = torch.randn(
+        (1, n_groups * heads_per_group, head_dim),
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    pos_g = torch.tensor([7], dtype=torch.int64, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_g = deep_gemm_fp8_o_proj(
+            o_g, pos_g, cos_sin, b12x_wo_a, lambda flat: flat, **kw
+        )
+    o_g.normal_()
+    allocated = torch.accelerator.memory_allocated()
+    graph.replay()
+    torch.accelerator.synchronize()
+    assert torch.accelerator.memory_allocated() == allocated
+    ref_g = deep_gemm_fp8_o_proj(o_g, pos_g, cos_sin, ref_wo_a, lambda flat: flat, **kw)
+    assert (
+        torch.nn.functional.cosine_similarity(
+            ref_g.float().flatten(), out_g.float().flatten(), dim=0
+        ).item()
+        > 0.9999
+    )
+    graph.reset()
