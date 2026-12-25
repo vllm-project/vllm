@@ -11,6 +11,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     ClassVar,
+    Generic,
     NamedTuple,
     NewType,
     Protocol,
@@ -19,6 +20,7 @@ from typing import (
 
 import numpy as np
 import torch
+from typing_extensions import TypeVar
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
@@ -211,6 +213,9 @@ class LoadStoreSpec:
     """
 
 
+_LoadStoreSpecT = TypeVar("_LoadStoreSpecT", bound=LoadStoreSpec, default=LoadStoreSpec)
+
+
 @runtime_checkable
 class SupportsChunkSelection(Protocol):
     """Select destination chunks by index in PrepareStoreOutput.keys_to_store."""
@@ -219,11 +224,11 @@ class SupportsChunkSelection(Protocol):
 
 
 @dataclass(slots=True)
-class PrepareStoreOutput:
+class PrepareStoreOutput(Generic[_LoadStoreSpecT]):
     # Accepted keys in offered order. When store_spec implements
     # SupportsChunkSelection, keys are unique with one destination chunk per key.
     keys_to_store: list[OffloadKey]
-    store_spec: LoadStoreSpec
+    store_spec: _LoadStoreSpecT
     evicted_keys: list[OffloadKey]
     # Offered keys to offer again because the manager had no room. Within a
     # group (get_offload_group_idx), they are the offered keys from the first
@@ -566,14 +571,16 @@ class OffloadingManager(ABC):
         positions: Sequence[int],
         req_context: ReqContext,
     ) -> None:
-        """Called with the keys a request gained since the previous call.
+        """Called with the keys a request gained since the previous report.
+        One report may take several calls.
 
         This covers all complete chunks of the request, including those it never
         loads or stores, such as a prefix that is already on the GPU, and any
         other key it selects for a load or a store. It runs before the
         commit_hits() or prepare_store() that first passes the keys, and before
         on_request_finished(). A key is reported again only after the request's
-        tokens change.
+        tokens change. The sequences are valid only during the call, so copy
+        what must outlive it.
 
         Args:
             keys: The new keys.
