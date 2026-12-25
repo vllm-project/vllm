@@ -17,16 +17,19 @@ use crate::byte_level_decode::{ByteLevelTable, encode_byte_level};
 use crate::incremental::ByteDecodeStream;
 use crate::{AddedTokens, IncrementalDecoder, Result, Tokenizer, read_checkpoint_json};
 
+// Use fastokens' own constants for the split patterns: it picks its fast scanner
+// by exact string comparison, so a copy that drifts would silently get slower.
+
 /// Default regex pattern used when loading tiktoken from a BPE file. This is
 /// the same `cl100k_base` pattern that HuggingFace transformers uses as its
 /// default in `TikTokenConverter`.
-const CL100K_BASE_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const CL100K_BASE_PATTERN: &str = fastokens::tiktoken::CL100K_BASE_PATTERN;
 
 /// Qwen BPE pattern from the checkpoint's `pretokenize_regex`.
-const QWEN_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const QWEN_PATTERN: &str = fastokens::tiktoken::QWEN35_PATTERN;
 
 /// Kimi BPE pattern from `moonshotai/Kimi-K2-Instruct/tokenization_kimi.py`.
-const KIMI_PATTERN: &str = r"[\p{Han}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const KIMI_PATTERN: &str = fastokens::tiktoken::KIMI_PATTERN;
 
 /// Fallback number of reserved special-token slots to assume when the caller
 /// passes no model `vocab_size`.
