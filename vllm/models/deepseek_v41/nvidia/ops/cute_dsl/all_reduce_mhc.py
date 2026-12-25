@@ -927,6 +927,14 @@ class _LamportMHCDeviceKernel:
                     gamma_fragments[trip, None].store(
                         packed_u32x4_to_bf16x8(load_global_u32x4(gamma_pointer))
                     )
+
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        for trip in cutlass.range_constexpr(self.trips):
+            fragment = base_fragment + trip * self.fragment_stride
+            if fragment < self.fragments and rank_lane == 0:
+                gamma_element = Int64(fragment) * VEC_BF16
                 for source in cutlass.range_constexpr(hc):
                     residual_element = (
                         Int64(token) * hc + source
@@ -959,9 +967,6 @@ class _LamportMHCDeviceKernel:
                 comb_mix[source, target] = cute.arch.load(
                     (comb.iterator + comb_index).llvm_ptr, Float32
                 )
-
-        if cutlass.const_expr(self.enable_pdl):
-            cute.arch.griddepcontrol_wait()
 
         active_stage = load_volatile_u32(stage_state.iterator + ACTIVE_STAGE)
         for trip in cutlass.range_constexpr(self.trips):
