@@ -533,10 +533,6 @@ def frozen() -> bool:
     return _frozen[0]
 
 
-def is_compiled(key: tuple) -> bool:
-    return key in _compiled
-
-
 def _extra_args(device) -> tuple:
     """Placeholder arguments of the kernel's draft-input prologue and RoPE / KV epilogue
     (compiled off)."""

@@ -669,6 +669,54 @@ def test_inc_config_parser_fused_module_requires_consistent_configs() -> None:
         config.config_parser.resolve(DummyLayer(), "layers.0.self_attn.qkv_proj")
 
 
+@pytest.mark.parametrize(
+    "pattern,layer_name",
+    [
+        ("model.layers.0.q_proj", "model.layers.0.q_proj"),
+        (r"model\.layers\.0\..*", "model.layers.0.q_proj"),
+        ("head", "nested.head"),
+    ],
+)
+def test_inc_config_parser_mixed_fp8_override(pattern, layer_name) -> None:
+    config = make_config(
+        extra_config={pattern: make_block_fp8_raw_config(data_type="fp8")}
+    )
+    layer = DummyLayer()
+
+    resolved = config.config_parser.resolve(layer, layer_name)
+
+    assert resolved.is_fp8_block
+    assert resolved.data_type == "fp"
+    assert config.get_layer_config(layer, layer_name) == (8, (128, 128), True)
+    assert config.config_parser.resolve(layer, "model.layers.1.q_proj").is_wna16_int
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        (None, None),
+        ("data_type", "int"),
+        ("packing_format", "auto_round:auto_gptq"),
+        ("backend", "different-backend"),
+    ],
+)
+def test_inc_config_parser_mixed_fp8_fused_formats(field, value) -> None:
+    overrides = {
+        f"model.{name}": make_block_fp8_raw_config()
+        for name in ("q_proj", "k_proj", "v_proj")
+    }
+    if field is not None:
+        overrides["model.k_proj"][field] = value
+    config = make_config(extra_config=overrides)
+    config.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+
+    if field is None:
+        assert config.config_parser.resolve(DummyLayer(), "model.qkv_proj").is_fp8_block
+    else:
+        with pytest.raises(ValueError, match="requires consistent quant config"):
+            config.config_parser.resolve(DummyLayer(), "model.qkv_proj")
+
+
 def test_inc_mxfp8() -> None:
     config = make_config(
         weight_bits=8,
@@ -1865,6 +1913,111 @@ def test_inc_ark_linear_method_xpu_int2_create_weights(monkeypatch) -> None:
     assert layer.in_features == 64
     assert layer.out_features == 64
     assert layer.params_dtype == torch.bfloat16
+
+
+def _make_ark_method(monkeypatch, ark: Any = None) -> INCARKLinearMethod:
+    class DummyQuantLinear:
+        pass
+
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.inc.schemes.inc_ark_ops.get_ark_state",
+        lambda: (True, None, ark if ark is not None else object(), DummyQuantLinear),
+    )
+    return INCARKLinearMethod(make_layer_config())
+
+
+def test_inc_ark_packed_qweight_reuses_reserved_storage(monkeypatch) -> None:
+    method = _make_ark_method(monkeypatch)
+    layer = torch.nn.Module()
+    buffer = torch.zeros(96, dtype=torch.int8)
+    layer.qweight = torch.nn.Parameter(
+        buffer[:64].view(torch.int32).view(2, 8), requires_grad=False
+    )
+    layer.ark_reserved_nbytes = 96
+    packed = torch.arange(96, dtype=torch.int8)
+
+    out = method._into_qweight_storage(layer, packed)
+
+    assert out.data_ptr() == buffer.data_ptr()
+    torch.testing.assert_close(out, packed)
+
+
+def test_inc_ark_packed_qweight_not_written_past_unreserved_qweight(
+    monkeypatch,
+) -> None:
+    method = _make_ark_method(monkeypatch)
+    layer = torch.nn.Module()
+    buffer = torch.zeros(96, dtype=torch.int8)
+    layer.qweight = torch.nn.Parameter(
+        buffer[:64].view(torch.int32).view(2, 8), requires_grad=False
+    )
+    packed = torch.arange(96, dtype=torch.int8)
+
+    out = method._into_qweight_storage(layer, packed)
+
+    assert out.data_ptr() == packed.data_ptr()
+    assert not buffer.any()
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="ARK XPU repack only")
+def test_inc_ark_xpu_repack_stays_in_qweight_storage(monkeypatch) -> None:
+    ark = pytest.importorskip("auto_round_kernel")
+    from auto_round_kernel.qlinear import QuantLinear
+
+    monkeypatch.setattr(
+        "vllm.model_executor.parameter.get_tensor_model_parallel_rank",
+        lambda: 0,
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.parameter.get_tensor_model_parallel_world_size",
+        lambda: 1,
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.inc.schemes.inc_ark_ops.get_ark_state",
+        lambda: (True, None, ark, QuantLinear),
+    )
+    k, n, group_size = 512, 512, 128
+    method = INCARKLinearMethod(make_layer_config(group_size=group_size))
+    layer = torch.nn.Module()
+    with torch.device("xpu"):
+        method.create_weights(
+            layer=layer,
+            input_size_per_partition=k,
+            output_partition_sizes=[n],
+            input_size=k,
+            output_size=n,
+            params_dtype=torch.float16,
+            weight_loader=lambda *args, **kwargs: None,
+        )
+    layer.input_size = k
+    layer.output_size = n
+    layer.bias = None
+    torch.manual_seed(0)
+    layer.qweight.data.random_(-(2**31), 2**31 - 1)
+    layer.scales.data.uniform_(0.001, 0.01)
+    layer.qzeros.data.fill_(0x88888888 - 2**32)
+
+    reference = QuantLinear(
+        bits=4,
+        group_size=group_size,
+        sym=True,
+        in_features=k,
+        out_features=n,
+        bias=False,
+        weight_dtype=torch.float16,
+    ).to("xpu")
+    reference.qweight = layer.qweight.detach().clone()
+    reference.qzeros = layer.qzeros.detach().clone()
+    reference.scales = layer.scales.detach().clone()
+    reference.post_init()
+
+    storage_ptr = layer.qweight.untyped_storage().data_ptr()
+    assert layer.qweight.untyped_storage().nbytes() == reference.qweight.nbytes
+
+    method.process_weights_after_loading(layer)
+
+    assert layer.qweight.untyped_storage().data_ptr() == storage_ptr
+    assert torch.equal(layer.qweight, reference.qweight)
 
 
 def test_wna16_xpu_falls_back_when_ark_unavailable(monkeypatch) -> None:

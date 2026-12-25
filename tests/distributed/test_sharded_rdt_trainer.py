@@ -13,6 +13,7 @@ import pytest
 import torch
 
 import vllm.distributed.weight_transfer.sharded_rdt_trainer as trainer_mod
+import vllm.distributed.weight_transfer.sharded_trainer as shared_mod
 from tests.distributed.sharded_rdt_utils import make_server, patch_for_cpu
 from tests.distributed.test_weight_transfer import RecordingClient
 from vllm.distributed.weight_transfer import ParamMeta, WeightSource
@@ -68,8 +69,8 @@ def cpu_ipc(monkeypatch):
         # rebuild_cuda_tensor's 15 arguments: [7:10] locate the allocation
         return None, (ptr, *(0,) * 6, ptr, base.nbytes, 0, *(None,) * 4, True)
 
-    monkeypatch.setattr(trainer_mod, "reduce_tensor", reduce)
-    monkeypatch.setattr(trainer_mod, "rebuild_cuda_tensor", lambda *a: registry[a[0]])
+    monkeypatch.setattr(shared_mod, "reduce_tensor", reduce)
+    monkeypatch.setattr(shared_mod, "rebuild_cuda_tensor", lambda *a: registry[a[0]])
     monkeypatch.setattr(torch.Tensor, "cuda", lambda self: self)
     # server calls run inline: a call's "ref" is its result
     monkeypatch.setattr(trainer_mod.ray, "get", lambda result: result)
@@ -211,7 +212,7 @@ def test_metadata_disagreement_across_ranks_fails_at_init(monkeypatch):
 
 
 def test_the_sender_drives_the_workers_around_its_gathers(cpu_ipc, monkeypatch):
-    monkeypatch.setattr(trainer_mod, "_EXPORT_RING_MAX_BYTES", 0)  # no export slot
+    monkeypatch.setattr(shared_mod, "_EXPORT_RING_MAX_BYTES", 0)  # no export slot
     client = RecordingClient()
     engine = _engine(_Source(_pairs(2)), client=client, num_consumers=2)
     server = _attach_server(engine)
@@ -299,6 +300,37 @@ def test_at_most_lookahead_plus_one_units_are_resident(cpu_ipc, lookahead):
     worker.join(timeout=20)
     assert peak[0] <= lookahead + 1
     assert served == [float(i) for i in range(6)]
+
+
+def test_a_storage_two_units_use_gets_a_share_for_each(cpu_ipc, monkeypatch):
+    """An exported storage is freed by torch only when each share of it was
+    received once. The server drops a unit's import at its release and imports
+    the storage anew for the next unit of it, so every unit brings a share of
+    its own: one share received twice is never freed on the trainer."""
+    shares: list[torch.Tensor] = []
+    received: list[int] = []
+
+    def reduce(base):
+        shares.append(base)
+        ptr = base.untyped_storage().data_ptr()
+        # rebuild_cuda_tensor's 15 arguments: [0] names the share here
+        args = (len(shares) - 1, *(0,) * 6, ptr, base.nbytes, 0, *(None,) * 4, True)
+        return None, args
+
+    def rebuild(*args):
+        received.append(args[0])
+        return shares[args[0]]
+
+    monkeypatch.setattr(shared_mod, "reduce_tensor", reduce)
+    monkeypatch.setattr(shared_mod, "rebuild_cuda_tensor", rebuild)
+    # one storage, too large for an export slot, so it is exported as it is
+    stack = torch.zeros(shared_mod._EXPORT_RING_MAX_BYTES // 4 + 16)
+    pairs = [(f"model.layers.{i}.w", stack[8 * i : 8 * i + 8]) for i in range(2)]
+    engine = _engine(_Source(pairs), buffer_bytes=32)
+    assert list(engine._owned_units) == [0, 1]
+    _attach_server(engine).register_consumer(0, [])  # units are released as published
+    engine.send_weights()
+    assert sorted(received) == [0, 1]
 
 
 def test_a_source_out_of_order_fails_the_sync(cpu_ipc):

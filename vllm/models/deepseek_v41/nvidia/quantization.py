@@ -5,13 +5,11 @@
 `DeepseekV4FP8Config` asks this module, on CUDA only, for the methods of
 the MXFP8 linear layers and of the MXFP4 routed experts:
 
-- On A100 (SM80) and H100 (SM90, except at TP1) the MXFP8 linear layers run
-  as BF16 GEMMs on weights dequantized once at load, and decode steps of a few
-  rows on an FP8 GEMV kernel that reads a packed copy of the FP8 weights.
-- On A100 and H100 the Marlin MXFP4 experts pad the per-rank intermediate
-  size to a multiple of 64 instead of 128, and leave their top-k reduction to
-  the next mHC boundary. vLLM picks the experts' backend: Marlin on A100,
-  Humming on H100 unless `--moe-backend marlin` is given.
+- On A100 (SM80) the MXFP8 linear layers run as BF16 GEMMs on weights
+  dequantized once at load, and decode steps of a few rows on an FP8 GEMV
+  kernel that reads a packed copy of the FP8 weights.
+- On A100 the Marlin MXFP4 experts pad the per-rank intermediate size to a
+  multiple of 64 instead of 128.
 
 Every other GPU gets the stock methods.
 """
@@ -23,52 +21,27 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from vllm.config import get_current_vllm_config
-from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
-from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
-    MarlinExperts,
-    fused_marlin_moe,
-)
-from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    QuantKey,
-    kMxfp8Dynamic,
-)
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe import FusedMoEConfig
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
-    from vllm.model_executor.layers.fused_moe.modular_kernel import (
-        ExpertTokensMetadata,
-    )
     from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
 
 logger = init_logger(__name__)
 
 
 def mxfp8_linear_as_bf16() -> bool:
-    """Whether the MXFP8 linear layers run as BF16 GEMMs: on A100 (SM80) and
-    H100 (SM90), whose MXFP8 kernels (Marlin, Humming) are slower than cuBLAS
-    on the weights dequantized once at load at decode sizes. SM80 always does
-    (its attention reads the BF16 `wo_a` weight); SM90 only when no MXFP8
-    linear backend is requested explicitly and not at TP1, where every rank
-    holds whole dense layers and the BF16 copy and the GEMV's packed copy cost
-    12.4 GiB per GPU for DeepSeek-V4.1-Flash, against about 1% of decode time."""
-    if current_platform.is_device_capability(80):
-        return True
-    if not current_platform.is_device_capability(90):
-        return False
-    if get_tensor_model_parallel_world_size() == 1:
-        return False
-    kernel_config = get_current_vllm_config().kernel_config
-    overrides = kernel_config.linear_backend_per_quant or {}
-    return (overrides.get("mxfp8") or kernel_config.linear_backend) == "auto"
+    """Whether the MXFP8 linear layers run as BF16 GEMMs: on A100 (SM80),
+    whose MXFP8 kernel (Marlin) is slower than cuBLAS on the weights
+    dequantized once at load at decode sizes, and whose attention reads the
+    BF16 `wo_a` weight."""
+    return current_platform.is_device_capability(80)
 
 
 # Decode steps of at most this many rows run the MXFP8 linear layers on the
@@ -209,129 +182,8 @@ def mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
     return ModelOptLinearMethod
 
 
-@functools.cache
-def _identity_index(device: torch.device, length: int) -> torch.Tensor:
-    """`arange(length)` as INT32 on `device`, one copy per process: a
-    weight reload rebuilds the experts, and the captured CUDA graphs keep
-    reading this address."""
-    return torch.arange(length, dtype=torch.int32, device=device)
-
-
-class DeferringMarlinExperts(MarlinExperts):
-    """Marlin's experts that can leave the top-k reduction to the next mHC
-    boundary's fused all-reduce (`AllReduceMHC.finalize`), as SM100's
-    TRT-LLM-Gen experts do: when the layer's config defers a call, GEMM2
-    writes its rows unweighted, one per route, and the boundary weights and
-    sums them and adds the shared output inside the all-reduce. The rows are
-    in route order, so the boundary's row index is the identity: one copy
-    per device (`_identity_index`) serves every deferred call (Marlin's
-    `post_gemm2_hook` path would build it with a kernel per call)."""
-
-    route_index: torch.Tensor | None = None
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        """Take the deferred calls' row index, outside any CUDA graph."""
-        super().process_weights_after_loading(layer)
-        if self.moe_config.use_deferred_moe_finalize:
-            max_num_tokens = self.moe_config.defer_moe_finalize_max_num_tokens
-            assert max_num_tokens > 0 and self.w1_scale is not None
-            self.route_index = _identity_index(
-                self.w1_scale.device, max_num_tokens * self.moe_config.experts_per_token
-            )
-
-    def apply(
-        self,
-        output: torch.Tensor,
-        hidden_states: torch.Tensor,
-        w1: torch.Tensor,
-        w2: torch.Tensor,
-        topk_weights: torch.Tensor,
-        topk_ids: torch.Tensor,
-        activation: MoEActivation,
-        global_num_experts: int,
-        expert_map: torch.Tensor | None,
-        a1q_scale: torch.Tensor | None,
-        a2_scale: torch.Tensor | None,
-        workspace13: torch.Tensor,
-        workspace2: torch.Tensor,
-        expert_tokens_meta: ExpertTokensMetadata | None,
-        apply_router_weight_on_input: bool,
-    ) -> UnfinalizedMoEOutput | None:
-        # The layer routes the output by the same answer, so a call it defers
-        # must defer.
-        if not self.moe_config.should_defer_moe_finalize(hidden_states.shape[0]):
-            super().apply(
-                output,
-                hidden_states,
-                w1,
-                w2,
-                topk_weights,
-                topk_ids,
-                activation,
-                global_num_experts,
-                expert_map,
-                a1q_scale,
-                a2_scale,
-                workspace13,
-                workspace2,
-                expert_tokens_meta,
-                apply_router_weight_on_input,
-            )
-            return None
-        if (
-            self.post_gemm2_hook is not None
-            or self._lora_context is not None
-            or apply_router_weight_on_input
-            or expert_map is not None
-        ):
-            raise NotImplementedError(
-                "A deferred Marlin call takes no post-GEMM2 hook, LoRA, router "
-                "weights on the input or expert map."
-            )
-        assert self.w1_scale is not None and self.w2_scale is not None
-        assert self.route_index is not None
-        routes: list[torch.Tensor] = []
-        # As MarlinExperts.apply, but GEMM2 leaves its rows unweighted and
-        # moe_sum keeps them.
-        fused_marlin_moe(
-            hidden_states=hidden_states,
-            w1=w1,
-            w2=w2,
-            bias1=self.w1_bias,
-            bias2=self.w2_bias,
-            w1_scale=self.w1_scale,
-            w2_scale=self.w2_scale,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            global_scale1=self.g1_alphas,
-            global_scale2=self.g2_alphas,
-            w1_zeros=self.w1_zp,
-            w2_zeros=self.w2_zp,
-            quant_type_id=self.quant_type_id,
-            global_num_experts=global_num_experts,
-            activation=activation,
-            activation_func=self.activation,
-            activation_config=self.activation_config,
-            moe_sum=lambda rows, *_: routes.append(rows),
-            output=output,
-            # Swapped as in MarlinExperts.apply (see workspace_shapes).
-            intermediate_cache13=workspace2,
-            intermediate_cache2=workspace13,
-            mul_topk_weights_in_gemm2=False,
-        )
-        num_routes = topk_ids.numel()
-        return UnfinalizedMoEOutput(
-            gemm2_permuted=routes[0].view(num_routes, -1),
-            expert_weights=topk_weights,
-            expanded_idx_to_permuted_idx=self.route_index[:num_routes].view_as(
-                topk_ids
-            ),
-            route_major=True,
-        )
-
-
 class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
-    """The MXFP4 routed experts on SM80 and SM90: with the Marlin backend, the
+    """The MXFP4 routed experts on SM80: with the Marlin backend, the
     per-rank intermediate size is padded to a multiple of 64 instead of 128.
 
     Marlin's MXFP4 path rounds the intermediate size up to 128, but Marlin
@@ -342,19 +194,7 @@ class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
     products are unchanged; only FP32 summation orders change (GEMM2's K
     split, and how the GEMMs split their work across SMs).
 
-    The backend is vLLM's choice: Marlin on SM80; on SM90, Humming with block
-    FP8 activations unless `--moe-backend marlin` is given."""
-
-    def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
-        super().__init__(moe, activation_key=activation_key)
-        if (
-            current_platform.is_device_capability(90)
-            or current_platform.is_device_capability(80)
-        ) and self.experts_cls is MarlinExperts:
-            # SM90 fuses the TP all-reduce into the mHC boundaries and SM80
-            # reduces at them with its own kernel; both can take the top-k
-            # reduction too.
-            self.experts_cls = DeferringMarlinExperts
+    The backend is vLLM's choice: Marlin on SM80."""
 
     def maybe_roundup_sizes(
         self,
@@ -375,12 +215,11 @@ class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
 
 def mxfp4_moe_method(moe: FusedMoEConfig) -> Mxfp4MoEMethod:
     """The method of the MXFP4 routed experts: `MarlinMxfp4MoEMethod`
-    on A100 (SM80) and H100 (SM90), the stock method elsewhere, with the
-    checkpoint's MXFP8 activation."""
+    on A100 (SM80), the stock method elsewhere, with the checkpoint's MXFP8
+    activation."""
     method_cls = (
         MarlinMxfp4MoEMethod
         if current_platform.is_device_capability(80)
-        or current_platform.is_device_capability(90)
         else Mxfp4MoEMethod
     )
     return method_cls(moe, activation_key=kMxfp8Dynamic)
