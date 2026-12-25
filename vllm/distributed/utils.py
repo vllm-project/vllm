@@ -14,6 +14,7 @@ import struct
 import sys
 import time
 import uuid
+import weakref
 from collections import deque
 from collections.abc import Sequence
 from datetime import timedelta
@@ -72,20 +73,20 @@ def all_reduce_int(
     return int(tensor.item())
 
 
-def cpu_all_reduce_(
+def _gloo_cpu_all_reduce_(
     tensor: torch.Tensor,
     group: ProcessGroup,
     timeout: timedelta | None = None,
+    ranks: Sequence[int] | None = None,
 ) -> torch.Tensor:
-    """Low-latency in-place SUM all-reduce of a small CPU tensor over a gloo group.
+    """In-place SUM all-reduce of a small CPU tensor via Gloo P2P exchanges.
 
     Recursive doubling within power-of-two blocks, then one concurrent exchange
-    between blocks. Results are bitwise identical across ranks. Works with
-    stateless (unregistered) process groups.
-
-    `timeout` bounds each p2p wait; None means no timeout.
+    between blocks. Results are bitwise identical across ranks. `ranks`, if
+    given, are the group ranks taking part (default: all).
     """
-    world_size = group.size()
+    ranks = ranks or range(group.size())
+    world_size = len(ranks)
     if world_size == 1:
         return tensor
     block_size = world_size & -world_size
@@ -96,7 +97,7 @@ def cpu_all_reduce_(
 
     timeout = timeout or timedelta(0)
 
-    rank = group.rank()
+    rank = ranks.index(group.rank())
     tag = _CPU_ALL_REDUCE_TAG_BASE
 
     # Recursive doubling within the block (peers stay in the aligned block).
@@ -105,7 +106,7 @@ def cpu_all_reduce_(
         scratch = torch.empty_like(tensor)
         mask = 1
         while mask < block_size:
-            peer = rank ^ mask
+            peer = ranks[rank ^ mask]
             # Wait for both ops before touching either buffer.
             recv_work = group.recv([scratch], peer, tag)
             send_work = group.send([tensor], peer, tag)
@@ -126,10 +127,10 @@ def cpu_all_reduce_(
         works = []
         for b, buf in enumerate(block_sums):
             if b != my_block:
-                works.append(group.recv([buf], b * block_size + lane, tag))
+                works.append(group.recv([buf], ranks[b * block_size + lane], tag))
         for b in range(num_blocks):
             if b != my_block:
-                works.append(group.send([tensor], b * block_size + lane, tag))
+                works.append(group.send([tensor], ranks[b * block_size + lane], tag))
         for work in works:
             work.wait(timeout)
         # Sum in block order so every rank computes the identical result.
@@ -138,6 +139,37 @@ def cpu_all_reduce_(
             total.add_(buf)
         tensor.copy_(total)
     return tensor
+
+
+_shm_cpu_all_reduces: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def cpu_all_reduce_(
+    tensor: torch.Tensor,
+    group: ProcessGroup,
+    timeout: timedelta | None = None,
+) -> torch.Tensor:
+    """Low-latency in-place SUM all-reduce of a small CPU tensor over a gloo group.
+
+    Ranks sharing a node exchange through shared memory and node leaders over
+    Gloo P2P (see `ShmCpuAllReduce`); other tensors use Gloo P2P directly.
+    Results are bitwise identical across ranks. Works with stateless
+    (unregistered) process groups; the first call per group is a collective
+    setup. `timeout` bounds each wait; None means no timeout.
+    """
+    if group.size() == 1:
+        return tensor
+    try:
+        shm = _shm_cpu_all_reduces[group]
+    except KeyError:
+        from vllm.distributed.device_communicators.shm_cpu_all_reduce import (
+            ShmCpuAllReduce,
+        )
+
+        shm = _shm_cpu_all_reduces[group] = ShmCpuAllReduce.create(group, timeout)
+    if shm is not None and shm.supports(tensor):
+        return shm.all_reduce_(tensor, group, timeout)
+    return _gloo_cpu_all_reduce_(tensor, group, timeout)
 
 
 def divide(numerator, denominator):

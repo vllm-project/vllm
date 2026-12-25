@@ -11,10 +11,11 @@ from transformers import GptOssConfig, Qwen3MoeConfig
 
 from tests.models.utils import check_logprobs_close
 from vllm import SamplingParams
-from vllm.lora.lora_model import LoRAModel, MoEEPLoadSpec
+from vllm.lora.lora_model import LoRAModel
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest
 from vllm.lora.utils import parse_fine_tuned_lora_name
+from vllm.model_executor.model_loader.ep_weight_filter import get_linear_expert_range
 from vllm.model_executor.models.gemma4 import Gemma4ForCausalLM
 from vllm.model_executor.models.utils import WeightsMapper
 
@@ -190,14 +191,19 @@ def test_tensor_adapter_module_validation(tmp_path, source, unsupported):
             LoRAModel.from_local_checkpoint(str(tmp_path), expected, **kwargs)
 
 
-@pytest.mark.parametrize("ep_rank", [0, 1])
-def test_tensor_adapter_matches_checkpoint(tmp_path, ep_rank):
+@pytest.mark.parametrize(
+    ("num_experts", "ep_rank", "expected_experts"),
+    [(4, 0, {0, 1}), (4, 1, {2, 3}), (5, 0, {0, 1, 2}), (5, 1, {3, 4})],
+)
+def test_tensor_adapter_matches_checkpoint(
+    tmp_path, num_experts, ep_rank, expected_experts
+):
     """Memory loading preserves mapping, skips, EP ownership and tensor values."""
     weight = torch.arange(16).reshape(4, 4).float()
     prefix = "base_model.model.model.layers.0.mlp.experts"
     tensors = {
         f"{prefix}.{expert}.{proj}.lora_{ab}.weight": weight + expert
-        for expert in range(4)
+        for expert in range(num_experts)
         for proj in ("gate_proj", "up_proj", "down_proj")
         for ab in ("A", "B")
     }
@@ -206,7 +212,7 @@ def test_tensor_adapter_matches_checkpoint(tmp_path, ep_rank):
     peft_helper = PEFTHelper(r=4, lora_alpha=8, target_modules=["gate_proj"])
     expected = {
         f"experts.{expert}.{proj}"
-        for expert in range(4)
+        for expert in range(num_experts)
         for proj in ("gate_proj", "up_proj", "down_proj")
     }
     kwargs = dict(
@@ -214,18 +220,18 @@ def test_tensor_adapter_matches_checkpoint(tmp_path, ep_rank):
         device="cpu",
         weights_mapper=WeightsMapper(orig_to_new_prefix={"model.": "language_model."}),
         skip_prefixes=["mtp."],
-        moe_ep_spec=MoEEPLoadSpec(ep_rank, 2, 4),
+        moe_ep_spec=get_linear_expert_range(num_experts, 2, ep_rank),
     )
     disk = LoRAModel.from_local_checkpoint(str(tmp_path), expected, **kwargs)
     memory = LoRAModel.from_lora_tensors(
         2, tensors, expected_lora_modules=expected, **kwargs
     )
     assert memory.loras.keys() == disk.loras.keys()
-    assert len(memory.loras) == 6
+    assert len(memory.loras) == 3 * len(expected_experts)
     for name, weights in memory.loras.items():
         assert name.startswith("language_model.")
         expert = int(name.split(".experts.")[1].split(".")[0])
-        assert expert // 2 == ep_rank
+        assert expert in expected_experts
         torch.testing.assert_close(
             weights.lora_a, disk.loras[name].lora_a, rtol=0, atol=0
         )
@@ -237,28 +243,37 @@ def test_tensor_adapter_matches_checkpoint(tmp_path, ep_rank):
 
 @pytest.mark.parametrize("source", ["memory", "safetensors", "bin"])
 @pytest.mark.parametrize("ep_rank", [None, 0, 1])
-def test_reject_partial_expert_projection_before_slicing(tmp_path, source, ep_rank):
+@pytest.mark.parametrize("num_experts", [4, 5])
+def test_reject_partial_expert_projection_before_slicing(
+    tmp_path, source, ep_rank, num_experts
+):
     """Only the second EP rank has down_proj, so both ranks must reject it."""
     prefix = "base_model.model.model.layers.0.mlp.experts"
     projections = ("gate_proj", "up_proj", "down_proj")
-    expected = {f"experts.{e}.{proj}" for e in range(4) for proj in projections}
+    expected = {
+        f"experts.{e}.{proj}" for e in range(num_experts) for proj in projections
+    }
     tensors = {
         f"{prefix}.{e}.{proj}.lora_{side}.weight": torch.ones(4, 4)
-        for e in range(4)
+        for e in range(num_experts)
         for proj in projections
-        if proj != "down_proj" or e >= 2
+        if proj != "down_proj" or e >= num_experts - 2
         for side in ("A", "B")
     }
     kwargs = dict(
         peft_helper=PEFTHelper(r=4, lora_alpha=8, target_modules=list(projections)),
         device="cpu",
-        moe_ep_spec=None if ep_rank is None else MoEEPLoadSpec(ep_rank, 2, 4),
+        moe_ep_spec=None
+        if ep_rank is None
+        else get_linear_expert_range(num_experts, 2, ep_rank),
     )
     if source == "safetensors":
         save_file(tensors, tmp_path / "adapter_model.safetensors")
     elif source == "bin":
         torch.save(tensors, tmp_path / "adapter_model.bin")
-    with pytest.raises(ValueError, match=r"layers\.0\.mlp\.experts.*down_proj.*2 of 4"):
+    with pytest.raises(
+        ValueError, match=rf"layers\.0\.mlp\.experts.*down_proj.*2 of {num_experts}"
+    ):
         if source == "memory":
             LoRAModel.from_lora_tensors(
                 1, tensors, expected_lora_modules=expected, **kwargs
@@ -270,29 +285,32 @@ def test_reject_partial_expert_projection_before_slicing(tmp_path, source, ep_ra
 @pytest.mark.parametrize("ep_rank", [0, 1])
 def test_expert_projection_coverage_is_per_layer(ep_rank):
     """Layers may target different projections, but each needs complete A/B pairs."""
+    projections = ("down_proj", "up_proj")
+    local_experts = get_linear_expert_range(5, 2, ep_rank)
     tensors = {
         f"model.layers.{layer}.mlp.experts.{e}.{proj}.lora_{side}.weight": torch.ones(
             4, 4
         )
-        for layer, proj in enumerate(("down_proj", "up_proj"))
-        for e in range(4)
+        for layer, proj in enumerate(projections)
+        for e in range(5)
         for side in ("A", "B")
     }
     kwargs = dict(
-        peft_helper=PEFTHelper(
-            r=4, lora_alpha=8, target_modules=["down_proj", "up_proj"]
-        ),
+        peft_helper=PEFTHelper(r=4, lora_alpha=8, target_modules=list(projections)),
         device="cpu",
-        moe_ep_spec=MoEEPLoadSpec(ep_rank, 2, 4),
+        expected_lora_modules={
+            f"experts.{e}.{proj}" for e in range(5) for proj in projections
+        },
+        moe_ep_spec=local_experts,
     )
     model = LoRAModel.from_lora_tensors(1, tensors, **kwargs)
     assert set(model.loras) == {
         f"model.layers.{layer}.mlp.experts.{e}.{proj}"
-        for layer, proj in enumerate(("down_proj", "up_proj"))
-        for e in range(ep_rank * 2, ep_rank * 2 + 2)
+        for layer, proj in enumerate(projections)
+        for e in local_experts
     }
     del tensors["model.layers.1.mlp.experts.0.up_proj.lora_B.weight"]
-    with pytest.raises(ValueError, match=r"layers\.1\.mlp\.experts.*up_proj.*3 of 4"):
+    with pytest.raises(ValueError, match=r"layers\.1\.mlp\.experts.*up_proj.*4 of 5"):
         LoRAModel.from_lora_tensors(2, tensors, **kwargs)
 
 

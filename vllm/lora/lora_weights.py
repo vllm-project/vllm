@@ -3,6 +3,7 @@
 
 from collections.abc import Sequence as GenericSequence
 from dataclasses import dataclass
+from typing import cast
 
 import torch
 import torch.types
@@ -38,7 +39,7 @@ class LoRALayerWeights:
         """Optimize the LoRA by merging the scaling into lora_b."""
         if self.scaling == 1:
             return self
-        self.lora_b *= self.scaling
+        self.lora_b = self.lora_b * self.scaling
         self.scaling = 1
         return self
 
@@ -258,11 +259,15 @@ class PackedLoRALayerWeights(LoRALayerWeights):
 
     def optimize(self) -> "PackedLoRALayerWeights":
         """Optimize the LoRA by merging the scaling into lora_b."""
+        scaling = cast("list[float | None]", self.scaling)
         for i in range(len(self.lora_b)):
-            if self.scaling[i] == 1 or self.lora_b[i] is None:
+            lora_b = self.lora_b[i]
+            scale = scaling[i]
+            if scale == 1 or lora_b is None:
                 continue
-            self.lora_b[i] *= self.scaling[i]
-            self.scaling[i] = 1
+            assert scale is not None
+            self.lora_b[i] = lora_b * scale
+            scaling[i] = 1
         return self
 
     @property

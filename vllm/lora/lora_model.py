@@ -4,7 +4,6 @@
 import os
 from collections import defaultdict
 from collections.abc import Iterable
-from dataclasses import dataclass
 
 import safetensors
 import torch
@@ -19,24 +18,10 @@ from vllm.lora.utils import (
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.utils.torch_utils import PIN_MEMORY
 
-
-@dataclass(frozen=True, slots=True)
-class MoEEPLoadSpec:
-    """Per-expert-parallel slicing metadata for one FusedMoEFactory LoRA module.
-
-    Threaded into the LoRA loader so per-expert weights from EP ranks
-    other than this one can be skipped before they ever hit CPU memory.
-    """
-
-    ep_rank: int
-    local_num_experts: int
-    global_num_experts: int
-
-
 _EXPERTS_SEPARATOR = ".experts."
 
 
-def _is_remote_expert_key(raw_name: str, spec: "MoEEPLoadSpec") -> bool:
+def _is_remote_expert_key(raw_name: str, spec: range) -> bool:
     """Decide whether a checkpoint key belongs to a non-local expert."""
     pos = raw_name.find(_EXPERTS_SEPARATOR)
     if pos < 0:
@@ -49,8 +34,7 @@ def _is_remote_expert_key(raw_name: str, spec: "MoEEPLoadSpec") -> bool:
     if not idx_str.isdigit():
         return False
     expert_idx = int(idx_str)
-    local_start = spec.ep_rank * spec.local_num_experts
-    return not (local_start <= expert_idx < local_start + spec.local_num_experts)
+    return expert_idx not in spec
 
 
 class LoRAModel:
@@ -119,12 +103,11 @@ class LoRAModel:
     def _validate_lora_modules(
         cls,
         module_names: Iterable[str],
-        expected_lora_modules: set[str] | None,
+        expected_lora_modules: set[str],
         peft_helper: PEFTHelper,
         weights_mapper: WeightsMapper | None,
         skip_prefixes: list[str] | None,
         unsupported_lora_modules: set[str] | None,
-        moe_ep_spec: MoEEPLoadSpec | None,
     ) -> None:
         unexpected_modules: list[str] = []
         # Check both factors before EP drops remote keys. An absent projection
@@ -150,10 +133,7 @@ class LoRAModel:
             if ".experts" in module_name:
                 expert_idx = module_name.find(".experts")
                 expert_suffix = module_name[expert_idx + 1 :]
-                if (
-                    expected_lora_modules is not None
-                    and expert_suffix not in expected_lora_modules
-                ):
+                if expert_suffix not in expected_lora_modules:
                     unexpected_modules.append(module_name)
                     continue
                 # Only numbered 2D experts, not fused or shared-outer weights.
@@ -163,8 +143,6 @@ class LoRAModel:
                     a, b = coverage[module_name[:expert_idx], projection]
                     (a if is_lora_a else b).add(expert)
 
-            elif expected_lora_modules is None:
-                continue
             elif base_name not in expected_lora_modules and base_name not in (
                 peft_helper.modules_to_save or ()
             ):
@@ -183,14 +161,11 @@ class LoRAModel:
 
         if not coverage:
             return
-        if moe_ep_spec is not None:
-            expected_experts = {str(i) for i in range(moe_ep_spec.global_num_experts)}
-        else:
-            expected_experts = set()
-            for name in expected_lora_modules or ():
-                parts = name.split(".", 2)
-                if len(parts) == 3 and parts[0] == "experts" and parts[1].isdigit():
-                    expected_experts.add(parts[1])
+        expected_experts = set()
+        for name in expected_lora_modules:
+            parts = name.split(".", 2)
+            if len(parts) == 3 and parts[0] == "experts" and parts[1].isdigit():
+                expected_experts.add(parts[1])
         for (layer, projection), (a, b) in coverage.items():
             if a != expected_experts or b != expected_experts:
                 raise ValueError(
@@ -212,10 +187,10 @@ class LoRAModel:
         *,
         expected_lora_modules: set[str] | None = None,
         unsupported_lora_modules: set[str] | None = None,
-        moe_ep_spec: MoEEPLoadSpec | None = None,
+        moe_ep_spec: range | None = None,
     ) -> "LoRAModel":
         """Create a LoRAModel from a dictionary of tensors."""
-        if expected_lora_modules is not None or moe_ep_spec is not None:
+        if expected_lora_modules is not None:
             cls._validate_lora_modules(
                 tensors,
                 expected_lora_modules,
@@ -223,7 +198,6 @@ class LoRAModel:
                 weights_mapper,
                 skip_prefixes,
                 unsupported_lora_modules,
-                moe_ep_spec,
             )
         pin_memory = str(device) == "cpu" and PIN_MEMORY
 
@@ -306,7 +280,7 @@ class LoRAModel:
         model_vocab_size: int | None = None,
         weights_mapper: WeightsMapper | None = None,
         skip_prefixes: list[str] | None = None,
-        moe_ep_spec: MoEEPLoadSpec | None = None,
+        moe_ep_spec: range | None = None,
         unsupported_lora_modules: set[str] | None = None,
     ) -> "LoRAModel":
         """Create a LoRAModel from a local checkpoint.
@@ -328,8 +302,8 @@ class LoRAModel:
                 Models can define this to skip modules not used in inference
                 (e.g., MTP layers). Format: ["mtp."]
             moe_ep_spec: When 2D FusedMoEFactory LoRA modules are present with
-                expert parallelism enabled, the (ep_rank, local, global)
-                slicing metadata shared across all MoE layers. Non-local
+                expert parallelism enabled, the local range of expert IDs
+                shared across all MoE layers. Non-local
                 expert weights are skipped at read time instead of being
                 loaded and discarded later.
             unsupported_lora_modules: Full names of model layers that match
@@ -362,7 +336,6 @@ class LoRAModel:
                     weights_mapper,
                     skip_prefixes,
                     unsupported_lora_modules,
-                    moe_ep_spec,
                 )
                 for module in f.keys():  # noqa
                     if moe_ep_spec is not None and _is_remote_expert_key(
@@ -384,7 +357,6 @@ class LoRAModel:
                 weights_mapper,
                 skip_prefixes,
                 unsupported_lora_modules,
-                moe_ep_spec,
             )
             if moe_ep_spec is not None:
                 # `.bin`/`.pt` adapters can't be lazy-loaded, but pruning

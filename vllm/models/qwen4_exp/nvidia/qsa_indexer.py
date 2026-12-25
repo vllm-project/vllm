@@ -207,11 +207,6 @@ class QSAIndexer(nn.Module):
         """Compressed blocks selected per row (the top-k buffer width)."""
         return self.token_topk // self.compress_ratio
 
-    @property
-    def output_width(self) -> int:
-        """Expanded token-selection columns per row (used by HiSparse)."""
-        return self.token_topk + self.compress_ratio - 1
-
     def _metadata(
         self,
     ) -> tuple[QSAIndexerMetadata, QSAIndexerMetadata] | None:
