@@ -2426,3 +2426,105 @@ class TestFarPush:
             rep._replicated_pcp_done_sending == {"req", "req2"}
             and not rep._armed_pushes
         )
+
+    def test_nonblocking_event_poll_avoids_hol_and_wakes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        calls: list[str] = []
+        plat = MagicMock()
+        plat.set_device.side_effect = lambda dev: calls.append(f"dev:{dev}")
+        monkeypatch.setattr(push_worker, "current_platform", plat)
+        monkeypatch.setattr(push_worker, "_PUSH_WRITER_POLL_INTERVAL_MS", 5000.0)
+        w = _StubWriterWorker.fresh()
+        w.device_id = 0
+        parked, failed_ev = threading.Event(), threading.Event()
+        w.nixl_wrapper = MagicMock()
+        w.nixl_wrapper.get_new_notifs.side_effect = lambda: (parked.set(), {})[1]
+        w._push_finished_blocks["unmatched"] = (([1],), "x-unmatched")
+        monkeypatch.setattr(
+            w, "_do_start_push_kv", NixlPushConnectorWorker._do_start_push_kv.__get__(w)
+        )
+        monkeypatch.setattr(w, "_ensure_handshake", lambda *a, **k: None)
+        monkeypatch.setattr(w, "_logical_to_kernel_block_ids", lambda x, r: x)
+        failures, submitted = [], []
+        ready_ev, all_ev = threading.Event(), threading.Event()
+        monkeypatch.setattr(
+            w,
+            "_log_failure",
+            lambda **kw: (failures.append(kw["req_id"]), failed_ev.set()),
+        )
+
+        def on_xfer(req_id: str, meta: Any) -> None:
+            if req_id == "boom":
+                raise RuntimeError("xfer err")
+            submitted.append(req_id)
+            if req_id == "ready":
+                ready_ev.set()
+            if {"ready", "slow-1", "slow-2"} <= set(submitted):
+                all_ev.set()
+
+        monkeypatch.setattr(w, "_xfer_blocks_for_req", on_xfer)
+        done_gate, bad_calls = threading.Event(), 0
+        shared_ev = SimpleNamespace(
+            query=lambda: (calls.append("q"), done_gate.is_set())[1],
+            synchronize=lambda: 1 / 0,
+        )
+        done_ev = SimpleNamespace(query=lambda: True, synchronize=lambda: 1 / 0)
+
+        def bad_query() -> bool:
+            nonlocal bad_calls
+            bad_calls += 1
+            if bad_calls <= 2:
+                return False
+            raise RuntimeError("cuda err")
+
+        bad_ev = SimpleNamespace(query=bad_query, synchronize=lambda: 1 / 0)
+        reqs = [
+            ("slow-1", shared_ev),
+            ("boom", shared_ev),
+            ("slow-cancel", shared_ev),
+            ("slow-2", shared_ev),
+            ("err-req", bad_ev),
+            ("err-req-2", bad_ev),
+            ("ready", done_ev),
+        ]
+        for rid, ev in reqs:
+            w._reqs_to_process.add(rid)
+            w._pending_d_registrations[f"x-{rid}"] = _registration_data(rid)
+            w._kv_ready_events[rid] = ev  # type: ignore[assignment]
+        w._reqs_to_send["slow-1"] = time.perf_counter() + 60.0
+
+        w._push_writer_thread = threading.Thread(
+            target=w._push_writer_loop, daemon=True
+        )
+        w._push_writer_thread.start()
+        try:
+            assert parked.wait(timeout=2.0)
+            parked.clear()
+            for rid, _ in reqs:
+                w._finished_blocks_inbox.put((rid, ([1],), f"x-{rid}", None))
+            w._push_writer_wake.set()
+            assert ready_ev.wait(timeout=2.0) and parked.wait(timeout=2.0)
+            assert submitted == ["ready"]
+            assert calls[0] == "dev:0" and plat.set_device.call_count == 1
+            q_before = calls.count("q")
+            with w._sending_transfers_lock:
+                # Waiting on an incomplete event must not pin _inflight_pushes.
+                assert not w._inflight_pushes
+                w._reqs_to_process.discard("slow-cancel")
+            parked.clear()
+            done_gate.set()
+            w._push_writer_wake.set()
+            assert (
+                all_ev.wait(timeout=2.0)
+                and failed_ev.wait(timeout=2.0)
+                and parked.wait(timeout=2.0)
+            )
+            assert calls.count("q") == q_before + 1  # coalesced across 4 reqs
+            assert "slow-cancel" not in submitted and failures == ["err-req"]
+            assert not w._kv_ready_events and w._deferred_push_inbox.empty()
+        finally:
+            monkeypatch.setattr(
+                push_worker.NixlBaseConnectorWorker, "shutdown", lambda self: None
+            )
+            w.shutdown()
