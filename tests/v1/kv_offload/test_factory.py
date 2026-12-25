@@ -273,17 +273,40 @@ def test_cpu_mixed_groups_size_slots_for_one_copy(
     assert isinstance(spec, CPUOffloadingSpec)
     if shared_region:
         expected = max(replicated_bytes, split_bytes) * blocks_per_chunk
-        assert spec.cpu_page_size_per_worker == expected
     else:
         expected = 4 * max(replicated_bytes, split_bytes) * blocks_per_chunk
     expected = round_up(expected, spec.BLOCK_SIZE_ALIGNMENT)
     assert spec.kv_bytes_per_chunk == expected
+    if shared_region:
+        assert spec.cpu_page_size_per_worker == expected
     assert spec.num_chunks == (1 << 20) // expected
     assert spec.replicated_layout is shared_region
     slots_per_request = cdiv(4096, 16 * blocks_per_chunk) * (
         sum(spec._group_slot_counts.values()) if shared_region else 2
     )
     assert _capacity_tokens(spec) == spec.num_chunks * 4096 // slots_per_request
+
+
+def test_cpu_mixed_groups_pack_split_slices_into_aligned_slots(monkeypatch):
+    _install_runtime(monkeypatch, shared_region=True)
+    monkeypatch.setattr(CPUOffloadingSpec, "BLOCK_SIZE_ALIGNMENT", 8192)
+    spec = _create_spec(
+        cpu_bytes_to_use=1 << 20,
+        worker_kv_bytes_per_block=6144,
+        world_size=4,
+        groups=(
+            OffloadingGroupConfig(
+                16, ("replicated",), 0, kv_bytes_per_block=6144, replicated_layout=True
+            ),
+            OffloadingGroupConfig(16, ("split",), 1, kv_bytes_per_block=4096),
+        ),
+    )
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.kv_bytes_per_chunk == 8192
+    assert spec.cpu_page_size_per_worker == 8192
+    # Two 4 KiB slices fit in one 8 KiB slot, so four ranks need two slots.
+    assert spec._group_slot_counts == {0: 1, 1: 2}
+    assert spec._group_rank_slot_ids == {1: (0, 0, 1, 1)}
 
 
 class KeyCountingPolicy(LRUCachePolicy):

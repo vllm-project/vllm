@@ -44,10 +44,15 @@ _CHUNK_AGE_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 14400, 86400)
 
 
 def _group_slot_layout(
-    groups: tuple[OffloadingGroupConfig, ...], world_size: int
+    groups: tuple[OffloadingGroupConfig, ...],
+    world_size: int,
+    slot_bytes: int,
+    blocks_per_chunk: int,
 ) -> tuple[dict[int, int], dict[int, tuple[int, ...]]]:
-    """Return packed slot counts and rank-to-slot indices for mixed layouts."""
-    slot_size = max((g.kv_bytes_per_block for g in groups), default=0)
+    """Return packed slot counts and rank-to-slot indices for mixed layouts.
+
+    `slot_bytes` is the aligned slot size, so slices also fill its padding.
+    """
     slot_counts: dict[int, int] = {}
     rank_slot_ids: dict[int, tuple[int, ...]] = {}
     for group in groups:
@@ -55,7 +60,9 @@ def _group_slot_layout(
             slot_counts[group.group_id] = 1
             continue
         assert group.kv_bytes_per_block > 0
-        slices_per_slot = max(1, slot_size // group.kv_bytes_per_block)
+        slices_per_slot = max(
+            1, slot_bytes // (group.kv_bytes_per_block * blocks_per_chunk)
+        )
         slot_counts[group.group_id] = (
             world_size + slices_per_slot - 1
         ) // slices_per_slot
@@ -282,11 +289,6 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.replicated_layout = (
             config.replicated_layout or mixed_layout
         ) and self._uses_shared_region()
-        self._group_slot_counts, self._group_rank_slot_ids = (
-            _group_slot_layout(config.groups, world_size)
-            if self.replicated_layout and not config.replicated_layout
-            else ({}, {})
-        )
         region_copies = 1
         if config.worker_kv_bytes_per_block > 0 and world_size > 0:
             # Replicated workers share one row per host. The configured budget
@@ -335,7 +337,20 @@ class CPUOffloadingSpec(OffloadingSpec):
             # |--- W0-C0---|---- W1-C0---| ... |---- Wn-C0---| *** maybe-pad *** |
             # or |--- C0 (single copy) ---| *** maybe-pad *** |
             self.kv_bytes_per_chunk = aligned_kv_bytes_per_chunk
+            if self.replicated_layout and not config.replicated_layout:
+                # Split slices can use the padding of the aligned slot.
+                self.cpu_page_size_per_worker = self.kv_bytes_per_chunk
 
+        self._group_slot_counts, self._group_rank_slot_ids = (
+            _group_slot_layout(
+                config.groups,
+                world_size,
+                self.kv_bytes_per_chunk,
+                self.blocks_per_chunk,
+            )
+            if self.replicated_layout and not config.replicated_layout
+            else ({}, {})
+        )
         self.cpu_info = CPUOffloadingInfo.from_config(
             config,
             self.num_chunks,
@@ -483,7 +498,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 else ()
             ),
             rank=self.config.parallel.rank,
-            slot_size=self.cpu_page_size_per_worker,
+            slot_size=self.kv_bytes_per_chunk,
         )
         try:
             return CPUOffloadingWorker(endpoint=endpoint)
