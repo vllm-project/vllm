@@ -344,13 +344,36 @@ void rejection_random_sample_kernel_impl(
     const torch::Tensor& uniform_probs,
     const std::optional<torch::Tensor>& is_greedy, const int64_t max_spec_len,
     const int64_t vocab_size, const bool no_draft_probs) {
+  TORCH_CHECK(target_probs.dim() == 2, "target_probs must be 2D");
+  TORCH_CHECK(target_probs.size(1) <= 1 || target_probs.stride(1) == 1,
+              "target_probs must be contiguous in the last dimension");
+  TORCH_CHECK(vocab_size >= 0 && vocab_size <= target_probs.size(1),
+              "vocab_size must be in [0, target_probs.size(1)]");
+
+  const float* draft_probs_ptr = nullptr;
+  int64_t draft_probs_stride = 0;
+  int64_t draft_vocab_size = 0;
+  if (!no_draft_probs) {
+    TORCH_CHECK(draft_probs.has_value(),
+                "draft_probs must be provided when no_draft_probs is false");
+    const torch::Tensor& draft_probs_tensor = draft_probs.value();
+    TORCH_CHECK(draft_probs_tensor.dim() == 2, "draft_probs must be 2D");
+    TORCH_CHECK(
+        draft_probs_tensor.size(1) <= 1 || draft_probs_tensor.stride(1) == 1,
+        "draft_probs must be contiguous in the last dimension");
+    TORCH_CHECK(draft_probs_tensor.size(0) == target_probs.size(0),
+                "draft_probs and target_probs must have the same number of "
+                "rows");
+    draft_probs_ptr = draft_probs_tensor.data_ptr<float>();
+    draft_probs_stride = draft_probs_tensor.stride(0);
+    draft_vocab_size = draft_probs_tensor.size(1);
+  }
+
   const int64_t batch_size = cu_num_draft_tokens.size(0);
 
   int64_t* out_ptr = output_token_ids.data_ptr<int64_t>();
   const int64_t* cu_draft_ptr = cu_num_draft_tokens.data_ptr<int64_t>();
   const int64_t* draft_ids_ptr = draft_token_ids.data_ptr<int64_t>();
-  const float* draft_probs_ptr =
-      no_draft_probs ? nullptr : draft_probs.value().data_ptr<float>();
   const float* target_probs_ptr = target_probs.data_ptr<float>();
   const int64_t* bonus_ids_ptr = bonus_token_ids.data_ptr<int64_t>();
   const int64_t* recovered_ids_ptr = recovered_token_ids.data_ptr<int64_t>();
@@ -361,8 +384,6 @@ void rejection_random_sample_kernel_impl(
   const int64_t out_stride = output_token_ids.stride(0);
   const int64_t bonus_stride = bonus_token_ids.stride(0);
   const int64_t target_stride = target_probs.stride(0);
-  const int64_t draft_probs_stride =
-      no_draft_probs ? 0 : draft_probs.value().stride(0);
 
 #pragma omp parallel for
   for (int64_t req_idx = 0; req_idx < batch_size; ++req_idx) {
@@ -379,12 +400,14 @@ void rejection_random_sample_kernel_impl(
 
       // -1 is used for padded draft token ids that should be rejected.
       bool accepted = false;
-      if (draft_id >= 0) {
+      if (draft_id >= 0 && draft_id < vocab_size) {
         float p = target_probs_ptr[token_idx * target_stride + draft_id];
-        float q =
-            no_draft_probs
-                ? 1.0f
-                : draft_probs_ptr[token_idx * draft_probs_stride + draft_id];
+        float q = no_draft_probs
+                      ? 1.0f
+                      : (draft_id < draft_vocab_size
+                             ? draft_probs_ptr[token_idx * draft_probs_stride +
+                                               draft_id]
+                             : 0.0f);
         float uniform_p = uniform_probs_ptr[token_idx];
 
         float ratio = (q > 0.0f) ? (p / q) : 0.0f;
@@ -438,20 +461,47 @@ void sample_recovered_tokens_kernel_impl(
     const std::optional<torch::Tensor>& draft_probs,
     const torch::Tensor& target_probs, const torch::Tensor& inv_q,
     const int64_t vocab_size, const bool no_draft_probs) {
+  TORCH_CHECK(target_probs.dim() == 2, "target_probs must be 2D");
+  TORCH_CHECK(target_probs.size(1) <= 1 || target_probs.stride(1) == 1,
+              "target_probs must be contiguous in the last dimension");
+  TORCH_CHECK(vocab_size >= 0 && vocab_size <= target_probs.size(1),
+              "vocab_size must be in [0, target_probs.size(1)]");
+  TORCH_CHECK(inv_q.dim() == 2, "inv_q must be 2D");
+  TORCH_CHECK(inv_q.size(1) <= 1 || inv_q.stride(1) == 1,
+              "inv_q must be contiguous in the last dimension");
+  TORCH_CHECK(vocab_size <= inv_q.size(1),
+              "vocab_size must not exceed inv_q.size(1)");
+
+  const float* draft_probs_ptr = nullptr;
+  int64_t draft_probs_stride = 0;
+  int64_t draft_vocab_size = 0;
+  if (!no_draft_probs) {
+    TORCH_CHECK(draft_probs.has_value(),
+                "draft_probs must be provided when no_draft_probs is false");
+    const torch::Tensor& draft_probs_tensor = draft_probs.value();
+    TORCH_CHECK(draft_probs_tensor.dim() == 2, "draft_probs must be 2D");
+    TORCH_CHECK(
+        draft_probs_tensor.size(1) <= 1 || draft_probs_tensor.stride(1) == 1,
+        "draft_probs must be contiguous in the last dimension");
+    TORCH_CHECK(draft_probs_tensor.size(0) == target_probs.size(0),
+                "draft_probs and target_probs must have the same number of "
+                "rows");
+    draft_probs_ptr = draft_probs_tensor.data_ptr<float>();
+    draft_probs_stride = draft_probs_tensor.stride(0);
+    draft_vocab_size = draft_probs_tensor.size(1);
+  }
+
   const int64_t batch_size = cu_num_draft_tokens.size(0);
 
   int64_t* out_ptr = output_token_ids.data_ptr<int64_t>();
   const int64_t* cu_draft_ptr = cu_num_draft_tokens.data_ptr<int64_t>();
   const int64_t* draft_ids_ptr = draft_token_ids.data_ptr<int64_t>();
-  const float* draft_probs_ptr =
-      no_draft_probs ? nullptr : draft_probs.value().data_ptr<float>();
   const float* target_probs_ptr = target_probs.data_ptr<float>();
   const float* inv_q_ptr = inv_q.data_ptr<float>();
 
   const int64_t target_stride = target_probs.stride(0);
-  const int64_t draft_probs_stride =
-      no_draft_probs ? 0 : draft_probs.value().stride(0);
   const int64_t inv_q_stride = inv_q.stride(0);
+  const int64_t draft_limit = std::min(vocab_size, draft_vocab_size);
 
 #pragma omp parallel for
   for (int64_t req_idx = 0; req_idx < batch_size; ++req_idx) {
@@ -468,25 +518,41 @@ void sample_recovered_tokens_kernel_impl(
       const float* token_target_probs =
           target_probs_ptr + token_idx * target_stride;
       const float* token_draft_probs =
-          no_draft_probs ? nullptr
-                         : (draft_probs_ptr + token_idx * draft_probs_stride);
+          (!no_draft_probs && draft_limit > 0)
+              ? (draft_probs_ptr + token_idx * draft_probs_stride)
+              : nullptr;
 
       int64_t best_id = 0;
       float best_val = -1.0f;
 
-      for (int64_t v = 0; v < vocab_size; ++v) {
-        float prob = token_target_probs[v];
-        if (no_draft_probs) {
-          if (v == draft_id) prob = 0.0f;
-        } else {
-          float diff = prob - token_draft_probs[v];
-          prob = diff > 0.0f ? diff : 0.0f;
+      if (no_draft_probs) {
+        for (int64_t v = 0; v < vocab_size; ++v) {
+          float prob = (v == draft_id) ? 0.0f : token_target_probs[v];
+          float val = prob * req_inv_q[v];
+          if (val > best_val) {
+            best_val = val;
+            best_id = v;
+          }
         }
-
-        float val = prob * req_inv_q[v];
-        if (val > best_val) {
-          best_val = val;
-          best_id = v;
+      } else {
+        for (int64_t v = 0; v < draft_limit; ++v) {
+          float diff = token_target_probs[v] - token_draft_probs[v];
+          float prob = diff > 0.0f ? diff : 0.0f;
+          float val = prob * req_inv_q[v];
+          if (val > best_val) {
+            best_val = val;
+            best_id = v;
+          }
+        }
+        // Draft probabilities beyond draft_vocab_size are implicitly 0.
+        for (int64_t v = draft_limit; v < vocab_size; ++v) {
+          float prob = token_target_probs[v];
+          prob = prob > 0.0f ? prob : 0.0f;
+          float val = prob * req_inv_q[v];
+          if (val > best_val) {
+            best_val = val;
+            best_id = v;
+          }
         }
       }
       out_ptr[token_idx] = best_id;
