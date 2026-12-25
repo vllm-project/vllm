@@ -19,9 +19,8 @@ from vllm.v1.watermarking.spec_decode import (
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.states import SamplingStates
 from vllm.v1.worker.gpu.sample.watermark import philox_gumbel_sample
-from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode import shared_gumbel_noise
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
-from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.fly import compute_fly_entropy
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     RejectionSampler,
@@ -1154,7 +1153,7 @@ def test_skip_masked_vocab_blocks_is_bitwise_identical(
 
 @pytest.mark.parametrize("reduced", [False, True])
 @pytest.mark.parametrize("use_fp64", [False, True])
-def test_dspark_shared_gumbel_noise_matches_dense_target(reduced: bool, use_fp64: bool):
+def test_shared_gumbel_noise_matches_dense_target(reduced: bool, use_fp64: bool):
     """The sampler returns target IDs directly, including for a partial last block."""
     torch.manual_seed(7)
     device = DEVICE
@@ -1173,19 +1172,16 @@ def test_dspark_shared_gumbel_noise_matches_dense_target(reduced: bool, use_fp64
     pos = torch.arange(rows, device=device) + 15
     temp = torch.tensor([0.0, 0.5, 1.0, 1.5], device=device).repeat(rows // 4)
     seeds = torch.arange(rows, device=device)
-    # Exercise DSpark's prediction-to-source shift and target-ID remapping.
-    drafter = object.__new__(DSparkSpeculator)
-    drafter.use_shared_gumbel_noise = True
-    drafter.use_fp64_gumbel = use_fp64
-    drafter.draft_logits = None
-    drafter.acceptance_estimator = None
-    drafter._step_cols = torch.arange(1, device=device)
-    drafter._d2t_scatter_index = ids
-    # A second mapping in DSpark would add work and corrupt the target IDs.
-    drafter.model = SimpleNamespace()
-    drafter.temperature = temp
-    drafter.seeds = seeds
-    actual = drafter._sample_logits(logits, mapping, pos + 1, 0, bias)
+    actual = shared_gumbel_noise.sample_draft(
+        logits,
+        mapping,
+        temp,
+        seeds,
+        pos,
+        use_fp64=use_fp64,
+        noise_token_ids=ids,
+        bias=bias,
+    )
     expected = gumbel_sample(
         dense, mapping, temp, seeds, pos, True, False, use_fp64=use_fp64
     )
@@ -1214,21 +1210,13 @@ def test_shared_gumbel_noise_verifies_ragged_chains(use_fp64: bool):
     # A salted draw, a position shift or a second temperature pass breaks this.
     draft_temp = temp * 0.5
     scale = torch.where(draft_temp == 0, 1.0, draft_temp)
-    drafter = object.__new__(DFlashSpeculator)
-    drafter.use_shared_gumbel_noise = True
-    drafter.use_fp64_gumbel = use_fp64
-    drafter.use_local_argmax_reduction = False
-    drafter.acceptance_estimator = None
-    drafter.shared_head_dtype = None
-    drafter.model = SimpleNamespace(compute_logits=lambda x: x)
-    proposals = drafter.sample_draft(
+    proposals = shared_gumbel_noise.sample_draft(
         logits * scale[mapping, None],
-        pos,
         mapping,
         draft_temp,
         seeds,
-        draft_step=local,
-        draft_logits=None,
+        pos,
+        use_fp64=use_fp64,
     )
     assert torch.equal(proposals, ref)
     draft = proposals.roll(1)

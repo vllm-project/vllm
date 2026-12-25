@@ -12,10 +12,9 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
 # in `tl.constexpr(...)`.
 _TL_RAND_MIN = tl.constexpr(4.6566127342e-10)
 
-# Offset salt keeping the draft's Gumbel noise disjoint from the target's.
-# Verification is a probability-ratio test, not a Gumbel coupling, so a proposal
-# and the residual it is resampled from must not share a noise vector.
+# Probability-ratio verification needs independent proposal and residual draws.
 # Positions are int64 and never approach 2**30, so the streams cannot collide.
+# Shared Gumbel sampling skips this salt and verifies by matching target tokens.
 _DRAFT_NOISE_SALT = tl.constexpr(1 << 30)
 
 

@@ -269,13 +269,15 @@ vllm serve <target-model> \
 
 ### Shared Gumbel noise
 
-For DFlash and DSpark on GPU Model Runner V2, set `draft_sample_method` to
-`"use_shared_gumbel_noise"` to apply
-[Draw-Informed Candidate Selection](https://arxiv.org/abs/2611.27891) to a
-single chain. Each proposal uses the target's Gumbel noise for the same
-request, position and target vocabulary ID. The target samples from its own
-processed logits. It emits the matching prefix and the first mismatch, or
-a bonus token when all proposals match. No draft-logits cache is needed.
+For DFlash and DSpark on GPU Model Runner V2, set
+`draft_sample_method="use_shared_gumbel_noise"` to generate a single draft
+chain. The drafter and target use the same Gumbel draw for each request,
+position and target token ID, following the [shared sampling rule in
+Appendix L.2](https://arxiv.org/abs/2611.27891).
+
+The target samples from its own processed logits. Verification emits the
+matching prefix followed by the target token at the first mismatch, or a
+bonus token if the whole chain matches. No draft-logits cache is needed.
 
 ```bash
 vllm serve Qwen/Qwen3-4B --speculative-config '{

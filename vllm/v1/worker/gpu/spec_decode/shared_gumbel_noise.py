@@ -22,7 +22,6 @@ def sample_draft(
     """Return target token IDs using the target's unsalted Gumbel stream.
 
     With draft temperature T/alpha this selects argmax(alpha * logits + T * G).
-    The tree score's common positive denominator cannot affect a single argmax.
     With a reduced vocabulary, noise_token_ids maps columns to target IDs for
     both the shared draw and the returned token.
     """
