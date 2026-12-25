@@ -439,7 +439,9 @@ def _fill_uncalibrated_activation_scales(
     if filled:
         scale = a13_scale if a13_scale is not None else a2_scale
         assert scale is not None
-        logger.warning(
+        # Once per process: every weight update converts the scales again, and
+        # each EP rank names its own experts.
+        logger.warning_once(
             "NVFP4 MoE layer '%s' has uncalibrated activation scales (NaN, zero "
             "or inf), likely experts that calibration never routed tokens to: %s. "
             "Each takes the largest calibrated scale of the same expert's w13 "
@@ -450,6 +452,7 @@ def _fill_uncalibrated_activation_scales(
             " among this rank's experts"
             if _is_rank_local(layer, scale.shape[0])
             else "",
+            scope="process",
         )
     return a13_scale, a2_scale
 
@@ -481,7 +484,8 @@ def convert_to_nvfp4_moe_kernel_format(
 ]:
     use_a16 = _use_a16(nvfp4_backend, use_a16)
 
-    # Only the branches whose kernels read the activation scales fill them.
+    # Only the branches whose kernels read the activation scales fill them, except
+    # FLASHINFER_MOE_EP_CUTEDSL, which checks them itself on SM107.
     def fill_activation_scales(
         a13: torch.Tensor | None, a2: torch.Tensor | None
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:

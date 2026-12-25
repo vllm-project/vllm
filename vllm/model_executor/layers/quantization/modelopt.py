@@ -1099,7 +1099,8 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
 
         # NaN marks a scale the checkpoint does not provide: a missing
         # weight_scale_2 is refused, a missing input_scale is filled by
-        # convert_to_nvfp4_moe_kernel_format on the backends that read it.
+        # convert_to_nvfp4_moe_kernel_format, or refused where the backend or
+        # the model checks it itself (MoE-EP on SM107, Nemotron Shortcut).
         w13_weight_scale_2 = PerTensorScaleParameter(
             data=torch.full(
                 (num_experts, w13_num_shards), float("nan"), dtype=torch.float32
@@ -1149,6 +1150,16 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             (w2_input_scale, 1e-2),
         ):
             set_weight_attrs(param, {"dummy_weight_value": value})
+
+        # Without this a reload starts from the last load's converted scales
+        # (direct) or from 0 (layerwise).
+        for param in (
+            w13_weight_scale_2,
+            w2_weight_scale_2,
+            w13_input_scale,
+            w2_input_scale,
+        ):
+            param.reset_on_reload = float("nan")
 
     def _reject_missing_weight_scales(self, layer: RoutedExperts) -> None:
         """Refuse a `weight_scale_2` the checkpoint does not provide (still NaN)."""

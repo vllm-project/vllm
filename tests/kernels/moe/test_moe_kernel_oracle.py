@@ -1175,7 +1175,13 @@ requires_flashinfer_sm100 = pytest.mark.skipif(
     ],
 )
 def test_nvfp4_uncalibrated_expert_gets_largest_activation_scale(
-    default_vllm_config, caplog_vllm, backend, expected_a13, expected_a2, uncalibrated
+    default_vllm_config,
+    disable_log_dedup,
+    caplog_vllm,
+    backend,
+    expected_a13,
+    expected_a2,
+    uncalibrated,
 ):
     """An expert that calibration never routed tokens to has no activation
     scale: a ModelOpt checkpoint leaves it out (NaN), a compressed-tensors one
@@ -1198,7 +1204,7 @@ def test_nvfp4_uncalibrated_expert_gets_largest_activation_scale(
 
 @needs_gpu
 def test_nvfp4_uncalibrated_shard_takes_its_own_experts_scale(
-    default_vllm_config, caplog_vllm
+    default_vllm_config, disable_log_dedup, caplog_vllm
 ):
     """Gate and up quantize the same input, so an expert with only its up
     scale missing takes its gate scale, not the largest of the layer."""
@@ -1214,7 +1220,7 @@ def test_nvfp4_uncalibrated_shard_takes_its_own_experts_scale(
 
 
 def test_nvfp4_uncalibrated_single_shard_w13_is_filled(
-    default_vllm_config, caplog_vllm
+    default_vllm_config, disable_log_dedup, caplog_vllm
 ):
     """A non-gated layer has one w13 shard per expert; an uncalibrated one
     takes the largest calibrated scale of the tensor."""
@@ -1231,7 +1237,7 @@ def test_nvfp4_uncalibrated_single_shard_w13_is_filled(
 
 
 def test_nvfp4_uncalibrated_expert_ids_are_global_under_ep(
-    default_vllm_config, caplog_vllm
+    default_vllm_config, disable_log_dedup, caplog_vllm
 ):
     """Without global input scales an EP rank holds its own experts only: the
     fill comes from them, and the warning names global expert ids."""
@@ -1322,10 +1328,17 @@ def test_nvfp4_activation_scales_that_cannot_be_filled_raise(
     ],
 )
 def test_nvfp4_weight_only_backends_ignore_activation_scales(
-    default_vllm_config, caplog_vllm, monkeypatch, backend, use_a16, strict
+    default_vllm_config,
+    disable_log_dedup,
+    caplog_vllm,
+    monkeypatch,
+    backend,
+    use_a16,
+    strict,
 ):
     """Weight-only kernels, and kernels that quantize their activations
-    themselves, never read the checkpoint's activation scales, so a layer
+    themselves, do not need the checkpoint's activation scales here
+    (FLASHINFER_MOE_EP_CUTEDSL checks them itself on SM107), so a layer
     without any calibrated one still loads, without a warning, and strict mode
     does not refuse it."""
     if strict:
@@ -1357,7 +1370,7 @@ def test_nvfp4_weight_only_backends_ignore_activation_scales(
 
 
 def test_compressed_tensors_nvfp4_zero_input_global_scale_is_filled(
-    default_vllm_config, caplog_vllm, monkeypatch
+    default_vllm_config, disable_log_dedup, caplog_vllm, monkeypatch
 ):
     """A compressed-tensors checkpoint can store input_global_scale 0 for an expert
     that calibration never routed tokens to. The MoE method inverts it to inf;
@@ -1494,3 +1507,53 @@ def test_mxfp4_passthrough_experts_keep_checkpoint_weights(backend):
             backend, experts_cls, torch.nn.Module(), *weights
         )
         assert all(a is b for a, b in zip(converted, weights, strict=True))
+
+
+@pytest.mark.parametrize("quant_method", ["compressed_tensors", "quark"])
+def test_nvfp4_moe_loads_dummy_activation_scales(
+    default_vllm_config, monkeypatch, quant_method
+):
+    """`load_format=dummy` fills most float parameters with values of both signs,
+    but the conversion refuses a negative activation scale."""
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_w4a4_nvfp4 as ct_nvfp4,
+    )
+    from vllm.model_executor.layers.quantization.quark import quark_moe
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+    )
+    from vllm.model_executor.model_loader.weight_utils import (
+        initialize_single_dummy_weight,
+    )
+
+    module = ct_nvfp4 if quant_method == "compressed_tensors" else quark_moe
+    monkeypatch.setattr(
+        module,
+        "select_nvfp4_moe_backend",
+        lambda **kwargs: (
+            NvFp4MoeBackend.EMULATION,
+            Nvfp4QuantizationEmulationTritonExperts,
+        ),
+    )
+    monkeypatch.setattr(module, "make_nvfp4_moe_kernel", Mock())
+
+    def make_method(self, *args, **kwargs):
+        if quant_method == "compressed_tensors":
+            return ct_nvfp4.CompressedTensorsW4A4Nvfp4MoEMethod(self.moe_config)
+        return quark_moe.QuarkNvfp4MoEMethod(self.moe_config, Mock(), kNvfp4Dynamic)
+
+    monkeypatch.setattr(RoutedExperts, "_get_quant_method", make_method)
+    layer = _nvfp4_routed_experts()
+    for name, param in layer.named_parameters():
+        initialize_single_dummy_weight(param, name=name)
+
+    layer.quant_method.process_weights_after_loading(layer)
+
+    # Emulation keeps the inverse of the largest activation scale, 1e-2.
+    names = (
+        ("w13_input_scale", "w2_input_scale")
+        if quant_method == "compressed_tensors"
+        else ("w13_input_scale_2", "w2_input_scale_2")
+    )
+    for name in names:
+        torch.testing.assert_close(getattr(layer, name).data, torch.tensor(1e2))

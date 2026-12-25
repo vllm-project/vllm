@@ -1798,7 +1798,7 @@ def _skip_unless_nvfp4_moe_backend(moe_backend: str) -> None:
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="NVFP4 MoE needs CUDA")
 @pytest.mark.parametrize("moe_backend", ["emulation", "cutlass"])
 def test_modelopt_nvfp4_moe_fills_missing_input_scales(
-    tmp_path, dist_init, workspace_init, caplog_vllm, moe_backend
+    tmp_path, dist_init, workspace_init, disable_log_dedup, caplog_vllm, moe_backend
 ):
     """An expert without an input_scale takes the largest calibrated one of the
     tensor, and expert 5's up projection its own gate scale; the per-expert
@@ -1934,6 +1934,72 @@ def test_modelopt_nvfp4_moe_rejects_missing_scales(
     with pytest.raises(ValueError, match=error) as excinfo:
         _load_nvfp4_moe_experts(tmp_path, "emulation")
     assert f"'{_NVFP4_EXPERTS}'" in str(excinfo.value)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="NVFP4 MoE needs CUDA")
+@pytest.mark.parametrize(
+    "moe_backend,reload_mode",
+    [
+        ("emulation", "direct"),
+        ("emulation", "layerwise"),
+        ("cutlass", "direct"),
+        ("flashinfer_cutlass", "direct"),
+    ],
+)
+def test_modelopt_nvfp4_moe_missing_scales_reload(
+    tmp_path, vllm_runner, monkeypatch, moe_backend, reload_mode
+):
+    """A weight reload treats missing scales as a fresh load does, although the
+    parameters hold the converted scales of the last load by then."""
+    monkeypatch.setenv("VLLM_RELOAD_MODE", reload_mode)
+    if moe_backend == "flashinfer_cutlass":
+        pytest.importorskip("flashinfer")
+    if moe_backend != "emulation":
+        _skip_unless_nvfp4_moe_backend("cutlass")
+    from vllm import SamplingParams
+
+    def shrink_input_scales(weights: dict[str, torch.Tensor]) -> None:
+        _drop_uncalibrated_input_scales(weights)
+        for name in [name for name in weights if name.endswith(".input_scale")]:
+            weights[name] = weights[name] / 3
+
+    def drop_weight_scale(weights: dict[str, torch.Tensor]) -> None:
+        del weights[f"{_NVFP4_EXPERTS}.3.down_proj.weight_scale_2"]
+
+    config, _ = _nvfp4_moe_checkpoint(tmp_path / "old", _drop_uncalibrated_input_scales)
+    _nvfp4_moe_checkpoint(tmp_path / "new", shrink_input_scales)
+    _nvfp4_moe_checkpoint(tmp_path / "broken", drop_weight_scale)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(1)
+        prompt = torch.randint(config.vocab_size, (48,)).tolist()
+
+    def prompt_logprobs(llm) -> torch.Tensor:
+        params = SamplingParams(max_tokens=1, prompt_logprobs=0)
+        output = llm.llm.generate([{"prompt_token_ids": prompt}], params)[0]
+        positions = zip(output.prompt_logprobs[1:], prompt[1:])
+        return torch.tensor([position[token].logprob for position, token in positions])
+
+    def reload(llm, name: str) -> None:
+        path = str(tmp_path / name)
+        llm.llm.collective_rpc("reload_weights", kwargs={"weights_path": path})
+
+    kwargs: dict[str, Any] = dict(
+        skip_tokenizer_init=True,
+        enforce_eager=True,
+        enable_flashinfer_autotune=False,
+        max_model_len=64,
+        max_num_seqs=1,
+        kv_cache_memory_bytes=16 << 20,
+        moe_backend=moe_backend,
+    )
+    with vllm_runner(str(tmp_path / "new"), **kwargs) as llm:
+        fresh = prompt_logprobs(llm)
+    with vllm_runner(str(tmp_path / "old"), **kwargs) as llm:
+        assert not torch.equal(prompt_logprobs(llm), fresh)
+        reload(llm, "new")
+        torch.testing.assert_close(prompt_logprobs(llm), fresh, rtol=0, atol=0)
+        with pytest.raises(Exception, match="no 'w2_weight_scale_2'"):
+            reload(llm, "broken")
 
 
 @pytest.mark.parametrize("quantization", ["modelopt_fp4", "modelopt_mixed"])

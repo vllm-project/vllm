@@ -214,6 +214,10 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
         )
         set_weight_attrs(w2_input_scale, extra_weight_attrs)
 
+        # Positive, as the conversion refuses negative activation scales.
+        for param in (w13_input_scale, w2_input_scale):
+            set_weight_attrs(param, {"dummy_weight_value": 1e2})
+
     def dequantize_weight(
         self, layer: torch.nn.Module
     ) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:

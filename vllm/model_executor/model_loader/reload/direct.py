@@ -23,6 +23,10 @@ zero-fills each such tensor this model owns whole, as its checkpoint-layout
 view (padding the loaders skip or fill, and a load plan skips loader fills);
 a tensor shared with another model (draft and target) is zeroed only by its
 owner's `begin`.
+A parameter with a `reset_on_reload` value is filled with it at `begin`, so
+post-load processing sees the entries an update does not write, as on a cold
+start. A linear or MoE layer that a partial update leaves out whole gets its
+bytes back, except in the first update after a dummy start.
 """
 
 import weakref
@@ -250,6 +254,8 @@ def _keep_left_out(
                 "partial update must send all of a layer's parameters or none"
             )
         for p in own:
+            if (kept := getattr(p, "_before_reset", None)) is not None:
+                p.data.copy_(kept)
             if (layout := p.__dict__.pop("_runtime_layout", None)) is not None:
                 shape, stride, dtype, offset = layout
                 p.data = storage_view(p.untyped_storage(), offset, shape, stride, dtype)
@@ -434,6 +440,9 @@ def begin_direct_reload(model: torch.nn.Module) -> None:
             # Reset padding: loaders skip it or fill it, and a load plan skips
             # loader fills. Erases the checkpoint region too.
             t.data.zero_()
+        if (value := getattr(t, "reset_on_reload", None)) is not None:
+            t._before_reset = t.data.clone()
+            t.data.fill_(value)
     logger.info(
         "direct reload: %d tensors viewed back to checkpoint layout", len(views)
     )
@@ -459,6 +468,8 @@ def finish_direct_reload(
     if device.type != "cpu":
         torch.accelerator.synchronize()  # engines may write on other streams
     skip = _keep_left_out(model, sent, left_out)
+    for p in model.parameters():
+        p.__dict__.pop("_before_reset", None)
 
     # One-shot "already processed" guards would make the rerun below a no-op
     # and leave the freshly written checkpoint layout in place. Only quant
