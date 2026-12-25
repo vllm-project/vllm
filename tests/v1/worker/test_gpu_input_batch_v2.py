@@ -42,6 +42,7 @@ def test_dummy_profile_context_preserves_padded_rows():
     )
     assert batch.seq_lens.tolist() == [19, 19, 0, 0, 0, 0, 0, 0]
     assert batch.seq_lens_cpu_upper_bound.tolist() == [19, 19, 0, 0, 0, 0, 0, 0]
+    assert batch.seq_lens_cpu_exact
     assert batch.positions.tolist() == [16, 17, 18, 16, 17, 18, 0, 0]
     assert tables[0][batch.num_reqs :].eq(0).all()
 

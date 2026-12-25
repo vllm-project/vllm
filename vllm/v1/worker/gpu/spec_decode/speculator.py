@@ -247,6 +247,9 @@ class DraftModelSpeculator(BaseSpeculator):
         )
         self.arange_np = np.arange(self.max_num_reqs + 1, dtype=np.int32)
         self.draft_is_prefilling = torch.zeros(self.max_num_reqs, dtype=torch.bool)
+        # Whether the draft steps' host seq_lens equal the device ones. Read by
+        # the attention metadata builder below.
+        self.draft_seq_lens_cpu_exact = False
 
         self.draft_token_confidence_probs = torch.empty_like(
             self.draft_tokens, dtype=torch.float32
@@ -576,6 +579,7 @@ class DraftModelSpeculator(BaseSpeculator):
             kv_cache_config=self.kv_cache_config,
             causal=causal,
             seq_lens_cpu_upper_bound=draft_seq_lens_cpu_upper_bound,
+            seq_lens_cpu_exact=self.draft_seq_lens_cpu_exact,
             positions=self.input_buffers.positions[:num_tokens],
             is_prefilling=self.draft_is_prefilling[:num_reqs_padded],
         )

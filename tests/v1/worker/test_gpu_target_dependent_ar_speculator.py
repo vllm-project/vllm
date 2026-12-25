@@ -97,6 +97,7 @@ def test_pcp_draft_metadata_keeps_graph_padding_in_decode(cg_mode):
     )
     speculator.draft_max_seq_len = 32
     speculator.draft_is_prefilling = torch.zeros(4, dtype=torch.bool)
+    speculator.draft_seq_lens_cpu_exact = False
     speculator.input_buffers = SimpleNamespace(
         positions=torch.arange(4, dtype=torch.int64),
         query_start_loc=torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32),
@@ -876,3 +877,28 @@ def test_captured_draft_update_reads_reduced_max_model_len():
     graph.replay()
     assert input_buffers.positions.tolist() == [6, 7]
     assert input_buffers.seq_lens.tolist() == [7, 8]
+
+
+@pytest.mark.parametrize("dummy_run", [True, False])
+@pytest.mark.parametrize("advance", [True, False])
+def test_draft_lengths_are_exact_only_for_advancing_dummy_drafts(
+    monkeypatch, dummy_run, advance
+):
+    """Host lengths of draft steps grow by one a step. The device ones differ
+    after rejected tokens, or when the draft keeps its lengths fixed."""
+    monkeypatch.setattr(_TestSpeculator, "advance_draft_positions", advance)
+    batch = InputBatch.make_dummy(2, 8, InputBuffers(4, 8, torch.device("cpu")))
+    speculator = _make_speculator(monkeypatch, torch.zeros(4, 3))
+    speculator.num_speculative_steps = 3
+    speculator.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=64)
+    )
+    # The flag is set before the first use of the request inputs.
+    speculator._copy_request_inputs = Mock(side_effect=StopIteration)
+
+    with pytest.raises(StopIteration):
+        speculator.propose(
+            batch, {}, {}, torch.zeros(8, 3), *([None] * 7), dummy_run=dummy_run
+        )
+
+    assert speculator.draft_seq_lens_cpu_exact is (dummy_run and advance)
