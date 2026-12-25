@@ -102,6 +102,15 @@ class AttentionBackend(ABC):
         raise NotImplementedError
 
     @classmethod
+    def get_fast_prefill_backend_cls(cls) -> type["AttentionBackend"]:
+        """The backend for this backend's KV-sharing fast prefill layers. Override
+        when they need a custom metadata builder. `full_cls_name()` must differ from
+        this backend's, so that these layers get their own attention group."""
+        from vllm.v1.attention.backends.utils import create_fast_prefill_custom_backend
+
+        return create_fast_prefill_custom_backend("FastPrefill", cls)
+
+    @classmethod
     def full_cls_name(cls) -> tuple[str, str]:
         return (cls.__module__, cls.__qualname__)
 

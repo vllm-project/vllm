@@ -307,8 +307,11 @@ def kpool_compress_and_write_cache(
 
     page_size = kv_cache.shape[1]
     buf = kv_cache
-    slot_k = slot_k.contiguous()
-    slot_score = slot_score.contiguous()
+    # Row and slot strides are explicit kernel arguments.
+    if slot_k.stride(-1) != 1:
+        slot_k = slot_k.contiguous()
+    if slot_score.stride(-1) != 1:
+        slot_score = slot_score.contiguous()
     ape = ape.contiguous()
     loc = loc.contiguous()
     if write_mask is None:

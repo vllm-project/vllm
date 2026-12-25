@@ -7,6 +7,8 @@ from unittest import mock
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
+from vllm.config import CacheConfig, CompilationConfig, CompilationMode
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.models.qwen3_dflash2 import (
@@ -412,46 +414,8 @@ def test_selector_asks_for_fp32_proposal_logits():
     assert fill == float("-inf")
 
 
-def _mock_draft_configs(monkeypatch, hf_config, dtype=torch.float32):
-    """The current and draft vLLM configs for building a draft model on CPU."""
-    mock_current_vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            block_size=16,
-            user_specified_block_size=False,
-            kv_cache_dtype_skip_layers=[],
-            sliding_window_cache_dtype=None,
-            cache_dtype="auto",
-            sliding_window=None,
-            enable_prefix_caching=False,
-        ),
-        kv_transfer_config=None,
-        speculative_config=None,
-        attention_config=SimpleNamespace(
-            use_non_causal=False,
-            backend=None,
-            backend_per_kind={},
-        ),
-        parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=1,
-            decode_context_parallel_size=1,
-        ),
-        compilation_config=SimpleNamespace(
-            compile_custom_ops=False,
-            custom_ops="all",
-            enabled_custom_ops=set(),
-            static_forward_context={},
-            mode=0,  # CompilationMode.NONE is 0
-        ),
-        model_config=SimpleNamespace(
-            dtype=dtype,
-            is_mm_prefix_lm=False,
-            rswa_window=None,
-            head_dtype=None,
-        ),
-        kernel_config=SimpleNamespace(
-            linear_backend="auto",
-        ),
-    )
+def _draft_vllm_config(monkeypatch, hf_config, dtype=torch.float32):
+    """Build a real VllmConfig for instantiating a draft model on CPU."""
     monkeypatch.setattr(
         current_platform,
         "get_attn_backend_cls",
@@ -469,33 +433,36 @@ def _mock_draft_configs(monkeypatch, hf_config, dtype=torch.float32):
         MockGroup(),
     )
 
-    vllm_config = SimpleNamespace(
-        speculative_config=SimpleNamespace(
-            draft_model_config=SimpleNamespace(
-                hf_config=hf_config,
-                quantization=None,
-            ),
-            num_speculative_tokens=4,
-            enable_adaptive_verification=False,
-            prefill_context_kv_only=False,
-        ),
-        model_config=SimpleNamespace(
-            dtype=dtype,
-            is_mm_prefix_lm=False,
-            get_total_num_hidden_layers=lambda: 2,
-            get_vocab_size=lambda: hf_config.vocab_size,
-        ),
-        load_config=SimpleNamespace(
+    target_hidden_size = getattr(hf_config, "target_hidden_size", hf_config.hidden_size)
+    target_hf_config = {
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "vocab_size": hf_config.vocab_size,
+        "hidden_size": target_hidden_size,
+        "intermediate_size": hf_config.intermediate_size,
+        "num_hidden_layers": 2,
+        "num_attention_heads": hf_config.num_attention_heads,
+        "num_key_value_heads": hf_config.num_key_value_heads,
+        "max_position_embeddings": hf_config.max_position_embeddings,
+    }
+    vllm_config = create_test_vllm_config(
+        target_hf_config,
+        model_config_kwargs={"dtype": dtype},
+        cache_config=CacheConfig(block_size=16, enable_prefix_caching=False),
+        compilation_config=CompilationConfig(mode=CompilationMode.NONE),
+    )
+    speculative_config = SimpleNamespace(
+        draft_model_config=SimpleNamespace(
+            hf_config=hf_config,
             quantization=None,
-            quantization_param_path=None,
         ),
+        num_speculative_tokens=4,
+        enable_adaptive_verification=False,
+        prefill_context_kv_only=False,
     )
-    vllm_config.speculative_config.speculator_config = DFlash2SpeculatorConfig(
-        vllm_config.speculative_config
-    )
-    mock_current_vllm_config.speculative_config = vllm_config.speculative_config
-    vllm_config.compilation_config = mock_current_vllm_config.compilation_config
-    return mock_current_vllm_config, vllm_config
+    speculative_config.speculator_config = DFlash2SpeculatorConfig(speculative_config)
+    vllm_config.speculative_config = speculative_config
+    return vllm_config
 
 
 @pytest.mark.skip_global_cleanup
@@ -537,10 +504,10 @@ def test_candidate_model_decoder_layer_cls(monkeypatch, variant):
             "use_aux_hidden_state": False,
         },
     )
-    current_config, vllm_config = _mock_draft_configs(monkeypatch, hf_config)
+    vllm_config = _draft_vllm_config(monkeypatch, hf_config)
 
     # Instantiate the model under meta device to avoid parameter allocation issues
-    with set_current_vllm_config(current_config), torch.device("meta"):
+    with set_current_vllm_config(vllm_config), torch.device("meta"):
         model_cls = DFlash2Qwen3Model if variant == "dflash2" else LiLiCorr
         model = model_cls(vllm_config=vllm_config)
 
@@ -574,8 +541,8 @@ def test_dflash2_conv_block_matches_query_layout(
     from vllm.model_executor.models.qwen3_dflash2 import DFlash2Qwen3Model
 
     hf_config = _dflash2_hf_config(dflash_flag, top_level_flag, expected_block_size)
-    current_config, vllm_config = _mock_draft_configs(monkeypatch, hf_config)
-    with set_current_vllm_config(current_config), torch.device("meta"):
+    vllm_config = _draft_vllm_config(monkeypatch, hf_config)
+    with set_current_vllm_config(vllm_config), torch.device("meta"):
         model = DFlash2Qwen3Model(vllm_config=vllm_config)
 
     assert model.layers[0].attention_conv.block_size == expected_block_size
@@ -589,9 +556,9 @@ def test_dflash2_rejects_conflicting_sample_from_anchor(monkeypatch):
     from vllm.model_executor.models.qwen3_dflash2 import DFlash2Qwen3Model
 
     hf_config = _dflash2_hf_config(True, False, 4)
-    current_config, vllm_config = _mock_draft_configs(monkeypatch, hf_config)
+    vllm_config = _draft_vllm_config(monkeypatch, hf_config)
     with (
-        set_current_vllm_config(current_config),
+        set_current_vllm_config(vllm_config),
         torch.device("meta"),
         pytest.raises(ValueError, match="Conflicting sample_from_anchor"),
     ):
@@ -661,12 +628,14 @@ def test_beam_dflash2_loads_every_checkpoint_tensor(monkeypatch):
             "target_layer_ids": [0, 1],
         },
     )
-    current_config, vllm_config = _mock_draft_configs(monkeypatch, hf_config)
-    with set_current_vllm_config(current_config):
+    vllm_config = _draft_vllm_config(monkeypatch, hf_config)
+    with set_current_vllm_config(vllm_config):
         model = DFlash2BeamForCausalLM(vllm_config=vllm_config)
 
+    target_hidden = vllm_config.model_config.get_hidden_size()
+    num_target_layers = len(hf_config.dflash_config["target_layer_ids"])
     shapes = {
-        "fc.weight": (hidden, 2 * hidden),
+        "fc.weight": (hidden, num_target_layers * target_hidden),
         "hidden_norm.weight": (hidden,),
         "norm.weight": (hidden,),
         "candidate_selector.hidden_projection.weight": (rank, hidden),
@@ -736,16 +705,18 @@ def test_dflash_fc_runs_fp32_target_hidden_states_in_draft_dtype(monkeypatch):
         hidden_act="silu",
         dflash_config={"mask_token_id": 99, "target_layer_ids": [0, 1]},
     )
-    current_config, vllm_config = _mock_draft_configs(
-        monkeypatch, hf_config, dtype=torch.bfloat16
-    )
-    with set_current_vllm_config(current_config):
+    vllm_config = _draft_vllm_config(monkeypatch, hf_config, dtype=torch.bfloat16)
+    with set_current_vllm_config(vllm_config):
         model = DFlashQwen3ForCausalLM(vllm_config=vllm_config)
     fc = model.model.fc
     torch.manual_seed(0)
     torch.nn.init.normal_(fc.weight)
     fc.quant_method.process_weights_after_loading(fc)
-    aux_hidden_states = torch.randn(3, 2 * hidden, dtype=torch.float32)
+    target_hidden = vllm_config.model_config.get_hidden_size()
+    num_target_layers = len(hf_config.dflash_config["target_layer_ids"])
+    aux_hidden_states = torch.randn(
+        3, num_target_layers * target_hidden, dtype=torch.float32
+    )
 
     combined = model.combine_hidden_states(aux_hidden_states)
 

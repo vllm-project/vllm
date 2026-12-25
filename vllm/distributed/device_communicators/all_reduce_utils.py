@@ -82,6 +82,15 @@ SYMM_MEM_ALL_REDUCE_MAX_SIZES = {
     },
 }
 
+# Inclusive per-rank input limit (bytes) for FlashInfer PCIe IPC all-reduce,
+# keyed by (compute capability, world size); unlisted entries are disabled.
+# Tuned on full-P2P PCIe RTX PRO 4500/6000 hosts.
+FLASHINFER_PCIE_IPC_ALL_REDUCE_MAX_SIZES: dict[tuple[int, int], int] = {
+    (120, 2): 8 * MiB,
+    (120, 4): 16 * KiB,
+    (120, 8): 1 * MiB,
+}
+
 # Inclusive per-rank input limit for standalone FlashInfer MNNVL all-reduce.
 # The key is (compute capability, world size, node count).
 FI_MNNVL_ALLREDUCE_MAX_SIZE_MB: dict[tuple[int, int, int], float] = {

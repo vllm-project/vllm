@@ -152,21 +152,29 @@ def _compute_topk_logprobs(
     }
 
 
+# Per-rank workspace budget for local logits (2 B) + fp32 logsumexp (4 B).
+_TOPK_LOGITS_BUDGET_BYTES = 512 << 20
+_TOPK_LOGITS_BYTES_PER_ELEM = 6
+
+
 def _bind_topk_logprobs(
     model: torch.nn.Module, vllm_config: VllmConfig
 ) -> FieldSnapshot:
-    from vllm.v1.worker.gpu.sample.prompt_logprob import (
-        CHUNK_SIZE as PROMPT_LOGPROBS_CHUNK_SIZE,
-    )
     from vllm.v1.worker.gpu.sample.prompt_logprob import TOPK_MAX_ELEMENTS
 
     k = vllm_config.aux_output_config.return_topk_logprobs
     assert k is not None and k > 0
     logits_processor, lm_head = _resolve_topk_head(model, k)
     tp_size = max(1, int(getattr(lm_head, "tp_size", 1)))
-    chunk_size = max(
-        1, min(PROMPT_LOGPROBS_CHUNK_SIZE * tp_size, TOPK_MAX_ELEMENTS // k)
+    vocab_per_rank = getattr(lm_head, "num_embeddings_per_partition", None)
+    if not isinstance(vocab_per_rank, int) or vocab_per_rank <= 0:
+        vocab_per_rank = getattr(logits_processor, "org_vocab_size", 0) or 0
+    max_rows_logits = (
+        _TOPK_LOGITS_BUDGET_BYTES // (vocab_per_rank * _TOPK_LOGITS_BYTES_PER_ELEM)
+        if isinstance(vocab_per_rank, int) and vocab_per_rank > 0
+        else TOPK_MAX_ELEMENTS
     )
+    chunk_size = max(1, min(max_rows_logits, TOPK_MAX_ELEMENTS // (k * tp_size)))
 
     def _snapshot(
         num_rows: int, ctx: FieldCaptureContext

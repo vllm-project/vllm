@@ -355,6 +355,10 @@ class ECConnectorBase(ABC):
         """
         return set()
 
+    def take_evictable_items(self) -> Iterable[str]:
+        """Cached items to evict in this step unless a request references them."""
+        return ()
+
     def update_state_after_free(self, request: "Request", index: int):
         """Notify the connector that an encoder cache entry was released."""
         return
