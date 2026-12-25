@@ -1,62 +1,68 @@
 # Custom Logits Processors
 
-A logits processor changes the scores of candidate tokens before vLLM samples
-the next token. You can load your own processor when the engine starts and
-configure it separately for each request.
+A logits processor changes the scores of candidate tokens before vLLM samples the next token. For generation models, you can load a processor when the engine starts and configure it separately for each request.
 
-Suppose request A asks to keep only token 67, while request B uses the model's
-usual distribution. The sampler passes both requests to your processor in one
-tensor. If B comes first on the next step, how does the processor know which
-row to change?
+Suppose request A asks to keep only token 67 and request B opts out. The sampler passes both requests to the same processor. A might occupy the first row of the logits tensor now, the second row on the next step, or several rows during speculative decoding.
 
-## How does a logits row find its request?
+[Model Runner V2 (MRV2)](../design/model_runner_v2.md) gives each active request a **slot** in a persistent table. Store the request's settings in that slot. Each time the sampler calls `apply()`, it provides a mapping from the current logits rows to their slots.
 
-[Model Runner V2 (MRV2)](../design/model_runner_v2.md) gives each active
-request a **slot** in a persistent table. The slot stays fixed until
-the request leaves the batch. On each step, the runner builds a mapping from the
-current batch to those slots. This lets the runner reorder the batch without
-moving every processor's state.
+## From logits rows to request slots
 
-In this example, A occupies slot 2 and B occupies slot 5. Each row of
-`logits` holds one score per vocabulary token. Follow the arrows to find
-the setting for each row.
+Each row of `logits` holds one score per vocabulary token. Suppose the runner assigns slot 2 to A and slot 5 to B. When the batch order changes, the runner updates the mapping and the processor keeps its settings in place.
 
 ```text
-                  Step 1                        Step 2
-              row   slot   target           row   slot   target
-                0 --> 2 --> 67  (A)           0 --> 5 --> off (B)
-                1 --> 5 --> off (B)           1 --> 2 --> 67  (A)
+                 Step 1                       Step 2
+             row   slot   target          row   slot   target
+          A    0 --> 2 --> 67          B    0 --> 5 --> off
+          B    1 --> 5 --> off         A    1 --> 2 --> 67
 
-row to slot       [2, 5]                        [5, 2]
+row to slot      [2, 5]                       [5, 2]
 ```
 
-With [speculative decoding](speculative_decoding/README.md), a request can
-occupy several rows in one step. Suppose A has two draft tokens and B has
-none. A needs two rows to verify the draft tokens and one more to predict
-the next token if both are accepted.
+On step 2, row 0 maps to slot 5, so the processor leaves it alone. Row 1 maps to slot 2, so the processor keeps token 67.
+
+### When one request has several rows
+
+With [speculative decoding](speculative_decoding/README.md), suppose A has two draft tokens and B has none. The target model produces two rows to verify A's draft tokens and one more to predict the next token if both are accepted.
+
+The sampler passes two mappings in the [`LogitsContext`][vllm.v1.worker.gpu.sample.logits_processor.interface.LogitsContext] argument to `apply(logits, ctx)`. `ctx.idx_mapping` has one entry per request. **`ctx.expanded_idx_mapping` has one entry per logits row.**
 
 ```text
-Batch position       0       1
-Request              B       A
-idx_mapping          5       2
-                     |       +-------+-------+
-                     |       |       |       |
-Logits row           0       1       2       3
-expanded_idx_mapping 5       2       2       2
-Target              off     67      67      67
+Request                    B       A
+ctx.idx_mapping            5       2
+                           |       +-------+-------+
+                           |       |       |       |
+Logits row                 0       1       2       3
+ctx.expanded_idx_mapping   5       2       2       2
+ctx.expanded_local_pos     0       0       1       2
+Target                    off     67      67      67
 ```
 
-The sampler passes the mapping to `apply(logits, ctx)` in
-[`LogitsContext`][vllm.v1.worker.gpu.sample.logits_processor.interface.LogitsContext].
-`ctx.idx_mapping` has one entry per request.
-**`ctx.expanded_idx_mapping` has one entry per logits row.** A single lookup,
-`targets[ctx.expanded_idx_mapping]`, works for both layouts.
+With `-1` for requests that opt out, `targets[ctx.expanded_idx_mapping]` gives `[-1, 67, 67, 67]`. All three rows for A use the same setting. If a rule depends on the position within a request, `ctx.expanded_local_pos` distinguishes those rows.
 
-## Let the CPU prepare the next step
+## Implement the processor
 
-The CPU can prepare the next batch while the GPU is still sampling the
-current one. MRV2 separates the work that happens when a request joins
-the batch from the work that happens on every sampling step.
+Subclass [`LogitsProcessor`][vllm.v1.worker.gpu.sample.logits_processor.interface.LogitsProcessor] from `vllm.v1.worker.gpu.sample.logits_processor`. The `v1` package contains the MRV2 interface. The loader rejects processors written for Model Runner V1.
+
+Only `apply()` is abstract. A processor that applies the same rule to every row can implement just that method. For a per-request rule, the hooks separate request setup from the work repeated at each sampling step.
+
+| Hook | What it does |
+| --- | --- |
+| `__init__(vllm_config, req_states)` | Allocate storage for `req_states.max_num_reqs` slots. Treat the runner's [request state][vllm.v1.worker.gpu.sample.logits_processor.interface.LogitsProcRequestState] as read-only. |
+| `validate_params(sampling_params)` | Check arguments at request admission. Implement this as a class method and raise `ValueError` for invalid values. |
+| `add_request(req_idx, sampling_params)` | Initialize slot `req_idx` and return whether the request uses this processor. |
+| `apply_staged_writes()` | Flush pending updates together before the forward pass on steps that admit requests. |
+| `apply(logits, ctx)` | Return the updated `float32` tensor of shape `[num_logits_rows, vocab_size]`. You can modify it in place. |
+
+**Returning `False` from `add_request()` does not filter out rows.** The sampler can skip the processing pipeline if no request needs it. When A and B are processed together, `apply()` receives both requests and must leave B's rows unchanged.
+
+**Always initialize the slot, even when a request opts out.** The runner releases a slot when a request finishes or is preempted. There is no removal hook. If C takes over slot 2 and omits the setting, `add_request()` must clear A's target or C will inherit token 67.
+
+If your processor uses token history, keep a reference to `req_states` in `__init__()`. The runner updates `req_states.all_token_ids` in place with committed tokens up to each slot's `total_len`. The current draft tokens are in `ctx.input_ids`.
+
+### Stage updates before the forward pass
+
+The CPU can prepare the next batch while the GPU is still sampling the current one. In the example below, `add_request()` updates a CPU table. After both requests have joined, `apply_staged_writes()` queues one copy of the table for the GPU.
 
 ```text
 CPU   add_request(A)   add_request(B)    apply_staged_writes()
@@ -67,34 +73,9 @@ GPU   finish the previous step  ----------------+--> copy --> forward --> apply(
                                                       current row map ---+
 ```
 
-Subclass [`LogitsProcessor`][vllm.v1.worker.gpu.sample.logits_processor.interface.LogitsProcessor].
-Use the MRV2 interface shown below even though the Python import path
-contains `v1`. The loader rejects processors written for Model Runner V1.
+### Where the processor runs
 
-Only `apply()` is abstract. A processor that applies the same rule to every
-row can implement just that method. Add the other hooks as needed.
-
-| Hook | When to use it |
-| --- | --- |
-| `__init__(vllm_config, req_states)` | Allocate space for `req_states.max_num_reqs` slots. Keep a reference to the read-only request state if you need token history. |
-| `validate_params(sampling_params)` | Check request arguments in this class method and raise `ValueError` for invalid values. |
-| `add_request(req_idx, sampling_params)` | Initialize the slot and return whether the request uses this processor. |
-| `apply_staged_writes()` | Flush the accumulated updates once before the forward pass on steps that admit new requests. |
-| `apply(logits, ctx)` | Transform the batch of shape `[num_logits_rows, vocab_size]` and return the logits. You can modify them in place. |
-
-Two consequences matter for A and B.
-
-- **A disabled request still has rows.** Returning `False` for B helps the
-  sampler skip processing when the whole batch can bypass it. Since A needs
-  the processor, `apply()` receives both requests and must leave B's rows alone.
-- **A slot can change owners.** When A finishes, a new request C can reuse
-  slot 2. There is no removal hook. If C omits the setting, `add_request()`
-  must clear slot 2 or C will inherit A's token 67.
-
-## Where the processor runs
-
-The order matters because a previous stage may have already ruled out a
-token, and a later stage may override your choice.
+The sampler calls custom processors after it applies token restrictions and before it scales logits by temperature.
 
 ```text
 Model logits
@@ -112,16 +93,11 @@ Temperature, min_p, top_k / top_p
 Sampling
 ```
 
-Your processor sees unscaled scores. Preserve any `-inf` masks from earlier
-stages. If a request exhausts its thinking budget, the sampler can still
-force the end marker after your processor runs.
+If the grammar has already masked token 67 with `-inf`, forcing it would either violate the grammar or leave no valid token. The example leaves that row unchanged. A later stage can still force the end marker when the request exhausts its thinking budget.
 
 ## Example processor for a single allowed token
 
-Save this example as `target_token.py`. A request opts in by supplying a
-`target_token` ID. The processor rejects negative IDs. If the ID exceeds the
-vocabulary range or an earlier stage has masked the token, it leaves the
-row unchanged.
+Save this example as `target_token.py`. The processor rejects negative IDs and non-integer values. If `target_token` is missing or greater than or equal to the vocabulary size, the processor leaves the request's logits unchanged.
 
 ```python
 import torch
@@ -159,31 +135,18 @@ class TargetTokenLogitsProcessor(LogitsProcessor):
         return logits.masked_fill_(allowed & ~selected, -torch.inf)
 ```
 
-The example keeps the CPU free to prepare the next step in two ways.
+- **Copy a snapshot.** `self.host.pin_memory()` makes a separate pinned copy. The CPU can update `self.host` for the next step while the GPU is still reading the snapshot.
+- **Keep the decision on the GPU.** `allowed` has shape `[num_logits_rows, 1]` and is true only where the selected token has a finite score. For B, `-1` matches no token. Using `torch.nonzero()` on a CUDA mask to collect enabled rows would make the CPU wait for the GPU to determine the result size.
 
-- **Copy a snapshot.** The CPU can update `self.host` for the next step
-  while the GPU reads the separate pinned copy. Reusing a single mutable
-  pinned buffer could overwrite the values before the GPU finishes reading them.
-- **Keep the decision on the GPU.** The `allowed` tensor has shape
-  `[num_logits_rows, 1]`. For B, the sentinel `-1` matches no token, so the
-  mask leaves the entire row alone. Using `torch.nonzero()` to collect just
-  the enabled rows would make the CPU wait for the GPU to determine how
-  many rows matched.
-
-This example builds a mask the size of the logits tensor for clarity.
-For a large vocabulary, account for that temporary memory when designing
-your processor.
+This example builds a mask the size of the logits tensor for clarity. For a large vocabulary, account for that temporary memory when designing your processor.
 
 ## Load the processor and configure requests
 
-Load the class once at engine startup. Each request can pass
-[custom arguments](custom_arguments.md) to the loaded processor. The set of
-available processors stays fixed for the lifetime of the engine.
+The set of processors stays fixed for the lifetime of the engine. Each request can supply [custom arguments](custom_arguments.md) to the loaded processors.
 
 ### Offline inference
 
-Pass the class or its import path (`module:ClassName`) to `LLM`. Here A
-requests token 67 and B omits the setting.
+Pass the class or its import path (`module:ClassName`) to `LLM`. Here A and B use the same prompt. Only A supplies `target_token` in `SamplingParams.extra_args`.
 
 ```python
 from vllm import LLM, SamplingParams
@@ -206,21 +169,20 @@ if __name__ == "__main__":
         print(output.outputs[0].token_ids)
 ```
 
-For `AsyncLLM`, pass the same `logits_processors` list to `AsyncEngineArgs`
-and the per-request `SamplingParams` to `generate()`.
+The first line should print `[67]`. The second request samples normally and can also produce 67 by chance.
+
+For `AsyncLLM`, pass the same `logits_processors` list to `AsyncEngineArgs` and the per-request `SamplingParams` to `generate()`.
 
 ### Online serving
 
-Make the module importable by the server and its workers. If you saved
-`target_token.py` in the current directory, run the following command.
+Make the module importable by the server and its workers. If you saved `target_token.py` in the current directory, run the following command.
 
 ```bash
 PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" vllm serve facebook/opt-125m \
     --logits-processors target_token:TargetTokenLogitsProcessor
 ```
 
-Send `vllm_xargs` in the request body. The processor receives these values
-in `sampling_params.extra_args`.
+Send `vllm_xargs` in the request body. The processor receives these values in `sampling_params.extra_args`.
 
 ```bash
 curl http://localhost:8000/v1/completions \
@@ -233,19 +195,15 @@ curl http://localhost:8000/v1/completions \
     }'
 ```
 
-With the OpenAI Python SDK, pass
-`extra_body={"vllm_xargs": {"target_token": 67}}` to `client.completions.create()`.
+With the OpenAI Python SDK, pass `extra_body={"vllm_xargs": {"target_token": 67}}` to `client.completions.create()`.
 
 ### Automatic loading with Python entry points
 
-To load the processor automatically, register it in your package's
-`pyproject.toml` and install the package in the vLLM environment.
+To load the processor automatically, register it in your package's `pyproject.toml` and install the package in the vLLM environment.
 
 ```toml
 [project.entry-points."vllm.logits_processors"]
 target_token = "target_token:TargetTokenLogitsProcessor"
 ```
 
-For generation models, vLLM loads all processors in this entry point group
-before those listed explicitly. Choose one registration method per
-processor to avoid applying it twice.
+For generation models, vLLM loads processors in this entry point group before those listed explicitly. Choose one registration method per processor to avoid applying it twice.
