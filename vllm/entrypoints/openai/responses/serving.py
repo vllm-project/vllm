@@ -769,6 +769,7 @@ class OpenAIServingResponses(GenerateBaseServing):
             else:
                 status = "incomplete"
         elif isinstance(context, ParsableContext):
+            self._raise_if_error(context.finish_reason, request.request_id)
             output = context.make_response_output_items()
 
             if request.enable_response_messages:

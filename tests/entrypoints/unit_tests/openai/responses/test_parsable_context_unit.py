@@ -23,7 +23,9 @@ from vllm.entrypoints.generate.base.protocol import (
 from vllm.entrypoints.mcp.tool import HarmonyPythonTool
 from vllm.entrypoints.openai.responses.context import ParsableContext
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.entrypoints.openai.responses.utils import construct_input_messages
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.parser import ParserManager
 from vllm.parser.abstract_parser import DelegatingParser
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -249,14 +251,18 @@ def test_process_empty_text_without_parser():
     ctx.append_output(_make_request_output(text=""))
 
     assert len(ctx.response_messages) == 0
+    assert not ctx.need_builtin_tool_call()
 
 
 def test_process_empty_text_with_parser():
     """Empty text with parser produces no output items."""
-    ctx = _make_context(_NoOpParser)
+    ctx = _make_context(
+        _NoOpParser, response_messages=construct_input_messages(request_input="hi")
+    )
     ctx.append_output(_make_request_output(text=""))
 
-    assert len(ctx.response_messages) == 0
+    assert ctx.make_response_output_items() == []
+    assert not ctx.need_builtin_tool_call()
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +325,26 @@ def test_process_extracts_tool_calls():
     assert tool_item.name == "get_weather"
     assert tool_item.arguments == '{"location": "Paris"}'
     assert tool_item.status == "completed"
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "should_call"), [("stop", True), ("error", False)]
+)
+def test_parsable_context_builtin_tool_dispatch(finish_reason, should_call):
+    """A failed turn must not dispatch even a fully parsed built-in tool call."""
+    ctx = _make_context(
+        ParserManager.get_parser(tool_parser_name="hermes", enable_auto_tools=True),
+        request=_make_request(
+            tools=[{"type": "code_interpreter", "container": {"type": "auto"}}]
+        ),
+        available_tools=["python"],
+        enable_auto_tools=True,
+    )
+    text = '<tool_call>{"name":"code_interpreter","arguments":{"code":"1"}}</tool_call>'
+    ctx.append_output(_make_request_output(text=text, finish_reason=finish_reason))
+
+    assert isinstance(ctx.response_messages[-1], ResponseFunctionToolCall)
+    assert ctx.need_builtin_tool_call() is should_call
 
 
 @pytest.mark.parametrize(

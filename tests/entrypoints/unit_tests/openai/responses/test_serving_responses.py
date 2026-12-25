@@ -73,6 +73,7 @@ from vllm.entrypoints.openai.responses.streaming_events import (
     StreamingState,
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+from vllm.exceptions import GenerationError
 from vllm.inputs import tokens_input
 from vllm.logprobs import Logprob as SampleLogprob
 from vllm.outputs import CompletionOutput, RequestOutput
@@ -1472,6 +1473,23 @@ async def _run_full_generator(serving, request, context, tokenizer):
         tokenizer=tokenizer,
         request_metadata=RequestResponseMetadata(request_id="req"),
     )
+
+
+@pytest.mark.asyncio
+async def test_parsable_context_raises_on_partial_generation_error():
+    serving, tokenizer = _make_qwen3_serving()
+    request = ResponsesRequest(input="hi", store=False)
+    context = ParsableContext(
+        response_messages=[],
+        tokenizer=tokenizer,
+        parser_cls=None,
+        request=request,
+        available_tools=None,
+    )
+    context.append_output(_make_request_output("partial", [10], finish_reason="error"))
+
+    with pytest.raises(GenerationError):
+        await _run_full_generator(serving, request, context, tokenizer)
 
 
 @pytest.mark.asyncio
