@@ -673,7 +673,7 @@ class NemotronShortcutProcessingInfo(BaseProcessingInfo):
         self, modalities: Collection[str]
     ) -> Collection[str]:
         # EVS counts the kept tokens, but the encoder runs on every patch.
-        if self.ctx.get_mm_config().video_pruning_rate and "video" in modalities:
+        if self.ctx.get_mm_config().get_video_pruning_rate() and "video" in modalities:
             return ("video",)
         return ()
 
@@ -717,7 +717,7 @@ class NemotronShortcutProcessingInfo(BaseProcessingInfo):
         processor = self.get_hf_processor()
         multiple = processor.patch_size * processor.spatial_merge_size
         rows, cols = frame.height // multiple, frame.width // multiple
-        pruning_rate = self.ctx.get_mm_config().video_pruning_rate or 0.0
+        pruning_rate = self.ctx.get_mm_config().get_video_pruning_rate() or 0.0
         # EVS keeps at least one whole grid, more than the rate for few grids.
         # Each grid row ends with a break token.
         return num_grids * rows + compute_retained_tokens_count(
@@ -750,7 +750,7 @@ class NemotronShortcutProcessingInfo(BaseProcessingInfo):
         profiles = [profile(self.get_video_frame_size())]
         config = self.get_hf_config()
         if not (
-            self.ctx.get_mm_config().video_pruning_rate
+            self.ctx.get_mm_config().get_video_pruning_rate()
             and getattr(config, "video_maintain_aspect_ratio", False)
         ):
             return profiles
@@ -778,7 +778,7 @@ class NemotronShortcutProcessingInfo(BaseProcessingInfo):
     ) -> Mapping[str, int] | None:
         # Without EVS the dummy video has the most tokens. With EVS it has the
         # most encoder work instead, so count the tokens here.
-        if not self.ctx.get_mm_config().video_pruning_rate:
+        if not self.ctx.get_mm_config().get_video_pruning_rate():
             return None
         processor = self.get_hf_processor()
         max_tokens = {}
@@ -1015,7 +1015,7 @@ class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
         def encode(text: str) -> list[int]:
             return processor.tokenizer.encode(text, add_special_tokens=False)
 
-        pruning_rate = self.info.ctx.get_mm_config().video_pruning_rate
+        pruning_rate = self.info.ctx.get_mm_config().get_video_pruning_rate()
 
         def tubelet_video_replacement(item_idx: int):
             item = out_mm_kwargs["video"][item_idx]
@@ -1210,7 +1210,9 @@ class NemotronShortcutForConditionalGeneration(
         self.video_temporal_patch_size = get_video_temporal_patch_size(config)
         model_config = vllm_config.model_config
         assert model_config.multimodal_config is not None
-        self.video_pruning_rate = model_config.multimodal_config.video_pruning_rate
+        self.video_pruning_rate = (
+            model_config.multimodal_config.get_video_pruning_rate()
+        )
         if self.video_pruning_rate:
             if model_config.multimodal_config.mm_encoder_only:
                 raise ValueError("Nemotron Shortcut EVS needs the language model")

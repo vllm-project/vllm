@@ -320,7 +320,7 @@ class Exaone4_5_ForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
         self.config = config
         self.model_config = vllm_config.model_config
         self.multimodal_config = multimodal_config
-        self.video_pruning_rate = multimodal_config.video_pruning_rate
+        self.video_pruning_rate = multimodal_config.get_video_pruning_rate()
         self.is_multimodal_pruning_enabled = (
             multimodal_config.is_multimodal_pruning_enabled()
         )

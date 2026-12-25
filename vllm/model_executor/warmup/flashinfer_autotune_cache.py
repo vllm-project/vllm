@@ -115,8 +115,8 @@ def _flashinfer_mm_encoder_autotune_hash(
         {
             "encoder_config": hash_config(mm_config),
             "enable_chunked_prefill": enable_chunked_prefill,
-            "video_pruning_rate": mm_config.video_pruning_rate,
-            "video_pruning_method": mm_config.video_pruning_method,
+            "video_pruning_rate": mm_config.vision_pruning_rate,
+            "video_pruning_method": mm_config.vision_pruning_method,
             "mm_processor_kwargs": normalize_value(mm_config.mm_processor_kwargs),
             "limit_per_prompt": normalize_value(mm_config.limit_per_prompt),
         }

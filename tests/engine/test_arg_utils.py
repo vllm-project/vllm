@@ -975,6 +975,48 @@ def test_ir_op_priority_deprecation_warning(caplog_vllm, disable_log_dedup):
 
 
 @pytest.mark.parametrize(
+    ("pruning_flags", "expected"),
+    [
+        (["--video-pruning-rate", "0.5"], ("evs", 0.5)),
+        (
+            ["--video-pruning-method", "vidcom2", "--vision-pruning-rate", "0.5"],
+            ("vidcom2", 0.5),
+        ),
+    ],
+)
+def test_video_pruning_flags_alias_vision_pruning(
+    pruning_flags, expected, caplog_vllm, disable_log_dedup
+):
+    """The pre-unification flags still enable pruning, but warn that they go away."""
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(["--model", "Qwen/Qwen3-VL-4B-Instruct", *pruning_flags])
+    engine_args = EngineArgs.from_cli_args(args)
+
+    mm_config = engine_args.create_model_config().multimodal_config
+    assert mm_config is not None
+    assert mm_config.get_vision_pruning_spec() == expected
+    assert (
+        "are deprecated; use --vision-pruning-rate and --vision-pruning-method instead"
+        in caplog_vllm.text
+    )
+
+
+@pytest.mark.parametrize(
+    "pruning_flags",
+    [
+        ["--video-pruning-rate", "0.5", "--vision-pruning-rate", "0.5"],
+        ["--video-pruning-method", "evs", "--vision-pruning-method", "rate"],
+    ],
+)
+def test_video_pruning_flags_conflict_with_vision_pruning(pruning_flags):
+    """A pruning setting given through both spellings is ambiguous."""
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(["--model", "Qwen/Qwen3-VL-4B-Instruct", *pruning_flags])
+    with pytest.raises(ValueError, match="only one allowed at a time"):
+        EngineArgs.from_cli_args(args).create_model_config()
+
+
+@pytest.mark.parametrize(
     ("input_json", "expected_json"),
     [
         # Decimal suffixes (lowercase)

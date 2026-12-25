@@ -371,30 +371,44 @@ When `mm_device_do_normalize` is enabled (the default for models that support it
 
 Full example: [examples/generate/multimodal/vision_language_offline.py](../../examples/generate/multimodal/vision_language_offline.py)
 
-#### Video Token Pruning
+#### Vision Token Pruning
 
-For supported models, vLLM can prune video tokens after the vision encoder to
-reduce prefill time and KV cache usage, at some cost in accuracy. Set
-`--video-pruning-rate <q>` to prune the fraction `q` of video tokens from each
-video, and `--video-pruning-method` to choose the training-free algorithm:
+For supported models, vLLM can prune image and video tokens after the vision
+encoder to reduce prefill time and KV cache usage, at some cost in accuracy.
+Set `--vision-pruning-rate <q>` to prune the fraction `q` of vision tokens,
+and `--vision-pruning-method` to choose the training-free algorithm:
 
-- **`evs`** (Efficient Video Sampling, default): drops the tokens with the
-  lowest temporal dissimilarity to the previous frame. The first frame is
-  always fully retained.
-- **`vidcom2`** (Video Compression Commander): scores tokens by similarity to
-  video-level and frame-level feature centers and gives distinctive frames a
-  larger share of the budget. At least one token per frame is retained.
+- **`evs`** (Efficient Video Sampling, default, video only): drops the tokens
+  with the lowest temporal dissimilarity to the previous frame. The first
+  frame is always fully retained.
+- **`vidcom2`** (Video Compression Commander, video only): scores tokens by
+  similarity to video-level and frame-level feature centers and gives
+  distinctive frames a larger share of the budget. At least one token per
+  frame is retained.
+- **`rate`** (Redundancy-Aware Token Eviction, image only): scores tokens by
+  their similarity to a small pivot set of representative tokens and drops the
+  most redundant fraction. At least one token is always retained. Video
+  support is planned.
+
+A method only prunes the modalities it supports; inputs of other modalities
+are left untouched (a launch-time log message says so). Selecting a method the
+model does not implement at all is rejected at startup.
 
 ```bash
+# Prune 75% of video tokens with VidCom2
 vllm serve Qwen/Qwen3-VL-8B-Instruct \
-    --video-pruning-rate 0.75 --video-pruning-method vidcom2
+    --vision-pruning-rate 0.75 --vision-pruning-method vidcom2
+
+# Prune 50% of image tokens with RATE
+vllm serve Qwen/Qwen3-VL-8B-Instruct \
+    --vision-pruning-rate 0.5 --vision-pruning-method rate
 ```
 
 !!! note
     `evs` is supported by all models implementing multimodal pruning;
-    `vidcom2` is currently supported by Qwen3-VL only. Unsupported combinations
-    are rejected at startup. Enabling video pruning also disables encoder CUDA
-    graphs, since the retained token count becomes data-dependent.
+    `vidcom2` and `rate` are currently supported by the Qwen3-VL family only.
+    Enabling vision pruning also disables encoder CUDA graphs, since the
+    retained token count becomes data-dependent.
 
 ### Audio Inputs
 

@@ -203,7 +203,7 @@ class OmniEVIEBackbone(Qwen3_5ForConditionalGeneration, SupportsLateInteraction)
         self.model_config = model_config
         self.multimodal_config = multimodal_config
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
-        self._init_video_pruning(multimodal_config)
+        self._init_vision_pruning(multimodal_config)
         self._tokenizer = cached_tokenizer_from_config(model_config)
         self.use_deepstack = hasattr(config.vision_config, "deepstack_visual_indexes")
         self.deepstack_num_level = (

@@ -55,10 +55,12 @@ from transformers.video_utils import VideoMetadata
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.multimodal import (
+    IMAGE_PRUNING_METHODS,
+    VIDEO_PRUNING_METHODS,
     MultiModalConfig,
     MultiModalDummyOptions,
     VideoDummyOptions,
-    VideoPruningMethod,
+    VisionPruningMethod,
 )
 from vllm.distributed import get_pp_group, parallel_state
 from vllm.inputs import MultiModalDataDict
@@ -86,6 +88,12 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.image_prune.rate import (
+    compute_retained_tokens_count as rate_compute_retained_tokens_count,
+)
+from vllm.multimodal.image_prune.rate import (
+    compute_retention_mask_rate,
+)
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalFieldConfig,
@@ -906,6 +914,13 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
             seq_len, num_videos, max_frames_per_video=max_frames_per_video
         )
 
+    def get_max_image_tokens(self) -> int:
+        max_tokens = super().get_max_image_tokens()
+        pruning_spec = self.ctx.get_mm_config().get_vision_pruning_spec()
+        if pruning_spec is not None and pruning_spec[0] in IMAGE_PRUNING_METHODS:
+            return rate_compute_retained_tokens_count(max_tokens, pruning_spec[1])
+        return max_tokens
+
     def get_max_video_tokens(
         self,
         seq_len: int,
@@ -1476,6 +1491,14 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             assert isinstance(grid_thw, torch.Tensor)
 
             num_tokens = int(grid_thw.prod()) // merge_length
+            image_pruning_spec = self.info.ctx.get_mm_config().get_vision_pruning_spec()
+            if (
+                image_pruning_spec is not None
+                and image_pruning_spec[0] in IMAGE_PRUNING_METHODS
+            ):
+                num_tokens = rate_compute_retained_tokens_count(
+                    num_tokens, image_pruning_spec[1]
+                )
             return [hf_processor.image_token_id] * num_tokens
 
         def get_video_replacement_qwen3vl(item_idx: int):
@@ -1494,7 +1517,12 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             num_frames = int(grid_thw[0])
             tokens_per_frame_base = int(grid_thw[1:].prod()) // merge_length
 
-            pruning_spec = self.info.ctx.get_mm_config().get_video_pruning_spec()
+            pruning_spec = self.info.ctx.get_mm_config().get_vision_pruning_spec()
+            if pruning_spec is not None and (
+                pruning_spec[0] not in VIDEO_PRUNING_METHODS
+            ):
+                # Image-only pruning methods leave videos untouched.
+                pruning_spec = None
             if pruning_spec is not None:
                 method, prune_q = pruning_spec
                 count_fn = (
@@ -1763,6 +1791,7 @@ class Qwen3VLForConditionalGeneration(
     supports_tower_connector_lora = True
     supports_mm_device_do_normalize = True
 
+    supported_image_pruning_methods = ("rate",)
     supported_video_pruning_methods = ("evs", "vidcom2")
 
     # To ensure correct weight loading and mapping.
@@ -1783,13 +1812,13 @@ class Qwen3VLForConditionalGeneration(
 
         raise ValueError("Only image or video modality is supported")
 
-    def _init_video_pruning(self, multimodal_config: MultiModalConfig) -> None:
-        pruning_spec = multimodal_config.get_video_pruning_spec()
+    def _init_vision_pruning(self, multimodal_config: MultiModalConfig) -> None:
+        pruning_spec = multimodal_config.get_vision_pruning_spec()
         if pruning_spec is None:
-            self.video_pruning_method: VideoPruningMethod | None = None
-            self.video_pruning_rate = multimodal_config.video_pruning_rate
+            self.vision_pruning_method: VisionPruningMethod | None = None
+            self.vision_pruning_rate: float | None = None
         else:
-            self.video_pruning_method, self.video_pruning_rate = pruning_spec
+            self.vision_pruning_method, self.vision_pruning_rate = pruning_spec
         self.is_multimodal_pruning_enabled = (
             multimodal_config.is_multimodal_pruning_enabled()
         )
@@ -1850,7 +1879,7 @@ class Qwen3VLForConditionalGeneration(
         self._tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
         self.multimodal_config = multimodal_config
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
-        self._init_video_pruning(multimodal_config)
+        self._init_vision_pruning(multimodal_config)
 
         with self._mark_tower_model(vllm_config, {"image", "video"}):
             self.visual = Qwen3_VisionTransformer(
@@ -2104,7 +2133,7 @@ class Qwen3VLForConditionalGeneration(
         sizes = (grid_thw.prod(-1) // merge_size // merge_size).tolist()
         return video_embeds.split(sizes)
 
-    def _postprocess_image_embeds_evs(
+    def _postprocess_image_embeds_pruned(
         self,
         image_embeds_split: tuple[torch.Tensor, ...],
         image_input: Qwen2_5_VLImageInputs,
@@ -2130,6 +2159,15 @@ class Qwen3VLForConditionalGeneration(
             grid_thw_list = grid_thw.tolist()
             image_embeds_out = []
             for emb, size in zip(image_embeds_split, grid_thw_list):
+                retention_mask = None
+                if self.vision_pruning_method in IMAGE_PRUNING_METHODS:
+                    # Prune image embeddings via RATE; retained embeddings
+                    # keep their original (unpruned-grid) mrope positions.
+                    # Only the main merger output is scored; the DeepStack
+                    # columns after it would dominate the similarity.
+                    retention_mask = compute_retention_mask_rate(
+                        emb[:, : self.visual_dim], q=self.vision_pruning_rate
+                    )
                 positions = async_tensor_h2d(
                     compute_mrope_for_media(size, merge_size), emb.device
                 )
@@ -2143,6 +2181,9 @@ class Qwen3VLForConditionalGeneration(
                     dim=1,
                 )
                 emb = torch.cat([emb, positions], dim=1)
+                if retention_mask is not None:
+                    with gpu_sync_allowed():
+                        emb = emb[retention_mask]
                 image_embeds_out.append(emb)
             image_embeds_split = tuple(image_embeds_out)
         return image_embeds_split
@@ -2179,10 +2220,10 @@ class Qwen3VLForConditionalGeneration(
             num_frames = len(timestamps)
 
             t, h, w = size
-            if self.is_multimodal_pruning_enabled:
-                assert self.video_pruning_rate is not None
+            if self.vision_pruning_method in VIDEO_PRUNING_METHODS:
+                assert self.vision_pruning_rate is not None
                 # Compute the retention mask for each video (EVS or VidCom2).
-                if self.video_pruning_method == "vidcom2":
+                if self.vision_pruning_method == "vidcom2":
                     mask_fn = vidcom2_compute_retention_mask
                 else:
                     mask_fn = compute_retention_mask
@@ -2194,7 +2235,7 @@ class Qwen3VLForConditionalGeneration(
                         emb,
                         size,
                         spatial_merge_size=self.visual.spatial_merge_size,
-                        q=self.video_pruning_rate,
+                        q=self.vision_pruning_rate,
                     )
 
                     # Apply retention mask.
@@ -2232,7 +2273,7 @@ class Qwen3VLForConditionalGeneration(
         num_tokens_per_frame: list[int],
         timestamps: list[float],
         video_grid_thw: list[int],
-        retention_mask: torch.Tensor,
+        retention_mask: torch.Tensor | None,
     ) -> torch.Tensor:
         """Create final embeddings that combine video embeddings with
         text embeddings of indicator tokens.
@@ -2323,7 +2364,7 @@ class Qwen3VLForConditionalGeneration(
         timestamps,
         is_video_embed,
         is_vision_start,
-        retention_mask,
+        retention_mask: torch.Tensor | None,
     ):
         embed_token_id = _cached_tensor(self.config.video_token_id, device=device)
 
@@ -2374,9 +2415,10 @@ class Qwen3VLForConditionalGeneration(
         full_is_video_embed = unpruned_token_ids_tensor == embed_token_id
 
         with gpu_sync_allowed():
-            expanded_positions[is_video_embed, :3] = original_mrope[
-                full_is_video_embed
-            ][retention_mask]
+            video_mrope = original_mrope[full_is_video_embed]
+            if retention_mask is not None:
+                video_mrope = video_mrope[retention_mask]
+            expanded_positions[is_video_embed, :3] = video_mrope
             expanded_positions[~is_video_embed, :3] = original_mrope[
                 ~full_is_video_embed
             ]
@@ -2445,7 +2487,10 @@ class Qwen3VLForConditionalGeneration(
                 assert t == 1, f"Image must have 1 frame, got {t}"
                 llm_grid_h = h // spatial_merge_size
                 llm_grid_w = w // spatial_merge_size
-                yield offset, llm_grid_h, llm_grid_w, llm_grid_h * llm_grid_w
+                # With image pruning (RATE) the placeholder holds fewer tokens
+                # than the full grid.
+                actual_num_tokens = mm_feature.mm_position.length
+                yield offset, llm_grid_h, llm_grid_w, actual_num_tokens
             elif mm_feature.modality == "video":
                 grid = data["video_grid_thw"].data
                 assert isinstance(grid, torch.Tensor)
@@ -2532,6 +2577,10 @@ class Qwen3VLForConditionalGeneration(
             # replaces them. Every frame still advances by one grid, as without
             # pruning: the positions after the video are used as computed here
             # when the video is a prefix cache hit.
+            # NOTE: the generic divmod below also covers pruned images (RATE):
+            # with fewer tokens than a full grid it takes `num_grids == 0` and
+            # appends only the `remainder` positions of the first grid, which
+            # `recompute_mrope_positions` corrects afterwards.
             grid_extent = max(llm_grid_h, llm_grid_w)
             num_grids, remainder = divmod(actual_num_tokens, llm_grid_h * llm_grid_w)
             if actual_num_tokens > 0:
@@ -2663,7 +2712,7 @@ class Qwen3VLForConditionalGeneration(
             multimodal_input = mm_input_by_modality[modality]
             if modality == "image":
                 image_embeddings = self._process_image_input(multimodal_input)
-                image_embeddings = self._postprocess_image_embeds_evs(
+                image_embeddings = self._postprocess_image_embeds_pruned(
                     image_embeddings, multimodal_input
                 )
                 multimodal_embeddings.extend(image_embeddings)

@@ -201,7 +201,7 @@ class _KananaVDecideBackbone(Qwen3VLForConditionalGeneration):
         self._tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
         self.multimodal_config = multimodal_config
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
-        self._init_video_pruning(multimodal_config)
+        self._init_vision_pruning(multimodal_config)
 
         with self._mark_tower_model(vllm_config, "image"):
             self.visual = KananaVDecideVisionTransformer(

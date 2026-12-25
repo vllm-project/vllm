@@ -465,6 +465,11 @@ _IR_OP_PRIORITY_DEPRECATION_MESSAGE = (
     "removed. It will be removed in v0.34.0."
 )
 
+_VIDEO_PRUNING_ARGS_DEPRECATION_MESSAGE = (
+    "--video-pruning-rate and --video-pruning-method are deprecated; use "
+    "--vision-pruning-rate and --vision-pruning-method instead."
+)
+
 
 @dataclass
 class EngineArgs:
@@ -683,8 +688,12 @@ class EngineArgs:
     io_processor_plugin: str | None = None
     renderer_num_workers: int | None = None
     skip_mm_profiling: bool = MultiModalConfig.skip_mm_profiling
-    video_pruning_rate: float | None = MultiModalConfig.video_pruning_rate
-    video_pruning_method: str = MultiModalConfig.video_pruning_method
+    vision_pruning_rate: float | None = MultiModalConfig.vision_pruning_rate
+    vision_pruning_method: str = MultiModalConfig.vision_pruning_method
+    # Deprecated spellings of the two flags above, resolved in
+    # create_model_config.
+    video_pruning_rate: float | None = None
+    video_pruning_method: str | None = None
     mm_tensor_ipc: MMTensorIPC = MultiModalConfig.mm_tensor_ipc
     mm_processor_device: MMProcessorDevice = "auto"
     mm_ipc_gpu_memory_gb: float = MultiModalConfig.mm_ipc_gpu_memory_gb
@@ -1616,11 +1625,24 @@ class EngineArgs:
         )
 
         multimodal_group.add_argument(
-            "--video-pruning-rate", **multimodal_kwargs["video_pruning_rate"]
+            "--vision-pruning-rate", **multimodal_kwargs["vision_pruning_rate"]
+        )
+        multimodal_group.add_argument(
+            "--vision-pruning-method",
+            **multimodal_kwargs["vision_pruning_method"],
+        )
+        # Deprecated spellings of the two flags above.
+        multimodal_group.add_argument(
+            "--video-pruning-rate",
+            type=float,
+            default=None,
+            help="[DEPRECATED] Use --vision-pruning-rate instead.",
         )
         multimodal_group.add_argument(
             "--video-pruning-method",
-            **multimodal_kwargs["video_pruning_method"],
+            type=str,
+            default=None,
+            help="[DEPRECATED] Use --vision-pruning-method instead.",
         )
         multimodal_group.add_argument(
             "--mm-tensor-ipc", **multimodal_kwargs["mm_tensor_ipc"]
@@ -2091,6 +2113,28 @@ class EngineArgs:
         )
         return engine_args
 
+    def _resolve_vision_pruning_args(self) -> tuple[float | None, str]:
+        """Resolve the deprecated video pruning flags into the vision ones."""
+        rate, method = self.vision_pruning_rate, self.vision_pruning_method
+        if self.video_pruning_rate is not None or self.video_pruning_method is not None:
+            logger.warning_once(_VIDEO_PRUNING_ARGS_DEPRECATION_MESSAGE)
+        if self.video_pruning_rate is not None:
+            if rate is not None:
+                raise ValueError(
+                    "Vision pruning rate specified via both --video-pruning-rate "
+                    "and --vision-pruning-rate, only one allowed at a time."
+                )
+            rate = self.video_pruning_rate
+        if self.video_pruning_method is not None:
+            if method != MultiModalConfig.vision_pruning_method:
+                raise ValueError(
+                    "Vision pruning method specified via both "
+                    "--video-pruning-method and --vision-pruning-method, "
+                    "only one allowed at a time."
+                )
+            method = self.video_pruning_method
+        return rate, method
+
     def create_model_config(self) -> ModelConfig:
         from vllm.config.quantization import QuantizationConfigArgs
 
@@ -2113,6 +2157,8 @@ class EngineArgs:
                 "launched vLLM.",
                 self.seed,
             )
+
+        vision_pruning_rate, vision_pruning_method = self._resolve_vision_pruning_args()
 
         return ModelConfig(
             model=self.model,
@@ -2183,8 +2229,8 @@ class EngineArgs:
             checkpoint_prepare_on_startup=self.checkpoint_prepare_on_startup,
             model_impl=self.model_impl,
             logits_processors=self.logits_processors,
-            video_pruning_rate=self.video_pruning_rate,
-            video_pruning_method=self.video_pruning_method,
+            vision_pruning_rate=vision_pruning_rate,
+            vision_pruning_method=vision_pruning_method,
             mm_tensor_ipc=self.mm_tensor_ipc,
             mm_ipc_gpu_memory_gb=self.mm_ipc_gpu_memory_gb,
             mm_device_do_normalize=self.mm_device_do_normalize,

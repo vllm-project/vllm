@@ -21,6 +21,9 @@ from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.qwen3_vl import Qwen3VLProcessingInfo
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
+from vllm.multimodal.image_prune.rate import (
+    compute_retained_tokens_count as rate_retained_tokens_count,
+)
 from vllm.multimodal.processing import ProcessorInputs
 from vllm.multimodal.processing.context import BaseProcessingInfo
 
@@ -315,6 +318,47 @@ def test_processor_multi_video(
         assert video_phs[i].offset >= prev_end, (
             f"Placeholder {i} overlaps with placeholder {i - 1}"
         )
+
+
+@pytest.mark.parametrize("model_id", [MODEL_ID])
+@pytest.mark.parametrize("vision_pruning_rate", [0.5, 0.75])
+def test_processor_image_pruning_reduces_placeholders(
+    model_id: str,
+    vision_pruning_rate: float,
+) -> None:
+    """RATE image pruning shrinks image placeholders to the retained count."""
+    ctx = build_model_context(
+        model_id,
+        model_config_kwargs={
+            "vision_pruning_rate": vision_pruning_rate,
+            "vision_pruning_method": "rate",
+        },
+        limit_mm_per_prompt={"image": 1, "video": 0},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+
+    image = np.zeros((256, 256, 3), dtype=np.uint8)
+    prompt = "<|vision_start|><|image_pad|><|vision_end|>"
+
+    processed = processor(
+        prompt,
+        mm_items=processor.info.parse_mm_data({"image": [image]}),
+    )
+
+    grid_thw = processed["mm_kwargs"].get_data()["image_grid_thw"][0]
+    assert isinstance(grid_thw, torch.Tensor)
+    assert isinstance(processor.info, Qwen3VLProcessingInfo)
+    merge_length = processor.info.get_image_processor().merge_size ** 2
+    full_tokens = int(grid_thw.prod()) // merge_length
+
+    image_phs = processed["mm_placeholders"]["image"]
+    assert len(image_phs) == 1
+    expected = rate_retained_tokens_count(full_tokens, vision_pruning_rate)
+    assert image_phs[0].length == expected, (
+        f"Expected {expected} placeholder tokens for pruning rate "
+        f"{vision_pruning_rate}, got {image_phs[0].length}"
+    )
+    assert expected < full_tokens
 
 
 # Qwen3-VL / Qwen3.8 "Long Video Understanding" pixel budget from the
@@ -1041,3 +1085,42 @@ def test_video_budget_rejects_num_frames_before_sampling(
     monkeypatch.setattr(np, "linspace", fail_sampling)
     with pytest.raises(VLLMValidationError, match="VLLM_MAX_MEDIA_PREPROCESSING_BYTES"):
         process(64)
+
+
+@pytest.mark.parametrize("vision_pruning_rate", [0.5, 0.75])
+def test_qwen3_vl_rate_image_pruning_encoder_budget(
+    vision_pruning_rate: float,
+) -> None:
+    """`get_max_image_tokens()` reflects RATE pruning so `MultiModalBudget`
+    does not size encoder cache to unpruned tokens and then profile `1/(1-q)`
+    max-size images simultaneously during warmup.
+    """
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.multimodal.encoder_budget import MultiModalBudget
+
+    base_args = EngineArgs(
+        model="Qwen/Qwen3-VL-4B-Instruct",
+        max_model_len=8192,
+        limit_mm_per_prompt={"image": 2, "video": 0},
+    )
+    pruned_args = EngineArgs(
+        model="Qwen/Qwen3-VL-4B-Instruct",
+        max_model_len=8192,
+        limit_mm_per_prompt={"image": 2, "video": 0},
+        vision_pruning_rate=vision_pruning_rate,
+        vision_pruning_method="rate",
+    )
+
+    base_budget = MultiModalBudget(
+        base_args.create_engine_config(), MULTIMODAL_REGISTRY, enable_cache=False
+    )
+    pruned_budget = MultiModalBudget(
+        pruned_args.create_engine_config(), MULTIMODAL_REGISTRY, enable_cache=False
+    )
+
+    expected_max_tokens = rate_retained_tokens_count(
+        base_budget.mm_max_toks_per_item["image"], vision_pruning_rate
+    )
+    assert pruned_budget.mm_max_toks_per_item["image"] == expected_max_tokens
+    assert pruned_budget.get_encoder_budget() == expected_max_tokens
+    assert len(pruned_budget.get_dummy_encoder_profile_inputs()) == 1

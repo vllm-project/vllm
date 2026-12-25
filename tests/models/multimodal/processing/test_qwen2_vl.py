@@ -851,7 +851,7 @@ def test_hinted_dummy_video_stays_within_budget_with_larger_video_limit(
     ("model_id", "pruning_kwargs"),
     [
         ("Qwen/Qwen2-VL-2B-Instruct", {}),
-        ("Qwen/Qwen2.5-VL-3B-Instruct", {"video_pruning_rate": 0.25}),
+        ("Qwen/Qwen2.5-VL-3B-Instruct", {"vision_pruning_rate": 0.25}),
     ],
 )
 def test_video_budget_fits_context_with_larger_scoped_video_size(
@@ -880,15 +880,15 @@ def test_video_budget_fits_context_with_larger_scoped_video_size(
     assert _count_video_tokens(dummy) <= max_model_len
 
 
-@pytest.mark.parametrize("video_pruning_rate", [0.25, 0.75])
+@pytest.mark.parametrize("vision_pruning_rate", [0.25, 0.75])
 def test_pruned_video_budget_covers_frames_with_smaller_video_limit(
-    tmp_path: Path, video_pruning_rate: float
+    tmp_path: Path, vision_pruning_rate: float
 ) -> None:
     processor, max_video_tokens = _build_qwen2_vl_with_video_size(
         tmp_path,
         768 * 28 * 28,
         model_id="Qwen/Qwen2.5-VL-3B-Instruct",
-        video_pruning_rate=video_pruning_rate,
+        vision_pruning_rate=vision_pruning_rate,
     )
 
     dummy_tokens = _count_video_tokens(processor.get_dummy_mm_inputs({"video": 1}))
@@ -919,7 +919,7 @@ def test_pruned_dummy_video_covers_admitted_video_at_short_context(
         ),
         model_config_kwargs={
             "max_model_len": max_model_len,
-            "video_pruning_rate": 0.25,
+            "vision_pruning_rate": 0.25,
         },
         limit_mm_per_prompt={"image": 0, "video": 1},
     )
@@ -944,18 +944,22 @@ def test_pruned_dummy_video_covers_admitted_video_at_short_context(
 
 
 @pytest.mark.parametrize(
-    ("video_pruning_rate", "max_pixels", "num_frames", "width", "height"),
+    ("vision_pruning_rate", "max_pixels", "num_frames", "width", "height"),
     [(0.9, 8192 * 28 * 28, 16, 896, 868), (0.95, 32768 * 28 * 28, 40, 840, 700)],
 )
 def test_high_rate_pruned_dummy_covers_admitted_video(
-    video_pruning_rate: float, max_pixels: int, num_frames: int, width: int, height: int
+    vision_pruning_rate: float,
+    max_pixels: int,
+    num_frames: int,
+    width: int,
+    height: int,
 ) -> None:
     ctx = build_model_context(
         "Qwen/Qwen2.5-VL-3B-Instruct",
         mm_processor_kwargs={"videos_kwargs": {"max_pixels": max_pixels}},
         model_config_kwargs={
             "max_model_len": 1024,
-            "video_pruning_rate": video_pruning_rate,
+            "vision_pruning_rate": vision_pruning_rate,
         },
         limit_mm_per_prompt={"image": 0, "video": 1},
     )
@@ -985,7 +989,7 @@ def test_pruning_keeps_video_profiling_within_unpruned_admission(
         )
         return MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
 
-    pruned, unpruned = build(video_pruning_rate=0.5), build()
+    pruned, unpruned = build(vision_pruning_rate=0.5), build()
     unpruned_tokens = unpruned.info.get_mm_max_tokens_per_item(
         seq_len=max_model_len, mm_counts={"video": 1}
     )
@@ -1065,7 +1069,7 @@ def test_size_hint_keeps_pruned_video_budget() -> None:
                     "size": {"shortest_edge": 3136, "longest_edge": 32768 * 28 * 28}
                 }
             },
-            model_config_kwargs={"max_model_len": 1500, "video_pruning_rate": 0.5},
+            model_config_kwargs={"max_model_len": 1500, "vision_pruning_rate": 0.5},
             limit_mm_per_prompt={"image": 0, "video": video_limit},
         )
         processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
@@ -1222,7 +1226,7 @@ def test_max_video_tokens_with_pruning_keeps_full_size_frames() -> None:
         model_config_kwargs={"max_model_len": max_model_len},
         limit_mm_per_prompt={"image": 0, "video": 1},
     )
-    ctx.model_config.multimodal_config.video_pruning_rate = 0.75
+    ctx.model_config.multimodal_config.vision_pruning_rate = 0.75
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     info = processor.info
     assert isinstance(info, Qwen2VLProcessingInfo)

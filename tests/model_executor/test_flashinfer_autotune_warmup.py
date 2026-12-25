@@ -137,7 +137,7 @@ def test_encoder_autotune_processor_cache_capacity_preserves_both_hash_component
         {"limit_per_prompt": {"video": {"count": 1, "num_frames": 4}}},
         {"mm_encoder_tp_mode": "data"},
         {"mm_encoder_attn_backend": "TORCH_SDPA"},
-        {"video_pruning_rate": 0.5},
+        {"vision_pruning_rate": 0.5},
     ],
 )
 def test_encoder_autotune_identity_covers_profiling_inputs(overrides):
@@ -148,12 +148,12 @@ def test_encoder_autotune_identity_covers_profiling_inputs(overrides):
     )
 
 
-def test_encoder_autotune_identity_tracks_video_pruning_method():
+def test_encoder_autotune_identity_tracks_vision_pruning_method():
     assert _flashinfer_mm_encoder_autotune_hash(
-        MultiModalConfig(video_pruning_rate=0.5, video_pruning_method="evs"),
+        MultiModalConfig(vision_pruning_rate=0.5, vision_pruning_method="evs"),
         enable_chunked_prefill=True,
     ) != _flashinfer_mm_encoder_autotune_hash(
-        MultiModalConfig(video_pruning_rate=0.5, video_pruning_method="vidcom2"),
+        MultiModalConfig(vision_pruning_rate=0.5, vision_pruning_method="vidcom2"),
         enable_chunked_prefill=True,
     )
 

@@ -58,7 +58,7 @@ def _encoder_cudagraph_config(*, max_vision_items: int) -> dict:
 @pytest.mark.core_model
 @pytest.mark.parametrize("model", models)
 @pytest.mark.parametrize(
-    "video_pruning_rate", [0.0] if current_platform.is_cpu() else [0.0, 0.75]
+    "vision_pruning_rate", [0.0] if current_platform.is_cpu() else [0.0, 0.75]
 )
 @pytest.mark.parametrize("num_frames", [16])
 @pytest.mark.parametrize("dtype", [target_dtype])
@@ -70,7 +70,7 @@ def test_qwen2_5_vl_evs_functionality(
     vllm_runner,
     video_assets,
     model,
-    video_pruning_rate: float,
+    vision_pruning_rate: float,
     num_frames: int,
     dtype: str,
     max_tokens: int,
@@ -101,7 +101,7 @@ def test_qwen2_5_vl_evs_functionality(
         max_model_len=4000,
         dtype=dtype,
         limit_mm_per_prompt={"video": 1},
-        video_pruning_rate=video_pruning_rate,
+        vision_pruning_rate=vision_pruning_rate,
     ) as vllm_model:
         # Generate output - this should not crash
         outputs = vllm_model.generate_greedy(prompts, max_tokens, videos=videos)
@@ -121,7 +121,7 @@ def test_qwen2_5_vl_evs_functionality(
 @pytest.mark.core_model
 @pytest.mark.parametrize("model", models)
 @pytest.mark.parametrize(
-    "video_pruning_rate", [0.0] if current_platform.is_cpu() else [0.0, 0.75]
+    "vision_pruning_rate", [0.0] if current_platform.is_cpu() else [0.0, 0.75]
 )
 @pytest.mark.parametrize("num_frames", [16])
 @pytest.mark.parametrize("dtype", [target_dtype])
@@ -133,7 +133,7 @@ def test_qwen2_5_vl_evs_batched_videos(
     vllm_runner,
     video_assets,
     model,
-    video_pruning_rate: float,
+    vision_pruning_rate: float,
     num_frames: int,
     dtype: str,
     max_tokens: int,
@@ -170,7 +170,7 @@ def test_qwen2_5_vl_evs_batched_videos(
         dtype=dtype,
         limit_mm_per_prompt={"video": 2},
         tensor_parallel_size=1,
-        video_pruning_rate=video_pruning_rate,
+        vision_pruning_rate=vision_pruning_rate,
     ) as vllm_model:
         # Generate output - this should not crash
         outputs = vllm_model.generate_greedy(prompts, max_tokens, videos=videos)
@@ -202,7 +202,7 @@ def test_qwen2_5_vl_evs_pipeline_parallel(vllm_runner, video_assets, model) -> N
             dtype=target_dtype,
             enforce_eager=True,
             limit_mm_per_prompt={"video": 1},
-            video_pruning_rate=0.75,
+            vision_pruning_rate=0.75,
             pipeline_parallel_size=pp_size,
             distributed_executor_backend="mp",
         ) as vllm_model:

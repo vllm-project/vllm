@@ -172,13 +172,13 @@ def test_namespace_isolates_processing_and_kernel_config(tmp_path, model_namespa
     for options in (
         {"mm_processor_kwargs": {"image_mean": [0.0, 0.0, 0.0]}},
         {"mm_device_do_normalize": False},
-        {"video_pruning_rate": 0.5},
+        {"vision_pruning_rate": 0.5},
     ):
         assert base != model_namespace(**options).digest()
     assert (
-        model_namespace(video_pruning_rate=0.5).digest()
+        model_namespace(vision_pruning_rate=0.5).digest()
         != model_namespace(
-            video_pruning_rate=0.5, video_pruning_method="vidcom2"
+            vision_pruning_rate=0.5, vision_pruning_method="vidcom2"
         ).digest()
     )
     assert (

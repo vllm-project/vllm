@@ -314,7 +314,7 @@ def _flags(
     mm_config = model_config.multimodal_config
     language_model_only = bool(mm_config and mm_config.language_model_only)
     multimodal_active = mm_config is not None and not language_model_only
-    pruning_rate = (mm_config.video_pruning_rate if mm_config else None) or None
+    pruning_rate = (mm_config.get_video_pruning_rate() if mm_config else None) or None
 
     return {
         "tokenizer_mode": settings.tokenizer_mode,
@@ -341,7 +341,7 @@ def _flags(
         "interleave_mm_strings": bool(mm_config and mm_config.interleave_mm_strings),
         "video_pruning_rate": pruning_rate,
         "video_pruning_method": (
-            mm_config.video_pruning_method if mm_config and pruning_rate else None
+            mm_config.vision_pruning_method if mm_config and pruning_rate else None
         ),
         "max_model_len": model_config.max_model_len if multimodal_active else None,
         "trust_request_chat_template": template.trust_request_chat_template,

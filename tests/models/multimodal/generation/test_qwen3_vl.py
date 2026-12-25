@@ -22,6 +22,9 @@ MODEL = "Qwen/Qwen3-VL-2B-Instruct"
 # chat template's outer pair is left out: with it, the cache-miss path is itself
 # wrong under pruning (#62937, fixed by #62959), and this test would compare against it.
 VIDEO_PLACEHOLDER = "<|video_pad|>"
+# Unlike video, Qwen3-VL image processing replaces only <|image_pad|> and
+# does not inject <|vision_start|> / <|vision_end|> itself.
+IMAGE_PLACEHOLDER = "<|vision_start|><|image_pad|><|vision_end|>"
 
 # Shared text after the video, several KV blocks long, so that a repeated request
 # reuses the cache past the end of the video and the video is not encoded again.
@@ -41,6 +44,10 @@ TEXT_AFTER_VIDEO = (
 # positions on main. check_logprobs_close passes on main here: each diverging token
 # stays in the other side's top-5.
 MAX_LOGPROB_GAP = 2.0
+# Calibrated on NVIDIA L4 for single-image RATE runs: up to 0.25 with
+# correct positions (prefix cache and chunked prefill), 1.74 when post-image
+# M-RoPE positions are shifted by 50.
+MAX_IMAGE_LOGPROB_GAP = 1.0
 
 
 def qwen3_vl_chat_template(*query: str) -> str:
@@ -111,12 +118,12 @@ def max_logprob_gap(miss: CompletionOutput, hit: CompletionOutput) -> float:
     current_platform.is_cpu(), reason="Video pruning is not tested on CPU"
 )
 @pytest.mark.parametrize(
-    "video_pruning_method,video_pruning_rate",
+    "vision_pruning_method,vision_pruning_rate",
     [("evs", 0.0), ("evs", 0.5), ("vidcom2", 0.5)],
     ids=["unpruned", "evs-0.5", "vidcom2-0.5"],
 )
 def test_qwen3_vl_pruned_video_prefix_cache_hit(
-    vllm_runner, video_assets, video_pruning_method: str, video_pruning_rate: float
+    vllm_runner, video_assets, vision_pruning_method: str, vision_pruning_rate: float
 ) -> None:
     """A prompt whose whole video is a prefix cache hit must score like the cache
     miss: the positions of the text after a pruned video do not depend on whether
@@ -138,8 +145,8 @@ def test_qwen3_vl_pruned_video_prefix_cache_hit(
         dtype="bfloat16",
         max_model_len=8192,
         limit_mm_per_prompt={"video": 1},
-        video_pruning_rate=video_pruning_rate,
-        video_pruning_method=video_pruning_method,
+        vision_pruning_rate=vision_pruning_rate,
+        vision_pruning_method=vision_pruning_method,
         enable_prefix_caching=True,
     ) as vllm_model:
         inputs = vllm_model.get_inputs([prompt], videos=[video])
@@ -335,7 +342,7 @@ def test_encoder_only_matches_full_model_for_pruned_video(
         with vllm_runner(
             model_id,
             mm_encoder_only=mm_encoder_only,
-            video_pruning_rate=0.5,
+            vision_pruning_rate=0.5,
             max_model_len=4096,
             limit_mm_per_prompt={"image": 0, "video": 1},
         ) as model:
@@ -344,3 +351,287 @@ def test_encoder_only_matches_full_model_for_pruned_video(
 
     full, encoder_only = embeddings
     torch.testing.assert_close(encoder_only, full)
+
+
+@torch.inference_mode()
+def _embed_dummy_image(worker) -> torch.Tensor:
+    from vllm.multimodal import MULTIMODAL_REGISTRY
+    from vllm.multimodal.encoder_budget import MultiModalBudget
+    from vllm.multimodal.utils import group_and_batch_mm_kwargs
+
+    runner = worker.model_runner
+    budget = MultiModalBudget(
+        worker.vllm_config, MULTIMODAL_REGISTRY, enable_cache=False
+    )
+    items = budget.get_dummy_encoder_profile_inputs("image", 1)
+    _, _, mm_kwargs = next(group_and_batch_mm_kwargs(items, device=runner.device))
+    (embedding,) = runner.get_model().embed_multimodal(**mm_kwargs)
+    return embedding.float().cpu()
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    current_platform.is_cpu(), reason="Image pruning is not tested on CPU"
+)
+def test_qwen3_vl_pruned_image_token_count(
+    vllm_runner, image_assets, monkeypatch
+) -> None:
+    """RATE image pruning shrinks both image placeholder tokens and ViT
+    embeddings to `max(1, int(n * (1 - q)))`, while rate 0 leaves them unchanged.
+    """
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    image = image_assets[0].pil_image
+    prompt = qwen3_vl_chat_template(
+        IMAGE_PLACEHOLDER, "Describe the image in one sentence."
+    )
+    params = SamplingParams(temperature=0.0, max_tokens=1)
+
+    counts: dict[str, tuple[int, int]] = {}
+    configs: list[tuple[str, dict]] = [
+        ("unpruned", {}),
+        (
+            "rate-0.0",
+            {"vision_pruning_rate": 0.0, "vision_pruning_method": "rate"},
+        ),
+        (
+            "rate-0.5",
+            {"vision_pruning_rate": 0.5, "vision_pruning_method": "rate"},
+        ),
+    ]
+    for label, pruning_kwargs in configs:
+        with vllm_runner(
+            MODEL,
+            runner="generate",
+            dtype="bfloat16",
+            max_model_len=8192,
+            limit_mm_per_prompt={"image": 1},
+            **pruning_kwargs,
+        ) as vllm_model:
+            inputs = vllm_model.get_inputs([prompt], images=[image])
+            (output,) = vllm_model.llm.generate(inputs, params)
+            tokenizer = vllm_model.llm.get_tokenizer()
+            image_pad = tokenizer.convert_tokens_to_ids("<|image_pad|>")
+            vision_start = tokenizer.convert_tokens_to_ids("<|vision_start|>")
+            vision_end = tokenizer.convert_tokens_to_ids("<|vision_end|>")
+            ids = output.prompt_token_ids
+            first_img = ids.index(image_pad)
+            last_img = len(ids) - 1 - ids[::-1].index(image_pad)
+            assert ids[first_img - 1] == vision_start
+            assert ids[last_img + 1] == vision_end
+            (dummy_embed,) = vllm_model.llm.collective_rpc(_embed_dummy_image)
+            counts[label] = (ids.count(image_pad), dummy_embed.shape[0])
+
+    n_prompt, n_embed = counts["unpruned"]
+    assert n_prompt > 1
+    assert n_embed > 1
+    assert counts["rate-0.0"] == (n_prompt, n_embed)
+    assert counts["rate-0.5"] == (
+        max(1, int(n_prompt * 0.5)),
+        max(1, int(n_embed * 0.5)),
+    )
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    current_platform.is_cpu(), reason="Image pruning is not tested on CPU"
+)
+@pytest.mark.parametrize(
+    "vision_pruning_method,vision_pruning_rate",
+    [("rate", 0.0), ("rate", 0.5), ("rate", 0.75)],
+    ids=["rate-0.0", "rate-0.5", "rate-0.75"],
+)
+def test_qwen3_vl_pruned_image_prefix_cache_hit(
+    vllm_runner,
+    image_assets,
+    vision_pruning_method: str,
+    vision_pruning_rate: float,
+) -> None:
+    """A prompt whose pruned image is a prefix cache hit must score like the
+    cache miss: text positions after the image cannot depend on whether the
+    image was encoded in this request.
+    """
+    image = image_assets[0].pil_image
+    prompt = qwen3_vl_chat_template(
+        IMAGE_PLACEHOLDER,
+        TEXT_AFTER_VIDEO,
+        "Describe the image in one sentence.",
+    )
+    params = SamplingParams(temperature=0.0, max_tokens=32, logprobs=5)
+
+    with vllm_runner(
+        MODEL,
+        runner="generate",
+        dtype="bfloat16",
+        max_model_len=8192,
+        limit_mm_per_prompt={"image": 1},
+        vision_pruning_rate=vision_pruning_rate,
+        vision_pruning_method=vision_pruning_method,
+        enable_prefix_caching=True,
+    ) as vllm_model:
+        inputs = vllm_model.get_inputs([prompt], images=[image])
+        outputs = [vllm_model.llm.generate(inputs, params)[0] for _ in range(2)]
+        tokenizer = vllm_model.llm.get_tokenizer()
+        image_pad = tokenizer.convert_tokens_to_ids("<|image_pad|>")
+        vision_start = tokenizer.convert_tokens_to_ids("<|vision_start|>")
+        vision_end = tokenizer.convert_tokens_to_ids("<|vision_end|>")
+
+    ids = outputs[1].prompt_token_ids
+    first_img = ids.index(image_pad)
+    image_end = len(ids) - 1 - ids[::-1].index(vision_end)
+    assert ids[first_img - 1] == vision_start
+    assert ids[image_end - 1] == image_pad
+    assert outputs[0].num_cached_tokens == 0
+    assert outputs[1].num_cached_tokens > image_end
+
+    miss, hit = (o.outputs[0] for o in outputs)
+    gap = max_logprob_gap(miss, hit)
+    assert gap < MAX_IMAGE_LOGPROB_GAP, (
+        f"logprob gap {gap:.3f} between cache miss and cache hit\n"
+        f"cache_miss:\t{miss.text!r}\ncache_hit:\t{hit.text!r}"
+    )
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    current_platform.is_cpu(), reason="Image pruning is not tested on CPU"
+)
+@pytest.mark.parametrize(
+    "boundary",
+    ["first_placeholder", "last_placeholder"],
+)
+def test_qwen3_vl_pruned_image_chunked_prefill(
+    vllm_runner, image_assets, boundary: str
+) -> None:
+    """Chunked prefill split across a pruned image, including chunk boundaries
+    on the first and last image placeholder, must match an unchunked run.
+    """
+    image = image_assets[0].pil_image.resize((1024, 1024))
+    params = SamplingParams(temperature=0.0, max_tokens=32, logprobs=5)
+
+    # A 1024x1024 image produces 1024 unpruned tokens (512 after rate=0.5).
+    # For `first_placeholder`, pad text before `<|vision_start|>` so the first
+    # `<|image_pad|>` lands at index 128 (`max_num_batched_tokens=128`), which
+    # splits on the first placeholder, across the middle, and on `<|vision_end|>`.
+    # For `last_placeholder`, index 515 is the last `<|image_pad|>` and starts
+    # chunk 2 directly (`max_num_batched_tokens=515`).
+    if boundary == "first_placeholder":
+        prefix = " the" * 124
+        max_num_batched_tokens = 128
+    else:
+        prefix = ""
+        max_num_batched_tokens = 515
+
+    prompt = qwen3_vl_chat_template(
+        prefix, IMAGE_PLACEHOLDER, "Describe the image in one sentence."
+    )
+
+    with vllm_runner(
+        MODEL,
+        runner="generate",
+        dtype="bfloat16",
+        max_model_len=2048,
+        max_num_batched_tokens=2048,
+        limit_mm_per_prompt={"image": 1},
+        vision_pruning_rate=0.5,
+        vision_pruning_method="rate",
+        enable_prefix_caching=False,
+    ) as unchunked_model:
+        inputs = unchunked_model.get_inputs([prompt], images=[image])
+        (unchunked_out,) = unchunked_model.llm.generate(inputs, params)
+        image_pad = unchunked_model.llm.get_tokenizer().convert_tokens_to_ids(
+            "<|image_pad|>"
+        )
+
+    ids = unchunked_out.prompt_token_ids
+    first_img = ids.index(image_pad)
+    last_img = len(ids) - 1 - ids[::-1].index(image_pad)
+    assert ids.count(image_pad) == 512
+    if boundary == "first_placeholder":
+        assert first_img == max_num_batched_tokens
+    else:
+        assert last_img == max_num_batched_tokens
+
+    with vllm_runner(
+        MODEL,
+        runner="generate",
+        dtype="bfloat16",
+        max_model_len=2048,
+        max_num_batched_tokens=max_num_batched_tokens,
+        max_num_seqs=2,
+        limit_mm_per_prompt={"image": 1},
+        vision_pruning_rate=0.5,
+        vision_pruning_method="rate",
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+    ) as chunked_model:
+        inputs = chunked_model.get_inputs([prompt], images=[image])
+        (chunked_out,) = chunked_model.llm.generate(inputs, params)
+
+    gap = max_logprob_gap(unchunked_out.outputs[0], chunked_out.outputs[0])
+    assert gap < MAX_IMAGE_LOGPROB_GAP, (
+        f"logprob gap {gap:.3f} between unchunked and chunked ({boundary})\n"
+        f"unchunked:\t{unchunked_out.outputs[0].text!r}\n"
+        f"chunked:\t{chunked_out.outputs[0].text!r}"
+    )
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    current_platform.is_cpu(), reason="Vision pruning is not tested on CPU"
+)
+def test_qwen3_vl_image_and_video_pruning_isolation(
+    vllm_runner, image_assets, video_assets
+) -> None:
+    """With image and video in one request, `rate` prunes only the image and
+    `evs` prunes only the video; both produce finite logprobs.
+    """
+    image = image_assets[0].pil_image
+    video = sample_frames_with_video_metadata(
+        (video_assets[0].np_ndarrays, video_assets[0].metadata), 8
+    )
+    prompt = qwen3_vl_chat_template(
+        IMAGE_PLACEHOLDER,
+        VIDEO_PLACEHOLDER,
+        "Describe both the image and the video in one sentence.",
+    )
+    params = SamplingParams(temperature=0.0, max_tokens=16, logprobs=5)
+
+    results: dict[str, tuple[int, int]] = {}
+    configs: list[tuple[str, dict]] = [
+        ("unpruned", {}),
+        ("rate", {"vision_pruning_rate": 0.5, "vision_pruning_method": "rate"}),
+        ("evs", {"vision_pruning_rate": 0.5, "vision_pruning_method": "evs"}),
+    ]
+    for label, pruning_kwargs in configs:
+        with vllm_runner(
+            MODEL,
+            runner="generate",
+            dtype="bfloat16",
+            max_model_len=8192,
+            limit_mm_per_prompt={"image": 1, "video": 1},
+            enable_prefix_caching=False,
+            **pruning_kwargs,
+        ) as vllm_model:
+            inputs = vllm_model.get_inputs([prompt], images=[image], videos=[video])
+            (output,) = vllm_model.llm.generate(inputs, params)
+            tokenizer = vllm_model.llm.get_tokenizer()
+            image_pad = tokenizer.convert_tokens_to_ids("<|image_pad|>")
+            video_pad = tokenizer.convert_tokens_to_ids("<|video_pad|>")
+            comp = output.outputs[0]
+            assert comp.logprobs is not None and len(comp.logprobs) > 0
+            for step in comp.logprobs:
+                assert step is not None
+                assert all(math.isfinite(lp.logprob) for lp in step.values())
+            results[label] = (
+                output.prompt_token_ids.count(image_pad),
+                output.prompt_token_ids.count(video_pad),
+            )
+
+    base_img, base_vid = results["unpruned"]
+    rate_img, rate_vid = results["rate"]
+    evs_img, evs_vid = results["evs"]
+
+    assert rate_img == max(1, int(base_img * 0.5))
+    assert rate_vid == base_vid
+    assert evs_img == base_img
+    assert evs_vid < base_vid
