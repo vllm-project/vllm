@@ -368,6 +368,31 @@ def test_nodes_are_hidden_from_the_gc_and_form_no_cycle(layout: str, monkeypatch
     assert not nodes and keys <= set(freed)
 
 
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+def test_lmcache_stores_idle_blocks_before_eviction(mode: str):
+    """Its lazy offload walks the free queue to see which blocks are reused next."""
+    lazy = pytest.importorskip("lmcache.integration.vllm.lazy_offload_manager")
+    from vllm.distributed.kv_transfer.kv_connector.v1 import lmcache_mp_connector as mp
+
+    scheduler = _scheduler("fa", 8, mode)
+    manager = scheduler.kv_cache_manager
+    offload = lazy.LazyOffloadManager({}, [BS], SimpleNamespace())
+    offload.bind_block_pool(manager.block_pool)
+    request = _start(scheduler, _request(range(65), 2))
+    tracker = mp.LMCacheMPRequestTracker(request)
+    block_ids = manager.get_block_ids(request.request_id)
+    tracker.append_block_ids(block_ids)
+    tracker.increase_num_scheduled_tokens(64)
+    offload.add_store_candidate(
+        mp.LMCacheMPRequestMetadata.GetStoreMetadata(tracker, 2 * BS, [BS])
+    )
+    _run(scheduler)
+    # The more blocks a step takes, the further LMCache looks ahead.
+    scheduler.add_request(_request(range(1000, 1032)))
+    (store,) = offload.on_scheduler_step(_step(scheduler)).stores_to_submit
+    assert store.op.block_ids == [list(block_ids[0][:4])]
+
+
 def test_request_ending_inside_the_tree_refreshes_its_prefix():
     scheduler = _scheduler("fa2", num_blocks=39)
     for tokens in ([*range(97)], [5000] * 65, [*range(65)], [9000] * 177):
@@ -1685,6 +1710,22 @@ def test_unfinished_load_does_not_publish_windows(abort: bool):
     assert request.is_finished()
     pool = scheduler.kv_cache_manager.block_pool
     assert all(block.block_hash is None for block in pool.blocks)
+    # A repeated report must not free the blocks twice.
+    _step(scheduler, finished_recving=ids)
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_a_load_without_the_window_is_refused(is_async):
+    """Attention KV alone cannot skip prefill."""
+    scheduler = _connector_scheduler("swa", lambda *_: (64, is_async))
+    connector = scheduler.connector
+    connector.get_loaded_kv_cache_group_ids_for_prefix = lambda *_: (0,)
+    connector.update_state_after_alloc = Mock()
+    request = _request(range(160))
+    scheduler.add_request(request)
+    assert _step(scheduler).num_scheduled_tokens == {request.request_id: 160}
+    assert connector.update_state_after_alloc.call_args.args[2] == 0
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])

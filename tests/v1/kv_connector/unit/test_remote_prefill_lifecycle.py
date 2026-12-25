@@ -425,11 +425,6 @@ def test_pending_kv_transfers_while_aborted_load_in_flight():
         create_model_runner_output(reqs=[], finished_recving={request.request_id}),
     )
     assert request.request_id not in scheduler.requests
-    # A repeated completion must not free the destinations twice.
-    scheduler.update_from_output(
-        scheduler.schedule(),
-        create_model_runner_output(reqs=[], finished_recving={request.request_id}),
-    )
     assert not scheduler.schedule().has_pending_kv_transfers
 
 

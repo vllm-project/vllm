@@ -169,9 +169,7 @@ def test_hybrid_gdn_remote_prefill_uses_mamba_n_minus_one():
         ("kv_both", 5, 6),
     ],
 )
-@pytest.mark.parametrize("mode", ["block", "snapshot"])
 def test_hybrid_gdn_remote_prefill_keeps_local_attention_prefix(
-    mode: str,
     kv_role: str,
     expected_backoff_blocks: int,
     expected_default_blocks: int,
@@ -187,8 +185,6 @@ def test_hybrid_gdn_remote_prefill_keeps_local_attention_prefix(
     )
     vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
     vllm_config.cache_config.enable_prefix_caching = True
-    vllm_config.cache_config.prefix_caching_mode = mode
-    vllm_config._verify_prefix_caching_mode()
     block_size = vllm_config.cache_config.block_size
     kv_cache_config = make_hybrid_gdn_kv_cache_config(
         block_size, num_blocks=64, enable_prefix_caching=True
