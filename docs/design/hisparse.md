@@ -35,7 +35,8 @@ vllm serve DSA_MODEL --attention-config.hisparse_config.auto_total_host_mem_gib 
 
 vLLM then configures the KV connectors: `HiSparseConnector`, and with prefix
 caching an `OffloadingConnector` for the indexer cache, splitting the budget
-between them (see [Indexer KV offloading](#indexer-kv-offloading)). The split
+between them (see [Indexer KV offloading](#indexer-kv-offloading)). Models with
+recurrent layers get no such tier, and the host pool the whole budget. The split
 depends on the model's page sizes and is reported at startup. For example, a
 GLM-5.3 deployment logs 60.22 GiB for the HiSparse host pool and 3.77 GiB for
 the indexer tier, so the flag above is roughly equivalent to:
@@ -71,7 +72,8 @@ A `--kv-transfer-config` that already contains `HiSparseConnector` or a KV
 offloading connector is used as written, without
 `hisparse_config.auto_total_host_mem_gib`: set `host_pool_gib` on
 `HiSparseConnector`, and add an `OffloadingConnector` with its own
-`cpu_bytes_to_use` to keep prefix caching effective.
+`cpu_bytes_to_use` to keep prefix caching effective, except on models with
+recurrent layers.
 
 `host_pool_gib` is the usable host-cache capacity per data-parallel replica,
 not a node-wide memory budget.
@@ -275,10 +277,14 @@ the GPU pool, long before the host pool fills. With
 caching and splits the budget between the HiSparse host pool and the indexer
 tier so that both hold the same tokens.
 
+On models with recurrent layers there is no such tier. It would not store the
+recurrent states, and without the state at its end a prefix cannot be resumed. A
+hit then needs the prefix's indexer KV and states in the GPU pool.
+
 An explicit `--kv-transfer-config` is used as written, and `host_pool_gib` on
 `HiSparseConnector` then sizes only the HiSparse host pool. vLLM warns when it
 runs with prefix caching but without an `OffloadingConnector` or
-`MooncakeStoreConnector`.
+`MooncakeStoreConnector`, except on models with recurrent layers.
 
 The two prefix sources can have different hit lengths. When the HiSparse host
 prefix extends beyond the device indexer prefix, the scheduler asks

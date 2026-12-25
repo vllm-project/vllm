@@ -1404,6 +1404,18 @@ def test_hisparse_auto_total_host_mem_gib_builds_connectors(
     assert built[0]["kv_connector_extra_config"] == {"host_pool_gib": 64}
 
 
+def test_hisparse_does_not_offload_the_indexer_of_hybrid_models(monkeypatch):
+    """The tier stores no recurrent states, so it could not serve a hit."""
+    config = _hisparse_vllm_config(monkeypatch)
+    config.attention_config = AttentionConfig(
+        hisparse_config=HiSparseConfig(auto_total_host_mem_gib=64)
+    )
+    config.model_config = SimpleNamespace(is_hybrid=True)
+    config._build_hisparse_kv_transfer_config()
+    built = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    assert [c["kv_connector"] for c in built] == ["HiSparseConnector"]
+
+
 @pytest.mark.parametrize(
     "kv_transfer_config",
     [

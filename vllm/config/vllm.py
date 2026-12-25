@@ -1361,6 +1361,11 @@ class VllmConfig:
         # This is the same for all backends
         self.kv_transfer_config.kv_role = "kv_both"
 
+    def _can_offload_indexer(self) -> bool:
+        """An indexer offload tier does not store recurrent states, and without them
+        its prefixes cannot be resumed."""
+        return self.model_config is None or not self.model_config.is_hybrid
+
     def _build_hisparse_kv_transfer_config(self) -> None:
         """Add HiSparse's connectors for `hisparse_config.auto_total_host_mem_gib`, with
         an indexer offload tier sharing the budget under prefix caching, next
@@ -1402,7 +1407,7 @@ class VllmConfig:
                 },
             }
         ]
-        if self.cache_config.enable_prefix_caching:
+        if self.cache_config.enable_prefix_caching and self._can_offload_indexer():
             connectors.append(
                 {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"}
             )
@@ -2608,6 +2613,7 @@ class VllmConfig:
         if (
             self.attention_config.hisparse_config is not None
             and self.cache_config.enable_prefix_caching
+            and self._can_offload_indexer()
             and self.kv_transfer_config is not None
             and not self.kv_transfer_config.has_connector("OffloadingConnector")
             and not self.kv_transfer_config.has_connector("MooncakeStoreConnector")
