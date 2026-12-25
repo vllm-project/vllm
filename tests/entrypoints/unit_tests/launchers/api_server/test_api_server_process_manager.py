@@ -828,7 +828,6 @@ def test_rust_frontend_receives_resolved_logging_config(
                 "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "true",
                 "VLLM_HTTP_MAX_REQUEST_BODY_SIZE": "0",
                 "VLLM_LOG_STATS_INTERVAL": "inf",
-                "VLLM_ENABLE_COHERE_API": "1",
                 "VLLM_USE_MODELSCOPE": "True",
                 "VLLM_REQUEST_BODY_LOG_LEVEL": "info",
                 "VLLM_LORA_RESOLVER_CACHE_DIR": "/loras",
@@ -847,7 +846,6 @@ def test_rust_frontend_receives_resolved_logging_config(
                 "allow_runtime_lora_updating": True,
                 "http_max_request_body_size": 0,
                 "log_stats_interval": sys.float_info.max,
-                "enable_cohere_api": True,
                 "use_modelscope": True,
                 "request_body_log_level": "INFO",
                 "lora_resolver_cache_dir": "/loras",
@@ -867,7 +865,6 @@ def test_rust_frontend_receives_resolved_logging_config(
             [],
             {
                 "VLLM_SERVER_DEV_MODE": "0",
-                "VLLM_ENABLE_COHERE_API": "0",
                 "VLLM_ENABLE_RESPONSES_API_STORE": "0",
                 "VLLM_USE_MODELSCOPE": "false",
                 "VLLM_ENFORCE_STRICT_TOOL_CALLING": "False",
@@ -878,7 +875,6 @@ def test_rust_frontend_receives_resolved_logging_config(
             },
             {
                 "server_dev_mode": False,
-                "enable_cohere_api": False,
                 "enable_responses_api_store": False,
                 "use_modelscope": False,
                 "enforce_strict_tool_calling": False,
@@ -1036,3 +1032,34 @@ def test_rust_frontend_spawn_failure_cleans_up_listeners(tmp_path):
     for listener in (input_listener, output_listener):
         assert listener.socket.fileno() == -1
         assert not os.path.exists(listener.address.removeprefix("ipc://"))
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "env", "expected"),
+    [
+        ([], None, None),
+        ([], "0", None),
+        ([], "1", True),
+        (["--enable-cohere-api"], None, True),
+        (["--enable-cohere-api"], "0", True),
+    ],
+)
+def test_rust_frontend_args_resolve_enable_cohere_api(
+    monkeypatch, disable_log_dedup, caplog_vllm, cli_args, env, expected
+):
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+    from vllm.v1.utils import rust_frontend_args
+
+    if env is None:
+        monkeypatch.delenv("VLLM_ENABLE_COHERE_API", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ENABLE_COHERE_API", env)
+
+    args = make_arg_parser(FlexibleArgumentParser()).parse_args(
+        ["--model", "org/model", *cli_args]
+    )
+
+    assert rust_frontend_args(args, None).get("enable_cohere_api") is expected
+    warned = any("VLLM_ENABLE_COHERE_API" in m for m in caplog_vllm.messages)
+    assert warned == (env is not None)

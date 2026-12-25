@@ -896,7 +896,9 @@ pub struct SharedRuntimeArgs {
     #[arg(
         long,
         env = "VLLM_ENABLE_COHERE_API",
-        value_parser = parse_int_flag.try_map(Fixed::<false>::try_from)
+        value_parser = parse_int_flag.try_map(Fixed::<false>::try_from),
+        default_missing_value = "1",
+        num_args = 0..=1
     )]
     #[serde(default)]
     pub enable_cohere_api: Option<Fixed<false>>,

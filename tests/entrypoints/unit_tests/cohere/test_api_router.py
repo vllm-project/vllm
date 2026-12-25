@@ -21,6 +21,7 @@ import json
 from argparse import Namespace
 from collections.abc import AsyncGenerator
 from http import HTTPStatus
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -37,6 +38,7 @@ from vllm.entrypoints.cohere.serving import (
     _API_SERVER_ONLY_TEMPLATE_KWARGS,
     CohereServingChatV2,
 )
+from vllm.entrypoints.generate.api_router import init_generate_state
 from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     GenerateRequest,
     ReasoningParserKwargs,
@@ -309,6 +311,33 @@ class TestEnableCohereApiGate:
 
     def test_flag_registers_route(self):
         assert _has_chat_route(_attach(Namespace(enable_cohere_api=True)))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("enabled", [True, False])
+    async def test_flag_creates_serving_handler(self, monkeypatch, enabled):
+        """Without a handler, the registered route answers 501."""
+        for target in (
+            "anthropic.serving.AnthropicServingMessages",
+            "cohere.serving.CohereServingChatV2",
+            "openai.chat_completion.batch_serving.OpenAIServingChatBatch",
+            "openai.chat_completion.serving.OpenAIServingChat",
+            "openai.completion.serving.OpenAIServingCompletion",
+            "openai.responses.serving.OpenAIServingResponses",
+            "generate.generative_scoring.serving.ServingGenerativeScoring",
+            "serve.utils.fingerprint.set_default_fingerprint_mode",
+        ):
+            monkeypatch.setattr(f"vllm.entrypoints.{target}", MagicMock())
+        state = MagicMock()
+
+        await init_generate_state(
+            MagicMock(),
+            state,
+            MagicMock(enable_cohere_api=enabled),
+            None,
+            ("generate",),
+        )
+
+        assert (state.cohere_serving_chat_v2 is not None) is enabled
 
     def test_deprecated_env_var_still_enables(self, monkeypatch):
         monkeypatch.setenv("VLLM_ENABLE_COHERE_API", "1")

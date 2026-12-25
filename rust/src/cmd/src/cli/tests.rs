@@ -3552,10 +3552,16 @@ fn env_switches_accept_only_the_implemented_position() {
     }
 
     expect![[r#"
-        error: invalid value '1' for '--enable-cohere-api <ENABLE_COHERE_API>': only off is implemented in Rust frontend, not on
+        error: invalid value '1' for '--enable-cohere-api [<ENABLE_COHERE_API>]': only off is implemented in Rust frontend, not on
 
         For more information, try '--help'.
     "#]].assert_eq(&serve("--enable-cohere-api", "1").unwrap_err());
+    // Python's flag takes no value, so the bare flag means on.
+    let bare = Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B", "--enable-cohere-api"])
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(bare, serve("--enable-cohere-api", "1").unwrap_err());
     expect!["--enable-cohere-api / VLLM_ENABLE_COHERE_API: only off is implemented in Rust frontend, not on"]
         .assert_eq(&json("enable_cohere_api", true).unwrap_err());
 
