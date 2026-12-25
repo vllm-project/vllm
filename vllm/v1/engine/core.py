@@ -1281,8 +1281,16 @@ class EngineCore:
         if connector is not None and connector.select_weight_version is not None:
             if not isinstance(weight_version, str) or not weight_version.strip():
                 raise ValueError("weight_version must be a non-empty string")
-            # The unfinished-request count excludes requests retained by a pause.
-            if self.batch_queue or any(self.scheduler.get_request_counts()):
+            # Request counts include requests retained by a pause. Empty batches
+            # may still be queued for connector cleanup after generation finishes.
+            if (
+                any(self.scheduler.get_request_counts())
+                or self.deferred_step is not None
+                or any(
+                    output.total_num_scheduled_tokens
+                    for _, output, _ in self.batch_queue or ()
+                )
+            ):
                 raise RuntimeError(
                     "Changing the encoder cache weight version requires all requests "
                     "to finish or be aborted first"
