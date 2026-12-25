@@ -1,6 +1,6 @@
 # Spec-Driven TP Slicing
 
-In [disaggregated prefilling](../features/disagg_prefill.md), prefill (P)
+In [disaggregated prefilling](https://docs.vllm.ai/en/latest/features/disagg_prefill/), prefill (P)
 and decode (D) can use different tensor parallel (TP) sizes. A decode
 rank needs the same cache contents it would have produced by running
 prefill locally. Which bytes should it get from each prefill rank?
@@ -11,7 +11,7 @@ ranks and translates them into byte ranges.
 
 ## Why cutting a page in half fails
 
-Consider a [Gated DeltaNet (GDN) layer](../../vllm/model_executor/layers/mamba/gdn/base.py)
+Consider a [Gated DeltaNet (GDN) layer](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/mamba/gdn/base.py)
 with TP1 on prefill and TP2 on decode. Each decode rank needs exactly
 half the bytes in the prefill page. **Which half?**
 
@@ -32,7 +32,7 @@ D1   TP2     |     | q1  |     | k1  |     | v1  |     | R1  |
 
 Read down each column to see where that part of P0's page goes. D0 needs
 the first half of **each component**. The components can differ in size.
-In the [TP slicing test](../../tests/v1/kv_connector/unit/test_tp_slicing.py),
+In the [TP slicing test](https://github.com/vllm-project/vllm/blob/main/tests/v1/kv_connector/unit/test_tp_slicing.py),
 the convolution state occupies 192 bytes and the recurrent state occupies
 256 bytes. Copying the first 224 bytes would give D0 the entire convolution
 state and just 32 of the 128 recurrent bytes it needs. A size check would pass.
@@ -63,21 +63,21 @@ Shared TP logic           Match shards across ranks
 Connectors                NIXL                 Mooncake
 ```
 
-**The [cache spec](../../vllm/v1/kv_cache_interface.py) describes what a
+**The [cache spec](https://github.com/vllm-project/vllm/blob/main/vllm/v1/kv_cache_interface.py) describes what a
 rank holds.** It exposes a named view for each independently partitioned
 component. Dimension 1 always marks the axis TP partitions. It can mean
 KV heads for attention, channels for a GDN convolution, or heads for the
 recurrent state. Views preserve the original storage offsets and strides,
 so describing a page requires no data movement.
 
-**The [shared TP logic](../../vllm/distributed/kv_transfer/kv_connector/utils.py)
+**The [shared TP logic](https://github.com/vllm-project/vllm/blob/main/vllm/distributed/kv_transfer/kv_connector/utils.py)
 decides which bytes go where.** It matches components by name and pairs
 the slices that cover the same logical state. If several senders hold
 the same slice, each receiver needs just one copy. The strides on both
 sides determine whether a pair maps to one contiguous range or several.
 
-**The connectors move the bytes.** [NIXL](../features/nixl_connector_compatibility.md)
-and [Mooncake](../features/mooncake_connector_usage.md) combine the ranges
+**The connectors move the bytes.** [NIXL](https://docs.vllm.ai/en/latest/features/nixl_connector_compatibility/)
+and [Mooncake](https://docs.vllm.ai/en/latest/features/mooncake_connector_usage/) combine the ranges
 for one block with the physical block IDs for a request. Each connector
 owns its transfer protocol and checks which layouts it supports.
 
