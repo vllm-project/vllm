@@ -999,3 +999,103 @@ def test_retry_rpc_timeout_capped_by_remaining_budget(
     assert rec.reservation_future.done()
     assert rec.reservation_future.exception() is not None
     assert elapsed < 1.5
+
+
+def test_tp2_pool_full_and_unresponsive_shard_fails_fast_without_cleanup_stall(
+    live_consumer, monkeypatch, request
+):
+    """When shard 0 returns pool-full and shard 1 ignores both reserve and
+    cancel, op='fail' and reservation_future settlement must not wait for
+    shard 1's slow cancel cleanup, and close() must still return promptly."""
+    c = live_consumer
+    _reserve_and_complete(c.client, c.addr, "t-fill-0", "h-fill-0")
+    _reserve_and_complete(c.client, c.addr, "t-fill-1", "h-fill-1")
+
+    shard1_port = get_open_port()
+    shard1_addr = f"tcp://127.0.0.1:{shard1_port}"
+    c.worker._control_server.peer_ports = [c.cfg.control_port, shard1_port]
+
+    stop = threading.Event()
+    started = threading.Event()
+    reserve_seen = threading.Event()
+    cancel_seen = threading.Event()
+
+    def silent_shard() -> None:
+        ctx = zmq.Context()
+        sock = ctx.socket(zmq.ROUTER)
+        sock.setsockopt(zmq.LINGER, 0)
+        sock.setsockopt(zmq.RCVTIMEO, 50)
+        sock.bind(shard1_addr)
+        started.set()
+        try:
+            while not stop.is_set():
+                try:
+                    frames = sock.recv_multipart()
+                except zmq.Again:
+                    continue
+                op = json.loads(frames[2].decode("utf-8")).get("op")
+                if op in {"reserve", "reserve_batch"}:
+                    reserve_seen.set()
+                elif op == "cancel":
+                    cancel_seen.set()
+                # Intentionally drop both reserve and cancel without replying.
+        finally:
+            sock.close()
+            ctx.term()
+
+    thread = threading.Thread(target=silent_shard, daemon=True)
+    thread.start()
+    request.addfinalizer(lambda: (stop.set(), thread.join(timeout=2.0)))
+    assert started.wait(timeout=2.0)
+
+    # control_timeout_ms=1000ms: reserve timeout is ~1.0s, while 2 synchronous
+    # cancel timeouts would add another ~2.0s (~3.0s total).
+    cfg = replace(c.cfg, control_timeout_ms=1000)
+    producer = _make_producer(cfg, monkeypatch, request, retry_timeout_s=3.0)
+
+    req = _request("req-silent-shard", ("h-silent", "t-silent"))
+    assert not c.sched.ensure_cache_available(req, 0)
+
+    t0 = time.monotonic()
+    producer.start_save_caches(
+        ECMooncakeConnectorMetadata(
+            pushes=[
+                ECMooncakePushSpec(
+                    "h-silent",
+                    NBYTES,
+                    SHAPE,
+                    "bfloat16",
+                    c.addr,
+                    "t-silent",
+                    "p-silent",
+                )
+            ]
+        ),
+        {"h-silent": torch.full(SHAPE, 7, dtype=torch.bfloat16)},
+    )
+    record = producer._producer_pushes._records["t-silent"]
+    producer.build_connector_worker_meta()
+
+    # Decode receives fail-fast via healthy shard 0 and reservation_future
+    # settles right after the single reserve timeout, without waiting for
+    # shard 1's cancel timeout.
+    assert _wait_for_unavailable(c.sched, req, timeout_s=2.0) == {"req-silent-shard"}
+    remaining = max(0.0, 2.0 - (time.monotonic() - t0))
+    assert record.reservation_future.exception(timeout=remaining) is not None
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.0
+    assert reserve_seen.is_set()
+    # Best-effort background cleanup still dispatches cancel to shard 1.
+    assert cancel_seen.wait(timeout=1.0)
+
+    # _push_batch / _abandon_pushes must not re-block _io_executor on shard 1.
+    deadline = time.monotonic() + 1.0
+    while producer._producer_pushes.pending:
+        producer.build_connector_worker_meta()
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+    # close() must wake the stuck background cancel immediately.
+    t_close = time.monotonic()
+    producer.close()
+    assert time.monotonic() - t_close < 0.5
