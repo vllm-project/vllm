@@ -332,7 +332,7 @@ def test_nodes_are_hidden_from_the_gc_and_form_no_cycle(layout: str):
     does not see them, a cycle through one would leak: after multi-turn sessions
     under eviction, no node reaches itself."""
     scheduler = _scheduler(layout, num_blocks=48)
-    prompts = _sessions(random.Random(0), 20)
+    prompts = _prompts(random.Random(0), 20)
     for batch in chunk_list(prompts, 2):
         _run(scheduler, *(_request(p, max_tokens=5) for p in batch))
     nodes = _cache(scheduler).nodes.values()
@@ -674,8 +674,7 @@ def test_only_a_continued_turn_supersedes_the_one_before_it():
     for length in (37, 69, 53, 69):
         _turn(scheduler, list(range(length)))
     cache = _cache(scheduler)
-    positions = sorted(n.position for n in cache.nodes.values() if n.resumable)
-    assert positions == [32, 48, 64]
+    assert _resumable(cache) == [32, 48, 64]
     assert not cache.eviction.deprioritized
 
 
@@ -691,19 +690,16 @@ def test_only_preemption_saves_incomplete_prefill():
 def _prompts(rng: random.Random, num: int, scale: int = 1) -> list[list[int]]:
     """Multi-turn sessions over two shared system prompts, with forks."""
     systems = [list(range(40 * scale)), list(range(500, 500 + 30 * scale))]
-    sessions: list[list[int]] = []
-    prompts = []
+    prompts: list[list[int]] = []
     for _ in range(num):
-        if sessions and rng.random() < 0.6:
-            base = rng.choice(sessions)
+        if prompts and rng.random() < 0.6:
+            base = [*rng.choice(prompts), 7, 7, 7]
             if rng.random() < 0.3:
                 base = base[: rng.randrange(len(base) + 1)]
         else:
             base = rng.choice(systems)
         message = [rng.randrange(2000, 3000) for _ in range(rng.randrange(1, 40))]
-        prompt = [*base, *(message * scale)][: 400 * scale]
-        sessions.append(prompt + [7] * 3)
-        prompts.append(prompt)
+        prompts.append([*base, *(message * scale)][: 400 * scale])
     return prompts
 
 
@@ -773,34 +769,6 @@ def test_lookup_skips_positions_that_need_a_missing_draft_block():
         assert _hit(scheduler, range(97)) == 64
     # Two to find the gap, one for the window below it.
     assert sum(call.args[1] == 1 for call in lookup.call_args_list) == 3
-
-
-def _sessions(
-    rng: random.Random,
-    num: int,
-    system_len: int = 70,
-    max_message: int = 60,
-    max_len: int = 300,
-) -> list[list[int]]:
-    """Multi-turn sessions over one shared system prompt."""
-    system = list(range(system_len))
-    sessions: list[list[int]] = []
-    prompts = []
-    for _ in range(num):
-        if sessions and rng.random() < 0.7:
-            i = rng.randrange(len(sessions))
-            base = sessions[i] + [7] * 3
-            if len(base) > max_len:
-                base = list(system)
-        else:
-            i, base = len(sessions), list(system)
-            sessions.append([])
-        message = [
-            rng.randrange(2000, 30000) for _ in range(rng.randrange(1, max_message))
-        ]
-        sessions[i] = prompt = base + message
-        prompts.append(prompt)
-    return prompts
 
 
 def test_kimi_hits_at_least_block_mode():
@@ -879,7 +847,13 @@ def test_a_failed_load_does_not_cost_others_their_cache(layout: str, case: str):
     """A request loads a prefix that a cached conversation shares, and a third one
     can go on from there before the load has failed. The conversation must not
     depend on the blocks of either, also if the load brings back a lost state."""
-    scheduler = _connector_scheduler(layout, remote_state=False, num_blocks=128)
+    external: dict[str, int] = {}
+    scheduler = _connector_scheduler(
+        layout,
+        lambda r, local: (max(external.get(r.request_id, 0) - local, 0), False),
+        remote_state=False,
+        num_blocks=128,
+    )
     cache = _cache(scheduler)
     shared = list(range(96))
     conversation = shared + [1000] * 40
@@ -894,10 +868,7 @@ def test_a_failed_load_does_not_cost_others_their_cache(layout: str, case: str):
 
     request = _request(shared[:64] + [2000] * 40, max_tokens=5)
     other = _request(shared + [3000] * 40, max_tokens=5)
-    scheduler.connector.get_num_new_matched_tokens = lambda r, n: (
-        max(64 - n, 0) if r is request else 0,
-        False,
-    )
+    external[request.request_id] = 64
     scheduler.add_request(request)
     if case == "third in same step":
         scheduler.add_request(other)
@@ -905,19 +876,14 @@ def test_a_failed_load_does_not_cost_others_their_cache(layout: str, case: str):
     if case == "third in next step":
         scheduler.add_request(other)
         outputs.append(scheduler.schedule())
-    scheduler.connector.get_num_new_matched_tokens = lambda r, n: (0, False)
-    failed = {request.request_id}
     for output in outputs:
-        req_ids = list(output.num_scheduled_tokens)
-        scheduler.update_from_output(
-            output,
-            ModelRunnerOutput(
-                req_ids=req_ids,
-                sampled_token_ids=[[7]] * len(req_ids),
-                kv_connector_output=KVConnectorOutput(failed_sync_recving=failed),
-            ),
+        ids = list(output.num_scheduled_tokens)
+        result = ModelRunnerOutput(ids, [[7]] * len(ids))
+        result.kv_connector_output = KVConnectorOutput(
+            failed_sync_recving=set(external)
         )
-        failed = set()
+        external.clear()
+        scheduler.update_from_output(output, result)
         check_cache(cache)
         assert _hit(scheduler, conversation + [1]) == hit
     _run(scheduler)
