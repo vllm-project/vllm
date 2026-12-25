@@ -5,6 +5,8 @@ until its ACK, and the decode fails a renewed receive once the prefill went
 silent for 2/3 of `kv_lease_duration`, keeping its blocks. Before the first
 renewal, and with a prefill that never renews, `write_recv_timeout` applies."""
 
+import socket
+import time
 from collections import OrderedDict
 
 import msgpack
@@ -45,6 +47,14 @@ def role():
     moriio_common.set_role(previous)
 
 
+def _closed_port() -> int:
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
 class _Decode(_TimeoutDecode):
     def step(
         self,
@@ -79,9 +89,14 @@ class _Decode(_TimeoutDecode):
             out, self.aggregator.aggregate(outputs)
         )
 
-    def add(self, transfer_id: str):
+    def add(self, transfer_id: str, host: str = "127.0.0.1", port: int | None = None):
+        """A WRITE receive from the prefill whose first notify port is
+        host:port, by default a closed one."""
+        port = _closed_port() if port is None else port
         request = create_request(num_tokens=4 * BLOCK_SIZE, do_remote_prefill=True)
-        _setup_kv_transfer_request(request, fake_transfer_id=transfer_id)
+        _setup_kv_transfer_request(
+            request, remote_host=host, fake_port=port, fake_transfer_id=transfer_id
+        )
         self.scheduler.add_request(request)
         self.step()
         assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
@@ -129,8 +144,9 @@ def test_prefill_gone_silent_fails_after_the_lease_and_holds_blocks(decode):
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     decode.clock.now += 1
     # Seen expired in step 1; step 2 is scheduled after that, and its output
-    # (no heartbeat) is in by step 3.
-    assert decode.steps_until_finished(request) == 3
+    # (no heartbeat) is in by step 3; then the refused probe.
+    steps = decode.steps_until_finished(request)
+    assert steps is not None and steps >= 3
     assert request.status == RequestStatus.FINISHED_ERROR
     assert INTERVAL_S + EXTENSION_S < TIMEOUT_S
     decode.step()
@@ -184,6 +200,85 @@ def test_renewed_receive_behind_an_unrenewed_one_expires(decode):
     assert first.status == RequestStatus.WAITING_FOR_REMOTE_KVS
 
 
+@pytest.fixture
+def listening_prefill():
+    """A port whose process listens but never accepts: the kernel completes
+    connections for it, as for a stopped or busy prefill."""
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(64)
+    yield sock.getsockname()[1]
+    sock.close()
+
+
+def _wait_out_probe(decode, request, steps=50):
+    """Steps until the request is no longer waiting, with real time for the
+    probe's connect to complete."""
+    for _ in range(steps):
+        decode.step()
+        if request.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
+            return
+        time.sleep(0.01)
+
+
+def test_stopped_or_busy_prefill_keeps_its_renewed_receive(decode, listening_prefill):
+    """P frozen or in a step longer than the lease: its port still accepts,
+    so the receive waits past the lease and completes once P writes."""
+    request = decode.add("a", port=listening_prefill)
+    decode.step(heartbeat={"a"})
+    decode.clock.now += EXTENSION_S + 1
+    _wait_out_probe(decode, request)
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    probes = decode.scheduler.connector.connector_scheduler._write_probes
+    assert [p.accepted for p in probes.values()] == [True]
+    decode.step(heartbeat={"a"})
+    decode.step({request.request_id})
+    decode.step()
+    assert request.status == RequestStatus.RUNNING
+
+
+def test_accepting_prefill_is_waited_for_at_most_write_recv_timeout(
+    decode, listening_prefill
+):
+    request = decode.add("a", port=listening_prefill)
+    held = decode.pool.get_num_free_blocks()
+    decode.step(heartbeat={"a"})
+    last_heartbeat = decode.clock.now
+    while decode.clock.now + EXTENSION_S < last_heartbeat + TIMEOUT_S:
+        decode.clock.now += EXTENSION_S
+        _wait_out_probe(decode, request)
+        assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    decode.clock.now = last_heartbeat + TIMEOUT_S
+    _wait_out_probe(decode, request)
+    assert request.status == RequestStatus.FINISHED_ERROR
+    decode.step()
+    assert decode.pool.get_num_free_blocks() == held
+
+
+@pytest.mark.parametrize("prefill", ["closed", "unreachable"])
+def test_gone_prefill_fails_at_the_lease_and_its_blocks_stay(decode, prefill):
+    """A closed port (P exited, or only its listener died) or no answer
+    (partition, host down) fails the receive, and its blocks stay allocated:
+    neither proves that no write can still land."""
+    host, port = ("127.0.0.1", _closed_port())
+    if prefill == "unreachable":
+        host, port = ("192.0.2.1", 9)  # TEST-NET-1: no answer, or unreachable
+    request = decode.add("a", host=host, port=port)
+    held = decode.pool.get_num_free_blocks()
+    decode.step(heartbeat={"a"})
+    decode.clock.now += EXTENSION_S + 1
+    for _ in range(50):
+        decode.step()
+        if request.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
+            break
+        decode.clock.now += INTERVAL_S / 10
+        time.sleep(0.01)
+    assert request.status == RequestStatus.FINISHED_ERROR
+    for _ in range(3):
+        decode.step()
+    assert decode.pool.get_num_free_blocks() == held
+
+
 def test_heartbeat_does_not_revive_a_finished_receive(decode):
     request = decode.add("a")
     connector = decode.scheduler.connector.connector_scheduler
@@ -205,6 +300,16 @@ def test_prefill_that_never_renews_keeps_write_recv_timeout(decode):
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     decode.clock.now += 1
     decode.step()
+    assert request.status == RequestStatus.FINISHED_ERROR
+
+
+def test_written_receive_is_not_extended_by_the_probe(decode, listening_prefill):
+    """A receive whose writers reported is on write_recv_timeout: an
+    accepting prefill does not keep it waiting past that."""
+    request = decode.add("a", port=listening_prefill)
+    decode.step(written={"a"})
+    decode.clock.now += TIMEOUT_S
+    _wait_out_probe(decode, request)
     assert request.status == RequestStatus.FINISHED_ERROR
 
 

@@ -124,6 +124,7 @@ def _decode_scheduler(*, send: bool = False) -> _DecodeScheduler:
     scheduler._write_recvs_in_flight = {}
     scheduler._write_recv_timeout = 540.0
     scheduler._kv_lease_duration = 30.0
+    scheduler._write_recv_peers = {}
     scheduler.side_notify_port = 7500
     scheduler.dp_rank = 0
     scheduler.paths = {}

@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import errno
 import functools
+import ipaddress
 import logging
 import math
 import os
 import queue
+import select
+import socket
 import threading
 import time
 from collections import OrderedDict, defaultdict
@@ -167,6 +171,62 @@ _MAX_LOCAL_MAMBA_TAIL_BLOCKS = 1
 # see the request would otherwise keep its transfer id forever.
 _MAX_UNMATCHED_WRITE_FAILURES = 4096
 _MAX_FINISHED_TRANSFER_IDS = 4096
+
+
+class _PrefillProbe:
+    """A non-blocking TCP connect to a prefill's notify port.
+
+    An accepted connection only shows that a process listens there: the
+    kernel accepts for a stopped or busy prefill too. It proves nothing about
+    writes, so a receive's blocks are never freed on its result. Anything but
+    a numeric address, or any socket error, counts as not accepted.
+    """
+
+    def __init__(self, host: str, port: int, timeout: float):
+        self._sock: socket.socket | None = None
+        self._deadline = time.monotonic() + timeout
+        self.accepted: bool | None = None
+        self.done_at = 0.0
+        try:
+            family = (
+                socket.AF_INET6
+                if ipaddress.ip_address(host).version == 6
+                else socket.AF_INET
+            )
+            self._sock = socket.socket(family, socket.SOCK_STREAM)
+            self._sock.setblocking(False)
+            self._poller = select.poll()
+            self._poller.register(self._sock, select.POLLOUT)
+            err = self._sock.connect_ex((host, port))
+        except (OSError, ValueError, OverflowError):
+            err = errno.EINVAL
+        if err not in (0, errno.EINPROGRESS, errno.EINTR):
+            self._finish(False)
+
+    def poll(self) -> bool | None:
+        """Whether the connection was accepted; None while undecided."""
+        if self._sock is not None:
+            try:
+                if self._poller.poll(0):
+                    err = self._sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    self._finish(err == 0)
+                elif time.monotonic() >= self._deadline:
+                    self._finish(False)
+            except OSError:
+                self._finish(False)
+        return self.accepted
+
+    def close(self) -> None:
+        if self._sock is not None:
+            self._finish(False)
+
+    def _finish(self, accepted: bool) -> None:
+        if self._sock is not None:
+            with contextlib.suppress(OSError):
+                self._sock.close()
+            self._sock = None
+        self.accepted = accepted
+        self.done_at = time.monotonic()
 
 
 try:
@@ -1081,6 +1141,13 @@ class MoRIIOConnectorScheduler:
         self._write_recv_expired_at: dict[ReqId, tuple[int, float]] = {}
         self._num_scheduled_steps = 0
         self._num_outputs = 0
+        # A renewed receive whose lease runs out is kept while its prefill's
+        # first notify port still accepts connections (a stopped or long step),
+        # up to write_recv_timeout after its last heartbeat. Blocks are never
+        # freed on a probe: a closed port does not prove that writes stopped.
+        self._write_recv_peers: dict[ReqId, tuple[str, int]] = {}
+        self._write_recv_heard: dict[ReqId, float] = {}
+        self._write_probes: dict[tuple[str, int], _PrefillProbe] = {}
         # P: transfers renewed from admission (on_new_request) until their
         # ACK. After the request finished, renewal stops at the latest when the
         # writer's own bounds (defer_timeout + transfer_timeout) have passed,
@@ -1790,6 +1857,12 @@ class MoRIIOConnectorScheduler:
                         target_port = remote_notify_port + get_port_offset(
                             _remote_dp_rank_for_port, tp_index, peer_tp_size
                         )
+                        if tp_index == 0 and request_id in self._write_recvs_in_flight:
+                            # Probed when the receive's lease runs out.
+                            self._write_recv_peers[request_id] = (
+                                _notify_host,
+                                target_port,
+                            )
 
                         self.send_notify_block(
                             req_id=request.request_id,
@@ -2199,6 +2272,9 @@ class MoRIIOConnectorScheduler:
             except Exception as e:
                 logger.warning("Error closing ZMQ socket for path %s: %s", path, e)
         self.paths.clear()
+        for probe in self._write_probes.values():
+            probe.close()
+        self._write_probes.clear()
 
     def split_block_groups(
         self,
@@ -2507,6 +2583,11 @@ class MoRIIOConnectorScheduler:
         it. write_recv_timeout bounds that wait.
         """
         now = time.monotonic()
+        interval = self._kv_lease_duration / 6
+        for peer, probe in list(self._write_probes.items()):
+            # Poll undecided probes, drop results no longer current.
+            if probe.poll() is not None and now - probe.done_at >= interval:
+                del self._write_probes[peer]
         expired: set[ReqId] = set()
         for req_id, deadline in self._write_recvs_in_flight.items():
             if deadline is None or now < deadline:
@@ -2517,7 +2598,12 @@ class MoRIIOConnectorScheduler:
                 )
                 if self._num_outputs <= step and now < seen + self._write_recv_timeout:
                     continue
+                still_there = self._prefill_still_there(req_id)
+                if still_there is None:
+                    continue
                 del self._write_recv_expired_at[req_id]
+                if still_there:
+                    continue
             expired.add(req_id)
             logger.warning(
                 "MoRI-IO WRITE: no write_done for request %s by its deadline "
@@ -2527,6 +2613,29 @@ class MoRIIOConnectorScheduler:
                 req_id,
             )
         return expired
+
+    def _prefill_still_there(self, req_id: ReqId) -> bool | None:
+        """Whether the prefill of a renewed receive past its lease still
+        listens (None: not known yet). If it does, within write_recv_timeout
+        of the last heartbeat, the receive waits another 2/3 lease."""
+        peer = self._write_recv_peers.get(req_id)
+        heard = self._write_recv_heard.get(req_id)
+        now = time.monotonic()
+        # Only receives P still renews: a written one is on its own deadline.
+        if not self._write_recvs_renewed[req_id] or peer is None or heard is None:
+            return False
+        cap = heard + self._write_recv_timeout
+        if now >= cap:
+            return False
+        if (probe := self._write_probes.get(peer)) is None:
+            probe = self._write_probes[peer] = _PrefillProbe(
+                *peer, self._kv_lease_duration / 6
+            )
+        if (accepted := probe.poll()) is not None and accepted:
+            self._write_recvs_in_flight[req_id] = min(
+                now + self._kv_lease_duration * 2 / 3, cap
+            )
+        return accepted
 
     def _renew_write_recvs(self, meta: MoRIIOConnectorWorkerMetadata) -> None:
         """A heartbeat moves its receive's deadline to 2/3 of a lease from now.
@@ -2549,6 +2658,7 @@ class MoRIIOConnectorScheduler:
                 self._write_recvs_renewed[req_id] = False
                 deadline = max(deadline, now + max(self._write_recv_timeout, lease))
             elif self._write_recvs_renewed.setdefault(req_id, True):
+                self._write_recv_heard[req_id] = now
                 deadline = now + lease
             else:
                 deadline = max(deadline, now + lease)
@@ -2591,6 +2701,8 @@ class MoRIIOConnectorScheduler:
             self._num_outputs += 1
             for req_id in connector_output.finished_recving or ():
                 self._write_recvs_renewed.pop(req_id, None)
+                self._write_recv_peers.pop(req_id, None)
+                self._write_recv_heard.pop(req_id, None)
                 self._write_recv_expired_at.pop(req_id, None)
                 if self._write_recvs_in_flight.pop(req_id, 0.0) is None:
                     self.unmap_request_id(req_id)
