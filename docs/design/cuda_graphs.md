@@ -6,9 +6,9 @@ In 2024, [vLLM V1](https://github.com/vllm-project/vllm/pull/10058) introduced [
 
 ## Motivation
 
-A full CUDA graph captures the entire forward pass, including attention. Nearly all of vLLM's attention backends support full CUDA graphs for single-token decode. Some of these backends cannot capture attention for prefill or mixed batches.
+For single-token decode, nearly all of vLLM's attention backends support full CUDA graphs, so one replay replaces the per-layer graph launches and eager attention calls. For prefill or mixed batches, some backends cannot capture attention, but piecewise graphs still let vLLM replay the surrounding work.
 
-vLLM therefore selects a replay mode **for each batch**. With `FULL_AND_PIECEWISE`, the same model can replay a single graph for a decode batch (`FULL`) and run attention eagerly between captured segments for a mixed batch (`PIECEWISE`).
+With `FULL_AND_PIECEWISE`, vLLM captures both kinds of graphs and selects the replay mode **for each batch**.
 
 ## Why use piecewise CUDA graphs?
 
