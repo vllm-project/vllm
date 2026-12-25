@@ -258,6 +258,40 @@ async def _single_request_output(
     yield request_output
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("objects", [None, [], [("scope/window", 10, 12)]])
+async def test_chat_returns_aux_objects_only_on_completion(stream, objects):
+    serving = _build_minimal_metrics_serving_chat(False)
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "Test"}],
+        stream=stream,
+    )
+    final = _make_metrics_request_output()
+    final.outputs[0].aux_objects = objects
+    args = (request, _single_request_output(final), "r", "test-model")
+    kwargs = dict(
+        conversation=[],
+        tokenizer=MagicMock(),
+        request_metadata=RequestResponseMetadata(request_id="r"),
+    )
+    if not stream:
+        response = await serving.chat_completion_full_generator(*args, **kwargs)
+        assert isinstance(response, ChatCompletionResponse)
+        assert response.choices[0].aux_objects == objects
+    else:
+        choices = []
+        async for frame in serving.chat_completion_stream_generator(*args, **kwargs):
+            data = frame.removeprefix("data: ").strip()
+            if data != "[DONE]":
+                choices.extend(json.loads(data)["choices"])
+        assert len(choices) == 2
+        assert choices[0].get("aux_objects") is None
+        expected = None if objects is None else [list(obj) for obj in objects]
+        assert choices[-1].get("aux_objects") == expected
+
+
 async def _stream_request_outputs(
     *request_outputs: RequestOutput,
 ) -> AsyncIterator[RequestOutput]:

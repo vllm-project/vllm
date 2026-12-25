@@ -3,7 +3,10 @@
 
 import io
 import json
+import os
+from itertools import product
 
+import httpx
 import numpy as np
 import pybase64 as base64
 import pytest
@@ -34,6 +37,79 @@ def decode_routed_experts(encoded: str | None) -> np.ndarray:
 
 # Layer 0 is dense (first_k_dense_replace=1); layers 1-3 route 2 of 8 experts.
 DENSE_FIRST_MODEL = "vllm/tiny-random-DeepseekV2ForCausalLM"
+
+
+@pytest.mark.skip_rust_frontend("OpenAI auxiliary object listings are Python-only")
+def test_openai_aux_object_windows():
+    """Both OpenAI routes preserve windows and deliver final object listings."""
+    model = os.getenv("VLLM_TEST_MODEL", "Qwen/Qwen3-0.6B")
+    config = {
+        "enable_return_hidden_states": True,
+        "return_topk_logprobs": 8,
+        "object_key_prefix": "openai-window-test",
+        "object_store": "tests.distributed.aux_output_connector.utils.DictObjectStore",
+    }
+    args = [
+        "--max-model-len",
+        "256",
+        "--max-num-seqs",
+        "2",
+        "--max-num-batched-tokens",
+        "64",
+        "--gpu-memory-utilization",
+        "0.35",
+        "--enforce-eager",
+        "--enable-prefix-caching",
+        "--aux-output-config",
+        json.dumps(config),
+    ]
+    with RemoteOpenAIServer(model, args) as remote, httpx.Client(timeout=120) as client:
+        for chat, stream, window in product(
+            [False, True], [False, True], [[1, 3], [10, 10], None]
+        ):
+            endpoint = "v1/chat/completions" if chat else "v1/completions"
+            prompt = (
+                {"messages": [{"role": "user", "content": "Say hello."}]}
+                if chat
+                else {"prompt": [100, 200, 300, 400]}
+            )
+            response = client.post(
+                remote.url_for(endpoint),
+                json={
+                    "model": model,
+                    **prompt,
+                    "stream": stream,
+                    "temperature": 0,
+                    "max_tokens": 4,
+                    "min_tokens": 4,
+                    "ignore_eos": True,
+                    "aux_output_range": window,
+                },
+            )
+            assert response.status_code == 200, response.text
+            messages = (
+                [
+                    json.loads(line[6:])
+                    for line in response.text.splitlines()
+                    if line.startswith("data: ") and line != "data: [DONE]"
+                ]
+                if stream
+                else [response.json()]
+            )
+            choices = [choice for msg in messages for choice in msg["choices"]]
+            for choice in choices[:-1]:
+                assert choice.get("aux_objects") is None
+            final = choices[-1]
+            assert final["finish_reason"] == "length"
+            objects = final["aux_objects"]
+            if window == [1, 3]:
+                assert objects
+                assert [(start, end) for _, start, end in objects] == [(1, 3)]
+                assert all(
+                    key.startswith("openai-window-test/") for key, _, _ in objects
+                )
+            else:
+                assert objects == []
 
 
 def _dense_first_routed_experts(compact_layers: bool) -> np.ndarray:
@@ -105,3 +181,26 @@ async def test_routed_experts(server):
         assert len(routed_experts) == (
             result.usage.prompt_tokens + len(choice["token_ids"]) - 1
         )
+
+
+@pytest.mark.skip_rust_frontend("OpenAI auxiliary windows are Python-only")
+@pytest.mark.parametrize("chat", [False, True])
+@pytest.mark.parametrize("window", [[1, 3], None])
+def test_openai_aux_window_requires_object_delivery(server, chat, window):
+    endpoint = "v1/chat/completions" if chat else "v1/completions"
+    prompt = (
+        {"messages": [{"role": "user", "content": "Hi"}]}
+        if chat
+        else {"prompt": [100, 200]}
+    )
+    response = httpx.post(
+        server.url_for(endpoint),
+        json={
+            "model": MODEL_NAME,
+            **prompt,
+            "max_tokens": 2,
+            "aux_output_range": window,
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert "aux_output_range" in response.text

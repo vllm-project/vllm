@@ -197,6 +197,14 @@ class CompletionRequest(OpenAIBaseModel):
         ge=0,
         description="Skip the first N prompt tokens from returned routed-expert data.",
     )
+    aux_output_range: tuple[int, int | None] | None = Field(
+        default=(0, None),
+        description=(
+            "Absolute half-open token range for auxiliary object collection. "
+            "Null or an empty range disables collection for this request. "
+            "Non-default ranges require auxiliary object-store delivery."
+        ),
+    )
     return_token_offsets: bool | None = Field(
         default=False,
         description=(
@@ -336,6 +344,11 @@ class CompletionRequest(OpenAIBaseModel):
         max_tokens: int,
         default_sampling_params: dict | None = None,
     ) -> BeamSearchParams:
+        if self.aux_output_range != (0, None):
+            raise VLLMValidationError(
+                "aux_output_range is not supported with beam search",
+                parameter="aux_output_range",
+            )
         if default_sampling_params is None:
             default_sampling_params = {}
         n = self.n if self.n is not None else 1
@@ -444,6 +457,7 @@ class CompletionRequest(OpenAIBaseModel):
             repetition_detection=self.repetition_detection,
             thinking_token_budget=self.thinking_token_budget,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
+            aux_output_range=self.aux_output_range,
         )
 
     @model_validator(mode="before")
@@ -710,6 +724,7 @@ class CompletionResponseChoice(OpenAIBaseModel):
     # ``None`` if (a) the request was aborted before any forward pass,
     # or (b) ``enable_return_routed_experts`` is off server-side.
     routed_experts: str | None = None
+    aux_objects: list[tuple[str, int, int]] | None = None
     # Contiguous weight version spans over output-token indexes.
     weight_versions: list[WeightVersionSpan] | None = None
 
@@ -753,6 +768,8 @@ class CompletionResponseStreamChoice(OpenAIBaseModel):
     token_ids: list[int] | None = None
     # Set on the final chunk only; covers the whole output.
     weight_versions: list[WeightVersionSpan] | None = None
+    # Set on the final chunk only; tensors remain in the object store.
+    aux_objects: list[tuple[str, int, int]] | None = None
 
 
 class CompletionStreamResponse(OpenAIBaseModel):

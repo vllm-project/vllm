@@ -2,7 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import pytest
+
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams
 
 
@@ -55,3 +59,30 @@ def test_completion_request_forwards_routed_experts_prompt_start():
     )
 
     assert sampling_params.routed_experts_prompt_start == 3
+
+
+@pytest.mark.parametrize("chat", [False, True])
+@pytest.mark.parametrize("window", [(0, None), (10, 20), (10, None), (10, 10), None])
+def test_openai_aux_output_window_reaches_sampling_params(chat, window):
+    cls = ChatCompletionRequest if chat else CompletionRequest
+    prompt = (
+        {"messages": [{"role": "user", "content": "Hi"}]} if chat else {"prompt": "Hi"}
+    )
+    request = cls.model_validate({"model": "m", **prompt, "aux_output_range": window})
+    params = request.to_sampling_params(max_tokens=4, default_sampling_params={})
+    assert params.aux_output_range == window
+    if window != (0, None):
+        with pytest.raises(VLLMValidationError, match="beam search"):
+            request.to_beam_search_params(max_tokens=4, default_sampling_params={})
+
+
+@pytest.mark.parametrize("chat", [False, True])
+@pytest.mark.parametrize("window", [(-1, 2), (5, 4)])
+def test_openai_aux_output_window_rejects_invalid_bounds(chat, window):
+    cls = ChatCompletionRequest if chat else CompletionRequest
+    prompt = (
+        {"messages": [{"role": "user", "content": "Hi"}]} if chat else {"prompt": "Hi"}
+    )
+    request = cls(model="m", **prompt, aux_output_range=window)
+    with pytest.raises(VLLMValidationError, match="aux_output_range"):
+        request.to_sampling_params(max_tokens=4, default_sampling_params={})

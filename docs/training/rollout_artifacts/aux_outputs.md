@@ -48,7 +48,7 @@ Requests without a salt share one scope across the engine, directory `@none`. Re
 | `routed_experts_prompt_start` | How many leading positions the client already holds rows for, `0 <= S <= prompt length` (default 0). It also sets where inline rows start. |
 | `aux_output_range` | `SamplingParams` absolute collection interval `[start, end)` shared by all enabled object fields; `(0, None)` preserves full collection, `None` or an empty interval opts out. See [collection windows](#per-request-collection-windows). |
 
-`routed_experts_prompt_start` is a `SamplingParams` field, accepted on `POST /inference/v1/generate` (inside `sampling_params`), top-level on the OpenAI routes, and by the offline `LLM` API. The listing is returned there and offline; the OpenAI routes return none. With `object_key_prefix` configured, every request is rejected with a validation error (`VLLMValidationError`) with `n > 1` (send each sample as its own request), with `stop` strings (the frontend would end the request before the engine returns its listing; use `stop_token_ids`), and as a streaming-input request. The input processor rejects `n > 1`, since the engine core receives each sample as its own request; the engine core rejects the other two and returns the error to the client.
+`routed_experts_prompt_start` is a `SamplingParams` field, accepted on `POST /inference/v1/generate` (inside `sampling_params`), top-level on the OpenAI routes, and by the offline `LLM` API. The listing is returned there and offline, and on the Python OpenAI routes as described below. With `object_key_prefix` configured, every request is rejected with a validation error (`VLLMValidationError`) with `n > 1` (send each sample as its own request), with `stop` strings (the frontend would end the request before the engine returns its listing; use `stop_token_ids`), and as a streaming-input request. The input processor rejects `n > 1`, since the engine core receives each sample as its own request; the engine core rejects the other two and returns the error to the client.
 
 The final output of a request that stops or is aborted (the last chunk when streaming) carries `aux_objects`, in order of `start`. With the default collection range, the entries cover `[S, num_tokens - 1)` for a stopped request without a gap or an overlap, one key per span. They include the spans the request took from the prefix cache, so the first entry is the object that holds position `S` and can start before it. A non-default window instead lists only its intersection with the computed positions, using private objects; opt-out requests list no objects. A key is listed whether its write has landed, is pending, or was dropped. A stopped request with nothing to list gets an empty listing.
 
@@ -162,6 +162,36 @@ are optimistic: D2H conservatively includes the possible window intersection
 until rejection counts settle. Stored rows are clipped to the accepted window.
 A completed finite window releases its run's row buffers after publication.
 Windowing does not skip model computation or field-binder GPU work.
+
+## OpenAI-compatible HTTP routes
+
+The Python server accepts `aux_output_range` as a top-level extension on
+`POST /v1/completions` and `POST /v1/chat/completions`. Enable the desired fields
+and object store through the server's `--aux-output-config`. For example, with
+that configuration enabled:
+
+```bash
+curl http://localhost:8000/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen/Qwen3-0.6B","prompt":[100,200,300,400],
+       "max_tokens":4,"aux_output_range":[1,3]}'
+```
+
+With the OpenAI Python client, pass the extension through
+`extra_body={"aux_output_range": [1, 3]}`. Omitting it preserves full collection;
+JSON `null` or an empty range opts out. Non-default ranges require enabled
+object-store delivery and are rejected with beam search.
+
+Each final choice carries `aux_objects` as `[key, start, end]` entries. In an SSE
+stream, only the choice's terminal chunk carries the listing. An empty list
+means no objects were collected; `null` means no listing is available. Read
+the tensors through the configured object store using the readers below; the
+HTTP response does not embed hidden-state or raw top-k tensors. Ordinary OpenAI
+`logprobs` are separate from the auxiliary raw top-k fields. Store writes can
+still be pending when the response arrives.
+
+This extension is not implemented on the Rust OpenAI frontend. The dedicated
+`/inference/v1/generate` route accepts the range inside `sampling_params`.
 
 ## Release
 
@@ -282,4 +312,4 @@ MoE models whose routers the capture binds run with the default configuration; D
 | A span cached but never computed | A request preempted in the same schedule that allocated and cached blocks for it (base vLLM keeps them cached with no KV) | A later request that hits them lists keys nobody wrote and is masked. | Avoid preemption, as above. |
 | Rows computed over KV that failed to load | Under `recompute`, or under `fail` for a request preempted or aborted with a step in flight before the failure was reported (asynchronous scheduling) | Objects of those positions can be written and listed, or a listing can name a key nobody writes (masked). | Keep the default `fail` policy. |
 
-Not supported: prefix replay and pipeline parallelism (refused at startup); prefill/decode disaggregation, LMCache, LMCache-MP and HF3FS (not checked at startup); and, with `object_key_prefix` set, listings on the OpenAI routes, which return none (the Rust frontend does not reject `n > 1`).
+Not supported: prefix replay and pipeline parallelism (refused at startup); prefill/decode disaggregation, LMCache, LMCache-MP and HF3FS (not checked at startup); and OpenAI window parameters and listings on the Rust frontend (which also does not reject `n > 1`).
