@@ -14,6 +14,7 @@ launches, so the ranks' epochs agree.
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -23,7 +24,7 @@ import torch
 
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
-from .common.plan import BLOCKS
+from .common.plan import BLOCKS, PAIR_BYTES
 from .dims import (
     EXPERTS,
     HC,
@@ -44,9 +45,17 @@ from .layer import (
     build_mono_k2,
     peer_half_bytes,
     scratch_bytes,
+    scratch_layout,
 )
 
-__all__ = ["BLOCKS", "MAX_TOKENS", "AttnWeights", "MonoLayerWeights", "MonoRunner"]
+__all__ = [
+    "BLOCKS",
+    "MAX_TOKENS",
+    "AttnView",
+    "AttnWeights",
+    "MonoLayerWeights",
+    "MonoRunner",
+]
 
 _LOG2E = 1.4426950408889634
 
@@ -160,6 +169,20 @@ class MonoLayerWeights:
         if self.bias is not None:
             want["bias"] = ((e,), torch.float32)
         _check_tensors(self, "MoE", want)
+
+
+@dataclass(frozen=True, slots=True)
+class AttnView:
+    """What `MonoRunner.attn_view` read back out of the ATTN peer region.
+
+    `pend`: `[tokens, hidden]` bf16, the attention's all-reduced output as the
+    FFN seam's fold read it. `parts`: `[tp, tokens, hidden]` bf16, the ranks'
+    partials it was summed from, live only over the columns `owned` (every
+    column on one hop, this rank's share on two)."""
+
+    pend: torch.Tensor
+    parts: torch.Tensor
+    owned: slice
 
 
 class MonoRunner:
@@ -465,3 +488,90 @@ class MonoRunner:
             st,
         )
         return outs
+
+    # ---------------------------------------------------------- read-backs
+    # What a launch decided, and what it summed, taken back out of the memory
+    # it decided it in. A numerics test declares the FFN half's arithmetic
+    # (`tests/models/deepseek_v4/amd/mono/test_decode_numerics.py`) and both
+    # of these are operands of that declaration that no argument carries.
+
+    def route_view(
+        self, tokens: int, topk: int, keys: int = 0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The picks the MoE of the last `forward` made, read back out of
+        scratch: `[tokens, topk]` int32 expert ids and `[tokens, topk]` f32
+        weights, the weights already scaled by `ROUTED_SCALE / sum`.
+
+        Which experts ran is a discrete choice, so no bound on the output can
+        speak to it: one flipped expert of a top-k-of-`EXPERTS` moves a token
+        far past any roundoff, and a test that only compared outputs would
+        call that a numerical failure somewhere else. The decision has to be
+        read.
+
+        `stages.moe.stage_route` publishes it to the `route` region as mailbox
+        pairs, `topk` ids then `topk` weights a token (`stages.moe.load_route`
+        is the device-side reader). All `ROUTE_COPIES` copies carry the same
+        values, one per CTA group to keep them off each other's lines, so copy
+        0 is the whole answer. `keys`: the build's key table width, which the
+        step's scratch is keyed by and whose regions sit ahead of the MoE's.
+        Copied rather than viewed, so the next launch overwriting the region
+        cannot change an answer already returned."""
+        layout = scratch_layout(tokens, self.tp, keys)
+        off, region_bytes = layout["route"]
+        pairs = tokens * 2 * topk
+        assert pairs * PAIR_BYTES <= region_bytes, (tokens, topk, region_bytes)
+        words = self.scratch(tokens, keys).view(torch.int32)
+        # pair i is words [2i, 2i + 1], value then tag
+        value = words[off // 4 : off // 4 + 2 * pairs : 2].reshape(tokens, 2, topk)
+        ids, weights = value[:, 0].contiguous(), value[:, 1].contiguous()
+        return ids, weights.view(torch.float32)
+
+    def attn_view(self, tokens: int) -> AttnView:
+        """The attention output the last `forward`'s FFN seam folded, read
+        back out of the ATTN peer region, and the per-rank partials it was
+        summed from.
+
+        The seam's fold starts from a value the kernels never write to an
+        argument: the attention's TP all-reduce lands in peer memory and is
+        staged straight into LDS (`stages.seam.stage_reduce`). A declaration
+        of the fold has to start from the same value, so it is read here
+        rather than re-derived, and the attention above it is outside what
+        that declaration covers.
+
+        The partials come back too, because summing them is itself a step the
+        declaration can replay: fp32 in rank order, then one bf16 rounding
+        (`stages.allreduce`). On one hop every rank holds every rank's partial
+        for every column. On two hops a rank holds them only for the columns
+        it owns, and takes the other columns' sums, already bf16, from the
+        SUM region; `AttnView.owned` says which columns the partials cover."""
+        ep = int(self.epoch[0].item()) - 1
+        assert ep >= 0, "no launch has run on this runner yet"
+        # peer regions alternate by the epoch's parity, ATTN first (`layer`)
+        base = (ep & 1) * peer_half_bytes(self.tp) // 4
+        words = self.peer.bytes.view(torch.int32)
+        tp, s, cols = self.tp, tokens, HIDDEN // 2
+        n = tp * s * cols
+
+        def pairs_bf16(at: int, shape: tuple[int, ...]) -> torch.Tensor:
+            """`shape` bf16 pairs from pair `at`, unpacked (the last dimension
+            doubled): a pair is words [2i, 2i + 1], value then tag, and a
+            value word packs the even column in its low half and the odd one
+            in its high half."""
+            v = words[base + 2 * at : base + 2 * (at + math.prod(shape)) : 2]
+            return v.reshape(shape).contiguous().view(torch.bfloat16)
+
+        parts = pairs_bf16(0, (tp, s, cols))
+        acc = parts[0].float()
+        for src in range(1, tp):
+            acc = acc + parts[src].float()
+        pend = acc.bfloat16()
+        owned = slice(0, HIDDEN)
+        if self.two_hop(tokens):
+            width = HIDDEN // tp
+            owned = slice(self.rank * width, (self.rank + 1) * width)
+            # SUM follows PART; the owner pushes it to every rank but itself,
+            # so this rank's own columns come from the replay above
+            summed = pairs_bf16(n, (s, cols)).clone()
+            summed[:, owned] = pend[:, owned]
+            pend = summed
+        return AttnView(pend, parts, owned)
