@@ -3,7 +3,7 @@
 
 import hashlib
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     canonical_format_id,
@@ -190,6 +190,28 @@ class FileMapper:
                 f"engine (candidates: {self.source_tp_candidates})"
             )
         return self._get_file_name(key, source_tp=tp)
+
+    def lookup_writer_tps(
+        self, keys: list[OffloadKey], exists: Callable[[list[str]], Iterable[bool]]
+    ) -> list[int | None]:
+        """Probe local pages first, then batch other writers only for misses."""
+        local, *others = self.source_tp_candidates
+        hits = exists([self.get_file_name(key) for key in keys])
+        writers = [local if hit else None for _, hit in zip(keys, hits, strict=True)]
+        missing = [i for i, tp in enumerate(writers) if tp is None]
+        if not missing or not others:
+            return writers
+
+        paths = [
+            self.get_file_name(keys[i], source_tp=tp) for i in missing for tp in others
+        ]
+        for j, (_, hit) in enumerate(zip(paths, exists(paths), strict=True)):
+            if hit:
+                row, col = divmod(j, len(others))
+                i = missing[row]
+                if writers[i] is None:
+                    writers[i] = others[col]
+        return writers
 
     @property
     def ranks(self) -> range:
