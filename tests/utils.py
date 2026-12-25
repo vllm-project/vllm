@@ -28,6 +28,7 @@ import anthropic
 import cloudpickle
 import httpx
 import openai
+import psutil
 import pytest
 import requests
 import torch
@@ -763,6 +764,9 @@ class RemoteOpenAIServer(RemoteVLLMServer):
         # the current process might initialize cuda,
         # to be safe, we should use spawn method
         env["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+        # Keep the Rust frontend off transparent huge pages: on CI hosts with
+        # fragmented memory, faulting them in can stall it for minutes.
+        env.setdefault("MIMALLOC_ALLOW_THP", "0")
         if env_dict is not None:
             env.update(env_dict)
         _sanitize_pythonpath_env(env)
@@ -824,6 +828,19 @@ class RemoteLaunchRenderServer(RemoteVLLMServer):
         self, timeout: float = 30.0, log_interval: float = 10.0
     ):
         pass  # No GPU used
+
+
+def find_server_process(server: RemoteVLLMServer, process_name: str) -> psutil.Process:
+    """Return the server's only descendant with `process_name` in its command line."""
+    processes = []
+    for p in psutil.Process(server.proc.pid).children(recursive=True):
+        # Skip descendants that already exited: cmdline() raises ZombieProcess
+        # if unreaped, NoSuchProcess if reaped. A dead target still fails below.
+        with contextlib.suppress(psutil.ZombieProcess, psutil.NoSuchProcess):
+            if process_name in " ".join(p.cmdline()):
+                processes.append(p)
+    assert len(processes) == 1, f"expected 1 {process_name} proc, found: {processes}"
+    return processes[0]
 
 
 class RemoteOpenAIServerCustom(RemoteOpenAIServer):
@@ -1204,6 +1221,7 @@ def compare_all_settings(
     method: str = "generate",
     max_wait_seconds: float | None = None,
     include_seeded_sampling: bool = True,
+    prompt: str = "Hello, my name is",
 ) -> None:
     """Launch API server with several different sets of arguments/environments
     and compare the results of the API calls with the first set of arguments.
@@ -1214,6 +1232,7 @@ def compare_all_settings(
         all_envs: A list of environment dictionaries to pass to the API server.
         include_seeded_sampling: Whether to include temperature=1.0 seeded
             sampling checks in the default generate comparison.
+        prompt: The prompt used for the comparison.
 
     """
     trust_remote_code = False
@@ -1241,7 +1260,6 @@ def compare_all_settings(
             can_force_load_format = False
             break
 
-    prompt = "Hello, my name is"
     token_ids = tokenizer(prompt).input_ids
     ref_results: list = []
     for i, (args, env) in enumerate(zip(all_args, all_envs)):
@@ -1473,6 +1491,9 @@ def multi_process_parallel(
     # declare the available GPUs explicitly to avoid that dependency.
     if current_platform.is_xpu():
         ray_init_kwargs["num_gpus"] = current_platform.device_count()
+    # Ray's metrics export thread outlives ray.shutdown() and can crash the
+    # process at exit (ray-project/ray#69152); these clusters do not need it.
+    monkeypatch.setenv("RAY_enable_open_telemetry", "0")
     ray.init(runtime_env={"env_vars": env_vars}, **ray_init_kwargs)
 
     distributed_init_port = get_open_port()
@@ -1870,11 +1891,7 @@ def fork_new_process_for_each_test(func: Callable[_P, None]) -> Callable[_P, Non
                 delete_after.pop_all()
                 try:
                     func(*args, **kwargs)
-                except Skipped as e:
-                    # convert Skipped to exit code 0
-                    print(str(e))
-                    os._exit(0)
-                except Exception as e:
+                except (Exception, Skipped) as e:
                     import traceback
 
                     tb_string = traceback.format_exc()
@@ -1882,10 +1899,11 @@ def fork_new_process_for_each_test(func: Callable[_P, None]) -> Callable[_P, Non
                     # Try to serialize the exception object first
                     exc_to_serialize: dict[str, Any]
                     try:
-                        # First, try to pickle the actual exception with
-                        # its traceback.
-                        exc_to_serialize = {"pickled_exception": e}
-                        # Test if it can be pickled
+                        # pytest's Skipped exception may fail to unpickle.
+                        if isinstance(e, Skipped):
+                            exc_to_serialize = {"skip_reason": str(e)}
+                        else:
+                            exc_to_serialize = {"pickled_exception": e}
                         cloudpickle.dumps(exc_to_serialize)
                     except (Exception, KeyboardInterrupt):
                         # Fall back to string-based approach.
@@ -1919,6 +1937,9 @@ def fork_new_process_for_each_test(func: Callable[_P, None]) -> Callable[_P, Non
                             open(exc_file_path, "rb") as f,
                         ):
                             exc_info = cloudpickle.load(f)
+
+                    if "skip_reason" in exc_info:
+                        pytest.skip(exc_info["skip_reason"])
 
                     if (
                         original_exception := exc_info.get("pickled_exception")
@@ -2077,18 +2098,14 @@ def create_new_process_for_each_test(
     """Creates a decorator that runs each test function in a new process.
 
     Args:
-        method: The process creation method. Can be either "spawn" or "fork".
-               If not specified, it defaults to "spawn" on ROCm and XPU
-               platforms and "fork" otherwise.
+        method: Defaults to "spawn" so earlier tests can initialize CUDA
+            without poisoning the child process. Pass "fork" to opt in.
 
     Returns:
         A decorator to run test functions in separate processes.
 
     """
-    if method is None:
-        method = "spawn" if requires_spawn_multiprocessing() else "fork"
-
-    assert method in ["spawn", "fork"], "Method must be either 'spawn' or 'fork'"
+    assert method in (None, "spawn", "fork"), "Method must be either 'spawn' or 'fork'"
 
     if method == "fork":
         return fork_new_process_for_each_test

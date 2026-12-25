@@ -141,10 +141,6 @@ class CPUMLAImpl(MLACommonImpl[MLACommonMetadata]):
         # Never take the flashinfer specialisation of ``_concat_k_nope_k_pe``.
         self._use_flashinfer_concat_mla_k = False
 
-        # We do not need V padding since our SDPA prefill takes k / v with
-        # matching head dims.
-        self._pad_v = False
-
         # Distributed / context-parallel bookkeeping expected by the parent.
         self.dcp_world_size = 1
         self.cp_kv_cache_interleave_size = 1

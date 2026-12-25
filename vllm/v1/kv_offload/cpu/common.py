@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -51,6 +51,17 @@ class CPULoadStoreSpec(BlockIDsLoadStoreSpec):
     @property
     def chunk_ids(self) -> np.ndarray:
         return self.block_ids
+
+    def select_chunks(self, indices: Sequence[int]) -> "CPULoadStoreSpec":
+        indices = list(indices)
+        return CPULoadStoreSpec(
+            self.chunk_ids[indices].tolist(),
+            rank_chunk_ids=(
+                self.rank_chunk_ids[:, indices].tolist()
+                if self.rank_chunk_ids is not None
+                else None
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)

@@ -17,6 +17,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True, params=[8, 4], ids=["tp8", "tp4"])
+def _shard(request, monkeypatch):
+    monkeypatch.setattr(request.module, "INTER", 2048 // request.param)
+
+
 def _quant(x, reciprocal=False, ue8m0=False):
     """FP8 per 128 along the last dim with scale amax / 448; `reciprocal`
     multiplies by 1 / scale and `ue8m0` rounds the scale up to a power of

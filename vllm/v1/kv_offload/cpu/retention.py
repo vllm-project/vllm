@@ -54,8 +54,10 @@ class RetentionLeases:
     refreshed, so a re-store while the lease is live is retained again.
     """
 
-    def __init__(self, policy: CachePolicy) -> None:
+    def __init__(self, policy: CachePolicy, default_ttl_s: float) -> None:
         self._policy = policy
+        # TTL of a `cpu.retain` that sets no `ttl_s`.
+        self._default_ttl_s = default_ttl_s
         self._leases: dict[str, _Lease] = {}
         self._key_to_leases: dict[OffloadKey, set[str]] = {}
         # (expires_at, lease_id); entries older than the lease are skipped.
@@ -175,7 +177,7 @@ class RetentionLeases:
         hints = req_context.kv_hints
         if hints is None:
             return _NO_INVALIDATIONS
-        actions = parse_cpu_actions(hints, req_context.session_id)
+        actions = parse_cpu_actions(hints, req_context.session_id, self._default_ttl_s)
         self._action_outcomes.update(actions.outcomes)
         if actions.invalidations:
             # An expired lease holds no keys, even before on_schedule_end

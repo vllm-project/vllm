@@ -55,8 +55,7 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
 ## Boundaries
 
 - Carry state through an opaque slot handed back unchanged; a generic
-  component must not import the caller's domain types. The FS thread pool
-  currently violates this with `JobId`; do not copy it.
+  component must not import the caller's domain types.
 - Return only what the caller needs; do not make it derive state the owner
   already has.
 - No budgets, capacities, or algorithm constraints across a boundary; no
@@ -72,8 +71,8 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
   No compatibility machinery (dual paths, deprecation shims, feature flags).
 - Wire protocols are the exception: version them and keep compatibility (the
   p2p tier's control and data protocols).
-- The manager boundary is the API surface: the target is small and serializable.
-  `ReqContext` is the current exception (ARCHITECTURE **API stability**).
+- The manager boundary is the API surface: the target is small and serializable
+  (ARCHITECTURE **API stability**).
 
 ## State
 
