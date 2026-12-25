@@ -46,6 +46,7 @@ _B12X_SUBMODULES = {
         "b12x.gemm.blockscaled",
         # TODO: Remove once B12X exposes the scale-swizzle API publicly.
         "b12x._lib.intrinsics",
+        "b12x.gemm._shared.wo_mxfp8",
         "b12x.gemm.mxfp8_linear",
         "b12x.gemm.tensor_fp8_linear",
         "b12x.moe.fused_moe",
@@ -77,6 +78,10 @@ def get_b12x_mxfp8_linear() -> ModuleType | None:
 
 def get_b12x_tensor_fp8_linear() -> ModuleType | None:
     return _get_submodule("b12x.gemm.tensor_fp8_linear")
+
+
+def get_b12x_wo_mxfp8() -> ModuleType | None:
+    return _get_submodule("b12x.gemm._shared.wo_mxfp8")
 
 
 def get_b12x_fused_moe() -> ModuleType | None:

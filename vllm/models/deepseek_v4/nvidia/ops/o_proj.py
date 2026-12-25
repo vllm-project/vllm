@@ -62,7 +62,26 @@ def deep_gemm_fp8_o_proj(
     kernel, one `wo_a` group per slot with the live groups first, so only
     the padding groups are sliced off.
     """
-    use_fp8 = wo_a.weight.dtype == torch.float8_e4m3fn
+    use_b12x = hasattr(wo_a, "b12x_mxfp8_bmm_weight")
+    if (
+        use_b12x
+        and not isinstance(o, QuantizedActivation)
+        and not getattr(wo_a, "requires_unquantized_input", False)
+    ):
+        z = wo_a.b12x_mxfp8_bmm_inv_rope(
+            o,
+            positions,
+            cos_sin_cache,
+            heads_per_group=heads_per_group,
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+        )
+        return wo_b(z.flatten(1))
+    use_fp8 = (
+        not use_b12x
+        and wo_a.weight.numel() > 0
+        and wo_a.weight.dtype == torch.float8_e4m3fn
+    )
     if isinstance(o, QuantizedActivation):
         assert use_fp8
         o_proj_input, o_scale = o.data[:, :n_groups], o.scale[:, :n_groups]
@@ -79,6 +98,10 @@ def deep_gemm_fp8_o_proj(
             tma_aligned_scales=tma_aligned_scales,
             quantize=use_fp8,
         )
+    if use_b12x:
+        assert wo_a.quant_method is not None
+        z = wo_a.quant_method.apply(wo_a, o_proj_input)
+        return wo_b(z.flatten(1))
     z = torch.empty(
         (o_proj_input.shape[0], n_groups, o_lora_rank),
         device=o_proj_input.device,
@@ -135,7 +158,7 @@ def rope_quant_unsupported_reason(
         return f"RopeQuant needs {_ROPE_QUANT_NUM_HEADS} local query heads"
     if layer.kv_cache_torch_dtype != torch.float8_e4m3fn:
         return "RopeQuant needs the per-tensor FP8 KV cache"
-    if layer.wo_a.weight.dtype != torch.float8_e4m3fn:
+    if layer.wo_a.weight.numel() == 0 or layer.wo_a.weight.dtype != torch.float8_e4m3fn:
         return "RopeQuant needs an FP8 wo_a"
     return None
 
