@@ -1703,6 +1703,29 @@ def test_canonical_lbnhc_preserves_legacy_aliased_row_offsets(
         assert [row.base - base for row in ep.cpu_rows] == [0, page, 2 * page]
 
 
+def test_canonical_lbnhc_disjoint_groups_keep_consecutive_offsets(tmp_path):
+    """Disjoint LBNHC groups keep consecutive v2-nhd row offsets."""
+    spec = AttentionSpec(block_size=4, num_kv_heads=2, head_size=16, dtype=torch.int8)
+    page = spec.page_size_bytes
+    cfg = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[
+            KVCacheTensor(4 * page, ["g0"], 2 * page, page),
+            KVCacheTensor(4 * page, ["g1"], 2 * page, page, offset=2 * page),
+        ],
+        kv_cache_groups=[
+            make_kv_cache_group(["g0"], spec),
+            make_kv_cache_group(["g1"], spec),
+        ],
+    )
+    _, canonical = _register_packed_canonical(
+        cfg, KVCacheLayout.LBNHC, total_kv_heads=2
+    )
+    with _canonical_endpoint(canonical, 2 * page, tmp_path / "d.mmap") as (region, ep):
+        base = region.base_tensor.data_ptr()
+        assert [row.base - base for row in ep.cpu_rows] == [0, page]
+
+
 def test_register_packed_canonical_rejects_unsafe_layouts():
     """BHLNC, split kernel blocks, overlapping spans/segments (within and across
     groups), out-of-segment spans, and view/span mismatches fail closed."""

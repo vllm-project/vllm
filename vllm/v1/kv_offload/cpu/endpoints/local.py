@@ -53,54 +53,40 @@ def _canonical_block_sizes(
 
 
 def _canonical_tensor_layout(
-    layer_refs_per_group: list[list[CanonicalKVCacheRef]], num_tensors: int
+    layer_refs_per_group: list[list[CanonicalKVCacheRef]],
+    num_tensors: int,
+    *,
+    packed: bool = False,
 ) -> list[tuple[int, int]]:
     """Per-tensor `(row_offset, canonical_block_bytes)` within a chunk row.
 
-    Disjoint cache groups each start at byte 0 in ref order so mixed-page-size
-    packed groups do not stack past `row_stride`. Groups sharing any
-    `tensor_idx` (legacy overlaid LBNHC/LBHNC layouts, which may visit shared
-    indices in different orders) stay in one component laid out consecutively
-    from byte 0 in ascending `tensor_idx` order.
+    Non-packed layouts (`v2-nhd` / `v2-hnd`) lay out every canonical tensor
+    consecutively from byte 0 in ascending `tensor_idx` order so existing files
+    stay byte-compatible even with disjoint cache groups. Packed layouts
+    (`v2-blhnc` / `v2-blnhc`) have disjoint per-layer tensors per group and
+    reset each group to byte 0 so mixed-page-size groups fit within
+    `row_stride`.
     """
     sizes = _canonical_block_sizes(layer_refs_per_group, num_tensors)
-    parent = list(range(num_tensors))
-
-    def find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    for layer_refs in layer_refs_per_group:
-        if not layer_refs:
-            continue
-        first = find(layer_refs[0].tensor_idx)
-        for ref in layer_refs[1:]:
-            root = find(ref.tensor_idx)
-            if root != first:
-                parent[root] = first
-
-    groups_by_root: dict[int, list[list[CanonicalKVCacheRef]]] = {}
-    for layer_refs in layer_refs_per_group:
-        if layer_refs:
-            groups_by_root.setdefault(find(layer_refs[0].tensor_idx), []).append(
-                layer_refs
-            )
+    if not packed:
+        offset = 0
+        result: list[tuple[int, int]] = []
+        for size in sizes:
+            result.append((offset, size))
+            offset += size
+        return result
 
     offsets: list[int | None] = [None] * num_tensors
-    for comp_groups in groups_by_root.values():
-        if len(comp_groups) == 1:
-            order = [ref.tensor_idx for ref in comp_groups[0]]
-        else:
-            order = sorted({ref.tensor_idx for refs in comp_groups for ref in refs})
+    for layer_refs in layer_refs_per_group:
         group_offset = 0
-        for t_idx in order:
-            assert offsets[t_idx] is None, f"Duplicate canonical tensor {t_idx}"
-            offsets[t_idx] = group_offset
-            group_offset += sizes[t_idx]
+        for ref in layer_refs:
+            assert offsets[ref.tensor_idx] is None, (
+                f"Duplicate canonical tensor {ref.tensor_idx}"
+            )
+            offsets[ref.tensor_idx] = group_offset
+            group_offset += sizes[ref.tensor_idx]
 
-    result: list[tuple[int, int]] = []
+    result = []
     for off, size in zip(offsets, sizes):
         assert off is not None
         result.append((off, size))
@@ -246,7 +232,9 @@ class LocalCPUEndpoint(CPUEndpoint):
             )
             canonical_layout_views = (
                 _canonical_tensor_layout(
-                    kv_caches.group_data_refs, len(kv_caches.tensors)
+                    kv_caches.group_data_refs,
+                    len(kv_caches.tensors),
+                    packed=kv_caches.packed,
                 )
                 if canonical_layout
                 else None

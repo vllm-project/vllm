@@ -205,9 +205,9 @@ def test_canonical_block_sizes_take_max_per_tensor():
     assert _canonical_block_sizes(refs, 2) == [4096, 2048]
 
 
-def test_canonical_tensor_layout_isolates_groups_from_offset_zero():
-    """Disjoint groups start from byte 0; groups sharing tensor indices keep
-    ascending tensor_idx offsets even when visited in different orders."""
+def test_canonical_tensor_layout_resets_offsets_only_for_packed():
+    """Non-packed layouts keep consecutive offsets across disjoint groups;
+    packed layouts start each group at byte 0."""
     r4k = _ref(_nhd_mapping(), 0)
     r4k_b = _ref(_nhd_mapping(), 1)
     big_map = CanonicalPageMapping(
@@ -217,12 +217,12 @@ def test_canonical_tensor_layout_isolates_groups_from_offset_zero():
     assert _canonical_tensor_layout([[r4k, r4k_b], [r8k]], 3) == [
         (0, 4096),
         (4096, 4096),
-        (0, 8192),
+        (8192, 8192),
     ]
-    assert _canonical_tensor_layout([[r4k, r4k_b, r8k], [r4k, r8k, r4k_b]], 3) == [
+    assert _canonical_tensor_layout([[r4k, r4k_b], [r8k]], 3, packed=True) == [
         (0, 4096),
         (4096, 4096),
-        (8192, 8192),
+        (0, 8192),
     ]
 
 

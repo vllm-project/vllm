@@ -327,6 +327,7 @@ class OffloadingConnectorWorker:
         canonical_kv_caches = CanonicalKVCaches(
             tensors=block_tensors,
             group_data_refs=group_data_refs,
+            packed=is_packed,
         )
 
         self._init_worker(canonical_kv_caches)
