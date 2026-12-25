@@ -143,6 +143,11 @@ Caller-supplied `prompt_embeds` stay local. When sending `ec_items` without
 followed by one image needs just one entry for the image. Token-level EPD
 still uses the full feature index for `transfer_id_prefix` (index 1 here).
 
+Embeddings of a modality that the producer limits to 0 items are not pushed
+either, although they count as media in `ec_items`. Send them to the consumer
+without `ec_transfer_params`; otherwise it waits for a push until
+`push_wait_timeout_s`.
+
 ## 1E + 1P + 1D
 
 The filesystem example is `examples/disaggregated/disaggregated_encoder/disagg_1e1p1d_example.sh`
