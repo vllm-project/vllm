@@ -8670,6 +8670,7 @@ def test_unavailable_encoder_input_fails_the_request_as_retryable():
     # `request_finished` reports (delay_free, params) for the request teardown.
     scheduler.ec_connector.request_finished.return_value = (False, None)
     scheduler.ec_connector.take_events.return_value = ()
+    scheduler.ec_connector.take_evictable_items.return_value = ()
 
     scheduler_output = scheduler.schedule()
     outputs = scheduler.update_from_output(
