@@ -2,8 +2,10 @@
 
 #include <torch/csrc/inductor/aoti_torch/c/shim.h>
 #include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/device.h>
 #include <torch/csrc/stable/ops.h>
 #include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/util/HeaderOnlyArrayRef.h>
 #include <torch/headeronly/util/shim_utils.h>
 
 #include <cuda_runtime.h>
@@ -17,6 +19,27 @@
 // Stable ABI equivalent of TORCH_CHECK_NOT_IMPLEMENTED.
 #define STD_TORCH_CHECK_NOT_IMPLEMENTED(cond, ...) \
   STD_TORCH_CHECK(cond, "NotImplementedError: ", __VA_ARGS__)
+
+// Sizes, strides and devices as ATen prints them, for STD_TORCH_CHECK
+// messages: the stable types have no operator<<.
+inline std::string dims_str(torch::headeronly::IntHeaderOnlyArrayRef dims) {
+  std::string s = "[";
+  for (size_t i = 0; i < dims.size(); ++i) {
+    if (i > 0) s += ", ";
+    s += std::to_string(dims[i]);
+  }
+  return s + "]";
+}
+
+inline std::string device_str(const torch::stable::Device& device) {
+  std::string s =
+      device.is_cuda() ? "cuda"
+      : device.is_cpu()
+          ? "cpu"
+          : "device type " + std::to_string(static_cast<int>(device.type()));
+  if (device.has_index()) s += ":" + std::to_string(device.index());
+  return s;
+}
 
 // Device properties cache for stable ABI compatibility.
 // Uses raw CUDA/HIP APIs instead of ATen functions.

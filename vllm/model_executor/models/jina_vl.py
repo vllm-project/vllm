@@ -7,7 +7,6 @@ import torch.nn as nn
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.inputs import TokensPrompt
-from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.pooler import DispatchPooler
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -27,8 +26,6 @@ from .qwen2_vl import (
     Qwen2VLProcessingInfo,
 )
 from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
-
-logger = init_logger(__name__)
 
 
 class JinaVLScorer(nn.Module):

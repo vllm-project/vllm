@@ -106,6 +106,11 @@ def test_video_multimodal_processor(model_id):
 
     (item,) = result["mm_kwargs"]["video"]
     assert item is not None
+    if "second_per_grid_ts" in hf_inputs:
+        assert torch.allclose(
+            item["second_per_grid_ts"].data.float(),
+            hf_inputs["second_per_grid_ts"].float(),
+        )
     pixel_values_videos = item["pixel_values_videos"].data
     assert isinstance(pixel_values_videos, torch.Tensor)
     rows = pixel_values_videos.shape[0]
@@ -222,9 +227,7 @@ def test_video_unsupported_when_processor_cannot_count_tokens(monkeypatch):
 def test_merged_token_fields_split_per_video():
     """VideoLLaMA3's compression mask has one row per merged token, not per patch."""
     mm_processor = MULTIMODAL_REGISTRY.create_processor(
-        ModelConfig(
-            model="vllm-project/VideoLLaMA3-2B-Image-HF", model_impl="transformers"
-        )
+        ModelConfig(model="vllm/VideoLLaMA3-2B-Image-HF", model_impl="transformers")
     )
 
     result = mm_processor(
@@ -289,7 +292,7 @@ def test_dummy_video_has_the_most_tokens(model_id):
     max_tokens = info.get_max_video_tokens(seq_len, {"video": 1})
     assert placeholder.get_num_embeds() == max_tokens
     # Shrinking the dummy frames must never cost tokens
-    num_frames = info.get_num_frames_with_most_features(seq_len, {"video": 1})
+    num_frames = info.get_num_frames_with_most_features(seq_len, 1)
     (huge_frame_tokens,) = info.get_hf_processor()._get_num_multimodal_tokens(
         video_sizes=[[num_frames, 10_000, 10_000]]
     )["num_video_tokens"]

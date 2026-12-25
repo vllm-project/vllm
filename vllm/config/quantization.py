@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import field
@@ -28,7 +28,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
     kInt4Static32,
+    kInt4Static32Asym,
     kInt8Dynamic32Sym,
+    kInt8Static32Sym,
     kInt8StaticChannelSym,
     kLutBStatic,
     kMxfp4Dynamic,
@@ -52,10 +54,13 @@ QUANT_KEY_NAMES: dict[str, QuantKey] = {
     "nvfp4_per_token": kNvfp4DynamicToken,
     "int8_per_channel_static": kInt8StaticChannelSym,
     "lut_b": kLutBStatic,
-    # Dynamic per-32-element int8 activations (RDNA3 MXFP4 W4A8 GEMV).
+    # Dynamic per-32-element int8 activations (RDNA3 MXFP4 W4A8 GEMV and
+    # int4 MoE decode).
     "int8_per_group_32": kInt8Dynamic32Sym,
-    # Load-time MXFP4-to-int4 for Kimi-K3 on gfx942.
+    # Symmetric int4 with a scale per 32 input channels (MoE weights).
     "int4_per_group_32": kInt4Static32,
+    # Asymmetric uint4 with a scale and zero point per 32 input channels.
+    "int4_per_group_32_asym": kInt4Static32Asym,
 }
 
 # Ambiguous format names select the dynamic behavior for activations and the
@@ -63,6 +68,8 @@ QUANT_KEY_NAMES: dict[str, QuantKey] = {
 _WEIGHT_QUANT_KEY_NAMES: dict[str, QuantKey] = {
     "mxfp8": kMxfp8Static,
     "mxfp4": kMxfp4Static,
+    "nvfp4": kNvfp4Static,
+    "int8_per_group_32": kInt8Static32Sym,
 }
 
 
@@ -108,7 +115,7 @@ class QuantSpec:
     """Quantization spec for one layer kind (linear or MoE).
 
     An omitted activation key lets the quantization implementation choose its
-    default. An explicitly configured ``activation: null`` requests no
+    default. An explicitly configured `activation: null` requests no
     activation quantization; methods that do not support that request raise an
     error.
     """
@@ -177,14 +184,23 @@ class QuantizationConfigArgs:
     """User-facing quantization configuration.
 
     See `docs/features/quantization/online.md` for the schema and shorthand
-    string forms accepted on `linear` and `moe`.
+    string forms accepted on the spec fields.
     """
 
     linear: QuantSpec | None = None
-    """Spec applied to ``LinearBase`` layers."""
+    """Spec applied to `LinearBase` layers."""
 
     moe: QuantSpec | None = None
-    """Spec applied to ``FusedMoEFactory`` layers."""
+    """Spec applied to `FusedMoEFactory` layers."""
+
+    lm_head: QuantSpec | None = None
+    """Spec applied to `ParallelLMHead` layers, which `linear` does not
+    select."""
+
+    draft_lm_head: QuantSpec | None = None
+    """Spec for a speculative-decoding drafter's copy of the target lm_head it
+    shares; the target keeps its own head. Sets
+    `speculative_config.draft_lm_head_quantization`."""
 
     ignore: list[str] = Field(default_factory=list)
     """Layers to skip quantization for. Online quantization also supports
@@ -196,10 +212,10 @@ class QuantizationConfigArgs:
     quantization. A target can map to an online shorthand name (see
     `_ONLINE_SHORTHANDS`) or a quantization spec containing `weight` and
     `activation` keys. A layer that matches no pattern is left unquantized.
-    Mutually exclusive with `linear` and `moe`.
+    Mutually exclusive with `linear`, `moe` and `lm_head`.
     """
 
-    @field_validator("linear", "moe", mode="before")
+    @field_validator("linear", "moe", "lm_head", "draft_lm_head", mode="before")
     @classmethod
     def _coerce_spec(cls, v: Any, info: ValidationInfo) -> Any:
         if not isinstance(v, str):
@@ -208,13 +224,16 @@ class QuantizationConfigArgs:
         field_name = info.field_name
         assert field_name is not None
         if v in _ONLINE_SHORTHANDS:
-            spec = getattr(_ONLINE_SHORTHANDS[v], field_name)
+            # The lm_head fields take the shorthand's linear spec.
+            kind = "moe" if field_name == "moe" else "linear"
+            spec = getattr(_ONLINE_SHORTHANDS[v], kind)
             if spec is None:
                 raise ValueError(
-                    f"online shorthand {v!r} does not define a {field_name} spec"
+                    f"online shorthand {v!r} does not define a {kind} spec, "
+                    f"so it cannot set {field_name}"
                 )
             return spec
-        return QuantSpec(weight=_coerce_quant_key(v))
+        return {"weight": v}
 
     @field_validator("targets", mode="before")
     @classmethod
@@ -254,15 +273,20 @@ class QuantizationConfigArgs:
         return targets
 
     @model_validator(mode="after")
-    def _validate_targets_exclusivity(self) -> "QuantizationConfigArgs":
+    def _validate_exclusivity(self) -> "QuantizationConfigArgs":
+        if self.lm_head is not None and self.draft_lm_head is not None:
+            raise ValueError(
+                "quantization_config.draft_lm_head copies the unquantized target "
+                "lm_head, so it cannot be combined with quantization_config.lm_head."
+            )
         if self.targets is None:
             return self
-        if self.linear is not None or self.moe is not None:
+        if self.linear is not None or self.moe is not None or self.lm_head is not None:
             raise ValueError(
                 "quantization_config.targets is mutually exclusive with "
-                f"quantization_config.linear/moe, got "
+                f"quantization_config.linear/moe/lm_head, got "
                 f"targets={self.targets}, linear={self.linear}, "
-                f"moe={self.moe}."
+                f"moe={self.moe}, lm_head={self.lm_head}."
             )
         return self
 
@@ -307,6 +331,11 @@ _ONLINE_SHORTHANDS: dict[str, QuantizationConfigArgs] = {
     # FlashInfer TRTLLM only); linear stays unquantized (no `linear` field).
     "nvfp4_per_token": QuantizationConfigArgs(
         moe=QuantSpec(weight=kNvfp4Static),
+    ),
+    # Weight-only NVFP4 (W4A16) linear on the platform's W4A16 kernel; MoE
+    # stays unquantized (no `moe` field).
+    "nvfp4_weight_only": QuantizationConfigArgs(
+        linear=QuantSpec(weight=kNvfp4Static),
     ),
     # LUT-B routed experts with MXFP8 activations; native on Rubin (SM107),
     # emulated elsewhere. Dense layers stay unquantized.
@@ -405,6 +434,8 @@ def merge_quantization_config(
     return QuantizationConfigArgs(
         linear=merge_spec(base.linear, override.linear),
         moe=merge_spec(base.moe, override.moe),
+        lm_head=merge_spec(base.lm_head, override.lm_head),
+        draft_lm_head=merge_spec(base.draft_lm_head, override.draft_lm_head),
         ignore=override.ignore or base.ignore,
         targets=override.targets or base.targets,
     )
@@ -418,7 +449,7 @@ _layer_target_spec: ContextVar[QuantSpec | None] = ContextVar(
 
 
 @contextmanager
-def layer_target_spec_scope(spec: QuantSpec | None) -> Iterator[None]:
+def layer_target_spec_scope(spec: QuantSpec | None) -> Generator[None]:
     """Apply a layer's `targets` spec to `user_activation_override`."""
     token = _layer_target_spec.set(spec)
     try:

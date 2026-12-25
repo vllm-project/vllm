@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     )
 
 
-@dataclass
+@dataclass(slots=True)
 class MLAModules:
     """Modules used in MLA."""
 
@@ -37,6 +37,7 @@ class MLAModules:
     indexer_rotary_emb: torch.nn.Module | None = None
     g_proj: torch.nn.Module | None = None
     index_group_builder: "SparseMLAIndexGroupBuilder | None" = None
+    mla_attention_cls: type[MLAAttention] = MLAAttention
 
 
 # --8<-- [start:multi_head_latent_attention]
@@ -120,7 +121,7 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
             self.topk_tokens = self.indexer.topk_tokens
             self.topk_indices_buffer = mla_modules.topk_indices_buffer
 
-        self.mla_attn = MLAAttention(
+        self.mla_attn = mla_modules.mla_attention_cls(
             num_heads=self.num_heads,
             scale=scale,
             qk_nope_head_dim=self.qk_nope_head_dim,
@@ -167,6 +168,7 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         llama_4_scaling: torch.Tensor | None = None,
+        skip_o_proj: bool = False,
     ) -> torch.Tensor:
         q_c = None
         kv_lora = None
@@ -254,4 +256,6 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         if self.g_proj is not None:
             attn_out = attn_out * self.g_proj(hidden_states)[0].sigmoid()
 
+        if skip_o_proj:
+            return attn_out
         return self.o_proj(attn_out)[0]

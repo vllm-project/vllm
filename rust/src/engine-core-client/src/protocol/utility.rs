@@ -118,6 +118,33 @@ impl FromStr for CheckpointState {
     }
 }
 
+/// An engine's answer to the `check_health_generate` utility call, as
+/// Python's `EngineHealthState`, sent as its literal string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, DeserializeFromStr)]
+pub enum EngineHealthState {
+    /// The engine was idle and ran a forward probe.
+    Ok,
+    /// The engine had work, so its step loop proved it can run the model.
+    Busy,
+    /// The engine is sleeping or paused.
+    Sleeping,
+}
+
+impl FromStr for EngineHealthState {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "ok" => Ok(Self::Ok),
+            "busy" => Ok(Self::Busy),
+            "sleeping" => Ok(Self::Sleeping),
+            other => Err(format!(
+                "invalid engine health state `{other}`; expected one of: ok, busy, sleeping"
+            )),
+        }
+    }
+}
+
 /// Level of the `sleep` utility call, sent as Python's integer level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "u32", try_from = "u32")]
@@ -153,6 +180,15 @@ impl TryFrom<u32> for SleepLevel {
             )),
         }
     }
+}
+
+/// One worker's answer to the `staging_status` worker method, a `(done,
+/// error)` pair: whether its last `stage_weights` has finished, and the
+/// `repr` of the error that failed it.
+#[derive(Debug, Deserialize_tuple)]
+pub struct StagingStatus {
+    pub done: bool,
+    pub error: Option<String>,
 }
 
 /// Utility call id as carried on the engine-core MessagePack wire.

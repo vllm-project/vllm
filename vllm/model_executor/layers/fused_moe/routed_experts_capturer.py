@@ -35,7 +35,7 @@ class RoutedExpertsRowRestorer(Protocol):
     ) -> torch.Tensor:
         """Restore local token-ordered logical IDs for all captured MoE layers.
 
-        Binding selects the first provider. Read current metadata from ``ctx``;
+        Binding selects the first provider. Read current metadata from `ctx`;
         do not depend on the provider's layer-specific state or modify input.
         Return a 2-D tensor with the input device, dtype and top-k width.
         Collectives must be rank-consistent and graph-replay safe.
@@ -45,7 +45,12 @@ class RoutedExpertsRowRestorer(Protocol):
 
 def _get_routed_experts_shape(vllm_config: VllmConfig) -> tuple[int, int, int]:
     model_config = vllm_config.model_config
-    num_layers = model_config.get_total_num_hidden_layers()
+    # One row per layer visit for models that run some decoder layers several
+    # times per token (Inkling2 loop checkpoints).
+    num_layers = (
+        getattr(model_config.hf_text_config, "num_layer_visits", None)
+        or model_config.get_total_num_hidden_layers()
+    )
     num_experts = model_config.get_num_experts()
     num_experts_per_tok = model_config.get_num_experts_per_tok()
     if num_layers <= 0 or num_experts <= 0 or num_experts_per_tok <= 0:
@@ -57,20 +62,36 @@ def _get_routed_experts_shape(vllm_config: VllmConfig) -> tuple[int, int, int]:
     return num_layers, num_experts, num_experts_per_tok
 
 
+def _routed_experts_dtype_name(num_experts: int) -> str:
+    return "uint8" if num_experts <= 256 else "uint16"
+
+
+def get_routed_experts_bytes_per_token(vllm_config: VllmConfig) -> int:
+    num_layers, num_experts, num_experts_per_tok = _get_routed_experts_shape(
+        vllm_config
+    )
+    itemsize = getattr(torch, _routed_experts_dtype_name(num_experts)).itemsize
+    return num_layers * num_experts_per_tok * itemsize
+
+
 class RoutedExpertsCapturer:
     """Worker-side capturer for routed experts, lives on GPU.
 
-    Layer-level hooks call :meth:`capture` inside the forward pass. Routing
+    Layer-level hooks call `capture` inside the forward pass. Routing
     rows owned by this DP rank are written into a preallocated device buffer.
 
-    The device buffer uses ``int32``. Stable snapshots use the narrowest dtype
+    The device buffer uses `int32`. Stable snapshots use the narrowest dtype
     that can represent every logical expert ID.
 
     Invariants:
-        - One instance per worker; shape is fixed at init and covers the
-          worst-case step (``max_num_batched_tokens`` tokens).
+        - One instance per worker; shape is fixed at init, or by
+          `set_capture_layers` before the first step, and covers the
+          worst-case step (`max_num_batched_tokens` tokens).
         - Every routed layer overwrites the current step's token rows.
     """
+
+    # Layer id -> row on the layer axis; `None` indexes rows by layer id.
+    layer_slots: dict[int, int] | None = None
 
     def __init__(
         self,
@@ -81,7 +102,7 @@ class RoutedExpertsCapturer:
             vllm_config
         )
         self.shape_per_token = (num_layers, num_experts_per_tok)
-        self.output_dtype_name = "uint8" if num_experts <= 256 else "uint16"
+        self.output_dtype_name = _routed_experts_dtype_name(num_experts)
         self.output_dtype = getattr(torch, self.output_dtype_name)
         logger.info(
             "RoutedExpertsCapturer: allocating buffer with "
@@ -103,8 +124,25 @@ class RoutedExpertsCapturer:
             self._restore_local_topk_ids
         )
 
+    def set_capture_layers(self, layer_ids: list[int]) -> None:
+        """Keep one row per bound layer visit, in layer-visit order."""
+        layers = sorted(set(layer_ids))
+        if len(layers) != len(layer_ids):
+            raise ValueError(
+                "compact_layers needs one routed-experts capture per layer "
+                f"visit, got layer ids {sorted(layer_ids)}"
+            )
+        self.layer_slots = {layer: slot for slot, layer in enumerate(layers)}
+        self.shape_per_token = (len(layers), self.shape_per_token[1])
+        self.device_buffer = self.device_buffer.new_zeros(
+            (self.device_buffer.shape[0], *self.shape_per_token)
+        )
+        logger.info("RoutedExpertsCapturer: capturing layer visits %s", layers)
+
     def capture(self, layer_id: int, topk_ids: torch.Tensor) -> None:
-        if not 0 <= layer_id < self.device_buffer.shape[1]:
+        slots = self.layer_slots
+        slot = layer_id if slots is None else slots.get(layer_id, -1)
+        if not 0 <= slot < self.device_buffer.shape[1]:
             raise IndexError(
                 f"routed-experts layer {layer_id} exceeds capture buffer "
                 f"layer count {self.device_buffer.shape[1]}"
@@ -113,9 +151,7 @@ class RoutedExpertsCapturer:
         ctx = get_forward_context()
         local_topk_ids = self.restore_rows(topk_ids, ctx)
         offset = dbo_current_ubatch_token_offset()
-        self.device_buffer[offset : offset + len(local_topk_ids), layer_id] = (
-            local_topk_ids
-        )
+        self.device_buffer[offset : offset + len(local_topk_ids), slot] = local_topk_ids
 
     def _restore_local_topk_ids(
         self, topk_ids: torch.Tensor, ctx: ForwardContext
@@ -201,15 +237,16 @@ class RoutedExpertsSink:
 def bind_routed_experts_capturer(
     model: torch.nn.Module,
     capturer: RoutedExpertsCapturer,
-) -> None:
-    """Attach capture callbacks to the target model's MoE routers."""
+) -> list[int]:
+    """Attach capture callbacks to the target model's MoE routers and return
+    their layer ids."""
     from vllm.model_executor.layers.fused_moe.layer import MoERunner
     from vllm.model_executor.layers.fused_moe.modular_kernel import (
         FusedMoEExpertsMonolithic,
     )
     from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
 
-    num_bound = 0
+    layer_ids: list[int] = []
     restorer_bound = False
     for module in model.modules():
         if not isinstance(module, (MoERunner, RoutedExpertsCaptureSource)):
@@ -219,7 +256,7 @@ def bind_routed_experts_capturer(
             restorer_bound = True
         if isinstance(module, RoutedExpertsCaptureSource):
             module.capture_fn = partial(capturer.capture, module.layer_id)
-            num_bound += 1
+            layer_ids.append(module.layer_id)
             continue
         capture_fn = partial(capturer.capture, module.layer_id)
         quant_method = module._quant_method
@@ -238,15 +275,15 @@ def bind_routed_experts_capturer(
             module.routed_experts.routing_sink = RoutedExpertsSink(
                 fused_experts.moe_config, capture_fn
             )
-            num_bound += 1
         elif isinstance(module.router, BaseRouter):
             module.router.set_capture_fn(capture_fn)
-            num_bound += 1
         else:
             raise ValueError(
                 "Routed-experts capture is not supported with router "
                 f"{type(module.router).__name__}."
             )
+        layer_ids.append(module.layer_id)
 
-    if num_bound == 0:
+    if not layer_ids:
         raise ValueError("No supported MoE router found for routed-experts capture.")
+    return layer_ids

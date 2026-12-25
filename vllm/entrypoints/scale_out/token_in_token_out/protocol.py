@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import Annotated, Any, Literal, TypeAlias
+from dataclasses import dataclass
+from typing import Annotated, Any, ClassVar, Literal, TypeAlias
 
 from pydantic import (
     BaseModel,
@@ -19,6 +20,8 @@ from pydantic import (
 
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
+    PRIORITY_MAX,
+    PRIORITY_MIN,
     DeltaMessage,
     PerRequestMetrics,
     StreamOptions,
@@ -40,6 +43,7 @@ from vllm.entrypoints.serve.engine.protocol import UsageInfo
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.logprobs import Logprob
+from vllm.multimodal.tensor_transport import ObjectStorageMMReference
 from vllm.outputs import WeightVersionSpan
 from vllm.renderers import TokenizeParams
 from vllm.sampling_params import SamplingParams
@@ -50,6 +54,7 @@ logger = init_logger(__name__)
 ####### Tokens IN <> Tokens OUT #######
 
 OutputMode: TypeAlias = Literal["tokens", "text", "derender"]
+MMTensorReference: TypeAlias = ObjectStorageMMReference
 
 
 class ParseContext(BaseModel):
@@ -115,17 +120,14 @@ class PlaceholderRangeInfo(BaseModel):
     length: int = Field(gt=0)
     """Number of placeholder tokens."""
 
-    # TODO: add `is_embed: list[bool] | None` once the /generate side
-    # consumes features — some models (e.g. Qwen-VL) use sparse
-    # placeholder masks that cannot be recomputed from offset+length alone.
+    is_embed: list[bool] | None = None
+    """Positions in the span that receive embeddings; `None` means all."""
 
-
-def _has_serialized_mm_items(
-    payload: dict[str, list[str | None]] | None,
-) -> bool:
-    if not payload:
-        return False
-    return any(item is not None for items in payload.values() for item in items)
+    @model_validator(mode="after")
+    def _check_is_embed_length(self) -> "PlaceholderRangeInfo":
+        if self.is_embed is not None and len(self.is_embed) != self.length:
+            raise ValueError("is_embed must have `length` entries")
+        return self
 
 
 class MultiModalFeatures(BaseModel):
@@ -151,17 +153,41 @@ class MultiModalFeatures(BaseModel):
     `None` for metadata-only (cache-hit) responses.
     """
 
+    kwargs_refs: dict[str, list[MMTensorReference | None]] | None = None
+    """Per-modality references to processed tensors in external storage.
+
+    Each value is a list parallel to `mm_hashes[modality]`. The server
+    downloads each referenced SafeTensors object before engine submission.
+    An item can set `kwargs_data` or `kwargs_refs`, but not both.
+    """
+
     mm_metadata: dict[str, list[str | None]] | None = None
     """Per-modality serialized metadata for disaggregated prefill.
 
     Each value is a list parallel to `mm_hashes[modality]`. A `str`
     entry is a base64-encoded `MultiModalKwargsItem` containing only
     placeholder-metadata and `keep_on_cpu` fields. `None` means that
-    the metadata is unavailable for that item. Prefill can use this
-    instead of `kwargs_data` only when `ec_transfer_params` is also
-    set, so embeddings arrive through the EC connector rather than from
-    `pixel_values`.
+    the metadata is unavailable for that item. When neither `kwargs_data`
+    nor `kwargs_refs` supplies tensors, the item needs EC transfer parameters
+    for prefill or remote prefill KV transfer parameters for decode.
     """
+
+    def metadata_only_indices(self) -> dict[str, set[int]]:
+        """Identify layout-only items without inline or referenced tensors."""
+        result: dict[str, set[int]] = {}
+        for modality, items in (self.mm_metadata or {}).items():
+            tensors = (self.kwargs_data or {}).get(modality, [None] * len(items))
+            references = (self.kwargs_refs or {}).get(modality, [None] * len(items))
+            indices = {
+                i
+                for i, (metadata, tensor, reference) in enumerate(
+                    zip(items, tensors, references, strict=True)
+                )
+                if metadata is not None and tensor is None and reference is None
+            }
+            if indices:
+                result[modality] = indices
+        return result
 
     @model_validator(mode="after")
     def _validate_parallel_fields(self) -> "MultiModalFeatures":
@@ -172,10 +198,12 @@ class MultiModalFeatures(BaseModel):
             )
         if self.kwargs_data is not None and set(self.kwargs_data) != modalities:
             raise ValueError("kwargs_data must use the same modalities as mm_hashes")
+        if self.kwargs_refs is not None and set(self.kwargs_refs) != modalities:
+            raise ValueError("kwargs_refs must use the same modalities as mm_hashes")
         if self.mm_metadata is not None and set(self.mm_metadata) != modalities:
             raise ValueError("mm_metadata must use the same modalities as mm_hashes")
 
-        flattened_ranges: list[tuple[int, int]] = []
+        spans: dict[tuple[int, int], list[tuple[str, list[bool] | None]]] = {}
         for modality in modalities:
             num_hashes = len(self.mm_hashes[modality])
             num_placeholders = len(self.mm_placeholders[modality])
@@ -191,6 +219,21 @@ class MultiModalFeatures(BaseModel):
                 raise ValueError(
                     f"{modality} kwargs_data and mm_hashes must have the same length"
                 )
+            if self.kwargs_refs is not None:
+                refs = self.kwargs_refs[modality]
+                if len(refs) != num_hashes:
+                    raise ValueError(
+                        f"{modality} kwargs_refs and mm_hashes must have the same "
+                        "length"
+                    )
+                data = (self.kwargs_data or {}).get(modality, [None] * num_hashes)
+                if any(
+                    d is not None and r is not None
+                    for d, r in zip(data, refs, strict=True)
+                ):
+                    raise ValueError(
+                        f"{modality} items cannot set both kwargs_data and kwargs_refs"
+                    )
             if (
                 self.mm_metadata is not None
                 and len(self.mm_metadata[modality]) != num_hashes
@@ -198,19 +241,29 @@ class MultiModalFeatures(BaseModel):
                 raise ValueError(
                     f"{modality} mm_metadata and mm_hashes must have the same length"
                 )
-            flattened_ranges.extend(
-                (placeholder.offset, placeholder.offset + placeholder.length)
-                for placeholder in self.mm_placeholders[modality]
-            )
-
-        flattened_ranges.sort()
-        for (offset, end), (next_offset, _) in zip(
-            flattened_ranges, flattened_ranges[1:]
-        ):
-            if next_offset < end:
-                raise ValueError(
-                    "mm_placeholders must be globally non-overlapping and sorted"
+            for placeholder in self.mm_placeholders[modality]:
+                spans.setdefault((placeholder.offset, placeholder.length), []).append(
+                    (modality, placeholder.is_embed)
                 )
+
+        # Placeholders must not overlap, except that items of different
+        # modalities may share one span when they embed disjoint positions:
+        # Qwen2.5-Omni and Qwen3-Omni place a video and its audio track this
+        # way with `use_audio_in_video`.
+        end = 0
+        for (offset, length), items in sorted(spans.items()):
+            masks = [is_embed or [True] * length for _, is_embed in items]
+            if (
+                offset < end
+                or len({modality for modality, _ in items}) < len(items)
+                or any(sum(position) > 1 for position in zip(*masks))
+            ):
+                raise ValueError(
+                    "mm_placeholders must be non-overlapping, except that items "
+                    "of different modalities may share one span with disjoint "
+                    "is_embed masks"
+                )
+            end = offset + length
         return self
 
 
@@ -254,34 +307,70 @@ class GenerateRequest(BaseModel):
     """Multimodal hashes and placeholder positions (populated for MM inputs)."""
 
     content_parts: list[dict[str, Any]] | None = None
-    """Raw multimodal input; server resolves media. Mutually exclusive
-    with `features`."""
+    """Raw multimodal input; server resolves media and expands its
+    placeholders. With `features`, these placeholders must follow the
+    last `features` range, which is left as is."""
+
+    mm_processor_kwargs: dict[str, Any] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    """Overrides used when processing raw content_parts."""
+
+    media_io_kwargs: dict[str, dict[str, Any]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    """Per-modality media loading overrides for raw content_parts."""
+
+    _metadata_only_requires_transfer: ClassVar[bool] = True
 
     @model_validator(mode="after")
-    def _check_mm_fields_exclusive(self) -> "GenerateRequest":
-        if self.content_parts and self.features:
-            raise ValueError("content_parts and features are mutually exclusive")
-        return self
-
-    @model_validator(mode="after")
-    def _require_ec_for_metadata_only(self) -> "GenerateRequest":
+    def _require_transfer_for_metadata_only(self) -> "GenerateRequest":
         features = self.features
-        if features is None:
+        if (
+            not self._metadata_only_requires_transfer
+            or features is None
+            or self.ec_transfer_params
+        ):
             return self
-        if not _has_serialized_mm_items(features.mm_metadata):
+        metadata_only = features.metadata_only_indices()
+        if not metadata_only:
             return self
-        if self.ec_transfer_params:
-            return self
-        kwargs_data = features.kwargs_data or {}
-        for modality, metadata_items in (features.mm_metadata or {}).items():
-            kwargs_items = kwargs_data.get(modality, [None] * len(metadata_items))
-            if any(
-                metadata is not None and kwargs is None
-                for metadata, kwargs in zip(metadata_items, kwargs_items, strict=True)
-            ):
-                raise ValueError(
-                    "metadata-only multimodal items require ec_transfer_params"
-                )
+        kv_params = self.kv_transfer_params or {}
+        if kv_params.get("do_remote_prefill") is not True:
+            raise ValueError(
+                "metadata-only multimodal items require ec_transfer_params "
+                "or kv_transfer_params with do_remote_prefill=true"
+            )
+        sampling = self.sampling_params
+        if (
+            sampling.prompt_logprobs is not None
+            or sampling.prompt_logprob_token_ids is not None
+            or sampling.skip_reading_prefix_cache
+        ):
+            raise ValueError(
+                "Metadata-only remote prefill requires reading transferred KV. "
+                "Prompt scoring and skip_reading_prefix_cache require media "
+                "inputs or an EC consumer."
+            )
+        # Decode recomputes at least the last token. Connectors may report
+        # a shorter prefix when the prefiller stops at a state checkpoint.
+        covered_tokens = len(self.token_ids) - 1
+        remote_tokens = kv_params.get("remote_num_tokens")
+        if type(remote_tokens) is int and remote_tokens >= 0:
+            covered_tokens = min(covered_tokens, remote_tokens)
+        for modality, indices in metadata_only.items():
+            for index in indices:
+                span = features.mm_placeholders[modality][index]
+                start = max(0, covered_tokens - span.offset)
+                if start < span.length and (
+                    span.is_embed is None or any(span.is_embed[start:])
+                ):
+                    raise ValueError(
+                        "Metadata-only remote prefill cannot end on a media "
+                        "embedding token or leave other media embedding tokens "
+                        "outside transferred KV coverage. Decode needs media "
+                        "inputs or an EC consumer to recompute those tokens."
+                    )
         return self
 
     sampling_params: SamplingParams
@@ -306,6 +395,19 @@ class GenerateRequest(BaseModel):
             "In streaming mode, this metadata is included only in the first chunk."
         ),
     )
+
+    return_prompt_features: bool = Field(
+        default=False,
+        description=(
+            "For non-streaming raw multimodal requests, return the expanded "
+            "prompt token IDs and metadata-only features for an EC consumer."
+        ),
+    )
+
+    encode_media_fragment: Literal["image", "audio", "video"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    """Modality of a marker-only fragment supplied by a fan-out coordinator."""
 
     output_mode: OutputMode = Field(
         default="tokens",
@@ -345,8 +447,8 @@ class GenerateRequest(BaseModel):
     )
     priority: int = Field(
         default=0,
-        ge=-(2**63),
-        le=2**63 - 1,
+        ge=PRIORITY_MIN,
+        le=PRIORITY_MAX,
         description=(
             "The priority of the request (lower means earlier handling; "
             "default: 0). Any priority other than 0 will raise an error "
@@ -375,6 +477,8 @@ class GenerateRequest(BaseModel):
     _response_mm_placeholders: dict[str, list[PlaceholderRangeInfo]] | None = (
         PrivateAttr(default=None)
     )
+    _response_mm_hashes: dict[str, list[str]] | None = PrivateAttr(default=None)
+    _response_prompt_features: MultiModalFeatures | None = PrivateAttr(default=None)
 
     @model_validator(mode="wrap")
     @classmethod
@@ -466,6 +570,18 @@ class GenerateRequest(BaseModel):
         )
 
 
+class RenderedGenerateRequest(GenerateRequest):
+    """A `GenerateRequest` produced by `/render`.
+
+    Transfer parameters are supplied after rendering by the encode or prefill
+    response, so a render with `mm_payload="metadata"` cannot have them yet.
+    `/inference/v1/generate`
+    still validates the request it receives as a `GenerateRequest`.
+    """
+
+    _metadata_only_requires_transfer: ClassVar[bool] = False
+
+
 class GenerateLogProb(BaseModel):
     """A single (token, logprob) candidate on the generate wire protocol.
 
@@ -482,7 +598,7 @@ class GenerateLogProb(BaseModel):
 class GenerateLogProbsContent(GenerateLogProb):
     """The sampled token at one position, plus its top-k candidates.
 
-    ``top_logprobs`` is a list, not a dict: JSON turns dict keys into strings
+    `top_logprobs` is a list, not a dict: JSON turns dict keys into strings
     and the order would be implicit. It is in the engine's order: the sampled
     token first, then the remaining candidates in rank order.
     """
@@ -493,7 +609,7 @@ class GenerateLogProbsContent(GenerateLogProb):
 class GenerateLogProbs(BaseModel):
     """Output logprobs for one choice.
 
-    ``content`` holds one entry per generated token.
+    `content` holds one entry per generated token.
     """
 
     content: list[GenerateLogProbsContent] | None = None
@@ -522,6 +638,7 @@ class GenerateChoiceBase(BaseModel):
     sampling_mask: list[list[int]] | None = None
     # Contiguous weight version spans over output-token indexes.
     weight_versions: list[WeightVersionSpan] | None = None
+    aux_objects: list[tuple[str, int, int]] | None = None
 
     @field_validator("token_ids")
     @classmethod
@@ -559,6 +676,7 @@ class GenerateStreamChoiceBase(BaseModel):
     sampling_mask: list[list[int]] | None = None
     # Set on the final chunk only; covers the whole output.
     weight_versions: list[WeightVersionSpan] | None = None
+    aux_objects: list[tuple[str, int, int]] | None = None
 
 
 class GenerateTokensStreamChoice(GenerateStreamChoiceBase):
@@ -597,6 +715,10 @@ class GenerateStreamResponseBase(BaseModel):
     usage: UsageInfo | None = Field(default=None)
     prompt_token_ids: list[NonNegativeInt] | None = None
     mm_placeholders: dict[str, list[PlaceholderRangeInfo]] | None = None
+    mm_hashes: dict[str, list[str]] | None = None
+    """Per-modality processor cache keys, parallel to `mm_placeholders`. Pass
+    back with `mm_placeholders` as `features` to reuse the items without
+    `kwargs_data`."""
     metrics: PerRequestMetrics | None = None
 
 
@@ -640,7 +762,18 @@ class GenerateResponseBase(BaseModel):
     prompt_token_id_logprobs: str | None = None
     prompt_token_ids: list[NonNegativeInt] | None = None
     mm_placeholders: dict[str, list[PlaceholderRangeInfo]] | None = None
+    mm_hashes: dict[str, list[str]] | None = None
+    """Per-modality processor cache keys, parallel to `mm_placeholders`. Pass
+    back with `mm_placeholders` as `features` to reuse the items without
+    `kwargs_data`."""
     metrics: PerRequestMetrics | None = None
+    features: MultiModalFeatures | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    media_fragment: Literal[True] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    """The worker accepted independent markers; the caller assembles the layout."""
 
     kv_transfer_params: dict[str, Any] | None = Field(
         default=None,
@@ -667,6 +800,14 @@ class GenerateTextResponse(GenerateResponseBase):
 class GenerateDerenderResponse(GenerateResponseBase):
     output_mode: Literal["derender"] = "derender"
     choices: list[GenerateDerenderChoice]
+
+
+@dataclass
+class RenderedGenerateResponse:
+    """The JSON of a non-streaming `GenerateResponse`, as parts to send
+    without joining them into one copy."""
+
+    parts: list[bytes]
 
 
 def output_mode_or_tokens(value: Any) -> Any:
@@ -881,7 +1022,7 @@ class DerenderStreamState(BaseModel):
         return v
 
     role_sent: bool = False
-    """True once the initial `role: "assistant"` delta has been emitted.
+    """True once the initial role delta (and any `echo` text) has been emitted.
 
     Prevents re-emitting the role on subsequent chunks even when the detok
     window is transiently empty (e.g. usage only final chunk).
@@ -891,13 +1032,13 @@ class DerenderStreamState(BaseModel):
     """Trailing sampled token IDs carried across chunks so byte-fallback
     (U+FFFD) correction during logprob placeholder resolution has context
     at chunk boundaries. Bounded to the 4-token window that
-    ``_correct_decoded_token`` reads."""
+    `_correct_decoded_token` reads."""
 
     logprob_text_offset: int = Field(default=0, ge=0)
     """Cumulative length of reported logprob tokens, including special tokens.
-    Seeds ``text_offset`` for completion
+    Seeds `text_offset` for completion
     streaming logprobs so offsets stay absolute across chunks, mirroring
-    ``initial_text_offset`` in the generate streaming path."""
+    `initial_text_offset` in the generate streaming path."""
 
     output_token_ids: list[int] = Field(default_factory=list)
     """All output tokens seen so far. Parser path only.

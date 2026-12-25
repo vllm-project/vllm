@@ -19,7 +19,6 @@ from transformers import Kimi_K25VisionConfig
 from transformers.activations import GELUActivation
 
 from vllm.distributed import divide, get_tensor_model_parallel_world_size
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv2dLayer
@@ -43,8 +42,6 @@ from vllm.model_executor.models.vision import (
 from vllm.transformers_utils.configs.kimi_k3 import KimiK3VisionConfig
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import async_tensor_h2d
-
-logger = init_logger(__name__)
 
 
 def _get_pos_emb_size(
@@ -149,9 +146,9 @@ class Learnable2DInterpPosEmbDivided_fixed(nn.Module):
             if t == 1:
                 pos_emb_3d = pos_emb_2d
             else:
-                pos_emb_3d = (
-                    pos_emb_2d.unsqueeze(0).repeat(t, 1, 1) + self.time_weight[0:t]
-                )
+                # time_weight stays float32 when the tower is not cast (e.g. quantized).
+                time_weight = self.time_weight[0:t].to(pos_emb_2d.dtype)
+                pos_emb_3d = pos_emb_2d.unsqueeze(0).repeat(t, 1, 1) + time_weight
 
             pos_embs.append(pos_emb_3d.reshape(-1, pos_emb_3d.shape[-1]))
 

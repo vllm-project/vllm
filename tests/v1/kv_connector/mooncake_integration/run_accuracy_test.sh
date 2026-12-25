@@ -29,12 +29,12 @@ fi
 # or layout env vars are needed.
 
 # Comma-separated whitelist restricting RDMA topology discovery to named HCAs.
-# This default is specific to the b200-k8s CI pool: those nodes expose four
-# InfiniBand HCAs that have no network device next to a single RoCE port
-# (mlx5_12). With all five visible the two sides can settle on different link
-# layers, and the QP handshake then fails to reach RTR. Set to a different NIC
-# on other hardware, or to the empty string to discover every device.
-MOONCAKE_DEVICE_NAME=${MOONCAKE_DEVICE_NAME-mlx5_12}
+# This default is specific to the b200-k8s CI pool. Its pods run without host
+# networking, so the node's RoCE port (mlx5_12) has no network device inside
+# the pod and its QPs cannot reach RTR. Pin the InfiniBand HCA mlx5_0, the one
+# CI also gives NCCL and UCX. Set to a different NIC on other hardware, or to
+# the empty string to discover every device.
+MOONCAKE_DEVICE_NAME=${MOONCAKE_DEVICE_NAME-mlx5_0}
 kv_config() {
   printf '{"kv_connector":"MooncakeConnector","kv_role":"%s",' "$1"
   printf '"kv_connector_extra_config":{"device_name":"%s"}}' "${MOONCAKE_DEVICE_NAME}"
@@ -70,7 +70,7 @@ fi
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 GIT_ROOT="${GIT_ROOT:-$(cd -- "${SCRIPT_DIR}/../../../.." && pwd -P)}"
 
-SMI_BIN=$(which nvidia-smi || which rocm-smi || echo "")
+SMI_BIN=$(command -v nvidia-smi || command -v rocm-smi || command -v amd-smi || echo "")
 
 # Trap the SIGINT signal (triggered by Ctrl+C)
 trap 'kill $(jobs -pr)' SIGINT SIGTERM EXIT
@@ -106,16 +106,15 @@ cleanup_instances() {
 }
 
 get_num_gpus() {
-  if [[ "$SMI_BIN" == *"nvidia"* ]]; then
-    $SMI_BIN --query-gpu=name --format=csv,noheader | wc -l
-  elif [[ "$SMI_BIN" == *"rocm"* ]]; then
-    $SMI_BIN -l | grep -c GPU
-  else
+  case "$(basename "$SMI_BIN")" in
+    nvidia-smi) $SMI_BIN --query-gpu=name --format=csv,noheader | wc -l ;;
+    rocm-smi)   $SMI_BIN -l | grep -c GPU ;;
+    amd-smi)    $SMI_BIN list | grep -c "^GPU" ;;
     # works for non-cuda platforms,
     # assuming at least 1 device and
     # let system to decide which card to use
-    echo "1"
-  fi
+    *)          echo 1 ;;
+  esac
 }
 
 # Function to run tests for a specific model

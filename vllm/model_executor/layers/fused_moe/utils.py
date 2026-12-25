@@ -34,6 +34,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     xpu_mxfp8_quantize,
 )
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
+    nvfp4_per_token_quant_dequant,
     ref_nvfp4_quant_dequant,
 )
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
@@ -41,6 +42,9 @@ from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.flashinfer import (
+    nvfp4_block_scale_interleave as block_scale_interleave,
+)
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
@@ -73,7 +77,7 @@ def resolve_layer_fused_shared_expert(
     Args:
         quant_config: Model quantization configuration.
         prefix: MoE module prefix.
-        shared_expert_name: Shared-expert module name under ``prefix``.
+        shared_expert_name: Shared-expert module name under `prefix`.
         moe_backend: MoE backend that runs the fused shared expert.
         disable_under_ep: Whether this model family does not support FSE under
             expert parallelism. Kept as an explicit call-site policy instead of
@@ -168,29 +172,24 @@ def _count_expert_num_tokens(
     num_experts,
     topk_numel,
     expert_map,
-    HAS_EXPERT_MAP: tl.constexpr,
+    BLOCK_E: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    SINGLE_BLOCK: tl.constexpr,
 ):
-    curr_expert = tl.program_id(0)
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    ids = tl.load(topk_ids_ptr + offsets, offsets < topk_numel, -1)
+    if expert_map is not None:
+        ids = tl.load(expert_map + ids, ids >= 0, -1)
 
-    offsets = tl.arange(0, BLOCK_SIZE)
-    topk_ids_ptrs = topk_ids_ptr + offsets
-
-    acc = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
-    for x in range(tl.cdiv(topk_numel, BLOCK_SIZE)):
-        mask = offsets < (topk_numel - x * BLOCK_SIZE)
-        expert_ids = tl.load(topk_ids_ptrs, mask=mask, other=-1)
-        if HAS_EXPERT_MAP:
-            expert_map_ptrs = expert_map + expert_ids
-            expert_map_mask = expert_ids >= 0
-            expert_ids = tl.load(expert_map_ptrs, mask=expert_map_mask, other=-1)
-
-        has_curr_expert = tl.where(expert_ids == curr_expert, 1, 0)
-        acc = acc + has_curr_expert
-        topk_ids_ptrs += BLOCK_SIZE
-
-    if curr_expert < num_experts:
-        tl.store(expert_num_tokens_ptr + curr_expert, tl.sum(acc))
+    valid = (ids >= 0) & (ids < num_experts)
+    counts = tl.histogram(ids.to(tl.int32), BLOCK_E, mask=valid)
+    experts = tl.arange(0, BLOCK_E)
+    if SINGLE_BLOCK:
+        tl.store(expert_num_tokens_ptr + experts, counts, experts < num_experts)
+    else:
+        tl.atomic_add(
+            expert_num_tokens_ptr + experts, counts, counts != 0, sem="relaxed"
+        )
 
 
 def count_expert_num_tokens(
@@ -211,22 +210,25 @@ def count_expert_num_tokens(
 
     """
     assert topk_ids.dtype.is_signed, "The kernel uses -1 to represent invalid topk_ids"
-    expert_num_tokens = torch.empty(
-        (num_local_experts), device=topk_ids.device, dtype=torch.int32
+    # One block can write all bins directly, including for empty inputs.
+    n = topk_ids.numel()
+    single = n <= 4096
+    expert_num_tokens = (torch.empty if single else torch.zeros)(
+        num_local_experts, device=topk_ids.device, dtype=torch.int32
     )
 
-    grid = num_local_experts
-    BLOCK_SIZE = min(topk_ids.numel(), 1024)
-    BLOCK_SIZE = triton.next_power_of_2(BLOCK_SIZE)
-
+    block_size = 2048 if n <= 2048 else 4096 if single else 256
+    grid = 1 if single else triton.cdiv(n, block_size)
     _count_expert_num_tokens[(grid,)](
         topk_ids,
         expert_num_tokens,
         num_local_experts,
-        topk_ids.numel(),
+        n,
         expert_map,
-        HAS_EXPERT_MAP=expert_map is not None,
-        BLOCK_SIZE=BLOCK_SIZE,
+        BLOCK_E=triton.next_power_of_2(num_local_experts),
+        BLOCK_SIZE=block_size,
+        SINGLE_BLOCK=single,
+        num_warps=8 if single else 1,
     )
 
     return expert_num_tokens
@@ -267,18 +269,18 @@ def remap_topk_to_local(
 ) -> torch.Tensor:
     """Map global expert ids to local ids; non-local or invalid routes become -1.
 
-    Replaces ``torch.where(topk_ids >= 0, expert_map[topk_ids.clamp(min=0)], -1)``
+    Replaces `torch.where(topk_ids >= 0, expert_map[topk_ids.clamp(min=0)], -1)`
     with one kernel. Returns a NEW tensor -- the caller keeps the original
-    ``topk_ids`` as ``global_topk_ids``, so this must not write in place.
+    `topk_ids` as `global_topk_ids`, so this must not write in place.
 
     Args:
         topk_ids: Global expert ids; -1 marks invalid slots. Must be contiguous;
-            the Triton kernel indexes by flat ``numel()`` offsets.
+            the Triton kernel indexes by flat `numel()` offsets.
         expert_map: Global-to-local mapping; -1 marks non-local experts.
-        out_dtype: Output dtype, ``torch.int32`` or ``torch.int64``.
+        out_dtype: Output dtype, `torch.int32` or `torch.int64`.
 
     Returns:
-        Remapped local expert ids with the same shape as ``topk_ids``.
+        Remapped local expert ids with the same shape as `topk_ids`.
 
     """
     if out_dtype not in (torch.int32, torch.int64):
@@ -515,25 +517,25 @@ def masked_amax_scale(
 ) -> torch.Tensor:
     """Per-tensor activation quant scale that skips rows without a route.
 
-    ``PaddedStandard`` buffers carry rows that hold no route (``topk_ids == -1``)
+    `PaddedStandard` buffers carry rows that hold no route (`topk_ids == -1`)
     and whose contents are uninitialized, so a tensor-wide absmax would be
     poisoned by them. Batched dispatch buffers have the same problem per
-    expert: rows past ``expert_num_tokens[e]`` hold stale tokens. Those rows
+    expert: rows past `expert_num_tokens[e]` hold stale tokens. Those rows
     are dropped from the reduction instead; their quantized values are never
     consumed by an expert GEMM.
 
-    Exactly one of ``row_valid``, ``num_valid`` and ``expert_num_tokens``
+    Exactly one of `row_valid`, `num_valid` and `expert_num_tokens`
     selects the valid rows.
 
     Args:
         x: 2D activations to reduce.
-        quant_dtype: Target quantization dtype (``torch.int8`` or a float8).
-        row_valid: Boolean flags, one per row of ``x``. Use when the valid rows
+        quant_dtype: Target quantization dtype (`torch.int8` or a float8).
+        row_valid: Boolean flags, one per row of `x`. Use when the valid rows
             are not a prefix.
         num_valid: 1-element device tensor holding the number of leading valid
-            rows. Cheaper than ``row_valid`` when padding trails the rows.
+            rows. Cheaper than `row_valid` when padding trails the rows.
         expert_num_tokens: Device tensor of received token counts, one per
-            expert, for a buffer laid out as ``[expert, rows_per_expert, K]``.
+            expert, for a buffer laid out as `[expert, rows_per_expert, K]`.
         rows_per_expert: Row stride between experts, i.e. the worst-case
             per-expert capacity of the buffer.
         eps: Lower bound on the returned scale, matching the dynamic kernels.
@@ -621,10 +623,11 @@ def moe_kernel_quantize_input(
     elif quant_dtype == "nvfp4":
         if not quantization_emulation:
             return _nvfp4_quantize(A, A_scale, is_sf_swizzled_layout=is_scale_swizzled)
-        else:
-            assert A_scale is not None
-            A = ref_nvfp4_quant_dequant(A, A_scale, block_size=16)
-            return A, None
+        if per_act_token_quant:
+            # Derive a fresh global scale for each row instead of using A_scale.
+            return nvfp4_per_token_quant_dequant(A), None
+        assert A_scale is not None
+        return ref_nvfp4_quant_dequant(A, A_scale, block_size=16), None
     elif quant_dtype == "mxfp4":
         if not current_platform.is_xpu() and not quantization_emulation:
             raise NotImplementedError(
@@ -668,6 +671,39 @@ def moe_kernel_quantize_input(
         return _mxfp6_e2m3_quantize(A, A_scale, per_act_token_quant, block_shape)
     else:
         return A, A_scale
+
+
+# Quant dtypes whose activation scales use the swizzled 128x4 layout when the
+# kernel declares is_scale_swizzled=True. Must cover every quant_dtype branch in
+# moe_kernel_quantize_input that honors is_scale_swizzled.
+_SWIZZLED_SCALE_DTYPES = ("nvfp4", "mxfp8")
+
+
+def restore_dispatched_scale_layout(
+    a1q_scale: torch.Tensor | None,
+    quant_dtype: None | torch.dtype | str,
+    is_scale_swizzled: bool,
+) -> torch.Tensor | None:
+    """Swizzle activation scales after an a2a dispatch, if the kernel
+    expects it.
+
+    Dispatch paths quantize with is_scale_swizzled=False, since the swizzled
+    layout is padded and would not line up row-for-row with the hidden states
+    in the a2a. For kernels that expect swizzled scales, convert the
+    dispatched row-major scales to the swizzled 128x4 layout here; otherwise
+    return the scales unchanged.
+    """
+    if (
+        a1q_scale is None
+        or not is_scale_swizzled
+        or quant_dtype not in _SWIZZLED_SCALE_DTYPES
+    ):
+        return a1q_scale
+    if a1q_scale.element_size() == 1:
+        a1q_scale = a1q_scale.view(torch.uint8)
+    # despite its name, this is flashinfer's generic block_scale_interleave
+    # and handles mxfp8 scale vectors as well
+    return block_scale_interleave(a1q_scale)
 
 
 def normalize_scales_shape(scales: torch.Tensor | None) -> torch.Tensor | None:
@@ -845,17 +881,17 @@ def enable_swap_ab(BLOCK_SIZE_M: int, BLOCK_SIZE_N: int) -> bool:
 
 def moe_use_td_hw_supported() -> bool:
     """Whether the current device can run the TD (gather) path of
-    ``fused_moe_kernel`` (ignores the ``VLLM_TRITON_USE_TD`` override).
+    `fused_moe_kernel` (ignores the `VLLM_TRITON_USE_TD` override).
 
-    The A-load uses ``tensor_descriptor.gather``, which lowers to the PTX
-    ``tile::gather4`` instruction. That instruction is part of the
-    ``tcgen05``/Tensor Memory (TMEM) family introduced with Blackwell and has
+    The A-load uses `tensor_descriptor.gather`, which lowers to the PTX
+    `tile::gather4` instruction. That instruction is part of the
+    `tcgen05`/Tensor Memory (TMEM) family introduced with Blackwell and has
     no Hopper (sm90) equivalent -- ptxas rejects it there ("Feature
     '.tile::gather4 ...' requires .target sm_100 or higher"). Unlike
-    ``scatter4``, ``gather4`` is supported across the whole sm100+ range
+    `scatter4`, `gather4` is supported across the whole sm100+ range
     including consumer Blackwell (sm120/sm121): see triton-lang/triton#8498,
-    which enables ``gather4`` on sm120/sm121 while leaving ``scatter4``
-    unsupported there. So this gates on a blanket ``has_device_capability(100)``
+    which enables `gather4` on sm120/sm121 while leaving `scatter4`
+    unsupported there. So this gates on a blanket `has_device_capability(100)`
     rather than the sm100 *family* check used for the scatter store path.
     """
     if current_platform.is_xpu():
@@ -866,13 +902,16 @@ def moe_use_td_hw_supported() -> bool:
 
 
 def resolve_moe_use_td() -> bool:
-    """Tri-state resolver for ``VLLM_TRITON_USE_TD``.
+    """Tri-state resolver for `VLLM_TRITON_USE_TD`.
 
     Unset auto-selects the TD path on XPU only, mirroring the attention
-    dispatcher in ``triton_attn.py``. ``1``/``0`` force it on/off regardless
-    of hardware; forcing ``1`` where it cannot compile (see
-    ``moe_use_td_hw_supported``) fails at ptxas. Blackwell CUDA (sm100+) can
-    compile it but is opt-in only, pending validation.
+    dispatcher in `triton_attn.py`. `1`/`0` force it on/off regardless
+    of hardware; forcing `1` where it cannot compile (see
+    `moe_use_td_hw_supported`) fails at ptxas. Blackwell CUDA (sm100+) can
+    compile it but is opt-in only, pending validation. The WNA16 launcher
+    (`invoke_fused_moe_wna16_triton_kernel`) additionally requires
+    `moe_use_td_hw_supported()` and falls back to the pointer path for
+    shapes and configs its TD path does not cover.
     """
     override = envs.VLLM_TRITON_USE_TD
     if override is None:
@@ -886,12 +925,13 @@ _warned_moe_use_td_ineffective = False
 def warn_if_moe_use_td_ineffective(
     active_backend: str, is_quantized: bool = False
 ) -> None:
-    """One-shot warning when ``VLLM_TRITON_USE_TD`` is set but ignored.
+    """One-shot warning when `VLLM_TRITON_USE_TD` is set but ignored.
 
     Fires when the user set the env explicitly and either (a) the active
-    MoE backend is not the fused Triton kernel, or (b) the model is
-    quantized (the TD path falls back to the pointer path under any
-    quantization).
+    MoE backend is not the fused Triton kernel, or (b) `fused_moe_kernel`
+    is launched with quantized weights, for which it ignores the flag.
+    Grouped `int4_w4a16` weights use `fused_moe_kernel_gptq_awq` instead,
+    which has its own TD path and does not call this.
     """
     global _warned_moe_use_td_ineffective
     if _warned_moe_use_td_ineffective:
@@ -907,11 +947,7 @@ def warn_if_moe_use_td_ineffective(
             "`--moe-backend triton` to enable the tensor-descriptor path"
         )
     else:
-        reason = (
-            "the model uses quantized MoE weights; the TD path is "
-            "currently restricted to non-quantized weights and falls "
-            "back to the pointer path"
-        )
+        reason = "fused_moe_kernel ignores it for quantized weights"
     logger.warning(
         "VLLM_TRITON_USE_TD is set to %s but %s.",
         envs.VLLM_TRITON_USE_TD,

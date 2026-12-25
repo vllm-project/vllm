@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """One-shot LL all-reduce fused into the gated residual and the next RMSNorm.
 
-Every rank multicasts its full ``[M, H]`` BF16 partial sum into slot
-``[stage, rank]`` of each rank's mailbox. The consumer sums the TP slots in
+Every rank multicasts its full `[M, H]` BF16 partial sum into slot
+`[stage, rank]` of each rank's mailbox. The consumer sums the TP slots in
 rank order (so every rank gets the same FP32 row) and runs the same dual norm
 as FlashInfer's all-gather variant, optionally also writing the unrounded FP32
 result for the router.
@@ -253,7 +253,7 @@ class _AllReduceDualNormKernel:
 
 
 class AllReduceDualNorm(LLColumnGather):
-    """Collective over ``group``; calls must use the same ``m`` on every rank."""
+    """Collective over `group`; calls must use the same `m` on every rank."""
 
     def __init__(
         self,
@@ -282,6 +282,8 @@ class AllReduceDualNorm(LLColumnGather):
             self.state.contribution_mailbox.multicast_address
         )
         self._stage_state = to_cute(self.state.stage_state, 4)
+        # Read by LLColumnGather._publish(), no push_plane in mailbox mode.
+        self._half_elements = Int64(0)  # unref: ignore[unused-attribute]
         self._publisher = compile_shared_only_publish(
             hidden=hidden_size,
             tp=tp_size,
@@ -338,15 +340,6 @@ class AllReduceDualNorm(LLColumnGather):
             current_cu_stream(),
         )
 
-    def fits(self, partial: torch.Tensor) -> bool:
-        return (
-            partial.dim() == 2
-            and 1 <= partial.shape[0] <= self.capacity_m
-            and partial.shape[1] == self.hidden_size
-            and partial.dtype == torch.bfloat16
-            and partial.is_contiguous()
-        )
-
     def __call__(
         self,
         partial: torch.Tensor,
@@ -359,7 +352,7 @@ class AllReduceDualNorm(LLColumnGather):
         post_weight: torch.Tensor | None,
         router_output: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns ``(norm_output, residual_output)``."""
+        """Returns `(norm_output, residual_output)`."""
         assert constants.has_router == (router_output is not None)
         residual_output = torch.empty_like(residual)
         norm_output = torch.empty_like(partial)

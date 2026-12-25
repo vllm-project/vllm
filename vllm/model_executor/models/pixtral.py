@@ -1,34 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import importlib.metadata
 import math
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from typing import Annotated, Any, ClassVar, Literal, TypedDict, cast
 
 import numpy as np
+import regex as re
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from mistral_common.protocol.instruct.chunk import ImageChunk, TextChunk
 from mistral_common.protocol.instruct.messages import UserMessage
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
-from packaging.version import Version
 from transformers import PixtralVisionConfig
 from transformers.models.pixtral.image_processing_pixtral import (
     _num_image_tokens as _get_pixtral_hf_num_image_tokens,
 )
-from transformers.models.pixtral.modeling_pixtral import apply_rotary_pos_emb
-
-from vllm.compilation.decorators import (
-    should_torch_compile_mm_encoder,
-    support_torch_compile,
+from transformers.models.pixtral.modeling_pixtral import (
+    PixtralVisionRotaryEmbedding,
+    apply_rotary_pos_emb,
 )
+
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalConfig, MultiModalDummyOptions
 from vllm.distributed import divide, get_tensor_model_parallel_world_size
 from vllm.inputs import MultiModalDataDict
+from vllm.kernels.triton.fused_vit_rope import fused_vit_complex_rope
 from vllm.model_executor.layers.activation import SiluAndMul, get_act_and_mul_fn
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv2dLayer
@@ -97,26 +96,14 @@ from .utils import StageMissingLayer, init_vllm_registered_model, maybe_prefix
 from .vision import (
     VisionEncoderInfo,
     VisionFeatureSelectStrategy,
+    _RootConfig,
     get_fp8_padded_hidden_size,
     is_vit_use_data_parallel,
     resolve_visual_encoder_outputs,
+    run_dp_sharded_vision_items,
 )
 
 PATCH_MERGE = "patch_merge"
-
-# Transformers 5.17 renamed Pixtral's rotary embedding and switched it to axial
-# RoPE, which takes 2D (height, width) positions instead of flattened grid ids.
-TRANSFORMERS_VERSION = importlib.metadata.version("transformers")
-TRANSFORMERS_WITH_AXIAL_ROPE = Version(TRANSFORMERS_VERSION) >= Version("5.17.0.dev0")
-
-if TRANSFORMERS_WITH_AXIAL_ROPE:
-    from transformers.models.pixtral.modeling_pixtral import (
-        PixtralVisionRotaryEmbedding,
-    )
-else:
-    from transformers.models.pixtral.modeling_pixtral import (
-        PixtralRotaryEmbedding as PixtralVisionRotaryEmbedding,
-    )
 
 
 def _patch_grid_sizes(
@@ -243,7 +230,7 @@ class PixtralProcessingInfo(BaseProcessingInfo):
         return tokenizer
 
     def get_image_processor(self) -> MistralCommonImageProcessor:
-        return MistralCommonImageProcessor(self.get_tokenizer().instruct.mm_encoder)
+        return MistralCommonImageProcessor(self.get_tokenizer().instruct.image_encoder)
 
     def get_hf_processor(self, **kwargs) -> MistralCommonPixtralProcessor:
         return MistralCommonPixtralProcessor(
@@ -256,7 +243,7 @@ class PixtralProcessingInfo(BaseProcessingInfo):
 
     def get_image_size_with_most_features(self) -> ImageSize:
         image_processor = self.get_image_processor()
-        max_image_size = image_processor.mm_encoder.mm_config.max_image_size
+        max_image_size = image_processor.mm_encoder.image_config.max_image_size
 
         return ImageSize(width=max_image_size, height=max_image_size)
 
@@ -426,6 +413,24 @@ class PixtralEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         """Map (N_patches, D) tower features to language model embeddings."""
         raise NotImplementedError
 
+    def encode_images(self, images: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        raise NotImplementedError
+
+    def embed_images(self, images: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        tower = self.encoder_cudagraph_vision_tower
+        if not tower.use_data_parallel:
+            return self.encode_images(images)
+        specs = self.get_encoder_cudagraph_item_specs(
+            {self.encoder_cudagraph_pixel_key: images}
+        )
+        return run_dp_sharded_vision_items(
+            self.encode_images,
+            images,
+            [spec.output_tokens for spec in specs],
+            self.config.text_config.hidden_size,
+            tower.patch_conv.weight.dtype,
+        )
+
     def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
         tower = self.encoder_cudagraph_vision_tower
         attn = tower.encoder_attention
@@ -437,7 +442,7 @@ class PixtralEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         )
         # Graph replays only handle pixel inputs, not precomputed embeddings.
         mm_config = self.multimodal_config
-        pixels_only = mm_config is None or not mm_config.enable_mm_embeds
+        pixels_only = mm_config is None or not mm_config.is_mm_embeds_enabled("image")
         return EncoderCudaGraphConfig(
             modalities=["image"] if graph_safe and pixels_only else [],
             buffer_keys=[
@@ -449,6 +454,9 @@ class PixtralEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
                 "merge_indices",
             ],
             out_hidden_size=self.config.text_config.hidden_size,
+            padding_logics=MMEncoderAttention.get_cu_seqlens_padding_logics(
+                tower.attn_backend, "cu_seqlens"
+            ),
         )
 
     def get_encoder_cudagraph_budget_range(
@@ -566,25 +574,26 @@ class PixtralEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
 
     def encoder_cudagraph_forward(
         self,
-        inputs: dict[str, torch.Tensor],
+        values: dict[str, torch.Tensor],
         path: str = "default",
     ) -> torch.Tensor:
         features = self.encoder_cudagraph_vision_tower.forward_packed(
-            inputs["patches"],
-            inputs["positions"],
-            inputs["cu_seqlens"],
-            inputs["max_seqlen"],
-            inputs.get("sequence_lengths"),
+            values["patches"],
+            values["positions"],
+            values["cu_seqlens"],
+            values["max_seqlen"],
+            values.get("sequence_lengths"),
         )
-        return self.project_packed_image_features(features, inputs.get("merge_indices"))
+        return self.project_packed_image_features(features, values.get("merge_indices"))
 
     def encoder_eager_forward(
         self,
         mm_kwargs: dict[str, Any],
         path: str = "default",
     ) -> torch.Tensor:
-        embeddings = cast(SupportsMultiModal, self).embed_multimodal(**mm_kwargs)
-        return torch.cat(tuple(embeddings))
+        return torch.cat(
+            self.encode_images(mm_kwargs[self.encoder_cudagraph_pixel_key])
+        )
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -600,7 +609,32 @@ class PixtralForConditionalGeneration(
     SupportsPP,
     PixtralEncoderCudaGraphMixin,
 ):
+    supports_encoder_tp_data = True
+
     hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_regex={
+            re.compile(
+                r"^vision_encoder\.transformer\.layers\.(\d+)\.attention\.wq(?=\.|$)"
+            ): r"vision_encoder.transformer.layers.\1.attention.q_proj",
+            re.compile(
+                r"^vision_encoder\.transformer\.layers\.(\d+)\.attention\.wk(?=\.|$)"
+            ): r"vision_encoder.transformer.layers.\1.attention.k_proj",
+            re.compile(
+                r"^vision_encoder\.transformer\.layers\.(\d+)\.attention\.wv(?=\.|$)"
+            ): r"vision_encoder.transformer.layers.\1.attention.v_proj",
+            re.compile(
+                r"^vision_encoder\.transformer\.layers\.(\d+)\.attention\.wo(?=\.|$)"
+            ): r"vision_encoder.transformer.layers.\1.attention.o_proj",
+            re.compile(
+                r"^vision_encoder\.transformer\.layers\.(\d+)\.feed_forward\.w1(?=\.|$)"
+            ): r"vision_encoder.transformer.layers.\1.feed_forward.gate_proj",
+            re.compile(
+                r"^vision_encoder\.transformer\.layers\.(\d+)\.feed_forward\.w2(?=\.|$)"
+            ): r"vision_encoder.transformer.layers.\1.feed_forward.down_proj",
+            re.compile(
+                r"^vision_encoder\.transformer\.layers\.(\d+)\.feed_forward\.w3(?=\.|$)"
+            ): r"vision_encoder.transformer.layers.\1.feed_forward.up_proj",
+        },
         orig_to_new_prefix={
             "model.language_model.": "language_model.model.",
             "model.vision_tower.": "vision_encoder.",
@@ -649,6 +683,10 @@ class PixtralForConditionalGeneration(
                 hf_config=config.text_config,
                 prefix=maybe_prefix(prefix, "language_model"),
             )
+        # a text model with its own Model Runner V2 state (e.g. Mistral Large 4's
+        # specialized decode) keeps it under this wrapper
+        if hasattr(self.language_model, "get_model_state_cls"):
+            self.get_model_state_cls = self.language_model.get_model_state_cls
 
         with self._mark_tower_model(vllm_config, "image"):
             self.vision_encoder = VisionTransformer(
@@ -656,7 +694,7 @@ class PixtralForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "vision_encoder"),
             )
             self.pre_mm_projector_norm = (
-                RMSNorm(self.vision_args.hidden_size, eps=1e-5)
+                RMSNorm(self.vision_args.hidden_size, eps=1e-5, enforce_enable=True)
                 if self.vision_args.add_pre_mm_projector_layer_norm
                 else None
             )
@@ -689,11 +727,7 @@ class PixtralForConditionalGeneration(
             images=images,
         )
 
-    def _process_image_input(
-        self,
-        image_input: PixtralImagePixelInputs,
-    ) -> tuple[torch.Tensor, ...]:
-        images = image_input["images"]
+    def encode_images(self, images: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
         image_features = self.vision_encoder(images)
         feature_sizes = [image_feature.shape[0] for image_feature in image_features]
         image_features = torch.cat(image_features)
@@ -722,7 +756,7 @@ class PixtralForConditionalGeneration(
         if image_input is None:
             return []
 
-        return self._process_image_input(image_input)
+        return self.embed_images(image_input["images"])
 
     # -- SupportsEncoderCudaGraph --
 
@@ -782,10 +816,6 @@ class PixtralForConditionalGeneration(
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self._require_language_model_eagle3()
         self.language_model.set_aux_hidden_state_layers(layers)
-
-    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
-        self._require_language_model_eagle3()
-        return self.language_model.get_eagle3_aux_hidden_state_layers()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         _vision_encoder_stacked_params = [
@@ -929,7 +959,7 @@ class PixtralForConditionalGeneration(
 
 
 # Vision encoder
-@dataclass
+@dataclass(slots=True)
 class VisionEncoderArgs:
     hidden_size: int
     num_channels: int
@@ -986,25 +1016,6 @@ def _apply_rotary_emb_vit_complex(
     return xq_out.type_as(xq), xk_out.type_as(xk)
 
 
-def _apply_rotary_emb_vit_real(
-    xq: torch.Tensor,
-    xk: torch.Tensor,
-    freqs_cis: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    cos = freqs_cis[None, :, None, :, 0]
-    sin = freqs_cis[None, :, None, :, 1]
-
-    def rotate(x: torch.Tensor) -> torch.Tensor:
-        x_ = x.float().reshape(*x.shape[:-1], -1, 2)
-        x_re, x_im = x_[..., 0], x_[..., 1]
-        rotated = torch.stack(
-            (x_re * cos - x_im * sin, x_re * sin + x_im * cos), dim=-1
-        )
-        return rotated.flatten(3).type_as(x)
-
-    return rotate(xq), rotate(xk)
-
-
 def apply_rotary_emb_vit(
     xq: torch.Tensor,
     xk: torch.Tensor,
@@ -1020,12 +1031,8 @@ def apply_rotary_emb_vit(
         freqs_cis.shape,
         xq.shape,
     )
-    if torch.compiler.is_compiling():
-        # Inductor does not generate code for complex operators and would
-        # fall back to eager around RoPE.
-        return _apply_rotary_emb_vit_real(xq, xk, freqs_cis)
-    # In eager mode the complex multiply is a single kernel per tensor, while
-    # the real formulation launches several elementwise kernels.
+    if xq.is_cuda:
+        return fused_vit_complex_rope(xq, xk, freqs_cis)
     return _apply_rotary_emb_vit_complex(xq, xk, freqs_cis)
 
 
@@ -1060,7 +1067,7 @@ class FeedForward(nn.Module):
             prefix=f"{prefix}.w2",
         )
 
-        self.act_fn = SiluAndMul()
+        self.act_fn = SiluAndMul(enforce_enable=True)
 
     def forward(self, x):
         x, _ = self.gate_up_proj(x)
@@ -1139,16 +1146,6 @@ class Attention(nn.Module):
         return out
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 1,
-        "freqs_cis": 0,
-        "cu_seqlens": 0,
-        "sequence_lengths": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class TransformerBlock(nn.Module):
     def __init__(
         self,
@@ -1171,8 +1168,8 @@ class TransformerBlock(nn.Module):
             prefix=f"{prefix}.feed_forward",
             disable_tp=disable_tp,
         )
-        self.attention_norm = RMSNorm(args.hidden_size, eps=1e-5)
-        self.ffn_norm = RMSNorm(args.hidden_size, eps=1e-5)
+        self.attention_norm = RMSNorm(args.hidden_size, eps=1e-5, enforce_enable=True)
+        self.ffn_norm = RMSNorm(args.hidden_size, eps=1e-5, enforce_enable=True)
 
     def forward(
         self,
@@ -1181,18 +1178,23 @@ class TransformerBlock(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: torch.Tensor,
         sequence_lengths: torch.Tensor | None,
-    ) -> torch.Tensor:
+        residual: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = x
+            normed = self.attention_norm(x)
+        else:
+            normed, residual = self.attention_norm(x, residual=residual)
         r = self.attention.forward(
-            self.attention_norm(x),
+            normed,
             freqs_cis=freqs_cis,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
             sequence_lengths=sequence_lengths,
         )
-        h = x + r
-        r = self.feed_forward.forward(self.ffn_norm(h))
-        out = h + r
-        return out
+        normed, residual = self.ffn_norm(r, residual=residual)
+        r = self.feed_forward.forward(normed)
+        return r, residual
 
 
 class Transformer(nn.Module):
@@ -1223,14 +1225,18 @@ class Transformer(nn.Module):
         max_seqlen: torch.Tensor,
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
+        residual: torch.Tensor | None = None
         for layer in self.layers:
-            x = layer(
+            x, residual = layer(
                 x,
                 freqs_cis=freqs_cis,
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
                 sequence_lengths=sequence_lengths,
+                residual=residual,
             )
+        if residual is not None:
+            x = x + residual
         return x
 
 
@@ -1243,7 +1249,7 @@ class VisionTransformer(nn.Module):
     ):
         super().__init__()
         self.args = args
-        disable_tp = is_vit_use_data_parallel()
+        self.use_data_parallel = disable_tp = is_vit_use_data_parallel()
         self.patch_conv = Conv2dLayer(
             in_channels=args.num_channels,
             out_channels=args.hidden_size,
@@ -1251,7 +1257,7 @@ class VisionTransformer(nn.Module):
             stride=args.patch_size,
             bias=False,
         )
-        self.ln_pre = RMSNorm(args.hidden_size, eps=1e-5)
+        self.ln_pre = RMSNorm(args.hidden_size, eps=1e-5, enforce_enable=True)
         self.transformer = Transformer(
             args,
             quant_config=quant_config,
@@ -1295,7 +1301,11 @@ class VisionTransformer(nn.Module):
             )
 
         if self._freqs_cis.device != self.device:
-            self._freqs_cis = self._freqs_cis.to(device=self.device)
+            self._freqs_cis = (
+                async_tensor_h2d(self._freqs_cis, device=self.device)
+                if self._freqs_cis.is_cpu
+                else self._freqs_cis.to(device=self.device)
+            )
 
         return self._freqs_cis
 
@@ -1320,9 +1330,7 @@ class VisionTransformer(nn.Module):
                 sequence_lengths,
                 self.attn_backend,
                 self.args.hidden_size,
-                1
-                if is_vit_use_data_parallel()
-                else get_tensor_model_parallel_world_size(),
+                1 if self.use_data_parallel else get_tensor_model_parallel_world_size(),
                 device,
                 num_sequences=num_sequences,
                 fp8_padded_hidden_size=self.fp8_padded_hidden_size,
@@ -1421,7 +1429,6 @@ class PatchMerger(nn.Module):
         mlp_input_dim = vision_encoder_dim * (spatial_merge_size**2)
 
         self.spatial_merge_size = spatial_merge_size
-        self.mlp_input_dim = mlp_input_dim
 
         self.merging_layer = ReplicatedLinear(
             mlp_input_dim, vision_encoder_dim, bias=use_mlp_bias, return_bias=False
@@ -1517,6 +1524,15 @@ def get_sub_grids(
 
 
 class PixtralHFEncoderInfo(VisionEncoderInfo[PixtralVisionConfig]):
+    def __init__(
+        self,
+        hf_config: _RootConfig[PixtralVisionConfig],
+        image_size: int | None = None,
+    ) -> None:
+        super().__init__(hf_config)
+        # The image processor's `size["longest_edge"]`, if given
+        self.image_size = image_size or self.vision_config.image_size
+
     def get_num_image_tokens(
         self,
         *,
@@ -1530,7 +1546,7 @@ class PixtralHFEncoderInfo(VisionEncoderInfo[PixtralVisionConfig]):
         return ncols * nrows
 
     def get_image_size(self) -> int:
-        return self.vision_config.image_size
+        return self.image_size
 
     def get_patch_size(self) -> int:
         # spatial_merge_size is needed for Mistral3
@@ -1563,7 +1579,7 @@ class PixtralHFEncoderInfo(VisionEncoderInfo[PixtralVisionConfig]):
         nrows, ncols = _get_pixtral_hf_num_image_tokens(
             (image_height, image_width),
             (patch_height, patch_width),
-        )  # type: ignore
+        )
 
         return ncols, nrows
 
@@ -1685,17 +1701,6 @@ class PixtralHFAttention(nn.Module):
         return attn_output, None
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "hidden_states": 1,
-        "rotary_pos_emb_cos": 0,
-        "rotary_pos_emb_sin": 0,
-        "cu_seqlens": 0,
-        "sequence_lengths": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class PixtralHFTransformerBlock(nn.Module):
     def __init__(
         self,
@@ -1706,7 +1711,7 @@ class PixtralHFTransformerBlock(nn.Module):
     ) -> None:
         super().__init__()
 
-        self.attention_norm = RMSNorm(config.hidden_size, eps=1e-5)
+        self.attention_norm = RMSNorm(config.hidden_size, eps=1e-5, enforce_enable=True)
         self.attention = PixtralHFAttention(
             config,
             quant_config=quant_config,
@@ -1717,7 +1722,7 @@ class PixtralHFTransformerBlock(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.feed_forward",
         )
-        self.ffn_norm = RMSNorm(config.hidden_size, eps=1e-5)
+        self.ffn_norm = RMSNorm(config.hidden_size, eps=1e-5, enforce_enable=True)
 
     def forward(
         self,
@@ -1735,8 +1740,8 @@ class PixtralHFTransformerBlock(nn.Module):
             max_seqlen=max_seqlen,
             sequence_lengths=sequence_lengths,
         )
-        h = hidden_states + r
-        r = self.feed_forward.forward(self.ffn_norm(h))
+        normed, h = self.ffn_norm(r, residual=hidden_states)
+        r = self.feed_forward.forward(normed)
         out = h + r
         return out
 
@@ -1869,6 +1874,7 @@ class PixtralHFVisionModel(nn.Module):
         super().__init__()
 
         self.config = config
+        self.use_data_parallel = is_vit_use_data_parallel()
         self.input_norm = input_norm
 
         self.patch_conv = Conv2dLayer(
@@ -1878,7 +1884,7 @@ class PixtralHFVisionModel(nn.Module):
             stride=config.patch_size,
             bias=False,
         )
-        self.ln_pre = RMSNorm(config.hidden_size, eps=1e-5)
+        self.ln_pre = RMSNorm(config.hidden_size, eps=1e-5, enforce_enable=True)
         self.transformer = PixtralHFTransformer(
             config,
             quant_config=quant_config,
@@ -1974,9 +1980,6 @@ class PixtralHFVisionModel(nn.Module):
         patch_embeds = F.linear(patches, weight.reshape(weight.shape[0], -1))
         patch_embeds = self.ln_pre(patch_embeds.unsqueeze(0))
 
-        if not TRANSFORMERS_WITH_AXIAL_ROPE:
-            max_width = self.config.image_size // self.config.patch_size
-            positions = positions[:, 0] * max_width + positions[:, 1]
         position_embedding = self.patch_positional_embedding(patch_embeds, positions)
 
         out = self.transformer(
