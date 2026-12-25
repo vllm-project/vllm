@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, overload
 
 import numpy as np
+import numpy.typing as npt
 
 
 # We use dataclass for now because it is used for
@@ -89,6 +90,13 @@ class _Column:
         return column
 
 
+def _readonly(array: np.ndarray) -> np.ndarray:
+    """Return a non-writeable view of `array` without copying its buffer."""
+    view = array.view()
+    view.flags.writeable = False
+    return view
+
+
 class _ColumnView(Sequence[Any]):
     """A read-only view of one `FlatLogprobs` column that follows later
     appends and converts only the elements read."""
@@ -98,10 +106,12 @@ class _ColumnView(Sequence[Any]):
         length: Callable[[], int],
         read: Callable[[int, int], list],
         item: Callable[[int], Any] | None = None,
+        array: Callable[[], np.ndarray] | None = None,
     ) -> None:
         self._length = length
         self._read = read  # (start, stop) -> those elements as Python values
         self._item = item or (lambda index: read(index, index + 1)[0])
+        self._array = array
 
     def __len__(self) -> int:
         return self._length()
@@ -111,8 +121,34 @@ class _ColumnView(Sequence[Any]):
             start, stop, step = index.indices(len(self))
             if step == 1:
                 return self._read(start, max(start, stop))
+            if self._array is not None:
+                return self._array()[index].tolist()
             return [self._item(i) for i in range(start, stop, step)]
         return self._item(range(len(self))[index])
+
+    def __array__(
+        self,
+        dtype: npt.DTypeLike | None = None,
+        copy: bool | None = None,
+    ) -> np.ndarray:
+        if self._array is None:
+            if copy is False:
+                raise ValueError(
+                    "Unable to avoid copy while creating an array as requested."
+                )
+            return np.asarray(list(self), dtype=dtype)
+        arr = self._array()
+        if copy is False:
+            if dtype is not None and np.dtype(dtype) != arr.dtype:
+                raise ValueError(
+                    "Unable to avoid copy while creating an array as requested."
+                )
+            return arr
+        if copy is True:
+            return np.array(arr, dtype=dtype, copy=True)
+        if dtype is None or np.dtype(dtype) == arr.dtype:
+            return arr
+        return arr.astype(dtype)
 
     def __iter__(self) -> Iterator[Any]:
         n = len(self)
@@ -390,10 +426,27 @@ class FlatLogprobs(MutableSequence[LogprobsOnePosition | None]):
         begins, ends = bounds[:-1], bounds[1:]
         return self._token_ids.view()[begins[begins < ends]].tolist()
 
+    def _ranks_array(self) -> np.ndarray:
+        """All entry ranks as a read-only NumPy array (object dtype if any
+        entry has rank None)."""
+        if self._ranks is None:
+            return _readonly(self._canonical_ranks(0, self.num_entries))
+        ranks = self._ranks.view()
+        missing = ranks == _NO_RANK
+        if not missing.any():
+            return _readonly(ranks)
+        out = ranks.astype(object)
+        out[missing] = None
+        out.flags.writeable = False
+        return out
+
     @property
     def start_indices(self) -> Sequence[int]:
         return _ColumnView(
-            self.__len__, lambda a, b: self._bounds(a, b)[:-1].tolist(), self._start
+            self.__len__,
+            lambda a, b: self._bounds(a, b)[:-1].tolist(),
+            self._start,
+            array=lambda: _readonly(self._bounds(0, len(self))[:-1]),
         )
 
     @property
@@ -402,17 +455,28 @@ class FlatLogprobs(MutableSequence[LogprobsOnePosition | None]):
             self.__len__,
             lambda a, b: self._bounds(a, b)[1:].tolist(),
             lambda i: self._start(i + 1),
+            array=lambda: _readonly(self._bounds(0, len(self))[1:]),
         )
 
     @property
     def token_ids(self) -> Sequence[int]:
         column = self._token_ids
-        return _ColumnView(column.__len__, column.read, column.item)
+        return _ColumnView(
+            column.__len__,
+            column.read,
+            column.item,
+            array=lambda: _readonly(column.view()),
+        )
 
     @property
     def logprobs(self) -> Sequence[float]:
         column = self._logprobs
-        return _ColumnView(column.__len__, column.read, column.item)
+        return _ColumnView(
+            column.__len__,
+            column.read,
+            column.item,
+            array=lambda: _readonly(column.view()),
+        )
 
     @property
     def ranks(self) -> Sequence[int | None]:
@@ -421,6 +485,7 @@ class FlatLogprobs(MutableSequence[LogprobsOnePosition | None]):
             lambda a, b: [
                 None if r == _NO_RANK else r for r in self._entry_ranks(a, b).tolist()
             ],
+            array=self._ranks_array,
         )
 
     @property

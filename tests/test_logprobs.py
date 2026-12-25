@@ -377,3 +377,85 @@ def test_flat_logprobs_equality_compares_every_rank() -> None:
     b.append_fast([1, 2, 3], [0.0, -1.0, -2.0], [5, 1, 7], [None] * 3)
     assert a != b
     assert a == a[:]
+
+
+def test_flat_logprobs_column_view_numpy_array_protocol() -> None:
+    """Numeric column views expose read-only NumPy arrays via __array__
+    across empty, uniform, irregular, widened, and None-rank storage modes."""
+    flat = FlatLogprobs()
+
+    # Empty container
+    for name, expected_dtype in (
+        ("token_ids", np.dtype("<i4")),
+        ("logprobs", np.dtype("<f4")),
+        ("ranks", np.dtype("int64")),
+        ("start_indices", np.dtype("int64")),
+        ("end_indices", np.dtype("int64")),
+    ):
+        arr = np.asarray(getattr(flat, name))
+        assert arr.shape == (0,), name
+        assert arr.dtype == expected_dtype, name
+        assert not arr.flags.writeable, name
+
+    # Uniform engine rows (zero-copy read-only views for token_ids & logprobs)
+    flat.append_rows(
+        np.array([[10, 20, 30], [40, 50, 60]], np.int32),
+        np.array([[-0.5, -1.0, -2.0], [-0.25, -0.75, -3.0]], np.float32),
+        np.array([7, 1], np.int64),
+    )
+    tids = np.asarray(flat.token_ids)
+    lps = np.asarray(flat.logprobs)
+    ranks = np.asarray(flat.ranks)
+    starts = np.asarray(flat.start_indices)
+    ends = np.asarray(flat.end_indices)
+    assert np.array_equal(tids, np.array([10, 20, 30, 40, 50, 60], np.int32))
+    assert np.allclose(
+        lps, np.array([-0.5, -1.0, -2.0, -0.25, -0.75, -3.0], np.float32)
+    )
+    assert np.array_equal(ranks, np.array([7, 1, 2, 1, 1, 2], np.int64))
+    assert np.array_equal(starts, np.array([0, 3], np.int64))
+    assert np.array_equal(ends, np.array([3, 6], np.int64))
+    assert np.shares_memory(tids, flat._token_ids.view())
+    assert np.shares_memory(lps, flat._logprobs.view())
+    for arr in (tids, lps, ranks, starts, ends):
+        assert not arr.flags.writeable
+        with pytest.raises(ValueError, match="read-only"):
+            arr[0] = 0
+
+    # Strided and reversed slices match Python list semantics
+    assert flat.token_ids[::3] == [10, 40]
+    assert flat.token_ids[::-2] == [60, 40, 20]
+    assert flat.ranks[::3] == [7, 1]
+
+    # dtype conversion and copy semantics
+    tids_i64 = np.asarray(flat.token_ids, dtype=np.int64)
+    assert tids_i64.dtype == np.int64
+    assert np.array_equal(tids_i64, [10, 20, 30, 40, 50, 60])
+    tids_copy = np.array(flat.token_ids, copy=True)
+    assert tids_copy.flags.writeable
+    assert not np.shares_memory(tids_copy, flat._token_ids.view())
+    if tuple(int(p) for p in np.__version__.split(".")[:2]) >= (2, 0):
+        with pytest.raises(ValueError):
+            np.array(flat.token_ids, dtype=np.int64, copy=False)
+        no_copy = np.array(flat.token_ids, dtype=np.int32, copy=False)
+        assert np.shares_memory(no_copy, flat._token_ids.view())
+
+    # Irregular widths + non-canonical non-None ranks
+    flat.append(None)
+    flat.append({99: Logprob(-0.25, 4, None), 100: Logprob(-1.5, 9, None)})
+    assert np.array_equal(
+        np.asarray(flat.ranks), np.array([7, 1, 2, 1, 1, 2, 4, 9], np.int64)
+    )
+    assert np.array_equal(np.asarray(flat.start_indices), np.array([0, 3, 6, 6]))
+    assert np.array_equal(np.asarray(flat.end_indices), np.array([3, 6, 6, 8]))
+
+    # Explicit None rank switches ranks array to object dtype preserving None
+    flat.append({101: Logprob(-0.5, None, "a"), 102: Logprob(-2.0, 5, "b")})
+    ranks_with_none = np.asarray(flat.ranks)
+    assert ranks_with_none.dtype == object
+    assert ranks_with_none.tolist() == [7, 1, 2, 1, 1, 2, 4, 9, None, 5]
+    assert flat.ranks[::-1] == [5, None, 9, 4, 2, 1, 1, 2, 1, 7]
+
+    # decoded_tokens falls back cleanly
+    decoded_arr = np.asarray(flat.decoded_tokens)
+    assert decoded_arr.tolist() == [None] * 8 + ["a", "b"]
