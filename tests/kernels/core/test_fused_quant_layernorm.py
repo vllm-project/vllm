@@ -424,3 +424,251 @@ def test_rms_norm(
                 True,  # is_scale_transposed
             ),
         )
+
+
+MISALIGNED_DTYPES = [torch.bfloat16, torch.float16]
+MISALIGNED_LAYOUTS = ["column_slice", "contiguous_offset"]
+MISALIGNED_GROUP_SIZES = [None, [1, 128]]
+MISALIGNED_NUM_TOKENS = 4
+MISALIGNED_HIDDEN = 128
+
+
+def _vec_alignment(dtype: torch.dtype) -> int:
+    return 4 * torch.empty((), dtype=dtype).element_size()
+
+
+def _assert_misaligned(tensor: torch.Tensor, alignment: int) -> None:
+    assert tensor.data_ptr() % alignment != 0, (
+        f"expected data_ptr {tensor.data_ptr()} to be misaligned to {alignment}"
+    )
+
+
+def _column_sliced_view(rows: int, cols: int, dtype: torch.dtype) -> torch.Tensor:
+    buf = torch.randn(rows, cols + 1, dtype=dtype)
+    view = buf[:, 1 : 1 + cols]
+    assert view.stride(-1) == 1
+    assert not view.is_contiguous()
+    _assert_misaligned(view, _vec_alignment(dtype))
+    return view
+
+
+def _contiguous_offset_view(rows: int, cols: int, dtype: torch.dtype) -> torch.Tensor:
+    flat = torch.randn(rows * cols + 1, dtype=dtype)
+    view = flat[1:].view(rows, cols)
+    assert view.is_contiguous()
+    assert view.stride(-1) == 1
+    _assert_misaligned(view, _vec_alignment(dtype))
+    return view
+
+
+def _make_misaligned_input(
+    layout: str, rows: int, cols: int, dtype: torch.dtype
+) -> torch.Tensor:
+    if layout == "column_slice":
+        return _column_sliced_view(rows, cols, dtype)
+    assert layout == "contiguous_offset"
+    return _contiguous_offset_view(rows, cols, dtype)
+
+
+def _assert_quant_matches_aligned(
+    aligned_out: torch.Tensor,
+    aligned_scales: torch.Tensor,
+    out: torch.Tensor,
+    scales: torch.Tensor,
+    quant_dtype: torch.dtype,
+    dtype: torch.dtype,
+    group_size: list[int] | None,
+    aligned_residual: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+) -> None:
+    relax_block = group_size is not None and dtype == torch.bfloat16
+    if torch.allclose(aligned_scales, scales, rtol=1e-5, atol=1e-6):
+        scales_ok = True
+    else:
+        scales_ok = relax_block and torch.allclose(
+            aligned_scales, scales, rtol=1e-2, atol=1e-6
+        )
+    assert scales_ok
+
+    if quant_dtype == torch.int8:
+        assert torch.allclose(aligned_out, out, atol=1)
+    else:
+        a = aligned_out.to(dtype=torch.float32)
+        b = out.to(dtype=torch.float32)
+        ok = torch.allclose(a, b, atol=1e-6)
+        if not ok:
+            ulp = fp8_ulp_distance(aligned_out, out)
+            max_outliers = ulp.numel() // 100_000 + 8
+            ok = int(ulp.max()) <= 1
+            ok = ok and int((ulp > 0).sum().item()) <= max_outliers
+        assert ok
+
+    if aligned_residual is not None:
+        assert residual is not None
+        assert torch.allclose(aligned_residual, residual)
+
+
+def _run_fused_quant(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    quant_dtype: torch.dtype,
+    residual: torch.Tensor | None,
+    group_size: list[int] | None,
+    out: torch.Tensor | None = None,
+    clone_residual: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    if residual is not None and clone_residual:
+        residual = residual.clone()
+    if out is None:
+        return ops_impl(weight, x, quant_dtype, residual, None, group_size, 0)
+
+    num_tokens = x.numel() // x.shape[-1]
+    if group_size is None:
+        scales = torch.empty((num_tokens, 1), device=x.device, dtype=torch.float32)
+        torch.ops._C.rms_norm_dynamic_per_token_quant(
+            out, x, weight, scales, EPS, None, residual
+        )
+    else:
+        num_groups = x.shape[-1] // group_size[1]
+        scales = torch.empty(
+            (num_tokens, num_groups), device=x.device, dtype=torch.float32
+        )
+        torch.ops._C.rms_norm_per_block_quant(
+            out,
+            x,
+            weight,
+            scales,
+            EPS,
+            None,
+            residual,
+            group_size[1],
+            False,
+        )
+    return out, scales, residual
+
+
+@pytest.mark.parametrize("layout", MISALIGNED_LAYOUTS)
+@pytest.mark.parametrize("add_residual", ADD_RESIDUAL)
+@pytest.mark.parametrize("dtype", MISALIGNED_DTYPES)
+@pytest.mark.parametrize("quant_dtype", QUANT_DTYPES)
+@pytest.mark.parametrize("group_size", MISALIGNED_GROUP_SIZES)
+@pytest.mark.parametrize("device", CUDA_DEVICES)
+@torch.inference_mode()
+def test_rms_norm_quant_misaligned_input(
+    default_vllm_config,
+    layout: str,
+    add_residual: bool,
+    dtype: torch.dtype,
+    quant_dtype: torch.dtype,
+    group_size: list[int] | None,
+    device: str,
+) -> None:
+    set_random_seed(0)
+    torch.set_default_device(device)
+    torch.accelerator.set_device_index(device)
+
+    x = _make_misaligned_input(layout, MISALIGNED_NUM_TOKENS, MISALIGNED_HIDDEN, dtype)
+    weight = torch.randn(MISALIGNED_HIDDEN, dtype=dtype)
+    residual = (
+        torch.randn(MISALIGNED_NUM_TOKENS, MISALIGNED_HIDDEN, dtype=dtype)
+        if add_residual
+        else None
+    )
+
+    aligned_out, aligned_scales, aligned_residual = _run_fused_quant(
+        x.clone(), weight, quant_dtype, residual, group_size
+    )
+    out, scales, out_residual = _run_fused_quant(
+        x, weight, quant_dtype, residual, group_size
+    )
+    _assert_quant_matches_aligned(
+        aligned_out,
+        aligned_scales,
+        out,
+        scales,
+        quant_dtype,
+        dtype,
+        group_size,
+        aligned_residual,
+        out_residual,
+    )
+
+
+@pytest.mark.parametrize("misaligned_arg", ["weight", "residual", "out"])
+@pytest.mark.parametrize("dtype", MISALIGNED_DTYPES)
+@pytest.mark.parametrize("quant_dtype", QUANT_DTYPES)
+@pytest.mark.parametrize("group_size", MISALIGNED_GROUP_SIZES)
+@pytest.mark.parametrize("device", CUDA_DEVICES)
+@torch.inference_mode()
+def test_rms_norm_quant_misaligned_weight_residual_out(
+    default_vllm_config,
+    misaligned_arg: str,
+    dtype: torch.dtype,
+    quant_dtype: torch.dtype,
+    group_size: list[int] | None,
+    device: str,
+) -> None:
+    set_random_seed(0)
+    torch.set_default_device(device)
+    torch.accelerator.set_device_index(device)
+
+    x = torch.randn(MISALIGNED_NUM_TOKENS, MISALIGNED_HIDDEN, dtype=dtype)
+    weight = torch.randn(MISALIGNED_HIDDEN, dtype=dtype)
+    residual = None
+    out = None
+
+    if misaligned_arg == "weight":
+        weight_buf = torch.randn(MISALIGNED_HIDDEN + 1, dtype=dtype)
+        weight = weight_buf[1:]
+        assert weight.is_contiguous()
+        _assert_misaligned(weight, _vec_alignment(dtype))
+    elif misaligned_arg == "residual":
+        residual = _contiguous_offset_view(
+            MISALIGNED_NUM_TOKENS, MISALIGNED_HIDDEN, dtype
+        )
+    else:
+        out_alignment = _vec_alignment(quant_dtype)
+        out_buf = torch.empty(
+            MISALIGNED_NUM_TOKENS * MISALIGNED_HIDDEN + 1, dtype=quant_dtype
+        )
+        out = out_buf[1:].view(MISALIGNED_NUM_TOKENS, MISALIGNED_HIDDEN)
+        assert out.is_contiguous()
+        _assert_misaligned(out, out_alignment)
+
+    aligned_weight = weight.clone()
+    aligned_residual_in = residual.clone() if residual is not None else None
+    aligned_out_buf = (
+        torch.empty_like(x, dtype=quant_dtype) if out is not None else None
+    )
+    # Keep the original residual view so the kernel sees the misaligned pointer.
+    clone_residual = misaligned_arg != "residual"
+
+    aligned_out, aligned_scales, aligned_residual = _run_fused_quant(
+        x,
+        aligned_weight,
+        quant_dtype,
+        aligned_residual_in,
+        group_size,
+        aligned_out_buf,
+        clone_residual=clone_residual,
+    )
+    out_result, scales, out_residual = _run_fused_quant(
+        x,
+        weight,
+        quant_dtype,
+        residual,
+        group_size,
+        out,
+        clone_residual=clone_residual,
+    )
+    _assert_quant_matches_aligned(
+        aligned_out,
+        aligned_scales,
+        out_result,
+        scales,
+        quant_dtype,
+        dtype,
+        group_size,
+        aligned_residual,
+        out_residual,
+    )
