@@ -36,6 +36,18 @@ except ImportError:
 
 logger = init_logger(__name__)
 
+
+def _is_variable_frame_timing(timestamps: list[float | None]) -> bool:
+    """Whether decoded frame intervals are meaningfully non-uniform."""
+    if len(timestamps) < 3 or any(t is None for t in timestamps):
+        return False
+    diffs = np.diff(np.asarray(timestamps, dtype=np.float64))
+    if np.any(diffs <= 0):
+        return False
+    median = float(np.median(diffs))
+    return bool(np.any(np.abs(diffs - median) > max(1e-3, 0.05 * median)))
+
+
 _DECODE_POOL: ProcessPoolExecutor | None = None
 _DECODE_POOL_LOCK = threading.Lock()
 
@@ -125,12 +137,52 @@ def _decode_opencv_worker(
     )
     # OpenCV reads each distinct index once.
     charge_sampled_frames(len(set(frame_idx)), width, height)
-    frames, valid = loader_cls.read_frames(
-        cap,
-        frame_idx,
-        total_frames_num=source.total_frames_num,
-        frame_recovery=frame_recovery,
+    frame_times: list[float | None] | None = (
+        [] if loader_cls.collect_frame_timestamps else None
     )
+    if frame_times is not None:
+        frames, valid = loader_cls.read_frames(
+            cap,
+            frame_idx,
+            total_frames_num=source.total_frames_num,
+            frame_recovery=frame_recovery,
+            frame_times=frame_times,
+        )
+    else:
+        frames, valid = loader_cls.read_frames(
+            cap,
+            frame_idx,
+            total_frames_num=source.total_frames_num,
+            frame_recovery=frame_recovery,
+        )
+
+    if (
+        frame_times is not None
+        and len(frame_times) == source.total_frames_num
+        and _is_variable_frame_timing(frame_times)
+    ):
+        timestamps = tuple(float(t) for t in frame_times if t is not None)
+        offset = timestamps[0]
+        if offset:
+            timestamps = tuple(t - offset for t in timestamps)
+        source = source._replace(
+            duration=max(source.duration, timestamps[-1]),
+            frame_timestamps=timestamps,
+        )
+        sampled_idx = loader_cls.compute_frames_index_to_sample(
+            source=source, target=target, **sampling_kwargs
+        )
+        if sampled_idx != frame_idx:
+            charge_sampled_frames(len(set(sampled_idx)), width, height)
+            cap = OpenCVVideoBackendMixin.open_video_capture(data)
+            frames, valid = loader_cls.read_frames(
+                cap,
+                sampled_idx,
+                total_frames_num=source.total_frames_num,
+                frame_recovery=frame_recovery,
+            )
+            frame_idx = sampled_idx
+
     return frames, source, frame_idx, valid
 
 
@@ -261,6 +313,8 @@ class OpenCVVideoBackendMixin:
         cap: cv2.VideoCapture,
         frame_indices: list[int],
         total_frames: int,
+        *,
+        frame_times: list[float | None] | None = None,
     ) -> tuple[npt.NDArray, list[int], dict[int, int]]:
         """Read frames with dynamic window forward-scan recovery.
 
@@ -271,6 +325,7 @@ class OpenCVVideoBackendMixin:
             cap: OpenCV VideoCapture object
             frame_indices: Sorted list of target frame indices to load
             total_frames: Total number of frames in the video
+            frame_times: Optional output list for per-frame presentation times.
 
         Returns:
             Tuple of (frames_array, valid_frame_indices, recovered_map)
@@ -308,6 +363,8 @@ class OpenCVVideoBackendMixin:
             ok = cap.grab()
 
             if not ok:
+                if frame_times is not None:
+                    frame_times.append(None)
                 if is_target_frame:
                     logger.debug(
                         "Failed to grab frame %d during video loading.",
@@ -315,6 +372,9 @@ class OpenCVVideoBackendMixin:
                     )
                     failed_frames_idx.append(idx)
                 continue
+
+            if frame_times is not None:
+                frame_times.append(float(cap.get(cv2.CAP_PROP_POS_MSEC)) / 1000.0)
 
             # Check if we should retrieve: target frame OR can recover a failed one
             can_recover = cls._can_use_for_recovery(
@@ -367,6 +427,8 @@ class OpenCVVideoBackendMixin:
         cap,
         frame_indices: set[int],
         max_frame_idx: int,
+        *,
+        frame_times: list[float | None] | None = None,
     ) -> tuple[npt.NDArray, list[int]]:
         num_expected_frames = len(frame_indices)
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -378,6 +440,8 @@ class OpenCVVideoBackendMixin:
         for idx in range(max_frame_idx + 1):
             ok = cap.grab()
             if not ok:
+                if frame_times is not None:
+                    frame_times.append(None)
                 # Frame is broken/unreadable, skip it
                 if idx in frame_indices:
                     logger.debug(
@@ -386,6 +450,8 @@ class OpenCVVideoBackendMixin:
                         idx,
                     )
                 continue
+            if frame_times is not None:
+                frame_times.append(float(cap.get(cv2.CAP_PROP_POS_MSEC)) / 1000.0)
             if idx in frame_indices:
                 ret, frame = cap.retrieve()
                 if ret:
@@ -420,11 +486,12 @@ class OpenCVVideoBackendMixin:
         total_frames_num: int,
         *,
         frame_recovery: bool = False,
+        frame_times: list[float | None] | None = None,
     ) -> tuple[npt.NDArray, list[int]]:
         if frame_recovery:
             num_frames_to_sample = len(frame_idx)
             frames, valid_frame_indices, recovered_map = cls._read_frames_with_recovery(
-                cap, frame_idx, total_frames_num
+                cap, frame_idx, total_frames_num, frame_times=frame_times
             )
 
             if recovered_map:
@@ -436,7 +503,7 @@ class OpenCVVideoBackendMixin:
             frame_idx_set = set(frame_idx)
             num_frames_to_sample = len(frame_idx_set)
             frames, valid_frame_indices = cls._read_frames_no_recovery(
-                cap, frame_idx_set, max(frame_idx)
+                cap, frame_idx_set, max(frame_idx), frame_times=frame_times
             )
         valid_num_frames = len(valid_frame_indices)
         if valid_num_frames < num_frames_to_sample:

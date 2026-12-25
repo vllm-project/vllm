@@ -939,15 +939,24 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
         )
         return num_video_soft_tokens
 
+    @staticmethod
     def _calculate_timestamps(
-        self, indices: list[int] | torch.Tensor, video_fps: float, merge_size: int
+        indices: list[int] | torch.Tensor,
+        video_fps: float,
+        merge_size: int,
+        frame_timestamps: list[float] | None = None,
     ):
         if not isinstance(indices, list):
             indices = indices.tolist()
-        if len(indices) % merge_size != 0:
+        if frame_timestamps is None:
+            timestamps = [idx / video_fps for idx in indices]
+        else:
+            timestamps = [float(ts) for ts in frame_timestamps]
+        if len(timestamps) % merge_size != 0:
             # don't update metadata's frames_indices directly
-            indices = indices + [indices[-1]] * (merge_size - len(indices) % merge_size)
-        timestamps = [idx / video_fps for idx in indices]
+            timestamps = timestamps + [timestamps[-1]] * (
+                merge_size - len(timestamps) % merge_size
+            )
         timestamps = [
             (timestamps[i] + timestamps[i + merge_size - 1]) / 2
             for i in range(0, len(timestamps), merge_size)
@@ -965,6 +974,7 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
         video_processor = self.get_video_processor(**(hf_processor_mm_kwargs or {}))
         temporal_patch_size = video_processor.temporal_patch_size
         indices = metadata["frames_indices"]
+        frame_timestamps = metadata.get("frame_timestamps")
 
         # metadata["fps"] refers to the true fps of the input video.
         video_fps = metadata["fps"]
@@ -985,7 +995,14 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
                 .astype(int)
                 .tolist()
             )
-        timestamps = self._calculate_timestamps(indices, video_fps, temporal_patch_size)
+            if frame_timestamps is not None:
+                ts_by_index = dict(zip(metadata["frames_indices"], frame_timestamps))
+                frame_timestamps = [
+                    ts_by_index.get(idx, idx / video_fps) for idx in indices
+                ]
+        timestamps = self._calculate_timestamps(
+            indices, video_fps, temporal_patch_size, frame_timestamps
+        )
         return timestamps
 
 
@@ -1327,13 +1344,17 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                         "do_sample_frames", False
                     )
 
-                metadata = VideoMetadata(
-                    **{k: metadata[k] for k in metadata if k != "do_sample_frames"}
+                hf_metadata = VideoMetadata(
+                    **{
+                        k: metadata[k]
+                        for k in metadata
+                        if k not in ("do_sample_frames", "frame_timestamps")
+                    }
                 )
 
                 video_mm_data = dict()
                 video_mm_data["videos"] = [[video_array]]
-                video_mm_data["video_metadata"] = [[metadata]]
+                video_mm_data["video_metadata"] = [[hf_metadata]]
 
                 # When num_frames is specified, explicitly set fps=None
                 # to prevent HF's BaseVideoProcessor.preprocess() from

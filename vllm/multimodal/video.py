@@ -138,6 +138,8 @@ def sample_frames_from_video(frames: npt.NDArray, num_frames: int) -> npt.NDArra
 
 
 class VideoLoader:
+    collect_frame_timestamps: ClassVar[bool] = False
+
     @classmethod
     def compute_frames_index_to_sample(
         cls,
@@ -161,6 +163,7 @@ class VideoLoader:
         total_frames_num: int,
         *,
         frame_recovery: bool = False,
+        frame_times: list[float | None] | None = None,
     ) -> tuple[npt.NDArray, list[int]]:
         from vllm.multimodal.video_decoders.opencv import OpenCVVideoBackendMixin
 
@@ -169,6 +172,7 @@ class VideoLoader:
             frame_idx,
             total_frames_num,
             frame_recovery=frame_recovery,
+            frame_times=frame_times,
         )
 
     @classmethod
@@ -379,6 +383,7 @@ class PyNvVideoCodecVideoBackend(VideoBackend):
     ),
 )
 class Qwen3VLVideoBackend(VideoBackend):
+    collect_frame_timestamps = True
     _MAX_FRAMES: ClassVar[int] = 768
     _MAX_FPS: ClassVar[int] = 30
 
@@ -389,7 +394,7 @@ class Qwen3VLVideoBackend(VideoBackend):
         # frame timestamps.
         if source.original_fps > 0:
             return source
-        return VideoSourceMetadata(source.total_frames_num, 24.0, source.duration)
+        return source._replace(original_fps=24.0)
 
     @classmethod
     def compute_frames_index_to_sample(
@@ -408,10 +413,43 @@ class Qwen3VLVideoBackend(VideoBackend):
 
         # Refer to:
         # https://github.com/huggingface/transformers/blob/v5.9.0/src/transformers/models/qwen3_vl/video_processing_qwen3_vl.py#L119-L125
-        num_frames = int(total_frames_num / original_fps * fps)
+        if source.frame_timestamps is None:
+            num_frames = int(total_frames_num / original_fps * fps)
+            num_frames = min(max(num_frames, min_frames), max_frames, total_frames_num)
+            indices = (
+                np.linspace(0, max_frame_idx, num_frames).round().astype(int).tolist()
+            )
+            return indices
+
+        num_frames = int(source.duration * fps)
         num_frames = min(max(num_frames, min_frames), max_frames, total_frames_num)
-        indices = np.linspace(0, max_frame_idx, num_frames).round().astype(int).tolist()
-        return indices
+        if num_frames == total_frames_num:
+            return list(range(num_frames))
+        ts = np.asarray(source.frame_timestamps, dtype=np.float64)
+        targets = np.linspace(ts[0], ts[-1], num_frames)
+        right = np.clip(np.searchsorted(ts, targets), 1, len(ts) - 1)
+        left = right - 1
+        choose_left = np.abs(targets - ts[left]) <= np.abs(ts[right] - targets)
+        indices = np.where(choose_left, left, right)
+        return np.unique(indices).astype(int).tolist()
+
+    @classmethod
+    def create_hf_metadata(
+        cls,
+        source: VideoSourceMetadata,
+        valid_frame_indices: list[int],
+        video_backend: str,
+    ) -> dict[str, Any]:
+        metadata = super().create_hf_metadata(
+            source=source,
+            valid_frame_indices=valid_frame_indices,
+            video_backend=video_backend,
+        )
+        if source.frame_timestamps is not None:
+            metadata["frame_timestamps"] = [
+                source.frame_timestamps[index] for index in valid_frame_indices
+            ]
+        return metadata
 
     @classmethod
     def load_bytes(
@@ -1055,10 +1093,15 @@ class Glm5NextVideoBackend(VideoBackend):
         total_frames_num: int,
         *,
         frame_recovery: bool = False,
+        frame_times: list[float | None] | None = None,
     ) -> tuple[npt.NDArray, list[int]]:
         if frame_recovery:
             return super().read_frames(
-                cap, frame_idx, total_frames_num, frame_recovery=frame_recovery
+                cap,
+                frame_idx,
+                total_frames_num,
+                frame_recovery=frame_recovery,
+                frame_times=frame_times,
             )
 
         wanted = sorted(set(frame_idx))

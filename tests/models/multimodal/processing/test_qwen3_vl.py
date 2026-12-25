@@ -219,6 +219,17 @@ def test_scoped_video_size_keeps_encoder_graph_frame_count() -> None:
     assert info.get_num_frames_with_most_features(32768, 1) == 2048
 
 
+def test_calculate_timestamps_uses_frame_timestamps() -> None:
+    timestamps = Qwen3VLProcessingInfo._calculate_timestamps(
+        [0, 3, 6, 7, 9, 10],
+        30.0,
+        2,
+        [0.0, 0.3, 1.2, 2.0, 2.2, 3.0],
+    )
+
+    assert timestamps == pytest.approx([0.15, 1.6, 2.6])
+
+
 @pytest.mark.parametrize("model_id", [MODEL_ID])
 @pytest.mark.parametrize(
     "num_frames",
