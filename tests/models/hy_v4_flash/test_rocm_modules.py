@@ -366,6 +366,16 @@ def test_compressed_indexer_without_tokens_returns_dead_rows(
     assert not harness.pool.any() and not harness.tail.any()
 
 
+@requires_rocm_gfx950
+def test_compressed_indexer_selects_groups_in_triton(
+    dist_init, default_vllm_config, workspace_init
+):
+    from vllm.models.hy_v4_flash.amd.indexpool_ops import select_groups_triton
+
+    harness = _IndexerHarness(16, group_topk=6, three_axis=False)
+    assert harness.module.select_groups is select_groups_triton
+
+
 # --------------------------------------------------------------------------
 # Latent MoE (amd/moe.py)
 # --------------------------------------------------------------------------
