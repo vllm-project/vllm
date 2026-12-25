@@ -45,7 +45,6 @@ def test_openai_aux_object_windows():
     model = os.getenv("VLLM_TEST_MODEL", "Qwen/Qwen3-0.6B")
     config = {
         "enable_return_hidden_states": True,
-        "return_topk_logprobs": 8,
         "object_key_prefix": "openai-window-test",
         "object_store": "tests.distributed.aux_output_connector.utils.DictObjectStore",
     }
