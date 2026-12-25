@@ -5,20 +5,17 @@
 from __future__ import annotations
 
 import threading
-from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
-
-from vllm.v1.kv_offload.base import ComputeFence
+from typing import Any, Protocol
 
 
-class PollableComputeFence(ComputeFence, ABC):
+class PollableComputeFence(Protocol):
     """A compute fence the posting thread polls before posting a job."""
 
-    @abstractmethod
     def ready(self) -> bool:
-        """Whether the fenced work has completed."""
+        """Whether the fenced work has completed. May be polled until True."""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
