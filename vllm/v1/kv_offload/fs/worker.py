@@ -27,6 +27,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     TransferResult,
 )
+from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
 from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
@@ -294,7 +295,7 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
 
     Subclasses implement write_block / read_block for the actual I/O. Files
     must follow the FileOp sizes and offsets: after a failed read, a file that
-    ends before the last byte its ops need is removed.
+    ends before the last byte its ops need is removed only by writable workers.
     """
 
     def __init__(
@@ -305,12 +306,14 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         device: torch.device | None = None,
         max_io_threads: int = DEFAULT_MAX_THREADS,
         pool_initializer=None,
+        access_mode: OffloadAccessMode = OffloadAccessMode.READWRITE,
     ):
         super().__init__(
             file_mapper=file_mapper,
             blocks_per_file=blocks_per_file,
             kv_caches=kv_caches,
         )
+        self._access_mode = access_mode
 
         def _init() -> None:
             if device is not None:
@@ -332,7 +335,8 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         try:
             self.read_block(file_path, ops)
         except Exception:
-            self._remove_if_short(file_path, ops)
+            if self._access_mode.can_write:
+                self._remove_if_short(file_path, ops)
             raise
 
     def _remove_if_short(self, file_path: str, ops: list[FileOp]) -> None:
@@ -394,8 +398,8 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
     driver is opened and closed on the caller's thread at init/shutdown.
 
     open_driver() must leave the library with no POSIX fallback through bounce
-    buffers: at init the worker round-trips one KV block through root_dir, so
-    that success proves the direct path works on that mount.
+    buffers. Writable workers verify the direct path at startup by round-tripping
+    one KV block through root_dir.
     """
 
     # Prefix of the library's calls, e.g. "cuFile".
@@ -411,6 +415,7 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
         kv_caches: CanonicalKVCaches,
         root_dir: str,
         max_io_threads: int,
+        access_mode: OffloadAccessMode | str | None = None,
     ):
         super().__init__(
             file_mapper=file_mapper,
@@ -418,12 +423,14 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
             kv_caches=kv_caches,
             device=device,
             max_io_threads=max_io_threads,
+            access_mode=OffloadAccessMode.from_config(access_mode),
         )
         self._driver_open = False
         try:
             self.open_driver()
             self._driver_open = True
-            self._probe_direct_path(device, kv_caches, root_dir)
+            if self._access_mode.can_write:
+                self._probe_direct_path(device, kv_caches, root_dir)
         except Exception:
             self.shutdown_dispatch()
             self.shutdown_backend()

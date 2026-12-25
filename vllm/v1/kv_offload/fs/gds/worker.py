@@ -56,6 +56,7 @@ class GDSOffloadingWorker(DirectIOFSWorker):
             device=device,
             kv_caches=kv_caches,
             root_dir=root_dir,
+            access_mode=extra_config.get("access_mode"),
             max_io_threads=int(extra_config.get("gds_max_io_threads", 32)),
         )
 

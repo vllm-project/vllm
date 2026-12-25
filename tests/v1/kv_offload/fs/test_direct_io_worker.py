@@ -194,14 +194,16 @@ def mapper(tmp_path) -> FileMapper:
     )
 
 
-def _make_worker(backend, mapper, kv_caches, root_dir) -> DirectIOFSWorker:
+def _make_worker(
+    backend, mapper, kv_caches, root_dir, **extra_config
+) -> DirectIOFSWorker:
     return backend.worker_cls(
         file_mapper=mapper,
         blocks_per_file=2,
         device=kv_caches.tensors[0].tensor.device,
         kv_caches=kv_caches,
         root_dir=str(root_dir),
-        extra_config={backend.threads_key: 2},
+        extra_config={backend.threads_key: 2, **extra_config},
     )
 
 
@@ -219,6 +221,20 @@ def _files_under(root) -> list[str]:
         for d, _, files in os.walk(root)
         for f in files
     )
+
+
+def test_read_only_worker_loads_without_a_write_probe(
+    fake, mapper, kv_caches, tmp_path
+):
+    worker = _make_worker(fake.backend, mapper, kv_caches, tmp_path, access_mode="read")
+    try:
+        assert fake.op_names() == ["DisableCompat", "DriverOpen"]
+        path = tmp_path / "block.bin"
+        path.write_bytes(bytes(_PAGE_SIZE))
+        worker.read_block(str(path), [FileOp(0x11, _PAGE_SIZE, 0)])
+        assert fake.calls[-1] == ("Read", 0x11, _PAGE_SIZE, 0)
+    finally:
+        worker.shutdown()
 
 
 def test_init_disables_compat_mode_then_probes_one_kv_block(

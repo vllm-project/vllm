@@ -19,6 +19,7 @@ from vllm.v1.kv_offload.base import (
     DevicePointers,
     make_offload_key,
 )
+from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs import worker as fs_worker
 from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
@@ -174,13 +175,14 @@ _SHORT = b"12345"
 class PosixFSWorker(ThreadPoolFSWorker):
     """ThreadPoolFSWorker that reads with POSIX calls and drops the data."""
 
-    def __init__(self):
+    def __init__(self, access_mode=OffloadAccessMode.READWRITE):
         self.mapper = MagicMock()
         super().__init__(
             file_mapper=self.mapper,
             blocks_per_file=2,
             kv_caches=_make_kv_caches(),
             max_io_threads=1,
+            access_mode=access_mode,
         )
         self.before_read: Callable[[], None] = lambda: None
 
@@ -325,6 +327,18 @@ def test_failed_load_removes_short_file(posix_worker, tmp_path, monkeypatch):
         _load(posix_worker, path)
     assert not path.exists()
     assert warning.call_args.args[1:] == (str(path),)
+
+
+def test_read_only_load_leaves_short_file_intact(tmp_path):
+    path = tmp_path / "block.bin"
+    path.write_bytes(_SHORT)
+    worker = PosixFSWorker(OffloadAccessMode.READ)
+    try:
+        with pytest.raises(RuntimeError, match="short read"):
+            _load(worker, path)
+        assert path.read_bytes() == _SHORT
+    finally:
+        worker.shutdown()
 
 
 def test_failed_load_keeps_full_file(posix_worker, tmp_path):

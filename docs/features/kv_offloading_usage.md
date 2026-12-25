@@ -183,7 +183,7 @@ Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU 
 - `gds` (default): NVIDIA GPUDirect Storage (cuFile). Requires an NVIDIA GPU, `libcufile`, and a GDS-capable filesystem.
 - `hipfile`: AMD hipFile. Requires an AMD GPU, ROCm's `libhipfile`, and a filesystem `ais-check` reports as hipFile-capable (xfs or ext4 on local NVMe). hipFile does not yet accept the memory of the extensible KV cache, so this backend turns it off. The size in bytes of an offloaded KV block must be a multiple of 4096.
 
-Both backends disable their library's compatibility mode and, at startup, round-trip one KV block through `root_dir`, so the engine fails to start rather than silently falling back to POSIX I/O through a host bounce buffer.
+Both backends disable their library's compatibility mode to prevent fallback to POSIX I/O through a host bounce buffer. Writable workers verify direct I/O at startup by writing and reading one KV block under `root_dir`. With `access_mode: read`, workers can use a read-only mount. They skip the write probe and leave short files intact. The first load tests direct I/O on that mount.
 
 ```bash
 vllm serve <model> \
