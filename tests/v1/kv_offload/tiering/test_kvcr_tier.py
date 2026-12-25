@@ -194,6 +194,21 @@ def _job(
     )
 
 
+def _two_key_job(
+    job_id: int, req_context: ReqContext, keys: list[OffloadKey]
+) -> TransferJob:
+    return TieringTransferJob(
+        job_id=job_id,
+        keys=keys,
+        kind=JobKind.PROMOTION,
+        req_context=req_context,
+        alloc_fn=lambda keys, _positions, ctx: (
+            list(keys),
+            np.array([0, 1], dtype=np.int64),
+        ),
+    )
+
+
 def _store_job(
     job_id: int,
     req_context: ReqContext,
@@ -861,6 +876,73 @@ def test_kvcr_tier_clears_failed_delivery_on_drain(monkeypatch):
 @pytest.mark.parametrize(
     ("successes", "expected"),
     [
+        ((False, False), LookupResult.MISS),
+        ((True, False), LookupResult.MISS),
+        ((True, True), LookupResult.HIT),
+    ],
+    ids=["all-failed", "partial", "all-success"],
+)
+def test_kvcr_tier_skips_lookups_after_failed_load(monkeypatch, successes, expected):
+    """A load that KVCR accepts and then fails, in whole or in part, stops that
+    request's lookups until it finishes. A successful load does not."""
+    kvcr = RecordingKVCR()
+    kvcr.query_status = QueryStatus.HIT
+    tier = _make_tier(monkeypatch, kvcr)
+    ctx = ReqContext(req_id="req")
+    other_ctx = ReqContext(req_id="other")
+    keys = [OffloadKey(b"k0"), OffloadKey(b"k1")]
+    tier.submit_load(_two_key_job(12, ctx, keys))
+    op_handle, _, _ = kvcr.deliver_calls[0]
+    kvcr.completed.clear()
+    kvcr.complete(op_handle, dict(zip(keys, successes)))
+    assert [r.success for r in tier.get_finished_jobs()] == [all(successes)]
+
+    assert tier.lookup(keys, ctx) == [expected] * 2
+    assert tier.lookup(keys, other_ctx) == [LookupResult.HIT] * 2
+
+    tier.on_request_finished(ctx)
+    assert tier.lookup(keys, ctx) == [LookupResult.HIT] * 2
+
+
+def test_kvcr_tier_late_load_failure_spares_reused_request_id(monkeypatch):
+    """A load that fails after its request finished does not suppress lookups
+    for a later request with the same ID."""
+    kvcr = RecordingKVCR()
+    kvcr.query_status = QueryStatus.HIT
+    tier = _make_tier(monkeypatch, kvcr)
+    ctx = ReqContext(req_id="req")
+    key = OffloadKey(b"k0")
+    tier.submit_load(_job(12, ctx, key, 2))
+    op_handle, _, _ = kvcr.deliver_calls[0]
+    kvcr.completed.clear()
+
+    tier.on_request_finished(ctx)
+    tier.on_request_keys([key], [16], ctx)
+    kvcr.complete(op_handle, {key: False})
+    assert list(tier.get_finished_jobs()) == [JobResult(12, False, set())]
+
+    assert tier.lookup([key], ctx) == [LookupResult.HIT]
+
+
+def test_kvcr_tier_failed_store_keeps_lookups(monkeypatch):
+    """A failed store does not stop its request from loading."""
+    kvcr = RecordingKVCR()
+    kvcr.query_status = QueryStatus.HIT
+    tier = _make_tier(monkeypatch, kvcr)
+    ctx = ReqContext(req_id="req")
+    key = OffloadKey(b"k0")
+    tier.submit_store(_store_job(11, ctx, key, 2))
+    op_handle, _ = kvcr.deposit_calls[0]
+    kvcr.completed.clear()
+    kvcr.complete(op_handle, {key: False})
+    assert list(tier.get_finished_jobs()) == [JobResult(11, False)]
+
+    assert tier.lookup([key], ctx) == [LookupResult.HIT]
+
+
+@pytest.mark.parametrize(
+    ("successes", "expected"),
+    [
         ((True, False), JobResult(13, False, {OffloadKey(b"k0")})),
         ((False, True), JobResult(13, False, {OffloadKey(b"k1")})),
         ((True, True), JobResult(13, True)),
@@ -872,18 +954,7 @@ def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, expected):
     kvcr = RecordingKVCR()
     tier = _make_tier(monkeypatch, kvcr)
     keys = [OffloadKey(b"k0"), OffloadKey(b"k1")]
-    tier.submit_load(
-        TieringTransferJob(
-            job_id=13,
-            keys=keys,
-            kind=JobKind.PROMOTION,
-            req_context=ReqContext(req_id="req"),
-            alloc_fn=lambda keys, _positions, ctx: (
-                list(keys),
-                np.array([0, 1], dtype=np.int64),
-            ),
-        )
-    )
+    tier.submit_load(_two_key_job(13, ReqContext(req_id="req"), keys))
 
     op_handle, _, _ = kvcr.deliver_calls[0]
     kvcr.completed.clear()

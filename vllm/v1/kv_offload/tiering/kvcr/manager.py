@@ -512,6 +512,8 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         self._jobs_by_op: dict[OpHandle, _JobState] = {}
         # End-token positions of each active request's keys, by req_id.
         self._request_positions: dict[str, dict[OffloadKey, int]] = {}
+        # Requests whose lookups miss because one of their loads failed. KVCR can
+        # keep reporting a hit for a block that it fails to load.
         self._failed_load_req_ids: set[str] = set()
 
     @override
@@ -671,6 +673,14 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             if completed_prefixes and completed_prefixes[-1][0] is positions:
                 end_token = max(end_token, completed_prefixes.pop()[1])
             completed_prefixes.append((positions, end_token))
+            req_id = job.req_context.req_id
+            if (
+                not success
+                and job.is_promotion
+                # The request may have finished while its load was in flight.
+                and self._request_positions.get(req_id) is positions
+            ):
+                self._failed_load_req_ids.add(req_id)
             results.append(
                 JobResult(
                     job_id=job.job_id,
