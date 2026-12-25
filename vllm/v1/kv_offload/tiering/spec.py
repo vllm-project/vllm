@@ -52,7 +52,7 @@ Example out-of-tree tier configuration:
 }
 """
 
-import math
+import sys
 import threading
 from collections.abc import Mapping
 from dataclasses import replace
@@ -415,21 +415,20 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         tier_poll_interval_s = self.extra_config.get(
             "tier_poll_interval_s", DEFAULT_TIER_POLL_INTERVAL_S
         )
-        try:
-            self.tier_poll_interval_s = float(tier_poll_interval_s)
-        except (TypeError, ValueError, OverflowError):
-            self.tier_poll_interval_s = float("nan")  # rejected below
-        # float() accepts a bool, so it is rejected explicitly.
+        # bool is an int subclass; reject non-numeric values (including quoted numbers).
         if (
             isinstance(tier_poll_interval_s, bool)
-            or not math.isfinite(self.tier_poll_interval_s)
-            or self.tier_poll_interval_s > threading.TIMEOUT_MAX
+            or not isinstance(tier_poll_interval_s, (int, float))
+            or not (
+                -sys.float_info.max <= tier_poll_interval_s <= threading.TIMEOUT_MAX
+            )
         ):
             raise ValueError(
                 "tier_poll_interval_s must be a finite number <= "
                 f"threading.TIMEOUT_MAX ({threading.TIMEOUT_MAX}), or <= 0 to "
                 f"disable the tier-poll thread, got {tier_poll_interval_s!r}"
             )
+        self.tier_poll_interval_s = float(tier_poll_interval_s)
 
         # Backpressure config is merged field-by-field in priority order
         # (highest first):

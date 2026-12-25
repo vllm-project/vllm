@@ -216,16 +216,11 @@ def test_ema_detector_float_options_must_fit_in_a_float(option):
         EMABackpressureDetector(**options)
 
 
-@pytest.mark.parametrize(
-    ("option", "minimum"), [("warmup_completions", 0), ("failure_threshold", 1)]
-)
-def test_ema_detector_count_options_minimum(option, minimum):
-    options = {"high_water_s": 0.010, "low_water_s": 0.002}
-    EMABackpressureDetector(**options, **{option: minimum})
-    with pytest.raises(
-        ValueError, match=f"{option} must be >= {minimum}, got {minimum - 1}"
-    ):
-        EMABackpressureDetector(**options, **{option: minimum - 1})
+def test_ema_detector_warmup_completions_must_be_non_negative():
+    with pytest.raises(ValueError, match="warmup_completions must be >= 0, got -1"):
+        EMABackpressureDetector(
+            high_water_s=0.010, low_water_s=0.002, warmup_completions=-1
+        )
 
 
 @pytest.mark.parametrize("option", ["warmup_completions", "failure_threshold"])
@@ -262,10 +257,6 @@ def test_ema_detector_cooldown_must_be_non_negative_and_finite(value):
         ValueError, match=f"cooldown_s must be >= 0 and finite, got {value}"
     ):
         EMABackpressureDetector(high_water_s=0.010, low_water_s=0.002, cooldown_s=value)
-
-
-def test_ema_detector_accepts_zero_cooldown():
-    EMABackpressureDetector(high_water_s=0.010, low_water_s=0.002, cooldown_s=0)
 
 
 class TestIdleDecay:

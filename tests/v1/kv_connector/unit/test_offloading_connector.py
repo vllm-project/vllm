@@ -1154,9 +1154,10 @@ def test_tiering_cache_reset_resumes_promotions_on_idle_engine(
         del llm
 
 
-def test_p2p_cache_reset_with_absent_decoder(monkeypatch):
+def test_p2p_cache_reset_with_absent_decoder(monkeypatch, reserve_ports):
     """A real prefill engine can reset while its decoder never fetches KV."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    (port,) = reserve_ports(1)
     llm = LLM(
         model="facebook/opt-125m",
         max_model_len=256,
@@ -1174,7 +1175,7 @@ def test_p2p_cache_reset_with_absent_decoder(monkeypatch):
                 "cpu_bytes_to_use": 8 << 20,
                 "block_size": 16,
                 "spec_name": "TieringOffloadingSpec",
-                "secondary_tiers": [{"type": "p2p", "host": "127.0.0.1", "port": 0}],
+                "secondary_tiers": [{"type": "p2p", "host": "127.0.0.1", "port": port}],
             },
         ),
     )

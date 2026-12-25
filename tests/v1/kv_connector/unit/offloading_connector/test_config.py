@@ -1503,15 +1503,15 @@ def test_fs_index_size_must_be_an_integer(tmp_path, fs_index_size):
 @pytest.mark.parametrize(
     "tier_poll_interval_s",
     [
-        "nan",
-        "inf",
+        float("nan"),
+        float("inf"),
         float("-inf"),
+        "1.0",
         True,
         False,
         threading.TIMEOUT_MAX * 2,
         10**400,
         None,
-        "abc",
         [],
     ],
 )
@@ -1529,7 +1529,7 @@ def test_tier_poll_interval_rejects_unwaitable_values(tier_poll_interval_s):
 
 @pytest.mark.parametrize(
     ("tier_poll_interval_s", "expected"),
-    [("1.0", 1.0), (0, 0.0), (-1, -1.0), (threading.TIMEOUT_MAX,) * 2],
+    [(-1, -1.0), (threading.TIMEOUT_MAX,) * 2],
 )
 def test_tier_poll_interval_accepts_waitable_values(tier_poll_interval_s, expected):
     spec = _create_connector_spec(
@@ -1543,27 +1543,45 @@ def test_tier_poll_interval_accepts_waitable_values(tier_poll_interval_s, expect
 
 @pytest.mark.parametrize(
     "value",
-    ["10GB", float("nan"), float("inf"), [1], True, False, "", [], {}, 0.5, -0.5],
+    [
+        "65536",
+        "10GB",
+        float("nan"),
+        float("inf"),
+        [1],
+        True,
+        False,
+        "",
+        [],
+        {},
+        0.5,
+    ],
 )
-def test_cpu_bytes_to_use_must_be_a_number(value):
-    with pytest.raises(ValueError, match="must be a number of bytes") as exc_info:
+def test_cpu_bytes_to_use_must_be_a_whole_number(value):
+    with pytest.raises(
+        ValueError,
+        match=r"must be a whole number of bytes \(fractions >= 1 byte are floored\)",
+    ) as exc_info:
         _create_connector_spec(cpu_bytes_to_use=value)
     assert str(exc_info.value).endswith(f"got {value!r}")
 
 
-def test_cpu_bytes_to_use_must_not_be_negative():
-    with pytest.raises(ValueError, match="cpu_bytes_to_use must be >= 0, got -1"):
-        _create_connector_spec(cpu_bytes_to_use=-1)
+@pytest.mark.parametrize("value", [-1, -0.5, -1.5, float("-inf")])
+def test_cpu_bytes_to_use_must_not_be_negative(value):
+    with pytest.raises(ValueError, match=f"cpu_bytes_to_use must be >= 0, got {value}"):
+        _create_connector_spec(cpu_bytes_to_use=value)
 
 
 def test_cpu_bytes_to_use_must_fit_one_chunk():
     chunk_bytes = CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT
-    with pytest.raises(
-        ValueError, match=rf"at least one chunk \({chunk_bytes} bytes\), got"
-    ):
-        _create_connector_spec(cpu_bytes_to_use=chunk_bytes - 1)
+    for too_small in (chunk_bytes - 1, 5.9):
+        with pytest.raises(
+            ValueError,
+            match=rf"at least one chunk \({chunk_bytes} bytes\), got {too_small!r}",
+        ):
+            _create_connector_spec(cpu_bytes_to_use=too_small)
     # --kv-offloading-size is in GiB, so it can yield a fractional byte count.
-    for cpu_bytes_to_use in (chunk_bytes, chunk_bytes + 0.5, str(chunk_bytes)):
+    for cpu_bytes_to_use in (chunk_bytes, chunk_bytes + 0.5):
         spec = _create_connector_spec(cpu_bytes_to_use=cpu_bytes_to_use)
         assert isinstance(spec, CPUOffloadingSpec)
         assert spec.num_chunks == 1

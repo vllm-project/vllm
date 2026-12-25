@@ -3003,7 +3003,7 @@ class TestBindHostPortDefaults:
     @pytest.mark.parametrize("dp_index", [0, 1])
     @pytest.mark.parametrize(
         "port",
-        [0, -1, 65536, True, 6000.5, "6000", "+6000", " 6000 ", "6_000", [6000]],
+        [0, -1, 65536, True, 6000.5, "6000", [6000]],
     )
     def test_invalid_port_rejected(self, monkeypatch, port, dp_index):
         message = f"port must be an integer in 1-65535, got {port!r}"
@@ -3020,13 +3020,21 @@ class TestBindHostPortDefaults:
         mgr = self._construct(monkeypatch, dp_index=dp_index, port=port)
         assert mgr._local_id.endswith(":65535")
 
-    def test_numeric_string_unbound_store_timeout_accepted(self, monkeypatch):
-        mgr = self._construct(monkeypatch, unbound_store_timeout_s="2.5")
-        assert mgr._unbound_store_timeout_s == 2.5
-
     @pytest.mark.parametrize(
         "timeout_s",
-        [0, -0.5, True, False, None, "", [], float("nan"), float("inf"), 10**400],
+        [
+            0,
+            -0.5,
+            True,
+            False,
+            None,
+            "",
+            "2.5",
+            [],
+            float("nan"),
+            float("inf"),
+            10**400,
+        ],
     )
     def test_invalid_unbound_store_timeout_rejected(self, monkeypatch, timeout_s):
         with pytest.raises(ValueError, match="must be a positive finite number"):

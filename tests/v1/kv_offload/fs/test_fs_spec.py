@@ -103,14 +103,16 @@ def test_max_io_threads_must_be_an_integer(tmp_path, fs_backend, max_io_threads)
 
 
 @pytest.mark.parametrize("root_dir", [True, False, 0, 123, [], ["/mnt/kv"]])
-def test_root_dir_must_be_a_path(root_dir):
+def test_root_dir_must_be_a_path(monkeypatch, tmp_path, root_dir):
+    monkeypatch.chdir(tmp_path)
     config = make_offloading_config(
         spec_name="FSOffloadingSpec",
         cpu_bytes_to_use=None,
         extra_config={"root_dir": root_dir},
     )
-    with pytest.raises(ValueError, match="root_dir must be a path, got"):
+    with pytest.raises(ValueError) as exc_info:
         OffloadingSpecFactory.create_spec(config)
+    assert str(exc_info.value) == f"root_dir must be a path, got {root_dir!r}"
 
 
 def test_read_mode_does_not_gate_the_manager(tmp_path):

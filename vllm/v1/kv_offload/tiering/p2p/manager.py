@@ -8,6 +8,7 @@ Owns transports and a single bidirectional P2PSession per remote peer.
 from __future__ import annotations
 
 import contextlib
+import sys
 import time
 import uuid
 from collections.abc import Iterable, Sequence
@@ -320,9 +321,8 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
 
         Raises:
             ValueError: If `unbound_store_timeout_s` is not a positive
-                finite number, or anything convertible to one, or if `port`
-                is not an integer in 1-65535, before or after the
-                `data_parallel_index` offset.
+                finite number, or if `port` is not an integer in 1-65535,
+                before or after the `data_parallel_index` offset.
 
         """
         backpressure_detector = kwargs.pop("backpressure_detector", None)
@@ -345,19 +345,17 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             tier_type,
             access_mode=access_mode,
         )
-        try:
-            timeout_s = float(unbound_store_timeout_s)
-        except (TypeError, ValueError, OverflowError):
-            timeout_s = float("nan")
-        # float() accepts a bool, so it is rejected explicitly.
-        if isinstance(unbound_store_timeout_s, bool) or not (
-            0 < timeout_s < float("inf")
+        # bool is an int subclass; reject non-numeric values (including quoted numbers).
+        if (
+            isinstance(unbound_store_timeout_s, bool)
+            or not isinstance(unbound_store_timeout_s, (int, float))
+            or not (0 < unbound_store_timeout_s <= sys.float_info.max)
         ):
             raise ValueError(
                 f"unbound_store_timeout_s must be a positive finite number, got "
                 f"{unbound_store_timeout_s!r}"
             )
-        self._unbound_store_timeout_s = timeout_s
+        self._unbound_store_timeout_s = float(unbound_store_timeout_s)
 
         # Block hashes chain from NONE_HASH (see v1/core/kv_cache_utils.py).
         # Peers whose seeds differ compute different hashes for identical
