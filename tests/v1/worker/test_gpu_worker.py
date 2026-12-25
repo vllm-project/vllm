@@ -784,6 +784,7 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
             _dummy_run=dummy_run,
             _dummy_sampler_run=lambda hidden_states: log.append("sampler"),
         ),
+        model_share_engine=None,
         _maybe_activate_jit_monitor=lambda: None,
     )
 
