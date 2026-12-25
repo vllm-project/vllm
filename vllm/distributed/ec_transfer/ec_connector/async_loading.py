@@ -8,7 +8,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import TYPE_CHECKING, Generic, Literal, TypeVar
 
 if TYPE_CHECKING:
     import torch
@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 Spec = TypeVar("Spec")
-Copy = TypeVar("Copy")
+Load = TypeVar("Load")
 
 
 @dataclass
@@ -186,12 +186,12 @@ class ECAsyncLoadScheduler(Generic[Spec], ABC):
         self._tried.clear()
 
 
-class ECAsyncLoadWorker(Generic[Spec, Copy], ABC):
-    """Run reads in the background and publish outputs after device-copy completion.
+class ECAsyncLoadWorker(Generic[Spec, Load], ABC):
+    """Run connector loads in the background and publish only usable outputs.
 
-    Only read() runs on a background thread. Backend hooks must return False
-    only for safely completed failures and propagate uncertain I/O errors.
-    Submit, progress, reset and shutdown run on the worker's calling thread.
+    Only load() runs on a background thread. Preparation, output polling and
+    draining run on the caller. Connectors own transfer stages and resources;
+    report failure only after I/O has safely stopped, and propagate uncertainty.
     """
 
     def __init__(
@@ -200,99 +200,75 @@ class ECAsyncLoadWorker(Generic[Spec, Copy], ABC):
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix=thread_name_prefix
         )
-        self._reads: dict[str, tuple[Spec, Future[bool]]] = {}
-        self._copying: dict[str, Copy] = {}
+        self._loads: dict[str, tuple[Load | None, Future[bool]]] = {}
         self._closed = False
 
-    def prepare_read(self, spec: Spec, device: torch.device | str) -> bool:
-        """Validate and prepare backend resources before submitting a read."""
-        return True
+    @abstractmethod
+    def prepare_load(self, spec: Spec, device: torch.device | str) -> Load | None:
+        """Prepare connector-owned state or return None for safe rejection."""
 
     @abstractmethod
-    def read(self, spec: Spec) -> bool:
-        """Read into backend staging; False permits local encoding fallback."""
+    def load(self, load: Load) -> bool:
+        """Execute background work; True allows polling, False is safe failure."""
 
     @abstractmethod
-    def start_copy(self, spec: Spec, device: torch.device | str) -> Copy:
-        """Start a device copy and retain its output and completion handle."""
+    def get_output(
+        self, load: Load
+    ) -> tuple[str, torch.Tensor] | Literal[False] | None:
+        """Advance without waiting: return usable output, safe failure, or pending."""
 
     @abstractmethod
-    def copy_completed(self, copy: Copy, *, wait: bool = False) -> bool:
-        """Check completion without blocking, or drain at a paused boundary."""
-
-    @abstractmethod
-    def get_output(self, spec: Spec, copy: Copy) -> tuple[str, torch.Tensor]:
-        """Return the completed output's cache identifier and tensor."""
+    def drain_load(self, load: Load) -> None:
+        """Wait for issued transfers to stop at a paused dispatch boundary."""
 
     def submit(self, load_id: str, spec: Spec, device: torch.device | str) -> None:
         if self._closed:
             raise RuntimeError("EC loader is closed")
-        if load_id in self._reads:
+        if load_id in self._loads:
             return
-        if not self.prepare_read(spec, device):
+        load = self.prepare_load(spec, device)
+        if load is None:
             rejected: Future[bool] = Future()
             rejected.set_result(False)
-            self._reads[load_id] = spec, rejected
+            self._loads[load_id] = None, rejected
             return
-        self._reads[load_id] = spec, self._executor.submit(self.read, spec)
-
-    def poll(
-        self,
-        cache: dict[str, torch.Tensor] | None = None,
-        on_loaded: Callable[[torch.Tensor, str], None] | None = None,
-    ) -> tuple[dict[str, bool], set[str]]:
-        copied: set[str] = set()
-        for load_id, copy in tuple(self._copying.items()):
-            if self.copy_completed(copy) and cache is not None:
-                spec, _ = self._reads[load_id]
-                identifier, tensor = self.get_output(spec, copy)
-                cache[identifier] = tensor
-                if on_loaded is not None:
-                    on_loaded(tensor, identifier)
-                del self._copying[load_id]
-                del self._reads[load_id]
-                copied.add(load_id)
-        results = {
-            load_id: future.result()
-            for load_id, (_, future) in self._reads.items()
-            if future.done()
-        }
-        for load_id, success in results.items():
-            if not success:
-                del self._reads[load_id]
-        return results, copied
-
-    def consume(self, load_ids: set[str], device: torch.device | str) -> None:
-        for load_id in load_ids - self._copying.keys():
-            spec, future = self._reads[load_id]
-            if not future.done() or not future.result():
-                raise RuntimeError("EC input was admitted before its read completed")
-            self._copying[load_id] = self.start_copy(spec, device)
+        self._loads[load_id] = load, self._executor.submit(self.load, load)
 
     def progress(
         self,
         cache: dict[str, torch.Tensor],
-        device: torch.device | str,
-        on_loaded: Callable[[torch.Tensor, str], None],
+        on_loaded: Callable[[torch.Tensor, str], None] | None = None,
     ) -> tuple[dict[str, bool], set[str]]:
-        self.consume(
-            {
-                load_id
-                for load_id, (_, future) in self._reads.items()
-                if future.done() and future.result()
-            },
-            device,
-        )
-        return self.poll(cache, on_loaded)
+        """Publish completed outputs and report only terminal failures/successes."""
+        failures: dict[str, bool] = {}
+        loaded: set[str] = set()
+        for load_id, (load, future) in tuple(self._loads.items()):
+            if not future.done():
+                continue
+            output = (
+                self.get_output(load) if future.result() and load is not None else False
+            )
+            if output is None:
+                continue
+            if output is False:
+                failures[load_id] = False
+            else:
+                identifier, tensor = output
+                cache[identifier] = tensor
+                if on_loaded is not None:
+                    on_loaded(tensor, identifier)
+                loaded.add(load_id)
+            del self._loads[load_id]
+        return failures, loaded
 
     def reset(self) -> None:
-        """Drain reads/copies and clear tasks at a paused dispatch boundary."""
-        for _, future in self._reads.values():
+        """Drain connector transfers before clearing task state."""
+        for _, future in self._loads.values():
             future.result()
-        for copy in self._copying.values():
-            self.copy_completed(copy, wait=True)
-        self._copying.clear()
-        self._reads.clear()
+        for load, _ in self._loads.values():
+            if load is not None:
+                self.drain_load(load)
+        self._loads.clear()
 
     def shutdown(self) -> None:
         self._closed = True

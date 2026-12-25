@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
@@ -25,15 +26,6 @@ from .store_client import (
 
 if TYPE_CHECKING:
     from vllm.v1.request import Request
-
-
-def _read_embedding(client, namespace, spec):
-    try:
-        return client.read_tensor_into_buffer(
-            make_embedding_key(namespace, spec.identifier), spec.output, spec.offset
-        )
-    except (EmbeddingStoreOperationError, OSError):
-        return False
 
 
 class StoreLoadScheduler(ECAsyncLoadScheduler[TensorSpec]):
@@ -91,8 +83,15 @@ class StoreLoadScheduler(ECAsyncLoadScheduler[TensorSpec]):
         self._ranges.clear()
 
 
-class StoreLoadWorker(ECAsyncLoadWorker[StoreLoadSpec, EmbeddingStoreCopy]):
-    """Provide Mooncake reads and copies to the shared async execution flow."""
+@dataclass
+class _StoreLoad:
+    spec: StoreLoadSpec
+    device: torch.device
+    copy: EmbeddingStoreCopy | None = None
+
+
+class StoreLoadWorker(ECAsyncLoadWorker[StoreLoadSpec, _StoreLoad]):
+    """Read into Mooncake staging, then materialize a usable device output."""
 
     def __init__(
         self,
@@ -102,9 +101,14 @@ class StoreLoadWorker(ECAsyncLoadWorker[StoreLoadSpec, EmbeddingStoreCopy]):
         super().__init__(thread_name_prefix="ec-store-get")
         self._client, self._namespace = client, namespace
 
-    def prepare_read(self, spec: StoreLoadSpec, device: torch.device | str) -> bool:
+    def prepare_load(
+        self, spec: StoreLoadSpec, device: torch.device | str
+    ) -> _StoreLoad | None:
         size = _MOONCAKE_TENSOR_HEADER.size + spec.output.nbytes
-        for other, future in self._reads.values():
+        for load, future in self._loads.values():
+            if load is None:
+                continue
+            other = load.spec
             if (not future.done() or future.result()) and (
                 spec.offset
                 < other.offset + _MOONCAKE_TENSOR_HEADER.size + other.output.nbytes
@@ -114,26 +118,33 @@ class StoreLoadWorker(ECAsyncLoadWorker[StoreLoadSpec, EmbeddingStoreCopy]):
         try:
             self._client.prepare_read_buffer(torch.device(device))
         except (EmbeddingStoreOperationError, OSError):
+            return None
+        return _StoreLoad(spec, torch.device(device))
+
+    def load(self, load: _StoreLoad) -> bool:
+        spec = load.spec
+        try:
+            return self._client.read_tensor_into_buffer(
+                make_embedding_key(self._namespace, spec.identifier),
+                spec.output,
+                spec.offset,
+            )
+        except (EmbeddingStoreOperationError, OSError):
             return False
-        return True
 
-    def read(self, spec: StoreLoadSpec) -> bool:
-        return _read_embedding(self._client, self._namespace, spec)
+    def get_output(self, load: _StoreLoad) -> tuple[str, torch.Tensor] | None:
+        spec = load.spec
+        if load.copy is None:
+            load.copy = self._client.copy_tensor_from_buffer(
+                make_embedding_key(self._namespace, spec.identifier),
+                spec.output,
+                spec.offset,
+                load.device,
+            )
+        if not self._client.copy_completed(load.copy):
+            return None
+        return spec.identifier, load.copy.tensor
 
-    def start_copy(
-        self, spec: StoreLoadSpec, device: torch.device | str
-    ) -> EmbeddingStoreCopy:
-        return self._client.copy_tensor_from_buffer(
-            make_embedding_key(self._namespace, spec.identifier),
-            spec.output,
-            spec.offset,
-            torch.device(device),
-        )
-
-    def copy_completed(self, copy: EmbeddingStoreCopy, *, wait: bool = False) -> bool:
-        return self._client.copy_completed(copy, wait=wait)
-
-    def get_output(
-        self, spec: StoreLoadSpec, copy: EmbeddingStoreCopy
-    ) -> tuple[str, torch.Tensor]:
-        return spec.identifier, copy.tensor
+    def drain_load(self, load: _StoreLoad) -> None:
+        if load.copy is not None:
+            self._client.copy_completed(load.copy, wait=True)

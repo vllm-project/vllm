@@ -204,26 +204,37 @@ local encoding may proceed. Finishing a CPU read alone is not GPU completion.
 Uncertain I/O must retain its resources rather than report a safe failure.
 
 On the worker, subclass `ECAsyncLoadWorker` from the same module. It owns the
-thread pool, deduplicates submitted load IDs, polls reads, starts device copies,
-and publishes tensors only after copy completion. Implement the backend hooks:
+thread pool, deduplicates pending load IDs, and publishes only usable outputs.
+Each connector owns its transfer stages; CPU staging and a separate device copy
+are not required. Implement four hooks:
 
-* `read(spec)` performs the blocking read on a background thread.
-* `start_copy(spec, device)` starts the device copy on the calling thread.
-* `copy_completed(copy, wait=False)` checks completion without blocking;
-  `wait=True` drains a copy during reset or shutdown.
-* `get_output(spec, copy)` returns the cache identifier and completed tensor.
-* Optionally override `prepare_read(spec, device)` to validate and prepare staging
-  resources on the calling thread before dispatch. Return `False` only when
-  rejection is safe; uncertain I/O errors must propagate.
+* `prepare_load(spec, device)` prepares connector-owned task state on the calling
+  thread, such as a direct GPU destination or staging resources. Return `None`
+  for a safe rejection before dispatch.
+* `load(task)` runs on a background thread. Return `False` for a safely completed
+  failure, or `True` to begin output polling. Returning `True` alone does not
+  establish that device writes are complete.
+* `get_output(task)` advances connector-specific stages on the calling thread
+  without waiting. Return `None` while pending, `False` for safe failure, or
+  `(identifier, tensor)` when the final tensor is safe for the model to use.
+  This may check a direct device transfer or initiate and check a staged copy.
+* `drain_load(task)` waits for already-issued transfers to stop before task state
+  is released during reset or shutdown. It need not start unissued stages.
 
 Pass admitted load metadata to `submit()`, then call `progress()` on subsequent
-worker steps with the local encoder cache and an output callback. It returns
-read results and completed-copy IDs for the connector's worker metadata. Only
-failed reads and completed copies are terminal scheduler results. `reset()` and
-`shutdown()` drain transfers before releasing task state. The connector still
-owns its metadata transport, staging allocation, and native client lifetime.
-Mooncake's `StoreLoadWorker` uses this execution flow and supplies only its
-buffer validation, GET and copy operations; other backends can supply their own.
+worker steps with the local encoder cache and an optional output callback. It
+returns a failure map and completed-load IDs for the connector's worker metadata;
+all reported results are terminal. The target device is captured by
+`prepare_load()`, not supplied again during progress. Uncertain I/O errors must
+propagate while retaining affected resources. Reset requires paused dispatch;
+the public worker waits for background work and then calls `drain_load()`.
+The connector owns metadata transport and native client lifetime.
+
+Mooncake's `StoreLoadWorker` reads into its registered CPU buffer in `load()`.
+Its `get_output()` initiates H2D once and returns a tensor only after event
+completion. A connector reading directly into GPU memory can prepare that
+destination before dispatch and return it after confirming transfer completion,
+without implementing a separate copy hook.
 
 Base also handles request completion, pending-work polling, and reset for this
 optional coordinator. Connectors overriding those hooks must preserve that

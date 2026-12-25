@@ -4,6 +4,7 @@
 
 import threading
 import time
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -99,33 +100,61 @@ def test_no_forward_reports_without_running_the_model():
     assert empty is EMPTY_MODEL_RUNNER_OUTPUT
 
 
-def test_async_worker_reuses_background_reads_and_waits_for_copy_completion():
-    """A non-Mooncake backend reuses submission, publication and draining."""
+@pytest.mark.parametrize("direct", [True, False], ids=["direct", "staged"])
+def test_async_worker_publishes_only_final_outputs(direct):
+    """Direct writes and staged copies share async execution and safe publication."""
     entered, finish, copied = threading.Event(), threading.Event(), threading.Event()
     caller = threading.get_ident()
-    reads, copies, drains = [], [], []
+    reads, copies, drains, polled = [], [], [], set()
+    targets = {}
     value = torch.arange(4).reshape(2, 2)
 
-    class MemoryLoader(ECAsyncLoadWorker[str, torch.Tensor]):
-        def read(self, spec):
-            reads.append((spec, threading.get_ident()))
+    @dataclass
+    class MemoryLoad:
+        spec: str
+        device: torch.device | str
+        source: torch.Tensor | None = None
+        output: torch.Tensor | None = None
+
+    class MemoryLoader(ECAsyncLoadWorker[str, MemoryLoad]):
+        def prepare_load(self, spec, device):
+            if spec == "rejected":
+                return None
+            task = MemoryLoad(spec, device)
+            if direct:
+                task.output = targets[spec] = torch.empty_like(value, device=device)
+            return task
+
+        def load(self, load):
+            reads.append((load.spec, threading.get_ident()))
             entered.set()
             assert finish.wait(5)
-            return spec != "missing"
+            if load.spec == "missing":
+                return False
+            if direct:
+                load.output.copy_(value)
+            else:
+                load.source = value.clone()
+            return True
 
-        def start_copy(self, spec, device):
+        def get_output(self, load):
             assert threading.get_ident() == caller
-            copies.append(spec)
-            return value.clone().to(device)
+            if load.output is None:
+                copies.append(load.spec)
+                load.output = targets[load.spec] = load.source.to(
+                    load.device, copy=True
+                )
+            polled.add(load.spec)
+            if not copied.is_set():
+                return None
+            if load.spec == "late-failure":
+                return False
+            return load.spec, load.output
 
-        def copy_completed(self, copy, *, wait=False):
-            if wait:
-                drains.append(copy)
+        def drain_load(self, load):
+            if load.output is not None:
+                drains.append(load.output)
                 assert copied.wait(5)
-            return copied.is_set()
-
-        def get_output(self, spec, copy):
-            return spec, copy
 
     loader = MemoryLoader()
     cache, published = {}, []
@@ -140,7 +169,7 @@ def test_async_worker_reuses_background_reads_and_waits_for_copy_completion():
         results, completed = {}, set()
         while not condition(results, completed):
             assert time.monotonic() < deadline
-            read_results, copy_done = loader.progress(cache, "cpu", on_loaded)
+            read_results, copy_done = loader.progress(cache, on_loaded)
             results.update(read_results)
             completed.update(copy_done)
         return results, completed
@@ -149,30 +178,42 @@ def test_async_worker_reuses_background_reads_and_waits_for_copy_completion():
         loader.submit("0", "a", "cpu")
         assert entered.wait(5)
         loader.submit("0", "a", "cpu")
-        assert loader.progress(cache, "cpu", on_loaded) == ({}, set())
+        assert loader.progress(cache, on_loaded) == ({}, set())
         loader.submit("1", "missing", "cpu")
+        loader.submit("rejected", "rejected", "cpu")
         finish.set()
         results, completed = progress_until(
-            lambda results, _: "0" in results and "1" in results and len(copies) == 1
+            lambda results, _: (
+                "1" in results and "rejected" in results and "a" in polled
+            )
         )
-        assert results == {"0": True, "1": False} and not completed
-        assert copies == ["a"] and not cache and not published
+        assert results == {"1": False, "rejected": False} and not completed
+        assert copies == ([] if direct else ["a"]) and not cache and not published
         assert sorted(spec for spec, _ in reads) == ["a", "missing"]
         assert all(thread != caller for _, thread in reads)
 
         copied.set()
-        assert loader.progress(cache, "cpu", on_loaded) == ({}, {"0"})
+        assert loader.progress(cache, on_loaded) == ({}, {"0"})
+        assert cache["a"] is targets["a"]
         assert torch.equal(cache["a"], value) and published == ["a"]
-        assert loader.progress(cache, "cpu", on_loaded) == ({}, set())
+        assert loader.progress(cache, on_loaded) == ({}, set())
+
+        loader.submit("failed", "late-failure", "cpu")
+        assert progress_until(lambda results, _: "failed" in results) == (
+            {"failed": False},
+            set(),
+        )
+        assert set(cache) == {"a"} and published == ["a"]
 
         copied.clear()
         loader.submit("2", "b", "cpu")
-        progress_until(lambda results, _: "2" in results and len(copies) == 2)
-        assert copies == ["a", "b"] and "b" not in cache
+        assert progress_until(lambda *_: "b" in polled) == ({}, set())
+        assert copies == ([] if direct else ["a", "late-failure", "b"])
+        assert "b" not in cache
         copied.set()
         loader.reset()
         assert len(drains) == 1 and torch.equal(drains[0], value)
-        assert loader.progress(cache, "cpu", on_loaded) == ({}, set())
+        assert loader.progress(cache, on_loaded) == ({}, set())
         assert "b" not in cache and published == ["a"]
     finally:
         finish.set()
