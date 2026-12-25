@@ -255,6 +255,26 @@ class AttentionBackend(ABC):
         return not cls.is_ssm()
 
     @classmethod
+    def supports_varlen_decode_cudagraph(cls) -> bool:
+        from vllm.config import get_current_vllm_config_or_none
+
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is None:
+            return True
+
+        builder_cls = cls.get_builder_cls()
+        try:
+            support = builder_cls.get_cudagraph_support(vllm_config, None)
+            if support != AttentionCGSupport.ALWAYS:
+                bound = builder_cls.get_varlen_cudagraph_max_query_len(
+                    vllm_config, None
+                )
+                return bound is not None and bound >= max_decode_query_len(vllm_config)
+        except (AssertionError, AttributeError):
+            return False
+        return True
+
+    @classmethod
     def supports_pcp(cls) -> bool:
         try:
             return cls.get_impl_cls().supports_pcp
@@ -380,6 +400,15 @@ class AttentionBackend(ABC):
         ):
             invalid_reasons.append(
                 "device-cpu query lens mismatch not supported, "
+                "this is needed for adaptive verification"
+            )
+        if (
+            use_adaptive_verification
+            and attn_type not in (AttentionType.ENCODER, AttentionType.ENCODER_ONLY)
+            and not cls.supports_varlen_decode_cudagraph()
+        ):
+            invalid_reasons.append(
+                "variable-length decode cudagraph not supported, "
                 "this is needed for adaptive verification"
             )
         combination_reason = cls.supports_combination(

@@ -120,6 +120,7 @@ def get_attn_backend(
     attn_type: str | None = None,
     num_heads: int | None = None,
     has_sliding_window: bool = False,
+    use_adaptive_verification: bool | None = None,
 ) -> type[AttentionBackend]:
     """Selects which attention backend to use and lazily imports it."""
     if kv_cache_dtype is not None:
@@ -147,14 +148,14 @@ def get_attn_backend(
     from vllm.compilation.backends import model_tag
 
     speculative_config = vllm_config.speculative_config
-    use_adaptive_verification = (
-        speculative_config is not None
-        and speculative_config.enable_adaptive_verification
-    )
-    if use_adaptive_verification:
-        # The drafter always runs full-length blocks; only the verifier sees
-        # the trimmed, device-decided query lengths.
-        use_adaptive_verification = model_tag != "dspark_head"
+    if use_adaptive_verification is None:
+        # DFlash/DSpark drafts always run full-length blocks; autoregressive
+        # drafts prefill the target's trimmed, device-decided query lengths.
+        use_adaptive_verification = (
+            speculative_config is not None
+            and speculative_config.enable_adaptive_verification
+            and model_tag not in ("dflash_head", "dspark_head")
+        )
 
     attn_type = attn_type or AttentionType.DECODER
     # DFlash/DSpark drafts always run rank-local (never PCP-partitioned),
