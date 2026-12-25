@@ -371,6 +371,13 @@ def rust_frontend_args(
         },
     )
 
+    if args_dict.get("constitution") is not None:
+        logger.warning(
+            "--constitution is not implemented in the Rust frontend; "
+            "it will be ignored with VLLM_USE_RUST_FRONTEND=1. "
+            "Run with the default Python frontend for constitution support."
+        )
+
     # `model_tag` is the positional `vllm serve` model argument. When the
     # model is supplied only through `--config`, argparse populates `model`
     # while leaving `model_tag` unset. The Rust frontend requires
