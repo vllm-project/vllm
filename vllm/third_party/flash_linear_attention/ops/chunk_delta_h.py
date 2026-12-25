@@ -10,11 +10,13 @@
 
 import torch
 
+from vllm import envs
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .op import exp, exp2
-from .utils import FLA_CHUNK_SIZE, use_cuda_graph
+from .utils import FLA_CHUNK_SIZE, use_cdna3_launchers, use_cuda_graph
 
 NUM_WARPS = [2, 4, 8, 16]
 # Triton's AMD backend fails to lower this kernel with num_stages=4.
@@ -26,6 +28,20 @@ if torch.version.hip:
     _CHUNK_DELTA_H_NUM_STAGES = [1] if on_gfx1250() else [2, 3]
 else:
     _CHUNK_DELTA_H_NUM_STAGES = [2, 3, 4]
+
+
+def _prune_configs(configs, named_args, **kwargs):
+    # Batch invariance: on sm100, num_warps=4 and num_warps=2 use different
+    # MMA instructions that round differently. Cold prefills and prefix-cache
+    # hits get separate autotune keys, so each could pick a different one.
+    if envs.VLLM_BATCH_INVARIANT:
+        return [c for c in configs if c.num_warps == 4]
+    # With K > 64 the 2-warp BV=64 tile spills the recurrent state to local
+    # memory. Benchmarking it on a cold autotune cache reserves about 1.4 GiB
+    # of device memory (A100), which memory profiling takes from the KV cache.
+    if current_platform.is_cuda() and {**named_args, **kwargs}["K"] > 64:
+        return [c for c in configs if not (c.num_warps == 2 and c.kwargs["BV"] == 64)]
+    return configs
 
 
 @triton.heuristics(
@@ -47,6 +63,7 @@ else:
         for BV in [32, 64]
     ],
     key=["H", "K", "V", "BT"],
+    prune_configs_by={"early_config_prune": _prune_configs},
     use_cuda_graph=use_cuda_graph,
 )
 @triton.jit(
@@ -369,7 +386,7 @@ def chunk_gated_delta_rule_fwd_h(
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), N * H)
 
-    chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
+    args = dict(
         k=k,
         v=u,
         w=w,
@@ -391,4 +408,10 @@ def chunk_gated_delta_rule_fwd_h(
         BT=BT,
         USE_EXP2=use_exp2,
     )
+    if use_cdna3_launchers:
+        from .cdna3 import chunk_gated_delta_rule_fwd_h_cdna3
+
+        chunk_gated_delta_rule_fwd_h_cdna3(grid, args, num_seq_heads=N * H)
+    else:
+        chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](**args)
     return h, v_new, final_state

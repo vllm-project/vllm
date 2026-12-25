@@ -10,7 +10,6 @@ running partial block. Residual blocks are stored in bf16; mixes are fp32.
 Looped checkpoints (`loop_config`) are `Inkling2LoopModel` (`loop.py`).
 """
 
-from collections import Counter
 from collections.abc import Callable, Hashable, Iterable, Sequence
 from typing import Any
 
@@ -187,6 +186,7 @@ class Inkling2DecoderLayer(nn.Module):
                 kernel_size=config.sconv_kernel_size,
                 prefix=f"{prefix}.conv_state" + (f".pass{p}" if p else ""),
                 replicate_hidden=True,
+                sparse_history=True,
             )
             for p in range(num_passes)
         )
@@ -210,7 +210,9 @@ class Inkling2DecoderLayer(nn.Module):
             if quant_config is not None and quant_config.is_mxfp8_layer(layer_id)
             else "nvfp4"
         )
-        self.mlp = Inkling2MoE(config, expert_format, config.layer_visit_ids(layer_id))
+        self.mlp = Inkling2MoE(
+            config, expert_format, config.layer_visit_ids(layer_id), f"{prefix}.mlp"
+        )
         self.attn_sconv, self.mlp_sconv = (
             Inkling2ShortConv(
                 config.hidden_size, config.sconv_kernel_size, self.conv_state, stream
@@ -765,7 +767,6 @@ class Inkling2ForConditionalGeneration(
             "mlp_queries": num_layers,
         }
         loaded: set[str] = set()
-        loaded_shards: set[tuple[str, int]] = set()
         visual_weights: list[tuple[str, torch.Tensor]] = []
         for name, weight in weights:
             if name.startswith("model.visual."):
@@ -803,19 +804,11 @@ class Inkling2ForConditionalGeneration(
             )
             if shard_id is None:
                 loader(param, weight)
-                loaded.add(name)
             else:
                 loader(param, weight, shard_id)
-                loaded_shards.add((name, shard_id))
-        num_shards = Counter(new for new, _ in self._shards.values())
-        for name, count in Counter(name for name, _ in loaded_shards).items():
-            fused = next(f for f in num_shards if f in name)
-            if count == num_shards[fused]:
-                loaded.add(name)
+            loaded.add(name)
         if self.visual is not None:
             loaded |= {f"visual.{n}" for n in self.visual.load_weights(visual_weights)}
-        if missing := params.keys() - loaded:
-            raise ValueError(f"Missing checkpoint tensors: {sorted(missing)}")
         return loaded
 
 

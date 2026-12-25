@@ -7,7 +7,8 @@ import logging
 import pytest
 import regex as re
 
-from vllm.config import VllmConfig
+from vllm.compilation.cuda_graph import CUDAGraphLogging, CUDAGraphStat
+from vllm.config import CompilationConfig, CUDAGraphMode, VllmConfig
 from vllm.config.device import DeviceConfig
 from vllm.v1.engine import FinishReason
 from vllm.v1.metrics.loggers import StatLoggerManager
@@ -186,3 +187,59 @@ def test_quiet_intervals_drop_to_debug(manager, caplog_vllm):
     record = _log_and_capture(manager, caplog_vllm)
     assert record.levelno == logging.INFO
     assert _throughput(record.getMessage(), "Avg generation") > 0
+
+
+def test_cudagraph_summary_groups_steps_by_mode_and_batch():
+    """Each interval summarizes steps per (mode, batch kind) with their share,
+    tokens and padding, and counts the eager steps that no prefill graph could
+    hold, the case raising max_prefill_cudagraph_capture_tokens fixes."""
+    cudagraph_logging = CUDAGraphLogging(
+        CompilationConfig(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            max_prefill_cudagraph_capture_tokens=512,
+            max_decode_cudagraph_capture_requests=128,
+            max_decode_cudagraph_capture_tokens=512,
+        )
+    )
+    steps = [(120, 128, "FULL", True)] * 3 + [
+        (300, 320, "PIECEWISE", False),
+        (700, 700, "NONE", False),
+        (400, 400, "NONE", False),
+    ]
+    for unpadded, padded, mode, is_decode in steps:
+        cudagraph_logging.observe(
+            CUDAGraphStat(unpadded, padded, padded - unpadded, mode, is_decode)
+        )
+    assert cudagraph_logging.summary().splitlines() == [
+        (
+            "CUDA graphs: 6 steps, 33.3% eager (configured FULL_AND_PIECEWISE, "
+            "PIECEWISE prefill graphs up to 512 tokens, FULL decode graphs up to "
+            "128 requests within 512 tokens):"
+        ),
+        "| Mode      | Batch   | Steps | Share | Avg tokens | Max tokens | Padding |",
+        "| --------- | ------- | ----- | ----- | ---------- | ---------- | ------- |",
+        "| FULL      | decode  | 3     | 50.0% | 120        | 120        | 6.2%    |",
+        "| PIECEWISE | prefill | 1     | 16.7% | 300        | 300        | 6.2%    |",
+        "| NONE      | prefill | 2     | 33.3% | 550        | 700        | 0.0%    |",
+        (
+            "1 of 2 eager steps had more tokens than "
+            "max_prefill_cudagraph_capture_tokens=512."
+        ),
+    ]
+
+
+def test_cudagraph_summary_shared_routine_has_no_request_limit():
+    """FULL mode captures no request-keyed decode graphs: decode batches replay
+    the token-keyed graphs, so only the token limit applies to them."""
+    cudagraph_logging = CUDAGraphLogging(
+        CompilationConfig(
+            cudagraph_mode=CUDAGraphMode.FULL,
+            max_prefill_cudagraph_capture_tokens=512,
+            max_decode_cudagraph_capture_requests=128,
+        )
+    )
+    cudagraph_logging.observe(CUDAGraphStat(120, 128, 8, "FULL", True))
+    assert cudagraph_logging.summary().splitlines()[0] == (
+        "CUDA graphs: 1 steps, 0.0% eager (configured FULL, FULL graphs for decode "
+        "and prefill up to 512 tokens):"
+    )

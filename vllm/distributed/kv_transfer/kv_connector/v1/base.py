@@ -68,7 +68,7 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
     from vllm.v1.request import Request
 
 # s_tensor_list, d_tensor_list, s_indices, d_indices, direction
@@ -82,6 +82,26 @@ CopyBlocksOp = Callable[
     ],
     None,
 ]
+
+
+@dataclass(frozen=True)
+class KVLoadRange:
+    """Half-open absolute token range assigned to one connector.
+
+    A boundary shared by two sources is aligned for both connectors and the
+    scheduler's KV block layout. Only a terminal range may end in a partial
+    scheduler block.
+    """
+
+    start_token: int
+    end_token: int
+    window_group_ids: tuple[int, ...] = ()
+    window_end_token: int | None = None
+
+    @property
+    def num_tokens(self) -> int:
+        return self.end_token - self.start_token
+
 
 logger = init_logger(__name__)
 
@@ -97,6 +117,17 @@ class KVConnectorTransferResults:
     finished_sending: set[str] = field(default_factory=set)
     finished_recving: set[str] = field(default_factory=set)
     failed_recving: set[str] = field(default_factory=set)
+    kv_checksums: dict[str, bytes] = field(default_factory=dict)
+    """Producer KV checksums of loads, reported once on receipt (before or
+    with the load's `finished_recving`), by connectors that carry them in
+    their own messages (see `SchedulerOutput.kv_checksums_to_send`)."""
+    # Requests whose synchronous load (load_kv_async=False) failed: the
+    # forward pass ran on incomplete KV. Report a request in the same step
+    # that loaded it; any worker may report it. The scheduler evicts every
+    # block the load wrote, in every KV cache group, and recomputes the
+    # request from scratch, without loading it again, or fails it, per
+    # kv_load_failure_policy.
+    failed_sync_recving: set[str] = field(default_factory=set)
 
 
 class SupportsHMA(ABC):
@@ -366,12 +397,14 @@ class KVConnectorBase_V1(ABC):
         """
         return self._connector_metadata is not None
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: "KVCacheViews"):
         """Initialize with the KV caches. Useful for pre-registering the
         KV Caches in the KVConnector (e.g. for NIXL).
 
         Args:
-            kv_caches: dictionary of layer names, kv cache
+            kv_caches: the per-layer cache views by layer name, with the
+                memory they view (`memory`): what to register and where each
+                layer's pages are in it.
 
         """
         return
@@ -414,7 +447,10 @@ class KVConnectorBase_V1(ABC):
 
     def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata):
         """Handle preempted requests or evicted blocks BEFORE they are overwritten.
-        Needed for connectors which use async saves (e.g., OffloadingConnector)
+
+        The model runner calls this before updating request state, including
+        steps with no scheduled tokens. Connectors with asynchronous saves must
+        ensure their reads complete before page reuse.
         """
         return
 
@@ -493,11 +529,14 @@ class KVConnectorBase_V1(ABC):
         to track which workers are done.
 
         Returns:
-            ids of requests that have finished asynchronous transfer
-            (requests that previously returned True from request_finished()),
-            tuple of (sending/saving ids, recving/loading ids).
-            The finished saves/sends req ids must belong to a set provided in a
-            call to this method (this call or a prior one).
+            ids of requests that have finished asynchronous transfer,
+            tuple of (sending/saving ids, recving/loading ids). Report each
+            completed send only once per worker. Normally these requests
+            previously returned True from request_finished() and their ids were
+            provided in this call or a prior one. A connector reporting sends
+            earlier must defer their release in update_connector_output() until
+            request_finished() and discard completions for requests whose blocks
+            have already been freed.
 
         """
         return None, None
@@ -601,6 +640,25 @@ class KVConnectorBase_V1(ABC):
         """
         return self._kv_cache_config.prefix_cacheable_group_ids
 
+    def get_loaded_kv_cache_group_ids_for_prefix(
+        self, request: "Request", end_token: int
+    ) -> tuple[int, ...]:
+        """Groups restored at the adopted endpoint, before block allocation."""
+        return self.get_loaded_kv_cache_group_ids(request)
+
+    def get_loadable_window_group_ids(
+        self, request: "Request", end_token: int
+    ) -> tuple[int, ...]:
+        """Complete SWA windows, or Mamba / ring-buffer states, available at
+        this endpoint for a range load.
+
+        Resolve availability during prefix lookup, including window-only hits.
+        Returning a group commits to restoring its whole window for the same
+        request history, not just the overlap with the assigned prefix range.
+        The default does not opt into independent window loading.
+        """
+        return ()
+
     @abstractmethod
     def get_num_new_matched_tokens(
         self,
@@ -679,6 +737,47 @@ class KVConnectorBase_V1(ABC):
 
         """
         pass
+
+    @property
+    def supports_load_range(self) -> bool:
+        """Whether this connector accepts an explicitly assigned load range.
+
+        MultiConnector only composes children whose lookup results agree on
+        synchronous versus asynchronous loading; otherwise it uses one child.
+        """
+        return False
+
+    @property
+    def load_range_alignment(self) -> int | None:
+        """Additional positive alignment for inter-source boundaries.
+
+        MultiConnector combines this value with the scheduler block size and
+        the neighboring connector's requirement. `None` adds no constraint.
+        """
+        return None
+
+    def update_state_after_alloc_for_range(
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks",
+        load_range: KVLoadRange,
+    ) -> None:
+        """Load an absolute token range into the request's allocated blocks.
+
+        `blocks` is the request's complete allocated block table, not a view
+        sliced to `load_range`. Implementations must locate each KV group's
+        destination blocks from the absolute token offsets. The token range
+        loads full-attention groups only. Restore only the SWA groups named in
+        `window_group_ids`, each with its full window at `window_end_token`.
+        An empty token range can carry a window-only load. A Mamba or
+        ring-buffer group named in `window_group_ids` is restored as its state
+        at `window_end_token`. The scheduler may shorten the lookup's prefix
+        before assigning ranges. A later
+        `update_state_after_alloc(request, blocks, 0)` is allowed and must
+        remain a no-load operation. Load failures follow the
+        `get_block_ids_with_load_errors` contract.
+        """
+        raise NotImplementedError
 
     @abstractmethod
     def build_connector_meta(
@@ -777,6 +876,10 @@ class KVConnectorBase_V1(ABC):
     def has_pending_block_frees(self) -> bool:
         """Whether pending transfers can release blocks instead of preemption."""
         return False
+
+    def can_preempt(self, request_id: str) -> bool:
+        """Whether KV pressure or a prefix-cache reset may preempt this request."""
+        return True
 
     def has_pending_push_work(self) -> bool:
         """Return True if the connector has push-mode work that requires

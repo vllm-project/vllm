@@ -3,6 +3,7 @@
 
 from collections.abc import Sequence as GenericSequence
 from dataclasses import dataclass
+from typing import cast
 
 import torch
 import torch.types
@@ -38,7 +39,7 @@ class LoRALayerWeights:
         """Optimize the LoRA by merging the scaling into lora_b."""
         if self.scaling == 1:
             return self
-        self.lora_b *= self.scaling
+        self.lora_b = self.lora_b * self.scaling
         self.scaling = 1
         return self
 
@@ -122,12 +123,12 @@ class PackedLoRALayerWeights(LoRALayerWeights):
             lora_alpha=0,
             lora_a=lora_a,
             lora_b=lora_b,
-            scaling=scaling,  # type: ignore
+            scaling=scaling,
         )
         self.lora_alphas = lora_alphas
         if scaling is None:
-            self.scaling = [  # type: ignore
-                lora_alpha / self.rank  # type: ignore # noqa
+            self.scaling = [
+                lora_alpha / self.rank  # noqa
                 for lora_alpha in self.lora_alphas
             ]
 
@@ -152,10 +153,7 @@ class PackedLoRALayerWeights(LoRALayerWeights):
             [lora.lora_alpha if lora is not None else None for lora in loras],
             [lora.lora_a if lora is not None else None for lora in loras],
             [lora.lora_b if lora is not None else None for lora in loras],
-            scaling=[
-                1 if lora is not None else None  # type: ignore
-                for lora in loras
-            ],
+            scaling=[1 if lora is not None else None for lora in loras],
         )
         return obj
 
@@ -283,11 +281,15 @@ class PackedLoRALayerWeights(LoRALayerWeights):
 
     def optimize(self) -> "PackedLoRALayerWeights":
         """Optimize the LoRA by merging the scaling into lora_b."""
+        scaling = cast("list[float | None]", self.scaling)
         for i in range(len(self.lora_b)):
-            if self.scaling[i] == 1 or self.lora_b[i] is None:  # type: ignore
+            lora_b = self.lora_b[i]
+            scale = scaling[i]
+            if scale == 1 or lora_b is None:
                 continue
-            self.lora_b[i] *= self.scaling[i]  # type: ignore
-            self.scaling[i] = 1  # type: ignore
+            assert scale is not None
+            self.lora_b[i] = lora_b * scale
+            scaling[i] = 1
         return self
 
     @property

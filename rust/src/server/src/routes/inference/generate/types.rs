@@ -7,7 +7,7 @@ use llm_multimodal::MediaContentPart;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use serde_with::DefaultOnNull;
-use vllm_engine_core_client::protocol::output::StopReason;
+use vllm_engine_core_client::protocol::output::{AuxObject, StopReason};
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_llm::WeightVersionSpan;
 use vllm_text::SamplingParams;
@@ -16,7 +16,9 @@ use super::features::MultiModalFeatures;
 use crate::routes::openai::utils::metrics::{
     SpeculativeDecodingMetrics, StreamingSpeculativeDecodingMetrics,
 };
-use crate::routes::openai::utils::types::{ChatLogProbs, StreamOptions, StringOrArray, Usage};
+use crate::routes::openai::utils::types::{
+    ChatLogProbs, PromptLogprobs, StreamOptions, StringOrArray, Usage,
+};
 
 /// Sampling parameters for the token-in/token-out generate API.
 ///
@@ -135,6 +137,9 @@ pub(super) struct GenerateResponseChoice {
     pub routed_experts: Option<String>,
     pub sampling_mask: Option<Vec<Vec<u32>>>,
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
+    /// Listing of the auxiliary outputs in the object store, set when the
+    /// engine writes them there.
+    pub aux_objects: Option<Vec<AuxObject>>,
 }
 
 /// Mirrors the Python vLLM `GenerateResponseStreamChoice` class.
@@ -154,6 +159,9 @@ pub(super) struct GenerateResponseStreamChoice {
     pub sampling_mask: Option<Vec<Vec<u32>>>,
     /// Set on the final chunk only; covers the whole output.
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
+    /// Listing of the auxiliary outputs in the object store, set on the final
+    /// chunk when the engine writes them there.
+    pub aux_objects: Option<Vec<AuxObject>>,
 }
 
 /// Mirrors the Python vLLM `GenerateStreamResponse` class.
@@ -182,7 +190,7 @@ pub(super) struct GenerateResponse {
     pub usage: Usage,
     pub output_mode: GenerateOutputMode,
     pub choices: Vec<GenerateResponseChoice>,
-    pub prompt_logprobs: Option<Vec<Option<HashMap<u32, GenerateLogprob>>>>,
+    pub prompt_logprobs: Option<PromptLogprobs>,
     /// Base64 `.npy` float32 array, as Python `numpy2base64` encodes it.
     pub prompt_token_id_logprobs: Option<String>,
     pub prompt_token_ids: Option<Vec<u32>>,
@@ -235,7 +243,7 @@ pub(super) struct GenerateLogProbs {
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct GenerateLogProbsContent {
     pub token_id: u32,
-    pub logprob: f32,
+    pub logprob: f64,
     pub rank: Option<u32>,
     pub top_logprobs: Vec<GenerateLogProb>,
 }
@@ -244,16 +252,8 @@ pub(super) struct GenerateLogProbsContent {
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct GenerateLogProb {
     pub token_id: u32,
-    pub logprob: f32,
+    pub logprob: f64,
     pub rank: Option<u32>,
-}
-
-/// Mirrors the Python vLLM `Logprob` class used in prompt-logprobs payloads.
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct GenerateLogprob {
-    pub logprob: f32,
-    pub rank: Option<u32>,
-    pub decoded_token: Option<String>,
 }
 
 #[cfg(test)]

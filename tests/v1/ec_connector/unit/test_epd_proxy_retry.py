@@ -39,14 +39,6 @@ def proxy():
     return module
 
 
-class _Response:
-    def __init__(self, params):
-        self._params = params
-
-    async def read(self):
-        return msgspec.json.encode({"kv_transfer_params": self._params})
-
-
 def test_maybe_prefill_leaves_the_caller_body_untouched(proxy, monkeypatch):
     """A decode retry re-enters this function with the body it was given.
 
@@ -58,7 +50,7 @@ def test_maybe_prefill_leaves_the_caller_body_untouched(proxy, monkeypatch):
 
     async def _stage(req_data, p_url, req_id, dp_rank=None):
         assert "kv_transfer_params" not in req_data
-        return _Response(served.pop(0))
+        return served.pop(0)
 
     monkeypatch.setattr(proxy, "process_prefill_stage", _stage)
 

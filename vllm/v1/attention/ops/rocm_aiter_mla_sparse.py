@@ -5,6 +5,7 @@ import importlib
 import inspect
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 from importlib.util import find_spec
 
 import torch
@@ -17,6 +18,7 @@ from vllm.distributed import get_tp_group
 from vllm.distributed.parallel_state import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import (
@@ -37,7 +39,6 @@ if current_platform.is_rocm():
     from vllm.platforms.rocm import (
         _ON_GFX942,
         _ON_GFX950,
-        _ON_GFX1151,
         _ON_GFX1250,
         _ON_RDNA,
         get_cdna_version,
@@ -45,7 +46,6 @@ if current_platform.is_rocm():
 else:
     _ON_GFX942 = False
     _ON_GFX950 = False
-    _ON_GFX1151 = False
     _ON_GFX1250 = False
     _ON_RDNA = False
 
@@ -1370,6 +1370,13 @@ def _apply_candidate_mask_strided(
     )
 
 
+def _prefill_k_workspace_specs(
+    rows: int, head_dim: int
+) -> tuple[tuple[tuple[int, int], torch.dtype], ...]:
+    """Gathered indexer K values and their fp32 scale bytes."""
+    return ((rows, head_dim), FP8_DTYPE), ((rows, 4), torch.uint8)
+
+
 def _max_decode_logits_rows(num_batched_tokens: int) -> int:
     """Upper bound on decode rows the paged-MQA logits buffer can ever hold.
 
@@ -1394,6 +1401,76 @@ def _max_decode_logits_rows(num_batched_tokens: int) -> int:
     speculative_config = getattr(vllm_config, "speculative_config", None)
     num_spec = getattr(speculative_config, "num_speculative_tokens", 0) or 0
     return min(num_batched_tokens, max_num_seqs * (1 + num_spec))
+
+
+class Gfx942FlyDslDecodeTopKKernel(
+    VllmJitKernel["Gfx942FlyDslDecodeTopKKernel.CompileKey"]
+):
+    """Warm the FlyDSL decode top-k that MI300X/MI325X run for DSA decode.
+
+    Full decode graphs build it during capture. Any other decode step picks it
+    from the batch's context length, so without warmup the first one at 16K+
+    context builds it mid-step. AITER builds one module for few rows and one
+    for many, so one row and the most decode rows cover every batch.
+    """
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        topk_tokens: int
+        width: int
+        num_rows: int
+
+    def get_warmup_keys(  # type: ignore[override]
+        self,
+        *,
+        topk_tokens: int,
+        compress_ratio: int,
+        width: int,
+        max_rows: int,
+    ) -> list[CompileKey]:
+        from vllm._aiter_ops import (
+            _GFX942_DSA_FLYDSL_MAX_DECODE_ROWS,
+            rocm_aiter_ops,
+        )
+
+        if not rocm_aiter_ops.is_gfx942_dsa_decode_top_k_enabled():
+            return []
+        max_rows = min(max_rows, _GFX942_DSA_FLYDSL_MAX_DECODE_ROWS)
+        return [
+            self.CompileKey(topk_tokens, width, num_rows)
+            for num_rows in sorted({1, max_rows})
+            if rocm_aiter_ops.is_indexer_top_k_supported(
+                is_prefill=False,
+                compress_ratio=compress_ratio,
+                num_rows=num_rows,
+                max_valid_seq_len=width,
+                topk_tokens=topk_tokens,
+            )
+        ]
+
+    def compile(self, compile_key: CompileKey) -> None:
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        num_rows, width = compile_key.num_rows, compile_key.width
+        # Profiling reserved the decode logits buffer at this bound already.
+        logits = _decode_logits_workspace(num_rows, width).normal_()
+        seq_lens = torch.full(
+            (num_rows,), width, dtype=torch.int32, device=logits.device
+        )
+        indices = torch.empty(
+            (num_rows, compile_key.topk_tokens),
+            dtype=torch.int32,
+            device=logits.device,
+        )
+        # FlyDSL compiles on first launch; AITER has no compile-only entry for it.
+        rocm_aiter_ops.indexer_top_k_decode(
+            logits, 1, seq_lens, indices, compile_key.topk_tokens
+        )
+        torch.accelerator.synchronize()
+        self._compiled_cache[compile_key] = True
+
+
+_GFX942_FLYDSL_DECODE_TOP_K_KERNEL = Gfx942FlyDslDecodeTopKKernel()
 
 
 def _gathers_shardq_topk(k_cache_prefix: str) -> bool:
@@ -1518,10 +1595,11 @@ def rocm_aiter_sparse_attn_indexer(
         workspace_manager = current_workspace_manager()
 
         # Prefill k_fp8 and k_scale buffers, used by
-        # rocm_aiter_sparse_attn_indexer's prefill path
+        # rocm_aiter_sparse_attn_indexer's prefill path. PCP+DCP adds the
+        # all-gather destination and the de-interleaved result.
+        num_k_buffers = 3 if use_pcp and dcp_world_size > 1 else 1
         workspace_manager.get_simultaneous(
-            ((total_seq_lens, head_dim), FP8_DTYPE),
-            ((total_seq_lens, 4), torch.uint8),
+            *_prefill_k_workspace_specs(total_seq_lens, head_dim) * num_k_buffers
         )
 
         # Decode logits buffer, used by rocm_fp8_paged_mqa_logits.
@@ -1541,9 +1619,26 @@ def rocm_aiter_sparse_attn_indexer(
         # VLLM_SPARSE_INDEXER_MAX_LOGITS_MB via chunking in
         # split_indexer_prefill_chunks; decode logits are smaller.
         max_logits_elems = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
-        _ = torch.empty(
+        max_logits = torch.empty(
             max_logits_elems, dtype=torch.uint8, device=hidden_states.device
         )
+        # The DCP top-k merge allocates its candidates on top of the live
+        # logits: run it at the largest row count a step can merge.
+        merge_rows = decode_rows if use_pcp else hidden_states.shape[0]
+        if dcp_world_size > 1 and topk_indices_buffer is not None and merge_rows:
+            logits = max_logits.view(torch.float32)
+            logits = logits[: logits.numel() // merge_rows * merge_rows]
+            _merge_dcp_topk_global(
+                logits.view(merge_rows, -1),
+                topk_indices_buffer[:merge_rows, :topk_tokens].fill_(-1),
+                topk_tokens,
+                dcp_rank,
+                dcp_world_size,
+                cp_interleave,
+                row_starts=torch.zeros(
+                    merge_rows, dtype=torch.int32, device=hidden_states.device
+                ),
+            )
         if topk_indices_buffer is not None:
             reserve_shardq_exchange(k_cache_prefix, q_fp8, weights, topk_indices_buffer)
 
@@ -1569,6 +1664,9 @@ def rocm_aiter_sparse_attn_indexer(
             use_pcp,
             pcp_shard_decode_requests,
             cache_layout=cache_layout,
+            dcp_rank=dcp_rank,
+            dcp_world_size=dcp_world_size,
+            cp_interleave=cp_interleave,
         )
     layer_attn_metadata = attn_metadata[k_cache_prefix]
     assert isinstance(layer_attn_metadata, DeepseekV32IndexerMetadata)
@@ -1578,6 +1676,7 @@ def rocm_aiter_sparse_attn_indexer(
     has_decode = layer_attn_metadata.num_decodes > 0
     has_prefill = layer_attn_metadata.num_prefills > 0
     num_decode_tokens = layer_attn_metadata.num_decode_tokens
+    pcp_partitioned = layer_attn_metadata.pcp_partitioned
     topk_indices_buffer[: hidden_states.shape[0]] = -1
 
     # during speculative decoding, k may be padded to the CUDA graph batch
@@ -1585,7 +1684,7 @@ def rocm_aiter_sparse_attn_indexer(
     # Keep PCP padding so every rank contributes the same all-gather shape.
     num_tokens = slot_mapping.shape[0]
     if k is not None:
-        if use_pcp and num_tokens > k.shape[0]:
+        if pcp_partitioned:
             num_tokens //= get_pcp_group().world_size
         k = k[:num_tokens]
     elif not skip_k_cache_insert:
@@ -1596,7 +1695,7 @@ def rocm_aiter_sparse_attn_indexer(
             k,
             slot_mapping,
             num_decode_tokens,
-            use_pcp,
+            pcp_partitioned,
             pcp_shard_decode_requests=pcp_shard_decode_requests,
         )
         indexer_k_quant_and_cache_triton(
@@ -1619,9 +1718,22 @@ def rocm_aiter_sparse_attn_indexer(
         assert prefill_metadata is not None
 
         workspace_manager = current_workspace_manager()
-        k_fp8_full, k_scale_full = workspace_manager.get_simultaneous(
-            ((total_seq_lens, head_dim), FP8_DTYPE),
-            ((total_seq_lens, 4), torch.uint8),
+        gather_specs: tuple[tuple[tuple[int, int], torch.dtype], ...] = ()
+        pcp_chunks = [
+            (c, c.pcp_deinterleave_idx)
+            for c in prefill_metadata.chunks
+            if c.pcp_deinterleave_idx is not None
+        ]
+        if pcp_chunks:
+            gathered_rows = max(
+                dcp_world_size * c.local_total_seq_lens for c, _ in pcp_chunks
+            )
+            out_rows = max(idx.shape[0] for _, idx in pcp_chunks)
+            gather_specs = _prefill_k_workspace_specs(
+                gathered_rows, head_dim
+            ) + _prefill_k_workspace_specs(out_rows, head_dim)
+        k_fp8_full, k_scale_full, *gather_bufs = workspace_manager.get_simultaneous(
+            *_prefill_k_workspace_specs(total_seq_lens, head_dim), *gather_specs
         )
         # Under ShardQ the chunks index the shardq_gather_indices tokens. The
         # candidate source and consumers keep their rows in that order too.
@@ -1629,9 +1741,14 @@ def rocm_aiter_sparse_attn_indexer(
         if (indices := prefill_metadata.shardq_gather_indices) is not None:
             prefill_q, prefill_weights = q_fp8[indices], weights[indices]
         for chunk in prefill_metadata.chunks:
+            deinterleave_idx = chunk.pcp_deinterleave_idx
             local_length = chunk.total_seq_lens
             cu_lens, token_to_seq = chunk.cu_seq_lens, chunk.token_to_seq
             if dcp_world_size > 1:
+                # Gather this rank's KV shard. PCP+DCP all-gathers the shards
+                # into the global token order below; DCP alone merges the
+                # per-rank top-k instead.
+                assert chunk.local_cu_seq_lens is not None
                 local_length = chunk.local_total_seq_lens
                 cu_lens = chunk.local_cu_seq_lens
                 token_to_seq = (
@@ -1642,7 +1759,8 @@ def rocm_aiter_sparse_attn_indexer(
                     ).to(torch.int32)
                     - 1
                 )
-                if local_length == 0:
+                # Under PCP+DCP every rank must still enter the all-gather.
+                if local_length == 0 and deinterleave_idx is None:
                     selected = topk_indices_buffer[
                         chunk.token_start : chunk.token_end, :topk_tokens
                     ]
@@ -1664,7 +1782,7 @@ def rocm_aiter_sparse_attn_indexer(
             k_scale = k_scale_full[:local_length]
             # Query-split sub-chunks of one request share the K workspace
             # filled by the first sub-chunk.
-            if not chunk.skip_kv_gather:
+            if not chunk.skip_kv_gather and local_length > 0:
                 cp_gather_indexer_k_quant_cache_triton(
                     kv_cache,
                     k_fp8,
@@ -1673,6 +1791,18 @@ def rocm_aiter_sparse_attn_indexer(
                     cu_lens,
                     token_to_seq=token_to_seq,
                     cache_layout=resolved_cache_layout,
+                )
+            if deinterleave_idx is not None:
+                from vllm.model_executor.layers.sparse_attn_indexer import (
+                    dcp_gather_kv_rows,
+                )
+
+                gathered_fp8, gathered_scale, out_fp8, out_scale = gather_bufs
+                k_fp8 = dcp_gather_kv_rows(
+                    k_fp8, deinterleave_idx, gathered_fp8, out_fp8
+                )
+                k_scale = dcp_gather_kv_rows(
+                    k_scale, deinterleave_idx, gathered_scale, out_scale
                 )
             logits = rocm_fp8_mqa_logits(
                 prefill_q[chunk.token_start : chunk.token_end],
@@ -1736,15 +1866,16 @@ def rocm_aiter_sparse_attn_indexer(
                     logits.stride(1),
                     topk_tokens,
                 )
-            _merge_dcp_topk_global(
-                logits,
-                topk_indices,
-                topk_tokens,
-                dcp_rank,
-                dcp_world_size,
-                cp_interleave,
-                chunk.cu_seqlen_ks,
-            )
+            if deinterleave_idx is None:
+                _merge_dcp_topk_global(
+                    logits,
+                    topk_indices,
+                    topk_tokens,
+                    dcp_rank,
+                    dcp_world_size,
+                    cp_interleave,
+                    chunk.cu_seqlen_ks,
+                )
 
         exchange_shardq_topk(
             k_cache_prefix, prefill_metadata, topk_indices_buffer, topk_tokens
@@ -3851,6 +3982,7 @@ def _sparse_attn_decode_reduce_kernel(
     HAS_ATTN_SINK: tl.constexpr,
     ADAPTIVE_SPLITS: tl.constexpr,
     COMB_DIM: tl.constexpr,
+    COMB_BLOCK: tl.constexpr,
     BLOCK_H: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
     SPLITS_PAD: tl.constexpr,
@@ -3864,7 +3996,18 @@ def _sparse_attn_decode_reduce_kernel(
 
     head_offsets = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
     head_mask = head_offsets < num_heads
-    comb_offsets = tl.arange(0, COMB_DIM)
+    tl.static_assert(
+        COMB_BLOCK == COMB_DIM or not (FUSE_INV_ROPE or QUANT_OUT),
+        "fused inv-RoPE/MXFP8 epilogues need a power-of-two COMB_DIM",
+    )
+
+    comb_offsets = tl.arange(0, COMB_BLOCK)
+
+    # Preserve existing codegen for power-of-two widths.
+    if COMB_BLOCK == COMB_DIM:
+        comb_mask = tl.full([COMB_BLOCK], True, tl.int1)
+    else:
+        comb_mask = comb_offsets < COMB_DIM
     # SPLITS_PAD is NUM_SPLITS rounded up to a power of two so the parallel
     # split-axis load is a legal arange for any split count; padding lanes are
     # masked off.
@@ -3914,7 +4057,7 @@ def _sparse_attn_decode_reduce_kernel(
     # for each split only depends on the (already known) global max, so the
     # acc loads carry no cross-split dependency and the compiler can pipeline
     # them; only the cheap FMA into `acc` is loop-carried.
-    acc = tl.zeros((BLOCK_H, COMB_DIM), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_H, COMB_BLOCK), dtype=tl.float32)
     for s in tl.static_range(NUM_SPLITS):
         m_s = tl.load(
             part_m_ptr + query_idx * pm_stride0 + s * pm_stride_s + head_offsets,
@@ -3934,13 +4077,13 @@ def _sparse_attn_decode_reduce_kernel(
         if ADAPTIVE_SPLITS:
             acc_s = tl.load(
                 acc_base + comb_offsets[None, :],
-                mask=head_mask[:, None] & active_split[:, None],
+                mask=head_mask[:, None] & active_split[:, None] & comb_mask[None, :],
                 other=0.0,
             )
         else:
             acc_s = tl.load(
                 acc_base + comb_offsets[None, :],
-                mask=head_mask[:, None],
+                mask=head_mask[:, None] & comb_mask[None, :],
                 other=0.0,
             )
         acc += w_s[:, None] * acc_s
@@ -3986,7 +4129,7 @@ def _sparse_attn_decode_reduce_kernel(
     tl.store(
         out_row_ptr + comb_offsets[None, :],
         out.to(out_ptr.dtype.element_ty),
-        mask=head_mask[:, None],
+        mask=head_mask[:, None] & comb_mask[None, :],
     )
 
 
@@ -4501,6 +4644,7 @@ def _rocm_sparse_attn_decode_ragged_bf16_triton(
         HAS_ATTN_SINK=has_attn_sink,
         ADAPTIVE_SPLITS=False,
         COMB_DIM=comb_dim,
+        COMB_BLOCK=triton.next_power_of_2(comb_dim),
         BLOCK_H=1,
         NUM_SPLITS=num_splits,
         SPLITS_PAD=triton.next_power_of_2(num_splits),
@@ -4843,6 +4987,7 @@ def _rocm_sparse_attn_decode_ragged_triton(
         HAS_ATTN_SINK=has_attn_sink,
         ADAPTIVE_SPLITS=adaptive_splits,
         COMB_DIM=comb_dim,
+        COMB_BLOCK=triton.next_power_of_2(comb_dim),
         BLOCK_H=1,
         NUM_SPLITS=num_splits,
         SPLITS_PAD=triton.next_power_of_2(num_splits),

@@ -25,6 +25,7 @@ from flashinfer.utils import (
     FP4Tensor,
     get_device_sm_count,
     get_trtllm_gen_multi_ctas_kv_counter_bytes,
+    is_fa3_prefill_head_dim_supported,
 )
 from typing_extensions import override
 
@@ -102,6 +103,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     KVQuantMode,
     MultiComponentSpec,
+    get_kv_quant_mode,
     is_quantized_kv_cache,
 )
 from vllm.v1.utils import CpuGpuBuffer
@@ -511,6 +513,7 @@ class TrtllmDCPContextWrapper:
         k_scale: float,
         v_scale: float,
         return_lse: bool,
+        q_scale: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert return_lse
         q = canonicalize_singleton_dim_strides(q.contiguous())
@@ -528,7 +531,7 @@ class TrtllmDCPContextWrapper:
                 seq_lens=self._seq_lens,
                 max_q_len=self._max_q_len,
                 max_kv_len=self._max_kv_len,
-                bmm1_scale=self._sm_scale * k_scale,
+                bmm1_scale=self._sm_scale * q_scale * k_scale,
                 bmm2_scale=v_scale,
                 batch_size=self._seq_lens.shape[0],
                 cum_seq_lens_q=self._cum_seq_lens_q,
@@ -583,6 +586,7 @@ class BatchDCPPrefillWrapper:
         window_left: int,
         logits_soft_cap: float | None,
         q_data_type: torch.dtype,
+        model_dtype: torch.dtype,
         kv_cache_dtype: torch.dtype,
         prefill_fixed_split_size: int,
         disable_split_kv: bool,
@@ -612,6 +616,7 @@ class BatchDCPPrefillWrapper:
             logits_soft_cap=logits_soft_cap,
             q_data_type=q_data_type,
             kv_data_type=kv_cache_dtype,
+            o_data_type=model_dtype,
             fixed_split_size=prefill_fixed_split_size,
             disable_split_kv=disable_split_kv,
             block_tables=block_tables,
@@ -627,24 +632,27 @@ class BatchDCPPrefillWrapper:
             sm_scale=sm_scale,
             window_left=window_left,
             logits_soft_cap=logits_soft_cap,
-            q_data_type=q_data_type,
+            q_data_type=model_dtype,
         )
 
     def run(
         self,
         layer: torch.nn.Module,
-        prefill_query: torch.Tensor,
+        context_query: torch.Tensor,
+        new_token_query: torch.Tensor,
+        q_scale: float,
         kv_cache_tuple: tuple[torch.Tensor, torch.Tensor],
         key: torch.Tensor,
         value: torch.Tensor,
         out: torch.Tensor,
     ):
         prefill_query_across_dcp = get_dcp_group().all_gather(
-            prefill_query.contiguous(), dim=1
+            context_query.contiguous(), dim=1
         )
         output_context_tmp, lse_context_tmp = self._context.run(
             prefill_query_across_dcp,
             kv_cache_tuple,
+            q_scale=q_scale,
             k_scale=layer._k_scale_float,
             v_scale=layer._v_scale_float,
             return_lse=True,
@@ -658,7 +666,7 @@ class BatchDCPPrefillWrapper:
         lse_context = log2_lse_to_ln(lse_context.transpose(0, 1).contiguous())
 
         output_query, lse_query = self._new_tokens.run(
-            prefill_query,
+            new_token_query,
             key,
             value,
             return_lse=True,
@@ -1021,9 +1029,6 @@ class FlashInferMetadata:
     num_actual_tokens: int
     """Total number of tokens in the batch (excluding padding)."""
 
-    slot_mapping: torch.Tensor
-    """Tensor for writing K/V to the cache. Shape: [num_actual_tokens]"""
-
     # The data types of the query for prefill and decode.
     # On SM90, these two data types may be different.
     q_data_type_prefill: torch.dtype
@@ -1385,7 +1390,12 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
 
     def _resolve_cache_dtype(self) -> str:
         cache_dtype = self.cache_config.cache_dtype
-        if cache_dtype != "auto":
+        # A group whose quant mode differs from `cache_dtype` (e.g. FP8
+        # sliding-window layers under `nvfp4_swa_fp8`) takes its layers' dtype.
+        if (
+            cache_dtype != "auto"
+            and get_kv_quant_mode(cache_dtype) == self.kv_cache_spec.kv_quant_mode
+        ):
             return cache_dtype
 
         layer_cache_dtype = get_kv_cache_dtype_from_layers(
@@ -1409,6 +1419,24 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # to 1 explicitly, use model dtype for query.
         if self.vllm_config.attention_config.disable_flashinfer_q_quantization:
             return self.model_config.dtype
+
+        if self.use_dcp and self.cache_dtype.startswith("fp8"):
+            # DCP uses native paged prefill for the cached context. FA3 on
+            # Hopper can consume E4M3 queries; native FA2 needs a 16-bit Q.
+            if is_prefill and not (
+                current_platform.is_device_capability(90)
+                and self.kv_cache_dtype == FP8_DTYPE
+                and is_fa3_prefill_head_dim_supported(self.head_dim, self.head_dim)
+            ):
+                return self.model_config.dtype
+            if (
+                not is_prefill
+                and current_platform.is_device_capability_family(100)
+                and not can_use_trtllm_attention(
+                    self.num_qo_heads, self.num_kv_heads, is_prefill=False
+                )
+            ):
+                return self.model_config.dtype
 
         # self.cache_dtype is resolved per KV-cache group: it is "auto" when
         # this group is unquantized (e.g. --kv-cache-dtype-skip-layers), even
@@ -1986,7 +2014,6 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         attn_metadata = FlashInferMetadata(
             kv_cache_layout=self.kv_cache_layout,
             num_actual_tokens=num_actual_tokens,
-            slot_mapping=common_attn_metadata.slot_mapping,
             q_data_type_prefill=self.q_data_type_prefill,
             q_data_type_decode=self.q_data_type_decode,
             num_decodes=num_decodes,
@@ -2215,6 +2242,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                         window_left=self.window_left,
                         logits_soft_cap=self.logits_soft_cap,
                         q_data_type=self.q_data_type_prefill,
+                        model_dtype=self.model_config.dtype,
                         kv_cache_dtype=self.kv_cache_dtype,
                         prefill_fixed_split_size=self.prefill_fixed_split_size,
                         disable_split_kv=self.disable_split_kv,
@@ -2453,8 +2481,6 @@ class FlashInferImpl(AttentionImpl):
         self.logits_soft_cap = logits_soft_cap
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
 
-        self.num_queries_per_kv = self.num_heads // self.num_kv_heads
-
         if attn_type != AttentionType.DECODER:
             raise NotImplementedError(
                 "Encoder self-attention and "
@@ -2479,15 +2505,15 @@ class FlashInferImpl(AttentionImpl):
             num_heads, num_kv_heads, is_prefill=False
         )
         vllm_config = get_current_vllm_config_or_none()
-        # Query pre-quantization needs a single dtype for the whole query tensor.
-        # SM90 XQA needs BF16/FP16-Q for decode and FP8 for prefill,
-        # so only enable this for SM100 trtllm-gen where both use FP8-Q.
         self.supports_quant_query_input = (
             self.supports_xqa_or_trtllm_gen_decode
             and is_quantized_kv_cache(self.kv_cache_dtype)
             and current_platform.is_device_capability_family(100)
             and vllm_config is not None
             and not vllm_config.attention_config.disable_flashinfer_q_quantization
+        )
+        self.requires_unquantized_query = (
+            self.dcp_world_size > 1 and self.supports_quant_query_input
         )
         self.bmm1_scale: float | None = None
         self.bmm2_scale: float | None = None
@@ -2553,9 +2579,10 @@ class FlashInferImpl(AttentionImpl):
             )
             return False
         # XQA does not support FP8/NVFP4 output, so require trtllm-gen
-        # (SM100+) here.  Without that we cannot fuse the output quant.
+        # (SM100+) here. DCP prefill also cannot fuse output quantization.
         return (
             self.supports_xqa_or_trtllm_gen_decode
+            and self.dcp_world_size == 1
             and is_quantized_kv_cache(self.kv_cache_dtype)
             and current_platform.is_device_capability_family(100)
             and quant_key in (kFp8StaticTensorSym, kNvfp4Dynamic)
@@ -2584,7 +2611,7 @@ class FlashInferImpl(AttentionImpl):
             return layer._q_scale_float
         return 1.0
 
-    def get_xqa_bmm1_scale(self, layer: torch.nn.Module, q_data_type: torch.dtype):
+    def get_bmm1_scale(self, layer: torch.nn.Module, q_data_type: torch.dtype) -> float:
         bmm1_scale = self.scale
         if is_quantized_kv_cache(self.kv_cache_dtype):
             bmm1_scale *= self.get_q_scale(layer, q_data_type)
@@ -2625,6 +2652,7 @@ class FlashInferImpl(AttentionImpl):
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
+        unquantized_query: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass with FlashInfer.
 
@@ -2642,6 +2670,7 @@ class FlashInferImpl(AttentionImpl):
                 attention+quantization fusion path when provided.
             output_block_scale: Block scale for fused output quantization,
                 required for nvfp4 output and rejected for fp8 output.
+            unquantized_query: Original query for the DCP new-token prefill pass.
 
         Returns:
             shape = [num_tokens, num_heads * head_size]
@@ -2651,8 +2680,7 @@ class FlashInferImpl(AttentionImpl):
             # Profiling run.
             return output.fill_(0)
 
-        # Only SM100 reads this (TRTLLM prefill, trtllm-gen decode), where
-        # prefill and decode share one query dtype.
+        # TRTLLM prefill uses its own query dtype to scale the QK product.
         if self.bmm1_scale is None:
             self.bmm1_scale = self.scale
             if is_quantized_kv_cache(self.kv_cache_dtype):
@@ -2794,13 +2822,15 @@ class FlashInferImpl(AttentionImpl):
         # Decodes are at the front and prefills are at the back.
         if num_prefill_tokens > 0:
             prefill_query = query[num_decode_tokens:]
+            if unquantized_query is not None:
+                prefill_query = unquantized_query[num_decode_tokens:num_actual_tokens]
+            new_token_query = prefill_query
             assert prefill_query.shape[0] == num_prefill_tokens
 
-            # Chosen at forward time: Gemma4 clears the ranges for its
-            # full-attention groups after the metadata is built.
             mm_wrapper = (
                 attn_metadata.mm_wrapper
                 if attn_metadata.mm_prefix_query_range_tensor is not None
+                and layer.use_mm_prefix
                 else None
             )
             if mm_wrapper is None:
@@ -2877,6 +2907,8 @@ class FlashInferImpl(AttentionImpl):
                     prefill_wrapper.run(
                         layer,
                         prefill_query,
+                        new_token_query,
+                        self.get_q_scale(layer, prefill_query.dtype),
                         kv_cache_tuple,
                         key[num_decode_tokens:num_actual_tokens],
                         value[num_decode_tokens:num_actual_tokens],
@@ -2979,6 +3011,10 @@ class FlashInferImpl(AttentionImpl):
                     out = self._nvfp4_fp8_out[:num_prefill_tokens]
 
                 prefill_kv_block_scales = None
+                prefill_bmm1_scale, prefill_bmm2_scale = (
+                    self.bmm1_scale,
+                    self.bmm2_scale,
+                )
                 if self.is_kvcache_nvfp4:
                     # NVFP4 trtllm-gen kernel requires FP8 query.
                     assert attn_metadata.q_data_type_prefill == FP8_DTYPE, (
@@ -3021,6 +3057,9 @@ class FlashInferImpl(AttentionImpl):
                         layer._v_scale,
                         attn_metadata.q_data_type_prefill,
                     )
+                    # The dequant applied k/v scales; a BF16 query has no
+                    # q_scale and no fused output quant.
+                    prefill_bmm1_scale, prefill_bmm2_scale = self.scale, 1.0
                 else:
                     mock_kv_cache = kv_cache_tuple
                     mock_block_table = block_tables_prefill
@@ -3055,8 +3094,8 @@ class FlashInferImpl(AttentionImpl):
                     seq_lens=seq_lens_prefill,
                     max_q_len=attn_metadata.prefill.max_q_len,
                     max_kv_len=attn_metadata.prefill.max_seq_len,
-                    bmm1_scale=self.bmm1_scale,
-                    bmm2_scale=self.bmm2_scale,
+                    bmm1_scale=prefill_bmm1_scale,
+                    bmm2_scale=prefill_bmm2_scale,
                     batch_size=attn_metadata.num_prefills,
                     cum_seq_lens_q=attn_metadata.prefill.cum_seq_lens_q,
                     cum_seq_lens_kv=attn_metadata.prefill.cum_seq_lens_kv,
@@ -3133,7 +3172,7 @@ class FlashInferImpl(AttentionImpl):
                     decode_query = get_dcp_group().all_gather(
                         decode_query.contiguous(), dim=-2
                     )
-                    output_tmp = torch.empty_like(decode_query)
+                    output_tmp = torch.empty_like(decode_query, dtype=output.dtype)
                     lse = torch.empty(
                         (decode_query.size(0), decode_query.size(1)),
                         dtype=torch.float32,
@@ -3213,10 +3252,8 @@ class FlashInferImpl(AttentionImpl):
                     )
                     decode_query = canonicalize_singleton_dim_strides(decode_query)
 
+                bmm1_scale = self.get_bmm1_scale(layer, decode_query.dtype)
                 if decode_with_xqa:
-                    bmm1_scale = self.get_xqa_bmm1_scale(
-                        layer, attn_metadata.q_data_type_decode
-                    )
                     q_len_per_req: int | None = attn_metadata.decode.q_len_per_req
 
                     flashinfer_xqa_batch_decode_with_kv_cache(
@@ -3295,7 +3332,7 @@ class FlashInferImpl(AttentionImpl):
                     block_tables=block_tables_decode,
                     seq_lens=seq_lens_decode,
                     max_seq_len=attn_metadata.decode.max_seq_len,
-                    bmm1_scale=self.bmm1_scale,
+                    bmm1_scale=bmm1_scale,
                     bmm2_scale=self.bmm2_scale,
                     window_left=self.window_left,
                     sinks=self.sinks,

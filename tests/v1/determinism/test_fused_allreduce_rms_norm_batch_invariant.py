@@ -50,8 +50,8 @@ def _worker_batch_invariant_ar_norm(rank, world_size, port, gemma):
 @pytest.mark.parametrize("gemma", [False, True], ids=["rms", "gemma"])
 def test_fused_allreduce_norm_batch_invariant(monkeypatch, gemma):
     """Manual norm fusion must obey BI across fused/unfused batch sizes."""
-    if not current_platform.is_cuda() or current_platform.device_count() < 2:
-        pytest.skip("Requires two CUDA GPUs")
+    if not current_platform.is_cuda_alike() or current_platform.device_count() < 2:
+        pytest.skip("Requires two GPUs")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     spawn(
         _worker_batch_invariant_ar_norm,

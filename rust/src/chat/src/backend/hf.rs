@@ -21,12 +21,9 @@ use crate::error::{Error, Result, bail_multimodal};
 use crate::multimodal::{MultimodalConfigFiles, MultimodalModelInfo};
 use crate::output::{DefaultChatOutputProcessor, ResolvedParsers};
 use crate::parser::unified::{HfTemplateError, ResponseTemplate};
+use crate::registry::ModelRegistry;
 use crate::renderer::hf::{HfChatRenderer, MultimodalRenderInfo};
-use crate::renderer::{
-    DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer, DynChatRenderer,
-    ErgoChatRenderer, Glm5NextChatRenderer, HarmonyChatRenderer, InklingChatRenderer,
-    KimiK3ChatRenderer, KimiK3Variant, Qwen4ChatRenderer,
-};
+use crate::renderer::{DynChatRenderer, RendererContext};
 use crate::request::ChatRequest;
 use crate::{DynChatOutputProcessor, RendererSelection};
 
@@ -45,6 +42,7 @@ impl HfChatBackend {
         model_id: String,
         options: LoadModelBackendsOptions,
         tokenizer: DynTokenizer,
+        registry: &ModelRegistry,
     ) -> Result<Self> {
         let model_config = load_model_config(files.config_path.as_deref())?;
         let model_type = model_config.model_type().unwrap_or_default();
@@ -63,6 +61,8 @@ impl HfChatBackend {
                 tokenizer.clone(),
                 options.limit_mm_per_prompt.clone(),
                 &options.mm_processor_kwargs,
+                &options.media_access,
+                &registry.multimodal,
             )?
         };
         if multimodal_model_info.is_none() && !options.mm_processor_kwargs.is_empty() {
@@ -76,72 +76,34 @@ impl HfChatBackend {
             &response_template,
             &options.tool_call_parser,
             &options.reasoning_parser,
+            registry,
         )?;
 
-        let renderer = options.renderer.resolve(model_type);
+        let renderer = registry.renderers.resolve(&options.renderer, model_type, &model_id)?;
+        let renderer_name = renderer.map_or(RendererSelection::HF_LITERAL, |(name, _)| name);
         // Only the HF renderer renders Jinja templates.
-        if renderer != RendererSelection::Hf && options.chat_template.is_some() {
-            return Err(Error::UnsupportedChatTemplateOption { renderer });
+        if renderer.is_some() && options.chat_template.is_some() {
+            return Err(Error::UnsupportedChatTemplateOption {
+                renderer: renderer_name.to_owned(),
+            });
         }
         let chat_renderer: DynChatRenderer = match renderer {
-            RendererSelection::Auto => unreachable!("renderer auto should be resolved above"),
-            RendererSelection::Hf => Arc::new(HfChatRenderer::load(
+            None => Arc::new(HfChatRenderer::load(
                 &files,
                 options,
                 multimodal_render_info,
             )?),
-            RendererSelection::DeepSeekV32 => Arc::new(DeepSeekV32ChatRenderer::new(
-                options.default_chat_template_kwargs,
-            )),
-            RendererSelection::DeepSeekV4 => Arc::new(
-                DeepSeekV4ChatRenderer::new(options.default_chat_template_kwargs)
-                    .with_tokenizer(tokenizer.clone())?,
-            ),
-            RendererSelection::DeepSeekV41 => Arc::new(
-                DeepSeekV41ChatRenderer::new(options.default_chat_template_kwargs)
-                    .with_tokenizer(tokenizer.clone())?,
-            ),
-            RendererSelection::Harmony => Arc::new(HarmonyChatRenderer::new(
-                tokenizer.clone(),
-                options.default_chat_template_kwargs,
-            )?),
-            RendererSelection::Inkling
-                if model_type == RendererSelection::INKLING2_MODEL_TYPE
-                    || model_type == RendererSelection::INKLING2_LOOP_MODEL_TYPE =>
-            {
-                Arc::new(InklingChatRenderer::new_inkling2(
-                    tokenizer.clone(),
-                    options.default_chat_template_kwargs,
-                )?)
-            }
-            RendererSelection::Inkling => Arc::new(InklingChatRenderer::new(
-                tokenizer.clone(),
-                options.default_chat_template_kwargs,
-            )?),
-            RendererSelection::KimiK3 => Arc::new(KimiK3ChatRenderer::new(
-                tokenizer.clone(),
-                options.default_chat_template_kwargs,
-                KimiK3Variant::from_model_type(model_type),
-            )),
-            RendererSelection::Ergo => Arc::new(ErgoChatRenderer::new(
-                tokenizer.clone(),
-                options.default_chat_template_kwargs,
-            )?),
-            RendererSelection::Glm5Next => Arc::new(
-                Glm5NextChatRenderer::new(options.default_chat_template_kwargs)
-                    .with_multimodal(model_type == "glm5_next")
-                    .with_tokenizer(tokenizer.clone())?,
-            ),
-            RendererSelection::Qwen4 => Arc::new(Qwen4ChatRenderer::new(
-                tokenizer.clone(),
-                options.default_chat_template_kwargs,
-            )),
+            Some((_, creator)) => creator.as_ref()(RendererContext {
+                model_type,
+                tokenizer: tokenizer.clone(),
+                default_chat_template_kwargs: options.default_chat_template_kwargs,
+            })?,
         };
 
         info!(
             model_id,
             model_type,
-            %renderer,
+            renderer = renderer_name,
             "loaded chat backend with Hugging Face model files"
         );
 
@@ -211,6 +173,7 @@ impl ChatBackend for HfChatBackend {
 pub(super) async fn load_model_backends(
     model_id: &str,
     options: LoadModelBackendsOptions,
+    registry: &ModelRegistry,
 ) -> Result<LoadedModelBackends> {
     let mut files = ResolvedModelFiles::from_sources(&ModelFileSources {
         model: ModelSource {
@@ -238,6 +201,7 @@ pub(super) async fn load_model_backends(
             model_id.to_string(),
             options,
             tokenizer,
+            registry,
         )?)
     } else {
         Arc::new(TokenizerlessChatBackend)
@@ -387,10 +351,12 @@ mod tests {
                 default_chat_template_kwargs: HashMap::new(),
                 limit_mm_per_prompt: HashMap::new(),
                 mm_processor_kwargs: HashMap::new(),
+                media_access: Default::default(),
                 skip_tokenizer_init: false,
                 hf_token: None,
             },
             test_tokenizer(),
+            &crate::registry::builtin(),
         )
     }
 
@@ -468,6 +434,7 @@ mod tests {
                     ..Default::default()
                 },
                 test_tokenizer(),
+                &crate::registry::builtin(),
             )
             .unwrap()
         };
@@ -534,6 +501,7 @@ mod tests {
                 ..Default::default()
             },
             tokenizer.clone(),
+            &crate::registry::builtin(),
         )
         .unwrap();
         let mut request = request_with_user_text("hello");
@@ -581,6 +549,66 @@ mod tests {
         );
     }
 
+    /// A request's `none` becomes the renderer's fallback when the model cannot
+    /// turn reasoning off with it, unless `--reasoning-effort-map` maps `none`
+    /// to an effort; `auto` means the same as no entry.
+    #[tokio::test]
+    async fn none_effort_falls_back_when_the_model_cannot_turn_reasoning_off() {
+        const HONORS_NONE: &str = "Reasoning: {{ 'on' if enable_thinking else 'off' }}";
+        const REJECTS_NONE: &str = "{% if reasoning_effort == 'none' %}\
+            {{ raise_exception('reasoning_effort=none is not supported') }}{% endif %}\
+            Reasoning: {{ reasoning_effort }}";
+        // Like GLM-5.3, any effort but low and high renders as max.
+        const NONE_AS_MAX: &str =
+            "Reasoning: {{ reasoning_effort if reasoning_effort in ['low', 'high'] else 'max' }}";
+        let hf = |template| (r#"{"model_type":"llama"}"#, Some(template));
+        let harmony = (r#"{"model_type":"gpt_oss"}"#, None);
+
+        let mut actual = String::new();
+        // The last column is the `none` entry of `--reasoning-effort-map`.
+        for (name, (config, chat_template), mapped_none) in [
+            ("honors none", hf(HONORS_NONE), None),
+            ("rejects none", hf(REJECTS_NONE), None),
+            ("none as max", hf(NONE_AS_MAX), None),
+            ("harmony", harmony, None),
+            ("harmony", harmony, Some("auto")),
+            ("harmony", harmony, Some("none")),
+            ("none as max", hf(NONE_AS_MAX), Some("high")),
+        ] {
+            let backend =
+                load_backend(RendererSelection::Auto, config, "{}", chat_template).unwrap();
+            let processor = crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
+                .with_reasoning_effort_map(
+                    (mapped_none.into_iter())
+                        .map(|effort| ("none".to_string(), effort.to_string()))
+                        .collect(),
+                );
+            let mut request = request_with_user_text("hello");
+            request.chat_options.reasoning_effort = Some(EffortValue::from("none"));
+            let rendered = match processor.prepare_for_tokenization(request).await {
+                Ok(prepared) => {
+                    let prompt = match prepared.prompt {
+                        Prompt::Text(text) => text,
+                        Prompt::TokenIds(ids) => test_tokenizer().decode(&ids, false).unwrap(),
+                    };
+                    prompt.lines().find(|line| line.starts_with("Reasoning:")).unwrap().to_string()
+                }
+                Err(error) => format!("error: {}", error.as_report()),
+            };
+            let mapped_none = mapped_none.unwrap_or("-");
+            actual.push_str(&format!("{name}, none -> {mapped_none}: {rendered}\n"));
+        }
+        expect_test::expect![[r#"
+            honors none, none -> -: Reasoning: off
+            rejects none, none -> -: Reasoning: low
+            none as max, none -> -: Reasoning: low
+            harmony, none -> -: Reasoning: low
+            harmony, none -> auto: Reasoning: low
+            harmony, none -> none: error: reasoning_effort="none" is not supported by Harmony. Supported values are: low, medium, high.
+            none as max, none -> high: Reasoning: high
+        "#]].assert_eq(&actual);
+    }
+
     #[tokio::test]
     async fn unset_template_kwargs_leave_defaults_in_place() {
         // `null` leaves a key unset, like Python's `merge_kwargs`; `"auto"` is
@@ -606,6 +634,7 @@ mod tests {
                 ..Default::default()
             },
             test_tokenizer(),
+            &crate::registry::builtin(),
         )
         .unwrap();
         let mut request = request_with_user_text("hello");
@@ -646,6 +675,7 @@ mod tests {
                     ..Default::default()
                 },
                 test_tokenizer(),
+                &crate::registry::builtin(),
             )
             .unwrap();
             let mut request = request_with_user_text("hello");
@@ -695,6 +725,8 @@ mod tests {
         const TEMPLATE: &str = "{{ messages[0].content }}!";
 
         load_backend(Auto, HF_CONFIG, TOKENIZER_CONFIG, Some(TEMPLATE)).unwrap();
+        let hy_v4 = "hy_v4".parse().unwrap();
+        load_backend(hy_v4, HF_CONFIG, TOKENIZER_CONFIG, Some(TEMPLATE)).unwrap();
         let Err(error) = load_backend(Auto, NATIVE_CONFIG, TOKENIZER_CONFIG, Some(TEMPLATE)) else {
             panic!("native renderers should reject --chat-template");
         };
@@ -747,6 +779,7 @@ mod tests {
                     ..Default::default()
                 },
                 Arc::new(tokenizer),
+                &crate::registry::builtin(),
             )
             .map(|backend| {
                 (
@@ -838,13 +871,6 @@ mod tests {
                 explicit("musespark"),
                 ParserSelection::Auto,
             ),
-            load(
-                "test-model",
-                r#"{"model_type":"gpt_oss"}"#,
-                TestTokenizer::new(),
-                explicit("json"),
-                ParserSelection::Auto,
-            ),
         ];
 
         expect_test::expect![[r#"
@@ -895,11 +921,32 @@ mod tests {
                         ),
                     ),
                 ),
-                Err(
-                    "tool parser `json` is not registered (choose from: deepseek_v3, deepseek_v31, deepseek_v32, deepseek_v4, deepseek_v41, glm45, glm47, granite4, hermes, internlm, kimi_k2, llama3_json, llama4_json, mimo, minimax_m2, minimax_m3, mistral, qwen3_coder, qwen3_json, qwen3_xml, qwen4, seed_oss, step5)",
-                ),
             ]
         "#]].assert_debug_eq(&results);
+    }
+
+    #[test]
+    fn unregistered_parser_name_fails_at_load() {
+        let error = HfChatBackend::from_resolved_model_files(
+            resolved_files(
+                r#"{"model_type":"qwen2"}"#,
+                r#"{"chat_template":"{{ messages[0].content }}"}"#,
+            ),
+            "test-model".to_string(),
+            LoadModelBackendsOptions {
+                tool_call_parser: ParserSelection::Explicit("json".to_string()),
+                ..Default::default()
+            },
+            test_tokenizer(),
+            &crate::registry::test_registry(),
+        )
+        .err()
+        .unwrap();
+
+        expect_test::expect![
+            "tool parser `json` is not registered (choose from: test_tool, test_tool_alias)"
+        ]
+        .assert_eq(&error.to_report_string());
     }
 
     #[test]
@@ -915,6 +962,7 @@ mod tests {
                 ..Default::default()
             },
             test_tokenizer(),
+            &crate::registry::builtin(),
         )
         .unwrap();
 
@@ -964,6 +1012,7 @@ mod tests {
                 ..Default::default()
             },
             test_tokenizer(),
+            &crate::registry::builtin(),
         )
         .unwrap();
 
@@ -982,16 +1031,20 @@ mod tests {
                 ..Default::default()
             },
             test_tokenizer(),
+            &crate::registry::builtin(),
         )
         .err()
         .expect("invalid preprocessor config should fail without language_model_only");
-        assert!(error.to_string().contains("failed to parse preprocessor_config.json"));
+        assert!(error.to_string().contains(&format!(
+            "failed to parse {}",
+            preprocessor_config_path.display()
+        )));
     }
 
     #[test]
     fn explicit_deepseek_renderer_overrides_generic_model_type() {
         let prompt = render_prompt(
-            RendererSelection::DeepSeekV32,
+            RendererSelection::Explicit("deepseek_v32".to_string()),
             r#"{"model_type":"qwen2"}"#,
             r#"{"chat_template":"{{ messages[0].content }}"}"#,
         );
@@ -1041,6 +1094,7 @@ mod tests {
                 skip_tokenizer_init: true,
                 ..Default::default()
             },
+            &crate::registry::builtin(),
         )
         .await
         .unwrap();

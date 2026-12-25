@@ -143,6 +143,7 @@ def _silu_mul_quant_fp8_packed_kernel(
     input_ptr,
     output_q_ptr,
     output_scale_ptr,
+    expert_ids_ptr,
     expert_ends_ptr,
     M,
     input_stride_m,
@@ -160,6 +161,7 @@ def _silu_mul_quant_fp8_packed_kernel(
     PACKS_PER_CTA: tl.constexpr,
     BLOCK_M: tl.constexpr,
     HAS_CLAMP: tl.constexpr,
+    HAS_EXPERT_IDS: tl.constexpr,
     EXPERT_ALIGNMENT: tl.constexpr,
     RELU2: tl.constexpr = False,
 ):
@@ -190,12 +192,17 @@ def _silu_mul_quant_fp8_packed_kernel(
     while row_start < M:
         rows = row_start + row_offsets
         row_mask = rows < M
+        input_mask = row_mask
+        if HAS_EXPERT_IDS:
+            input_mask = input_mask & (
+                tl.load(expert_ids_ptr + rows, mask=row_mask, other=-1) >= 0
+            )
         input_row_start = rows[:, None] * input_stride_m
         output_row_start = rows[:, None] * output_q_stride_m
         if RELU2:
             x_flat = tl.load(
                 input_ptr + input_row_start + col_start + col_offsets[None, :],
-                mask=row_mask[:, None] & col_mask[None, :],
+                mask=input_mask[:, None] & col_mask[None, :],
                 other=0.0,
             )
             y = tl.reshape(x_flat, (BLOCK_M, groups_per_cta, GROUP_SIZE))
@@ -212,7 +219,7 @@ def _silu_mul_quant_fp8_packed_kernel(
         else:
             gate_flat = tl.load(
                 input_ptr + input_row_start + col_start + col_offsets[None, :],
-                mask=row_mask[:, None] & col_mask[None, :],
+                mask=input_mask[:, None] & col_mask[None, :],
                 other=0.0,
             )
             up_flat = tl.load(
@@ -221,7 +228,7 @@ def _silu_mul_quant_fp8_packed_kernel(
                 + hidden_size
                 + col_start
                 + col_offsets[None, :],
-                mask=row_mask[:, None] & col_mask[None, :],
+                mask=input_mask[:, None] & col_mask[None, :],
                 other=0.0,
             )
 
@@ -245,11 +252,12 @@ def _silu_mul_quant_fp8_packed_kernel(
 
             absmax = tl.max(tl.abs(y), axis=2)
             scale_raw = tl.maximum(absmax / fp8_max, 1e-10)
-            exponent = tl.ceil(tl.log2(scale_raw))
-            scale = tl.math.exp2(exponent)
-
-            y_q = tl.clamp(y / scale[:, :, None], fp8_min, fp8_max)
-            scale_byte = tl.clamp(exponent + 127.0, 0.0, 255.0).to(tl.int32)
+            bits = scale_raw.to(tl.int32, bitcast=True)
+            scale_byte = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+            inv_scale = (tl.maximum(254 - scale_byte, 0) << 23).to(
+                tl.float32, bitcast=True
+            )
+            y_q = tl.clamp(y * inv_scale[:, :, None], fp8_min, fp8_max)
 
         y_q_flat = tl.reshape(y_q, (BLOCK_M, elems_per_cta))
         tl.store(
@@ -287,6 +295,7 @@ def silu_mul_quant_fp8_packed_triton(
     *,
     expert_ends: torch.Tensor | None = None,
     expert_alignment: int = 0,
+    expert_ids: torch.Tensor | None = None,
     relu2: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fuse activation and FP8 quantization, optionally skipping expert padding.
@@ -295,6 +304,7 @@ def silu_mul_quant_fp8_packed_triton(
     exclusive end of an expert's live rows, including earlier alignment gaps.
     An expert starts at the preceding end rounded up to `expert_alignment`.
     Padding outputs are left unwritten and must not be consumed as live rows.
+    `expert_ids` instead marks live rows directly for already grouped input.
     Without `expert_ends`, the original dense launch configuration is used
     and the metadata loads are compiled out.
 
@@ -306,6 +316,8 @@ def silu_mul_quant_fp8_packed_triton(
     assert not (relu2 and (clamp_limit is not None or alpha != 1.0 or beta != 0.0))
 
     M, N = input.shape
+    if expert_ids is not None:
+        assert expert_ids.shape == (M,) and expert_ids.is_contiguous()
     hidden_size = N if relu2 else N // 2
 
     assert hidden_size % group_size == 0
@@ -362,6 +374,7 @@ def silu_mul_quant_fp8_packed_triton(
         input,
         output_q,
         output_scale_packed,
+        expert_ids,
         expert_ends,
         M,
         input.stride(0),
@@ -379,6 +392,7 @@ def silu_mul_quant_fp8_packed_triton(
         PACKS_PER_CTA=packs_per_cta,
         BLOCK_M=BM,
         HAS_CLAMP=has_clamp,
+        HAS_EXPERT_IDS=expert_ids is not None,
         EXPERT_ALIGNMENT=expert_alignment,
         RELU2=relu2,
         num_warps=num_warps,
@@ -441,13 +455,9 @@ def _silu_mul_per_token_group_quant_fp8_colmajor(
 
         act_in_ptrs = base_y_ptr + offs_m[:, None] * N + offs_n[None, :]
 
-        if EXPERT_ALIGNMENT:
-            live = m_offset + offs_m < M
-            act_in = tl.load(act_in_ptrs, live[:, None], other=0)
-            mul_in = tl.load(act_in_ptrs + N_2, live[:, None], other=0)
-        else:
-            act_in = tl.load(act_in_ptrs)
-            mul_in = tl.load(act_in_ptrs + N_2)
+        live = m_offset + offs_m < M
+        act_in = tl.load(act_in_ptrs, live[:, None], other=0)
+        mul_in = tl.load(act_in_ptrs + N_2, live[:, None], other=0)
 
         # silu & mul — match C++ silu_and_mul: clamp in fp32 then store back to the
         # input dtype, run silu in fp32 then narrow, and do the mul at input
@@ -478,20 +488,14 @@ def _silu_mul_per_token_group_quant_fp8_colmajor(
         # store y_q
         base_y_q_ptr = y_q_ptr + m_offset * N_2 + n_offset
         y_q_ptrs = base_y_q_ptr + offs_m[:, None] * N_2 + offs_n[None, :]
-        if EXPERT_ALIGNMENT:
-            tl.store(y_q_ptrs, y_q, live[:, None])
-        else:
-            tl.store(y_q_ptrs, y_q)
+        tl.store(y_q_ptrs, y_q, live[:, None])
 
         # store y_s
         group_id = n_offset // GROUP_SIZE
         base_y_s_ptr = y_s_ptr + group_id * y_s_col_stride + m_offset
         y_s_ptrs = base_y_s_ptr + offs_m
         y_s = tl.reshape(y_s, (BLOCK_M,))
-        if EXPERT_ALIGNMENT:
-            tl.store(y_s_ptrs, y_s, live)
-        else:
-            tl.store(y_s_ptrs, y_s)
+        tl.store(y_s_ptrs, y_s, live)
 
         m_offset += row_step
 
@@ -519,7 +523,6 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
     assert input.ndim == 2
     if output is not None:
         assert output.ndim == 2
-    assert input.size(0) % GROUP_SIZE == 0
     assert input.size(1) % (GROUP_SIZE * 2) == 0
 
     if use_ue8m0 is None:
@@ -535,11 +538,11 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
     output_scales = torch.empty(
         ((N_2 // GROUP_SIZE), M), dtype=torch.float32, device=input.device
     ).transpose(0, 1)
+    if M == 0:
+        return output, output_scales
 
     BLOCK_M = 8
     BLOCK_N = GROUP_SIZE
-    assert M % BLOCK_M == 0
-    assert N_2 % BLOCK_N == 0
 
     # Using the default value (240.0) from pytorch will cause accuracy
     # issue on dynamic quantization models. Here use 224.0 for fnuz on ROCm
@@ -548,10 +551,9 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
     fp8_min = -224.0 if current_platform.is_fp8_fnuz() else finfo.min
     fp8_max = 224.0 if current_platform.is_fp8_fnuz() else finfo.max
 
-    # Force even division so we can avoid edgecases within the kernel.
-    assert M % BLOCK_M == 0
+    # Quantization groups exactly tile the output width.
     assert N_2 % BLOCK_N == 0
-    grid: tuple[int, ...] = (M // BLOCK_M, N_2 // BLOCK_N)
+    grid: tuple[int, ...] = (triton.cdiv(M, BLOCK_M), N_2 // BLOCK_N)
     if expert_ends is not None:
         assert expert_ends.ndim == 1 and expert_ends.numel() > 0
         assert expert_ends.dtype == torch.int32

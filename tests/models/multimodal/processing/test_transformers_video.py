@@ -106,6 +106,11 @@ def test_video_multimodal_processor(model_id):
 
     (item,) = result["mm_kwargs"]["video"]
     assert item is not None
+    if "second_per_grid_ts" in hf_inputs:
+        assert torch.allclose(
+            item["second_per_grid_ts"].data.float(),
+            hf_inputs["second_per_grid_ts"].float(),
+        )
     pixel_values_videos = item["pixel_values_videos"].data
     assert isinstance(pixel_values_videos, torch.Tensor)
     rows = pixel_values_videos.shape[0]

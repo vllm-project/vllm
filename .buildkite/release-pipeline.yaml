@@ -131,7 +131,7 @@ steps:
           DOCKER_BUILDKIT: "1"
 
       - label: "Build wheel - x86_64 - XPU"
-        depends_on: ~
+        depends_on: publish-xpu-deps
         id: build-wheel-x86-xpu
         agents:
           queue: cpu_queue_release
@@ -144,13 +144,14 @@ steps:
         env:
           DOCKER_BUILDKIT: "1"
 
-  - label: "Publish and stage XPU Triton shim"
-    key: publish-xpu-triton-shim
-    depends_on: ~
-    agents:
-      queue: cpu_queue_release
-    commands:
-      - "bash .buildkite/scripts/xpu/publish-triton-shim.sh"
+      - label: "Publish and stage XPU dependency wheels"
+        key: publish-xpu-deps
+        concurrency: 1
+        concurrency_group: vllm/release/xpu-wheel-index   # only one build updates the shared index at a time
+        agents:
+          queue: cpu_queue_release
+        commands:
+          - "bash .buildkite/scripts/xpu/publish-wheels.sh"
 
   - label: "Generate and upload wheel indices"
     key: generate-wheel-indices
@@ -250,7 +251,7 @@ steps:
               --build-arg USE_SCCACHE=1 \
               --build-arg GIT_REPO_CHECK=1 \
               --build-arg CUDA_VERSION=13.5 \
-              --build-arg torch_cuda_arch_list="${CUDA_ARCH_X86}" \
+              --build-arg torch_cuda_arch_list="${CUDA_ARCH_X86} 10.7" \
               --build-arg INSTALL_KV_CONNECTORS=true \
               --build-arg INSTALL_RUBIN_PRERELEASE=true \
               --build-arg RUN_WHEEL_CHECK=false \
@@ -279,7 +280,7 @@ steps:
               --build-arg USE_SCCACHE=1 \
               --build-arg GIT_REPO_CHECK=1 \
               --build-arg CUDA_VERSION=13.5 \
-              --build-arg torch_cuda_arch_list="${CUDA_ARCH_AARCH64}" \
+              --build-arg torch_cuda_arch_list="${CUDA_ARCH_AARCH64} 10.7" \
               --build-arg INSTALL_KV_CONNECTORS=true \
               --build-arg INSTALL_RUBIN_PRERELEASE=true \
               --build-arg RUN_WHEEL_CHECK=false \
@@ -708,7 +709,7 @@ steps:
       DOCKERHUB_USERNAME: "vllm"
 
   # =============================================================================
-  # Publish to DockerHub and PyPI (at the end so all builds complete first)
+  # Publish to DockerHub (at the end so all builds complete first)
   # =============================================================================
 
   - block: "Publish release images to DockerHub"
@@ -755,23 +756,3 @@ steps:
     env:
       DOCKER_BUILDKIT: "1"
       DOCKERHUB_USERNAME: "vllm"
-
-  - group: "Publish wheels"
-    key: "publish-wheels"
-    steps:
-      - block: "Confirm update release wheels to PyPI (experimental, use with caution)?"
-        key: block-upload-release-wheels
-        depends_on:
-          - input-release-version
-          - build-wheels
-          - build-additional-wheels
-          - generate-additional-wheel-indices
-
-      - label: "Upload release wheels to PyPI"
-        depends_on:
-          - block-upload-release-wheels
-        id: upload-release-wheels
-        agents:
-          queue: small_cpu_queue_release
-        commands:
-          - "bash .buildkite/scripts/upload-release-wheels-pypi.sh"

@@ -167,8 +167,8 @@ diagnostics() {
     echo "node=${VLLM_CI_K8S_NODE_NAME:-?}  pod=${VLLM_CI_K8S_POD_NAME:-?}"
     echo "--- amd-smi ---"
     timeout 10 amd-smi list
-    echo "--- rocm-smi pids ---"
-    timeout 10 rocm-smi --showpids
+    echo "--- amd-smi process ---"
+    timeout 10 amd-smi process
     echo "--- top processes by RSS ---"
     ps -eo pid,etime,rss,args --sort=-rss | head -30
     echo "--- disk / memory ---"
