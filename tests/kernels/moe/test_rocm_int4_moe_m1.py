@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from contextlib import contextmanager
+
 import pytest
 import torch
 
@@ -92,6 +94,14 @@ def _bits(a, b):
     return int((a.view(torch.int16) != b.view(torch.int16)).sum())
 
 
+@contextmanager
+def _new_stream():
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        yield stream
+
+
 @pytest.mark.parametrize("m", [1, 2, 5, 8])
 @pytest.mark.parametrize("scales", ["normal", "nan_inf", "large_exponent"])
 @pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
@@ -123,10 +133,11 @@ def test_graph_two_layers(m, monkeypatch, used, workspace_init):
     with set_current_vllm_config(VllmConfig()):
         refs = [_run(monkeypatch, False, fn, x, tw, ids) for fn in layers]
         monkeypatch.setenv("VLLM_ROCM_INT4_MOE_M1", "1")
-        outs = [fn(x, tw, ids) for fn in layers]
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        with _new_stream() as stream:
             outs = [fn(x, tw, ids) for fn in layers]
+            with torch.cuda.graph(graph, stream=stream):
+                outs = [fn(x, tw, ids) for fn in layers]
         for _ in range(20):
             graph.replay()
             torch.accelerator.synchronize()
@@ -163,6 +174,26 @@ def test_two_streams(m, monkeypatch, used, workspace_init):
     assert used[:2] == [False, False] and all(used[2:])
 
 
+def test_first_call_in_graph(monkeypatch, used, workspace_init):
+    fn = _moe(*_weights(0))
+    x, tw, ids = _inputs(9)
+    with set_current_vllm_config(VllmConfig()):
+        ref = _run(monkeypatch, False, fn, x, tw, ids)
+        monkeypatch.setenv("VLLM_ROCM_INT4_MOE_M1", "1")
+        monkeypatch.setattr(m1, "_workspaces", {})
+        with _new_stream() as stream:
+            for want in (False, True):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    out = fn(x, tw, ids)
+                assert used[-1] is want
+                graph.replay()
+                torch.accelerator.synchronize()
+                assert _bits(out, ref) == 0
+                fn(x, tw, ids)
+                assert used[-1] is True
+
+
 def test_falls_back(monkeypatch, used, workspace_init):
     w1, s1, w2, s2 = _weights(0)
     fn = _moe(w1, s1, w2, s2)
@@ -181,11 +212,13 @@ def test_reload_in_place(graph, monkeypatch, used, workspace_init):
     ids[0] = torch.tensor([0, 7, 14, 21, 28, 35, 1, 2], dtype=torch.int32)
     with set_current_vllm_config(VllmConfig()):
         monkeypatch.setenv("VLLM_ROCM_INT4_MOE_M1", "1")
-        out = fn(x, tw, ids)
-        if graph:
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g):
-                out = fn(x, tw, ids)
+        with _new_stream() as stream:
+            out = fn(x, tw, ids)
+            if graph:
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=stream):
+                    out = fn(x, tw, ids)
+        torch.accelerator.synchronize()
         for k, b in enumerate([0x75B5, -2621, 0x7635, -2399, 0x7835, 0x7F35]):
             s1.view(torch.int16)[k * 7 % E, 3 * k + 1, 10 + k] = b
         if graph:

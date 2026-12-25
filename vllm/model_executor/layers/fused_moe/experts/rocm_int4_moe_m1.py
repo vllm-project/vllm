@@ -17,6 +17,7 @@ CODE_OBJECT = os.path.join(
 )
 _ENTRY = "kimi_moe1_v10"
 _SLOTS = 8200 + 16 * 256 + 16
+_workspaces: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 @functools.cache
@@ -53,11 +54,15 @@ def _kernel(index: int) -> _Kernel:
     return _Kernel(torch.device("cuda", index))
 
 
-@functools.cache
-def _workspace(index: int, stream: int) -> tuple[torch.Tensor, torch.Tensor]:
-    device = torch.device("cuda", index)
-    act = torch.zeros(TOPK * INTER * 2, dtype=torch.int16, device=device)
-    return act, torch.zeros(_SLOTS, dtype=torch.int32, device=device)
+def _workspace(index: int, stream: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """One set per stream; None if a graph capture would have to create it."""
+    key = (index, stream)
+    if key not in _workspaces and not torch.cuda.is_current_stream_capturing():
+        device = torch.device("cuda", index)
+        act = torch.zeros(TOPK * INTER * 2, dtype=torch.int16, device=device)
+        slot = torch.zeros(_SLOTS, dtype=torch.int32, device=device)
+        _workspaces[key] = act, slot
+    return _workspaces.get(key)
 
 
 @functools.cache
@@ -114,10 +119,13 @@ def try_apply(
         and _on_gfx942()
     ):
         return False
+    stream = torch.cuda.current_stream(x.device).cuda_stream
+    workspace = _workspace(x.device.index, stream)
+    if workspace is None:
+        return False
     k = _kernel(x.device.index)
     ids = topk_ids.to(torch.int32).contiguous()
-    stream = torch.cuda.current_stream(x.device).cuda_stream
-    act, slot = _workspace(x.device.index, stream)
+    act, slot = workspace
     tensors = (x, w1, w1_scale, ids, act, w2, w2_scale, topk_weights, output, slot)
     args = (ctypes.c_void_p * len(tensors))(*(t.data_ptr() for t in tensors))
     base = ctypes.addressof(args)
