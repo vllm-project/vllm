@@ -45,6 +45,11 @@ from vllm.v1.request import Request
 # `match` compares a prompt with each of them, which takes about 10 us.
 _MAX_KNOWN_FORKS = 128
 
+# A running request keeps the state at the end of its prompt if that is worth this
+# many times its blocks (see `_is_left_behind`). Chosen by replays: with 1 or 2, such
+# states could push out finished short chats. With 4, very short answers lost hits.
+_MIN_STATE_WORTH = 3
+
 
 class SnapshotCache:
     """Track reusable prefixes independently of request block tables. Pins
@@ -418,9 +423,11 @@ class SnapshotCache:
     def _is_left_behind(self, node: Snapshot) -> bool:
         """Whether the state at the end of a running prompt can go like that of an
         idle request. The request saves a newer one at its end, so this one only
-        serves a next turn that resumes here, mostly because it drops the answer. It
-        is worth more per block than an idle conversation of the same length if
-        P(resumes here) * all blocks up to `node` > blocks of the state."""
+        serves a next turn that resumes here: the client drops the answer, or the
+        answer ends before the next boundary. Per block, it is worth
+        P(resumes here) * all blocks up to `node` / blocks of the state
+        times as much as an idle conversation of the same length. It stays if that
+        is more than `_MIN_STATE_WORTH`."""
         layout = self.layout
         if not (layout.saves_newer_states and node.resumable):
             return False
@@ -429,7 +436,7 @@ class SnapshotCache:
             node.position // layout.block_sizes[gid] for gid in layout.kv_group_ids
         )
         here, behind = self.num_turns_from
-        return here * num_blocks <= (here + behind) * num_states
+        return here * num_blocks <= _MIN_STATE_WORTH * (here + behind) * num_states
 
     def _move_pin(self, request: Request, node: Snapshot | None) -> None:
         """Move the request's single pin. Of a pinned node, eviction can only take the

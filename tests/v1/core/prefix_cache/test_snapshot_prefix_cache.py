@@ -885,17 +885,23 @@ def test_a_fork_is_saved_again_after_its_eviction(layout: str, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("keep_answers", "num_questions", "expected"),
-    [(True, 0, 80), (True, 8, 80), (False, 0, 0)],
+    ("length", "keep_answers", "num_questions", "expected"),
+    [(65, True, 0, 80), (65, True, 8, 80), (321, False, 0, 0), (17, False, 0, 80)],
 )
 @pytest.mark.parametrize(("layout", "num_states"), [("mamba", 2), ("kimi", 4)])
 def test_an_idle_chat_or_the_prompt_end_of_a_running_one_goes_first(
-    layout: str, num_states: int, keep_answers: bool, num_questions: int, expected: int
+    layout: str,
+    num_states: int,
+    length: int,
+    keep_answers: bool,
+    num_questions: int,
+    expected: int,
 ):
     """A running request saves a newer state at its end. The one at the end of its
     prompt only serves clients that drop the answer. If the last turns kept theirs,
-    it goes before a chat that ended later, as in block mode. Short questions after
-    one system prompt are no turns."""
+    or the prompt is too short to be worth its states, it goes before a chat that
+    ended later, as in block mode. Of short questions after one system prompt, at
+    most the first counts as a turn."""
     scheduler = _scheduler(layout, 400)
     for i in range(4):
         turn = _request([100 + i] * 65, 40)
@@ -906,7 +912,7 @@ def test_an_idle_chat_or_the_prompt_end_of_a_running_one_goes_first(
         _run(scheduler, _request(SYSTEM + [200 + i] * 9, 40))
     pool = scheduler.kv_cache_manager.block_pool
     pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks()))
-    _start(scheduler, _request([1000] * 65, 200), num_steps=41)
+    _start(scheduler, _request([1000] * length, 200), num_steps=41)
     chat = _request([3000] * 65, 20)
     scheduler.add_request(chat)
     while not chat.is_finished():
