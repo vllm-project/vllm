@@ -278,16 +278,17 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.cpu_page_size_per_worker = 0
         # Mixed groups give some keys several slots. Use this layout only with
         # a cache policy that evicts by slots.
-        mixed_layout = (
-            not config.replicated_layout
-            and any(g.replicated_layout for g in config.groups)
-            and vars(
-                CachePolicyFactory.get_cache_policy_cls(
-                    self.extra_config.get("eviction_policy", "lru"),
-                    self.extra_config.get("cache_policy_module_path"),
-                )
-            ).get("counts_slots", False)
+        mixed_layout = not config.replicated_layout and any(
+            g.replicated_layout for g in config.groups
         )
+        if mixed_layout:
+            policy_cls = CachePolicyFactory.get_cache_policy_cls(
+                self.extra_config.get("eviction_policy", "lru"),
+                self.extra_config.get("cache_policy_module_path"),
+            )
+            mixed_layout = (
+                "counts_slots" in vars(policy_cls) and policy_cls.counts_slots
+            )
         self.replicated_layout = (
             config.replicated_layout or mixed_layout
         ) and self._uses_shared_region()
