@@ -87,6 +87,7 @@ from vllm.triton_utils import tl
 from vllm.utils.import_utils import has_deep_ep_v2
 from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.worker.workspace import current_workspace_manager
 
 DEVICE_TYPE = current_platform.device_type
 requires_deep_ep_v2 = pytest.mark.skipif(
@@ -636,6 +637,37 @@ def test_fused_moe(
             use_compile=use_compile,
             use_cudagraph=use_cudagraph,
         )
+
+
+@pytest.mark.parametrize("m", [16, 222])
+def test_fused_moe_in_a_workspace_over_2_gib(m: int, workspace_init) -> None:
+    """The experts' output does not depend on how large the shared workspace is."""
+    set_random_seed(7)
+    n, k, e, topk = 1024, 512, 8, 2
+    dtype = torch.bfloat16
+    current_workspace_manager().get_simultaneous(((2**31 + 2**20,), torch.uint8))
+    a = torch.randn((m, k), device=DEVICE_TYPE, dtype=dtype) / 10
+    w1 = torch.randn((e, 2 * n, k), device=DEVICE_TYPE, dtype=dtype) / 10
+    w2 = torch.randn((e, k, n), device=DEVICE_TYPE, dtype=dtype) / 10
+    score = torch.randn((m, e), device=DEVICE_TYPE, dtype=dtype)
+    experts = modular_triton_fused_moe(
+        make_dummy_moe_config(), FUSED_MOE_UNQUANTIZED_CONFIG
+    )
+    with set_current_vllm_config(vllm_config):
+        expected = iterative_moe(a, w1, w2, score, topk, e)
+        topk_weights, topk_ids, _ = fused_topk(a, score, topk, False)
+        output = experts.apply(
+            a,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=e,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+        )
+    torch.testing.assert_close(output, expected, atol=2e-2, rtol=0)
 
 
 def test_fused_shared_expert_alignment(workspace_init):
