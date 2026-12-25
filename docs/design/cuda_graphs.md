@@ -28,7 +28,7 @@ Input shape      [128, hidden size]              [128, hidden size]
 
 **Attention needs to know which rows belong together.** In the prompt, row 2 can attend to row 1. In the decode batch, those rows belong to different requests. Each new token attends to its own request's history in the KV cache. The attention backend may choose different kernels for these two patterns.
 
-With **piecewise CUDA graphs**, vLLM captures the work on either side of attention. It runs attention eagerly, so the backend can choose a kernel for the current batch on every step.
+With **piecewise CUDA graphs**, vLLM captures the work on either side of attention. Between the two graphs, vLLM runs attention eagerly using the current batch's metadata.
 
 ```text
                     Decode                       Prefill
