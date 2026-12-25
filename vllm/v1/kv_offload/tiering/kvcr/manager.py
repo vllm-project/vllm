@@ -5,6 +5,7 @@
 import ctypes
 import mmap
 import socket
+import threading
 import time
 import uuid
 from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -165,6 +166,7 @@ class _FrameworkPinAdapter:
         self._completed_pins: list[tuple[PinRequestId, PinResult]] = []
         self._pin_jobs: dict[str, int] = {}
         self._pin_job_results: list[JobResult] = []
+        self._failed = False
 
     def request_pin(self, keys: Collection[BlockKey]) -> PinRequestId:
         # The parent callback is valid only from serve_external_requests().
@@ -244,19 +246,16 @@ class _FrameworkPinAdapter:
     def release_pin(self, pin_handle: str) -> bool:
         job_id = self._pin_jobs.pop(pin_handle, None)
         if job_id is not None:
-            self._pin_job_results.append(JobResult(job_id=job_id, success=True))
+            self._pin_job_results.append(
+                JobResult(job_id=job_id, success=not self._failed)
+            )
         return True
 
     def has_active_pins(self) -> bool:
         return bool(self._pin_jobs)
 
-    def fail_active_pins(self) -> list[JobResult]:
-        results = [
-            JobResult(job_id=job_id, success=False)
-            for job_id in self._pin_jobs.values()
-        ]
-        self._pin_jobs.clear()
-        return results
+    def mark_failed(self) -> None:
+        self._failed = True
 
     def take_pin_job_results(self) -> list[JobResult]:
         results = self._pin_job_results
@@ -522,6 +521,8 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         self._request_positions: dict[str, dict[OffloadKey, int]] = {}
         self._failed_load_req_ids: set[str] = set()
         self._kvcr_failed = False
+        self._kvcr_stopped = threading.Event()
+        self._kvcr_close_thread: threading.Thread | None = None
 
     @override
     def lookup(
@@ -529,7 +530,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         keys: Sequence[OffloadKey],
         req_context: ReqContext,
     ) -> Sequence[LookupResult]:
-        if req_context.req_id in self._failed_load_req_ids:
+        if self._kvcr_failed or req_context.req_id in self._failed_load_req_ids:
             return [LookupResult.MISS] * len(keys)
         if not keys:
             return []
@@ -546,6 +547,12 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
+        if self._kvcr_failed:
+            self._failed_load_req_ids.add(job_metadata.req_context.req_id)
+            self._finished_jobs.append(
+                JobResult(job_id=job_metadata.job_id, success=False)
+            )
+            return
         if not job_metadata.materialize():
             # Materialization / Allocation failed.
             self._finished_jobs.append(
@@ -592,6 +599,11 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:
+        if self._kvcr_failed:
+            self._finished_jobs.append(
+                JobResult(job_id=job_metadata.job_id, success=False)
+            )
+            return
         blocks = {
             self._key_adapter.decode_from_framework(key): [
                 self._make_descriptor(chunk_id)
@@ -640,9 +652,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         try:
             stats = cast(OffloadingConnectorStats | None, self._kvcr.get_stats())
         except Exception:
-            self._kvcr_failed = True
-            logger.warning("KVCR stats retrieval failed", exc_info=True)
-            self._finished_jobs.extend(self._fail_inflight_jobs())
+            self._finished_jobs.extend(self._mark_kvcr_failed("stats retrieval"))
             return None
         if stats is not None:
             # Add the framework namespace only at the vLLM boundary.
@@ -659,15 +669,12 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         results: list[JobResult] = []
         completed_prefixes: list[tuple[dict[OffloadKey, int], int]] = []
         if self._kvcr_failed:
-            results.extend(self._framework_pin_adapter.fail_active_pins())
             results.extend(self._framework_pin_adapter.take_pin_job_results())
             return results
         try:
             completed = list(self._kvcr.poll_completed())
         except Exception:
-            self._kvcr_failed = True
-            logger.warning("KVCR completion polling failed", exc_info=True)
-            results.extend(self._fail_inflight_jobs())
+            results.extend(self._mark_kvcr_failed("completion polling"))
             completed = []
         for op_handle, entries in completed:
             job_state = self._jobs_by_op.get(op_handle)
@@ -724,11 +731,38 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                     job_id=job.job_id,
                     success=False,
                     successful_keys=job_state.successful_keys,
+                    deferred_release=self._kvcr_stopped if job.is_promotion else None,
                 )
             )
         self._jobs_by_op.clear()
-        results.extend(self._framework_pin_adapter.fail_active_pins())
         return results
+
+    def _mark_kvcr_failed(self, operation: str) -> list[JobResult]:
+        if self._kvcr_failed:
+            return []
+        self._kvcr_failed = True
+        self._framework_pin_adapter.mark_failed()
+        logger.warning("KVCR %s failed", operation, exc_info=True)
+        results = self._fail_inflight_jobs()
+        self._kvcr_close_thread = threading.Thread(
+            target=self._close_failed_kvcr,
+            name="vllm_kvcr_failed_close",
+            daemon=True,
+        )
+        self._kvcr_close_thread.start()
+        return results
+
+    def _close_failed_kvcr(self) -> None:
+        """Wait for native KVCR work to stop before releasing primary memory."""
+        while True:
+            try:
+                self._kvcr.close()
+                break
+            except Exception:
+                # close() re-raises the stored progress error after quiescence;
+                # once closed, its next call returns normally.
+                time.sleep(0.001)
+        self._kvcr_stopped.set()
 
     @override
     def has_pending_work(self) -> bool:
@@ -743,7 +777,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     @override
     def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
-        if (hint := req_context.kv_hints) is not None:
+        if not self._kvcr_failed and (hint := req_context.kv_hints) is not None:
             self._kvcr.submit_hint(
                 request_id=req_context.req_id,
                 hints=hint,
@@ -818,7 +852,11 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     @override
     def drain_jobs(self) -> None:
-        while self._jobs_by_op or self._framework_pin_adapter.has_active_pins():
+        while (
+            self._jobs_by_op
+            or self._framework_pin_adapter.has_active_pins()
+            or (self._kvcr_failed and not self._kvcr_stopped.is_set())
+        ):
             drained = self._poll_finished_jobs()
             if drained:
                 self._finished_jobs.extend(drained)
@@ -829,6 +867,8 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
     @override
     def shutdown(self) -> None:
         self.drain_jobs()
+        if self._kvcr_close_thread is not None:
+            self._kvcr_close_thread.join()
         # TODO: Keep registered buffers alive if KVCR.close() fails.
         self._kvcr.close()
         if self._local_dram_mmap is not None:
