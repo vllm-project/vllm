@@ -189,8 +189,9 @@ class Mistral5MTPDecoderLayer(nn.Module):
         return ffn_out, residual
 
 
-# Skip torch.compile on the 1-layer MTP head on ROCm to avoid an Inductor/RCCL
-# hang during profile_run. The backbone still uses full torch.compile +
+# Skip torch.compile on the 1-layer MTP head on ROCm. With it on, startup
+# hangs in the logits gather during profile_run, and without it the server
+# starts. The cause is unknown. The backbone still uses full torch.compile +
 # FULL_DECODE_ONLY HIP graphs, and the MTP drafter still captures FULL graphs.
 @support_torch_compile(
     enable_if=lambda vllm_config: not current_platform.is_rocm(),
