@@ -278,8 +278,7 @@ class AuxOutputSchedulerConnector(ABC):
     @abstractmethod
     def cap_external_hit(
         self, request: Request, num_local: int, num_external: int
-    ) -> int:
-        """Accept all of an external hit, or none of it."""
+    ) -> int: ...
 
     @abstractmethod
     def request_loading(self, request: Request, num_tokens: int) -> None: ...
