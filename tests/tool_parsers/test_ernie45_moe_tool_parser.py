@@ -368,7 +368,7 @@ def test_extract_tool_calls_streaming_incremental(
     [
         "a </tool_call> b",
         'say "hi" </tool_call>',
-        '<tool_call>\n{"name": "f", "arguments": {}}\n</tool_call>',
+        '<tool_call>{"name": "f", "arguments": {}}</tool_call>',
     ],
     ids=["end_tag", "end_tag_after_escaped_quotes", "whole_tool_call"],
 )
