@@ -8,11 +8,10 @@ license.workspace = true
 test-util = []
 
 [dependencies]
-hmac.workspace = true
 memmap2.workspace = true
-rand.workspace = true
+openssl.workspace = true
 rustix = { workspace = true, features = ["shm"] }
-sha2.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 thiserror-ext.workspace = true
 tracing.workspace = true

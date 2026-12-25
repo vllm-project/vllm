@@ -42,7 +42,8 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         .alias_model_type("qwen2_5_vl", "qwen2_vl");
 
     // The video limit of Python's `Qwen3VLProcessingInfo`, for the model types
-    // it serves.
+    // it serves. Their HF processor gives every frame its own markers and, from
+    // Transformers 5.25, drops the pair the chat template writes around the video.
     for model_type in [
         "qwen3_vl",
         "qwen3_vl_moe",
@@ -51,7 +52,9 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         "qwen4_exp",
         "qwen4_moe",
     ] {
-        registry.set_default_item_limit(model_type, MmModality::Video, 32);
+        registry
+            .set_default_item_limit(model_type, MmModality::Video, 32)
+            .replace_video_wrapper(model_type, "vision_start_token_id", "vision_end_token_id");
     }
 
     for model_type in ["glm53_flash", "glm5_next"] {
@@ -64,6 +67,17 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
             },
         );
     }
+
+    // The seconds each temporal grid of the clip spans, which scale Qwen2.5-VL's
+    // temporal M-RoPE positions. Qwen2-VL, EXAONE 4.5 and Qwen-Omni read the key
+    // too but keep their default: Python sends them none, or that value.
+    registry.rename_video_metadata("qwen2_5_vl", "video_second_per_grid", "second_per_grid_ts");
+
+    // A Pixtral tower counts an image's tokens from the size of its tensor. LLaVA
+    // has one in some checkpoints; the others resize every image to one size.
+    registry
+        .preprocess_images_separately("mistral3")
+        .preprocess_images_separately("llava");
 }
 
 /// OpenAI CLIP normalization stats, the default of HF image processors.

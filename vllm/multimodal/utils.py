@@ -23,6 +23,7 @@ from .inputs import (
     MultiModalFieldElem,
     MultiModalKwargsItem,
     MultiModalSharedField,
+    PlaceholderRange,
     nested_tensors_equal,
 )
 from .media import (
@@ -157,6 +158,26 @@ def get_mm_features_in_window(
         key=lambda f: f.mm_position.offset,
     )
     return lo, hi
+
+
+def get_mm_embedding_ranges(
+    mm_features: list[MultiModalFeatureSpec], start: int, end: int
+) -> list[PlaceholderRange]:
+    """Full placeholder ranges for embeddings gathered in [start, end).
+
+    Skip slices with no embedding rows, just as EncoderRunner does.
+    A chunk may start inside a placeholder, so its clipped start is insufficient.
+    """
+    lo, hi = get_mm_features_in_window(mm_features, start, end)
+    ranges = []
+    for i in range(lo, hi):
+        pos = mm_features[i].mm_position
+        first, last = pos.get_embeds_indices_in_range(
+            max(start - pos.offset, 0), min(end - pos.offset, pos.length)
+        )
+        if first != last:
+            ranges.append(pos)
+    return ranges
 
 
 def argsort_mm_positions(
