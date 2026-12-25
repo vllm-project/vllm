@@ -34,19 +34,46 @@ def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
     ...
 ```
 
-The only input is the local cache tensor. For this layer the spec
-returns a single view, with KV heads along dimension 1. P0 exposes
-the same four heads whether decode uses TP2 or TP4.
+The only input is the local cache tensor. P0 exposes the same four
+heads whether decode uses TP2 or TP4.
 
-**Dimension 1 of every returned view is the axis TP partitions.**
-Each rank holds a contiguous slice along that logical axis or a replica
-of one. The underlying bytes can be scattered in memory.
+### What is dimension 1?
+
+PyTorch numbers tensor dimensions from zero. For a single GQA layer,
+the spec returns one logical view with shape `[B, H, N, C]`. Suppose
+P0 holds 100 blocks of 16 tokens each, with 256 elements per head
+per token for K and V combined.
+
+```text
+Dimension        0          1          2          3
+                 |          |          |          |
+Logical view  [blocks,   KV heads,   states,   content]
+P0 shape      [  100,       4,         16,       256  ]
+                            ^
+                         TP axis
+```
+
+Dimension 0 selects a block. Dimension 2 selects a state, which for
+GQA is a token position within the block. **By convention, the second
+dimension (`dim=1`) is the axis TP partitions.** Here it selects KV heads.
+
+Each rank owns a contiguous slice along that logical axis or a replica
+of one. Its bytes can be scattered in memory. The view's strides let
+the spec expose heads on dimension 1 without rearranging the data.
 
 The peer's TP size first matters when matching shards.
 [`pair_shards`][vllm.distributed.kv_transfer.kv_connector.utils.pair_shards]
 uses both TP sizes and the lengths of the views along dimension 1 to
 match slices at the same logical position. Here it pairs the first two
 heads of P0's view with all of D0's view, and the last two with D1's.
+In this example, we can express P0's split with a single PyTorch call.
+
+```python
+for_d0, for_d1 = p0_view.chunk(2, dim=1)
+```
+
+Both slices have shape `[100, 2, 16, 256]`. Each keeps all blocks and
+token positions for its two heads.
 
 ## Replicating KV heads in GQA
 
