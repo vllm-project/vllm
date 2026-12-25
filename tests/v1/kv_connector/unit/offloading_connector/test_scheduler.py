@@ -11656,14 +11656,69 @@ def test_refused_offload_hit_still_stores_recomputed_prefix(request_runner):
     runner.scheduler.aux_output_connector = InlineAuxOutputSchedulerConnector(
         runner.scheduler.kv_cache_manager, 0
     )
+    commit_hits = _as_mock(runner.manager.commit_hits)
 
     output = runner.scheduler.schedule()
 
     assert output.num_scheduled_tokens["0"] == prompt_chunks * block_size
-    [job_id] = output.kv_connector_metadata.store_jobs
-    assert runner.connector_scheduler._job_statuses[job_id].keys == tuple(
-        group_state.offload_keys
+    commit_hits.assert_called_once()
+    assert list(commit_hits.call_args.args[0]) == list(group_state.offload_keys[:2])
+    store_jobs = output.kv_connector_metadata.store_jobs
+    [job_id] = store_jobs
+    assert store_jobs[job_id].dst_spec.offload_keys == list(group_state.offload_keys)
+
+
+def test_full_prompt_recompute_keeps_offload_hit(request_runner):
+    """Core's full-prompt recompute of the last token keeps the hit."""
+    block_size = 4
+    blocks_per_chunk = 2
+    tokens_per_chunk = block_size * blocks_per_chunk
+    prompt_chunks = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=16,
+        async_scheduling=False,
+        blocks_per_chunk=blocks_per_chunk,
     )
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.manager.lookup.return_value = LookupResult.HIT
+    runner.new_request(token_ids=list(range(prompt_chunks * tokens_per_chunk)))
+    req = runner.scheduler.requests["0"]
+    req_status = runner.connector_scheduler._req_status["0"]
+    (group_state,) = req_status.group_states
+
+    # A full-prompt async load is admitted, then Core recomputes its last token
+    # to sample the next one.
+    output = runner.scheduler.schedule()
+    metadata = output.kv_connector_metadata
+    assert isinstance(metadata, OffloadingConnectorMetadata)
+    [(load_id, load)] = metadata.load_jobs.items()
+    assert not load.sync
+    assert req.num_computed_tokens == req.num_tokens
+    assert req_status.num_offload_hit_tokens == req.num_tokens
+
+    runner.scheduler.update_from_output(
+        output,
+        create_model_runner_output(
+            [],
+            finished_recving={req.request_id},
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={load_id: 1}
+            ),
+        ),
+    )
+
+    resume = runner.scheduler.schedule()
+    assert resume.num_scheduled_tokens[req.request_id] == 1
+    [scheduled] = resume.scheduled_new_reqs
+    assert scheduled.num_computed_tokens == req.num_tokens - 1
+    assert req_status.num_offload_hit_tokens == req.num_tokens
+    assert group_state.num_hit_chunks == prompt_chunks
+    metadata = resume.kv_connector_metadata
+    assert isinstance(metadata, OffloadingConnectorMetadata)
+    assert not metadata.store_jobs
 
 
 def test_re_admission_lookup_miss_restores_prompt_store(request_runner):

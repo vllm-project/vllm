@@ -1864,21 +1864,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if is_full_table:
                 for group_state in req_status.group_states:
                     group_state.block_ids.clear()
-                # Core can refuse or shorten the hit after the lookup. Only the
-                # adopted external tokens may advance the store cursor; a
-                # bounded replay moves execution without dropping the hit.
-                hit_tokens = req_status.num_offload_hit_tokens
-                if hit_tokens and not req_status.req.replay_start:
-                    adopted = max(
-                        req_status.req.num_computed_tokens
-                        - req_status.num_locally_computed_tokens,
-                        0,
-                    )
-                    if adopted < hit_tokens:
-                        req_status.num_offload_hit_tokens = adopted
-                        req_status.update_num_hit_chunks(
-                            req_status.num_locally_computed_tokens + adopted
-                        )
 
             if block_id_groups:
                 if self._running_freed_groups:
@@ -1890,12 +1875,27 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 local_prefix_tokens = 0
                 if is_full_table:
                     local_prefix_tokens = req_status.num_locally_computed_tokens
-                    # Core can shorten or discard the hit after connector lookup.
-                    # Replay instead moves the execution start without dropping FA.
+                    # Core can refuse or shorten the hit after the lookup. Only
+                    # the adopted external tokens may advance the store cursor;
+                    # a bounded replay moves execution without dropping the hit.
                     if not req_status.req.replay_start:
+                        num_computed_tokens = req_status.req.num_computed_tokens
                         local_prefix_tokens = min(
-                            local_prefix_tokens, req_status.req.num_computed_tokens
+                            local_prefix_tokens, num_computed_tokens
                         )
+                        hit_tokens = req_status.num_offload_hit_tokens
+                        adopted_tokens = max(
+                            num_computed_tokens - local_prefix_tokens, 0
+                        )
+                        # Core recomputes the final token of a full-prompt hit to
+                        # sample; keeping the hit avoids re-storing its last chunk.
+                        full_prompt_recompute = (
+                            adopted_tokens + 1 == hit_tokens
+                            and num_computed_tokens == req_status.req.num_tokens - 1
+                        )
+                        if adopted_tokens < hit_tokens and not full_prompt_recompute:
+                            req_status.num_offload_hit_tokens = adopted_tokens
+                            req_status.update_num_hit_chunks(num_computed_tokens)
                 for group_idx, group_blocks in enumerate(block_id_groups):
                     if group_idx not in self._groups_sharing_offload_pool:
                         continue

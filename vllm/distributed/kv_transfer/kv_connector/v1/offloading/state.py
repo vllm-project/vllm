@@ -385,8 +385,8 @@ class CommittedLoadPlan(NamedTuple):
 class RequestGroupState:
     offload_keys: Sequence[OffloadKey]
     block_ids: list[int] = field(default_factory=list)
-    # Chunks of the local prefix plus the offload hit adopted by Core when the
-    # request was first admitted, used to start the store cursor
+    # Chunks of the local prefix plus the offload hit adopted by Core at
+    # admission, used to start the store cursor
     num_hit_chunks: int = 0
     # End (exclusive) of the chunks that the current complete-chunk lookup
     # confirmed as ready hits.
