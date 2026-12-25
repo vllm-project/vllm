@@ -138,6 +138,7 @@ class InputBatch:
 
     # Set only for synthetic batches created by `make_dummy`.
     is_dummy: bool = False
+
     # Speculative tree verification state (staged by SpecTreeInputs / verifier).
     spec_tree_parents: torch.Tensor | None = None
     spec_tree_ancestor_masks: torch.Tensor | None = None

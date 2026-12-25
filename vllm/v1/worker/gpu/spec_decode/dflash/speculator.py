@@ -539,6 +539,10 @@ class DFlashSpeculator(DraftModelSpeculator):
         # PCPManager.sync_drafts indexes draft logits by request slot.
         return not self._has_target_pcp
 
+    @property
+    def _has_sample_indexed_estimator(self) -> bool:
+        return False
+
     @torch.inference_mode()
     def propose(
         self,
@@ -673,6 +677,8 @@ class DFlashSpeculator(DraftModelSpeculator):
             if not self.model_state.prepare_draft_inputs(shared, groups):
                 for group_args in groups:
                     prepare_dflash_inputs(**shared, **group_args)
+        if dummy_run and self._has_sample_indexed_estimator:
+            self.sample_idx_mapping[: num_reqs * self._num_draft_positions].fill_(-1)
 
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in

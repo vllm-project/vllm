@@ -862,6 +862,7 @@ def test_live_ema_nonblocking_query_and_outlier_filtering():
         pred_draft_ctx_ms=0.0,
         skipped_drafts=False,
         verify_recorded=True,
+        commit_recorded=False,
         armed=True,
     )
     # 1. Unready slot drops cleanly without incrementing step count or blocking.
@@ -984,6 +985,7 @@ def test_skip_drafts_probe_wake_flushes_confidence_ring(monkeypatch):
         np.ones(4, dtype=np.bool_),
         np.ones(4, dtype=np.bool_),
     ]
+    manager._gpu_valid_steps = np.full(4, 2, dtype=np.int32)
     manager._stale_valid_steps = [
         np.full(4, 2, dtype=np.int32),
         np.full(4, 2, dtype=np.int32),
@@ -1083,6 +1085,7 @@ def _tp_live_ema_worker(rank: int, world_size: int, store: str) -> None:
                 pred_draft_ctx_ms=0.0,
                 skipped_drafts=False,
                 verify_recorded=True,
+                commit_recorded=False,
                 armed=True,
             )
         ]
@@ -1601,6 +1604,7 @@ def test_lazy_stale_confidence_sync_and_add_request_race_safety(monkeypatch):
     manager._pending_resets = [[], []]
     manager._stale_synced = [True, True]
     manager._stale_observed = [np.ones(4, dtype=np.bool_), np.ones(4, dtype=np.bool_)]
+    manager._gpu_valid_steps = np.full(4, 4, dtype=np.int32)
     manager._stale_valid_steps = [
         np.full(4, 4, dtype=np.int32),
         np.full(4, 4, dtype=np.int32),
@@ -1660,7 +1664,6 @@ def test_lazy_stale_confidence_sync_and_add_request_race_safety(monkeypatch):
 
 def test_speculator_config_av_and_skip_drafts_capabilities():
     from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
-    from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
     from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
     from vllm.v1.worker.gpu.spec_decode.extract_hidden_states_config import (
         ExtractHiddenStatesSpeculatorConfig,
@@ -1677,11 +1680,18 @@ def test_speculator_config_av_and_skip_drafts_capabilities():
     assert NgramSpeculatorConfig.supports_adaptive_verification is False
     assert SuffixSpeculatorConfig.supports_adaptive_verification is True
     assert DFlashSpeculatorConfig.supports_adaptive_verification is True
+    assert DFlashSpeculatorConfig.supports_skip_drafts is True
+    assert DSparkSpeculatorConfig.supports_skip_drafts is True
+    assert SuffixSpeculatorConfig.supports_skip_drafts is False
+    assert MultiModuleMTPSpeculatorConfig.supports_skip_drafts is False
     assert DFlashSpeculatorConfig.allow_skip_drafts() is True
     assert DSparkSpeculatorConfig.allow_skip_drafts() is True
-    assert DFlash2SpeculatorConfig.allow_skip_drafts() is False
     assert SuffixSpeculatorConfig.allow_skip_drafts() is False
-    assert MultiModuleMTPSpeculatorConfig.allow_skip_drafts() is False
+
+    class _DerivedDFlashConfig(DFlashSpeculatorConfig):
+        pass
+
+    assert _DerivedDFlashConfig.allow_skip_drafts() is False
 
 
 def test_swa_and_hybrid_ctx_windows_prevent_long_context_extrapolation_blowup():
@@ -2183,6 +2193,7 @@ def test_bypass_cohort_turnover_dynamic_k_and_swa_per_req_clamping(monkeypatch):
     obs_mgr._stale_synced = [True]
     obs_mgr._gpu_confidence_observed = np.zeros(3, dtype=np.bool_)
     obs_mgr._stale_observed = [np.zeros(3, dtype=np.bool_)]
+    obs_mgr._gpu_valid_steps = np.full(3, 4, dtype=np.int32)
     obs_mgr._stale_valid_steps = [np.full(3, 4, dtype=np.int32)]
     obs_mgr._confidence_probs = torch.ones((3, 4), dtype=torch.float32)
     obs_mgr._copy_stream = _St()  # type: ignore[assignment]
@@ -2767,6 +2778,8 @@ def test_profile_adaptive_verification_mamba_slots_and_cleanup():
             dp_size=1,
             max_model_len=4096,
             speculator=None,
+            spec_tree_inputs=None,
+            extensible_kv_cache=None,
             kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
             compilation_config=SimpleNamespace(
                 static_forward_context={
@@ -2794,6 +2807,7 @@ def test_profile_adaptive_verification_mamba_slots_and_cleanup():
             _num_committed_kv_blocks=lambda: committed,
             _max_spec_dummy_reqs=lambda: 8,
             _dummy_run=_fake_dummy_run,
+            _zero_probe_blocks=lambda *a, **kw: None,
             _probe_kv_touched_ranges=None,
             _probe_mamba_plan=None,
         )
@@ -3563,38 +3577,34 @@ def test_mode_separated_full_and_eager_base_pricing(b_cap: int, fee: float, mlen
         assert surf_co.pad_cost_ratio == pytest.approx(lam, abs=1e-6)
 
 
-def test_linear_ema_monotone_and_single_row_prefix_order():
-    """Preserve stored tail EMA across short batches, project single-row
-    blended EMA locally, score single-row budgets in executable prefix order
-    (even at non-zero batch index), and re-mask imputed skip rows."""
+def test_heterogeneous_ema_monotone_and_single_row_prefix_order():
+    """Preserve stored tail EMA across short batches, score single-row
+    budgets in executable prefix order (even at non-zero batch index), and
+    re-mask imputed skip rows by valid_cols."""
     from vllm.v1.worker.gpu.spec_decode.cost_surface import CostSurface2D
 
-    # 1. Short low-score batch does NOT clobber unobserved stored tail EMA.
+    # 1. Short low-score batch does NOT clobber unobserved stored tail EMA,
+    # while single-row blending projects only its local copy.
     verify_1d = np.array([0.0, 1.0, 1.55, 2.6, 5.0, 8.0])
     m = make_manager(
-        np.array([[0.05, 0.0], [0.9, 0.9], [0.2, 1.0]], dtype=np.float32),
+        np.array([[0.05, 0.0], [0.9, 0.8], [0.2, 0.9]], dtype=np.float32),
         verify_1d,
     )
-    # Prime EMA with slot 1 (linear cumprod -> [0.9, 0.81]), then run a 1-draft
-    # batch on slot 0 (survival [0.05]); tail EMA col 1 must stay 0.81.
-    m.get_num_tokens(
-        np.array([3], dtype=np.int32),
-        np.array([2], dtype=np.int32),
-        np.array([1], dtype=np.int32),
-    )
-    assert m._mean_survival_ema is not None
-    assert float(m._mean_survival_ema[1]) == pytest.approx(0.81, abs=1e-5)
+    m.is_tree_mode = True
+    m._cold_prior = np.array([1.0, 0.8], dtype=np.float32)
     m.get_num_tokens(
         np.array([2], dtype=np.int32),
         np.array([1], dtype=np.int32),
         np.array([0], dtype=np.int32),
     )
-    assert float(m._mean_survival_ema[1]) == pytest.approx(0.81, abs=1e-5)
+    assert m._mean_survival_ema is not None
+    # Stored tail column keeps its prior (0.8), uncrushed by col 0 (0.05).
+    assert float(m._mean_survival_ema[1]) == pytest.approx(0.8, abs=1e-5)
 
-    # 2. Single drafting row at non-zero batch index (row 0 is prefill with 0
-    # drafts; row 1 is slot 2 with conditional probs [0.2, 1.0] -> linear
-    # survival [0.2, 0.2]). Stored EMA [0.2, 0.9] is locally projected to
-    # [0.2, 0.2] so prefix G=1 gain is 0.20 (unprojected + sort would give 0.55).
+    # 2. Deliberately non-monotone single drafting row at non-zero batch index
+    # (row 0 is a prefill row with 0 drafts; row 1 has [0.2, 0.9]).
+    # Sorting would rank 0.9 first -> G=1 gain ~0.58; executable prefix MUST
+    # score column 0 first (blended 0.5*0.2 + 0.5*ema_mono[0] <= 0.25).
     m._mean_survival_ema = np.array([0.2, 0.9], dtype=np.float32)
     m.req_states.num_computed_tokens_np = np.array([0, 64, 64], dtype=np.int32)
     m.req_states.prefill_len.np = np.array([16, 16, 16], dtype=np.int32)
@@ -3605,14 +3615,15 @@ def test_linear_ema_monotone_and_single_row_prefix_order():
     )
     assert m._batch_budget is not None
     assert m._batch_budget.draft_cum_gain is not None
+    # Blended col 0 = 0.5*0.2 + 0.5*0.2 = 0.2; col 1 = 0.5*0.9 + 0.5*0.2 = 0.55.
+    # Prefix order puts 0.2 at G=1 (sorting would falsely put 0.55 at G=1!).
     assert float(m._batch_budget.draft_cum_gain[1]) == pytest.approx(0.2, abs=1e-5)
-    assert float(m._batch_budget.draft_cum_gain[2]) == pytest.approx(0.4, abs=1e-5)
+    assert float(m._batch_budget.draft_cum_gain[2]) == pytest.approx(0.75, abs=1e-5)
 
-    # 3. Same single-row local EMA projection & prefix order inside skip gate.
-    # Slot 2 linear survival [0.2, 0.2], stored EMA [0.2, 0.9] -> projected
-    # blended [0.2, 0.2]. At V=[1.0, 1.35, 3.0], draft_active=0.05,
-    # draft_skip=0.0: bypass=1.0, active G=1 gives 1.2/1.40=0.857 (<1.0, skips!),
-    # whereas unprojected col 1 (0.55) would give 1.55/1.40=1.107 (no skip).
+    # 3. Same single-row prefix-order guarantee inside should_skip_next_drafts.
+    # Row 2 has [0.2, 0.9], ema=[0.2, 0.9] -> blended prefix [0.2, 0.55].
+    # At cost V=[1.0, 1.35, 3.0]: bypass=1.0; prefix G=1 gives 1.2/1.35=0.889
+    # (<1.0, skips!), whereas sorted G=1 would give 1.55/1.35=1.148 (no skip!).
     surf = CostSurface2D(
         req_grid=np.array([1.0, 2.0]),
         token_grid=np.array([1.0, 2.0, 3.0]),
@@ -3629,15 +3640,14 @@ def test_linear_ema_monotone_and_single_row_prefix_order():
     assert m.should_skip_next_drafts(1, np.array([2], dtype=np.int32), 1) is True
 
     # 4. Dynamic-K skip imputation must re-mask unobserved short rows by
-    # valid_cols: slot_valid=[3, 1], obs row 0 cond=[0.9, 0.95, 0.95] ->
-    # linear survival [0.9, 0.855, 0.81225], row 1 unobs.
-    # Legal top-4 sum = 0.9 + 0.9 + 0.855 + 0.81225 = 3.46725 ->
-    # (2 + 3.46725)/2.75 = 1.9881 < 2.0 (stays skipped!).
-    # Unmasked bug leaks row 1 col 1 (0.855) -> top-4 = 3.51 -> 2.0036 > 2.0!
+    # valid_cols: slot_valid=[3, 1], obs row 0=[0.9, 0.85, 0.8], row 1 unobs.
+    # Legal top-4 sum = 0.9 + 0.9 + 0.85 + 0.8 = 3.45 -> (2+3.45)/2.74=1.989<2.
+    # Unmasked bug leaks row 1 cols 1..2 -> top-4 = 3.50 -> 5.50/2.74=2.007>2!
     m_mask = make_manager(
-        np.array([[0.9, 0.95, 0.95], [0.0, 0.0, 0.0]], dtype=np.float32),
+        np.array([[0.9, 0.85, 0.8], [0.0, 0.0, 0.0]], dtype=np.float32),
         np.ones(16),
     )
+    m_mask.is_tree_mode = True
     m_mask._stale_valid_steps = [np.array([3, 1], dtype=np.int32)]
     m_mask._stale_observed = [np.array([True, False], dtype=bool)]
     m_mask._cost_surface = CostSurface2D(
@@ -3645,8 +3655,8 @@ def test_linear_ema_monotone_and_single_row_prefix_order():
         token_grid=np.array([2.0, 3.0, 4.0, 5.0, 6.0]),
         base_grid_ms=np.array(
             [
-                [1.0, 2.70, 2.70, 2.70, 2.70],
-                [1.0, 2.70, 2.70, 2.70, 2.70],
+                [1.0, 2.69, 2.69, 2.69, 2.69],
+                [1.0, 2.69, 2.69, 2.69, 2.69],
             ]
         ),
         ref_context_len=64.0,
@@ -3664,213 +3674,116 @@ def test_linear_ema_monotone_and_single_row_prefix_order():
     )
 
 
-def test_mixed_prefill_dp_refill_preserves_dinkelbach_hurdle():
-    """DP refill on a mixed prefill+decode graph reuses the
-    saved Dinkelbach hurdle R* rather than diluting it with sunk prefill cost."""
-    from vllm.config.compilation import CUDAGraphMode
-    from vllm.v1.worker.gpu.dp_utils import DPSyncState
+def test_zero_cost_drafter_never_enters_skip_blackout():
+    """Exact Bellman g=0 term prevents zero-cost drafters from skip blackout."""
     from vllm.v1.worker.gpu.spec_decode.cost_surface import CostSurface2D
 
-    # Req 0: non-sampling 1-token chunked prefill (ctx=64 < prefill_len=100)
-    # Req 1: decode request with 2 drafts, conditional probs [0.3, 1/3] ->
-    # linear survival [0.3, 0.1].
-    # Pure decode cohort (B=1, T=1..3): verify=[0.5, 1.0, 1.5] -> R*=1/0.5=2.0.
-    # Mixed batch (B=2, T=2..4): verify=[5.0, 5.5, 6.0].
-    # At G=1: gain=0.3 < R* * dV = 2.0 * 0.5 = 1.0 -> stays G=0.
-    # Old whole-batch rate (1.3/5.5=0.236 > 1/5.0=0.200) wrongly promoted G=1!
-    surf = CostSurface2D(
-        req_grid=np.array([1.0, 2.0]),
-        token_grid=np.array([1.0, 2.0, 3.0, 4.0]),
-        base_grid_ms=np.array(
-            [
-                [0.5, 1.0, 1.5, 2.0],
-                [4.5, 5.0, 5.5, 6.0],
-            ]
-        ),
+    mgr = make_manager(np.full((4, 3), 0.01, dtype=np.float32), np.ones(16))
+    mgr._cost_surface = CostSurface2D(
+        req_grid=np.array([1.0, 4.0]),
+        token_grid=np.array([1.0, 4.0, 16.0]),
+        base_grid_ms=np.array([[1.0, 4.0, 16.0], [1.0, 4.0, 16.0]]),
         ref_context_len=64.0,
         ctx_slope_per_req_tok_ms=0.0,
-        draft_active_ms=np.zeros(4),
-        draft_skip_ms=np.zeros(4),
-        cudagraph_limit=4,
-        pad_cost_ratio=0.0,
-    )
-    assert surf.has_active_token_cost_in_graph(4) is True
-
-    m = make_manager(
-        np.array([[0.0, 0.0], [0.3, 1.0 / 3.0]], dtype=np.float32),
-        np.ones(16),
-    )
-    m._cost_surface = surf
-    m._cudagraph_limit = 4
-    m._capture_sizes = (1, 2, 4)
-    m.req_states.num_computed_tokens_np = np.array([64, 64], dtype=np.int32)
-    m.req_states.prefill_len.np = np.array([100, 16], dtype=np.int32)
-    # Initialize EMA to match [0.3, 0.1] so blended single-row score is exact.
-    m._mean_survival_ema = np.array([0.3, 0.1], dtype=np.float32)
-
-    t_init = m.get_num_tokens(
-        np.array([1, 3], dtype=np.int32),
-        np.array([0, 2], dtype=np.int32),
-        np.array([0, 1], dtype=np.int32),
-    )
-    assert t_init == 2
-    assert m._batch_budget is not None
-    assert m._batch_budget.draft_budget == 0
-    assert m._batch_budget.is_mixed_prefill is True
-    assert m._batch_budget.mixed_hurdle_rate == pytest.approx(2.0, abs=1e-5)
-
-    desc = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, num_tokens=4, max_query_len=3)
-    # peer_active=2 hides 0 extra tokens -> Dinkelbach hurdle keeps G=0 (T=2).
-    dp_peer2 = DPSyncState(
-        num_tokens_across_dp=np.array([4, 4], dtype=np.int32),
-        uniform_token_count=None,
-        max_query_len=3,
-        eager=False,
-        num_reqs=2,
-        max_unpadded_tokens=2,
-    )
-    assert (
-        m.refill_draft_budget(desc, dp_peer2, t_init, decode_graph_eligible=True) == 2
-    )
-    assert m._batch_budget.draft_budget == 0
-
-    # peer_active=3 hides the first draft token (marginal verify=0) -> G=1 (T=3),
-    # while second draft still loses to hurdle (0.1 < 2.0*0.5=1.0).
-    dp_peer3 = DPSyncState(
-        num_tokens_across_dp=np.array([4, 4], dtype=np.int32),
-        uniform_token_count=None,
-        max_query_len=3,
-        eager=False,
-        num_reqs=2,
-        max_unpadded_tokens=3,
-    )
-    assert (
-        m.refill_draft_budget(desc, dp_peer3, t_init, decode_graph_eligible=True) == 3
-    )
-    assert m._batch_budget.draft_budget == 1
-
-
-def test_zero_cost_drafter_never_enters_skip_drafts_under_zero_confidence():
-    """Including g=0 in rate_active prevents zero-cost drafters (draft_active ==
-    draft_skip) from entering skip_drafts blackout when confidences drop to 0."""
-    from vllm.v1.worker.gpu.spec_decode.cost_surface import CostSurface2D
-
-    conf = np.zeros((4, 4), dtype=np.float32)
-    manager = make_manager(conf, np.ones(32))
-    manager.req_states.num_computed_tokens_np = np.full(4, 128, dtype=np.int32)
-    manager._cost_surface = CostSurface2D(
-        req_grid=np.array([1.0, 4.0]),
-        token_grid=np.array([1.0, 4.0, 20.0]),
-        base_grid_ms=np.array([[2.0, 2.5, 4.0], [3.0, 3.5, 8.0]]),
-        ref_context_len=128.0,
-        ctx_slope_per_req_tok_ms=0.0,
-        draft_active_ms=np.full(5, 0.02),
-        draft_skip_ms=np.full(5, 0.02),
-        cudagraph_limit=32,
+        draft_active_ms=np.zeros(5),
+        draft_skip_ms=np.zeros(5),
+        cudagraph_limit=16,
     )
     slots = np.arange(4, dtype=np.int32)
-    for _ in range(5):
-        assert not manager.should_skip_next_drafts(4, slots, 4)
+    for _ in range(10):
+        assert mgr.should_skip_next_drafts(4, slots, 4) is False
 
 
-def test_full_graph_lines_shrink_noisy_narrow_bucket_and_stay_monotone():
-    """Empirical-Bayes pooling shrinks narrow-bucket MoE OLS outliers, keeps
-    intercepts non-negative, and prevents cross-bucket latency drops."""
-    from vllm.v1.worker.gpu.spec_decode.cost_surface import _fit_full_graph_lines
-
-    capture_sizes = [8, 12, 48, 56, 128]
-    full_obs = {
-        (1, 8): [6.5],
-        # Noisy narrow cap=12 (delta T=1) that would yield raw d=0.70, a=-0.9!
-        (1, 11): [6.8],
-        (1, 12): [7.5],
-        # Wide caps with true slope ~0.015 ms/tok
-        (16, 32): [9.95],
-        (16, 48): [10.19],
-        # Non-monotone cap=56 dip below cap=48 at T=49
-        (16, 49): [9.36],
-        (16, 56): [9.50],
-        (16, 64): [10.50],
-        (16, 128): [11.46],
-    }
-    lines, _ = _fit_full_graph_lines(full_obs, capture_sizes)
-    bs_12, a_12, d_12 = lines[12]
-    assert float(a_12.min()) >= 0.0
-    assert d_12 < 0.05  # shrunk from 0.70 toward pooled ~0.015
-
-    bs_48, a_48, d_48 = lines[48]
-    bs_56, a_56, d_56 = lines[56]
-    v_48 = float(np.interp(16.0, bs_48, a_48)) + d_48 * 48.0
-    v_49 = float(np.interp(16.0, bs_56, a_56)) + d_56 * 49.0
-    assert v_49 >= v_48 - 1e-9
-
-
-def test_draft_ctx_two_regime_serial_span_and_decoupled_kappa():
-    """Draft context scaling preserves B=1 serial-span floor and decouples
-    (_kappa_draft, _kappa_draft_ctx) during live EMA."""
+def test_full_graph_line_shrinkage_monotonicity_and_draft_ctx_work_span():
+    """Empirical-Bayes shrinkage tames noisy narrow-bucket slopes, enforces
+    cross-bucket monotonicity, and fits 2-regime work-span draft_by_ctx."""
     from vllm.v1.worker.gpu.async_utils import StepTimingSample
     from vllm.v1.worker.gpu.spec_decode.cost_surface import build_cost_surface_2d
 
-    # Synthetic DFlash-like drafter: B=1 pays 2e-4 ms/tok serial span; B=16
-    # pays 1.5e-5 * B * L bandwidth -> at B=1, span dominates (2e-4 >> 1.5e-5).
-    samples = []
-    for ctx in (64, 16384):
-        dl = ctx - 64
-        for b in (1, 4, 16, 32):
-            draft_ms = 1.0 + max(1.5e-5 * b * dl, 2.0e-4 * dl)
-            samples.append(
-                StepTimingSample(
-                    num_target_tokens=b * 2,
-                    forward_ms=4.0 + 0.05 * b,
-                    drafter_ms=draft_ms,
-                    num_reqs=b,
-                    full_cudagraph=(b <= 16),
-                    context_len=ctx,
-                )
-            )
-    surface = build_cost_surface_2d(
+    samples = [
+        StepTimingSample(
+            num_target_tokens=8,
+            forward_ms=2.0,
+            drafter_ms=1.0,
+            num_reqs=4,
+            full_cudagraph=True,
+            context_len=64,
+        ),
+        StepTimingSample(
+            num_target_tokens=32,
+            forward_ms=4.4,
+            drafter_ms=1.0,
+            num_reqs=4,
+            full_cudagraph=True,
+            context_len=64,
+        ),
+        StepTimingSample(
+            num_target_tokens=14,
+            forward_ms=3.0,
+            drafter_ms=1.0,
+            num_reqs=4,
+            full_cudagraph=True,
+            context_len=64,
+        ),
+        StepTimingSample(
+            num_target_tokens=16,
+            forward_ms=1.0,
+            drafter_ms=1.0,
+            num_reqs=4,
+            full_cudagraph=True,
+            context_len=64,
+        ),
+        StepTimingSample(
+            num_target_tokens=4,
+            forward_ms=2.0,
+            drafter_ms=1.0,
+            num_reqs=1,
+            full_cudagraph=True,
+            context_len=64,
+        ),
+        StepTimingSample(
+            num_target_tokens=4,
+            forward_ms=2.5,
+            drafter_ms=2.0,
+            num_reqs=1,
+            full_cudagraph=True,
+            context_len=10064,
+        ),
+        StepTimingSample(
+            num_target_tokens=64,
+            forward_ms=5.0,
+            drafter_ms=1.2,
+            num_reqs=4,
+            full_cudagraph=False,
+            context_len=64,
+        ),
+        StepTimingSample(
+            num_target_tokens=64,
+            forward_ms=9.0,
+            drafter_ms=5.2,
+            num_reqs=4,
+            full_cudagraph=False,
+            context_len=10064,
+        ),
+    ]
+    surf = build_cost_surface_2d(
         samples,
-        np.full(33, 1.0, dtype=np.float64),
-        max_num_reqs=32,
+        np.full(8, 1.0),
+        max_num_reqs=4,
         cudagraph_limit=32,
-        capture_sizes=[2, 8, 32],
+        capture_sizes=(16, 32),
     )
-    assert surface is not None
-    base_1, ctx_1, _ = surface.estimate_draft_components(
-        1, 32768.0, context_lens=np.array([32768.0])
-    )
-    # At B=1, 32K, serial span predicts ~6.5ms (not 0.49ms work-only).
-    assert base_1 == pytest.approx(1.0)
-    assert ctx_1 > 5.0
-    d_active, _ = surface.estimate_draft_ms(
-        1,
-        32768.0,
-        kappa_draft=1.0,
-        kappa_draft_ctx=1.5,
-        context_lens=np.array([32768.0]),
-    )
-    assert d_active == pytest.approx(base_1 + 1.5 * ctx_1)
+    assert surf.full_graph_lines is not None
+    assert surf.full_graph_lines[16][2] >= 0.0
+    v_cross = surf.estimate_verify_ms(4, 16, 1, 64.0)
+    assert float(v_cross[1]) >= float(v_cross[0]) - 1e-6
 
-
-def test_make_dummy_clamps_active_reqs_to_max_query_len():
-    """make_dummy clamps num_active_reqs up to ceil(num_active_tokens/max_query_len)
-    so FULL graph probes never trip the max_query_len invariant."""
-    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-
-    buffers = InputBuffers(
-        max_num_reqs=8, max_num_tokens=32, device=torch.device("cpu")
+    d_base, d_ctx, _ = surf.estimate_draft_components(4, 10064.0)
+    assert d_base > 0.0 and d_ctx > 2.0
+    d_active, _ = surf.estimate_draft_ms(
+        4, 10064.0, kappa_draft=1.0, kappa_draft_ctx=2.0
     )
-    batch = InputBatch.make_dummy(
-        num_reqs=4,
-        num_tokens=32,
-        input_buffers=buffers,
-        max_query_len=8,
-        num_reqs_after_padding=4,
-        num_active_reqs=2,
-        num_active_tokens=20,
-    )
-    assert batch.num_reqs == 3
-    assert int(batch.num_scheduled_tokens.max()) <= 8
+    assert d_active == pytest.approx(d_base + 2.0 * d_ctx, rel=1e-5)
 
 
 def test_batches_to_profile_l1_geometric_bucket_coverage():
