@@ -54,6 +54,9 @@ class Alpamayo2EdgeProcessingInfo(Cosmos3EdgeProcessingInfo):
     dummy_inputs=Cosmos3EdgeDummyInputsBuilder,
 )
 class Alpamayo2EdgeForConditionalGeneration(Cosmos3EdgeForConditionalGeneration):
+    # Not validated for Alpamayo2-Edge; keep CPU-side normalization.
+    supports_mm_device_do_normalize = False
+
     # The checkpoint stores the language model in the Transformers layout.
     # Rewrite it to the Diffusers layout, which the Cosmos3-Edge mapping splits
     # into Nemotron-H attention and MLP layers. Prefixes apply in order, so the

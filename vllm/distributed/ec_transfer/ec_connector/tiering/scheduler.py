@@ -44,6 +44,7 @@ from vllm.distributed.ec_transfer.ec_connector.tiering.primary import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ECConnectorOutput
     from vllm.v1.request import Request
@@ -56,9 +57,11 @@ class ECTieringScheduler(ECCPUScheduler):
         self._tiering_manager: ECTieringManager | None = None
         self._filesystem: ECFileSystemTierManager | None = None
         tiering_config = ECTieringConfig.from_vllm_config(vllm_config)
-        super().__init__(vllm_config)
-        self._primary = ECCPUPrimaryAdapter(self._region, self._cache)
         fs_config = tiering_config.filesystem_tier
+        # Filesystem prefetch already pins CPU entries on behalf of waiting
+        # requests. Combining its holds with P2P reservations could deadlock.
+        super().__init__(vllm_config, enable_admission_reservations=fs_config is None)
+        self._primary = ECCPUPrimaryAdapter(self._region, self._cache)
         if fs_config is None:
             return
 
@@ -88,6 +91,7 @@ class ECTieringScheduler(ECCPUScheduler):
             raise
 
     def on_new_request(self, request: Request) -> None:
+        super().on_new_request(request)
         if self._tiering_manager is None or not self._is_consumer:
             return
         for feature in request.mm_features:
@@ -161,10 +165,17 @@ class ECTieringScheduler(ECCPUScheduler):
         if feature.modality == "prompt_embeds":
             return
         super().prepare_local_save(request, index)
-        if self._tiering_manager is None:
-            return
-        self._tiering_manager.release_prefetch(request.request_id, feature.identifier)
-        if feature.identifier not in self._pending_saves:
+        if self._tiering_manager is not None:
+            self._tiering_manager.release_prefetch(
+                request.request_id, feature.identifier
+            )
+
+    def _prepare_save(self, feature: MultiModalFeatureSpec) -> None:
+        super()._prepare_save(feature)
+        if (
+            self._tiering_manager is None
+            or feature.identifier not in self._pending_saves
+        ):
             return
         self._tiering_manager.register_cpu_save(
             feature.identifier,
@@ -246,6 +257,11 @@ class ECTieringScheduler(ECCPUScheduler):
             self._tiering_manager is not None and self._tiering_manager.has_pending()
         )
         return secondary_pending or super().has_pending_push_work()
+
+    def reset(self) -> None:
+        if self._tiering_manager is not None:
+            self._tiering_manager.reset()
+        super().reset()
 
     def shutdown(self) -> None:
         try:

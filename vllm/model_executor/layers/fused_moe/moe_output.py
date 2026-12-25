@@ -52,17 +52,43 @@ def route_major_moe_output(
     permuted_idx = torch.arange(
         num_tokens * top_k, dtype=torch.int32, device=routes.device
     ).view(num_tokens, top_k)
-    skipped = topk_ids < 0
-    if expert_map is not None:
-        skipped |= expert_map[topk_ids.clamp(min=0)] < 0
-    permuted_idx = permuted_idx.masked_fill(skipped, -1)
     return UnfinalizedMoEOutput(
         gemm2_permuted=routes.view(num_tokens * top_k, routes.shape[-1]),
         expert_weights=topk_weights,
-        expanded_idx_to_permuted_idx=permuted_idx,
+        expanded_idx_to_permuted_idx=permuted_idx.masked_fill(
+            _skipped_routes(topk_ids, expert_map), -1
+        ),
         route_major=True,
         topk_ids=topk_ids,
     )
+
+
+def permuted_moe_output(
+    rows: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_map: torch.Tensor | None,
+    permuted_idx: torch.Tensor,
+) -> UnfinalizedMoEOutput:
+    """Wrap expert-sorted GEMM2 output, where `permuted_idx` holds the row of
+    each route; remote and padding routes map to `-1`."""
+    return UnfinalizedMoEOutput(
+        gemm2_permuted=rows,
+        expert_weights=topk_weights,
+        expanded_idx_to_permuted_idx=permuted_idx.view(topk_ids.shape).masked_fill(
+            _skipped_routes(topk_ids, expert_map), -1
+        ),
+        topk_ids=topk_ids,
+    )
+
+
+def _skipped_routes(
+    topk_ids: torch.Tensor, expert_map: torch.Tensor | None
+) -> torch.Tensor:
+    skipped = topk_ids < 0
+    if expert_map is not None:
+        skipped |= expert_map[topk_ids.clamp(min=0)] < 0
+    return skipped
 
 
 def convert_flashinfer_moe_output(

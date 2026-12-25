@@ -183,9 +183,9 @@ handshake (`remote_physical_blocks_per_logical`). This matches the
 pull-mode contract — schedulers ship logical ids, workers expand to
 physical at submission.
 
-Decoders that accept eviction notifications set ``supports_push_abort`` in
-the registration. When D has more TP ranks than P, D also includes
-``decode_tp_rank``. Each P rank accepts the copy from its first matching
+NIXL connector version 21 adds push abort notifications. When D has more
+TP ranks than P, D includes ``decode_tp_rank`` in the registration.
+Each P rank accepts the copy from its first matching
 D rank only. This prevents a delayed copy from triggering a WRITE after
 the original registration expired and D released its blocks.
 
@@ -276,7 +276,7 @@ Invariants enforced when pairing:
 Decode-side PP is unsupported because completions are counted per
 consumer TP rank. Both connectors therefore require `kv_role="kv_producer"`
 under PP and reject bidirectional transfer, which would make P a receiver.
-Mamba/SSM hybrids are supported under PP in push mode only. DCP in push
+Every PP stage of a Mamba/SSM hybrid must hold an attention layer. DCP in push
 mode requires the same DCP size on P and D, so shards pair rank to rank.
 Packed PP push
 requires MLA caches and equal P/D block sizes. MLA pages are replicated
@@ -351,13 +351,17 @@ also bounds the lifetime of unmatched registrations.
   stashed registration immediately. Late or otherwise orphaned registrations
   are reaped when their deadline elapses without busy-polling.
 
-For either eviction, P sends a ``PUSH_ABORT`` notification with D's request ID
-to each rank it would have written to, provided D advertised
-``supports_push_abort``. D waits for a completion or an abort from each
+When P evicts an unmatched registration or its lease expires before a
+WRITE can start, P sends a ``PUSH_ABORT`` notification with D's request ID
+to each rank it would have written to. This includes leases that expire
+during the reverse handshake and registrations displaced by another
+answer sharing the same ``transfer_id``.
+
+D waits for a completion or an abort from each
 expected producer agent. If any aborted, D reports the receive as both
 ``finished_recving`` and ``failed_recving`` so the scheduler can leave
 ``WAITING_FOR_REMOTE_KVS`` and apply the configured KV load failure policy.
-Delivery is best effort. Older peers or a failed handshake or notification
+Delivery is best effort. A failed handshake or notification
 may still require a request-level timeout or cancellation.
 
 ## Failure handling
@@ -368,8 +372,8 @@ may still require a request-level timeout or cancellation.
   ``_failed_recv_reqs`` so the next ``get_finished`` reports the
   request as a failed recv. Same recv-side accounting as pull mode.
 * **D-side ``send_notif`` failure when shipping the PUSH_REG to P** —
-  identical handling: ``_handle_failed_transfer`` marks the recv as
-  failed.
+  D logs the failure and keeps the receive pending because earlier
+  registrations may still trigger WRITEs into the same blocks.
 * **P-side handshake failure (P→D handshake before a WRITE)** — the
   future's done-callback logs ``push_handshake_failed`` and drops the
   request without re-queuing. It deliberately does *not* call
@@ -400,7 +404,7 @@ existing NIXL connector:
   ``_reg_send_inbox`` (registrations replayed after their D→P handshake)
   and ``_deferred_push_inbox`` (matched pushes replayed after their P→D
   handshake);
-* registration (`PUSH_REG`) and optional eviction (`PUSH_ABORT`) notifications.
+* registration (`PUSH_REG`) and abort (`PUSH_ABORT`) notifications.
 
 Behavior on the engine main thread is otherwise unchanged. The writer
 thread is event-driven and idle when there is no push work.

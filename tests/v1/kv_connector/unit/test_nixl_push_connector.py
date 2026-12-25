@@ -26,6 +26,7 @@ import threading
 import time
 from collections import defaultdict
 from concurrent.futures import Future
+from types import SimpleNamespace
 from typing import Any, Self
 from unittest.mock import MagicMock, patch
 
@@ -33,11 +34,20 @@ import msgspec
 import numpy as np
 import pytest
 
-from vllm.distributed.kv_transfer.kv_connector.utils import TransferTopology
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    KVOutputAggregator,
+    TransferTopology,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+    NixlPushConnector,
+    push_scheduler,
+    push_worker,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    PUSH_ABORT_NOTIF_PREFIX,
     PUSH_REG_NOTIF_PREFIX,
     NixlAgentMetadata,
     NixlConnectorMetadata,
@@ -55,10 +65,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.request import RequestStatus
 
 from .utils import (
+    create_model_runner_output,
     create_request,
+    create_scheduler,
+    create_vllm_config,
     expand_strided_descs,
+    make_nixl_pcp_producer,
     make_nixl_push_scheduler,
     pair_groups,
     pair_locals,
@@ -180,7 +195,6 @@ class TestPushScheduler:
         # ``request_id`` is D's own vLLM request id; plus our own (D) coords.
         assert reg["request_id"] == request.request_id
         assert reg["decode_engine_id"] == sched.engine_id
-        assert reg["supports_push_abort"] is True
         assert reg["decode_host"] == sched.side_channel_host
         assert reg["decode_port"] == sched.side_channel_port
         assert reg["local_block_ids"] == ([10, 11, 12],)
@@ -432,8 +446,9 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._received_kv_checksums = {}
         w._pending_d_registrations = {}
         w._pending_d_registration_deadlines = {}
-        w._matched_push_ids = {}
         w._push_registration_timeout = push_registration_timeout
+        w._armed_pushes = {}
+        w._kv_ready_events = {}
         w._reg_send_inbox = queue.Queue()
         w._finished_blocks_inbox = queue.Queue()
         w._pending_completion_notifs = queue.Queue()
@@ -470,6 +485,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w.pcp_rank = 0
         w.dcp_size = 1
         w.pcp_dcp_sharded = False
+        w._replicated_pcp_done_sending = set()
         w.world_size = 1
         w.pp_size = 1
         w.dcp_size = 1
@@ -830,6 +846,39 @@ class TestPushWriterStartLoadKv:
         assert w._push_writer_wake.is_set() is sharded
         assert isinstance(w._send_heartbeats, MagicMock)
         assert w._send_heartbeats.called is sharded
+        assert w._replicated_pcp_done_sending == (set() if sharded else {"req"})
+
+    @patch("vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper")
+    def test_replicated_pcp_producer_send_aggregation_completes(
+        self, _mock_nixl, default_vllm_config, dist_init
+    ):
+        """PCP=2 replicated producer: rank 0's WRITE to D completes and rank 1
+        reports a synthetic completion, so the world_size=2 aggregation frees
+        the request on P."""
+        req_id = "req"
+        connectors = [make_nixl_pcp_producer(NixlPushConnector, r) for r in (0, 1)]
+        for connector in connectors:
+            connector.connector_worker.transfer_topo = MagicMock()
+            meta = NixlConnectorMetadata()
+            meta.reqs_in_batch.add(req_id)
+            meta.reqs_to_send[req_id] = time.perf_counter() + 30
+            connector.connector_worker.start_load_kv(meta)
+        # Rank 0 pushes; it learns the push finished from its WRITE handle.
+        rank0 = connectors[0].connector_worker
+        rank0.xfer_stats = MagicMock()
+        rank0.nixl_wrapper.check_xfer_state.return_value = "DONE"
+        with rank0._sending_transfers_lock:
+            rank0._sending_transfers[req_id].append(101)
+
+        aggregator = KVOutputAggregator.from_connector(connectors[0], world_size=2)
+        outputs = [
+            create_model_runner_output(
+                [], finished_sending=c.get_transfer_results(set()).finished_sending
+            )
+            for c in connectors
+        ]
+        aggregated = aggregator.aggregate(outputs)
+        assert aggregated.kv_connector_output.finished_sending == {req_id}
 
 
 # The P→D handshake must run on the base worker's background executor, never
@@ -1186,7 +1235,6 @@ class TestPushWriterNotifs:
         w._log_failure = MagicMock()  # type: ignore[method-assign]
         w._invalid_block_ids = queue.Queue()
         w._pending_recv_notifs = {}
-        w._replicated_pcp_done_sending = set()
         w._expired_send_reqs = set()
         w.use_host_buffer = False
         return w
@@ -1377,6 +1425,8 @@ class TestPushWriterNotifs:
         must not WRITE from them."""
         w = self._pollable_worker()
         request_id = "req-late"
+        w._remote_agents["decode-engine"] = {(0, 0): "d0"}
+        w.source_ranks = {"decode-engine": [(0,)]}
         start_push_kv = MagicMock()
         monkeypatch.setattr(w, "_start_push_kv", start_push_kv)
 
@@ -2308,7 +2358,6 @@ class TestUnmatchedPushRegEviction:
         p._remote_agents["decode-engine"] = {(0, 0): "d0", (0, 1): "d1"}
         p.source_ranks = {"decode-engine": [(0,), (0,)]}
         reg = _registration_data("d:req", decode_tp_size=2, local_block_ids=([0],))
-        reg["supports_push_abort"] = True
         p._handle_push_reg_notif(PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(reg))
         p._evict_expired_pending_registrations()
         p.nixl_wrapper.send_notif.assert_called_once()
@@ -2350,7 +2399,6 @@ class TestUnmatchedPushRegEviction:
             attn_backends=[],
         )
         reg = _registration_data("d", decode_tp_size=2)
-        reg["supports_push_abort"] = True
 
         def register(rank: int):
             d = _StubWriterWorker.fresh()
@@ -2369,20 +2417,60 @@ class TestUnmatchedPushRegEviction:
         register(1)
         assert not w.start_push_calls
 
-    def test_duplicate_registration_cannot_abort_deferred_write(self):
+    def test_sibling_replaces_unmatched_registration(self):
+        w = TestPushWriterNotifs._pollable_worker()
+        w._remote_agents["decode-engine"] = {(0, 0): "d0"}
+        w.source_ranks = {"decode-engine": [(0,)]}
+        for rid in ("first", "second", "second"):
+            w._handle_push_reg_notif(
+                PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(_registration_data(rid))
+            )
+        w._handle_finished_blocks("p", ([1],), "xfer-0")
+        assert [reg["request_id"] for _, _, reg in w.start_push_calls] == ["second"]
+        w.nixl_wrapper.send_notif.assert_called_once_with(
+            "d0", notif_msg=PUSH_ABORT_NOTIF_PREFIX + b"first"
+        )
+
+    def test_sibling_abort_during_deferred_write(self):
+        """Two answers share a transfer ID but need distinct terminal notifs."""
         w = _StubWriterWorker.fresh(push_registration_timeout=0)
         w.nixl_wrapper = MagicMock()
         w._handshake_futures = {"decode-engine": Future()}
         w._reqs_to_process.add("p")
-        reg = _registration_data("d")
-        reg["supports_push_abort"] = True
-        NixlPushConnectorWorker._do_start_push_kv(w, "p", ([1],), reg)
+        NixlPushConnectorWorker._do_start_push_kv(
+            w, "p", ([1],), _registration_data("d-writing")
+        )
+        reg = _registration_data("d-aborted")
         w._handle_push_reg_notif(PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(reg))
         w._remote_agents["decode-engine"] = {(0, 0): "d0"}
         w.source_ranks = {"decode-engine": [(0,)]}
         w._evict_expired_pending_registrations()
         assert not w._pending_d_registrations
-        w.nixl_wrapper.send_notif.assert_not_called()
+        w.nixl_wrapper.send_notif.assert_called_once_with(
+            "d0", notif_msg=PUSH_ABORT_NOTIF_PREFIX + b"d-aborted"
+        )
+
+    def test_lease_expires_during_reverse_handshake(self):
+        w = TestPushWriterNotifs._pollable_worker()
+        w._reqs_to_process.add("p")
+        w._reqs_to_send["p"] = time.perf_counter() - 1
+        w.expected_consumer_notifications_by_req = {}
+        handshake: Future = Future()
+        w._handshake_futures = {"decode-engine": handshake}
+        NixlPushConnectorWorker._do_start_push_kv(
+            w, "p", ([1],), _registration_data("d")
+        )
+        assert TestPushWriterNotifs._step(w).finished_sending == {"p"}
+        w._remote_agents["decode-engine"] = {(0, 0): "d0"}
+        w.source_ranks = {"decode-engine": [(0,)]}
+        handshake.set_result((w._remote_agents["decode-engine"], 0.0))
+        NixlPushConnectorWorker._do_start_push_kv(
+            w, *w._deferred_push_inbox.get_nowait()
+        )
+        assert not w._inflight_pushes
+        w.nixl_wrapper.send_notif.assert_called_once_with(
+            "d0", notif_msg=PUSH_ABORT_NOTIF_PREFIX + b"d"
+        )
 
     def test_aborted_prefill_evicts_stashed_push_reg_immediately(self):
         """When P aborts a prefill request after D already sent PUSH_REG,
@@ -2428,7 +2516,6 @@ class TestUnmatchedPushRegEviction:
         w._send_heartbeats = MagicMock()  # type: ignore[method-assign]
 
         reg = _registration_data("req-d-abort", transfer_id="xfer-abort")
-        reg["supports_push_abort"] = True
         notif = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(reg)
         handshake: Future = Future()
         w._handshake_futures = {"decode-engine": handshake}
@@ -2476,6 +2563,8 @@ class TestUnmatchedPushRegEviction:
         )
         w = _StubWriterWorker.fresh(push_registration_timeout=0.05)
         w.nixl_wrapper = MagicMock()
+        w._remote_agents["decode-engine"] = {(0, 0): "d0"}
+        w.source_ranks = {"decode-engine": [(0,)]}
 
         # Simulate P finishing blocks, then lease expiring and evicting them.
         w._handle_finished_blocks("req-p-exp", ([10, 11],), "xfer-late")
@@ -2540,6 +2629,8 @@ class TestUnmatchedPushRegEviction:
         fallback still drops it."""
         w = _StubWriterWorker.fresh(push_registration_timeout=0.05)
         w.nixl_wrapper = MagicMock()
+        w._remote_agents["decode-engine"] = {(0, 0): "d0"}
+        w.source_ranks = {"decode-engine": [(0,)]}
 
         # Abort eviction runs in step 3c before the late PUSH_REG arrives in
         # step 4 of the same writer iteration.
@@ -2601,6 +2692,9 @@ class TestUnmatchedPushRegEviction:
         monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
 
         w = _StubWriterWorker.fresh(push_registration_timeout=10.0)
+        w.nixl_wrapper = MagicMock()
+        w._remote_agents["decode-engine"] = {(0, 0): "d0"}
+        w.source_ranks = {"decode-engine": [(0,)]}
         notif_a = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(
             _registration_data("req-a", transfer_id="xfer-a")
         )
@@ -2669,6 +2763,7 @@ class TestUnmatchedPushRegEviction:
 
         # Clock advances past deadline, AND finished blocks are already queued.
         clock[0] = 111.0
+        w._reqs_to_process.add("req-p-buzzer")
         w._finished_blocks_inbox.put(("req-p-buzzer", ([3, 4],), "xfer-buzzer", None))
 
         matched = threading.Event()
@@ -2690,3 +2785,109 @@ class TestUnmatchedPushRegEviction:
             w._push_writer_stop.set()
             w._push_writer_wake.set()
             t.join(timeout=2)
+
+
+class TestFarPush:
+    def test_scheduler_arm_and_settle(self):
+        cfg = create_vllm_config(
+            kv_connector="NixlPushConnector", kv_role="kv_producer"
+        )
+        cfg.scheduler_config.async_scheduling = True
+        cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True))
+        with patch.object(push_scheduler, "current_platform", cuda):
+            sched = create_scheduler(cfg, num_blocks=10000)
+        assert not sched.defer_block_free and sched.connector is not None
+        reqs = []
+        for i, n in ((1, 150), (2, 20), (3, 20)):
+            r = create_request(request_id=i, num_tokens=n, do_remote_decode=True)
+            assert r.kv_transfer_params is not None
+            r.kv_transfer_params["transfer_id"] = f"xfer-{i}"
+            reqs.append(r)
+        sched.add_request(reqs[0])
+        metas = [
+            m
+            for _ in range(3)
+            if isinstance(
+                m := sched.schedule().kv_connector_metadata, NixlConnectorMetadata
+            )
+        ]
+        assert len(metas) == 3
+        assert [m.push_armed_blocks for m in metas[:2]] == [{}, {}]
+        assert len(metas[2].push_armed_blocks["id-1"][0][0]) == 10
+        assert not sched.connector.can_preempt("id-1")
+
+        sched.add_request(reqs[1])
+        sched.add_request(reqs[2])
+        out = sched.schedule()
+        assert isinstance(out.kv_connector_metadata, NixlConnectorMetadata)
+        assert {"id-2", "id-3"} <= set(out.kv_connector_metadata.push_armed_blocks)
+        sched.finish_requests(reqs[2].request_id, RequestStatus.FINISHED_ABORTED)
+        sched.update_from_output(out, create_model_runner_output([reqs[1]]))
+        assert not sched.connector.can_preempt("id-1")
+        assert sched.connector.can_preempt("id-2")
+        assert sched.connector.can_preempt("id-3")
+        meta = sched.schedule().kv_connector_metadata
+        assert isinstance(meta, NixlConnectorMetadata)
+        assert set(meta.reqs_to_send) == {"id-2"} and "id-3" in meta.reqs_not_processed
+        assert not meta.push_finished_blocks and not meta.push_armed_blocks
+
+    def test_worker_gate_commit_cancel_and_pcp(self, monkeypatch: pytest.MonkeyPatch):
+        # Event gate + stop-during-sync abort.
+        w, order, cuda = _StubWriterWorker.fresh(), [], MagicMock()
+        w.device_id = 2
+        ev = SimpleNamespace(
+            record=lambda: order.append("r"), synchronize=lambda: order.append("s")
+        )
+        monkeypatch.setattr(push_worker, "current_platform", cuda)
+        monkeypatch.setattr(push_worker.torch.cuda, "Event", lambda blocking: ev)
+        monkeypatch.setattr(w, "_ensure_handshake", lambda *a, **k: None)
+        monkeypatch.setattr(w, "_logical_to_kernel_block_ids", lambda x, r: x)
+        monkeypatch.setattr(w, "_xfer_blocks_for_req", lambda **kw: order.append("w"))
+        m = NixlConnectorMetadata()
+        m.push_armed_blocks = {"req-a": (([1, 2],), "xfer-a")}
+        w.wait_for_save(m)
+        _real_do_start_push_kv(w, "req-a", ([1, 2],), _registration_data("req-a"))
+        assert order == ["r", "s", "w"] and cuda.set_device.called
+        order.clear()
+        ev_s = SimpleNamespace(record=lambda: None, synchronize=w._push_writer_stop.set)
+        monkeypatch.setattr(push_worker.torch.cuda, "Event", lambda blocking: ev_s)
+        m.push_armed_blocks = {"req-b": (([1, 2],), "xfer-b")}
+        w.wait_for_save(m)
+        _real_do_start_push_kv(w, "req-b", ([1, 2],), _registration_data("req-b"))
+        assert order == [] and cuda.set_device.call_count == 1
+
+        # Commit/cancel release + replicated-PCP cancel via public hooks.
+        pw = TestPushWriterNotifs._pollable_worker()
+        pw._send_heartbeats = MagicMock()  # type: ignore[method-assign]
+        monkeypatch.setattr(push_worker.torch.cuda, "Event", lambda blocking: ev)
+        arm = NixlConnectorMetadata()
+        arm.reqs_in_batch = {"req", "req2"}
+        arm.push_armed_blocks = {"req": (([1],), "xfer-1"), "req2": (([2],), "xfer-2")}
+        pw.start_load_kv(arm)
+        pw.wait_for_save(arm)
+        pw._sending_transfers["req"], pw._inflight_pushes["req"] = [101], "d"
+        pw._sending_transfers["req2"], pw._inflight_pushes["req2"] = [102], "d"
+        pw.nixl_wrapper.check_xfer_state.side_effect = {101: "DONE", 102: "PROC"}.get
+        assert pw.get_transfer_results().finished_sending == set()
+        assert pw._armed_pushes["req"] and "req" not in pw._sending_transfers
+        settle = NixlConnectorMetadata()
+        settle.reqs_to_send = {"req": time.perf_counter() + 30}
+        settle.reqs_not_processed = {"req2"}
+        pw.start_load_kv(settle)
+        assert pw.get_transfer_results().finished_sending == {"req"}
+        pw.nixl_wrapper.check_xfer_state.side_effect = lambda h: "ERR"
+        assert (
+            pw.get_transfer_results().finished_sending == {"req2"}
+            and not pw._armed_pushes
+        )
+
+        rep = _StubWriterWorker.fresh()
+        rep.pcp_rank, rep.pcp_dcp_sharded = 1, False
+        rep._send_heartbeats = MagicMock()  # type: ignore[method-assign]
+        rep.start_load_kv(arm)
+        settle.reqs_not_processed = {"req2", "unarmed"}
+        rep.start_load_kv(settle)
+        assert (
+            rep._replicated_pcp_done_sending == {"req", "req2"}
+            and not rep._armed_pushes
+        )

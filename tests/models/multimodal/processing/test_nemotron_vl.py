@@ -32,8 +32,8 @@ def _get_expected_num_patches(
     width, height = image.size
 
     blocks, _, _ = calculate_nemotron_vl_targets(
-        orig_width=width,
-        orig_height=height,
+        orig_width=width * 2,
+        orig_height=height * 2,
         target_ratios=get_nemotron_vl_target_ratios(
             min_num,
             max_num,
