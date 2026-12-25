@@ -353,6 +353,9 @@ class ExtractedToolCallInformation(BaseModel):
     # But some models will do this intentionally
     content: str | None = None
 
+    # Keep parsed content even when no complete tool call remains.
+    content_is_final: bool = Field(default=False, exclude=True)
+
 
 class DeltaMessage(OpenAIBaseModel):
     role: str | None = None

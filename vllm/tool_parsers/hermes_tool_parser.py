@@ -35,9 +35,6 @@ class Hermes2ProToolParser(ToolParser):
     structural_tag_model = "hermes"
     tool_call_start_token: str = "<tool_call>"
     tool_call_end_token: str = "</tool_call>"
-    tool_call_regex = re.compile(
-        r"<tool_call>(.*?)</tool_call>|<tool_call>(.*)", re.DOTALL
-    )
     scratch_pad_regex = re.compile(r"<scratch_pad>(.*?)</scratch_pad>", re.DOTALL)
 
     def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
@@ -80,17 +77,10 @@ class Hermes2ProToolParser(ToolParser):
 
         else:
             try:
-                # there are two possible captures - between tags, or between a
-                # tag and end-of-string so the result of
-                # findall is an array of tuples where one is a function call and
-                # the other is None
-                function_call_tuples = self.tool_call_regex.findall(model_output)
-
-                # load the JSON, and then use it to build the Function and
-                # Tool Call
                 raw_function_calls = [
-                    json.loads(match[0] if match[0] else match[1])
-                    for match in function_call_tuples
+                    json.loads(body)
+                    for body, complete in self._extract_tool_call_jsons(model_output)
+                    if complete
                 ]
                 tool_calls = [
                     ToolCall(
@@ -108,9 +98,10 @@ class Hermes2ProToolParser(ToolParser):
 
                 content = model_output[: model_output.find(self.tool_call_start_token)]
                 return ExtractedToolCallInformation(
-                    tools_called=True,
+                    tools_called=bool(tool_calls),
                     tool_calls=tool_calls,
-                    content=content if content else None,
+                    content=content or None,
+                    content_is_final=True,
                 )
 
             except Exception:

@@ -323,6 +323,7 @@ def qwen3_config(
             ),
         },
         arg_converter=_qwen3_arg_converter,
+        require_tool_call_end=True,
         arg_value_extender=_qwen3_arg_value_extender,
         stream_arg_deltas=True,
         strip_trailing_reasoning_whitespace=False,

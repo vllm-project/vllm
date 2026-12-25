@@ -1614,7 +1614,13 @@ QWEN3_MODEL = "Qwen/Qwen3-0.6B"
 
 @pytest.fixture(scope="module")
 def qwen3_server():
-    args = ["--reasoning-parser", "qwen3"]
+    args = [
+        "--reasoning-parser",
+        "qwen3",
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "qwen3_coder",
+    ]
     with RemoteLaunchRenderServer(QWEN3_MODEL, args) as remote_server:
         yield remote_server
 
@@ -1659,6 +1665,42 @@ async def test_e2e_parser_uses_caller_prompt_token_ids(qwen3_client):
     message = resp.json()["choices"][0]["message"]
     assert message["content"] == " is 42."
     assert message["reasoning"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_qwen3_truncated_tool_name(qwen3_client, stream):
+    """A name cut before '>' is incomplete even if it matches a declared tool."""
+    messages = [{"role": "user", "content": "Weather in Paris?"}]
+    tools = [*_E2E_TOOLS, {"type": "function", "function": {"name": "get"}}]
+    prompt = await _e2e_render_chat(qwen3_client, QWEN3_MODEL, messages, tools=tools)
+    output = (
+        "</think><tool_call>\n<function=get_weather>\n"
+        "<parameter=city>Paris</parameter>\n</function>\n</tool_call>"
+        "<tool_call>\n<function=get"
+    )
+    ids = _encode(get_tokenizer(QWEN3_MODEL), output)
+    generated = _make_generate_response(ids, finish_reason="length")
+    resp = await qwen3_client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "model": QWEN3_MODEL,
+            "prompt_token_ids": prompt["token_ids"],
+            "chat_request": {
+                "model": QWEN3_MODEL,
+                "messages": messages,
+                "tools": tools,
+            },
+            "stream": stream,
+            ("generate_chunk" if stream else "generate_response"): generated,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    choice = (data["chunk"] if stream else data)["choices"][0]
+    calls = choice["delta" if stream else "message"]["tool_calls"]
+    assert [call["function"]["name"] for call in calls] == ["get_weather"]
+    assert choice["finish_reason"] == "length"
 
 
 # ---------------------------------------------------------------------------

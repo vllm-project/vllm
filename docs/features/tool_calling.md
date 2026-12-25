@@ -184,6 +184,18 @@ When a custom structured-output grammar includes reasoning or tool-call
 delimiters, its token constraints must match the configured parser. See
 [Custom grammars and parser boundary tokens](structured_outputs.md#custom-grammars-and-parser-boundary-tokens).
 
+### Truncated tool calls
+
+If generation stops inside a tool call, the Python parsers for Qwen3 Coder,
+Step 3.5, GLM-4.7, HY V3, Hermes and LongCat omit the unfinished call from
+non-streaming responses in automatic mode. They keep the text before the
+call and any earlier complete calls. Hermes and LongCat accept a complete
+JSON object even if the closing tag is missing.
+
+When the token limit cuts a response short, `finish_reason` is `"length"`
+even if the response contains a complete call. Streaming clients may already
+have received part of a call. Check that the call is complete before running it.
+
 ### Checkpoint Response Templates (`hf`)
 
 Checkpoints can define a `response_template` in `tokenizer_config.json` to describe their reasoning, content, and tool-call wire format. Select the

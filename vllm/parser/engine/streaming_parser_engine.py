@@ -329,9 +329,15 @@ class StreamingParserEngine:
                 else True
             )
             if end_open_call and self.tool_index >= 0:
+                incomplete = self.config.require_tool_call_end and self.state in (
+                    ParserState.TOOL_NAME,
+                    ParserState.TOOL_ARGS,
+                )
                 events.append(
                     SemanticEvent(
-                        EventType.TOOL_CALL_END,
+                        EventType.TOOL_CALL_INCOMPLETE
+                        if incomplete
+                        else EventType.TOOL_CALL_END,
                         tool_index=self.tool_index,
                     )
                 )
