@@ -8,6 +8,7 @@ import pytest
 import torch
 from transformers import PreTrainedConfig
 
+from tests.config_utils import create_test_model_config
 from tests.models.utils import build_model_context
 from vllm.config.ec_transfer import ECRole, ECTransferConfig
 from vllm.config.kv_transfer import KVTransferConfig
@@ -721,6 +722,28 @@ def test_mm_embeds_disabled_per_modality():
     assert mm_config.is_mm_embeds_enabled("image")
     assert mm_config.is_mm_embeds_enabled("audio")
     assert not mm_config.is_mm_embeds_enabled("video")
+
+
+def test_mm_embeds_disabled_per_modality_affects_model_hash():
+    """Whether a modality accepts embeddings decides if the LM graph takes DeepStack
+    inputs, so it should change the model config hash."""
+
+    def model_hash(allow_embeds: bool) -> str:
+        return hash_config(
+            create_test_model_config(
+                {
+                    "model_type": "qwen3_vl",
+                    "architectures": ["Qwen3VLForConditionalGeneration"],
+                },
+                enable_mm_embeds=True,
+                limit_mm_per_prompt={
+                    "image": {"count": 0, "allow_embeds": allow_embeds},
+                    "video": {"count": 0, "allow_embeds": False},
+                },
+            )
+        )
+
+    assert model_hash(True) != model_hash(False)
 
 
 def test_vllm_config_runs_the_mm_processor_device_check():

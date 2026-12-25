@@ -570,7 +570,10 @@ class ModelConfig:
             # Adding modality into the hashing method to take multimodal
             # cache into consideration.
             factors["mm_limit_per_prompt"] = {
-                modality: self.multimodal_config.get_limit_per_prompt(modality)
+                modality: (
+                    self.multimodal_config.get_limit_per_prompt(modality),
+                    self.multimodal_config.is_mm_embeds_enabled(modality),
+                )
                 for modality in self.multimodal_config.limit_per_prompt
             }
             factors["mm_enable_mm_embeds"] = self.multimodal_config.enable_mm_embeds
