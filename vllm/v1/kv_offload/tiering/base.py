@@ -22,6 +22,7 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     RequestOffloadingContext,
     ScheduleEndContext,
+    SharingScope,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.tiering.backpressure import (
@@ -308,6 +309,9 @@ class SecondaryTierManager(ABC):
     # Opt-in tiers must defer primary-memory access until workers finish pinning.
     allows_deferred_primary: ClassVar[bool] = False
 
+    # Whether peers can fetch chunks directly from this tier's primary cache.
+    serves_primary_tier_to_peers: ClassVar[bool] = False
+
     def start_background_init(self) -> None:
         """Start deferred registration after all CPU workers finish pinning."""
         return
@@ -339,6 +343,7 @@ class SecondaryTierManager(ABC):
     access_mode: OffloadAccessMode = OffloadAccessMode.READWRITE
     # None when the tier emits no events, also for an instance without __init__.
     events: list[OffloadingEvent] | None = None
+    sharing_scope: SharingScope | None = None
 
     def __init__(
         self,
@@ -349,6 +354,7 @@ class SecondaryTierManager(ABC):
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
         enable_kv_events: bool = False,
         locality: Locality | str | None = None,
+        sharing_scope: SharingScope | None = None,
     ) -> None:
         """Args:
         offloading_spec: Offloading configuration.
@@ -363,6 +369,8 @@ class SecondaryTierManager(ABC):
             successfully stored to this tier.
         locality: Whether this tier's storage is LOCAL or REMOTE relative
             to the publishing vLLM instance.
+        sharing_scope: Resource sharing contract. Use `instance`, `shared`, or
+            `None` for unknown.
 
         """
         self._offloading_spec = offloading_spec
@@ -373,6 +381,9 @@ class SecondaryTierManager(ABC):
         self._block_size_bytes: int = self._primary_kv_view.strides[0]
         self.tier_type = tier_type
         self.locality = Locality(locality) if locality is not None else None
+        if sharing_scope is not None and sharing_scope not in ("instance", "shared"):
+            raise ValueError("sharing_scope must be instance, shared, or None")
+        self.sharing_scope = sharing_scope
         if enable_kv_events:
             assert self.medium is not None
             self.events = []
@@ -518,6 +529,7 @@ class SecondaryTierManager(ABC):
                     req_context,
                     self.medium,
                     self.locality,
+                    sharing_scope=self.sharing_scope,
                 )
             )
 

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import asdict
+
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
@@ -57,4 +59,13 @@ async def show_version():
 async def kv_event_sources(raw_request: Request):
     """KV-event publisher config per DP rank; empty on render-only servers."""
     client: EngineClient | None = raw_request.app.state.engine_client
-    return client.get_kv_event_sources() if client is not None else {}
+    if client is None:
+        return {}
+
+    sources = {}
+    for rank, config in client.get_kv_event_sources().items():
+        source = asdict(config)
+        if not config.enable_kv_event_metadata:
+            del source["enable_kv_event_metadata"]
+        sources[rank] = source
+    return sources

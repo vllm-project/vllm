@@ -55,6 +55,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingEvent,
     OffloadingKVEventsConfig,
     OffloadKey,
+    SharingScope,
     get_offload_block_hash,
     get_offload_group_idx,
 )
@@ -570,6 +571,7 @@ class OffloadingEventsTracker:
         medium: Medium,
         locality: str | None,
         ownership: str | None,
+        sharing_scope: SharingScope | None,
     ) -> BlockStored:
         group_idx = get_offload_group_idx(key)
         # Static classification is part of the self-describing contract only;
@@ -594,6 +596,7 @@ class OffloadingEventsTracker:
             kv_cache_spec_sliding_window=spec.kv_cache_spec_sliding_window,
             locality=locality,
             ownership=ownership,
+            sharing_scope=sharing_scope,
         )
 
     def _take_stored_event(self, event: OffloadingEvent) -> Iterable[KVCacheEvent]:
@@ -648,7 +651,7 @@ class OffloadingEventsTracker:
                         "observed as a primary-tier hit before translation."
                     )
                 yield self._placeholder_stored(
-                    key, event.medium, locality, event.ownership
+                    key, event.medium, locality, event.ownership, event.sharing_scope
                 )
                 continue
 
@@ -679,6 +682,7 @@ class OffloadingEventsTracker:
                 ),
                 locality=locality,
                 ownership=event.ownership,
+                sharing_scope=event.sharing_scope,
             )
 
     def _take_removed_event(self, event: OffloadingEvent) -> Iterable[KVCacheEvent]:
@@ -718,4 +722,5 @@ class OffloadingEventsTracker:
                 group_idx=group_idx,
                 locality=locality,
                 ownership=event.ownership,
+                sharing_scope=event.sharing_scope,
             )

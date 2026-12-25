@@ -488,7 +488,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                         populate=False,
                     )
 
-                # Create primary tier (CPU-based)
                 primary_tier = CPUPrimaryTierOffloadingManager(
                     num_chunks=self.num_chunks,
                     mmap_region=scheduler_mmap,
@@ -511,6 +510,10 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                         i,
                         tier.tier_type,
                     )
+
+                # Peer-serving tiers can fetch chunks from the primary CPU cache.
+                if any(tier.serves_primary_tier_to_peers for tier in secondary_tiers):
+                    primary_tier.sharing_scope = None
 
                 # Create TieringOffloadingManager. GPU↔CPU transfers use the inherited
                 # get_worker(). Secondary tier transfers are handled by the

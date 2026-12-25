@@ -1459,6 +1459,53 @@ def test_obj_tier_namespace_includes_blocks_per_chunk(make_tier):
             tier.shutdown()
 
 
+@pytest.mark.parametrize(
+    "scope_config",
+    [
+        {},
+        {"sharing_scope": "instance"},
+        {"sharing_scope": "shared"},
+    ],
+)
+def test_obj_scope_reaches_successful_store(scope_config):
+    from dataclasses import replace
+
+    from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+
+    spec = CPUOffloadingSpec(
+        replace(make_offloading_config(), enable_kv_cache_events=True)
+    )
+    tier, _ = _make_tier(
+        offloading_spec=spec,
+        enable_kv_events=True,
+        locality="LOCAL",
+        **scope_config,
+    )
+    try:
+        tier.submit_store(make_job(1, [key(1)], [0]))
+        results = drain(tier)
+        assert len(results) == 1 and results[0].success
+        events = list(tier.take_events())
+        [event] = events
+        assert event.sharing_scope == scope_config.get("sharing_scope")
+        assert event.locality is Locality.LOCAL
+        assert event.medium is Medium.STORAGE
+        assert event.keys == [key(1)]
+    finally:
+        tier.shutdown()
+
+
+@pytest.mark.parametrize("scope", ["local", "", "SHARED", True, 1, [], {}])
+def test_obj_rejects_invalid_scope_at_construction(scope):
+    from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+
+    with pytest.raises(ValueError, match="sharing_scope"):
+        _make_tier(
+            offloading_spec=CPUOffloadingSpec(make_offloading_config()),
+            sharing_scope=scope,
+        )
+
+
 def _gqa_obj_spec(
     tp_size: int,
     *,

@@ -76,7 +76,17 @@ class KVEventsConfig(PublisherConfig, _KVEventsToggle):
     """Private address the Rust frontend reads events from, bound in addition
     to `endpoint`. Set from the engine's startup handshake, not by users."""
 
+    enable_kv_event_metadata: bool = False
+    """Include logical source and known resource sharing scope in KV events.
+    Effective only when `enable_kv_cache_events` is true. When False, both
+    fields are omitted.
+    """
+
     # Dataclasses collect base fields in reverse MRO, so the toggle stays first.
     @property
     def enable_events(self) -> bool:
         return self.enable_kv_cache_events
+
+    @property
+    def metadata_enabled(self) -> bool:
+        return self.enable_kv_cache_events and self.enable_kv_event_metadata
