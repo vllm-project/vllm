@@ -511,16 +511,25 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         self._failed_load_req_ids: set[str] = set()
 
     @override
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[LookupResult]:
         if req_context.req_id in self._failed_load_req_ids:
-            return LookupResult.MISS
-        block_key = self._key_adapter.decode_from_framework(key)
-        status, _ = self._kvcr.query((block_key,), req_context.req_id)[0]
-        if status is QueryStatus.FETCHING:
-            return LookupResult.RETRY
-        if status in (QueryStatus.HIT, QueryStatus.FETCHABLE):
-            return LookupResult.HIT
-        return LookupResult.MISS
+            return [LookupResult.MISS] * len(keys)
+        if not keys:
+            return []
+        block_keys = tuple(self._key_adapter.decode_from_framework(key) for key in keys)
+        results: list[LookupResult] = []
+        for status, _ in self._kvcr.query(block_keys, req_context.req_id):
+            if status is QueryStatus.FETCHING:
+                results.append(LookupResult.RETRY)
+            elif status in (QueryStatus.HIT, QueryStatus.FETCHABLE):
+                results.append(LookupResult.HIT)
+            else:
+                results.append(LookupResult.MISS)
+        return results
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:

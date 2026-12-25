@@ -416,8 +416,12 @@ class _SecondaryTierFacingParent(ParentManager):
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         return self._m.on_new_request(req_context, exclude_tier_idx=self._origin_idx)
 
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        return self._m.lookup(key, req_context, exclude_tier_idx=self._origin_idx)
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[LookupResult]:
+        return self._m.lookup(keys, req_context, exclude_tier_idx=self._origin_idx)
 
     def claim_hits(
         self,
@@ -992,30 +996,35 @@ class TieringOffloadingManager(OffloadingManager):
     @override
     def lookup(
         self,
-        key: OffloadKey,
+        keys: Sequence[OffloadKey],
         req_context: ReqContext,
         *,
         exclude_tier_idx: int | None = None,
         record_sync: bool = True,
-    ) -> LookupResult:
-        """Check whether a single chunk is offloaded and ready.
+    ) -> Sequence[LookupResult]:
+        """Check which of `keys` are offloaded and ready.
 
         Discovery only: nothing is promoted here; commit_hits() promotes a
         chunk held only by a secondary tier.
 
         Algorithm:
-            1. Process any completed async jobs first.
-            2. Query primary tier — short-circuit on hit or in-flight.
-            3. On primary miss, query secondary tiers — stop on first hit.
+            1. Process any completed async jobs once for the whole slice.
+            2. Query the primary tier for every key — short-circuit on hit or
+               in-flight.
+            3. Query each permitted secondary tier once, for the keys still
+               unresolved, in tier order — stop on the first hit. A
+               secondary-only key is reported HIT_PENDING; commit_hits()
+               decides whether its promotion fits the request's budget.
 
         Args:
-            key: Chunk hash to look up.
+            keys: Chunk hashes to look up.
             req_context: Per-request context.
             exclude_tier_idx: Skip this tier index during the lookup.
             record_sync: Record blocking lookup time and queried keys. False
                 for an off-step refresh.
 
         Returns:
+            One result per key, in order:
             HIT       — chunk is ready in the primary tier.
             HIT_PENDING — chunk found but not yet readable: a write in
                         flight on the primary tier, a promotion queued
@@ -1032,30 +1041,48 @@ class TieringOffloadingManager(OffloadingManager):
         self._maybe_process_finished_jobs()
         self._record_req_context(req_context)
 
-        start_time = time.monotonic()
-        primary_hit = self.primary_tier.lookup(key, req_context)
-        lookup_duration = time.monotonic() - start_time
-        self._metrics.on_lookup(
-            req_context,
-            key,
-            self._metrics.primary_tier_label,
-            primary_hit,
-            lookup_duration,
-            record_sync=record_sync,
-        )
-        if primary_hit is LookupResult.HIT:
-            return LookupResult.HIT
-        if primary_hit is LookupResult.HIT_PENDING:
-            return LookupResult.HIT_PENDING
-        if self._promotion_cannot_hit(key):
-            return LookupResult.MISS
-        if key in self._inflight_promotion_keys:
-            return LookupResult.HIT_PENDING
-        if self._promotions_held:
-            return LookupResult.MISS
+        results: list[LookupResult | None] = [None] * len(keys)
+        unresolved: list[int] = []
 
-        any_retry = False
+        primary_label = self._metrics.primary_tier_label
+        start_time = time.monotonic()
+        primary_results = self.primary_tier.lookup(keys, req_context)
+        assert len(primary_results) == len(keys)
+        primary_duration = time.monotonic() - start_time
+        # One batched probe is amortized across its keys, so the summed
+        # per-key delays match per-key probing.
+        per_key_duration = primary_duration / max(1, len(keys))
+        for idx, result in enumerate(primary_results):
+            self._metrics.on_lookup(
+                req_context,
+                keys[idx],
+                primary_label,
+                result,
+                per_key_duration,
+                record_sync=record_sync,
+            )
+            if result is LookupResult.HIT or result is LookupResult.HIT_PENDING:
+                results[idx] = result
+            else:
+                unresolved.append(idx)
+
+        still_unresolved: list[int] = []
+        for idx in unresolved:
+            key = keys[idx]
+            if self._promotion_cannot_hit(key):
+                results[idx] = LookupResult.MISS
+            elif key in self._inflight_promotion_keys:
+                results[idx] = LookupResult.HIT_PENDING
+            elif self._promotions_held:
+                results[idx] = LookupResult.MISS
+            else:
+                still_unresolved.append(idx)
+        unresolved = still_unresolved
+
+        retried: set[int] = set()
         for i, tier in enumerate(self.secondary_tiers):
+            if not unresolved:
+                break
             if i == exclude_tier_idx:
                 continue
             if not tier.access_mode.can_read:
@@ -1063,36 +1090,41 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             if not req_context.load_tier_filter.allows(tier.medium, tier.locality):
                 continue
+            tier_keys = [keys[idx] for idx in unresolved]
             labelvalues = self._metrics.tier_label(i)
             start_time = time.monotonic()
-            result = tier.lookup(key, req_context)
-            lookup_duration = time.monotonic() - start_time
-            if result is LookupResult.HIT:
+            tier_results = tier.lookup(tier_keys, req_context)
+            assert len(tier_results) == len(unresolved)
+            per_key_duration = (time.monotonic() - start_time) / max(1, len(unresolved))
+            still_unresolved = []
+            for idx, result in zip(unresolved, tier_results):
                 self._metrics.on_lookup(
                     req_context,
-                    key,
+                    keys[idx],
                     labelvalues,
                     result,
-                    lookup_duration,
+                    per_key_duration,
                     record_sync=record_sync,
                 )
-                if req_context.req_id in self._promotion_failed_requests:
-                    return LookupResult.MISS
-                return LookupResult.HIT_PENDING
-            if result is LookupResult.RETRY:
-                any_retry = True
-            self._metrics.on_lookup(
-                req_context,
-                key,
-                labelvalues,
-                result,
-                lookup_duration,
-                record_sync=record_sync,
-            )
+                if result is LookupResult.HIT:
+                    results[idx] = (
+                        LookupResult.MISS
+                        if req_context.req_id in self._promotion_failed_requests
+                        else LookupResult.HIT_PENDING
+                    )
+                else:
+                    if result is LookupResult.RETRY:
+                        retried.add(idx)
+                    still_unresolved.append(idx)
+            unresolved = still_unresolved
 
-        if any_retry:
-            return LookupResult.RETRY
-        return LookupResult.MISS
+        for idx in unresolved:
+            results[idx] = LookupResult.RETRY if idx in retried else LookupResult.MISS
+        out: list[LookupResult] = []
+        for value in results:
+            assert value is not None, "lookup left a key unresolved"
+            out.append(value)
+        return out
 
     @override
     def commit_hits(
@@ -1128,12 +1160,12 @@ class TieringOffloadingManager(OffloadingManager):
         self._maybe_process_finished_jobs()
         req_id = req_context.req_id
         state = self._get_req_state(req_context)
-        if not keys:
-            self._release_plan(req_id)
-            return None
         # Deduplicate once, retaining each key's position for promotion.
         position_of = key_positions(keys, positions)
         wanted = position_of.keys()
+        if not wanted or len(wanted) > self.primary_tier._num_chunks:
+            self._release_plan(req_id)
+            return None
         for key in [k for k in state.plan_sources if k not in wanted]:
             del state.plan_sources[key]
         # A key the re-commit dropped needs no protection or promotion.
@@ -1185,11 +1217,17 @@ class TieringOffloadingManager(OffloadingManager):
     def _pin_readable(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
         """Pin the plan's `keys` that are readable and not pinned yet."""
         req_context = state.req_context
+        candidates = [
+            key for key in dict.fromkeys(keys) if key not in state.commit_pins
+        ]
+        if not candidates:
+            return
         to_pin = [
             key
-            for key in dict.fromkeys(keys)
-            if key not in state.commit_pins
-            and self.primary_tier.lookup(key, req_context) is LookupResult.HIT
+            for key, result in zip(
+                candidates, self.primary_tier.lookup(candidates, req_context)
+            )
+            if result is LookupResult.HIT
         ]
         if not to_pin:
             return
@@ -1213,12 +1251,11 @@ class TieringOffloadingManager(OffloadingManager):
         state.req_context = req_context
         return state
 
-    def _record_req_context(self, req_context: ReqContext) -> RequestState | None:
+    def _record_req_context(self, req_context: ReqContext) -> None:
         """Store this call's context on the request's state, if it is tracked."""
         state = self._req_state.get(req_context.req_id)
         if state is not None:
             state.req_context = req_context
-        return state
 
     def _release_plan(self, req_id: str) -> None:
         """Drop a request's committed plan, releasing everything it took."""
@@ -1319,7 +1356,8 @@ class TieringOffloadingManager(OffloadingManager):
         primary, so it lands without another claim."""
         return (
             key in self._inflight_promotion_keys
-            or self.primary_tier.lookup(key, req_context) is LookupResult.HIT_PENDING
+            or self.primary_tier.lookup([key], req_context)[0]
+            is LookupResult.HIT_PENDING
         )
 
     def _promotion_cannot_hit(self, key: OffloadKey) -> bool:
@@ -1504,7 +1542,7 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             if not req_context.load_tier_filter.allows(tier.medium, tier.locality):
                 continue
-            result = tier.lookup(key, req_context)
+            result = tier.lookup([key], req_context)[0]
             if result is LookupResult.HIT:
                 return _SecondaryCopy(i, result)
             if result is LookupResult.RETRY:
@@ -1523,7 +1561,7 @@ class TieringOffloadingManager(OffloadingManager):
     ) -> tuple[LookupResult, int | None]:
         """Where `key` is now, and the tier to promote it from if it is not
         resident. HIT_PENDING without a tier is a primary write in flight."""
-        result = self.primary_tier.lookup(key, req_context)
+        result = self.primary_tier.lookup([key], req_context)[0]
         if result is LookupResult.MISS and key in self._inflight_promotion_keys:
             # A queued promotion claims its primary slot when it materializes.
             return LookupResult.HIT_PENDING, None
@@ -1836,8 +1874,7 @@ class TieringOffloadingManager(OffloadingManager):
         """
         state = self._req_state[req_context.req_id]
         ready_keys = []
-        for key in keys:
-            result = self.primary_tier.lookup(key, req_context)
+        for key, result in zip(keys, self.primary_tier.lookup(keys, req_context)):
             if result is LookupResult.HIT:
                 ready_keys.append(key)
             elif result is LookupResult.HIT_PENDING:

@@ -324,8 +324,8 @@ class TieringMetricsTracker:
     ) -> None:
         """Record promotion time from job creation to reported completion.
 
-        This is broader than the tier-reported `JobResult.transfer_time`, which
-        covers only the active data movement, and so includes tier queueing.
+        This is broader than the tier-reported `JobResult.transfer_time`, whose
+        timing scope depends on the tier, and includes any tier queueing.
         Failed promotions are observed too; PROMOTION_JOB_FAILURES counts them.
         """
         self._stats.observe_histogram(
