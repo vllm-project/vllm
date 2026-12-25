@@ -2,8 +2,10 @@
 
 In [disaggregated prefilling](https://docs.vllm.ai/en/latest/features/disagg_prefill/),
 prefill (P) and decode (D) can use different tensor parallel (TP) sizes.
-Suppose two prefill ranks hand a request to four decode ranks. Should
-P0 split its cache between D0 and D1, or send both ranks a full copy?
+Each worker in a TP group has a number called its *rank*. Suppose two
+prefill workers (P0 and P1) hand a request to four decode workers
+(D0 through D3). Should P0 split its cache between D0 and D1, or send
+both ranks a full copy?
 
 Both answers are possible, even for the same attention backend.
 **The cache spec describes what a rank holds without knowing anything
@@ -34,8 +36,10 @@ def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
     ...
 ```
 
-The only input is the local cache tensor. P0 exposes the same four
-heads whether decode uses TP2 or TP4.
+The only input is the local cache tensor. The method returns a dictionary
+of *views*. A view lets us work with part of a tensor while sharing its
+underlying storage. P0 exposes the same four heads whether decode uses
+TP2 or TP4.
 
 ### What is dimension 1?
 
@@ -120,8 +124,12 @@ receiver gets one copy. `pair_shards` needs no MLA-specific branch.
 
 ## Partitioning multiple components in GDN
 
-A Gated DeltaNet (GDN) layer packs convolution history for three channel
-groups into one tensor. TP splits each group independently by channel.
+So far a single view has described each layer's cache.
+What if several groups share a tensor and each needs its own split?
+
+A Gated DeltaNet (GDN) layer keeps a short history of inputs to its
+convolution. It stores three groups of channels in one tensor. The
+names `conv/q`, `conv/k` and `conv/v` identify the history for each group.
 A second tensor holds the recurrent state, which TP splits by head.
 
 ```text
@@ -137,34 +145,44 @@ and page size, every new layout could add a branch to every connector.
 Instead, the GDN spec exposes **four named views over two tensors**
 without moving any data. Each view puts its own TP axis at dimension 1.
 
-### How do the two sides identify the same component?
+### Which group, and which channels in that group?
 
-Consider a single prefill rank and two decode ranks. Suppose P0 holds
-eight channels each for `conv/q` and `conv/k`. D0 holds four of each.
-The two views on D0 have the same shape. Which one matches P0's `conv/k`?
+For this example, one prefill worker (P0) sends its state to two decode
+workers (D0 and D1). D0 needs half of every channel group. How does it
+find the data for its `conv/k` view?
 
-`pair_shards` **matches views by name**. For each key in the dictionary
-returned by `slice_for_tp_transfer`, it looks up the same key in the
-peer's dictionary. Here are the three convolution views for this layer.
+**First, find the group.** Suppose P0 holds eight channels of `conv/q`
+and eight of `conv/k`. Their shapes are identical. To tell them apart,
+each worker's spec labels its views with the group names. These labels
+are the keys in the dictionary returned by `slice_for_tp_transfer`.
+To **match views by name**, `pair_shards` looks up the same key,
+`"conv/k"`, in both workers' dictionaries.
+
+**Then, find the channels.** The numbers below identify channels within
+`conv/k`. Both decode workers use the same name, but D0 owns the first
+four channels and D1 owns the last four.
 
 ```text
-P0 (TP1)                             D0 (TP2)
-views["conv/q"]   8 channels  <-->   other_views["conv/q"]   4 channels
-views["conv/k"]   8 channels  <-->   other_views["conv/k"]   4 channels
-views["conv/v"]  16 channels  <-->   other_views["conv/v"]   8 channels
+Prefill (TP1)             P0 conv/k
+               +--------------+--------------+
+               |  0  1  2  3  |  4  5  6  7  |
+               +--------------+--------------+
+                       |              |
+                       v              v
+Decode (TP2)     [ 0  1  2  3 ] [ 4  5  6  7 ]
+                   D0 conv/k      D1 conv/k
 ```
 
-Both specs must agree on the key. `pair_shards` never needs to interpret
-the string `"conv/k"`. Once the views match, the same rule that split
-KV heads now splits channels. D0 gets channels 0 through 3 of `conv/k`
-and D1 gets channels 4 through 7.
+The same rule that split KV heads in GQA now splits channels.
+`pair_shards` only needs the two specs to agree on the name. It never
+needs to know how a convolution works.
 
 ## Where are the bytes?
 
-Label the two halves of each component by destination rank. For example,
-`k0` holds channels 0 through 3 of `conv/k`, and `R0` holds D0's recurrent
-state. The pages below have no padding and use a channel-first
-convolution layout.
+Call the two halves of `conv/k` in the diagram `k0` and `k1`. Use the
+same numbering for the other groups and the recurrent state (`R`).
+Here is how each worker stores one block of this layer's cache in
+memory, assuming a channel-first convolution layout with no padding.
 
 ```text
 P0  | q0 | q1 | k0 | k1 | v0 | v1 | R0 | R1 |
