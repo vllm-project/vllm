@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
+from vllm import _custom_ops as ops
 from vllm.config import VllmConfig
 from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
@@ -360,6 +361,30 @@ def mhc_shifted_post_pre(
             outputs = mhc_shifted_post_pre_deep_gemm(*args)
         if outputs is not None:
             return *outputs, x.new_empty(0, x.shape[1])
+
+    if current_platform.is_device_capability_family(
+        120
+    ) and ops.dsv41_mhc_shifted_post_pre_sm120_supported(
+        residual.shape[0], residual.shape[1], residual.shape[2]
+    ):
+        return ops.dsv41_mhc_shifted_post_pre_sm120(
+            x,
+            residual,
+            post_layer_mix,
+            comb_res_mix,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            pre_mix=pre_mix,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+            capture_aux=capture_aux,
+        )
 
     return mhc_fused_post_pre_delayed_tilelang(
         x,
