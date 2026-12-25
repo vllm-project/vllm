@@ -945,6 +945,10 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         """
         if num_request_tokens is None:
             num_request_tokens = max_cache_hit_length + 1
+        # With hash lookahead, the last blocks may not have a hash yet.
+        max_cache_hit_length = min(
+            max_cache_hit_length, len(block_hashes) * self.hash_block_size
+        )
         num_groups = len(self.kv_cache_config.kv_cache_groups)
         hit_blocks: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
         hit_lengths: list[int] = [0] * num_groups

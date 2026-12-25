@@ -1570,6 +1570,22 @@ def test_reused_state_block_is_not_offered_to_the_connector(mode: str):
     assert offered
 
 
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+@pytest.mark.parametrize("local", ["swa", "chunked"])
+def test_decode_node_lookup_with_fewer_hashes_than_blocks(local: str, mode: str):
+    """With two lookahead tokens, the block that ends one token before the prompt
+    has no hash yet."""
+    scheduler = _connector_scheduler(
+        [*LAYOUTS[local], MAMBA],
+        lambda request, hit: (request.num_prompt_tokens - 1 - hit, False),
+        role="kv_consumer",
+        mode=mode,
+        lookahead=2,
+    )
+    for _ in range(2):
+        _run(scheduler, _request(range(81), lookahead=2, **REMOTE))
+
+
 def test_pd_decode_extends_only_kv():
     """No decode step ends at a boundary, so there is no state to keep. The KV alone
     saves a part of the next transfer."""
