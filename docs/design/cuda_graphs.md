@@ -176,6 +176,9 @@ Now the CLI is directly using the uppercase string of cudagraph_mode for compila
 vllm serve --model meta-llama/Llama-3.1-8B-Instruct --compilation-config '{"cudagraph_mode": "FULL_AND_PIECEWISE"}'
 ```
 
+To restore the captured graphs in later starts instead of capturing them, see
+[CUDA Graph Persistence](../features/cuda_graph_persistence.md).
+
 ### Python examples
 
 ```python
