@@ -169,8 +169,8 @@ class BreakableCUDAGraphCapture:
     def __enter__(self) -> BreakableCUDAGraphCapture:
         if getattr(BreakableCUDAGraphCapture._tls, "active", None) is not None:
             raise RuntimeError("Nested BreakableCUDAGraphCapture is not supported.")
-        BreakableCUDAGraphCapture._tls.active = self
         self._begin_segment()
+        BreakableCUDAGraphCapture._tls.active = self
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -195,11 +195,12 @@ class BreakableCUDAGraphCapture:
         if not self._capturing:
             return
         assert self._current_graph is not None
-        self._current_graph.capture_end()
-        self.segments.append(self._current_graph.replay)
-        self._num_graphs += 1
+        g = self._current_graph
         self._current_graph = None
         self._capturing = False
+        g.capture_end()
+        self.segments.append(g.replay)
+        self._num_graphs += 1
 
     def add_eager(self, fn: Callable[[], Any]) -> Any:
         """End the current capture segment, run `fn` eagerly on the

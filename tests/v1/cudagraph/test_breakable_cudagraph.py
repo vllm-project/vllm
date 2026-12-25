@@ -313,8 +313,11 @@ def test_nested_capture_raises(cuda_capture_stream):
 
     outer = BreakableCUDAGraphCapture()
     inner = BreakableCUDAGraphCapture()
-    with outer, pytest.raises(RuntimeError, match="Nested.*not supported"), inner:
-        pass
+    with outer:
+        with pytest.raises(RuntimeError, match="Nested.*not supported"), inner:
+            pass
+        assert BreakableCUDAGraphCapture.current() is outer
+    assert BreakableCUDAGraphCapture.current() is None
 
 
 def test_active_state_isolated_across_threads(cuda_capture_stream):
@@ -665,6 +668,69 @@ def test_exception_in_body_clears_active(cuda_capture_stream):
 
     # active must be reset even after an exception inside the body
     assert BreakableCUDAGraphCapture.current() is None
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="Default-stream capture error requires CUDA or ROCm",
+)
+def test_begin_segment_failure_clears_active_and_allows_retry(cuda_capture_stream):
+    """A failure in __enter__ (capture_begin) must not leave _tls.active set."""
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+
+    # Capturing on the default stream fails inside CUDAGraph.capture_begin().
+    with (
+        torch.cuda.stream(torch.cuda.default_stream()),
+        pytest.raises(RuntimeError),
+        BreakableCUDAGraphCapture(),
+    ):
+        pass
+
+    assert BreakableCUDAGraphCapture.current() is None
+    assert BreakableCUDAGraphCapture.is_active() is False
+
+    # A subsequent capture on the valid non-default stream in the same thread
+    # must succeed and replay accurately rather than failing as nested.
+    x = torch.zeros(8, device=DEVICE_TYPE)
+    cap = BreakableCUDAGraphCapture()
+    with cap:
+        x.add_(1.0)
+        cap.add_eager(lambda: x.mul_(2.0))
+        x.add_(5.0)
+
+    x.fill_(10.0)
+    cap.replay()
+    torch.accelerator.synchronize()
+    assert torch.equal(x, torch.full((8,), 27.0, device=DEVICE_TYPE))
+    assert BreakableCUDAGraphCapture.current() is None
+
+
+def test_end_segment_failure_in_add_eager_does_not_double_end(
+    monkeypatch: pytest.MonkeyPatch, cuda_capture_stream
+):
+    """If capture_end raises in add_eager, __exit__ must not call it again."""
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+
+    cap = BreakableCUDAGraphCapture()
+    end_calls = 0
+
+    with pytest.raises(RuntimeError, match="capture_end boom"), cap:
+        assert cap._current_graph is not None
+        orig_end = cap._current_graph.capture_end
+
+        def fail_once():
+            nonlocal end_calls
+            end_calls += 1
+            orig_end()
+            raise RuntimeError("capture_end boom")
+
+        monkeypatch.setattr(cap._current_graph, "capture_end", fail_once)
+        cap.add_eager(lambda: None)
+
+    assert end_calls == 1
+    assert BreakableCUDAGraphCapture.current() is None
+    assert not cap._capturing
+    assert cap._current_graph is None
 
 
 # ---------------------------------------------------------------------------
