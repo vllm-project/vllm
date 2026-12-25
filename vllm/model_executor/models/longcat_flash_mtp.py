@@ -172,6 +172,9 @@ class LongCatFlashMTP(nn.Module):
         logits = self.logits_processor(self.lm_head, hidden_states)
         return logits
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return self.get_spec_layer_idx_from_weight_name(self.config, name) is None
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         stacked_params_mapping = [
             ("gate_up_proj", "gate_proj", 0),

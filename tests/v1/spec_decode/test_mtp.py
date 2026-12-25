@@ -7,7 +7,14 @@ from unittest import mock
 import pytest
 import torch
 import torch.nn as nn
-from transformers import AutoConfig, PreTrainedConfig
+from safetensors.torch import save_file
+from transformers import (
+    AutoConfig,
+    DeepseekV3Config,
+    Glm4MoeConfig,
+    Glm4MoeLiteConfig,
+    PreTrainedConfig,
+)
 
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import (
@@ -20,6 +27,8 @@ from vllm.config import (
 from vllm.config.load import LoadConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.model_loader import get_model
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+from vllm.model_executor.model_loader.utils import initialize_model
 from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
 from vllm.platforms import current_platform
 
@@ -130,6 +139,76 @@ def test_glm_mtp_feeds_back_final_normed_hidden(
     torch.testing.assert_close(feedback_hidden, final_normed)
     # compute_logits used to apply shared_head to the pre-norm sum itself.
     torch.testing.assert_close(logits_hidden, final_normed)
+
+
+_TINY_MOE_CONFIG = dict(
+    hidden_size=256,
+    intermediate_size=512,
+    num_hidden_layers=2,
+    num_attention_heads=2,
+    num_key_value_heads=2,
+    head_dim=128,
+    vocab_size=512,
+    moe_intermediate_size=128,
+    first_k_dense_replace=0,
+    n_routed_experts=4,
+    num_experts_per_tok=2,
+    n_group=1,
+    topk_group=1,
+    num_nextn_predict_layers=1,
+)
+
+
+@pytest.mark.parametrize(
+    ("config_cls", "architecture", "shared_weights"),
+    [
+        (DeepseekV3Config, "DeepseekV3ForCausalLM", {"model.embed_tokens.weight"}),
+        (
+            Glm4MoeConfig,
+            "Glm4MoeForCausalLM",
+            {"model.embed_tokens.weight", "lm_head.weight"},
+        ),
+        (Glm4MoeLiteConfig, "Glm4MoeLiteForCausalLM", set()),
+    ],
+)
+def test_mtp_drafter_skips_target_only_shards(
+    dist_init, tmp_path, config_cls, architecture, shared_weights
+):
+    """The drafter reads the shards with weights it loads, and no others."""
+    config_cls(**_TINY_MOE_CONFIG, architectures=[architecture]).save_pretrained(
+        tmp_path
+    )
+    mtp_weight = "model.layers.2.enorm.weight"
+    names = [
+        "model.embed_tokens.weight",
+        "model.layers.0.input_layernorm.weight",
+        "model.layers.1.input_layernorm.weight",
+        mtp_weight,
+        "model.norm.weight",
+        "lm_head.weight",
+    ]
+    for i, name in enumerate(names):
+        save_file({name: torch.zeros(1)}, tmp_path / f"model-{i}.safetensors")
+
+    model_config = ModelConfig(
+        model=str(tmp_path), tokenizer_mode="skip", max_model_len=256, dtype="bfloat16"
+    )
+    speculative_config = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=1,
+        target_model_config=model_config,
+        target_parallel_config=ParallelConfig(),
+    )
+    vllm_config = VllmConfig(
+        model_config=model_config, speculative_config=speculative_config
+    )
+    draft_model_config = speculative_config.draft_model_config
+    with set_current_vllm_config(vllm_config):
+        drafter = initialize_model(vllm_config, model_config=draft_model_config)
+
+    loader = DefaultModelLoader(LoadConfig())
+    read = {name for name, _ in loader.get_all_weights(draft_model_config, drafter)}
+    assert read == {mtp_weight, *shared_weights}
 
 
 @pytest.mark.skipif(

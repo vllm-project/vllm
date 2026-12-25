@@ -212,13 +212,16 @@ class MiMoMTP(nn.Module):
     ) -> torch.Tensor | None:
         return self.model.compute_logits(hidden_states, self.lm_head, spec_step_idx)
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
         # The checkpoint carries the full model; keep only the MTP layers and
         # the shared embedding/head.
-        def mtp_weights():
-            for name, weight in weights:
-                if "mtp_layers" in name or "embed_tokens" in name or "lm_head" in name:
-                    yield name, weight
+        return not any(k in name for k in ("mtp_layers", "embed_tokens", "lm_head"))
 
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        mtp_weights = (
+            (name, weight)
+            for name, weight in weights
+            if not self.is_unused_checkpoint_weight(name)
+        )
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(mtp_weights(), mapper=self.hf_to_vllm_mapper)
+        return loader.load_weights(mtp_weights, mapper=self.hf_to_vllm_mapper)

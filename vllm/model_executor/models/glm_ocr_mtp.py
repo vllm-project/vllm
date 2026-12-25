@@ -173,6 +173,12 @@ class GlmOcrMTP(nn.Module, SupportsPP):
     ) -> torch.Tensor | None:
         return self.model.compute_logits(hidden_states, spec_step_idx)
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return (
+            name not in ("model.embed_tokens.weight", "lm_head.weight")
+            and get_spec_layer_idx_from_weight_name(self.config, name) is None
+        )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         if self.quant_config is not None and (
             cache_scale_mapper := self.quant_config.get_cache_scale_mapper()
