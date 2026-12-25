@@ -3039,7 +3039,7 @@ class TestTieringOffloadingManager:
         parent = self.manager._tier_parents[self.secondary_tier2]
         parent.on_new_request(peer)
         # The source TP is only known when the promotion completes.
-        assert parent.lookup(foreign, peer) is LookupResult.HIT_PENDING
+        assert parent.lookup([foreign], peer)[0] is LookupResult.HIT_PENDING
         primary.set_chunk_source_tps(keys, {foreign: 4})
         primary.complete_write(keys, {}, _CTX)
 
@@ -3053,7 +3053,7 @@ class TestTieringOffloadingManager:
         assert claim.job is not None and list(claim.job.keys) == [local]
         assert claim.rejected_keys == [foreign]
         assert primary.is_evictable(foreign)
-        assert parent.lookup(foreign, peer) is LookupResult.MISS
+        assert parent.lookup([foreign], peer)[0] is LookupResult.MISS
         self.secondary_tier2.completed_jobs.append(
             JobResult(job_id=claim.job.job_id, success=True)
         )
