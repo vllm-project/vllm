@@ -1145,15 +1145,18 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         """Convert NVFP4 MoE weights into kernel format and setup the kernel."""
         if is_weights_pre_processed():
-            if self.nvfp4_backend not in (
+            if self.nvfp4_backend == NvFp4MoeBackend.HUMMING:
+                self.uses_input_scales = False
+            elif self.nvfp4_backend in (
                 NvFp4MoeBackend.FLASHINFER_TRTLLM,
                 NvFp4MoeBackend.VLLM_CUTLASS,
             ):
+                self._restore_padded_moe_dims(layer)
+            else:
                 raise RuntimeError(
-                    "pre-processed weights require FLASHINFER_TRTLLM or "
-                    f"VLLM_CUTLASS MoE backend, got {self.nvfp4_backend}"
+                    "pre-processed weights require the FLASHINFER_TRTLLM, "
+                    f"VLLM_CUTLASS or HUMMING MoE backend, got {self.nvfp4_backend}"
                 )
-            self._restore_padded_moe_dims(layer)
             self._build_moe_kernel(layer)
             return
 
@@ -3391,11 +3394,7 @@ class ModelOptLinearMethod(LinearMethodBase):
                 and isinstance(self.kernel, CutlassFp8BlockLinearKernel)
                 and type(self.fmt) is _Fp8PbWoPartialBlock
             )
-            or (
-                w == kMxfp8Static
-                and self.kernel is not None
-                and self.kernel.supports_pre_processed_weights
-            )
+            or (self.kernel is not None and self.kernel.supports_pre_processed_weights)
             or (
                 w == kInt8Static
                 and isinstance(self.kernel, MarlinLinearKernel)
@@ -3463,12 +3462,14 @@ class ModelOptLinearMethod(LinearMethodBase):
                 logical_out = layer.output_size_per_partition
                 if logical_out % 128:
                     layer._pbwo_logical_out = logical_out
-            elif self.spec.weight == kInt8Static:
+            elif self.spec.weight == kInt8Static and isinstance(
+                self.kernel, MarlinLinearKernel
+            ):
                 # Marlin requires an empty zero-point parameter for symmetric
                 # weight-only quantization. The daemon already exported the
                 # repacked weight and scale, so only select this handle.
-                assert isinstance(self.kernel, MarlinLinearKernel)
                 self.kernel.w_zp_name = "w_zp"
+            self.kernel.restore_pre_processed_weights(layer)
             return
         self.fmt.pre_process(layer)
         self.wkey.process(layer, WEIGHT)

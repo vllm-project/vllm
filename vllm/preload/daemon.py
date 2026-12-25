@@ -93,6 +93,7 @@ import select
 import signal
 import socket
 from collections.abc import Callable, Iterable
+from typing import Any
 
 import torch
 
@@ -525,7 +526,7 @@ class WeightCacheDaemon:
 
     def _export_state(
         self,
-    ) -> tuple[list[StorageEntry], dict, dict[str, str], dict[str, bool]]:
+    ) -> tuple[list[StorageEntry], dict, dict[str, str], dict[str, Any]]:
         """Export this rank's storage handles, manifest, aliases and flags."""
         assert self.state is not None
         state = self.state

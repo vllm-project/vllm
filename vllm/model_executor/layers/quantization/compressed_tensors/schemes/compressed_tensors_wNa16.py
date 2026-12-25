@@ -112,9 +112,11 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
 
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
-        return isinstance(
-            self.kernel, MarlinLinearKernel
-        ) and self.kernel.config.act_type in (torch.float16, torch.bfloat16)
+        return self.kernel is not None and (
+            self.kernel.supports_pre_processed_weights
+            or isinstance(self.kernel, MarlinLinearKernel)
+            and self.kernel.config.act_type in (torch.float16, torch.bfloat16)
+        )
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -276,11 +278,12 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
             if not self.supports_pre_processed_weights:
                 raise RuntimeError(
                     "Pre-processed compressed-tensors WNA16 weights require "
-                    "Marlin with FP16 or BF16 activations"
+                    "Humming, or Marlin with FP16 or BF16 activations"
                 )
-            if self.symmetric:
-                assert self.kernel is not None
+            assert self.kernel is not None
+            if self.symmetric and isinstance(self.kernel, MarlinLinearKernel):
                 self.kernel.w_zp_name = "w_zp"
+            self.kernel.restore_pre_processed_weights(layer)
             return
         if self.kernel is None:
             # Keep the checkpoint layout: Marlin's reduction depends on M.

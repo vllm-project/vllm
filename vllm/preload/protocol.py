@@ -470,8 +470,8 @@ class WeightCacheState(NamedTuple):
     """Storage records rebuilt on the consumer's device."""
     aliases: dict[str, str]
     """Duplicate (tied) weight names aliased to their canonical tensor."""
-    attrs: dict[str, bool]
-    """Python-side flags set by load_weights, e.g. EAGLE ownership flags."""
+    attrs: dict[str, Any]
+    """Python-side state set while loading, see `export_model_attrs`."""
 
 
 def parse_seed_address(address: str) -> str | tuple[str, int]:

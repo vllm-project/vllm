@@ -341,8 +341,10 @@ class AutoGPTQLinearMethod(LinearMethodBase):
 
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
-        return isinstance(self.kernel, MarlinLinearKernel) and (
-            self.kernel.config.act_type in (torch.float16, torch.bfloat16)
+        return self.kernel is not None and (
+            self.kernel.supports_pre_processed_weights
+            or isinstance(self.kernel, MarlinLinearKernel)
+            and self.kernel.config.act_type in (torch.float16, torch.bfloat16)
         )
 
     def create_weights(
@@ -470,13 +472,15 @@ class AutoGPTQLinearMethod(LinearMethodBase):
         if is_weights_pre_processed():
             if not self.supports_pre_processed_weights:
                 raise RuntimeError(
-                    "Pre-processed AWQ/GPTQ weights require Marlin with "
-                    "FP16 or BF16 activations"
+                    "Pre-processed AWQ/GPTQ weights require Humming, or Marlin "
+                    "with FP16 or BF16 activations"
                 )
-            # Symmetric GPTQ retains checkpoint qzeros but reads the empty w_zp.
-            retire_parameter(layer, "qzeros")
             assert self.kernel is not None
-            self.kernel.w_zp_name = "w_zp"
+            if isinstance(self.kernel, MarlinLinearKernel):
+                # Symmetric GPTQ retains checkpoint qzeros but reads the empty w_zp.
+                retire_parameter(layer, "qzeros")
+                self.kernel.w_zp_name = "w_zp"
+            self.kernel.restore_pre_processed_weights(layer)
             return
 
         if self.use_batch_invariant:
@@ -541,6 +545,9 @@ class AutoGPTQMoEMethod(FusedMoEMethodBase):
             may_have_zp=not self.quant_config.is_sym,
             may_have_bias=True,
             allow_tile_padding=True,
+        )
+        self.supports_pre_processed_weights = (
+            self.wna16_moe_backend == WNA16MoEBackend.HUMMING
         )
 
     def create_weights(
@@ -657,6 +664,10 @@ class AutoGPTQMoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w2_bias, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        if is_weights_pre_processed():
+            self._setup_kernel(layer)
+            return
+
         def replace_or_register(name: str, val: torch.Tensor | None):
             if val is None:
                 return

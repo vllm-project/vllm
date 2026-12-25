@@ -392,6 +392,7 @@ class Fp8LinearMethod(LinearMethodBase):
             # registered that parameter.
             if not self.act_q_static and not hasattr(layer, "input_scale"):
                 layer.input_scale = None
+            self.fp8_linear.restore_pre_processed_weights(layer)
             return
 
         if self.use_marlin:

@@ -37,7 +37,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
 )
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
 from vllm.utils.import_utils import has_humming
 
 if TYPE_CHECKING:
@@ -124,13 +124,12 @@ def make_humming_moe_quant_config(
 
 def get_humming_moe_quant_config(
     layer: "RoutedExperts",
-    humming_configs: dict[str, "LayerConfig"] | None = None,
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
 ):
-    if humming_configs is None:
-        humming_configs = layer.humming_configs
+    if is_weights_pre_processed():
+        _restore_processed_state(layer)
     input_schema = layer.input_schemas["w13"]
     weight_schema = layer.weight_schemas["w13"]
 
@@ -185,7 +184,7 @@ def get_humming_moe_quant_config(
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=gemm1_clamp_limit,
-        humming_configs=humming_configs,
+        humming_configs=layer.humming_configs,
     )
     for prefix, sublayer in (("w1", "w13"), ("w2", "w2")):
         setattr(
@@ -657,4 +656,29 @@ def convert_to_humming_moe_kernel_format(
         humming_configs[sublayer_name] = humming_config
 
     layer.humming_configs = humming_configs
+    layer.processed_state = {
+        attr: {
+            name: humming_schema.humming_to_json(config)
+            for name, config in getattr(layer, attr).items()
+        }
+        for attr in _processed_state_types()
+    }
     return humming_configs
+
+
+def _processed_state_types() -> dict[str, type]:
+    """The layer attributes the conversion sets, with the type of their values."""
+    from vllm.utils.humming import HummingInputSchema, HummingWeightSchema, LayerConfig
+
+    return {
+        "weight_schemas": HummingWeightSchema,
+        "input_schemas": HummingInputSchema,
+        "humming_configs": LayerConfig,
+    }
+
+
+def _restore_processed_state(layer: "RoutedExperts") -> None:
+    """Set what the conversion set on a layer that another process converted."""
+    for attr, cls in _processed_state_types().items():
+        kwargs = layer.processed_state[attr]
+        setattr(layer, attr, {name: cls(**kw) for name, kw in kwargs.items()})

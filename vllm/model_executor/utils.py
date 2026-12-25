@@ -369,12 +369,16 @@ def set_kernel_parameter(
 
 def _is_live(param: torch.Tensor | None) -> bool:
     return (
-        param is not None and not getattr(param, "retired", False) and param.numel() > 0
+        param is not None
+        and not getattr(param, "retired", False)
+        and param.numel() > 0
+        # still on meta: absent from the pre-processed weights
+        and not (is_weights_pre_processed() and param.is_meta)
     )
 
 
 def get_live_param(layer: torch.nn.Module, name: str) -> torch.Tensor | None:
-    """`getattr(layer, name, None)`, treating retired or empty params as absent."""
+    """`getattr(layer, name, None)`, treating dead params as absent."""
     tensor = getattr(layer, name, None)
     if isinstance(tensor, torch.nn.Parameter) and not _is_live(tensor):
         return None

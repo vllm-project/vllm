@@ -31,7 +31,7 @@ class WeightsSeedPayload(TypedDict):
     manifest: dict[str, Any]
     """Storage manifest, as `build_manifest` produces."""
     aliases: dict[str, str]
-    attrs: dict[str, bool]
+    attrs: dict[str, Any]
     seed: dict[str, Any]
     """Mover-specific transfer seed; `seed["backend"]` picks the mover."""
 

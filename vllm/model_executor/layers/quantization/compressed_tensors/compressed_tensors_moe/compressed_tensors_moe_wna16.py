@@ -42,7 +42,11 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt4StaticGroupScale,
     kInt8StaticGroupScale,
 )
-from vllm.model_executor.utils import replace_parameter, set_weight_attrs
+from vllm.model_executor.utils import (
+    is_weights_pre_processed,
+    replace_parameter,
+    set_weight_attrs,
+)
 
 
 class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
@@ -107,6 +111,9 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
             may_have_zp=not self.symmetric,
             may_have_bias=False,
             allow_tile_padding=True,
+        )
+        self.supports_pre_processed_weights = (
+            self.wna16_backend == WNA16MoEBackend.HUMMING
         )
 
         self.is_marlin = self.wna16_backend in [
@@ -370,6 +377,10 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if is_weights_pre_processed():
+            self._setup_kernel(layer)
+            return
+
         from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
             swigluoai_w13_interleave_perm,
         )

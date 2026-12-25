@@ -3,8 +3,8 @@
 
 import torch
 
-from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.humming import (
+    HummingLinearKernelMixin,
     convert_linear_layer_to_humming_standard,
     humming_executed_input_quant_key,
     prepare_humming_linear,
@@ -20,7 +20,7 @@ from vllm.utils.import_utils import has_humming
 from .base import MxFp6LinearKernel, MxFp6LinearLayerConfig
 
 
-class HummingMxFp6LinearKernel(MxFp6LinearKernel):
+class HummingMxFp6LinearKernel(HummingLinearKernelMixin, MxFp6LinearKernel):
     """Humming GEMM for packed MXFP6 E2M3 and E3M2 weights."""
 
     backend = "humming"
@@ -86,11 +86,3 @@ class HummingMxFp6LinearKernel(MxFp6LinearKernel):
         self.humming = prepare_humming_linear(
             layer, quant_config, input_schema=input_schema
         )
-
-    def apply_weights(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor | QuantizedActivation,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        return self.humming(x, skip_bias_add=bias is None)

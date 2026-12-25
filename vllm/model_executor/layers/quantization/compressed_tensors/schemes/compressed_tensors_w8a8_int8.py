@@ -51,7 +51,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsScheme):
                 kernel,
                 (CutlassInt8LinearKernel, TritonInt8LinearKernel),
             )
-        )
+        ) or (kernel is not None and kernel.supports_pre_processed_weights)
 
     def create_weights(
         self,
@@ -130,6 +130,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsScheme):
                     "Compressed-tensors W8A8 INT8 backend cannot use "
                     "pre-processed weights"
                 )
+            self.kernel.restore_pre_processed_weights(layer)
             return
 
         self.kernel.process_weights_after_loading(layer)
