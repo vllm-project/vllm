@@ -12,6 +12,7 @@ from typing import BinaryIO, Self
 from urllib.parse import urlsplit
 
 import requests
+from requests.auth import AuthBase
 
 from vllm import envs
 from vllm.benchmarks.lib.utils import parse_request_headers
@@ -19,13 +20,13 @@ from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.network_utils import join_host_port
 
 
-class _ResetAuthorization(requests.auth.AuthBase):
+class _ResetAuthorization(AuthBase):
     def __init__(self, authorization: str) -> None:
         self.authorization = authorization
 
-    def __call__(self, request: requests.PreparedRequest) -> requests.PreparedRequest:
-        request.headers["Authorization"] = self.authorization
-        return request
+    def __call__(self, r: requests.PreparedRequest) -> requests.PreparedRequest:
+        r.headers["Authorization"] = self.authorization
+        return r
 
 
 class ServerProcess:

@@ -31,6 +31,7 @@ import ssl
 import time
 import uuid
 import warnings
+from collections import Counter
 from collections.abc import AsyncGenerator, Iterable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -43,6 +44,7 @@ import numpy as np
 from tqdm.asyncio import tqdm
 
 from vllm.benchmarks.datasets import SampleRequest, add_dataset_parser, get_samples
+from vllm.benchmarks.datasets.datasets import CHAT_TEMPLATE_BACKENDS
 from vllm.benchmarks.lib.endpoint_request_func import (
     ASYNC_REQUEST_FUNCS,
     OPENAI_COMPATIBLE_BACKENDS,
@@ -53,9 +55,11 @@ from vllm.benchmarks.lib.endpoint_request_func import (
 )
 from vllm.benchmarks.lib.ready_checker import wait_for_endpoint
 from vllm.benchmarks.lib.utils import (
+    compute_tpot,
     convert_to_pytorch_benchmark_format,
     parse_request_headers,
     redact_sensitive_namespace,
+    summarize_latencies_ms,
     write_to_json,
 )
 from vllm.tokenizers import TokenizerLike, get_tokenizer
@@ -65,6 +69,42 @@ from vllm.utils.network_utils import join_host_port
 
 MILLISECONDS_TO_SECONDS_CONVERSION = 1000
 _SENSITIVE_ARG_FIELDS = ("header",)
+
+# Chat backends whose server renders the chat template and reads
+# `chat_template_kwargs` from the request body. `get_samples` skips the
+# client-side render for every chat backend, so for these the kwargs must
+# travel with each request instead.
+SERVER_CHAT_TEMPLATE_KWARGS_BACKENDS = (
+    "openai-chat",
+    "openai-responses",
+    "vllm-systemone",
+)
+
+
+def _add_chat_template_kwargs(
+    extra_body: dict, backend: str, chat_template_kwargs: dict | None
+) -> dict:
+    """Send `--chat-template-kwargs` to a server that renders the template.
+
+    Keys also set in `--extra-body`'s `chat_template_kwargs` take precedence.
+    """
+    if not chat_template_kwargs:
+        return extra_body
+    if backend not in SERVER_CHAT_TEMPLATE_KWARGS_BACKENDS:
+        if backend in CHAT_TEMPLATE_BACKENDS:
+            warnings.warn(
+                f"--chat-template-kwargs is not applied with --backend {backend}: "
+                "the client does not render the chat template for chat backends.",
+                stacklevel=2,
+            )
+        return extra_body
+    return {
+        **extra_body,
+        "chat_template_kwargs": {
+            **chat_template_kwargs,
+            **(extra_body.get("chat_template_kwargs") or {}),
+        },
+    }
 
 
 def _merge_overrides(base: dict | None, override: dict | None) -> dict | None:
@@ -226,6 +266,65 @@ class SpecDecodeMetrics:
     num_accepted_tokens: int
     accepted_per_pos: dict[int, int]
     num_verified_tokens: int
+    draft_per_pos: dict[int, int]
+
+
+def parse_spec_decode_metrics(text: str) -> SpecDecodeMetrics | None:
+    """Parse speculative decoding counters from Prometheus text.
+
+    Returns None if the text has no speculative decoding counters.
+    """
+    num_drafts = 0
+    num_draft_tokens = 0
+    num_accepted_tokens = 0
+    accepted_per_pos: dict[int, int] = {}
+    draft_per_pos: dict[int, int] = {}
+    num_verified_tokens = 0
+    found_spec_decode = False
+
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line.startswith("vllm:spec_decode"):
+            continue
+        # Extract metric name (before labels) to avoid matching
+        # substrings inside label values.
+        parts = line.split(None, 1)
+        metric_name = parts[0].split("{")[0]
+        if not metric_name.endswith("_total"):
+            continue
+        found_spec_decode = True
+        with contextlib.suppress(ValueError):
+            val = int(float(parts[-1]))
+            per_pos = None
+            if "num_accepted_tokens_per_pos" in metric_name:
+                per_pos = accepted_per_pos
+            elif "num_draft_tokens_per_pos" in metric_name:
+                per_pos = draft_per_pos
+            if per_pos is not None:
+                pos_label = 'position="'
+                if pos_label in line:
+                    start = line.index(pos_label) + len(pos_label)
+                    pos = int(line[start : line.index('"', start)])
+                    per_pos[pos] = per_pos.get(pos, 0) + val
+            elif "num_drafts" in metric_name:
+                num_drafts += val
+            elif "num_draft_tokens" in metric_name:
+                num_draft_tokens += val
+            elif "num_accepted_tokens" in metric_name:
+                num_accepted_tokens += val
+            elif "num_verified_tokens_total" in metric_name:
+                num_verified_tokens += val
+
+    if not found_spec_decode:
+        return None
+    return SpecDecodeMetrics(
+        num_drafts=num_drafts,
+        num_draft_tokens=num_draft_tokens,
+        num_accepted_tokens=num_accepted_tokens,
+        accepted_per_pos=accepted_per_pos,
+        num_verified_tokens=num_verified_tokens,
+        draft_per_pos=draft_per_pos,
+    )
 
 
 async def fetch_spec_decode_metrics(
@@ -240,58 +339,7 @@ async def fetch_spec_decode_metrics(
         async with session.get(metrics_url) as response:
             if response.status != 200:
                 return None
-            text = await response.text()
-
-            num_drafts = 0
-            num_draft_tokens = 0
-            num_accepted_tokens = 0
-            accepted_per_pos: dict[int, int] = {}
-            num_verified_tokens = 0
-            found_spec_decode = False
-
-            for line in text.split("\n"):
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-
-                if line.startswith("vllm:spec_decode"):
-                    # Extract metric name (before labels) to avoid matching
-                    # substrings inside label values.
-                    parts = line.split(None, 1)
-                    metric_name = parts[0].split("{")[0]
-                    if not metric_name.endswith("_total"):
-                        continue
-                    found_spec_decode = True
-                    with contextlib.suppress(ValueError):
-                        if "num_drafts" in metric_name:
-                            num_drafts += int(float(parts[-1]))
-                        elif "num_draft_tokens" in metric_name:
-                            num_draft_tokens += int(float(parts[-1]))
-                        elif "num_accepted_tokens_per_pos" in metric_name:
-                            pos_label = 'position="'
-                            if pos_label in line:
-                                start = line.index(pos_label) + len(pos_label)
-                                end = line.index('"', start)
-                                pos = int(line[start:end])
-                                val = int(float(parts[-1]))
-                                accepted_per_pos[pos] = (
-                                    accepted_per_pos.get(pos, 0) + val
-                                )
-                        elif "num_accepted_tokens" in metric_name:
-                            num_accepted_tokens += int(float(parts[-1]))
-                        elif "num_verified_tokens_total" in metric_name:
-                            num_verified_tokens += int(float(parts[-1]))
-
-            if not found_spec_decode:
-                return None
-
-            return SpecDecodeMetrics(
-                num_drafts=num_drafts,
-                num_draft_tokens=num_draft_tokens,
-                num_accepted_tokens=num_accepted_tokens,
-                accepted_per_pos=accepted_per_pos,
-                num_verified_tokens=num_verified_tokens,
-            )
+            return parse_spec_decode_metrics(await response.text())
     except (TimeoutError, aiohttp.ClientError):
         return None
 
@@ -606,6 +654,7 @@ def calculate_metrics_for_embeddings(
             "on the benchmark arguments.",
             stacklevel=2,
         )
+    e2el = summarize_latencies_ms(e2els, selected_percentiles)
     metrics = EmbedBenchmarkMetrics(
         completed=completed,
         failed=failed,
@@ -614,12 +663,10 @@ def calculate_metrics_for_embeddings(
         request_throughput=completed / dur_s,
         input_sequence_throughput=total_input_sequences / dur_s,
         total_token_throughput=total_input / dur_s,
-        mean_e2el_ms=np.mean(e2els or 0) * 1000,
-        std_e2el_ms=np.std(e2els or 0) * 1000,
-        median_e2el_ms=np.median(e2els or 0) * 1000,
-        percentiles_e2el_ms=[
-            (p, np.percentile(e2els or 0, p) * 1000) for p in selected_percentiles
-        ],
+        mean_e2el_ms=e2el.mean,
+        std_e2el_ms=e2el.std,
+        median_e2el_ms=e2el.median,
+        percentiles_e2el_ms=e2el.percentiles,
     )
     return metrics
 
@@ -676,13 +723,11 @@ def calculate_metrics(
                     )
             actual_output_lens.append(output_len)
             total_input += outputs[i].prompt_len
-            tpot = 0.0
-            if output_len > 1:
-                latency_minus_ttft = outputs[i].latency - outputs[i].ttft
-                tpot = latency_minus_ttft / (output_len - 1)
+            tpot = compute_tpot(outputs[i].latency, outputs[i].ttft, output_len)
+            if tpot is not None:
                 tpots.append(tpot)
             # Note: if output_len <= 1, we regard tpot as 0 for goodput
-            all_tpots.append(tpot)
+            all_tpots.append(0.0 if tpot is None else tpot)
             itls += outputs[i].itl
             ttfts.append(outputs[i].ttft)
             e2els.append(outputs[i].latency)
@@ -802,6 +847,11 @@ def calculate_metrics(
         else:
             print("tip: install termplotlib and gnuplot to plot the metrics")
 
+    # ttfts is empty if streaming is not supported by the endpoint
+    ttft = summarize_latencies_ms(ttfts, selected_percentiles)
+    tpot_stats = summarize_latencies_ms(tpots, selected_percentiles)
+    itl = summarize_latencies_ms(itls, selected_percentiles)
+    e2el = summarize_latencies_ms(e2els, selected_percentiles)
     metrics = BenchmarkMetrics(
         completed=completed,
         failed=len(failed_outputs),
@@ -811,31 +861,22 @@ def calculate_metrics(
         request_goodput=good_completed / dur_s,
         output_throughput=sum(actual_output_lens) / dur_s,
         total_token_throughput=(total_input + sum(actual_output_lens)) / dur_s,
-        mean_ttft_ms=np.mean(ttfts or 0)
-        * 1000,  # ttfts is empty if streaming is not supported by the endpoint
-        std_ttft_ms=np.std(ttfts or 0) * 1000,
-        median_ttft_ms=np.median(ttfts or 0) * 1000,
-        percentiles_ttft_ms=[
-            (p, np.percentile(ttfts or 0, p) * 1000) for p in selected_percentiles
-        ],
-        mean_tpot_ms=np.mean(tpots or 0) * 1000,
-        std_tpot_ms=np.std(tpots or 0) * 1000,
-        median_tpot_ms=np.median(tpots or 0) * 1000,
-        percentiles_tpot_ms=[
-            (p, np.percentile(tpots or 0, p) * 1000) for p in selected_percentiles
-        ],
-        mean_itl_ms=np.mean(itls or 0) * 1000,
-        std_itl_ms=np.std(itls or 0) * 1000,
-        median_itl_ms=np.median(itls or 0) * 1000,
-        percentiles_itl_ms=[
-            (p, np.percentile(itls or 0, p) * 1000) for p in selected_percentiles
-        ],
-        mean_e2el_ms=np.mean(e2els or 0) * 1000,
-        std_e2el_ms=np.std(e2els or 0) * 1000,
-        median_e2el_ms=np.median(e2els or 0) * 1000,
-        percentiles_e2el_ms=[
-            (p, np.percentile(e2els or 0, p) * 1000) for p in selected_percentiles
-        ],
+        mean_ttft_ms=ttft.mean,
+        std_ttft_ms=ttft.std,
+        median_ttft_ms=ttft.median,
+        percentiles_ttft_ms=ttft.percentiles,
+        mean_tpot_ms=tpot_stats.mean,
+        std_tpot_ms=tpot_stats.std,
+        median_tpot_ms=tpot_stats.median,
+        percentiles_tpot_ms=tpot_stats.percentiles,
+        mean_itl_ms=itl.mean,
+        std_itl_ms=itl.std,
+        median_itl_ms=itl.median,
+        percentiles_itl_ms=itl.percentiles,
+        mean_e2el_ms=e2el.mean,
+        std_e2el_ms=e2el.std,
+        median_e2el_ms=e2el.median,
+        percentiles_e2el_ms=e2el.percentiles,
         max_output_tokens_per_s=max_output_tokens_per_s,
         max_concurrent_requests=max_concurrent_requests,
         rtfx=input_audio_duration / dur_s,
@@ -1223,13 +1264,16 @@ async def benchmark(
                 set(spec_decode_metrics_before.accepted_per_pos.keys())
                 | set(spec_decode_metrics_after.accepted_per_pos.keys())
             )
+            before_m, after_m = spec_decode_metrics_before, spec_decode_metrics_after
             for pos in positions:
-                before_val = spec_decode_metrics_before.accepted_per_pos.get(pos, 0)
-                after_val = spec_decode_metrics_after.accepted_per_pos.get(
-                    pos, before_val
+                before_val = before_m.accepted_per_pos.get(pos, 0)
+                after_val = after_m.accepted_per_pos.get(pos, before_val)
+                # over the drafts that reached this position
+                before_drafted = before_m.draft_per_pos.get(pos, 0)
+                drafted = after_m.draft_per_pos.get(pos, 0) - before_drafted
+                per_pos_rates.append(
+                    (after_val - before_val) / drafted if drafted > 0 else math.nan
                 )
-                delta_pos = after_val - before_val
-                per_pos_rates.append(delta_pos / delta_drafts)
 
         if delta_draft_tokens > 0:
             acceptance_rate = (delta_accepted / delta_draft_tokens) * 100
@@ -1296,6 +1340,16 @@ async def benchmark(
     print("{s:{c}^{n}}".format(s=" Serving Benchmark Result ", n=50, c="="))
     print("{:<40} {:<10}".format("Successful requests:", metrics.completed))
     print("{:<40} {:<10}".format("Failed requests:", metrics.failed))
+    failed_by_status: dict[str, int] = {}
+    if metrics.failed:
+        counts = Counter(
+            str(output.status_code) if output.status_code is not None else "unknown"
+            for output in outputs
+            if not output.success
+        )
+        failed_by_status = dict(sorted(counts.items()))
+        summary = ", ".join(f"{code}={n}" for code, n in failed_by_status.items())
+        print("{:<40} {}".format("Failures by HTTP status:", summary))
     if max_concurrency is not None:
         print("{:<40} {:<10}".format("Maximum request concurrency:", max_concurrency))
     if request_rate != float("inf"):
@@ -1431,6 +1485,8 @@ async def benchmark(
         }
 
     result.update(_get_server_metrics_results(outputs))
+    if failed_by_status:
+        result["failed_by_status"] = failed_by_status
 
     queue_times: list[float] | None = None
     e2els_including_queue: list[float] | None = None
@@ -1493,12 +1549,9 @@ async def benchmark(
             std = getattr(metrics, f"std_{metric_attribute_name}_ms")
             percentiles = getattr(metrics, f"percentiles_{metric_attribute_name}_ms")
         else:
-            mean = np.mean(values or 0) * 1000
-            median = np.median(values or 0) * 1000
-            std = np.std(values or 0) * 1000
-            percentiles = [
-                (p, np.percentile(values or 0, p) * 1000) for p in selected_percentiles
-            ]
+            stats = summarize_latencies_ms(values, selected_percentiles)
+            mean, median, std = stats.mean, stats.median, stats.std
+            percentiles = stats.percentiles
         print("{s:{c}^{n}}".format(s=metric_header, n=50, c="-"))
         print("{:<40} {:<10.2f}".format(f"Mean {metric_name} (ms):", mean))
         print("{:<40} {:<10.2f}".format(f"Median {metric_name} (ms):", median))
@@ -2087,9 +2140,12 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "--chat-template-kwargs",
         type=json.loads,
         default=None,
-        help="A JSON string of kwargs forwarded to the tokenizer's "
-        "apply_chat_template when a dataset renders prompts client-side "
-        "(e.g. custom / speed_bench). "
+        help="A JSON string of kwargs for the chat template. With a completion "
+        "backend they are forwarded to the tokenizer's apply_chat_template when a "
+        "dataset renders prompts client-side (e.g. custom / speed_bench). With "
+        "--backend openai-chat, openai-responses or vllm-systemone, the server "
+        "renders the template, so they are sent as `chat_template_kwargs` in "
+        "each request. "
         "Example: '{\"thinking\": true}' to enable reasoning models.",
     )
     parser.add_argument(
@@ -2340,6 +2396,9 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
 
     extra_body = args.extra_body or {}
     extra_body = {**sampling_params, **extra_body}
+    extra_body = _add_chat_template_kwargs(
+        extra_body, args.backend, args.chat_template_kwargs
+    )
 
     percentile_metrics: str = args.percentile_metrics or default_percentile_metrics
 

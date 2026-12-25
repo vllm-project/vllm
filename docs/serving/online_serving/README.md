@@ -280,6 +280,11 @@ even when `--trust-request-chat-template` is enabled.
 
 vLLM community provides a set of chat templates for popular models. You can find them under the [examples](../../../examples) directory.
 
+In Hugging Face chat templates, the Rust frontend's `strftime_now` preserves
+unknown directives such as `%Q` and a trailing `%` literally. Python's handling
+of these formats depends on the platform. Use `%%` for a literal percent sign
+on both frontends.
+
 With the inclusion of multi-modal chat APIs, the OpenAI spec now accepts chat messages in a new format which specifies
 both a `type` and a `text` field. An example is provided below:
 
