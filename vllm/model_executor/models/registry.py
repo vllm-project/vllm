@@ -78,10 +78,9 @@ _TEXT_GENERATION_MODELS = {
     "AfmoeForCausalLM": ("afmoe", "AfmoeForCausalLM"),
     "AliceAIForCausalLM": ("alice_ai", "AliceAIForCausalLM"),
     "ApertusForCausalLM": ("apertus", "ApertusForCausalLM"),
-    "BailingMoeForCausalLM": ("bailing_moe", "BailingMoeForCausalLM"),
     "BailingMoeV2ForCausalLM": ("bailing_moe", "BailingMoeV2ForCausalLM"),
     "BailingMoeV2_5ForCausalLM": ("bailing_moe_linear", "BailingMoeV25ForCausalLM"),
-    "BailingMoeV3ForCausalLM": ("bailing_moe_v3", "BailingMoeV3ForCausalLM"),
+    "BailingMoeV3ForCausalLM": ("vllm.models.bailing_v3", "BailingMoeV3ForCausalLM"),
     "BeamForCausalLM": ("vllm.models.beam", "BeamForCausalLM"),
     "BloomForCausalLM": ("bloom", "BloomForCausalLM"),
     "ChatGLMModel": ("chatglm", "ChatGLMForCausalLM"),
@@ -100,6 +99,7 @@ _TEXT_GENERATION_MODELS = {
     "DeepseekV4ForCausalLM": ("vllm.models.deepseek_v4", "DeepseekV4ForCausalLM"),
     "DomynEdgeForCausalLM": ("domyn_edge", "DomynEdgeForCausalLM"),
     "DoryForCausalLM": ("dory", "DoryForCausalLM"),
+    "EkaV1ForCausalLM": ("eka_v1", "EkaV1ForCausalLM"),
     "ErgoForCausalLM": ("vllm.models.ergo", "ErgoForCausalLM"),
     "Ernie4_5_MoeForCausalLM": ("ernie45_moe", "Ernie4_5_MoeForCausalLM"),
     "Exaone4ForCausalLM": ("exaone4", "Exaone4ForCausalLM"),
@@ -148,6 +148,7 @@ _TEXT_GENERATION_MODELS = {
     "Lfm2MoeForCausalLM": ("lfm2_moe", "Lfm2MoeForCausalLM"),
     "Lfm3ForCausalLM": ("lfm3", "Lfm3ForCausalLM"),
     "LagunaForCausalLM": ("laguna", "LagunaForCausalLM"),
+    "LaraMiniForCausalLM": ("lara_mini", "LaraMiniForCausalLM"),
     "Llama4ForCausalLM": ("llama4", "Llama4ForCausalLM"),
     "LongcatFlashForCausalLM": ("longcat_flash", "LongcatFlashForCausalLM"),
     "LongcatFlashNgramForCausalLM": (
@@ -178,6 +179,14 @@ _TEXT_GENERATION_MODELS = {
         "vllm.models.mistral.mistral_large4",
         "MistralLarge4ForCausalLM",
     ),
+    "Mistral5ForCausalLM": (
+        "vllm.models.mistral.mistral5",
+        "Mistral5ForCausalLM",
+    ),
+    "Mistral5MTP": (
+        "vllm.models.mistral.mistral5",
+        "Mistral5MTP",
+    ),
     "MixtralForCausalLM": ("mixtral", "MixtralForCausalLM"),
     "MiMoForCausalLM": ("mimo", "MiMoForCausalLM"),
     "MiMoV2FlashForCausalLM": ("mimo_v2", "MiMoV2FlashForCausalLM"),
@@ -194,7 +203,7 @@ _TEXT_GENERATION_MODELS = {
         "nemotron_dllm",
         "NemotronLabsDiffusionForBlockDiffusion",
     ),
-    "MuseGlimmerForCausalLM": ("muse_glimmer", "MuseGlimmerForCausalLM"),
+    "MuseGlimmerForCausalLM": ("vllm.models.muse_glimmer", "MuseGlimmerForCausalLM"),
     "OlmoHybridForCausalLM": ("olmo_hybrid", "OlmoHybridForCausalLM"),
     "OPTForCausalLM": ("opt", "OPTForCausalLM"),
     "OrionForCausalLM": ("orion", "OrionForCausalLM"),
@@ -233,6 +242,7 @@ _EMBEDDING_MODELS = {
     "LlamaBidirectionalModel": ("llama", "LlamaBidirectionalModel"),
     "ModernBertModel": ("modernbert", "ModernBertModel"),
     "NomicBertModel": ("bert_with_rope", "NomicBertModel"),
+    "Qwen3_5TextModel": ("vllm.models.qwen3_5", "Qwen3_5ForCausalLM"),
     "RobertaForMaskedLM": ("roberta", "RobertaEmbeddingModel"),
     "RobertaModel": ("roberta", "RobertaEmbeddingModel"),
     "VoyageQwen3BidirectionalEmbedModel": (
@@ -283,7 +293,7 @@ _LATE_INTERACTION_MODELS = {
     "OpsColQwen3Model": ("colqwen3", "ColQwen3Model"),
     "ColQwen3_5": ("colqwen3_5", "ColQwen3_5Model"),
     "OmniEVIEBackbone": ("omnievie", "OmniEVIEBackbone"),
-    "Qwen3VLNemotronEmbedModel": ("colqwen3", "ColQwen3Model"),
+    "Qwen3VLNemotronEmbedModel": ("colqwen3", "Qwen3VLNemotronEmbedModel"),
 }
 
 _REWARD_MODELS = {
@@ -294,6 +304,7 @@ _REWARD_MODELS = {
 
 _TOKEN_CLASSIFICATION_MODELS = {
     "BertForTokenClassification": ("bert", "BertForTokenClassification"),
+    "Clef2ForJointSchema": ("clef2", "Clef2ForJointSchema"),
     "ClefFlashForJointSchema": ("clef_flash", "ClefFlashForJointSchema"),
     "ClefOmniForJointSchema": ("clef_omni", "ClefOmniForJointSchema"),
     "ModernBertForTokenClassification": (
@@ -338,6 +349,7 @@ _SEQUENCE_CLASSIFICATION_MODELS = {
     ),
     # [Multimodal]
     "D3ForSequenceClassification": ("d3", "D3ForSequenceClassification"),
+    "JevForAudioDecision": ("qwen_audio_jev", "JevForAudioDecision"),
     "JinaVLForRanking": ("jina_vl", "JinaVLForSequenceClassification"),
     "LlamaNemotronVLForSequenceClassification": (
         "nemotron_vl",
@@ -359,7 +371,7 @@ _MULTIMODAL_MODELS = {
     ),
     "BagelForConditionalGeneration": ("bagel", "BagelForConditionalGeneration"),
     "BailingMoeV3VLForConditionalGeneration": (
-        "bailing_moe_v3_vl",
+        "vllm.models.bailing_v3",
         "BailingMoeV3VLForConditionalGeneration",
     ),
     "BeeForConditionalGeneration": ("bee", "BeeForConditionalGeneration"),
@@ -572,6 +584,10 @@ _MULTIMODAL_MODELS = {
         "Mistral3ForConditionalGeneration",
     ),
     "MolmoForCausalLM": ("molmo", "MolmoForCausalLM"),
+    "Mistral5ForConditionalGeneration": (
+        "vllm.models.mistral.mistral5",
+        "Mistral5ForConditionalGeneration",
+    ),
     "Molmo2ForConditionalGeneration": ("molmo2", "Molmo2ForConditionalGeneration"),
     "Molmo3ForConditionalGeneration": ("molmo3", "Molmo3ForConditionalGeneration"),
     "Moondream3ForCausalLM": ("moondream3", "Moondream3ForCausalLM"),
@@ -590,7 +606,10 @@ _MULTIMODAL_MODELS = {
         "NemotronShortcutForConditionalGeneration",
     ),
     "NVLM_D": ("nvlm_d", "NVLM_D_Model"),
-    "MuseGlimmerForConditionalGeneration": ("muse_glimmer", "MuseGlimmerForCausalLM"),
+    "MuseGlimmerForConditionalGeneration": (
+        "vllm.models.muse_glimmer",
+        "MuseGlimmerForCausalLM",
+    ),
     "MuseSparkForConditionalGeneration": (
         "vllm.models.muse_spark",
         "MuseSparkForConditionalGeneration",
@@ -746,6 +765,10 @@ _SPECULATIVE_DECODING_MODELS = {
         "vllm.models.kimi_k3.nvidia.dspark_mla",
         "K3DSparkForCausalLM",
     ),
+    "LingV3ForCausalLMDSparkMLA": (
+        "vllm.models.bailing_v3.common.dspark_mla",
+        "LingV3ForCausalLMDSparkMLA",
+    ),
     "Inkling2DSparkModel": ("vllm.models.inkling2", "Inkling2DSparkModel"),
     "MuseSparkDSparkModel": (
         "vllm.models.muse_spark",
@@ -775,7 +798,7 @@ _SPECULATIVE_DECODING_MODELS = {
     "DeepseekV32MTPModel": ("vllm.models.deepseek_v32", "DeepseekV32MTP"),
     "Dots3NoteMTPModel": ("vllm.models.dots3_note", "Dots3NoteMTP"),
     "DeepSeekV4MTPModel": ("vllm.models.deepseek_v4", "DeepSeekV4MTP"),
-    "BailingMoeV3MTPModel": ("bailing_moe_v3_mtp", "BailingMoeV3MTPModel"),
+    "BailingMoeV3MTPModel": ("vllm.models.bailing_v3", "BailingMoeV3MTPModel"),
     "MiniMaxM3MTP": ("vllm.models.minimax_m3", "MiniMaxM3MTP"),
     "BailingMoeV25MTPModel": ("bailing_moe_mtp", "BailingMoeV25MTPModel"),
     "InklingMTPModel": ("vllm.models.inkling", "InklingMTP"),
@@ -1012,6 +1035,7 @@ _PREVIOUSLY_SUPPORTED_MODELS = {
     "MambaForCausalLM": "0.34.0",
     "TeleFLMForCausalLM": "0.34.0",
     "DbrxForCausalLM": "0.34.0",
+    "BailingMoeForCausalLM": "0.36.0",
 }
 
 _OOT_SUPPORTED_MODELS = {
@@ -1146,8 +1170,13 @@ class _LazyRegisteredModel(_BaseRegisteredModel):
         return Path(envs.VLLM_CACHE_ROOT) / "modelinfos"
 
     def _get_cache_filename(self) -> str:
-        cls_name = f"{self.module_name}-{self.class_name}".replace(".", "-")
-        return f"{cls_name}.json"
+        from vllm.platforms import current_platform
+
+        # A `vllm.models.<name>` package can export a different class per
+        # platform, and hosts on different platforms can share one cache dir.
+        platform = getattr(current_platform, "device_name", "") or "unspecified"
+        cls_name = f"{self.module_name}-{self.class_name}-{platform}"
+        return f"{cls_name.replace('.', '-')}.json"
 
     @staticmethod
     def _get_modelinfo_module_hash(model_path: Path) -> str:

@@ -422,6 +422,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         # _unbound_stores below. Stays in sync with _sessions: entries
         # pointing to a reaped session are purged in _reap_dead_sessions.
         self._kv_to_session: dict[str, P2PSession] = {}
+        # kv_request_id → consuming request ids. A peer response names
+        # requests whose lookup the parent refreshes; several requests may
+        # share one kv_request_id.
+        self._kv_to_req_ids: dict[str, set[str]] = {}
         # kv_request_id → list of batches submit_store'd before any peer
         # asked for that id. Drained into a session by _on_session_fetch
         # when the corresponding FetchMsg arrives, or surfaced as failures
@@ -464,12 +468,16 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
     # ------------------------------------------------------------------
 
     @override
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[LookupResult]:
         if not self._request_is_ready(req_context):
-            return LookupResult.MISS
+            return [LookupResult.MISS] * len(keys)
         request = self._fetching.get(req_context.req_id)
         if request is None or req_context.req_id in self._failed_req_ids:
-            return LookupResult.MISS
+            return [LookupResult.MISS] * len(keys)
         source = request.source
 
         # Symmetric-P2P consumer (``remote_kv_source`` sub-dict): probe the
@@ -482,19 +490,23 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         if source.do_probe:
             session = self._sessions.get(source.peer_id)
             if session is None or session is not request.session or not session.ready:
-                return LookupResult.MISS
-            result = session.register_lookup(source.kv_request_id, key)
-            if result is True:
-                return LookupResult.HIT
-            if result is False:
-                return LookupResult.MISS
-            return LookupResult.RETRY
+                return [LookupResult.MISS] * len(keys)
+            results: list[LookupResult] = []
+            for key in keys:
+                result = session.register_lookup(source.kv_request_id, key)
+                if result is True:
+                    results.append(LookupResult.HIT)
+                elif result is False:
+                    results.append(LookupResult.MISS)
+                else:
+                    results.append(LookupResult.RETRY)
+            return results
 
         # PD stores bind to round 0. A later fetch after preemption or partial
         # promotion cannot be supplied and would wait out the PD load timeout.
         if request.pd_fetch_submitted or request.session is None:
-            return LookupResult.MISS
-        return LookupResult.HIT
+            return [LookupResult.MISS] * len(keys)
+        return [LookupResult.HIT] * len(keys)
 
     @override
     def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
@@ -515,13 +527,17 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         Requests without a `remote_decoder` opt out of cascades of newly
         stored primary chunks, since there is no destination to receive them.
         """
+        source = _parse_source(req_context.kv_transfer_params)
+        if source is not None:
+            self._kv_to_req_ids.setdefault(source.kv_request_id, set()).add(
+                req_context.req_id
+            )
         context = super().on_new_request(req_context)
         if not context.receives_stores:
             dest = _parse_dest(req_context.kv_transfer_params)
             if dest is not None and dest.kv_request_id and not self._init_failed:
                 self._skipped_prefill_ids.add(dest.kv_request_id)
             return context
-        source = _parse_source(req_context.kv_transfer_params)
         if source is not None:
             session = self._get_or_create_session(source.peer_id)
             self._fetching[req_context.req_id] = _FetchingRequest(
@@ -567,6 +583,12 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         dest = _parse_dest(req_context.kv_transfer_params)
         source_id = source.kv_request_id if source is not None else None
         dest_id = dest.kv_request_id if dest is not None else None
+        if source_id is not None:
+            source_req_ids = self._kv_to_req_ids.get(source_id)
+            if source_req_ids is not None:
+                source_req_ids.discard(req_context.req_id)
+                if not source_req_ids:
+                    del self._kv_to_req_ids[source_id]
         if source_id is None and dest_id is None:
             return
 
@@ -850,7 +872,8 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         duration of the call — the sole window in which the P2P server
         role may query the tiering manager. First release bookkeeping for
         the failed serves left by a reaped session, then let every live
-        session resolve its enqueued inbound LookupMsgs.
+        session resolve its enqueued inbound LookupMsgs and report the
+        outbound probes this sweep resolved.
         """
         if self._failed_serve_ctxs:
             for ctx in self._failed_serve_ctxs:
@@ -858,6 +881,12 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             self._failed_serve_ctxs = []
         for session in self._sessions.values():
             session.serve_external_requests(parent)
+        # Outbound probes resolved by this sweep; ask the manager to refresh
+        # each affected request. The handle is valid for this call only.
+        for session in self._sessions.values():
+            for kv_request_id in session.take_resolved_lookups():
+                for req_id in self._kv_to_req_ids.get(kv_request_id, ()):
+                    parent.refresh_request(req_id)
 
     @override
     def report_demand(self, parent: ParentManager) -> None:
@@ -1308,8 +1337,6 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 [c.peer_id for c in new_connections],
             )
 
-        self._accept_new_peers(new_connections)
-
         for session in self._sessions.values():
             result = session.poll()
             for lr in result.loads:
@@ -1376,6 +1403,9 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     )
 
         self._reap_dead_sessions()
+        # After the reap: a reconnecting peer's new connection replaces the
+        # session its old one fed, which the transport has just marked dead.
+        self._accept_new_peers(new_connections)
         self._reap_unbound_stores()
         self._reap_idle_sessions()
         self._poll_retained()
