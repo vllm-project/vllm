@@ -568,10 +568,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
         # `ColumnParallelLinear` and `MergedColumnParallelLinear`,
         # and `set_weight_attrs` doesn't allow to override it
         self.conv1d.weight.data = self.conv1d.weight.data.unsqueeze(1)
-        conv_weights = self.conv1d.weight.view(
-            self.conv1d.weight.size(0), self.conv1d.weight.size(2)
-        )
-        self.register_buffer("conv_weights", conv_weights, persistent=False)
 
         # - these are TPed by heads to reduce the size of the
         #   temporal shape
@@ -1033,6 +1029,12 @@ class MambaMixer2(MambaBase, PluggableLayer):
             dim=0,
         )
 
+        # Weight offloading replaces `conv1d.weight.data` after `__init__`, so
+        # take the view here instead of storing it.
+        conv_weights = self.conv1d.weight.view(
+            self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+        )
+
         # Process prefill requests
         if has_prefill:
             # 2. Convolution sequence transformation
@@ -1046,7 +1048,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
             )  # this is the form that causal-conv see
             hidden_states_B_C_p = causal_conv1d_fn(
                 x,
-                self.conv_weights,
+                conv_weights,
                 self.conv1d.bias,
                 activation=self.activation,
                 conv_states=conv_state,
@@ -1186,7 +1188,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
             hidden_states_B_C_d = causal_conv1d_update(
                 hidden_states_B_C_d,
                 conv_state,
-                self.conv_weights,
+                conv_weights,
                 self.conv1d.bias,
                 self.activation,
                 conv_state_indices=state_indices_tensor_d,
