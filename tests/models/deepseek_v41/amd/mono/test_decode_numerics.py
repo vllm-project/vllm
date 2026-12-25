@@ -63,6 +63,12 @@ Deliberate limits, each with its reason:
 - TP4. TP1 is impossible here (`mono/attention/plan.py` asserts
   `tp in (2, 4, 8)`, and `MERGE_WIDTHS` has no TP1 key), so the contract's
   "sweep at TP1" cannot apply to this package at all.
+
+Both arches are swept from this one file, and they are not the same sweep.
+gfx942 reads its own expert weight layouts (`_moe_weights`) and its shared
+stage runs out of CTAs at 42 rows rather than 48 (`_max_width`), so the
+inputs and the widths are built for the GPU in hand. Everything declared is
+upstream of both, so the declaration itself does not branch.
 """
 
 import math
@@ -84,6 +90,24 @@ from tests.utils import (
 from vllm.platforms import current_platform
 
 TP = 4
+
+# At module scope, not on the collected test. `DSV41MonoFFNNumerics` reads its
+# `widths` and `max_width` off the package while the class body runs, which
+# imports the mono runner and the FlyDSL and AITER modules under it: on a CPU
+# or NVIDIA job none of those are installed, and collection would fail with an
+# ImportError before any marker on a function could skip anything. A skip has
+# to happen before the class body, so it happens here.
+if not current_platform.is_rocm():
+    pytest.skip("the mono decode is an AMD kernel", allow_module_level=True)
+if torch.accelerator.device_count() < TP:
+    pytest.skip(
+        f"needs {TP} devices; this decode has no TP1 build",
+        allow_module_level=True,
+    )
+
+# Past the guard, because it reads the GPU through FlyDSL. Which arch this is
+# decides the weight layouts the kernel reads and how wide a step it runs.
+from vllm.models.deepseek_v41.amd.mono.common.arch import GFX942  # noqa: E402
 
 # ---------------------------------------------------------------- shapes
 # Mirrored from the kernel rather than imported, so that one of them changing
@@ -255,14 +279,15 @@ def _shuffle_scale(scales: torch.Tensor) -> torch.Tensor:
 def _random_mxfp4(
     shape: tuple[int, ...], generator: torch.Generator, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """A random MXFP4 weight `[..., N, K]` in AITER's layouts: packed `fp4x2`
-    bytes `[..., N, K / 2]` and E8M0 codes `[..., N, K / 32]`.
+    """A random MXFP4 weight `[..., N, K]` row-major: packed `fp4x2` bytes
+    `[..., N, K / 2]` and E8M0 codes `[..., N, K / 32]`.
 
-    Drawn logically and then shuffled, rather than straight into the stored
-    layout, so that each scale stays with the group it scales. A random byte
-    pattern would dequantize just as happily with every scale attached to the
-    wrong 32 values, and the kernel and this file would then disagree for a
-    reason that has nothing to do with arithmetic.
+    Logical, not yet in any kernel's stored layout, so that each scale stays
+    with the group it scales and the caller can put it into whichever layout
+    this GPU reads. A random byte pattern straight into a stored layout would
+    dequantize just as happily with every scale attached to the wrong 32
+    values, and the kernel and this file would then disagree for a reason that
+    has nothing to do with arithmetic.
 
     Codes 118..122 are `2^-9 .. 2^-5` and E2M1 reaches 6, which puts a group in
     the same range as the bf16 activations it meets."""
@@ -283,7 +308,7 @@ def _random_mxfp4(
         device=device,
         dtype=torch.uint8,
     )
-    return _shuffle_weight(codes), scales
+    return codes, scales
 
 
 def _random_mxfp8(
@@ -302,6 +327,84 @@ def _random_mxfp8(
         dtype=torch.uint8,
     )
     return values.clamp(-6.0, 6.0).to(torch.float8_e4m3fn), scales
+
+
+def _zero_routed_padding(
+    w13: torch.Tensor,
+    w13_s: torch.Tensor,
+    w2: torch.Tensor,
+    w2_s: torch.Tensor,
+    real: int,
+    padded: int,
+) -> None:
+    """Zero the rows the loader pads a routed expert's rank share out to.
+
+    A checkpoint's padding is zero weights, and `weights942.moe_copies` refuses
+    a copy whose padding is not, because the gfx942 layout drops those rows and
+    would silently discard anything in them. Drawing them random also puts
+    garbage intermediates into `out` on the arm that keeps them."""
+    half = w13.shape[1] // 2
+    assert half == padded, (w13.shape, padded)
+    for t in (w13, w13_s):
+        t[:, real:half] = 0
+        t[:, half + real :] = 0
+    w2[:, :, real // 2 :] = 0
+    w2_s[:, :, real // MXFP8_GROUP :] = 0
+
+
+def _moe_weights(
+    dims: Any, generator: torch.Generator, device: torch.device
+) -> dict[str, torch.Tensor]:
+    """One rank's expert tensors, in the layout this GPU's kernel reads.
+
+    Which is where the two arches part: gfx950 takes AITER's preshuffle, gfx942
+    takes the copies `weights942` makes (tile-major FP4, unpadded routed rows,
+    FNUZ shared bytes with K padded to 128). Handing one the other's layout
+    runs the launch on reinterpreted bytes, and on gfx942 a random FP4 -0
+    nibble is an FNUZ NaN, so it would not even stay finite.
+
+    None of these weights reaches a declared quantity: `res_out` and the
+    router's scores are upstream of the experts, and `out` is not bounded. What
+    they have to be is a layout the kernel accepts, so that the expert path
+    really runs and `test_the_moe_output_is_live` means something."""
+    inter, real, sh_inter = dims.inter, dims.inter_real, dims.sh_inter
+    w13, w13_s = _random_mxfp4((EXPERTS, 2 * inter, HIDDEN), generator, device)
+    w2, w2_s = _random_mxfp4((EXPERTS, HIDDEN, inter), generator, device)
+    _zero_routed_padding(w13, w13_s, w2, w2_s, real, inter)
+    sgu, sgu_s = _random_mxfp8((2 * sh_inter, HIDDEN), generator, device)
+    sw2, sw2_s = _random_mxfp8((HIDDEN, sh_inter), generator, device)
+
+    if GFX942:
+        from vllm.models.deepseek_v41.amd.mono.weights942 import (
+            linear_copy,
+            moe_copies,
+        )
+
+        w13, w13_s, w2, w2_s = moe_copies(w13, w13_s, w2, w2_s, real)
+        sgu, sgu_s = linear_copy(sgu, sgu_s)
+        sw2, sw2_s = linear_copy(sw2, sw2_s)
+    else:
+        w2_s = torch.nn.functional.pad(
+            w2_s, (0, dims.down_scale_cols - inter // MXFP8_GROUP)
+        )
+        w13, w2 = _shuffle_weight(w13), _shuffle_weight(w2)
+        w13 = w13.view(torch.float4_e2m1fn_x2)
+        w2 = w2.view(torch.float4_e2m1fn_x2)
+        w13_s = _shuffle_scale(
+            w13_s.reshape(EXPERTS * 2 * inter, HIDDEN // MXFP8_GROUP)
+        )
+        w2_s = _shuffle_scale(w2_s.reshape(EXPERTS * HIDDEN, dims.down_scale_cols))
+
+    return {
+        "w13": w13,
+        "w13_s": w13_s,
+        "w2": w2,
+        "w2_s": w2_s,
+        "sgu": sgu,
+        "sgu_s": sgu_s,
+        "sw2": sw2,
+        "sw2_s": sw2_s,
+    }
 
 
 def build_inputs(width: int, seed: int, tp: int, device: torch.device) -> FFNInputs:
@@ -354,13 +457,6 @@ def build_inputs(width: int, seed: int, tp: int, device: torch.device) -> FFNInp
                 torch.bfloat16
             )
         )
-        w13, w13_s = _random_mxfp4((EXPERTS, 2 * inter, HIDDEN), gp, device)
-        w2, w2_s = _random_mxfp4((EXPERTS, HIDDEN, inter), gp, device)
-        w2_s = torch.nn.functional.pad(
-            w2_s, (0, dims.down_scale_cols - inter // MXFP8_GROUP)
-        )
-        sgu, sgu_s = _random_mxfp8((2 * sh_inter, HIDDEN), gp, device)
-        sw2, sw2_s = _random_mxfp8((HIDDEN, sh_inter), gp, device)
         w = MonoLayerWeights(
             attn=None,
             hc_attn_fn=mix_fn,
@@ -373,18 +469,12 @@ def build_inputs(width: int, seed: int, tp: int, device: torch.device) -> FFNInp
             ffn_norm=ffn_norm,
             gate_w=gate_w,
             bias=bias,
-            w13=w13.view(torch.float4_e2m1fn_x2),
-            w13_s=_shuffle_scale(
-                w13_s.reshape(EXPERTS * 2 * inter, HIDDEN // MXFP8_GROUP)
-            ),
-            w2=w2.view(torch.float4_e2m1fn_x2),
-            w2_s=_shuffle_scale(w2_s.reshape(EXPERTS * HIDDEN, dims.down_scale_cols)),
-            sgu=sgu,
-            sgu_s=sgu_s,
-            sw2=sw2,
-            sw2_s=sw2_s,
+            **_moe_weights(dims, gp, device),
         )
-        w.check(tp, EXPERTS)
+        # The arch's own check, not one written here: it is the same predicate
+        # the loader's output is held to, so a layout this file gets wrong
+        # fails before the launch rather than as a number.
+        (w.check_942 if GFX942 else w.check)(tp, EXPERTS)
         weights.append(w)
 
     return FFNInputs(
@@ -575,6 +665,18 @@ def _seam(inputs: FFNInputs) -> tuple[B.Bounded, B.Bounded]:
     return folded, _normed(inputs, collapsed)
 
 
+def _scaled(x: B.Bounded, constant: float) -> B.Bounded:
+    """`x` times a constant the kernel holds in fp32: two roundings, the
+    constant's and the product's, which is what `_score_rounding` in
+    `test_primitives.py` charges for the same two multiplies. Scaling the value
+    and the error alone would declare them exact, and the router's top-k is
+    taken on what comes out of them."""
+    return B.rounded(
+        B.Bounded(x.value * constant, x.error * constant),
+        relative=2 * B.F32_ROUNDOFF,
+    )
+
+
 def _scores(inputs: FFNInputs, normed: B.Bounded) -> B.Bounded:
     """The quantity the router takes its top-k by: `sqrt(softplus(logit))` plus
     the correction bias, declared, `[M, EXPERTS]`.
@@ -585,7 +687,7 @@ def _scores(inputs: FFNInputs, normed: B.Bounded) -> B.Bounded:
     bf16, and `ROUTER_DEPTH` is the chain that sum really has."""
     logits = B.dot(normed, B.Bounded.exact(inputs.gate_w), depth=ROUTER_DEPTH)
     # `moe._score`: exp2, log2, then sqrt, each a 1-ulp hardware transcendental.
-    exponential = B.exp2(B.Bounded(logits.value * R.LOG2E, logits.error * R.LOG2E))
+    exponential = B.exp2(_scaled(logits, R.LOG2E))
     one_plus = B.add(B.Bounded.exact(torch.ones_like(exponential.value)), exponential)
     logarithm = B.elementwise(
         one_plus,
@@ -594,8 +696,7 @@ def _scores(inputs: FFNInputs, normed: B.Bounded) -> B.Bounded:
         relative=B.TRANSCENDENTAL_RELATIVE,
         absolute=B.TRANSCENDENTAL_FLUSH,
     )
-    ln2 = math.log(2.0)
-    softplus = B.Bounded(logarithm.value * ln2, logarithm.error * ln2)
+    softplus = _scaled(logarithm, math.log(2.0))
     # Past 20 both the kernel and `F.softplus` return the logit itself.
     big = logits.value > 20.0
     softplus = B.Bounded(
@@ -737,21 +838,33 @@ class DSV41MonoFFN:
 
 # --------------------------------------------------------------- the suite
 def _widths() -> tuple[int, ...]:
-    """The step widths the decode merges to at TP4. Not filtered by arch:
-    `DSV41MonoLayer.ffn` compiles for the width it is handed and
-    `MERGE_WIDTHS` is the same on both, while gfx942's lower cap
-    (`mono_decode.MAX_ROWS_GFX942`) lives in the dispatcher above this layer. A
-    CI step that cannot afford the widest widths names the ones it wants, which
-    is what one test id a width is for."""
+    """The step widths the decode merges to at TP4, narrowed to the ones this
+    GPU runs.
+
+    `MERGE_WIDTHS` is the same on both arches, but gfx942 does not reach the
+    top of it (`_max_width`), and the dispatcher above this layer caps at the
+    same place (`mono_decode.MAX_ROWS_GFX942`), so a width past it is one the
+    decode never merges to there. A CI step that cannot afford the widest of
+    what is left names the ones it wants, which is what one test id a width is
+    for."""
     from vllm.models.deepseek_v41.amd.mono_decode import MERGE_WIDTHS
 
-    return MERGE_WIDTHS[(TP, False)]
+    return tuple(w for w in MERGE_WIDTHS[(TP, False)] if w <= _max_width())
 
 
 def _max_width() -> int:
-    from vllm.models.deepseek_v41.amd.mono.runner import MAX_TOKENS
+    """The widest launch this build runs, which is not `MAX_TOKENS` alone.
 
-    return MAX_TOKENS
+    On gfx942 the shared stage places one (task, token tile) unit a CTA and a
+    token tile is 6 rows rather than 16, so at TP4 its 36 tasks run out of
+    `BLOCKS` at 42 rows (`moe_shape.max_shared_rows`, which `run_moe` asserts
+    on). `DSV41MonoLayer.supports` reports the same number, and it has to:
+    `test_a_width_past_the_maximum_is_refused` holds `supports(max_width + 1)`
+    to being false."""
+    from vllm.models.deepseek_v41.amd.mono.runner import MAX_TOKENS
+    from vllm.models.deepseek_v41.amd.mono.stages.moe_shape import max_shared_rows
+
+    return min(MAX_TOKENS, max_shared_rows(TP))
 
 
 class DSV41MonoFFNNumerics(N.DecodeNumerics):
@@ -826,7 +939,7 @@ def _numerics_worker(monkeypatch, tp_size, pp_size, rank, port, width):
         ran = suite.check_all(spec, width)
         assert len(ran) >= 5, (
             f"rank {rank} ran only {len(ran)} checks ({list(ran)}), which is "
-            "fewer than the four of the contract plus this adapter's own"
+            "fewer than the contract's checks plus this adapter's own"
         )
 
 
@@ -847,13 +960,8 @@ class _At:
         return _ffn_numerics.remote(*args, self.width)
 
 
-@pytest.mark.skipif(
-    not current_platform.is_rocm(), reason="the mono decode is an AMD kernel"
-)
-@pytest.mark.skipif(
-    torch.accelerator.device_count() < TP,
-    reason=f"needs {TP} devices; this decode has no TP1 build",
-)
+# The platform and device-count guards are at the top of the file, not here:
+# this module cannot be imported at all without them.
 @pytest.mark.parametrize(
     "width",
     N.sweep_widths(DSV41MonoFFNNumerics.widths, DSV41MonoFFNNumerics.max_width),

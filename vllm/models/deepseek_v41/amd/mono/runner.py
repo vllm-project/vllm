@@ -53,7 +53,7 @@ from .layer import (
     scratch_layout,
 )
 from .stages.dims import Dims as MoeDims
-from .stages.moe_shape import EXPERTS, TOPK
+from .stages.moe_shape import EXPERTS, TOPK, max_shared_rows
 from .weights942 import check_fold_bases, folded
 
 __all__ = ["BLOCKS", "MAX_TOKENS", "AttnWeights", "DSV41MonoLayer", "MonoLayerWeights"]
@@ -511,14 +511,19 @@ class DSV41MonoLayer:
         # routing and FP4 groups, even for a draft layer whose own build says
         # otherwise (`layer.run_ffn`). Mirrored here rather than derived from
         # the build, or the offsets would disagree for a draft layer.
-        layout = scratch_layout(tokens, self.tp)
+        # `ctas=BLOCKS` on both, matching the FFN launch's own
+        # `scratch(M, ug_groups=2, ctas=BLOCKS)`. Scratch is keyed on `ctas`
+        # and the default is `k2_ctas(tp)`, which is `FAST_CTAS` on a gfx942
+        # TP8 group: leaving it off there would hand back a second, freshly
+        # zeroed buffer instead of the one the launch wrote.
+        layout = scratch_layout(tokens, self.tp, ctas=BLOCKS)
         off, region_bytes = layout["route"]
         # The addressing uses the layer's real topk (`stage_route`), while the
         # region above was sized with the default one, so a draft layer reads
         # a prefix of a region sized for the target.
         pairs = tokens * 2 * topk
         assert pairs * PAIR_BYTES <= region_bytes, (tokens, topk, region_bytes)
-        scratch = self.scratch(tokens, ug_groups=2)
+        scratch = self.scratch(tokens, ug_groups=2, ctas=BLOCKS)
         words = scratch.view(torch.int32)
 
         # `run_ffn` calls `_enable_dual` under this test, and `_enable_dual`
@@ -609,9 +614,20 @@ class DSV41MonoLayer:
     def first_pre_mix(self, tokens: int) -> torch.Tensor:
         return self._first_pre[:tokens]
 
-    @staticmethod
-    def supports(tokens: int) -> bool:
-        return 1 <= tokens <= MAX_TOKENS
+    def supports(self, tokens: int) -> bool:
+        """Whether a launch of this width builds on this rank.
+
+        Not `MAX_TOKENS` alone: the shared stage places one unit a CTA, which
+        on gfx942 at TP4 runs out at 42 rows (`max_shared_rows`). The
+        dispatcher above already caps there (`mono_decode.MAX_ROWS_GFX942`),
+        so this narrows nothing it asks for; it is here so the predicate
+        answers for the kernel rather than for the buffer sizes."""
+        return 1 <= tokens <= self.max_tokens
+
+    @property
+    def max_tokens(self) -> int:
+        """The widest launch this rank builds."""
+        return min(MAX_TOKENS, max_shared_rows(self.tp))
 
     def build(self, tokens: int, ratio: int) -> MonoBuild:
         key = (tokens, ratio)

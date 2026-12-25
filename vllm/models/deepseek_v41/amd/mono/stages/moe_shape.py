@@ -22,6 +22,20 @@ from vllm.models.deepseek_v41.amd.mono.stages.router import PARTS as ROUTER_PART
 EXPERTS, TOPK = 384, 6  # the target's routing (a build's: ``MoeBuild``)
 ROUTER0 = 8  # the router's first task: past the xq tasks (a token each)
 MASK_WORDS = 2  # an expert's token bitmap in the route table: tokens <= 64
+
+
+def max_shared_rows(tp: int) -> int:
+    """The most tokens the shared stage can place at this TP: `stage_shared`
+    gives a CTA one (task, token tile) unit at most, so `shared_units`
+    (`shared_tasks` x the token tiles) has to fit `BLOCKS`.
+
+    `TILE` is 6 on gfx942 and 16 elsewhere, so this binds only there: at TP4
+    it reads 36 tasks x ceil(s / 6) <= 256, which is 42 rows, the cap
+    `mono_decode.MAX_ROWS_GFX942` states for the dispatcher. At TP8 the share
+    is 18 tasks and the limit lands past `MAX_TOKENS`, so nothing is cut."""
+    return (BLOCKS // Dims(tp).shared_tasks) * TILE
+
+
 # a route lane's experts (EXPERTS / 64) sorted descending, ties kept in index
 # order: the network by their count
 SORT_NETS = {

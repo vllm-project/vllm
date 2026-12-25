@@ -136,10 +136,10 @@ steps:
   dind: false
   device: mi300_4
   num_devices: 4
-  # 60 rather than 40: the DecodeNumerics sweep below adds a measured
-  # 14m48s (29 widths, TP4, MI355X) to a step that was already sized for
-  # what it had. A timeout is a cap and not a reservation, so raising it
-  # costs nothing when the step finishes early.
+  # 60 rather than 40: the DecodeNumerics sweep below adds about a quarter of
+  # an hour to a step that was already sized for what it had (26 widths here,
+  # against a measured 14m48s for 29 on an MI355X). A timeout is a cap and not
+  # a reservation, so raising it costs nothing when the step finishes early.
   timeout_in_minutes: 60
   working_dir: /vllm-workspace/
   depends_on:
@@ -159,9 +159,11 @@ steps:
   - pytest -v -s tests/models/test_dsv41_mono_numerics.py
   - pytest -v -s tests/models/test_dsv41_mono_layers.py
   # The same adapter as the MI355 step, on gfx942, where the seam is not tuned
-  # and so the route region keeps the plain layout. The whole sweep runs: the
-  # 42-row gfx942 cap belongs to the dispatcher above this layer, and `ffn`
-  # compiles for the width it is handed.
+  # and so the route region keeps the plain layout. 26 widths rather than 29:
+  # the shared stage places one unit a CTA and a token tile is 6 rows here, so
+  # the FFN itself stops at 42 (`moe_shape.max_shared_rows`), which is also
+  # where the dispatcher caps (`mono_decode.MAX_ROWS_GFX942`). The weights are
+  # the gfx942 copies, built by the same file.
   - pytest -v -s tests/models/deepseek_v41/amd/mono/test_decode_numerics.py
 
 - label: ":amd: (MI300) DeepSeek-V4.1 gfx942 Mono Decode Kernels"

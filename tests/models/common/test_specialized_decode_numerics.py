@@ -513,6 +513,30 @@ def test_a_spec_that_sweeps_other_widths_than_its_class_declares_is_rejected():
         )
 
 
+def test_a_class_that_collects_fewer_widths_than_the_spec_sweeps_is_rejected():
+    """The drift that membership alone cannot see: every width the class
+    collects is one the spec sweeps, so each id passes, and the widths only the
+    spec names are never run at all. The class is what pytest parametrizes, so
+    those are widths the kernel merges to in production with nothing asserted
+    about them, and a green sweep that says so."""
+
+    class Narrow(N.DecodeNumerics):
+        package = None
+        widths = (WIDTHS[0],)
+        max_width = MAX_WIDTH
+
+    spec = SyntheticDecode()  # WIDTHS, a strict superset of the class's
+    collected = set(N.sweep_widths(Narrow.widths, Narrow.max_width))
+    swept = set(N.sweep_widths(spec.widths, spec.max_width))
+    assert collected < swept, "the class's sweep has to be the strict subset"
+    # Every collected width passes the membership check, which is the point.
+    for width in sorted(collected):
+        with pytest.raises(AssertionError, match="have drifted apart"):
+            Narrow().check_one(
+                "test_the_decode_lands_within_its_declared_bound", spec, width
+            )
+
+
 def test_a_kernel_that_accepts_too_many_tokens_is_rejected():
     @dataclass(frozen=True)
     class Greedy(SyntheticDecode):

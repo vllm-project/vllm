@@ -282,17 +282,39 @@ def assert_finite(tensor: torch.Tensor, what: str, width: int) -> None:
     )
 
 
-def _assert_declares_width(spec: DecodeSpec, width: int) -> None:
+def _assert_declares_width(
+    suite: "DecodeNumerics", spec: DecodeSpec, width: int
+) -> None:
     """The collected widths come from the class and the swept width comes from
     the spec, so the two have to be checked against each other somewhere.
 
     Here, because this is the first point where both exist: a spec that merges
     to different widths than its class declares would otherwise be tested at
-    widths it never sees in production, and silently not at the ones it does."""
-    assert width in sweep_widths(spec.widths, spec.max_width), (
-        f"width {width} was collected but the spec sweeps "
-        f"{sweep_widths(spec.widths, spec.max_width)}. The class's `widths` / "
-        "`max_width` and the spec's have drifted apart."
+    widths it never sees in production, and silently not at the ones it does.
+
+    The whole sweep, not only the width in hand. Membership alone is blind in
+    one direction: a class declaring a subset of what the spec merges to passes
+    at every id it collects, while the widths only the spec names are never run
+    and nothing reports it. The class is what pytest parametrizes, so a width
+    missing from the class is a width missing from CI.
+
+    Compared only where the class declares a sweep at all: the base is
+    instantiated bare by the harness's own self-tests, which hold a spec
+    against `check_one` with no collected parametrization to agree with."""
+    theirs = sweep_widths(spec.widths, spec.max_width)
+    declared = getattr(type(suite), "widths", None)
+    cap = getattr(type(suite), "max_width", None)
+    if declared is not None and cap is not None:
+        ours = sweep_widths(declared, cap)
+        assert ours == theirs, (
+            f"{type(suite).__name__} collects {ours} but the spec sweeps "
+            f"{theirs}. The class's `widths` / `max_width` and the spec's have "
+            f"drifted apart, so {sorted(set(theirs) - set(ours))} is merged to "
+            "in production and never tested."
+        )
+    assert width in theirs, (
+        f"width {width} was collected but the spec sweeps {theirs}. The "
+        "class's `widths` / `max_width` and the spec's have drifted apart."
     )
 
 
@@ -430,7 +452,7 @@ class DecodeNumerics:
         on which it is itself further from the reference: it is a second
         implementation, so it can never fail the kernel. That excusal is
         capped by `max_excused` and reported either way."""
-        _assert_declares_width(spec, width)
+        _assert_declares_width(self, spec, width)
         failures: list[str] = []
         inputs = spec.build(width, seed=width)
         declared = spec.declare(inputs)
@@ -492,7 +514,7 @@ class DecodeNumerics:
         reduction fails: at K=5120 such a bound is 2.85 relative, where the
         all-zero output is 1. Asserted in norm, with no constant to tune:
         `||bound||` against `||reference||`."""
-        _assert_declares_width(spec, width)
+        _assert_declares_width(self, spec, width)
         declared = spec.declare(spec.build(width, seed=width))
         bound = declared.error.norm().item()
         magnitude = declared.value.norm().item()
@@ -519,7 +541,7 @@ class DecodeNumerics:
         kernel chose has to be reachable as the top-k within the declared
         bounds (`Routing.admissible`), not merely sit in a row that had some
         tie somewhere."""
-        _assert_declares_width(spec, width)
+        _assert_declares_width(self, spec, width)
         inputs = spec.build(width, seed=width)
         routing = spec.route(inputs)
         if routing is None:
