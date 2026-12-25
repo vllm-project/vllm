@@ -109,6 +109,7 @@ from .utils import (
     create_request,
     create_scheduler,
     create_vllm_config,
+    make_kv_cache_config,
     maybe_update_block_size,
 )
 
@@ -4369,7 +4370,7 @@ def test_far_scheduler_and_guards():
     assert not fenced.schedule().num_scheduled_tokens
     assert pf.status == RequestStatus.RUNNING
 
-    # Pull connector & HiSparse disable FAR; arm() clips DCP/SWA & skips sync/checksum.
+    # Pull connector & HiSparse disable FAR; arm() masks SWA & skips sync/checksum.
     pull = _far_mc_sched(conn="MooncakePullConnector")
     pull.add_request(_far_mc_req(4, 20))
     assert not pull.connector.connector_scheduler.far.enabled
@@ -4386,21 +4387,21 @@ def test_far_scheduler_and_guards():
     )
     for r in (r_clip, r_chk):
         far.track(r)
-    mgr = SimpleNamespace(
-        block_size=16, get_num_skipped_tokens=lambda n: max(0, n - 63)
-    )
+    swa_mgr = create_scheduler(
+        create_vllm_config(kv_connector="ExampleConnector"),
+        kv_cache_config=make_kv_cache_config(16, swa_enabled=True, sw_size=64),
+    ).kv_cache_manager
+    assert swa_mgr.allocate_slots(r_clip, 128) is not None
+    raw = swa_mgr.get_block_ids_for_computed_tokens(r_clip.request_id, 128)
     kv = SimpleNamespace(
-        coordinator=SimpleNamespace(single_type_managers=[mgr]),
-        get_block_ids_for_computed_tokens=lambda rid, n: (
-            [10, 11, 12, 13, 14, 15, 16, 17],
-        ),
+        get_block_ids_for_computed_tokens=swa_mgr.get_block_ids_for_computed_tokens
     )
     o = SimpleNamespace(
         has_sync_kv_loads=False,
         kv_checksum_scheduled=SimpleNamespace(reqs_to_send={r_chk.request_id: None}),
         num_scheduled_tokens={r_clip.request_id: 128, r_chk.request_id: 128},
     )
-    assert far.arm(o, kv) == [(r_clip, ([0, 0, 0, 0, 14, 15, 16, 17],))]
+    assert far.arm(o, kv) == [(r_clip, (raw[0], [0, 0, 0, 0, *raw[1][4:]]))]
     assert far.finish(r_clip) and not far.finish(r_chk)
     for o_sync in (
         SimpleNamespace(

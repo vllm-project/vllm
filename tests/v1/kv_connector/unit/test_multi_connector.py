@@ -2622,6 +2622,30 @@ def test_nixl_has_unordered_loads(multi, kv_role, bidirectional, expected):
     assert scheduler.connector.has_unordered_loads is expected
 
 
+@pytest.mark.cpu_test
+def test_bind_kv_cache_manager_skips_unoverridden_block_pool_hook():
+    vllm_config = create_vllm_config(kv_connector="ExampleConnector")
+    kv_cache_config = KVCacheConfig(2, [], [])
+    pool_free_manager = cast(Any, object())
+
+    connector = ExampleConnector(
+        vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
+    )
+    connector.bind_kv_cache_manager(pool_free_manager)
+    assert connector._kv_cache_manager is pool_free_manager
+
+    class LegacyPoolConnector(ExampleConnector):
+        def bind_gpu_block_pool(self, gpu_block_pool) -> None:
+            self.bound_pool = gpu_block_pool
+
+    legacy = LegacyPoolConnector(
+        vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
+    )
+    real_manager = create_scheduler(vllm_config).kv_cache_manager
+    legacy.bind_kv_cache_manager(real_manager)
+    assert legacy.bound_pool is real_manager.block_pool
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="Requires GPU to instantiate LLM"
 )

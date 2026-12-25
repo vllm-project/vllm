@@ -618,7 +618,12 @@ class KVConnectorBase_V1(ABC):
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         """Bind the scheduler's cache manager after it has been constructed."""
         self._kv_cache_manager = kv_cache_manager
-        self.bind_gpu_block_pool(kv_cache_manager.block_pool)
+        bind_pool = self.bind_gpu_block_pool
+        if (
+            getattr(bind_pool, "__func__", None)
+            is not KVConnectorBase_V1.bind_gpu_block_pool
+        ):
+            bind_pool(kv_cache_manager.block_pool)
 
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         """Bind the GPU block pool to the connector for per-GPU block status tracking.
