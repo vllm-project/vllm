@@ -1695,7 +1695,10 @@ class Scheduler(SchedulerInterface):
                     if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
-                    break
+                    if not self._try_reclaim_streaming_kv(request, scheduled_timestamp):
+                        break
+                    # Retry the head. The victim now has no computed tokens.
+                    continue
 
                 if num_recyclable_hit_blocks:
                     for parked in self._parked_reservations:
@@ -1860,7 +1863,10 @@ class Scheduler(SchedulerInterface):
 
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_kv_holding:
-                self.kv_holding_waiting.prepend_requests(step_skipped_kv_holding)
+                # Reclaimed sessions were already requeued without blocks.
+                self.kv_holding_waiting.prepend_requests(
+                    r for r in step_skipped_kv_holding if self._holds_kv_blocks(r)
+                )
             for request in step_started_kv_loads:
                 self.kv_holding_waiting.add_request(request)
             if step_skipped_waiting:
@@ -2104,13 +2110,20 @@ class Scheduler(SchedulerInterface):
         assert request.status == RequestStatus.RUNNING, (
             "Only running requests can be preempted"
         )
+        self._release_request_state(request, timestamp, drop_stale_output)
+        request.status = RequestStatus.PREEMPTED
+        self.waiting.prepend_request(request)
+
+    def _release_request_state(
+        self, request: Request, timestamp: float, drop_stale_output: bool = False
+    ) -> None:
+        """Discard computed state without changing queue membership or status."""
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
         self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
-        request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
@@ -2131,10 +2144,50 @@ class Scheduler(SchedulerInterface):
         if self.collect_stats:
             self._num_preempted_reqs += 1
             request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
-
-        # Put the request back to the waiting queue.
-        self.waiting.prepend_request(request)
         self.reset_preempted_req_ids.add(request.request_id)
+
+    def _try_reclaim_streaming_kv(
+        self,
+        request: Request,
+        timestamp: float,
+    ) -> bool:
+        """Reclaim one idle session without ending its stream."""
+        # A skipped session may already be in deferred_waiting. Visit each
+        # session once, including those skipped earlier in this step.
+        candidates = [
+            r
+            for r in dict.fromkeys(
+                itertools.chain(
+                    self.kv_holding_waiting, self.waiting, self.deferred_waiting
+                )
+            )
+            if r is not request
+            and r.resumable
+            and r.status
+            in (RequestStatus.WAITING_FOR_STREAMING_REQ, RequestStatus.WAITING)
+            and r.num_computed_tokens > 0
+            and not r.num_in_flight_tokens
+            and self._request_blocks_can_be_freed(r)
+        ]
+        if not candidates:
+            return False
+        # Prefer paused sessions, then lower priority and more recent arrivals.
+        victim = max(
+            candidates,
+            key=lambda r: (
+                r.status == RequestStatus.WAITING_FOR_STREAMING_REQ,
+                r.priority,
+                r.arrival_time,
+            ),
+        )
+        if victim in self.kv_holding_waiting:
+            self.kv_holding_waiting.remove_request(victim)
+        elif victim in self.waiting:
+            self.waiting.remove_request(victim)
+        self.deferred_waiting.discard(victim)
+        self._release_request_state(victim, timestamp)
+        self._enqueue_waiting_request(victim)
+        return True
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         # Advance the number of computed tokens for the request AFTER
