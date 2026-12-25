@@ -3851,6 +3851,11 @@ class MooncakeConnectorWorker:
                 if src_indices is not None:
                     req_src_block_indices[req_id] = src_indices
             meta = self._build_xfer_metadata(req_blocks, include_regions=False)
+            meta.remote_pp_rank = self.pp_rank
+            meta.remote_pcp_rank = self.pcp_rank
+            meta.remote_pcp_size = (
+                self.vllm_config.parallel_config.prefill_context_parallel_size
+            )
             meta.layout_id = layout.layout_id
             meta.protocol_version = _PROTOCOL_VERSION_RD2H
             meta.req_src_block_indices = req_src_block_indices

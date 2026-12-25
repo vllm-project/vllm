@@ -61,7 +61,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
-from vllm.v1.kv_offload.base import CompletedTransfer, GPULoadStoreSpec
+from vllm.v1.kv_offload.base import CompletedTransfer, GPULoadStoreSpec, LookupResult
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime, RuntimeCapabilities
@@ -774,6 +774,7 @@ def test_rd2h_dual_layout_id_ack_isolation():
             src_block_indices=[[0]],
         )
         pull.pull_tasks_count = 1
+        worker.pp_rank = 1
         with (
             patch(f"{mc_mod}.make_zmq_socket", side_effect=fake_ctx),
             patch(f"{mc_mod}._lost_peer_monitor", side_effect=fake_ctx),
@@ -787,6 +788,7 @@ def test_rd2h_dual_layout_id_ack_isolation():
         assert len(sent) == 1
         assert sent[0].protocol_version == _PROTOCOL_VERSION_RD2H
         assert sent[0].layout_id == host_id
+        assert sent[0].remote_pp_rank == 1
         assert sent[0].rd2h_block_sizes == [16]
         assert "tcp://peer:1234" in worker._rd2h.acked_layout_peers
         worker.shutdown()
@@ -877,15 +879,141 @@ def test_rd2h_invalidated_write_pending_chunk_does_not_crash_on_settle():
 
 
 def test_rd2h_saturated_pool_unpins_warm_hits_and_falls_back_to_d2d():
-    connector, _, rd2h = _make_scheduler(num_host_chunks=3)
-    r1 = _make_remote_request("r1", num_tokens=34, token_offset=30)
-    _complete_request_via_rd2h(connector, r1, expected_tokens=32, gpu_blocks=[1, 2])
+    connector, _, rd2h = _make_scheduler(num_host_chunks=4)
+    r_warm = _make_remote_request("r-warm", num_tokens=20, token_offset=30)
+    _complete_request_via_rd2h(connector, r_warm, expected_tokens=16, gpu_blocks=[1])
 
-    # 2 warm + 2 missing = 4 > 3 pool capacity -> immediate D2D fallback.
-    r2 = _make_remote_request("r2", num_tokens=66, token_offset=30)
-    assert connector.get_num_new_matched_tokens(r2, 0) == (66, True)
-    assert rd2h.manager.get_num_available_chunks() == 3
+    # Hold 2 chunks pinned via an in-flight pull for another request, leaving
+    # only 1 free + 1 warm (evictable) = 2 available chunks in the 4-chunk pool.
+    r_busy = _make_remote_request("r-busy", num_tokens=36, token_offset=500)
+    assert connector.get_num_new_matched_tokens(r_busy, 0) == (None, False)
+    pull_busy = _pull_meta(connector, "r-busy")
+    assert pull_busy.rd2h_job_id is not None
+
+    # 1 warm + 2 missing = 3 <= 4 capacity, but pinning the warm hit leaves
+    # only 1 available chunk for 2 missing -> prepare_store fails, warm hit
+    # must be unpinned, and request falls back to D2D cleanly.
+    r2 = _make_remote_request("r2", num_tokens=50, token_offset=30)
+    assert connector.get_num_new_matched_tokens(r2, 0) == (50, True)
+    assert rd2h.manager.get_num_available_chunks() == 2
+
+    _settle(connector, pull_busy.rd2h_job_id)
+    connector.request_finished_all_groups(r_busy, ([],))
+    assert rd2h.manager.get_num_available_chunks() == 4
     assert not rd2h.has_pending_push_work()
+
+
+def test_rd2h_oversized_request_sharing_pending_block_falls_back_immediately():
+    """Oversized request (> spec.num_chunks) must not wait on HIT_PENDING."""
+    connector, _, rd2h = _make_scheduler(num_host_chunks=4)
+
+    # r1 puts block 0 into HIT_PENDING.
+    r1 = _make_remote_request("r1", num_tokens=20, token_offset=60)
+    assert connector.get_num_new_matched_tokens(r1, 0) == (None, False)
+    pull1 = _pull_meta(connector, "r1")
+    assert pull1.rd2h_job_id is not None
+
+    # r2 needs 5 blocks (> 4 host chunks) sharing pending block 0 -> must fall
+    # back to D2D immediately without waiting on r1 or pinning the prefiller.
+    r2 = _make_remote_request("r2", num_tokens=82, token_offset=60)
+    assert connector.get_num_new_matched_tokens(r2, 0) == (82, True)
+    assert "r2" not in rd2h._states
+
+    # r3 needs 4 blocks (<= 4 host chunks) sharing pending block 0 -> still
+    # waits on HIT_PENDING for dedup.
+    r3 = _make_remote_request("r3", num_tokens=66, token_offset=60)
+    assert connector.get_num_new_matched_tokens(r3, 0) == (None, False)
+    meta = connector.build_connector_meta(MagicMock())
+    assert not meta.rd2h.pulls and not meta.reqs_to_recv
+
+    _settle(connector, pull1.rd2h_job_id)
+    connector.request_finished_all_groups(r1, ([],))
+    connector.request_finished_all_groups(r3, ([],))
+    assert rd2h.manager.get_num_available_chunks() == 4
+
+
+def test_rd2h_mixed_block_size_groups_round_hit_tokens_to_shared_boundary():
+    """Mixed 16/32-token groups round hit_tokens down to lcm(16, 32) = 32."""
+    spec16 = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.float16
+    )
+    spec32 = AttentionSpec(
+        block_size=32, num_kv_heads=1, head_size=64, dtype=torch.float16
+    )
+    kv_cfg = as_single_stage(
+        KVCacheConfig(
+            num_blocks=32,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(["model.layers.0.self_attn"], spec16),
+                make_kv_cache_group(["model.layers.1.self_attn"], spec32),
+            ],
+            hash_block_size=16,
+        )
+    )
+    per_chunk = max(
+        4096,
+        ((spec16.page_size_bytes + spec32.page_size_bytes + 4095) // 4096) * 4096,
+    )
+    vllm_cfg = _make_rd2h_vllm_config(
+        rd2h={"cpu_bytes_to_use": per_chunk * 12},
+        block_size=16,
+    )
+    connector = MooncakeConnector(vllm_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    assert connector.connector_scheduler is not None
+    rd2h = connector.connector_scheduler._rd2h
+    assert rd2h is not None
+
+    # Populate 64 tokens: 4 blocks in g0 (bs=16) + 2 blocks in g1 (bs=32).
+    r1 = _make_remote_request("r-mix-1", num_tokens=66, token_offset=200)
+    assert connector.get_num_new_matched_tokens(r1, 0) == (None, False)
+    pull1 = _pull_meta(connector, "r-mix-1")
+    assert pull1.rd2h_job_id is not None
+    assert pull1.src_block_indices == [[0, 1, 2, 3], [0, 1]]
+    _settle(connector, pull1.rd2h_job_id)
+    assert connector.get_num_new_matched_tokens(r1, 0) == (64, True)
+    connector.update_state_after_alloc(r1, _FakeBlocks([[1, 2, 3, 4], [10, 11]]), 64)
+    h2d_id = next(iter(connector.build_connector_meta(MagicMock()).rd2h.h2d_jobs))
+    _settle(connector, h2d_id)
+
+    # Case 1 (reload with 3 hits in g0 = 48 tokens, 2 hits in g1 = 64 tokens):
+    # must round down to 32 tokens (2 blocks in g0, 1 block in g1).
+    g0, g1 = rd2h._groups
+    state = rd2h._states["r-mix-1"]
+    g0_keys = [rd2h._chunk_key(state, g0, i) for i in range(4)]
+    g1_keys = [rd2h._chunk_key(state, g1, i) for i in range(2)]
+    orig_lookup = rd2h.manager.lookup
+    missing_keys = {g0_keys[3]}
+    with patch.object(
+        rd2h.manager,
+        "lookup",
+        side_effect=lambda k, ctx: (
+            LookupResult.MISS if k in missing_keys else orig_lookup(k, ctx)
+        ),
+    ):
+        assert connector.get_num_new_matched_tokens(r1, 0) == (32, True)
+    connector.update_state_after_alloc(r1, _FakeBlocks([[1, 2, 3, 4], [10, 11]]), 32)
+    h2d_jobs = connector.build_connector_meta(MagicMock()).rd2h.h2d_jobs
+    job = next(iter(h2d_jobs.values()))
+    assert job.dst_spec.group_sizes == [2, 1]
+    assert list(job.dst_spec.block_ids) == [1, 2, 10]
+    _settle(connector, job.job_id)
+
+    # Case 2 (reload with 1 hit in g0 = 16 tokens, 1 hit in g1 = 32 tokens):
+    # must round down to 0 instead of reporting 16 while loading nothing for g1.
+    missing_keys = {g0_keys[1], g1_keys[1]}
+    with patch.object(
+        rd2h.manager,
+        "lookup",
+        side_effect=lambda k, ctx: (
+            LookupResult.MISS if k in missing_keys else orig_lookup(k, ctx)
+        ),
+    ):
+        assert connector.get_num_new_matched_tokens(r1, 0) == (0, False)
+    assert state.held_pins == ()
+
+    connector.request_finished_all_groups(r1, ([], []))
+    assert rd2h.manager.get_num_available_chunks() == rd2h.spec.num_chunks
 
 
 def test_rd2h_warm_host_hit_reuses_cache_and_releases_prefiller():

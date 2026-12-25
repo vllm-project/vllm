@@ -9,6 +9,7 @@ Completed blocks stay warm in host DRAM for prefix reuse and preemption reloads
 with zero extra GPU-to-host copy.
 """
 
+import math
 import secrets
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -35,6 +36,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     build_canonical_kv_caches,
 )
 from vllm.logger import init_logger
+from vllm.utils.math_utils import round_down
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SinkFullAttentionManager,
@@ -290,6 +292,9 @@ class MooncakeRD2HScheduler:
             )
             for g in spec.config.groups
         )
+        self._tokens_per_aligned_block = math.lcm(
+            *(g.tokens_per_block for g in self._groups)
+        )
         self._states: dict[str, _ReqState] = {}
         self._jobs: dict[int, _Job] = {}
         self._pending_pulls: dict[str, Any] = {}
@@ -358,9 +363,7 @@ class MooncakeRD2HScheduler:
             params = request.kv_transfer_params or {}
             do_remote_prefill = bool(params.get("do_remote_prefill"))
             skip_external = getattr(request, "skip_reading_external_kv", False)
-            misaligned = any(
-                num_computed_tokens % g.tokens_per_block for g in self._groups
-            )
+            misaligned = num_computed_tokens % self._tokens_per_aligned_block != 0
             if (
                 skip_external
                 or state.load_failed
@@ -394,14 +397,31 @@ class MooncakeRD2HScheduler:
             return None
 
         remote_tokens = self._get_remote_prefill_token_count(request)
-        remote_full_tokens = min(
+        remote_full_tokens = round_down(
             min(
-                remote_tokens // g.tokens_per_block,
-                len(request.block_hashes) // g.hashes_per_block,
+                min(
+                    remote_tokens // g.tokens_per_block,
+                    len(request.block_hashes) // g.hashes_per_block,
+                )
+                * g.tokens_per_block
+                for g in self._groups
+            ),
+            self._tokens_per_aligned_block,
+        )
+
+        # Requests larger than the host pool can never fit even after shared
+        # pending pulls settle; fall back to D2D before waiting on HIT_PENDING.
+        total_chunks = sum(
+            max(
+                0,
+                remote_full_tokens // g.tokens_per_block
+                - num_computed_tokens // g.tokens_per_block,
             )
-            * g.tokens_per_block
             for g in self._groups
         )
+        if total_chunks > self.spec.num_chunks:
+            self._drop_for_d2d(state)
+            return None
 
         warm_hits: list[OffloadKey] = []
         missing_by_group: list[list[OffloadKey]] = []
@@ -520,9 +540,12 @@ class MooncakeRD2HScheduler:
                     break
             hit_keys_by_group.append(group_hits)
 
-        hit_tokens = min(
-            len(hits) * g.tokens_per_block
-            for hits, g in zip(hit_keys_by_group, self._groups)
+        hit_tokens = round_down(
+            min(
+                len(hits) * g.tokens_per_block
+                for hits, g in zip(hit_keys_by_group, self._groups)
+            ),
+            self._tokens_per_aligned_block,
         )
         planned_keys: list[OffloadKey] = []
         planned_counts: list[int] = []
@@ -578,7 +601,7 @@ class MooncakeRD2HScheduler:
             planned_keys = list(state.planned_keys)
             planned_counts = list(state.planned_counts)
             if num_external_tokens < state.planned_hit_tokens:
-                if any(num_external_tokens % g.tokens_per_block for g in self._groups):
+                if num_external_tokens % self._tokens_per_aligned_block != 0:
                     self._fail_alloc_locked(
                         state,
                         f"trimmed num_external_tokens={num_external_tokens} is not "

@@ -332,7 +332,7 @@ Options under `rd2h`:
 - `eviction_policy` (default `"lru"`): Host pool eviction policy (`"lru"` or
   `"arc"`).
 
-Requests whose missing chunks exceed host capacity fall back automatically to
+Requests whose required chunks exceed host capacity fall back automatically to
 direct device-to-device (D2D) pulls.
 
 !!! note
