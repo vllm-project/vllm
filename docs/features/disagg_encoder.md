@@ -5,6 +5,10 @@ A multimodal request needs **encoding (E)** to turn media into embeddings,
 tokens. Disaggregating the encoder lets you scale media processing independently
 of the language model. Text-only requests bypass E in the example proxy.
 
+For questions about encoder disaggregation and EC connectors, join
+[#feat-ec-connector](https://vllm-dev.slack.com/archives/C0CAPN6GGBV)
+on [vLLM Slack](https://slack.vllm.ai/).
+
 ## Choose a topology
 
 | Topology | Where the work runs | When to use it |
@@ -12,49 +16,66 @@ of the language model. Text-only requests bypass E in the example proxy.
 | **E + PD** | E produces embeddings. One language model instance handles both prefill and decode. | Start here to scale encoding independently with a single transfer between stages. |
 | **E + P + D** | P consumes embeddings and builds the KV cache. D uses that cache to continue generation. | Use [disaggregated prefilling](disagg_prefill.md) when prefill and decode also need different capacity. |
 
-For example, if requests start carrying more images and the encoder queue grows,
-add E replicas. More images can also increase the number of prompt tokens.
-Check prefill queue time and decode latency before and after scaling.
-The effect on time to first token depends on how much queueing and computation
-you save relative to the extra routing and transfer time.
+### Size each worker pool
 
-### Follow one request
+Suppose the service receives more images per second. If requests queue at E
+while P and D have spare capacity, add an encoder. With colocated replicas,
+adding the same encoding capacity also replicates the language model.
+
+![Colocated serving adds an entire replica. Independent pools add one encoder and keep three prefill workers and one decoder.](../assets/features/disagg_encoder/scale_encoder.svg)
+
+Measure one worker at your target latency for each GPU type and parallelism
+configuration. Use the same mix of requests you expect in production.
+
+| Stage | What drives demand | What to measure |
+| --- | --- | --- |
+| Encode | Image resolution, images per request and sampled video frames | Images or frames per second at representative resolutions. Check whether the vision model and its batches fit on a smaller GPU. |
+| Prefill | Uncached text tokens and expanded media tokens | Prompt tokens per second. Allow memory for language model weights and activations. |
+| Decode | Active sequences, context lengths and generated tokens | Output tokens per second at the target inter-token latency. Check memory bandwidth and KV cache capacity. |
+
+## Follow one request
 
 Suppose a client sends two images in one chat request, asking the model to
-compare A with B. With two encoders, the example proxy can process both images
-in parallel. The diagram shows E + P + D. In E + PD, P also generates the
+identify which photo shows Hong Kong at night. With two encoders, the
+example proxy can process both images in parallel.
+The diagram shows E + P + D. In E + PD, P also generates the
 response and the KV transfer disappears.
 
-```mermaid
-sequenceDiagram
-    participant Client
-    participant Proxy
-    participant E0 as Encoder 0
-    participant E1 as Encoder 1
-    participant P as Prefill
-    participant D as Decode
-    Client->>Proxy: Compare image A with image B
-    par Encode A
-        Proxy->>E0: Image A
-        E0-->>Proxy: A metadata and transfer info
-    and Encode B
-        Proxy->>E1: Image B
-        E1-->>Proxy: B metadata and transfer info
-    end
-    Proxy->>P: Prompt with references in A, B order
-    E0-->>P: Embedding A via EC
-    E1-->>P: Embedding B via EC
-    P-->>Proxy: KV transfer parameters
-    Proxy->>D: Continue generation
-    P-->>D: KV cache via KV connector
-    D-->>Proxy: Output tokens
-    Proxy-->>Client: Response
-```
+![The proxy sends photos A and B to separate encoders. Prefill places both embeddings in prompt order and passes the KV cache to Decode.](../assets/features/disagg_encoder/request_flow.svg)
 
-The diagram shows the **pull** path. With a **push** connector, the proxy
+The diagram shows the **pull** path. The encoders return metadata and transfer
+handles to the proxy, which sends the prompt to P with references to A and B.
+P pulls the embeddings. The proxy forwards P's KV transfer parameters to D.
+With a **push** connector, the proxy
 selects the destination before encoding so E can send embeddings directly
 to that consumer. In both cases the proxy waits for the encoder responses
 before submitting the prompt to P or PD. The embedding tensors bypass the proxy.
+
+The proxy parses JSON to route the request and read transfer metadata.
+Once D or PD starts streaming, the proxy forwards response bytes directly
+to the client without decoding each chunk as text.
+
+### Where do the embeddings go?
+
+Suppose image B finishes first. Its embedding still belongs at offset 9.
+Image A occupies three positions starting at offset 4. Offsets count from
+zero in the expanded prompt and lengths count token positions.
+
+```text
+Token index     0–3     4   5   6     7–8     9   10    11+
+Prompt         text    A1  A2  A3    text    B1   B2    text
+                       └─ A (3) ─┘           └ B (2)┘
+```
+
+These counts are illustrative. The model and media processor determine the
+actual spans. The EC connector delivers the tensors. The request tells P
+where to place them.
+
+| Handoff | What P receives | How P determines the spans |
+| --- | --- | --- |
+| Raw media (`--no-rewrite`) | Images and identifiers | On a processor cache miss, P preprocesses the images again to expand the placeholders. |
+| [Chat completions](#chat-completions) with metadata | Media identifiers and model-specific metadata such as the image grid | P applies the model's placeholder expansion rules without decoding the images again. |
+| [Token-level HTTP handoff](#token-level-http-handoff) | Expanded token IDs and `features.mm_placeholders` | P reads the `offset` and `length` of each span directly. |
 
 ## Choose an encoder cache connector
 
@@ -67,10 +88,38 @@ Use the same connector on both sides.
 | [ECCPUConnector](ec_cpu_connector.md) | The consumer pulls from E's CPU cache into its own CPU cache. | Set `ec_enable_p2p` to `true` on both sides. Select `nixl` (default) or `moriio` (AMD MoRI-IO) with `ec_transport`. |
 | [ECMooncakeConnector](mooncake_ec_connector_usage.md) | E pushes embeddings to the selected consumer using Mooncake TransferEngine over TCP or RDMA. | For static E + PD routing, align `--ec-consumer-zmq-addrs` with `--decode-servers-urls`. For E + P + D, register `ec_zmq_addrs` on P through [dynamic registration](../../examples/disaggregated/disaggregated_encoder/README.md#dynamic-registration). |
 
-Sharing outputs **between encoders** is a separate feature. For example,
-[Mooncake Store](cross_encoder_cache.md) lets one E reuse another E's output
-while retaining point-to-point delivery to P or PD. A prefix-cache hit at P
-alone does not prevent the example proxy from dispatching media to E.
+### How connectors reuse registered memory
+
+A KV cache typically reuses blocks in memory allocated when the engine starts.
+Encoder output tensors can have different sizes and addresses for each request.
+Registering a memory region with the transport lets it access that region for
+RDMA. Reusing the region avoids registering every new tensor separately.
+
+For example, the Mooncake producer can copy outputs into a registered GPU
+send buffer. The consumer reserves space independently in its GPU receive
+buffer. The same embedding can occupy different offsets on the two workers.
+
+```text
+                 Eight illustrative slots per buffer
+Encoder send     [ A1 ][ A2 ][ A3 ][    ][ B1 ][ B2 ][    ][    ]
+Prefill receive  [ B1 ][ B2 ][    ][ A1 ][ A2 ][ A3 ][    ][    ]
+```
+
+The slots illustrate memory placement only. They do not determine prompt
+order. With `ECCPUConnector` and NIXL, both workers register CPU cache
+regions and the consumer initiates the read.
+
+### Reuse an image across encoders
+
+If another request for image A reaches a different encoder, that worker can
+check a shared [Mooncake Store](cross_encoder_cache.md) on a local cache miss.
+
+![Encoder 0 publishes the embedding for image A to Mooncake Store. Encoder 1 reuses it on a later hit. Both send the embedding to prefill via Mooncake P2P.](../assets/features/disagg_encoder/encoder_reuse.svg)
+
+Enable `cross_encoder_cache` on the Mooncake producers. Both encoders still
+deliver embeddings to P or PD through the usual point-to-point path. A
+prefix-cache hit at P alone does not prevent the proxy from dispatching media
+to E.
 
 ## Run E + PD with NIXL
 
@@ -195,36 +244,35 @@ round-robin order. It batches images assigned to the same E within a request.
 Set `ENCODER_MAX_BATCH_SIZE` on the proxy to cap that batch size (`0` means
 unlimited). Each audio clip or video is sent intact.
 
-For supported image models, the proxy replaces `image_url` parts with
-metadata-only `image_embeds` parts. For example, Qwen2.5-VL uses the image
-grid to determine how many placeholder tokens to insert and how to assign
-multimodal positions. The consumer matches each placeholder span to its
-embedding using the multimodal hash. This preserves the prompt order even
-when the second image finishes first.
+For supported models, the proxy replaces raw media with metadata-only
+references in the original prompt order. P or PD uses the metadata to rebuild
+placeholder spans and the multimodal hash to match each span to an embedding
+from the EC connector. The exact fields depend on the model.
 
-### Audio inputs
+| Input and proxy reference | Example metadata from E | How P or PD uses it |
+| --- | --- | --- |
+| Image (`image_embeds`) | `image_grid_thw` | Uses the patch grid to expand the image placeholder and assign spatial positions. |
+| Video (`video_embeds`) | `video_grid_thw`, `second_per_grid_ts` | Determines the visual token count and assigns positions across frames. |
+| Audio (`audio_embeds`) | `audio_num_tokens`, `audio_feature_lengths` | Reserves the required number of placeholder tokens for each clip. |
 
-The Python EPD proxy also rewrites audio in `/v1/chat/completions` into
-metadata-only references for Qwen2-Audio, AudioFlamingo3, Ultravox,
-Qwen2.5-Omni, and Qwen3-Omni. The encoder publishes `audio_num_tokens`
-(the placeholder token count of each audio) together with any feature
-lengths the model needs; the consumer uses them to reconstruct the audio
-placeholders and receives the embeddings through its EC connector without
-repeating audio preprocessing.
+Audio rewriting supports Qwen2-Audio, AudioFlamingo3, Ultravox, Qwen2.5-Omni
+and Qwen3-Omni. The example proxy does not expose
+`/v1/audio/transcriptions` or realtime endpoints.
 
-Qwen2.5-Omni and Qwen3-Omni also support videos with an embedded audio track
-using `mm_processor_kwargs={"use_audio_in_video": true}` in the request. Start
-both instances with `--trust-request-mm-kwargs` only for trusted clients.
-The proxy keeps one
-`video_embeds` content part per video, with an additional `audio_embeds` payload
-for its audio track. Both features share the source UUID but retain their own
-EC hashes and transfer handles. Audio lengths and video timing reconstruct the
-interleaved placeholders and M-RoPE positions without decoding the media again.
-If any item lacks metadata, the entire audio/video request falls back to raw
-media rather than mixing raw and metadata-only inputs.
+**Video with embedded audio.** For Qwen2.5-Omni and Qwen3-Omni, set
+`"mm_processor_kwargs": {"use_audio_in_video": true}` in the request.
+For trusted clients only, enable `--trust-request-mm-kwargs` on workers
+that process raw media.
 
-This does not add `/v1/audio/transcriptions` or realtime routes to the example
-proxy.
+The proxy keeps one `video_embeds` part per video and includes an
+`audio_embeds` payload for its audio track. The two features share a source
+UUID but have separate EC hashes and transfer handles. P or PD uses audio
+lengths and video timing to reconstruct interleaved placeholders and M-RoPE
+positions without decoding the media again.
+
+If a request includes audio (standalone or extracted from video) and any
+media item lacks the required metadata, the proxy forwards all media in
+that request in raw form.
 
 ### Token-level HTTP handoff
 
