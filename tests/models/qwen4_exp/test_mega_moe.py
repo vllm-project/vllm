@@ -6,8 +6,19 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers import Qwen4ExpTextConfig
 
+from tests.config_utils import create_test_vllm_config
+from tests.utils import init_test_distributed_environment, multi_gpu_test
+from vllm.config import (
+    KernelConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    set_current_vllm_config,
+)
 from vllm.config.quantization import QuantizationConfigArgs
+from vllm.distributed import cleanup_dist_env_and_memory
+from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_BF16,
     MEGA_MOE_FP8_BLOCK,
@@ -30,12 +41,15 @@ from vllm.model_executor.model_loader.reload import (
 )
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.utils import weights_already_processed
+from vllm.models.common.ops.sequence_parallel import sp_padding_mask, sp_shard
 from vllm.models.qwen4_exp.nvidia.mega_moe import (
+    Qwen4ExpMegaMoeBlock,
     Qwen4ExpMegaMoEExperts,
     mega_moe_expert_formats,
 )
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import is_deep_gemm_supported
+from vllm.utils.network_utils import get_open_port
 
 HIDDEN, INTER = 512, 256
 pytestmark = pytest.mark.skipif(
@@ -328,3 +342,84 @@ def test_layerwise_reload_replaces_routed_experts(any_device_mega_moe):
     _assert_same_experts(experts, _expected(checkpoint_format, fmt, new, 2, 0, 2))
     # CUDA graphs keep pointing at the same storage.
     assert {n: p.data_ptr() for n, p in experts.named_parameters()} == pointers
+
+
+@torch.inference_mode()
+def _check_tp_mega_moe(rank: int, rendezvous: str) -> None:
+    torch.accelerator.set_device_index(rank)
+    config = create_test_vllm_config(
+        Qwen4ExpTextConfig(
+            architectures=["Qwen4ExpForCausalLM"],
+            hidden_size=HIDDEN,
+            num_hidden_layers=1,
+            layer_types=["linear_attention"],
+            ple_layer_ids=[],
+            num_experts=8,
+            num_experts_per_tok=2,
+            moe_intermediate_size=INTER,
+            shared_expert_intermediate_size=INTER,
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2, enable_expert_parallel=True, enable_hc_sp=True
+        ),
+        kernel_config=KernelConfig(moe_backend="deep_gemm_mega_moe"),
+        quant_config=Fp8Config(
+            weight_block_size=[128, 128],
+            ignored_layers=[
+                "model.layers.0.mlp.shared_expert." + p
+                for p in ("gate_up_proj", "gate_proj", "up_proj", "down_proj")
+            ],
+        ),
+        scheduler_config=SchedulerConfig.default_factory(
+            max_num_batched_tokens=257, max_num_seqs=8
+        ),
+    )
+    with set_current_vllm_config(config):
+        init_test_distributed_environment(2, 1, rank, rendezvous)
+        try:
+            torch.set_default_dtype(torch.bfloat16)
+            with torch.device(f"cuda:{rank}"):
+                block = Qwen4ExpMegaMoeBlock(config, prefix="model.layers.0.mlp")
+                assert block.experts.max_num_tokens == 129
+                assert block.shared_expert.gate_up_proj.weight.shape == (
+                    2 * INTER,
+                    HIDDEN,
+                )
+                assert block.shared_expert.down_proj.weight.shape == (HIDDEN, INTER)
+                generator = torch.Generator(device="cpu").manual_seed(13)
+                with torch.device("cpu"):
+                    ckpt = _checkpoint("fp8_block", 8, generator)
+                    for weight, _ in ckpt.values():
+                        weight.zero_()
+                    weights = _names("fp8_block", ckpt, generator)
+                block.experts.load_weights(weights)
+                block.experts.process_weights_after_loading()
+                torch.manual_seed(19)
+                block.gate.weight.normal_(std=0.02)
+                block.shared_expert_gate.weight.zero_()
+                for proj in (
+                    block.shared_expert.gate_up_proj,
+                    block.shared_expert.down_proj,
+                ):
+                    proj.weight.normal_(std=0.02)
+                x = torch.randn(257, HIDDEN)
+                local = sp_shard(x)
+                expected = block.shared_expert(local)
+                with set_forward_context(
+                    None, config, is_padding=sp_padding_mask(None, x)
+                ):
+                    actual = block(local)
+                torch.testing.assert_close(actual, expected)
+        finally:
+            cleanup_dist_env_and_memory()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(90), reason="SM90 block FP8"
+)
+@multi_gpu_test(num_gpus=2)
+def test_tp_mega_moe_shared_expert():
+    """With zero routed weights each local row must receive the entire shared MLP."""
+    torch.multiprocessing.spawn(
+        _check_tp_mega_moe, args=(str(get_open_port()),), nprocs=2
+    )

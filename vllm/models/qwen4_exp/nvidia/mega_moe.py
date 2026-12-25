@@ -22,6 +22,7 @@ from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+    MEGA_MOE_FP8_BLOCK_SM90,
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
     MegaMoEWeightFormat,
@@ -49,6 +50,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import _import_deep_gemm
+from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import aux_stream
 
@@ -267,13 +269,20 @@ class Qwen4ExpMegaMoeBlock(nn.Module):
                 f"--expert-placement-strategy {placement}."
             )
         self.tp_size = get_tensor_model_parallel_world_size()
-        if self.tp_size > 1:
+        checkpoint_format, weight_format = mega_moe_expert_formats(
+            vllm_config, f"{prefix}.experts"
+        )
+        self.use_sequence_parallel = self.tp_size > 1
+        if self.use_sequence_parallel and not (
+            parallel_config.enable_hc_sp
+            and parallel_config.data_parallel_size == 1
+            and parallel_config.prefill_context_parallel_size == 1
+            and weight_format == MEGA_MOE_FP8_BLOCK_SM90
+        ):
             raise NotImplementedError(
-                "Qwen4Exp MegaMoE supports tensor parallel size 1; scale out "
-                "with --data-parallel-size instead."
+                "Qwen4Exp MegaMoE with TP > 1 requires SM90 block-FP8 experts, "
+                "--enable-hc-sp, DP=1 and PCP=1."
             )
-        # Read by the DeepGEMM MegaMoE warmup.
-        self.use_sequence_parallel = False
         self.top_k = config.num_experts_per_tok
         self.renormalize = config.norm_topk_prob
 
@@ -307,6 +316,7 @@ class Qwen4ExpMegaMoeBlock(nn.Module):
             quant_config=vllm_config.quant_config,
             reduce_results=False,
             expert_gate=self.shared_expert_gate,
+            is_sequence_parallel=self.use_sequence_parallel,
             prefix=f"{prefix}.shared_expert",
         )
         # The shared MLP overlaps the router on the aux stream and joins before
@@ -315,9 +325,6 @@ class Qwen4ExpMegaMoeBlock(nn.Module):
             None if envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM else aux_stream()
         )
         self.shared_events = (torch.cuda.Event(), torch.cuda.Event())
-        checkpoint_format, weight_format = mega_moe_expert_formats(
-            vllm_config, f"{prefix}.experts"
-        )
         logger.info_once(
             "Qwen4Exp MegaMoE runs %s routed experts (checkpoint: %s).",
             weight_format.name,
@@ -334,6 +341,9 @@ class Qwen4ExpMegaMoeBlock(nn.Module):
             top_k=self.top_k,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
+            max_num_tokens=cdiv(
+                vllm_config.scheduler_config.max_num_batched_tokens, self.tp_size
+            ),
             prefix=f"{prefix}.experts",
         )
 

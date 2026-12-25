@@ -158,6 +158,23 @@ EPv2 limitations:
 - Install a MoRI build that ships `mori.ops.dispatch_combine_v2`. On NICs that limit a registered memory region to 2 GiB, the window registration fails once the dispatch arena outgrows that limit (DeepSeek-V4-Pro at EP8 already does at the default 16k batched tokens).
 - Older MoRI builds leave a stale HIP error behind when the fabric-handle probe fails (e.g. on a single MI355X node), and the next PyTorch allocation raises `operation not supported`.
 
+### Qwen4Exp with DeepGEMM MegaMoE on SM90
+
+For a Qwen4Exp checkpoint with 128×128 block-FP8 experts, enable hyper-connection
+sequence parallelism (HC SP) to use DeepGEMM MegaMoE with tensor parallelism
+on Hopper GPUs. Each rank routes its local tokens and holds a complete copy of
+the sigmoid-gated shared expert. This avoids gathering the full token batch
+before the MoE layer at the cost of replicating the shared expert.
+
+```bash
+vllm serve Qwen/Qwen3.8-Flash-Next-FP8 \
+    --tensor-parallel-size 4 --enable-expert-parallel --enable-hc-sp \
+    --moe-backend deep_gemm_mega_moe
+```
+
+For TP greater than one, use linear expert placement, data parallel size 1,
+and prefill context parallel size 1.
+
 ### FlashInfer MegaMoE on SM107
 
 `--moe-backend flashinfer_moe_ep_cutedsl --enable-expert-parallel` runs FlashInfer's CuTeDSL MegaMoE on SM107 (compute capability 10.7, NVIDIA Rubin) GPUs for NVFP4 and MXFP4 expert checkpoints. MXFP4 weights are used as stored and run with MXFP8 activations, whatever activation scheme the checkpoint declares. ModelOpt NVFP4 and the MXFP4 experts of DeepSeek-V4.1 are validated; other checkpoints, for example compressed-tensors, have not yet been tested on SM107. It is never selected automatically.

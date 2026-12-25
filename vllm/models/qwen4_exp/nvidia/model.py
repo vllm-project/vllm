@@ -180,6 +180,13 @@ _EXTRA_WEIGHTS_MAPPER = WeightsMapper(
 )
 
 
+def is_moe_sequence_parallel_enabled(vllm_config: VllmConfig) -> bool:
+    return vllm_config.parallel_config.use_sequence_parallel_moe or (
+        vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
+        and is_hc_sequence_parallel_enabled(vllm_config)
+    )
+
+
 class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
     """Qwen3Next MoE with Qwen4Exp HC validation."""
 
@@ -285,9 +292,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         # MoE SP also enables HC SP, while HC SP can be enabled independently.
         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
         self.layer_idx = extract_layer_index(prefix)
-        self.use_sequence_parallel = (
-            vllm_config.parallel_config.use_sequence_parallel_moe
-        )
+        self.use_sequence_parallel = is_moe_sequence_parallel_enabled(vllm_config)
         self.ple: Qwen4ExpPLELayer | None = None
         ple_layer_ids = config.ple_layer_ids
         if (self.layer_idx + 1) in ple_layer_ids:
@@ -431,7 +436,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
             hidden_states, attn_out, injection
         )
-        if self.use_sequence_parallel:
+        if isinstance(self.mlp, Qwen4ExpMegaMoeBlock):
+            # MegaMoE combines on the source rank and returns complete local rows.
+            mlp_out = self.mlp(block_input)
+        elif self.use_sequence_parallel:
             # MoE consumes local tokens and returns complete local outputs.
             mlp_out = self.mlp(block_input, already_sequence_parallel=True)
         else:
@@ -514,9 +522,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
         )
         # MoE SP also enables HC SP, while HC SP can be enabled independently.
         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
-        self.use_sequence_parallel = (
-            vllm_config.parallel_config.use_sequence_parallel_moe
-        )
+        self.use_sequence_parallel = is_moe_sequence_parallel_enabled(vllm_config)
         self.vocab_size = config.vocab_size
         self._qsa_layer_ids = frozenset(
             layer_idx

@@ -64,6 +64,7 @@ from .model import (
     Qwen4ExpMixtureOfExperts,
     Qwen4ExpSparseMoeBlock,
     get_qsa_topk_buffer_width,
+    is_moe_sequence_parallel_enabled,
 )
 
 
@@ -193,9 +194,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.config = config
         # MoE SP also enables HC SP, while HC SP can be enabled independently.
         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
-        self.use_sequence_parallel = (
-            vllm_config.parallel_config.use_sequence_parallel_moe
-        )
+        self.use_sequence_parallel = is_moe_sequence_parallel_enabled(vllm_config)
         self.vocab_size = config.vocab_size
 
         self.mtp_start_layer_idx = config.num_hidden_layers

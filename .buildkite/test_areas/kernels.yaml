@@ -1459,6 +1459,8 @@ steps:
   source_file_dependencies:
   - csrc/quantization/w8a8/cutlass/moe/
   - csrc/moe/
+  - tests/models/qwen4_exp/test_mega_moe.py
+  - vllm/models/qwen4_exp/nvidia/
   - tests/kernels/moe
   - vllm/model_executor/layers/fused_moe/
   - vllm/model_executor/layers/quantization/
@@ -1468,6 +1470,7 @@ steps:
   commands:
     - pytest -v -s tests/kernels/moe/test_moe_layer.py::test_moe_layer
     - pytest -v -s 'tests/kernels/moe/test_moe_layer.py::test_moe_layer_tp_expert_bias[2]'
+    - pytest -v -s tests/models/qwen4_exp/test_mega_moe.py::test_tp_mega_moe_shared_expert
   mirror:
     amd:
       label: ":amd: (MI355) FusedMoE Layer Kernels (2 GPUs)"
