@@ -880,6 +880,7 @@ class VllmConfig:
         if (
             not sizes
             or speculative_config is None
+            or speculative_config.enforce_eager
             or self.num_speculative_tokens < 2
             or not speculative_config.speculator_config.one_token_draft_decodes
         ):

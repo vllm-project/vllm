@@ -811,7 +811,8 @@ class CompilationConfig:
     drafters. A runner captures `n` requests as `n * q` tokens, for each `n` up
     to the most requests its batches have and the recorded
     `max_cudagraph_capture_size // q`. One-token draft decodes (EAGLE, EAGLE3, MTP)
-    take the request-count grid up to `max_num_seqs` instead. `[]` captures none.
+    take the request-count grid up to `max_num_seqs` instead, unless
+    `speculative_config.enforce_eager` disables these draft graphs. `[]` captures none.
     None (default): the request-count grid up to
     `max_decode_cudagraph_capture_requests`.
 
