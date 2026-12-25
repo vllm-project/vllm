@@ -31,6 +31,7 @@ from vllm.model_executor.models.nemotron_packed_layout import (
     state_end_token_id,
 )
 from vllm.model_executor.models.registry import ModelRegistry
+from vllm.platforms import current_platform
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backend import AttentionType
@@ -774,3 +775,245 @@ def test_segment_lengths_are_checked_when_a_request_is_admitted(
     else:
         with pytest.raises(VLLMValidationError, match=refusal):
             processor.process_inputs("read", prompt, params, ("generate",))
+
+
+def test_shared_kv_pages_reconstruct_packed_sequences_and_fallbacks():
+    """Shared full-state pages expose the exact visible key rows of
+    `packed_sequences` and fall back to dense gathers when guards trip."""
+    import numpy as np
+
+    from vllm.model_executor.models.nemotron_decision import packed_attention
+    from vllm.model_executor.models.nemotron_packed_layout import (
+        SHARED_PAGE_SIZE,
+        packed_sequences,
+        shared_kv_pages,
+    )
+
+    device = torch.device("cpu")
+    req0 = [517, 13, 49, 9, 131, 23]
+    req2 = [512, 7, 9, 35, 15, 27]
+    layouts: list[list[int] | None] = [req0, None, req2]
+    lengths = [sum(req0), 37, sum(req2)]
+    query_start_loc = np.cumsum([0, *lengths]).tolist()
+    q_lens, k_lens, dense_kv_rows = packed_sequences(query_start_loc, layouts)
+
+    # Request 0: 4 full state pages + 1 partial state page + 6 question pages = 11.
+    # Request 1 (plain 37): 1 page.
+    # Request 2 (512 aligned): 4 full state pages + 5 question pages = 9.
+    expected_paged_rows = (11 + 1 + 9) * SHARED_PAGE_SIZE
+    assert expected_paged_rows <= len(dense_kv_rows) // 2
+
+    (call,) = packed_attention(
+        query_start_loc, layouts, device, max_key_rows=expected_paged_rows
+    )
+    assert call.block_table is not None
+    assert call.seqused_k is not None
+    assert call.cu_seqlens_k is None
+    assert call.page_size == SHARED_PAGE_SIZE
+    assert call.kv_rows.numel() == expected_paged_rows
+    assert call.seqused_k.tolist() == k_lens
+
+    pages = call.kv_rows.view(-1, SHARED_PAGE_SIZE)
+    key_offset = 0
+    for seq_idx, k_len in enumerate(k_lens):
+        visible = pages[call.block_table[seq_idx]].flatten()[:k_len].tolist()
+        assert visible == dense_kv_rows[key_offset : key_offset + k_len].tolist()
+        key_offset += k_len
+
+    # Fallback guards: tighter max_key_rows, head_size != 128, batch_invariant,
+    # single-question read, low reuse (<50% savings), and skewed page table.
+    for fallback_calls in (
+        packed_attention(
+            query_start_loc, layouts, device, max_key_rows=expected_paged_rows - 1
+        ),
+        packed_attention(query_start_loc, layouts, device, head_size=64),
+        packed_attention(query_start_loc, layouts, device, head_size=256),
+        packed_attention(query_start_loc, layouts, device, batch_invariant=True),
+        packed_attention([0, 4128], [[4096, 32]], device),
+        packed_attention([0, 192], [[128, 32, 32]], device),
+    ):
+        assert all(
+            c.block_table is None and c.cu_seqlens_k is not None for c in fallback_calls
+        )
+
+    # Skewed batch where width * num_seqs > dense_rows falls back cleanly.
+    skew_layouts: list[list[int] | None] = [[4096, 1, 1, 1], *([None] * 260)]
+    skew_q = np.cumsum([0, 4099, *([1] * 260)]).tolist()
+    sq, sk, skv = packed_sequences(skew_q, skew_layouts)
+    assert shared_kv_pages(sq, sk, skv) is None
+
+    # Randomized mixed-batch check: every paged plan reconstructs exact key rows.
+    rng = np.random.default_rng(75465)
+    paged_count = 0
+    for _ in range(150):
+        batch_layouts: list[list[int] | None] = []
+        batch_lens: list[int] = []
+        for _ in range(int(rng.integers(1, 5))):
+            if rng.random() < 0.3:
+                plain_len = int(rng.integers(1, 300))
+                batch_layouts.append(None)
+                batch_lens.append(plain_len)
+            else:
+                state_len = int(rng.integers(64, 1600))
+                n_q = int(rng.integers(1, 20))
+                qs = rng.integers(1, 180, size=n_q).tolist()
+                seg = [state_len, *qs]
+                batch_layouts.append(seg)
+                batch_lens.append(sum(seg))
+        q_loc = np.cumsum([0, *batch_lens]).tolist()
+        rq, rk, rkv = packed_sequences(q_loc, batch_layouts)
+        calls = packed_attention(q_loc, batch_layouts, device)
+        if calls[0].block_table is not None:
+            paged_count += 1
+            (pcall,) = calls
+            assert pcall.block_table is not None
+            assert pcall.seqused_k is not None
+            assert pcall.kv_rows.numel() <= len(rkv) // 2
+            assert int(pcall.kv_rows.min()) >= 0
+            assert int(pcall.kv_rows.max()) < q_loc[-1]
+            rpages = pcall.kv_rows.view(-1, pcall.page_size)
+            off = 0
+            for idx, kl in enumerate(rk):
+                got = rpages[pcall.block_table[idx]].flatten()[:kl].tolist()
+                assert got == rkv[off : off + kl].tolist()
+                off += kl
+    assert paged_count > 40
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not torch.cuda.is_available(),
+    reason="Requires NVIDIA CUDA FlashAttention",
+)
+def test_shared_kv_pages_cuda_attention_matches_dense_and_isolates_questions(
+    tmp_path, dist_init
+):
+    """Shared-page FlashAttention matches dense gathers and FP32 masked SDPA on
+    CUDA while keeping padded tail rows and sibling questions isolated."""
+    from typing import Any
+
+    import numpy as np
+    import torch.nn.functional as F
+
+    from vllm.model_executor.models.nemotron_decision import (
+        NemotronPackedReadImpl,
+        packed_attention,
+    )
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
+
+    save_checkpoint(tmp_path, **PACKED)
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                **json.loads(cfg_path.read_text()),
+                "head_dim": 128,
+                "hidden_size": 256,
+                "intermediate_size": 256,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 4,
+                "max_position_embeddings": 2048,
+            }
+        )
+    )
+    vllm_cfg = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), skip_tokenizer_init=True, enforce_eager=True
+        ),
+        scheduler_config=SchedulerConfig(
+            max_model_len=2048,
+            max_num_seqs=4,
+            max_num_batched_tokens=2048,
+            is_encoder_decoder=False,
+        ),
+    )
+    cls, _ = ModelRegistry.resolve_model_cls(
+        vllm_cfg.model_config.architectures, vllm_cfg.model_config
+    )
+    device = torch.device("cuda")
+    with set_current_vllm_config(vllm_cfg), set_default_torch_dtype(torch.bfloat16):
+        model: Any = cls(vllm_config=vllm_cfg).to(device)
+    attn = model.model.layers[0].self_attn.attn
+    impl = attn.impl
+    assert isinstance(impl, NemotronPackedReadImpl)
+
+    req0 = [517, 13, 49, 9, 131, 23]
+    req2 = [512, 7, 9, 35, 15, 27]
+    layouts: list[list[int] | None] = [req0, None, req2]
+    lengths = [sum(req0), 37, sum(req2)]
+    query_start_loc = np.cumsum([0, *lengths]).tolist()
+    count = query_start_loc[-1]
+    pad = 7
+
+    gen = torch.Generator(device=device).manual_seed(75465)
+    q, k, v = (
+        torch.randn(
+            (count + pad, heads, 128),
+            generator=gen,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        for heads in (16, 4, 4)
+    )
+
+    paged_calls = packed_attention(query_start_loc, layouts, device)
+    dense_calls = packed_attention(
+        query_start_loc, layouts, device, batch_invariant=True
+    )
+    assert paged_calls[0].block_table is not None
+    assert all(c.block_table is None for c in dense_calls)
+
+    def make_metadata(calls):
+        meta: Any = FlashAttentionMetadata(
+            num_actual_tokens=count,
+            max_query_len=max(lengths),
+            query_start_loc=torch.tensor(
+                query_start_loc, device=device, dtype=torch.int32
+            ),
+            max_seq_len=max(lengths),
+            seq_lens=torch.tensor(lengths, device=device, dtype=torch.int32),
+            block_table=torch.zeros(
+                (len(lengths), 1), device=device, dtype=torch.int32
+            ),
+            slot_mapping=torch.zeros(count, device=device, dtype=torch.int64),
+            causal=False,
+        )
+        meta.packed = calls
+        return meta
+
+    out_paged = torch.zeros_like(q)
+    out_dense = torch.zeros_like(q)
+    paged_meta = make_metadata(paged_calls)
+    dense_meta = make_metadata(dense_calls)
+    impl._forward_encoder_attention(q, k, v, out_paged, paged_meta, attn)
+    impl._forward_encoder_attention(q, k, v, out_dense, dense_meta, attn)
+    assert out_paged[count:].count_nonzero().item() == 0
+    torch.testing.assert_close(out_paged, out_dense, atol=5e-3, rtol=5e-3)
+
+    allowed = torch.zeros((count, count), dtype=torch.bool, device=device)
+    offset = 0
+    for layout, length in zip(layouts, lengths):
+        state, *questions = layout or [length]
+        allowed[offset : offset + length, offset : offset + state] = True
+        offset += state
+        for q_len in questions:
+            allowed[offset : offset + q_len, offset : offset + q_len] = True
+            offset += q_len
+    expected = F.scaled_dot_product_attention(
+        q[:count].float().transpose(0, 1),
+        k[:count].float().repeat_interleave(4, dim=1).transpose(0, 1),
+        v[:count].float().repeat_interleave(4, dim=1).transpose(0, 1),
+        attn_mask=allowed,
+    ).transpose(0, 1)
+    torch.testing.assert_close(
+        out_paged[:count].float(), expected, atol=1.5e-2, rtol=1.5e-2
+    )
+
+    # Perturbing question 0's V affects only question 0 [517, 530).
+    v_perturbed = v.clone()
+    v_perturbed[517:530] += 10.0
+    out_changed = torch.zeros_like(q)
+    impl._forward_encoder_attention(q, k, v_perturbed, out_changed, paged_meta, attn)
+    assert torch.equal(out_paged[:517], out_changed[:517])
+    assert torch.equal(out_paged[530:], out_changed[530:])
+    assert not torch.equal(out_paged[517:530], out_changed[517:530])
