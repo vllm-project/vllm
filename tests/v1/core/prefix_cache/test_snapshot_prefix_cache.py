@@ -1540,6 +1540,36 @@ def test_connector_for_a_single_group(layout: str, mode: str):
     assert _hit(scheduler, [*range(100), 1]) == 96
 
 
+@pytest.mark.parametrize("mode", ["block"])
+def test_reused_state_block_is_not_offered_to_the_connector(mode: str):
+    """With two lookahead tokens, a state gets its key after decode passed it. The
+    next step can give its block to another request before the connector looks."""
+    kwargs = {"num_speculative_tokens": 2, "lookahead": 2, "retention_interval": None}
+    scheduler = _connector_scheduler("mamba+mtp", mode=mode, num_blocks=16, **kwargs)
+    pool = scheduler.kv_cache_manager.block_pool
+    connector: Any = scheduler.connector
+    build_meta = connector.build_connector_meta
+    offered = 0
+
+    def check_offers(output):
+        nonlocal offered
+        offers = output.kv_connector_block_state.boundary_state_offloads
+        for req_id, entries in offers.items():
+            hashes = scheduler.requests[req_id].block_hashes
+            for gid, block_id, end in entries:
+                key = make_block_hash_with_group_id(hashes[end // BS - 1], gid)
+                assert pool.blocks[block_id].block_hash == key
+                offered += 1
+        return build_meta(output)
+
+    connector.build_connector_meta = check_offers
+    for i in range(12):
+        tokens = range(1000 * i, 1000 * i + 16 + i)
+        scheduler.add_request(_request(tokens, 40, lookahead=2))
+    _run(scheduler)
+    assert offered
+
+
 def test_pd_decode_extends_only_kv():
     """No decode step ends at a boundary, so there is no state to keep. The KV alone
     saves a part of the next transfer."""
