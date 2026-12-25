@@ -2,18 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Publish recovery points as requests compute, load and release KV."""
 
-from bisect import bisect_left
-from collections.abc import Sequence
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
 from itertools import chain
 
 from vllm.utils.math_utils import round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
-from vllm.v1.core.kv_cache_utils import (
-    BlockHash,
-    KVCacheBlock,
-    trim_null_head,
-)
+from vllm.v1.core.kv_cache_utils import KVCacheBlock, trim_null_head
 from vllm.v1.core.single_type_kv_cache_manager import SnapshotStorage
 from vllm.v1.core.snapshot import SnapshotLayout
 from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
@@ -52,92 +48,49 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
 
     def verify_and_split_kv_cache_groups(self) -> None:
         super().verify_and_split_kv_cache_groups()
-        kv_cache_config = self.kv_cache_config
-        groups = kv_cache_config.kv_cache_groups
-        kv_group_ids: list[int] = []
-        state_groups: dict[int, PrefixLookupGroup] = {}
-        pending_group_ids: list[int] = []
-        self._checkpoints: dict[str, dict[int, dict[int, KVCacheBlock]]] = {}
-        tail_groups: dict[int, PrefixLookupGroup] = {}
-        for gid, (group, manager) in enumerate(zip(groups, self.single_type_managers)):
-            if not group.prefix_cacheable:
-                continue
-            kind = snapshot_storage(group)
-            if kind == "prefix":
-                kv_group_ids.append(gid)
-                continue
-            lookup = PrefixLookupGroup(group.manager_config, manager.block_size, [gid])
-            if kind == "tail":
-                tail_groups[gid] = lookup
-            else:
-                state_groups[gid] = lookup
-                if kind == "checkpoint":
-                    pending_group_ids.append(gid)
-                    manager.on_checkpoint = self._record_checkpoint
+        # Per request and position, the states that its managers published.
+        self._checkpoints: dict[str, dict[int, dict[int, KVCacheBlock]]] = defaultdict(
+            lambda: defaultdict(dict)
+        )
+        config = self.kv_cache_config
+        groups: dict[SnapshotStorage | None, dict[int, PrefixLookupGroup]]
+        groups = defaultdict(dict)
+        for gid, group in enumerate(config.kv_cache_groups):
+            if group.prefix_cacheable:
+                manager = self.single_type_managers[gid]
+                manager.on_checkpoint = self._record_checkpoint
+                groups[snapshot_storage(group)][gid] = PrefixLookupGroup(
+                    group.manager_config, manager.block_size, [gid]
+                )
         alignment = self._cache_hit_alignment_tokens
-        if kv_cache_config.cache_hit_alignment_tokens not in (None, alignment):
-            raise ValueError(
-                "Expected prefix-cache hits every "
-                f"{kv_cache_config.cache_hit_alignment_tokens}"
-                f" tokens but the KV cache groups require {alignment}."
-            )
+        assert config.cache_hit_alignment_tokens in (None, alignment)
         self.layout = SnapshotLayout(
-            self.hash_block_size,
-            self.group_block_sizes,
-            kv_group_ids,
-            state_groups,
-            scheduler_block_size=self.scheduler_block_size,
-            allow_partial_hash_hits=self.enable_partial_hash_hits,
-            pending_group_ids=pending_group_ids,
-            tail_groups=tail_groups,
+            self.hash_block_size, alignment, self.group_block_sizes, groups
         )
         self.snapshot_cache = SnapshotCache(self.layout)
-        # How far each running request has looked for snapshots to commit.
-        self._checked_windows: dict[str, int] = {}
         self.connect_pools()
 
     def connect_pools(self) -> None:
         """Cache the blocks of every group's pool. Call again if a group changes
         pools, before anything is cached."""
+        assert not self.snapshot_cache.nodes
+        pools = [manager.block_pool for manager in self.single_type_managers]
         cache = self.snapshot_cache
-        assert not cache.nodes
-        cache.pools = [manager.block_pool for manager in self.single_type_managers]
-        cached = self.layout.cacheable_group_ids
-        for pool in cache.pools:
-            pool.prefix_cache = cache
-            pool.reclaim = self._make_room
-            gids = [gid for gid in cached if cache.pools[gid] is pool]
-            cache.pool_gids[pool] = gids if len(gids) < len(cached) else None
-
-    def find_longest_cache_hit(
-        self,
-        block_hashes: list[BlockHash],
-        max_cache_hit_length: int,
-        num_request_tokens: int | None = None,
-    ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
-        blocks, _, length, extra = self.snapshot_cache.match(
-            block_hashes, max_cache_hit_length, num_request_tokens
-        )
-        return blocks, length, extra
-
-    def new_step_starts(self) -> None:
-        super().new_step_starts()
-        self.snapshot_cache.new_step_starts()
+        cache.pools, cache.pool_gids = pools, {}
+        for gid in self.layout.cacheable_group_ids:
+            pools[gid].prefix_cache = cache
+            pools[gid].make_room = self._make_room
+            cache.pool_gids.setdefault(pools[gid], []).append(gid)
 
     def _make_room(self, pool: BlockPool, num_blocks: int) -> None:
-        """Pass blocks from the cache to the pool until the pool has enough.
-        Which snapshots to evict is up to the cache."""
-        cache = self.snapshot_cache
+        """The pool knows when it has enough, the cache what to evict."""
         while (short := pool.num_missing_blocks(num_blocks)) > 0:
-            released = cache.evict(short, pool)
-            if not released:
-                return
-            pool.release_cache_held(released)
+            self.snapshot_cache.evict(pool, short)
 
     def reset_prefix_cache(self) -> bool:
-        """Snapshots span pools, so reset all of them or none."""
+        """Snapshots span pools, so reset either all of them or none."""
         for pool in self.snapshot_cache.pools:
-            if pool.get_num_free_blocks() < pool.num_gpu_blocks - 1:
+            if pool.get_num_free_blocks() != pool.num_gpu_blocks - 1:
                 return pool.reset_prefix_cache()  # Fails and logs why.
         return super().reset_prefix_cache()
 
@@ -145,106 +98,50 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         self, request_id: str, gid: int, position: int, block: KVCacheBlock
     ) -> None:
         """Stage the manager's own state until all groups finish caching."""
-        if position % self.snapshot_cache.alignment == 0 and not block.cache_ref_cnt:
-            self._checkpoints.setdefault(request_id, {}).setdefault(position, {})[
-                gid
-            ] = block
+        if position % self.layout.alignment == 0 and not block.cache_ref_cnt:
+            self._checkpoints[request_id][position][gid] = block
 
-    def _commit_snapshots(
-        self,
-        request: Request,
-        tables: Sequence[list[KVCacheBlock]] | None = None,
-        *,
-        final_length: int | None = None,
-    ) -> None:
+    def _num_cached_tokens(self, request_id: str) -> int:
+        """The attention prefix the request has cached so far."""
+        return min(
+            self.single_type_managers[gid].num_cached_block.get(request_id, 0)
+            * self.group_block_sizes[gid]
+            for gid in self.layout.kv_group_ids
+        )
+
+    def _commit_snapshots(self, request: Request, start: int = 0) -> None:
         """Commit complete recovery points from a load, prefill or decode."""
         cache = self.snapshot_cache
-        pool = self.block_pool
         rid = request.request_id
-        layout = self.layout
-        checkpoints = self._checkpoints.pop(rid, None)
-        start = cache.committed_length(rid)
-        if layout.pending_group_ids:
-            positions: Sequence[int] = sorted(checkpoints) if checkpoints else ()
-        else:
-            end = min(
-                self.single_type_managers[gid].num_cached_block.get(rid, 0)
-                * self.group_block_sizes[gid]
-                for gid in layout.kv_group_ids
-            )
-            checked = self._checked_windows.pop(rid, 0)
-            # On free, windows borrowed from a sibling can appear behind it.
-            if final_length is None:
-                start = max(start, round_down(min(checked, end), layout.alignment))
-                self._checked_windows[rid] = end
-            positions = range(start + layout.alignment, end + 1, layout.alignment)
-
-        if tables is None:
-            if not positions:
-                return
-            tables = self.get_blocks(rid)
-        i = bisect_left(positions, start + layout.alignment) if checkpoints else 0
-        while i < len(positions):
-            p = positions[i]
-            i += 1
-            state = None
-            if layout.hybrid:
-                state, next_position = cache.window_at(
-                    request.block_hashes,
-                    p,
-                    tables,
-                    checkpoints[p] if checkpoints else None,
-                )
-                if state is None:
-                    if next_position > p + layout.alignment:
-                        i = bisect_left(positions, next_position, i)
-                    continue
-            released = cache.commit(
-                rid,
-                prefix_hash=layout.key(request.block_hashes, p),
-                position=p,
-                block_tables=tables,
-                state_blocks=state,
-                request=request,
-            )
-            if released:
-                pool.release_cache_held(released)
-
-        if final_length is not None and layout.kv_tail_unit < self.scheduler_block_size:
-            # Keep complete KV after the final checkpoint for future forks.
-            last = round_down(final_length, self.scheduler_block_size)
-            end = round_down(final_length, layout.kv_tail_unit)
-            if last <= cache.committed_length(rid) < end:
-                released = cache.commit(
-                    rid,
-                    prefix_hash=layout.key(request.block_hashes, end),
-                    position=end,
-                    block_tables=tables,
-                    state_blocks=None,
-                )
-                pool.release_cache_held(released)
-        if checkpoints:
-            for groups in checkpoints.values():
-                for gid, block in groups.items():
-                    # A connector may be copying it, and still needs its key. The
-                    # key then stays until the block is reused.
-                    if not block.cache_ref_cnt and block.ref_cnt <= 1:
-                        cache.pools[gid].evict_blocks((block.block_id,))
+        step = self.layout.alignment
+        checkpoints = self._checkpoints.pop(rid, {})
+        start = max(cache.committed_length(rid), round_down(start, step))
+        positions: Iterable[int] = sorted(checkpoints)
+        if not self.layout.pending_group_ids:
+            end = self._num_cached_tokens(rid)
+            positions = range(start + step, end + 1, step)
+        tables = self.get_blocks(rid)
+        next_position = start + step
+        for position in positions:
+            if position >= next_position:
+                states = checkpoints.get(position)
+                next_position = cache.commit(request, position, tables, states)
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         rid = request.request_id
-        num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
-        if (
-            not self.enable_partial_hash_hits
-            and self._checked_windows.get(rid) == num_cacheable_tokens
-        ):
-            # No group can publish another full block before the next
-            # scheduler boundary.
-            return
+        start = 0
+        if not self.layout.pending_group_ids:
+            # In most steps, no block has filled. All attention groups cache alike.
+            gid = self.layout.kv_group_ids[0]
+            num_cached = self.single_type_managers[gid].num_cached_block.get(rid, 0)
+            num_cacheable = self.get_num_cacheable_tokens(num_computed_tokens)
+            if num_cached * self.group_block_sizes[gid] >= num_cacheable:
+                return
+            # The windows up to here have been tried.
+            start = self._num_cached_tokens(rid)
         super().cache_blocks(request, num_computed_tokens)
-        if self.layout.pending_group_ids and rid not in self._checkpoints:
-            return
-        self._commit_snapshots(request)
+        if not self.layout.pending_group_ids or rid in self._checkpoints:
+            self._commit_snapshots(request, start)
 
     def _completed_turn(self, request: Request) -> bool:
         return bool(self.layout.pending_group_ids) and request.status in (
@@ -259,74 +156,30 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             self._completed_turn(request)
             and self.retention_interval == 0
             and not request.has_failed_kv_load
-            and self.snapshot_cache.uses_remote_state(request.request_id)
+            and request.request_id in self.snapshot_cache.remote_state
         )
 
     def cache_retained_blocks(self, request: Request) -> None:
         if not self._keep_kv_only(request):
             super().cache_retained_blocks(request)
 
-    def _finish_request(self, request: Request) -> None:
-        """Finish cache bookkeeping while the managers still hold the blocks."""
+    def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
+        # Finish cache bookkeeping while the managers still hold the blocks.
         cache = self.snapshot_cache
-        tables = self.get_blocks(request.request_id)
-        # Hash lookahead can leave a computed tail without a prefix key.
-        processed = min(
-            request.num_processed_tokens,
-            len(request.block_hashes) * self.layout.hash_block_size,
-        )
-        completed_turn_hashes = None
+        rid = request.request_id
         if self._keep_kv_only(request):
-            # The connector can reuse only a scheduler-aligned prefix.
-            boundary = round_down(processed, self.scheduler_block_size)
-            if boundary > cache.committed_length(request.request_id):
-                released = cache.commit(
-                    request.request_id,
-                    prefix_hash=self.layout.key(request.block_hashes, boundary),
-                    position=boundary,
-                    block_tables=tables,
-                    state_blocks=None,
-                )
-                self.block_pool.release_cache_held(released)
+            # Hash lookahead can leave a computed tail without a prefix key, and
+            # the connector can reuse only a scheduler-aligned prefix.
+            hashed = len(request.block_hashes) * self.hash_block_size
+            processed = min(request.num_processed_tokens, hashed)
+            end = round_down(processed, self.scheduler_block_size)
+            if end > cache.committed_length(rid):
+                cache.commit(request, end, self.get_blocks(rid), kv_only=True)
         else:
             for manager in self.single_type_managers:
                 manager.cache_blocks_on_free(request)
-            self._commit_snapshots(request, tables, final_length=processed)
-            if self._completed_turn(request):
-                completed_turn_hashes = request.block_hashes
-        if cache.sub_block:
-            self._discard_unused_hashes(tables)
-        released = cache.finish_request(
-            request.request_id,
-            completed_turn_hashes=completed_turn_hashes,
-            shared_prefix_boundary=request.shared_prefix_boundary,
-            sparse_prompt_end=(
-                request.num_prompt_tokens
-                if self.retention_interval == 0
-                and self.layout.bounded_windows
-                and not cache.sub_block
-                and not self.layout.tail_groups
-                and not self.block_pool.num_hash_lookahead_tokens
-                else 0
-            ),
-        )
-        self.block_pool.release_cache_held(released)
-
-    def _discard_unused_hashes(self, tables: Sequence[list[KVCacheBlock]]) -> None:
-        cache = self.snapshot_cache
-        for gid in self.layout.cacheable_group_ids:
-            pool = cache.pools[gid]
-            bs = self.group_block_sizes[gid]
-            for i, block in enumerate(tables[gid]):
-                if block.cache_ref_cnt and (
-                    block.block_hash_num_tokens != (i + 1) * bs
-                    or len(pool.block_keys(block)) > 1
-                ):
-                    pool.retain_block_hashes(block, cache.kept_keys(block))
-
-    def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
-        self._finish_request(request)
-        tables = [
-            m.pop_blocks_for_free(request.request_id) for m in self.single_type_managers
-        ]
+            # Windows borrowed from a sibling can appear behind the tried ones.
+            self._commit_snapshots(request)
+        cache.finish_request(request, self._completed_turn(request))
+        tables = [m.pop_blocks_for_free(rid) for m in self.single_type_managers]
         return list(chain.from_iterable(reversed(trim_null_head(t)) for t in tables))

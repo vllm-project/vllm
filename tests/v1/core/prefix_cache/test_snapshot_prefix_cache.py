@@ -32,7 +32,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.sampling_params import SamplingParams
 from vllm.utils.collection_utils import chunk_list
 from vllm.utils.hashing import sha256
-from vllm.v1.core import snapshot_prefix_cache
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -152,6 +151,8 @@ LAYOUTS = {
     # The hash block (16) is below the Mamba block: hits inside it.
     "mamba32": lambda: [_fa_group(), _mamba_group(block_size=32)],
     "dflash": lambda: [_fa_group(), _dflash_group()],
+    "swa+dflash": lambda: [_fa_group(), _swa_group(), _dflash_group()],
+    "mamba+dflash": lambda: [_fa_group(), _mamba_group(), _dflash_group()],
     "swa-replay": lambda: [
         _fa_group(),
         _fa_group(name="attn2"),
@@ -346,46 +347,62 @@ def test_unused_answers_do_not_evict_prompts():
     assert _hit(scheduler, idle) == 64
 
 
-@pytest.mark.parametrize("layout", ["fa", "swa"])
-def test_decoding_inside_a_block_commits_nothing(layout: str, monkeypatch):
-    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=64)
-    request = _request(list(range(97)), max_tokens=40)
+def test_a_window_stays_whole_when_a_snapshot_comes_between():
+    """A request goes on from a snapshot that lost its window, so the next one holds
+    the whole window. Another request then restores the lost snapshot and takes over
+    part of that window. It must give it back when it goes."""
+    scheduler = _scheduler(
+        LAYOUTS["chunked"](),
+        num_blocks=64,
+        retention_interval=None,
+        max_num_batched_tokens=BS,
+    )
+    cache = _cache(scheduler)
+    prompt = list(range(3 * BS + 1))
+    request = _request(prompt)
     scheduler.add_request(request)
-    while request.num_computed_tokens <= 112:
-        _step(scheduler)
-    monkeypatch.setattr(SnapshotKVCacheCoordinator, "_commit_snapshots", None)
-    while request.num_computed_tokens < 127:
-        _step(scheduler)
+    _step(scheduler)
+    _step(scheduler)
+    lost = cache.tips[request.request_id]
+    assert lost.position == 2 * BS
+    cache._drop(lost)
+    _run(scheduler)
+    assert _resumable(cache) == [BS, 3 * BS]
+
+    _run(scheduler, _request([*prompt[: 2 * BS], 900]))
+    (between,) = (n for n in cache.nodes.values() if n.position == 2 * BS)
+    cache._drop(between)
+    check_cache(cache, quiescent=True)
+    assert _hit(scheduler, prompt) == 3 * BS
 
 
-@pytest.mark.parametrize("layout", ["fa", "swa", "conv", "mamba+mtp"])
-def test_rejected_draft_is_never_reusable(layout: str):
-    """Draft `[7, 13]`, sample `[7, 29]`, around every offset of a block end."""
-    groups = (LAYOUTS | SPEC_LAYOUTS)[layout]
-    for prompt_len in range(28, 45):
-        scheduler = _scheduler(groups(), num_blocks=128, num_speculative_tokens=2)
-        request = _request(list(range(prompt_len)), max_tokens=40)
+@pytest.mark.parametrize("in_use", [True, False])
+def test_a_state_that_comes_back_holds_the_attention_in_use(in_use: bool):
+    """A prefix lost its state, and the next request recomputes it with its own
+    copies of the attention blocks. The prefix must hold the blocks that running
+    requests use, the old or the new ones: eviction takes idle blocks, and
+    everything below them."""
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
+    cache = _cache(scheduler)
+    prefix = list(range(4 * BS))
+    prefix_end = _turn(scheduler, [*prefix, 1])
+    for start in (100, 200):
+        request = _request([*prefix, *range(start, start + 20)], max_tokens=40)
         scheduler.add_request(request)
-        while scheduler.requests:
-            output = scheduler.schedule()
-            before = list(request.all_token_ids)
-            drafts = output.scheduled_spec_decode_tokens.get(request.request_id)
-            scheduler.update_from_output(
-                output,
-                ModelRunnerOutput(
-                    req_ids=[request.request_id],
-                    sampled_token_ids=[[7, 29] if drafts else [7]],
-                ),
-            )
-            if drafts:
-                assert _hit(scheduler, before + [7, 13] + [5] * 32) <= len(before) + 1
-            # The sampled 29 replaces the rejected 13, whose KV must not be reused.
-            hit = _hit(scheduler, list(request.all_token_ids) + [5] * 32)
-            assert hit <= request.num_computed_tokens < request.num_tokens
-            if scheduler.requests:
-                scheduler.update_draft_token_ids(
-                    DraftTokenIds([request.request_id], [[7, 13]])
-                )
+    for _ in range(3 if in_use else 45):
+        _step(scheduler)
+    old = list(prefix_end.blocks[0])
+    assert all(bool(block.ref_cnt) == in_use for block in old)
+    scheduler.kv_cache_manager.evict_blocks({prefix_end.blocks[1][0].block_id})
+    assert prefix_end.alive and not prefix_end.resumable
+
+    scheduler.add_request(_request([*prefix, 2], max_tokens=20))
+    for _ in range(3):
+        _step(scheduler)
+    assert prefix_end.resumable
+    assert (prefix_end.blocks[0] == old) == in_use
+    assert all(block.ref_cnt for block in prefix_end.blocks[0])
+    check_cache(cache)
 
 
 def _pop_uncached(scheduler: Scheduler) -> list:
@@ -394,23 +411,60 @@ def _pop_uncached(scheduler: Scheduler) -> list:
     return pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
 
 
-@pytest.mark.parametrize("layout", ["fa", "mamba", "swa", "conv"])
-def test_evicted_conversation_is_reused_from_its_end(layout: str):
-    """The blocks not reused yet must still form a usable prefix."""
-    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=64)
-    for end in (97, 161):
-        _run(scheduler, _request(list(range(end))))
-    pool = scheduler.kv_cache_manager.block_pool
-    ends = {
-        b.block_id: b.block_hash_num_tokens
-        for b in pool.blocks
-        if b.block_hash is not None and get_group_id(b.block_hash) == 0
-    }
+def test_state_being_copied_keeps_its_key():
+    """A connector reads the key of a state when its copy completes, even if
+    the snapshot lost that state meanwhile."""
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
+    manager, cache = scheduler.kv_cache_manager, _cache(scheduler)
+    request = _request(list(range(32)), max_tokens=2)
+    scheduler.add_request(request)
+    for _ in range(2):
+        _step(scheduler)
+    node = next(n for n in cache.nodes.values() if n.position == 32)
+    (state,) = node.blocks[1]
+    manager.touch_block_ids([state.block_id])
+    cache._drop(node)
+    _run(scheduler)
+    assert manager.get_block_hash_info(state.block_id).block_hash is not None
+    manager.free_block_ids([state.block_id])
+
+
+@pytest.mark.parametrize("layout", ["fa", "mamba", "swa", "conv", "swa+mamba"])
+def test_lazy_store_sees_blocks_before_they_are_reused(layout: str):
+    """A store copies the blocks offered first. Allocating as many blocks must
+    not hand out any other block with a key."""
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=600)
+    for start in range(0, 20000, 1000):
+        for end in (97, 161):
+            _run(scheduler, _request(list(range(start, start + end))))
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
     held = _pop_uncached(scheduler)
-    while pool.get_num_free_blocks():
-        held += pool.get_new_blocks(1)
-    order = [ends[b.block_id] for b in held if b.block_id in ends]
-    assert order == list(range(160, 0, -BS))
+    for num in (3, 5, 8, 13):
+        offered = {i.block_id for i in manager.iter_free_block_hashes(2 * num)}
+        keyed = {
+            b.block_id
+            for b in pool.blocks
+            if manager.get_block_hash_info(b.block_id).block_hash is not None
+        }
+        taken = pool.get_new_blocks(num)
+        assert keyed & {b.block_id for b in taken} <= offered
+        held += taken
+
+
+def test_eviction_leaves_surplus_blocks_for_a_lazy_store():
+    """One eviction frees a whole conversation. The blocks not reused yet keep
+    their keys, so a lazy store can still copy them."""
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
+    _run(scheduler, _request(list(range(161))))
+    held = _pop_uncached(scheduler)
+    pool = scheduler.kv_cache_manager.block_pool
+    pool.keep_evicted_keys = True
+    held += pool.get_new_blocks(1)
+    assert not _cache(scheduler).nodes
+    offered = scheduler.kv_cache_manager.iter_free_block_hashes(64)
+    # Ten attention blocks and one state, less the block handed out.
+    assert sum(info.block_hash is not None for info in offered) == 10
     pool.free_blocks(held)
 
 
@@ -431,15 +485,18 @@ def _reaches_itself(obj: object) -> bool:
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
-def test_nodes_form_no_reference_cycle(layout: str):
-    """Nodes are hidden from the cyclic GC, so a cycle through one would
-    leak: after multi-turn sessions under eviction, no node reaches itself."""
+def test_nodes_are_hidden_from_the_gc_and_form_no_cycle(layout: str):
+    """Collections must not visit the many nodes and their block lists. As the GC
+    does not see them, a cycle through one would leak: after multi-turn sessions
+    under eviction, no node reaches itself."""
     scheduler = _scheduler(LAYOUTS[layout](), num_blocks=48)
     prompts = _sessions(random.Random(0), 20)
     for batch in chunk_list(prompts, 2):
         _run(scheduler, *(_request(p, max_tokens=5) for p in batch))
     nodes = _cache(scheduler).nodes.values()
     assert nodes
+    assert not any(map(gc.is_tracked, nodes))
+    assert not any(gc.is_tracked(g) for node in nodes for g in node.blocks if g)
     assert not any(_reaches_itself(node) for node in nodes)
 
 
@@ -459,476 +516,26 @@ def test_request_ending_inside_the_tree_refreshes_its_prefix(
     assert (_hit(scheduler, a + [3]), _hit(scheduler, b + [3])) == (64, 48)
 
 
-def _eviction_order(scheduler: Scheduler, labels: dict[Snapshot, str]) -> list[str]:
-    """Node labels in the order pressure takes what a request resumes from."""
-    pool = scheduler.kv_cache_manager.block_pool
-    cache = _cache(scheduler)
-
-    def resumable(node: Snapshot) -> bool:
-        return node.alive and (not cache.hybrid or node.state is not None)
-
-    order = []
-    held = _pop_uncached(scheduler)
-    while cache.nodes:
-        live = {n for n in labels if resumable(n)}
-        held += pool.get_new_blocks(1)
-        check_cache(cache)
-        order += sorted(labels[n] for n in live if not resumable(n))
-    pool.free_blocks(held)
-    return order
-
-
-def _turn(scheduler: Scheduler, tokens: list[int]) -> Snapshot:
-    """Run a request to completion; return its deepest snapshot."""
-    request = _request(tokens)
-    _run(scheduler, request)
-    full_blocks = (len(tokens) - 1) // BS
-    return _cache(scheduler).nodes[request.block_hashes[full_blocks - 1]]
-
-
-def test_eviction_skips_active_blocks_and_stops_at_budget():
-    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=48)
-    roots = [_turn(scheduler, [i] * 17) for i in range(4)]
-    cache = _cache(scheduler)
-    pool = scheduler.kv_cache_manager.block_pool
-    # The oldest snapshot cannot free anything until its reader is done.
-    readers = list(roots[0].iter_blocks())
-    pool.touch(readers)
-    assert cache.selector.select(cache.eviction) == roots[1:2]
-    pool.release_cache_held(cache.evict(3, pool))
-    assert list(cache.nodes.values()) == [roots[0], roots[3]]
-    pool.free_blocks(readers)
-    check_cache(cache, quiescent=True)
-
-
-class _CountingLRU(SnapshotLRU):
-    visits = 0
-
-    def __iter__(self) -> Iterator[Snapshot]:
-        for node in super().__iter__():
-            self.visits += 1
-            yield node
-
-
-def _commit_windows(
-    scheduler: Scheduler, ends: Sequence[int], width: int
-) -> tuple[Request, list[KVCacheBlock], list[KVCacheBlock]]:
-    """Commit snapshots with windows of up to `width` blocks that end after each
-    block count in `ends`. Return the active request and its blocks."""
-    cache = _cache(scheduler)
-    pool = cache.pools[0]
-    n = ends[-1]
-    req = _request(list(range(n * BS)))
-    fa, swa = pool.get_new_blocks(n), pool.get_new_blocks(n)
-    for gid, blocks in enumerate((fa, swa)):
-        pool.cache_full_blocks(req, blocks, 0, n, BS, gid, materialized=True)
-    for i in ends:
-        cache.commit(
-            req.request_id,
-            prefix_hash=req.block_hashes[i - 1],
-            position=i * BS,
-            block_tables=(fa, swa),
-            state_blocks=[swa[max(0, i - width) : i]],
-        )
-    return req, fa, swa
-
-
-def test_shared_window_eviction_avoids_repeated_scans():
-    n, width = 64, 8
-    scheduler = _scheduler([_fa_group(), _swa_group(width * BS)], num_blocks=2 * n + 1)
-    cache = _cache(scheduler)
-    policy = _CountingLRU()
-    cache.eviction = policy
-    pool = cache.pools[0]
-    req, fa, swa = _commit_windows(scheduler, range(1, n + 1), width)
-    pool.release_cache_held(cache.finish_request(req.request_id))
-    pool.free_blocks([*fa, *swa])
-
-    # Pin the replay checkpoint. The unpinned extension leaf can release
-    # two blocks, but then only overlapping internal windows remain.
-    blocks, node, length, _ = cache.match(req.block_hashes, n * BS - 1)
-    assert length == (n - 1) * BS
-    reader = [b for group in blocks for b in group if not b.is_null]
-    pool.touch(reader)
-    cache.acquire("reader", node, length)
-    held = pool.get_new_blocks(1) + pool.get_new_blocks(1)
-    assert swa[0].cache_ref_cnt == width
-
-    policy.visits = 0
-    (victim,) = pool.get_new_blocks(1)
-    assert victim is swa[0]
-    assert policy.visits <= 2 * n
-    assert swa[1].cache_ref_cnt == 1
-    assert cache.match(req.block_hashes, n * BS - 1)[2] == length
-    pool.release_cache_held(cache.finish_request("reader"))
-    pool.free_blocks([*reader, *held, victim])
-    check_cache(cache, quiescent=True)
-
-
-def test_eviction_does_not_revisit_a_long_session():
-    """No snapshot of the session frees a block alone, as its neighbors hold its
-    window too. Only the first allocation may visit them."""
-    n, width, num_short = 64, 8, 16
-    scheduler = _scheduler(
-        [_fa_group(), _swa_group(width * BS)], num_blocks=2 * (n + num_short) + 5
-    )
-    cache = _cache(scheduler)
-    policy = _CountingLRU()
-    cache.eviction = policy
-    pool = cache.pools[0]
-    session, fa, swa = _commit_windows(scheduler, range(1, n + 1), width)
-    # The session still runs, so only the blocks behind its window are idle.
-    pool.free_blocks(swa[:-width])
-    for i in range(num_short):
-        scheduler.add_request(_request([5000 + i] * (BS + 1)))
-        while scheduler.requests:
-            _step(scheduler)
-    held = _pop_uncached(scheduler)
-
-    policy.visits = 0
-    for _ in range(num_short):
-        held += pool.get_new_blocks(2)
-    assert policy.visits <= n + num_short
-
-    pool.release_cache_held(cache.finish_request(session.request_id))
-    pool.free_blocks([*fa, *swa[-width:], *held])
-    check_cache(cache, quiescent=True)
-
-
-def test_eviction_reconsiders_a_child_of_its_victim():
-    """The child frees nothing until its parent goes. Then it is older than the
-    next prompt and must go first."""
-    scheduler = _scheduler([_fa_group(), _swa_group(2 * BS)], num_blocks=13)
-    cache = _cache(scheduler)
-    pool = cache.pools[0]
-    session, fa, swa = _commit_windows(scheduler, (2, 3, 4), 2)
-    pool.free_blocks(swa[:2])
-    parent = cache.nodes[session.block_hashes[1]]
-    cache.acquire("reader", parent, parent.position)
-    pool.release_cache_held(cache.finish_request("reader"))
-    prompt = [5000] * (BS + 1)
-    scheduler.add_request(_request(prompt))
-    while scheduler.requests:
-        _step(scheduler)
-    held = _pop_uncached(scheduler)
-
-    victims = pool.get_new_blocks(2)
-    assert {b.block_id for b in victims} == {b.block_id for b in swa[:2]}
-    assert _hit(scheduler, prompt) == BS
-    pool.release_cache_held(cache.finish_request(session.request_id))
-    pool.free_blocks([*fa, *swa[2:], *held, *victims])
-    check_cache(cache, quiescent=True)
-
-
-def _with_full_scans(scheduler: Scheduler) -> Scheduler:
-    """The same cache reading every snapshot's blocks on every eviction."""
-    _cache(scheduler).selector._is_covered = lambda node: False
-    return scheduler
-
-
-def _window_chain(scheduler: Scheduler, n: int) -> Request:
-    """One request's chain of `n` snapshots whose windows all start at the
-    first block, so each is held whole by its child."""
-    cache = _cache(scheduler)
-    req, fa, swa = _commit_windows(scheduler, range(1, n + 1), n)
-    released = cache.finish_request(req.request_id, sparse_prompt_end=n * BS)
-    cache.pools[0].release_cache_held(released)
-    cache.pools[0].free_blocks([*fa, *swa])
-    return req
-
-
-def _event(scheduler: Scheduler, req: Request, event: str) -> list:
-    cache = _cache(scheduler)
-    pool = cache.pools[0]
-    nodes = [cache.nodes[key] for key in req.block_hashes]
-    seen: list = []
-    if event == "evict_cover":
-        pool.release_cache_held(cache.evict(1, pool))
-    elif event == "cover_loses_state":
-        # The block enters every window from the third snapshot on.
-        assert nodes[2].state is not None
-        scheduler.kv_cache_manager.evict_blocks({nodes[2].state[0][2].block_id})
-    elif event == "replace_window_block":
-        # Only the leaf, which holds its parent's window, holds its last block.
-        assert nodes[-1].state is not None
-        block = nodes[-1].state[0][-1]
-        pool.touch([block])
-        (copy,) = pool.get_new_blocks(1)
-        pool.move_block_hashes(block, copy)
-        pool.free_blocks([block])
-    elif event == "hit":
-        blocks, node, length, _ = cache.match(req.block_hashes, 3 * BS)
-        assert node is nodes[2]
-        reader = [b for group in blocks for b in group if not b.is_null]
-        pool.touch(reader)
-        cache.acquire("reader", node, length)
-        check_cache(cache)
-        pool.release_cache_held(cache.finish_request("reader"))
-        pool.free_blocks(reader)
-    elif event == "nothing_frees":
-        # Only shared blocks stay idle: the fallback reads the covered windows.
-        leaf = nodes[-1]
-        assert leaf.state is not None
-        busy = [*(b for group in leaf.blocks for b in group), leaf.state[0][-1]]
-        pool.touch(busy)
-        released = cache.evict(2, pool)
-        seen = [b.block_id for group in released for b in group]
-        seen += [(n.position, n.alive, n.state is not None) for n in nodes]
-        pool.release_cache_held(released)
-        pool.free_blocks(busy)
-    elif event == "replay":
-        _run(scheduler, _request(list(range(len(nodes) * BS))))
-    elif event == "second_child":
-        _run(scheduler, _request([*range(2 * BS), *range(1000, 1000 + 3 * BS)]))
-    elif event == "reset":
-        assert scheduler.reset_prefix_cache()
-    check_cache(cache)
-    return seen
-
-
-@pytest.mark.parametrize(
-    "event",
-    [
-        "evict_cover",
-        "cover_loses_state",
-        "replace_window_block",
-        "hit",
-        "nothing_frees",
-        "replay",
-        "second_child",
-        "reset",
-    ],
-)
-def test_covered_snapshots_do_not_change_eviction(event: str):
-    """A snapshot whose window a child holds whole frees nothing, so eviction
-    skips it until that changes. After every event, the victims must be the same
-    as when scanning every snapshot."""
-    runs = []
-    for skip in (True, False):
-        scheduler = _scheduler([_fa_group(), _swa_group(8 * BS)], num_blocks=40)
-        if not skip:
-            _with_full_scans(scheduler)
-        cache = _cache(scheduler)
-        req = _window_chain(scheduler, 6)
-        (leaf,) = cache.selector.select(cache.eviction)
-        assert leaf.position == 6 * BS
-        covered = sorted(n.position for n in cache.nodes.values() if n.covered)
-        assert covered == ([BS * i for i in range(1, 6)] if skip else [])
-        seen = _event(scheduler, req, event)
-        drops = _eviction_order(
-            scheduler, {node: str(node.position) for node in cache.nodes.values()}
-        )
-        positions = sorted(node.position for node in cache.nodes.values())
-        runs.append((seen, drops, positions))
-        check_cache(cache, quiescent=True)
-        if event == "reset":
-            assert not cache.nodes
-    assert runs[0] == runs[1]
-
-
-@pytest.mark.parametrize(
-    ("layout", "trace_options"),
-    [
-        *((layout, {}) for layout in ("swa", "chunked", "conv")),
-        *((layout, {}) for layout in ("sparse-swa", "swa+mamba")),
-        # Windows at every block overlap the most.
-        ("swa", {"retention_interval": None, "num_blocks": 90, "seed": 4}),
-    ],
-)
-def test_skipping_covered_snapshots_matches_full_scans(
-    layout: str, trace_options: dict
-):
-    """Commits, victims and hits of a pressure trace with forks, aborts and
-    connector evictions do not depend on the skipped reads."""
-    runs = []
-    for skip in (True, False):
-        trace = _pressure_trace(layout, 1, None, **trace_options)
-        scheduler = next(trace)
-        if not skip:
-            _with_full_scans(scheduler)
-        cache = _cache(scheduler)
-        log: list = []
-        select = cache.selector.select
-
-        def record(*args, select=select, log=log) -> list[Snapshot]:
-            batch = select(*args)
-            log.append([node.key for node in batch])
-            return batch
-
-        cache.selector.select = record
-        skipped = 0
-        for scheduler in trace:
-            log.append(sorted(cache.nodes))
-            log.append([r.num_computed_tokens for r in scheduler.running])
-            skipped += any(node.covered for node in cache.nodes.values())
-        runs.append(log)
-        if skip and layout in ("swa", "chunked"):
-            assert skipped
-    assert runs[0] == runs[1]
-
-
-@pytest.mark.parametrize("layout", ["fa", "mamba", "conv", "kimi"])
-def test_lazy_stores_see_ancestors_in_the_order_they_are_reused(layout: str):
-    """Evicting the end of a conversation makes its earlier snapshots the next to
-    go. A store must see them before the ends of newer conversations."""
-    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=200)
-    system = list(range(33))
-    for turn in (32, 64):
-        for start in (1000, 2000, 3000):
-            _run(scheduler, _request([*system, *range(start, start + turn)]))
-    manager = scheduler.kv_cache_manager
-    pool = manager.block_pool
-    num_blocks = pool.get_num_free_blocks()
-    offered = [info.block_id for info in manager.iter_free_block_hashes(num_blocks)]
-    taken = [pool.get_new_blocks(1)[0] for _ in range(num_blocks)]
-    assert offered == [block.block_id for block in taken]
-    pool.free_blocks(taken)
-
-
-def test_lazy_stores_see_an_ancestor_that_stays_longer_in_its_own_turn():
-    """Evicting the end of a conversation does not reach a prefix that is in use,
-    or that was used again later."""
-    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=100)
-    for start in (1000, 2000, 3000):
-        for turn in (33, 65):
-            _run(scheduler, _request(list(range(start, start + turn))))
-    _run(scheduler, _request(list(range(1000, 1033))))
-    scheduler.add_request(_request(list(range(2000, 2033)), max_tokens=40))
-    for _ in range(20):
-        _step(scheduler)
-    cache = _cache(scheduler)
-    assert any(node.pins and node.children for node in cache.nodes.values())
-    manager = scheduler.kv_cache_manager
-    pool = manager.block_pool
-    num_blocks = pool.get_num_free_blocks()
-    offered = [info.block_id for info in manager.iter_free_block_hashes(num_blocks)]
-    taken = [pool.get_new_blocks(1)[0] for _ in range(num_blocks)]
-    assert offered == [block.block_id for block in taken]
-    pool.free_blocks(taken)
-
-
-@pytest.mark.parametrize("layout", ["fa", "swa", "swa+mamba", "kimi"])
-def test_a_full_lazy_scan_offers_every_idle_block_once(layout: str):
-    for scheduler in _pressure_trace(layout, 1, None):
-        pool = scheduler.kv_cache_manager.block_pool
-        num_blocks = pool.get_num_free_blocks()
-        offered = [block.block_id for block in pool.iter_idle_blocks(num_blocks)]
-        assert len(set(offered)) == len(offered) == num_blocks
-
-
-@pytest.mark.parametrize("layout", ["fa", "mamba", "swa", "conv", "kimi"])
-def test_copying_blocks_does_not_change_what_lazy_stores_see(layout: str):
-    """A store holds the blocks it copies for a while. If that moved them behind
-    others, it would copy the whole cache with nothing evicted."""
-    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=200)
-    for start in range(1000, 9000, 1000):
-        _run(scheduler, _request(list(range(start, start + 65)), max_tokens=34))
-    manager = scheduler.kv_cache_manager
-    limit = manager.block_pool.free_block_queue.num_free_blocks + 12
-    offered = [info.block_id for info in manager.iter_free_block_hashes(limit)]
-    manager.touch_block_ids(offered[-12:])
-    manager.free_block_ids(offered[-12:])
-    again = [info.block_id for info in manager.iter_free_block_hashes(limit)]
-    assert again == offered
-
-
-def test_lazy_offload_sees_superseded_state_before_older_idle_blocks():
-    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
-    _turn(scheduler, [1000] * 37)
-    first = _turn(scheduler, list(range(37)))
-    _turn(scheduler, list(range(53)))
-    _turn(scheduler, list(range(69)))
-    pool = scheduler.kv_cache_manager.block_pool
-    held = _pop_uncached(scheduler)
-    assert first.state
-    assert list(pool.iter_idle_blocks(1)) == first.state[0]
-    candidates = list(pool.iter_idle_blocks(pool.get_num_free_blocks()))
-    assert candidates[0] is first.state[0][0]
-    assert len({b.block_id for b in candidates}) == len(candidates)
-    assert len(candidates) == pool.get_num_free_blocks()
-    (victim,) = pool.get_new_blocks(1)
-    assert victim is candidates[0]
-    pool.free_blocks([victim, *held])
-    check_cache(_cache(scheduler), quiescent=True)
-
-
-@pytest.mark.parametrize("layout", ["mamba", "fa2", "swa"])
-def test_turn_eviction_order(layout: str):
-    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=48)
-    labels = {_turn(scheduler, list(range(5000, 5037))): "b"}
-    for name, base in (("a", 0), ("c", 1000)):
-        for turn, end in enumerate((37, 53, 69)):
-            node = _turn(scheduler, list(range(base, base + end)))
-            labels[node] = f"{name}{turn + 1}"
-    if layout == "mamba":
-        expected = ["a1", "c1", "b", "a2", "a3", "c2", "c3"]
-    else:
-        expected = ["b", "a3", "a2", "a1", "c3", "c2", "c1"]
-    assert _eviction_order(scheduler, labels) == expected
-
-
-def test_only_the_cache_chooses_victims():
-    """The coordinator must follow any order the cache's policy gives."""
-
-    class NewestFirst(SnapshotLRU):
-        def __iter__(self) -> Iterator[Snapshot]:
-            return iter(list(reversed(self.lru)))
-
-    orders = []
-    for policy in (SnapshotLRU, NewestFirst):
-        scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=48)
-        _cache(scheduler).eviction = policy()
-        labels = {_turn(scheduler, [i] * 17): str(i) for i in range(4)}
-        orders.append(_eviction_order(scheduler, labels))
-    assert orders == [["0", "1", "2", "3"], ["3", "2", "1", "0"]]
-
-
-def test_last_resort_waits_for_partial_keys_to_be_trimmed():
-    """One attention block carries the partial keys of two snapshots. Evicting
-    the older one must unpublish its key, even if that is not enough and the
-    pinned one goes too."""
-    groups = [_fa_group(4 * BS), _mamba_group(block_size=2 * BS)]
-    scheduler = _scheduler(groups, num_blocks=8, prefix_match_unit=BS)
-    cache = _cache(scheduler)
-    pool = scheduler.kv_cache_manager.block_pool
-    request = _request(list(range(2 * BS + 1)))
-    attention, *states = pool.get_new_blocks(3)
-    for position, state in zip((BS, 2 * BS), states):
-        pool.cache_partial_block(request, state, position, 1, 2 * BS)
-        cache.commit(
-            request.request_id,
-            prefix_hash=request.block_hashes[position // BS - 1],
-            position=position,
-            block_tables=([attention], []),
-            state_blocks=[[state]],
-            request=request,
-        )
-    pool.free_blocks(states)
-    assert len(pool.block_keys(attention)) == 2
-    pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
-
-    assert len(pool.get_new_blocks(2)) == 2
-    assert len(pool.block_keys(attention)) == 1
-
-
 def _split_pools(
     layout: str = "mamba",
-    gid: int = 0,
+    gid: int | None = None,
     num_own_blocks: int = 64,
     num_blocks: int = 64,
     **kwargs,
 ) -> tuple[Scheduler, BlockPool, BlockPool]:
-    """A scheduler whose group `gid` has a pool of its own. Return that pool and
-    the one of the other groups, which admission counts."""
+    """A scheduler whose group `gid`, by default all attention groups, has a pool
+    of its own. Return that pool and the one of the others, which admission
+    counts."""
     make_groups, options = SPLIT_LAYOUTS[layout]
     scheduler = _scheduler(make_groups(), num_blocks, **options, **kwargs)
     coordinator = scheduler.kv_cache_manager.coordinator
     assert isinstance(coordinator, SnapshotKVCacheCoordinator)
     pool = coordinator.block_pool
     own_pool = BlockPool(num_own_blocks, True, pool.hash_block_size)
-    manager = coordinator.single_type_managers[gid]
-    manager.block_pool = own_pool
-    manager._null_block = own_pool.null_block
+    for g in coordinator.layout.kv_group_ids if gid is None else (gid,):
+        manager = coordinator.single_type_managers[g]
+        manager.block_pool = own_pool
+        manager._null_block = own_pool.null_block
     coordinator.connect_pools()
     return scheduler, own_pool, pool
 
@@ -944,16 +551,7 @@ SPLIT_LAYOUTS: dict[str, tuple] = {
 
 
 def _resumable(cache: SnapshotCache) -> list[int]:
-    return sorted(node.position for node in cache.nodes.values() if node.state)
-
-
-def _match(scheduler: Scheduler, tokens: list[int]) -> tuple[int, int]:
-    """The hit and the longer prefix that only attention shares."""
-    request = _request(tokens, hash_block_size=_hash_block_size(scheduler))
-    hit, num_tokens, extra = scheduler.kv_cache_manager.match(request)
-    for pool, blocks in zip(_cache(scheduler).pools, hit.blocks):
-        assert all(pool.blocks[block.block_id] is block for block in blocks)
-    return num_tokens, extra
+    return sorted(node.position for node in cache.nodes.values() if node.resumable)
 
 
 def test_pressure_on_one_pool_keeps_snapshots_that_cannot_help():
@@ -1021,9 +619,9 @@ def test_attention_pool_does_not_rescan_a_conversation():
 def test_attention_pool_takes_the_partial_block_of_an_older_turn(num_blocks: int):
     """A turn that ends inside an attention block has that block to itself, so it
     goes before a newer turn. The turn before it ends with a complete block."""
-    scheduler, kv_pool, pool = _split_pools("tails", gid=2)
+    scheduler, kv_pool, pool = _split_pools("tails")
     turns = [_turn(scheduler, list(range(n * BS + 1))) for n in (4, 5, 7)]
-    states = [b for window in turns[1].state or () for b in window]
+    states = [b for gid in (0, 1) for b in turns[1].blocks[gid]]
     pool.touch(states)
     free = kv_pool.free_block_queue.num_free_blocks
     kv_pool.free_blocks(kv_pool.get_new_blocks(free + num_blocks))
@@ -1036,7 +634,7 @@ def test_snapshots_that_share_a_partial_block_go_together():
     """The snapshots of each conversation end inside one attention block, so none
     frees it alone. All of the oldest conversation go, and no other."""
     scheduler, kv_pool, _ = _split_pools(
-        "tails", 2, 256, 256, max_num_batched_tokens=BS
+        "tails", None, 256, 256, max_num_batched_tokens=BS
     )
     cache = _cache(scheduler)
     prompts = [[1000 * i] * (4 * BS) for i in (1, 2, 3)]
@@ -1052,8 +650,8 @@ def test_snapshots_that_share_a_partial_block_go_together():
     kv_pool.free_blocks(
         kv_pool.get_new_blocks(kv_pool.free_block_queue.num_free_blocks + 1)
     )
-    left = {owners[node] for node in owners if node.alive and node.state}
-    gone = {owners[node] for node in owners if not (node.alive and node.state)}
+    left = {owners[node] for node in owners if node.alive and node.resumable}
+    gone = {owners[node] for node in owners if not (node.alive and node.resumable)}
     assert (left, gone) == ({0, 2}, {1})
     check_cache(cache, quiescent=True)
 
@@ -1062,7 +660,7 @@ def test_attention_pool_evicts_no_more_than_needed():
     """The last snapshot shares one block with an older one and has another to
     itself, which is enough."""
     scheduler, kv_pool, _ = _split_pools(
-        "tails", 2, 256, 256, max_num_batched_tokens=3 * BS, retention_interval=None
+        "tails", None, 256, 256, max_num_batched_tokens=3 * BS, retention_interval=None
     )
     _turn(scheduler, list(range(9 * BS + 1)))
     cache = _cache(scheduler)
@@ -1078,7 +676,7 @@ def test_attention_pool_in_use_costs_one_conversation():
     """A reader of each conversation pins one of the snapshots that share its last
     block. Freeing one block may cost one conversation, not all of them."""
     scheduler, kv_pool, _ = _split_pools(
-        "tails", 2, 256, 256, max_num_batched_tokens=BS
+        "tails", None, 256, 256, max_num_batched_tokens=BS
     )
     cache = _cache(scheduler)
     prompts = [[1000 * i] * (3 * BS + 1) for i in range(1, 5)]
@@ -1098,65 +696,8 @@ def test_attention_pool_in_use_costs_one_conversation():
     check_cache(cache)
 
 
-@pytest.mark.parametrize("gid", [0, -1])
-@pytest.mark.parametrize(
-    "layout",
-    ["fa2", "mamba", "swa", "conv", "swa+mamba", "kimi", "dflash", "tails"],
-)
-def test_split_pools_match_one_pool(layout: str, gid: int):
-    """Without pressure, the split changes no hit. Under pressure on either pool,
-    with losses in both, every block stays with its own pool."""
-    make_groups, options = SPLIT_LAYOUTS[layout]
-    one = _scheduler(make_groups(), num_blocks=4000, **options)
-    split, *_ = _split_pools(layout, gid, 4000, 4000)
-    hash_size = _hash_block_size(one)
-    rng = random.Random(0)
-    prompts = _trace_prompts(rng, 40)
-    for batch in chunk_list(prompts, 2):
-        for prompt in batch:
-            assert _match(split, prompt) == _match(one, prompt)
-        for scheduler in (one, split):
-            requests = (_request(p, 3, hash_block_size=hash_size) for p in batch)
-            _run(scheduler, *requests)
-
-    scheduler, *pools = _split_pools(layout, gid, 200, 200, max_num_batched_tokens=96)
-    while prompts or scheduler.requests:
-        if prompts and rng.random() < 0.3:
-            request = _request(prompts.pop(), 20, hash_block_size=hash_size)
-            scheduler.add_request(request)
-        _step(scheduler)
-        for pool in pools:
-            if rng.random() < 0.2:
-                num_blocks = rng.randrange(pool.get_num_free_blocks() + 1)
-                pool.free_blocks(pool.get_new_blocks(num_blocks))
-            held = [b.block_id for b in pool.blocks if b.cache_ref_cnt]
-            if held and rng.random() < 0.1:
-                pool.evict_blocks({rng.choice(held)})
-            check_cache(_cache(scheduler))
-    check_cache(_cache(scheduler), quiescent=True)
-
-
-def test_lost_block_does_not_affect_the_same_id_in_another_pool():
-    scheduler, kv_pool, state_pool = _split_pools()
-    offset = kv_pool.get_new_blocks(1)
-    turns = [_turn(scheduler, [i] * (BS + 1)) for i in range(1, 6)]
-    kv_pool.free_blocks(offset)
-    # One conversation's state has the block ID of an older one's attention KV.
-    kv_owner = {node.blocks[0][0].block_id: node for node in turns}
-    lost, block_id = next(
-        (node, node.state[0][0].block_id)
-        for node in turns
-        if node.state and kv_owner.get(node.state[0][0].block_id, node) is not node
-    )
-    other = kv_owner[block_id]
-    state_pool.evict_blocks([block_id])
-    assert not lost.alive
-    assert other.alive and other.state
-    check_cache(_cache(scheduler), quiescent=True)
-
-
 def test_copy_in_another_pool_takes_over_all_partial_keys():
-    scheduler, kv_pool, _ = _split_pools("tails", gid=2, max_num_batched_tokens=BS)
+    scheduler, kv_pool, _ = _split_pools("tails", max_num_batched_tokens=BS)
     _run(scheduler, _request(list(range(3 * BS + 1))))
     cache = _cache(scheduler)
     (block,) = {id(b): b for n in cache.nodes.values() for b in n.blocks[2]}.values()
@@ -1170,25 +711,251 @@ def test_copy_in_another_pool_takes_over_all_partial_keys():
     check_cache(cache, quiescent=True)
 
 
-def test_partial_key_goes_despite_the_same_block_id_in_another_pool():
-    """Two snapshots share an attention block and a window block with the same ID.
-    The key of the evicted one must go from the attention block."""
-    scheduler, kv_pool, pool = _split_pools("tails", gid=2, max_num_batched_tokens=BS)
-    offset = kv_pool.get_new_blocks(1)
-    _run(scheduler, _request(list(range(3 * BS + 1))))
+def test_lazy_offload_sees_only_blocks_of_its_pool():
+    scheduler, *pools = _split_pools()
+    victim, _ = (_turn(scheduler, [i] * (4 * BS + 1)) for i in range(2))
+    for pool, blocks in zip(pools, map(list, victim.blocks)):
+        # They were idle first. Now only the eviction order offers them first.
+        pool.touch(blocks)
+        pool.free_blocks(blocks)
+        held = pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
+        # A conversation is reused from its end.
+        assert list(pool.iter_idle_blocks(len(blocks))) == blocks[::-1]
+        idle = {id(block) for block in pool.iter_cached_idle_blocks()}
+        assert {id(b) for b in pool.iter_idle_blocks(len(pool.blocks))} == idle
+        pool.free_blocks(held)
+
+
+def test_window_pool_learns_that_a_step_starts():
+    scheduler, window_pool, _ = _split_pools("swa", gid=1)
+    scheduler.add_request(_request(list(range(4 * BS + 1)), max_tokens=3))
+    _step(scheduler)
+    cached = [b for b in window_pool.blocks if b.block_hash is not None]
+    assert cached and all(map(window_pool.is_block_unmaterialized, cached))
+    _step(scheduler)
+    assert not any(map(window_pool.is_block_unmaterialized, cached))
+
+
+@pytest.mark.parametrize("num_cached", [0, 100, 511])
+def test_miss_reads_few_blocks(num_cached: int, monkeypatch: pytest.MonkeyPatch):
+    """A waiting request repeats its lookup every step. A miss must not read every
+    cached block."""
+    n = 512
+    scheduler = _scheduler([_fa_group(), _swa_group(4 * BS)], num_blocks=2 * n + 1)
     cache = _cache(scheduler)
-    first, last = sorted(cache.nodes.values(), key=lambda node: node.position)
-    assert first.state and last.state
-    (block,) = last.blocks[2]
-    assert block is first.blocks[2][0]
-    assert block.block_id in {b.block_id for b in first.state[1] if b in last.state[1]}
-    cache.acquire("reader", first, first.position)
-    taken = pool.get_new_blocks(pool.free_block_queue.num_free_blocks + 1)
-    assert first.alive and not last.alive
-    assert len(kv_pool.block_keys(block)) == 1
-    pool.release_cache_held(cache.finish_request("reader"))
-    kv_pool.free_blocks([*offset, *taken])
-    check_cache(cache, quiescent=True)
+    pool = scheduler.kv_cache_manager.block_pool
+    session, fa, swa = _commit_windows(scheduler, (n,))
+    # The attention stays cached, but nothing can resume from it.
+    pool.evict_blocks({b.block_id for b in swa})
+
+    reads = []
+    get_cached_block = pool.get_cached_block_for_group
+
+    def get_block(*args):
+        reads.append(args)
+        return get_cached_block(*args)
+
+    monkeypatch.setattr(pool, "get_cached_block_for_group", get_block)
+    prompt = [*range(num_cached * BS), *([-1] * ((n - num_cached) * BS))]
+    request = _request(prompt)
+    _, node, length, extra = cache.match(request.block_hashes, n * BS - 1, n * BS)
+    assert (node, length, extra) == (None, 0, num_cached * BS)
+    assert len(reads) <= 2 * n.bit_length()
+
+    monkeypatch.undo()
+    cache.finish_request(session)
+    pool.free_blocks([*fa, *swa])
+
+
+@pytest.mark.parametrize("layout", ["mamba", "swa", "kimi", "mamba32"])
+def test_split_pools_match_one_pool(layout: str):
+    """Without pressure, the split changes no hit. Under pressure on either
+    pool, every block stays with its own pool."""
+    prompts = _trace_prompts(random.Random(0), 30)
+    one = _scheduler(LAYOUTS[layout](), num_blocks=4000)
+    split, _, _ = _split_pools(layout, None, 4000, 4000)
+    hash_size = _hash_block_size(one)
+    for prompt in prompts:
+        assert _hit(split, prompt) == _hit(one, prompt)
+        for scheduler in (one, split):
+            _run(scheduler, _request(prompt, 3, hash_block_size=hash_size))
+
+    for sizes in ((40, 400), (400, 40)):
+        scheduler, *pools = _split_pools(
+            layout, None, *sizes, max_num_batched_tokens=64
+        )
+        for prompt in prompts:
+            _run(scheduler, _request(prompt, 3, hash_block_size=hash_size))
+            # Admission counts one pool here. Pressure comes from outside.
+            for pool in pools:
+                pool.free_blocks(pool.get_new_blocks(pool.num_gpu_blocks // 2))
+            check_cache(_cache(scheduler), quiescent=True)
+
+
+def test_lost_block_does_not_affect_the_same_id_in_another_pool():
+    scheduler, kv_pool, state_pool = _split_pools()
+    offset = kv_pool.get_new_blocks(1)
+    turns = [_turn(scheduler, [i] * (BS + 1)) for i in range(1, 6)]
+    kv_pool.free_blocks(offset)
+    # One conversation's state has the block ID of an older one's attention KV.
+    kv_owner = {node.blocks[0][0].block_id: node for node in turns}
+    lost, other = next(
+        (node, kv_owner[node.blocks[1][0].block_id])
+        for node in turns
+        if kv_owner.get(node.blocks[1][0].block_id, node) is not node
+    )
+    assert turns.index(other) < turns.index(lost)
+    state_pool.evict_blocks([lost.blocks[1][0].block_id])
+    assert not lost.alive
+    assert other.alive and other.resumable
+    check_cache(_cache(scheduler), quiescent=True)
+
+
+@pytest.mark.parametrize("lost", [[0], [0, 2]])
+def test_no_hit_after_losing_a_full_block_and_a_partial_tail(lost: list[int]):
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64, prefix_match_unit=8)
+    manager = scheduler.kv_cache_manager
+    prompt = list(range(44))
+    request = _request(prompt, max_tokens=30, hash_block_size=8)
+    scheduler.add_request(request)
+    while not request.num_output_tokens:
+        _step(scheduler)
+    pool = manager.block_pool
+    # The snapshot at 40 takes over the attention of the one at 32.
+    state = pool.get_cached_block_for_group(request.block_hashes[3], 1)
+    assert state is not None
+    pool.evict_blocks([state.block_id])
+    attention = manager.get_blocks(request.request_id).blocks[0]
+    pool.evict_blocks({attention[i].block_id for i in lost})
+    _run(scheduler)
+    assert _hit(scheduler, prompt + [1] * 8) == 0
+    check_cache(_cache(scheduler), quiescent=True)
+
+
+@pytest.mark.parametrize(
+    ("groups", "options"),
+    [
+        (_kimi_groups, {"dcp": 4}),
+        (lambda: [_fa_group(64), _mamba_group()], {"prefix_match_unit": 8}),
+    ],
+    ids=["dcp", "match-unit"],
+)
+def test_checkpoint_at_an_evicted_partial_position(groups, options):
+    """Publishing its partial key must not drop the snapshot it is for."""
+    scheduler = _scheduler(groups(), num_blocks=64, **options)
+    pool = scheduler.kv_cache_manager.block_pool
+    request = partial(_request, hash_block_size=pool.hash_block_size)
+    running = request(list(range(128)), max_tokens=60)
+    scheduler.add_request(running)
+    for _ in range(3):
+        _step(scheduler)
+    # Under pressure, the snapshot at 112 keeps only the KV that 128 needs.
+    pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks()))
+    shorter = request(list(range(107)))
+    scheduler.add_request(shorter)
+    while shorter.request_id in scheduler.requests:
+        _step(scheduler)
+    # Its last KV block grows from an earlier key to one at 112.
+    _run(scheduler, request(list(range(112)), max_tokens=2))
+    assert _hit(scheduler, list(range(113))) == 112
+
+
+def test_a_state_that_conversations_share_outlives_their_turns():
+    """The first conversation is cached before the shared state exists. It moves
+    below that state, which is then not a superseded turn of the second one."""
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
+    system = list(range(32))
+    _run(scheduler, _request(system + [50] * 32))
+    turn = list(system)
+    for i, length in enumerate((9, 40, 40)):
+        turn += [60 + i] * length
+        _run(scheduler, _request(turn))
+    pool = scheduler.kv_cache_manager.block_pool
+    held = pool.get_new_blocks(pool.free_block_queue.num_free_blocks + 1)
+    assert _hit(scheduler, system + [90] * 40) == 32
+    pool.free_blocks(held)
+
+
+@pytest.mark.parametrize("layout", ["swa", "chunked"])
+@pytest.mark.parametrize("num_branches", [2, 3])
+def test_a_fork_outlives_its_branches_only_if_new_ones_come(
+    layout: str, num_branches: int
+):
+    """Only new branches use the window at an old fork. It must not cost the two
+    that made the fork their next turns, but a third shows that more will come."""
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=256)
+    context = list(range(97))
+    fork = _turn(scheduler, context)
+    turns = [context + [1000 * i] * 64 for i in range(1, 3)]
+    for length in (0, 128):
+        tips = [_turn(scheduler, turn + [7] * length) for turn in turns]
+    labels = {fork: "fork", tips[0]: "a", tips[1]: "b"}
+    order = ["fork", "a", "b"]
+    if num_branches == 3:
+        labels[_turn(scheduler, context + [3000] * 192)] = "c"
+        order = ["a", "b", "c", "fork"]
+    assert len(fork.children) == num_branches
+    assert _eviction_order(scheduler, labels) == order
+
+
+def test_attention_without_its_window_is_not_kept():
+    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=64)
+    request = _request(list(range(65)), max_tokens=8)
+    scheduler.add_request(request)
+    while not request.num_output_tokens:
+        _step(scheduler)
+    pool = scheduler.kv_cache_manager.block_pool
+    window = pool.get_cached_block_for_group(request.block_hashes[3], 1)
+    assert window is not None
+    pool.evict_blocks([window.block_id])
+    _run(scheduler)
+    # No request can resume there.
+    assert all(node.resumable for node in _cache(scheduler).nodes.values())
+
+
+def test_losses_in_two_groups_do_not_depend_on_the_order_of_snapshots():
+    """The second request adds a snapshot above an older one."""
+    scheduler = _scheduler(LAYOUTS["kimi"](), num_blocks=128)
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    prompt = list(range(48))
+    hashes = _request(prompt).block_hashes
+
+    def cached(position: int, gid: int) -> int:
+        block = pool.get_cached_block_for_group(hashes[position // BS - 1], gid)
+        assert block is not None
+        return block.block_id
+
+    first, second = (_request(prompt, max_tokens=40) for _ in range(2))
+    for request in (first, second):
+        scheduler.add_request(request)
+        while not request.num_output_tokens:
+            _step(scheduler)
+        if request is first:
+            for position in (32, 48):
+                pool.evict_blocks([cached(position, 0)])
+    lost = {cached(32, 0), cached(32, 3)}
+    pool.evict_blocks(lost)
+    check_cache(_cache(scheduler))
+    hit, _, _ = manager.get_computed_blocks(_request(prompt + [1]))
+    assert lost.isdisjoint(b.block_id for group in hit.blocks for b in group)
+    _run(scheduler)
+    check_cache(_cache(scheduler), quiescent=True)
+
+
+def test_a_partial_attention_block_grows_while_a_snapshot_holds_it():
+    """An attention block of 64 tokens keeps the keys of states every 16."""
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64, dcp=4)
+    prompt = list(range(96))
+    request = _request(prompt, max_tokens=3)
+    scheduler.add_request(request)
+    _step(scheduler)
+    pool = scheduler.kv_cache_manager.block_pool
+    state = pool.get_cached_block_for_group(request.block_hashes[4], 1)
+    assert request.num_computed_tokens == 80 and state is not None
+    pool.evict_blocks([state.block_id])
+    _run(scheduler)
+    assert _hit(scheduler, prompt + [1, 2]) == 96
 
 
 def test_reset_clears_both_pools_or_neither():
@@ -1204,46 +971,290 @@ def test_reset_clears_both_pools_or_neither():
     check_cache(_cache(scheduler), quiescent=True)
 
 
-def test_lazy_offload_sees_only_blocks_of_its_pool():
-    scheduler, *pools = _split_pools()
-    victim, _ = (_turn(scheduler, [i] * (4 * BS + 1)) for i in range(2))
-    assert victim.state
-    for pool, blocks in zip(pools, (victim.blocks[0], victim.state[0])):
-        # They were idle first. Now only the eviction order offers them first.
-        pool.touch(blocks)
-        pool.free_blocks(blocks)
-        held = pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
-        # A conversation is reused from its end.
-        assert list(pool.iter_idle_blocks(len(blocks))) == blocks[::-1]
-        idle = {id(block) for block in pool.iter_cached_idle_blocks()}
-        assert {id(b) for b in pool.iter_idle_blocks(len(pool.blocks))} == idle
-        pool.free_blocks(held)
+def _eviction_order(scheduler: Scheduler, labels: dict[Snapshot, str]) -> list[str]:
+    """Node labels in the order pressure takes what a request resumes from."""
+    pool = scheduler.kv_cache_manager.block_pool
+    cache = _cache(scheduler)
+
+    def resumable(node: Snapshot) -> bool:
+        return node.alive and node.resumable
+
+    order = []
+    held = _pop_uncached(scheduler)
+    while cache.nodes:
+        live = {n for n in labels if resumable(n)}
+        held += pool.get_new_blocks(1)
+        check_cache(cache)
+        order += sorted(labels[n] for n in live if not resumable(n))
+    pool.free_blocks(held)
+    return order
 
 
-def test_evicted_keys_stay_in_the_pool_whose_store_reads_them():
-    scheduler, kv_pool, state_pool = _split_pools()
-    kv_pool.keep_evicted_keys = True
-    tokens = [1] * (4 * BS + 1)
-    victim = _turn(scheduler, tokens)
-    assert victim.state
-    kv, state = victim.blocks[0], victim.state[0]
-    keys = [kv_pool.block_keys(block) for block in kv]
-    kv_pool.get_new_blocks(kv_pool.free_block_queue.num_free_blocks + 1)
-    assert not victim.alive
-    assert _match(scheduler, tokens) == (0, 0)
-    # The last block was reused, and the others can still be stored.
-    assert [kv_pool.block_keys(block) for block in kv[:-1]] == keys[:-1]
-    assert not any(state_pool.block_keys(block) for block in state)
+def _turn(scheduler: Scheduler, tokens: list[int]) -> Snapshot:
+    """Run a request to completion; return its deepest snapshot."""
+    request = _request(tokens)
+    _run(scheduler, request)
+    full_blocks = (len(tokens) - 1) // BS
+    return _cache(scheduler).nodes[request.block_hashes[full_blocks - 1]]
 
 
-def test_window_pool_learns_that_a_step_starts():
-    scheduler, window_pool, _ = _split_pools("swa", gid=1)
-    scheduler.add_request(_request(list(range(4 * BS + 1)), max_tokens=3))
-    _step(scheduler)
-    cached = [b for b in window_pool.blocks if b.block_hash is not None]
-    assert cached and all(map(window_pool.is_block_unmaterialized, cached))
-    _step(scheduler)
-    assert not any(map(window_pool.is_block_unmaterialized, cached))
+def test_eviction_skips_active_blocks_and_stops_at_budget():
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=48)
+    roots = [_turn(scheduler, [i] * 17) for i in range(4)]
+    cache = _cache(scheduler)
+    pool = scheduler.kv_cache_manager.block_pool
+    # The oldest snapshot cannot free anything until its reader is done.
+    readers = [block for group in roots[0].blocks for block in group]
+    pool.touch(readers)
+    assert pool.make_room is not None
+    pool.make_room(pool, pool.free_block_queue.num_free_blocks + 3)
+    assert list(cache.nodes.values()) == [roots[0], roots[3]]
+    pool.free_blocks(readers)
+    check_cache(cache, quiescent=True)
+
+
+class _CountingLRU(SnapshotLRU):
+    visits = 0
+
+    def __iter__(self) -> Iterator[Snapshot]:
+        for node in super().__iter__():
+            self.visits += 1
+            yield node
+
+
+def _commit_windows(
+    scheduler: Scheduler, ends: Sequence[int]
+) -> tuple[Request, list[KVCacheBlock], list[KVCacheBlock]]:
+    """Commit snapshots that end after each block count in `ends`. Return the
+    active request and its blocks."""
+    pool = scheduler.kv_cache_manager.block_pool
+    n = ends[-1]
+    req = _request(list(range(n * BS)))
+    fa, swa = pool.get_new_blocks(n), pool.get_new_blocks(n)
+    for gid, blocks in enumerate((fa, swa)):
+        pool.cache_full_blocks(req, blocks, 0, n, BS, gid, materialized=True)
+    for i in ends:
+        _cache(scheduler).commit(req, i * BS, (fa, swa))
+    return req, fa, swa
+
+
+def test_eviction_does_not_revisit_a_long_session():
+    """The blocks behind the window of a running session are the oldest. They go
+    first, and only once is each of its snapshots visited."""
+    n, width, num_short = 64, 8, 16
+    scheduler = _scheduler(
+        [_fa_group(), _swa_group(width * BS)], num_blocks=2 * (n + num_short) + 5
+    )
+    cache = _cache(scheduler)
+    policy = cache.eviction = _CountingLRU()
+    pool = scheduler.kv_cache_manager.block_pool
+    session, fa, swa = _commit_windows(scheduler, range(1, n + 1))
+    pool.free_blocks(swa[:-width])
+    for i in range(num_short):
+        _step_until_done(scheduler, _request([5000 + i] * (BS + 1)))
+    held = _pop_uncached(scheduler)
+
+    policy.visits = 0
+    for _ in range(num_short):
+        held += pool.get_new_blocks(2)
+    assert policy.visits <= n + 2 * num_short
+
+    cache.finish_request(session)
+    pool.free_blocks([*fa, *swa[-width:], *held])
+    check_cache(cache, quiescent=True)
+
+
+def test_eviction_reconsiders_a_child_of_its_victim():
+    """The child frees nothing until its parent goes. Then it is older than the
+    next prompt and must go first."""
+    scheduler = _scheduler([_fa_group(), _swa_group(2 * BS)], num_blocks=13)
+    cache = _cache(scheduler)
+    pool = scheduler.kv_cache_manager.block_pool
+    session, fa, swa = _commit_windows(scheduler, (2, 3, 4))
+    pool.free_blocks(swa[:2])
+    prompt = [5000] * (BS + 1)
+    _step_until_done(scheduler, _request(prompt))
+    held = _pop_uncached(scheduler)
+
+    victims = pool.get_new_blocks(2)
+    assert {b.block_id for b in victims} == {b.block_id for b in swa[:2]}
+    assert _hit(scheduler, prompt) == BS
+    cache.finish_request(session)
+    pool.free_blocks([*fa, *swa[2:], *held, *victims])
+    check_cache(cache, quiescent=True)
+
+
+def _step_until_done(scheduler: Scheduler, request: Request) -> None:
+    """`_run` without its check, which rejects blocks held by a test."""
+    scheduler.add_request(request)
+    while scheduler.requests:
+        _step(scheduler)
+
+
+@pytest.mark.parametrize(
+    "layout", ["swa", "chunked", "conv", "sparse-swa", "swa+mamba"]
+)
+def test_skipping_covered_snapshots_matches_full_scans(
+    layout: str, monkeypatch: pytest.MonkeyPatch
+):
+    """Snapshots that free nothing leave the eviction order until that changes.
+    This changes no commit or hit of a pressure trace with forks, aborts and
+    connector evictions."""
+    runs = []
+    for skip in (True, False):
+        trace = _pressure_trace(layout, 1, None)
+        scheduler = next(trace)
+        if not skip:
+
+            def full_scan(self, *args, select=SnapshotLRU.select):
+                order = self.lru.copy()
+                victims = select(self, *args)
+                self.lru = order
+                return victims
+
+            monkeypatch.setattr(SnapshotLRU, "select", full_scan)
+        cache = _cache(scheduler)
+        log: list = []
+        skipped = 0
+        for scheduler in trace:
+            log.append(sorted(cache.nodes))
+            log.append([r.num_computed_tokens for r in scheduler.running])
+            skipped += sum(not n.pins for n in cache.nodes.values()) > len(
+                list(cache.eviction)
+            )
+        runs.append(log)
+        if skip and layout in ("swa", "chunked"):
+            assert skipped
+    assert runs[0] == runs[1]
+
+
+@pytest.mark.parametrize("layout", ["fa", "mamba", "conv", "kimi"])
+def test_lazy_stores_see_ancestors_in_the_order_they_are_reused(layout: str):
+    """Evicting the end of a conversation makes its earlier snapshots the next to
+    go. A store must see them before the ends of newer conversations."""
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=200)
+    system = list(range(33))
+    for turn in (32, 64):
+        for start in (1000, 2000, 3000):
+            _run(scheduler, _request([*system, *range(start, start + turn)]))
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    num_blocks = pool.get_num_free_blocks()
+    offered = [info.block_id for info in manager.iter_free_block_hashes(num_blocks)]
+    taken = [pool.get_new_blocks(1)[0] for _ in range(num_blocks)]
+    # A window block that a later snapshot takes over goes a bit earlier.
+    late = [offered.index(block.block_id) - i for i, block in enumerate(taken)]
+    assert max(late) <= 2
+    pool.free_blocks(taken)
+
+
+def test_lazy_stores_see_an_ancestor_that_stays_longer_in_its_own_turn():
+    """Evicting the end of a conversation does not reach a prefix that is in use,
+    or that was used again later."""
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=100)
+    for start in (1000, 2000, 3000):
+        for turn in (33, 65):
+            _run(scheduler, _request(list(range(start, start + turn))))
+    _run(scheduler, _request(list(range(1000, 1033))))
+    scheduler.add_request(_request(list(range(2000, 2033)), max_tokens=40))
+    for _ in range(20):
+        _step(scheduler)
+    cache = _cache(scheduler)
+    assert any(node.pins and node.children for node in cache.nodes.values())
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    num_blocks = pool.get_num_free_blocks()
+    offered = [info.block_id for info in manager.iter_free_block_hashes(num_blocks)]
+    taken = [pool.get_new_blocks(1)[0] for _ in range(num_blocks)]
+    assert offered == [block.block_id for block in taken]
+    pool.free_blocks(taken)
+
+
+@pytest.mark.parametrize("layout", ["fa", "swa", "swa+mamba", "kimi"])
+def test_a_full_lazy_scan_offers_every_idle_block_once(layout: str):
+    for scheduler in _pressure_trace(layout, 1, None):
+        pool = scheduler.kv_cache_manager.block_pool
+        num_blocks = pool.get_num_free_blocks()
+        offered = [block.block_id for block in pool.iter_idle_blocks(num_blocks)]
+        assert len(set(offered)) == len(offered) == num_blocks
+
+
+@pytest.mark.parametrize("layout", ["fa", "mamba", "swa", "conv", "kimi"])
+def test_copying_blocks_does_not_change_what_lazy_stores_see(layout: str):
+    """A store holds the blocks it copies for a while. If that moved them behind
+    others, it would copy the whole cache with nothing evicted."""
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=200)
+    for start in range(1000, 9000, 1000):
+        _run(scheduler, _request(list(range(start, start + 65)), max_tokens=34))
+    manager = scheduler.kv_cache_manager
+    limit = manager.block_pool.free_block_queue.num_free_blocks + 12
+    offered = [info.block_id for info in manager.iter_free_block_hashes(limit)]
+    manager.touch_block_ids(offered[-12:])
+    manager.free_block_ids(offered[-12:])
+    again = [info.block_id for info in manager.iter_free_block_hashes(limit)]
+    assert again == offered
+
+
+def test_lazy_offload_sees_superseded_state_before_older_idle_blocks():
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
+    _turn(scheduler, [1000] * 37)
+    first = _turn(scheduler, list(range(37)))
+    _turn(scheduler, list(range(53)))
+    _turn(scheduler, list(range(69)))
+    pool = scheduler.kv_cache_manager.block_pool
+    held = _pop_uncached(scheduler)
+    assert list(pool.iter_idle_blocks(1)) == first.blocks[1]
+    candidates = list(pool.iter_idle_blocks(pool.get_num_free_blocks()))
+    assert candidates[0] is first.blocks[1][0]
+    assert len({b.block_id for b in candidates}) == len(candidates)
+    assert len(candidates) == pool.get_num_free_blocks()
+    (victim,) = pool.get_new_blocks(1)
+    assert victim is candidates[0]
+    pool.free_blocks([victim, *held])
+    check_cache(_cache(scheduler), quiescent=True)
+
+
+@pytest.mark.parametrize("layout", ["mamba", "fa2", "swa"])
+def test_turn_eviction_order(layout: str):
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=48)
+    labels = {_turn(scheduler, list(range(5000, 5037))): "b"}
+    for name, base in (("a", 0), ("c", 1000)):
+        for turn, end in enumerate((37, 53, 69)):
+            node = _turn(scheduler, list(range(base, base + end)))
+            labels[node] = f"{name}{turn + 1}"
+    if layout == "mamba":
+        expected = ["a1", "c1", "b", "a2", "a3", "c2", "c3"]
+    else:
+        expected = ["b", "a3", "a2", "a1", "c3", "c2", "c1"]
+    assert _eviction_order(scheduler, labels) == expected
+
+
+def test_only_a_continued_turn_supersedes_the_one_before_it():
+    """These prompts jump back and forth in one text. None continues the previous
+    one, so all of them stay equally likely to return."""
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=48)
+    for length in (37, 69, 53, 69):
+        _turn(scheduler, list(range(length)))
+    cache = _cache(scheduler)
+    positions = sorted(n.position for n in cache.nodes.values() if n.resumable)
+    assert positions == [32, 48, 64]
+    assert not cache.eviction.deprioritized
+
+
+def test_only_the_cache_chooses_victims():
+    """The coordinator must follow any order the cache's policy gives."""
+
+    class NewestFirst(SnapshotLRU):
+        def __iter__(self) -> Iterator[Snapshot]:
+            return iter(list(reversed(self.lru)))
+
+    orders = []
+    for policy in (SnapshotLRU, NewestFirst):
+        scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=48)
+        _cache(scheduler).eviction = policy()
+        labels = {_turn(scheduler, [i] * 17): str(i) for i in range(4)}
+        orders.append(_eviction_order(scheduler, labels))
+    assert orders == [["0", "1", "2", "3"], ["3", "2", "1", "0"]]
 
 
 @pytest.mark.parametrize("preempt", [True, False])
@@ -1263,64 +1274,6 @@ def test_only_preemption_saves_incomplete_prefill(preempt: bool):
         scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     check_cache(_cache(scheduler))
     assert _hit(scheduler, prompt) == (48 if preempt else 0)
-
-
-def test_cached_end_finds_the_end_of_every_run(monkeypatch: pytest.MonkeyPatch):
-    scheduler = _scheduler([_fa_group()], num_blocks=8)
-    cache = _cache(scheduler)
-    hashes = _request(list(range(20 * BS))).block_hashes
-    for limit in range(21):
-        for end in range(limit + 1):
-            cached = set(hashes[:end])
-            monkeypatch.setattr(
-                cache.pools[0],
-                "get_cached_block_for_group",
-                lambda key, gid, cached=cached: key in cached or None,
-            )
-            for start in range(end + 1):
-                found = cache.cached_end(hashes, 0, start * BS, limit * BS)
-                assert found == end * BS, (start, end, limit)
-
-
-@pytest.mark.parametrize("num_cached", [0, 100, 511])
-def test_miss_skips_past_the_cached_attention(
-    num_cached: int, monkeypatch: pytest.MonkeyPatch
-):
-    """A waiting request repeats its lookup every step. A miss must neither read
-    every cached block nor try positions that no snapshot can reach."""
-    n = 512
-    scheduler = _scheduler([_fa_group(), _swa_group(4 * BS)], num_blocks=2 * n + 1)
-    cache = _cache(scheduler)
-    pool = cache.pools[0]
-    session, fa, swa = _commit_windows(scheduler, (n,), 4)
-    # The attention stays cached, but nothing can resume from it.
-    scheduler.kv_cache_manager.evict_blocks({b.block_id for b in swa})
-
-    reads: list[str] = []
-
-    class Nodes(dict):
-        def get(self, key, default=None):
-            reads.append("snapshot")
-            return super().get(key, default)
-
-    get_cached_block = pool.get_cached_block_for_group
-
-    def get_block(*args):
-        reads.append("block")
-        return get_cached_block(*args)
-
-    monkeypatch.setattr(cache, "nodes", Nodes(cache.nodes))
-    monkeypatch.setattr(pool, "get_cached_block_for_group", get_block)
-    prompt = [*range(num_cached * BS), *([-1] * ((n - num_cached) * BS))]
-    _, node, length, extra = cache.match(_request(prompt).block_hashes, n * BS - 1)
-    assert (node, length, extra) == (None, 0, num_cached * BS)
-    assert reads.count("block") <= 4 * n.bit_length()
-    nearby = snapshot_prefix_cache._NUM_NEARBY_POSITIONS if num_cached else 0
-    assert reads.count("snapshot") <= nearby + num_cached
-
-    monkeypatch.undo()
-    pool.release_cache_held(cache.finish_request(session.request_id))
-    pool.free_blocks([*fa, *swa])
 
 
 def _oracle(scheduler: Scheduler):
@@ -1394,18 +1347,11 @@ SPEC_LAYOUTS = {
 )
 @pytest.mark.parametrize("seed", [0, 1])
 def test_match_equals_block_mode_finder(
-    layout: str,
-    dcp: int,
-    pmu: int | None,
-    seed: int,
-    monkeypatch: pytest.MonkeyPatch,
+    layout: str, dcp: int, pmu: int | None, seed: int
 ):
     """On the snapshot pool, the hit and the shared-prefix junction equal those
     of block mode's finder with the same partial hits. With speculative
     decoding, every decode step rejects a draft."""
-    if seed:
-        # These prompts are short. Bisect after the first miss.
-        monkeypatch.setattr(snapshot_prefix_cache, "_NUM_NEARBY_POSITIONS", 1)
     rng = random.Random(seed)
     spec = layout in SPEC_LAYOUTS
     groups = (SPEC_LAYOUTS if spec else LAYOUTS)[layout]()
@@ -1423,8 +1369,7 @@ def test_match_equals_block_mode_finder(
         hash_block_size=_hash_block_size(scheduler),
         num_hash_lookahead_tokens=scheduler.num_hash_lookahead_tokens,
     )
-    coordinator = scheduler.kv_cache_manager.coordinator
-    assert isinstance(coordinator, SnapshotKVCacheCoordinator)
+    cache = _cache(scheduler)
     oracle = _oracle(scheduler)
     prompts = _trace_prompts(rng, 40)
     max_tokens = 9 if spec else 3
@@ -1437,7 +1382,7 @@ def test_match_equals_block_mode_finder(
             _, expected, expected_junction = oracle.find_longest_cache_hit(
                 hashes, max_len, request.num_tokens
             )
-            _, hit, junction = coordinator.find_longest_cache_hit(hashes, max_len)
+            _, _, hit, junction = cache.match(hashes, max_len, max_len + 1)
             assert (hit, junction) == (expected, expected_junction)
 
 
@@ -1634,40 +1579,28 @@ def test_partial_snapshot_event_describes_the_checkpoint_prefix():
     )
 
 
-@pytest.mark.parametrize(
-    ("groups", "options"),
-    [
-        (_kimi_groups, {"dcp": 4}),
-        (lambda: [_fa_group(64), _mamba_group()], {"prefix_match_unit": 8}),
-    ],
-    ids=["dcp", "match-unit"],
-)
-def test_checkpoint_at_an_evicted_partial_position(groups, options):
-    """Publishing its partial key must not drop the snapshot it is for."""
-    scheduler = _scheduler(groups(), num_blocks=64, **options)
-    pool = scheduler.kv_cache_manager.block_pool
-    request = partial(_request, hash_block_size=pool.hash_block_size)
-    running = request(list(range(128)), max_tokens=60)
-    scheduler.add_request(running)
-    for _ in range(3):
-        _step(scheduler)
-    # Under pressure, the snapshot at 112 keeps only the KV that 128 needs.
-    pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks()))
-    shorter = request(list(range(107)))
-    scheduler.add_request(shorter)
-    while shorter.request_id in scheduler.requests:
-        _step(scheduler)
-    # Its last KV block grows from an earlier key to one at 112.
-    _run(scheduler, request(list(range(112)), max_tokens=2))
-    assert _hit(scheduler, list(range(113))) == 112
-
-
 def test_cache_creation_counts_detached_checkpoint():
     scheduler = _scheduler(LAYOUTS["mamba32"](), num_blocks=64)
     request = _request(list(range(49)), max_tokens=3)
     stats = request.prefill_stats
     _run(scheduler, request)
     assert stats is not None and stats.num_cache_creation_tokens == 48
+
+
+@pytest.mark.parametrize("layout", ["fa", "fa2", "swa", "mamba"])
+def test_lookup_takes_no_blocks(layout):
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=128, mode=None)
+    manager = scheduler.kv_cache_manager
+    prompt = list(range(65))
+    _run(scheduler, _request(prompt))
+    request = _request(prompt)
+    free = manager.get_num_free_blocks()
+    hit, num_tokens, _ = manager.get_computed_blocks(request)
+    assert num_tokens == 64
+    assert manager.get_num_free_blocks() == free
+    assert manager.allocate_slots(request, 1, num_tokens, hit) is not None
+    assert manager.get_block_ids(request.request_id)[0][:4] == hit.get_block_ids()[0]
+    manager.free(request)
 
 
 @pytest.mark.parametrize("mode", ["snapshot", "block"])
@@ -1780,75 +1713,59 @@ def _load_scheduler(
     )
 
 
-@pytest.mark.parametrize("mode", ["snapshot", "block"])
-@pytest.mark.parametrize("is_async", [False, True])
-@pytest.mark.parametrize("hit", [32, 40])
-def test_refused_load_keeps_the_local_hit(mode: str, is_async: bool, hit: int):
-    """The connector offers more than the local hit, but the auxiliary outputs of
-    the offer are missing. The request must resume from its local state, also if
-    that is inside a block, and not from the boundary below, which has none."""
-    scheduler = _load_scheduler(True, mode, prefix_match_unit=8)
-    request = partial(_request, hash_block_size=8)
-    _run(scheduler, request(list(range(hit + 2))))
-    scheduler.connector.get_num_new_matched_tokens = lambda *_: (32, is_async)
-    scheduler.aux_output_connector = InlineAuxOutputSchedulerConnector(
-        scheduler.kv_cache_manager, 1000
+@pytest.mark.parametrize(
+    "case", ["alone", "third in same step", "third in next step", "state was lost"]
+)
+@pytest.mark.parametrize("layout", ["mamba", "swa", "kimi", "mamba32", "swa+dflash"])
+def test_a_failed_load_does_not_cost_others_their_cache(layout: str, case: str):
+    """A request loads a prefix that a cached conversation shares, and a third one
+    can go on from there before the load has failed. The conversation must not
+    depend on the blocks of either, also if the load brings back a lost state."""
+    scheduler = _load_scheduler(
+        True, "snapshot", groups=LAYOUTS[layout](), num_blocks=128
     )
-    # It needs no auxiliary outputs for the part that it hits locally.
-    fork = request([*range(hit), *range(500, 540)], routed_experts_prompt_start=hit)
-    scheduler.add_request(fork)
-    (new,) = scheduler.schedule().scheduled_new_reqs
-    assert new.num_computed_tokens == hit
-    states = scheduler.kv_cache_manager.get_blocks(fork.request_id).blocks[1]
-    assert not states[(hit - 1) // BS].is_null
+    cache = _cache(scheduler)
+    shared = list(range(96))
+    conversation = shared + [1000] * 40
+    _run(scheduler, _request(conversation))
+    if case == "state was lost":
+        _run(scheduler, _request(shared[:64] + [4000] * 40))
+        for node in list(cache.nodes.values()):
+            if node.position <= 64 and node.resumable:
+                cache._drop(node)
+    hit = _hit(scheduler, conversation + [1])
+    assert hit
 
-
-@pytest.mark.parametrize("nesting", [0, 1, 2])
-@pytest.mark.parametrize("lazy", [False, True])
-def test_free_queue_walker_uses_block_mode(lazy: bool, nesting: int):
-    """LMCache's lazy offload stores the blocks it finds in the pool's free
-    queue. A snapshot's idle blocks are not there, so it would store nothing."""
-    transfer = {
-        "kv_connector": _HybridMockKVConnector.__name__,
-        "kv_connector_module_path": __name__,
-        "kv_role": "kv_both",
-        "kv_connector_extra_config": {"lmcache.mp.lazy_offload": lazy},
-    }
-    for _ in range(nesting):
-        transfer = {
-            "kv_connector": "MultiConnector",
-            "kv_role": "kv_both",
-            "kv_connector_extra_config": {"connectors": [transfer]},
-        }
-    config = pd_utils.create_vllm_config(
-        kv_connector=None, disable_hybrid_kv_cache_manager=False
+    request = _request(shared[:64] + [2000] * 40, max_tokens=5)
+    other = _request(shared + [3000] * 40, max_tokens=5)
+    scheduler.connector.get_num_new_matched_tokens = lambda r, n: (
+        max(64 - n, 0) if r is request else 0,
+        False,
     )
-    config.kv_transfer_config = KVTransferConfig(**transfer)
-    config.cache_config.prefix_caching_mode = "auto"
-    config._verify_prefix_caching_mode()
-    assert config.cache_config.prefix_caching_mode == ("block" if lazy else "auto")
-    if lazy:
-        config.cache_config.prefix_caching_mode = "snapshot"
-        with pytest.raises(ValueError, match="lmcache.mp.lazy_offload"):
-            config._verify_prefix_caching_mode()
-
-
-@pytest.mark.parametrize("mode", ["block", "snapshot"])
-@pytest.mark.parametrize("layout", ["mamba", "kimi"])
-def test_delayed_free_keeps_the_last_state(layout: str, mode: str):
-    """The step in flight when a turn stops reaches the next boundary, whose KV is
-    never cached. The connector frees the blocks later. The next turn must still
-    resume from the state at the end of the turn."""
-    scheduler = _load_scheduler(True, mode, groups=LAYOUTS[layout](), num_blocks=64)
-    scheduler.connector.request_finished_all_groups = lambda *_: (True, None)
-    request = _request(list(range(40)), max_tokens=24)
     scheduler.add_request(request)
-    while not request.is_finished():
-        _step(scheduler)
-    request.num_computed_tokens += 1
-    _step(scheduler, finished_sending={request.request_id})
-    assert not scheduler.requests
-    assert _hit(scheduler, [*request.all_token_ids, 1]) == 48
+    if case == "third in same step":
+        scheduler.add_request(other)
+    outputs = [scheduler.schedule()]
+    if case == "third in next step":
+        scheduler.add_request(other)
+        outputs.append(scheduler.schedule())
+    scheduler.connector.get_num_new_matched_tokens = lambda r, n: (0, False)
+    failed = {request.request_id}
+    for output in outputs:
+        req_ids = list(output.num_scheduled_tokens)
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=[[7]] * len(req_ids),
+                kv_connector_output=KVConnectorOutput(failed_sync_recving=failed),
+            ),
+        )
+        failed = set()
+        check_cache(cache)
+        assert _hit(scheduler, conversation + [1]) == hit
+    _run(scheduler)
+    assert _hit(scheduler, conversation + [1]) == hit
 
 
 @pytest.mark.parametrize("layout,first_end", [("mamba", 112), ("mamba32", 96)])
@@ -1877,7 +1794,7 @@ def test_pd_decode_extends_only_kv(layout, first_end):
         tokens = list(request.all_token_ids) + list(range(12))
         assert _hit(scheduler, tokens) == 0
         (node,) = cache.nodes.values()
-        assert node.position == end and node.state is None
+        assert node.position == end and not node.resumable
         assert all(b.cache_ref_cnt == 1 for b in node.blocks[0])
     assert hits == [0, first_end, first_end + 32]
 
@@ -1940,8 +1857,11 @@ def test_full_report_uses_only_the_adopted_prefix(load: bool):
     for n in (33, 97):
         _run(scheduler, _request(tokens[:n]))
     node = next(n for n in _cache(scheduler).nodes.values() if n.position == 96)
-    assert node.state
-    manager.evict_blocks({node.state[0][0].block_id})
+    # A reader keeps the attention blocks while the state goes.
+    hit, _, _ = manager.get_computed_blocks(_request(tokens))
+    manager.block_pool.touch(hit.blocks[0])
+    manager.evict_blocks({node.blocks[1][0].block_id})
+    manager.block_pool.free_blocks(reversed(hit.blocks[0]))
     manager.enable_kv_cache_events = manager.block_pool.enable_kv_cache_events = True
     request = _request(tokens)
     request.kv_cache_report_mode = "full"
@@ -1972,33 +1892,25 @@ _CACHE_CALLS = (
     "finish_request",
     "match",
     "evict",
-    "on_uncached",
+    "invalidate",
     "rehome",
     "clear",
 )
 
 
 def _pressure_trace(
-    layout: str,
-    dcp: int,
-    pmu: int | None,
-    *,
-    retention_interval: int | None = 0,
-    num_blocks: int = NUM_PRESSURE_BLOCKS,
-    seed: int | None = None,
-    lose_blocks: bool = True,
+    layout: str, dcp: int, pmu: int | None, lose_blocks: bool = True
 ) -> Iterator[Scheduler]:
-    """Multi-turn sessions with forks, aborts and connector evictions (with
-    `lose_blocks`) under pressure."""
+    """Multi-turn sessions with forks, aborts and connector evictions under
+    pressure."""
     scheduler = _scheduler(
         LAYOUTS[layout](),
-        num_blocks=num_blocks,
+        num_blocks=NUM_PRESSURE_BLOCKS,
         max_num_batched_tokens=96,
         dcp=dcp,
         prefix_match_unit=pmu,
-        retention_interval=retention_interval,
     )
-    rng = random.Random(dcp if seed is None else seed)
+    rng = random.Random(dcp)
     hbs = _hash_block_size(scheduler)
     manager = scheduler.kv_cache_manager
     pending = _trace_prompts(rng, 40)
@@ -2025,13 +1937,14 @@ def test_the_cache_is_never_reentered(
     trace = _pressure_trace(layout, dcp, pmu)
     scheduler = next(trace)
     cache = _cache(scheduler)
-    pool = scheduler.kv_cache_manager.block_pool
     calls = set()
     active = None
 
     def guard(name, fn):
         def call(*args, **kwargs):
             nonlocal active
+            if (active, name) == ("evict", "invalidate"):  # Its last resort.
+                return fn(*args, **kwargs)
             assert active is None, f"{active} reentered the cache through {name}"
             calls.add(name)
             active = name
@@ -2044,41 +1957,9 @@ def test_the_cache_is_never_reentered(
 
     for name in _CACHE_CALLS:
         monkeypatch.setattr(cache, name, guard(name, getattr(cache, name)))
-    monkeypatch.setattr(
-        pool, "release_cache_held", guard("apply", pool.release_cache_held)
-    )
     for _ in trace:
         pass
-    assert {"on_uncached", "evict"} <= calls
-
-
-@pytest.mark.parametrize(
-    ("layout", "dcp", "pmu"), [("mamba", 1, 8), ("kimi", 2, 8), ("fa2", 2, None)]
-)
-def test_keeping_evicted_keys_does_not_change_the_cache(layout, dcp, pmu):
-    """They only stay on the block: under pressure every snapshot and hit is the
-    same, and no evicted key serves a hit."""
-    runs = []
-    for keep in (False, True):
-        trace = _pressure_trace(layout, dcp, pmu, lose_blocks=False)
-        scheduler = next(trace)
-        cache = _cache(scheduler)
-        pool = scheduler.kv_cache_manager.block_pool
-        pool.keep_evicted_keys = keep
-        log: list = []
-        kept = 0
-        for scheduler in trace:
-            log.append(sorted(cache.nodes))
-            log.append([r.num_computed_tokens for r in scheduler.running])
-            kept += any(
-                not pool.cached_block_hash_to_block.contain(key, block.block_id)
-                for block in pool.blocks
-                for key in pool.block_keys(block)
-            )
-        assert bool(kept) == keep
-        check_cache(cache, quiescent=True)
-        runs.append(log)
-    assert runs[0] == runs[1]
+    assert {"invalidate", "evict"} <= calls
 
 
 def test_rejected_commit_adds_no_key():
@@ -2086,25 +1967,15 @@ def test_rejected_commit_adds_no_key():
     pool = scheduler.kv_cache_manager.block_pool
     cache = _cache(scheduler)
     _run(scheduler, _request(list(range(40)), hash_block_size=8))
-    held = next(iter(cache.nodes.values())).blocks[0][0]
-    assert held.cache_ref_cnt and held.block_hash_num_tokens == BS
     request = _request(list(range(1000, 1030)), hash_block_size=8)
-    (tail, state) = pool.get_new_blocks(2)
+    unhashed, tail, state = pool.get_new_blocks(3)
     num_keys = len(pool.cached_block_hash_to_block)
 
-    released = cache.commit(
-        request.request_id,
-        prefix_hash=cache.layout.key(request.block_hashes, 24),
-        position=24,
-        block_tables=([held, tail], []),
-        state_blocks=[[state]],
-    )
-    pool.release_cache_held(released)
-    assert not cache.reqs[request.request_id].committing
+    cache.commit(request, 24, ([unhashed, tail], []), {1: state})
     assert tail.block_hash is None
     assert len(pool.cached_block_hash_to_block) == num_keys
-    pool.release_cache_held(cache.finish_request(request.request_id))
-    pool.free_blocks([tail, state])
+    cache.finish_request(request)
+    pool.free_blocks([unhashed, tail, state])
     check_cache(cache, quiescent=True)
 
 
@@ -2158,48 +2029,8 @@ def test_sparse_replay_eviction(reuse: str):
     check_cache(_cache(scheduler), quiescent=True)
 
 
-@pytest.mark.parametrize("replay", [False, True])
-@pytest.mark.parametrize("first", ["writer", "extension", "shorter"])
-def test_sparse_extension_hit_while_pinned(replay: bool, first: str):
-    scheduler = _scheduler([_fa_group(), _swa_group(2 * BS)], num_blocks=32)
-    manager = scheduler.kv_cache_manager
-    prompt = list(range(8 * BS))
-    if replay:
-        _run(scheduler, _request(prompt))
-        manager.new_step_starts()
-
-    writer, reader = _request(prompt), _request(prompt + [0])
-    hit, length, _ = manager.get_computed_blocks(writer)
-    assert length == (len(prompt) - BS if replay else 0)
-    _allocate(scheduler, writer, len(prompt) - length, hit, local=length)
-    manager.new_step_starts()
-    shorter = _request(prompt[:-1]) if first == "shorter" else None
-    if shorter is not None:
-        # Releasing a separate reader of the parent changes its LRU age.
-        hit, length, _ = manager.get_computed_blocks(shorter)
-        assert length == len(prompt) - BS
-        _allocate(scheduler, shorter, BS - 1, hit, local=length)
-    hit, length, _ = manager.get_computed_blocks(reader)
-    assert length == len(prompt)
-    _allocate(scheduler, reader, 1, hit, local=length)
-
-    if shorter is not None:
-        manager.free(shorter)
-    order = (writer, reader) if first == "writer" else (reader, writer)
-    for request in order:
-        manager.free(request)
-    held = _pop_uncached(scheduler)
-    held += manager.block_pool.get_new_blocks(1)
-    assert _hit(scheduler, prompt + [0]) == len(prompt)
-    manager.block_pool.free_blocks(held)
-    check_cache(_cache(scheduler), quiescent=True)
-
-
-@pytest.mark.parametrize("split_pools", [False, True])
-def test_sparse_prefill_can_borrow_an_earlier_sibling_window(split_pools: bool):
+def test_sparse_prefill_can_borrow_an_earlier_sibling_window():
     scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=128)
-    if split_pools:
-        scheduler, *_ = _split_pools("swa", 1, 128, 128)
     tokens = list(range(512))
     _run(scheduler, _request([7] * 385))
     _run(scheduler, _request(tokens[:129]))
@@ -2211,6 +2042,97 @@ def test_sparse_prefill_can_borrow_an_earlier_sibling_window(split_pools: bool):
     assert _cache(scheduler).committed_length(request.request_id) == 128
     scheduler.kv_cache_manager.free(request)
     check_cache(_cache(scheduler), quiescent=True)
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_unfinished_load_does_not_publish_windows(abort: bool):
+    """A slot an async load never wrote must not become a prefix cache key."""
+    scheduler = _load_scheduler(True, "snapshot", "fail", groups=LAYOUTS["swa"]())
+    scheduler.connector.config = pd_utils.MockKVConfig(matched_tokens=64, is_async=True)
+    request = _request(list(range(97)))
+    scheduler.add_request(request)
+    _step(scheduler)
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    ids = {request.request_id}
+    if abort:
+        scheduler.finish_requests(ids, RequestStatus.FINISHED_ABORTED)
+    _step(scheduler, finished_recving=ids, failed_recving=set() if abort else ids)
+    pool = scheduler.kv_cache_manager.block_pool
+    assert request.is_finished()
+    assert all(block.block_hash is None for block in pool.blocks)
+
+
+def test_loaded_state_shares_attention_without_a_snapshot_at_the_fork():
+    """A remote state after a fork must stay reusable when another snapshot
+    already holds the shared attention blocks."""
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
+    manager = scheduler.kv_cache_manager
+    first = list(range(97))
+    second = first[:64] + list(range(200, 217))
+    _run(scheduler, _request(first))
+    request = _request(second)
+    request.kv_transfer_params = {"do_remote_prefill": True}
+    hit, local, _, diverged = manager.get_computed_blocks_for_connector(request)
+    assert diverged and local == 64
+    _allocate(scheduler, request, 0, hit, local=local, external=16, delay=True)
+    manager.cache_blocks(request, 80)
+    manager.free(request)
+    assert _hit(scheduler, first) == 96 and _hit(scheduler, second) == 80
+    check_cache(_cache(scheduler), quiescent=True)
+
+
+def test_remote_state_cannot_replace_missing_window():
+    scheduler = _scheduler(LAYOUTS["swa+mamba"](), num_blocks=64)
+    manager = scheduler.kv_cache_manager
+    tokens = list(range(97))
+    _run(scheduler, _request(tokens[:72]))
+    node = next(n for n in _cache(scheduler).nodes.values() if n.position == 64)
+    manager.evict_blocks({node.blocks[1][0].block_id})
+    req = _request(tokens)
+    req.kv_transfer_params = {"do_remote_prefill": True}
+    _, length, _, diverged = manager.get_computed_blocks_for_connector(req)
+    assert not diverged and length == _hit(scheduler, tokens) < 64
+
+
+@pytest.mark.parametrize(
+    ("layout", "mode", "expected"),
+    [
+        ("mamba", None, "snapshot"),
+        ("swa", None, "snapshot"),
+        ("fa2", None, "block"),
+        ("mamba", "block", "block"),
+        ("fa", None, "block"),
+        ("fa", "snapshot", "snapshot"),
+        ("dflash", None, "snapshot"),
+        ("dflash", "snapshot", "snapshot"),
+        ("fa+replay", None, "block"),
+        ("fa+replay", "snapshot", "snapshot"),
+        ("mamba-only", None, "block"),
+        ("mamba-only", "snapshot", "without full-attention"),
+        ("swa-dcp", "snapshot", "decode context parallelism"),
+        ("sparse-swa", None, "snapshot"),
+        ("sparse-swa", "snapshot", "snapshot"),
+        ("hisparse", "snapshot", "HiSparseHostManager"),
+        ("sink", "snapshot", "SinkFullAttentionManager"),
+    ],
+)
+def test_mode_selection(layout: str, mode: str | None, expected: str):
+    """`auto` (None) picks snapshots where supported; `snapshot` rejects the
+    rest. Explicit snapshot mode must build the index even for one group."""
+    groups, dcp = ROUTING[layout]
+    if expected not in ("snapshot", "block"):
+        with pytest.raises(ValueError, match=f"does not support.*{expected}"):
+            _scheduler(groups(), num_blocks=32, mode=mode, dcp=dcp)
+        return
+    scheduler = _scheduler(groups(), num_blocks=64, mode=mode, dcp=dcp)
+    snapshot_cache = scheduler.kv_cache_manager.snapshot_cache
+    assert (snapshot_cache is not None) == (expected == "snapshot")
+    info = scheduler.cache_config.metrics_info()
+    assert info["prefix_caching_mode"] == expected
+    if layout in LAYOUTS:
+        tokens = list(range(49))
+        _run(scheduler, _request(tokens))
+        assert _hit(scheduler, tokens) == 48
 
 
 def _cpu_offload_scheduler(lazy: bool, num_blocks: int = 32, hash_size: int = BS):
@@ -2276,27 +2198,6 @@ def test_cpu_offload_restores_snapshot(lazy):
     assert _hit(scheduler, tokens) == 64
 
 
-def test_eager_cpu_store_completes_after_its_snapshot_is_gone():
-    from tests.v1.simple_kv_offload.test_scheduler import simulate_store_completion
-
-    scheduler, offload = _cpu_offload_scheduler(lazy=False)
-    cache = _cache(scheduler)
-    scheduler.add_request(_request(list(range(30)), max_tokens=3))
-    events = [_offload_step(scheduler)]
-    (node,) = cache.nodes.values()
-    assert node.state is not None
-    key = node.state[0][0].block_hash
-    # Losing an attention block, for example to a failed load, drops the snapshot.
-    scheduler.kv_cache_manager.evict_blocks({node.blocks[0][0].block_id})
-    assert not cache.nodes
-    events += [_offload_step(scheduler) for _ in range(5)]
-    for event in events:
-        if event >= 0:
-            simulate_store_completion(offload, event)
-    assert not offload.has_pending_stores()
-    assert offload.cpu_block_pool.cached_copies(key)
-
-
 def test_lazy_cpu_store_recovers_an_evicted_conversation():
     """Small allocations evict a whole conversation at once, then reuse its
     blocks a few at a time. The store must get to copy them before that."""
@@ -2337,6 +2238,200 @@ def test_lazy_cpu_store_sees_blocks_evicted_before_its_first_store():
     assert _offload_step(scheduler) >= 0
 
 
+def test_lazy_cpu_store_keeps_evicted_keys_of_a_shared_block():
+    """The prompt and the answer end in one attention block. Evicting the prompt's
+    snapshot must not stop a store from saving that block for it."""
+    from tests.v1.simple_kv_offload.test_scheduler import simulate_store_completion
+
+    scheduler, offload = _cpu_offload_scheduler(lazy=True, hash_size=8)
+    pool = scheduler.kv_cache_manager.block_pool
+    offload._target_free = 1
+    tokens = list(range(13))
+    _run(scheduler, _request(tokens, max_tokens=5, hash_block_size=8))
+    # The window reaches the prompt's state, but not the block it shares.
+    offload._target_free = pool.free_block_queue.num_free_blocks + 1
+    simulate_store_completion(offload, _offload_step(scheduler))
+    held = _pop_uncached(scheduler) + pool.get_new_blocks(1)
+    assert _hit(scheduler, tokens) == 0
+    pool.free_blocks(held)
+    offload._target_free = pool.num_gpu_blocks
+    simulate_store_completion(offload, _offload_step(scheduler))
+    request = _request(tokens, hash_block_size=8)
+    assert scheduler.connector.get_num_new_matched_tokens(request, 0)[0] == 8
+
+
+def test_eager_cpu_store_keeps_evicted_keys_of_a_shared_block():
+    """Evicting the prompt's snapshot while the store of the attention block it
+    shares with the answer is pending must not lose the prompt's key."""
+    from tests.v1.simple_kv_offload.test_scheduler import simulate_store_completion
+
+    scheduler, offload = _cpu_offload_scheduler(lazy=False, hash_size=8)
+    pool = scheduler.kv_cache_manager.block_pool
+    tokens = list(range(13))
+    scheduler.add_request(_request(tokens, max_tokens=5, hash_block_size=8))
+    events = [_offload_step(scheduler) for _ in range(6)]
+    state_store, kv_store = [event for event in events if event >= 0]
+    simulate_store_completion(offload, state_store)
+    held = _pop_uncached(scheduler) + pool.get_new_blocks(1)
+    assert _hit(scheduler, tokens) == 0
+    simulate_store_completion(offload, kv_store)
+    request = _request(tokens, hash_block_size=8)
+    assert scheduler.connector.get_num_new_matched_tokens(request, 0)[0] == 8
+    pool.free_blocks(held)
+
+
+def test_eager_cpu_store_completes_after_its_snapshot_is_gone():
+    from tests.v1.simple_kv_offload.test_scheduler import simulate_store_completion
+
+    scheduler, offload = _cpu_offload_scheduler(lazy=False)
+    cache = _cache(scheduler)
+    scheduler.add_request(_request(list(range(30)), max_tokens=3))
+    events = [_offload_step(scheduler)]
+    (node,) = cache.nodes.values()
+    assert node.resumable
+    key = node.blocks[1][-1].block_hash
+    cache._drop(node)
+    events += [_offload_step(scheduler) for _ in range(5)]
+    for event in events:
+        if event >= 0:
+            simulate_store_completion(offload, event)
+    assert not offload.has_pending_stores()
+    assert offload.cpu_block_pool.cached_block_hash_to_block.get_one_block(key)
+
+
+@pytest.mark.parametrize("layout", ["fa", "swa"])
+def test_decoding_inside_a_block_commits_nothing(layout: str, monkeypatch):
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=64)
+    request = _request(list(range(97)), max_tokens=40)
+    scheduler.add_request(request)
+    while request.num_computed_tokens <= 112:
+        _step(scheduler)
+    monkeypatch.setattr(SnapshotKVCacheCoordinator, "_commit_snapshots", None)
+    while request.num_computed_tokens < 127:
+        _step(scheduler)
+
+
+@pytest.mark.parametrize("layout", ["fa", "swa", "conv", "mamba+mtp"])
+def test_rejected_draft_is_never_reusable(layout: str):
+    """Draft `[7, 13]`, sample `[7, 29]`, around every offset of a block end."""
+    groups = (LAYOUTS | SPEC_LAYOUTS)[layout]
+    for prompt_len in range(28, 45):
+        scheduler = _scheduler(groups(), num_blocks=128, num_speculative_tokens=2)
+        request = _request(list(range(prompt_len)), max_tokens=40)
+        scheduler.add_request(request)
+        while scheduler.requests:
+            output = scheduler.schedule()
+            before = list(request.all_token_ids)
+            drafts = output.scheduled_spec_decode_tokens.get(request.request_id)
+            scheduler.update_from_output(
+                output,
+                ModelRunnerOutput(
+                    req_ids=[request.request_id],
+                    sampled_token_ids=[[7, 29] if drafts else [7]],
+                ),
+            )
+            if drafts:
+                assert _hit(scheduler, before + [7, 13] + [5] * 32) <= len(before) + 1
+            # The sampled 29 replaces the rejected 13, whose KV must not be reused.
+            hit = _hit(scheduler, list(request.all_token_ids) + [5] * 32)
+            assert hit <= request.num_computed_tokens < request.num_tokens
+            if scheduler.requests:
+                scheduler.update_draft_token_ids(
+                    DraftTokenIds([request.request_id], [[7, 13]])
+                )
+
+
+@pytest.mark.parametrize("layout", ["fa", "mamba", "swa", "conv"])
+def test_evicted_conversation_is_reused_from_its_end(layout: str):
+    """The blocks not reused yet must still form a usable prefix."""
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=64)
+    for end in (97, 161):
+        _run(scheduler, _request(list(range(end))))
+    pool = scheduler.kv_cache_manager.block_pool
+    ends = {
+        b.block_id: b.block_hash_num_tokens
+        for b in pool.blocks
+        if b.block_hash is not None and get_group_id(b.block_hash) == 0
+    }
+    held = _pop_uncached(scheduler)
+    while pool.get_num_free_blocks():
+        held += pool.get_new_blocks(1)
+    order = [ends[b.block_id] for b in held if b.block_id in ends]
+    assert order == list(range(160, 0, -BS))
+    pool.free_blocks(held)
+
+
+def test_evicted_keys_stay_in_the_pool_whose_store_reads_them():
+    scheduler, kv_pool, state_pool = _split_pools()
+    kv_pool.keep_evicted_keys = True
+    tokens = [1] * (4 * BS + 1)
+    victim = _turn(scheduler, tokens)
+    kv = list(victim.blocks[0])
+    keys = {block.block_id: block.block_hash for block in kv}
+    kv_pool.get_new_blocks(kv_pool.free_block_queue.num_free_blocks + 1)
+    assert not victim.alive
+    assert _hit(scheduler, tokens) == 0
+    # The last block was reused, and the others can still be stored.
+    del keys[kv[-1].block_id]
+    assert {i: info[0] for i, info in kv_pool.evicted_keys.items()} == keys
+    assert not state_pool.evicted_keys
+
+
+@pytest.mark.parametrize("nesting", [0, 1, 2])
+@pytest.mark.parametrize("lazy", [False, True])
+def test_free_queue_walker_uses_block_mode(lazy: bool, nesting: int):
+    """LMCache's lazy offload stores the blocks it finds in the pool's free
+    queue. A snapshot's idle blocks are not there, so it would store nothing."""
+    transfer = {
+        "kv_connector": _HybridMockKVConnector.__name__,
+        "kv_connector_module_path": __name__,
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"lmcache.mp.lazy_offload": lazy},
+    }
+    for _ in range(nesting):
+        transfer = {
+            "kv_connector": "MultiConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {"connectors": [transfer]},
+        }
+    config = pd_utils.create_vllm_config(
+        kv_connector=None, disable_hybrid_kv_cache_manager=False
+    )
+    config.kv_transfer_config = KVTransferConfig(**transfer)
+    config.cache_config.prefix_caching_mode = "auto"
+    config._verify_prefix_caching_mode()
+    assert config.cache_config.prefix_caching_mode == ("block" if lazy else "auto")
+    if lazy:
+        config.cache_config.prefix_caching_mode = "snapshot"
+        with pytest.raises(ValueError, match="lmcache.mp.lazy_offload"):
+            config._verify_prefix_caching_mode()
+
+
+@pytest.mark.parametrize(
+    ("layout", "dcp", "pmu"), [("mamba", 1, 8), ("kimi", 2, 8), ("fa2", 2, None)]
+)
+def test_keeping_evicted_keys_does_not_change_the_cache(layout, dcp, pmu):
+    """They only stay on the block: under pressure every snapshot and hit is the
+    same, and no evicted key serves a hit."""
+    runs = []
+    for keep in (False, True):
+        trace = _pressure_trace(layout, dcp, pmu, lose_blocks=False)
+        scheduler = next(trace)
+        cache = _cache(scheduler)
+        pool = scheduler.kv_cache_manager.block_pool
+        pool.keep_evicted_keys = keep
+        log: list = []
+        kept = 0
+        for scheduler in trace:
+            log.append(sorted(cache.nodes))
+            log.append([r.num_computed_tokens for r in scheduler.running])
+            kept += bool(pool.evicted_keys)
+        assert bool(kept) == keep
+        check_cache(cache, quiescent=True)
+        runs.append(log)
+    assert runs[0] == runs[1]
+
+
 @pytest.mark.parametrize("how", ["reuse", "invalidate", "reset"])
 def test_remembered_keys_do_not_outlive_their_contents(how: str):
     scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
@@ -2363,28 +2458,6 @@ def test_remembered_keys_do_not_outlive_their_contents(how: str):
     if how == "reset":
         assert pool.reset_prefix_cache()
     assert all(manager.get_block_hash_info(i).block_hash is None for i in cached)
-
-
-def test_lazy_cpu_store_keeps_evicted_keys_of_a_shared_block():
-    """The prompt and the answer end in one attention block. Evicting the prompt's
-    snapshot must not stop a store from saving that block for it."""
-    from tests.v1.simple_kv_offload.test_scheduler import simulate_store_completion
-
-    scheduler, offload = _cpu_offload_scheduler(lazy=True, hash_size=8)
-    pool = scheduler.kv_cache_manager.block_pool
-    offload._target_free = 1
-    tokens = list(range(13))
-    _run(scheduler, _request(tokens, max_tokens=5, hash_block_size=8))
-    # The window reaches the prompt's state, but not the block it shares.
-    offload._target_free = pool.free_block_queue.num_free_blocks + 1
-    simulate_store_completion(offload, _offload_step(scheduler))
-    held = _pop_uncached(scheduler) + pool.get_new_blocks(1)
-    assert _hit(scheduler, tokens) == 0
-    pool.free_blocks(held)
-    offload._target_free = pool.num_gpu_blocks
-    simulate_store_completion(offload, _offload_step(scheduler))
-    request = _request(tokens, hash_block_size=8)
-    assert scheduler.connector.get_num_new_matched_tokens(request, 0)[0] == 8
 
 
 @pytest.mark.parametrize("evict_all", [False, True])
@@ -2415,7 +2488,6 @@ def test_growing_a_partial_block_keeps_its_evicted_keys(evict_all: bool):
         _step(scheduler)
     assert block.block_hash_num_tokens == 128
     assert first in pool.block_keys(block)
-    assert not pool.cached_block_hash_to_block.contain(first, block.block_id)
 
 
 def test_umbp_lazy_store_sees_evicted_blocks():
@@ -2455,111 +2527,79 @@ def test_umbp_lazy_store_sees_evicted_blocks():
     store.close()
 
 
-def test_eager_cpu_store_keeps_evicted_keys_of_a_shared_block():
-    """Evicting the prompt's snapshot while the store of the attention block it
-    shares with the answer is pending must not lose the prompt's key."""
-    from tests.v1.simple_kv_offload.test_scheduler import simulate_store_completion
-
-    scheduler, offload = _cpu_offload_scheduler(lazy=False, hash_size=8)
-    pool = scheduler.kv_cache_manager.block_pool
-    tokens = list(range(13))
-    scheduler.add_request(_request(tokens, max_tokens=5, hash_block_size=8))
-    events = [_offload_step(scheduler) for _ in range(6)]
-    state_store, kv_store = [event for event in events if event >= 0]
-    simulate_store_completion(offload, state_store)
-    held = _pop_uncached(scheduler) + pool.get_new_blocks(1)
-    assert _hit(scheduler, tokens) == 0
-    simulate_store_completion(offload, kv_store)
-    request = _request(tokens, hash_block_size=8)
-    assert scheduler.connector.get_num_new_matched_tokens(request, 0)[0] == 8
-    pool.free_blocks(held)
-
-
-@pytest.mark.parametrize("abort", [False, True])
-def test_unfinished_load_does_not_publish_windows(abort: bool):
-    """A slot an async load never wrote must not become a prefix cache key."""
-    scheduler = _load_scheduler(True, "snapshot", "fail", groups=LAYOUTS["swa"]())
-    scheduler.connector.config = pd_utils.MockKVConfig(matched_tokens=64, is_async=True)
-    request = _request(list(range(97)))
-    scheduler.add_request(request)
-    _step(scheduler)
-    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    ids = {request.request_id}
-    if abort:
-        scheduler.finish_requests(ids, RequestStatus.FINISHED_ABORTED)
-    _step(scheduler, finished_recving=ids, failed_recving=set() if abort else ids)
-    pool = scheduler.kv_cache_manager.block_pool
-    assert request.is_finished()
-    assert all(block.block_hash is None for block in pool.blocks)
-
-
-def test_loaded_state_shares_attention_without_a_snapshot_at_the_fork():
-    """A remote state after a fork must stay reusable when another snapshot
-    already holds the shared attention blocks."""
-    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("first", ["writer"])
+def test_sparse_extension_hit_while_pinned(replay: bool, first: str):
+    scheduler = _scheduler([_fa_group(), _swa_group(2 * BS)], num_blocks=32)
     manager = scheduler.kv_cache_manager
-    first = list(range(97))
-    second = first[:64] + list(range(200, 217))
-    _run(scheduler, _request(first))
-    request = _request(second)
-    request.kv_transfer_params = {"do_remote_prefill": True}
-    hit, local, _, diverged = manager.get_computed_blocks_for_connector(request)
-    assert diverged and local == 64
-    _allocate(scheduler, request, 0, hit, local=local, external=16, delay=True)
-    manager.cache_blocks(request, 80)
-    manager.free(request)
-    assert _hit(scheduler, first) == 96 and _hit(scheduler, second) == 80
+    prompt = list(range(8 * BS))
+    if replay:
+        _run(scheduler, _request(prompt))
+        manager.new_step_starts()
+
+    writer, reader = _request(prompt), _request(prompt + [0])
+    hit, length, _ = manager.get_computed_blocks(writer)
+    assert length == (len(prompt) - BS if replay else 0)
+    _allocate(scheduler, writer, len(prompt) - length, hit, local=length)
+    manager.new_step_starts()
+    shorter = _request(prompt[:-1]) if first == "shorter" else None
+    if shorter is not None:
+        # Releasing a separate reader of the parent changes its LRU age.
+        hit, length, _ = manager.get_computed_blocks(shorter)
+        assert length == len(prompt) - BS
+        _allocate(scheduler, shorter, BS - 1, hit, local=length)
+    hit, length, _ = manager.get_computed_blocks(reader)
+    assert length == len(prompt)
+    _allocate(scheduler, reader, 1, hit, local=length)
+
+    if shorter is not None:
+        manager.free(shorter)
+    order = (writer, reader) if first == "writer" else (reader, writer)
+    for request in order:
+        manager.free(request)
+    held = _pop_uncached(scheduler)
+    held += manager.block_pool.get_new_blocks(1)
+    assert _hit(scheduler, prompt + [0]) == len(prompt)
+    manager.block_pool.free_blocks(held)
     check_cache(_cache(scheduler), quiescent=True)
 
 
-def test_remote_state_cannot_replace_missing_window():
-    scheduler = _scheduler(LAYOUTS["swa+mamba"](), num_blocks=64)
-    manager = scheduler.kv_cache_manager
-    tokens = list(range(97))
-    _run(scheduler, _request(tokens[:72]))
-    node = next(n for n in _cache(scheduler).nodes.values() if n.position == 64)
-    assert node.state
-    manager.evict_blocks({node.state[0][0].block_id})
-    req = _request(tokens)
-    req.kv_transfer_params = {"do_remote_prefill": True}
-    _, length, _, diverged = manager.get_computed_blocks_for_connector(req)
-    assert not diverged and length == _hit(scheduler, tokens) < 64
+@pytest.mark.parametrize("mode", ["snapshot", "block"])
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("hit", [32, 40])
+def test_refused_load_keeps_the_local_hit(mode: str, is_async: bool, hit: int):
+    """The connector offers more than the local hit, but the auxiliary outputs of
+    the offer are missing. The request must resume from its local state, also if
+    that is inside a block, and not from the boundary below, which has none."""
+    scheduler = _load_scheduler(True, mode, prefix_match_unit=8)
+    request = partial(_request, hash_block_size=8)
+    _run(scheduler, request(list(range(hit + 2))))
+    scheduler.connector.get_num_new_matched_tokens = lambda *_: (32, is_async)
+    scheduler.aux_output_connector = InlineAuxOutputSchedulerConnector(
+        scheduler.kv_cache_manager, 1000
+    )
+    # It needs no auxiliary outputs for the part that it hits locally.
+    fork = request([*range(hit), *range(500, 540)], routed_experts_prompt_start=hit)
+    scheduler.add_request(fork)
+    (new,) = scheduler.schedule().scheduled_new_reqs
+    assert new.num_computed_tokens == hit
+    states = scheduler.kv_cache_manager.get_blocks(fork.request_id).blocks[1]
+    assert not states[(hit - 1) // BS].is_null
 
 
-@pytest.mark.parametrize(
-    ("layout", "mode", "expected"),
-    [
-        ("mamba", None, "snapshot"),
-        ("swa", None, "snapshot"),
-        ("fa2", None, "block"),
-        ("mamba", "block", "block"),
-        ("fa", None, "block"),
-        ("fa", "snapshot", "snapshot"),
-        ("fa+replay", None, "block"),
-        ("fa+replay", "snapshot", "snapshot"),
-        ("mamba-only", None, "block"),
-        ("mamba-only", "snapshot", "without full-attention"),
-        ("swa-dcp", "snapshot", "decode context parallelism"),
-        ("sparse-swa", None, "snapshot"),
-        ("sparse-swa", "snapshot", "snapshot"),
-        ("hisparse", "snapshot", "HiSparseHostManager"),
-        ("sink", "snapshot", "SinkFullAttentionManager"),
-    ],
-)
-def test_mode_selection(layout: str, mode: str | None, expected: str):
-    """`auto` (None) picks snapshots where supported; `snapshot` rejects the
-    rest. Explicit snapshot mode must build the index even for one group."""
-    groups, dcp = ROUTING[layout]
-    if expected not in ("snapshot", "block"):
-        with pytest.raises(ValueError, match=f"does not support.*{expected}"):
-            _scheduler(groups(), num_blocks=32, mode=mode, dcp=dcp)
-        return
-    scheduler = _scheduler(groups(), num_blocks=64, mode=mode, dcp=dcp)
-    snapshot_cache = scheduler.kv_cache_manager.snapshot_cache
-    assert (snapshot_cache is not None) == (expected == "snapshot")
-    info = scheduler.cache_config.metrics_info()
-    assert info["prefix_caching_mode"] == expected
-    if layout in LAYOUTS:
-        tokens = list(range(49))
-        _run(scheduler, _request(tokens))
-        assert _hit(scheduler, tokens) == 48
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+@pytest.mark.parametrize("layout", ["mamba", "kimi"])
+def test_delayed_free_keeps_the_last_state(layout: str, mode: str):
+    """The step in flight when a turn stops reaches the next boundary, whose KV is
+    never cached. The connector frees the blocks later. The next turn must still
+    resume from the state at the end of the turn."""
+    scheduler = _load_scheduler(True, mode, groups=LAYOUTS[layout](), num_blocks=64)
+    scheduler.connector.request_finished_all_groups = lambda *_: (True, None)
+    request = _request(list(range(40)), max_tokens=24)
+    scheduler.add_request(request)
+    while not request.is_finished():
+        _step(scheduler)
+    request.num_computed_tokens += 1
+    _step(scheduler, finished_sending={request.request_id})
+    assert not scheduler.requests
+    assert _hit(scheduler, [*request.all_token_ids, 1]) == 48

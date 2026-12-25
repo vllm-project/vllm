@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
@@ -21,7 +21,6 @@ from vllm.v1.core.kv_cache_utils import (
     get_block_hash,
     resolve_block_hashes,
 )
-from vllm.v1.core.prefix_cache_eviction import supersede_tip
 from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
@@ -39,6 +38,10 @@ from vllm.v1.request import Request, RequestStatus
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.hisparse.coordinator import HiSparseCoordinator
+
+# Sentinel value in `MambaManager._tips` marking a cached tip that has already
+# been extended once (retained as a one-turn rollback fallback).
+_FALLBACK_TIP: Final = BlockHash(b"")
 
 SnapshotStorage = Literal["prefix", "window", "checkpoint", "tail"]
 
@@ -2877,7 +2880,7 @@ class MambaManager(SingleTypeKVCacheManager):
             if (
                 pending_ckpt := self._pending_prefill_checkpoints.pop(request_id, None)
             ) is not None:
-                self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
+                self.block_pool.evict_blocks({pending_ckpt[1].block_id})
                 self.block_pool.free_blocks([pending_ckpt[1]])
         return super().pop_blocks_for_free(request_id)
 
@@ -3044,10 +3047,21 @@ class MambaManager(SingleTypeKVCacheManager):
         if tip_hash is None or tip_hash in (hit_hash, junction_hash):
             return
 
-        if (prev := supersede_tip(tips, hit_hash, tip_hash)) is not None and (
-            stale := pool.get_cached_block(prev, gids)
-        ):
-            pool.deprioritize_blocks(stale)
+        if hit_hash is None or hit_hash not in tips:
+            tips[tip_hash] = None
+        elif (prev := tips[hit_hash]) == _FALLBACK_TIP:
+            # Shared fork point: stop tracking so it stays in normal LRU.
+            tips.pop(hit_hash)
+            tips[tip_hash] = None
+        else:
+            tips[hit_hash] = _FALLBACK_TIP
+            tips[tip_hash] = hit_hash
+            if (
+                prev is not None
+                and tips.pop(prev, None) is not None
+                and (stale := pool.get_cached_block(prev, gids))
+            ):
+                pool.deprioritize_blocks(stale)
 
         if len(tips) > pool.num_gpu_blocks:
             self._tips = {

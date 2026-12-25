@@ -2770,6 +2770,7 @@ class Scheduler(SchedulerInterface):
                 r for r in self._sync_kv_load_blocks if r in num_scheduled_tokens
             ]:
                 del self._sync_kv_load_blocks[req_id]
+                self.kv_cache_manager.finish_sync_load(req_id)
         if kv_connector_output and kv_connector_output.invalid_block_ids:
             # These blocks contain externally computed tokens that failed to
             # load. Identify affected requests and adjust their computed token
