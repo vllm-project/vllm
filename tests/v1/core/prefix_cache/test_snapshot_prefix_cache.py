@@ -824,6 +824,37 @@ def test_a_fork_is_saved_again_after_its_eviction(layout: str, monkeypatch):
         assert _hit(scheduler, prefix + [90] * 40) == hit
 
 
+@pytest.mark.parametrize(
+    ("keep_answers", "num_questions", "expected"),
+    [(True, 0, 80), (True, 8, 80), (False, 0, 0)],
+)
+@pytest.mark.parametrize(("layout", "num_states"), [("mamba", 2), ("kimi", 4)])
+def test_an_idle_chat_or_the_prompt_end_of_a_running_one_goes_first(
+    layout: str, num_states: int, keep_answers: bool, num_questions: int, expected: int
+):
+    """A running request saves a newer state at its end. The one at the end of its
+    prompt only serves clients that drop the answer. If the last turns kept theirs,
+    it goes before a chat that ended later, as in block mode. Short questions after
+    one system prompt are no turns."""
+    scheduler = _scheduler(layout, 400)
+    for i in range(4):
+        turn = _request([100 + i] * 65, 40)
+        _run(scheduler, turn)
+        answered = turn.all_token_ids[: None if keep_answers else 65]
+        _run(scheduler, _request([*answered, *range(40)]))
+    for i in range(num_questions):
+        _run(scheduler, _request(SYSTEM + [200 + i] * 9, 40))
+    pool = scheduler.kv_cache_manager.block_pool
+    pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks()))
+    _start(scheduler, _request([1000] * 65, 200), num_steps=41)
+    chat = _request([3000] * 65, 20)
+    scheduler.add_request(chat)
+    while not chat.is_finished():
+        _step(scheduler)
+    _take(pool, num_states)
+    assert _hit(scheduler, chat.all_token_ids) == expected
+
+
 def test_conversations_share_attention_that_no_snapshot_ends_at():
     """The shared prefix ends inside a Mamba block, so there is no state to resume
     from. The conversations must still not hold a copy of its attention each."""

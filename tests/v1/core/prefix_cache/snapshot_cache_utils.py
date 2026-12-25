@@ -66,7 +66,8 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         assert node.resumable or node.pins or len(node.children) != 1
         assert node.resumable or node.pins or node.children or any(node.blocks)
         if num_queued := candidates.pop(node, 0):
-            assert num_queued == 1 and not node.pins
+            assert num_queued == 1
+            assert not node.pins or layout.saves_newer_states
             assert node.resumable or not node.children
         elif not node.pins:
             assert not list(cache.spare(node, layout.prefix_group_ids))

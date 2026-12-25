@@ -35,6 +35,7 @@ class Snapshot:
         "children",
         "pins",
         "ends_turn",
+        "prompt_end",
         "alive",
         "last_use",
     )
@@ -71,6 +72,8 @@ class Snapshot:
         self.children: list[BlockHash] = untracked_list()
         self.pins = 0
         self.ends_turn = False
+        # The last boundary inside the prompt of that turn.
+        self.prompt_end = 0
         self.alive = True
         # Clock value of the last unpin.
         self.last_use = 0
@@ -104,6 +107,8 @@ class SnapshotLayout:
         # a hit at `p` for `L` tokens needs their blocks in `[L - reach, p)`.
         self.tail_groups = groups["tail"]
         self.state_groups = {**groups["window"], **groups["checkpoint"]}
+        # At its end, a request saves a newer recurrent state, but no newer window.
+        self.saves_newer_states = bool(groups["checkpoint"]) and not groups["window"]
         self.prefix_group_ids = (*self.kv_group_ids, *self.state_groups)
         self.cacheable_group_ids = (*self.prefix_group_ids, *self.tail_groups)
         self.sub_block = any(block_sizes[g] > alignment for g in self.prefix_group_ids)

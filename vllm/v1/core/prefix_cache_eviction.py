@@ -85,6 +85,7 @@ class SnapshotLRU:
                         held = (b for gid in gids for b in parent.blocks[gid])
                         if (
                             parent not in passed
+                            or parent.pins
                             or len(parent.children) > 1
                             or all(b.ref_cnt or b.cache_ref_cnt > 1 for b in held)
                         ):
@@ -118,6 +119,6 @@ class SnapshotLRU:
         if len(last) <= i or not (is_remote or last[1].position == resumed):
             return
         old = last[i]
-        if old in self.lru and len(old.children) == 1:
+        if old in self.lru and len(old.children) == 1 and not old.pins:
             del self.lru[old]
             self.deprioritized[old] = None

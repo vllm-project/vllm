@@ -73,6 +73,9 @@ class SnapshotCache:
         ] = {}
         # The position where each running request resumed.
         self.resumed: dict[str, int] = {}
+        # How many of the last turns resumed at the end of the prompt of the turn
+        # before, and how many behind it, in the answer.
+        self.num_turns_from = [0, 0]
         # States that running requests keep allocated for others.
         self.held_states: dict[str, list[KVCacheBlock]] = {}
         # Where prompts part, by the key of the shared prefix. The one used last is
@@ -367,6 +370,16 @@ class SnapshotCache:
                 self._hold_shared_states(request.request_id, node)
             self._move_pin(request.request_id, node)
             self.resumed[request.request_id] = node.position
+            children = (self.nodes[key] for key in node.children)
+            # At a fork, others are not the next turn of the same conversation.
+            if node.key not in self.forks and (
+                node.ends_turn or any(c.prompt_end == node.position for c in children)
+            ):
+                is_behind = node.ends_turn and node.prompt_end < node.position
+                self.num_turns_from[is_behind] += 1
+                if sum(self.num_turns_from) >= 64:
+                    # Follow the traffic.
+                    self.num_turns_from = [n // 2 for n in self.num_turns_from]
 
     def _hold_shared_states(self, request_id: str, node: Snapshot) -> None:
         """Keep the states at a fork allocated while the request runs. It keeps the
@@ -390,13 +403,32 @@ class SnapshotCache:
         """Give up the states that the request keeps for others."""
         self.pools[0].free_blocks(self.held_states.pop(request_id, ()))
 
+    def _is_left_behind(self, node: Snapshot) -> bool:
+        """Whether the state at the end of a running prompt can go like that of an
+        idle request. The request saves a newer one at its end, so this one only
+        serves a next turn that resumes here, mostly because it drops the answer. It
+        is worth more per block than an idle conversation of the same length if
+        P(resumes here) * all blocks up to `node` > blocks of the state."""
+        layout = self.layout
+        if not (layout.saves_newer_states and node.resumable):
+            return False
+        num_states = sum(len(node.blocks[gid]) for gid in layout.state_groups)
+        num_blocks = num_states + sum(
+            node.position // layout.block_sizes[gid] for gid in layout.kv_group_ids
+        )
+        here, behind = self.num_turns_from
+        return here * num_blocks <= (here + behind) * num_states
+
     def _move_pin(self, request_id: str, node: Snapshot | None) -> None:
-        """Move the request's single pin. Only unpinned nodes can be evicted."""
+        """Move the request's single pin. Of a pinned node, eviction can only take the
+        state."""
         old = self.tips.pop(request_id, None)
         if node is not None:
             self.tips[request_id] = node
             node.pins += 1
             self.eviction.discard(node)
+            if self._is_left_behind(node):
+                self.eviction.add(node)
         if old is None:
             return
         old.pins -= 1
@@ -407,6 +439,9 @@ class SnapshotCache:
         if old.resumable or (is_tail and any(old.blocks)):
             queue = bool(self.layout.state_groups) or not old.children
             self.eviction.add(old, queue)
+            if node is not None:
+                # It is further down the same path, so `old` goes first.
+                self.eviction.touch(node)
         else:
             self._drop(old)
 
@@ -796,6 +831,8 @@ class SnapshotCache:
             # the parent. Evict the tip first.
             self.eviction.touch(tip.parent)
         if completed_turn:
+            step = self.layout.alignment
+            tip.prompt_end = round_down(request.num_prompt_tokens, step)
             self.eviction.finish_turn(tip, resumed, is_remote)
 
     def emit_hit_events(
@@ -849,7 +886,7 @@ class SnapshotCache:
         for node in itertools.islice(self.eviction, limit):
             passed.add(node)
             while True:
-                if num_lost.get(node, 0) < len(node.children):
+                if node.pins or num_lost.get(node, 0) < len(node.children):
                     yield from self.spare(node, reversed(gids))
                     break
                 yield from self._from_end(node, gids)
