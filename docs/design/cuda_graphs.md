@@ -179,7 +179,7 @@ Each step  scheduled requests -------------> dispatch
 
 - **At startup**, the manager warms up selected shapes without replay. It captures piecewise graphs first, then full graphs, largest shapes first within each mode. This lets later captures reuse space in the graph pool.
 - **At dispatch**, the manager checks the batch against the captured shapes. LoRA specialization and the number of microbatches can constrain a match. Data-parallel ranks may need to agree on a larger padded size.
-- **At execution**, the manager replays a full graph directly. For breakable piecewise execution, the [wrapper][vllm.compilation.breakable_cudagraph.BreakableCUDAGraphWrapper] runs the saved sequence of graph segments and eager calls. In `NONE`, the runner calls the model without replay. The model may still be compiled.
+- **At execution**, the manager replays a full graph directly. For breakable piecewise execution, the [wrapper][vllm.compilation.breakable_cudagraph.BreakableCUDAGraphWrapper] runs the saved sequence of graph segments and eager calls. In `NONE`, the runner calls the model without replay.
 
 ## Usage guide
 
