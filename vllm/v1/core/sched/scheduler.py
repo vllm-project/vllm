@@ -2129,6 +2129,7 @@ class Scheduler(SchedulerInterface):
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
         request.status = RequestStatus.PREEMPTED
+        self._forget_unconfirmed_loads(request)
         self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
@@ -3677,6 +3678,19 @@ class Scheduler(SchedulerInterface):
 
         return valid_requests
 
+    def _forget_unconfirmed_loads(self, request: Request) -> None:
+        """Drop the keys of what `request`, which ends or is preempted, computed from
+        a load that can still fail. The report would not find it any more."""
+        for req_id, loaded in self._sync_kv_load_blocks.items():
+            computed = self.kv_cache_manager.get_block_ids_from_first_of(
+                request.request_id, loaded
+            )
+            unsafe = [computed, loaded if req_id == request.request_id else None]
+            for block_ids in filter(None, unsafe):
+                self.kv_cache_manager.evict_blocks_by_group([*map(set, block_ids)])
+                # Freeing must not cache them again.
+                request.num_computed_tokens = 0
+
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -3688,6 +3702,7 @@ class Scheduler(SchedulerInterface):
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
+        self._forget_unconfirmed_loads(request)
 
         # EC Connector: mirror the KV hook. The contract requires firing
         # before the encoder cache is freed so the connector can inspect

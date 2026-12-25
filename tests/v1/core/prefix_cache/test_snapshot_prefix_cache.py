@@ -1432,6 +1432,41 @@ def test_failed_load_restarts_from_the_beginning(layout, is_async, mode):
     assert request.num_computed_tokens <= 100
 
 
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+@pytest.mark.parametrize("preempt", [False, True])
+@pytest.mark.parametrize("layout", ["fa", "mamba-only", "swa+mamba"])
+def test_requests_that_end_before_a_load_fails_leave_nothing(layout, preempt, mode):
+    """The report comes too late to find them. What they computed from the load must
+    not stay in the cache, also not that of a request that shares the blocks, nor
+    behind blocks that someone could compute again."""
+    offers = [(64, False), (0, False)]
+    scheduler = _connector_scheduler(layout, lambda *_: offers.pop(0), mode=mode)
+    request, sharer = _request(range(97)), _request([*range(96), *range(500, 534)])
+    scheduler.add_request(request)
+    while request.num_computed_tokens < 97:
+        scheduler.schedule()
+    scheduler.add_request(sharer)
+    [shared] = scheduler.schedule().scheduled_new_reqs
+    assert shared.num_computed_tokens == 96
+    if preempt:
+        for r in (request, sharer):
+            scheduler.running.remove(r)
+            scheduler._preempt_request(r, 0.0, drop_stale_output=True)
+    else:
+        ids = {request.request_id, sharer.request_id}
+        scheduler.finish_requests(ids, RequestStatus.FINISHED_ABORTED)
+    blocks = scheduler.kv_cache_manager.block_pool.blocks
+    assert not any(block.block_hash for block in blocks)
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+def test_a_load_that_arrives_stays_cached(mode):
+    """Also if the step that loads it is the last one of its request."""
+    scheduler = _connector_scheduler("mamba", lambda *_: (64, False), mode=mode)
+    _run(scheduler, _request(range(97)))
+    assert _hit(scheduler, range(97)) == 96
+
+
 def test_remote_state_cannot_replace_missing_window():
     scheduler = _scheduler("swa+mamba")
     manager = scheduler.kv_cache_manager
