@@ -1493,6 +1493,44 @@ class TestDetectMergeInlineSystem:
     3. No template provided → safe default: merge
     """
 
+    @pytest.mark.asyncio
+    async def test_server_template_merges_inline_system_and_keeps_kwargs(self):
+        from tests.config_utils import create_test_vllm_config
+        from vllm.renderers.hf import HfRenderer
+        from vllm.renderers.online_renderer import OnlineRenderer
+        from vllm.tokenizers import get_tokenizer
+
+        tokenizer = get_tokenizer("vllm/tiny-random-LlamaForCausalLM")
+        renderer = HfRenderer(create_test_vllm_config(), tokenizer)
+        template = Q35_TEMPLATE + (
+            "{% for m in messages %}{{ m.role }} {% endfor %}{{ suffix }}"
+        )
+        renderer.set_chat_template_config(
+            ChatTemplateConfig(chat_template=template, trust_request_chat_template=True)
+        )
+        online = OnlineRenderer(renderer.model_config, renderer, request_logger=None)
+        request = _make_request(
+            [
+                {"role": "user", "content": "Hello"},
+                {"role": "system", "content": "Reminder"},
+                {"role": "user", "content": "Continue"},
+            ],
+            chat_template_kwargs={"suffix": "done"},
+        )
+        try:
+            merge = AnthropicServingMessages._should_merge_inline_system(online)
+            chat_request = _convert(request, merge_inline_system=merge)
+            result = await online.render_chat(chat_request)
+        finally:
+            renderer.shutdown()
+
+        assert isinstance(result, tuple)
+        _, (prompt,) = result
+        assert prompt["type"] == "token"
+        assert prompt["prompt_token_ids"] == tokenizer.encode(
+            "system user user done", add_special_tokens=False
+        )
+
     def test_qwen_template_requires_merge(self):
         """Template with loop.first guard rejects mid-conversation system."""
         assert (
@@ -1622,7 +1660,7 @@ class TestDetectMergeInlineSystem:
 
         mock_logger = MagicMock()
         monkeypatch.setattr(serving_mod, "logger", mock_logger)
-        renderer = MagicMock(chat_template_config=None)
+        renderer = MagicMock(chat_template_config=ChatTemplateConfig())
         renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
             renderer
         )
@@ -2001,7 +2039,7 @@ class TestToolUseStopReason:
 
 class TestClientErrorResponses:
     @staticmethod
-    def _make_api_app(handler: MagicMock):
+    def _make_api_app(handler: MagicMock | None = None):
         app = FastAPI()
         attach_router(app)
         app.state.args = Namespace(log_error_stack=False)
@@ -2028,6 +2066,24 @@ class TestClientErrorResponses:
         with pytest.raises(ValidationError) as exc_info:
             _StubRequest(stop=["a"] * 6)
         return exc_info.value
+
+    @pytest.mark.parametrize("suffix", ["", "/count_tokens", "/render"])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_rejects_chat_template_override(self, suffix, nested):
+        from vllm.entrypoints.scale_out.render.api_router import router
+
+        app = self._make_api_app()
+        app.include_router(router)
+        body = self._request_body()
+        if suffix == "/count_tokens":
+            del body["max_tokens"]
+        override = {"chat_template": "{{ messages }}"}
+        body.update({"chat_template_kwargs": override} if nested else override)
+        with TestClient(app) as client:
+            response = client.post(f"/v1/messages{suffix}", json=body)
+
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+        assert "chat_template" in response.json()["error"]["message"]
 
     def test_validation_error_returns_bad_request(self):
         """A pydantic ValidationError during Anthropic->OpenAI conversion is
