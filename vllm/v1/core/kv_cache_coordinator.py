@@ -19,6 +19,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
     MambaManager,
+    SingleTypeKVCacheManager,
     SlidingWindowManager,
     SparseSlidingWindowManager,
     create_single_type_manager,
@@ -192,6 +193,63 @@ class KVCacheCoordinator(ABC):
         ordered = sorted(classes.values(), key=lambda idxs: idxs[0])
         return tuple((idxs[0], tuple(idxs[1:])) for idxs in ordered)
 
+    def _get_num_blocks_to_allocate_for_manager(
+        self,
+        group_idx: int,
+        manager: SingleTypeKVCacheManager,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_encoder_tokens: int,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool,
+        prefill_end: int,
+        num_prompt_tokens: int | None,
+        reachable_boundaries: Sequence[int],
+    ) -> int:
+        if isinstance(manager, CrossAttentionManager):
+            # For cross-attention, we issue a single static allocation
+            # of blocks based on the number of encoder input tokens.
+            return manager.get_num_blocks_to_allocate(
+                request_id,
+                num_encoder_tokens,
+                [],
+                0,
+                0,
+                num_encoder_tokens,
+                apply_admission_cap=apply_admission_cap,
+            )
+        if isinstance(manager, MambaManager):
+            return manager.get_num_blocks_to_allocate(
+                request_id,
+                num_tokens,
+                new_computed_blocks[group_idx],
+                total_computed_tokens,
+                num_local_computed_tokens,
+                num_tokens_main_model,
+                apply_admission_cap=apply_admission_cap,
+                prefill_end=prefill_end,
+                num_prompt_tokens=num_prompt_tokens,
+                retention_interval=self.retention_interval,
+            )
+        return manager.get_num_blocks_to_allocate(
+            request_id,
+            num_tokens,
+            new_computed_blocks[group_idx],
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            apply_admission_cap=apply_admission_cap,
+            prefill_end=prefill_end,
+            **(
+                {"reachable_boundaries": reachable_boundaries}
+                if isinstance(manager, SparseSlidingWindowManager)
+                else {}
+            ),
+        )
+
     def get_num_blocks_to_allocate(
         self,
         request_id: str,
@@ -238,94 +296,43 @@ class KVCacheCoordinator(ABC):
 
         """
         if self._twin_groups is not None and not any(new_computed_blocks):
-            num_blocks_to_allocate = 0
-            for rep_idx, twin_idxs in self._twin_groups:
-                manager = self.single_type_managers[rep_idx]
-                if isinstance(manager, CrossAttentionManager):
-                    rep_n = manager.get_num_blocks_to_allocate(
-                        request_id,
-                        num_encoder_tokens,
-                        [],
-                        0,
-                        0,
-                        num_encoder_tokens,
-                        apply_admission_cap=apply_admission_cap,
-                    )
-                elif isinstance(manager, MambaManager):
-                    rep_n = manager.get_num_blocks_to_allocate(
-                        request_id,
-                        num_tokens,
-                        new_computed_blocks[rep_idx],
-                        total_computed_tokens,
-                        num_local_computed_tokens,
-                        num_tokens_main_model,
-                        apply_admission_cap=apply_admission_cap,
-                        prefill_end=prefill_end,
-                        num_prompt_tokens=num_prompt_tokens,
-                        retention_interval=self.retention_interval,
-                    )
-                else:
-                    rep_n = manager.get_num_blocks_to_allocate(
-                        request_id,
-                        num_tokens,
-                        new_computed_blocks[rep_idx],
-                        total_computed_tokens,
-                        num_local_computed_tokens,
-                        num_tokens_main_model,
-                        apply_admission_cap=apply_admission_cap,
-                        prefill_end=prefill_end,
-                        **(
-                            {"reachable_boundaries": reachable_boundaries}
-                            if isinstance(manager, SparseSlidingWindowManager)
-                            else {}
-                        ),
-                    )
-                num_blocks_to_allocate += rep_n * (1 + len(twin_idxs))
-            return num_blocks_to_allocate
-        num_blocks_to_allocate = 0
-        for i, manager in enumerate(self.single_type_managers):
-            if isinstance(manager, CrossAttentionManager):
-                # For cross-attention, we issue a single static allocation
-                # of blocks based on the number of encoder input tokens.
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_encoder_tokens,
-                    [],
-                    0,
-                    0,
-                    num_encoder_tokens,
-                    apply_admission_cap=apply_admission_cap,
-                )
-            elif isinstance(manager, MambaManager):
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+            return sum(
+                self._get_num_blocks_to_allocate_for_manager(
+                    rep_idx,
+                    self.single_type_managers[rep_idx],
                     request_id,
                     num_tokens,
-                    new_computed_blocks[i],
+                    new_computed_blocks,
+                    num_encoder_tokens,
                     total_computed_tokens,
                     num_local_computed_tokens,
                     num_tokens_main_model,
-                    apply_admission_cap=apply_admission_cap,
-                    prefill_end=prefill_end,
-                    num_prompt_tokens=num_prompt_tokens,
-                    retention_interval=self.retention_interval,
+                    apply_admission_cap,
+                    prefill_end,
+                    num_prompt_tokens,
+                    reachable_boundaries,
                 )
-            else:
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_tokens,
-                    new_computed_blocks[i],
-                    total_computed_tokens,
-                    num_local_computed_tokens,
-                    num_tokens_main_model,
-                    apply_admission_cap=apply_admission_cap,
-                    prefill_end=prefill_end,
-                    **(
-                        {"reachable_boundaries": reachable_boundaries}
-                        if isinstance(manager, SparseSlidingWindowManager)
-                        else {}
-                    ),
-                )
-        return num_blocks_to_allocate
+                * (1 + len(twin_idxs))
+                for rep_idx, twin_idxs in self._twin_groups
+            )
+        return sum(
+            self._get_num_blocks_to_allocate_for_manager(
+                i,
+                manager,
+                request_id,
+                num_tokens,
+                new_computed_blocks,
+                num_encoder_tokens,
+                total_computed_tokens,
+                num_local_computed_tokens,
+                num_tokens_main_model,
+                apply_admission_cap,
+                prefill_end,
+                num_prompt_tokens,
+                reachable_boundaries,
+            )
+            for i, manager in enumerate(self.single_type_managers)
+        )
 
     def allocate_new_computed_blocks(
         self,
@@ -480,6 +487,42 @@ class KVCacheCoordinator(ABC):
                     if type(rep) is SlidingWindowManager
                     else 0
                 )
+                partial_block: KVCacheBlock | None = None
+                before_partial: tuple[object, int | None, int] | None = None
+                if (
+                    twin_idxs
+                    and type(rep) is FullAttentionManager
+                    and rep.block_size != rep.block_pool.hash_block_size
+                ):
+                    rep_blocks = rep.req_to_blocks.get(request.request_id)
+                    if rep_blocks:
+                        hash_bs = rep.block_pool.hash_block_size
+                        boundary = min(
+                            get_reusable_prefix_length(
+                                request.num_prompt_tokens,
+                                num_hash_lookahead_tokens=(
+                                    rep.block_pool.num_hash_lookahead_tokens
+                                ),
+                                alignment_tokens=hash_bs,
+                            ),
+                            len(request.block_hashes) * hash_bs,
+                        )
+                        if (
+                            0 < boundary <= num_cacheable_tokens
+                            and boundary % rep.block_size != 0
+                        ):
+                            block_idx = boundary // rep.block_size
+                            if block_idx < len(rep_blocks):
+                                partial_block = rep_blocks[block_idx]
+                                before_partial = (
+                                    partial_block.block_hash,
+                                    partial_block.block_hash_num_tokens,
+                                    len(
+                                        rep.block_pool.cached_block_hashes_by_block.get(
+                                            partial_block.block_id, ()
+                                        )
+                                    ),
+                                )
                 rep.cache_blocks(
                     request,
                     num_cacheable_tokens,
@@ -488,11 +531,26 @@ class KVCacheCoordinator(ABC):
                 )
                 if not twin_idxs:
                     continue
-                changed = rep.num_cached_block.get(
-                    request.request_id, 0
-                ) != before_cached or (
-                    type(rep) is SlidingWindowManager
-                    and len(rep.cached_block_ids_this_step) != before_step
+                partial_changed = (
+                    partial_block is not None
+                    and (
+                        partial_block.block_hash,
+                        partial_block.block_hash_num_tokens,
+                        len(
+                            rep.block_pool.cached_block_hashes_by_block.get(
+                                partial_block.block_id, ()
+                            )
+                        ),
+                    )
+                    != before_partial
+                )
+                changed = (
+                    rep.num_cached_block.get(request.request_id, 0) != before_cached
+                    or partial_changed
+                    or (
+                        type(rep) is SlidingWindowManager
+                        and len(rep.cached_block_ids_this_step) != before_step
+                    )
                 )
                 if changed:
                     for twin_idx in twin_idxs:
