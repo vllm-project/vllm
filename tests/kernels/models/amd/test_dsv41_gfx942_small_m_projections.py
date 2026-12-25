@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm import envs
 from vllm.config import (
     CompilationConfig,
     CompilationMode,
@@ -56,6 +57,7 @@ def aiter_gemm(monkeypatch):
     switch(True)
     spy = Mock()
     spy.off = lambda: switch(False)
+    spy.clear = clear
     for op, name in (
         (linear, "gemm_bf16_small_m"),
         (grouped, "batched_gemm_bf16_small_m"),
@@ -174,6 +176,18 @@ def test_other_calls_keep_the_current_path(aiter_gemm):
     aiter_gemm.off()
     linear(x[:1])
     project(o[:1])
+    assert not aiter_gemm.mock_calls
+
+
+@torch.inference_mode()
+def test_batch_invariant_mode_keeps_the_current_path(aiter_gemm, monkeypatch):
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    aiter_gemm.clear()
+    layer, linear = _mxfp8_layer(*WQ_B)
+    _, project = _wo_a_layer()
+    assert layer._small_m_weight is None
+    linear(torch.randn(1, 1280, device="cuda").bfloat16())
+    project(_attn_out(1))
     assert not aiter_gemm.mock_calls
 
 

@@ -6,6 +6,7 @@ from types import ModuleType
 
 import torch
 
+from vllm import envs
 from vllm.config import CompilationMode, get_current_vllm_config_or_none
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
@@ -27,7 +28,7 @@ def _gemm_small_m_op() -> ModuleType | None:
     """AITER's BF16 GEMM of up to 16 rows on gfx942, None if absent or off."""
     from vllm._aiter_ops import rocm_aiter_ops
 
-    if not rocm_aiter_ops.is_linear_enabled():
+    if envs.VLLM_BATCH_INVARIANT or not rocm_aiter_ops.is_linear_enabled():
         return None
     try:
         from aiter.ops.asm import gemm_bf16_small_m
