@@ -2247,7 +2247,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and the free-memory baseline) under VLLM_CACHE_ROOT/startup_plan/,
     # keyed by a hardware+config fingerprint, and later boots auto-apply it
     # -- skipping memory profiling -- when the fingerprint matches and
-    # current free memory >= the recorded baseline.
+    # current free memory >= the recorded baseline. Applies only to
+    # estimate-based sizing (no-op when the extensible KV cache is enabled).
     # See vllm/v1/worker/startup_plan.py.
     "VLLM_ENABLE_STARTUP_PLAN": lambda: bool(
         int(os.getenv("VLLM_ENABLE_STARTUP_PLAN", "0"))

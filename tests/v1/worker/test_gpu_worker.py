@@ -503,14 +503,22 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
 # saved by Worker.determine_available_memory / compile_or_warm_up_model.
 
 
-def _plan_worker(config_hash="abc123", free_memory=78 * GiB_bytes, kv_bytes=None):
+def _plan_worker(
+    config_hash="abc123",
+    free_memory=78 * GiB_bytes,
+    kv_bytes=None,
+    extensible=False,
+):
     """The minimal Worker surface the startup-plan entry points touch."""
     return SimpleNamespace(
         vllm_config=SimpleNamespace(compile_factors=lambda: {"id": config_hash}),
         rank=0,
         parallel_config=SimpleNamespace(world_size=1),
         init_snapshot=SimpleNamespace(free_memory=free_memory),
-        cache_config=SimpleNamespace(kv_cache_memory_bytes=kv_bytes),
+        cache_config=SimpleNamespace(
+            kv_cache_memory_bytes=kv_bytes,
+            enable_extensible_kv_cache=extensible,
+        ),
         _pp_transport=None,
     )
 
@@ -582,6 +590,21 @@ def test_startup_plan_rejects_budget_recorded_before_aux_capture(plan_env):
     maybe_apply_startup_plan(worker)
 
     assert worker.cache_config.kv_cache_memory_bytes is None
+
+
+def test_startup_plan_skips_extensible_kv_cache(plan_env):
+    """Startup plans must neither save nor apply under the extensible KV cache,
+    whose sizing happens post-warmup and whose toggle is excluded from
+    `compile_factors`."""
+    maybe_save_startup_plan(_plan_worker(extensible=True), 50 * GiB_bytes)
+    estimate_worker = _plan_worker(extensible=False)
+    maybe_apply_startup_plan(estimate_worker)
+    assert estimate_worker.cache_config.kv_cache_memory_bytes is None
+
+    maybe_save_startup_plan(_plan_worker(extensible=False), 50 * GiB_bytes)
+    extensible_worker = _plan_worker(extensible=True)
+    maybe_apply_startup_plan(extensible_worker)
+    assert extensible_worker.cache_config.kv_cache_memory_bytes is None
 
 
 # Memory accounting of the profiling run (Worker.determine_available_memory).
@@ -787,6 +810,88 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
 
     sampler = ["sampler"] if is_last_rank else []
     assert log == ["forward", *sampler, "sync_check"]
+
+
+@pytest.mark.parametrize("extensible", [False, True])
+def test_compile_or_warm_up_skips_estimate_advisory_for_extensible_kv_cache(
+    monkeypatch: pytest.MonkeyPatch, caplog_vllm, extensible: bool
+):
+    """Under the extensible KV cache, skip the pre-warmup `--kv-cache-memory`
+    advisory and startup-plan save; post-warmup sizing measures the final cache
+    later in `_compile_or_warm_up_model`."""
+    saved: list[int] = []
+    monkeypatch.setattr(gpu_worker, "kernel_warmup", lambda worker: None)
+    monkeypatch.setattr(gpu_worker, "warmup_kernels", lambda *args: None)
+    monkeypatch.setattr(gpu_worker, "run_kv_cache_sizing_warmup", lambda *args: None)
+    monkeypatch.setattr(
+        gpu_worker, "preserve_serving_state", lambda runner: nullcontext()
+    )
+    monkeypatch.setattr(gpu_worker, "freeze_gc_heap", lambda: None)
+    monkeypatch.setattr(gpu_worker, "set_random_seed", lambda *args: None)
+    monkeypatch.setattr(gpu_worker, "enable_gpu_sync_check", lambda: None)
+    monkeypatch.setattr(
+        gpu_worker.torch.accelerator, "reset_peak_memory_stats", lambda *args: None
+    )
+    monkeypatch.setattr(
+        gpu_worker, "maybe_save_startup_plan", lambda w, b: saved.append(b)
+    )
+    monkeypatch.setattr(gpu_worker, "measure_kv_cache_blocks", lambda *args, **kw: 16)
+    monkeypatch.setattr(gpu_worker, "_min_across_ranks", lambda x: x)
+    monkeypatch.setattr(gpu_worker.current_platform, "is_rocm", lambda: False)
+
+    compilation_config = SimpleNamespace(
+        mode=gpu_worker.CompilationMode.NONE,
+        compilation_time=0.0,
+        encoder_compilation_time=0.0,
+    )
+    kv_cache = SimpleNamespace(
+        min_committed_blocks=1,
+        commit=lambda *args, **kwargs: None,
+        record_transient_peak=lambda: None,
+        release_physical=lambda: None,
+        recommit=lambda: None,
+    )
+    worker = SimpleNamespace(
+        device=torch.device("cpu"),
+        vllm_config=SimpleNamespace(
+            compilation_config=compilation_config,
+            kernel_config=SimpleNamespace(enable_jit_warmup=False),
+        ),
+        cache_config=SimpleNamespace(
+            enable_extensible_kv_cache=extensible,
+            kv_cache_memory_bytes=None,
+            resolved_gpu_memory_utilization=1.0 if extensible else 0.9,
+        ),
+        model_config=SimpleNamespace(enforce_eager=True, seed=0),
+        parallel_config=SimpleNamespace(data_parallel_index=0),
+        compilation_config=compilation_config,
+        model_runner=SimpleNamespace(
+            model=None,
+            is_pooling_model=True,
+            maybe_remove_all_loras=lambda lora_config: None,
+            lora_config=None,
+            extensible_kv_cache=kv_cache if extensible else None,
+        ),
+        model_share_engine=None,
+        _maybe_activate_jit_monitor=lambda: None,
+        execute_model=lambda *args: None,
+        sample_tokens=lambda *args: None,
+        init_snapshot=SimpleNamespace(
+            free_memory=30 * GiB_bytes, total_memory=31 * GiB_bytes
+        ),
+        init_free_memory=30 * GiB_bytes,
+        requested_memory=(31 if extensible else 28) * GiB_bytes,
+        total_consumed=25 * GiB_bytes,
+        peak_activation_memory=GiB_bytes,
+        available_kv_cache_memory_bytes=5 * GiB_bytes,
+    )
+
+    gpu_worker.Worker._compile_or_warm_up_model(worker)
+
+    assert ("Replace gpu_memory_utilization config with" in caplog_vllm.text) == (
+        not extensible
+    )
+    assert bool(saved) == (not extensible)
 
 
 def test_jit_monitor_activation_follows_enable_jit_warmup(

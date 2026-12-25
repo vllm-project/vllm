@@ -414,6 +414,57 @@ def test_measured_sizing_warns_when_utilization_withholds_memory(
     assert ("keeping" in caplog_vllm.text) == warns
 
 
+@pytest.mark.parametrize(
+    ("transient_gib", "expected_margin"),
+    [(0.2, "1.0 GiB safety margin"), (4, "3.0 GiB safety margin")],
+)
+def test_measured_sizing_logs_safety_margin(
+    monkeypatch, caplog_vllm, transient_gib, expected_margin
+):
+    """The post-warmup sizing log reports the safety margin alongside
+    transient activations so the KV cache accounting adds up."""
+    gib = 1 << 30
+    kv_cache = SimpleNamespace(
+        reserved_headroom_bytes=int(transient_gib * gib),
+        torch_reserve_growth_bytes=0,
+        physical_bytes=gib,
+        bytes_per_block=gib,
+        blocks_within=lambda num_bytes: num_bytes // gib,
+        physical_bytes_for=lambda num_blocks: num_blocks * gib,
+        set_torch_memory_limit=lambda limit: None,
+    )
+    accelerator = extensible_kv_cache.torch.accelerator
+    monkeypatch.setattr(accelerator, "synchronize", lambda *args: None)
+    monkeypatch.setattr(accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(accelerator, "memory_reserved", lambda *args: 0)
+    monkeypatch.setattr(
+        extensible_kv_cache.current_platform,
+        "free_device_memory",
+        lambda device: 20 * gib,
+    )
+    monkeypatch.setattr(
+        extensible_kv_cache,
+        "reserve_mm_ipc_gpu_memory",
+        lambda available, *args: available,
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(multimodal_config=None),
+        parallel_config=SimpleNamespace(),
+        cache_config=SimpleNamespace(gpu_memory_utilization=None),
+        kv_transfer_config=None,
+    )
+
+    extensible_kv_cache.measure_kv_cache_blocks(
+        kv_cache,
+        vllm_config,
+        torch.device("cpu"),
+        init_free_memory=30 * gib,
+        requested_memory=30 * gib,
+    )
+
+    assert expected_margin in caplog_vllm.text
+
+
 def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch):
     """On native UMA parts the page cache (e.g. prefetched weights) is reclaimable
     but cudaMemGetInfo reports it as used; sizing from the raw figure left
