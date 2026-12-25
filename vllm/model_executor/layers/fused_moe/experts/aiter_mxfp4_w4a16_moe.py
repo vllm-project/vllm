@@ -905,6 +905,10 @@ class AiterAsmW4A16Experts(AiterW4A16Experts):
         layer.moe_w4a16_ready = moe_w4a16_prepare(
             w13_weight, w2_weight, w13_weight_scale, w2_weight_scale
         )
+        # The new layout has the checkpoint's names and shapes. Mark it in the
+        # state dict, so that loading a saved one fails instead of converting twice.
+        mark = w13_weight.new_ones(1) if layer.moe_w4a16_ready else None
+        layer.register_buffer("moe_w4a16_layout", mark)
         return (
             w13_weight,
             w2_weight,

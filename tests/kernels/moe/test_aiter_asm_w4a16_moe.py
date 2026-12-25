@@ -20,6 +20,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     make_mxfp4_moe_quant_config,
     select_deepseek_v4_mxfp4_moe_backend,
 )
+from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
 moe_w4a16 = pytest.importorskip("aiter.ops.asm.moe_w4a16")
 
@@ -80,7 +81,6 @@ def _selected(config: FusedMoEConfig, name: str) -> Mxfp4MoeBackend | None:
 )
 def test_selected_on_request_for_deepseek_v4_pro_only(overrides, supported):
     config = _config(384, **overrides)
-    assert _selected(config, "auto") == DEFAULT
     assert (_selected(config, "aiter") == ASM) == supported
 
 
@@ -218,6 +218,45 @@ def test_activation_over_every_finite_bf16_gate():
     out = asm(*args, expert_map)
     assert out[:, :3072].count_nonzero() > out[:, :3072].numel() // 4
     assert torch.equal(out, default(*args, expert_map))
+
+
+@pytest.mark.parametrize(
+    "scale, requested, backend",
+    [(2, "auto", ASM), (1, "auto", DEFAULT), (1, "aiter", ASM)],
+)
+@torch.inference_mode()
+def test_layer_the_kernel_cannot_hold(scale, requested, backend):
+    config = _config(3072, 48, moe_backend="aiter")
+    weights = (*_weights(48, 6144, HIDDEN), *_weights(48, HIDDEN, 3072))
+    weights[1][3, 5, 7] = scale
+    method, layer = Mxfp4MoEMethod(config), torch.nn.Module()
+    method.num_experts, method.intermediate_size, method.hidden_size = 48, 3072, HIDDEN
+    expert_map = torch.full((EXPERTS,), -1, dtype=torch.int32, device="cuda")
+    expert_map[:48] = torch.arange(48, device="cuda").int()
+    layer.activation, layer.swiglu_limit = MoEActivation.SILU, LIMIT
+    layer.global_num_experts, layer.expert_map = EXPERTS, expert_map
+    layer.apply_router_weight_on_input = False
+    layer._expert_routing_tables = lambda: None
+    for name, value in zip(("w13", "w13_scale", "w2", "w2_scale"), weights):
+        name = name.replace("_", "_weight_") if "_" in name else f"{name}_weight"
+        layer.register_parameter(name, torch.nn.Parameter(value.clone(), False))
+    assert method.mxfp4_backend == ASM
+    method.moe.moe_backend = requested  # "auto" itself needs all experts on one device
+    method.process_weights_after_loading(layer)
+    experts = method.moe_kernel.fused_experts
+    assert method.mxfp4_backend == backend
+    assert type(experts) is backend_to_kernel_cls(backend)[0]
+    assert ("moe_w4a16_layout" in layer.state_dict()) == (scale == 2)
+    if requested == "aiter":
+        assert not experts.moe_w4a16_ready
+        return
+
+    def apply(hidden_states, topk_weights, ids, _):
+        return method.apply(layer, hidden_states, topk_weights, ids, None, None)
+
+    args = (*_inputs(64), expert_map)
+    want = _sum_by_slot(_experts(DEFAULT, config, weights), *args)
+    _assert_equal_up_to_sum_order(_sum_by_slot(apply, *args), want)
 
 
 @torch.inference_mode()

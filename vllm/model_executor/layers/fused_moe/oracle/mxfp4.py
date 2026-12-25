@@ -979,6 +979,15 @@ def select_mxfp4_moe_backend(
     )
 
 
+def _is_mi300x() -> bool:
+    """False as well if amdsmi cannot name the device."""
+    try:
+        return current_platform.get_device_name() == "AMD_Instinct_MI300X"
+    except Exception as e:
+        logger.debug("Failed to get the device name: %s", e)
+        return False
+
+
 def select_deepseek_v4_mxfp4_moe_backend(
     config: FusedMoEConfig,
 ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
@@ -1040,6 +1049,15 @@ def select_deepseek_v4_mxfp4_moe_backend(
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
             Mxfp4MoeBackend.TRITON_UNFUSED,
         ]
+        if (
+            envs.VLLM_ROCM_USE_AITER_MOE_W4A16_ASM
+            and config.num_local_experts == config.num_experts
+            and config.intermediate_size_per_partition == 3072
+            and _is_mi300x()
+        ):
+            # Measured on DeepSeek-V4-Pro's unsharded experts on MI300X only;
+            # sharded experts and MI325X stay opt-in.
+            priority_backends.insert(2, Mxfp4MoeBackend.AITER_ASM_MXFP4_BF16)
     else:
         priority_backends = _get_priority_backends()
 
