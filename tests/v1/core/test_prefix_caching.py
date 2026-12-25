@@ -742,6 +742,32 @@ def test_hisparse_host_pressure_shortens_snapshot_chain():
     assert manager.get_computed_blocks(resumed)[1] == 2 * size
 
 
+def test_hisparse_branch_saves_shared_prefix():
+    """The host pool shows where to save the Mamba state two prompts share."""
+    size = HISPARSE_BLOCK_SIZE
+    config = make_hisparse_kv_cache_config(32, 16)
+    mamba = _make_hybrid_kv_cache_config(size, config.num_blocks, ["mamba"])
+    config.kv_cache_groups.insert(0, mamba.kv_cache_groups[0])
+    manager = make_kv_cache_manager(
+        config, max_model_len=128, enable_caching=True, hash_block_size=size
+    )
+    shared = list(range(2 * size))
+    first = make_request("first", shared + [100] * (size + 1), size, sha256)
+    assert _allocate_scheduled(manager, first, first.num_tokens)
+    _publish_hisparse_pages(manager)
+    manager.new_step_starts()
+
+    branch = make_request("branch", shared + [200] * (size + 1), size, sha256)
+    _, hit, branch.shared_prefix_boundary = manager.get_computed_blocks(branch)
+    assert (hit, branch.shared_prefix_boundary) == (0, 2 * size)
+    assert _allocate_scheduled(manager, branch, 2 * size)
+    _publish_hisparse_pages(manager)
+    manager.new_step_starts()
+
+    sibling = make_request("sibling", shared + [300], size, sha256)
+    assert manager.get_computed_blocks(sibling)[1] == 2 * size
+
+
 def test_hisparse_host_pressure_skips_pages_with_pending_writes():
     """Idle indexer blocks cannot satisfy a host allocation."""
     manager = make_hisparse_kv_cache_manager(32, 6, enable_caching=True)

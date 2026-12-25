@@ -210,9 +210,7 @@ class KVCacheCoordinator(ABC):
         self.attention_groups = full + limited
         self.full_attention_group_id = full[0].group_ids[0] if full else None
         # A longer full-attention match tells prefill where to save window state.
-        self._detect_shared_prefix = bool(
-            full and limited and not full[0].manager_cls.retains_longer_hit
-        )
+        self._detect_shared_prefix = bool(full and limited)
         # Per request, how far we have checked completed tokens for snapshots.
         self._snapshot_cursor: dict[str, int] = {}
 
@@ -762,8 +760,9 @@ class KVCacheCoordinator(ABC):
         shared = hit
         if self._detect_shared_prefix and hit < end:
             full = self.attention_groups[0]
+            pool = cache.block_pools[full.group_ids[0]]
             shared = find_shared_prefix(
-                full, self.block_pool, block_hashes, hit, end, hit_granularity
+                full, pool, block_hashes, hit, end, hit_granularity
             )
             # A sibling can resume inside a retained window without a new index entry.
             boundary = min(shared, limit)
