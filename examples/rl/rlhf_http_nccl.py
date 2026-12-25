@@ -73,6 +73,9 @@ def start_vllm_server() -> subprocess.Popen:
         "--enforce-eager",
         "--load-format",
         "dummy",
+        # Leave headroom for the weight transfer's buffers, which vLLM doesn't reserve.
+        "--gpu-memory-utilization",
+        "0.7",
         "--port",
         str(SERVER_PORT),
         "--weight-transfer-config",
