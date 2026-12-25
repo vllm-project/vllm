@@ -44,7 +44,7 @@ from vllm.preload.utils import (
 from vllm.preload.weight_seed.utils import build_manifest, manifest_dtype
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, VllmConfig
+    from vllm.config import LoadConfig, ModelConfig, VllmConfig
 
 logger = init_logger(__name__)
 _CLIENT_TIMEOUT_S = 10.0
@@ -301,8 +301,19 @@ def vault_target_from_config(
     )
 
 
-def deposit_model_to_vault(model: nn.Module, target: VaultTarget) -> None:
-    """Materialize a disk-loaded model into VMM/memfd and deposit it into Vault."""
+def deposit_if_vault_enabled(
+    model: nn.Module,
+    vllm_config: "VllmConfig",
+    model_config: "ModelConfig",
+    load_config: "LoadConfig",
+) -> None:
+    """Materialize a disk-loaded model into VMM/memfd and deposit into Vault."""
+    is_draft = bool(
+        (load_config.model_loader_extra_config or {}).get("is_draft", False)
+    )
+    target = vault_target_from_config(vllm_config, model_config, is_draft=is_draft)
+    if target is None:
+        return
     try:
         entry = _materialize_for_vault(model, target.cache_key)
         put_vault_entry(target, entry)

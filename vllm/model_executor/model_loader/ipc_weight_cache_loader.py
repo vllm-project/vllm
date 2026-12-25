@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Read-only GPU weight loader backed by a local zero-CUDA WeightVault."""
 
-import dataclasses
 from copy import copy
 
 import torch
@@ -13,17 +12,11 @@ from vllm.config.load import LoadConfig
 from vllm.distributed import get_pp_group
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
-from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
-from vllm.model_executor.model_loader.model_share_loader import ModelShareLoader
 from vllm.model_executor.model_loader.utils import (
     build_model_from_processed_weights,
     get_draft_load_config,
 )
-from vllm.preload.daemon import (
-    deposit_model_to_vault,
-    vault_rpc,
-    vault_target_from_config,
-)
+from vllm.preload.daemon import vault_rpc
 from vllm.preload.ipc_backends.base import rebuild_entries, record_bytes
 from vllm.preload.protocol import (
     CacheConfigMismatchError,
@@ -76,13 +69,6 @@ class IpcWeightCacheLoader(BaseModelLoader):
         self.role = format_daemon_role(self.is_draft)
         self.charge_key = f"{self.socket_path}#{self.role}"
 
-    def _default_loader(self) -> DefaultModelLoader:
-        return DefaultModelLoader(
-            dataclasses.replace(
-                self.load_config, load_format="auto", model_loader_extra_config={}
-            )
-        )
-
     def get_external_weight_memory(self, vllm_config: VllmConfig) -> int:
         total = self._query_memory()
         if (
@@ -97,15 +83,15 @@ class IpcWeightCacheLoader(BaseModelLoader):
         return total
 
     def download_model(self, model_config: ModelConfig) -> None:
-        self._default_loader().download_model(model_config)
+        return None
 
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
-        self._default_loader().load_weights(model, model_config)
+        raise NotImplementedError("ipc_cache does not support weight reload")
 
     @instrument(span_name="Load model")
-    def load_model(
+    def load_model(  # type: ignore[override]
         self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
-    ) -> nn.Module:
+    ) -> nn.Module | None:
         check_weight_cache_loader_support(
             vllm_config, model_config, is_draft=self.is_draft
         )
@@ -119,25 +105,7 @@ class IpcWeightCacheLoader(BaseModelLoader):
                 raise
             logger.warning("Weight vault miss/unusable (%s); falling back", e)
             record_external_weight_fallback(self.charge_key)
-            if (
-                not self.is_draft
-                and vllm_config.model_share_config is not None
-                and vllm_config.model_share_config.peers
-            ):
-                cfg = dataclasses.replace(
-                    self.load_config,
-                    load_format="model_share",
-                    model_loader_extra_config={},
-                )
-                return ModelShareLoader(cfg).load_model(
-                    vllm_config, model_config, prefix
-                )
-            model = self._default_loader().load_model(vllm_config, model_config, prefix)
-            if target := vault_target_from_config(
-                vllm_config, model_config, is_draft=self.is_draft
-            ):
-                deposit_model_to_vault(model, target)
-            return model
+            return None
 
         model = build_model_from_processed_weights(
             vllm_config,

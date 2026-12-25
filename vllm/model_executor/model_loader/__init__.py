@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import dataclasses
 from typing import Literal
 
 from torch import nn
@@ -153,12 +154,31 @@ def get_model(
     prefix: str = "",
     load_config: LoadConfig | None = None,
 ) -> nn.Module:
-    loader = get_model_loader(load_config or vllm_config.load_config)
-    if model_config is None:
-        model_config = vllm_config.model_config
-    return loader.load_model(
-        vllm_config=vllm_config, model_config=model_config, prefix=prefix
+    load_config = load_config or vllm_config.load_config
+    model_config = model_config or vllm_config.model_config
+    if load_config.load_format not in ("ipc_cache", "model_share"):
+        return get_model_loader(load_config).load_model(
+            vllm_config=vllm_config, model_config=model_config, prefix=prefix
+        )
+    if load_config.load_format == "ipc_cache" and (
+        model := IpcWeightCacheLoader(load_config).load_model(
+            vllm_config, model_config, prefix
+        )
+    ):
+        return model
+    if model := ModelShareLoader(load_config).load_model(
+        vllm_config, model_config, prefix
+    ):
+        return model
+    local_cfg = dataclasses.replace(
+        load_config, load_format="auto", model_loader_extra_config={}
     )
+    model = DefaultModelLoader(local_cfg).load_model(vllm_config, model_config, prefix)
+    if load_config.load_format == "ipc_cache":
+        from vllm.preload.daemon import deposit_if_vault_enabled
+
+        deposit_if_vault_enabled(model, vllm_config, model_config, load_config)
+    return model
 
 
 __all__ = [
