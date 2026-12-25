@@ -9,17 +9,14 @@ prefill locally. Which bytes should it get from each prefill rank?
 NIXL and Mooncake can then share the logic that matches shards across
 ranks and translates them into byte ranges.
 
-## Why cutting a page in half fails
+## How GDN partitions a cache page
 
 Consider a Gated DeltaNet (GDN) layer with TP1 on prefill and TP2 on
-decode. Assume an unpadded page with a channel-first convolution layout.
-Each decode rank needs exactly half the bytes in the prefill page.
-**Which half?**
+decode. A single convolution state tensor stores input history for three
+channel groups, `conv/q`, `conv/k` and `conv/v`. TP splits each group
+independently by channel and the recurrent state by head.
 
-A GDN page stores the convolution state followed by the recurrent state.
-The convolution state holds input history for three sets of channels,
-`conv/q`, `conv/k` and `conv/v`. TP splits each of these by channel and
-the recurrent state by head.
+The diagram assumes an unpadded page with a channel-first convolution layout.
 
 ```text
                 conv/q      conv/k      conv/v  Recurrent state
@@ -38,13 +35,9 @@ D1   TP2     | q1  | k1  | v1  | R1  |
              +-----+-----+-----+-----+
 ```
 
-D0 needs the first half of **each component**. Suppose the convolution
-state occupies 192 bytes and the recurrent state occupies 256 bytes.
-D0 needs 96 bytes of convolution state and 128 bytes of recurrent state.
-
-Copying the first 224 bytes of the page would pass a size check. But D0
-would get all 192 bytes of convolution state and only 32 bytes of
-recurrent state.
+The GDN spec exposes **four views over two state tensors**. The same
+slicing rule applies to all four. D0 takes the first half of each prefill
+view along its TP axis and D1 takes the second.
 
 ## Where the layout decisions belong
 
