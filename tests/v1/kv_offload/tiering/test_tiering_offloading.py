@@ -1653,9 +1653,241 @@ class TestTieringOffloadingManager:
                 self._simulate_on_schedule_end()
                 finish.assert_not_called()
             self._simulate_on_schedule_end()
-            assert self.manager.lookup(keys[0], waiter) is LookupResult.HIT
+            assert self.manager.lookup([keys[0]], waiter)[0] is LookupResult.HIT
             finish.assert_called_once_with(_CTX)
         self.manager.on_request_finished(waiter)
+
+    @pytest.mark.parametrize("submitted", [False, True])
+    def test_finished_request_drops_promotion_of_pinned_key(
+        self, manager_setup, monkeypatch, submitted
+    ):
+        """A plan that already pinned the CPU copy of a key does not wait on its
+        promotion, so it does not keep a finished request's promotion."""
+        [key] = to_keys([1])
+        self.secondary_tier1.chunks[key] = True
+        held_jobs: list[TransferJob] = []
+        monkeypatch.setattr(self.secondary_tier1, "submit_load", held_jobs.append)
+        waiter = ReqContext(req_id="waiter")
+        for ctx in (_CTX, waiter):
+            self._start_request(ctx)
+            self._commit_promotion([key], ctx)
+        if submitted:
+            self._simulate_on_schedule_end()
+
+        # A GPU store lands the key first, and the waiter pins it.
+        trigger = StoreTrigger.ON_COMPUTE
+        assert self.manager.prepare_store([key], [16], waiter, trigger=trigger)
+        self.manager.complete_store([key], [16], waiter, trigger=trigger)
+        self.manager.on_request_finished(_CTX)
+        self._simulate_on_schedule_end()
+
+        if submitted:
+            [job] = held_jobs
+            assert not job.materialize()
+        else:
+            assert not held_jobs
+        assert self.manager.lookup([key], waiter)[0] is LookupResult.HIT
+
+    @pytest.mark.parametrize("primary_full", [False, True])
+    def test_finished_request_promotion_evicts_no_waiting_plans_residents(
+        self, manager_setup, monkeypatch, primary_full
+    ):
+        """A finished request's promotion pins the residents of every plan that
+        waits on it before it claims a slot, not only those of the first. If
+        there is no slot, it leaves none of them pinned."""
+        resident1, resident2, shared, secondary1, secondary2 = to_keys(range(1, 6))
+        others = to_keys(range(6, 9))
+        waiter1 = ReqContext(req_id="waiter1")
+        waiter2 = ReqContext(req_id="waiter2")
+        writer = ReqContext(req_id="writer")
+        for ctx in (_CTX, waiter1, waiter2, writer):
+            self._start_request(ctx)
+        self._write_primary([resident1, resident2], writer)
+        for key in (shared, secondary1, secondary2):
+            self.secondary_tier1.chunks[key] = True
+        held_jobs: list[TieringTransferJob] = []
+        monkeypatch.setattr(self.secondary_tier1, "submit_load", held_jobs.append)
+
+        self._commit_promotion([shared])
+        # Each waiter also promotes a key, which leaves its resident unpinned.
+        for ctx, plan in (
+            (waiter1, [resident1, shared, secondary1]),
+            (waiter2, [resident2, shared, secondary2]),
+        ):
+            assert self.manager.commit_hits(plan, positions_for(plan), ctx) is not None
+        self.manager.on_request_finished(_CTX)
+        self._simulate_on_schedule_end()
+        [job] = [job for job in held_jobs if list(job.requested_keys) == [shared]]
+
+        if primary_full:
+            assert self.primary_tier.prepare_write(others, {}, writer) is not None
+            assert not job.materialize()
+            assert self.primary_tier.is_evictable(resident1)
+            assert self.primary_tier.is_evictable(resident2)
+            return
+        # Fill the primary, so the claim must evict one of the newer chunks.
+        self._write_primary(others, writer)
+        assert job.materialize()
+        assert self.manager.lookup([resident1], waiter1)[0] is LookupResult.HIT
+        assert self.manager.lookup([resident2], waiter2)[0] is LookupResult.HIT
+        assert count_hits(self.primary_tier, others[1:]) == 2
+
+    def test_admit_counts_residents_waiting_on_a_finished_requests_promotion(
+        self, manager_setup, monkeypatch
+    ):
+        """Admission reserves room for the residents that a finished request's
+        promotion will pin for the plan waiting on it."""
+        residents = to_keys([1, 2])
+        shared, failing = to_keys([3, 4])
+        wanted = to_keys(range(5, 8))
+        others = to_keys(range(8, 11))
+        waiter = ReqContext(req_id="waiter")
+        newcomer = ReqContext(req_id="newcomer")
+        writer = ReqContext(req_id="writer")
+        for ctx in (_CTX, waiter, newcomer, writer):
+            self._start_request(ctx)
+        self._write_primary(residents, writer)
+        for key in (shared, failing, *wanted):
+            self.secondary_tier1.chunks[key] = True
+        held_jobs: list[TieringTransferJob] = []
+        monkeypatch.setattr(self.secondary_tier1, "submit_load", held_jobs.append)
+
+        self._commit_promotion([shared])
+        plan = [*residents, shared, failing]
+        assert self.manager.commit_hits(plan, positions_for(plan), waiter) is not None
+        self._simulate_on_schedule_end()
+        # The waiter's own promotion finds the primary full, which releases the
+        # waiter's pins while it still waits on the shared key.
+        assert self.primary_tier.prepare_write(others, {}, writer) is not None
+        [job] = [job for job in held_jobs if list(job.requested_keys) == [failing]]
+        assert not job.materialize()
+        self.secondary_tier1.completed_jobs.append(JobResult(job.job_id, success=False))
+        self.primary_tier.complete_write(others, {}, writer, success=False)
+        self.manager.on_request_finished(_CTX)
+
+        # 2 residents + the shared key + 3 promotions = 6 > 5 slots.
+        positions = positions_for(wanted)
+        assert self.manager.commit_hits(wanted, positions, newcomer) is None
+        # 2 residents + the shared key + 2 promotions = 5 fits.
+        assert self.manager.commit_hits(wanted[:2], positions[:2], newcomer) is not None
+
+    def test_finished_request_promotion_gives_up_unawaited_keys(
+        self, manager_setup, monkeypatch
+    ):
+        """A finished request's promotion neither reserves nor claims slots for
+        the keys that only the finished request wanted."""
+        shared, *unwanted = to_keys(range(1, 6))
+        others = to_keys(range(6, 9))
+        for key in (shared, *unwanted, *others):
+            self.secondary_tier1.chunks[key] = True
+        held_jobs: list[TransferJob] = []
+        monkeypatch.setattr(self.secondary_tier1, "submit_load", held_jobs.append)
+        waiter = ReqContext(req_id="waiter")
+        newcomer = ReqContext(req_id="newcomer")
+        for ctx in (_CTX, waiter, newcomer):
+            self._start_request(ctx)
+        self._commit_promotion([shared, *unwanted])
+        self._commit_promotion([shared], waiter)
+        self._simulate_on_schedule_end()
+        self.manager.on_request_finished(_CTX)
+
+        # The shared key and 4 promotions fill the 5 slots.
+        self._commit_promotion([*others, unwanted[0]], newcomer)
+        self._simulate_on_schedule_end()
+        job, newcomer_job = held_jobs
+        assert job.materialize()
+        assert list(job.keys) == [shared]
+        assert newcomer_job.materialize()
+        for done in held_jobs:
+            self.secondary_tier1.completed_jobs.append(
+                JobResult(done.job_id, success=True)
+            )
+        self._simulate_on_schedule_end()
+        assert self.manager.lookup([shared], waiter)[0] is LookupResult.HIT
+        assert self.manager.lookup([unwanted[0]], newcomer)[0] is LookupResult.HIT
+
+    @pytest.mark.parametrize("step_ended", [False, True])
+    def test_finished_request_promotion_ends_with_its_last_waiter(
+        self, manager_setup, monkeypatch, step_ended
+    ):
+        """Once the last waiting plan drops the key, the promotion claims no
+        slots, and the end of the step finishes the request on its tiers."""
+        [key] = to_keys([1])
+        self.secondary_tier1.chunks[key] = True
+        held_jobs: list[TransferJob] = []
+        monkeypatch.setattr(self.secondary_tier1, "submit_load", held_jobs.append)
+        waiter = ReqContext(req_id="waiter")
+        for ctx in (_CTX, waiter):
+            self._start_request(ctx)
+            self._commit_promotion([key], ctx)
+        self._simulate_on_schedule_end()
+        self.manager.on_request_finished(_CTX)
+
+        with patch.object(self.secondary_tier1, "on_request_finished") as finish:
+            assert self.manager.commit_hits((), (), waiter) is None
+            finish.assert_not_called()
+            if step_ended:
+                self._simulate_on_schedule_end()
+                finish.assert_called_once_with(_CTX)
+        [job] = held_jobs
+        assert not job.materialize()
+
+    @pytest.mark.parametrize("source_finished", [False, True])
+    def test_recommit_in_the_same_step_keeps_submitted_promotion(
+        self, manager_setup, monkeypatch, source_finished
+    ):
+        """A request whose prefix grows releases its plan and commits it again
+        in every step. That must not restart the load it waits on."""
+        [key] = to_keys([1])
+        self.secondary_tier1.chunks[key] = True
+        held_jobs: list[TransferJob] = []
+        monkeypatch.setattr(self.secondary_tier1, "submit_load", held_jobs.append)
+        waiter = ReqContext(req_id="waiter")
+        for ctx in (_CTX, waiter) if source_finished else (waiter,):
+            self._start_request(ctx)
+            self._commit_promotion([key], ctx)
+        self._simulate_on_schedule_end()
+        if source_finished:
+            self.manager.on_request_finished(_CTX)
+
+        assert self.manager.commit_hits((), (), waiter) is None
+        self._commit_promotion([key], waiter)
+        self._simulate_on_schedule_end()
+        [job] = held_jobs
+        assert job.materialize()
+
+    @pytest.mark.parametrize("held_by", ["store", "promotion", "reset"])
+    def test_tier_that_finished_a_request_is_not_called_back(
+        self, manager_setup, held_by
+    ):
+        """A tier that finishes a request itself gets no on_request_finished()
+        for it, also when other work delays the callbacks of the other tiers."""
+        [key] = to_keys([1])
+        waiter = ReqContext(req_id="waiter")
+        self._start_request(_CTX)
+        self._start_request(waiter)
+        trigger = StoreTrigger.ON_COMPUTE
+        if held_by == "store":
+            assert self.manager.prepare_store([key], [16], _CTX, trigger=trigger)
+        else:
+            self.secondary_tier1.chunks[key] = True
+            for ctx in (_CTX, waiter):
+                self._commit_promotion([key], ctx)
+
+        with (
+            patch.object(self.secondary_tier1, "on_request_finished") as finish1,
+            patch.object(self.secondary_tier2, "on_request_finished") as finish2,
+        ):
+            self.manager._tier_parents[self.secondary_tier2].on_request_finished(_CTX)
+            finish1.assert_not_called()
+            if held_by == "store":
+                self.manager.complete_store([key], [16], _CTX, trigger=trigger)
+            elif held_by == "reset":
+                self.manager.reset_cache()
+            self._simulate_on_schedule_end()
+            self._simulate_on_schedule_end()
+            finish1.assert_called_once_with(_CTX)
+            finish2.assert_not_called()
 
     def test_finished_request_drops_queued_promotion(self, manager_setup):
         """A finished request's already-submitted promotion runs to
@@ -5500,9 +5732,8 @@ class TestTieringOffloadingManagerWithFsTier:
     def test_finished_request_keeps_shared_submitted_fs_promotion(
         self, fs_manager_setup, monkeypatch, caplog
     ):
-        """A finished request keeps its shared unmaterialized FS promotion
-        and stays in _shared_sources until completion while charging the live
-        waiter for the primary allocation."""
+        """A finished request keeps its shared unmaterialized FS promotion,
+        which charges the live waiter for the primary slots."""
         manager, primary_tier, fs_tier = fs_manager_setup
         [shared_chunk] = to_keys([1])
         self._write_keys_to_fs(fs_tier, [shared_chunk])
@@ -5511,8 +5742,8 @@ class TestTieringOffloadingManagerWithFsTier:
         req2_ctx = ReqContext(req_id="req2")
         manager.on_new_request(req1_ctx)
         manager.on_new_request(req2_ctx)
-        assert manager.lookup(shared_chunk, req1_ctx) is LookupResult.RETRY
-        assert manager.lookup(shared_chunk, req2_ctx) is LookupResult.RETRY
+        assert manager.lookup([shared_chunk], req1_ctx)[0] is LookupResult.RETRY
+        assert manager.lookup([shared_chunk], req2_ctx)[0] is LookupResult.RETRY
 
         manager.on_schedule_end(
             ScheduleEndContext(
@@ -5522,17 +5753,20 @@ class TestTieringOffloadingManagerWithFsTier:
         self._wait_lookup_workers(fs_tier)
 
         with self._gate_fs_load_materialization(fs_tier, monkeypatch):
-            assert manager.lookup(shared_chunk, req1_ctx) is LookupResult.HIT_PENDING
+            assert (
+                manager.lookup([shared_chunk], req1_ctx)[0] is LookupResult.HIT_PENDING
+            )
             assert manager.commit_hits([shared_chunk], [16], req1_ctx) is not None
             manager.on_schedule_end(
                 ScheduleEndContext(
                     new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
                 )
             )
-            assert manager.lookup(shared_chunk, req2_ctx) is LookupResult.HIT_PENDING
+            assert (
+                manager.lookup([shared_chunk], req2_ctx)[0] is LookupResult.HIT_PENDING
+            )
             assert manager.commit_hits([shared_chunk], [16], req2_ctx) is not None
             manager.on_request_finished(req1_ctx)
-            assert "req1" in manager._shared_sources
 
         self._wait_fs_tier(manager, fs_tier)
         manager.on_schedule_end(
@@ -5542,17 +5776,9 @@ class TestTieringOffloadingManagerWithFsTier:
         )
 
         assert count_hits(primary_tier, [shared_chunk]) == 1
-        assert manager.lookup(shared_chunk, req2_ctx) is LookupResult.HIT
-        assert "req1" not in manager._shared_sources
-        assert "req1" not in manager._req_state
-        assert "req1" not in primary_tier._request_accesses
-        assert "req1" in primary_tier._finished_req_ids
-        assert "req2" in primary_tier._request_accesses
+        assert manager.lookup([shared_chunk], req2_ctx)[0] is LookupResult.HIT
         assert "used the CPU offload cache after it finished" not in caplog.text
         manager.on_request_finished(req2_ctx)
-        assert "req2" not in primary_tier._request_accesses
-        assert not manager._inflight_promotion_keys
-        assert not manager._jobs
         assert not manager.has_pending_work()
         manager._metrics.assert_idle()
 
@@ -5560,7 +5786,7 @@ class TestTieringOffloadingManagerWithFsTier:
         self, fs_manager_setup, monkeypatch
     ):
         """If the surviving waiter finishes before materialization, the shared
-        FS promotion is cancelled and the originating source is finalized."""
+        FS promotion is cancelled and no work is left."""
         manager, primary_tier, fs_tier = fs_manager_setup
         [shared_chunk] = to_keys([1])
         self._write_keys_to_fs(fs_tier, [shared_chunk])
@@ -5569,8 +5795,8 @@ class TestTieringOffloadingManagerWithFsTier:
         req2_ctx = ReqContext(req_id="req2")
         manager.on_new_request(req1_ctx)
         manager.on_new_request(req2_ctx)
-        assert manager.lookup(shared_chunk, req1_ctx) is LookupResult.RETRY
-        assert manager.lookup(shared_chunk, req2_ctx) is LookupResult.RETRY
+        assert manager.lookup([shared_chunk], req1_ctx)[0] is LookupResult.RETRY
+        assert manager.lookup([shared_chunk], req2_ctx)[0] is LookupResult.RETRY
 
         manager.on_schedule_end(
             ScheduleEndContext(
@@ -5580,14 +5806,18 @@ class TestTieringOffloadingManagerWithFsTier:
         self._wait_lookup_workers(fs_tier)
 
         with self._gate_fs_load_materialization(fs_tier, monkeypatch):
-            assert manager.lookup(shared_chunk, req1_ctx) is LookupResult.HIT_PENDING
+            assert (
+                manager.lookup([shared_chunk], req1_ctx)[0] is LookupResult.HIT_PENDING
+            )
             assert manager.commit_hits([shared_chunk], [16], req1_ctx) is not None
             manager.on_schedule_end(
                 ScheduleEndContext(
                     new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
                 )
             )
-            assert manager.lookup(shared_chunk, req2_ctx) is LookupResult.HIT_PENDING
+            assert (
+                manager.lookup([shared_chunk], req2_ctx)[0] is LookupResult.HIT_PENDING
+            )
             assert manager.commit_hits([shared_chunk], [16], req2_ctx) is not None
             manager.on_request_finished(req1_ctx)
             manager.on_request_finished(req2_ctx)
@@ -5600,12 +5830,6 @@ class TestTieringOffloadingManagerWithFsTier:
         )
 
         assert count_hits(primary_tier, [shared_chunk]) == 0
-        assert not manager._shared_sources
-        assert not manager._req_state
-        assert "req1" not in primary_tier._request_accesses
-        assert "req2" not in primary_tier._request_accesses
-        assert not manager._inflight_promotion_keys
-        assert not manager._jobs
         assert not manager.has_pending_work()
         manager._metrics.assert_idle()
 
@@ -5621,7 +5845,7 @@ class TestTieringOffloadingManagerWithFsTier:
         req_ctx = ReqContext(req_id="req1")
         manager.on_new_request(req_ctx)
         for k in keys:
-            assert manager.lookup(k, req_ctx) is LookupResult.RETRY
+            assert manager.lookup([k], req_ctx)[0] is LookupResult.RETRY
         manager.on_schedule_end(
             ScheduleEndContext(
                 new_req_ids=["req1"], preempted_req_ids=[], live_plan_req_ids=()
@@ -5630,7 +5854,7 @@ class TestTieringOffloadingManagerWithFsTier:
         self._wait_lookup_workers(fs_tier)
 
         with self._gate_fs_load_materialization(fs_tier, monkeypatch):
-            assert manager.lookup(keys[0], req_ctx) is LookupResult.HIT_PENDING
+            assert manager.lookup([keys[0]], req_ctx)[0] is LookupResult.HIT_PENDING
             assert manager.commit_hits([keys[0]], [16], req_ctx) is not None
             manager.on_schedule_end(
                 ScheduleEndContext(
@@ -5649,8 +5873,6 @@ class TestTieringOffloadingManagerWithFsTier:
         )
 
         assert count_hits(primary_tier, [keys[0]]) == 0
-        assert not manager._inflight_promotion_keys
-        assert not manager._jobs
         assert not manager.has_pending_work()
         manager._metrics.assert_idle()
 
