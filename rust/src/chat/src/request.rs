@@ -295,9 +295,17 @@ pub struct OperatorText {
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum ChatMessage {
     /// System message content.
-    System { content: ChatContent },
+    System {
+        content: ChatContent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     /// Developer message content.
-    Developer { content: ChatContent },
+    Developer {
+        content: ChatContent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     /// Tools the client declares from this position on, with the operator
     /// text that came in the same message, if any. A renderer whose format
     /// can declare tools mid-conversation writes them here; any other lists
@@ -309,9 +317,17 @@ pub enum ChatMessage {
         text: Option<OperatorText>,
     },
     /// User message content.
-    User { content: ChatContent },
+    User {
+        content: ChatContent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     /// Assistant history content assembled from structured assistant blocks.
-    Assistant { content: Vec<AssistantContentBlock> },
+    Assistant {
+        content: Vec<AssistantContentBlock>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     /// Tool response content associated with one prior assistant tool call.
     ToolResponse {
         content: ChatContent,
@@ -321,11 +337,18 @@ pub enum ChatMessage {
         /// referenced.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tools: Option<Vec<ChatTool>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     /// Message content under a role outside the standard set, passed to chat
     /// templates unchanged.
     #[serde(untagged)]
-    Custom { role: String, content: ChatContent },
+    Custom {
+        role: String,
+        content: ChatContent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
 }
 
 impl ChatMessage {
@@ -352,6 +375,7 @@ impl ChatMessage {
     pub fn system(content: impl Into<ChatContent>) -> Self {
         Self::System {
             content: content.into(),
+            name: None,
         }
     }
 
@@ -359,6 +383,7 @@ impl ChatMessage {
     pub fn developer(content: impl Into<ChatContent>) -> Self {
         Self::Developer {
             content: content.into(),
+            name: None,
         }
     }
 
@@ -410,6 +435,7 @@ impl ChatMessage {
     pub fn user(content: impl Into<ChatContent>) -> Self {
         Self::User {
             content: content.into(),
+            name: None,
         }
     }
 
@@ -420,13 +446,17 @@ impl ChatMessage {
                 text: text.into(),
                 phase: None,
             }],
+            name: None,
         }
     }
 
     /// Construct one chat message with assistant role and structured content
     /// blocks.
     pub fn assistant_blocks(content: Vec<AssistantContentBlock>) -> Self {
-        Self::Assistant { content }
+        Self::Assistant {
+            content,
+            name: None,
+        }
     }
 
     /// Construct one tool-role message.
@@ -435,6 +465,7 @@ impl ChatMessage {
             content: content.into(),
             tool_call_id: tool_call_id.into(),
             tools: None,
+            name: None,
         }
     }
 
@@ -453,6 +484,35 @@ impl ChatMessage {
         Self::Custom {
             role: role.into(),
             content: content.into(),
+            name: None,
+        }
+    }
+
+    /// Set the `name` sent with this message: a participant's, or on a tool
+    /// response the tool's. A tool declaration carries none.
+    pub fn with_name(mut self, value: Option<String>) -> Self {
+        match &mut self {
+            Self::System { name, .. }
+            | Self::Developer { name, .. }
+            | Self::User { name, .. }
+            | Self::Assistant { name, .. }
+            | Self::ToolResponse { name, .. }
+            | Self::Custom { name, .. } => *name = value,
+            Self::ToolDeclaration { .. } => {}
+        }
+        self
+    }
+
+    /// Return the `name` sent with this message.
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::System { name, .. }
+            | Self::Developer { name, .. }
+            | Self::User { name, .. }
+            | Self::Assistant { name, .. }
+            | Self::ToolResponse { name, .. }
+            | Self::Custom { name, .. } => name.as_deref(),
+            Self::ToolDeclaration { .. } => None,
         }
     }
 
@@ -476,7 +536,7 @@ impl ChatMessage {
     /// Concatenate the visible text carried by this message.
     pub fn text_content(&self) -> Result<String> {
         match self {
-            Self::Assistant { content } => Ok(content.text()),
+            Self::Assistant { content, .. } => Ok(content.text()),
             _ => self
                 .content()
                 .map_or_else(|| Ok(String::new()), ChatContent::try_flatten_to_text),
@@ -486,7 +546,7 @@ impl ChatMessage {
     /// Concatenate assistant reasoning text when present.
     pub fn reasoning_content(&self) -> Option<String> {
         match self {
-            Self::Assistant { content } => content.reasoning(),
+            Self::Assistant { content, .. } => content.reasoning(),
             Self::System { .. }
             | Self::Developer { .. }
             | Self::ToolDeclaration { .. }
@@ -500,13 +560,13 @@ impl ChatMessage {
     /// instead, and a tool declaration has content only with text.
     pub fn content(&self) -> Option<&ChatContent> {
         match self {
-            Self::System { content }
-            | Self::Developer { content }
+            Self::System { content, .. }
+            | Self::Developer { content, .. }
             | Self::ToolDeclaration {
                 text: Some(OperatorText { content, .. }),
                 ..
             }
-            | Self::User { content }
+            | Self::User { content, .. }
             | Self::ToolResponse { content, .. }
             | Self::Custom { content, .. } => Some(content),
             Self::Assistant { .. } | Self::ToolDeclaration { text: None, .. } => None,
@@ -536,9 +596,7 @@ impl From<OperatorText> for ChatMessage {
 
 impl From<AssistantMessage> for ChatMessage {
     fn from(value: AssistantMessage) -> Self {
-        Self::Assistant {
-            content: value.content,
-        }
+        Self::assistant_blocks(value.content)
     }
 }
 
@@ -1318,6 +1376,7 @@ mod tests {
             content: references.into(),
             tool_call_id: "call_0".to_string(),
             tools: Some(tools),
+            name: None,
         }
     }
 

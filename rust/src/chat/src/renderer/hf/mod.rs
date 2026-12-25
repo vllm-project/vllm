@@ -369,6 +369,7 @@ struct TemplateMessage<'a> {
     tool_calls: Option<Vec<TemplateToolCall>>,
     // Tool-role messages refer back to the assistant call they are answering.
     tool_call_id: Option<String>,
+    name: Option<&'a str>,
 }
 
 /// Chat content in the two shapes HF templates commonly expect.
@@ -456,7 +457,7 @@ fn to_template_message<'a>(
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<TemplateMessage<'a>> {
     Ok(match message {
-        ChatMessage::System { content } => TemplateMessage {
+        ChatMessage::System { content, .. } => TemplateMessage {
             role: "system",
             content: to_template_content(content, tool_context, content_format, multimodal)?,
             tools: None,
@@ -464,8 +465,9 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            name: message.name(),
         },
-        ChatMessage::Developer { content } => TemplateMessage {
+        ChatMessage::Developer { content, .. } => TemplateMessage {
             role: "developer",
             content: to_template_content(content, tool_context, content_format, multimodal)?,
             tools: None,
@@ -473,6 +475,7 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            name: message.name(),
         },
         // Only a template that names `developer` gets here
         // (`DeveloperRole::lower`): the declaration is a message of its
@@ -499,9 +502,10 @@ fn to_template_message<'a>(
                 reasoning_content: None,
                 tool_calls: None,
                 tool_call_id: None,
+                name: message.name(),
             }
         }
-        ChatMessage::User { content } => TemplateMessage {
+        ChatMessage::User { content, .. } => TemplateMessage {
             role: "user",
             content: to_template_content(content, tool_context, content_format, multimodal)?,
             tools: None,
@@ -509,8 +513,9 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            name: message.name(),
         },
-        ChatMessage::Assistant { content } => {
+        ChatMessage::Assistant { content, .. } => {
             let reasoning = content.reasoning();
             let tool_calls = to_template_tool_calls(content);
             // Each text block is one part of the request's `content`, so the
@@ -533,6 +538,7 @@ fn to_template_message<'a>(
                 reasoning_content: reasoning,
                 tool_calls,
                 tool_call_id: None,
+                name: message.name(),
             }
         }
         ChatMessage::ToolResponse {
@@ -553,8 +559,9 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: Some(tool_call_id.clone()),
+            name: message.name(),
         },
-        ChatMessage::Custom { role, content } => TemplateMessage {
+        ChatMessage::Custom { role, content, .. } => TemplateMessage {
             role,
             content: to_template_content(content, tool_context, content_format, multimodal)?,
             tools: None,
@@ -562,6 +569,7 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            name: message.name(),
         },
     })
 }
@@ -2322,6 +2330,31 @@ mod tests {
         .unwrap();
 
         assert_eq!(rendered, "get_weather|Paris|call_1|Sunny");
+    }
+
+    #[test]
+    fn chat_template_sees_message_names() {
+        let name = || Some("n".to_string());
+        let request = sample_request(vec![
+            ChatMessage::system("s").with_name(name()),
+            ChatMessage::user("u").with_name(name()),
+            ChatMessage::assistant_text("a").with_name(name()),
+            ChatMessage::tool_response("t", "call_1").with_name(name()),
+            ChatMessage::custom("root", "c").with_name(name()),
+            ChatMessage::developer("d").with_name(name()),
+            ChatMessage::user("unnamed"),
+        ]);
+
+        let rendered = render(
+            Some(
+                "{% for m in messages %}{{ m.role }}={{ m.name if m.name is defined else 'undefined' }};{% endfor %}{# developer #}{% if messages[0].role == 'developer' %}{% endif %}",
+            ),
+            &request,
+        )
+        .unwrap();
+
+        expect!["system=n;user=n;assistant=n;tool=n;root=n;developer=n;user=undefined;"]
+            .assert_eq(&rendered);
     }
 
     /// The expected text is what Jinja2 renders.

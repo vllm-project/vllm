@@ -552,6 +552,7 @@ fn convert_input(
                     content: ChatContent::Parts(references),
                     tool_call_id: tool_search_call_ids.output(output.call_id, output.id),
                     tools: Some(tools),
+                    name: None,
                 });
                 loaded_tools.extend(output.tools);
             }
@@ -1050,7 +1051,7 @@ mod tests {
                 name: "crm__get_contact".to_string(),
             }))
         );
-        let ChatMessage::Assistant { content } = &prepared.chat_request.messages[1] else {
+        let ChatMessage::Assistant { content, .. } = &prepared.chat_request.messages[1] else {
             panic!("assistant turn: {:?}", prepared.chat_request.messages);
         };
         assert!(
@@ -1640,6 +1641,7 @@ mod tests {
                             },
                         ),
                     ],
+                    name: None,
                 },
                 ToolResponse {
                     content: Parts(
@@ -1680,6 +1682,7 @@ mod tests {
                             },
                         ],
                     ),
+                    name: None,
                 },
             ]
         "#]]
@@ -1708,7 +1711,7 @@ mod tests {
         .unwrap();
 
         let messages = &prepared.chat_request.messages;
-        let ChatMessage::Assistant { content } = &messages[1] else {
+        let ChatMessage::Assistant { content, .. } = &messages[1] else {
             panic!("assistant turn: {messages:?}");
         };
         let calls = content.tool_calls().map(|call| call.id.as_str()).collect_vec();

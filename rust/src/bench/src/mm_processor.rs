@@ -696,6 +696,7 @@ mod tests {
         .unwrap();
         let ChatMessage::User {
             content: ChatContent::Parts(parts),
+            ..
         } = &req.messages[0]
         else {
             panic!("expected multipart user message");

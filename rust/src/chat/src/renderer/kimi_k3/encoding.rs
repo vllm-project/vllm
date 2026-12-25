@@ -196,7 +196,7 @@ pub(super) fn render_request_with_media_order(
                     )?;
                 }
             }
-            ChatMessage::System { content } | ChatMessage::Developer { content } => {
+            ChatMessage::System { content, .. } | ChatMessage::Developer { content, .. } => {
                 write_role_message(
                     &mut out,
                     tool_context,
@@ -206,10 +206,10 @@ pub(super) fn render_request_with_media_order(
                     content,
                 )?;
             }
-            ChatMessage::User { content } => {
+            ChatMessage::User { content, .. } => {
                 write_role_message(&mut out, tool_context, "user", None, message_index, content)?;
             }
-            ChatMessage::Assistant { content } => {
+            ChatMessage::Assistant { content, .. } => {
                 tool_call_id_index.clear();
                 let mut call_position = 0usize;
                 for block in content {

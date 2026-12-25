@@ -335,6 +335,7 @@ mod tests {
             content: vec![ChatContentPart::tool_reference("search")].into(),
             tool_call_id: "call_0".to_string(),
             tools: Some(vec![search.clone()]),
+            name: None,
         };
 
         let declared = grammar(vec![ChatMessage::user("hi")], vec![search]);
