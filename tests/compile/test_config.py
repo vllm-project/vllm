@@ -1679,19 +1679,18 @@ def test_get_inductor_factors_includes_configs():
     assert baseline != patched, "functorch config change was not reflected"
 
 
-@pytest.fixture(params=[False, True], ids=["simulated-reset", "aot"])
-def deterministic_aot(request, monkeypatch, fresh_vllm_cache):
+@pytest.fixture
+def deterministic_aot(monkeypatch, fresh_vllm_cache):
     # Set the flag before the spawned interpreter imports Inductor.
-    use_aot = request.param
     monkeypatch.setenv("TORCHINDUCTOR_DETERMINISTIC", "1")
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0" if use_aot else "1")
-    monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1" if use_aot else "0")
-    return use_aot
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0")
+    monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1")
 
 
+@pytest.mark.usefixtures("deterministic_aot")
 @create_new_process_for_each_test("spawn")
-def test_inductor_determinism_survives_tracing(vllm_runner, deterministic_aot):
+def test_inductor_determinism_survives_tracing(vllm_runner):
     from torch._inductor import config as inductor_config
 
     from vllm.compilation.passes.inductor_pass import CallableInductorPass
@@ -1709,23 +1708,17 @@ def test_inductor_determinism_survives_tracing(vllm_runner, deterministic_aot):
         },
     )
 
-    # Exercise the reset even on torch versions that preserve the flag.
-    reset = (
-        nullcontext()
-        if deterministic_aot
-        else inductor_config.patch(deterministic=False)
-    )
     before = compilation_counter.num_aot_compiles
+    # Simulate Dynamo's reset even on torch versions that preserve the flag.
     with (
-        reset,
+        inductor_config.patch(deterministic=False),
         vllm_runner(
             "facebook/opt-125m",
             compilation_config=config,
             gpu_memory_utilization=0.4,
         ),
     ):
-        if deterministic_aot:
-            assert compilation_counter.num_aot_compiles > before
+        assert compilation_counter.num_aot_compiles > before
         assert observed and all(observed)
 
 
