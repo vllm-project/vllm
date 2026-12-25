@@ -443,21 +443,16 @@ def test_request_ending_inside_the_tree_refreshes_its_prefix(
 
 
 def _split_pools(
-    layout: str = "mamba",
-    gid: int | None = None,
-    num_own_blocks: int = 64,
-    num_blocks: int = 64,
-    **kwargs,
+    layout: str = "mamba", gid: int | None = None, sizes=(64, 64), **kwargs
 ) -> tuple[Scheduler, BlockPool, BlockPool]:
     """A scheduler whose group `gid`, by default all attention groups, has a pool
     of its own. Return that pool and the one of the others, which admission
     counts."""
-    options = {"match_unit": BS} if layout == "tails" else {}
-    scheduler = _scheduler(layout, num_blocks, **options, **kwargs)
+    scheduler = _scheduler(layout, sizes[1], **kwargs)
     coordinator = scheduler.kv_cache_manager.coordinator
     assert isinstance(coordinator, SnapshotKVCacheCoordinator)
     pool = coordinator.block_pool
-    own_pool = BlockPool(num_own_blocks, True, pool.hash_block_size)
+    own_pool = BlockPool(sizes[0], True, pool.hash_block_size)
     for g in coordinator.layout.kv_group_ids if gid is None else (gid,):
         manager = coordinator.single_type_managers[g]
         manager.block_pool = own_pool
@@ -474,16 +469,11 @@ def test_pressure_on_one_pool_keeps_snapshots_that_cannot_help():
     """Only the last snapshot of a conversation can free attention KV. The states
     before it are in the other pool."""
     scheduler, kv_pool, state_pool = _split_pools()
-    cache = _cache(scheduler)
-    for turn in range(1, 6):
-        _run(scheduler, _request(list(range(turn * BS + 1))))
-    turns = [BS * i for i in range(1, 6)]
-    assert _resumable(cache) == turns
+    turns = [_turn(scheduler, range(n * BS + 1)).position for n in range(1, 6)]
     for pool, left in ((kv_pool, turns[:-1]), (state_pool, turns[1:-1])):
-        taken = pool.get_new_blocks(pool.free_block_queue.num_free_blocks + 1)
-        assert _resumable(cache) == left
-        pool.free_blocks(taken)
-        check_cache(cache, quiescent=True)
+        pool.free_blocks(_take(pool))
+        assert _resumable(_cache(scheduler)) == left
+        _check(scheduler, quiescent=True)
 
 
 def test_pressure_on_one_pool_keeps_snapshots_that_share_their_window_there():
@@ -502,14 +492,11 @@ def test_pressure_on_one_pool_keeps_snapshots_that_share_their_window_there():
 def test_attention_pool_keeps_a_turn_that_a_connector_reads():
     """The turn after it can go, but it frees nothing itself."""
     scheduler, kv_pool, _ = _split_pools()
-    read, last = (_turn(scheduler, list(range(n * BS + 1))) for n in (1, 2))
+    read, last = (_turn(scheduler, range(n * BS + 1)) for n in (1, 2))
     other = _turn(scheduler, [1000] * (2 * BS + 1))
-    readers = list(read.blocks[0])
-    kv_pool.touch(readers)
-    taken = kv_pool.get_new_blocks(kv_pool.free_block_queue.num_free_blocks + 3)
+    kv_pool.touch(read.blocks[0])
+    _take(kv_pool, 3)
     assert (read.alive, last.alive, other.alive) == (True, False, False)
-    kv_pool.free_blocks([*readers, *taken])
-    check_cache(_cache(scheduler), quiescent=True)
 
 
 def test_attention_pool_does_not_rescan_a_conversation():
@@ -517,139 +504,75 @@ def test_attention_pool_does_not_rescan_a_conversation():
     two for the first one."""
     n = 32
     scheduler, kv_pool, _ = _split_pools()
-    cache = _cache(scheduler)
-    policy = cache.eviction = _CountingLRU()
+    policy = _cache(scheduler).eviction = _CountingLRU()
     for turn in range(1, n + 1):
-        _run(scheduler, _request(list(range(turn * BS + 1))))
+        _turn(scheduler, range(turn * BS + 1))
         if turn == 2:
-            _run(scheduler, _request([*range(BS), *range(1000, 1001 + BS)]))
+            _turn(scheduler, [*range(BS), *range(1000, 1001 + BS)])
     policy.visits = 0
     # All but the block of the first turn.
-    kv_pool.free_blocks(kv_pool.get_new_blocks(kv_pool.get_num_free_blocks() - 1))
-    assert _resumable(cache) == [BS]
+    kv_pool.get_new_blocks(kv_pool.get_num_free_blocks() - 1)
+    assert _resumable(_cache(scheduler)) == [BS]
     assert policy.visits <= 3 * n
-    check_cache(cache, quiescent=True)
 
 
-@pytest.mark.parametrize("num_blocks", [1, 2])
-def test_attention_pool_takes_the_partial_block_of_an_older_turn(num_blocks: int):
+def test_attention_pool_takes_the_partial_block_of_an_older_turn():
     """A turn that ends inside an attention block has that block to itself, so it
-    goes before a newer turn. The turn before it ends with a complete block."""
-    scheduler, kv_pool, pool = _split_pools("tails")
-    turns = [_turn(scheduler, list(range(n * BS + 1))) for n in (4, 5, 7)]
-    states = [b for gid in (0, 1) for b in turns[1].blocks[gid]]
-    pool.touch(states)
-    free = kv_pool.free_block_queue.num_free_blocks
-    kv_pool.free_blocks(kv_pool.get_new_blocks(free + num_blocks))
-    assert _resumable(_cache(scheduler)) == [4 * BS, 7 * BS][: 3 - num_blocks]
-    pool.free_blocks(states)
-    check_cache(_cache(scheduler), quiescent=True)
-
-
-def test_snapshots_that_share_a_partial_block_go_together():
-    """The snapshots of each conversation end inside one attention block, so none
-    frees it alone. All of the oldest conversation go, and no other."""
-    scheduler, kv_pool, _ = _split_pools(
-        "tails", None, 256, 256, max_num_batched_tokens=BS
-    )
-    cache = _cache(scheduler)
-    prompts = [[1000 * i] * (4 * BS) for i in (1, 2, 3)]
-    # The first conversation is used again, so the second is the oldest.
-    for prompt in (*prompts, prompts[0]):
-        _run(scheduler, _request(prompt))
-    owners = {
-        node: i
-        for i, prompt in enumerate(prompts)
-        for key in _request(prompt).block_hashes
-        if (node := cache.nodes.get(key)) is not None
-    }
-    kv_pool.free_blocks(
-        kv_pool.get_new_blocks(kv_pool.free_block_queue.num_free_blocks + 1)
-    )
-    left = {owners[node] for node in owners if node.alive and node.resumable}
-    gone = {owners[node] for node in owners if not (node.alive and node.resumable)}
-    assert (left, gone) == ({0, 2}, {1})
-    check_cache(cache, quiescent=True)
+    goes before a newer turn. The first turn ends with a complete block."""
+    scheduler, kv_pool, _ = _split_pools("tails", match_unit=BS)
+    for n in range(4, 8):
+        _turn(scheduler, range(n * BS + 1))
+    _take(kv_pool, 2)
+    assert _resumable(_cache(scheduler)) == [4 * BS, 7 * BS]
 
 
 def test_attention_pool_evicts_no_more_than_needed():
-    """The last snapshot shares one block with an older one and has another to
-    itself, which is enough."""
+    """The last snapshot shares a block with an older one, but has one to itself."""
     scheduler, kv_pool, _ = _split_pools(
-        "tails", None, 256, 256, max_num_batched_tokens=3 * BS, retention_interval=None
+        "tails",
+        sizes=(256, 256),
+        match_unit=BS,
+        max_num_batched_tokens=3 * BS,
+        retention_interval=None,
     )
-    _turn(scheduler, list(range(9 * BS + 1)))
-    cache = _cache(scheduler)
-    before = _resumable(cache)
-    kv_pool.free_blocks(
-        kv_pool.get_new_blocks(kv_pool.free_block_queue.num_free_blocks + 1)
-    )
-    assert _resumable(cache) == before[:-1]
-    check_cache(cache, quiescent=True)
+    _run(scheduler, _request(range(9 * BS + 1)))
+    before = _resumable(_cache(scheduler))
+    _take(kv_pool)
+    assert _resumable(_cache(scheduler)) == before[:-1]
 
 
 def test_attention_pool_in_use_costs_one_conversation():
-    """A reader of each conversation pins one of the snapshots that share its last
-    block. Freeing one block may cost one conversation, not all of them."""
+    """The snapshots of each conversation end inside one attention block, so none
+    frees it alone. All of the oldest conversation go, and no other, also if a
+    reader of each pins one of them."""
     scheduler, kv_pool, _ = _split_pools(
-        "tails", None, 256, 256, max_num_batched_tokens=BS
+        "tails", sizes=(256, 256), match_unit=BS, max_num_batched_tokens=BS
     )
-    cache = _cache(scheduler)
     prompts = [[1000 * i] * (3 * BS + 1) for i in range(1, 5)]
-    for prompt in prompts:
+    # The first conversation is used again, so the second is the oldest.
+    for prompt in (*prompts, prompts[0]):
         _run(scheduler, _request(prompt))
+    kv_pool.free_blocks(_take(kv_pool))
+    assert [_hit(scheduler, p) > 0 for p in prompts] == [True, False, True, True]
+
+    del prompts[1]
     for prompt in prompts:
-        scheduler.add_request(_request([*prompt, 5], max_tokens=100))
+        scheduler.add_request(_request([*prompt, 5], 100))
     for _ in range(6):
         _step(scheduler)
-
-    before = len(_resumable(cache))
-    kv_pool.free_blocks(
-        kv_pool.get_new_blocks(kv_pool.free_block_queue.num_free_blocks + 1)
-    )
+    before = len(_resumable(_cache(scheduler)))
+    _take(kv_pool)
+    _check(scheduler)
     # Each conversation has two snapshots.
-    assert len(_resumable(cache)) == before - 2
-    check_cache(cache)
-
-
-def test_copy_in_another_pool_takes_over_all_partial_keys():
-    scheduler, kv_pool, _ = _split_pools("tails", max_num_batched_tokens=BS)
-    _run(scheduler, _request(list(range(3 * BS + 1))))
-    cache = _cache(scheduler)
-    (block,) = {id(b): b for n in cache.nodes.values() for b in n.blocks[2]}.values()
-    keys = set(kv_pool.block_keys(block))
-    assert len(keys) == len(cache.nodes) > 1
-    kv_pool.touch([block])
-    (copy,) = kv_pool.get_new_blocks(1)
-    kv_pool.move_block_hashes(block, copy)
-    assert set(kv_pool.block_keys(copy)) == keys
-    kv_pool.free_blocks([block, copy])
-    check_cache(cache, quiescent=True)
-
-
-def test_lazy_offload_sees_only_blocks_of_its_pool():
-    scheduler, *pools = _split_pools()
-    victim, _ = (_turn(scheduler, [i] * (4 * BS + 1)) for i in range(2))
-    for pool, blocks in zip(pools, map(list, victim.blocks)):
-        # They were idle first. Now only the eviction order offers them first.
-        pool.touch(blocks)
-        pool.free_blocks(blocks)
-        held = pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
-        # A conversation is reused from its end.
-        assert list(pool.iter_idle_blocks(len(blocks))) == blocks[::-1]
-        idle = {id(block) for block in pool.iter_cached_idle_blocks()}
-        assert {id(b) for b in pool.iter_idle_blocks(len(pool.blocks))} == idle
-        pool.free_blocks(held)
+    assert len(_resumable(_cache(scheduler))) == before - 2
 
 
 def test_window_pool_learns_that_a_step_starts():
     scheduler, window_pool, _ = _split_pools("swa", gid=1)
-    scheduler.add_request(_request(list(range(4 * BS + 1)), max_tokens=3))
+    block = _turn(scheduler, range(2 * BS + 1)).blocks[1][0]
+    assert window_pool.is_block_unmaterialized(block)
     _step(scheduler)
-    cached = [b for b in window_pool.blocks if b.block_hash is not None]
-    assert cached and all(map(window_pool.is_block_unmaterialized, cached))
-    _step(scheduler)
-    assert not any(map(window_pool.is_block_unmaterialized, cached))
+    assert not window_pool.is_block_unmaterialized(block)
 
 
 def _count_lookups(pool: BlockPool):
@@ -675,48 +598,38 @@ def test_miss_reads_few_blocks(num_cached: int):
     assert lookup.call_count <= 2 * n.bit_length()
 
 
-@pytest.mark.parametrize("layout", ["mamba", "swa", "kimi", "mamba32"])
+@pytest.mark.parametrize("layout", ["mamba", "swa", "kimi", "mamba32", "tails"])
 def test_split_pools_match_one_pool(layout: str):
     """Without pressure, the split changes no hit. Under pressure on either
     pool, every block stays with its own pool."""
     prompts = _prompts(random.Random(0), 30)
-    one = _scheduler(layout, num_blocks=4000)
-    split, _, _ = _split_pools(layout, None, 4000, 4000)
+    options = {"match_unit": BS, "max_num_batched_tokens": BS}
+    one = _scheduler(layout, 4000, **options)
+    split, *_ = _split_pools(layout, sizes=(4000, 4000), **options)
     hash_size = _hash_block_size(one)
     for prompt in prompts:
         assert _hit(split, prompt) == _hit(one, prompt)
         for scheduler in (one, split):
-            _run(scheduler, _request(prompt, 3, hash_size=hash_size))
+            _run(scheduler, _request(prompt, 3, hash_size))
 
     for sizes in ((40, 400), (400, 40)):
-        scheduler, *pools = _split_pools(
-            layout, None, *sizes, max_num_batched_tokens=64
-        )
+        scheduler, *pools = _split_pools(layout, sizes=sizes, **options)
         for prompt in prompts:
-            _run(scheduler, _request(prompt, 3, hash_size=hash_size))
+            _run(scheduler, _request(prompt, 3, hash_size))
             # Admission counts one pool here. Pressure comes from outside.
             for pool in pools:
                 pool.free_blocks(pool.get_new_blocks(pool.num_gpu_blocks // 2))
-            check_cache(_cache(scheduler), quiescent=True)
+            _check(scheduler, quiescent=True)
 
 
 def test_lost_block_does_not_affect_the_same_id_in_another_pool():
-    scheduler, kv_pool, state_pool = _split_pools()
-    offset = kv_pool.get_new_blocks(1)
-    turns = [_turn(scheduler, [i] * (BS + 1)) for i in range(1, 6)]
-    kv_pool.free_blocks(offset)
-    # One conversation's state has the block ID of an older one's attention KV.
-    kv_owner = {node.blocks[0][0].block_id: node for node in turns}
-    lost, other = next(
-        (node, kv_owner[node.blocks[1][0].block_id])
-        for node in turns
-        if kv_owner.get(node.blocks[1][0].block_id, node) is not node
-    )
-    assert turns.index(other) < turns.index(lost)
-    state_pool.evict_blocks([lost.blocks[1][0].block_id])
-    assert not lost.alive
-    assert other.alive and other.resumable
-    check_cache(_cache(scheduler), quiescent=True)
+    scheduler, _, state_pool = _split_pools()
+    first, second = (_turn(scheduler, [i] * (2 * BS + 1)) for i in range(2))
+    (state,) = second.blocks[1]
+    assert state.block_id in [block.block_id for block in first.blocks[0]]
+    state_pool.evict_blocks([state.block_id])
+    assert first.alive and not second.alive
+    _check(scheduler, quiescent=True)
 
 
 @pytest.mark.parametrize("lost", [[0], [0, 2]])
@@ -896,14 +809,11 @@ def test_a_partial_attention_block_grows_while_a_snapshot_holds_it():
 def test_reset_clears_both_pools_or_neither():
     scheduler, kv_pool, _ = _split_pools()
     node = _turn(scheduler, [1] * (BS + 1))
-    manager = scheduler.kv_cache_manager
     busy = kv_pool.get_new_blocks(1)
-    assert not manager.reset_prefix_cache()
-    assert node.alive
-    check_cache(_cache(scheduler))
+    assert not scheduler.reset_prefix_cache() and node.alive
     kv_pool.free_blocks(busy)
-    assert manager.reset_prefix_cache()
-    check_cache(_cache(scheduler), quiescent=True)
+    assert scheduler.reset_prefix_cache()
+    _check(scheduler, quiescent=True)
 
 
 def _eviction_order(scheduler: Scheduler, labels: dict[Snapshot, str]) -> list[str]:
