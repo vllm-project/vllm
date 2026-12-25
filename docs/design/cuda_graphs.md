@@ -4,9 +4,9 @@ During decode, the CPU can spend as much time launching small GPU kernels as the
 
 ## Motivation
 
-Initial piecewise compilation was built to allow piecewise cudagraph capture, excluding cudagraph-unsupported operations (mainly attention). This allowed some speedup from cudagraphs while maintaining compatibility with all attention backends. We later added support for full CUDA graphs by disabling piecewise compilation, so that we could further reduce latency when attention supported CUDA graphs. Today, nearly all of vLLM's attention backends support full CUDA graphs for single-token decode.
+A full CUDA graph captures the entire forward pass, including attention. Nearly all of vLLM's attention backends support full CUDA graphs for single-token decode. For prefill or mixed batches, the same backend may need to choose an attention kernel at runtime, preventing full capture.
 
-The goal is to support both full and piecewise CUDA graphs independently of compilation and select the appropriate mode for each batch at runtime.
+vLLM therefore selects a replay mode **for each batch**. With `FULL_AND_PIECEWISE`, the same model can replay a single graph for a decode batch (`FULL`) and run attention eagerly between captured segments for a mixed batch (`PIECEWISE`).
 
 ## Why use piecewise CUDA graphs?
 
