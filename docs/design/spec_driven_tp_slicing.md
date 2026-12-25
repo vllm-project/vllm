@@ -7,38 +7,42 @@ connector know which bytes of the KV cache to transfer between ranks?
 Each cache format describes its sharding once. NIXL and Mooncake use the
 same algorithm to turn that description into byte ranges.
 
-## How 448 bytes become two 272-byte pages
+## Why cutting a GDN page in half fails
 
-Consider a [Mamba2 layer with one state group](../../tests/v1/kv_connector/unit/test_tp_slicing.py).
-Prefill runs at TP1 and decode at TP2. Each decode rank needs half of the
-convolution input `x` and half of the temporal state `T`, but a full
-copy of both `B` and `C`.
+Consider a [Gated DeltaNet (GDN) layer](../../vllm/model_executor/layers/mamba/gdn/base.py)
+with TP1 on prefill and TP2 on decode. Each decode rank needs exactly
+half the bytes in the prefill page. **Which half?**
 
-```text
-                       Convolution               Temporal
-             +--------+--------+-----+-----+--------+--------+
-P0   TP1     |   x0   |   x1   |  B  |  C  |   T0   |   T1   |
-             +--------+--------+-----+-----+--------+--------+
-
-D0   TP2     |   x0   |        |  B  |  C  |   T0   |
-D1   TP2              |   x1   |  B  |  C  |        |   T1   |
-             +--------+--------+-----+-----+--------+--------+
-                    split        replicate        split
-```
-
-The rows align by source position. Gaps show which parts a rank skips.
-Here `x`, `B` and `C` have 16, 8 and 8 channels, each holding three FP16
-values. The temporal state has eight heads of eight FP32 values each.
+GDN packs three convolution states (Q, K and V) followed by a temporal
+state (T). Each rank needs its share of **every component**. In this
+channel-first layout, the subscripts identify the destination ranks.
+The gaps show which parts of the source page each rank skips.
 
 ```text
-                x       B       C        T
-P0             96 B  + 48 B  + 48 B  + 256 B  = 448 B
-D0 or D1       48 B  + 48 B  + 48 B  + 128 B  = 272 B
+                         Convolution               Temporal
+             +-----+-----+-----+-----+-----+-----+-----+-----+
+P0   TP1     | Q0  | Q1  | K0  | K1  | V0  | V1  | T0  | T1  |
+             +-----+-----+-----+-----+-----+-----+-----+-----+
+D0   TP2     | Q0  |     | K0  |     | V0  |     | T0  |     |
+D1   TP2     |     | Q1  |     | K1  |     | V1  |     | T1  |
+             +-----+-----+-----+-----+-----+-----+-----+-----+
 ```
 
-The extra 96 bytes across the two destinations are the second copies of
-`B` and `C`. A layer-wide `replicated` flag has no way to express this.
-The unit of sharding is a **component**.
+The cells have different sizes. In the [TP slicing test](../../tests/v1/kv_connector/unit/test_tp_slicing.py),
+Q, K and V have 8, 8 and 16 channels, each holding three FP16 values.
+The temporal state has eight heads of eight FP32 values each.
+
+```text
+Bytes                     Q     K     V     T     Total
+P0                       48    48    96   256       448
+First half of P0         48    48    96    32       224
+What D0 needs            24    24    48   128       224
+```
+
+Copying the first 224 bytes to D0 silently substitutes 96 bytes of D1's
+convolution state for 96 bytes of D0's temporal state. A size check
+would pass. The connector needs to know where each component starts
+and how TP partitions it.
 
 ## Where the layout decisions belong
 
@@ -56,10 +60,10 @@ decides which ranks exchange which bytes.** The connector chooses how to
 move those bytes.
 
 ```text
-  Attention           Gated DeltaNet             Mamba2
-  KV heads            Q, K, V, temporal          x, B, C, temporal
-      |                       |                        |
-      +-----------------------+------------------------+
+            Attention                    GDN
+             KV heads             Q, K, V, temporal
+                 |                        |
+                 +------------+-----------+
                               |
                    slice_for_tp_transfer
                               |
@@ -89,13 +93,11 @@ that interval can be scattered in physical memory.
 
 For ordinary attention, the default `{"": cache}` exposes the heads in a
 `[blocks, heads, states, bytes]` view. For packed state, `MultiComponentSpec`
-recursively splits the page. [Mamba2](../../vllm/model_executor/layers/mamba/mamba_mixer2.py)
-describes the convolution parts as `x`, `B` and `C`.
-[Gated DeltaNet](../../vllm/model_executor/layers/mamba/gdn/base.py) supplies
-`q`, `k` and `v` to the [same helper](../../vllm/model_executor/layers/mamba/mamba_utils.py).
-In both cases, dimension 1 indexes channels in each convolution view
-and heads in the temporal view. The pairing code never inspects the
-component names beyond matching them across peers.
+recursively splits the page. GDN supplies the channel counts of `q`, `k`
+and `v` to [`create_conv_temporal_state_spec`](../../vllm/model_executor/layers/mamba/mamba_utils.py).
+Dimension 1 indexes channels in each convolution view and heads in the
+temporal view. The pairing code only uses component names to match
+views across peers.
 
 The connector uses `byte_view` to represent a layer as a meta tensor.
 Exchanging the names, shapes, byte strides and storage offsets lets peers
@@ -106,14 +108,14 @@ reconstruct these views without allocating or moving any KV data.
 [`pair_shards`](../../vllm/distributed/kv_transfer/kv_connector/utils.py)
 matches views by name. For each pair, it splits dimension 1 into shards
 whose width is the greatest common divisor of the two local widths.
-In the Mamba2 example, widths count channels for the first three rows
+In the GDN example, widths count channels for the first three rows
 and heads for the last.
 
 | Component | P0 width | Width per D rank | Shard width | D0 takes | D1 takes |
 | --- | ---: | ---: | ---: | --- | --- |
-| `conv/x` | 16 | 8 | 8 | x0 | x1 |
-| `conv/B` | 8 | 8 | 8 | B | B |
-| `conv/C` | 8 | 8 | 8 | C | C |
+| `conv/q` | 8 | 4 | 4 | Q0 | Q1 |
+| `conv/k` | 8 | 4 | 4 | K0 | K1 |
+| `conv/v` | 16 | 8 | 8 | V0 | V1 |
 | `temporal` | 8 | 4 | 4 | T0 | T1 |
 
 Number the shards on each side in rank order, then in order within a
@@ -121,12 +123,13 @@ rank. Let `S` and `R` be the total sender and receiver shard counts for
 one component, including replicas. Receiver shard `i` takes sender shard
 `(i * S) // R`, starting at zero.
 
-- For `conv/x`, `S = R = 2`. The two receivers select shards 0 and 1.
-- For `conv/B`, `S = 1` and `R = 2`. Both receivers select shard 0.
+For each GDN component, `S = R = 2`. D0 takes shard 0 and D1 takes
+shard 1. For example, D0 takes bytes `[0, 24)`, `[48, 72)`, `[96, 144)`
+and `[192, 320)` from P0. Together they form its 224-byte page.
 
-The same rule selects one source when the sender has more replicas.
-With two KV heads, TP8 on P and TP4 on D, consecutive ranks hold copies
-of the same head. Each receiver reads from just one of them.
+The same rule handles replicated KV heads. With two KV heads, TP8 on P
+and TP4 on D, consecutive ranks hold copies of the same head. Here
+`S = 8` and `R = 4`, so receiver `i` reads from sender `2 * i`.
 
 ```text
 KV head           0                   1
@@ -236,9 +239,9 @@ make the stride larger than the bytes a layer contributes.
 
 The connectors still decide when a whole-page copy is safe. For example,
 Mooncake can copy identical contiguous pages, including padding, **after**
-selecting the right replica. NIXL excludes sharded Mamba state from its
-whole-page shortcut. These decisions affect how a connector executes a
-transfer. They do not change how it pairs shards.
+selecting the right replica. NIXL excludes sharded `MambaSpec` pages, including
+the GDN example, from its whole-page shortcut. Both connectors apply
+the same shard pairing rule.
 
 Supported combinations of TP, block size and cache layout depend on the
 [NIXL](../features/nixl_connector_compatibility.md) or
