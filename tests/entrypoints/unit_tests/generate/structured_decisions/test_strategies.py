@@ -1265,13 +1265,12 @@ def test_systemone_enforces_request_template_trust(decision_server, template_kwa
             + server.tokenizer.chat_template,
         }
     response = server.client.post("/v1/systemone", json=body)
-    invalid = untrusted or template_kwargs == {"chat_template": ""}
-    assert response.status_code == (400 if invalid else 200), response.text
+    assert response.status_code == (400 if untrusted else 200), response.text
     if untrusted:
         assert "--trust-request-chat-template" in response.json()["error"]["message"]
         assert not server.engine.admitted
         assert not server.engine.generated
-    elif response.status_code == 200 and (template_kwargs or {}).get("chat_template"):
+    elif (template_kwargs or {}).get("chat_template"):
         prompt = server.tokenizer.decode(server.engine.generated[0]["prompt_token_ids"])
         assert prompt.startswith("MARKER-42-EVAL")
 

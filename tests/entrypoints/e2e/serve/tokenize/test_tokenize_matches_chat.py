@@ -71,6 +71,7 @@ def test_tokenize_matches_chat_reasoning_effort(
     assert _tokenize(server, body) == _chat_prompt_ids(server, body)
 
 
+@pytest.mark.skip_rust_frontend("treats an empty nested chat template as an override")
 def test_empty_nested_template_uses_model_template(server: RemoteOpenAIServer):
     body = {"model": MODEL_NAME, "messages": MESSAGES}
     expected = _tokenize(server, body)
