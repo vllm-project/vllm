@@ -46,7 +46,13 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
 from vllm.distributed.ec_transfer.ec_connector.mooncake.state import (
     SchedulerTransferState,
 )
-from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+from vllm.multimodal.inputs import (
+    MultiModalFeatureSpec,
+    MultiModalFieldConfig,
+    MultiModalFieldElem,
+    MultiModalKwargsItem,
+    PlaceholderRange,
+)
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ECConnectorOutput, ModelRunnerOutput
@@ -319,6 +325,46 @@ def test_mixed_prompt_embeds_only_wait_for_image(ec):
     # If cancelled before allocation, only the image needs to be dropped.
     ec.sched.request_finished(req)
     assert ec.step().dropped == ["h"]
+
+
+@pytest.mark.parametrize("metadata_only", [False, True])
+def test_mixed_video_embeds_only_wait_for_missing_tensors(ec, metadata_only):
+    req = _request("r", ("image", "t"))
+    # Put the video first to exercise hash matching for the image transfer.
+    req.mm_features[0].mm_position = PlaceholderRange(offset=4, length=10)
+    field = MultiModalFieldConfig.batched("video").field
+    data = MultiModalKwargsItem(
+        {"video_grid_thw": MultiModalFieldElem(torch.tensor([1, 4, 4]), field)}
+    )
+    if not metadata_only:
+        data["video_embeds"] = MultiModalFieldElem(torch.zeros(4, 8), field)
+    req.mm_features.insert(
+        0,
+        MultiModalFeatureSpec(
+            data=data,
+            modality="video",
+            identifier="video",
+            mm_position=PlaceholderRange(offset=0, length=4),
+            is_metadata_only=metadata_only,
+        ),
+    )
+    ec.sched._metadata_resolver._cache["video"] = {"video_grid_thw"}
+
+    ec.sched.on_new_request(req)
+    assert not ec.sched.ensure_cache_available(req, 0)
+    ec.push("t", "image")
+    assert not ec.sched.ensure_cache_available(req, 0)
+    ec.step()
+    assert ec.sched.ensure_cache_available(req, 0) is (not metadata_only)
+    record = ec.sched._transfers.get("r:0")
+    if metadata_only:
+        assert record is not None
+        assert record.state is SchedulerTransferState.WAITING_EVENT
+    else:
+        assert record is None
+        ec.sched.update_state_after_free(req, 0)
+        ec.sched.request_finished(req)
+        assert ec.sched._unresolved_transfer_ids == 0
 
 
 def test_request_failing_before_scheduling_frees_its_slots(ec):
