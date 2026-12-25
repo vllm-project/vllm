@@ -676,9 +676,13 @@ def compare(
     *,
     with_vllm_metrics: bool = False,
 ) -> None:
-    def load(d: Path) -> tuple[str, dict]:
+    def load(d: Path) -> tuple[str, dict, dict]:
         data = json.loads((d / "results.json").read_text())
-        return data["mode"], {r["name"]: r for r in data["results"]}
+        return (
+            data["mode"],
+            {r["name"]: r for r in data["results"]},
+            data.get("config") or {},
+        )
 
     def counters(run: dict) -> dict:
         return {
@@ -696,14 +700,25 @@ def compare(
                 return f"{value / scale:.2f}{suffix}"
         return f"{value:.2f}"
 
-    mode_a, a = load(session_a)
-    mode_b, b = load(session_b)
+    mode_a, a, config_a = load(session_a)
+    mode_b, b, config_b = load(session_b)
+    seconds_a = config_a.get("bench_seconds")
+    seconds_b = config_b.get("bench_seconds")
+    if seconds_a is not None and seconds_b is not None and seconds_a != seconds_b:
+        raise RuntimeError(
+            f"bench_seconds mismatch: {session_a} used {seconds_a}, "
+            f"{session_b} used {seconds_b}"
+        )
     names = sorted(a.keys() & b.keys())
     print(f"A = {session_a.name}")
     print(f"  Mode: {mode_a}")
+    if seconds_a is not None:
+        print(f"  Bench seconds: {seconds_a}")
     print(f"  Scenarios: {', '.join(sorted(a)) or 'None'}")
     print(f"B = {session_b.name}")
     print(f"  Mode: {mode_b}")
+    if seconds_b is not None:
+        print(f"  Bench seconds: {seconds_b}")
     print(f"  Scenarios: {', '.join(sorted(b)) or 'None'}")
     for name in names:
         print(f"\n{name}")

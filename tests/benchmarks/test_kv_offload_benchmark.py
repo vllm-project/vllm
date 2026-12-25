@@ -25,6 +25,12 @@ def _parse(argv: list[str]):
     return benchmark.build_parser().parse_args(argv)
 
 
+def test_default_bench_seconds_is_the_standard_window():
+    args = _parse(["--model", "dummy", "--gpu-gib", "1", "--cpu-gib", "2", "bench"])
+    assert args.bench_seconds == benchmark.BENCH_MAX_SECONDS
+    assert benchmark.BENCH_MAX_SECONDS == 420
+
+
 def test_default_bench_selects_reload_decode():
     args = _parse(
         [
@@ -317,6 +323,27 @@ def test_compare_prints_reload_and_itl(
     assert "avg_load_time_s" in output
     assert "load_bytes" in output
     assert "-20.00%" in output
+
+
+def test_compare_rejects_mismatched_bench_seconds(tmp_path: Path):
+    def write_session(path: Path, bench_seconds: int):
+        path.mkdir()
+        (path / "results.json").write_text(
+            json.dumps(
+                {
+                    "mode": "cpu",
+                    "config": {"bench_seconds": bench_seconds},
+                    "results": [{"name": "reload-decode", "itl_p95": 1.0}],
+                }
+            )
+        )
+
+    session_a = tmp_path / "main"
+    session_b = tmp_path / "head"
+    write_session(session_a, 420)
+    write_session(session_b, 180)
+    with pytest.raises(RuntimeError, match="bench_seconds mismatch"):
+        utils.compare(session_a, session_b)
 
 
 def test_git_common_dir_resolves_when_dot_git_is_a_file(tmp_path: Path):

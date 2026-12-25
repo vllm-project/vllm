@@ -14,7 +14,7 @@ metrics. The default path uses `CPUOffloadingSpec`. `--mode` selects:
 Default comparison against origin/main:
     python benchmarks/kv_offload/benchmark.py --model MODEL
         --gpu-gib PER_GPU_KV --cpu-gib CPU_KV --request-rate 1
-        --baseline origin/main bench
+        --bench-seconds 420 --baseline origin/main bench
     The baseline ref must have an official wheel at
     https://wheels.vllm.ai/<commit>.
     `--mode gpu` needs only `--gpu-gib`. Other modes also need `--cpu-gib`.
@@ -646,6 +646,7 @@ def run_session(
             "gpu_gib": args.gpu_gib,
             "cpu_gib": args.cpu_gib,
             "offload_block_size": args.offload_block_size,
+            "bench_seconds": args.bench_seconds,
             "scenarios": [spec.name for spec in specs],
         },
     ).run()
@@ -745,7 +746,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--bench-seconds",
         type=int,
         default=BENCH_MAX_SECONDS,
-        help="max duration per guidellm run in seconds (default: %(default)s)",
+        help="GuideLLM measurement window per scenario in seconds "
+        "(default: %(default)s); A/B runs must use the same value",
     )
     parser.add_argument(
         "--port",
