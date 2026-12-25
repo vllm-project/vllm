@@ -4,13 +4,9 @@
 
 from __future__ import annotations
 
-import uuid
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from copy import copy as copy_request
 from dataclasses import dataclass, field, replace
-from functools import partial
-from typing import TYPE_CHECKING
 
 import torch
 
@@ -22,10 +18,6 @@ from .store_client import (
     EmbeddingStoreOperationError,
     MooncakeEmbeddingStoreClient,
 )
-
-if TYPE_CHECKING:
-    from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
-    from vllm.v1.request import Request
 
 
 def _read_embedding(client, namespace, spec):
@@ -45,85 +37,8 @@ class _Read:
     releases: dict[str, Callable[[bool], None]] = field(default_factory=dict)
 
 
-class StoreLoadReservation:
-    """Reserve through the core manager; keep an I/O pin across cancellation."""
-
-    def __init__(self, manager: EncoderCacheManager) -> None:
-        self._manager = manager
-        self._active_requests: set[str] = set()
-
-    def request_finished(self, request_id: str) -> None:
-        self._active_requests.discard(request_id)
-
-    def __call__(
-        self,
-        request: Request,
-        input_ids: list[int],
-        identifiers: set[str],
-    ) -> dict[str, Callable[[bool], None]] | None:
-        """Use normal cache accounting, retaining I/O references until completion."""
-        manager = self._manager
-        if not identifiers:
-            return {}
-        indices = {
-            request.mm_features[i].identifier: i
-            for i in input_ids
-            if request.mm_features[i].identifier in identifiers
-        }
-        input_ids = list(indices.values())
-        shared = {
-            i
-            for i in input_ids
-            if request.mm_features[i].identifier in manager.num_embeds_by_hash
-        }
-        new = [i for i in input_ids if i not in shared]
-
-        hold = copy_request(request)
-        hold.request_id = f"ec-store-load:{uuid.uuid4()}"
-        for i in new:
-            size = request.get_num_encoder_embeds(i)
-            if not manager.can_allocate(request, i, size, 0):
-                raise RuntimeError("Core-selected Store input no longer fits")
-            manager.reserve(hold, i)
-
-        self._active_requests.add(request.request_id)
-        pending = len(input_ids)
-
-        def transfer_reference(index: int) -> None:
-            if request.request_id not in self._active_requests or request.is_finished():
-                return
-            if not manager.check_and_update_cache(request, index):
-                raise RuntimeError("Restored Store output disappeared before handoff")
-
-        def release(success: bool, i: int) -> None:
-            nonlocal pending
-            if success:
-                if i in shared:
-                    # The owning load publishes first. Pending shared loads
-                    # have no extra cache reference, so a miss can roll back.
-                    if not manager.check_and_update_cache(hold, i):
-                        raise RuntimeError("Shared Store output was not published")
-                else:
-                    manager.cache_output(hold, i)
-                transfer_reference(i)
-            elif i not in shared and not manager.try_rollback_allocations(hold, [i]):
-                raise RuntimeError("Cannot roll back an unfinished Store allocation")
-            # Keep every admitted target pinned while siblings are queued or
-            # transferring. CPU ranges can be recycled independently.
-            pending -= 1
-            if pending:
-                return
-            manager.free(hold)
-            self._active_requests.discard(request.request_id)
-
-        releases: dict[str, Callable[[bool], None]] = {}
-        for i in input_ids:
-            releases[request.mm_features[i].identifier] = partial(release, i=i)
-        return releases
-
-
 class StoreLoadScheduler:
-    """Own receive ranges and normal GPU allocations until loading completes."""
+    """Schedule Store reads and report their terminal GPU-copy results."""
 
     def __init__(
         self,

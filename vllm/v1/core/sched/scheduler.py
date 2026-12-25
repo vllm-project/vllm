@@ -350,11 +350,9 @@ class Scheduler(SchedulerInterface):
             self.ec_connector.bind_encoder_cache_query(
                 self.encoder_cache_manager.get_cached_num_encoder_embeds
             )
-            bind_reservation = getattr(
-                self.ec_connector, "bind_store_load_reservation", None
+            self.ec_connector.bind_encoder_cache_reservation(
+                self.encoder_cache_manager.reserve_loads
             )
-            if bind_reservation is not None:
-                bind_reservation(self.encoder_cache_manager)
         speculative_config = vllm_config.speculative_config
         self.num_spec_tokens = vllm_config.num_scheduled_spec_tokens
         self.num_lookahead_tokens = vllm_config.num_lookahead_tokens

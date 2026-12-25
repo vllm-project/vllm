@@ -20,6 +20,7 @@ import torch
 
 from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorMetadata,
+    EncoderCacheReservation,
 )
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     get_encoder_output_width,
@@ -52,7 +53,6 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data imp
     make_embedding_key,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import (
-    StoreLoadReservation,
     StoreLoadScheduler,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (  # noqa: E501
@@ -95,7 +95,7 @@ class ECMooncakeScheduler:
         self._store_loading: StoreLoadScheduler | None = None
         self._store_lookup_client = None
         self._store_misses: dict[str, set[str]] = {}
-        self._store_load_reservation: StoreLoadReservation | None = None
+        self._store_load_reservation: EncoderCacheReservation | None = None
         self._encoder_cache_query: Callable[[Any, int], int | None] = (
             lambda request, index: None
         )
@@ -454,9 +454,8 @@ class ECMooncakeScheduler:
                     [
                         i
                         for i in input_ids
-                        if request.mm_features[i].identifier not in misses
+                        if request.mm_features[i].identifier in identifiers
                     ],
-                    identifiers,
                 )
 
             if not self._store_loading.ensure(request.request_id, expected, reserve):
@@ -519,8 +518,8 @@ class ECMooncakeScheduler:
     def bind_encoder_cache_query(self, query: Callable[[Any, int], int | None]) -> None:
         self._encoder_cache_query = query
 
-    def bind_store_load_reservation(self, manager: Any) -> None:
-        self._store_load_reservation = StoreLoadReservation(manager)
+    def bind_encoder_cache_reservation(self, reserve: EncoderCacheReservation) -> None:
+        self._store_load_reservation = reserve
 
     def _prepare_push_spec(self, request: Any, index: int) -> None:
         params = getattr(request, "ec_transfer_params", None) or {}
@@ -672,8 +671,6 @@ class ECMooncakeScheduler:
 
     def request_finished(self, request: Any) -> tuple[bool, dict[str, Any] | None]:
         self._store_misses.pop(request.request_id, None)
-        if self._store_load_reservation is not None:
-            self._store_load_reservation.request_finished(request.request_id)
         if self._store_loading is not None:
             self._store_loading.request_finished(request.request_id)
         unneeded = self._unneeded_loads(request) if self._is_consumer else []

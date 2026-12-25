@@ -12,6 +12,7 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorMetadata,
     ECConnectorRole,
     ECConnectorWorkerMetadata,
+    EncoderCacheReservation,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
     ECMooncakeConnectorMetadata,
@@ -116,9 +117,9 @@ class ECMooncakeConnector(ECConnectorBase):
         assert self._scheduler is not None
         self._scheduler.bind_encoder_cache_query(query)
 
-    def bind_store_load_reservation(self, manager: Any) -> None:
+    def bind_encoder_cache_reservation(self, reserve: EncoderCacheReservation) -> None:
         assert self._scheduler is not None
-        self._scheduler.bind_store_load_reservation(manager)
+        self._scheduler.bind_encoder_cache_reservation(reserve)
 
     def update_state_after_free(self, request: Request, index: int) -> None:
         assert self._scheduler is not None
