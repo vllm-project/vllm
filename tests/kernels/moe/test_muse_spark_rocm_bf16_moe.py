@@ -915,9 +915,9 @@ def test_rocm_triton_experts_match_fp32_math_at_the_served_shape(
     num_tokens: int,
 ) -> None:
     """Every local route of a rank with 32 of 256 experts is its own expert's fp32
-    output, on weight rows padded as the unquantized method pads them. The token
-    counts cover each tile of the tuned config, on both sides of its weight
-    streaming, and hot experts that take several row blocks."""
+    output, on weight rows padded as the unquantized method pads them. On
+    MI355X the token counts cover each tile of the tuned config, on both sides of
+    its weight streaming; hot experts take several row blocks."""
     torch.manual_seed(num_tokens)
     num_experts, local, top_k, hidden = 256, 32, 8, 4096
     device, dtype = torch.device("cuda"), torch.bfloat16

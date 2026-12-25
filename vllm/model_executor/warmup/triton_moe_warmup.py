@@ -36,7 +36,8 @@ logger = init_logger(__name__)
 
 # M values that can select a distinct tile config: the union of the tuned
 # config-file keys and the `get_default_config` breakpoints. Larger batches
-# reuse the largest entry's config.
+# reuse the largest entry's config. 384 is the last M of the 256 entry, where
+# `moe_config_streams_weights` can differ from its answer at 256.
 _WARMUP_M_GRID = (
     1,
     2,
@@ -50,6 +51,7 @@ _WARMUP_M_GRID = (
     96,
     128,
     256,
+    384,
     512,
     1024,
     1536,
