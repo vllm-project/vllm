@@ -850,6 +850,17 @@ def _patched_set_stream(stream: torch.cuda.Stream) -> None:
 
 torch.cuda.set_stream = _patched_set_stream
 
+prev_xpu_set_stream = torch.xpu.set_stream
+
+
+def _patched_xpu_set_stream(stream: torch.Stream) -> None:
+    if stream is not None:
+        _current_stream_tls.value = stream
+    prev_xpu_set_stream(stream)
+
+
+torch.xpu.set_stream = _patched_xpu_set_stream
+
 
 class _StreamPlaceholder:
     def __init__(self):
