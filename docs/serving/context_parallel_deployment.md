@@ -135,11 +135,11 @@ collective can keep that alignment on full replicas. Short replicas
 discard unused rows before gathering within PCP × TP.
 
 Greedy and top-k selection account for all vocabulary shards. An LM head
-spanning multiple DP ranks does not support prompt logprobs or the
-combination of pipeline parallelism and asynchronous scheduling. Embedding
-alone can span DP without restricting prompt logprobs. Speculative decoding
-requires matching draft and target TP sizes. Multi-module and Gemma 4 MTP
-are unsupported with sharded vocabulary weights.
+spanning multiple DP ranks supports pipeline parallelism with asynchronous
+scheduling. Sharding the LM head across DP disables prompt logprobs.
+Sharding only the embedding preserves them. Speculative decoding requires
+matching draft and target TP sizes. Multi-module and Gemma 4 MTP are
+unsupported with sharded vocabulary weights.
 
 #### Decoder projections
 

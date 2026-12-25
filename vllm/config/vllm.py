@@ -3836,15 +3836,6 @@ class VllmConfig:
                 from .projection_tp import validate_projection_tp
 
                 validate_projection_tp(self)
-        if (
-            pc.lm_head_dp_size > 1
-            and pc.pipeline_parallel_size > 1
-            and self.scheduler_config.async_scheduling
-        ):
-            raise ValueError(
-                "tp.lm_head across DP ranks is not supported with pipeline "
-                "parallelism and async scheduling."
-            )
         spec = self.speculative_config
         if spec is not None and max(embed, head) > tp:
             if pc.embedding_dp_size > 1 and spec.method in (

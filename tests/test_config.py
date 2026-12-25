@@ -2073,6 +2073,21 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     assert pcp_only.supports_prompt_logprobs
 
 
+def test_async_pipeline_with_cross_dp_lm_head():
+    cfg = VllmConfig(
+        parallel_config=_parallel_config(
+            pipeline_parallel_size=2,
+            data_parallel_size=2,
+            tensor_parallel_group_sizes={"lm_head": 2},
+        ),
+    )
+    # The CPU platform disables async scheduling during config initialization.
+    cfg.scheduler_config.async_scheduling = True
+    cfg.validate_fine_grained_tp()
+    assert cfg.parallel_config.lm_head_dp_size == 2
+    assert cfg.max_concurrent_batches == 3
+
+
 def test_parallel_group_sizes_for_projections():
     sizes = {"o_proj": 2, "mlp": 4, "shared_expert": 2, "qkv_iproj": 2, "g_proj": 4}
     pc = _parallel_config(data_parallel_size=4, tensor_parallel_group_sizes=sizes)

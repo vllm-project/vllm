@@ -522,8 +522,9 @@ def test_vocab_parallel_groups_pcp_generation(tmp_path):
 
 @pytest.mark.skipif(torch.accelerator.device_count() < 4, reason="Requires >= 4 GPUs")
 @pytest.mark.parametrize("cuda_graphs", [False, True])
-def test_vocab_parallel_groups_unbalanced_dp_server(tmp_path, cuda_graphs):
-    """Cross-DP+PCP (`-tp.embed_tokens 4 -tp.lm_head 4`) handles idle DP and graphs."""
+@pytest.mark.parametrize(("pcp", "pp"), [(2, 1), (1, 2)])
+def test_vocab_parallel_groups_unbalanced_dp_server(tmp_path, cuda_graphs, pcp, pp):
+    """Cross-DP vocabulary sharding handles idle ranks with PCP or async PP."""
     import json
     from concurrent.futures import ThreadPoolExecutor
 
@@ -536,7 +537,9 @@ def test_vocab_parallel_groups_unbalanced_dp_server(tmp_path, cuda_graphs):
         "--data-parallel-size",
         "2",
         "--prefill-context-parallel-size",
-        "2",
+        str(pcp),
+        "--pipeline-parallel-size",
+        str(pp),
         "--tensor-parallel-size",
         "1",
         "--enable-expert-parallel",
@@ -558,6 +561,8 @@ def test_vocab_parallel_groups_unbalanced_dp_server(tmp_path, cuda_graphs):
         "triton",
     ]
     prompts = [[1, 10, 21] * n for n in (1, 3, 7)]
+    if pp > 1:
+        args.append("--async-scheduling")
     if cuda_graphs:
         args.remove("--enforce-eager")
         args += [
@@ -574,19 +579,23 @@ def test_vocab_parallel_groups_unbalanced_dp_server(tmp_path, cuda_graphs):
     for enabled in (False, True):
         flags = list(args)
         if enabled:
-            flags += ["-tp.embed_tokens", "4", "-tp.lm_head", "4"]
+            if pp > 1:
+                flags += ["-tp.lm_head", "2"]
+            else:
+                flags += ["-tp.embed_tokens", "4", "-tp.lm_head", "4"]
         with (
             RemoteOpenAIServer(str(tmp_path), flags) as server,
             server.get_client() as client,
         ):
 
-            def complete(prompt):
+            def complete(prompt, dp_rank=0):
                 result = client.completions.create(
                     model=str(tmp_path),
                     prompt=prompt,
                     max_tokens=8,
                     temperature=0,
                     logprobs=5,
+                    extra_headers={"X-Data-Parallel-Rank": str(dp_rank)},
                     extra_body={
                         "return_token_ids": True,
                         "ignore_eos": True,
@@ -597,7 +606,9 @@ def test_vocab_parallel_groups_unbalanced_dp_server(tmp_path, cuda_graphs):
 
             results = [complete(prompt) for prompt in prompts]
             with ThreadPoolExecutor(max_workers=4) as executor:
-                results.extend(executor.map(complete, prompts * 2))
+                results.extend(
+                    executor.map(complete, prompts * 2, [0, 1] * len(prompts))
+                )
             outputs.append(results)
             if enabled:
                 with pytest.raises(openai.BadRequestError, match="Prompt logprobs"):
