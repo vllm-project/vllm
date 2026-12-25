@@ -189,6 +189,22 @@ def _llava_next_dummy_hf_overrides(hf_config):
     return hf_config
 
 
+def _muse_glimmer_dummy_hf_overrides(hf_config):
+    """Shrink Muse-Glimmer while keeping both window and full ViT layers."""
+    hf_config = dummy_hf_overrides(
+        hf_config,
+        model_arch="MuseGlimmerForConditionalGeneration",
+    )
+    if hasattr(hf_config, "vision_config"):
+        hf_config.vision_config.update(
+            {
+                "num_hidden_layers": 2,
+                "layer_types": ["window_attention", "full_attention"],
+            }
+        )
+    return hf_config
+
+
 MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
     "pixtral": VitCudagraphTestConfig(
         model="mistralai/Ministral-3-3B-Instruct-2512",
@@ -775,6 +791,20 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         vllm_runner_kwargs={
             "load_format": "dummy",
             "hf_overrides": _llava_next_dummy_hf_overrides,
+        },
+        marks=[pytest.mark.core_model],
+    ),
+    "muse_glimmer": VitCudagraphTestConfig(
+        model="meta-models/Muse-Glimmer-30B",
+        modalities=["image"],
+        image_prompt="<|patch|>What is in this image?",
+        max_model_len=8192,
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [4096],
+        },
+        vllm_runner_kwargs={
+            "load_format": "dummy",
+            "hf_overrides": _muse_glimmer_dummy_hf_overrides,
         },
         marks=[pytest.mark.core_model],
     ),
