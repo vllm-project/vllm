@@ -25,8 +25,9 @@ flowchart LR
 
 ## Loading a prefix from CPU and another connector
 
-For full-attention models, `OffloadingConnector` with `CPUOffloadingSpec` can
-share a load with another range-capable connector. Enable
+`OffloadingConnector` can share a load with another range-capable connector
+when it covers all KV cache groups and each uses `FullAttentionManager`.
+This includes both `CPUOffloadingSpec` and `TieringOffloadingSpec`. Enable
 [piecewise prefix loading](disagg_prefill.md#piecewise-prefix-loading-with-multiconnector)
 by setting `"load_policy": "range_aware"` in the parent `MultiConnector`'s
 `kv_connector_extra_config`. List `OffloadingConnector` first to prefer the CPU

@@ -1699,10 +1699,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     for block in group_blocks[num_prefix_blocks:]
                     if block.block_id != 0
                 )
-            # A dropped hit still holds its commit. A later no-load update
-            # must preserve the source attribution of an already prepared load.
-            if req_status.committed_plan is not None:
-                self._release_plan(req_status)
+            self._release_plan(req_status)
             return
 
         # prepare_load() below pins keys that get_num_new_matched_tokens()
@@ -1799,22 +1796,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         )
                         req_status.load_key_ranges.append((range_start, range_end, key))
 
-            if load_start_token is None:
-                dst_block_ids.extend(
+            dst_block_ids.extend(
+                block.block_id
+                for block in group_blocks[load_start_gpu_block_idx:num_gpu_blocks]
+            )
+            if load_start_token is not None:
+                # A sibling may write before or after our range.
+                prefix = self._num_prefix_blocks(group_config.group_idx, local)
+                self._current_batch_write_candidate_block_ids.update(
                     block.block_id
-                    for block in group_blocks[load_start_gpu_block_idx:num_gpu_blocks]
+                    for block in group_blocks[prefix:]
+                    if block.block_id != 0
                 )
-            else:
-                # Fence the entire non-local suffix, but load only our range.
-                prefix = local // tokens_per_block
-                block_ids = [
-                    group_blocks[i].block_id for i in range(prefix, len(group_blocks))
-                ]
-                candidates = self._current_batch_write_candidate_block_ids
-                candidates.update(block_ids)
-                candidates.discard(0)
-                offset = load_start_gpu_block_idx - prefix
-                dst_block_ids.extend(block_ids[offset : num_gpu_blocks - prefix])
             group_sizes.append(num_pending_gpu_blocks)
             block_indices.append(load_start_gpu_block_idx)
 

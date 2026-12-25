@@ -233,16 +233,11 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
     @cached_property
     def supports_load_range(self) -> bool:
-        from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
-
         if self.connector_scheduler is None:
             return False
         groups = self.scheduler.config.kv_group_configs
-        extra = self._kv_transfer_config.kv_connector_extra_config
-        return (
-            OffloadingSpecFactory.get_spec_cls(extra) is CPUOffloadingSpec
-            and len(groups) == len(self._kv_cache_config.kv_cache_groups)
-            and all(g.manager_cls is FullAttentionManager for g in groups)
+        return len(groups) == len(self._kv_cache_config.kv_cache_groups) and all(
+            g.manager_cls is FullAttentionManager for g in groups
         )
 
     def update_state_after_alloc_for_range(
