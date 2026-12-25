@@ -3657,6 +3657,7 @@ class Scheduler(SchedulerInterface):
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
 
+        self._evict_unconfirmed_blocks(request)
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
         self._inflight_prefills.discard(request)
@@ -4454,6 +4455,22 @@ class Scheduler(SchedulerInterface):
                 len(async_affected),
             )
         return affected
+
+    def _evict_unconfirmed_blocks(self, request: Request) -> None:
+        """Evict the blocks a finished request holds from the first block of a
+        pending synchronous KV load on. The load can still fail, and its recovery
+        only finds the blocks of active requests."""
+        if not self._sync_kv_load_blocks:
+            return
+        loading = [
+            set(itertools.chain.from_iterable(group_ids))
+            for group_ids in zip(*self._sync_kv_load_blocks.values())
+        ]
+        block_ids = self.kv_cache_manager.get_block_ids_from_first_of(
+            request.request_id, loading
+        )
+        if block_ids is not None:
+            self.kv_cache_manager.evict_blocks_by_group([set(ids) for ids in block_ids])
 
     def _restart_after_failed_sync_load(self, req_ids: set[str]) -> None:
         """Preempt the running requests in `req_ids`, which consumed KV that
