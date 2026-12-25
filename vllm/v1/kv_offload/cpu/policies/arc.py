@@ -168,6 +168,52 @@ class ARCCachePolicy(CachePolicy):
         self._track_running(key, position, req_context)
 
     @override
+    def insert_batch(
+        self,
+        keys: Sequence[OffloadKey],
+        chunks: Sequence[ChunkStatus],
+        positions: Mapping[OffloadKey, int],
+        req_context: ReqContext,
+    ) -> None:
+        t1 = self.t1
+        ranks = self._ranks
+        b1 = self.b1
+        b2 = self.b2
+        running = self._running
+        req_id = req_context.req_id
+        positions_get = positions.get
+        next_rank = self._next_rank
+        state: _RunningT1Keys | None = None
+        for key, chunk in zip(keys, chunks):
+            t1[key] = chunk
+            next_rank += 1
+            ranks[key] = next_rank
+            if chunk.ref_cnt == 0:
+                self._next_rank = next_rank
+                self._push_evictable(key)
+            if b1:
+                b1.pop(key, None)
+            if b2:
+                b2.pop(key, None)
+            position = positions_get(key)
+            if position is not None:
+                owners = running.get(key)
+                if owners is None or req_id not in owners:
+                    if state is None:
+                        state = self._get_running_keys(req_context)
+                    entries = state.entries
+                    entry = (position, key)
+                    if entries and entry < entries[-1]:
+                        bisect.insort(entries, entry)
+                    else:
+                        entries.append(entry)
+                    if owners is None:
+                        running[key] = {req_id: position}
+                    else:
+                        owners[req_id] = position
+        self._next_rank = next_rank
+
+    @override
     def on_request_access(
         self,
         keys: Iterable[OffloadKey],
@@ -275,8 +321,23 @@ class ARCCachePolicy(CachePolicy):
 
     @override
     def mark_evictable(self, keys: Iterable[OffloadKey]) -> None:
+        t1 = self.t1
+        t2 = self.t2
+        evictable = self._evictable
+        ranks = self._ranks
+        indexes = self._indexes
         for key in keys:
-            self._push_evictable(key)
+            if key in evictable:
+                self._unindex(key)
+            chunk = t1.get(key)
+            if chunk is not None:
+                in_t2 = False
+            else:
+                in_t2 = True
+                chunk = t2[key]
+            retained = chunk.lease_cnt > 0
+            evictable[key] = (in_t2, retained)
+            indexes[in_t2][retained].add(key, ranks[key])
 
     @override
     def mark_non_evictable(self, key: OffloadKey) -> None:

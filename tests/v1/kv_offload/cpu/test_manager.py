@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from tests.v1.kv_offload.conftest import positions_for
+from vllm.v1.kv_hints.protocol import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     LoadStoreSpec,
@@ -1019,6 +1020,225 @@ def test_cpu_manager_trims_a_store_by_key_position():
     assert output is not None
     assert output.keys_to_store == to_keys([0, 1, 3, 4])
     assert output.keys_to_retry == to_keys([2, 5])
+
+
+def test_prepare_store_drain_respects_exact_protected_capacity_boundary():
+    """drain=True with allow_partial=True accounts for evictable protected prefix."""
+    manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
+    prefix = to_keys([1, 2])
+    other = to_keys([3, 4])
+    suffix = to_keys([5, 6, 7])
+    ctx = make_req_context("drain-req")
+    other_ctx = make_req_context("other-req")
+
+    assert (
+        manager.prepare_store(prefix, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        is not None
+    )
+    manager.complete_store(prefix, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    assert (
+        manager.prepare_store(
+            other, [16, 32], other_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        is not None
+    )
+    manager.complete_store(other, [16, 32], other_ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    # Pool has 4 evictable chunks, 2 belong to ctx's protected prefix.
+    # Only 2 chunks from `other` can be evicted, so 3 suffix keys trim to 2.
+    output = manager.prepare_store(
+        suffix, [48, 64, 80], ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+    )
+    assert output is not None
+    assert output.keys_to_store == suffix[:2]
+    assert output.keys_to_retry == suffix[2:]
+    assert set(output.evicted_keys) == set(other)
+    for key in prefix:
+        assert manager.lookup([key], ctx) == [LookupResult.HIT]
+
+
+def test_prepare_store_invokes_monkeypatched_policy_hooks(monkeypatch):
+    manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
+    seen_misses: list[list[OffloadKey]] = []
+    seen_inserts: list[OffloadKey] = []
+    orig_insert = manager._policy.insert
+
+    monkeypatch.setattr(
+        manager._policy,
+        "on_store_miss",
+        lambda keys, req_context: seen_misses.append(list(keys)),
+    )
+
+    def spy_insert(key, chunk, position, req_context):
+        seen_inserts.append(key)
+        return orig_insert(key, chunk, position, req_context)
+
+    monkeypatch.setattr(manager._policy, "insert", spy_insert)
+
+    keys = to_keys([1, 2])
+    ctx = make_req_context("hook-req")
+    out = manager.prepare_store(keys, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    assert out is not None
+    assert seen_misses == [keys]
+    assert seen_inserts == keys
+
+
+@pytest.mark.parametrize("base_cls", [LRUCachePolicy, ARCCachePolicy])
+def test_prepare_store_calls_overridden_insert_on_builtin_policy_subclass(
+    monkeypatch, base_cls
+):
+    seen: list[OffloadKey] = []
+
+    class CustomPolicy(base_cls):
+        def insert(self, key, chunk, position, req_context):
+            seen.append(key)
+            super().insert(key, chunk, position, req_context)
+
+    monkeypatch.setattr(
+        CachePolicyFactory,
+        "get_cache_policy_cls",
+        classmethod(lambda cls, name, module_path=None: CustomPolicy),
+    )
+    manager = make_cpu_manager(num_chunks=6, cache_policy="custom")
+
+    keys1 = to_keys([1, 2, 3])
+    retain_ctx = ReqContext(
+        req_id="retain-sub",
+        kv_hints=KvHintsEnvelope(
+            "0.1",
+            "m1",
+            [KvHintAction("a1", "cpu.retain", "1.0", {"lease_id": "L1"})],
+        ),
+    )
+    manager.on_new_request(retain_ctx)
+    assert (
+        manager.prepare_store(
+            keys1, [16, 32, 48], retain_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        is not None
+    )
+    assert seen == keys1
+
+    # Activate a live lease and confirm the subclass insert() is still called.
+    manager.complete_store(
+        keys1, [16, 32, 48], retain_ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
+    manager.on_request_finished(retain_ctx)
+    assert manager._retention.has_leases
+
+    seen.clear()
+    keys2 = to_keys([4, 5])
+    ctx2 = make_req_context("after-lease")
+    assert (
+        manager.prepare_store(keys2, [16, 32], ctx2, trigger=StoreTrigger.ON_COMPUTE)
+        is not None
+    )
+    assert seen == keys2
+
+
+@pytest.mark.parametrize("policy_name", ["lru", "arc"])
+def test_prepare_store_uses_insert_batch_with_live_lease(monkeypatch, policy_name):
+    manager = make_cpu_manager(num_chunks=2, cache_policy=policy_name)
+    batch_calls: list[list[OffloadKey]] = []
+    orig_batch = manager._policy.insert_batch
+
+    def spy_batch(keys, chunks, positions, req_context):
+        batch_calls.append(list(keys))
+        return orig_batch(keys, chunks, positions, req_context)
+
+    monkeypatch.setattr(manager._policy, "insert_batch", spy_batch)
+
+    k1, k2, k3 = to_keys([1, 2, 3])
+    retain_ctx = ReqContext(
+        req_id="lease-owner",
+        kv_hints=KvHintsEnvelope(
+            "0.1",
+            "m2",
+            [KvHintAction("a2", "cpu.retain", "1.0", {"lease_id": "L2"})],
+        ),
+    )
+    manager.on_new_request(retain_ctx)
+    assert (
+        manager.prepare_store([k1], [16], retain_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        is not None
+    )
+    manager.complete_store([k1], [16], retain_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.on_request_finished(retain_ctx)
+    assert manager._retention.has_leases
+
+    # Store two keys in one offer so the 2-slot pool must evict retained k1.
+    fill_ctx = make_req_context("fill-all")
+    assert (
+        manager.prepare_store(
+            [k2, k3], [16, 32], fill_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        is not None
+    )
+    manager.complete_store(
+        [k2, k3], [16, 32], fill_ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
+    manager.on_request_finished(fill_ctx)
+    assert manager.lookup([k1], retain_ctx) == [LookupResult.MISS]
+
+    # Re-storing k1 with a live lease still uses insert_batch and restores lease_cnt.
+    batch_calls.clear()
+    restore_ctx = make_req_context("restore")
+    assert (
+        manager.prepare_store([k1], [16], restore_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        is not None
+    )
+    assert batch_calls == [[k1]]
+    chunk = manager._policy.get(k1)
+    assert chunk is not None
+    assert chunk.lease_cnt == 1
+    assert chunk.retained is True
+
+
+def test_complete_store_without_events_drops_invalidated_pending_chunk():
+    manager = make_cpu_manager(num_chunks=2, cache_policy="lru", enable_events=False)
+    keys = to_keys([1, 2])
+    ctx = make_req_context("inv-pending")
+    out = manager.prepare_store(keys, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    assert out is not None
+    chunk0 = manager._policy.get(keys[0])
+    assert chunk0 is not None
+    chunk0.invalidated = True
+
+    removed = manager.complete_store(
+        keys, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+    )
+    assert removed == [keys[0]]
+    assert manager.lookup([keys[0]], ctx) == [LookupResult.MISS]
+    assert manager.lookup([keys[1]], ctx) == [LookupResult.HIT]
+    assert manager.get_num_available_chunks() == 2
+
+
+def test_finalize_request_access_sorts_multi_group_keys_by_position(monkeypatch):
+    manager = make_cpu_manager(num_chunks=8, cache_policy="lru")
+    finished_keys: list[list[OffloadKey]] = []
+    orig_finish = manager._policy.on_request_finished
+
+    def spy_finish(keys, reused_keys, req_context):
+        finished_keys.append(list(keys))
+        return orig_finish(keys, reused_keys, req_context)
+
+    monkeypatch.setattr(manager._policy, "on_request_finished", spy_finish)
+
+    g0_k1 = make_offload_key(b"a" * 8, 0)
+    g0_k2 = make_offload_key(b"b" * 8, 0)
+    g1_k1 = make_offload_key(b"c" * 8, 1)
+    g1_k2 = make_offload_key(b"d" * 8, 1)
+    ctx = make_req_context("multi-group")
+    keys = [g1_k2, g0_k2, g1_k1, g0_k1]
+    positions = [32, 32, 16, 16]
+    assert (
+        manager.prepare_store(keys, positions, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        is not None
+    )
+    manager.complete_store(keys, positions, ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.on_request_finished(ctx)
+
+    assert finished_keys == [[g0_k1, g1_k1, g0_k2, g1_k2]]
 
 
 def test_cpu_manager_reports_cache_write_and_read_usage_gauges():
