@@ -1744,6 +1744,7 @@ def test_replicated_groups_mla_and_mamba(tiering: bool):
         extra_config={"spec_name": "TieringOffloadingSpec"} if tiering else {},
     )
     config.parallel_config.distributed_executor_backend = "mp"
+    config.cache_config.kv_cache_layout = "LBHNC"
     kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
@@ -1768,6 +1769,7 @@ def test_replicated_groups_mla_and_mamba(tiering: bool):
 def test_replicated_groups_all_mla_preserve_layout():
     config = _make_vllm_config(tensor_parallel_size=4, use_mla=True)
     config.parallel_config.distributed_executor_backend = "mp"
+    config.cache_config.kv_cache_layout = "LBHNC"
     kv_cache_config = _make_mla_kv_cache_config()
     offload = build_offloading_config(config, as_single_stage(kv_cache_config))
     assert offload.replicated_layout
@@ -1884,7 +1886,7 @@ def test_block_outer_replicated_groups_roundtrip(
     runtime = MagicMock(spec=DeviceRuntime)
     runtime.capabilities = RuntimeCapabilities(cpu_offload=True, shared_region=True)
     monkeypatch.setattr(cpu_spec, "get_device_runtime", lambda: runtime)
-    monkeypatch.setattr(cpu_spec, "_all_workers_barrier", None)
+    monkeypatch.setattr(cpu_spec.CPUOffloadingSpec, "_shared_region_barrier", None)
     monkeypatch.setattr(
         cpu_spec,
         "SharedOffloadRegion",
@@ -1938,11 +1940,12 @@ def test_block_outer_replicated_groups_roundtrip(
         make_kv_cache_group(["state0", "state1"], state),
     ]
     kv_config = get_kv_cache_config_from_groups(config, groups, 4 * blocks_per_chunk)
-    workers = []
-    connectors = []
-    caches = []
+    workers: list = [None, None]
+    connectors: list = [None, None]
+    caches: list = [None, None]
     try:
-        for rank in range(2):
+        # Rank 0 removes the shared file name, so it opens the file last.
+        for rank in (1, 0):
             config.parallel_config.rank = rank
             offload = build_offloading_config(config, as_single_stage(kv_config))
             assert [g.replicated_layout for g in offload.groups] == [
@@ -1963,13 +1966,16 @@ def test_block_outer_replicated_groups_roundtrip(
             )
             connector = OffloadingConnectorWorker(spec, config, kv_config)
             connector.register_kv_caches(cache)
-            workers.append(spec.get_worker(connector._kv_caches))
-            connectors.append(connector)
-            caches.append(cache)
+            workers[rank] = spec.get_worker(connector._kv_caches)
+            connectors[rank] = connector
+            caches[rank] = cache
 
         keys = [make_offload_key(bytes([i]), g) for g in range(2) for i in range(2)]
-        store = spec.get_manager().prepare_store(
-            keys, ReqContext("roundtrip"), trigger=StoreTrigger.ON_COMPUTE
+        positions = [
+            16 * blocks_per_chunk * (i + 1) for _ in range(2) for i in range(2)
+        ]
+        store = spec.get_manager(None).prepare_store(
+            keys, positions, ReqContext("roundtrip"), trigger=StoreTrigger.ON_COMPUTE
         )
         assert store is not None and store.keys_to_store == keys
         cpu_spec = store.store_spec
@@ -2036,4 +2042,5 @@ def test_block_outer_replicated_groups_roundtrip(
                         assert torch.all(caches[rank][name][block_id] == expected)
     finally:
         for worker in workers:
-            worker.shutdown()
+            if worker is not None:
+                worker.shutdown()

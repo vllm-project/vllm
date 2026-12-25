@@ -1252,7 +1252,7 @@ def test_mixed_keys_retain_and_invalidate_all_rank_slots(policy):
     assert gauges[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 1
     assert gauges[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC] == 1
     ctx = _ctx()
-    mgr.prepare_load([split], ctx)
+    mgr.prepare_load([split], [16], ctx)
     assert _gauges(mgr)[
         CPUOffloadingMetrics.CPU_CACHE_READ_USAGE_PERC
     ] == pytest.approx(4 / 5)

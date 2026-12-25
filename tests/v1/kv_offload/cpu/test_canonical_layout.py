@@ -300,7 +300,12 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(
         ),
         OffloadingGroupConfig(2, ("split",), 1, kv_bytes_per_block=2 * split_page_size),
     )
-    group_slot_counts, group_rank_slot_ids = _group_slot_layout(groups, world_size)
+    group_slot_counts, group_rank_slot_ids = _group_slot_layout(
+        groups,
+        world_size,
+        max(g.kv_bytes_per_block for g in groups) * blocks_per_chunk,
+        blocks_per_chunk,
+    )
     manager = CPUOffloadingManager(
         10,
         group_slot_counts=group_slot_counts,
@@ -308,7 +313,9 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(
     )
     ctx = ReqContext("roundtrip")
     keys = [make_offload_key(bytes([i]), g) for g in range(2) for i in range(2)]
-    store = manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+    store = manager.prepare_store(
+        keys, [2, 4, 2, 4], ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
     assert store is not None and store.keys_to_store == keys
     cpu_spec = store.store_spec
     assert isinstance(cpu_spec, CPULoadStoreSpec)
@@ -327,6 +334,7 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(
                 cpu_page_size=mmap.PAGESIZE,
                 mmap_path=str(tmp_path / "group.mmap"),
                 populate=False,
+                unlink_owner=rank == world_size - 1,
             )
             regions.append(region)
             tensors = [
@@ -436,6 +444,6 @@ def test_packed_group_slot_layout(
         ),
         OffloadingGroupConfig(1, ("split",), 1, kv_bytes_per_block=slice_size),
     )
-    counts, rank_slots = _group_slot_layout(groups, world_size)
+    counts, rank_slots = _group_slot_layout(groups, world_size, slot_size, 1)
     assert counts == {0: 1, 1: expected_slots}
     assert rank_slots == {1: expected_ranks}
