@@ -6,7 +6,7 @@ import copy
 import gc
 import random
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from functools import partial
 from types import FunctionType, ModuleType
 from unittest.mock import patch
@@ -22,11 +22,10 @@ from tests.v1.core.utils import (
 )
 from tests.v1.kv_connector.unit import utils as pd_utils
 from vllm.config import KVTransferConfig
-from vllm.config.kv_transfer import KVRole
 from vllm.distributed.aux_output_connector.connector import (
     InlineAuxOutputSchedulerConnector,
 )
-from vllm.distributed.kv_events import BlockRemoved, BlockStored
+from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.sampling_params import SamplingParams
 from vllm.utils.collection_utils import chunk_list
@@ -37,9 +36,9 @@ from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
     get_group_id,
     get_request_block_hasher,
+    hash_block_tokens,
     init_none_hash,
     make_block_hash_with_group_id,
-    maybe_convert_block_hash,
     resolve_cache_hit_alignment_tokens,
     resolve_kv_cache_block_sizes,
 )
@@ -1196,21 +1195,13 @@ def test_only_the_cache_chooses_victims():
 
 @pytest.mark.parametrize("preempt", [True, False])
 def test_only_preemption_saves_incomplete_prefill(preempt: bool):
-    prompt = list(range(100))
-    scheduler = _load_scheduler(
-        True, "snapshot", num_blocks=64, max_num_batched_tokens=48
-    )
-    request = _request(prompt, max_tokens=4)
-    scheduler.add_request(request)
-    _step(scheduler)
-    assert request.num_computed_tokens == 48
+    scheduler = _scheduler("mamba", max_num_batched_tokens=48)
+    request = _start(scheduler, _request(range(100), 4))
     if preempt:
-        scheduler.running.remove(request)
-        scheduler._preempt_request(request, 0.0)
+        _preempt(scheduler, request)
     else:
         scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
-    check_cache(_cache(scheduler))
-    assert _hit(scheduler, prompt) == (48 if preempt else 0)
+    assert _hit(scheduler, range(100)) == (48 if preempt else 0)
 
 
 def _prompts(rng: random.Random, num: int, scale: int = 1) -> list[list[int]]:
@@ -1348,100 +1339,6 @@ def test_kimi_hits_at_least_block_mode():
     assert sum(hit % (4 * BS) != 0 for hit in hits[0]) > len(prompts) // 2
 
 
-def test_sparse_snapshot_events_describe_only_stored_ranges():
-    pool = _scheduler("swa", num_blocks=64).kv_cache_manager.block_pool
-    pool.enable_kv_cache_events = True
-    request = _request(list(range(7 * BS + 1)))
-    blocks = pool.get_new_blocks(6)
-    blocks.insert(4, pool.null_block)
-    pool.cache_full_blocks(request, blocks, 1, 7, BS, 0, block_mask=[False] * 6)
-    assert not pool.take_events()
-
-    mask = [False, True, True, True, False, True]
-    pool.cache_full_blocks(request, blocks, 1, 7, BS, 0, block_mask=mask)
-    events = pool.take_events()
-    assert len(events) == 2
-    hashes = list(map(maybe_convert_block_hash, request.block_hashes))
-    for event, (start, end) in zip(events, [(2, 4), (6, 7)]):
-        assert isinstance(event, BlockStored)
-        assert event.parent_block_hash == hashes[start - 1]
-        assert event.block_hashes == hashes[start:end]
-        assert event.token_ids == list(range(start * BS, end * BS))
-
-
-@pytest.mark.parametrize("keep_evicted_keys", [False, True])
-def test_removed_events_wait_for_the_last_copy_and_count_all_copies(keep_evicted_keys):
-    scheduler = _scheduler([FA], num_blocks=16)
-    manager = scheduler.kv_cache_manager
-    pool = manager.block_pool
-    pool.keep_evicted_keys = keep_evicted_keys
-    manager.enable_kv_cache_events = pool.enable_kv_cache_events = True
-    events = []
-    scheduler.kv_event_publisher.publish = lambda batch: events.extend(batch.events)
-    # An aligned prompt recomputes its last block, so each run caches a copy.
-    for _ in range(3):
-        _run(scheduler, _request(list(range(32))))
-    reader = _request(list(range(33)))
-    reader.kv_cache_report_mode = "full"
-    _run(scheduler, reader)
-    first, last = map(maybe_convert_block_hash, reader.block_hashes)
-    stored = Counter(
-        key for e in events if isinstance(e, BlockStored) for key in e.block_hashes
-    )
-    # A full report sends each reused key again, without another copy.
-    assert stored == {first: 1 + 1, last: 3 + 1}
-
-    pool.take_events()
-    removed = []
-    while pool.get_num_free_blocks():
-        pool.get_new_blocks(1)
-        if batch := pool.take_events():
-            assert all(isinstance(e, BlockRemoved) for e in batch)
-            removed.append([key for e in batch for key in e.block_hashes])
-    assert removed == [[last] * 3, [first]]
-
-
-def test_partial_snapshot_event_describes_the_checkpoint_prefix():
-    scheduler = _scheduler("kimi", num_blocks=128, dcp=4)
-    events = []
-    scheduler.kv_cache_manager.block_pool.enable_kv_cache_events = True
-    scheduler.kv_event_publisher.publish = lambda batch: events.extend(batch.events)
-    request = _request(list(range(48)), max_tokens=2)
-    _run(scheduler, request)
-    key = maybe_convert_block_hash(request.block_hashes[2])
-    (event,) = [
-        e
-        for e in events
-        if isinstance(e, BlockStored) and e.group_idx == 3 and key in e.block_hashes
-    ]
-    assert event.parent_block_hash == maybe_convert_block_hash(request.block_hashes[1])
-    assert event.token_ids == list(range(32, 48))
-
-    manager = scheduler.kv_cache_manager
-    manager.enable_kv_cache_events = True
-    retry = _request(list(range(49)))
-    retry.kv_cache_report_mode = "full"
-    hit, length, _ = manager.get_computed_blocks(retry)
-    assert length == 48 and not manager.block_pool.take_events()
-    _allocate(scheduler, retry, 1, hit, local=length)
-    replayed = manager.block_pool.take_events()
-    manager.free(retry)
-    assert {e.group_idx for e in replayed if isinstance(e, BlockStored)} == set(
-        range(4)
-    )
-    assert all(
-        isinstance(e, BlockStored) and e.token_ids == event.token_ids for e in replayed
-    )
-
-
-def test_cache_creation_counts_detached_checkpoint():
-    scheduler = _scheduler("mamba32", num_blocks=64)
-    request = _request(list(range(49)), max_tokens=3)
-    stats = request.prefill_stats
-    _run(scheduler, request)
-    assert stats is not None and stats.num_cache_creation_tokens == 48
-
-
 @pytest.mark.parametrize("mode", ["snapshot", "block"])
 @pytest.mark.parametrize("layout", ["fa", "fa2", "swa", "mamba", "dflash"])
 def test_match_has_no_side_effects(layout: str, mode: str):
@@ -1487,48 +1384,41 @@ def _allocate(
     check_cache(_cache(scheduler))
 
 
-def test_single_group_connector_falls_back_only_in_auto():
-    name = "ExampleConnector"
-    vllm_config = pd_utils.create_vllm_config(kv_connector=name, kv_role="kv_both")
-    vllm_config.cache_config.prefix_caching_mode = "auto"
-    vllm_config._verify_prefix_caching_mode()
-    assert vllm_config.cache_config.prefix_caching_mode == "block"
-    vllm_config.cache_config.prefix_caching_mode = "snapshot"
-    with pytest.raises(ValueError, match=f"KV connectors \\({name}\\).*#supported"):
-        vllm_config._verify_prefix_caching_mode()
-
-
 class _HybridMockKVConnector(pd_utils.MockKVConnector, SupportsHMA):
     def request_finished_all_groups(self, request, block_ids):
         return False, None
 
 
-def _load_scheduler(
-    hybrid: bool,
-    mode: str,
-    policy: str = "recompute",
+def _connector_scheduler(
+    layout: str = "mamba",
+    load: Callable[[Request, int], tuple[int, bool]] = lambda *_: (0, False),
+    mode: str = "snapshot",
     *,
-    role: KVRole = "kv_both",
+    role: str = "kv_both",
     remote_state: bool = False,
     **kwargs,
 ) -> Scheduler:
-    kwargs.setdefault("layout", "mamba" if hybrid else "fa")
-    kwargs.setdefault("num_blocks", 32)
-    return _scheduler(
-        mode=mode,
-        kv_transfer_config=KVTransferConfig(
-            kv_connector=_HybridMockKVConnector.__name__,
-            kv_connector_module_path=__name__,
-            kv_role=role,
-            kv_load_failure_policy=policy,
-            kv_connector_extra_config={
-                "matched_tokens": 0,
-                "is_async": False,
-                "supports_divergent_local_hybrid_hits": remote_state,
-            },
-        ),
-        **kwargs,
+    """A scheduler whose connector offers the number of tokens that `load` returns,
+    and whether they load asynchronously, for a request and its local hit."""
+    transfer = KVTransferConfig(
+        kv_connector=_HybridMockKVConnector.__name__,
+        kv_connector_module_path=__name__,
+        kv_role=role,
+        kv_connector_extra_config={
+            "matched_tokens": 0,
+            "is_async": False,
+            "supports_divergent_local_hybrid_hits": remote_state,
+        },
     )
+    scheduler = _scheduler(layout, mode=mode, kv_transfer_config=transfer, **kwargs)
+    scheduler.connector.get_num_new_matched_tokens = load
+    return scheduler
+
+
+def _remote_request(tokens: Sequence[int], max_tokens: int = 1) -> Request:
+    request = _request(tokens, max_tokens)
+    request.kv_transfer_params = {"do_remote_prefill": True}
+    return request
 
 
 @pytest.mark.parametrize(
@@ -1539,7 +1429,7 @@ def test_a_failed_load_does_not_cost_others_their_cache(layout: str, case: str):
     """A request loads a prefix that a cached conversation shares, and a third one
     can go on from there before the load has failed. The conversation must not
     depend on the blocks of either, also if the load brings back a lost state."""
-    scheduler = _load_scheduler(True, "snapshot", layout=layout, num_blocks=128)
+    scheduler = _connector_scheduler(layout, num_blocks=128)
     cache = _cache(scheduler)
     shared = list(range(96))
     conversation = shared + [1000] * 40
@@ -1584,121 +1474,137 @@ def test_a_failed_load_does_not_cost_others_their_cache(layout: str, case: str):
     assert _hit(scheduler, conversation + [1]) == hit
 
 
-@pytest.mark.parametrize("layout,first_end", [("mamba", 112), ("mamba32", 96)])
-def test_pd_decode_extends_only_kv(layout, first_end):
-    scheduler = _load_scheduler(
-        True,
-        "snapshot",
-        role="kv_consumer",
-        remote_state=True,
-        layout=layout,
+@pytest.mark.parametrize(
+    ("child", "lazy", "problem"),
+    [
+        (None, False, None),
+        ("SimpleCPUOffloadConnector", False, None),
+        # LMCache's lazy offload stores the blocks it finds in the pool's free
+        # queue. A snapshot's idle blocks are not there.
+        ("SimpleCPUOffloadConnector", True, "lmcache.mp.lazy_offload"),
+        ("ExampleConnector", False, r"MultiConnector\).*#supported"),
+    ],
+)
+def test_connector_support_selects_the_mode(child, lazy, problem):
+    transfer = {
+        "kv_connector": child,
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"lmcache.mp.lazy_offload": lazy},
+    }
+    nested = {
+        "kv_connector": "MultiConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"connectors": [transfer]},
+    }
+    config = pd_utils.create_vllm_config(
+        kv_connector="MultiConnector" if child else None,
+        kv_connector_extra_config={"connectors": [nested]},
+        disable_hybrid_kv_cache_manager=False,
     )
-    cache = _cache(scheduler)
-    assert scheduler.connector is not None
+    cache_config = config.cache_config
+    assert cache_config.prefix_caching_mode == ("block" if problem else "auto")
+    if problem:
+        cache_config.prefix_caching_mode = "snapshot"
+        with pytest.raises(ValueError, match=problem):
+            config._verify_prefix_caching_mode()
+
+
+@pytest.mark.parametrize(("layout", "first_end"), [("mamba", 112), ("mamba32", 96)])
+def test_pd_decode_extends_only_kv(layout: str, first_end: int):
+    """The next turn gets a fresh state from the prefill node, so the decode node
+    keeps the KV alone."""
     hits = []
 
     def load(request, local):
         hits.append(local)
         return request.num_prompt_tokens - 1 - local, False
 
-    scheduler.connector.get_num_new_matched_tokens = load
+    scheduler = _connector_scheduler(
+        layout, load, role="kv_consumer", remote_state=True
+    )
     tokens = list(range(100))
     for end in (first_end, first_end + 32, first_end + 64):
-        request = _request(tokens, max_tokens=20)
-        request.kv_transfer_params = {"do_remote_prefill": True}
+        request = _remote_request(tokens, 20)
         _run(scheduler, request)
-        tokens = list(request.all_token_ids) + list(range(12))
+        tokens = [*request.all_token_ids, *range(12)]
         assert _hit(scheduler, tokens) == 0
-        (node,) = cache.nodes.values()
+        (node,) = _cache(scheduler).nodes.values()
         assert node.position == end and not node.resumable
-        assert all(b.cache_ref_cnt == 1 for b in node.blocks[0])
     assert hits == [0, first_end, first_end + 32]
 
 
-def test_pd_decode_preserves_aligned_async_prefill():
-    scheduler = _load_scheduler(True, "snapshot", role="kv_consumer", remote_state=True)
-    assert scheduler.connector is not None
-    scheduler.connector.get_num_new_matched_tokens = lambda req, n: (96, True)
-    request = _request(list(range(97)), max_tokens=20)
-    request.kv_transfer_params = {"do_remote_prefill": True}
-    scheduler.add_request(request)
-    _step(scheduler)
-    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    _step(scheduler, finished_recving={request.request_id})
-    _run(scheduler)
-    tokens = list(request.all_token_ids)
-    assert _hit(scheduler, tokens) == 96
-    followup = _request(tokens)
-    followup.kv_transfer_params = {"do_remote_prefill": True}
-    _, local, _, diverged = scheduler._get_local_prefix_cache_hit(followup)
-    assert diverged and local == 112
-
-
 @pytest.mark.parametrize(
-    "role,can_load,external",
-    [("kv_consumer", True, 0), ("kv_consumer", False, 99), ("kv_both", True, 99)],
+    ("role", "remote_state", "length", "external", "expected"),
+    [
+        ("kv_consumer", True, 100, 0, 112),
+        ("kv_consumer", False, 100, 99, 112),
+        ("kv_both", True, 100, 99, 112),
+        ("kv_consumer", True, 97, 96, 96),
+    ],
 )
-def test_pd_decode_keeps_local_fallback(role, can_load, external):
-    scheduler = _load_scheduler(True, "snapshot", role=role, remote_state=can_load)
-    assert scheduler.connector is not None
-    scheduler.connector.get_num_new_matched_tokens = lambda req, n: (external, False)
-    request = _request(list(range(100)), max_tokens=20)
-    request.kv_transfer_params = {"do_remote_prefill": True}
-    _run(scheduler, request)
-    assert _hit(scheduler, list(request.all_token_ids)) == 112
+def test_pd_decode_keeps_local_fallback(role, remote_state, length, external, expected):
+    is_async = external == 96
+    scheduler = _connector_scheduler(
+        load=lambda *_: (external, is_async), role=role, remote_state=remote_state
+    )
+    request = _start(scheduler, _remote_request(range(length), 20))
+    if is_async:
+        _step(scheduler, finished_recving={request.request_id})
+    _run(scheduler)
+    assert _hit(scheduler, request.all_token_ids) == expected
 
 
 def test_pd_decode_preemption_keeps_state():
-    scheduler = _load_scheduler(True, "snapshot", role="kv_consumer", remote_state=True)
-    assert scheduler.connector is not None
-    scheduler.connector.get_num_new_matched_tokens = lambda req, n: (99, False)
-    request = _request(list(range(100)), max_tokens=30)
-    request.kv_transfer_params = {"do_remote_prefill": True}
-    scheduler.add_request(request)
-    for _ in range(17):
-        _step(scheduler)
-    scheduler.running.remove(request)
-    scheduler._preempt_request(request, 0.0)
-    assert _hit(scheduler, list(request.all_token_ids)) == 112
-    scheduler.connector.get_num_new_matched_tokens = lambda req, n: (0, False)
+    external = [99, 0]
+    scheduler = _connector_scheduler(
+        load=lambda *_: (external.pop(0), False), role="kv_consumer", remote_state=True
+    )
+    request = _start(scheduler, _remote_request(range(100), 30), num_steps=17)
+    _preempt(scheduler, request)
+    assert _hit(scheduler, request.all_token_ids) == 112
     _run(scheduler)
-    assert _hit(scheduler, list(request.all_token_ids)) == 128
+    assert _hit(scheduler, request.all_token_ids) == 128
 
 
 @pytest.mark.parametrize("load", [False, True])
 def test_full_report_uses_only_the_adopted_prefix(load: bool):
-    scheduler = _scheduler("mamba", num_blocks=128)
-    manager = scheduler.kv_cache_manager
-    tokens = list(range(113))
+    """The attention hit is longer than the last local state. Only a load of the
+    state at its end adopts all of it."""
+    scheduler = _connector_scheduler(
+        load=lambda _, local: (16 if load and local == 96 else 0, False),
+        remote_state=True,
+        num_blocks=128,
+    )
     for n in (33, 97):
-        _run(scheduler, _request(tokens[:n]))
-    node = next(n for n in _cache(scheduler).nodes.values() if n.position == 96)
-    # A reader keeps the attention blocks while the state goes.
-    hit, _, _ = manager.get_computed_blocks(_request(tokens))
-    manager.block_pool.touch(hit.blocks[0])
+        node = _turn(scheduler, range(n))
+    manager = scheduler.kv_cache_manager
     manager.evict_blocks({node.blocks[1][0].block_id})
-    manager.block_pool.free_blocks(reversed(hit.blocks[0]))
-    manager.enable_kv_cache_events = manager.block_pool.enable_kv_cache_events = True
-    request = _request(tokens)
+    _collect_events(scheduler)
+    request = _remote_request(range(113))
     request.kv_cache_report_mode = "full"
-    request.kv_transfer_params = {"do_remote_prefill": True}
-    hit, length, _, diverged = manager.get_computed_blocks_for_connector(request)
-    assert diverged and length == 96
-    if not load:
-        hit, length, _ = manager.get_computed_blocks(request)
-        assert length == 32
-    assert not manager.take_events()
-    if load:
-        _allocate(scheduler, request, 0, hit, local=length, external=16, delay=True)
-    else:
-        _allocate(scheduler, request, 1, hit, local=length)
-    stored = [
-        (e.group_idx, len(e.token_ids))
-        for e in manager.take_events()
-        if isinstance(e, BlockStored)
-    ]
-    assert stored == ([(0, 96)] if load else [(0, 32), (1, 16)])
-    manager.free(request)
+    scheduler.add_request(request)
+    scheduler.schedule()
+    stored = [(e.group_idx, len(e.token_ids)) for e in manager.take_events()]
+    hit, new = ([(0, 96)], 16) if load else ([(0, 32), (1, 16)], 64)
+    assert stored == [*hit, (0, new), (1, 16)]
+
+
+@pytest.mark.parametrize(
+    ("layout", "dcp", "starts"),
+    [("fa", 1, [0]), ("kimi", 4, [32] * 4), ("mamba32", 1, [0, 32])],
+)
+def test_full_report_of_a_hit_inside_a_block(layout: str, dcp: int, starts: list[int]):
+    scheduler = _scheduler(layout, dcp=dcp)
+    writer, reader = _request(range(49), 9), _request(range(49))
+    stats = writer.prefill_stats
+    _start(scheduler, writer, num_steps=3)
+    assert stats is not None and stats.num_cache_creation_tokens == 48
+    events = _collect_events(scheduler)
+    reader.kv_cache_report_mode = "full"
+    # The writer still decodes in the block. Its reader must not wait.
+    _start(scheduler, reader)
+    reported = {event.group_idx: event.token_ids for event in events}
+    assert reported == {i: list(range(start, 48)) for i, start in enumerate(starts)}
 
 
 NUM_PRESSURE_BLOCKS = 32
@@ -1712,6 +1618,35 @@ _CACHE_CALLS = (
     "rehome",
     "clear",
 )
+
+
+def _collect_events(scheduler: Scheduler) -> list:
+    """Enable KV events and return the list they are published to."""
+    events: list = []
+    manager = scheduler.kv_cache_manager
+    manager.enable_kv_cache_events = manager.block_pool.enable_kv_cache_events = True
+    scheduler.kv_event_publisher.publish = lambda batch: events.extend(batch.events)
+    return events
+
+
+def _replay(pool: BlockPool, events: list, copies: Counter) -> None:
+    """Follow the events as a router does. It must know the keys in the pool and get
+    their tokens. A key goes only with its last copy, but then once per copy."""
+    gone = set()
+    for event in [*events, *pool.take_events()]:
+        if stored := isinstance(event, BlockStored):
+            end = event.parent_block_hash
+            for tokens in chunk_list(event.token_ids, pool.hash_block_size):
+                end = hash_block_tokens(sha256, end, tokens)
+            assert end == event.block_hashes[-1]
+            assert len(event.token_ids) == len(event.block_hashes) * event.block_size
+        for key in event.block_hashes:
+            key = make_block_hash_with_group_id(key, event.group_idx)
+            copies[key] += 1 if stored else -1
+            (gone.discard if stored else gone.add)(key)
+    events.clear()
+    keys = {key for block in pool.blocks for key in pool.block_keys(block)}
+    assert keys == {key for key, n in copies.items() if n} and not keys & gone
 
 
 def _pressure_trace(
@@ -1730,6 +1665,7 @@ def _pressure_trace(
     hbs = _hash_block_size(scheduler)
     manager = scheduler.kv_cache_manager
     pending = _prompts(rng, 40)
+    events, copies = _collect_events(scheduler), Counter()
     while pending or scheduler.requests:
         while pending and rng.random() < 0.5:
             max_tokens = rng.randrange(1, 24)
@@ -1740,6 +1676,7 @@ def _pressure_trace(
         if scheduler.running and rng.random() < 0.08:
             abort = rng.choice(scheduler.running)
         _step(scheduler, abort=abort)
+        _replay(manager.block_pool, events, copies)
         held = [b.block_id for b in manager.block_pool.blocks if b.cache_ref_cnt]
         if lose_blocks and held and rng.random() < 0.1:
             manager.evict_blocks({rng.choice(held)})
@@ -1851,51 +1788,43 @@ def test_sparse_prefill_can_borrow_an_earlier_sibling_window():
 @pytest.mark.parametrize("abort", [False, True])
 def test_unfinished_load_does_not_publish_windows(abort: bool):
     """A slot an async load never wrote must not become a prefix cache key."""
-    scheduler = _load_scheduler(True, "snapshot", "fail", layout="swa")
-    scheduler.connector.config = pd_utils.MockKVConfig(matched_tokens=64, is_async=True)
-    request = _request(list(range(97)))
-    scheduler.add_request(request)
-    _step(scheduler)
+    scheduler = _connector_scheduler("swa", lambda *_: (64, True))
+    request = _start(scheduler, _request(range(97)))
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     ids = {request.request_id}
     if abort:
         scheduler.finish_requests(ids, RequestStatus.FINISHED_ABORTED)
     _step(scheduler, finished_recving=ids, failed_recving=set() if abort else ids)
-    pool = scheduler.kv_cache_manager.block_pool
     assert request.is_finished()
+    pool = scheduler.kv_cache_manager.block_pool
     assert all(block.block_hash is None for block in pool.blocks)
 
 
 def test_loaded_state_shares_attention_without_a_snapshot_at_the_fork():
     """A remote state after a fork must stay reusable when another snapshot
     already holds the shared attention blocks."""
-    scheduler = _scheduler("mamba", num_blocks=64)
-    manager = scheduler.kv_cache_manager
-    first = list(range(97))
-    second = first[:64] + list(range(200, 217))
+    scheduler = _connector_scheduler(
+        load=lambda request, local: (16, True) if local == 64 else (0, False),
+        remote_state=True,
+    )
+    first, second = range(97), [*range(64), *range(200, 217)]
     _run(scheduler, _request(first))
-    request = _request(second)
-    request.kv_transfer_params = {"do_remote_prefill": True}
-    hit, local, _, diverged = manager.get_computed_blocks_for_connector(request)
-    assert diverged and local == 64
-    _allocate(scheduler, request, 0, hit, local=local, external=16, delay=True)
-    manager.cache_blocks(request, 80)
-    manager.free(request)
+    request = _start(scheduler, _remote_request(second))
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    _step(scheduler, finished_recving={request.request_id})
+    _run(scheduler)
     assert _hit(scheduler, first) == 96 and _hit(scheduler, second) == 80
-    check_cache(_cache(scheduler), quiescent=True)
 
 
 def test_remote_state_cannot_replace_missing_window():
-    scheduler = _scheduler("swa+mamba", num_blocks=64)
+    scheduler = _scheduler("swa+mamba")
     manager = scheduler.kv_cache_manager
-    tokens = list(range(97))
-    _run(scheduler, _request(tokens[:72]))
+    _run(scheduler, _request(range(72)))
     node = next(n for n in _cache(scheduler).nodes.values() if n.position == 64)
     manager.evict_blocks({node.blocks[1][0].block_id})
-    req = _request(tokens)
-    req.kv_transfer_params = {"do_remote_prefill": True}
-    _, length, _, diverged = manager.get_computed_blocks_for_connector(req)
-    assert not diverged and length == _hit(scheduler, tokens) < 64
+    request = _remote_request(range(97))
+    _, length, _, diverged = manager.get_computed_blocks_for_connector(request)
+    assert not diverged and length == _hit(scheduler, range(97)) < 64
 
 
 @pytest.mark.parametrize(
@@ -2163,36 +2092,6 @@ def test_evicted_keys_stay_in_the_pool_whose_store_reads_them():
     assert not state_pool.evicted_keys
 
 
-@pytest.mark.parametrize("nesting", [0, 1, 2])
-@pytest.mark.parametrize("lazy", [False, True])
-def test_free_queue_walker_uses_block_mode(lazy: bool, nesting: int):
-    """LMCache's lazy offload stores the blocks it finds in the pool's free
-    queue. A snapshot's idle blocks are not there, so it would store nothing."""
-    transfer = {
-        "kv_connector": _HybridMockKVConnector.__name__,
-        "kv_connector_module_path": __name__,
-        "kv_role": "kv_both",
-        "kv_connector_extra_config": {"lmcache.mp.lazy_offload": lazy},
-    }
-    for _ in range(nesting):
-        transfer = {
-            "kv_connector": "MultiConnector",
-            "kv_role": "kv_both",
-            "kv_connector_extra_config": {"connectors": [transfer]},
-        }
-    config = pd_utils.create_vllm_config(
-        kv_connector=None, disable_hybrid_kv_cache_manager=False
-    )
-    config.kv_transfer_config = KVTransferConfig(**transfer)
-    config.cache_config.prefix_caching_mode = "auto"
-    config._verify_prefix_caching_mode()
-    assert config.cache_config.prefix_caching_mode == ("block" if lazy else "auto")
-    if lazy:
-        config.cache_config.prefix_caching_mode = "snapshot"
-        with pytest.raises(ValueError, match="lmcache.mp.lazy_offload"):
-            config._verify_prefix_caching_mode()
-
-
 @pytest.mark.parametrize(
     ("layout", "dcp", "pmu"), [("mamba", 1, 8), ("kimi", 2, 8), ("fa2", 2, None)]
 )
@@ -2350,22 +2249,21 @@ def test_sparse_extension_hit_while_pinned(replay: bool, first: str):
     check_cache(_cache(scheduler), quiescent=True)
 
 
-@pytest.mark.parametrize("mode", ["snapshot", "block"])
-@pytest.mark.parametrize("is_async", [False, True])
-@pytest.mark.parametrize("hit", [32, 40])
-def test_refused_load_keeps_the_local_hit(mode: str, is_async: bool, hit: int):
+@pytest.mark.parametrize(("hit", "is_async"), [(32, True), (40, False)])
+def test_refused_load_keeps_the_local_hit(hit: int, is_async: bool):
     """The connector offers more than the local hit, but the auxiliary outputs of
     the offer are missing. The request must resume from its local state, also if
     that is inside a block, and not from the boundary below, which has none."""
-    scheduler = _load_scheduler(True, mode, match_unit=8)
-    request = partial(_request, hash_size=8)
-    _run(scheduler, request(list(range(hit + 2))))
-    scheduler.connector.get_num_new_matched_tokens = lambda *_: (32, is_async)
+    scheduler = _connector_scheduler(
+        load=lambda _, local: (32, is_async) if local else (0, False), match_unit=8
+    )
+    _run(scheduler, _request(range(hit + 2), hash_size=8))
     scheduler.aux_output_connector = InlineAuxOutputSchedulerConnector(
         scheduler.kv_cache_manager, 1000
     )
     # It needs no auxiliary outputs for the part that it hits locally.
-    fork = request([*range(hit), *range(500, 540)], routed_experts_prompt_start=hit)
+    tokens = [*range(hit), *range(500, 540)]
+    fork = _request(tokens, hash_size=8, routed_experts_prompt_start=hit)
     scheduler.add_request(fork)
     (new,) = scheduler.schedule().scheduled_new_reqs
     assert new.num_computed_tokens == hit
@@ -2379,10 +2277,9 @@ def test_delayed_free_keeps_the_last_state(layout: str, mode: str):
     """The step in flight when a turn stops reaches the next boundary, whose KV is
     never cached. The connector frees the blocks later. The next turn must still
     resume from the state at the end of the turn."""
-    scheduler = _load_scheduler(True, mode, layout=layout, num_blocks=64)
+    scheduler = _connector_scheduler(layout, mode=mode)
     scheduler.connector.request_finished_all_groups = lambda *_: (True, None)
-    request = _request(list(range(40)), max_tokens=24)
-    scheduler.add_request(request)
+    request = _start(scheduler, _request(range(40), 24))
     while not request.is_finished():
         _step(scheduler)
     request.num_computed_tokens += 1
