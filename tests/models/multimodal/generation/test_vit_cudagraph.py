@@ -2563,6 +2563,13 @@ def test_llava_next_encoder_cudagraph(dist_init, tmp_path):
         for prev, snap in zip(cg_list, saved_first):
             torch.testing.assert_close(prev, snap, rtol=0.0, atol=0.0)
 
+        pixels = stacked_batch["pixel_values"]
+        default_sizes = torch.full((len(pixels), 2), 64)
+        torch.testing.assert_close(
+            model.embed_multimodal(pixel_values=pixels),
+            model.embed_multimodal(pixel_values=pixels, image_sizes=default_sizes),
+        )
+
         # Stacked 5D tensor batch with do_pad=True trailing zero tiles:
         # [128, 128] (5 real tiles) + [64, 64] (3 real tiles + 2 zero-padded tiles)
         # = 10 padded tiles (> budget 9), but only 8 real tiles -> hits graph (128).
