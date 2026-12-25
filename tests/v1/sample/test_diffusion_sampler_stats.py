@@ -10,8 +10,12 @@ import pytest
 import torch
 
 from vllm.model_executor.models.diffusion_gemma_sampler import (
+    merge_shard_stats,
     sample_row_stats,
     sample_row_stats_reference,
+    shard_row_stats,
+    shard_soft_embedding,
+    softcap_logits,
     stash_converged_logprobs,
 )
 from vllm.sampling_params import SamplingParams
@@ -51,6 +55,55 @@ def test_stats_match_reference(vocab: int, dtype: torch.dtype):
     a0, _, e0, _ = sample_row_stats(zero, temps[:1] + 1.0, 1, 1, None)
     assert a0.item() == 0
     assert abs(e0.item() - torch.log(torch.tensor(float(vocab))).item()) < 1e-3
+
+
+@pytest.mark.parametrize("shards", [1, 4])
+@pytest.mark.parametrize("cap", [None, 30.0])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_sharded_stats_and_soft_embedding(
+    shards: int, cap: float | None, dtype: torch.dtype
+):
+    torch.manual_seed(0)
+    rows, cl, vocab = 6, 2, 9001
+    width = 4096 if shards == 4 else vocab + 7
+    x = torch.randn(rows, width * shards, dtype=dtype, device="cuda")
+    weight = torch.randn(width * shards, 8, dtype=dtype, device="cuda")
+    temps = torch.tensor([0.0, 0.7, 1.5], device="cuda")
+    x[0, [3, vocab - 1]] = 10.0  # Greedy tie across shards.
+    x[1] = 0.0
+    x[2, :4096] = -torch.inf  # Masked shard 0 at TP4.
+    x[:, vocab:] = 100.0  # Includes an entirely padded shard at TP4.
+    dense = x[:, :vocab]
+    if cap is not None:
+        dense = softcap_logits(dense, cap)
+    argmax, sample, _, _ = sample_row_stats(dense, temps, cl, 19, None)
+    _, _, entropy, probs = sample_row_stats_reference(dense, temps, cl, dtype)
+    assert probs is not None
+
+    partials = []
+    parts = []
+    for offset in range(0, width * shards, width):
+        logits = x[:, offset : offset + width].contiguous()
+        valid = max(0, min(vocab - offset, width))
+        partials.append(
+            shard_row_stats(
+                logits, temps, cl, valid, min(offset, vocab), vocab, 19, cap
+            )
+        )
+        parts.append((logits, valid, weight[offset : offset + width]))
+    a, pick, h, maximum, z = merge_shard_stats(torch.stack(partials, 1), temps, cl)
+    assert torch.equal(a, argmax)
+    assert torch.equal(pick, sample)
+    torch.testing.assert_close(h, entropy, atol=2e-3, rtol=1e-3)
+    expected = probs @ weight[:vocab]
+    for chunk_bytes in (5 * width * dtype.itemsize, 256 << 20):
+        embeds = sum(
+            shard_soft_embedding(
+                logits, temps, cl, valid, cap, maximum, z, w, chunk_bytes
+            )
+            for logits, valid, w in parts
+        )
+        torch.testing.assert_close(embeds, expected, atol=5e-3, rtol=2e-2)
 
 
 def test_zero_temperature_is_greedy_and_probs_optional():
