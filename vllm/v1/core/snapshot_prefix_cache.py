@@ -451,13 +451,21 @@ class SnapshotCache:
         if old is None:
             return
         old.pins -= 1
+        if node is None:
+            # It or its next turn resumes here, even if others still use the node.
+            self.eviction.touch(old)
         if not old.alive or old.pins:
             return
         # A connector can supply the state that a KV-only tail lacks.
         is_tail = request in self.remote_state and not old.children
         if old.resumable or (is_tail and any(old.blocks)):
             queue = bool(self.layout.state_groups) or not old.children
-            self.eviction.add(old, queue)
+            if node is not None and old in self.eviction.lru:
+                # The request left it behind before, so it keeps its age. A scan can
+                # have taken it out of `leaves`.
+                self.eviction.restore_order(old)
+            else:
+                self.eviction.add(old, queue)
             if node is not None:
                 # It is further down the same path, so `old` goes first.
                 self.eviction.touch(node)

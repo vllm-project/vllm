@@ -921,6 +921,57 @@ def test_an_idle_chat_or_the_prompt_end_of_a_running_one_goes_first(
     assert _hit(scheduler, chat.all_token_ids) == expected
 
 
+@pytest.mark.parametrize(("layout", "num_states"), [("mamba", 1), ("kimi", 3)])
+def test_a_state_left_behind_goes_before_chats_that_ended(layout: str, num_states: int):
+    """Two chats end, and each has saved a newer state than the one at the end of its
+    prompt. The older states of both go before either newer one."""
+    scheduler = _scheduler(layout, 400)
+    chats = [_request([100 + i] * 65, 20 * (i + 1)) for i in range(2)]
+    _run(scheduler, *chats)
+    _take(scheduler.kv_cache_manager.block_pool, 2 * num_states)
+    hits = [_hit(scheduler, [*chat.all_token_ids, *range(40)]) for chat in chats]
+    assert hits == [80, 96]
+
+
+@pytest.mark.parametrize("has_sibling", [False, True])
+@pytest.mark.parametrize(("layout", "num_states"), [("mamba", 1), ("kimi", 3)])
+def test_a_chat_without_a_newer_state_counts_as_used_when_it_ends(
+    layout: str, num_states: int, has_sibling: bool
+):
+    """Neither answer reaches a boundary, so the state at the end of each prompt stays
+    the newest one. The chat that starts first ends last, so its state goes last, also
+    if a request with the same prompt goes on."""
+    scheduler = _scheduler(layout, 400)
+    if has_sibling:
+        scheduler.add_request(_request([100] * 65, 40))
+    chats = [_request([100 + i] * 65, 14 - 10 * i) for i in range(2)]
+    _start(scheduler, chats[0], num_steps=2)
+    _run(scheduler, chats[1])
+    _take(scheduler.kv_cache_manager.block_pool, num_states)
+    hits = [_hit(scheduler, [*chat.all_token_ids, *range(40)]) for chat in chats]
+    assert hits == [64, 0]
+
+
+def test_a_state_left_behind_can_go_from_the_pool_of_the_attention():
+    """That pool passes over snapshots with children. The one that a request resumed
+    from had a child, which went while the request ran."""
+    scheduler, attention, others = _split_pools()
+    for i in range(4):
+        # The clients keep the answers.
+        turn = _request([i] * 65, 40)
+        _run(scheduler, turn)
+        _run(scheduler, _request([*turn.all_token_ids, *range(40)]))
+    for pool in (attention, others):
+        pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks()))
+    longer = _start(scheduler, _request([100] * 65, 32), num_steps=20)
+    _start(scheduler, _request([100] * 65, 14), num_steps=13)
+    assert longer.is_finished()
+    attention.free_blocks(_take(attention))
+    _run(scheduler)
+    _take(attention)
+    assert not _cache(scheduler).nodes
+
+
 def test_conversations_share_attention_that_no_snapshot_ends_at():
     """The shared prefix ends inside a Mamba block, so there is no state to resume
     from. The conversations must still not hold a copy of its attention each."""
