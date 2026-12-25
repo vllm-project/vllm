@@ -1374,6 +1374,11 @@ def test_concat_and_cache_ds_mla_nope(
     assert (storage[..., entry_size:] == 0xFF).all()
     assert (storage[:, block_size:] == 0xFF).all()
 
+    with pytest.raises(RuntimeError, match="kv_c must be bfloat16"):
+        ops.concat_and_cache_mla(
+            kv_c.half(), k_pe, kv_cache, slot_mapping, "fp8_ds_mla", scale
+        )
+
     if entry_size == 528:
         with pytest.raises(RuntimeError, match="528-byte rows with pe_dim == 0"):
             ops.concat_and_cache_mla(

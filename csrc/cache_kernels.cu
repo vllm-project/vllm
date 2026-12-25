@@ -1006,10 +1006,12 @@ void concat_and_cache_mla(
     STD_TORCH_CHECK(has_rope_tail || (pe_dim == 0 && row_bytes == 528),
                     "fp8_ds_mla requires 656-byte rows, or 528-byte rows with "
                     "pe_dim == 0");
-    STD_TORCH_CHECK(kv_c.element_size() == 2,
-                    "kv_c.element_size() must be 2 for fp8_ds_mla");
-    STD_TORCH_CHECK(k_pe.element_size() == 2,
-                    "k_pe.element_size() must be 2 for fp8_ds_mla");
+    STD_TORCH_CHECK(
+        kv_c.scalar_type() == torch::headeronly::ScalarType::BFloat16,
+        "kv_c must be bfloat16 for fp8_ds_mla");
+    STD_TORCH_CHECK(
+        k_pe.scalar_type() == torch::headeronly::ScalarType::BFloat16,
+        "k_pe must be bfloat16 for fp8_ds_mla");
   } else if (is_nvfp4_mla) {
     constexpr int bytes_per_token = 352;
     STD_TORCH_CHECK(kv_lora_rank == 512, "kv_lora_rank must be 512 for ",
