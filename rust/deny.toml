@@ -24,4 +24,7 @@ deny = [
     { name = "aead" },
     { name = "cipher" },
     { name = "signature" },
+    # Versions held back because they change output for a model in use. Remove
+    # an entry once its reason no longer applies.
+    { crate = "unicode-segmentation@>=1.14", reason = "Unicode 18 grapheme boundaries tokenize real Hindi and Bengali text differently from Python `tokenizers` on XLM-R tokenizers such as BAAI/bge-m3" },
 ]
