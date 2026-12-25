@@ -17,6 +17,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
     get_tp_group,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import (
@@ -113,26 +114,15 @@ from ..common.engram import (
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID, image_sentinel_mask
 from .ops.mhc import (
     MHC_OVERLAP_MAX_TOKENS,
-    ampere_mhc_max_tokens,
-    ampere_projection_splits,
-    boundary_all_reduce,
     hc_expand,
-    init_ampere_all_reduce,
     init_mhc_all_reduce,
-    mhc_all_reduce_max_tokens,
     mhc_boundary_weight,
-    mhc_pre_delayed_ampere,
     mhc_pre_delayed_overlap,
     mhc_shifted_post_pre,
-    prepare_ampere_mhc,
-    supports_ampere_all_reduce,
-    supports_ampere_mhc_overlap,
     supports_mhc_all_reduce,
     supports_mhc_overlap,
-    use_ampere_mhc,
 )
 from .pipeline import PipelineBoundary, PipelineRelay, get_pipeline_boundaries
-from .quantization import DeferringMarlinExperts
 from .specialized_decode import records_decode_metadata, specialized_decode_config
 from .specialized_decode.ampere import is_ampere
 
@@ -176,30 +166,23 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
     def defer_finalize(self) -> None:
         """Leave the routed top-k reduction to the next fused all-reduce + mHC.
 
-        Only experts that can stop after GEMM2 defer: the modular TRTLLM MXFP4
-        experts (SM100) and the SM80 Marlin experts. The fused kernel
-        takes as many tokens as its boundaries do.
+        Only the modular TRTLLM MXFP4 experts can stop after GEMM2; the fused
+        kernel takes as many tokens as the mHC overlap path.
         """
         moe_config = self.experts.moe_config
         experts_cls = getattr(
             self.experts.routed_experts.quant_method, "experts_cls", None
         )
         if (
-            experts_cls
-            in (
-                TrtLlmMxfp4ExpertsModular,
-                TrtLlmMxfp4Mxfp8ExpertsModular,
-                DeferringMarlinExperts,
-            )
+            experts_cls in (TrtLlmMxfp4ExpertsModular, TrtLlmMxfp4Mxfp8ExpertsModular)
             and self.experts.routed_scaling_factor == 1.0
         ):
-            max_num_tokens = mhc_all_reduce_max_tokens()
-            moe_config.defer_moe_finalize(max_num_tokens)
+            moe_config.defer_moe_finalize(MHC_OVERLAP_MAX_TOKENS)
             if moe_config.use_deferred_moe_finalize:
                 logger.info_once(
                     "DSV4.1 mHC: MoE top-k finalize fused into the all-reduce for "
                     "up to %d tokens.",
-                    max_num_tokens,
+                    MHC_OVERLAP_MAX_TOKENS,
                 )
 
     def defers_finalize(self, num_tokens: int) -> bool:
@@ -413,12 +396,6 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hidden_size = config.hidden_size
         self.mhc_stream = mhc_stream
         self.fuse_mhc_all_reduce = fuse_mhc_all_reduce
-        # SM80 runs every mHC boundary through its CuTe DSL kernels, with the
-        # coefficients on mhc_stream in FULL graphs of up to this many tokens.
-        self.ampere_mhc = use_ampere_mhc()
-        self.mhc_overlap_max_tokens = (
-            ampere_mhc_max_tokens() if self.ampere_mhc else MHC_OVERLAP_MAX_TOKENS
-        )
         self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
 
         self.engram: Engram | None = None
@@ -500,18 +477,16 @@ class DeepseekV4DecoderLayer(nn.Module):
             # projects the full hc stream, and collapses it with the pre-mix the
             # previous sublayer carried in. Those later shapes also arrive
             # through the fused post + pre-norm GEMM, which picks split-k
-            # factors the token sweep below never produces, and on SM80
-            # through the split-k prefill projection.
+            # factors the token sweep below never produces.
             broadcast_embedding = {
                 "rms_numel": self.hidden_size,
                 "use_pre_mix_in": False,
-                "extra_splits": ampere_projection_splits(),
+                "extra_splits": (),
             }
             hc_stream = {
                 "rms_numel": self.hc_mult * self.hidden_size,
-                "extra_splits": (
-                    *mhc_fused_post_pre_splits(self.hidden_size, self.hc_mult),
-                    *ampere_projection_splits(),
+                "extra_splits": mhc_fused_post_pre_splits(
+                    self.hidden_size, self.hc_mult
                 ),
             }
             variants = [
@@ -528,9 +503,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             # Shifted mHC splits the epilogue in two: the input collapse on the
             # caller stream and coefficient generation on a side stream.
             split_modes = (
-                ("fused", "stats", "input")
-                if mhc_stream is not None and not self.ampere_mhc
-                else ("fused",)
+                ("fused", "stats", "input") if mhc_stream is not None else ("fused",)
             )
             for variant in variants:
                 for split_mode in split_modes:
@@ -647,22 +620,16 @@ class DeepseekV4DecoderLayer(nn.Module):
         mhc_stream = self.mhc_stream
         if mhc_stream is not None and (
             in_piecewise_cudagraph()
-            or not 0 < positions.shape[0] <= self.mhc_overlap_max_tokens
+            or not 0 < positions.shape[0] <= MHC_OVERLAP_MAX_TOKENS
             or not torch.cuda.is_current_stream_capturing()
         ):
             # Use overlap only in FULL graphs; eager warmup initializes Mega mHC.
             mhc_stream = None
-        mhc_pre: Callable[
-            ..., tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
-        ]
-        if self.ampere_mhc:
-            mhc_pre = partial(mhc_pre_delayed_ampere, stream=mhc_stream)
-        else:
-            mhc_pre = (
-                partial(mhc_pre_delayed_overlap, stream=mhc_stream)
-                if mhc_stream is not None
-                else mhc_pre_delayed_tilelang
-            )
+        mhc_pre = (
+            partial(mhc_pre_delayed_overlap, stream=mhc_stream)
+            if mhc_stream is not None
+            else mhc_pre_delayed_tilelang
+        )
         # The reference collapses each sublayer's input with the *previous*
         # sublayer's pre-mix: attention uses the pre-mix carried in (identity
         # for the first layer), the FFN uses this layer's attention pre-mix.
@@ -717,7 +684,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             # before an engram layer finalizes its own MoE.
             assert isinstance(x, torch.Tensor)
             if self.fuse_mhc_all_reduce:
-                x = boundary_all_reduce(x)
+                x = tensor_model_parallel_all_reduce(x)
             previous_post = mhc_post_tilelang(x, residual, post_mix, res_mix)
             if capture_previous_aux:
                 previous_aux = previous_post.mean(dim=1)
@@ -941,31 +908,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # the default stream.
         aux_stream_list = [torch.cuda.Stream() for _ in range(3)]
         # Keep mHC independent of the streams used inside attention.
-        mhc_overlap = supports_mhc_overlap(vllm_config)
-        ampere_mhc_overlap = supports_ampere_mhc_overlap(vllm_config)
-        mhc_stream = torch.cuda.Stream() if mhc_overlap or ampere_mhc_overlap else None
-        # SM100's overlap path fuses the all-reduce; SM80's boundaries take it
-        # with their own two-shot kernel.
-        fused_all_reduce = supports_mhc_all_reduce(vllm_config)
-        ampere_all_reduce = (
-            ampere_mhc_overlap
-            and not self.use_sequence_parallel
-            and supports_ampere_all_reduce(vllm_config)
+        mhc_stream = torch.cuda.Stream() if supports_mhc_overlap(vllm_config) else None
+        self.fuse_mhc_all_reduce = mhc_stream is not None and supports_mhc_all_reduce(
+            vllm_config
         )
-        self.fuse_mhc_all_reduce = (
-            (mhc_overlap or ampere_mhc_overlap) and fused_all_reduce
-        ) or ampere_all_reduce
-        if use_ampere_mhc():
-            prepare_ampere_mhc(config.hidden_size)
         if self.fuse_mhc_all_reduce:
-            if fused_all_reduce:
-                init_mhc_all_reduce(vllm_config)
-            else:
-                from .specialized_decode.ampere.indexer import init_ampere_all_gather
-
-                init_ampere_all_reduce(vllm_config)
-                # The row-sharded indexers' gathers need the same peer access.
-                init_ampere_all_gather(vllm_config)
+            init_mhc_all_reduce(vllm_config)
 
         # Reserved topk indices buffer for all Indexer layers to reuse.
         self.topk_indices_buffer = torch.empty(
@@ -992,14 +940,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             self.candidate_block_buffer = None
 
         if get_pp_group().is_first_rank:
-            # On SM80 embed_input_ids sums the vocabulary shards with the
-            # two-shot kernel too (and so does the DSpark draft model, which
-            # shares this module).
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
                 quant_config=quant_config,
-                reduce_results=not ampere_all_reduce,
                 prefix=f"{prefix}.embed_tokens",
             )
         else:
@@ -1198,10 +1142,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             self._mtp_hidden_buffer = None
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        x = self.embed_tokens(input_ids)
-        if not self.embed_tokens.reduce_results:
-            x = boundary_all_reduce(x)
-        return x
+        return self.embed_tokens(input_ids)
 
     def make_empty_intermediate_tensors(
         self,
@@ -1522,7 +1463,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         assert isinstance(hidden_states, torch.Tensor)
         # The last layer has no successor to fold its post into.
         if self.fuse_mhc_all_reduce:
-            hidden_states = boundary_all_reduce(hidden_states)
+            hidden_states = tensor_model_parallel_all_reduce(hidden_states)
         hidden_states = mhc_post_tilelang(hidden_states, residual, post_mix, res_mix)
         if self.end_layer in self.aux_hidden_state_layers:
             final_aux = hidden_states.mean(dim=1)

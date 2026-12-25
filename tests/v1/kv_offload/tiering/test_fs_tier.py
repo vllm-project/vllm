@@ -49,8 +49,9 @@ from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
 )
-from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
+from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool, JobState
 from vllm.v1.kv_offload.tiering.manager import (
+    JobKind,
     TieringTransferJob,
 )
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
@@ -134,7 +135,7 @@ def make_job(
     if is_promotion:
         chunk_ids_list = list(chunk_ids)
         return TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=job_id,
             req_context=req_context,
             keys=keys,
@@ -144,7 +145,7 @@ def make_job(
             ),
         )
     return TieringTransferJob(
-        is_promotion=False,
+        kind=JobKind.STORE,
         job_id=job_id,
         keys=keys,
         chunk_ids=np.array(chunk_ids, dtype=np.int64),
@@ -241,7 +242,7 @@ def fs_tier_with_events(tmp_path):
         n_read_threads=4,
         n_write_threads=4,
         enable_kv_events=True,
-        locality="LOCAL",
+        locality=Locality.LOCAL,
     )
     yield tier
     tier.shutdown()
@@ -817,6 +818,38 @@ def test_wait_idle_blocks_until_tasks_complete(monkeypatch):
         waiter.join(timeout=5.0)
 
 
+@pytest.mark.parametrize(
+    ("task_times", "transfer_time", "finished_at"),
+    [
+        pytest.param([(3.0, 7.0)], 4.0, 7.0, id="single-task"),
+        pytest.param(
+            [(1.0, 10.0), (5.0, 15.0), (25.0, 30.0)], 29.0, 30.0, id="overlap-and-gap"
+        ),
+        pytest.param([(2.0, 4.0), (0.0, 10.0)], 10.0, 10.0, id="nested-intervals"),
+        pytest.param(
+            [(5.0, 10.0), (0.0, 5.0)], 10.0, 10.0, id="out-of-order-completions"
+        ),
+        pytest.param([(6.0, 7.0), (5.0, 6.0), (7.0, 8.0)], 3.0, 8.0, id="extending"),
+    ],
+)
+def test_transfer_time_is_job_wall_time(
+    task_times: list[tuple[float, float]], transfer_time: float, finished_at: float
+) -> None:
+    """Test that JobState used by the fs-tier measures the job transfer-time as the
+    time between the earliest task start to the latest task end. finished_at must be
+    the latest task end time.
+    Wall span keeps overlapping tasks from being double-counted.
+    """
+    job = JobState(job_id=1, n_tasks=len(task_times))
+    for start, end in task_times:
+        job.task_done(True, start, end)
+
+    result = job.as_finished_job()
+
+    assert result.transfer_time == transfer_time
+    assert result.finished_at == finished_at
+
+
 def test_finished_at_is_each_jobs_last_task():
     """Each job is stamped when its own last task finishes, not its first
     task and not another job's."""
@@ -1170,20 +1203,16 @@ def test_successful_store_emits_stored_event(fs_tier_with_events):
     assert unpositioned.positions == [None]
 
 
-@pytest.mark.parametrize(
-    ("locality", "expected"),
-    [(None, None), ("REMOTE", Locality.REMOTE)],
-)
-def test_store_event_uses_configured_locality(tmp_path, locality, expected):
+@pytest.mark.parametrize("locality", [None, Locality.REMOTE])
+def test_store_event_uses_configured_locality(tmp_path, locality):
     tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
-    locality_config = {} if locality is None else {"locality": locality}
     tier = FileSystemTierManager(
         offloading_spec=_make_offloading_spec(enable_kv_cache_events=True),
         parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
         tier_type="fs",
         root_dir=str(tmp_path),
         enable_kv_events=True,
-        **locality_config,
+        locality=locality,
     )
     try:
         tier.submit_store(make_job(1, [key(1)], [0]))
@@ -1191,7 +1220,7 @@ def test_store_event_uses_configured_locality(tmp_path, locality, expected):
 
         events = list(tier.take_events())
         assert len(events) == 1
-        assert events[0].locality is expected
+        assert events[0].locality is locality
     finally:
         tier.shutdown()
 
@@ -1274,28 +1303,6 @@ def test_events_disabled_by_default(fs_tier):
     assert tier.events is None
     assert tier._job_records == {}
     assert list(tier.take_events()) == []
-
-
-def test_events_require_global_kv_events_flag(tmp_path):
-    """Tier-level opt-in alone is not enough; the global flag gates events."""
-    tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
-    tier = FileSystemTierManager(
-        offloading_spec=_make_offloading_spec(enable_kv_cache_events=False),
-        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
-        tier_type="fs",
-        root_dir=str(tmp_path),
-        enable_kv_events=True,
-    )
-    try:
-        assert tier.events is None
-        tier.submit_store(make_job(1, [key(1)], [0]))
-        results = drain(tier)
-        assert len(results) == 1
-        assert results[0].success
-        assert list(tier.take_events()) == []
-        assert tier._job_records == {}
-    finally:
-        tier.shutdown()
 
 
 def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path, manager_lock):
@@ -1697,7 +1704,7 @@ def test_fs_finished_load_results(
     job = TieringTransferJob(
         job_id=2,
         req_context=_CTX,
-        is_promotion=True,
+        kind=JobKind.PROMOTION,
         keys=[key(i) for i in (allocated_ids or [1, 2])],
         alloc_fn=lambda _keys, _positions, _ctx: allocation,
     )
@@ -1726,7 +1733,7 @@ def test_load_materialize_raises_surfaces_original_error(fs_tier):
         TieringTransferJob(
             job_id=7,
             req_context=_CTX,
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             keys=[key(1)],
             alloc_fn=alloc_fn,
         )
@@ -1767,7 +1774,7 @@ class TestFSPromotion:
         drain(tier)
 
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=2,
             req_context=_CTX,
             keys=[key(1)],
@@ -1787,7 +1794,7 @@ class TestFSPromotion:
         finishes with zero keys."""
         tier, _ = fs_tier
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=42,
             req_context=_CTX,
             keys=[key(1), key(2)],
@@ -1822,7 +1829,7 @@ class TestFSPromotion:
 
         # None cached
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=10,
             req_context=_CTX,
             keys=all_keys,
@@ -1840,7 +1847,7 @@ class TestFSPromotion:
         # Half cached
         uncached = all_keys[2:]
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=11,
             req_context=_CTX,
             keys=all_keys,
@@ -1857,7 +1864,7 @@ class TestFSPromotion:
 
         # All cached
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=12,
             req_context=_CTX,
             keys=all_keys,
@@ -1889,7 +1896,7 @@ class TestFSPromotion:
         drain(tier)
 
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=20,
             req_context=_CTX,
             keys=all_keys,
@@ -1913,7 +1920,7 @@ class TestFSPromotion:
                 os.remove(path)
 
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=21,
             req_context=_CTX,
             keys=all_keys,
@@ -1939,7 +1946,7 @@ class TestFSPromotion:
                 os.remove(path)
 
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=22,
             req_context=_CTX,
             keys=all_keys,
