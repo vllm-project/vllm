@@ -35,6 +35,7 @@ _SUPPORTED_BACKENDS = (
 _BACKEND_NAME_MAP: dict[str, Fp8MoeBackend] = {
     "flashinfer_trtllm": Fp8MoeBackend.FLASHINFER_TRTLLM,
     "flashinfer_cutedsl": Fp8MoeBackend.FLASHINFER_CUTEDSL_BATCHED,
+    "flashinfer_batch_invariant": Fp8MoeBackend.FLASHINFER_BATCH_INVARIANT,
     "deep_gemm": Fp8MoeBackend.DEEPGEMM,
     "marlin": Fp8MoeBackend.MARLIN,
     "xpu": Fp8MoeBackend.XPU,

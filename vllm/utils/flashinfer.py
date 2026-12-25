@@ -841,6 +841,57 @@ def has_flashinfer_cutedsl_moe_bf16() -> bool:
 
 
 @functools.cache
+def has_flashinfer_batch_invariant_moe() -> bool:
+    """Return `True` if FlashInfer's batch-invariant unified `MoELayer` APIs
+    (`>= 0.7.8`: `BatchInvariant*Config` + `prepare_quantized_weights`) are
+    available."""
+    if not has_flashinfer_cutedsl():
+        return False
+    required = {
+        "flashinfer.fused_moe": (
+            "BatchInvariantBf16Config",
+            "BatchInvariantFp8PerTensorConfig",
+            "BatchInvariantFp8BlockConfig",
+            "BatchInvariantFp4Config",
+            "MoELayer",
+            "SiTU",
+        ),
+        "flashinfer.fused_moe.batch_invariant.api": ("MAX_E", "MoEWeights"),
+        "flashinfer.fused_moe.batch_invariant.api_fp4": ("MoEWeightsFp4",),
+        "flashinfer.fused_moe.batch_invariant.api_fp8": ("MoEWeightsE4M3",),
+        "flashinfer.fused_moe.batch_invariant.api_fp8bs": ("MoEWeightsE4M3BS",),
+        "flashinfer.fused_moe.batch_invariant.api_mxfp8": ("MoEWeightsMXFP8",),
+        "flashinfer.fused_moe.batch_invariant.spec": ("MAX_TOP_K", "activation_of"),
+    }
+    for module_name, names in required.items():
+        mod = _get_submodule(module_name)
+        if mod is None or not all(hasattr(mod, name) for name in names):
+            return False
+    mod = _get_submodule("flashinfer.fused_moe")
+    assert mod is not None
+    return hasattr(
+        mod.BatchInvariantFp8PerTensorConfig, "prepare_quantized_weights"
+    ) and hasattr(mod.BatchInvariantFp4Config, "prepare_quantized_weights")
+
+
+@functools.cache
+def has_flashinfer_batch_invariant_moe_bf16() -> bool:
+    """Return `True` if FlashInfer's batch-invariant bf16 MoE backend is available."""
+    if not has_flashinfer_cutedsl():
+        return False
+    required = {
+        "flashinfer.fused_moe": ("BatchInvariantBf16Config", "MoELayer"),
+        "flashinfer.fused_moe.batch_invariant.api": ("MAX_E", "MoEWeights"),
+        "flashinfer.fused_moe.batch_invariant.spec": ("MAX_TOP_K", "activation_of"),
+    }
+    for module_name, names in required.items():
+        mod = _get_submodule(module_name)
+        if mod is None or not all(hasattr(mod, name) for name in names):
+            return False
+    return True
+
+
+@functools.cache
 def has_flashinfer_b12x_gemm() -> bool:
     """Return True if FlashInfer b12x FP4 GEMM backend is available (SM120+)."""
     if not has_flashinfer_cutedsl():
@@ -1560,6 +1611,8 @@ __all__ = [
     "has_flashinfer_fused_kda_decode",
     "has_flashinfer_cutedsl_moe_nvfp4",
     "has_flashinfer_cutedsl_moe_bf16",
+    "has_flashinfer_batch_invariant_moe",
+    "has_flashinfer_batch_invariant_moe_bf16",
     "has_flashinfer_bf16_fp4",
     "has_flashinfer_b12x_moe",
     "has_flashinfer_b12x_gemm",

@@ -1147,13 +1147,16 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         if is_weights_pre_processed():
             if self.nvfp4_backend not in (
                 NvFp4MoeBackend.FLASHINFER_TRTLLM,
+                NvFp4MoeBackend.FLASHINFER_BATCH_INVARIANT,
                 NvFp4MoeBackend.VLLM_CUTLASS,
             ):
                 raise RuntimeError(
-                    "pre-processed weights require FLASHINFER_TRTLLM or "
+                    "pre-processed weights require FLASHINFER_TRTLLM, "
+                    "FLASHINFER_BATCH_INVARIANT, or "
                     f"VLLM_CUTLASS MoE backend, got {self.nvfp4_backend}"
                 )
-            self._restore_padded_moe_dims(layer)
+            if self.nvfp4_backend != NvFp4MoeBackend.FLASHINFER_BATCH_INVARIANT:
+                self._restore_padded_moe_dims(layer)
             self._build_moe_kernel(layer)
             return
 
