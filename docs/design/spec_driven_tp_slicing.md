@@ -11,9 +11,9 @@ ranks and translates them into byte ranges.
 
 ## Why cutting a page in half fails
 
-Consider a [Gated DeltaNet (GDN) layer](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/mamba/gdn/base.py)
-with TP1 on prefill and TP2 on decode. Each decode rank needs exactly
-half the bytes in the prefill page. **Which half?**
+Consider a Gated DeltaNet (GDN) layer with TP1 on prefill and TP2 on
+decode. Each decode rank needs exactly half the bytes in the prefill
+page. **Which half?**
 
 A GDN page stores the convolution state followed by the recurrent state.
 The convolution state holds input history for three sets of channels,
@@ -30,12 +30,13 @@ D1   TP2     |     | q1  |     | k1  |     | v1  |     | R1  |
              +-----+-----+-----+-----+-----+-----+-----+-----+
 ```
 
-Read down each column to see where that part of P0's page goes. D0 needs
-the first half of **each component**. The components can differ in size.
-In the [TP slicing test](https://github.com/vllm-project/vllm/blob/main/tests/v1/kv_connector/unit/test_tp_slicing.py),
-the convolution state occupies 192 bytes and the recurrent state occupies
-256 bytes. Copying the first 224 bytes would give D0 the entire convolution
-state and just 32 of the 128 recurrent bytes it needs. A size check would pass.
+D0 needs the first half of **each component**. Suppose the convolution
+state occupies 192 bytes and the recurrent state occupies 256 bytes.
+D0 needs 96 bytes of convolution state and 128 bytes of recurrent state.
+
+Copying the first 224 bytes of the page would pass a size check. But D0
+would get all 192 bytes of convolution state and only 32 bytes of
+recurrent state.
 
 ## Where the layout decisions belong
 
@@ -63,18 +64,18 @@ Shared TP logic           Match shards across ranks
 Connectors                NIXL                 Mooncake
 ```
 
-**The [cache spec](https://github.com/vllm-project/vllm/blob/main/vllm/v1/kv_cache_interface.py) describes what a
-rank holds.** It exposes a named view for each independently partitioned
-component. Dimension 1 always marks the axis TP partitions. It can mean
-KV heads for attention, channels for a GDN convolution, or heads for the
-recurrent state. Views preserve the original storage offsets and strides,
-so describing a page requires no data movement.
+**The cache spec describes what a rank holds.** It exposes a named view
+for each independently partitioned component. Dimension 1 always marks
+the axis TP partitions. It can mean KV heads for attention, channels for
+a GDN convolution, or heads for the recurrent state. Views preserve the
+original storage offsets and strides, so describing a page requires no
+data movement.
 
-**The [shared TP logic](https://github.com/vllm-project/vllm/blob/main/vllm/distributed/kv_transfer/kv_connector/utils.py)
-decides which bytes go where.** It matches components by name and pairs
-the slices that cover the same logical state. If several senders hold
-the same slice, each receiver needs just one copy. The strides on both
-sides determine whether a pair maps to one contiguous range or several.
+**The shared TP logic decides which bytes go where.** It matches
+components by name and pairs the slices that cover the same logical
+state. If several senders hold the same slice, each receiver needs just
+one copy. The strides on both sides determine whether a pair maps to
+one contiguous range or several.
 
 **The connectors move the bytes.** [NIXL](https://docs.vllm.ai/en/latest/features/nixl_connector_compatibility/)
 and [Mooncake](https://docs.vllm.ai/en/latest/features/mooncake_connector_usage/) combine the ranges
