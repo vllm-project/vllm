@@ -259,7 +259,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 # the C and Python load paths.
                 logger.debug(
                     "Load of %d blocks for job %s failed at block %d: %s",
-                    len(paths),
+                    len(keys),
                     job_id,
                     record.transferred_blocks,
                     exc,
@@ -276,8 +276,6 @@ class FileSystemTierManager(SecondaryTierManager):
         Rank-major canonical pages are stored in their writer's TP layout, so
         the writer TP is part of the file name: a block this engine did not
         write itself is read from the first compatible writer TP that has it.
-        Raises OSError when a key has no readable page; the whole job then
-        fails and the caller recomputes the blocks.
         """
         fm = self.file_mapper
         if fm.source_tp is None:
@@ -293,10 +291,9 @@ class FileSystemTierManager(SecondaryTierManager):
                         source_tps[key] = tp
                     break
             else:
-                raise OSError(
-                    f"No canonical page for key {key!r} at writer TP "
-                    f"{fm.source_tp_candidates}"
-                )
+                # Let batch_load_block report the missing file in order so
+                # the successfully loaded prefix keeps its writer TPs.
+                paths.append(fm.get_file_name(key))
         return paths, source_tps
 
     def _promoted_source_tps(
