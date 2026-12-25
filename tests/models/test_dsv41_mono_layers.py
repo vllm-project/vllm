@@ -521,17 +521,18 @@ def _patch_merge_ab() -> None:
         reproducible_topk(logits, lengths, out, out.shape[1])
         px._remap_compact_topk(out, positions, block)
 
-    def reproducible_select(layer, positions, normed, qr, qx=None):
-        proj = layer.attn.indexer.weights_proj
-        w = proj.weight
-        proj.forward = lambda x: (
+    def reproducible_select(layer, positions, normed, qr, qx=None, proj=None):
+        # `proj`: K1's index projections (`stages.ixp`), when it ran them
+        wp = layer.attn.indexer.weights_proj
+        w = wp.weight
+        wp.forward = lambda x: (
             (x.float().unsqueeze(1) * w.float()).sum(-1).to(x.dtype),
             None,
         )
         px._topk, px._compact_topk = reproducible_topk, reproducible_compact_topk
-        select(layer, positions, normed, qr, qx)
+        select(layer, positions, normed, qr, qx, proj)
         px._topk, px._compact_topk = kernel_topk, kernel_compact_topk
-        del proj.forward
+        del wp.forward
         topk = layer.attn.topk_indices_buffer[: normed.shape[0]]
         big = torch.iinfo(topk.dtype).max
         rows = torch.where(topk < 0, big, topk).sort(dim=-1).values
