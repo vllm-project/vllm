@@ -1565,13 +1565,18 @@ class VllmConfig:
         if cache.prefix_caching_mode == "block" or not cache.enable_prefix_caching:
             return
         transfer = self.kv_transfer_config
+        spec = self.speculative_config
         if (
             transfer is None
             or not transfer.kv_connector
-            or self.speculative_config is None
+            or spec is None
+            # Other connectors are untested with drafts, and loads leave holes in
+            # the window of a drafter that projects its context KV.
+            or transfer.kv_connector == "SimpleCPUOffloadConnector"
+            and not spec.speculator_config.projects_context_kv
         ):
             return
-        unsupported = f"speculative decoding with {transfer.kv_connector}"
+        unsupported = f"this drafter with {transfer.kv_connector}"
         if cache.prefix_caching_mode == "snapshot":
             raise ValueError(
                 f"--prefix-caching-mode snapshot does not support {unsupported}; "

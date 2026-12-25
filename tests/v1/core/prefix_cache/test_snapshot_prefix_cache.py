@@ -1359,17 +1359,29 @@ def test_a_failed_load_does_not_cost_others_their_cache(layout: str, case: str):
     assert _hit(scheduler, conversation + [1]) == hit
 
 
-@pytest.mark.parametrize("name", ["SimpleCPUOffloadConnector", "ExampleConnector"])
-def test_connectors_need_block_mode_only_for_speculative_decoding(name: str):
-    config = pd_utils.create_vllm_config(kv_connector=name)
+@pytest.mark.parametrize(
+    ("name", "method", "supported"),
+    [
+        ("SimpleCPUOffloadConnector", "mtp", True),
+        ("SimpleCPUOffloadConnector", "dflash", False),
+        ("SimpleCPUOffloadConnector", None, True),
+        ("ExampleConnector", None, True),
+        ("ExampleConnector", "mtp", False),
+    ],
+)
+def test_connector_with_drafts_selects_the_mode(name, method, supported):
+    config = pd_utils.create_vllm_config(kv_connector=name, kv_role="kv_both")
+    if method:
+        pd_utils.set_mtp_config(config)
+        config.speculative_config.method = method
     cache = config.cache_config
-    assert cache.prefix_caching_mode == "auto"
-    config.speculative_config = Mock()
+    cache.prefix_caching_mode = "auto"
     config._verify_prefix_caching_mode()
-    assert cache.prefix_caching_mode == "block"
-    cache.prefix_caching_mode = "snapshot"
-    with pytest.raises(ValueError, match=f"speculative decoding with {name}"):
-        config._verify_prefix_caching_mode()
+    assert cache.prefix_caching_mode == ("auto" if supported else "block")
+    if not supported:
+        cache.prefix_caching_mode = "snapshot"
+        with pytest.raises(ValueError, match="this drafter.*#supported"):
+            config._verify_prefix_caching_mode()
 
 
 @pytest.mark.parametrize("layout", ["fa", "mamba", "kimi", "mamba32"])
@@ -1748,6 +1760,26 @@ def test_lazy_cpu_store_recovers_an_evicted_conversation():
     _step(scheduler, finished_recving={request.request_id})
     assert _step(scheduler).scheduled_new_reqs[0].num_computed_tokens == 320
     assert _hit(scheduler, tokens) == 320
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_cpu_load_matches_the_token_that_the_drafter_read(lazy: bool):
+    """The drafter's KV at the end of a block depends on the next token, so a load
+    must not serve that block to a prompt that goes on differently."""
+    scheduler, offload = _cpu_offload(lazy, lookahead=1, num_blocks=40)
+    pool = scheduler.kv_cache_manager.block_pool
+    offload._target_free = pool.num_gpu_blocks
+    prompt = [*range(65)]
+    scheduler.add_request(_request(prompt, lookahead=1))
+    for _ in range(4):  # a lazy store starts after the request ended
+        simulate_store_completion(offload, _store(scheduler))
+    pool.free_blocks(_take(pool))
+    hits = []
+    for next_token in (64, 999):
+        request = _request([*prompt[:64], next_token, 1], lookahead=1)
+        assert scheduler.kv_cache_manager.get_computed_blocks(request)[1] == 0
+        hits.append(scheduler.connector.get_num_new_matched_tokens(request, 0)[0])
+    assert hits == [64, 0]
 
 
 def test_eager_cpu_store_completes_after_its_snapshot_is_gone():
