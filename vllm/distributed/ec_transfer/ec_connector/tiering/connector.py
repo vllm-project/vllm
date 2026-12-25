@@ -37,10 +37,6 @@ class ECTieringConnector(ECCPUConnector):
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
 
-    def set_collect_stats(self, collect_stats: bool) -> None:
-        if self.connector_scheduler is not None:
-            self.connector_scheduler.set_collect_stats(collect_stats)
-
     def bind_encoder_cache_query(
         self, query: Callable[[Request, int], int | None]
     ) -> None:
