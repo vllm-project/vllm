@@ -76,9 +76,6 @@ def parse_cpu_actions(
     envelope: KvHintsEnvelope,
     session_id: str | None,
     default_ttl_s: float = DEFAULT_RETENTION_TTL_S,
-    *,
-    max_prefetch_actions: int = MAX_PREFETCH_ACTIONS,
-    max_prefetch_hashes: int = MAX_PREFETCH_HASHES,
 ) -> CPUActions:
     """Parse the `cpu.*` actions of an envelope; invalid actions are skipped.
 
@@ -88,8 +85,8 @@ def parse_cpu_actions(
     needs an explicit `lease_id` or `scope`. A `cpu.prefetch` needs a
     non-empty `block_hashes` list of hex strings; a valid one is decoded but
     not counted as applied, since only a tiering manager promotes. At most
-    `max_prefetch_actions` prefetches are decoded, each using only its first
-    `max_prefetch_hashes` hashes; later actions are ignored and later hashes
+    `MAX_PREFETCH_ACTIONS` prefetches are decoded, each using only its first
+    `MAX_PREFETCH_HASHES` hashes; later actions are ignored and later hashes
     are cut without decoding them. A release or invalidate drops earlier
     retains of its lease.
     """
@@ -121,11 +118,11 @@ def parse_cpu_actions(
         action_ids.add(action.action_id)
         if action_type == PREFETCH_ACTION_TYPE:
             num_prefetch_actions += 1
-            if num_prefetch_actions > max_prefetch_actions:
+            if num_prefetch_actions > MAX_PREFETCH_ACTIONS:
                 logger.debug(
                     "Ignoring %s beyond the %d-action cap",
                     action_type,
-                    max_prefetch_actions,
+                    MAX_PREFETCH_ACTIONS,
                 )
                 actions.record(action_type, OUTCOME_IGNORED)
                 continue
@@ -134,13 +131,13 @@ def parse_cpu_actions(
                 logger.debug("Rejecting %s without valid block_hashes", action_type)
                 actions.record(action_type, OUTCOME_REJECTED)
                 continue
-            if len(block_hashes) > max_prefetch_hashes:
+            if len(block_hashes) > MAX_PREFETCH_HASHES:
                 logger.debug(
                     "Cutting %s to its first %d block_hashes",
                     action_type,
-                    max_prefetch_hashes,
+                    MAX_PREFETCH_HASHES,
                 )
-                block_hashes = block_hashes[:max_prefetch_hashes]
+                block_hashes = block_hashes[:MAX_PREFETCH_HASHES]
             if not all(isinstance(entry, str) for entry in block_hashes):
                 logger.debug("Rejecting %s without valid block_hashes", action_type)
                 actions.record(action_type, OUTCOME_REJECTED)

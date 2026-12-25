@@ -143,9 +143,10 @@ are not applied again to the hint's request. Each tier sees the hint through
 the ordinary `on_new_request` / `on_request_finished` calls; a tier whose
 `on_new_request` raises is finished along with the tiers before it, and the
 error propagates. The manager probes each key once and re-probes only keys
-still answering RETRY without counting them as synchronous progress. A hint
-whose lookup keeps answering RETRY is dropped after a bounded wait. `applied`
-is counted at the tiering hand-over, not where hints are parsed.
+still answering RETRY at a bounded pace, counting a re-probe as synchronous
+progress. A hint whose lookup keeps answering RETRY is dropped after a bounded
+wait. `applied` is counted at the tiering hand-over, not where hints are parsed;
+a valid hint declined during planning is counted as `ignored`.
 
 ## Where does my change go?
 
