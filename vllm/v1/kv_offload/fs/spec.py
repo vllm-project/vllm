@@ -8,7 +8,6 @@ from typing import Any
 
 from typing_extensions import override
 
-from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     KVCacheAccess,
@@ -18,12 +17,11 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadingWorker,
 )
-from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.config import OffloadingConfig, get_bool_option
+from vllm.v1.kv_offload.factory import resolve_enable_kv_events
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.factory import FSWorkerFactory
 from vllm.v1.kv_offload.fs.manager import DEFAULT_INDEX_SIZE, FSOffloadingManager
-
-logger = init_logger(__name__)
 
 
 class FSOffloadingSpec(OffloadingSpec):
@@ -68,6 +66,9 @@ class FSOffloadingSpec(OffloadingSpec):
         )
         locality = self.extra_config.get("locality")
         self.locality = Locality(locality) if locality is not None else None
+        self.enable_kv_events = get_bool_option(
+            self.extra_config, "enable_kv_events", False
+        )
         # Same naming as the FS secondary tier, so either can read the other's
         # files.
         self.file_mapper = FileMapper.from_offloading_spec(
@@ -85,17 +86,14 @@ class FSOffloadingSpec(OffloadingSpec):
         self, offloading_parent: OffloadingParent | None
     ) -> OffloadingManager:
         if self._manager is None:
-            enable_events = bool(self.extra_config.get("enable_kv_events", False))
-            if enable_events and not self.kv_events_config.enable_kv_cache_events:
-                logger.warning(
-                    "enable_kv_events is set on FSOffloadingSpec but KV cache "
-                    "events are disabled globally; it will not emit events."
-                )
-                enable_events = False
             self._manager = FSOffloadingManager(
                 file_mapper=self.file_mapper,
                 index_size=self.index_size,
-                enable_events=enable_events,
+                enable_events=resolve_enable_kv_events(
+                    self.kv_events_config,
+                    self.enable_kv_events,
+                    "FSOffloadingSpec",
+                ),
                 locality=self.locality,
             )
         return self._manager

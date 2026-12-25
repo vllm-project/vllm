@@ -11,15 +11,30 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     mamba_layer,
     sliding_window_layer,
 )
-from tests.v1.kv_connector.unit.utils import EOS_TOKEN_ID, create_model_runner_output
+from tests.v1.kv_connector.unit.utils import (
+    EOS_TOKEN_ID,
+    create_model_runner_output,
+)
 from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.config import SpeculativeConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
+    KeyChunk,
+    add_store_job,
+)
 from vllm.v1.kv_cache_interface import AttentionSpec
-from vllm.v1.kv_offload.base import GPULoadStoreSpec, OffloadKey, StoreTrigger
+from vllm.v1.kv_offload.base import (
+    GPULoadStoreSpec,
+    LoadStoreSpec,
+    LookupResult,
+    OffloadKey,
+    PrepareStoreOutput,
+    StoreTrigger,
+)
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
@@ -147,7 +162,7 @@ def test_on_preemption_store_trigger_spill_reload_and_prefix_reuse(
 ):
     """End-to-end with unmodified CPUOffloadingManager:
     - zero stores during normal prefill & decode;
-    - preemption spills prompt + decode chunks with ON_PREEMPTION and flushes;
+    - preemption spills prompt + decode chunks with ON_PREEMPTION;
     - preempted request reloads all spilled chunks on resume;
     - a subsequent fresh request with a matching prefix reuses those CPU chunks.
     """
@@ -174,12 +189,12 @@ def test_on_preemption_store_trigger_spill_reload_and_prefix_reuse(
     runner.run(decoded_tokens=[2] * (tokens_per_chunk + 1), expected_stored=())
     assert cpu_manager.seen_store_triggers == []
 
-    # Step 2: force OOM preemption -> spills all 3 chunks (blocks 0..5) and
-    # flushes them in jobs_to_flush before forward() can overwrite them.
+    # Step 2: force OOM preemption -> spills all 3 chunks (blocks 0..5)
+    # asynchronously without flushing since no block is overwritten this step.
     free_q.num_free_blocks = 0
     runner.run(
         decoded_tokens=[],
-        expected_flushed=(0, 1, 2, 3, 4, 5),
+        expected_flushed=(),
         expected_stored=(0, 1, 2, 3, 4, 5),
     )
     assert cpu_manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION]
@@ -232,7 +247,7 @@ def test_double_preemption_reuses_resident_chunks_and_spills_only_delta(
     free_q.num_free_blocks = 0
     runner.run(
         decoded_tokens=[],
-        expected_flushed=(0, 1, 2, 3, 4, 5),
+        expected_flushed=(),
         expected_stored=(0, 1, 2, 3, 4, 5),
     )
 
@@ -248,7 +263,7 @@ def test_double_preemption_reuses_resident_chunks_and_spills_only_delta(
     free_q.num_free_blocks = 0
     runner.run(
         decoded_tokens=[],
-        expected_flushed=(6, 7),
+        expected_flushed=(),
         expected_stored=(6, 7),
     )
 
@@ -287,7 +302,7 @@ def test_preemption_partial_cpu_capacity_stores_earliest_prefix(request_runner):
     free_q.num_free_blocks = 0
     runner.run(
         decoded_tokens=[],
-        expected_flushed=(0, 1, 2, 3),
+        expected_flushed=(),
         expected_stored=(0, 1, 2, 3),
     )
 
@@ -332,14 +347,8 @@ def test_preempt_after_rejected_spec_draft_never_stores_uncommitted_kv():
     assert len(job.src_spec.block_ids) == 1
 
 
-def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
-    request_runner,
-):
-    """When a preempted hybrid SWA+Full request's freed SWA blocks are
-    reallocated by another running request in the same step, the SWA blocks
-    must still be spilled and flushed before forward() overwrites them."""
-    block_size = 4
-    kv_cache_groups = [
+def _hybrid_swa_full_groups(block_size: int = 4):
+    return [
         make_kv_cache_group(
             ["swa_layer"],
             sliding_window_layer(
@@ -360,6 +369,15 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
             ),
         ),
     ]
+
+
+def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
+    request_runner,
+):
+    """When a preempted hybrid SWA+Full request's freed SWA blocks are
+    reallocated by another running request in the same step, the SWA blocks
+    must still be spilled and flushed before forward() overwrites them."""
+    block_size = 4
     # Exact GPU block budget: null block (1) + 3 requests * (4 SWA + 4 Full) = 25,
     # leaving 0 free blocks so req0+req1's Step-6 allocations preempt req2 and
     # immediately reallocate one of req2's active SWA spill-window blocks in the
@@ -368,7 +386,7 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
         block_size=block_size,
         num_gpu_blocks=25,
         async_scheduling=False,
-        kv_cache_groups=kv_cache_groups,
+        kv_cache_groups=_hybrid_swa_full_groups(block_size),
         extra_config_overrides={"store_trigger": "on_preemption"},
     )
     assert runner.connector_scheduler.config.offload_prompt_only is False
@@ -409,13 +427,7 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
     output = runner.scheduler.schedule()
     assert output.preempted_req_ids == {req2_id}
     assert output.num_scheduled_tokens == {req0_id: 1, req1_id: 1}
-    reallocated_same_step = {
-        bid
-        for req_blocks in output.scheduled_cached_reqs.new_block_ids
-        for group_blocks in req_blocks
-        for bid in group_blocks
-        if bid != 0
-    }
+    reallocated_same_step = _new_block_ids(output)
     assert not reallocated_same_step.isdisjoint(req2_swa_window_blocks), (
         "Expected same-step allocations to reuse an active SWA spill-window "
         "block of req2"
@@ -423,21 +435,33 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
 
     meta = output.kv_connector_metadata
     assert isinstance(meta, OffloadingConnectorMetadata)
-    assert len(meta.store_jobs) == 1
-    job_id, job = next(iter(meta.store_jobs.items()))
-    assert job_id in meta.jobs_to_flush
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert job.src_spec.group_sizes is not None
-    # Group 0 (SWA): both active window blocks preserved despite same-step reuse;
-    # Group 1 (Full): all 5 committed blocks.
-    assert job.src_spec.group_sizes[0] == 2
-    assert list(job.src_spec.block_ids[:2]) == req2_swa_window_blocks
-    assert job.src_spec.group_sizes[1] == 5
+    # Only the reused SWA block is flushed synchronously; the remaining
+    # untouched SWA + Full blocks run in an async background job.
+    (flushed_id,) = meta.jobs_to_flush or ()
+    (bg_id,) = set(meta.store_jobs) - {flushed_id}
+    flushed_job = meta.store_jobs[flushed_id]
+    bg_job = meta.store_jobs[bg_id]
+    assert isinstance(flushed_job.src_spec, GPULoadStoreSpec)
+    assert isinstance(bg_job.src_spec, GPULoadStoreSpec)
+    # Together both jobs spill both active SWA window blocks and all 5 Full
+    # blocks, while only the same-step reused SWA block is flushed immediately.
+    flushed_swa = flushed_job.src_spec.block_ids[
+        : flushed_job.src_spec.group_sizes[0]
+    ].tolist()
+    bg_swa = bg_job.src_spec.block_ids[: bg_job.src_spec.group_sizes[0]].tolist()
+    window = set(req2_swa_window_blocks)
+    assert set(flushed_swa) == window & reallocated_same_step
+    assert set(bg_swa) == window - reallocated_same_step
+    assert flushed_job.src_spec.group_sizes[1] == 0
+    assert bg_job.src_spec.group_sizes[1] == 5
 
-    # Complete the flushed transfer and verify resumed req2 reloads all 20
+    # Complete both transfers and verify resumed req2 reloads all 20
     # committed tokens (prompt + decode) across both SWA and Full groups.
-    assert isinstance(job.dst_spec, MockLoadStoreSpec)
-    keys_stored: list[OffloadKey] = job.dst_spec.offload_keys
+    assert isinstance(flushed_job.dst_spec, MockLoadStoreSpec)
+    assert isinstance(bg_job.dst_spec, MockLoadStoreSpec)
+    keys_stored: list[OffloadKey] = (
+        flushed_job.dst_spec.offload_keys + bg_job.dst_spec.offload_keys
+    )
     req2_ctx = runner.connector_scheduler._req_status[req2_id].make_req_context()
     runner.scheduler.update_from_output(
         output,
@@ -445,11 +469,13 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
             reqs=runner.scheduler.running,
             token_id=15,
             kv_connector_worker_meta=OffloadingWorkerMetadata(
-                completed_jobs={job_id: 1}
+                completed_jobs={flushed_id: 1, bg_id: 1}
             ),
         ),
     )
-    assert all(cpu_manager.lookup(k, req2_ctx).name == "HIT" for k in keys_stored)
+    assert all(
+        result.name == "HIT" for result in cpu_manager.lookup(keys_stored, req2_ctx)
+    )
     runner.scheduler.finish_requests([req0_id, req1_id], RequestStatus.FINISHED_ABORTED)
     assert runner.scheduler.reset_prefix_cache()
     resume_out = runner.scheduler.schedule()
@@ -526,7 +552,7 @@ def test_on_preemption_mamba_decode_resume(request_runner, async_scheduling, lim
     held = pool.get_new_blocks(pool.get_num_free_blocks())
     assert prompt_states <= {block.block_id for block in held}
     blocks = (*((0, i) for i in range(6)), (1, 5)) if limit is None else ()
-    runner.run(decoded_tokens=[], expected_stored=blocks, expected_flushed=blocks)
+    runner.run(decoded_tokens=[], expected_stored=blocks, expected_flushed=())
     # The recurrent state and the attention KV are offered separately.
     assert manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION] * (
         2 if blocks else 0
@@ -566,7 +592,7 @@ def test_reset_running_requests_readmit_spills_on_next_preemption(request_runner
     # The next token needs another block. Spill the two complete 8-token chunks.
     free_q.num_free_blocks = 0
     blocks = (0, 1, 2, 3)
-    runner.run(decoded_tokens=[], expected_stored=blocks, expected_flushed=blocks)
+    runner.run(decoded_tokens=[], expected_stored=blocks, expected_flushed=())
     assert manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION]
 
     free_q.num_free_blocks = saved_free
@@ -619,13 +645,15 @@ def test_preemption_swa_null_block_filtering(
     meta = out.kv_connector_metadata
     assert isinstance(meta, OffloadingConnectorMetadata)
     ((job_id, job),) = meta.store_jobs.items()
-    assert job_id in meta.jobs_to_flush
+    assert job_id not in (meta.jobs_to_flush or ())
     assert isinstance(job.src_spec, GPULoadStoreSpec)
     assert job.src_spec.group_sizes == [3, 3 if expect_hit else 0]
     expected_swa = [0, *swa[1:]] if expect_hit else []
     assert job.src_spec.block_ids.tolist() == full + expected_swa
     fenced = runner.connector_scheduler._job_statuses[job_id].fenced_block_ids
-    assert fenced == (swa[1:] if expect_hit else None)
+    assert fenced is not None
+    assert 0 not in fenced
+    assert set(fenced) == set(swa[1:] + full if expect_hit else full)
 
     completed = OffloadingWorkerMetadata(completed_jobs={job_id: 1})
     scheduler.update_from_output(
@@ -648,3 +676,422 @@ def test_preemption_swa_null_block_filtering(
     else:
         assert not loads
         assert peer.num_scheduled_tokens == {"peer": len(prefix) + 1}
+
+
+def _new_block_ids(out) -> set[int]:
+    return {
+        bid
+        for req_blocks in out.scheduled_cached_reqs.new_block_ids
+        if req_blocks is not None
+        for group_blocks in req_blocks
+        for bid in group_blocks
+        if bid != 0
+    }
+
+
+def _complete_step(
+    sched,
+    out,
+    *,
+    token_id: int,
+    completed_jobs: dict[int, int] | None = None,
+    failed_jobs: set[int] | None = None,
+) -> None:
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            reqs=sched.running,
+            token_id=token_id,
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs=completed_jobs or {},
+                failed_jobs=failed_jobs or set(),
+            ),
+        ),
+    )
+
+
+def _setup_two_req_preemption(
+    request_runner,
+    *,
+    num_chunks: int = 16,
+    blocks_per_chunk: int = 1,
+    async_scheduling: bool = False,
+    manager: CPUOffloadingManager | None = None,
+):
+    """Run step 1 with two 16-token requests filling the GPU pool so step 2
+    preempts req1 and reallocates req1's tail block to req0 in the same step."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=9,
+        blocks_per_chunk=blocks_per_chunk,
+        async_scheduling=async_scheduling,
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    if manager is None:
+        manager = _attach_cpu_manager(runner, num_chunks=num_chunks)
+    else:
+        runner.connector_scheduler.manager = manager
+    sched = runner.scheduler
+    conn = runner.connector_scheduler
+
+    runner.new_request(token_ids=[1] * 16, req_id="req0")
+    runner.new_request(token_ids=[2] * 16, req_id="req1")
+
+    out1 = sched.schedule()
+    assert not out1.preempted_req_ids
+    _complete_step(sched, out1, token_id=10)
+    req1_blocks = list(conn._req_status["req1"].group_states[0].block_ids[:4])
+    out2 = sched.schedule()
+    return runner, manager, req1_blocks, out2
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_preemption_fences_background_store_on_reuse(
+    request_runner,
+    async_scheduling: bool,
+):
+    """Reused tail block flushes on preemption step; untouched prefix runs
+    asynchronously, fences on the exact later step that reallocates it, and
+    reloads all chunks via real CPULoadStoreSpec."""
+    runner, _, req1_blocks, out2 = _setup_two_req_preemption(
+        request_runner,
+        async_scheduling=async_scheduling,
+        manager=CPUOffloadingManager(num_chunks=16),
+    )
+    sched = runner.scheduler
+    conn = runner.connector_scheduler
+    assert out2.preempted_req_ids == {"req1"}
+    assert _new_block_ids(out2) == {req1_blocks[3]}
+
+    meta2 = out2.kv_connector_metadata
+    assert isinstance(meta2, OffloadingConnectorMetadata)
+    (urgent_id,) = meta2.jobs_to_flush or ()
+    (bg_id,) = set(meta2.store_jobs) - {urgent_id}
+    urgent_job = meta2.store_jobs[urgent_id]
+    bg_job = meta2.store_jobs[bg_id]
+    assert isinstance(urgent_job.src_spec, GPULoadStoreSpec)
+    assert isinstance(bg_job.src_spec, GPULoadStoreSpec)
+    assert isinstance(urgent_job.dst_spec, CPULoadStoreSpec)
+    assert isinstance(bg_job.dst_spec, CPULoadStoreSpec)
+    assert urgent_job.src_spec.block_ids.tolist() == [req1_blocks[3]]
+    assert bg_job.src_spec.block_ids.tolist() == req1_blocks[:3]
+    bg_blocks = set(req1_blocks[:3])
+
+    # Complete only urgent_id; keep bg_id in flight until a step reuses bg_blocks.
+    if not async_scheduling:
+        _complete_step(sched, out2, token_id=11, completed_jobs={urgent_id: 1})
+        assert req1_blocks[3] not in conn._block_id_to_pending_jobs
+
+    pending_out = out2
+    pending_done: dict[int, int] = {urgent_id: 1}
+    non_conflicting_steps = 0
+    flushed_bg = False
+    for tok in range(12, 21):
+        out = sched.schedule()
+        if async_scheduling:
+            _complete_step(
+                sched, pending_out, token_id=tok - 1, completed_jobs=pending_done
+            )
+            if pending_done:
+                assert req1_blocks[3] not in conn._block_id_to_pending_jobs
+                pending_done = {}
+        meta = out.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        if _new_block_ids(out) & bg_blocks:
+            assert bg_id in (meta.jobs_to_flush or ())
+            flushed_bg = True
+            _complete_step(sched, out, token_id=tok, completed_jobs={bg_id: 1})
+            break
+        assert bg_id not in (meta.jobs_to_flush or ())
+        non_conflicting_steps += 1
+        if async_scheduling:
+            pending_out = out
+        else:
+            _complete_step(sched, out, token_id=tok)
+
+    assert non_conflicting_steps > 0
+    assert flushed_bg
+    assert not conn._block_id_to_pending_jobs
+
+    # Reload req1 after GPU cache reset and verify CPU chunk IDs match both jobs.
+    sched.finish_requests(["req0"], RequestStatus.FINISHED_ABORTED)
+    assert sched.reset_prefix_cache()
+    resume_out = sched.schedule()
+    resume_meta = resume_out.kv_connector_metadata
+    assert isinstance(resume_meta, OffloadingConnectorMetadata)
+    (load_job,) = resume_meta.load_jobs.values()
+    assert isinstance(load_job.src_spec, CPULoadStoreSpec)
+    assert load_job.src_spec.chunk_ids.tolist() == (
+        bg_job.dst_spec.chunk_ids.tolist() + urgent_job.dst_spec.chunk_ids.tolist()
+    )
+
+
+def test_preemption_partial_capacity_keeps_earliest_prefix(request_runner):
+    """Under tight CPU capacity with tail reuse, single-offer admission stores
+    only the earliest contiguous prefix as one unsplit async job."""
+    runner, cpu_manager, req1_blocks, out2 = _setup_two_req_preemption(
+        request_runner, num_chunks=2
+    )
+    sched = runner.scheduler
+    assert out2.preempted_req_ids == {"req1"}
+    meta2 = out2.kv_connector_metadata
+    assert isinstance(meta2, OffloadingConnectorMetadata)
+    ((job_id, job),) = meta2.store_jobs.items()
+    assert job_id not in (meta2.jobs_to_flush or ())
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.block_ids.tolist() == req1_blocks[:2]
+
+    _complete_step(sched, out2, token_id=11, completed_jobs={job_id: 1})
+    sched.finish_requests(["req0"], RequestStatus.FINISHED_ABORTED)
+    assert sched.reset_prefix_cache()
+    resume_out = sched.schedule()
+    resume_meta = resume_out.kv_connector_metadata
+    assert isinstance(resume_meta, OffloadingConnectorMetadata)
+    (load_job,) = resume_meta.load_jobs.values()
+    assert isinstance(load_job.dst_spec, GPULoadStoreSpec)
+    assert len(load_job.dst_spec.block_ids) == 2
+    assert cpu_manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION]
+
+
+def test_preemption_hybrid_swa_evicts_obsolete_window_chunks(request_runner):
+    """Single-offer admission lets a repeated Hybrid SWA+Full spill evict
+    obsolete prior SWA window chunks even when tail reuse splits the store."""
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=32,
+        async_scheduling=False,
+        kv_cache_groups=_hybrid_swa_full_groups(block_size),
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    # Tight CPU budget: 6 Full + 2 active SWA chunks = 8 slots exact.
+    # Second spill needs 4 new chunks and must evict obsolete S2..S3.
+    cpu_manager = _attach_cpu_manager(runner, num_chunks=8)
+    sched = runner.scheduler
+    pool = sched.kv_cache_manager.block_pool
+
+    # Advance 4 decode steps so both SWA windows have slid before Spill #1.
+    runner.new_request(token_ids=[7] * 11, req_id="req0")
+    runner.new_request(token_ids=[8] * 12, req_id="victim")
+    for tok in range(10, 15):
+        out = sched.schedule()
+        assert not out.preempted_req_ids
+        _complete_step(sched, out, token_id=tok)
+    assert (
+        next(r for r in sched.running if r.request_id == "victim").num_computed_tokens
+        == 16
+    )
+
+    # First preemption at 16 tokens: spills F0..F3 + S2..S3 (6 of 8 CPU slots).
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
+    out_p1 = sched.schedule()
+    assert out_p1.preempted_req_ids == {"victim"}
+    meta_p1 = out_p1.kv_connector_metadata
+    assert isinstance(meta_p1, OffloadingConnectorMetadata)
+    assert meta_p1.store_jobs
+    _complete_step(
+        sched,
+        out_p1,
+        token_id=15,
+        completed_jobs={jid: 1 for jid in meta_p1.store_jobs},
+    )
+    pool.free_blocks(held)
+
+    # Resume victim and decode both requests to 24 computed tokens
+    # (6 Full blocks + 2 active SWA window blocks S4..S5, making S2..S3 obsolete).
+    for tok in range(20, 35):
+        victim_req = next((r for r in sched.running if r.request_id == "victim"), None)
+        req0_req = next(r for r in sched.running if r.request_id == "req0")
+        if victim_req is not None and victim_req.num_computed_tokens == 24:
+            assert req0_req.num_computed_tokens % block_size == 0
+            break
+        out = sched.schedule()
+        meta = out.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        done = {jid: 1 for jid in meta.load_jobs}
+        _complete_step(sched, out, token_id=tok, completed_jobs=done)
+    else:
+        pytest.fail("victim did not reach 24 computed tokens")
+
+    # Second preemption at 24 tokens with 0 free blocks so req0 immediately
+    # reuses victim's tail blocks while earlier new chunks run asynchronously.
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
+    out_p2 = sched.schedule()
+    assert out_p2.preempted_req_ids == {"victim"}
+    meta_p2 = out_p2.kv_connector_metadata
+    assert isinstance(meta_p2, OffloadingConnectorMetadata)
+    assert len(meta_p2.store_jobs) == 2
+    assert len(meta_p2.jobs_to_flush or ()) == 1
+    assert cpu_manager.seen_store_triggers == [
+        StoreTrigger.ON_PREEMPTION,
+        StoreTrigger.ON_PREEMPTION,
+    ]
+    _complete_step(
+        sched,
+        out_p2,
+        token_id=tok,
+        completed_jobs={jid: 1 for jid in meta_p2.store_jobs},
+    )
+    pool.free_blocks(held)
+
+    # Resuming victim after GPU cache reset must recover all 24 tokens (2 SWA
+    # + 6 Full), proving obsolete S2..S3 were evicted and all 4 new chunks
+    # survived the post-admission split.
+    sched.finish_requests(["req0"], RequestStatus.FINISHED_ABORTED)
+    assert sched.reset_prefix_cache()
+    resume_out = sched.schedule()
+    resume_meta = resume_out.kv_connector_metadata
+    assert isinstance(resume_meta, OffloadingConnectorMetadata)
+    (load_job,) = resume_meta.load_jobs.values()
+    assert isinstance(load_job.dst_spec, GPULoadStoreSpec)
+    assert load_job.dst_spec.group_sizes == [2, 6]
+
+
+def test_preemption_split_keeps_multiblock_chunk_atomic(request_runner):
+    """Reusing one block of a multi-block chunk flushes the whole chunk."""
+    _, _, req1_blocks, out2 = _setup_two_req_preemption(
+        request_runner, blocks_per_chunk=2
+    )
+    assert out2.preempted_req_ids == {"req1"}
+    assert _new_block_ids(out2) == {req1_blocks[3]}
+    meta2 = out2.kv_connector_metadata
+    assert isinstance(meta2, OffloadingConnectorMetadata)
+    (urgent_id,) = meta2.jobs_to_flush or ()
+    (bg_id,) = set(meta2.store_jobs) - {urgent_id}
+    urgent_src = meta2.store_jobs[urgent_id].src_spec
+    bg_src = meta2.store_jobs[bg_id].src_spec
+    assert isinstance(urgent_src, GPULoadStoreSpec)
+    assert isinstance(bg_src, GPULoadStoreSpec)
+    assert urgent_src.block_ids.tolist() == req1_blocks[2:4]
+    assert bg_src.block_ids.tolist() == req1_blocks[0:2]
+
+
+def test_preemption_split_interleaved_chunks(request_runner):
+    """Interleaved urgent [1, 3] and background [0, 2] accepted chunks with a
+    resident hole slice CPULoadStoreSpec by accepted index and keep positions."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=16,
+        blocks_per_chunk=1,
+        async_scheduling=False,
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    runner.new_request(token_ids=[3] * 20, req_id="req0")
+    out1 = runner.scheduler.schedule()
+    runner.scheduler.update_from_output(
+        out1, create_model_runner_output(reqs=runner.scheduler.running, token_id=10)
+    )
+    conn = runner.connector_scheduler
+    req_status = conn._req_status["req0"]
+    blocks = list(req_status.group_states[0].block_ids[:5])
+    keys = list(req_status.group_states[0].offload_keys[:5])
+    offered_positions = [(i + 1) * 4 for i in range(len(keys))]
+
+    emitted: list[tuple[list[tuple[OffloadKey, int]], list[int], list[int]]] = []
+
+    class _RecordingSink:
+        def add_job(self, req_id, positions, src_spec, dst_spec, **_):
+            assert isinstance(src_spec, GPULoadStoreSpec)
+            assert isinstance(dst_spec, CPULoadStoreSpec)
+            emitted.append(
+                (
+                    list(positions.items()),
+                    src_spec.block_ids.tolist(),
+                    dst_spec.chunk_ids.tolist(),
+                )
+            )
+
+    # Offered [k0..k4] with k0 already resident -> accepted [k1..k4] at CPU
+    # slots [7, 2, 9, 4]; blocks[2], blocks[4] are urgent (accepted idx 1, 3).
+    store_output = PrepareStoreOutput(
+        keys_to_store=keys[1:],
+        store_spec=CPULoadStoreSpec([7, 2, 9, 4]),
+        evicted_keys=[],
+    )
+    add_store_job(
+        conn.config,
+        conn._events_tracker,
+        req_status,
+        keys,
+        offered_positions,
+        [KeyChunk(0, i) for i in range(len(keys))],
+        store_output,
+        _RecordingSink(),
+        write_candidate_block_ids={blocks[2], blocks[4]},
+    )
+    assert emitted == [
+        ([(keys[2], 12), (keys[4], 20)], [blocks[2], blocks[4]], [2, 4]),
+        ([(keys[1], 8), (keys[3], 16)], [blocks[1], blocks[3]], [7, 9]),
+    ]
+
+
+def test_preemption_split_partial_failure_cleans_up_fences(request_runner):
+    """Urgent job success + background job failure cleans up fences and exposes
+    only urgent keys."""
+    runner, manager, _, out2 = _setup_two_req_preemption(request_runner)
+    conn = runner.connector_scheduler
+    meta2 = out2.kv_connector_metadata
+    assert isinstance(meta2, OffloadingConnectorMetadata)
+    (urgent_id,) = meta2.jobs_to_flush or ()
+    (bg_id,) = set(meta2.store_jobs) - {urgent_id}
+    req_status = conn._req_status["req1"]
+    keys = list(req_status.group_states[0].offload_keys[:4])
+    req1_ctx = req_status.make_req_context()
+
+    _complete_step(
+        runner.scheduler,
+        out2,
+        token_id=11,
+        completed_jobs={urgent_id: 1, bg_id: 1},
+        failed_jobs={bg_id},
+    )
+    assert not conn._block_id_to_pending_jobs
+    assert manager.lookup([keys[3]], req1_ctx) == [LookupResult.HIT]
+    assert all(
+        result is LookupResult.MISS for result in manager.lookup(keys[:3], req1_ctx)
+    )
+
+
+def test_preemption_unsupported_split_falls_back_to_whole_job(
+    request_runner,
+):
+    """When dst_spec does not implement SupportsChunkSelection, one whole job
+    is emitted and fenced on conflict."""
+
+    class _OpaqueSpecCPUManager(CPUOffloadingManager):
+        def _get_load_store_spec(self, keys, chunks):
+            return LoadStoreSpec()
+
+    manager = _OpaqueSpecCPUManager(num_chunks=16)
+    _, _, req1_blocks, out_fb = _setup_two_req_preemption(
+        request_runner, manager=manager
+    )
+    meta_fb = out_fb.kv_connector_metadata
+    assert isinstance(meta_fb, OffloadingConnectorMetadata)
+    ((fb_id, fb_job),) = meta_fb.store_jobs.items()
+    assert meta_fb.jobs_to_flush == {fb_id}
+    assert isinstance(fb_job.src_spec, GPULoadStoreSpec)
+    assert fb_job.src_spec.block_ids.tolist() == req1_blocks
+
+
+def test_preemption_abort_in_flight_cleans_up_fences(request_runner):
+    """Aborting a preempted request keeps fences active until transfer finish."""
+    runner, _, _, out2 = _setup_two_req_preemption(request_runner)
+    sched = runner.scheduler
+    conn = runner.connector_scheduler
+    meta2 = out2.kv_connector_metadata
+    assert isinstance(meta2, OffloadingConnectorMetadata)
+    flushed_ids = set(meta2.jobs_to_flush or ())
+    (bg_id,) = set(meta2.store_jobs) - flushed_ids
+    _complete_step(
+        sched, out2, token_id=11, completed_jobs={jid: 1 for jid in flushed_ids}
+    )
+
+    sched.finish_requests(["req1"], RequestStatus.FINISHED_ABORTED)
+    out3 = sched.schedule()
+    assert conn._block_id_to_pending_jobs
+    assert "req1" in conn._req_status
+
+    _complete_step(sched, out3, token_id=12, completed_jobs={bg_id: 1})
+    assert not conn._block_id_to_pending_jobs
+    assert "req1" not in conn._req_status
