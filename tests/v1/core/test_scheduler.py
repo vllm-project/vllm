@@ -2350,134 +2350,71 @@ def test_long_prefill_threshold_floored_by_fair_share():
     assert output.num_scheduled_tokens[short_req.request_id] == 10
 
 
-def test_prefill_progress_reports_nothing_when_disabled():
-    """A scheduler created with reporting off emits no progress."""
-    scheduler = create_scheduler(max_num_batched_tokens=16, max_model_len=256)
-    request = create_requests(num_requests=1, num_tokens=64, max_tokens=2)[0]
-    scheduler.add_request(request)
-
-    outputs = scheduler.update_from_output(
-        scheduler.schedule(),
-        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]]),
-    )
-    assert [
-        entry
-        for batch in outputs.values()
-        for entry in batch.outputs
-        if entry.remaining_prefill_tokens is not None
-    ] == []
-
-
-def test_prefill_progress_reports_chunks_and_ends_with_zero():
-    """Report each scheduled chunk of prefill work, ending with a final zero."""
+@pytest.mark.parametrize("enabled", [False, True])
+def test_prefill_progress_reports_each_partial_chunk(enabled: bool):
+    """Each chunk that samples nothing reports the remaining prefill work."""
     scheduler = create_scheduler(
-        max_num_batched_tokens=16, max_model_len=256, enable_prefill_progress=True
+        max_num_batched_tokens=16, max_model_len=256, enable_prefill_progress=enabled
     )
     request = create_requests(num_requests=1, num_tokens=64, max_tokens=2)[0]
     scheduler.add_request(request)
 
-    def step() -> list[int]:
+    def step(token_ids: list[int]) -> list[tuple[list[int], int | None]]:
+        outputs = scheduler.update_from_output(
+            scheduler.schedule(),
+            ModelRunnerOutput(
+                req_ids=[request.request_id], sampled_token_ids=[token_ids]
+            ),
+        )
+        return [
+            (output.new_token_ids, output.remaining_prefill_tokens)
+            for batch in outputs.values()
+            for output in batch.outputs
+        ]
+
+    progress = [step([]) for _ in range(3)]
+    assert progress == ([[([], 48)], [([], 32)], [([], 16)]] if enabled else [[]] * 3)
+    assert step([7]) == [([7], None)]
+
+
+def test_prefill_progress_is_throttled():
+    """Reports are 1/32 of the prompt apart, except when the work left grows."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=16, max_model_len=1024, enable_prefill_progress=True
+    )
+    request = create_requests(num_requests=1, num_tokens=640, max_tokens=2)[0]
+    scheduler.add_request(request)
+
+    def step() -> list[int | None]:
         outputs = scheduler.update_from_output(
             scheduler.schedule(),
             ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]]),
         )
-        return [
-            entry.remaining_prefill_tokens
-            for batch in outputs.values()
-            for entry in batch.outputs
-            if entry.remaining_prefill_tokens is not None
-        ]
+        return [o.remaining_prefill_tokens for b in outputs.values() for o in b.outputs]
 
-    assert [step() for _ in range(5)] == [[48], [32], [16], [0], []]
+    assert [step() for _ in range(5)] == [[624], [], [592], [], [560]]
 
-    # The step that finishes a prefill samples the first token, so the report
-    # rides on that output.
-    scheduler = create_scheduler(
-        max_num_batched_tokens=64, max_model_len=256, enable_prefill_progress=True
-    )
-    request = create_requests(num_requests=1, num_tokens=64, max_tokens=4)[0]
-    scheduler.add_request(request)
-    outputs = scheduler.update_from_output(
-        scheduler.schedule(),
-        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[7]]),
-    )
-    merged = [
-        entry
-        for batch in outputs.values()
-        for entry in batch.outputs
-        if entry.remaining_prefill_tokens is not None
-    ]
-    assert len(merged) == 1
-    assert merged[0].new_token_ids == [7]
-    assert merged[0].remaining_prefill_tokens == 0
-
-    # A drop smaller than the throttle still reports when it reaches zero.
-    request.prefill_remaining_token_num = 2
-    request.prefill_progress_report_interval = 3
-    request.num_computed_tokens = request.num_tokens
-    zero = scheduler._report_prefill_progress(request)
-    assert zero == 0
+    scheduler.running.remove(request)
+    scheduler._preempt_request(request, 0.0)
+    assert [step() for _ in range(3)] == [[624], [], [592]]
 
 
-def test_preemption_reports_the_work_it_requeues_and_yields_to_a_newer_one():
-    """A preemption queues the discarded work; a resuming report replaces it."""
-    scheduler = create_scheduler(
-        max_num_batched_tokens=16, max_model_len=256, enable_prefill_progress=True
-    )
+def test_stale_first_token_carries_no_prefill_progress():
+    """A first token delivered after a preemption must not report requeued work."""
+    scheduler = create_scheduler(async_scheduling=True, enable_prefill_progress=True)
     request = create_requests(num_requests=1, num_tokens=64, max_tokens=2)[0]
     scheduler.add_request(request)
-    output = scheduler.schedule()
-    scheduler.update_from_output(
-        output, ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]])
-    )
+    scheduler_output = scheduler.schedule()
+    scheduler.running.remove(request)
+    scheduler._preempt_request(request, 0.0)
 
-    def reported(outputs) -> list[int]:
-        return [
-            entry.remaining_prefill_tokens
-            for batch in outputs.values()
-            for entry in batch.outputs
-            if entry.remaining_prefill_tokens is not None
-        ]
-
-    def preempt() -> None:
-        scheduler.running.remove(request)
-        scheduler._preempt_request(request, 0.0)
-
-    # A flush with nothing scheduled still reports the work that came back.
-    preempt()
-    output.num_scheduled_tokens.clear()
     outputs = scheduler.update_from_output(
-        output, ModelRunnerOutput(req_ids=[], sampled_token_ids=[])
+        scheduler_output,
+        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[7]]),
     )
-    assert reported(outputs) == [request.num_tokens]
-
-    # Let it run so the next preemption has a running request, then resume it
-    # before the queued snapshot flushes; its own report wins.
-    scheduler.update_from_output(
-        scheduler.schedule(),
-        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]]),
-    )
-    preempt()
-    outputs = scheduler.update_from_output(
-        scheduler.schedule(),
-        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]]),
-    )
-    assert reported(outputs) == [48]
-
-    # A request that already produced a token has no prefill work to report.
-    request.num_computed_tokens = request.num_tokens
-    request.append_output_token_ids([7])
-    preempt()
-    output = scheduler.schedule()
-    output.num_scheduled_tokens.clear()
-    assert (
-        reported(
-            scheduler.update_from_output(
-                output, ModelRunnerOutput(req_ids=[], sampled_token_ids=[])
-            )
-        )
-        == []
-    )
+    [output] = outputs[request.client_index].outputs
+    assert output.new_token_ids == [7]
+    assert output.remaining_prefill_tokens is None
 
 
 def test_standalone_prefill_progress_is_counted_in_packed_logprobs():
@@ -2509,7 +2446,7 @@ def test_standalone_prefill_progress_is_counted_in_packed_logprobs():
     )
 
     client_outputs = outputs[decoding.client_index]
-    assert [o.remaining_prefill_tokens for o in client_outputs.outputs] == [0, 56]
+    assert [o.remaining_prefill_tokens for o in client_outputs.outputs] == [None, 56]
     assert client_outputs.packed_logprobs is not None
     assert client_outputs.packed_logprobs.cu_num_generated_tokens == [0, 1]
 
@@ -5942,8 +5879,6 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
 
     scheduler.perf_metrics = None
     scheduler.prefill_hold = None
-    scheduler._pending_prefill_progress = {}
-    scheduler.scheduler_config = Mock(enable_prefill_progress=False)
     scheduler.connector = None
     scheduler.ec_connector = None
     scheduler.structured_output_manager = Mock()
@@ -8530,6 +8465,7 @@ def test_unavailable_encoder_input_fails_the_request_as_retryable():
     # `request_finished` reports (delay_free, params) for the request teardown.
     scheduler.ec_connector.request_finished.return_value = (False, None)
     scheduler.ec_connector.take_events.return_value = ()
+    scheduler.ec_connector.take_evictable_items.return_value = ()
 
     scheduler_output = scheduler.schedule()
     outputs = scheduler.update_from_output(
