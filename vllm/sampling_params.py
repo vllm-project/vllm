@@ -8,7 +8,7 @@ import math
 from dataclasses import field
 from enum import Enum, IntEnum
 from functools import cached_property
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import msgspec
 import numpy as np
@@ -35,6 +35,9 @@ _MAX_TEMP = 1e-2
 MAX_LOGPROB_TOKEN_IDS = 256
 """Upper bound on `SamplingParams.logprob_token_ids` list length. Must match
 the per-request row width allocated by the sampler's `LogprobTokenIdsState`."""
+
+ReasoningReuse = Literal["always", "within_tool_loop", "never"]
+"""Whether later requests reuse a request's output, reasoning included."""
 
 MAX_STRUCTURED_OUTPUT_JSON_NESTING = 64
 """Upper bound on nested objects and arrays in a structured-output JSON schema
@@ -440,6 +443,13 @@ class SamplingParams(
     _detokenize_logprobs: bool = True
 
     skip_reading_prefix_cache: bool | None = None
+    reasoning_reuse: ReasoningReuse | None = None
+    """Whether later requests reuse this request's output, reasoning included,
+    verbatim: `always`; `within_tool_loop`, until a new user message ends the
+    tool loop; or `never`. `None` means unknown. Prefix caching uses it at
+    finish to deprioritize cache that later requests cannot hit. Currently only
+    `never` changes behaviour (hybrid models: the output's Mamba state is
+    deprioritized); the other values are treated as `None`."""
     thinking_token_budget: int | None = None
     """Maximum number of tokens allowed for thinking operations."""
 
@@ -501,6 +511,7 @@ class SamplingParams(
         repetition_detection: RepetitionDetectionParams | None = None,
         logprob_token_ids: list[int] | None = None,
         routed_experts_prompt_start: int = 0,
+        reasoning_reuse: ReasoningReuse | None = None,
         # Debugging / RL-specific parameters.
         trace_decode_token_ids: list[int] | None = None,
     ) -> "SamplingParams":
@@ -569,6 +580,7 @@ class SamplingParams(
             skip_clone=skip_clone,
             repetition_detection=repetition_detection,
             routed_experts_prompt_start=routed_experts_prompt_start,
+            reasoning_reuse=reasoning_reuse,
             trace_decode_token_ids=trace_decode_token_ids,
         )
 

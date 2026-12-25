@@ -42,6 +42,8 @@ With prefix caching enabled, vLLM automatically deprioritizes superseded Mamba c
 - **Eviction order**: `uncached -> deprioritized (FIFO) -> normal LRU cached`. Deprioritized blocks keep their prefix hashes while free blocks remain and are only evicted ahead of normal LRU-cached blocks under memory pressure.
 - **One-turn fallback protection**: when a finished request advances a conversation's cached Mamba tip, the immediate predecessor (`t-1`) stays in normal LRU to shield against small tail rollbacks (such as tool retries), while states two or more turns behind (`t-2` and older) are deprioritized.
 - **Shared-prefix protection**: shared-prefix junctions and multi-branch fork points keep normal LRU priority.
+- **Prompt-state refresh**: when a request finishes normally, its prompt state (freed early in decode) moves to the evict-last end of the free queue, so the next request can still resume there when the output crossed no block boundary or the next prompt does not repeat the output. Preempted and aborted requests are unchanged.
+- **`reasoning_reuse`**: a request field that says whether later requests reuse this output verbatim (`always`, `within_tool_loop`, `never`). With `never`, the output state is deprioritized at finish. The other values currently behave like unset.
 
 ### FlashInfer ReplaySSM
 

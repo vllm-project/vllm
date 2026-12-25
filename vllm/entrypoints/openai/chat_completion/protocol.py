@@ -61,6 +61,7 @@ from vllm.renderers.chat_utils import (
 )
 from vllm.sampling_params import (
     BeamSearchParams,
+    ReasoningReuse,
     RepetitionDetectionParams,
     RequestOutputKind,
     SamplingParams,
@@ -571,6 +572,16 @@ class ChatCompletionRequest(OpenAIBaseModel):
         ),
     )
 
+    reasoning_reuse: ReasoningReuse | None = Field(
+        default=None,
+        description=(
+            "Whether later requests reuse this request's output, reasoning "
+            "included, verbatim: `always`, `within_tool_loop` (until a new user "
+            "message ends the tool loop) or `never`. Prefix caching uses it to "
+            "deprioritize cache that later requests cannot hit."
+        ),
+    )
+
     repetition_detection: RepetitionDetectionParams | None = Field(
         default=None,
         description="Parameters for detecting repetitive N-gram patterns "
@@ -839,6 +850,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
             skip_clone=True,  # Created fresh per request, safe to skip clone
             repetition_detection=self.repetition_detection,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
+            reasoning_reuse=self.reasoning_reuse,
         )
 
     @model_validator(mode="before")
