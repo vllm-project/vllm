@@ -3,7 +3,7 @@
 """GLM-5.3-Flash vision tower and encoder profiling inputs."""
 
 import math
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 from functools import partial
 from typing import Any
 
@@ -681,20 +681,6 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         if (override := mm_kwargs.get("max_pixels")) is not None:
             return int(override)
         return self._processor_pixel_budget(processor.video_processor, mm_kwargs)[1]
-
-    def get_extra_profiled_modalities(
-        self, modalities: Collection[str]
-    ) -> Collection[str]:
-        extra = super().get_extra_profiled_modalities(modalities)
-        mm_config = self.ctx.get_mm_config()
-        if (
-            mm_config.mm_encoder_max_patches_per_chunk is not None
-            and not mm_config.is_multimodal_pruning_enabled()
-            and "video" in modalities
-            and "video" not in extra
-        ):
-            return (*extra, "video")
-        return extra
 
     def get_mm_max_tokens_per_chunk(
         self, modality: str, max_patches_per_chunk: int

@@ -237,8 +237,10 @@ class MultiModalBudget:
         dummy_mm_item = dummy_mm_inputs["mm_kwargs"][modality][0]
         remainder_inputs: list[tuple[str, MultiModalKwargsItem]] = []
         if max_items_per_batch is None:
-            placeholders = dummy_mm_inputs["mm_placeholders"].get(modality, ())
-            num_embeds = placeholders[0].get_num_embeds() if placeholders else 0
+            num_embeds = sum(
+                p.get_num_embeds()
+                for p in dummy_mm_inputs["mm_placeholders"].get(modality, ())
+            )
             max_items_per_batch = (
                 self._get_max_items(modality, num_embeds)[1]
                 if num_embeds
@@ -288,8 +290,10 @@ class MultiModalBudget:
         dummy_mm_inputs = self.processor.get_dummy_mm_inputs(
             mm_counts={modality: 1}, seq_len=remainder_seq_len
         )
-        placeholders = dummy_mm_inputs["mm_placeholders"].get(modality, ())
-        remainder_embeds = placeholders[0].get_num_embeds() if placeholders else 0
+        remainder_embeds = sum(
+            p.get_num_embeds()
+            for p in dummy_mm_inputs["mm_placeholders"].get(modality, ())
+        )
         if not 0 < remainder_embeds <= remainder:
             return []
 
@@ -336,8 +340,13 @@ class MultiModalBudget:
         if not dummy_mm_inputs:
             return []
 
-        modalities = self.processor.info.get_extra_profiled_modalities(
-            tuple(self.mm_max_toks_per_item)
+        modalities = dict.fromkeys(
+            (
+                *self.processor.info.get_extra_profiled_modalities(
+                    tuple(self.mm_max_toks_per_item)
+                ),
+                *sorted(self._chunked_modalities),
+            )
         )
         profiles = []
         for modality in modalities:
