@@ -1001,9 +1001,11 @@ def test_varlen_gate_defers_without_current_config():
 
 
 @blackwell_only
-def test_flashinfer_backend_varlen_support(blackwell_selection):
+def test_flashinfer_backend_varlen_support(blackwell_selection, monkeypatch):
     from vllm.v1.attention.backends.flashinfer import FlashInferBackend
 
+    # external_launcher configs set this in os.environ; restore it afterwards.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     varlen = FlashInferBackend.supports_varlen_decode_cudagraph
     with set_current_vllm_config(_dspark_adaptive_vllm_config()):
         assert varlen() is True
