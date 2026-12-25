@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from tests.v1.core.utils import full_layer, mamba_layer, sliding_window_layer
+from vllm.config import ParallelConfig
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.model_executor.models.config import KimiK3ForConditionalGenerationConfig
 from vllm.models.kimi_k3.common import dsa_cache
@@ -64,6 +65,7 @@ def test_kimi_k31_defaults_draft_attention(method, draft_text_config, expected):
         model_config=SimpleNamespace(hf_config=K31_TEXT_CONFIG),
         cache_config=SimpleNamespace(cache_dtype="auto"),
         attention_config=SimpleNamespace(backend=None),
+        parallel_config=ParallelConfig(),
         speculative_config=spec_config,
     )
 
@@ -77,6 +79,7 @@ def _k31_cache_dtype(cache_dtype, backend=None):
         model_config=SimpleNamespace(hf_config=K31_TEXT_CONFIG),
         cache_config=SimpleNamespace(cache_dtype=cache_dtype),
         attention_config=SimpleNamespace(backend=backend),
+        parallel_config=ParallelConfig(),
         speculative_config=None,
     )
     KimiK3ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
