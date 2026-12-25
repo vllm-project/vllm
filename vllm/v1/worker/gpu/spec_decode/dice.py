@@ -19,7 +19,7 @@ def sample_dice_draft(
     noise_token_ids: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Use the target stream without a draft salt or cache-dependent step seed.
+    """Return target token IDs using the target's unsalted Gumbel stream.
 
     With draft temperature T/alpha this selects argmax(alpha * logits + T * G).
     The tree score's common positive denominator cannot affect a single argmax.
@@ -38,10 +38,6 @@ def sample_dice_draft(
         noise_token_ids=noise_token_ids,
         bias=bias,
     )
-
-
-# Platform overrides may still return draft-vocabulary indices.
-sample_dice_draft.returns_target_ids = True  # type: ignore[attr-defined]
 
 
 @triton.jit

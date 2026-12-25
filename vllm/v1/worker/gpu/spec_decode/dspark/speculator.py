@@ -101,7 +101,7 @@ class DSparkSpeculator(DFlashSpeculator):
 
         self._fuse_markov_bias = (
             (
-                self.use_dice
+                self.use_shared_gumbel_noise
                 or (self.draft_logits is not None and self._d2t_scatter_index is None)
             )
             and self.draft_watermarker is None
@@ -154,7 +154,7 @@ class DSparkSpeculator(DFlashSpeculator):
         model = load_dspark_model(target_model, self.vllm_config)
         # DICE needs the same target IDs as the verifier but never needs
         # the dense scatter buffer used for probability-ratio verification.
-        if self.use_draft_logits or self.use_dice:
+        if self.use_draft_logits or self.use_shared_gumbel_noise:
             d2t = model.draft_id_to_target_id
             if d2t is not None:
                 self._d2t_scatter_index = (
@@ -202,11 +202,10 @@ class DSparkSpeculator(DFlashSpeculator):
         step: int,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Sample draft ids from the logits. If `bias` is provided, the Gumbel
-        kernel adds it."""
+        """Sample target token IDs from draft logits with optional Markov bias."""
         self._maybe_predict_acceptance(logits, idx_map, self._step_cols[step])
-        if self.use_dice:
-            sampled = sample_dice_draft(
+        if self.use_shared_gumbel_noise:
+            return sample_dice_draft(
                 logits,
                 idx_map,
                 self.temperature,
@@ -216,11 +215,6 @@ class DSparkSpeculator(DFlashSpeculator):
                 noise_token_ids=self._d2t_scatter_index,
                 bias=bias,
             )
-            if self._d2t_scatter_index is not None and not getattr(
-                sample_dice_draft, "returns_target_ids", False
-            ):
-                return self.model.map_draft_to_target(sampled)
-            return sampled
         if self.draft_logits is None:
             draft_ids = greedy_argmax(logits)
             return self.model.map_draft_to_target(draft_ids)
@@ -287,7 +281,7 @@ class DSparkSpeculator(DFlashSpeculator):
         done nothing, for a step that the stock loop of the active layout must
         run."""
         # Model-specific samplers may use independent or inverse-CDF draws.
-        if self.use_dice:
+        if self.use_shared_gumbel_noise:
             return False
         sample_sequential = getattr(self.model, "sample_sequential", None)
         return sample_sequential is not None and sample_sequential(
@@ -345,7 +339,7 @@ class DSparkSpeculator(DFlashSpeculator):
 
         """
         fused_chain = getattr(self.model, "sample_markov_chain", None)
-        if fused_chain is not None and not self.use_dice:
+        if fused_chain is not None and not self.use_shared_gumbel_noise:
             # The per-step Markov embeddings, or None where it does not apply.
             fused_embeds = fused_chain(
                 self,

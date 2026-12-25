@@ -188,6 +188,7 @@ def test_speculator_uses_draft_model_hidden_size(monkeypatch, hc_mult, expected)
         draft_decode_context_parallel_size=1,
         use_local_argmax_reduction=False,
         draft_sample_method="greedy",
+        use_shared_gumbel_noise=False,
         enable_adaptive_verification=False,
         draft_early_exit=False,
     )

@@ -102,6 +102,15 @@ def test_custom_speculator(register, lazy: bool):
     assert config.num_lookahead_tokens == 0
 
 
+def test_custom_speculator_can_opt_into_dice(register):
+    class DiceSpeculatorConfig(DummySpeculatorConfig):
+        supports_dice = True
+
+    register("dummy", DiceSpeculatorConfig)
+    spec = _custom_spec_config(draft_sample_method="dice")
+    assert spec.use_shared_gumbel_noise
+
+
 def test_custom_speculator_inherits_builtin_config(register):
     register("my_ngram", DummyNgramGPUSpeculatorConfig)
     spec_config = _custom_spec_config("my_ngram")

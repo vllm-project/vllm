@@ -1181,10 +1181,10 @@ def rejection_sample(
     fly_entropy_top_k: int = 3,
     skip_masked_vocab_blocks: bool = False,
     draft_temperature: torch.Tensor | None = None,
-    use_dice: bool = False,
+    use_shared_gumbel_noise: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
-    if use_dice:
+    if use_shared_gumbel_noise:
         # The draft saw these draws, so a probability-ratio test would be
         # invalid. Emit only target samples through the first mismatch.
         assert draft_logits_cache is None and synthetic_conditional_rates is None

@@ -1600,18 +1600,9 @@ class SpeculativeConfig:
         # The draft checkpoint may have determined the speculator.
         config_cls = get_speculator_config_class(self)
 
-        if self.draft_sample_method == "dice":
-            from vllm.v1.worker.gpu.spec_decode.dflash.config import (
-                DFlashSpeculatorConfig,
-            )
-            from vllm.v1.worker.gpu.spec_decode.dspark.config import (
-                DSparkSpeculatorConfig,
-            )
-
-            # Other drafters (e.g. DFlash2) can share the same method name
-            # but implement their own candidate sampling.
-            if config_cls not in (DFlashSpeculatorConfig, DSparkSpeculatorConfig):
-                raise ValueError("DICE requires a DFlash or DSpark speculator.")
+        if self.use_shared_gumbel_noise:
+            if not config_cls.supports_dice:
+                raise ValueError(f"{config_cls.__name__} does not support DICE.")
             if self.rejection_sample_method != "standard":
                 raise ValueError("DICE requires rejection_sample_method='standard'.")
             if self.use_local_argmax_reduction:
@@ -1688,6 +1679,11 @@ class SpeculativeConfig:
                 )
 
         return self
+
+    @property
+    def use_shared_gumbel_noise(self) -> bool:
+        """Whether the drafter and target share Gumbel draws."""
+        return self.draft_sample_method == "dice"
 
     @property
     def speculator_config(self) -> SpeculatorConfig:

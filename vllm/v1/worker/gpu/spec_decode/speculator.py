@@ -168,7 +168,7 @@ class DraftModelSpeculator(BaseSpeculator):
     # Draft prefill runs on the target's batch, so it can reuse the target
     # forward's attention metadata. Otherwise the drafter rebuilds it.
     can_reuse_target_attn_metadata: bool = True
-    use_dice: bool = False
+    use_shared_gumbel_noise: bool = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None
@@ -267,7 +267,7 @@ class DraftModelSpeculator(BaseSpeculator):
         self.use_draft_logits = (
             self.speculative_config.draft_sample_method == "probabilistic"
         )
-        self.use_dice = self.speculative_config.draft_sample_method == "dice"
+        self.use_shared_gumbel_noise = self.speculative_config.use_shared_gumbel_noise
 
         self.draft_watermarker: DraftWatermarker | None = None
         watermark_config = getattr(vllm_config, "watermark_config", None)
@@ -664,7 +664,7 @@ class DraftModelSpeculator(BaseSpeculator):
                 use_fp64=self.use_fp64_gumbel,
                 logits_cache_row_mapping=draft_logits.row_mapping,
             )
-        elif self.use_dice:
+        elif self.use_shared_gumbel_noise:
             sampled = sample_dice_draft(
                 logits,
                 idx_mapping,

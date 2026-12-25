@@ -167,7 +167,7 @@ def gather_draft_sampled(
 
 
 class RejectionSampler:
-    use_dice: bool = False
+    use_shared_gumbel_noise: bool = False
 
     def __init__(
         self,
@@ -183,7 +183,7 @@ class RejectionSampler:
             assert isinstance(sampler, GPUWatermarkSampler)
         self.num_speculative_steps = spec_config.num_speculative_tokens
         self.enable_adaptive_verification = spec_config.enable_adaptive_verification
-        self.use_dice = spec_config.draft_sample_method == "dice"
+        self.use_shared_gumbel_noise = spec_config.use_shared_gumbel_noise
         rejection_sample_method = spec_config.rejection_sample_method
         self.use_block_verification: bool = False
         self.fly_window_size = 0
@@ -337,7 +337,7 @@ class RejectionSampler:
                 draft_temperature=self.sampler.sampling_states.draft_temperature.gpu,
                 use_fp64=self.sampler.use_fp64_gumbel,
                 use_block_verification=self.use_block_verification,
-                use_dice=self.use_dice,
+                use_shared_gumbel_noise=self.use_shared_gumbel_noise,
                 fly_window_size=self.fly_window_size,
                 fly_entropy_threshold=self.fly_entropy_threshold,
                 fly_entropy_top_k=self.fly_entropy_top_k,

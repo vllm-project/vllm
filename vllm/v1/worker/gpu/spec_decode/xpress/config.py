@@ -9,6 +9,7 @@ class XPressSpeculatorConfig(DFlashSpeculatorConfig):
         "vllm.v1.worker.gpu.spec_decode.xpress.speculator.XPressSpeculator"
     )
     supported_options = frozenset({"xpress_topc"})
+    supports_dice = False
     # XPress loads its draft with load_dspark_model, which builds it against
     # the target's model_config: parts of the draft take the target's dtype,
     # so it cannot run in another one.

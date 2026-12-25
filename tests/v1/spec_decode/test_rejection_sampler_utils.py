@@ -1175,7 +1175,7 @@ def test_dice_dspark_draws_match_dense_target(reduced: bool, use_fp64: bool):
     seeds = torch.arange(rows, device=device)
     # Exercise DSpark's prediction-to-source shift and target-ID remapping.
     drafter = object.__new__(DSparkSpeculator)
-    drafter.use_dice = True
+    drafter.use_shared_gumbel_noise = True
     drafter.use_fp64_gumbel = use_fp64
     drafter.draft_logits = None
     drafter.acceptance_estimator = None
@@ -1215,7 +1215,7 @@ def test_dice_verifies_ragged_chains_against_target_draws(use_fp64: bool):
     draft_temp = temp * 0.5
     scale = torch.where(draft_temp == 0, 1.0, draft_temp)
     drafter = object.__new__(DFlashSpeculator)
-    drafter.use_dice = True
+    drafter.use_shared_gumbel_noise = True
     drafter.use_fp64_gumbel = use_fp64
     drafter.use_local_argmax_reduction = False
     drafter.acceptance_estimator = None
@@ -1247,7 +1247,7 @@ def test_dice_verifies_ragged_chains_against_target_draws(use_fp64: bool):
         seed=seeds,
         num_speculative_steps=k,
         use_fp64=use_fp64,
-        use_dice=True,
+        use_shared_gumbel_noise=True,
     )
     assert counts.tolist() == [5, 2, 1, 1]
     for row, (start, count) in enumerate([(0, 5), (5, 2), (9, 1), (12, 1)]):
