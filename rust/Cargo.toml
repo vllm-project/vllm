@@ -36,7 +36,7 @@ async-compression = { version = "0.4.44", features = [
     "zlib",
     "zstd",
 ] }
-async-openai = { version = "0.33.1", default-features = false, features = ["native-tls"] }
+async-openai = { version = "0.43.0", default-features = false, features = ["native-tls"] }
 async-trait = "0.1.89"
 asynk-strim-attr = "0.1.0"
 auto_enums = { version = "0.8.9", features = ["tokio1"] }
