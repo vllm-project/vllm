@@ -1715,6 +1715,13 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         # FIXME: Investigate the NVML failure in CI.
         is_available_online=False,
     ),
+    "LingV3ForCausalLMDSparkMLA": _HfExamplesInfo(
+        "inclusionAI/Ling-3.3-flash",
+        # Set speculative_model when the separate MLA draft is published.
+        speculative_method="dspark",
+        is_available_online=False,
+        use_original_num_layers=True,
+    ),
     "MuseSparkDSparkModel": _HfExamplesInfo(
         "meta-models/Muse-Spark-Open-816B-A42B-NVFP4",
         speculative_model="Inferact/Muse-Spark-Open-DSpark",

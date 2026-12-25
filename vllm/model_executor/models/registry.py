@@ -763,6 +763,10 @@ _SPECULATIVE_DECODING_MODELS = {
         "vllm.models.kimi_k3.nvidia.dspark_mla",
         "K3DSparkForCausalLM",
     ),
+    "LingV3ForCausalLMDSparkMLA": (
+        "vllm.models.bailing_v3.common.dspark_mla",
+        "LingV3ForCausalLMDSparkMLA",
+    ),
     "Inkling2DSparkModel": ("vllm.models.inkling2", "Inkling2DSparkModel"),
     "MuseSparkDSparkModel": (
         "vllm.models.muse_spark",
