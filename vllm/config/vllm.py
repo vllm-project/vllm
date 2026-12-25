@@ -2428,6 +2428,8 @@ class VllmConfig:
             breakable_cudagraph_enabled=breakable_cudagraph_enabled
         )
 
+        # Before everything that reads the KV role or connector.
+        self._post_init_kv_transfer_config()
         self._resolve_mm_embedding_inputs()
         self._resolve_mm_processor_device()
         self._resolve_mm_video_decode_device()
@@ -2575,9 +2577,6 @@ class VllmConfig:
                     "the `reasoning_start_str` and `reasoning_end_str`."
                 )
 
-        # Resolve kv_offloading-derived connector name into kv_transfer_config
-        # before the HMA check below, which inspects the connector class.
-        self._post_init_kv_transfer_config()
         if (
             self.attention_config.hisparse_config is not None
             and hisparse_host_pool_gib(self.kv_transfer_config) is None

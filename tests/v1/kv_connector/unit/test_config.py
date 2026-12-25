@@ -13,6 +13,7 @@ from vllm.config import (
     ParallelConfig,
     VllmConfig,
 )
+from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 
 pytestmark = pytest.mark.cpu_test
@@ -27,6 +28,10 @@ class _StubLMCacheMPConnector:
     produced by `VllmConfig`, never instantiates the connector, so a bare
     placeholder class is sufficient. Not subclassing `SupportsHMA` mirrors
     the real connector's HMA support (it does not support HMA either)."""
+
+    @classmethod
+    def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
+        return KVCacheAccess.LEGACY_IPC
 
 
 @pytest.fixture
