@@ -12,8 +12,9 @@ ranks and translates them into byte ranges.
 ## Why cutting a page in half fails
 
 Consider a [Gated DeltaNet (GDN) layer][vllm.model_executor.layers.mamba.gdn.base.GatedDeltaNetAttention]
-with TP1 on prefill and TP2 on decode. Each decode rank needs exactly
-half the bytes in the prefill page. **Which half?**
+with TP1 on prefill and TP2 on decode. Assume an unpadded page with a
+channel-first convolution layout. Each decode rank needs exactly half
+the bytes in the prefill page. **Which half?**
 
 A GDN page stores the convolution state followed by the recurrent state.
 The convolution state holds input history for three sets of channels,
@@ -25,9 +26,16 @@ the recurrent state by head.
              +-----+-----+-----+-----+-----+-----+-----+-----+
 P0   TP1     | q0  | q1  | k0  | k1  | v0  | v1  | R0  | R1  |
              +-----+-----+-----+-----+-----+-----+-----+-----+
-D0   TP2     | q0  |     | k0  |     | v0  |     | R0  |     |
-D1   TP2     |     | q1  |     | k1  |     | v1  |     | R1  |
+Bytes for D0 | q0  |     | k0  |     | v0  |     | R0  |     |
+Bytes for D1 |     | q1  |     | k1  |     | v1  |     | R1  |
              +-----+-----+-----+-----+-----+-----+-----+-----+
+
+Packed decode pages
+             +-----+-----+-----+-----+
+D0   TP2     | q0  | k0  | v0  | R0  |
+             +-----+-----+-----+-----+
+D1   TP2     | q1  | k1  | v1  | R1  |
+             +-----+-----+-----+-----+
 ```
 
 D0 needs the first half of **each component**. Suppose the convolution
@@ -69,7 +77,9 @@ Its [`slice_for_tp_transfer`][vllm.v1.kv_cache_interface.KVCacheSpec.slice_for_t
 method exposes a named view for each independently partitioned component.
 Dimension 1 always marks the axis TP partitions. It can mean KV heads for
 attention, channels for a GDN convolution, or heads for the recurrent
-state. Views preserve the original storage offsets and strides, so
+state. Each rank owns a contiguous slice of that logical axis or a
+replica of one. The corresponding bytes need not be contiguous in memory.
+Views preserve the original storage offsets and strides, so
 describing a page requires no data movement.
 
 **The shared TP logic decides which bytes go where.**
@@ -88,10 +98,12 @@ owns its transfer protocol and checks which layouts it supports.
 ## What changes when a cache format changes?
 
 Suppose a GDN backend interleaves the convolution channels by time step.
-The bytes for `conv/q` now occur in several runs. The spec describes the
-new strides, while the component names and the channels owned by each rank
-stay the same. The shared logic derives the new byte ranges. A connector
-that can transfer those ranges needs no GDN-specific slicing code.
+The bytes for `conv/q` now occur in several runs. D0 still needs `q0`,
+`k0`, `v0` and `R0`. Only the byte ranges change.
+
+The spec describes the new strides. The shared logic derives the new
+byte ranges. A connector that can transfer those ranges needs no
+GDN-specific slicing code.
 
 This is the boundary to preserve when adding a cache format. If its TP
 partitioning fits the view contract, describe it in the spec and test that
