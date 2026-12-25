@@ -12347,9 +12347,9 @@ def test_refused_offload_hit_still_stores_recomputed_prefix(request_runner):
 
     # The connector's lookup confirms the first two prompt chunks in its tier.
     hit_keys = set(group_state.offload_keys[:2])
-    runner.manager.lookup.side_effect = lambda key, req_context: (
-        LookupResult.HIT if key in hit_keys else LookupResult.MISS
-    )
+    runner.manager.lookup.side_effect = lambda batch, req_context: [
+        LookupResult.HIT if key in hit_keys else LookupResult.MISS for key in batch
+    ]
 
     # With no cached aux rows, Core's cap_external_hit refuses the offload hit
     # and the request recomputes its prompt from token 0.
