@@ -700,6 +700,26 @@ def test_commit_pins_last_until_the_plan_ends(end_plan):
     assert manager.is_evictable(key) is True
 
 
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_commit_builds_no_load_spec(policy):
+    """`specs` pins that a commit builds no spec."""
+
+    class CountingManager(CPUOffloadingManager):
+        specs = 0
+
+        def _get_load_store_spec(self, keys, chunks):
+            self.specs += 1
+            return super()._get_load_store_spec(keys, chunks)
+
+    manager = CountingManager(num_chunks=4, cache_policy=policy)
+    keys = to_keys([1, 2])
+    _store_ready(manager, keys)
+    before = manager.specs
+    assert manager.commit_hits(keys, [16, 32], make_req_context("reader")) is not None
+    assert not any(manager.is_evictable(key) for key in keys)
+    assert manager.specs == before
+
+
 def test_commit_pins_follow_a_repeat_commit():
     """A repeat commit releases the keys it drops and pins a kept key once; a
     chunk still being stored is pinned by the first commit after it lands."""
