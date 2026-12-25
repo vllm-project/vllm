@@ -18,6 +18,8 @@ from tests.utils import RemoteOpenAIServer
 from vllm.transformers_utils.repo_utils import hf_api
 from vllm.utils.serial_utils import tensor2base64
 
+pytestmark = pytest.mark.skip_rust_frontend("does not support --enable-prompt-embeds")
+
 QWEN2AUDIO_MODEL = "Qwen/Qwen2-Audio-7B-Instruct"
 
 # Use the model's native dtype to avoid an implicit cast inside

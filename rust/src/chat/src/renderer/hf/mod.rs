@@ -29,6 +29,7 @@ use crate::{
 
 mod developer;
 mod error;
+mod float;
 mod format;
 mod generation;
 mod template;
@@ -130,7 +131,7 @@ impl HfChatRenderer {
     }
 
     /// Compile `template` with this renderer's content format, limiting each
-    /// render to `fuel` template instructions.
+    /// render to `fuel` units of MiniJinja fuel.
     fn compile_template(
         &self,
         template: String,
@@ -2321,6 +2322,36 @@ mod tests {
         .unwrap();
 
         assert_eq!(rendered, "get_weather|Paris|call_1|Sunny");
+    }
+
+    /// The expected text is what Jinja2 renders.
+    #[test]
+    fn chat_template_prints_history_argument_floats_like_python() {
+        let request = sample_request(vec![ChatMessage::assistant_blocks(vec![
+            AssistantContentBlock::ToolCall(crate::AssistantToolCall {
+                id: "call_1".to_string(),
+                name: "simulate".to_string(),
+                arguments: r#"{"dt": 1e-05, "count": 6.02e+23, "scale": 300000000.0, "steps": 3, "tie": 1.0000076293945312, "mass": 9.109e-31, "grid": [1.0, {"eps": 1e-08, "name": "it's"}]}"#.to_string(),
+            }),
+        ])]);
+
+        let rendered = render(
+            Some(
+                "{%- for name, value in messages[0].tool_calls[0].function.arguments | items %}{{ name }}: {{ value }} / {{ value | string }} / {{ value | tojson }}{{ '\n' }}{% endfor %}",
+            ),
+            &request,
+        )
+        .unwrap();
+
+        expect![[r#"
+            dt: 1e-05 / 1e-05 / 1e-05
+            count: 6.02e+23 / 6.02e+23 / 6.02e+23
+            scale: 300000000.0 / 300000000.0 / 300000000.0
+            steps: 3 / 3 / 3
+            tie: 1.0000076293945312 / 1.0000076293945312 / 1.0000076293945312
+            mass: 9.109e-31 / 9.109e-31 / 9.109e-31
+            grid: [1.0, {'eps': 1e-08, 'name': "it's"}] / [1.0, {'eps': 1e-08, 'name': "it's"}] / [1.0, {"eps": 1e-08, "name": "it's"}]
+        "#]].assert_eq(&rendered);
     }
 
     #[test]
