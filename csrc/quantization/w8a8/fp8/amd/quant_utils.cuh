@@ -62,10 +62,36 @@ __inline__ __device__ Tout scaled_vec_conversion(const Tin& x,
     #if HIP_FP8_TYPE_OCP
 using fp8_type = __hip_fp8_e4m3;
 using fp8x2_type = __hip_fp8x2_e4m3;
+constexpr float kFp8Max = 448.0f;
     #else
 using fp8_type = __hip_fp8_e4m3_fnuz;
 using fp8x2_type = __hip_fp8x2_e4m3_fnuz;
+constexpr float kFp8Max = 240.0f;
     #endif
+
+// Saturates to the finite fp8 range like __NV_SATFINITE: +-inf included, NaN
+// kept. HIP's own saturation passes inf on, and some ROCm releases ignore it in
+// the x2 conversions, where an out-of-range value then becomes NaN.
+__inline__ __device__ float saturate_to_fp8_range(float x) {
+    #if __has_builtin(__builtin_elementwise_minimum)
+  return __builtin_elementwise_maximum(
+      __builtin_elementwise_minimum(x, kFp8Max), -kFp8Max);
+    #else
+  return x > kFp8Max ? kFp8Max : (x < -kFp8Max ? -kFp8Max : x);
+    #endif
+}
+
+__inline__ __device__ uint8_t float_to_fp8(float x) {
+  return __hip_cvt_float_to_fp8(saturate_to_fp8_range(x),
+                                fp8_type::__default_saturation,
+                                fp8_type::__default_interpret);
+}
+
+__inline__ __device__ uint16_t float2_to_fp8x2(float2 x) {
+  return __hip_cvt_float2_to_fp8x2(
+      make_float2(saturate_to_fp8_range(x.x), saturate_to_fp8_range(x.y)),
+      fp8_type::__default_saturation, fp8_type::__default_interpret);
+}
 
 // fp8x2 -> float2
 template <>
@@ -261,9 +287,7 @@ __inline__ __device__ uint8_t
 scaled_vec_conversion<uint8_t, uint16_t>(const uint16_t& a, float scale) {
   __half_raw tmp;
   tmp.x = a;
-  tmp.data /= scale;
-  return __hip_cvt_halfraw_to_fp8(tmp, fp8_type::__default_saturation,
-                                  fp8_type::__default_interpret);
+  return float_to_fp8(static_cast<float>(tmp.data) / scale);
 }
 
 // halfx2 -> fp8x2
@@ -275,10 +299,7 @@ scaled_vec_conversion<uint16_t, uint32_t>(const uint32_t& a, float scale) {
     __half2_raw h2r;
   } tmp;
   tmp.ui32 = a;
-  tmp.h2r.x.data /= scale;
-  tmp.h2r.y.data /= scale;
-  return __hip_cvt_halfraw2_to_fp8x2(tmp.h2r, fp8_type::__default_saturation,
-                                     fp8_type::__default_interpret);
+  return float2_to_fp8x2(make_float2(tmp.h2r.x.data, tmp.h2r.y.data) / scale);
 }
 
 // half2x2 -> fp8x4
@@ -313,9 +334,7 @@ __inline__ __device__ uint2 scaled_vec_conversion<uint2, uint4>(const uint4& a,
 template <>
 __inline__ __device__ uint8_t scaled_vec_conversion<uint8_t, __nv_bfloat16>(
     const __nv_bfloat16& a, float scale) {
-  return __hip_cvt_float_to_fp8(__bfloat162float(a) / scale,
-                                fp8_type::__default_saturation,
-                                fp8_type::__default_interpret);
+  return float_to_fp8(__bfloat162float(a) / scale);
 }
 
 // bf16x2 -> fp8x2
@@ -358,16 +377,14 @@ scaled_vec_conversion<uint2, bf16_8_t>(const bf16_8_t& a, float scale) {
 template <>
 __inline__ __device__ uint8_t
 scaled_vec_conversion<uint8_t, float>(const float& a, float scale) {
-  return __hip_cvt_float_to_fp8(a / scale, fp8_type::__default_saturation,
-                                fp8_type::__default_interpret);
+  return float_to_fp8(a / scale);
 }
 
 // floatx2 -> fp8x2
 template <>
 __inline__ __device__ uint16_t
 scaled_vec_conversion<uint16_t, float2>(const float2& a, float scale) {
-  return __hip_cvt_float2_to_fp8x2(a / scale, fp8_type::__default_saturation,
-                                   fp8_type::__default_interpret);
+  return float2_to_fp8x2(a / scale);
 }
 
 // floatx4 -> fp8x4
