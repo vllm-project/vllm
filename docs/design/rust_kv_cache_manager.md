@@ -186,9 +186,7 @@ sequenceDiagram
     A-->>S: Fresh tuple[array("i"), ...] for worker IPC
 ```
 
-## Verification and Evolution
-
-### Parity Verification
+## Verification
 
 Correctness rests on three layers:
 
@@ -205,14 +203,3 @@ Correctness rests on three layers:
    ([`benchmark_kv_cache_manager.py`](../../benchmarks/benchmark_kv_cache_manager.py)):
    compares Python and Rust metadata latency across single-group and hybrid
    layouts.
-
-### Roadmap
-
-- **Remove `rust_kv_cache_proxy.py`**: finish migrating remaining legacy
-  `.block_pool` / `.coordinator` callers onto top-level `KVCacheManager` APIs
-  and delete the compatibility module.
-- **Production rollout**: validate serving workloads under
-  `VLLM_USE_RUST_KV_CACHE_MANAGER=auto` before evaluating default-on enablement.
-- **Direct Rust scheduler reuse**: embed `vllm-kv-cache` directly from a native
-  Rust scheduler / engine core by implementing `AllocRequest` and
-  `BlockHashSource` over native request types, removing the PyO3 hop entirely.
