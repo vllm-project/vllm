@@ -3298,14 +3298,18 @@ async fn serve_readiness_engine(
                 paused = false;
                 utility_result_value(())
             }
-            "collective_rpc" => {
-                match array[3][0].as_str().expect("worker method") {
-                    "start_weight_update" => updating_weights = true,
-                    "finish_weight_update" => updating_weights = false,
-                    method => panic!("unexpected worker method {method}"),
+            "collective_rpc" => match array[3][0].as_str().expect("worker method") {
+                "staging_status" => utility_result_value([(true, None::<String>)]),
+                "start_weight_update" => {
+                    updating_weights = true;
+                    utility_result_value([()])
                 }
-                utility_result_value([()])
-            }
+                "finish_weight_update" => {
+                    updating_weights = false;
+                    utility_result_value([()])
+                }
+                method => panic!("unexpected worker method {method}"),
+            },
             method => panic!("unexpected utility call {method}"),
         };
         send_outputs(

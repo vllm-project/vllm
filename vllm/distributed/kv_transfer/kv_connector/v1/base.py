@@ -894,6 +894,10 @@ class KVConnectorBase_V1(ABC):
         """Whether pending transfers can release blocks instead of preemption."""
         return False
 
+    def can_preempt(self, request_id: str) -> bool:
+        """Whether KV pressure or a prefix-cache reset may preempt this request."""
+        return True
+
     def has_pending_push_work(self) -> bool:
         """Return True if the connector has push-mode work that requires
         the engine main loop to keep stepping (e.g. a P-side request whose

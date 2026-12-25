@@ -1148,6 +1148,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def has_pending_block_frees(self) -> bool:
         return any(c.has_pending_block_frees() for c in self._connectors)
 
+    def can_preempt(self, request_id: str) -> bool:
+        return all(c.can_preempt(request_id) for c in self._connectors)
+
     def has_pending_push_work(self) -> bool:
         return any(c.has_pending_push_work() for c in self._connectors)
 
