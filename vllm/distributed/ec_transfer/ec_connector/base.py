@@ -110,6 +110,9 @@ class ECConnectorBase(ABC):
         """
         return None
 
+    # Optional scheduler-side callback for persistent entries after a weight update.
+    select_weight_version: Callable[[str], None] | None = None
+
     def reset(self) -> None:
         """Invalidate connector-side encoder cache bookkeeping.
 

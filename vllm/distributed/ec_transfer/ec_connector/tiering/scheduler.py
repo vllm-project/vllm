@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from copy import copy
 from typing import TYPE_CHECKING
 
@@ -58,6 +58,7 @@ class ECTieringScheduler(ECCPUScheduler):
         self._filesystem: ECFileSystemTierManager | None = None
         tiering_config = ECTieringConfig.from_vllm_config(vllm_config)
         fs_config = tiering_config.filesystem_tier
+        self.select_weight_version: Callable[[str], None] | None = None
         # Filesystem prefetch already pins CPU entries on behalf of waiting
         # requests. Combining its holds with P2P reservations could deadlock.
         super().__init__(vllm_config, enable_admission_reservations=fs_config is None)
@@ -83,6 +84,9 @@ class ECTieringScheduler(ECCPUScheduler):
                 filesystem,
                 namespace_digest,
             )
+            if fs_config.initial_weight_version is not None:
+                self.select_weight_version = self._tiering_manager.select_weight_version
+                self.select_weight_version(fs_config.initial_weight_version)
             self._filesystem = filesystem
         except Exception:
             if filesystem is not None:

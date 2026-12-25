@@ -719,6 +719,59 @@ def _wait_for_admission(scheduler, request):
         time.sleep(0.001)
 
 
+def test_weight_version_reuses_files_across_restart_and_reset(indexed_scheduler):
+    from vllm.distributed.ec_transfer.ec_connector.tiering.scheduler import (
+        ECTieringScheduler,
+    )
+
+    config = indexed_scheduler._vllm_config
+    assert indexed_scheduler.select_weight_version is None
+    indexed_scheduler.shutdown()
+    tier = config.ec_transfer_config.ec_connector_extra_config["secondary_tiers"][0]
+    tier["initial_weight_version"] = "run-a/41"
+    writer = ECTieringScheduler(config)
+    writer.reset()
+    assert writer.select_weight_version is not None
+    writer.select_weight_version("run-a/42")
+    entry = writer._primary.alloc("saved", 2, (2, 32))
+    for view in writer._primary.block_views(entry.block_ids):
+        view[:] = b"x" * len(view)
+    del view
+    writer._primary.mark_ready("saved")
+    writer._tiering_manager.register_cpu_save("saved", "image", 2)
+    writer._tiering_manager.on_cpu_save_completed("saved")
+    writer._filesystem.drain()
+    writer._tiering_manager.poll()
+    writer.shutdown()
+
+    tier["initial_weight_version"] = "run-a/42"
+    reader = ECTieringScheduler(config)
+
+    def check(expected_hit):
+        request = image_request("saved")
+        reader.on_new_request(request)
+        _wait_for_admission(reader, request)
+        assert reader.has_cache_item("saved") == expected_hit
+        if expected_hit:
+            entry = reader._primary.get("saved")
+            assert b"".join(reader._primary.block_views(entry.block_ids)) == b"x" * 128
+        reader.request_finished(request)
+
+    try:
+        check(True)
+        reader.reset()
+        check(False)
+        reader.reset()
+        assert reader.select_weight_version is not None
+        reader.select_weight_version("run-b/42")
+        check(False)
+        reader.reset()
+        reader.select_weight_version("run-a/42")
+        check(True)
+    finally:
+        reader.shutdown()
+
+
 @pytest.mark.parametrize("pending", [False, True], ids=["stored", "write-in-flight"])
 def test_reset_prevents_promotion_of_old_writes(indexed_scheduler, pending):
     scheduler = indexed_scheduler
