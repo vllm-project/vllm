@@ -1850,6 +1850,24 @@ def _replay(pool: BlockPool, events: list, copies: Counter) -> None:
     assert keys == {key for key, n in copies.items() if n} and not keys & gone
 
 
+def _check_hit(cache: SnapshotCache, request: Request) -> None:
+    """The blocks of a hit belong to the prompt's prefix. The hit is its longest
+    snapshot. Attention alone and drafters follow other rules, not checked here."""
+    layout, hashes = cache.layout, request.block_hashes
+    limit = len(hashes) * layout.hash_block_size
+    tables, _, hit, _ = cache.match(hashes, limit, request.num_tokens)
+    if not (layout.ranges or layout.tail_groups):
+        nodes = [n for n in cache.nodes.values() if n.resumable and n.position <= limit]
+        ends = (n.position for n in nodes if n.key == layout.key(hashes, n.position))
+        assert hit == max(ends, default=0)
+    for gid, table in enumerate(tables):
+        for i, block in enumerate(table, 1):
+            if not block.is_null:
+                key = layout.key(hashes, min(i * layout.block_sizes[gid], hit))
+                key = make_block_hash_with_group_id(key, gid)
+                assert key in cache.pools[gid].block_keys(block)
+
+
 @pytest.mark.parametrize(("layout", "dcp", "match_unit"), CASES)
 def test_cache_under_pressure(layout, dcp, match_unit):
     """Multi-turn sessions with forks, aborts and connector evictions. Every step
@@ -1861,7 +1879,8 @@ def test_cache_under_pressure(layout, dcp, match_unit):
     manager, cache = scheduler.kv_cache_manager, _cache(scheduler)
     pool = manager.block_pool
     pool.keep_evicted_keys = True
-    pending = _prompts(rng, 80)
+    prompts = _prompts(rng, 80)
+    pending = prompts.copy()
     events, copies = _collect_events(scheduler), Counter()
     while pending or scheduler.requests:
         while pending and rng.random() < 0.5:
@@ -1874,6 +1893,7 @@ def test_cache_under_pressure(layout, dcp, match_unit):
             abort = rng.choice(scheduler.running)
         _step(scheduler, abort=abort)
         _replay(pool, events, copies)
+        _check_hit(cache, _request(rng.choice(prompts), 1, pool.hash_block_size))
         held = [b.block_id for b in pool.blocks if b.cache_ref_cnt]
         if held and rng.random() < 0.1:
             manager.evict_blocks(set(rng.choices(held, k=rng.randrange(1, 4))))
