@@ -317,6 +317,27 @@ def test_lazy_stores_see_blocks_in_the_order_they_are_reused(layout: str, in_use
     assert len(offered(num_free)) == num_free
 
 
+@pytest.mark.parametrize("layout", ["swa", "chunked"])
+def test_stored_blocks_stay_next_to_be_evicted(layout: str):
+    """Otherwise each step of an idle engine stores the next blocks, and a small CPU
+    cache drops the first ones again, without end."""
+    scheduler = _scheduler(layout, 200)
+    for num_tokens in (32, 64):
+        for start in (1000, 2000, 3000):
+            _run(scheduler, _request([*range(33), *range(start, start + num_tokens)]))
+    manager = scheduler.kv_cache_manager
+    limit = manager.block_pool.free_block_queue.num_free_blocks + 4
+
+    def offered() -> list[int]:
+        return [info.block_id for info in manager.iter_free_block_hashes(limit)][-4:]
+
+    stored = offered()
+    manager.touch_block_ids(stored)
+    manager.free_block_ids(stored)
+    manager.deprioritize_block_ids(stored)
+    assert offered() == stored
+
+
 @pytest.mark.parametrize("layout", LAYOUTS)
 def test_nodes_are_hidden_from_the_gc_and_form_no_cycle(layout: str, monkeypatch):
     """Collections must not visit the many nodes and their block lists. As the GC

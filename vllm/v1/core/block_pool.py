@@ -208,7 +208,7 @@ class BlockPool:
         self.prefix_cache: SnapshotCache | None = None
         # Evicts from the prefix cache until so many blocks can be allocated.
         self.make_room: Callable[[BlockPool, int], None] | None = None
-        # Idle blocks the prefix cache holds, in the order they went idle:
+        # Idle blocks the prefix cache holds, stored ones first, then as they went idle:
         # counted as free, linked through the free-queue slots.
         self.cached_idle_queue = FreeKVCacheBlockQueue([])
         # Set by connectors that read block keys to store them: remember the keys
@@ -748,8 +748,8 @@ class BlockPool:
             yield from self.prefix_cache.iter_eviction_candidates(remaining, self)
 
     def iter_cached_idle_blocks(self) -> Iterator[KVCacheBlock]:
-        """The idle blocks the prefix cache holds, in the order they went
-        idle."""
+        """The idle blocks the prefix cache holds, stored ones first, then in the
+        order they went idle."""
         return self.cached_idle_queue.iter_blocks_after(None)
 
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
@@ -782,20 +782,23 @@ class BlockPool:
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
         """Deprioritize free blocks belonging to this pool so they are evicted
         after uncached blocks but before normal LRU-cached blocks, in FIFO
-        order.
+        order. Those that a snapshot holds go to the front of the idle queue.
 
         Blocks still referenced (`ref_cnt > 0`) or not in the free queue are
         left unchanged.
         """
         moved: list[KVCacheBlock] = []
+        held: list[KVCacheBlock] = []
         for block in blocks:
-            if (
-                block.ref_cnt == 0
-                and not block.cache_ref_cnt
-                and block.prev_free_block is not None
-            ):
+            if block.ref_cnt or block.prev_free_block is None:
+                continue
+            if block.cache_ref_cnt:
+                self.cached_idle_queue.remove(block)
+                held.append(block)
+            else:
                 self.free_block_queue.remove(block)
                 moved.append(block)
+        self.cached_idle_queue.prepend_n(held)
         self.free_block_queue.insert_before_cached(moved)
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
