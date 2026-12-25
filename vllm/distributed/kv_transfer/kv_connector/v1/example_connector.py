@@ -147,8 +147,27 @@ class ExampleConnector(KVConnectorBase_V1):
             if kv_cache_config is not None
             else None
         )
+        # Full per-request block tables accumulated across chunked prefill steps.
+        self._block_tables: dict[str, list[int]] = {}
+        self._prompt_token_ids: dict[str, list[int]] = {}
+        self._mm_hashes_by_req: dict[str, list[str]] = {}
+        self._stored_requests: set[str] = set()
         logger.info(self._kv_transfer_config)
         logger.info("Shared storage path is %s", self._storage_path)
+
+    def request_finished(
+        self,
+        request: "Request",
+        block_ids: list[int],
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Drop per-request bookkeeping on completion or abort."""
+        req_id = request.request_id
+        self._block_tables.pop(req_id, None)
+        self._prompt_token_ids.pop(req_id, None)
+        self._mm_hashes_by_req.pop(req_id, None)
+        self._stored_requests.discard(req_id)
+        self._requests_need_load.pop(req_id, None)
+        return False, None
 
     @staticmethod
     def _atomic_save_file(tensors: dict[str, torch.Tensor], filename: str) -> None:
@@ -393,59 +412,149 @@ class ExampleConnector(KVConnectorBase_V1):
     ):
         """Update KVConnector state after block allocation.
 
-        If blocks were allocated, add to _requests_need_load,
-        such that we load the KVs in the next forward pass.
+        Track the request's FULL allocated block table so chunked prefill can
+        accumulate it across steps. ``blocks`` is the complete table rather
+        than a delta, so replacing -- instead of extending -- also handles
+        resumed requests whose physical blocks changed after preemption.
+        If external tokens were allocated, add to _requests_need_load so that
+        the KVs are loaded in the next forward pass.
         """
+        req_id = request.request_id
+        if hasattr(blocks, "get_block_ids"):
+            ids = blocks.get_block_ids()
+            block_ids = list(ids[0]) if ids else []
+        elif isinstance(blocks, tuple | list):
+            block_ids = list(blocks[0]) if blocks and blocks[0] is not None else []
+        else:
+            block_ids = []
+
+        self._block_tables[req_id] = block_ids
+        self._prompt_token_ids[req_id] = list(request.prompt_token_ids or [])
+        self._mm_hashes_by_req[req_id] = [f.identifier for f in request.mm_features]
         if num_external_tokens > 0:
-            self._requests_need_load[request.request_id] = request
+            self._requests_need_load[req_id] = request
 
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
     ) -> KVConnectorMetadata:
-        """Build the connector metadata for this step.
+        """Build load metadata and complete-prefix store metadata for this step.
+
+        Chunked prefill splits a prompt across several scheduler steps. The
+        cached prefix is saved only once all of its blocks have been computed,
+        using the request's full accumulated block table: saving on the first
+        chunk either truncates the snapshot or indexes physical blocks that
+        have not been allocated yet.
 
         This function should NOT modify any fields in the scheduler_output.
-        Also, calling this function will reset the state of the connector.
 
         Args:
             scheduler_output (SchedulerOutput): the scheduler output object.
 
         """
         meta = ExampleConnectorMetadata()
+        bs = self._block_size
+        lookahead = self._num_hash_lookahead_tokens
+        scheduled_tokens = getattr(scheduler_output, "num_scheduled_tokens", {})
 
         total_need_load = 0
         for new_req in scheduler_output.scheduled_new_reqs:
+            req_id = new_req.req_id
             token_ids = new_req.prompt_token_ids or []
             mm_hashes = [f.identifier for f in new_req.mm_features]
-            if new_req.req_id in self._requests_need_load:
+            full_blocks = self._block_tables.setdefault(
+                req_id, list(new_req.block_ids[0])
+            )
+            self._prompt_token_ids.setdefault(req_id, list(token_ids))
+            self._mm_hashes_by_req.setdefault(req_id, mm_hashes)
+            if req_id in self._requests_need_load:
                 meta.add_request(
                     token_ids=token_ids,
-                    block_ids=new_req.block_ids[0],
-                    block_size=self._block_size,
+                    block_ids=full_blocks,
+                    block_size=bs,
                     is_store=False,
                     mm_hashes=mm_hashes,
-                    num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
+                    num_hash_lookahead_tokens=lookahead,
                 )
                 total_need_load += 1
-            else:
-                # NOTE: here, we set the store and load being exclusive,
-                # but a single request can have both store and load.
-                # NOTE(rob): for this debug implementation, we only cache
-                # the original prompt tokens.
-                if not self._found_match_for_prompt(token_ids, mm_hashes):
-                    meta.add_request(
-                        token_ids=token_ids,
-                        block_ids=new_req.block_ids[0],
-                        block_size=self._block_size,
-                        is_store=True,
-                        mm_hashes=mm_hashes,
-                        num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
-                    )
+                continue
+            computed_after = new_req.num_computed_tokens + scheduled_tokens.get(
+                req_id, 0
+            )
+            # NOTE: store and load remain exclusive in this debug connector.
+            self._maybe_add_store(
+                meta, req_id, token_ids, mm_hashes, full_blocks, computed_after
+            )
+
+        cached = scheduler_output.scheduled_cached_reqs
+        for idx, req_id in enumerate(cached.req_ids):
+            if req_id in self._stored_requests:
+                continue
+            delta = cached.new_block_ids[idx]
+            resumed = getattr(cached, "resumed_from_preemption", None)
+            is_resumed = resumed is not None and resumed[idx]
+            full_blocks = self._block_tables.get(req_id)
+            token_ids = self._prompt_token_ids.get(req_id)
+            if is_resumed:
+                # Older scheduler versions report resumed requests here with
+                # a full block table rather than in scheduled_new_reqs.
+                full_blocks = list(delta[0]) if delta and delta[0] else []
+                self._block_tables[req_id] = full_blocks
+            elif full_blocks is None or token_ids is None:
+                # Without a tracked full block table we cannot reconstruct the
+                # prefix; fail closed instead of saving partial KV.
+                continue
+            elif delta and delta[0]:
+                full_blocks.extend(delta[0])
+            if token_ids is None:
+                continue
+            computed_after = cached.num_computed_tokens[idx] + scheduled_tokens.get(
+                req_id, 0
+            )
+            self._maybe_add_store(
+                meta,
+                req_id,
+                token_ids,
+                self._mm_hashes_by_req.get(req_id, []),
+                full_blocks,
+                computed_after,
+            )
 
         assert total_need_load == len(self._requests_need_load)
         self._requests_need_load.clear()
         return meta
+
+    def _maybe_add_store(
+        self,
+        meta: "ExampleConnectorMetadata",
+        req_id: str,
+        token_ids: list[int],
+        mm_hashes: list[str],
+        full_blocks: list[int],
+        computed_after: int,
+    ) -> None:
+        """Emit one store meta once the complete cached prefix is computed."""
+        if req_id in self._stored_requests:
+            return
+        store_tokens = num_cached_tokens(
+            len(token_ids),
+            self._block_size,
+            self._num_hash_lookahead_tokens,
+            is_store=True,
+        )
+        if store_tokens <= 0 or computed_after < store_tokens:
+            return
+        if len(full_blocks) < store_tokens // self._block_size:
+            return
+        meta.add_request(
+            token_ids=token_ids,
+            block_ids=full_blocks,
+            block_size=self._block_size,
+            is_store=True,
+            mm_hashes=mm_hashes,
+            num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
+        )
+        self._stored_requests.add(req_id)
 
     # ==============================
     # Helper functions
