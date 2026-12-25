@@ -93,6 +93,10 @@ class ErgoAttentionKernels:
         # Packed weights: the parameters themselves unless `dual`.
         self.wqkv_packed: torch.Tensor | None = None
         self.wo_packed: torch.Tensor | None = None
+        self._verify_warm_sizes: tuple[int, ...] = (1, 5, 17)
+        if cfg is not None and cfg.scheduler_config.max_num_seqs > 64:
+            # One grouped batch covers all counts above 64 for this query and page size.
+            self._verify_warm_sizes += (65,)
         self._verify_warm: set[tuple[int, int]] = set()
 
     # Load time.
@@ -323,13 +327,13 @@ class ErgoAttentionKernels:
                 ql,
             )
             return False
-        from amd_kernels.attention import verify_fp8kv
+        from amd_kernels.attention import verify_fp8kv, verify_fp8kv_blocker
 
-        for n in (1, 5, 17):
+        for n in self._verify_warm_sizes:
             qw = q.new_zeros((n * ql, *q.shape[1:]))
             seq_lens = torch.zeros(n, dtype=torch.int32, device=q.device)
             table = torch.zeros((n, 1), dtype=torch.int32, device=q.device)
-            verify_fp8kv(
+            args = (
                 qw,
                 kv_cache,
                 table,
@@ -340,6 +344,8 @@ class ErgoAttentionKernels:
                 layer._v_scale,
                 torch.empty_like(qw),
             )
+            if verify_fp8kv_blocker(*args) is None:
+                verify_fp8kv(*args)
         self._verify_warm.add(key)
         return True
 
