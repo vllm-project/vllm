@@ -1023,38 +1023,16 @@ def spec_decode_needs_target_embed(vllm_config: VllmConfig) -> bool:
 def resolve_language_model(model: nn.Module) -> nn.Module:
     """Unwrap a multimodal model to its inner language model, or return `model`."""
     get_lm = getattr(model, "get_language_model", None)
-    if callable(get_lm):
-        return get_lm()
-    return model
+    return get_lm() if callable(get_lm) else model
 
 
 def resolve_lm_head(
-    model: nn.Module,
-    language_model: nn.Module | None = None,
-    *,
-    fallback_tied_embed: bool = True,
+    model: nn.Module, language_model: nn.Module | None = None
 ) -> nn.Module | None:
-    """Resolve the active output projection (`lm_head`, or tied `embed_tokens`)."""
+    """Resolve `lm_head`, returning `None` if absent or PP-missing."""
     lm = resolve_language_model(model) if language_model is None else language_model
     lm_head = getattr(lm, "lm_head", None) or getattr(model, "lm_head", None)
-    if lm_head is not None:
-        return None if isinstance(lm_head, PPMissingLayer) else lm_head
-    if not fallback_tied_embed:
-        return None
-
-    config = getattr(lm, "config", None)
-    inner = getattr(lm, "model", None)
-    if not getattr(config, "tie_word_embeddings", False) or inner is None:
-        return None
-
-    embed = getattr(inner, "embed_tokens", None)
-    if embed is None:
-        return None
-    from vllm.lora.layers.base import BaseLayerWithLoRA
-
-    if isinstance(embed, BaseLayerWithLoRA):
-        embed = embed.base_layer
-    return None if isinstance(embed, PPMissingLayer) else embed
+    return None if isinstance(lm_head, PPMissingLayer) else lm_head
 
 
 def build_target_embed_for_drafter(

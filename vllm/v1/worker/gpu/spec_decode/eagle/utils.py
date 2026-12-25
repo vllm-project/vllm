@@ -86,9 +86,7 @@ def share_target_lm_head(
 def get_target_lm_head(target_model: nn.Module, target_language_model: nn.Module):
     """The target's lm_head — from get_language_model() for
     *ForConditionalGeneration targets, else the top-level module."""
-    return resolve_lm_head(
-        target_model, target_language_model, fallback_tied_embed=False
-    )
+    return resolve_lm_head(target_model, target_language_model)
 
 
 def maybe_share_target_embed(
