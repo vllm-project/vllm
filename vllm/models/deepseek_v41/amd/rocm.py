@@ -9,6 +9,7 @@ from typing import Any, ClassVar, cast
 
 import torch
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
@@ -109,7 +110,9 @@ def _trust_dsv4_extra_cache_nan_free(
 def _mla_query_small_m_op() -> ModuleType | None:
     from vllm._aiter_ops import rocm_aiter_ops
 
-    if not (rocm_aiter_ops.is_linear_enabled() and rocm_aiter_ops.is_mla_enabled()):
+    if envs.VLLM_BATCH_INVARIANT or not (
+        rocm_aiter_ops.is_linear_enabled() and rocm_aiter_ops.is_mla_enabled()
+    ):
         return None
     try:
         from aiter.ops.asm import mla_query_bf16_small_m

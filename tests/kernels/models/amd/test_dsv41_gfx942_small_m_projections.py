@@ -334,16 +334,19 @@ def test_one_launch_query_in_a_graph_and_out_of_range(aiter_gemm, query_layer):
     assert query_layer.one_launch(*_query_inputs(17)) is None
 
 
-def test_no_copy_for_layers_that_cannot_use_it(query_layer, monkeypatch):
+def test_no_copy_for_layers_that_cannot_use_it(aiter_gemm, query_layer, monkeypatch):
     for owner, name, value in (
         (query_layer, "n_local_heads", 8),
         (query_layer, "indexer", object()),
         (query_layer.wq_b, "_small_m_weight", None),
+        (envs, "VLLM_BATCH_INVARIANT", True),
     ):
         assert query_layer._small_m_wqa_wkv is not None
         with monkeypatch.context() as patch:
             patch.setattr(owner, name, value)
+            aiter_gemm.clear()
             query_layer.process_weights()
         assert query_layer._small_m_wqa_wkv is None
         assert query_layer._small_m_scratch is None
+        aiter_gemm.clear()
         query_layer.process_weights()
