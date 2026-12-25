@@ -19,6 +19,7 @@ from tests.v1.core.prefix_cache.snapshot_cache_utils import check_cache
 from tests.v1.core.utils import new_kv_cache_group, new_kv_cache_spec, new_mamba_layer
 from tests.v1.kv_connector.unit import utils as pd_utils
 from tests.v1.simple_kv_offload.test_scheduler import simulate_store_completion
+from vllm.config import KVTransferConfig
 from vllm.distributed.aux_output_connector.connector import (
     InlineAuxOutputSchedulerConnector,
 )
@@ -1450,11 +1451,25 @@ def test_a_failed_load_does_not_cost_others_their_cache(layout: str, case: str):
         ("SimpleCPUOffloadConnector", "dflash", False),
         ("SimpleCPUOffloadConnector", None, True),
         ("ExampleConnector", None, True),
-        ("ExampleConnector", "mtp", False),
+        ("ExampleConnector", "mtp", True),
+        ("OffloadingConnector", "mtp", True),
+        ("NixlConnector", "mtp", True),
+        ("MultiConnector", "mtp", True),
+        ("MultiConnector", "dflash", False),
+        ("HiSparseConnector", "mtp", False),
     ],
 )
 def test_connector_with_drafts_selects_the_mode(name, method, supported):
-    config = pd_utils.create_vllm_config(kv_connector=name, kv_role="kv_both")
+    children = [
+        {"kv_connector": child, "kv_role": "kv_both"}
+        for child in ("NixlConnector", "OffloadingConnector")
+    ]
+    config = pd_utils.create_vllm_config()
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector=name,
+        kv_role="kv_both",
+        kv_connector_extra_config={"connectors": children},
+    )
     if method:
         pd_utils.set_mtp_config(config)
         config.speculative_config.method = method
@@ -1540,7 +1555,23 @@ def test_connector_for_a_single_group(layout: str, mode: str):
     assert _hit(scheduler, [*range(100), 1]) == 96
 
 
-@pytest.mark.parametrize("mode", ["block"])
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+@pytest.mark.parametrize("local", ["swa", "chunked"])
+def test_decode_node_lookup_with_fewer_hashes_than_blocks(local: str, mode: str):
+    """With two lookahead tokens, the block that ends one token before the prompt
+    has no hash yet."""
+    scheduler = _connector_scheduler(
+        [*LAYOUTS[local], MAMBA],
+        lambda request, hit: (request.num_prompt_tokens - 1 - hit, False),
+        role="kv_consumer",
+        mode=mode,
+        lookahead=2,
+    )
+    for _ in range(2):
+        _run(scheduler, _request(range(81), lookahead=2, **REMOTE))
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
 def test_reused_state_block_is_not_offered_to_the_connector(mode: str):
     """With two lookahead tokens, a state gets its key after decode passed it. The
     next step can give its block to another request before the connector looks."""
@@ -1570,22 +1601,6 @@ def test_reused_state_block_is_not_offered_to_the_connector(mode: str):
     assert offered
 
 
-@pytest.mark.parametrize("mode", ["block", "snapshot"])
-@pytest.mark.parametrize("local", ["swa", "chunked"])
-def test_decode_node_lookup_with_fewer_hashes_than_blocks(local: str, mode: str):
-    """With two lookahead tokens, the block that ends one token before the prompt
-    has no hash yet."""
-    scheduler = _connector_scheduler(
-        [*LAYOUTS[local], MAMBA],
-        lambda request, hit: (request.num_prompt_tokens - 1 - hit, False),
-        role="kv_consumer",
-        mode=mode,
-        lookahead=2,
-    )
-    for _ in range(2):
-        _run(scheduler, _request(range(81), lookahead=2, **REMOTE))
-
-
 def test_pd_decode_extends_only_kv():
     """No decode step ends at a boundary, so there is no state to keep. The KV alone
     saves a part of the next transfer."""
@@ -1604,6 +1619,26 @@ def test_pd_decode_extends_only_kv():
         assert _hit(scheduler, tokens) == 0
         assert len(_cache(scheduler).nodes) == 1
     assert hits == [0, 96, 128]
+
+
+@pytest.mark.parametrize(("max_tokens", "end"), [(12, 96), (13, 112)])
+def test_pd_decode_with_drafts_keeps_only_verified_kv(max_tokens: int, end: int):
+    """The drafter's KV depends on the next token. The KV that decode adds ends
+    where that token is known, and serves only prompts that go on with it."""
+    scheduler = _connector_scheduler(
+        "mamba+mtp",
+        lambda request, local: (request.num_prompt_tokens - 1 - local, False),
+        role="kv_consumer",
+        num_speculative_tokens=2,
+        lookahead=1,
+    )
+    request = _request(range(100), max_tokens, lookahead=1, **REMOTE)
+    _run(scheduler, request)
+    assert max(node.position for node in _cache(scheduler).nodes.values()) == end
+    tokens = list(request.all_token_ids)
+    for next_token, hit in ((tokens[end], end), (999, end - BS)):
+        turn = _request([*tokens[:end], next_token, 1], lookahead=1, **REMOTE)
+        assert scheduler._get_local_prefix_cache_hit(turn)[1] == hit
 
 
 @pytest.mark.parametrize(

@@ -154,8 +154,8 @@ Without memory pressure, hits usually match block mode. On hybrid and sliding-wi
 | `--prefix-match-unit` and sub-block Mamba checkpoints | yes |
 | Prefill context parallelism | yes |
 | Decode context parallelism | yes. Neither mode supports it for a target with sliding-window or chunked local attention |
-| KV connectors | yes; with speculative decoding, only `SimpleCPUOffloadConnector` without a DFlash or DSpark drafter |
-| HiSparse on models with recurrent layers | yes, except with sliding-window or drafter groups |
+| KV connectors | yes, except with a DFlash or DSpark drafter |
+| HiSparse on models with recurrent layers | yes, except with sliding-window groups or speculative decoding |
 | Other group types (e.g. HiSparse without recurrent layers, R-SWA) | no |
 
 ## Example workloads

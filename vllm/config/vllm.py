@@ -1575,10 +1575,10 @@ class VllmConfig:
             transfer is None
             or not transfer.kv_connector
             or spec is None
-            # Other connectors are untested with drafts, and loads leave holes in
-            # the window of a drafter that projects its context KV.
-            or transfer.kv_connector == "SimpleCPUOffloadConnector"
-            and not spec.speculator_config.projects_context_kv
+            # Loads leave holes in the window of a drafter that projects its context
+            # KV, and HiSparse is untested with drafts.
+            or not spec.speculator_config.projects_context_kv
+            and not transfer.has_connector("HiSparseConnector")
         ):
             return
         unsupported = f"this drafter with {transfer.kv_connector}"
