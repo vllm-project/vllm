@@ -1560,14 +1560,12 @@ class VllmConfig:
         )
 
     def _verify_prefix_caching_mode(self) -> None:
-        """Resolve connector and parallelism support before the layout is known."""
+        """Resolve connector support before the layout is known."""
         cache = self.cache_config
         if cache.prefix_caching_mode == "block" or not cache.enable_prefix_caching:
             return
         transfer = self.kv_transfer_config
-        if self.parallel_config.prefill_context_parallel_size > 1:
-            unsupported = "prefill context parallelism"
-        elif transfer is not None and transfer.kv_connector:
+        if transfer is not None and transfer.kv_connector:
             from vllm.distributed.kv_transfer.kv_connector.factory import (
                 KVConnectorFactory,
             )
@@ -1576,7 +1574,6 @@ class VllmConfig:
                 unsupported = "lmcache.mp.lazy_offload"
             elif (
                 self.speculative_config is None
-                and self.parallel_config.decode_context_parallel_size == 1
                 and KVConnectorFactory.supports_hma_config(transfer)
             ):
                 return

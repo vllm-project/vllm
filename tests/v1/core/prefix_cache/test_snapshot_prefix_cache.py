@@ -1085,6 +1085,32 @@ def test_connector_support_selects_the_mode(name, lazy, problem):
             config._verify_prefix_caching_mode()
 
 
+@pytest.mark.parametrize("connector", [None, "SimpleCPUOffloadConnector"])
+def test_context_parallelism_keeps_snapshot_mode(connector):
+    """The scheduler sees whole blocks, however the ranks share them."""
+    config = pd_utils.create_vllm_config(
+        kv_connector=connector, disable_hybrid_kv_cache_manager=False
+    )
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.parallel_config.decode_context_parallel_size = 2
+    config.cache_config.prefix_caching_mode = "snapshot"
+    config._verify_prefix_caching_mode()
+
+
+@pytest.mark.parametrize("layout", ["fa", "mamba", "kimi", "mamba32"])
+def test_load_that_ends_inside_a_dcp_block(layout: str):
+    """A sharded block spans twice its tokens. Hits are those of block mode."""
+    for length, external, max_tokens in ((100, 99, 20), (200, 144, 90)):
+        hits = []
+        for mode in ("block", "snapshot"):
+            load = lambda *_, n=external: (n, False)  # noqa: E731
+            scheduler = _connector_scheduler(layout, load, mode=mode, dcp=2)
+            request = _request(range(length), max_tokens)
+            _run(scheduler, request)
+            hits.append(_hit(scheduler, request.all_token_ids))
+        assert hits[0] == hits[1]
+
+
 def test_pd_decode_extends_only_kv():
     """The next turn gets a fresh state from the prefill node, so the decode node
     keeps the KV alone."""
@@ -1331,11 +1357,6 @@ def test_layout_selects_the_mode(layout, problem):
     if problem:
         with pytest.raises(ValueError, match=f"does not support.*{problem}"):
             _scheduler(layout)
-
-
-def test_dcp_needs_a_layout_that_shards_only_attention():
-    with pytest.raises(ValueError, match="decode context parallelism"):
-        _scheduler("swa", dcp=2)
 
 
 def test_lazy_cpu_store_recovers_an_evicted_conversation():

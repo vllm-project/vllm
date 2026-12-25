@@ -1000,7 +1000,7 @@ def get_kv_cache_coordinator(
         ):
             # Every common full-block boundary is already a recovery point.
             logger.info_once("Using block prefix caching for full attention.")
-        elif reason := snapshot_layout_error(groups, dcp_world_size):
+        elif reason := snapshot_layout_error(groups):
             if prefix_caching_mode == "snapshot":
                 raise ValueError(
                     f"--prefix-caching-mode snapshot does not support {reason}. "

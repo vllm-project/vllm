@@ -23,19 +23,16 @@ def snapshot_storage(group: KVCacheGroup) -> SnapshotStorage | None:
     return cls.snapshot_storage if "snapshot_storage" in vars(cls) else None
 
 
-def snapshot_layout_error(
-    groups: Sequence[KVCacheGroup], dcp_world_size: int
-) -> str | None:
+def snapshot_layout_error(groups: Sequence[KVCacheGroup]) -> str | None:
     """Check compatibility before constructing a pool or any group manager."""
     has_prefix = False
     for group in groups:
+        if not group.prefix_cacheable:
+            continue
         storage = snapshot_storage(group)
-        if group.prefix_cacheable:
-            if storage is None:
-                return f"{group.manager_cls.__name__} groups"
-            has_prefix |= storage == "prefix"
-        if dcp_world_size > 1 and group.dcp_sharded and storage != "prefix":
-            return "decode context parallelism with this layout"
+        if storage is None:
+            return f"{group.manager_cls.__name__} groups"
+        has_prefix |= storage == "prefix"
     if not has_prefix:
         return "models without full-attention layers"
     return None
