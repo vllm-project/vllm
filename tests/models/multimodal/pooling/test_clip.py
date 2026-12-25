@@ -5,11 +5,13 @@ import pytest
 import torch
 from transformers import CLIPModel, CLIPVisionConfig, SiglipVisionConfig
 
-from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    FusedMMInputNorm,
+    PatchProjection,
+)
 from vllm.model_executor.models.clip import CLIPVisionEmbeddings
 from vllm.model_executor.models.siglip import SiglipVisionModel, SiglipVisionTransformer
 from vllm.model_executor.models.utils import AutoWeightsLoader
-from vllm.model_executor.models.vision import PatchProjection
 from vllm.platforms import current_platform
 
 from ....conftest import IMAGE_ASSETS, HfRunner, PromptImageInput, VllmRunner
