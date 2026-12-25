@@ -731,14 +731,17 @@ def test_execute_model_waits_previous_pp_send_before_forward(
     assert transport.send_work == [tensor_handle]
 
 
-@pytest.mark.parametrize("is_last_rank", [False, True])
+@pytest.mark.parametrize(
+    "is_last_rank, is_mm_encoder_only", [(False, False), (True, False), (True, True)]
+)
 def test_every_pp_rank_runs_a_forward_before_the_sync_check(
-    monkeypatch: pytest.MonkeyPatch, is_last_rank: bool
+    monkeypatch: pytest.MonkeyPatch, is_last_rank: bool, is_mm_encoder_only: bool
 ):
     """Eager, no JIT or extensible-cache warmup: every PP rank still runs an
     attention-bearing dummy forward before `enable_gpu_sync_check()`, so state
     built on the first forward is not built in a checked step. Only the last
-    rank warms up the sampler."""
+    rank warms up the sampler. All but encoder-only instances then run the
+    full-budget steps, with KV writes redirected."""
     log: list[str] = []
     monkeypatch.setattr(
         gpu_worker, "get_pp_group", lambda: SimpleNamespace(is_last_rank=is_last_rank)
@@ -749,6 +752,16 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
     monkeypatch.setattr(
         gpu_worker, "enable_gpu_sync_check", lambda: log.append("sync_check")
     )
+    block_tables = SimpleNamespace(redirect_writes_to_null_block=False)
+
+    def full_budget_steps(
+        runner, execute_model, sample_tokens, *, with_prompt_logprobs
+    ):
+        assert block_tables.redirect_writes_to_null_block
+        assert not with_prompt_logprobs
+        log.append("full_budget")
+
+    monkeypatch.setattr(gpu_worker, "run_kv_cache_sizing_warmup", full_budget_steps)
 
     def dummy_run(num_tokens, skip_eplb):
         log.append("forward")
@@ -763,6 +776,7 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
         vllm_config=SimpleNamespace(
             compilation_config=compilation_config,
             kernel_config=SimpleNamespace(enable_jit_warmup=False),
+            is_mm_encoder_only=is_mm_encoder_only,
         ),
         cache_config=SimpleNamespace(
             enable_extensible_kv_cache=False, kv_cache_memory_bytes=None
@@ -778,15 +792,50 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
             lora_config=None,
             _dummy_run=dummy_run,
             _dummy_sampler_run=lambda hidden_states: log.append("sampler"),
+            req_states=SimpleNamespace(req_id_to_index={}),
+            block_tables=block_tables,
+            kv_block_zeroer=None,
         ),
         model_share_engine=None,
+        execute_model=None,
+        sample_tokens=None,
         _maybe_activate_jit_monitor=lambda: None,
     )
 
     gpu_worker.Worker._compile_or_warm_up_model(worker)
 
     sampler = ["sampler"] if is_last_rank else []
-    assert log == ["forward", *sampler, "sync_check"]
+    full_budget = [] if is_mm_encoder_only else ["full_budget"]
+    assert log == ["forward", *sampler, *full_budget, "sync_check"]
+    assert not block_tables.redirect_writes_to_null_block
+
+
+def _reserved_bytes(worker) -> int:
+    return torch.accelerator.memory_reserved()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="needs the CUDA or ROCm allocator"
+)
+def test_growing_batches_reuse_warmup_memory(vllm_runner, enable_pickle):
+    """With a fixed-size KV cache, batches up to the token budget are served from
+    blocks that warmup left in torch's cache."""
+    budget = 8192
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        load_format="dummy",
+        max_model_len=budget,
+        max_num_batched_tokens=budget,
+        max_num_seqs=4,
+        kv_cache_memory_bytes=2 * GiB_bytes,
+        enable_prefix_caching=False,
+    ) as runner:
+        (before,) = runner.llm.collective_rpc(_reserved_bytes)
+        for prompt_len in (budget // 4, budget // 2, budget - 1):
+            runner.generate_greedy([[43] * prompt_len], max_tokens=1)
+        (after,) = runner.llm.collective_rpc(_reserved_bytes)
+    grown_mib = (after - before) / (1 << 20)
+    assert grown_mib < 32
 
 
 def test_jit_monitor_activation_follows_enable_jit_warmup(
