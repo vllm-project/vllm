@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
@@ -219,22 +220,35 @@ async def update_weights(
     return JSONResponse(content={"message": "Weights updated"})
 
 
+class FinishWeightUpdateRequest(BaseModel):
+    weight_version: str | None = None
+    baseline: dict[str, str] | None = None
+    model: WeightCheckerModel = "target"
+
+
+class WeightCheckerRequest(BaseModel):
+    action: Literal["checksum", "reset", "compare"]
+    baseline: dict[str, str] | None = None
+    model: WeightCheckerModel = "target"
+
+
 @router.post("/finish_weight_update")
 async def finish_weight_update(
     raw_request: Request,
-    weight_version: Annotated[str | None, Body(embed=True)] = None,
-    baseline: Annotated[dict[str, str] | None, Body(embed=True)] = None,
-    model: Annotated[WeightCheckerModel, Body(embed=True)] = "target",
+    request: FinishWeightUpdateRequest | None = None,
 ):
     """Finish the weight update; with a baseline, also compare the weights."""
+    request = request or FinishWeightUpdateRequest()
     client = engine_client(raw_request)
-    if baseline is not None:
-        await _check_weight_checker_conflict(client, model)
+    if request.baseline is not None:
+        await _check_weight_checker_conflict(client, request.model)
     with weight_operation_metrics().record("finish"):
-        await client.finish_weight_update(weight_version)
+        await client.finish_weight_update(request.weight_version)
     content: dict[str, Any] = {"message": "Weight update finished"}
-    if baseline is not None:
-        content |= _compare(await _weight_checksums(client, model), baseline)
+    if request.baseline is not None:
+        content |= _compare(
+            await _weight_checksums(client, request.model), request.baseline
+        )
     return JSONResponse(content=content)
 
 
@@ -256,27 +270,27 @@ async def weight_info(raw_request: Request):
 @router.post("/weight_checker")
 async def weight_checker(
     raw_request: Request,
-    action: Annotated[Literal["checksum", "reset", "compare"], Body(embed=True)],
-    baseline: Annotated[dict[str, str] | None, Body(embed=True)] = None,
-    model: Annotated[WeightCheckerModel, Body(embed=True)] = "target",
+    request: WeightCheckerRequest,
 ) -> JSONResponse:
     """Checksum, reset, or compare model weights against a baseline."""
     client = engine_client(raw_request)
-    if action == "compare" and baseline is None:
+    if request.action == "compare" and request.baseline is None:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail="action='compare' requires a 'baseline' object",
         )
-    await _check_weight_checker_conflict(client, model, reset=action == "reset")
-    if action == "reset":
-        await client.collective_rpc("reset_weights", args=(model,))
+    await _check_weight_checker_conflict(
+        client, request.model, reset=request.action == "reset"
+    )
+    if request.action == "reset":
+        await client.collective_rpc("reset_weights", args=(request.model,))
         return JSONResponse(content={"status": "reset"})
 
-    checksums = await _weight_checksums(client, model)
-    if action == "checksum":
+    checksums = await _weight_checksums(client, request.model)
+    if request.action == "checksum":
         return JSONResponse(content={"checksums": checksums})
-    assert baseline is not None
-    return JSONResponse(content=_compare(checksums, baseline))
+    assert request.baseline is not None
+    return JSONResponse(content=_compare(checksums, request.baseline))
 
 
 async def _check_weight_checker_conflict(
