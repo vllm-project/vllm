@@ -128,6 +128,8 @@ def non_expandable_allocations() -> Generator[None, None, None]:
     if not conf_flag_enabled(conf, EXPANDABLE_SEGMENTS):
         yield
         return
+    # A partial write can reset unrelated options. The setting is process-wide,
+    # so restoring the full snapshot can overwrite intervening updates.
     set_alloc_conf(with_conf_flag(conf, EXPANDABLE_SEGMENTS, False))
     try:
         yield
