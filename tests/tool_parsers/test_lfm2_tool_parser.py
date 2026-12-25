@@ -681,3 +681,152 @@ def test_regex_timeout_handling(streaming: bool, lfm2_tokenizer: TokenizerLike):
         assert content == fake_input
         assert len(tool_calls) == 0
         mock_regex.match.assert_called_once()
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "tool_expr, expected_args, content_after",
+    [
+        pytest.param(
+            f'write_file(text="see {TOOL_CALL_END} here")',
+            f'{{"text": "see {TOOL_CALL_END} here"}}',
+            "",
+            id="double_quoted_marker",
+        ),
+        pytest.param(
+            f"write_file(text='see {TOOL_CALL_END} here')",
+            f'{{"text": "see {TOOL_CALL_END} here"}}',
+            "",
+            id="single_quoted_marker",
+        ),
+        pytest.param(
+            f'write_file(text="""see "{TOOL_CALL_END}" here""")',
+            f'{{"text": "see \\"{TOOL_CALL_END}\\" here"}}',
+            "",
+            id="triple_quoted_marker",
+        ),
+        pytest.param(
+            f'write_file(text="""see " {TOOL_CALL_END} here""")',
+            f'{{"text": "see \\" {TOOL_CALL_END} here"}}',
+            "",
+            id="triple_quoted_odd_inner_quote_marker",
+        ),
+        pytest.param(
+            f'write_file(text="quote \\" {TOOL_CALL_END} \\" path\\\\")',
+            f'{{"text": "quote \\" {TOOL_CALL_END} \\" path\\\\"}}',
+            "",
+            id="escaped_quotes_and_backslash_with_marker",
+        ),
+        pytest.param(
+            f'write_file(text="see {TOOL_CALL_END} here")',
+            f'{{"text": "see {TOOL_CALL_END} here"}}',
+            "Done writing.",
+            id="quoted_marker_with_trailing_content",
+        ),
+    ],
+)
+def test_quoted_tool_call_end_marker_in_argument(
+    streaming: bool,
+    tool_expr: str,
+    expected_args: str,
+    content_after: str,
+    lfm2_tokenizer: TokenizerLike,
+):
+    """A <|tool_call_end|> marker inside a quoted string argument must not
+    prematurely terminate the tool call in non-streaming or streaming mode."""
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("lfm2")(lfm2_tokenizer)
+    model_output = _wrap(tool_expr, content_after=content_after)
+
+    content, tool_calls = run_tool_extraction(
+        tool_parser, model_output, streaming=streaming
+    )
+
+    assert len(tool_calls) == 1
+    assert tool_calls[0].function == FunctionCall(
+        name="write_file",
+        arguments=expected_args,
+    )
+    if content_after:
+        assert content_after in (content or "")
+    else:
+        assert content in (None, "")
+
+
+def test_streaming_quoted_end_marker_split_and_special_token_chunks(
+    lfm2_tokenizer: TokenizerLike,
+):
+    """Stream an embedded <|tool_call_end|> both split across ordinary chunks
+    and as a single chunk, verifying arguments stay valid JSON and no tail
+    leaks into content."""
+    cls = ToolParserManager.get_tool_parser("lfm2")
+    expected = FunctionCall(
+        name="write_file",
+        arguments=f'{{"text": "see {TOOL_CALL_END} here"}}',
+    )
+
+    # Marker split across ordinary chunks
+    split_deltas = [
+        f'{TOOL_CALL_START}[write_file(text="see <|',
+        "tool_call_end|> here",
+        '")]',
+        TOOL_CALL_END,
+    ]
+    rec_split = run_tool_extraction_streaming(cls(lfm2_tokenizer), split_deltas)
+    assert len(rec_split.tool_calls) == 1
+    assert rec_split.tool_calls[0].function == expected
+    assert rec_split.other_content == ""
+
+    # Marker arriving as its own single token chunk
+    token_deltas = [
+        f'{TOOL_CALL_START}[write_file(text="see ',
+        TOOL_CALL_END,
+        ' here")]',
+        TOOL_CALL_END,
+    ]
+    rec_tok = run_tool_extraction_streaming(cls(lfm2_tokenizer), token_deltas)
+    assert len(rec_tok.tool_calls) == 1
+    assert rec_tok.tool_calls[0].function == expected
+    assert rec_tok.other_content == ""
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_end_marker_in_leading_content_before_start(
+    streaming: bool, lfm2_tokenizer: TokenizerLike
+):
+    """A <|tool_call_end|> mentioned in leading prose before <|tool_call_start|>
+    must not fool the parser into thinking the tool call has already ended."""
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("lfm2")(lfm2_tokenizer)
+    model_output = (
+        f"Note: end token is {TOOL_CALL_END}. "
+        f"{TOOL_CALL_START}[{SIMPLE_FUNCTION_OUTPUT}]{TOOL_CALL_END}"
+    )
+
+    content, tool_calls = run_tool_extraction(
+        tool_parser, model_output, streaming=streaming
+    )
+
+    assert len(tool_calls) == 1
+    assert tool_calls[0].function == SIMPLE_FUNCTION_CALL
+    assert f"Note: end token is {TOOL_CALL_END}." in (content or "")
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_echoed_tool_call_with_quoted_end_marker_not_leaked(
+    streaming: bool, lfm2_tokenizer: TokenizerLike
+):
+    """An echoed tool-call body whose string argument contains <|tool_call_end|>
+    must be suppressed cleanly instead of leaking the echoed tail mid-stream."""
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("lfm2")(lfm2_tokenizer)
+    body = f'[write_file(text="see {TOOL_CALL_END} here")]'
+    model_output = f"{TOOL_CALL_START}{body}{TOOL_CALL_END}{body}{TOOL_CALL_END}Done."
+
+    content, tool_calls = run_tool_extraction(
+        tool_parser, model_output, streaming=streaming
+    )
+
+    assert len(tool_calls) == 1
+    assert tool_calls[0].function == FunctionCall(
+        name="write_file",
+        arguments=f'{{"text": "see {TOOL_CALL_END} here"}}',
+    )
+    assert (content or "").strip() == "Done."
