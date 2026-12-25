@@ -812,3 +812,207 @@ def test_late_load_completion_does_not_restore_cancelled_request(reset):
     assert len(manager.take_events()) == 1
     manager.free(request)
     assert manager.num_freeable_slots == 4
+
+
+@pytest.fixture
+def generic_async_connector(tmp_path):
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import ECTransferConfig
+    from vllm.distributed.ec_transfer.ec_connector.async_loading import (
+        ECAsyncLoadScheduler,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.base import (
+        ECConnectorBase,
+        ECConnectorRole,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+        ECExampleConnector,
+    )
+
+    class MemoryLoads(ECAsyncLoadScheduler[int]):
+        def __init__(self):
+            super().__init__()
+            self.hits = {"a", "b"}
+            self.queries = []
+
+        def describe_input(self, request, input_id):
+            if request.mm_features[input_id].modality == "video":
+                return None
+            return request.get_num_encoder_embeds(input_id)
+
+        def lookup(self, expected):
+            self.queries.append(set(expected))
+            return expected.keys() & self.hits
+
+        def can_load(self, spec):
+            return spec <= 4
+
+    class AsyncExampleConnector(ECExampleConnector):
+        def __init__(self, config):
+            super().__init__(config, ECConnectorRole.SCHEDULER)
+            self.loads = MemoryLoads()
+
+        def get_async_load_scheduler(self):
+            return self.loads
+
+        def request_finished(self, request):
+            return ECConnectorBase.request_finished(self, request)
+
+    config = create_test_vllm_config(
+        ec_transfer_config=ECTransferConfig(
+            ec_connector="ECExampleConnector",
+            ec_role="ec_both",
+            ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+        )
+    )
+    connector = AsyncExampleConnector(config)
+    manager = EncoderCacheManager(8, enable_events=True)
+    connector.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
+    connector.bind_encoder_cache_reservation(manager.reserve_loads)
+    return connector, manager
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "hit",
+        "lookup-miss",
+        "read-failed",
+        "cancel-owner",
+        "resume-owner",
+        "cancel-peer",
+        "cancel-all",
+        "cancel-queued",
+    ],
+)
+def test_generic_async_loading_through_base_connector(generic_async_connector, outcome):
+    """A non-Mooncake backend shares demand loads and refunds failed/cancelled I/O."""
+    from tests.v1.core.utils import create_requests
+
+    connector, manager = generic_async_connector
+    owner, peer = create_requests(
+        num_requests=2,
+        num_tokens=12,
+        mm_hashes_list=[["a", "b"], ["a"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=0, length=2),
+                PlaceholderRange(offset=2, length=2),
+            ],
+            [PlaceholderRange(offset=0, length=2)],
+        ],
+        req_ids=["owner", "peer"],
+    )
+    loads = connector.get_async_load_scheduler()
+    assert connector.prepare_encoder_inputs(owner, [], blocked_input_id=1)
+    assert not loads.queries
+    if outcome == "lookup-miss":
+        loads.hits.clear()
+        assert connector.prepare_encoder_inputs(owner, [0])
+        assert connector.prepare_encoder_inputs(owner, [0])
+        assert loads.queries == [{"a"}]
+        assert not loads.take_loads()
+        assert manager.num_free_slots == manager.num_freeable_slots == 8
+        return
+    assert not connector.prepare_encoder_inputs(owner, [0])
+    assert connector.has_pending_push_work()
+    assert not connector.prepare_encoder_inputs(peer, [], blocked_input_id=0)
+    assert loads.queries == [{"a"}]
+    assert manager.num_free_slots == manager.num_freeable_slots == 6
+    if outcome == "cancel-queued":
+        connector.request_finished(owner)
+        manager.free(owner)
+        connector.request_finished(peer)
+        manager.free(peer)
+        assert not loads.take_loads() and not loads.has_pending()
+        assert manager.num_free_slots == manager.num_freeable_slots == 8
+        return
+    [load] = loads.take_loads()
+    assert load.identifier == "a" and not loads.take_loads()
+    cancelled = set()
+    if outcome in {"cancel-owner", "resume-owner", "cancel-all"}:
+        cancelled.add("owner")
+        connector.request_finished(owner)
+        manager.free(owner)
+        if outcome == "resume-owner":
+            assert not connector.prepare_encoder_inputs(owner, [0])
+            assert not loads.take_loads()
+            cancelled.remove("owner")
+    if outcome in {"cancel-peer", "cancel-all"}:
+        cancelled.add("peer")
+        connector.request_finished(peer)
+        manager.free(peer)
+    assert manager.num_freeable_slots == 6
+    success = outcome != "read-failed"
+    assert loads.complete({load.load_id: success}) == ({"a"} if success else set())
+    assert not loads.has_pending()
+    assert not connector.has_pending_push_work()
+    assert len(manager.take_events()) == int(success)
+    assert set(manager.request_cached_ids) == (
+        {"owner", "peer"} - cancelled if success else set()
+    )
+    assert connector.prepare_encoder_inputs(owner, [0])
+    assert loads.queries == [{"a"}]
+    manager.free(owner)
+    manager.free(peer)
+    assert manager.num_freeable_slots == 8
+    assert manager.num_free_slots == (6 if success else 8)
+
+
+def test_generic_async_loads_keep_ineligible_items_local(generic_async_connector):
+    """Unsupported and oversized siblings do not block eligible cache hits."""
+    from tests.v1.core.utils import create_requests
+
+    connector, manager = generic_async_connector
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=12,
+        mm_hashes_list=[["a", "b", "unsupported"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=0, length=2),
+                PlaceholderRange(offset=2, length=5),
+                PlaceholderRange(offset=7, length=1),
+            ]
+        ],
+    )
+    request.mm_features[2].modality = "video"
+    assert not connector.prepare_encoder_inputs(request, [0, 1, 2])
+    loads = connector.get_async_load_scheduler()
+    [load] = loads.take_loads()
+    assert load.identifier == "a"
+    assert loads.queries == [{"a", "b"}]
+    assert manager.num_free_slots == 6
+    loads.complete({load.load_id: True})
+    assert connector.prepare_encoder_inputs(request, [0, 1, 2])
+    assert loads.queries == [{"a", "b"}]
+    manager.free(request)
+    assert manager.num_freeable_slots == 8
+
+
+def test_generic_async_reset_ignores_old_completion(generic_async_connector):
+    """A delayed completion report cannot publish a post-reset reservation."""
+    from tests.v1.core.utils import create_requests
+
+    connector, manager = generic_async_connector
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=4,
+        mm_hashes_list=[["a"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=2)]],
+    )
+    loads = connector.get_async_load_scheduler()
+    assert not connector.prepare_encoder_inputs(request, [0])
+    [old] = loads.take_loads()
+    manager.reset()
+    connector.reset()
+    assert not connector.prepare_encoder_inputs(request, [0])
+    [current] = loads.take_loads()
+    assert current.load_id != old.load_id
+    assert not loads.complete({old.load_id: True})
+    assert manager.get_cached_num_encoder_embeds(request, 0) is None
+    assert connector.has_pending_push_work()
+    assert loads.complete({current.load_id: True}) == {"a"}
+    assert manager.get_cached_num_encoder_embeds(request, 0) == 2
+    manager.free(request)
+    assert manager.num_freeable_slots == 8

@@ -883,14 +883,14 @@ def store_admission_scheduler(monkeypatch, request):
         cross_encoder_cache=True,
         store_read_buffer_bytes=getattr(request, "param", 80),
     )
-    instance = scheduler.ECMooncakeScheduler(config)
+    instance = ECMooncakeConnector(config, ECConnectorRole.SCHEDULER)
     manager = EncoderCacheManager(16, enable_events=True)
     instance.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
     instance.bind_encoder_cache_reservation(manager.reserve_loads)
     try:
         yield instance, manager
     finally:
-        instance.close()
+        instance.shutdown()
 
 
 def test_core_scheduler_loads_only_this_steps_images(monkeypatch):

@@ -183,6 +183,33 @@ All related code is under `vllm/distributed/ec_transfer`.
     * *Scheduler role* – checks cache existence and schedules loads.  
     * *Worker role* – loads the embeddings into memory.
 
+### Optional asynchronous cache loading
+
+Connectors can reuse `ECAsyncLoadScheduler` from
+`vllm.distributed.ec_transfer.ec_connector.async_loading` without depending on
+Mooncake or SSD storage. Override `ECConnectorBase.get_async_load_scheduler()`
+to return the scheduler-side coordinator. Its backend implements
+`describe_input()` and `lookup()`, and may restrict admission with `can_load()`.
+Unsupported inputs and misses continue through local encoding.
+
+The Base implementation binds the EncoderCacheManager's query and reservation
+callbacks and prepares only core-selected inputs. The coordinator deduplicates
+loads, tracks shared waiters, and keeps failed loads from being retried within
+the same request. A blocked input can join an existing load, but cannot start one.
+
+Use `take_loads()` to build backend worker metadata, or specialize dispatch when
+staging space is limited. Feed terminal results to `complete()`: `True` means the
+GPU output is ready for use; `False` means the transfer has safely stopped and
+local encoding may proceed. Finishing a CPU read alone is not GPU completion.
+Uncertain I/O must retain its resources rather than report a safe failure.
+
+Base also handles request completion, pending-work polling, and reset for this
+optional coordinator. Connectors overriding those hooks must preserve that
+handling. Reset requires paused dispatch and drained transfers. Capacity,
+pending GPU reservations, references, and rollback remain owned by
+`EncoderCacheManager`; backend staging buffers and transport remain connector
+responsibilities. Existing synchronous connectors do not need to opt in.
+
 Here is a figure illustrating disaggregate encoder flow:
 
 ![Disaggregated Encoder Flow](../assets/features/disagg_encoder/disagg_encoder_flow.png)
