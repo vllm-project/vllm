@@ -550,6 +550,20 @@ class OnlineQuantizationConfig(QuantizationConfig):
             return None
         return spec if spec is not None and "activation" in spec.fields_set else None
 
+    def get_checkpoint_method(
+        self,
+        layer: torch.nn.Module,
+        spec: QuantSpec,
+        default: QuantKey | None,
+    ) -> "QuantizeMethodBase | None":
+        """Resolve the checkpoint method and install quantization on load.
+
+        Platforms can override this in their registered online config to use
+        native checkpoint layouts and quantizers for direct reload. Return
+        None for unsupported specs so the caller reports the failing layer.
+        """
+        return checkpoint_method(layer, spec, default)
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> "QuantizeMethodBase | None":
@@ -567,7 +581,7 @@ class OnlineQuantizationConfig(QuantizationConfig):
             assert issubclass(quant_method_cls, (OnlineMoEMethodBase, OnlineLinearBase))
             default = getattr(quant_method_cls, "activation_quant_key", None)
             if envs.VLLM_RELOAD_MODE == "direct":
-                method = checkpoint_method(layer, quant_spec, default)
+                method = self.get_checkpoint_method(layer, quant_spec, default)
                 if method is None:
                     raise NotImplementedError(
                         f"{prefix}: online {quant_key_str} does not support "

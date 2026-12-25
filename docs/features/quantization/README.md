@@ -201,6 +201,25 @@ class MyQuantConfig(QuantizationConfig):
         return None
 ```
 
+### Direct reload with online quantization
+
+For `VLLM_RELOAD_MODE=direct`, a platform can register a subclass of
+`OnlineQuantizationConfig` under `"online"` and override
+`get_checkpoint_method(self, layer, spec, default)`. vLLM resolves targets,
+ignored layers and the activation key before calling this hook. The default
+implementation calls `online.loading.checkpoint_method`.
+
+Return a checkpoint method that creates the quantized parameters and installs
+loaders for incoming high-precision tensors. For example, after creating
+`weight` and `weight_scale`, call `quantize_on_load(layer, "weight", quantize, "weight_scale")`
+from `vllm.model_executor.layers.quantization.online.loading`. The quantizer
+returns values and scales in checkpoint layout. Return `None` from the hook
+for unsupported combinations to report the layer name and spec.
+
+An ambiguous shorthand such as `--quantization mxfp8` uses the registered
+online config for a dense checkpoint. Serialized MXFP8 checkpoints keep their
+checkpoint-specific configuration.
+
 ### Required QuantizationConfig Methods
 
 Your custom `QuantizationConfig` subclass must implement these abstract methods:
