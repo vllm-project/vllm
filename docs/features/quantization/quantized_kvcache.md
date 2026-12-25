@@ -161,27 +161,7 @@ print(out)
 
 ---
 
-### 2. Random Token Calibration (`kv_cache_dtype="fp8"`, `calculate_kv_scales=True`)
-
-Scales are automatically estimated from a single batch of tokens during warmup.
-
-```python
-from vllm import LLM, SamplingParams
-
-sampling_params = SamplingParams(temperature=0.7, top_p=0.8)
-llm = LLM(
-    model="Qwen/Qwen3-4B",
-    kv_cache_dtype="fp8",
-    calculate_kv_scales=True,
-)
-prompt = "London is the capital of"
-out = llm.generate(prompt, sampling_params)[0].outputs[0].text
-print(out)
-```
-
----
-
-### 3. **[Recommended] Calibration Using a Dataset (with `llm-compressor`)**
+### 2. **[Recommended] Calibration Using a Dataset (with `llm-compressor`)**
 
 For the highest-quality quantization, we recommend calibrating against a dataset using `llm-compressor`. This enables advanced strategies such as per-attention-head quantization.
 
