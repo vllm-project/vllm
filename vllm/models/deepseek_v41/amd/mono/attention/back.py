@@ -259,7 +259,7 @@ def kt_count(c, raw):
 
 
 def kt_word(c, t, k, raw):
-    """(kv_len, stage_kt's KT[t][k]) from `kt_loads`: the word of key k
+    """(kv_len, stage_kt's `KT[t][k]`) from `kt_loads`: the word of key k
     (k < KEYS), the compressed slot | 1 << 31 of top-k entry k for k < ntopk
     (-1 for a -1 entry), the window slot for k in [ntopk, kv_len), else -1.
     Its window slot and block-table word load here, the latter at entry 0

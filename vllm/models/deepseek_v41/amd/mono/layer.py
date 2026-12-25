@@ -1889,7 +1889,7 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False, before_ffn=None):
     }
     ffn["push_bases"] = lambda: [b + par for b in peer_bases(peers, tp)]
     if const_expr(before_ffn is not None):
-        before_ffn()
+        before_ffn()  # ty: ignore[not-callable]
     run_ffn(
         key,
         lds,
