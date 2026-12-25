@@ -830,3 +830,103 @@ def test_echoed_tool_call_with_quoted_end_marker_not_leaked(
         arguments=f'{{"text": "see {TOOL_CALL_END} here"}}',
     )
     assert (content or "").strip() == "Done."
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "tool_expr, expected_text",
+    [
+        pytest.param(
+            "write_file(text='don't stop')",
+            "don't stop",
+            id="odd_unescaped_single_quote",
+        ),
+        pytest.param(
+            'write_file(text="a 5" pipe")',
+            'a 5" pipe',
+            id="odd_unescaped_double_quote",
+        ),
+        pytest.param(
+            f"write_file(text='don't use {TOOL_CALL_END} here')",
+            f"don't use {TOOL_CALL_END} here",
+            id="odd_unescaped_quote_with_embedded_end_marker",
+        ),
+        pytest.param(
+            f'write_file(text="""Example: [f(x="a")]{TOOL_CALL_END} end""")',
+            f'Example: [f(x="a")]{TOOL_CALL_END} end',
+            id="triple_quoted_with_call_like_suffix_before_marker",
+        ),
+    ],
+)
+def test_unescaped_quote_and_triple_quote_end_marker_edge_cases(
+    streaming: bool,
+    tool_expr: str,
+    expected_text: str,
+    lfm2_tokenizer: TokenizerLike,
+):
+    """Odd unescaped quotes (e.g. apostrophes) must still locate the true
+    <|tool_call_end|> in both streaming and non-streaming modes without
+    dropping trailing prose, and an unclosed triple-quoted string containing
+    a call-like suffix before <|tool_call_end|> must not terminate early."""
+    import json
+
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("lfm2")(lfm2_tokenizer)
+    model_output = f"{TOOL_CALL_START}[{tool_expr}]{TOOL_CALL_END}Done."
+
+    content, tool_calls = run_tool_extraction(
+        tool_parser, model_output, streaming=streaming
+    )
+
+    assert len(tool_calls) == 1
+    assert tool_calls[0].function.name == "write_file"
+    assert json.loads(tool_calls[0].function.arguments) == {"text": expected_text}
+    assert (content or "").strip() == "Done."
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_echoed_tool_call_with_unescaped_apostrophe(
+    streaming: bool, lfm2_tokenizer: TokenizerLike
+):
+    """When LFM2 echoes a call body containing an odd unescaped apostrophe,
+    the parser must stop at the first <|tool_call_end|> and strip the echo
+    rather than swallowing the echoed call into the string argument."""
+    import json
+
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("lfm2")(lfm2_tokenizer)
+    body = "[write_file(text='don't stop')]"
+    model_output = f"{TOOL_CALL_START}{body}{TOOL_CALL_END}{body}{TOOL_CALL_END}Done."
+
+    content, tool_calls = run_tool_extraction(
+        tool_parser, model_output, streaming=streaming
+    )
+
+    assert len(tool_calls) == 1
+    assert tool_calls[0].function.name == "write_file"
+    assert json.loads(tool_calls[0].function.arguments) == {"text": "don't stop"}
+    assert (content or "").strip() == "Done."
+
+
+def test_streaming_end_marker_search_does_not_rescan_rejected_markers(
+    lfm2_tokenizer: TokenizerLike,
+):
+    """After an embedded <|tool_call_end|> is rejected once during streaming,
+    subsequent chunks must not re-validate it on every delta."""
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("lfm2")(lfm2_tokenizer)
+    deltas = (
+        [f'{TOOL_CALL_START}[write_file(text="see {TOOL_CALL_END} ']
+        + ["abcd"] * 200
+        + ['")]', TOOL_CALL_END, "Done."]
+    )
+
+    with patch.object(
+        tool_parser,
+        "_parse_tool_call_module",
+        wraps=tool_parser._parse_tool_call_module,
+    ) as parse_spy:
+        reconstructor = run_tool_extraction_streaming(tool_parser, deltas)
+
+    assert len(reconstructor.tool_calls) == 1
+    assert reconstructor.other_content == "Done."
+    # 1 rejection for the embedded marker + 1 acceptance for the real marker
+    # + 1 final parse of the complete block = 3 calls (O(1), not O(N)).
+    assert parse_spy.call_count <= 4
