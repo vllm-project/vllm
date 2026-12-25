@@ -2725,6 +2725,9 @@ class MambaManager(SingleTypeKVCacheManager):
                     # overwrites source_block.
                     assert req_blocks[block_idx] is source_block
                     self.block_pool.move_block_hashes(source_block, cow_block)
+                    if self.on_checkpoint is not None:
+                        # HiSparse leases the state, now in `cow_block`.
+                        self._record_tip(request_id, cow_block)
                     self._pending_cow_copies.append((source_block, cow_block))
                     source_block.ref_cnt += 1
                     producer_tail = self._producer_partial_tail_reqs.pop(

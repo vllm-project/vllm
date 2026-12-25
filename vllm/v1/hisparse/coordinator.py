@@ -980,7 +980,7 @@ class HiSparseCoordinator:
 
     def has_pending_block_frees(self) -> bool:
         """Whether an in-flight transfer will free GPU or host blocks on completion."""
-        if self.pending_transfers and self.snapshots and self.snapshots.has_staged():
+        if self.pending_transfers and self.snapshots and self.snapshots.has_leases():
             return True
         return any(
             pending.host_block.ref_cnt == 1

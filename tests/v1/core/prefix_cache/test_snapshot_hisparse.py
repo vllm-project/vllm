@@ -207,7 +207,7 @@ class Engine:
 
     def check_idle(self) -> None:
         check_cache(self.cache, quiescent=True)
-        assert not self.coordinator._checkpoints and not self.coordinator._publishing
+        assert not self.coordinator._leases and not self.coordinator._publishing
         for pool in (self.manager.block_pool, self.host_pool):
             assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
 
@@ -260,9 +260,7 @@ def test_snapshot_waits_for_its_attention_kv(
         _reuse_all_free_blocks(engine.manager.block_pool)
         engine.step()
     assert engine.hit(prompt) == pages * BS
-    assert not any(engine.coordinator._checkpoints.values()), (
-        "still held after its KV is published"
-    )
+    assert not engine.coordinator._leases, "still held after its KV is published"
     engine.run()
     engine.check_idle()
 
@@ -435,13 +433,11 @@ def test_interrupted_request_leaves_nothing_behind(status: RequestStatus):
     request = engine.add(prompt, max_tokens=5)
     engine.step()
     engine.step()
-    assert engine.coordinator._checkpoints
+    assert engine.coordinator._leases
     if status == RequestStatus.PREEMPTED:
         engine.scheduler.running.remove(request)
         engine.scheduler._preempt_request(request, 0.0)
-        assert (
-            not engine.coordinator._checkpoints and not engine.coordinator._publishing
-        )
+        assert not engine.coordinator._leases and not engine.coordinator._publishing
     else:
         engine.scheduler.finish_requests(request.request_id, status)
         assert engine.coordinator._publishing
