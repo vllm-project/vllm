@@ -891,6 +891,18 @@ def invoke_fused_moe_wna16_cuda_kernel(
     )
 
 
+def _bound_workspace_view(view: torch.Tensor) -> None:
+    """Keep Triton's masked buffer loads for a view of a large workspace.
+
+    Triton's ROCm backend decides by the size of a tensor's whole storage, and
+    the shared MoE workspace can exceed its 2 GiB limit while the view fits.
+    """
+    if current_platform.is_rocm():
+        from vllm.v1.attention.backends.utils import set_triton_ptr_range
+
+        set_triton_ptr_range(view, view)
+
+
 # NOTE(zyongye): we can remove all the wna16 kernel
 # once we drop off sm75 support
 def invoke_fused_moe_wna16_triton_kernel(
@@ -999,6 +1011,7 @@ def invoke_fused_moe_wna16_triton_kernel(
         use_rdna_awq_fast_path and config["BLOCK_SIZE_M"] >= 32 and A.stride(0) % 2 == 0
     )
 
+    _bound_workspace_view(A)
     fused_moe_kernel_gptq_awq[grid](
         A,
         B,
@@ -1281,6 +1294,7 @@ def invoke_fused_moe_triton_kernel(
     if A_scale is not None and A_scale.ndim == 0:
         A_scale = A_scale.reshape(1)
 
+    _bound_workspace_view(A)
     fused_moe_kernel[grid](
         A,
         B,
