@@ -268,6 +268,40 @@ def test_non_streaming_nested_tool_call(parser):
                 ("bare-namespace", NS),
             )
         ],
+        *[
+            pytest.param(
+                f"{NS}<note>hello{closer}{NS}<user_id>42{NS}</user_id>\n",
+                {"note": "hello", "user_id": 42},
+                "recovered sibling parameters: 1",
+                False,
+                id=case,
+            )
+            for case, closer in (
+                ("unclosed-scalar", ""),
+                ("wrong-scalar-closer", f"{NS}</notes>"),
+            )
+        ],
+        pytest.param(
+            f"{NS}hello{NS}</note>{NS}<user_id>42{NS}</user_id>",
+            {},
+            "Unexpected text while parsing",
+            False,
+            id="missing-opener-warning",
+        ),
+        pytest.param(
+            f"{NS}<note>hello{NS}<user_id>42{NS}</user_id>{NS}</note>",
+            {"note": {"user_id": "42", "$text": "hello"}},
+            None,
+            False,
+            id="explicitly-closed-parent",
+        ),
+        pytest.param(
+            f"{NS}<shipping>{NS}<user_id>42{NS}</user_id>",
+            {"shipping": {"user_id": "42"}},
+            "elements closed at end: 1",
+            False,
+            id="unclosed-container",
+        ),
     ],
 )
 def test_recovers_malformed_arguments(
@@ -289,13 +323,17 @@ def test_recovers_malformed_arguments(
 
     assert name == "create_order"
     assert json.loads(arguments) == expected
-    (warning,) = [
+    warnings = [
         message
         for logger, level, message in caplog_vllm.record_tuples
         if logger == "vllm.parser.minimax_m3" and level == logging.WARNING
     ]
-    assert repair in warning
-    assert all(repr(name) in warning for name in expected)
+    if repair is None:
+        assert warnings == []
+    else:
+        (warning,) = warnings
+        assert repair in warning
+        assert all(repr(name) in warning for name in expected)
 
 
 def test_non_streaming_without_tool_call_keeps_content(parser):

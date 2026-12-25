@@ -21,6 +21,7 @@ parsed. Reasoning is handled by `MiniMaxM3ReasoningParser`.
 
 Unmatched parameter closing tags are ignored. Open parameters are closed at
 their ancestor's closing tag or at the end of the parseable invoke body.
+Declared siblings can be recovered from an unclosed top-level scalar.
 Exceeding the depth limit discards the open parameter and logs a warning.
 """
 
@@ -79,6 +80,22 @@ class _OpenElement:
     name: str
     text_parts: list[str] = field(default_factory=list)
     children: list[tuple[str, _Element]] = field(default_factory=list)
+    text_parts_before_children: int = 0
+
+    def recover_siblings(
+        self, properties: dict[str, Any]
+    ) -> list[tuple[str, _Element]] | None:
+        schema = properties.get(self.name)
+        if not self.children or not isinstance(schema, dict):
+            return None
+        if schema.get("type") not in ("string", "integer", "number", "boolean", "null"):
+            return None
+        if any(name not in properties for name, _ in self.children):
+            return None
+        split = self.text_parts_before_children
+        if any(part.strip() for part in self.text_parts[split:]):
+            return None
+        return [(self.name, "".join(self.text_parts[:split])), *self.children]
 
     def finish(self) -> tuple[str, _Element]:
         body_text = "".join(self.text_parts)
@@ -94,18 +111,26 @@ class _OpenElement:
         return self.name, self.children
 
 
-def _parse_invoke_params(raw_args: str) -> list[tuple[str, _Element]]:
+def _parse_invoke_params(
+    raw_args: str, properties: dict[str, Any] | None = None
+) -> list[tuple[str, _Element]]:
     """Parse one `<invoke>` body, repairing mismatched parameter tags."""
     params: list[tuple[str, _Element]] = []
     stack: list[_OpenElement] = []
     stray_closers = ancestor_repairs = 0
     depth_exceeded = False
+    stop_reason = None
     pos = 0
 
     def close_element() -> None:
         element = stack.pop().finish()
-        target = stack[-1].children if stack else params
-        target.append(element)
+        if stack:
+            parent = stack[-1]
+            if not parent.children:
+                parent.text_parts_before_children = len(parent.text_parts)
+            parent.children.append(element)
+        else:
+            params.append(element)
 
     while True:
         if stack:
@@ -120,6 +145,8 @@ def _parse_invoke_params(raw_args: str) -> list[tuple[str, _Element]]:
             marker = pos
 
         if not raw_args.startswith(ELEMENT_START, marker):
+            if not stack and marker < len(raw_args):
+                stop_reason = "Unexpected text while parsing"
             break
         name_start = marker + len(ELEMENT_START)
         name_end = raw_args.find(">", name_start)
@@ -142,23 +169,35 @@ def _parse_invoke_params(raw_args: str) -> list[tuple[str, _Element]]:
             break
         elif len(stack) >= MAX_ELEMENT_DEPTH:
             depth_exceeded = True
+            stop_reason = "Depth limit exceeded while parsing"
             break
         else:
             stack.append(_OpenElement(name))
 
     end_repairs = 0 if depth_exceeded else len(stack)
-    for _ in range(end_repairs):
-        close_element()
+    recovered_siblings = 0
+    if end_repairs:
+        for _ in range(end_repairs - 1):
+            close_element()
+        root = stack.pop()
+        recovered = root.recover_siblings(properties or {})
+        if recovered is None:
+            params.append(root.finish())
+        else:
+            params.extend(recovered)
+            recovered_siblings = len(recovered) - 1
 
-    if stray_closers or ancestor_repairs or end_repairs or depth_exceeded:
+    if stray_closers or ancestor_repairs or end_repairs or stop_reason:
         logger.warning(
             "%s MiniMax M3 tool arguments (ignored closing tags: %d, "
-            "elements closed before ancestor: %d, elements closed at end: %d). "
-            "Kept %d parameters (up to eight names: %r).",
-            "Depth limit exceeded while parsing" if depth_exceeded else "Repaired",
+            "elements closed before ancestor: %d, elements closed at end: %d, "
+            "recovered sibling parameters: %d). Kept %d parameters "
+            "(up to eight names: %r).",
+            stop_reason or "Repaired",
             stray_closers,
             ancestor_repairs,
             end_repairs,
+            recovered_siblings,
             len(params),
             [name[:64] for name, _ in params[:8]],
         )
@@ -228,7 +267,7 @@ def _minimax_m3_arg_converter(
     partial: bool,
     properties: dict[str, Any] | None = None,
 ) -> str:
-    params = _parse_invoke_params(raw_args)
+    params = _parse_invoke_params(raw_args, properties)
     arguments = _convert_object(params, {"properties": properties or {}})
     return json.dumps(arguments, ensure_ascii=False)
 
