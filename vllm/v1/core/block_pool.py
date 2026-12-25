@@ -263,7 +263,8 @@ class BlockPool:
 
     def new_step_starts(self) -> None:
         """Mark all blocks cached in prior steps as materialized on device."""
-        self._unmaterialized_block_ids.clear()
+        # A new set: the scheduler keeps the old one while its step is in flight.
+        self._unmaterialized_block_ids = set()
 
     def is_block_unmaterialized(self, block: KVCacheBlock) -> bool:
         """Whether `block` was newly cached in the current step and does not

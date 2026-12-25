@@ -22,7 +22,6 @@ from vllm.distributed.utils import (
     set_gloo_backend_timeout,
 )
 from vllm.logger import init_logger
-from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import (
@@ -159,8 +158,6 @@ class EngineCoreSentinel:
         engine = self.engine
         scheduler = cast(Scheduler, engine.scheduler)
         ft_config = self.parallel_config.fault_tolerance_config
-        # Evict the KV blocks that the failed step may have partially written.
-        self._clear_contaminated_blocks()
 
         if ft_config.request_failure_policy == "recompute":
             timestamp = time.monotonic()
@@ -175,6 +172,8 @@ class EngineCoreSentinel:
         else:
             aborted = scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
             engine._send_abort_outputs(aborted)
+        # Last, as preemption can cache a recurrent state again.
+        self._clear_contaminated_blocks()
 
         with self._status_lock:
             if self.status_type == EngineStatusType.DEAD or getattr(
@@ -244,35 +243,13 @@ class EngineCoreSentinel:
         engine.deferred_step = None
 
     def _clear_contaminated_blocks(self) -> None:
-        """Evict KV blocks possibly contaminated by the failed step."""
+        """Evict the KV blocks that the failed steps were the first to fill. Their
+        requests can have ended since, and a recurrent state saved inside a chunk
+        is in no request's block table."""
         scheduler = cast(Scheduler, self.engine.scheduler)
-        kv_cache_manager = scheduler.kv_cache_manager
-        dirty_block_ids: set[int] = set()
-
-        for request in scheduler.running:
-            num_written = request.num_in_flight_tokens
-            if num_written <= 0:
-                continue
-            start = max(request.num_computed_tokens - num_written, 0)
-            end = request.num_computed_tokens - 1
-
-            for block_ids, block_size in zip(
-                kv_cache_manager.get_block_ids(request.request_id),
-                kv_cache_manager.group_block_sizes,
-                strict=True,
-            ):
-                if not block_ids:
-                    continue
-                blk_start = start // block_size
-                blk_end = end // block_size
-                dirty_block_ids.update(
-                    bid
-                    for bid in block_ids[blk_start : blk_end + 1]
-                    if bid != NULL_BLOCK_ID
-                )
-
-        if dirty_block_ids:
-            kv_cache_manager.evict_blocks(dirty_block_ids)
+        if block_ids := set().union(*scheduler.new_block_ids):
+            scheduler.kv_cache_manager.evict_blocks(block_ids)
+        scheduler.new_block_ids.clear()
 
     def _install_executor_failure_callback(self) -> None:
         """Report executor failure to the sentinel as well.

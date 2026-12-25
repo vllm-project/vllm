@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
 import random
+from collections import deque
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -5883,6 +5884,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     request.status = RequestStatus.RUNNING
     request.num_computed_tokens = request.num_tokens
 
+    scheduler.new_block_ids = deque()
     scheduler.perf_metrics = None
     scheduler.prefill_hold = None
     scheduler.connector = None

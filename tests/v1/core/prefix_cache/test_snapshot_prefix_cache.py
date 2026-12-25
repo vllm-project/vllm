@@ -7,6 +7,8 @@ import random
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from functools import partial
+from threading import Event, Lock
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -46,6 +48,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.core.snapshot import Snapshot
 from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
+from vllm.v1.engine import EngineStatusType
+from vllm.v1.fault_tolerance.engine_core_sentinel import EngineCoreSentinel
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -1942,3 +1946,67 @@ def _cpu_offload(lazy: bool, **kwargs) -> tuple:
 def _store(scheduler: Scheduler) -> int:
     """Run one step and return its store event, or -1."""
     return _step(scheduler).kv_connector_metadata.store_event
+
+
+def _fail_step(scheduler: Scheduler, policy: str = "recompute") -> None:
+    sentinel = EngineCoreSentinel.__new__(EngineCoreSentinel)
+    ft_config = SimpleNamespace(request_failure_policy=policy)
+    vars(sentinel).update(
+        engine=Mock(scheduler=scheduler),
+        engine_index=0,
+        parallel_config=SimpleNamespace(fault_tolerance_config=ft_config),
+        pause_requested=False,
+        resumed=Event(),
+        status_type=EngineStatusType.DEAD,
+        _status_lock=Lock(),
+        _push_status=Mock(),
+    )
+    sentinel.on_fault(RuntimeError())
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+@pytest.mark.parametrize("layout", ["fa", "swa", "mamba"])
+def test_failed_steps_leave_only_what_was_computed(layout: str, mode: str, policy: str):
+    """Several steps can be in flight when one fails, and requests can end in the
+    meantime. Later requests must not hit what these steps never wrote."""
+    scheduler = _scheduler(layout, mode=mode)
+    computed, aborted, running = (range(i, i + 4 * BS + 1) for i in (0, 1000, 2000))
+    _run(scheduler, _request(computed))
+    ends_early = _request(aborted)
+    for request in (ends_early, _request(running)):
+        scheduler.add_request(request)
+        scheduler.schedule()
+    scheduler.finish_requests(ends_early.request_id, RequestStatus.FINISHED_ABORTED)
+    _fail_step(scheduler, policy)
+    hits = [_hit(scheduler, tokens) for tokens in (computed, aborted, running)]
+    assert hits == [4 * BS, 0, 0]
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+@pytest.mark.parametrize("is_async", [False, True])
+def test_failed_step_keeps_a_load_that_finished(is_async: bool, mode: str):
+    """A synchronous load runs in the failed step, an asynchronous one before it."""
+    scheduler = _connector_scheduler("fa", lambda *_: (64, is_async), mode=mode)
+    request = _request(range(97))
+    scheduler.add_request(request)
+    if is_async:
+        _step(scheduler)
+        _step(scheduler, finished_recving={request.request_id})
+    assert scheduler.schedule().num_scheduled_tokens == {request.request_id: 33}
+    _fail_step(scheduler)
+    assert _hit(scheduler, range(97)) == (64 if is_async else 0)
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+@pytest.mark.parametrize("layout", ["fa2", "mamba"])
+def test_failed_load_that_fails_the_step_leaves_no_key(layout: str, mode: str):
+    """With several groups, block IDs do not tell which request a load failed for.
+    Preempting that request must not cache its state again."""
+    scheduler = _connector_scheduler(layout, lambda *_: (64, False), mode=mode)
+    scheduler.add_request(_request(range(70)))
+    with pytest.raises(RuntimeError):
+        _step(scheduler, invalid_block_ids={1})
+    _fail_step(scheduler)
+    pool = scheduler.kv_cache_manager.block_pool
+    assert all(block.block_hash is None for block in pool.blocks)

@@ -302,6 +302,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     request.num_computed_tokens = request.num_tokens
     request.num_output_placeholders = 1
 
+    scheduler.new_block_ids = deque()
     scheduler.perf_metrics = None
     scheduler.prefill_hold = None
     scheduler.connector = None

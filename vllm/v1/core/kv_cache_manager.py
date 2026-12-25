@@ -1178,7 +1178,7 @@ class KVCacheManager:
         return cached_tokens or 0
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
-        """Cache the blocks for the request, if enabled.
+        """Cache blocks of the request that already hold their contents, if enabled.
 
         Args:
             request: The request to cache the blocks.
@@ -1187,7 +1187,11 @@ class KVCacheManager:
 
         """
         if self.enable_caching:
+            pool = self.block_pool
+            filled_by_this_step = pool._unmaterialized_block_ids
+            pool._unmaterialized_block_ids = set()
             self.coordinator.cache_blocks(request, num_computed_tokens)
+            pool._unmaterialized_block_ids = filled_by_this_step
 
     def create_kv_cache_blocks(
         self, blocks: tuple[list[KVCacheBlock], ...]
@@ -1350,9 +1354,11 @@ class KVCacheManager:
             offloads.append((group_id, block.block_id, boundary_tokens))
         return offloads
 
-    def new_step_starts(self) -> None:
-        """Notify the coordinator that a new step is starting."""
+    def new_step_starts(self) -> set[int]:
+        """Notify the coordinator that a new step is starting. Return the set that
+        collects the IDs of the blocks that this step is the first to fill."""
         self.coordinator.new_step_starts()
+        return self.block_pool._unmaterialized_block_ids
 
     def defers_hit(self, new_computed_blocks: KVCacheBlocks) -> bool:
         """Whether any group must wait a step to take this prefix-cache hit."""
