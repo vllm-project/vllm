@@ -28,8 +28,6 @@ Input shape      [128, hidden size]              [128, hidden size]
 
 **Most operations in this layer treat rows independently.** RMSNorm computes a scale from the values in each row. The query, key and value projections and the dense feed-forward network (MLP) apply the same weights to every row. A graph captured for 128 rows can replay these operations for either batch.
 
-**Attention is much more complex than the MLP.** Not all attention backends support CUDA graph capture for prefill or mixed batches.
-
 With `cudagraph_mode=PIECEWISE`, both batches replay the same graphs A and B. Attention runs eagerly between them and uses the request boundaries for the current batch.
 
 ```text
@@ -259,11 +257,11 @@ sum(rate(vllm:cudagraph_step_tokens_count{runtime_mode="NONE"}[1m]))
   / sum(rate(vllm:cudagraph_step_tokens_count[1m]))
 ```
 
-To count steps without replay above a 2,048-token limit over a benchmark interval, subtract the cumulative bucket at that limit from the total.
+To count steps without replay that exceeded 2,048 tokens in the last five minutes, subtract the cumulative bucket at that limit from the total.
 
 ```promql
-sum(increase(vllm:cudagraph_step_tokens_count{runtime_mode="NONE"}[$range]))
-  - sum(increase(vllm:cudagraph_step_tokens_bucket{runtime_mode="NONE", le="2048.0"}[$range]))
+sum(increase(vllm:cudagraph_step_tokens_count{runtime_mode="NONE"}[5m]))
+  - sum(increase(vllm:cudagraph_step_tokens_bucket{runtime_mode="NONE", le="2048.0"}[5m]))
 ```
 
 The `le` value must match a bucket boundary. To add a boundary, use `--custom-histogram-buckets` with the `iteration_tokens` family. This also sets the buckets for `vllm:iteration_tokens_total`.
