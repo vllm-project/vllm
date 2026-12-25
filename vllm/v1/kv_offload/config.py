@@ -30,7 +30,7 @@ def check_path_option(key: str, value: Any) -> str:
     if not isinstance(value, (str, os.PathLike)):
         raise ValueError(f"{key} must be a path, got {value!r}")
     path = os.fspath(value)
-    if not isinstance(path, str) or not path:
+    if not isinstance(path, str) or not path or "\x00" in path:
         raise ValueError(f"{key} must be a path, got {value!r}")
     return path
 

@@ -907,9 +907,15 @@ def test_fs_tier_rejects_invalid_thread_counts(
         (0, "root_dir must be a path, got 0"),
         (123, "root_dir must be a path, got 123"),
         ([], r"root_dir must be a path, got \[\]"),
+        ("/tmp/kv\x00x", r"root_dir must be a path, got '/tmp/kv\\x00x'"),
     ],
 )
-def test_fs_tier_rejects_invalid_root_dir(root_dir, message):
+def test_fs_tier_rejects_invalid_root_dir(monkeypatch, root_dir, message):
+    monkeypatch.setattr(
+        os,
+        "makedirs",
+        MagicMock(side_effect=AssertionError("should not create directories")),
+    )
     tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
     with pytest.raises(ValueError, match=message):
         FileSystemTierManager(

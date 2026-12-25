@@ -251,7 +251,11 @@ def test_ema_detector_water_marks_must_be_positive_and_finite(option, value):
 @pytest.mark.parametrize("value", [0.0, -1.0, float("nan")])
 def test_ema_detector_decay_half_life_must_be_positive(value):
     with pytest.raises(
-        ValueError, match=rf"> 0 \(use inf to disable decay\), got {value}"
+        ValueError,
+        match=(
+            r"decay_half_life_s must be > 0 \(use inf to disable decay\), "
+            rf"got {value}"
+        ),
     ):
         EMABackpressureDetector(
             high_water_s=0.010, low_water_s=0.002, decay_half_life_s=value

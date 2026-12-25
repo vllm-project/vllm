@@ -102,7 +102,9 @@ def test_max_io_threads_must_be_an_integer(tmp_path, fs_backend, max_io_threads)
         _make_spec(tmp_path, fs_backend=fs_backend, **{key: max_io_threads})
 
 
-@pytest.mark.parametrize("root_dir", [True, False, 0, 123, [], ["/mnt/kv"]])
+@pytest.mark.parametrize(
+    "root_dir", [True, False, 0, 123, [], ["/mnt/kv"], "/tmp/kv\x00x"]
+)
 def test_root_dir_must_be_a_path(monkeypatch, tmp_path, root_dir):
     monkeypatch.chdir(tmp_path)
     config = make_offloading_config(

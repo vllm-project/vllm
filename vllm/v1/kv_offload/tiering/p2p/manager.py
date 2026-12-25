@@ -297,8 +297,8 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 otherwise it falls back to a UCX-only agent with
                 `num_threads` threads.
             num_threads: NIXL agent worker threads for the UCX-only
-                branch. Ignored when `backends` contains a non-UCX
-                entry.
+                branch. Must be a positive integer; unused when
+                `backends` contains a non-UCX entry.
             ucx_backend_params: Extra init params for the UCX backend,
                 mirroring NixlConnector's `ucx_backend_params` (e.g.
                 `{"ucx_error_handling_mode": "none"}`). UCX-only branch:
@@ -387,7 +387,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         # bool is an int subclass, so compare the exact type.
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError(f"port must be an integer in 1-65535, got {port!r}")
-        if port + dp_index > 65535:
+        if not 1 <= port + dp_index <= 65535:
             raise ValueError(
                 "port + data_parallel_index must be in 1-65535, got "
                 f"{port} + {dp_index}"

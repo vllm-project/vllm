@@ -3037,10 +3037,15 @@ class TestBindHostPortDefaults:
             self._construct(monkeypatch, dp_index=dp_index, port=port)
         assert str(exc_info.value) == message
 
-    def test_port_with_dp_offset_out_of_range_rejected(self, monkeypatch):
-        message = "port + data_parallel_index must be in 1-65535, got 65535 + 1"
+    @pytest.mark.parametrize(("port", "dp_index"), [(65535, 1), (1, -1)])
+    def test_port_with_dp_offset_out_of_range_rejected(
+        self, monkeypatch, port, dp_index
+    ):
+        message = (
+            f"port + data_parallel_index must be in 1-65535, got {port} + {dp_index}"
+        )
         with pytest.raises(ValueError) as exc_info:
-            self._construct(monkeypatch, dp_index=1, port=65535)
+            self._construct(monkeypatch, dp_index=dp_index, port=port)
         assert str(exc_info.value) == message
 
     @pytest.mark.parametrize("async_init", [False, True])
@@ -3079,7 +3084,10 @@ class TestBindHostPortDefaults:
         ],
     )
     def test_invalid_unbound_store_timeout_rejected(self, monkeypatch, timeout_s):
-        with pytest.raises(ValueError, match="must be a positive finite number"):
+        with pytest.raises(
+            ValueError,
+            match="unbound_store_timeout_s must be a positive finite number",
+        ):
             self._construct(monkeypatch, unbound_store_timeout_s=timeout_s)
 
     @pytest.mark.parametrize(

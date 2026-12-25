@@ -425,7 +425,9 @@ def test_tiering_spec_replicated_sizing_removes_world_factor(world_size: int):
 def test_tiering_spec_replicated_minimum_covers_every_host(monkeypatch):
     _install_runtime(monkeypatch, shared_region=True)
     chunk_bytes = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
-    with pytest.raises(ValueError, match=rf"\({2 * chunk_bytes} bytes\)"):
+    with pytest.raises(
+        ValueError, match=rf"cpu_bytes_to_use must fit .*\({2 * chunk_bytes} bytes\)"
+    ):
         _create_spec(
             spec_name="TieringOffloadingSpec",
             cpu_bytes_to_use=2 * chunk_bytes - 1,
