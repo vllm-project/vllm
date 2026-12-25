@@ -13,14 +13,14 @@ Heterogeneous configurations use different settings on P and D. The [transfer mo
 | Dense Transformers | ✅ | 🟠<sup>1</sup> | 🟠<sup>2</sup> | 🟠<sup>3</sup> | ✅ | ❌ |
 | MLA | ✅ | 🟠<sup>1</sup> | 🟠<sup>2</sup> | 🟠<sup>3</sup> | ✅ | ❌ |
 | Sparse MLA | ✅ | 🟠<sup>1</sup> | 🟠<sup>2</sup> | 🟠<sup>3</sup> | ✅ | ❌ |
-| Hybrid attention and Gated DeltaNet (GDN) | ✅ | 🟠<sup>1</sup> | ❌ | 🟠<sup>3</sup> | 🟠<sup>4</sup> | ❌ |
+| Hybrid attention and Gated DeltaNet (GDN) | ✅ | 🟠<sup>1</sup> | 🟠<sup>2</sup> | 🟠<sup>3</sup> | 🟠<sup>4</sup> | ❌ |
 | Mamba2 | ❔ | ❔ | ❔ | ❔ | ❔ | ❌ |
 
 <sup>1</sup> P must provide any [draft context KV](#speculative-decoding) that D needs. For GDN, also match the [recurrent state](#recurrent-state).
 
-<sup>2</sup> One tensor parallel (TP) size must divide the other. Splitting or gathering KV heads requires head-major (`LBHNC`) layout and excludes padded KV pages and NVFP4 KV caches. MLA replicates KV across TP ranks.
+<sup>2</sup> One tensor parallel (TP) size must divide the other. To split or gather KV heads, the cache spec must expose the head dimension. MLA replicates KV across TP ranks. For GDN, use request or pull with [ReplaySSM disabled](#recurrent-state).
 
-<sup>3</sup> Pipeline parallel (PP) sizes can differ if Mooncake can match cache regions by layer across stages. Use equal PP sizes when a packed cache row hides the individual layers.
+<sup>3</sup> With different pipeline parallel (PP) sizes, each pair of stages transfers only the layers they share. Mooncake matches layers by name, including individually addressable layers in packed rows.
 
 <sup>4</sup> With prefix caching, set [`mamba_checkpoint_backoff`](mooncake_connector_usage.md#kv_connector_extra_config) to the same value on P and D. Enable it to let D cache the recurrent state at the last prompt checkpoint.
 
@@ -28,6 +28,7 @@ Heterogeneous configurations use different settings on P and D. The [transfer mo
 
 | Feature | Request (push) | Layerwise (push) | Pull |
 | --- | --- | --- | --- |
+| Heterogeneous TP for GDN | 🟠<sup>2</sup> | ❌ | 🟠<sup>2</sup> |
 | `kv_both` | ✅ | ❌ | ❔ |
 | [Prefill context parallelism (PCP)](mooncake_connector_usage.md#prefill-context-parallelism-pcp) | 🟠<sup>5</sup> | 🟠<sup>5</sup> | ❔<sup>5</sup> |
 | FULL CUDA graphs on P | Backend-dependent | ❌ | Backend-dependent |
@@ -45,14 +46,15 @@ Set `--decode-context-parallel-size 1` on both sides.
 
 ### What must match between P and D
 
-- Mooncake connector, transfer engine and `transfer_mode`. For pull, leave `transfer_mode` at its default.
+- Mooncake connector, transfer engine and `transfer_mode`. For pull, leave `transfer_mode` at its default. Upgrade P and D together when the handshake format changes.
 - Target model, revision, model dtype and KV cache dtype. Mooncake does not check model identity.
-- Logical block size, kernel block size and KV layout for each paired cache group.
+- Logical and kernel block sizes for each paired layer. At equal TP sizes, the page sizes must also match.
 - [`kv_lease_duration`](mooncake_connector_usage.md#kv_connector_extra_config), if enabled.
 
 ### What can differ between P and D
 
 - Number of KV cache blocks.
+- Physical KV layout when both cache specs expose compatible views of each layer (e.g. `LBHNC` and `LBNHC`).
 - TP, PP and PCP sizes, subject to the restrictions above.
 - `layerwise_transfer_interval`, which only P uses.
 
@@ -64,6 +66,6 @@ On Qwen3.5, match `num_speculative_tokens` because it changes the GDN convolutio
 
 ### Recurrent state
 
-Use equal TP sizes for GDN. Layerwise transfer rejects unequal TP sizes for recurrent and ring states. Request and pull can silently copy the wrong GDN state shards.
+For Qwen3.5 GDN without ReplaySSM, request and pull shard the Q, K and V convolution channels independently and the recurrent state by value head. Use equal TP sizes with ReplaySSM. Layerwise transfer requires equal TP sizes for all recurrent and ring states.
 
-Match each state component's shape, dtype and byte offset, and allocate the same number of Mamba scratch blocks on both sides. Request and pull can accept incompatible states when the padded page sizes match.
+Match the global shape and dtype of each state component. Allocate the same number of Mamba scratch blocks on both sides. Request and pull do not check the scratch block count.
