@@ -63,6 +63,7 @@ def _setup(*, mamba=False, empty=False):
         moriio_config=SimpleNamespace(defer_timeout=60),
         is_producer=True,
         mode=MoRIIOMode.WRITE,
+        _sends_write_heartbeats=False,
         transfer_id_to_request_id={},
         _pending_unmapped_acks=[],
         _consumer_notification_counts={},

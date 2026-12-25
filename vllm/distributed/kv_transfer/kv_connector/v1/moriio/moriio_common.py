@@ -568,6 +568,11 @@ class MoRIIOConstants:
     # How long a WRITE decode waits for write_done before it fails the request.
     # Overridable via kv_connector_extra_config["write_recv_timeout"].
     DEFAULT_WRITE_RECV_TIMEOUT = 540.0
+    # WRITE: the prefill renews each receive every lease/6 seconds, and each
+    # renewal extends the decode's deadline by 2/3 of the lease (NIXL's lease
+    # rule, pointed from P to D). Overridable on the decode via
+    # kv_connector_extra_config["kv_lease_duration"].
+    DEFAULT_KV_LEASE_DURATION = 30.0
 
 
 # The router embeds both zmq_addresses in the request_id:
@@ -666,6 +671,11 @@ class MoRIIOConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     # WRITE producer: transfers whose decode blocks arrived, or that the decode
     # released without allocating (prefill_admission="after_decode_alloc").
     allocated_transfer_ids: set[TransferId] = field(default_factory=set)
+    # WRITE consumer: transfers the prefill renewed since the last step, and
+    # transfers whose writers all reported (the receive may still wait on
+    # another connector).
+    heartbeat_transfer_ids: set[TransferId] = field(default_factory=set)
+    written_transfer_ids: set[TransferId] = field(default_factory=set)
 
     def aggregate(
         self, other: KVConnectorWorkerMetadata
@@ -674,6 +684,8 @@ class MoRIIOConnectorWorkerMetadata(KVConnectorWorkerMetadata):
         return MoRIIOConnectorWorkerMetadata(
             self.blocks_to_zero | other.blocks_to_zero,
             self.allocated_transfer_ids | other.allocated_transfer_ids,
+            self.heartbeat_transfer_ids | other.heartbeat_transfer_ids,
+            self.written_transfer_ids | other.written_transfer_ids,
         )
 
 
@@ -686,6 +698,10 @@ class MoRIIOConnectorMetadata(KVConnectorMetadata):
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
         self.order_reads_after_compute_stream = False
         self.unzeroed_read_block_ids: set[int] = set()
+        # WRITE producer: transfers to start renewing, with the decode's
+        # hosts and per-pod DP size, and transfers to stop renewing.
+        self.heartbeat_start: dict[TransferId, tuple[list[str], int]] = {}
+        self.heartbeat_stop: set[TransferId] = set()
 
     def __repr__(self):
         return (

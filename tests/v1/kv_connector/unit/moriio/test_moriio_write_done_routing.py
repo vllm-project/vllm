@@ -389,6 +389,7 @@ def test_fanout_write_done_notifies_every_target_after_completion():
 
 def test_write_blocks_for_req_forwards_routing_to_schedule_write():
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
+    worker._sends_write_heartbeats = False
     worker.tp_rank = 0
     worker.world_size = 1
     worker.use_mla = False
@@ -418,6 +419,7 @@ def test_write_blocks_for_req_forwards_routing_to_schedule_write():
 
 def test_write_blocks_for_req_falls_back_when_multi_pod_hosts_empty():
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
+    worker._sends_write_heartbeats = False
     worker.tp_rank = 0
     worker.world_size = 1
     worker.use_mla = False
@@ -446,6 +448,7 @@ def test_write_blocks_for_req_falls_back_when_multi_pod_hosts_empty():
 
 def test_write_blocks_for_req_schedules_mla_write_fanout():
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
+    worker._sends_write_heartbeats = False
     worker.tp_rank = 1
     worker.world_size = 2
     worker.use_mla = True
@@ -691,6 +694,7 @@ def test_write_scheduler_waits_for_worker_ack_past_defer_deadline():
         _deferred_send_deadlines={"req-1": (time.monotonic() - 1.0, "tA")},
         _pending_sent_acks={},
         unmap_request_id=lambda *args, **kwargs: None,
+        _write_stop_heartbeat=lambda request_id: None,
     )
     output = SimpleNamespace(finished_sending=set())
 
@@ -710,6 +714,8 @@ def test_write_producer_admits_request_after_decode_blocks(wait_for_decode_alloc
     if wait_for_decode_alloc:
         wrapper.new_allocated_transfer_ids = []
     worker = SimpleNamespace(
+        mode=MoRIIOMode.WRITE,
+        is_producer=True,
         _wait_for_decode_alloc=wait_for_decode_alloc,
         moriio_wrapper=wrapper,
         _failed_read_block_ids_to_zero=set(),
@@ -762,6 +768,7 @@ def test_write_failed_is_reported_as_failed_recving_on_owning_rank():
         transfer_id_to_request_id={"tA": "req-1"},
         _unmatched_write_failures=OrderedDict(),
         _failed_sync_recving=set(),
+        _written_transfer_ids=set(),
         get_finished=lambda: (set(), set()),
     )
 
@@ -779,6 +786,8 @@ def test_write_rejects_unmappable_tp_before_scheduling_any_layer(
     from unittest.mock import Mock
 
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
+
+    worker._sends_write_heartbeats = False
     worker._has_mamba = True
     worker.use_mla = False
     worker.tp_rank = 0
@@ -947,6 +956,7 @@ def write_producer(monkeypatch, producer_role):
     wrapper = _real_wrapper()
     vars(wrapper).update(async_wait_reqid=lambda: None, paths={})
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
+    worker._sends_write_heartbeats = False
     vars(worker).update(
         is_producer=True,
         mode=MoRIIOMode.WRITE,
@@ -1247,6 +1257,8 @@ def test_decode_release_admits_held_prefill():
     wrapper = _real_wrapper()
     wrapper.new_allocated_transfer_ids = []
     worker = SimpleNamespace(
+        mode=MoRIIOMode.WRITE,
+        is_producer=True,
         _wait_for_decode_alloc=True,
         moriio_wrapper=wrapper,
         _failed_read_block_ids_to_zero=set(),

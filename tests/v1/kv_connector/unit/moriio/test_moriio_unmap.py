@@ -103,6 +103,7 @@ def _worker(wrapper):
     worker.moriio_wrapper = wrapper
     worker.transfer_id_to_request_id = {}
     worker._unmatched_write_completions = set()
+    worker._written_transfer_ids = set()
     return worker
 
 
