@@ -17,14 +17,15 @@ Default comparison against origin/main:
         --baseline origin/main bench
     The baseline ref must have an official wheel at
     https://wheels.vllm.ai/<commit>.
+    `--mode gpu` needs only `--gpu-gib`. Other modes also need `--cpu-gib`.
 
 Run selected scenarios:
     python benchmarks/kv_offload/benchmark.py --model MODEL
         --mode tiering --gpu-gib 8 --cpu-gib 16 bench --scenario fit-c16
 
-Run the old tiering suite:
-    python benchmarks/kv_offload/benchmark.py --model openai/gpt-oss-120b
-        --tensor-parallel-size 2 --mode fs --fs-dir /mnt/nvme bench --full
+Run the concurrent suite:
+    python benchmarks/kv_offload/benchmark.py --model MODEL
+        --gpu-gib 8 --cpu-gib 16 bench --full
 
 List scenarios:
     python benchmarks/kv_offload/benchmark.py list
@@ -52,7 +53,6 @@ from utils import (
     METRICS,
     WHEEL_INDEX,
     GuideLLM,
-    KVCacheCalibration,
     VLLMServer,
     compare,
     installed_commit,
@@ -64,7 +64,6 @@ DEFAULT_BASELINE = "origin/main"
 DEFAULT_SCENARIO = "reload-decode"
 PORT = 8000
 BLOCK_SIZE = 64
-PER_GROUP_BLOCK_BYTES = os.environ.get("PER_GROUP_BLOCK_BYTES")
 
 BENCH_MAX_SECONDS = 420
 BENCH_RANDOM_SEED = 889
@@ -92,38 +91,6 @@ def _cell(v: object) -> str:
     return str(v)
 
 
-@dataclass
-class Capacity:
-    """Tier capacity given as requests or bytes; materialize fills both."""
-
-    requests: int | None = None
-    bytes: int | None = None
-
-    def __post_init__(self) -> None:
-        assert self.requests is None or self.bytes is None, (
-            "at most one of requests or bytes may be set"
-        )
-
-    def get_num_requests(self) -> int:
-        assert self.requests is not None, "not materialized"
-        return self.requests
-
-    def get_num_bytes(self) -> int:
-        assert self.bytes is not None, "not materialized"
-        return self.bytes
-
-    def materialize(self, max_per_request_bytes: float) -> None:
-        if self.bytes is None:
-            assert self.requests is not None
-            self.bytes = int(self.requests * max_per_request_bytes)
-        if self.requests is None:
-            assert self.bytes is not None
-            self.requests = int(self.bytes // max_per_request_bytes)
-
-    def is_materialized(self) -> bool:
-        return all([x is not None for x in [self.bytes, self.requests]])
-
-
 @dataclass(frozen=True)
 class FsOptions:
     root_dir: Path
@@ -144,26 +111,18 @@ class FsOptions:
 
 @dataclass
 class Scenario:
-    """One benchmark configuration; add entries to SCENARIOS to extend."""
+    """One request workload; add entries to SCENARIOS to extend."""
 
     name: str
     desc: str
-    gpu: Capacity
-    cpu: Capacity
     prefix_tokens: int
     isl_tokens: int = BENCH_PROMPT_TOKENS
     output_tokens: int = PHASES["prefill"]
     turns: int = BENCH_TURNS
-    offload_block_size: int = BLOCK_SIZE
     profile: str = "concurrent"
     concurrency: int | None = None
     request_rate: float | None = None
     prefix_count: int | None = None
-    gpu_bytes_are_per_rank: bool = False
-    _per_group_block_bytes: float | None = None
-
-    def needs_calibration(self) -> bool:
-        return self.gpu.bytes is None or self.cpu.bytes is None
 
     def max_request_tokens(self) -> int:
         """Tokens one request occupies, including generated output.
@@ -176,53 +135,7 @@ class Scenario:
             + 16
         )
 
-    def max_per_request_bytes(self, per_group_block_bytes: float) -> float:
-        """Worst-case KV bytes resident for one request at its last turn.
-
-        For gpt-oss-120b,
-        FA group: full token history at BLOCK_SIZE tokens per block.
-        SWA group: bounded by the 128-token sliding window (2 blocks).
-        """
-        fa_tokens = (
-            self.prefix_tokens
-            + self.turns * self.isl_tokens
-            + (self.turns - 1) * self.output_tokens
-        )
-        fa_blocks = fa_tokens / BLOCK_SIZE
-        swa_blocks = 128 / BLOCK_SIZE
-        return (fa_blocks + swa_blocks) * per_group_block_bytes
-
-    def materialize(self, per_group_block_bytes: float | None) -> None:
-        """Resolve each tier's bytes/requests."""
-        if not self.needs_calibration():
-            if self.gpu.requests is None:
-                self.gpu.requests = 0
-            if self.cpu.requests is None:
-                self.cpu.requests = 0
-            return
-        if per_group_block_bytes is None:
-            raise RuntimeError(
-                f"{self.name} needs --gpu-gib/--cpu-gib or gpt-oss calibration"
-            )
-        self._per_group_block_bytes = per_group_block_bytes
-        max_per_request = self.max_per_request_bytes(per_group_block_bytes)
-        self.gpu.materialize(max_per_request)
-        self.cpu.materialize(max_per_request)
-
-    def kv_cache_bytes_per_rank(self, tensor_parallel_size: int) -> int:
-        total_or_rank = self.gpu.get_num_bytes()
-        if self.gpu_bytes_are_per_rank:
-            return total_or_rank
-        return total_or_rank // tensor_parallel_size
-
     def describe(self) -> None:
-        def tier_str(t: Capacity) -> str:
-            if t.bytes is None and t.requests is None:
-                return "unset"
-            bytes_s = f"{t.bytes / 1024**3:.1f}G" if t.bytes is not None else "?"
-            reqs_s = t.requests if t.requests is not None else "?"
-            return f"{bytes_s} ({reqs_s} requests)"
-
         load = (
             f"request_rate={self.request_rate}"
             if self.profile == "constant"
@@ -230,51 +143,19 @@ class Scenario:
         )
         s = f"==== {self.name} == \n"
         s += f" description: {self.desc}\n"
-        s += (
-            f"  profile={self.profile} {load} turns={self.turns} "
-            f"offload_block_size={self.offload_block_size}\n"
-        )
+        s += f"  profile={self.profile} {load} turns={self.turns}\n"
         s += (
             f"  prefix_tokens={self.prefix_tokens} "
             f"prefix_count={self.prefix_count} "
             f"isl_tokens={self.isl_tokens} "
             f"output_tokens={self.output_tokens}\n"
         )
-        s += f"  gpu={tier_str(self.gpu)}\n"
-        s += f"  cpu={tier_str(self.cpu)}\n"
         print(s)
-
-
-def _tiering_scenario(
-    name: str,
-    desc: str,
-    concurrency: int,
-    prefix_tokens: int,
-    gpu_requests: int,
-    cpu_requests: int,
-    *,
-    offload_block_size: int = BLOCK_SIZE,
-    isl_tokens: int = BENCH_PROMPT_TOKENS,
-    phase: str = "prefill",
-) -> Scenario:
-    return Scenario(
-        name,
-        desc,
-        gpu=Capacity(requests=gpu_requests),
-        cpu=Capacity(requests=cpu_requests),
-        prefix_tokens=prefix_tokens,
-        isl_tokens=isl_tokens,
-        output_tokens=PHASES[phase],
-        offload_block_size=offload_block_size,
-        concurrency=concurrency,
-    )
 
 
 RELOAD_DECODE = Scenario(
     DEFAULT_SCENARIO,
-    "fixed request rate with GPU KV pressure, CPU reloads, and ongoing decode",
-    gpu=Capacity(),
-    cpu=Capacity(),
+    "fixed request rate with shared prefixes and ongoing decode",
     prefix_tokens=RELOAD_PREFIX_TOKENS,
     isl_tokens=RELOAD_ISL_TOKENS,
     output_tokens=RELOAD_OUTPUT_TOKENS,
@@ -282,118 +163,56 @@ RELOAD_DECODE = Scenario(
     profile="constant",
     request_rate=RELOAD_REQUEST_RATE,
     prefix_count=RELOAD_PREFIX_COUNT,
-    gpu_bytes_are_per_rank=True,
 )
 
-QUICK = [
-    _tiering_scenario(
+CONCURRENT_SCENARIOS = [
+    Scenario(
         "fit-c16",
-        "cpu kv cache barely used: fits in gpu",
-        16,
-        20_000,
-        17,
-        36,
+        "16 concurrent streams with 20k-token shared prefixes",
+        prefix_tokens=20_000,
+        concurrency=16,
     ),
-    _tiering_scenario(
+    Scenario(
         "tight-c32",
-        "cpu kv cache heavily used, never overflows",
-        32,
-        20_000,
-        17,
-        36,
+        "32 concurrent streams with 20k-token shared prefixes",
+        prefix_tokens=20_000,
+        concurrency=32,
     ),
-    _tiering_scenario(
+    Scenario(
         "overflow-c64",
-        "cpu kv cache overflows, triggering promotion allocation errors",
-        64,
-        20_000,
-        17,
-        36,
+        "64 concurrent streams with 20k-token shared prefixes",
+        prefix_tokens=20_000,
+        concurrency=64,
     ),
-    _tiering_scenario(
-        "overflow-c64-large-files",
-        "effect of promoting/storing large (1024-token) vs small blocks",
-        64,
-        20_000,
-        17,
-        36,
-        offload_block_size=1024,
-    ),
-    _tiering_scenario(
+    Scenario(
         "overflow-c64-mixed",
-        "cpu kv cache overflows, triggering promotion allocation errors;"
-        " prefill + decode",
-        64,
-        20_000,
-        17,
-        36,
-        phase="mixed",
+        "64 concurrent streams with 20k-token prefixes; prefill + decode",
+        prefix_tokens=20_000,
+        output_tokens=PHASES["mixed"],
+        concurrency=64,
     ),
-    _tiering_scenario(
+    Scenario(
         "large-ctx-c16",
-        "Large context prompts with barely enough space in GPU for a few"
-        "requests in GPU; CPU can hold a bit more.",
-        16,
-        100_000,
-        4,
-        8,
+        "16 concurrent streams with 100k-token shared prefixes",
+        prefix_tokens=100_000,
+        concurrency=16,
     ),
-    _tiering_scenario(
-        "staging-cpu",
-        "cpu cache is just a staging area (small cpu, big gpu)",
-        64,
-        20_000,
-        32,
-        16,
+    Scenario(
+        "large-ctx-c64",
+        "64 concurrent streams with 100k-token shared prefixes",
+        prefix_tokens=100_000,
+        concurrency=64,
+    ),
+    Scenario(
+        "small-ctx-c64",
+        "64 concurrent streams with 5k-token prefixes and 1k ISL",
+        prefix_tokens=5_000,
+        isl_tokens=1024,
+        concurrency=64,
     ),
 ]
 
-TIERING_SCENARIOS = QUICK + [
-    _tiering_scenario(
-        "buffered-cpu",
-        "cpu cache has slack beyond stores and promotions",
-        64,
-        20_000,
-        32,
-        100,
-    ),
-    _tiering_scenario(
-        "large-ctx-large-cpu",
-        "100k context with a large cpu tier. But not large enough to hold all requests",
-        64,
-        100_000,
-        4,
-        50,
-    ),
-    _tiering_scenario(
-        "large-ctx-small-cpu",
-        "100k context with a small cpu tier; (Triggers CPU overflow)",
-        64,
-        100_000,
-        4,
-        10,
-    ),
-    _tiering_scenario(
-        "small-ctx-large-cpu",
-        "5k context, 1k subsequent ISL, big cpu tier (No CPU overflow)",
-        64,
-        5_000,
-        24,
-        96,
-        isl_tokens=1024,
-    ),
-    _tiering_scenario(
-        "small-ctx-small-cpu",
-        "5k context, 1k subsequent ISL, small cpu tier; (Triggers CPU overflow)",
-        64,
-        5_000,
-        24,
-        32,
-        isl_tokens=1024,
-    ),
-]
-
-SCENARIOS = [RELOAD_DECODE, *TIERING_SCENARIOS]
+SCENARIOS = [RELOAD_DECODE, *CONCURRENT_SCENARIOS]
 
 
 def clone_scenario(spec: Scenario) -> Scenario:
@@ -419,13 +238,7 @@ def apply_intensity_overrides(spec: Scenario, args: argparse.Namespace) -> Scena
         updates["output_tokens"] = args.output_tokens
     if getattr(args, "isl_tokens", None) is not None:
         updates["isl_tokens"] = args.isl_tokens
-    spec = replace(spec, **updates)
-    if getattr(args, "gpu_gib", None) is not None:
-        spec.gpu = Capacity(bytes=gib(args.gpu_gib))
-        spec.gpu_bytes_are_per_rank = True
-    if getattr(args, "cpu_gib", None) is not None:
-        spec.cpu = Capacity(bytes=gib(args.cpu_gib))
-    return spec
+    return replace(spec, **updates)
 
 
 def select_scenarios(args: argparse.Namespace) -> list[Scenario]:
@@ -435,26 +248,16 @@ def select_scenarios(args: argparse.Namespace) -> list[Scenario]:
             Scenario(
                 "adhoc",
                 "ad-hoc scenario",
-                gpu=Capacity(
-                    args.gpu_requests,
-                    gib(args.gpu_gib) if args.gpu_gib is not None else None,
-                ),
-                cpu=Capacity(
-                    args.cpu_requests,
-                    gib(args.cpu_gib) if args.cpu_gib is not None else None,
-                ),
                 prefix_tokens=args.prefix_tokens,
                 isl_tokens=args.isl_tokens or BENCH_PROMPT_TOKENS,
                 output_tokens=PHASES[args.phase or "prefill"],
-                offload_block_size=args.offload_block_size,
                 concurrency=args.concurrency,
                 request_rate=args.request_rate,
                 profile="constant" if args.request_rate is not None else "concurrent",
-                gpu_bytes_are_per_rank=args.gpu_gib is not None,
             )
         ]
     elif args.command == "bench" and args.full:
-        specs = list(TIERING_SCENARIOS)
+        specs = list(CONCURRENT_SCENARIOS)
     elif getattr(args, "scenario", None):
         specs = [by_name[n] for n in args.scenario]
     else:
@@ -464,7 +267,8 @@ def select_scenarios(args: argparse.Namespace) -> list[Scenario]:
 
 def build_kv_transfer_config(
     mode: str,
-    spec: Scenario,
+    cpu_bytes: int,
+    offload_block_size: int,
     engine_id: str,
     fs_options: FsOptions | None = None,
 ) -> dict | None:
@@ -472,9 +276,9 @@ def build_kv_transfer_config(
     if mode == "gpu":
         return None
     extra: dict[str, object] = {
-        "cpu_bytes_to_use": spec.cpu.get_num_bytes(),
+        "cpu_bytes_to_use": cpu_bytes,
         "eviction_policy": "lru",
-        "block_size": spec.offload_block_size,
+        "block_size": offload_block_size,
     }
     if mode in {"tiering", "fs"}:
         extra["spec_name"] = "TieringOffloadingSpec"
@@ -502,6 +306,9 @@ class BenchmarkRun:
         model: str,
         tensor_parallel_size: int,
         python: Path,
+        gpu_bytes: int,
+        cpu_bytes: int | None,
+        offload_block_size: int,
         fs_options: FsOptions | None = None,
     ) -> None:
         self.fs_options = fs_options
@@ -512,6 +319,9 @@ class BenchmarkRun:
         self.model = model
         self.tensor_parallel_size = tensor_parallel_size
         self.python = python
+        self.gpu_bytes = gpu_bytes
+        self.cpu_bytes = cpu_bytes
+        self.offload_block_size = offload_block_size
         self.shm_engine_id = f"benchmark_{os.getpid()}"
         self.run_dir = session_dir / spec.name
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -532,7 +342,7 @@ class BenchmarkRun:
             self.model,
             BLOCK_SIZE,
             self.tensor_parallel_size,
-            self.spec.kv_cache_bytes_per_rank(self.tensor_parallel_size),
+            self.gpu_bytes,
             self.spec.max_request_tokens(),
             config_path,
             self.port,
@@ -561,9 +371,9 @@ class BenchmarkRun:
                     )
                 },
             }
-        if self.spec.name == DEFAULT_SCENARIO and not result.get("load_count"):
+        if self.mode != "gpu" and not result.get("load_count"):
             print(
-                "WARNING: reload-decode recorded no KV loads; "
+                "WARNING: recorded no KV loads; "
                 "lower --gpu-gib so prefixes leave the GPU cache, "
                 "and keep --cpu-gib large enough to retain those prefixes"
             )
@@ -583,7 +393,11 @@ class BenchmarkRun:
 
     def _write_config(self, path: Path) -> Path | None:
         config = build_kv_transfer_config(
-            self.mode, self.spec, self.shm_engine_id, self.fs_options
+            self.mode,
+            0 if self.cpu_bytes is None else self.cpu_bytes,
+            self.offload_block_size,
+            self.shm_engine_id,
+            self.fs_options,
         )
         if config is None:
             print("  GPU mode: skipping KV transfer config.")
@@ -604,6 +418,9 @@ class BenchmarkSession:
         model: str,
         tensor_parallel_size: int,
         python: Path,
+        gpu_bytes: int,
+        cpu_bytes: int | None,
+        offload_block_size: int,
         session_dir: Path,
         fs_options: FsOptions | None = None,
         run_config: dict | None = None,
@@ -616,6 +433,9 @@ class BenchmarkSession:
         self.model = model
         self.tensor_parallel_size = tensor_parallel_size
         self.python = python
+        self.gpu_bytes = gpu_bytes
+        self.cpu_bytes = cpu_bytes
+        self.offload_block_size = offload_block_size
         self.session_dir = session_dir
         self.session_dir.mkdir(parents=True, exist_ok=True)
         self.run_config = run_config or {}
@@ -623,13 +443,14 @@ class BenchmarkSession:
 
     def run(self) -> list[dict]:
         print(f"Session dir: {self.session_dir}/")
-        max_gpu = max(spec.gpu.get_num_bytes() for spec in self.specs)
-        max_cpu = max(spec.cpu.get_num_bytes() for spec in self.specs)
+        cpu_gib = (
+            "n/a" if self.cpu_bytes is None else f"{self.cpu_bytes / 1024**3:.1f} G"
+        )
         print(
             f"{len(self.specs)} runs : "
             f"~{len(self.specs) * (self.max_seconds + 120) // 60} min total ; "
-            f" max gpu memory {max_gpu / 1024**3:.1f} G ; "
-            f" max cpu memory {max_cpu / 1024**3:.1f} G ; "
+            f" gpu memory {self.gpu_bytes / 1024**3:.1f} G ; "
+            f" cpu memory {cpu_gib} ; "
         )
 
         for i, spec in enumerate(self.specs, 1):
@@ -645,6 +466,9 @@ class BenchmarkSession:
                     self.model,
                     self.tensor_parallel_size,
                     self.python,
+                    self.gpu_bytes,
+                    self.cpu_bytes,
+                    self.offload_block_size,
                     self.fs_options,
                 ).execute()
             except Exception as exc:
@@ -787,6 +611,8 @@ def run_session(
     label: str,
 ) -> Path:
     print(f"===== {label}: {python} =====")
+    gpu_bytes = gib(args.gpu_gib)
+    cpu_bytes = None if args.mode == "gpu" else gib(args.cpu_gib)
     BenchmarkSession(
         args.mode,
         specs,
@@ -795,6 +621,9 @@ def run_session(
         args.model,
         args.tensor_parallel_size,
         python,
+        gpu_bytes,
+        cpu_bytes,
+        args.offload_block_size,
         session_dir,
         fs_options,
         run_config={
@@ -803,6 +632,9 @@ def run_session(
             "tensor_parallel_size": args.tensor_parallel_size,
             "mode": args.mode,
             "python": str(python),
+            "gpu_gib": args.gpu_gib,
+            "cpu_gib": args.cpu_gib,
+            "offload_block_size": args.offload_block_size,
             "scenarios": [spec.name for spec in specs],
         },
     ).run()
@@ -869,6 +701,13 @@ def add_runtime_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--output-tokens", type=int, help="generated tokens per turn")
     parser.add_argument("--isl-tokens", type=int, help="per-turn prompt tokens")
     parser.add_argument(
+        "--offload-block-size",
+        type=int,
+        default=BLOCK_SIZE,
+        help="KV block_size (tokens) written to the offload tier "
+        "(default: %(default)s)",
+    )
+    parser.add_argument(
         "--baseline",
         default=DEFAULT_BASELINE,
         help="baseline git ref for A/B compare (default: %(default)s); "
@@ -927,7 +766,7 @@ def build_parser() -> argparse.ArgumentParser:
     bench.add_argument(
         "--full",
         action="store_true",
-        help="run the tiering scenario suite instead of reload-decode",
+        help="run the concurrent scenario suite instead of reload-decode",
     )
 
     bench_scenario = subparsers.add_parser(
@@ -942,20 +781,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=[sc.name for sc in SCENARIOS],
     )
 
-    subparsers.add_parser(
-        "calibrate",
-        help="print the calibrated per-attention-group block size",
-    )
-
     run = subparsers.add_parser("run", help="run one scenario built from explicit args")
-    run.add_argument(
-        "--offload-block-size",
-        type=int,
-        required=True,
-        help="KV block_size (tokens) written to the offload tier",
-    )
-    run.add_argument("--cpu-requests", type=int, help="CPU tier capacity in requests")
-    run.add_argument("--gpu-requests", type=int, help="GPU tier capacity in requests")
     run.add_argument(
         "--phase", choices=sorted(PHASES), help="prefill or mixed (default: prefill)"
     )
@@ -974,7 +800,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _require_runtime_args(
-    parser: argparse.ArgumentParser, args: argparse.Namespace, specs: list[Scenario]
+    parser: argparse.ArgumentParser, args: argparse.Namespace
 ) -> None:
     if not args.model:
         parser.error("--model is required")
@@ -984,10 +810,10 @@ def _require_runtime_args(
         parser.error("run requires --prefix-tokens")
     if args.command == "run" and args.concurrency is None and args.request_rate is None:
         parser.error("run requires --concurrency or --request-rate")
-    if any(spec.name == DEFAULT_SCENARIO for spec in specs) and (
-        args.gpu_gib is None or args.cpu_gib is None
-    ):
-        parser.error("reload-decode requires --gpu-gib and --cpu-gib")
+    if args.gpu_gib is None:
+        parser.error("--gpu-gib is required")
+    if args.mode != "gpu" and args.cpu_gib is None:
+        parser.error(f"--mode {args.mode} requires --cpu-gib")
 
 
 def _main() -> None:
@@ -1007,35 +833,12 @@ def _main() -> None:
         )
         return
 
-    if args.command == "calibrate":
-        if not args.model:
-            parser.error("--model is required")
-        per_group_block_bytes = KVCacheCalibration(
-            args.model,
-            args.tensor_parallel_size,
-            BLOCK_SIZE,
-            PER_GROUP_BLOCK_BYTES,
-        ).from_engine()
-        print(f"PER_GROUP_BLOCK_BYTES={per_group_block_bytes}")
-        return
-
     fs_options = parse_fs_options(parser, args)
     if args.command == "bench" and args.full and args.scenario:
         parser.error("use either --full or --scenario")
     specs = select_scenarios(args)
-    _require_runtime_args(parser, args, specs)
-
-    per_group_block_bytes = None
-    if any(spec.needs_calibration() for spec in specs):
-        per_group_block_bytes = KVCacheCalibration(
-            args.model,
-            args.tensor_parallel_size,
-            BLOCK_SIZE,
-            PER_GROUP_BLOCK_BYTES,
-        ).resolve()
-        print(f" ===== Using GPU per-group block bytes: {per_group_block_bytes} =====")
+    _require_runtime_args(parser, args)
     for spec in specs:
-        spec.materialize(per_group_block_bytes)
         spec.describe()
 
     try:

@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -40,12 +41,21 @@ def test_default_bench_selects_reload_decode():
     assert [spec.name for spec in specs] == ["reload-decode"]
     assert specs[0].profile == "constant"
     assert specs[0].request_rate == benchmark.RELOAD_REQUEST_RATE
-    assert specs[0].gpu.get_num_bytes() == benchmark.gib(1)
-    assert specs[0].cpu.get_num_bytes() == benchmark.gib(2)
-    assert specs[0].gpu_bytes_are_per_rank is True
-    assert benchmark.RELOAD_DECODE.gpu.bytes is None
-    assert benchmark.RELOAD_DECODE.cpu.bytes is None
+    assert specs[0].prefix_tokens == benchmark.RELOAD_PREFIX_TOKENS
+    assert specs[0].prefix_count == benchmark.RELOAD_PREFIX_COUNT
     assert specs[0].max_request_tokens() == 2576
+    assert set(asdict(specs[0])) == {
+        "name",
+        "desc",
+        "prefix_tokens",
+        "isl_tokens",
+        "output_tokens",
+        "turns",
+        "profile",
+        "concurrency",
+        "request_rate",
+        "prefix_count",
+    }
 
 
 def test_scenario_selection_and_intensity_overrides():
@@ -79,43 +89,71 @@ def test_scenario_selection_and_intensity_overrides():
         assert spec.prefix_tokens == 1024
         assert spec.prefix_count == 8
         assert spec.output_tokens == 128
-        assert spec.gpu.get_num_bytes() == benchmark.gib(0.5)
-        assert spec.cpu.get_num_bytes() == benchmark.gib(1.5)
 
 
-def test_full_bench_keeps_tiering_suite():
+def test_full_bench_keeps_concurrent_suite():
     args = _parse(["--model", "dummy", "bench", "--full"])
     specs = benchmark.select_scenarios(args)
     assert [spec.name for spec in specs] == [
-        spec.name for spec in benchmark.TIERING_SCENARIOS
+        spec.name for spec in benchmark.CONCURRENT_SCENARIOS
     ]
     assert "reload-decode" not in {spec.name for spec in specs}
 
 
 def test_cpu_mode_uses_default_cpu_offloading_spec():
-    spec = benchmark.clone_scenario(benchmark.RELOAD_DECODE)
-    spec.cpu = benchmark.Capacity(bytes=benchmark.gib(2))
-    config = benchmark.build_kv_transfer_config("cpu", spec, "engine")
+    config = benchmark.build_kv_transfer_config(
+        "cpu", benchmark.gib(2), benchmark.BLOCK_SIZE, "engine"
+    )
     assert config is not None
     extra = config["kv_connector_extra_config"]
     assert "spec_name" not in extra
     assert extra["cpu_bytes_to_use"] == benchmark.gib(2)
+    assert extra["block_size"] == benchmark.BLOCK_SIZE
 
 
 def test_tiering_and_fs_modes_set_tiering_spec(tmp_path: Path):
-    spec = benchmark.clone_scenario(benchmark.RELOAD_DECODE)
-    spec.cpu = benchmark.Capacity(bytes=benchmark.gib(2))
-    tiering = benchmark.build_kv_transfer_config("tiering", spec, "engine")
+    tiering = benchmark.build_kv_transfer_config(
+        "tiering", benchmark.gib(2), benchmark.BLOCK_SIZE, "engine"
+    )
     assert tiering is not None
     assert tiering["kv_connector_extra_config"]["spec_name"] == "TieringOffloadingSpec"
     assert "secondary_tiers" not in tiering["kv_connector_extra_config"]
 
     fs_options = benchmark.FsOptions(tmp_path / "bench-scratch", 4, 4)
-    fs_config = benchmark.build_kv_transfer_config("fs", spec, "engine", fs_options)
+    fs_config = benchmark.build_kv_transfer_config(
+        "fs", benchmark.gib(2), 1024, "engine", fs_options
+    )
     assert fs_config is not None
     extra = fs_config["kv_connector_extra_config"]
     assert extra["spec_name"] == "TieringOffloadingSpec"
+    assert extra["block_size"] == 1024
     assert extra["secondary_tiers"][0]["type"] == "fs"
+
+
+def test_gpu_mode_requires_only_gpu_gib():
+    parser = benchmark.build_parser()
+    args = parser.parse_args(
+        ["--model", "dummy", "--mode", "gpu", "--gpu-gib", "1", "bench"]
+    )
+    benchmark._require_runtime_args(parser, args)
+    config = benchmark.build_kv_transfer_config(
+        "gpu", 0, benchmark.BLOCK_SIZE, "engine"
+    )
+    assert config is None
+
+
+def test_offload_modes_require_cpu_gib():
+    parser = benchmark.build_parser()
+    args = parser.parse_args(["--model", "dummy", "--gpu-gib", "1", "bench"])
+    with pytest.raises(SystemExit):
+        benchmark._require_runtime_args(parser, args)
+
+
+def test_serving_runs_require_gpu_gib():
+    parser = benchmark.build_parser()
+    args = parser.parse_args(["--model", "dummy", "--mode", "gpu", "bench"])
+    with pytest.raises(SystemExit):
+        benchmark._require_runtime_args(parser, args)
 
 
 def test_parse_guidellm_itl(tmp_path: Path):
