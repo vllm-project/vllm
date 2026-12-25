@@ -10,12 +10,10 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8_packed_for_deepgemm,
 )
 from vllm.models.hy_v4.nvidia.triton_ihc import triton_ihc_post, triton_ihc_pre
-from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
-    not current_platform.has_device_capability(90)
-    or not ops.ihc_boundary_supported(4, 6144),
-    reason="needs the CUDA ihc_boundary op (sm90+)",
+    not torch.cuda.is_available() or not ops.ihc_boundary_supported(4, 6144),
+    reason="needs the CUDA ihc_boundary op",
 )
 
 HC, MAGNITUDE, HC_EPS, NORM_EPS, VARIANCE_EPS = 4, 2.0, 1e-6, 1e-5, 1e-5
