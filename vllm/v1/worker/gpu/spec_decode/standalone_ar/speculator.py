@@ -413,6 +413,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 seq_lens_cpu_upper_bound=draft_seq_lens_cpu_upper_bound,
                 step=0,
                 slot_mappings=slot_mappings,
+                max_query_len=max_query_len + 1,
             )
             kv_cache_config = self.kv_cache_config
             assert kv_cache_config is not None
