@@ -46,10 +46,18 @@ def test_quantized_draft_head_is_not_shared():
     assert shared is False
 
 
-def test_quantized_target_head_is_not_shared():
-    weight = torch.ones(4, 8)
+@pytest.mark.parametrize(
+    "target_head",
+    [
+        _QuantizedHead(torch.ones(4, 8)),
+        # FP8 per-channel keeps `weight`; torch.equal cannot promote it.
+        _UnquantizedHead(torch.ones(4, 8).to(torch.float8_e4m3fn)),
+    ],
+    ids=["packed", "fp8"],
+)
+def test_quantized_target_head_is_not_shared(target_head):
     shared = _should_share(
-        _eagle(), "has_own_lm_head", _UnquantizedHead(weight), _QuantizedHead(weight)
+        _eagle(), "has_own_lm_head", _UnquantizedHead(torch.ones(4, 8)), target_head
     )
     assert shared is False
 

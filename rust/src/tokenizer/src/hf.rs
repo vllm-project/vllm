@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use fastokens::decoders::Decoder as FastokensDecoder;
+use fastokens::post_processors::ProcessedEncoding;
 use fastokens::{AddedTokenPolicy, Tokenizer as FastokensTokenizer};
 use thiserror_ext::AsReport as _;
 use tokenizers::{
@@ -15,7 +16,7 @@ use tracing::{info, warn};
 use crate::byte_level_decode::{ByteLevelTable, byte_level_token_bytes, decode_byte_level};
 use crate::hf::added_tokens::load_tokenizer_json_with_extra_tokens;
 use crate::incremental::{ByteDecodeStream, DecodeStream};
-use crate::{AddedTokens, IncrementalDecoder, Result, Tokenizer};
+use crate::{AddedTokens, EncodingWithSpecialTokensMask, IncrementalDecoder, Result, Tokenizer};
 
 mod added_tokens;
 
@@ -288,6 +289,30 @@ impl Tokenizer for HuggingFaceTokenizer {
                     .map_err(|error| backend!("encoding failed: {}", error.as_report()))
             }
         }
+    }
+
+    fn encode_with_special_tokens_mask(&self, text: &str) -> Result<EncodingWithSpecialTokensMask> {
+        let (token_ids, mask) = match &self.backend {
+            Backend::Hf { tokenizer, .. } => {
+                let encoding = tokenizer
+                    .encode(text, true)
+                    .map_err(|error| backend!("encoding failed: {}", error.as_report()))?;
+                (
+                    encoding.get_ids().to_vec(),
+                    encoding.get_special_tokens_mask().to_vec(),
+                )
+            }
+            Backend::Fastokens(t) | Backend::FastokensByteLevel { tokenizer: t, .. } => {
+                let encoding: ProcessedEncoding = t
+                    .encode_unpadded(text, true, AddedTokenPolicy::All)
+                    .map_err(|error| backend!("encoding failed: {}", error.as_report()))?;
+                (encoding.ids, encoding.special_tokens_mask)
+            }
+        };
+        Ok(EncodingWithSpecialTokensMask {
+            token_ids,
+            special_tokens_mask: mask.into_iter().map(|added| added == 1).collect(),
+        })
     }
 
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
@@ -587,6 +612,40 @@ mod tests {
     fn fastokens_ordinary_matches_original_encode_with_added_empty() {
         for fused in [false, true] {
             assert_ordinary_matches_added_empty(HuggingFaceTokenizer::new_fastokens, fused);
+        }
+    }
+
+    /// The mask marks the tokens a `TemplateProcessing` post-processor adds
+    /// around the text, but not the same special token spelled in the text,
+    /// identically on both backends.
+    #[test]
+    fn special_tokens_mask_marks_only_post_processor_tokens() {
+        let dir = tempdir().expect("create temp dir");
+        let mut json = ordinary_test_tokenizer_json(false, true);
+        let special = json!({"SpecialToken": {"id": SPECIAL_TOKEN, "type_id": 0}});
+        json["post_processor"] = json!({
+            "type": "TemplateProcessing",
+            "single": [special, {"Sequence": {"id": "A", "type_id": 0}}, special],
+            "pair": [{"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}],
+            "special_tokens": {
+                SPECIAL_TOKEN: {"id": SPECIAL_TOKEN, "ids": [257], "tokens": [SPECIAL_TOKEN]}
+            }
+        });
+        let path = write_tokenizer_json(dir.path(), "template.json", &json);
+        let text = format!("hi{SPECIAL_TOKEN}");
+
+        for constructor in [
+            HuggingFaceTokenizer::new_fastokens,
+            HuggingFaceTokenizer::new_hf,
+        ] {
+            let tokenizer = constructor(&path).expect("load tokenizer");
+            let encoding = tokenizer.encode_with_special_tokens_mask(&text).unwrap();
+            assert_eq!(encoding.token_ids, tokenizer.encode(&text, true).unwrap());
+            assert_eq!(encoding.token_ids[3..], [257, 257]);
+            assert_eq!(
+                encoding.special_tokens_mask,
+                [true, false, false, false, true]
+            );
         }
     }
 
@@ -1019,18 +1078,22 @@ mod tests {
             [
                 TokenAttribution {
                     token_id: 999,
+                    position: 0,
                     anchor: TokenAnchor::ZeroWidth { byte_offset: 0 }
                 },
                 TokenAttribution {
                     token_id: 1,
+                    position: 1,
                     anchor: TokenAnchor::Visible { byte_offset: 0 }
                 },
                 TokenAttribution {
                     token_id: 999,
+                    position: 2,
                     anchor: TokenAnchor::ZeroWidth { byte_offset: 1 }
                 },
                 TokenAttribution {
                     token_id: 2,
+                    position: 3,
                     anchor: TokenAnchor::Visible { byte_offset: 1 }
                 },
             ]

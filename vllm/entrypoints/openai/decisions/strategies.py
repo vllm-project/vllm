@@ -57,7 +57,7 @@ from vllm.multimodal.media import (
 from vllm.multimodal.processing import cached_encode
 from vllm.outputs import RequestOutput
 from vllm.pooling_params import PoolingParams
-from vllm.renderers import ChatParams, TokenizeParams, filter_unset_kwargs
+from vllm.renderers import RawChatParams, TokenizeParams, filter_unset_kwargs
 from vllm.renderers.inputs.preprocess import extract_prompt_components
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
@@ -67,7 +67,7 @@ from vllm.utils.async_utils import make_async
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN, prefix_lm_salt
 
-from . import knowline, slot_prompt
+from . import jev_prompt, knowline, slot_prompt
 from .kanana_images import kanana_fit_image
 from .question_types import (
     LABELS,
@@ -154,8 +154,8 @@ class ReadPromptRequest(OpenAIBaseModel):
     chat_template_kwargs: dict[str, Any] | None = None
     cache_salt: str | None = None
 
-    def build_chat_params(self) -> ChatParams:
-        return ChatParams(chat_template_kwargs=self.chat_template_kwargs or {})
+    def build_chat_params(self) -> RawChatParams:
+        return RawChatParams(chat_template_kwargs=self.chat_template_kwargs)
 
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:
         return TokenizeParams(
@@ -376,12 +376,14 @@ class NextTokenStrategy(ReadStrategy):
     def _generation_prompt(self) -> list[int]:
         """A chat prompt's ids up to the generation prompt, with thinking off."""
         context, tokenizer = self.context, self._tokenizer()
-        params = context.online_renderer.renderer.resolve_chat_params(
-            ChatParams(chat_template_kwargs=_read_template_kwargs({"tokenize": True})),
+        probe_chat_params = context.online_renderer.renderer.resolve_chat_params(
+            RawChatParams(
+                chat_template_kwargs=_read_template_kwargs({"tokenize": True})
+            ),
         )
         probe = tokenizer.apply_chat_template(
             [{"role": "user", "content": "x"}],
-            **params.get_apply_chat_template_kwargs(),
+            **probe_chat_params.get_apply_chat_template_kwargs(),
         )
         if isinstance(probe, str):
             probe = tokenizer.encode(probe, add_special_tokens=False)
@@ -1049,7 +1051,9 @@ class JointSchemaStrategy(ReadStrategy):
             prompt["cache_salt"] = cache_salt
         renderer = self.context.online_renderer.renderer
         try:
-            engine_input = await renderer.process_for_engine_async(prompt, time.time())
+            engine_input = await renderer.process_for_engine_async(
+                prompt, time.time(), skip_mm_cache=True
+            )
         except ValueError as e:
             raise StructuredDecisionError(f"media: {e}") from e
         assert engine_input["type"] == "multimodal"
@@ -1201,7 +1205,8 @@ class JointSchemaStrategy(ReadStrategy):
 
 
 class ClefFlashStrategy(JointSchemaStrategy):
-    """Clef-Flash's joint schema prompt with Qwen3.5 image/video processing."""
+    """Clef-Flash's and Clef-2's joint schema prompt, with their backbone's
+    image/video processing."""
 
     modalities = frozenset({"image", "video"})
     MAX_LENGTH = 16384
@@ -1214,7 +1219,20 @@ class ClefFlashStrategy(JointSchemaStrategy):
         self, media: Mapping[str, Sequence[str]], cache_salt: str | None
     ) -> MultiModalInput:
         connector = self._connector
-        video_io = VideoMediaIO(ImageMediaIO(), num_frames=-1, fps=self.VIDEO_FPS)
+        renderer = self.context.online_renderer.renderer
+        mm_processor = renderer.mm_processor
+        limits = (
+            mm_processor.info.get_video_frame_limits()
+            if media.get("video") and mm_processor is not None
+            else {}
+        )
+        video_io = VideoMediaIO(
+            ImageMediaIO(),
+            num_frames=-1,
+            fps=self.VIDEO_FPS,
+            video_backend="qwen3_vl",
+            **limits,
+        )
         try:
             images, videos = await asyncio.gather(
                 asyncio.gather(
@@ -1244,10 +1262,8 @@ class ClefFlashStrategy(JointSchemaStrategy):
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
         try:
-            engine_input = (
-                await self.context.online_renderer.renderer.process_for_engine_async(
-                    prompt, time.time()
-                )
+            engine_input = await renderer.process_for_engine_async(
+                prompt, time.time(), skip_mm_cache=True
             )
         except ValueError as e:
             raise StructuredDecisionError(f"media: {e}") from e
@@ -2274,6 +2290,234 @@ class SlotLMStrategy(NextTokenStrategy):
         ]
 
 
+class JevAudioStrategy(ReadStrategy):
+    """Qwen-Audio-Jev. Each question is one classify read of the prompt the
+    reference SDK packs (see `jev_prompt`): a system turn holding the request
+    as compact JSON with only that question, then a user turn with the audios
+    and `<decide>`. The model's choice, noul and score heads score `<decide>`;
+    a question's probabilities come from its own heads' rows."""
+
+    task = "classify"
+    modalities = frozenset({"audio"})
+    MAX_AUDIOS = 2
+
+    def __init__(self, context: ReadContext):
+        super().__init__(context)
+        model_config = context.engine_client.model_config
+        hf_config = model_config.hf_config
+        self.max_options = hf_config.max_choice_options
+        self.max_levels = hf_config.max_score_levels
+        # The heads' rows in the classifier: choice, then noul, then score.
+        self.noul_row = self.max_options
+        self.score_row = self.max_options + 1
+        self.max_model_len = model_config.max_model_len
+        self.tokenizer = context.online_renderer.renderer.get_tokenizer()
+        vocab = self.tokenizer.get_vocab()
+        needed = (jev_prompt.DECIDE, jev_prompt.AUDIO_START, jev_prompt.AUDIO_PAD)
+        if missing := [t for t in needed if t not in vocab]:
+            raise ValueError(f"the tokenizer lacks the Jev tokens {missing}")
+
+    def limits(self) -> DecisionLimits:
+        return DecisionLimits(
+            max_questions=64, max_options=self.max_options, labeled=False
+        )
+
+    def render_state(self, state: Any) -> str:
+        """The state is null or the reference's `{"audio": [{"id", "role"}]}`,
+        naming the attached audios in order."""
+        if state is None or state == "" or state == {}:
+            return ""
+        if (
+            not isinstance(state, dict)
+            or state.keys() != {"audio"}
+            or not isinstance(state["audio"], list)
+            or not all(
+                isinstance(a, dict)
+                and a.keys() == {"id", "role"}
+                and isinstance(a["id"], str)
+                and a["id"].strip()
+                and isinstance(a["role"], str)
+                and a["role"] in jev_prompt.AUDIO_ROLES
+                for a in state["audio"]
+            )
+        ):
+            raise StructuredDecisionError(
+                "this model's state is null or "
+                '{"audio": [{"id": ..., "role": "input" | "reference" | '
+                '"comparison"}]}, one entry per attached audio'
+            )
+        return json.dumps(state, ensure_ascii=False)
+
+    def _audio_state(self, state: str, num_audios: int) -> list[dict[str, str]]:
+        if not 1 <= num_audios <= self.MAX_AUDIOS:
+            raise StructuredDecisionError(
+                f"this model reads 1 to {self.MAX_AUDIOS} audios per decision"
+            )
+        if not state:
+            return [{"id": f"audio_{i}", "role": "input"} for i in range(num_audios)]
+        audios = json.loads(state)["audio"]
+        if len(audios) != num_audios:
+            raise StructuredDecisionError(
+                f"the state names {len(audios)} audios, but {num_audios} are attached"
+            )
+        return audios
+
+    def _question(self, q: Question) -> dict[str, Any]:
+        """The question as the reference request writes it."""
+        raw_instructions, raw_criteria = q.raw or (q.instructions, None)
+        if not isinstance(raw_instructions, str) or not raw_instructions.strip():
+            raise StructuredDecisionError(
+                f"question {q.id!r}: this model needs instructions"
+            )
+        name = q.type.name
+        if name == "choice":
+            if not 2 <= len(q.options) <= self.max_options or any(
+                not o.name.strip()
+                or (o.description is not None and not o.description.strip())
+                for o in q.options
+            ):
+                raise StructuredDecisionError(
+                    f"question {q.id!r}: a choice has 2 to {self.max_options} "
+                    "options with non-empty names and descriptions"
+                )
+            criteria: Any = {o.name: o.description for o in q.options}
+        elif name == "noul":
+            if raw_criteria is not None and not (
+                isinstance(raw_criteria, dict)
+                and raw_criteria.keys() == {"true", "false"}
+                and all(isinstance(v, str) and v.strip() for v in raw_criteria.values())
+            ):
+                raise StructuredDecisionError(
+                    f"question {q.id!r}: noul criteria are null or describe both "
+                    "true and false"
+                )
+            criteria = None if raw_criteria is None else dict(raw_criteria)
+        elif name == "score":
+            criteria = [o.name for o in q.options]
+            if not 2 <= len(criteria) <= self.max_levels or any(
+                not level.strip() for level in criteria
+            ):
+                raise StructuredDecisionError(
+                    f"question {q.id!r}: a score has 2 to {self.max_levels} "
+                    "non-empty levels"
+                )
+        else:
+            raise StructuredDecisionError(
+                f"question {q.id!r}: this model does not answer {name!r} questions"
+            )
+        return {
+            "type": name,
+            "instructions": raw_instructions,
+            "criteria": jev_prompt.question_criteria(name, criteria),
+        }
+
+    def prompt_ids(self, audios: list[dict[str, str]], q: Question) -> list[int]:
+        """The question's prompt, with one `<|audio_pad|>` per audio for the
+        processor to expand."""
+        try:
+            text = jev_prompt.request_text(audios, q.id, self._question(q))
+        except ValueError as e:
+            raise StructuredDecisionError(str(e)) from e
+        return jev_prompt.prompt_ids(self.tokenizer, text, len(audios))
+
+    async def read(
+        self,
+        questions: list[Question],
+        instructions: str | None,
+        state: str,
+        *,
+        request_id: str,
+        chat_template_kwargs: dict[str, Any] | None,
+        lora_request: LoRARequest | None,
+        priority: int,
+        cache_salt: str | None = None,
+        trace_headers: Mapping[str, str] | None = None,
+        media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
+    ) -> list[QuestionRead]:
+        if instructions:
+            raise StructuredDecisionError(
+                "this model reads a fixed prompt, so it takes no instructions"
+            )
+        urls = (media or {}).get("audio", ())
+        audios = self._audio_state(state, len(urls))
+        try:
+            waveforms = await asyncio.gather(
+                *map(self._connector.fetch_audio_async, urls)
+            )
+        except (ValueError, OSError) as e:
+            # A missing or unreadable file is the request's fault.
+            raise StructuredDecisionError(f"media: {e}") from e
+
+        renderer = self.context.online_renderer.renderer
+
+        async def engine_input(q: Question) -> MultiModalInput:
+            prompt = TokensPrompt(
+                prompt_token_ids=self.prompt_ids(audios, q),
+                multi_modal_data={"audio": list(waveforms)},
+            )
+            if cache_salt is not None:
+                prompt["cache_salt"] = cache_salt
+            try:
+                processed = await renderer.process_for_engine_async(prompt, time.time())
+            except ValueError as e:
+                raise StructuredDecisionError(f"media: {e}") from e
+            assert processed["type"] == "multimodal"
+            n = len(processed["prompt_token_ids"])
+            if n > self.max_model_len:
+                raise StructuredDecisionError(
+                    f"question {q.id!r}: the prompt has {n} tokens, more than "
+                    f"max_model_len={self.max_model_len}; nothing is truncated"
+                )
+            return processed
+
+        engine_inputs = await asyncio.gather(*map(engine_input, questions))
+
+        async def read_one(n: int, inputs: MultiModalInput) -> list[float]:
+            result = None
+            async for result in self.context.engine_client.encode(  # noqa: B007
+                inputs,
+                PoolingParams(task="classify", use_activation=False),
+                f"{request_id}-{n}",
+                lora_request=lora_request,
+                trace_headers=trace_headers,
+                priority=priority,
+            ):
+                pass
+            if result is None:
+                raise ValueError("Failed to score the question")
+            if result.error is not None:
+                raise ValueError(
+                    f"Failed to score the question: {result.error.message}"
+                )
+            return result.outputs.data.tolist()
+
+        logits = await asyncio.gather(
+            *(read_one(n, inputs) for n, inputs in enumerate(engine_inputs))
+        )
+
+        reads = []
+        for q, inputs, row in zip(questions, engine_inputs, logits):
+            k = len(q.options)
+            if q.type.name == "noul":
+                # The noul head is one logit for the proposition being true.
+                probs = label_softmax([row[self.noul_row], 0.0])
+            elif q.type.name == "choice":
+                probs = label_softmax(row[:k])
+            else:
+                probs = label_softmax(row[self.score_row : self.score_row + k])
+            reads.append(
+                QuestionRead(
+                    probs=probs,
+                    label_mass=1.0,
+                    argmax_is_label=True,
+                    input_tokens=len(inputs["prompt_token_ids"]),
+                    output_tokens=0,
+                )
+            )
+        return reads
+
+
 class KananaVDecideStrategy(ReadStrategy):
     """Kanana-2-v-decide embedding models. Each question is one embed read of
     the state and the question, and each candidate answer is one embed read of
@@ -2981,10 +3225,11 @@ class KnowLineStrategy(ReadStrategy):
     ) -> dict[str, Any]:
         kwargs = _read_template_kwargs(chat_template_kwargs)
         kwargs["tokenize"] = False
-        params = self.context.online_renderer.renderer.resolve_chat_params(
-            ChatParams(chat_template_kwargs=kwargs)
+        renderer = self.context.online_renderer.renderer
+        template_chat_params = renderer.resolve_chat_params(
+            RawChatParams(chat_template_kwargs=kwargs)
         )
-        return params.get_apply_chat_template_kwargs()
+        return template_chat_params.get_apply_chat_template_kwargs()
 
     def _as_trained(self, question: Question) -> Question:
         """Use the trained labels and options for OpenAI decisions questions."""
@@ -3103,6 +3348,7 @@ class KnowLineStrategy(ReadStrategy):
 
 
 READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
+    "Clef2ForJointSchema": ClefFlashStrategy,
     "ClefFlashForJointSchema": ClefFlashStrategy,
     "ClefOmniForJointSchema": JointSchemaStrategy,
     "D3ForSequenceClassification": D3Strategy,
@@ -3110,6 +3356,7 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
     "Gemma4ForConditionalGeneration": NextTokenStrategy,
     "Gemma4ForSlotDecision": SlotLMStrategy,
     "Gemma4UnifiedForConditionalGeneration": NextTokenStrategy,
+    "JevForAudioDecision": JevAudioStrategy,
     "KananaVDecideModel": KananaVDecideStrategy,
     "Lfm2VlForConditionalGeneration": LiquidStrategy,
     "Qwen3ForCausalLM": NextTokenStrategy,

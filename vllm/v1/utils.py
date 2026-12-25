@@ -5,6 +5,8 @@ import contextlib
 import json
 import math
 import multiprocessing
+import os
+import signal
 import sys
 import threading
 import time
@@ -269,6 +271,13 @@ class APIServerProcessManager:
             listeners,
         )
 
+    def start_draining(self) -> None:
+        """Tell the live API servers that the engines will drain (SIGUSR1)."""
+        for proc in self.processes:
+            if proc.pid is not None and proc.is_alive():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(proc.pid, signal.SIGUSR1)
+
     def shutdown(self, timeout: float | None = None) -> None:
         """Shutdown API server processes with configurable timeout"""
         if self._finalizer.detach() is not None:
@@ -286,7 +295,6 @@ _RUST_FRONTEND_ENV_ARGS = {
     "max_tokenize_tokens": "VLLM_MAX_TOKENIZE_TOKENS",
     "log_stats_interval": "VLLM_LOG_STATS_INTERVAL",
     "disable_request_id_randomization": "VLLM_DISABLE_REQUEST_ID_RANDOMIZATION",
-    "keep_alive_on_engine_death": "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
     "http_max_request_body_size": "VLLM_HTTP_MAX_REQUEST_BODY_SIZE",
     "server_dev_mode": "VLLM_SERVER_DEV_MODE",
     "allow_runtime_lora_updating": "VLLM_ALLOW_RUNTIME_LORA_UPDATING",
@@ -346,7 +354,10 @@ def rust_frontend_args(
 ) -> dict[str, Any]:
     """The `--args-json` object for `vllm-rs frontend`: the non-default
     arguments and the settings Python resolves for it."""
-    from vllm.entrypoints.common.cli_args import resolve_skip_model_name_validation
+    from vllm.entrypoints.common.cli_args import (
+        resolve_keep_alive_on_engine_death,
+        resolve_skip_model_name_validation,
+    )
     from vllm.entrypoints.common.startup import jsonify_non_default_args
 
     args_dict = jsonify_non_default_args(
@@ -394,6 +405,8 @@ def rust_frontend_args(
     args_dict["http_timeout_keep_alive"] = envs.VLLM_HTTP_TIMEOUT_KEEP_ALIVE
     if resolve_skip_model_name_validation(args.skip_model_name_validation):
         args_dict["skip_model_name_validation"] = True
+    if resolve_keep_alive_on_engine_death(args.keep_alive_on_engine_death):
+        args_dict["keep_alive_on_engine_death"] = True
     for key, name in _RUST_FRONTEND_ENV_ARGS.items():
         if key in args_dict or not envs.is_set(name):
             continue
@@ -655,6 +668,9 @@ def run_api_server_worker_proc(
     # Set process title and process-specific log metadata.
     set_process_title("APIServer", str(server_index))
     decorate_logs()
+
+    # Ignore the launcher's drain signal until serve_http handles it.
+    signal.signal(signal.SIGUSR1, signal.SIG_IGN)
 
     uvloop.run(
         run_server_worker(listen_address, sock, args, client_config, **uvicorn_kwargs)
