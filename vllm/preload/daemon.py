@@ -209,24 +209,8 @@ def vault_rpc(
     return resp
 
 
-def put_vault_entry(target: VaultTarget, entry: VaultEntry) -> None:
-    try:
-        vault_rpc(
-            target.socket_path,
-            VaultRequest("put", target.slot, entry=entry),
-            timeout=target.timeout_s,
-            strict_perms=target.strict_perms,
-        )
-    finally:
-        entry.close()
-    logger.info(
-        "Deposited %d tensors into the weight vault",
-        len(entry.manifest["tensors"]),
-    )
-
-
-def _materialize_for_vault(model: nn.Module, cache_key: WeightCacheKey) -> VaultEntry:
-    """Move `model`'s weights into VMM/memfd storages, rebind in place, and export."""
+def _materialize_for_vault(model: nn.Module, target: VaultTarget) -> None:
+    """Move `model`'s weights into VMM/memfd storages, rebind in place, and deposit."""
     check_ipc_quant_support(model)
     tensors, kinds, aliases = collect_tensors(model)
     manifest, source_storages = build_manifest(tensors, kinds)
@@ -261,32 +245,40 @@ def _materialize_for_vault(model: nn.Module, cache_key: WeightCacheKey) -> Vault
                 buf.untyped_storage(), offset, view["shape"], view["stride"]
             )
 
-    return VaultEntry(
-        cache_key=cache_key,
-        backend="vmm_ipc",
+    entry = VaultEntry(
+        cache_key=target.cache_key,
         manifest=manifest,
         storages=[backend.export_storage(rec) for rec in records],
         aliases=aliases,
         attrs=attrs,
         memory_bytes=exported_weight_bytes(records),
     )
+    try:
+        vault_rpc(
+            target.socket_path,
+            VaultRequest("put", target.slot, entry=entry),
+            timeout=target.timeout_s,
+            strict_perms=target.strict_perms,
+        )
+    finally:
+        entry.close()
+    logger.info(
+        "Deposited %d tensors into the weight vault",
+        len(manifest["tensors"]),
+    )
 
 
 def vault_target_from_config(
     vllm_config: "VllmConfig",
     model_config: "ModelConfig",
-    *,
-    is_draft: bool = False,
+    load_config: "LoadConfig | None" = None,
 ) -> VaultTarget | None:
     """Return a `VaultTarget` if `ipc_cache` is configured and a local vault exists."""
-    from vllm.model_executor.model_loader.utils import get_draft_load_config
-
-    load_config = (
-        get_draft_load_config(vllm_config) if is_draft else vllm_config.load_config
-    )
+    load_config = load_config or vllm_config.load_config
     if load_config is None or load_config.load_format != "ipc_cache":
         return None
     extra = load_config.model_loader_extra_config or {}
+    is_draft = bool(extra.get("is_draft", False))
     socket_path: str | None = extra.get("socket_path")
     socket_dir: str | None = extra.get("socket_dir")
     path = socket_path or get_vault_socket_path(socket_dir)
@@ -307,17 +299,12 @@ def deposit_if_vault_enabled(
     model_config: "ModelConfig",
     load_config: "LoadConfig",
 ) -> None:
-    """Materialize a disk-loaded model into VMM/memfd and deposit into Vault."""
-    is_draft = bool(
-        (load_config.model_loader_extra_config or {}).get("is_draft", False)
-    )
-    target = vault_target_from_config(vllm_config, model_config, is_draft=is_draft)
+    """Materialize a loaded model into VMM/memfd and deposit into Vault."""
+    target = vault_target_from_config(vllm_config, model_config, load_config)
     if target is None:
         return
     try:
-        entry = _materialize_for_vault(model, target.cache_key)
-        put_vault_entry(target, entry)
-        del entry
+        _materialize_for_vault(model, target)
         gc.collect()
         torch.accelerator.empty_cache()
     except Exception as e:

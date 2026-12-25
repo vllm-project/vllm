@@ -30,7 +30,7 @@ from vllm.config import CacheConfig, KernelConfig, ModelConfig, VllmConfig
 from vllm.config.utils import normalize_value
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.platforms import current_platform
-from vllm.preload.ipc_backends.base import StorageRecord
+from vllm.preload.ipc_backends.base import StorageEntry, StorageRecord
 from vllm.preload.ipc_backends.serial_utils import (
     _LEN_STRUCT,
     SharedFileDescriptor,
@@ -469,9 +469,8 @@ VaultSlot = tuple[str, str]
 @dataclass(frozen=True, slots=True)
 class VaultEntry:
     cache_key: WeightCacheKey
-    backend: str
     manifest: dict[str, Any]
-    storages: list[Any]
+    storages: list[StorageEntry]
     aliases: dict[str, str]
     attrs: dict[str, bool]
     memory_bytes: int

@@ -166,14 +166,26 @@ def get_model(
         )
     ):
         return model
-    if model := ModelShareLoader(load_config).load_model(
-        vllm_config, model_config, prefix
-    ):
-        return model
-    local_cfg = dataclasses.replace(
-        load_config, load_format="auto", model_loader_extra_config={}
+    share_cfg = vllm_config.model_share_config
+    try_share = load_config.load_format == "model_share" or bool(
+        share_cfg and share_cfg.peers and model_config is vllm_config.model_config
     )
-    model = DefaultModelLoader(local_cfg).load_model(vllm_config, model_config, prefix)
+    model = (
+        ModelShareLoader(load_config).load_model(vllm_config, model_config, prefix)
+        if try_share
+        else None
+    )
+    if model is None:
+        local_cfg = dataclasses.replace(
+            load_config, load_format="auto", model_loader_extra_config={}
+        )
+        model = DefaultModelLoader(local_cfg).load_model(
+            vllm_config, model_config, prefix
+        )
+    elif load_config.load_format == "ipc_cache":
+        from vllm.preload.model_share import wait_for_async_model_load
+
+        wait_for_async_model_load(model)
     if load_config.load_format == "ipc_cache":
         from vllm.preload.daemon import deposit_if_vault_enabled
 

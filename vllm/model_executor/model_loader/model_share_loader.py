@@ -27,16 +27,12 @@ class ModelShareLoader(BaseModelLoader):
         model_config: ModelConfig,
         prefix: str = "",
     ) -> torch.nn.Module | None:
-        cfg = vllm_config.model_share_config
-        if self.load_config.load_format != "model_share" and (
-            cfg is None or not cfg.peers or model_config is not vllm_config.model_config
-        ):
-            return None
         try:
             return ModelShareEngine.from_config(vllm_config, model_config).load_model(
                 prefix=prefix
             )
         except (OSError, RuntimeError, ValueError) as e:
+            cfg = vllm_config.model_share_config
             if cfg is None or not cfg.fallback:
                 raise
             logger.warning("Peer model load failed (%s); falling back", e)

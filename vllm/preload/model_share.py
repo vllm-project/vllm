@@ -16,20 +16,13 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.preload.daemon import put_vault_entry, vault_target_from_config
 from vllm.preload.ipc_backends.base import IPCBackendBase, StorageRecord
-from vllm.preload.ipc_backends.vmm_ipc import VmmIPCBackend
-from vllm.preload.protocol import (
-    VaultEntry,
-    WeightCacheState,
-    check_weight_cache_loader_support,
-)
+from vllm.preload.protocol import WeightCacheState, check_weight_cache_loader_support
 from vllm.preload.transport import SeedConfig, SeedTransport
 from vllm.preload.utils import (
     build_weight_cache_key,
     collect_tensors,
     export_model_attrs,
-    exported_weight_bytes,
 )
 from vllm.preload.warmup_cache.base import WarmupCache
 from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
@@ -185,57 +178,14 @@ class ModelShareEngine:
             self.vllm_config.speculative_config is None
             and not self.model_config.word_embeddings_untied_by_checkpoint
         )
-        vault_target = vault_target_from_config(
-            self.vllm_config, self.model_config, is_draft=self.is_draft
-        )
-        buffers: list[torch.Tensor] | None = None
-        deposit_cb: Callable[[], None] | None = None
-        if vault_target is not None:
-            vmm_backend = VmmIPCBackend()
-            buffers, records = vmm_backend.allocate_manifest(manifest, device)
-            aliases = dict(payload["aliases"])
-            attrs = dict(payload["attrs"])
-
-            def _deposit() -> None:
-                try:
-                    entry = VaultEntry(
-                        cache_key=vault_target.cache_key,
-                        backend="vmm_ipc",
-                        manifest=manifest,
-                        storages=[vmm_backend.export_storage(r) for r in records],
-                        aliases=aliases,
-                        attrs=attrs,
-                        memory_bytes=exported_weight_bytes(records),
-                    )
-                    put_vault_entry(vault_target, entry)
-                except Exception as e:
-                    logger.warning(
-                        "Could not deposit peer-loaded model into weight vault (%s)", e
-                    )
-
-            deposit_cb = _deposit
-
         with ExitStack() as stack:
             if can_overlap:
-                tensors, wait_copy = mover.fill_async(
-                    manifest, seed, device, buffers=buffers
-                )
+                tensors, wait_copy = mover.fill_async(manifest, seed, device)
                 stack.callback(acknowledge_lease, self.transport)
-                if deposit_cb is not None:
-                    cb = deposit_cb
-
-                    def _wait_and_deposit() -> None:
-                        wait_copy()
-                        cb()
-
-                    stack.callback(_wait_and_deposit)
-                else:
-                    stack.callback(wait_copy)
+                stack.callback(wait_copy)
             else:
-                tensors = mover.fill(manifest, seed, device, buffers=buffers)
+                tensors = mover.fill(manifest, seed, device)
                 acknowledge_lease(self.transport)
-                if deposit_cb is not None:
-                    deposit_cb()
 
             model = build_model_from_processed_weights(
                 self.vllm_config,

@@ -103,20 +103,17 @@ class WeightMover(ABC):
         manifest: Mapping[str, Any],
         seed: Mapping[str, Any],
         device: torch.device,
-        *,
-        buffers: list[torch.Tensor] | None = None,
     ) -> tuple[dict[str, torch.Tensor], Callable[[], None]]:
         """Copy storages, overlapping large GPU weight transfers when supported."""
         sync_idx, async_idx = (
             partition_storages(manifest, device) if self.supports_async else ([], [])
         )
         if not async_idx:
-            return self.fill(manifest, seed, device, buffers=buffers), lambda: None
+            return self.fill(manifest, seed, device), lambda: None
 
         started = time.perf_counter()
         storages = manifest["storages"]
-        if buffers is None:
-            buffers = [allocate_storage(storage, device) for storage in storages]
+        buffers = [allocate_storage(storage, device) for storage in storages]
         if sync_idx:
             self.copy_into(
                 [storages[i] for i in sync_idx],
@@ -164,14 +161,11 @@ class WeightMover(ABC):
         manifest: Mapping[str, Any],
         seed: Mapping[str, Any],
         device: torch.device,
-        *,
-        buffers: list[torch.Tensor] | None = None,
     ) -> dict[str, torch.Tensor]:
         """Copy the source's storages and rebuild its tensors on them."""
         started = time.perf_counter()
         storages = manifest["storages"]
-        if buffers is None:
-            buffers = [allocate_storage(storage, device) for storage in storages]
+        buffers = [allocate_storage(storage, device) for storage in storages]
         self.copy_into(storages, seed, buffers)
         tensors = rebuild_tensors(manifest, buffers)
         total_gib = manifest_nbytes(manifest) / 1024**3
