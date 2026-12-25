@@ -27,8 +27,6 @@ The modules:
 | `mqa_logits.py` | The indexer logits kernel |
 | `topk.py` | The indexer's decode top-k and candidate-block selection |
 | `quantize.py` | The FP4 quantizers (queries, index keys, compressed records) |
-| `mhc.py` | The mHC layer boundary: post-mix, collapse + RMSNorm, coefficients |
-| `all_reduce.py` | The boundaries' two-shot Lamport all-reduce |
 | `all_gather.py` | The Lamport all-gather (indexer rows; logits and Engram columns) |
 | `columns.py` | The logits and Engram gathers along the last dimension |
 | `codecs.py` | Device helpers: FP8/FP4 decoding and encoding, raw loads/stores |
