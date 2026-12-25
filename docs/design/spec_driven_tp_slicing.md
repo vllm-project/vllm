@@ -12,10 +12,53 @@ Both answers are possible, even for the same attention backend.
 about its peer.** Shared TP logic uses the descriptions from both sides
 to work out who needs which slice.
 
+## A common logical layout
+
+vLLM uses `[B, H, N, C]` as the **common logical layout** for one
+layer's cache on one rank. A *view* describes how to index a tensor
+without copying its data. Backends can store the bytes in different
+orders and still present the same logical view.
+
+The [cache spec][vllm.v1.kv_cache_interface.KVCacheSpec] takes this
+per-layer view as the only input to
+[`slice_for_tp_transfer`][vllm.v1.kv_cache_interface.KVCacheSpec.slice_for_tp_transfer].
+
+```python
+def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
+    ...
+```
+
+The method returns one named view for each part of the cache that TP
+splits independently. All these views follow the same convention.
+**Dimension 1 (`dim=1`) is the axis TP partitions.**
+
+### What is dimension 1?
+
+PyTorch numbers tensor dimensions from zero, so dimension 1 is the
+second axis. For grouped-query attention (GQA), it selects KV heads.
+
+```text
+Dimension        0          1          2          3
+                 |          |          |          |
+Shape         [  B,         H,         N,         C   ]
+Logical view  [blocks,   KV heads,   states,   content]
+                            ^
+                         TP axis
+```
+
+For GQA, `B` counts blocks, `H` counts local KV heads, and `N` counts
+token positions in each block. `C` counts the elements in the key and
+value combined for one head at one position. Other layers can expose
+convolution channels along the same TP axis.
+
+Each rank owns a contiguous slice along that logical axis or a replica
+of one. Its bytes can be scattered in memory. The view's strides tell
+us how far to step in memory when moving along each axis.
+
 ## Splitting KV heads in GQA
 
-Consider a grouped-query attention (GQA) layer with eight KV heads.
-Each prefill rank holds four heads and each decode rank needs two.
+Consider a GQA layer with eight KV heads. Each prefill rank holds four
+heads and each decode rank needs two.
 
 ```text
 Prefill (TP2)                     Decode (TP4)
@@ -27,45 +70,9 @@ P1 [ H4 H5 H6 H7 ] ----+-------> D2 [ H4 H5 ]
                        +-------> D3 [ H6 H7 ]
 ```
 
-How much does P0 need to know about D0? Consider the
-[cache spec][vllm.v1.kv_cache_interface.KVCacheSpec] method
-[`slice_for_tp_transfer`][vllm.v1.kv_cache_interface.KVCacheSpec.slice_for_tp_transfer].
-
-```python
-def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
-    ...
-```
-
-The only input is the local cache tensor. The method returns a dictionary
-of *views*. A view lets us work with part of a tensor while sharing its
-underlying storage.
-
-Whether decode uses TP2 or TP4, P0 exposes the same four KV heads
-along dimension 1 (`dim=1`) of its view.
-
-### What is dimension 1?
-
-PyTorch numbers tensor dimensions from zero. For a single GQA layer,
-the spec returns one logical view with shape `[B, H, N, C]`. Suppose
-P0 holds 100 blocks of 16 tokens each, with 256 elements per head
-per token for K and V combined.
-
-```text
-Dimension        0          1          2          3
-                 |          |          |          |
-Logical view  [blocks,   KV heads,   states,   content]
-P0 shape      [  100,       4,         16,       256  ]
-                            ^
-                         TP axis
-```
-
-Dimension 0 selects a block. Dimension 2 selects a state, which for
-GQA is a token position within the block. **By convention, the second
-dimension (`dim=1`) is the axis TP partitions.** Here it selects KV heads.
-
-Each rank owns a contiguous slice along that logical axis or a replica
-of one. Its bytes can be scattered in memory. The view's strides let
-the spec expose heads on dimension 1 without rearranging the data.
+Suppose P0 holds 100 blocks of 16 tokens each, with 256 elements per
+head per token for K and V combined. P0 exposes the same local view
+of shape `[100, 4, 16, 256]` whether decode uses TP2 or TP4.
 
 The peer's TP size first matters when matching shards.
 [`pair_shards`][vllm.distributed.kv_transfer.kv_connector.utils.pair_shards]
