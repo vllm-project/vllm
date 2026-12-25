@@ -27,6 +27,7 @@ across TP ranks: each rank runs the Markov loop only for the requests it owns
 (the same owners as verification), see `_sample_sequential_sharded`.
 """
 
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -39,6 +40,7 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.sample.batch_shard import (
     all_to_all_vocab_shards,
     batch_sharded_sampling_enabled,
@@ -56,15 +58,38 @@ from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import (
 )
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
 from vllm.v1.worker.gpu.spec_decode.tree_core import TreeSpecConfig
+from vllm.v1.worker.gpu.spec_decode.verification_plan import ProposalMode
 
 logger = init_logger(__name__)
+
+
+def _cumulative_product_last_dim(src: torch.Tensor, out: torch.Tensor) -> None:
+    """Write `cumprod(src, dim=1)` into `out` using elementwise ops.
+
+    Avoids `torch.cumprod` during graph capture while remaining identical
+    for the small chain depths (typically `k_chain <= 8`) used here.
+    """
+    if src.shape != out.shape:
+        raise ValueError(
+            f"_cumulative_product_last_dim shape mismatch: src={tuple(src.shape)} "
+            f"!= out={tuple(out.shape)}"
+        )
+    k = src.shape[1]
+    if k <= 0:
+        return
+    out[:, 0].copy_(src[:, 0])
+    for i in range(1, k):
+        torch.mul(out[:, i - 1], src[:, i], out=out[:, i])
 
 
 class DSparkSpeculator(DFlashSpeculator):
     _speculator_name = "DSpark"
     tree_spec_config: TreeSpecConfig | None = None
     tree_parents_out: torch.Tensor | None = None
+    _output_logit_transform: Callable[[torch.Tensor], torch.Tensor] | None = None
     tree_acceptance_estimator: OnlineAcceptanceEstimator | None = None
+    chain_acceptance_estimator: OnlineAcceptanceEstimator | None = None
+    supports_dual_chain_mode: bool = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
@@ -104,10 +129,19 @@ class DSparkSpeculator(DFlashSpeculator):
 
         self.tree_spec_config: TreeSpecConfig | None = None
         self.tree_parents_out: torch.Tensor | None = None
+        self._output_logit_transform: Callable[[torch.Tensor], torch.Tensor] | None = (
+            None
+        )
         self.tree_acceptance_estimator: OnlineAcceptanceEstimator | None = None
+        self.chain_acceptance_estimator: OnlineAcceptanceEstimator | None = None
+        self._chain_cond_probs: torch.Tensor | None = None
         self._tree_base_num_cells: int = 0
-        spec_cfg = self.speculative_config
-        if spec_cfg.dspark_tree_num_drafts is not None:
+        self.chain_num_drafts: int = self._num_draft_positions
+        self.supports_dual_chain_mode: bool = False
+        self._capturing_backbone_only: bool = False
+        self._shared_sample_hidden: torch.Tensor | None = None
+        spec_cfg = vllm_config.speculative_config
+        if spec_cfg is not None and spec_cfg.dspark_tree_num_drafts is not None:
             _, k_blk, beam_widths = DSparkSpeculatorConfig.resolve_tree_layout(spec_cfg)
             assert k_blk == self._num_draft_positions, (
                 f"Resolved tree width ({k_blk}) != _num_draft_positions "
@@ -117,6 +151,10 @@ class DSparkSpeculator(DFlashSpeculator):
             self.tree_spec_config = TreeSpecConfig(
                 tree_num_drafts=n_tree, beam_widths=beam_widths
             )
+            self.chain_num_drafts = min(k_blk, n_tree)
+            # Only enable split backbone+head capture when adaptive verification
+            # is active; fixed-tree preserves the original single-graph capture.
+            self.supports_dual_chain_mode = self.enable_adaptive_verification
             self.tree_parents_out = torch.empty(
                 (self.max_num_reqs, n_tree + 1), dtype=torch.int32, device=device
             )
@@ -134,6 +172,22 @@ class DSparkSpeculator(DFlashSpeculator):
                     num_banks=2,
                     max_path_len=k_blk + 1,
                 )
+                if self.supports_dual_chain_mode:
+                    self.chain_acceptance_estimator = OnlineAcceptanceEstimator(
+                        max_num_reqs=self.max_num_reqs,
+                        num_speculative_steps=self.chain_num_drafts,
+                        device=device,
+                        num_cells=2 * self.chain_num_drafts,
+                        num_banks=2,
+                        is_tree=False,
+                        identity_init=True,
+                        use_trust_region=True,
+                    )
+                    self._chain_cond_probs = torch.ones(
+                        (self.max_num_reqs, self.chain_num_drafts),
+                        dtype=torch.float32,
+                        device=device,
+                    )
 
     def _reset_tree_parents(self) -> None:
         if self.tree_parents_out is not None and self.tree_spec_config is not None:
@@ -153,12 +207,17 @@ class DSparkSpeculator(DFlashSpeculator):
         ):
             self._try_enable_sharded_sequential_sampling()
 
+        # Bind the optional model-specific output logit transform once at load
+        # (implemented by MuseSpark DSpark, omitted by Qwen3 DSpark).
+        self._output_logit_transform = getattr(
+            self.model, "apply_output_logit_transform", None
+        )
         self._fuse_markov_bias = (
             self.draft_logits is not None
             and self._d2t_scatter_index is None
             and self.draft_watermarker is None
             and self.acceptance_estimator is None
-            and not hasattr(self.model, "apply_output_logit_transform")
+            and self._output_logit_transform is None
         )
 
     def _try_enable_sharded_sequential_sampling(self) -> None:
@@ -240,38 +299,89 @@ class DSparkSpeculator(DFlashSpeculator):
                     dtype=self.draft_logits_spec(self.vllm_config)[0],
                     device=self.device,
                 )
+        # Honor a trained confidence_head when present. In dual Tree+Chain mode,
+        # retain the identity-init 2-bank chain_acceptance_estimator so online
+        # IRLS calibrates static confidence_head bias symmetrically with TREE
+        # IRLS across both greedy (T == 0) and stochastic (T > 0) regimes.
         self.use_confidence_head = (
-            self.tree_acceptance_estimator is None
-            and self.enable_adaptive_verification
+            self.enable_adaptive_verification
             and model.model.confidence_head is not None
         )
         if self.tree_acceptance_estimator is not None or self.use_confidence_head:
             self.use_acceptance_estimator = False
-        if self.tree_acceptance_estimator is not None:
-            self.tree_acceptance_estimator.warmup()
+        self.warmup_estimators()
         return model
 
     @property
     def _has_sample_indexed_estimator(self) -> bool:
-        return self.tree_acceptance_estimator is not None
+        return (
+            self.tree_acceptance_estimator is not None
+            or self.chain_acceptance_estimator is not None
+        )
+
+    def warmup_estimators(self) -> None:
+        super().warmup_estimators()
+        if self.tree_acceptance_estimator is not None:
+            self.tree_acceptance_estimator.warmup()
+        if self.chain_acceptance_estimator is not None:
+            self.chain_acceptance_estimator.warmup()
 
     def add_request(self, req_index: int, new_req_data: Any) -> None:
         super().add_request(req_index, new_req_data)
         if self.tree_acceptance_estimator is not None:
             self.tree_acceptance_estimator.clear_slot(req_index)
+        if self.chain_acceptance_estimator is not None:
+            self.chain_acceptance_estimator.clear_slot(req_index)
 
     def reset_state(self) -> None:
         super().reset_state()
         if self.tree_acceptance_estimator is not None:
             self.tree_acceptance_estimator.reset_state()
+        if self.chain_acceptance_estimator is not None:
+            self.chain_acceptance_estimator.reset_state()
         self._reset_tree_parents()
+
+    def shutdown(self) -> None:
+        if self.query_cudagraph_manager is not None:
+            self.query_cudagraph_manager.release_graphs()
+        super().shutdown()
+
+    def step_chain_estimator(
+        self,
+        input_batch: InputBatch,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        *,
+        num_eligible_reqs: int | None = None,
+        force_probe_refit: bool = False,
+        bank_obs_counts: tuple[int, ...] | None = None,
+    ) -> None:
+        """Fold one verified ordinary-chain step into the 2-bank chain estimator.
+
+        Must be called outside CUDA graph capture and outside `draft_context()`
+        so `get_tp_group()` is the target TP group.
+        """
+        est = self.chain_acceptance_estimator
+        if est is None:
+            return
+        est.step(
+            input_batch.idx_mapping,
+            num_sampled,
+            num_rejected,
+            tp_group=get_tp_group(),
+            use_warmup=True,
+            num_eligible_reqs=num_eligible_reqs,
+            force_probe_refit=force_probe_refit,
+            bank_obs_counts=bank_obs_counts,
+        )
 
     def step_tree_estimator(
         self,
-        input_batch: Any,
+        input_batch: InputBatch,
         prefill_len: torch.Tensor,
         *,
         num_eligible_reqs: int | None = None,
+        force_probe_refit: bool = False,
         bank_obs_counts: tuple[int, ...] | None = None,
     ) -> None:
         """Fold the current verified tree step into the online tree IRLS estimator.
@@ -298,6 +408,7 @@ class DSparkSpeculator(DFlashSpeculator):
             prefill_len=prefill_len,
             tp_group=get_tp_group(),
             num_eligible_reqs=num_eligible_reqs,
+            force_probe_refit=force_probe_refit,
             bank_obs_counts=bank_obs_counts,
         )
 
@@ -323,10 +434,24 @@ class DSparkSpeculator(DFlashSpeculator):
         sample_pos: torch.Tensor,
         step: int,
         bias: torch.Tensor | None = None,
+        *,
+        estimator: OnlineAcceptanceEstimator | None = None,
+        confidence_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Sample draft ids from the logits. If `bias` is provided, the Gumbel
         kernel adds it."""
-        self._maybe_predict_acceptance(logits, idx_map, self._step_cols[step])
+        if estimator is not None:
+            assert confidence_out is not None
+            estimator.predict(
+                logits,
+                idx_map,
+                self._step_cols[step],
+                confidence_out,
+                self.temperature,
+                apply_temperature=self.draft_logits is not None,
+            )
+        else:
+            self._maybe_predict_acceptance(logits, idx_map, self._step_cols[step])
         if self.draft_logits is None:
             draft_ids = greedy_argmax(logits)
             return self.model.map_draft_to_target(draft_ids)
@@ -404,54 +529,282 @@ class DSparkSpeculator(DFlashSpeculator):
         base_logits = self.model.compute_draft_logits(sample_hidden)
         return sample_hidden, base_logits.view(num_reqs, num_steps, -1)
 
-    def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
-        if self.tree_spec_config is not None:
-            _, base_logits = self._compute_base_logits(
-                num_reqs, self._num_draft_positions, head_hidden
+    def _ensure_shared_sample_hidden(self, head_hidden: torch.Tensor) -> torch.Tensor:
+        k_pred = self._num_draft_positions
+        expected_rows = self.max_num_reqs * k_pred
+        hidden_dim = int(head_hidden.shape[-1])
+        if self._shared_sample_hidden is not None:
+            same_contract = (
+                self._shared_sample_hidden.shape == (expected_rows, hidden_dim)
+                and self._shared_sample_hidden.dtype == head_hidden.dtype
+                and self._shared_sample_hidden.device == head_hidden.device
             )
-            anchor_ids = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
-            est = self.tree_acceptance_estimator
-            n_tree = self.tree_spec_config.tree_num_drafts
-            assert self.tree_parents_out is not None
-            out_scores = (
-                self.draft_token_confidence_probs[:num_reqs, :n_tree]
-                if (
-                    self.enable_adaptive_verification
-                    and self.draft_token_confidence_probs is not None
+            if same_contract:
+                return self._shared_sample_hidden
+            mgr = self.query_cudagraph_manager
+            if mgr is not None and (mgr.tree_head_graphs or mgr.chain_head_graphs):
+                raise RuntimeError(
+                    "DSpark backbone hidden contract changed after head graph capture."
                 )
-                else None
+        self._shared_sample_hidden = torch.empty(
+            (expected_rows, hidden_dim),
+            dtype=head_hidden.dtype,
+            device=head_hidden.device,
+        )
+        return self._shared_sample_hidden
+
+    def _build_tree_from_staged(
+        self, num_reqs: int, sample_hidden: torch.Tensor
+    ) -> None:
+        """Build the compact Markov tree from staged backbone hidden states.
+
+        Protected hook so backend/TP-sharded subclasses can execute a fused
+        vocab-sharded tree builder without materializing full-vocab logits.
+        """
+        assert self.tree_spec_config is not None
+        assert self.tree_parents_out is not None
+        k_pred = self._num_draft_positions
+        base_logits = self.model.compute_draft_logits(sample_hidden).view(
+            num_reqs, k_pred, -1
+        )
+        anchor_ids = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
+        est = self.tree_acceptance_estimator
+        n_tree = self.tree_spec_config.tree_num_drafts
+        out_scores: torch.Tensor | None = None
+        if self.enable_adaptive_verification:
+            assert self.draft_token_confidence_probs is not None
+            out_scores = self.draft_token_confidence_probs[:num_reqs, :n_tree]
+        req_idx_map = (
+            self.sample_idx_mapping[: num_reqs * k_pred : k_pred]
+            if est is not None
+            else None
+        )
+        build_compact_markov_tree(
+            base_logits,
+            anchor_ids,
+            self.model.markov_embed,
+            self.model.markov_bias,
+            num_drafts=n_tree,
+            beam_widths=self.tree_spec_config.beam_widths,
+            calib_slope=est.slope if est is not None else None,
+            calib_intercepts=est.intercepts if est is not None else None,
+            req_idx_mapping=req_idx_map,
+            temperature_by_state=self.temperature if est is not None else None,
+            base_num_cells=self._tree_base_num_cells,
+            scatter_obs_by_req_idx=est is not None,
+            d2t_scatter_index=self._d2t_scatter_index,
+            logit_transform=self._output_logit_transform,
+            out_draft_tokens=self.draft_tokens[:num_reqs, :n_tree],
+            out_parents=self.tree_parents_out[:num_reqs, : n_tree + 1],
+            out_node_scores=out_scores,
+            out_node_features=est.features if est is not None else None,
+            out_node_edge_preds=est.predictions if est is not None else None,
+            out_node_cell_ids=est.cell_ids if est is not None else None,
+        )
+
+    def _run_tree_head_from_staged(self, num_reqs: int) -> None:
+        assert self.tree_spec_config is not None
+        assert self.tree_parents_out is not None
+        assert self._shared_sample_hidden is not None
+        k_pred = self._num_draft_positions
+        sample_hidden = self._shared_sample_hidden[: num_reqs * k_pred]
+        self._build_tree_from_staged(num_reqs, sample_hidden)
+
+    def _sample_chain_from_staged(
+        self,
+        num_reqs: int,
+        sample_hidden: torch.Tensor,
+        idx_map: torch.Tensor,
+        sample_pos: torch.Tensor,
+        out_tokens: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Sample the ordinary-chain head from staged backbone hidden states.
+
+        Protected hook so backend/TP-sharded subclasses can run a fused
+        vocab-sharded chain sampler without materializing full-vocab logits.
+        Subclasses that return custom confidence scores without populating
+        `chain_acceptance_estimator` should disable `chain_acceptance_estimator`
+        (set it to `None`) so online IRLS grading is not fed unpopulated rows.
+        """
+        k_chain = self.chain_num_drafts
+        base_logits = self.model.compute_draft_logits(sample_hidden).view(
+            num_reqs, k_chain, -1
+        )
+        # When a trained confidence_head exists, sample drafts without an extra
+        # full-vocab logit scan and feed logit(head_prob) into the 2-bank online
+        # CHAIN IRLS estimator for symmetric target-acceptance calibration.
+        use_head_feature = self.use_confidence_head
+        confidence = self._sample_markov_chain(
+            base_logits,
+            sample_hidden,
+            self.input_buffers.input_ids,
+            idx_map,
+            sample_pos,
+            out_tokens,
+            prev_indices=self._anchor_idx[:num_reqs],
+            num_steps=k_chain,
+            estimator=None if use_head_feature else self.chain_acceptance_estimator,
+            confidence_out=None if use_head_feature else self._chain_cond_probs,
+        )
+        if (
+            use_head_feature
+            and confidence is not None
+            and self.chain_acceptance_estimator is not None
+        ):
+            assert self._chain_cond_probs is not None
+            self.chain_acceptance_estimator.predict_from_probs(
+                confidence,
+                idx_map[:, 0],
+                self._chain_cond_probs[:num_reqs, :k_chain],
+                self.temperature,
             )
-            req_idx_map = (
-                self.sample_idx_mapping[
-                    : num_reqs * self._num_draft_positions : self._num_draft_positions
-                ]
-                if est is not None
-                else None
+            return self._chain_cond_probs[:num_reqs, :k_chain]
+        if confidence is None and self.chain_acceptance_estimator is not None:
+            assert self._chain_cond_probs is not None
+            return self._chain_cond_probs[:num_reqs, :k_chain]
+        return confidence
+
+    def _run_chain_head_from_staged(self, num_reqs: int) -> None:
+        assert self.tree_spec_config is not None
+        assert self._shared_sample_hidden is not None
+        k_pred = self._num_draft_positions
+        k_chain = self.chain_num_drafts
+        n_tree = self.tree_spec_config.tree_num_drafts
+        staged = self._shared_sample_hidden[: num_reqs * k_pred].view(
+            num_reqs, k_pred, -1
+        )
+        sample_hidden = staged[:, :k_chain].reshape(num_reqs * k_chain, -1)
+        idx_map = self.sample_idx_mapping[: num_reqs * k_pred].view(num_reqs, k_pred)[
+            :, :k_chain
+        ]
+        sample_pos = self.sample_pos[: num_reqs * k_pred].view(num_reqs, k_pred)[
+            :, :k_chain
+        ]
+        out_tokens = self.draft_tokens[:num_reqs, :k_chain]
+        confidence = self._sample_chain_from_staged(
+            num_reqs, sample_hidden, idx_map, sample_pos, out_tokens
+        )
+        if k_chain < n_tree:
+            self.draft_tokens[:num_reqs, k_chain:n_tree].fill_(-1)
+        if self.enable_adaptive_verification:
+            assert self.draft_token_confidence_probs is not None
+            if confidence is not None:
+                _cumulative_product_last_dim(
+                    confidence,
+                    self.draft_token_confidence_probs[:num_reqs, :k_chain],
+                )
+            elif (
+                self.use_confidence_head or self.chain_acceptance_estimator is not None
+            ):
+                raise RuntimeError(
+                    "DSpark CHAIN head requires [num_reqs, chain_num_drafts] "
+                    "conditional confidence scores from "
+                    "_sample_chain_from_staged when adaptive verification "
+                    "scoring is enabled, but received None."
+                )
+            else:
+                self.draft_token_confidence_probs[:num_reqs, :k_chain].fill_(1.0)
+            if k_chain < n_tree:
+                self.draft_token_confidence_probs[:num_reqs, k_chain:n_tree].zero_()
+
+    def capture(self) -> None:
+        if not self.supports_dual_chain_mode:
+            super().capture()
+            return
+        assert self.query_cudagraph_manager is not None
+        self.query_cudagraph_manager.clear_head_graphs()
+        self._capturing_backbone_only = True
+        try:
+            super().capture()
+        finally:
+            self._capturing_backbone_only = False
+
+        req_buckets = sorted(
+            {
+                desc.num_reqs
+                for desc in self.query_cudagraph_manager.graphs
+                if desc.cg_mode == CUDAGraphMode.FULL and desc.num_reqs is not None
+            },
+            reverse=True,
+        )
+        if not req_buckets:
+            return
+        assert self._shared_sample_hidden is not None, (
+            "Backbone capture warmup must allocate _shared_sample_hidden."
+        )
+        self.sample_idx_mapping.fill_(-1)
+        self._shared_sample_hidden.zero_()
+        self.query_cudagraph_manager.capture_head_graphs(
+            req_buckets,
+            self._run_tree_head_from_staged,
+            self._run_chain_head_from_staged,
+        )
+
+    def _after_fullgraph_backbone(
+        self,
+        num_graph_reqs: int,
+        num_reqs: int,
+        proposal_mode: ProposalMode | None,
+    ) -> None:
+        if not self.supports_dual_chain_mode:
+            return
+        assert self.query_cudagraph_manager is not None
+        eff_mode = ProposalMode.TREE if proposal_mode is None else proposal_mode
+        if eff_mode == ProposalMode.CHAIN:
+            if not self.query_cudagraph_manager.replay_head_graph(True, num_graph_reqs):
+                self._run_chain_head_from_staged(num_reqs)
+        elif (
+            eff_mode == ProposalMode.TREE
+            and not self.query_cudagraph_manager.replay_head_graph(
+                False, num_graph_reqs
             )
-            build_compact_markov_tree(
-                base_logits,
-                anchor_ids,
-                self.model.markov_embed,
-                self.model.markov_bias,
-                num_drafts=n_tree,
-                beam_widths=self.tree_spec_config.beam_widths,
-                calib_slope=est.slope if est is not None else None,
-                calib_intercepts=est.intercepts if est is not None else None,
-                req_idx_mapping=req_idx_map,
-                temperature_by_state=self.temperature if est is not None else None,
-                base_num_cells=self._tree_base_num_cells,
-                scatter_obs_by_req_idx=est is not None,
-                d2t_scatter_index=self._d2t_scatter_index,
-                logit_transform=getattr(
-                    self.model, "apply_output_logit_transform", None
-                ),
-                out_draft_tokens=self.draft_tokens[:num_reqs, :n_tree],
-                out_parents=self.tree_parents_out[:num_reqs, : n_tree + 1],
-                out_node_scores=out_scores,
-                out_node_features=est.features if est is not None else None,
-                out_node_edge_preds=est.predictions if est is not None else None,
-                out_node_cell_ids=est.cell_ids if est is not None else None,
+        ):
+            self._run_tree_head_from_staged(num_reqs)
+
+    def _sample_sequential(
+        self,
+        num_reqs: int,
+        head_hidden: torch.Tensor,
+        *,
+        proposal_mode: ProposalMode | None = None,
+    ) -> None:
+        if self.tree_spec_config is not None:
+            if not self.supports_dual_chain_mode:
+                # Fixed-tree single-capture path: avoid staging buffer & split launch.
+                _, base_logits = self._compute_base_logits(
+                    num_reqs, self._num_draft_positions, head_hidden
+                )
+                anchor_ids = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
+                n_tree = self.tree_spec_config.tree_num_drafts
+                assert self.tree_parents_out is not None
+                build_compact_markov_tree(
+                    base_logits,
+                    anchor_ids,
+                    self.model.markov_embed,
+                    self.model.markov_bias,
+                    num_drafts=n_tree,
+                    beam_widths=self.tree_spec_config.beam_widths,
+                    d2t_scatter_index=self._d2t_scatter_index,
+                    logit_transform=self._output_logit_transform,
+                    out_draft_tokens=self.draft_tokens[:num_reqs, :n_tree],
+                    out_parents=self.tree_parents_out[:num_reqs, : n_tree + 1],
+                )
+                return
+            k_pred = self._num_draft_positions
+            num_sample = num_reqs * k_pred
+            staged = self._ensure_shared_sample_hidden(head_hidden)
+            torch.index_select(
+                head_hidden,
+                0,
+                self.sample_indices[:num_sample],
+                out=staged[:num_sample],
             )
+            if self._capturing_backbone_only:
+                return
+            if proposal_mode == ProposalMode.CHAIN:
+                self._run_chain_head_from_staged(num_reqs)
+            else:
+                self._run_tree_head_from_staged(num_reqs)
             return
         if self._draft_topk is not None:
             self._sample_sequential_topk(num_reqs, head_hidden)
@@ -489,17 +842,26 @@ class DSparkSpeculator(DFlashSpeculator):
         out_tokens: torch.Tensor,
         *,
         prev_indices: torch.Tensor | None = None,
+        num_steps: int | None = None,
+        estimator: OnlineAcceptanceEstimator | None = None,
+        confidence_out: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Run the sequential Markov steps for a block of requests, writing the
         drafts to `out_tokens`.
 
         Returns:
-            [num_rows, num_speculative_steps] draft confidences, or None
-            without a confidence head.
+            [num_rows, num_steps] draft confidences, or None without a
+            confidence head.
 
         """
+        n_steps = self.num_speculative_steps if num_steps is None else int(num_steps)
         fused_chain = getattr(self.model, "sample_markov_chain", None)
-        if fused_chain is not None:
+        if (
+            fused_chain is not None
+            and estimator is None
+            and self.tree_spec_config is None
+            and n_steps == self.num_speculative_steps
+        ):
             # The per-step Markov embeddings, or None where it does not apply.
             fused_embeds = fused_chain(
                 self,
@@ -517,7 +879,7 @@ class DSparkSpeculator(DFlashSpeculator):
         markov_embeds = []
         hidden_by_step = hidden.view(*out_tokens.shape, -1)
         state: torch.Tensor | None = None
-        for i in range(self.num_speculative_steps):
+        for i in range(n_steps):
             # Sequential stage: Markov bias from the previously sampled token.
             markov_embed, state = self._markov_step(prev, hidden_by_step[:, i], state)
             if self.use_confidence_head:
@@ -526,13 +888,23 @@ class DSparkSpeculator(DFlashSpeculator):
             logits_i = base_logits[:, i]
             # The kernel rounds the sum to the logits dtype, as `logits + bias`
             # does only when the dtypes match.
-            if not self._fuse_markov_bias or bias.dtype != logits_i.dtype:
+            if (
+                not self._fuse_markov_bias
+                or estimator is not None
+                or bias.dtype != logits_i.dtype
+            ):
                 logits_i = logits_i + bias
-                if hasattr(self.model, "apply_output_logit_transform"):
-                    logits_i = self.model.apply_output_logit_transform(logits_i)
+                if self._output_logit_transform is not None:
+                    logits_i = self._output_logit_transform(logits_i)
                 bias = None
             draft_sampled_i = self._sample_logits(
-                logits_i, idx_map[:, i], sample_pos[:, i], i, bias
+                logits_i,
+                idx_map[:, i],
+                sample_pos[:, i],
+                i,
+                bias,
+                estimator=estimator,
+                confidence_out=confidence_out,
             )
             out_tokens[:, i] = draft_sampled_i
             prev = draft_sampled_i
@@ -689,6 +1061,25 @@ class DSparkSpeculator(DFlashSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
+        self._generate_draft_for_mode(
+            num_reqs,
+            num_tokens_padded,
+            attn_metadata,
+            slot_mappings,
+            num_tokens_across_dp=num_tokens_across_dp,
+            cudagraph_runtime_mode=cudagraph_runtime_mode,
+        )
+
+    def _generate_draft_for_mode(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        proposal_mode: ProposalMode | None = None,
+    ) -> None:
         # Full draft step (captured under CUDA graph): parallel backbone forward
         # then sequential Markov sampling over its hidden state outputs.
         head_hidden = self._run_model(
@@ -699,6 +1090,11 @@ class DSparkSpeculator(DFlashSpeculator):
             cudagraph_runtime_mode,
         )
         if self._sharded_sequential_comm is None:
-            self._sample_sequential(num_reqs, head_hidden)
+            if self.supports_dual_chain_mode:
+                self._sample_sequential(
+                    num_reqs, head_hidden, proposal_mode=proposal_mode
+                )
+            else:
+                self._sample_sequential(num_reqs, head_hidden)
         elif not self._model_sample_sequential(num_reqs, head_hidden):
             self._sample_sequential_sharded(num_reqs, head_hidden)

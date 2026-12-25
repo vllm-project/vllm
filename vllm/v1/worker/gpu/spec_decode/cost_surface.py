@@ -9,9 +9,14 @@ import math
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
+
+from vllm.v1.worker.gpu.spec_decode.verification_plan import (
+    ProposalMode,
+    VerifyLayout,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.async_utils import StepTimingSample
@@ -21,6 +26,7 @@ _LIVE_EMA_NOISE_FLOOR_MS = 0.005
 _LIVE_MAX_LOG_DELTA = math.log(4.0)
 _LIVE_KAPPA_MIN = 0.25
 _LIVE_KAPPA_MAX = 6.0
+_MIN_LATENCY_MS = 1e-6
 
 CtxWindows = tuple[tuple[float, int | None], ...]
 FullGraphLine = tuple[np.ndarray, np.ndarray, float]
@@ -151,15 +157,15 @@ def _normalized_finite_windows(ctx_windows: CtxWindows) -> CtxWindows:
     return tuple((w / w_sum, win) for w, win in fin) if w_sum > 0.0 else ()
 
 
-def _update_kappa_ema(kappa: float, actual_ms: float, pred_ms: float) -> float:
+def update_kappa_ema(kappa: float, actual_ms: float, pred_ms: float) -> float:
     """Winsorized log-scale multiplicative EMA relative to calibrated pred."""
     if pred_ms <= 0.0 or actual_ms <= 0.0:
         return kappa
-    new_k, _ = _update_kappa_pair_ema(kappa, 1.0, actual_ms, pred_ms, 0.0)
+    new_k, _ = update_kappa_pair_ema(kappa, 1.0, actual_ms, pred_ms, 0.0)
     return new_k
 
 
-def _update_kappa_pair_ema(
+def update_kappa_pair_ema(
     kappa_base: float,
     kappa_ctx: float,
     actual_ms: float,
@@ -216,8 +222,6 @@ def extract_ctx_windows(
     """Compute unpadded per-token KV traffic weights split by target vs draft layers."""
     if not kv_cache_groups:
         return (), ()
-    from vllm.v1.kv_cache_interface import MambaSpec
-
     ctx_map = static_forward_context or {}
     draft_names = draft_layer_names or frozenset()
     target_by_win: defaultdict[int | None, float] = defaultdict(float)
@@ -228,7 +232,7 @@ def extract_ctx_windows(
             continue
         group_reach = int(grp.sliding_window_reach)
         for layer_name, spec in grp.kv_cache_specs.items():
-            if isinstance(spec, MambaSpec) or not spec.uses_slot_mapping:
+            if type(spec).__name__ == "MambaSpec" or not spec.uses_slot_mapping:
                 continue
             unpadded = int(spec.unpadded_page_size_bytes)
             block_sz = max(1, int(spec.block_size))
@@ -248,6 +252,35 @@ def extract_ctx_windows(
         )
 
     return _normalize(target_by_win), _normalize(draft_by_win)
+
+
+@dataclass
+class ChainVerifySurface:
+    """Factorized ordinary-chain (`tree_verify=False`) verification surface."""
+
+    full_graph_lines: dict[int, FullGraphLine] | None = None
+    identified_caps: frozenset[int] = frozenset()
+    base_grid: BaseGrid2D | None = None
+    eager_grid: BaseGrid2D | None = None
+    ref_context_len: float | None = None
+    ctx_slope_per_req_tok_ms: float | None = None
+    swa_ctx_slope_ms: float = 0.0
+    swa_split_fitted: bool = False
+    ctx_serial_tokens: np.ndarray | None = None
+    ctx_serial_slopes: np.ndarray | None = None
+    eager_ctx_slope_per_req_tok_ms: float | None = None
+    eager_swa_ctx_slope_ms: float = 0.0
+    eager_swa_split_fitted: bool = False
+    _full_caps: tuple[int, ...] = field(default=(), init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.swa_ctx_slope_ms > 0.0:
+            self.swa_split_fitted = True
+        if self.eager_swa_ctx_slope_ms > 0.0:
+            self.eager_swa_split_fitted = True
+        self._full_caps = (
+            tuple(sorted(self.full_graph_lines)) if self.full_graph_lines else ()
+        )
 
 
 @dataclass
@@ -276,6 +309,9 @@ class CostSurface2D:
     swa_split_fitted: bool = False
     ctx_serial_tokens: np.ndarray | None = None
     ctx_serial_slopes: np.ndarray | None = None
+    eager_ctx_slope_per_req_tok_ms: float | None = None
+    eager_swa_ctx_slope_ms: float = 0.0
+    eager_swa_split_fitted: bool = False
     pad_cost_ratio: float = 1.0
     capture_sizes: np.ndarray | None = None
     # Mode-separated base pricing (populated when capture_sizes is supplied):
@@ -284,7 +320,17 @@ class CostSurface2D:
     full_graph_lines: dict[int, FullGraphLine] | None = None
     eager_base_grid: BaseGrid2D | None = None
     eager_ordinary_grid: BaseGrid2D | None = None
+    # Factorized ordinary-chain verify and per-proposal-mode draft surfaces.
+    chain_verify: ChainVerifySurface | None = None
+    draft_chain_ms: np.ndarray | None = None
+    has_skip_draft_probes: bool = True
     _full_caps: tuple[int, ...] = field(default=(), init=False, repr=False)
+    _main_lut: tuple[np.ndarray, np.ndarray, np.ndarray] | None = field(
+        default=None, init=False, repr=False
+    )
+    _chain_lut: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = field(
+        default=None, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         if self.swa_ctx_slope_ms > 0.0:
@@ -292,6 +338,75 @@ class CostSurface2D:
         self._full_caps = (
             tuple(sorted(self.full_graph_lines)) if self.full_graph_lines else ()
         )
+        self._build_static_luts()
+
+    def _build_static_luts(self) -> None:
+        """Precompute O(1) `(B, T) -> (a_C(B), d_C)` lookup tables for FULL graphs."""
+        max_b = max(1, len(self.draft_active_ms) - 1)
+        if max_b > 4096:
+            return
+        b_grid = np.arange(max_b + 1, dtype=np.float64)
+        if self.full_graph_lines and self._full_caps:
+            full_cap_max = (
+                min(self.cudagraph_limit, self._full_caps[-1])
+                if self.cudagraph_limit > 0
+                else self._full_caps[-1]
+            )
+            if 0 < full_cap_max <= 4096:
+                caps_arr = np.asarray(self._full_caps, dtype=np.float64)
+                t_lut = np.searchsorted(
+                    caps_arr, np.arange(full_cap_max + 1, dtype=np.float64), side="left"
+                ).astype(np.int32)
+                num_c = len(self._full_caps)
+                a_tab = np.empty((max_b + 1, num_c), dtype=np.float64)
+                d_arr = np.empty(num_c, dtype=np.float64)
+                for idx, cap in enumerate(self._full_caps):
+                    bs_c, a_c, d_c = self.full_graph_lines[cap]
+                    a_tab[:, idx] = np.interp(b_grid, bs_c, a_c)
+                    d_arr[idx] = d_c
+                self._main_lut = (t_lut, a_tab, d_arr)
+
+        cv = self.chain_verify
+        if cv is not None and cv.full_graph_lines:
+            caps_all = (
+                self.capture_sizes
+                if self.capture_sizes is not None and len(self.capture_sizes) > 0
+                else None
+            )
+            full_cap_max = (
+                min(self.cudagraph_limit, int(caps_all[-1]))
+                if self.cudagraph_limit > 0 and caps_all is not None
+                else (
+                    int(caps_all[-1])
+                    if caps_all is not None
+                    else (cv._full_caps[-1] if cv._full_caps else self.cudagraph_limit)
+                )
+            )
+            if 0 < full_cap_max <= 4096 and caps_all is not None:
+                t_vals = np.arange(full_cap_max + 1, dtype=np.float64)
+                snapped_idx = np.minimum(
+                    np.searchsorted(caps_all, t_vals, side="left"),
+                    len(caps_all) - 1,
+                ).astype(np.int32)
+                num_c = len(caps_all)
+                a_tab = np.zeros((max_b + 1, num_c), dtype=np.float64)
+                d_arr = np.zeros(num_c, dtype=np.float64)
+                has_b = np.zeros((max_b + 1, num_c), dtype=bool)
+                for idx, cap_f in enumerate(caps_all):
+                    line = cv.full_graph_lines.get(int(cap_f))
+                    if line is None:
+                        continue
+                    bs_c, a_c, d_c = line
+                    a_tab[:, idx] = np.interp(b_grid, bs_c, a_c)
+                    d_arr[idx] = d_c
+                    has_b[:, idx] = (b_grid >= float(bs_c[0])) & (
+                        b_grid <= float(bs_c[-1])
+                    )
+                self._chain_lut = (snapped_idx, a_tab, d_arr, has_b)
+
+    @property
+    def has_chain_surface(self) -> bool:
+        return self.chain_verify is not None
 
     def _snap_full_graph(self, num_tokens: float) -> int | None:
         caps = self._full_caps
@@ -300,11 +415,44 @@ class CostSurface2D:
         idx = bisect.bisect_left(caps, num_tokens)
         return caps[idx] if idx < len(caps) else None
 
-    def has_active_token_cost_in_graph(self, graph_tokens: int) -> bool:
+    def _snap_cap(self, num_tokens: float) -> int:
+        caps_all = (
+            self.capture_sizes
+            if self.capture_sizes is not None and len(self.capture_sizes) > 0
+            else None
+        )
+        if caps_all is None:
+            return int(num_tokens)
+        idx = min(
+            int(np.searchsorted(caps_all, float(num_tokens), side="left")),
+            len(caps_all) - 1,
+        )
+        return int(caps_all[idx])
+
+    def has_active_token_cost_in_graph(
+        self,
+        graph_tokens: int,
+        *,
+        verify_layout: VerifyLayout = VerifyLayout.TREE,
+    ) -> bool:
         """Whether latency inside `graph_tokens` FULL graph varies with active T."""
+        cv = self.chain_verify
+        if (
+            verify_layout == VerifyLayout.ORDINARY_CHAIN
+            and cv is not None
+            and cv.full_graph_lines is not None
+        ):
+            cap = self._snap_cap(float(graph_tokens))
+            line = cv.full_graph_lines.get(cap)
+            # Treat an unmeasured or single-point (unidentified slope) chain
+            # bucket conservatively as non-flat so DP refill evaluates the
+            # objective rather than assuming zero active-token cost.
+            if line is None or cap not in cv.identified_caps:
+                return True
+            return line[2] > 0.0
         if self.full_graph_lines is not None:
-            cap = self._snap_full_graph(float(graph_tokens))
-            return cap is not None and self.full_graph_lines[cap][2] > 0.0
+            full_cap = self._snap_full_graph(float(graph_tokens))
+            return full_cap is not None and self.full_graph_lines[full_cap][2] > 0.0
         return self.pad_cost_ratio < 1.0
 
     @staticmethod
@@ -502,42 +650,195 @@ class CostSurface2D:
             ts <= full_cap_max if use_cudagraph else np.zeros(len(ts), dtype=bool)
         )
         if full_mask.any():
-            caps_arr = np.asarray(self._full_caps, dtype=np.float64)
             ts_full = ts[full_mask]
-            cap_idxs = np.searchsorted(caps_arr, ts_full, side="left")
-            full_vals = np.empty_like(ts_full, dtype=np.float64)
-            for idx in np.unique(cap_idxs):
-                cap = self._full_caps[int(idx)]
-                bs_c, a_c, d_c = self.full_graph_lines[cap]
-                sel = cap_idxs == idx
-                base_b = float(np.interp(float(num_reqs), bs_c, a_c))
-                full_vals[sel] = np.maximum(base_b + d_c * ts_full[sel], 1e-6)
-            out[full_mask] = full_vals
+            lut = self._main_lut
+            if (
+                lut is not None
+                and 0 <= num_reqs < lut[1].shape[0]
+                and float(ts_full.min()) >= 0.0
+                and float(ts_full.max()) < float(len(lut[0]))
+                and np.all(ts_full == np.floor(ts_full))
+            ):
+                t_lut, a_tab, d_arr = lut
+                c_idx = t_lut[ts_full.astype(np.intp)]
+                out[full_mask] = np.maximum(
+                    a_tab[num_reqs, c_idx] + d_arr[c_idx] * ts_full, 1e-6
+                )
+            else:
+                caps_arr = np.asarray(self._full_caps, dtype=np.float64)
+                cap_idxs = np.searchsorted(caps_arr, ts_full, side="left")
+                full_vals = np.empty_like(ts_full, dtype=np.float64)
+                for idx in np.unique(cap_idxs):
+                    cap = self._full_caps[int(idx)]
+                    bs_c, a_c, d_c = self.full_graph_lines[cap]
+                    sel = cap_idxs == idx
+                    base_b = float(np.interp(float(num_reqs), bs_c, a_c))
+                    full_vals[sel] = np.maximum(base_b + d_c * ts_full[sel], 1e-6)
+                out[full_mask] = full_vals
 
         eager_mask = ~full_mask
         if eager_mask.any():
             out[eager_mask] = self._eval_eager_base(num_reqs, ts[eager_mask])
         return out
 
-    def _ctx_delta_ms(
-        self,
-        slope: float,
-        windows: CtxWindows,
-        num_reqs: int,
-        mean_context_len: float,
-        context_lens: np.ndarray | None,
-    ) -> float:
-        if slope <= 0.0 or num_reqs <= 0:
-            return 0.0
-        if context_lens is not None and len(context_lens) > 0:
-            eff = _effective_ctx_delta(context_lens, self.ref_context_len, windows)
-            if num_reqs > len(context_lens):
-                eff *= float(num_reqs) / float(len(context_lens))
-        else:
-            eff = float(num_reqs) * _effective_ctx_delta(
-                mean_context_len, self.ref_context_len, windows
+    def _eval_chain_base_ms(
+        self, num_reqs: int, ts: np.ndarray, use_cudagraph: bool
+    ) -> np.ndarray:
+        """Evaluate ordinary-chain verification latency `(tree_verify=False)`."""
+        cv = self.chain_verify
+        if cv is None:
+            return self._eval_base_ms(num_reqs, ts, use_cudagraph)
+
+        out = np.empty_like(ts, dtype=np.float64)
+        caps_all = (
+            self.capture_sizes
+            if self.capture_sizes is not None and len(self.capture_sizes) > 0
+            else None
+        )
+        full_cap_max = (
+            min(self.cudagraph_limit, int(caps_all[-1]))
+            if self.cudagraph_limit > 0 and caps_all is not None
+            else (
+                int(caps_all[-1])
+                if caps_all is not None
+                else (cv._full_caps[-1] if cv._full_caps else self.cudagraph_limit)
             )
-        return slope * eff
+        )
+        full_mask = (
+            (ts <= full_cap_max if full_cap_max > 0 else np.ones(len(ts), dtype=bool))
+            if use_cudagraph
+            else np.zeros(len(ts), dtype=bool)
+        )
+        if full_mask.any():
+            ts_full = ts[full_mask]
+            c_lut = self._chain_lut
+            if (
+                c_lut is not None
+                and 0 <= num_reqs < c_lut[1].shape[0]
+                and float(ts_full.min()) >= 0.0
+                and float(ts_full.max()) < float(len(c_lut[0]))
+                and np.all(ts_full == np.floor(ts_full))
+            ):
+                t_lut, a_tab, d_arr, has_b = c_lut
+                c_idx = t_lut[ts_full.astype(np.intp)]
+                handled = has_b[num_reqs, c_idx]
+                full_vals = np.maximum(
+                    a_tab[num_reqs, c_idx] + d_arr[c_idx] * ts_full, _MIN_LATENCY_MS
+                )
+                rem = ~handled
+                if rem.any():
+                    if cv.base_grid is not None:
+                        c_req, c_tok, c_grid, c_slope = cv.base_grid
+                        assert caps_all is not None
+                        query_ts = caps_all[c_idx[rem]]
+                        full_vals[rem] = self._eval_2d_grid(
+                            c_req,
+                            c_tok,
+                            c_grid,
+                            num_reqs,
+                            query_ts,
+                            cudagraph_limit=0,
+                            step_below_limit=False,
+                            pad_cost_ratio=0.0,
+                            tail_slope=c_slope,
+                            extrapolate_below=True,
+                        )
+                    else:
+                        full_vals[rem] = self._eval_base_ms(
+                            num_reqs, ts_full[rem], True
+                        )
+                out[full_mask] = full_vals
+            else:
+                if caps_all is not None:
+                    snapped_idx = np.minimum(
+                        np.searchsorted(caps_all, ts_full, side="left"),
+                        len(caps_all) - 1,
+                    )
+                    snapped_caps = caps_all[snapped_idx].astype(np.int64)
+                else:
+                    snapped_caps = ts_full.astype(np.int64)
+                full_vals = np.empty_like(ts_full, dtype=np.float64)
+                handled = np.zeros(len(ts_full), dtype=bool)
+                if cv.full_graph_lines:
+                    for cap_val in np.unique(snapped_caps):
+                        cap_i = int(cap_val)
+                        if cap_i in cv.full_graph_lines:
+                            bs_c, a_c, d_c = cv.full_graph_lines[cap_i]
+                            # Guard against extrapolating outside a sparse line's
+                            # measured request-count support (falls back to the
+                            # joint 2D monotone grid which carries large-B anchors).
+                            if float(bs_c[0]) <= float(num_reqs) <= float(bs_c[-1]):
+                                sel = snapped_caps == cap_val
+                                base_b = float(np.interp(float(num_reqs), bs_c, a_c))
+                                full_vals[sel] = np.maximum(
+                                    base_b + d_c * ts_full[sel], _MIN_LATENCY_MS
+                                )
+                                handled[sel] = True
+                rem = ~handled
+                if rem.any():
+                    if cv.base_grid is not None:
+                        c_req, c_tok, c_grid, c_slope = cv.base_grid
+                        query_ts = (
+                            snapped_caps[rem].astype(np.float64)
+                            if caps_all is not None
+                            else ts_full[rem]
+                        )
+                        full_vals[rem] = self._eval_2d_grid(
+                            c_req,
+                            c_tok,
+                            c_grid,
+                            num_reqs,
+                            query_ts,
+                            cudagraph_limit=0,
+                            step_below_limit=False,
+                            pad_cost_ratio=0.0,
+                            tail_slope=c_slope,
+                            extrapolate_below=True,
+                        )
+                    else:
+                        full_vals[rem] = self._eval_base_ms(
+                            num_reqs, ts_full[rem], True
+                        )
+                out[full_mask] = full_vals
+
+        eager_mask = ~full_mask
+        if eager_mask.any():
+            eager_grid = (
+                cv.eager_grid if cv.eager_grid is not None else self.eager_ordinary_grid
+            )
+            if eager_grid is not None:
+                e_req, e_tok, e_grid, e_slope = eager_grid
+                out[eager_mask] = self._eval_2d_grid(
+                    e_req,
+                    e_tok,
+                    e_grid,
+                    num_reqs,
+                    ts[eager_mask],
+                    cudagraph_limit=0,
+                    step_below_limit=False,
+                    pad_cost_ratio=0.0,
+                    tail_slope=e_slope,
+                    extrapolate_below=True,
+                )
+            else:
+                out[eager_mask] = self._eval_eager_base(num_reqs, ts[eager_mask])
+        return out
+
+    @overload
+    def estimate_commit_ms(
+        self,
+        num_decode_reqs: int,
+        committed_tokens: float,
+        kappa_commit: float = 1.0,
+    ) -> float: ...
+
+    @overload
+    def estimate_commit_ms(
+        self,
+        num_decode_reqs: int,
+        committed_tokens: np.ndarray,
+        kappa_commit: float = 1.0,
+    ) -> np.ndarray: ...
 
     def estimate_commit_ms(
         self,
@@ -557,10 +858,16 @@ class CostSurface2D:
             0.0,
         )
 
-    def _eval_serial_slope(self, ts: np.ndarray) -> np.ndarray:
+    def _eval_serial_slope(
+        self,
+        ts: np.ndarray,
+        *,
+        serial_tokens: np.ndarray | None = None,
+        serial_slopes: np.ndarray | None = None,
+    ) -> np.ndarray:
         """Step-evaluated per-CUDA-graph single-request serial slope gamma(T_cg)."""
-        toks = self.ctx_serial_tokens
-        slopes = self.ctx_serial_slopes
+        toks = self.ctx_serial_tokens if serial_tokens is None else serial_tokens
+        slopes = self.ctx_serial_slopes if serial_slopes is None else serial_slopes
         if toks is None or slopes is None or len(toks) == 0:
             return np.zeros_like(ts, dtype=np.float64)
         caps = self.capture_sizes
@@ -578,6 +885,186 @@ class CostSurface2D:
         if self.cudagraph_limit > 0:
             # Eager mode above cudagraph_limit re-enables dynamic FA split-KV.
             out[ts > self.cudagraph_limit] = 0.0
+        return out
+
+    def _full_cg_limit_for_layout(self, verify_layout: VerifyLayout) -> int:
+        """Maximum token count eligible for FULL CUDA graphs under `verify_layout`."""
+        cv = self.chain_verify
+        if verify_layout != VerifyLayout.TREE and cv is not None:
+            caps_all = (
+                self.capture_sizes
+                if self.capture_sizes is not None and len(self.capture_sizes) > 0
+                else None
+            )
+            if self.cudagraph_limit > 0 and caps_all is not None:
+                return min(self.cudagraph_limit, int(caps_all[-1]))
+            if caps_all is not None:
+                return int(caps_all[-1])
+            return cv._full_caps[-1] if cv._full_caps else self.cudagraph_limit
+        if self._full_caps:
+            return (
+                min(self.cudagraph_limit, self._full_caps[-1])
+                if self.cudagraph_limit > 0
+                else self._full_caps[-1]
+            )
+        return self.cudagraph_limit
+
+    def _eval_verify_ctx_ms(
+        self,
+        num_reqs: int,
+        ts: np.ndarray,
+        mean_context_len: float,
+        *,
+        context_lens: np.ndarray | None = None,
+        use_cudagraph: bool = True,
+        use_chain_ctx: bool = False,
+    ) -> np.ndarray:
+        """Compute context KV read latency vector without recomputing base_ms."""
+        cv = self.chain_verify
+        ref_ctx = (
+            float(cv.ref_context_len)
+            if (use_chain_ctx and cv is not None and cv.ref_context_len is not None)
+            else self.ref_context_len
+        )
+        if use_chain_ctx and cv is not None and cv.ctx_slope_per_req_tok_ms is not None:
+            ctx_slope = float(cv.ctx_slope_per_req_tok_ms)
+            swa_slope = cv.swa_ctx_slope_ms
+            swa_fitted = cv.swa_split_fitted
+            serial_tokens = cv.ctx_serial_tokens
+            serial_slopes = cv.ctx_serial_slopes
+        else:
+            ctx_slope = self.ctx_slope_per_req_tok_ms
+            swa_slope = self.swa_ctx_slope_ms
+            swa_fitted = self.swa_split_fitted
+            serial_tokens = self.ctx_serial_tokens
+            serial_slopes = self.ctx_serial_slopes
+
+        if use_chain_ctx and cv is not None:
+            eager_ctx_slope = cv.eager_ctx_slope_per_req_tok_ms
+            eager_swa_slope = cv.eager_swa_ctx_slope_ms
+            eager_swa_fitted = cv.eager_swa_split_fitted
+        elif self.eager_ctx_slope_per_req_tok_ms is not None:
+            eager_ctx_slope = self.eager_ctx_slope_per_req_tok_ms
+            eager_swa_slope = self.eager_swa_ctx_slope_ms
+            eager_swa_fitted = self.eager_swa_split_fitted
+        elif cv is not None and cv.eager_ctx_slope_per_req_tok_ms is not None:
+            # Symmetric fallback when eager tree ctx probes were absent:
+            # inherit eager ctx slope rather than freezing TREE at FULL slope.
+            eager_ctx_slope = cv.eager_ctx_slope_per_req_tok_ms
+            eager_swa_slope = cv.eager_swa_ctx_slope_ms
+            eager_swa_fitted = cv.eager_swa_split_fitted
+        else:
+            eager_ctx_slope = None
+            eager_swa_slope = 0.0
+            eager_swa_fitted = False
+        full_cap_max = self._full_cg_limit_for_layout(
+            VerifyLayout.ORDINARY_CHAIN if use_chain_ctx else VerifyLayout.TREE
+        )
+        eager_only = (
+            full_cap_max <= 0 and not self._full_caps and self.cudagraph_limit <= 0
+        )
+        full_mask = (
+            (
+                ts <= full_cap_max
+                if full_cap_max > 0
+                else (
+                    np.zeros(len(ts), dtype=bool)
+                    if eager_only
+                    else np.ones(len(ts), dtype=bool)
+                )
+            )
+            if use_cudagraph
+            else np.zeros(len(ts), dtype=bool)
+        )
+        use_eager_override = eager_ctx_slope is not None and bool((~full_mask).any())
+        split_swa = swa_fitted and bool(self.ctx_windows)
+        use_two_regime = (
+            (use_cudagraph and serial_tokens is not None)
+            or split_swa
+            or use_eager_override
+        )
+        if num_reqs <= 0:
+            return np.zeros_like(ts, dtype=np.float64)
+        if not use_two_regime:
+            if context_lens is not None and len(context_lens) > 0:
+                eff = _effective_ctx_delta(context_lens, ref_ctx, self.ctx_windows)
+                if num_reqs > len(context_lens):
+                    eff *= float(num_reqs) / float(len(context_lens))
+            else:
+                eff = float(num_reqs) * _effective_ctx_delta(
+                    mean_context_len, ref_ctx, self.ctx_windows
+                )
+            return np.full_like(ts, max(0.0, ctx_slope) * eff, dtype=np.float64)
+
+        if context_lens is not None and len(context_lens) > 0:
+            lens = np.asarray(context_lens, dtype=np.float64)
+            scale_b = (
+                float(num_reqs) / float(len(lens)) if num_reqs > len(lens) else 1.0
+            )
+        else:
+            lens = np.array([float(mean_context_len)], dtype=np.float64)
+            scale_b = float(num_reqs)
+
+        norm_fin = _normalized_finite_windows(self.ctx_windows)
+        has_full = (not self.ctx_windows) or any(
+            win is None for _, win in self.ctx_windows
+        )
+
+        def _regime_ctx(
+            sub_ts: np.ndarray,
+            slope_bw: float,
+            slope_swa: float,
+            is_swa_split: bool,
+            allow_serial: bool,
+        ) -> np.ndarray:
+            swa_ms = 0.0
+            if is_swa_split and slope_swa > 0.0 and norm_fin:
+                swa_ms = (
+                    slope_swa * _effective_ctx_delta(lens, ref_ctx, norm_fin) * scale_b
+                )
+            if has_full:
+                eff_deltas = (
+                    np.maximum(0.0, lens - ref_ctx)
+                    if is_swa_split
+                    else _effective_ctx_deltas(lens, ref_ctx, self.ctx_windows)
+                )
+                sum_full = float(eff_deltas.sum()) * scale_b
+                max_full = float(eff_deltas.max()) if eff_deltas.size > 0 else 0.0
+                bw_ms = np.full_like(sub_ts, slope_bw * sum_full, dtype=np.float64)
+                if allow_serial and serial_tokens is not None and max_full > 0.0:
+                    serial_ms = (
+                        self._eval_serial_slope(
+                            sub_ts,
+                            serial_tokens=serial_tokens,
+                            serial_slopes=serial_slopes,
+                        )
+                        * max_full
+                    )
+                    full_ms = np.maximum(bw_ms, serial_ms)
+                else:
+                    full_ms = bw_ms
+            else:
+                full_ms = np.zeros_like(sub_ts, dtype=np.float64)
+            return swa_ms + full_ms
+
+        if not use_eager_override:
+            return _regime_ctx(ts, ctx_slope, swa_slope, split_swa, use_cudagraph)
+
+        assert eager_ctx_slope is not None
+        out = np.empty_like(ts, dtype=np.float64)
+        if full_mask.any():
+            out[full_mask] = _regime_ctx(
+                ts[full_mask], ctx_slope, swa_slope, split_swa, True
+            )
+        eager_mask = ~full_mask
+        if eager_mask.any():
+            out[eager_mask] = _regime_ctx(
+                ts[eager_mask],
+                float(eager_ctx_slope),
+                eager_swa_slope,
+                eager_swa_fitted and bool(self.ctx_windows),
+                False,
+            )
         return out
 
     def estimate_verify_components(
@@ -598,6 +1085,7 @@ class CostSurface2D:
             dtype=np.float64,
         )
         base_ms = self._eval_base_ms(num_reqs, ts, use_cudagraph)
+        replaced_zero_ordinary = False
         if use_ordinary_zero is not False:
             full_cap_max = (
                 min(self.cudagraph_limit, self._full_caps[-1])
@@ -624,99 +1112,143 @@ class CostSurface2D:
                         extrapolate_below=True,
                     )[0]
                 )
+                replaced_zero_ordinary = True
             elif self.ordinary_verify_ms is not None and (
                 num_non_draft_tokens == num_reqs
             ):
                 ord_idx = min(max(0, num_reqs), len(self.ordinary_verify_ms) - 1)
                 base_ms = base_ms.copy()
                 base_ms[0] = float(self.ordinary_verify_ms[ord_idx])
-        split_swa = self.swa_split_fitted and bool(self.ctx_windows)
-        use_two_regime = (
-            use_cudagraph and self.ctx_serial_tokens is not None
-        ) or split_swa
-        if not use_two_regime or num_reqs <= 0:
-            ctx_scalar = self._ctx_delta_ms(
-                self.ctx_slope_per_req_tok_ms,
-                self.ctx_windows,
-                num_reqs,
-                mean_context_len,
-                context_lens,
-            )
-            return base_ms, np.full_like(ts, ctx_scalar, dtype=np.float64)
-
-        if context_lens is not None and len(context_lens) > 0:
-            lens = np.asarray(context_lens, dtype=np.float64)
-            scale_b = (
-                float(num_reqs) / float(len(lens)) if num_reqs > len(lens) else 1.0
-            )
-        else:
-            lens = np.array([float(mean_context_len)], dtype=np.float64)
-            scale_b = float(num_reqs)
-
-        # Bounded SWA offset (only when split from full-attn via 3-anchor L_mid fit)
-        swa_ms = 0.0
-        if (
-            split_swa
-            and self.swa_ctx_slope_ms > 0.0
-            and (norm_fin := _normalized_finite_windows(self.ctx_windows))
-        ):
-            swa_ms = (
-                self.swa_ctx_slope_ms
-                * _effective_ctx_delta(lens, self.ref_context_len, norm_fin)
-                * scale_b
-            )
-
-        # Unbounded full-attention (or combined ctx_windows when 2-anchor fit):
-        # max(bandwidth, per-CG serial floor)
-        has_full = (not self.ctx_windows) or any(
-            win is None for _, win in self.ctx_windows
+                replaced_zero_ordinary = True
+        ctx_ms = self._eval_verify_ctx_ms(
+            num_reqs,
+            ts,
+            mean_context_len,
+            context_lens=context_lens,
+            use_cudagraph=use_cudagraph,
         )
-        if has_full:
-            eff_deltas = (
-                np.maximum(0.0, lens - self.ref_context_len)
-                if split_swa
-                else _effective_ctx_deltas(lens, self.ref_context_len, self.ctx_windows)
+        if replaced_zero_ordinary and self.has_chain_surface and len(ctx_ms) > 0:
+            ctx_ms = ctx_ms.copy()
+            ctx_ms[0] = float(
+                self._eval_verify_ctx_ms(
+                    num_reqs,
+                    ts[:1],
+                    mean_context_len,
+                    context_lens=context_lens,
+                    use_cudagraph=use_cudagraph,
+                    use_chain_ctx=True,
+                )[0]
             )
-            sum_full = float(eff_deltas.sum()) * scale_b
-            max_full = float(eff_deltas.max()) if eff_deltas.size > 0 else 0.0
-            bw_ms = np.full_like(
-                ts, self.ctx_slope_per_req_tok_ms * sum_full, dtype=np.float64
-            )
-            if use_cudagraph and self.ctx_serial_tokens is not None and max_full > 0.0:
-                serial_ms = self._eval_serial_slope(ts) * max_full
-                full_ms = np.maximum(bw_ms, serial_ms)
-            else:
-                full_ms = bw_ms
-        else:
-            full_ms = np.zeros_like(ts, dtype=np.float64)
+        return base_ms, ctx_ms
 
-        return base_ms, swa_ms + full_ms
-
-    def estimate_verify_ms(
+    def estimate_verify_components_for_layout(
         self,
         num_reqs: int,
         num_non_draft_tokens: int,
         max_draft_budget: int,
         mean_context_len: float,
-        kappa_verify: float = 1.0,
         *,
+        verify_layout: VerifyLayout,
+        context_lens: np.ndarray | None = None,
+        use_cudagraph: bool = True,
+        use_ordinary_zero: bool | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return `(base_ms, ctx_ms)` for the specified physical `VerifyLayout`."""
+        if verify_layout == VerifyLayout.TREE or not self.has_chain_surface:
+            return self.estimate_verify_components(
+                num_reqs,
+                num_non_draft_tokens,
+                max_draft_budget,
+                mean_context_len,
+                context_lens=context_lens,
+                use_cudagraph=use_cudagraph,
+                use_ordinary_zero=use_ordinary_zero,
+            )
+        ts = np.arange(
+            num_non_draft_tokens,
+            num_non_draft_tokens + max_draft_budget + 1,
+            dtype=np.float64,
+        )
+        ctx_ms = self._eval_verify_ctx_ms(
+            num_reqs,
+            ts,
+            mean_context_len,
+            context_lens=context_lens,
+            use_cudagraph=use_cudagraph,
+            use_chain_ctx=True,
+        )
+        base_ms = self._eval_chain_base_ms(num_reqs, ts, use_cudagraph)
+        if (
+            self.ordinary_verify_ms is not None
+            and use_ordinary_zero is not False
+            and use_cudagraph
+            and num_non_draft_tokens == num_reqs
+            and (
+                self.cudagraph_limit <= 0
+                or num_non_draft_tokens <= self.cudagraph_limit
+            )
+        ):
+            ord_idx = min(max(0, num_reqs), len(self.ordinary_verify_ms) - 1)
+            base_ms[0] = float(self.ordinary_verify_ms[ord_idx])
+        return base_ms, ctx_ms
+
+    def estimate_verify_ms_for_layout(
+        self,
+        num_reqs: int,
+        num_non_draft_tokens: int,
+        max_draft_budget: int,
+        mean_context_len: float,
+        *,
+        verify_layout: VerifyLayout,
+        kappa_verify: float = 1.0,
         kappa_ctx: float | None = None,
+        kappa_verify_eager: float | None = None,
+        kappa_ctx_eager: float | None = None,
         context_lens: np.ndarray | None = None,
         use_cudagraph: bool = True,
         use_ordinary_zero: bool | None = None,
     ) -> np.ndarray:
-        """Predict target verification latency for G = 0..max_draft_budget."""
-        base_ms, ctx_ms = self.estimate_verify_components(
+        """Predict verify latency for `verify_layout` over G=0..max_draft_budget."""
+        base_ms, ctx_ms = self.estimate_verify_components_for_layout(
             num_reqs,
             num_non_draft_tokens,
             max_draft_budget,
             mean_context_len,
+            verify_layout=verify_layout,
             context_lens=context_lens,
             use_cudagraph=use_cudagraph,
             use_ordinary_zero=use_ordinary_zero,
         )
         k_ctx = kappa_verify if kappa_ctx is None else kappa_ctx
-        return np.maximum(base_ms * kappa_verify + ctx_ms * k_ctx, 1e-6)
+        k_v_eager = kappa_verify if kappa_verify_eager is None else kappa_verify_eager
+        k_c_eager = k_ctx if kappa_ctx_eager is None else kappa_ctx_eager
+        if k_v_eager == kappa_verify and k_c_eager == k_ctx:
+            return np.maximum(base_ms * kappa_verify + ctx_ms * k_ctx, _MIN_LATENCY_MS)
+        full_cap_max = self._full_cg_limit_for_layout(verify_layout)
+        ts = np.arange(
+            num_non_draft_tokens,
+            num_non_draft_tokens + max_draft_budget + 1,
+            dtype=np.float64,
+        )
+        eager_only = (
+            full_cap_max <= 0 and not self._full_caps and self.cudagraph_limit <= 0
+        )
+        full_mask = (
+            (
+                ts <= full_cap_max
+                if full_cap_max > 0
+                else (
+                    np.zeros(len(ts), dtype=bool)
+                    if eager_only
+                    else np.ones(len(ts), dtype=bool)
+                )
+            )
+            if use_cudagraph
+            else np.zeros(len(ts), dtype=bool)
+        )
+        k_v_vec = np.where(full_mask, kappa_verify, k_v_eager)
+        k_c_vec = np.where(full_mask, k_ctx, k_c_eager)
+        return np.maximum(base_ms * k_v_vec + ctx_ms * k_c_vec, _MIN_LATENCY_MS)
 
     def _eval_draft_serial_slope(self, num_reqs: int) -> float:
         if (
@@ -731,19 +1263,14 @@ class CostSurface2D:
         idx = min(idx, len(self.draft_ctx_serial_slopes) - 1)
         return float(self.draft_ctx_serial_slopes[idx])
 
-    def estimate_draft_components(
+    def _eval_draft_ctx_delta(
         self,
         num_reqs: int,
         mean_context_len: float,
-        *,
-        context_lens: np.ndarray | None = None,
-    ) -> tuple[float, float, float]:
-        """Predict uncalibrated `(draft_base_ms, draft_ctx_ms, draft_skip_ms)`."""
-        req_idx = min(num_reqs, len(self.draft_active_ms) - 1)
-        base_active = float(self.draft_active_ms[req_idx])
-        skip_base = float(self.draft_skip_ms[req_idx])
+        context_lens: np.ndarray | None,
+    ) -> float:
         if num_reqs <= 0:
-            return base_active, 0.0, skip_base
+            return 0.0
         if context_lens is not None and len(context_lens) > 0:
             lens = np.asarray(context_lens, dtype=np.float64)
             scale_b = (
@@ -761,24 +1288,75 @@ class CostSurface2D:
         serial_ms = (
             self._eval_draft_serial_slope(num_reqs) * max_eff if max_eff > 0.0 else 0.0
         )
-        return base_active, max(bw_ms, serial_ms), skip_base
+        return max(bw_ms, serial_ms)
 
-    def estimate_draft_ms(
+    def estimate_draft_components_for_mode(
         self,
         num_reqs: int,
         mean_context_len: float,
-        kappa_draft: float = 1.0,
         *,
-        kappa_draft_ctx: float | None = None,
+        proposal_mode: ProposalMode,
         context_lens: np.ndarray | None = None,
     ) -> tuple[float, float]:
-        """Predict `(draft_active_ms, draft_skip_ms)` at `(num_reqs, ctx)`."""
-        base_active, ctx_active, skip_base = self.estimate_draft_components(
-            num_reqs, mean_context_len, context_lens=context_lens
+        """Predict uncalibrated `(draft_base_ms, draft_ctx_ms)` for `ProposalMode`."""
+        req_idx = min(max(0, int(num_reqs)), len(self.draft_active_ms) - 1)
+        if proposal_mode == ProposalMode.SKIP:
+            return float(self.draft_skip_ms[req_idx]), 0.0
+        draft_ctx_delta = self._eval_draft_ctx_delta(
+            num_reqs, mean_context_len, context_lens
+        )
+        if proposal_mode == ProposalMode.CHAIN and self.draft_chain_ms is not None:
+            base = float(self.draft_chain_ms[req_idx])
+        else:
+            base = float(self.draft_active_ms[req_idx])
+        return base, draft_ctx_delta
+
+    def estimate_draft_ms_for_mode(
+        self,
+        num_reqs: int,
+        mean_context_len: float,
+        *,
+        proposal_mode: ProposalMode,
+        kappa_draft: float = 1.0,
+        kappa_draft_ctx: float | None = None,
+        context_lens: np.ndarray | None = None,
+    ) -> float:
+        """Predict drafter latency for `ProposalMode` (`SKIP`, `CHAIN`, or `TREE`)."""
+        base, draft_ctx_delta = self.estimate_draft_components_for_mode(
+            num_reqs,
+            mean_context_len,
+            proposal_mode=proposal_mode,
+            context_lens=context_lens,
         )
         k_ctx = kappa_draft if kappa_draft_ctx is None else kappa_draft_ctx
-        draft_active = base_active * kappa_draft + ctx_active * k_ctx
-        return draft_active, skip_base * kappa_draft
+        return base * kappa_draft + draft_ctx_delta * k_ctx
+
+    def estimate_verify_ms(
+        self,
+        num_reqs: int,
+        num_non_draft_tokens: int,
+        max_draft_budget: int,
+        mean_context_len: float,
+        kappa_verify: float = 1.0,
+        *,
+        kappa_ctx: float | None = None,
+        context_lens: np.ndarray | None = None,
+        use_cudagraph: bool = True,
+        use_ordinary_zero: bool | None = None,
+    ) -> np.ndarray:
+        """Predict target verification latency for G = 0..max_draft_budget."""
+        return self.estimate_verify_ms_for_layout(
+            num_reqs,
+            num_non_draft_tokens,
+            max_draft_budget,
+            mean_context_len,
+            verify_layout=VerifyLayout.TREE,
+            kappa_verify=kappa_verify,
+            kappa_ctx=kappa_ctx,
+            context_lens=context_lens,
+            use_cudagraph=use_cudagraph,
+            use_ordinary_zero=use_ordinary_zero,
+        )
 
 
 def _build_1d_cost_table(
@@ -1412,6 +1990,414 @@ def _fit_nonnegative_commit_model(
     return float(best_coef[0]), float(best_coef[1]), float(best_coef[2])
 
 
+@dataclass(slots=True)
+class _PartitionedSamples:
+    full_obs: defaultdict[tuple[int, int], list[float]]
+    eager_obs: defaultdict[tuple[int, int], list[float]]
+    eager_tree_obs: defaultdict[tuple[int, int], list[float]]
+    eager_ordinary_obs: defaultdict[tuple[int, int], list[float]]
+    chain_full_obs: defaultdict[tuple[int, int], list[float]]
+    chain_eager_obs: defaultdict[tuple[int, int], list[float]]
+    verify_by_ctx: defaultdict[
+        tuple[int, int, bool, bool], defaultdict[int, list[float]]
+    ]
+    eager_verify_by_ctx: defaultdict[
+        tuple[int, int, bool, bool], defaultdict[int, list[float]]
+    ]
+    chain_verify_by_ctx: defaultdict[
+        tuple[int, int, bool, bool], defaultdict[int, list[float]]
+    ]
+    chain_eager_verify_by_ctx: defaultdict[
+        tuple[int, int, bool, bool], defaultdict[int, list[float]]
+    ]
+    draft_by_ctx: defaultdict[
+        tuple[int, int, bool, bool, bool], defaultdict[int, list[float]]
+    ]
+    skip_draft_groups: defaultdict[int, list[float]]
+    chain_draft_groups: defaultdict[int, list[float]]
+    chain_draft_eager_groups: defaultdict[int, list[float]]
+    tree_draft_groups: defaultdict[int, list[float]]
+    tree_draft_eager_groups: defaultdict[int, list[float]]
+    ordinary_groups: defaultdict[int, list[float]]
+    has_chain_verify_probes: bool
+    separate_ordinary: bool
+    chain_ref_ctx: int
+
+
+def _partition_profile_samples(
+    samples: list[StepTimingSample],
+    verify_samples: list[StepTimingSample],
+    ref_ctx: int,
+) -> _PartitionedSamples:
+    """Group raw profiling samples by verify layout, proposal mode, and context."""
+    full_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
+    eager_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
+    eager_tree_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
+    eager_ordinary_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
+    chain_full_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
+    chain_eager_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
+    verify_by_ctx: defaultdict[
+        tuple[int, int, bool, bool], defaultdict[int, list[float]]
+    ] = defaultdict(lambda: defaultdict(list))
+    eager_verify_by_ctx: defaultdict[
+        tuple[int, int, bool, bool], defaultdict[int, list[float]]
+    ] = defaultdict(lambda: defaultdict(list))
+    chain_verify_by_ctx: defaultdict[
+        tuple[int, int, bool, bool], defaultdict[int, list[float]]
+    ] = defaultdict(lambda: defaultdict(list))
+    chain_eager_verify_by_ctx: defaultdict[
+        tuple[int, int, bool, bool], defaultdict[int, list[float]]
+    ] = defaultdict(lambda: defaultdict(list))
+    draft_by_ctx: defaultdict[
+        tuple[int, int, bool, bool, bool], defaultdict[int, list[float]]
+    ] = defaultdict(lambda: defaultdict(list))
+    skip_draft_groups: defaultdict[int, list[float]] = defaultdict(list)
+    chain_draft_groups: defaultdict[int, list[float]] = defaultdict(list)
+    chain_draft_eager_groups: defaultdict[int, list[float]] = defaultdict(list)
+    tree_draft_groups: defaultdict[int, list[float]] = defaultdict(list)
+    tree_draft_eager_groups: defaultdict[int, list[float]] = defaultdict(list)
+    ordinary_groups: defaultdict[int, list[float]] = defaultdict(list)
+
+    chain_full_ctxs = [
+        s.context_len
+        for s in samples
+        if not s.tree_verify
+        and s.full_cudagraph
+        and s.proposal_mode == ProposalMode.CHAIN
+    ]
+    chain_any_ctxs = [
+        s.context_len
+        for s in samples
+        if not s.tree_verify and s.proposal_mode == ProposalMode.CHAIN
+    ]
+    chain_ref_ctx = (
+        min(chain_full_ctxs)
+        if chain_full_ctxs
+        else (min(chain_any_ctxs) if chain_any_ctxs else ref_ctx)
+    )
+    ord_ref_ctx = (
+        chain_ref_ctx
+        if any(
+            not s.tree_verify
+            and s.num_target_tokens == s.num_reqs
+            and s.context_len == chain_ref_ctx
+            for s in samples
+        )
+        else ref_ctx
+    )
+    max_short_ctx = max(ref_ctx, chain_ref_ctx)
+
+    for s in samples:
+        is_skip_mode = s.skip_drafts or s.proposal_mode == ProposalMode.SKIP
+        is_chain_mode = not is_skip_mode and s.proposal_mode == ProposalMode.CHAIN
+        is_tree_mode_sample = not is_skip_mode and s.proposal_mode == ProposalMode.TREE
+        if s.context_len <= (chain_ref_ctx if is_chain_mode else max_short_ctx):
+            if is_skip_mode and s.context_len <= ord_ref_ctx:
+                skip_draft_groups[s.num_reqs].append(s.drafter_ms)
+            elif is_chain_mode:
+                target_grp = (
+                    chain_draft_groups
+                    if s.draft_full_cudagraph
+                    else chain_draft_eager_groups
+                )
+                target_grp[s.num_reqs].append(s.drafter_ms)
+            elif is_tree_mode_sample and s.context_len <= ref_ctx:
+                target_grp = (
+                    tree_draft_groups
+                    if s.draft_full_cudagraph
+                    else tree_draft_eager_groups
+                )
+                target_grp[s.num_reqs].append(s.drafter_ms)
+        if (
+            not s.tree_verify
+            and s.context_len == ord_ref_ctx
+            and s.num_target_tokens == s.num_reqs
+        ):
+            ordinary_groups[s.num_reqs].append(s.forward_ms)
+
+    has_tree_ref = any(
+        s.tree_verify and s.context_len == ref_ctx for s in verify_samples
+    )
+    has_chain_verify_probes = any(
+        not s.tree_verify
+        and s.context_len <= chain_ref_ctx
+        and s.num_target_tokens > s.num_reqs
+        and s.proposal_mode == ProposalMode.CHAIN
+        for s in samples
+    )
+    separate_ordinary = bool(
+        has_tree_ref and (ordinary_groups or has_chain_verify_probes)
+    )
+
+    for s in verify_samples:
+        if (
+            not s.tree_verify
+            and has_chain_verify_probes
+            and s.proposal_mode == ProposalMode.CHAIN
+        ):
+            if s.full_cudagraph and s.context_len == chain_ref_ctx:
+                chain_full_obs[(s.num_reqs, s.num_target_tokens)].append(s.forward_ms)
+            elif not s.full_cudagraph and s.context_len <= chain_ref_ctx:
+                chain_eager_obs[(s.num_reqs, s.num_target_tokens)].append(s.forward_ms)
+
+    for s in verify_samples:
+        full_cg = bool(s.full_cudagraph)
+        tree_v = bool(s.tree_verify)
+        is_chain_probe = s.proposal_mode == ProposalMode.CHAIN
+        if separate_ordinary and not tree_v and is_chain_probe:
+            target_ctx_map = (
+                chain_verify_by_ctx if full_cg else chain_eager_verify_by_ctx
+            )
+            target_ctx_map[(s.num_reqs, s.num_target_tokens, full_cg, tree_v)][
+                s.context_len
+            ].append(s.forward_ms)
+        elif not (separate_ordinary and is_chain_probe):
+            target_ctx_map = verify_by_ctx if full_cg else eager_verify_by_ctx
+            target_ctx_map[(s.num_reqs, s.num_target_tokens, full_cg, tree_v)][
+                s.context_len
+            ].append(s.forward_ms)
+        if not (separate_ordinary and is_chain_probe):
+            draft_by_ctx[
+                (
+                    s.num_reqs,
+                    s.num_target_tokens,
+                    full_cg,
+                    bool(s.draft_full_cudagraph),
+                    tree_v,
+                )
+            ][s.context_len].append(s.drafter_ms)
+        if full_cg:
+            if s.context_len == ref_ctx and (not separate_ordinary or tree_v):
+                full_obs[(s.num_reqs, s.num_target_tokens)].append(s.forward_ms)
+        elif s.context_len <= (chain_ref_ctx if not tree_v else ref_ctx):
+            if not separate_ordinary or tree_v:
+                eager_obs[(s.num_reqs, s.num_target_tokens)].append(s.forward_ms)
+            if separate_ordinary:
+                (eager_tree_obs if tree_v else eager_ordinary_obs)[
+                    (s.num_reqs, s.num_target_tokens)
+                ].append(s.forward_ms)
+
+    return _PartitionedSamples(
+        full_obs=full_obs,
+        eager_obs=eager_obs,
+        eager_tree_obs=eager_tree_obs,
+        eager_ordinary_obs=eager_ordinary_obs,
+        chain_full_obs=chain_full_obs,
+        chain_eager_obs=chain_eager_obs,
+        verify_by_ctx=verify_by_ctx,
+        eager_verify_by_ctx=eager_verify_by_ctx,
+        chain_verify_by_ctx=chain_verify_by_ctx,
+        chain_eager_verify_by_ctx=chain_eager_verify_by_ctx,
+        draft_by_ctx=draft_by_ctx,
+        skip_draft_groups=skip_draft_groups,
+        chain_draft_groups=chain_draft_groups,
+        chain_draft_eager_groups=chain_draft_eager_groups,
+        tree_draft_groups=tree_draft_groups,
+        tree_draft_eager_groups=tree_draft_eager_groups,
+        ordinary_groups=ordinary_groups,
+        has_chain_verify_probes=has_chain_verify_probes,
+        separate_ordinary=separate_ordinary,
+        chain_ref_ctx=chain_ref_ctx,
+    )
+
+
+def _fit_draft_curves_1d(
+    part: _PartitionedSamples,
+    draft_active_table: np.ndarray,
+    max_num_reqs: int,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, bool]:
+    """Fit monotone 1D draft latency curves for TREE, CHAIN, and SKIP modes."""
+
+    def _merge(
+        primary: Mapping[int, list[float]], fallback: Mapping[int, list[float]]
+    ) -> dict[int, list[float]]:
+        merged = {k: list(v) for k, v in primary.items()}
+        for k, v in fallback.items():
+            if k not in merged:
+                merged[k] = list(v)
+        return merged
+
+    def _fit_1d(groups: Mapping[int, list[float]]) -> np.ndarray | None:
+        if not groups:
+            return None
+        xs, ys = np.asarray(
+            [(k, float(np.median(v))) for k, v in sorted(groups.items())],
+            dtype=np.float64,
+        ).T
+        return np.maximum(
+            _eval_1d_curve(
+                xs,
+                isotonic_nondecreasing(ys),
+                np.arange(max_num_reqs + 1, dtype=np.float64),
+                step_below_limit=False,
+            ),
+            0.0,
+        )
+
+    fit_tree = _fit_1d(_merge(part.tree_draft_groups, part.tree_draft_eager_groups))
+    effective_draft_active = (
+        fit_tree
+        if fit_tree is not None
+        else draft_active_table.astype(np.float64, copy=True)
+    )
+    draft_chain_ms = _fit_1d(
+        _merge(part.chain_draft_groups, part.chain_draft_eager_groups)
+    )
+    has_skip_draft_probes = bool(part.skip_draft_groups)
+    fit_skip = _fit_1d(part.skip_draft_groups)
+    draft_skip_ms = (
+        np.clip(fit_skip, 0.0, effective_draft_active)
+        if fit_skip is not None
+        else np.zeros(max_num_reqs + 1, dtype=np.float64)
+    )
+    return effective_draft_active, draft_chain_ms, draft_skip_ms, has_skip_draft_probes
+
+
+def _fit_eager_ctx_params(
+    eager_by_ctx: Mapping[tuple[Any, ...], Mapping[int, list[float]]],
+    ref_ctx: int,
+    ctx_windows: CtxWindows,
+) -> tuple[float | None, float, bool]:
+    """Fit `(alpha_bw_eager, alpha_swa_eager, swa_split_fitted)` on non-FULL pairs."""
+    has_pairs = any(
+        ref_ctx in cmap and any(ctx > ref_ctx for ctx in cmap)
+        for cmap in eager_by_ctx.values()
+    )
+    if not has_pairs:
+        return None, 0.0, False
+    fin_wins = [win for _, win in ctx_windows if win is not None and win > 0]
+    max_fin_win = max(fin_wins, default=0)
+    norm_fin = _normalized_finite_windows(ctx_windows)
+    has_full = (not ctx_windows) or any(win is None for _, win in ctx_windows)
+    pure_swa = bool(fin_wins) and not has_full
+
+    def _z(ctx_len: int) -> float:
+        return (
+            _effective_ctx_delta(float(ctx_len), float(ref_ctx), norm_fin)
+            if norm_fin
+            else 0.0
+        )
+
+    beta_cands: list[float] = []
+    post_pairs: list[tuple[int, float, float, float]] = []
+    for key, cmap in sorted(eager_by_ctx.items()):
+        b = int(key[0])
+        if b <= 0 or ref_ctx not in cmap:
+            continue
+        h = max(cmap)
+        if h <= ref_ctx:
+            continue
+        m = min(
+            (
+                ctx
+                for ctx in cmap
+                if max_fin_win > 0
+                and ctx >= max_fin_win
+                and ref_ctx < ctx < h
+                and (h - ctx) >= max(256, (ctx - ref_ctx) // 2)
+            ),
+            default=ref_ctx,
+        )
+        y0 = float(np.median(cmap[ref_ctx]))
+        ym = float(np.median(cmap[m]))
+        yh = float(np.median(cmap[h]))
+        if pure_swa:
+            zh = _z(h)
+            if zh > 0.0:
+                beta_cands.append((yh - y0) / (float(b) * zh))
+            continue
+        if m > ref_ctx:
+            zm = _z(m)
+            if zm > 0.0:
+                beta_cands.append(
+                    ((ym - y0) - (yh - ym) * float(m - ref_ctx) / float(h - m))
+                    / (float(b) * zm)
+                )
+            post_pairs.append((b, yh - ym, float(h - m), _z(h) - _z(m)))
+    swa_slope = max(0.0, float(np.median(beta_cands))) if beta_cands else 0.0
+    if pure_swa:
+        if beta_cands:
+            return 0.0, swa_slope, True
+        return _fit_ctx_slope(eager_by_ctx, ref_ctx, ctx_windows), 0.0, False
+    if beta_cands and post_pairs:
+        num = sum(dy - float(b) * swa_slope * dz for b, dy, _, dz in post_pairs)
+        den = sum(float(b) * dl for b, _, dl, _ in post_pairs)
+        alpha = max(0.0, num / den) if den > 0.0 else 0.0
+        return alpha, swa_slope, True
+    return _fit_ctx_slope(eager_by_ctx, ref_ctx, ctx_windows), 0.0, False
+
+
+def _build_chain_verify_surface(
+    part: _PartitionedSamples,
+    ref_ctx: int,
+    ctx_windows: CtxWindows,
+    capture_sizes: Sequence[int] | None,
+) -> ChainVerifySurface | None:
+    """Build the ordinary-chain verification sub-surface when chain probes exist."""
+    if not (
+        part.has_chain_verify_probes and (part.chain_full_obs or part.chain_eager_obs)
+    ):
+        return None
+    chain_ref_ctx = part.chain_ref_ctx
+    has_chain_ctx_pairs = any(
+        len(by_len) >= 2 and chain_ref_ctx in by_len
+        for by_len in part.chain_verify_by_ctx.values()
+    )
+    if has_chain_ctx_pairs:
+        (
+            chain_ctx_slope_val,
+            chain_swa_ctx_slope,
+            chain_swa_split_fitted,
+            chain_ctx_serial_tokens,
+            chain_ctx_serial_slopes,
+        ) = _fit_two_regime_ctx_params(
+            part.chain_verify_by_ctx,
+            chain_ref_ctx,
+            ctx_windows,
+            capture_sizes=capture_sizes,
+        )
+        chain_ctx_slope: float | None = float(chain_ctx_slope_val)
+    else:
+        chain_ctx_slope = None
+        chain_swa_ctx_slope = 0.0
+        chain_swa_split_fitted = False
+        chain_ctx_serial_tokens = None
+        chain_ctx_serial_slopes = None
+
+    eager_ctx_slope, eager_swa_slope, eager_swa_split = _fit_eager_ctx_params(
+        part.chain_eager_verify_by_ctx,
+        chain_ref_ctx,
+        ctx_windows,
+    )
+
+    chain_full_graph_lines: dict[int, FullGraphLine] | None = None
+    chain_identified_caps: frozenset[int] = frozenset()
+    if capture_sizes and part.chain_full_obs:
+        chain_full_graph_lines, chain_id_set = _fit_full_graph_lines(
+            part.chain_full_obs, capture_sizes
+        )
+        chain_identified_caps = frozenset(chain_id_set)
+    return ChainVerifySurface(
+        full_graph_lines=chain_full_graph_lines,
+        identified_caps=chain_identified_caps,
+        base_grid=(
+            _build_2d_base_grid(part.chain_full_obs) if part.chain_full_obs else None
+        ),
+        eager_grid=(
+            _build_2d_base_grid(part.chain_eager_obs) if part.chain_eager_obs else None
+        ),
+        ref_context_len=float(chain_ref_ctx),
+        ctx_slope_per_req_tok_ms=chain_ctx_slope,
+        swa_ctx_slope_ms=chain_swa_ctx_slope,
+        swa_split_fitted=chain_swa_split_fitted,
+        ctx_serial_tokens=chain_ctx_serial_tokens,
+        ctx_serial_slopes=chain_ctx_serial_slopes,
+        eager_ctx_slope_per_req_tok_ms=eager_ctx_slope,
+        eager_swa_ctx_slope_ms=eager_swa_slope,
+        eager_swa_split_fitted=eager_swa_split,
+    )
+
+
 def build_cost_surface_2d(
     samples: list[StepTimingSample],
     draft_active_table: np.ndarray,
@@ -1427,102 +2413,58 @@ def build_cost_surface_2d(
         return None
     verify_samples = [s for s in samples if not s.skip_drafts] or samples
     ctx_lens = {s.context_len for s in verify_samples}
-    ref_ctx = select_ref_context_len(verify_samples)
+    # Anchor the primary surface reference on TREE verification samples when
+    # present so large KV page sizes (where TREE L0 > CHAIN L0) never misclassify
+    # TREE anchors as long-context probes and substitute CHAIN timings.
+    tree_verify_samples = [s for s in verify_samples if s.tree_verify]
+    ref_ctx = select_ref_context_len(tree_verify_samples or verify_samples)
+    part = _partition_profile_samples(samples, verify_samples, ref_ctx)
 
-    full_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
-    eager_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
-    eager_tree_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
-    eager_ordinary_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
-    verify_by_ctx: defaultdict[
-        tuple[int, int, bool, bool], defaultdict[int, list[float]]
-    ] = defaultdict(lambda: defaultdict(list))
-    draft_by_ctx: defaultdict[
-        tuple[int, int, bool, bool], defaultdict[int, list[float]]
-    ] = defaultdict(lambda: defaultdict(list))
-    skip_draft_groups: defaultdict[int, list[float]] = defaultdict(list)
-    ordinary_groups: defaultdict[int, list[float]] = defaultdict(list)
-
-    for s in samples:
-        if s.full_cudagraph and s.skip_drafts:
-            skip_draft_groups[s.num_reqs].append(s.drafter_ms)
-        if (
-            not s.tree_verify
-            and s.context_len == ref_ctx
-            and s.num_target_tokens == s.num_reqs
-        ):
-            ordinary_groups[s.num_reqs].append(s.forward_ms)
-
-    has_tree_ref = any(
-        s.tree_verify and s.context_len == ref_ctx for s in verify_samples
-    )
-    separate_ordinary = bool(has_tree_ref and ordinary_groups)
-
-    for s in verify_samples:
-        full_cg = bool(s.full_cudagraph)
-        tree_v = bool(s.tree_verify)
-        verify_by_ctx[(s.num_reqs, s.num_target_tokens, full_cg, tree_v)][
-            s.context_len
-        ].append(s.forward_ms)
-        draft_by_ctx[(s.num_reqs, s.num_target_tokens, full_cg, tree_v)][
-            s.context_len
-        ].append(s.drafter_ms)
-        if full_cg:
-            if s.context_len == ref_ctx and (not separate_ordinary or tree_v):
-                full_obs[(s.num_reqs, s.num_target_tokens)].append(s.forward_ms)
-        elif s.context_len <= ref_ctx:
-            eager_obs[(s.num_reqs, s.num_target_tokens)].append(s.forward_ms)
-            if separate_ordinary:
-                if tree_v:
-                    eager_tree_obs[(s.num_reqs, s.num_target_tokens)].append(
-                        s.forward_ms
-                    )
-                else:
-                    eager_ordinary_obs[(s.num_reqs, s.num_target_tokens)].append(
-                        s.forward_ms
-                    )
-
-    if not full_obs and not eager_obs:
+    if not part.full_obs and not part.eager_obs:
         return None
-    all_reqs = {b for b, _ in full_obs} | {b for b, _ in eager_obs}
-    if len(all_reqs) < 2 and len(ctx_lens) < 2 and not skip_draft_groups:
+    all_reqs = {b for b, _ in part.full_obs} | {b for b, _ in part.eager_obs}
+    if len(all_reqs) < 2 and len(ctx_lens) < 2 and not part.skip_draft_groups:
         return None
 
     full_graph_lines: dict[int, FullGraphLine] | None = None
     eager_ordinary_grid: BaseGrid2D | None = (
-        _build_2d_base_grid(eager_ordinary_obs)
-        if separate_ordinary and eager_ordinary_obs
+        _build_2d_base_grid(part.eager_ordinary_obs)
+        if part.separate_ordinary and part.eager_ordinary_obs
         else None
     )
-    if separate_ordinary and eager_tree_obs:
-        eager_base_grid: BaseGrid2D | None = _build_2d_base_grid(eager_tree_obs)
+    if part.separate_ordinary and part.eager_tree_obs:
+        eager_base_grid: BaseGrid2D | None = _build_2d_base_grid(part.eager_tree_obs)
     elif eager_ordinary_grid is not None:
         # No eager tree probes (e.g. cg_limit >= max_decode_tokens): reuse the
         # ordinary eager surface rather than fabricating unmeasured tree delta.
         eager_base_grid = eager_ordinary_grid
-    elif capture_sizes and full_obs and eager_obs:
-        eager_base_grid = _build_2d_base_grid(eager_obs)
+    elif capture_sizes and part.full_obs and part.eager_obs:
+        eager_base_grid = _build_2d_base_grid(part.eager_obs)
     else:
         eager_base_grid = None
+
     pad_cost_ratio = 1.0
-    if capture_sizes and full_obs:
+    if capture_sizes and part.full_obs:
         full_graph_lines, identified_caps = _fit_full_graph_lines(
-            full_obs, capture_sizes
+            part.full_obs, capture_sizes
         )
         pad_cost_ratio = _summarize_pad_cost_ratio(full_graph_lines, identified_caps)
 
     # Fallback / legacy combined 2D grid (keeping eager tail separated above
     # cudagraph_limit when FULL observations exist).
     combined_obs: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
-    for key, vals in full_obs.items():
+    for key, vals in part.full_obs.items():
         combined_obs[key].extend(vals)
     eager_combined = (
-        eager_tree_obs if (separate_ordinary and eager_tree_obs) else eager_obs
+        part.eager_tree_obs
+        if (part.separate_ordinary and part.eager_tree_obs)
+        else part.eager_obs
     )
     for (b, t), vals in eager_combined.items():
-        if not full_obs or cudagraph_limit <= 0 or t > cudagraph_limit:
+        if not part.full_obs or cudagraph_limit <= 0 or t > cudagraph_limit:
             combined_obs[(b, t)].extend(vals)
     req_grid, tok_grid, base_grid_ms, tail_slope = _build_2d_base_grid(
-        combined_obs or eager_obs, cudagraph_limit=cudagraph_limit
+        combined_obs or part.eager_obs, cudagraph_limit=cudagraph_limit
     )
     if eager_base_grid is not None and eager_base_grid[3] > 0.0:
         tail_slope = eager_base_grid[3]
@@ -1531,7 +2473,7 @@ def build_cost_surface_2d(
         draft_ctx_slope,
         draft_ctx_serial_reqs,
         draft_ctx_serial_slopes,
-    ) = _fit_two_regime_draft_ctx_params(draft_by_ctx, ref_ctx, draft_ctx_windows)
+    ) = _fit_two_regime_draft_ctx_params(part.draft_by_ctx, ref_ctx, draft_ctx_windows)
     (
         ctx_slope,
         swa_ctx_slope,
@@ -1539,41 +2481,41 @@ def build_cost_surface_2d(
         ctx_serial_tokens,
         ctx_serial_slopes,
     ) = _fit_two_regime_ctx_params(
-        verify_by_ctx,
+        part.verify_by_ctx,
         ref_ctx,
         ctx_windows,
         capture_sizes=capture_sizes,
     )
-
-    if skip_draft_groups:
-        xs, ys = np.asarray(
-            [(k, float(np.median(v))) for k, v in sorted(skip_draft_groups.items())],
-            dtype=np.float64,
-        ).T
-        draft_skip_ms = np.clip(
-            _eval_1d_curve(
-                xs,
-                isotonic_nondecreasing(ys),
-                np.arange(max_num_reqs + 1, dtype=np.float64),
-                step_below_limit=False,
-            ),
-            0.0,
-            draft_active_table,
-        )
-    else:
-        draft_skip_ms = np.zeros(max_num_reqs + 1, dtype=np.float64)
-
+    eager_ctx_slope, eager_swa_slope, eager_swa_split = _fit_eager_ctx_params(
+        part.eager_verify_by_ctx,
+        ref_ctx,
+        ctx_windows,
+    )
+    if not part.verify_by_ctx and eager_ctx_slope is not None:
+        # Eager-only runs (--enforce-eager, capture_sizes=[]) have no FULL
+        # samples: promote the eager context slope into the primary field.
+        ctx_slope = eager_ctx_slope
+        swa_ctx_slope = eager_swa_slope
+        swa_split_fitted = eager_swa_split
+    (
+        effective_draft_active,
+        draft_chain_ms,
+        draft_skip_ms,
+        has_skip_draft_probes,
+    ) = _fit_draft_curves_1d(part, draft_active_table, max_num_reqs)
+    chain_verify = _build_chain_verify_surface(
+        part, ref_ctx, ctx_windows, capture_sizes
+    )
     ordinary_verify_ms = (
         _build_1d_cost_table(
             max_num_reqs,
-            [(b, float(np.median(v))) for b, v in sorted(ordinary_groups.items())],
+            [(b, float(np.median(v))) for b, v in sorted(part.ordinary_groups.items())],
             cudagraph_limit=cudagraph_limit,
-            floor=1e-6,
+            floor=_MIN_LATENCY_MS,
         )
-        if separate_ordinary
+        if (part.separate_ordinary and part.ordinary_groups)
         else None
     )
-
     commit_base_ms, commit_per_req_ms, commit_per_tok_ms = (
         _fit_nonnegative_commit_model(samples)
     )
@@ -1583,7 +2525,7 @@ def build_cost_surface_2d(
         base_grid_ms=base_grid_ms,
         ref_context_len=float(ref_ctx),
         ctx_slope_per_req_tok_ms=ctx_slope,
-        draft_active_ms=draft_active_table.astype(np.float64, copy=True),
+        draft_active_ms=effective_draft_active,
         draft_skip_ms=draft_skip_ms,
         cudagraph_limit=cudagraph_limit,
         tail_slope_ms_per_tok=tail_slope,
@@ -1600,6 +2542,9 @@ def build_cost_surface_2d(
         swa_split_fitted=swa_split_fitted,
         ctx_serial_tokens=ctx_serial_tokens,
         ctx_serial_slopes=ctx_serial_slopes,
+        eager_ctx_slope_per_req_tok_ms=eager_ctx_slope,
+        eager_swa_ctx_slope_ms=eager_swa_slope,
+        eager_swa_split_fitted=eager_swa_split,
         pad_cost_ratio=pad_cost_ratio,
         capture_sizes=(
             np.asarray(sorted(capture_sizes), dtype=np.float64)
@@ -1609,4 +2554,7 @@ def build_cost_surface_2d(
         full_graph_lines=full_graph_lines,
         eager_base_grid=eager_base_grid,
         eager_ordinary_grid=eager_ordinary_grid,
+        chain_verify=chain_verify,
+        draft_chain_ms=draft_chain_ms,
+        has_skip_draft_probes=has_skip_draft_probes,
     )

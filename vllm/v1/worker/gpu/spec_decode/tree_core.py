@@ -18,14 +18,18 @@ slot-mapping suppression, and lossless Sample-and-Match tree verification:
 from __future__ import annotations
 
 from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.attention.ops.triton_tree_attention import commit_accepted_tree_kv_batched
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
@@ -37,7 +41,15 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Set
+
     from vllm.config import VllmConfig
+    from vllm.v1.worker.gpu.model_states.interface import ModelState, TreeKV
+
+
+def _get_tree_kv(model_state: ModelState | None) -> TreeKV | None:
+    return model_state.tree_kv if model_state is not None else None
+
 
 # Bounded by the 64-bit ancestor bitmask (root node 0 + up to 62 draft nodes).
 MAX_TREE_DRAFTS = 62
@@ -255,8 +267,16 @@ class SpecTreeInputs:
         row = self._chain_row if parents is None else parents
         self.parents_by_req.copy_(row.unsqueeze(0).expand_as(self.parents_by_req))
 
-    def scratch_bytes(self, max_num_tokens: int, dtype: torch.dtype) -> int:
+    def scratch_bytes(
+        self,
+        max_num_tokens: int,
+        dtype: torch.dtype,
+        *,
+        model_state: ModelState | None = None,
+    ) -> int:
         """Exact persistent GPU bytes required for tree KV scratch buffers."""
+        if (tree_kv := _get_tree_kv(model_state)) is not None:
+            return int(tree_kv.tree_kv_scratch_bytes(max_num_tokens, dtype))
         return sum(
             impl.tree_scratch_bytes(max_num_tokens, dtype)
             for impl in self._target_impls
@@ -665,7 +685,7 @@ def validate_tree_runner_config(vllm_config: VllmConfig) -> None:
 def validate_tree_target_attention_layers(
     vllm_config: VllmConfig,
     dtype: torch.dtype,
-    draft_layer_names: set[str] | frozenset[str] = frozenset(),
+    draft_layer_names: AbstractSet[str] = frozenset(),
 ) -> list[Any]:
     """Validate target attention layers for tree verify and return distinct impls."""
     from vllm.config import get_layers_from_vllm_config
@@ -738,7 +758,7 @@ def create_tree_verifier(
     vllm_config: VllmConfig,
     speculator: Any,
     sampler: Sampler,
-    model_state: Any,
+    model_state: ModelState,
     max_num_reqs: int,
     num_rows: int,
     dtype: torch.dtype,
@@ -747,7 +767,7 @@ def create_tree_verifier(
     batch_sharded: bool,
     has_custom_logits_processors: bool,
     has_custom_sampler: bool,
-    draft_layer_names: set[str] | frozenset[str] = frozenset(),
+    draft_layer_names: Set[str] = frozenset(),
 ) -> tuple[SpecTreeInputs, TreeRejectionSampler] | tuple[None, None]:
     """Validate runtime compatibility and create tree verifier helpers."""
     if not (
@@ -781,9 +801,13 @@ def create_tree_verifier(
             raise ValueError(
                 f"Speculative tree verification does not support {reason}."
             )
-    target_impls = validate_tree_target_attention_layers(
-        vllm_config, dtype, draft_layer_names
-    )
+    if (tree_kv := model_state.tree_kv) is not None:
+        tree_kv.validate_tree_kv(vllm_config, dtype, draft_layer_names)
+        target_impls: list[Any] = []
+    else:
+        target_impls = validate_tree_target_attention_layers(
+            vllm_config, dtype, draft_layer_names
+        )
     assert vllm_config.speculative_config is not None
     return (
         SpecTreeInputs(max_num_reqs, num_rows, device, target_impls=target_impls),
@@ -807,9 +831,13 @@ def bind_tree_attention_layers(
     dtype: torch.dtype,
     device: torch.device,
     target_impls: list[Any] | None = None,
-    draft_layer_names: set[str] | frozenset[str] = frozenset(),
+    draft_layer_names: Set[str] = frozenset(),
+    model_state: ModelState | None = None,
 ) -> list[tuple[int, str, Any, Any]]:
-    """Allocate per-layer tree KV scratch and bind target attention impls."""
+    """Allocate per-layer or model-level tree KV scratch and bind impls."""
+    if (tree_kv := _get_tree_kv(model_state)) is not None:
+        tree_kv.allocate_tree_kv_scratch(max_num_tokens, dtype, device)
+        return []
     distinct_impls = (
         target_impls
         if target_impls is not None
@@ -848,6 +876,39 @@ def bind_tree_attention_layers(
     return bound
 
 
+_TREE_KV_COMMIT_PTR_CACHE: dict[tuple[torch.device, tuple[int, ...]], torch.Tensor] = {}
+_TREE_KV_COMMIT_PTR_CACHE_MAX = 64
+
+
+def clear_tree_kv_commit_ptr_cache() -> None:
+    """Release cached device pointer tables on KV-cache reset or shutdown."""
+    _TREE_KV_COMMIT_PTR_CACHE.clear()
+
+
+def _get_tree_kv_commit_ptr_table(
+    tensors: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+    device: torch.device,
+) -> torch.Tensor:
+    """Return cached `[4, L]` int64 device pointer table keyed by data_ptr()."""
+    ptrs = (
+        tuple(t[0].data_ptr() for t in tensors)
+        + tuple(t[1].data_ptr() for t in tensors)
+        + tuple(t[2].data_ptr() for t in tensors)
+        + tuple(t[3].data_ptr() for t in tensors)
+    )
+    key = (device, ptrs)
+    cached = _TREE_KV_COMMIT_PTR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if len(_TREE_KV_COMMIT_PTR_CACHE) >= _TREE_KV_COMMIT_PTR_CACHE_MAX:
+        _TREE_KV_COMMIT_PTR_CACHE.clear()
+    n_layers = len(tensors)
+    arr = np.asarray(ptrs, dtype=np.uint64).reshape(4, n_layers).view(np.int64)
+    table = async_tensor_h2d(arr, device=device)
+    _TREE_KV_COMMIT_PTR_CACHE[key] = table
+    return table
+
+
 def commit_accepted_tree_states(
     tree_attn_layers: list[tuple[int, str, Any, Any]],
     input_batch: InputBatch,
@@ -860,6 +921,7 @@ def commit_accepted_tree_states(
     aux_hidden_states: list[torch.Tensor] | None,
     drafter_consumes_only_aux: bool,
     mask_prefill: bool = True,
+    model_state: ModelState | None = None,
 ) -> torch.Tensor:
     """Commit accepted-path KV to paged cache and compact drafter hidden states."""
     assert input_batch.spec_tree_path is not None
@@ -873,24 +935,100 @@ def commit_accepted_tree_states(
         commit_path_len = torch.where(
             prefill_mask, torch.zeros_like(commit_path_len), commit_path_len
         )
-    mapped_bts: dict[int, torch.Tensor] = {}
-    for group_idx, layer_name, group, attn_impl in tree_attn_layers:
-        layer_meta = (
-            attn_metadata.get(layer_name) if attn_metadata is not None else None
+    if (tree_kv := _get_tree_kv(model_state)) is not None:
+        tree_kv.commit_accepted_tree_kv(
+            input_batch, attn_metadata, block_tables, commit_path_len
         )
-        commit_bt = layer_meta.block_table if layer_meta is not None else None
-        if commit_bt is None:
-            commit_bt = mapped_bts.get(id(group))
+    else:
+        mapped_bts: dict[int, torch.Tensor] = {}
+        batched_groups: dict[
+            tuple[Any, ...],
+            tuple[
+                torch.Tensor,
+                list[Any],
+                list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+            ],
+        ] = {}
+        fallback_layers: list[tuple[Any, torch.Tensor]] = []
+        for group_idx, layer_name, group, attn_impl in tree_attn_layers:
+            layer_meta = (
+                attn_metadata.get(layer_name) if attn_metadata is not None else None
+            )
+            commit_bt = layer_meta.block_table if layer_meta is not None else None
             if commit_bt is None:
-                commit_bt = group.map_to_kernel_block_table(block_tables[group_idx])
-                mapped_bts[id(group)] = commit_bt
-        attn_impl.commit_accepted_tree_kv(
-            commit_bt,
-            input_batch.query_start_loc,
-            input_batch.seq_lens,
-            input_batch.spec_tree_path,
-            commit_path_len,
-        )
+                commit_bt = mapped_bts.get(id(group))
+                if commit_bt is None:
+                    commit_bt = group.map_to_kernel_block_table(block_tables[group_idx])
+                    mapped_bts[id(group)] = commit_bt
+            tensors = attn_impl.tree_kv_commit_tensors()
+            if tensors is None:
+                fallback_layers.append((attn_impl, commit_bt))
+                continue
+            k_tree, v_tree, key_cache, value_cache = tensors
+            if (
+                k_tree.dtype != v_tree.dtype
+                or key_cache.dtype != value_cache.dtype
+                or k_tree.stride(2) != 1
+                or v_tree.stride(2) != 1
+                or key_cache.stride(3) != 1
+                or value_cache.stride(3) != 1
+                or k_tree.device.type == "cpu"
+            ):
+                fallback_layers.append((attn_impl, commit_bt))
+                continue
+            gkey = (
+                id(commit_bt),
+                k_tree.device,
+                k_tree.dtype,
+                key_cache.dtype,
+                k_tree.shape[1],
+                k_tree.shape[2],
+                key_cache.shape[1],
+                k_tree.stride(0),
+                k_tree.stride(1),
+                v_tree.stride(0),
+                v_tree.stride(1),
+                key_cache.stride(0),
+                key_cache.stride(1),
+                key_cache.stride(2),
+                value_cache.stride(0),
+                value_cache.stride(1),
+                value_cache.stride(2),
+            )
+            entry = batched_groups.get(gkey)
+            if entry is None:
+                batched_groups[gkey] = (commit_bt, [attn_impl], [tensors])
+            else:
+                entry[1].append(attn_impl)
+                entry[2].append(tensors)
+
+        for commit_bt, impls, tensor_list in batched_groups.values():
+            if len(impls) == 1:
+                fallback_layers.append((impls[0], commit_bt))
+                continue
+            ref_k, ref_v, ref_kc, ref_vc = tensor_list[0]
+            ptr_table = _get_tree_kv_commit_ptr_table(tensor_list, ref_k.device)
+            commit_accepted_tree_kv_batched(
+                ref_k,
+                ref_v,
+                ref_kc,
+                ref_vc,
+                ptr_table,
+                commit_bt,
+                input_batch.query_start_loc,
+                input_batch.seq_lens,
+                input_batch.spec_tree_path,
+                commit_path_len,
+            )
+
+        for attn_impl, commit_bt in fallback_layers:
+            attn_impl.commit_accepted_tree_kv(
+                commit_bt,
+                input_batch.query_start_loc,
+                input_batch.seq_lens,
+                input_batch.spec_tree_path,
+                commit_path_len,
+            )
     compact_hidden = (
         None
         if (
@@ -921,7 +1059,7 @@ def build_dummy_branching_parents(num_rows: int, max_depth: int) -> list[int]:
 
 
 def build_dummy_tree_probe_paths(
-    q_lens: Sequence[int],
+    q_lens: Sequence[int] | np.ndarray,
     parents_list: Sequence[int],
     num_rows: int,
     max_depth: int,

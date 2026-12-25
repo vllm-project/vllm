@@ -195,6 +195,7 @@ class CudaGraphManager:
         ubatch_runner: "UBatchRunner | None" = None,
         decode_request_sizes: Sequence[int] | None = None,
         enable_tree_verify: bool = False,
+        ordinary_decode_query_len: int | None = None,
     ):
         self.vllm_config = vllm_config
         self.decode_request_sizes = decode_request_sizes
@@ -210,6 +211,14 @@ class CudaGraphManager:
         }
         # Widest decode query; varlen decode graphs take 1..this many per request.
         self.decode_query_len = max(self.decode_max_reqs)
+        # Optional narrower max_query_len for ordinary (non-tree) varlen FULL
+        # graphs in dual Tree+Chain mode so ordinary graphs keep 3D split-KV
+        # eligibility when chain width <= backend 3D query cap < tree width.
+        self.ordinary_decode_query_len = (
+            min(self.decode_query_len, int(ordinary_decode_query_len))
+            if ordinary_decode_query_len is not None and ordinary_decode_query_len > 0
+            else self.decode_query_len
+        )
         self.varlen_decode = varlen_decode
         self.enable_tree_verify = enable_tree_verify
         # DBO supports FULL CUDA graphs only.
@@ -275,7 +284,7 @@ class CudaGraphManager:
             dispatch_map[n] = captured_with_lora[case_idx]
         return dispatch_map, captured_with_lora[-1]
 
-    def _resolve_effective_loras(self, num_active_loras: int) -> int:
+    def resolve_effective_loras(self, num_active_loras: int) -> int:
         """Map an actual active-LoRA count to its captured graph case."""
         if num_active_loras <= 0 or not self._lora_dispatch_map:
             return num_active_loras
@@ -353,19 +362,41 @@ class CudaGraphManager:
             varlen_sizes = self.vllm_config.get_varlen_decode_cudagraph_token_sizes(
                 self.decode_query_len
             )
+            ord_max_tokens = self.max_num_reqs * self.ordinary_decode_query_len
             for num_tokens, num_active_loras in product(
                 varlen_sizes, self.lora_capture_cases
             ):
-                base_desc = BatchExecutionDescriptor(
-                    cg_mode=decode_mode,
-                    num_tokens=num_tokens,
-                    num_reqs=min(num_tokens, self.max_num_reqs),
-                    max_query_len=self.decode_query_len,
-                    num_active_loras=num_active_loras,
-                )
-                token_keyed_descs.append(base_desc)
                 if self.enable_tree_verify and decode_mode == CUDAGraphMode.FULL:
-                    token_keyed_descs.append(replace(base_desc, tree_verify=True))
+                    if num_tokens <= ord_max_tokens:
+                        token_keyed_descs.append(
+                            BatchExecutionDescriptor(
+                                cg_mode=decode_mode,
+                                num_tokens=num_tokens,
+                                num_reqs=min(num_tokens, self.max_num_reqs),
+                                max_query_len=self.ordinary_decode_query_len,
+                                num_active_loras=num_active_loras,
+                            )
+                        )
+                    token_keyed_descs.append(
+                        BatchExecutionDescriptor(
+                            cg_mode=decode_mode,
+                            num_tokens=num_tokens,
+                            num_reqs=min(num_tokens, self.max_num_reqs),
+                            max_query_len=self.decode_query_len,
+                            num_active_loras=num_active_loras,
+                            tree_verify=True,
+                        )
+                    )
+                else:
+                    token_keyed_descs.append(
+                        BatchExecutionDescriptor(
+                            cg_mode=decode_mode,
+                            num_tokens=num_tokens,
+                            num_reqs=min(num_tokens, self.max_num_reqs),
+                            max_query_len=self.decode_query_len,
+                            num_active_loras=num_active_loras,
+                        )
+                    )
         elif capture_decode:
             # Attention backends size CUDA graph buffers and pick graph-compatible
             # paths by the recorded max (e.g. FA3 max_num_splits, FlashInfer's
@@ -500,6 +531,11 @@ class CudaGraphManager:
         if self.breakable_cg_runner is not None:
             BreakableCUDAGraphWrapper.clear_all_graphs()
 
+    @property
+    def graphs_ready(self) -> bool:
+        """Whether this manager has live captured graphs ready to replay."""
+        return self._graphs_captured and bool(self.cudagraph_mode)
+
     def needs_capture(self) -> bool:
         return len(self._capture_descs) > 0
 
@@ -552,7 +588,9 @@ class CudaGraphManager:
                     # Profiling only: capture a sample of the largest FULL
                     # graphs; the total cost is extrapolated from their
                     # per-graph memory deltas.
-                    descs = descs[: self._max_full_descs_to_capture]
+                    descs = _select_profiling_full_descs(
+                        descs, self._max_full_descs_to_capture
+                    )
                 to_warm = descs_to_warm(
                     descs, self.compilation_config, self.max_num_reqs
                 )
@@ -631,7 +669,7 @@ class CudaGraphManager:
         batches no decode graph takes, take the smallest compatible token-keyed
         graph.
         """
-        effective_loras = self._resolve_effective_loras(num_active_loras)
+        effective_loras = self.resolve_effective_loras(num_active_loras)
         if self._graphs_captured and num_tokens > 0:
             candidates = self._candidates.get((num_tokens, effective_loras), [])
             if uniform_token_count is not None:
@@ -710,6 +748,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
         enable_tree_verify: bool = False,
+        ordinary_decode_query_len: int | None = None,
     ):
         super().__init__(
             vllm_config,
@@ -720,6 +759,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
             enable_tree_verify=enable_tree_verify,
+            ordinary_decode_query_len=ordinary_decode_query_len,
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
@@ -1168,6 +1208,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             with set_current_vllm_config(runner.vllm_config):
                 _init_minimal_kv_cache_for_profiling(runner)
 
+            # Re-read after bootstrap in case profiling initialized speculator.
             speculator = runner.speculator
             manager = runner.cudagraph_manager
             assert manager is not None
@@ -1190,7 +1231,18 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
                     for name, value in vars(speculator).items()
                     if isinstance(value, CudaGraphManager)
                 ]
-            manager._max_full_descs_to_capture = _FULL_GRAPH_PROFILING_SAMPLES
+            full_descs = manager._capture_descs.get(CUDAGraphMode.FULL, [])
+            has_mixed_tree_regimes = (
+                runner.spec_tree_inputs is not None
+                and any(d.tree_verify for d in full_descs)
+                and any(not d.tree_verify for d in full_descs)
+            )
+            baseline_samples = 2 if has_mixed_tree_regimes else 1
+            manager._max_full_descs_to_capture = (
+                baseline_samples + 1
+                if has_mixed_tree_regimes
+                else _FULL_GRAPH_PROFILING_SAMPLES
+            )
             mem_samples: list[int] = []
             manager._capture_mem_samples = mem_samples
 
@@ -1202,8 +1254,12 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             # extrapolated total. FULL and PIECEWISE share one pool here just as
             # they share the global pool at runtime, so the overlap is not
             # double-counted.
-            num_full_graphs = len(manager._capture_descs.get(CUDAGraphMode.FULL, []))
-            full_estimate = _extrapolate_full_graph_memory(mem_samples, num_full_graphs)
+            num_full_graphs = len(full_descs)
+            full_estimate = _extrapolate_full_graph_memory(
+                mem_samples,
+                num_full_graphs,
+                baseline_samples=baseline_samples,
+            )
             return max(measured - sum(mem_samples) + full_estimate, 0)
         finally:
             compilation_counter.num_cudagraph_captured = saved_num_cudagraph_captured
@@ -1226,15 +1282,53 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
         platform_cls._global_graph_pool = saved_global_pool
 
 
-def _extrapolate_full_graph_memory(mem_samples: list[int], total_graphs: int) -> int:
+def _select_profiling_full_descs(
+    descs: list[BatchExecutionDescriptor], max_samples: int
+) -> list[BatchExecutionDescriptor]:
+    """Pick profiling FULL descriptors covering each regime's baseline first.
+
+    When both ordinary (`tree_verify=False`) and tree (`tree_verify=True`) FULL
+    graphs exist, place the largest ordinary graph and largest tree graph first
+    so both one-time kernel pool allocations land in the baseline samples and
+    the subsequent sample measures true steady-state per-graph marginal cost.
+    """
+    if max_samples <= 0 or len(descs) <= max_samples:
+        return descs[:max_samples]
+    first_ord = next((d for d in descs if not d.tree_verify), None)
+    first_tree = next((d for d in descs if d.tree_verify), None)
+    if first_ord is None or first_tree is None or max_samples < 3:
+        return descs[:max_samples]
+    selected: list[BatchExecutionDescriptor] = [first_ord, first_tree]
+    seen = {first_ord, first_tree}
+    for d in descs:
+        if d not in seen:
+            selected.append(d)
+            seen.add(d)
+            if len(selected) >= max_samples:
+                break
+    return selected
+
+
+def _extrapolate_full_graph_memory(
+    mem_samples: list[int],
+    total_graphs: int,
+    *,
+    baseline_samples: int = 1,
+) -> int:
     """Extrapolate the total FULL capture cost from samples of the largest
-    graphs. The first capture allocates the pool baseline; later graphs mostly
-    reuse it, so the second sample is taken as the per-graph cost."""
+    graphs. The first `baseline_samples` captures allocate per-regime pool
+    baselines; the following repeat-regime sample estimates per-graph cost."""
     if not mem_samples:
         return 0
-    first_capture = mem_samples[0]
-    per_graph = max(mem_samples[1], _MIN_PER_GRAPH_BYTES) if len(mem_samples) > 1 else 0
-    return first_capture + (total_graphs - 1) * per_graph
+    n_base = min(max(1, int(baseline_samples)), len(mem_samples))
+    baseline = sum(mem_samples[:n_base])
+    remaining = max(0, total_graphs - n_base)
+    per_graph = (
+        max(mem_samples[n_base], _MIN_PER_GRAPH_BYTES)
+        if len(mem_samples) > n_base
+        else 0
+    )
+    return baseline + remaining * per_graph
 
 
 def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:

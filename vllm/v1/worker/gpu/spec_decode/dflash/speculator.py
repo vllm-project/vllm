@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
@@ -34,12 +34,16 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
+from vllm.v1.worker.gpu.spec_decode.verification_plan import ProposalMode
 from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
 
 
 class DFlashSpeculator(DraftModelSpeculator):
+    cudagraph_manager_cls: ClassVar[type[DFlashCudaGraphManager]] = (
+        DFlashCudaGraphManager
+    )
     # The target's dtype when the draft shares the target's LM head but runs in
     # another dtype (DFlashSpeculatorConfig.resolve_draft_dtype); set by
     # load_draft_model.
@@ -119,6 +123,15 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.max_num_tokens, dtype=torch.int64, device=device
         )
 
+        # Cap the captured FULL draft graph's context rows to the target's
+        # varlen decode graph ceiling when target tree width exceeds drafter
+        # query width (overflow rows still spill cleanly in _prepare_graph_replay).
+        self._graph_context_token_cap = self._resolve_graph_context_token_cap(
+            vllm_config
+        )
+
+        self.last_draft_cg_mode: CUDAGraphMode = CUDAGraphMode.NONE
+
         # Fixed-address inputs of the FULL graph's context step: the target's aux
         # hidden states and, for an anchor that reads them, the rejected counts.
         self._aux_staging: torch.Tensor | None = None
@@ -197,11 +210,22 @@ class DFlashSpeculator(DraftModelSpeculator):
         else:
             cudagraph_mode = CUDAGraphMode.NONE
 
-        self.query_cudagraph_manager = DFlashCudaGraphManager(
+        draft_req_sizes: list[int] | None = None
+        if self.num_speculative_steps + 1 > self.num_query_per_req and (
+            self.vllm_config.compilation_config.decode_cudagraph_capture_request_sizes
+            or not self.vllm_config.compilation_config.has_explicit_decode_request_cap
+        ):
+            draft_req_sizes = (
+                self.vllm_config.get_multitoken_draft_decode_cudagraph_request_sizes(
+                    self.num_query_per_req
+                )
+            )
+        self.query_cudagraph_manager = self.cudagraph_manager_cls(
             self.vllm_config,
             self.device,
             cudagraph_mode,
             decode_query_lens={self.num_query_per_req: self.max_num_reqs},
+            decode_request_sizes=draft_req_sizes,
         )
 
     def capture(self) -> None:
@@ -454,8 +478,12 @@ class DFlashSpeculator(DraftModelSpeculator):
         )
 
     def _num_graph_context_tokens(self, num_reqs: int) -> int:
-        # Context rows a captured draft step stores: one full verify per request.
-        return min(num_reqs * (self.num_speculative_steps + 1), self.max_num_tokens)
+        # Context rows a captured draft step stores, bounded by the target
+        # decode graph ceiling when tree width exceeds drafter query width.
+        return min(
+            num_reqs * (self.num_speculative_steps + 1),
+            self._graph_context_token_cap,
+        )
 
     def _precompute_context_kv(
         self, start: int, end: int, dummy_run: bool = False
@@ -539,9 +567,105 @@ class DFlashSpeculator(DraftModelSpeculator):
         # PCPManager.sync_drafts indexes draft logits by request slot.
         return not self._has_target_pcp
 
+    def _resolve_graph_context_token_cap(self, vllm_config: VllmConfig) -> int:
+        if not (
+            self.enable_adaptive_verification
+            and self.num_speculative_steps > self._num_draft_positions
+        ):
+            return self.max_num_tokens
+        target_cg_cap = 0
+        if (
+            vllm_config.compilation_config.max_decode_cudagraph_capture_requests
+            is not None
+        ):
+            varlen_sizes = vllm_config.get_varlen_decode_cudagraph_token_sizes(
+                vllm_config.uniform_decode_query_len
+            )
+            target_cg_cap = max(varlen_sizes, default=0)
+        if target_cg_cap <= 0:
+            target_cg_cap = int(
+                vllm_config.compilation_config.max_decode_cudagraph_capture_tokens
+                or vllm_config.compilation_config.max_cudagraph_capture_size
+                or 0
+            )
+        if target_cg_cap > 0:
+            return min(self.max_num_tokens, target_cg_cap)
+        return self.max_num_tokens
+
     @property
     def _has_sample_indexed_estimator(self) -> bool:
         return False
+
+    def _after_fullgraph_backbone(
+        self,
+        num_graph_reqs: int,
+        num_reqs: int,
+        proposal_mode: ProposalMode | None,
+    ) -> None:
+        """Hook invoked immediately after the captured backbone FULL graph."""
+
+    def _generate_draft_for_mode(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        proposal_mode: ProposalMode | None = None,
+    ) -> None:
+        """Typed dual-mode eager draft hook; single-mode subclasses ignore mode."""
+        del proposal_mode
+        self._generate_draft(
+            num_reqs,
+            num_tokens_padded,
+            attn_metadata,
+            slot_mappings,
+            num_tokens_across_dp=num_tokens_across_dp,
+            cudagraph_runtime_mode=cudagraph_runtime_mode,
+        )
+
+    def propose_for_mode(
+        self,
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any],
+        slot_mappings: dict[str, torch.Tensor],
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        last_sampled: torch.Tensor,
+        next_prefill_tokens: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        dp_sync_state: DPSyncState | None = None,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        is_profile: bool = False,
+        num_speculative_tokens: int | None = None,
+        proposal_mode: ProposalMode | None = None,
+    ) -> torch.Tensor:
+        return self.propose(
+            input_batch,
+            attn_metadata,
+            slot_mappings,
+            last_hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            temperature,
+            seeds,
+            dp_sync_state=dp_sync_state,
+            dummy_run=dummy_run,
+            skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+            mm_inputs=mm_inputs,
+            is_profile=is_profile,
+            num_speculative_tokens=num_speculative_tokens,
+            proposal_mode=proposal_mode,
+        )
 
     @torch.inference_mode()
     def propose(
@@ -571,9 +695,11 @@ class DFlashSpeculator(DraftModelSpeculator):
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
+        proposal_mode: ProposalMode | None = None,
     ) -> torch.Tensor:
-        if self.context_kv_only:
+        if self.context_kv_only or proposal_mode == ProposalMode.SKIP:
             num_speculative_tokens = 0
+        self.last_draft_cg_mode = CUDAGraphMode.NONE
         num_reqs = input_batch.num_reqs
         if dummy_run and dp_sync_state is not None:
             num_reqs = min(num_reqs, dp_sync_state.num_reqs)
@@ -753,22 +879,43 @@ class DFlashSpeculator(DraftModelSpeculator):
         # DFlash processes all speculative tokens in one forward pass,
         # so the real token count is num_query_tokens.
         self._prepare_eplb_forward(num_query_tokens)
+        self.last_draft_cg_mode = batch_desc.cg_mode
 
         if is_full_cudagraph:
             assert self.query_cudagraph_manager is not None
+            assert batch_desc.num_reqs is not None
             self.query_cudagraph_manager.run_fullgraph(batch_desc)
+            self._after_fullgraph_backbone(batch_desc.num_reqs, num_reqs, proposal_mode)
         else:
+            if dummy_run:
+                self.block_tables.slot_mappings[:, :num_tokens_padded].fill_(
+                    PAD_SLOT_ID
+                )
+            elif num_tokens_padded > num_query_tokens:
+                self.block_tables.slot_mappings[
+                    :, num_query_tokens:num_tokens_padded
+                ].fill_(PAD_SLOT_ID)
+            if num_tokens_padded > num_query_tokens:
+                self.input_buffers.input_ids[num_query_tokens:num_tokens_padded].zero_()
+                self.input_buffers.positions[num_query_tokens:num_tokens_padded].zero_()
+                self.input_buffers.is_padding[:num_query_tokens].fill_(False)
+                self.input_buffers.is_padding[num_query_tokens:num_tokens_padded].fill_(
+                    True
+                )
+            elif self.dp_size > 1:
+                self.input_buffers.is_padding[:num_query_tokens].fill_(False)
             draft_slot_mappings_by_layer = build_slot_mappings_by_layer(
                 self.block_tables.slot_mappings[:, :num_tokens_padded],
                 self.kv_cache_config,
             )
-            self._generate_draft(
+            self._generate_draft_for_mode(
                 num_reqs,
                 num_tokens_padded,
                 draft_attn_metadata,
                 draft_slot_mappings_by_layer,
                 num_tokens_across_dp=num_tokens_across_dp,
                 cudagraph_runtime_mode=batch_desc.cg_mode,
+                proposal_mode=proposal_mode,
             )
 
         return self.draft_tokens[:num_reqs]

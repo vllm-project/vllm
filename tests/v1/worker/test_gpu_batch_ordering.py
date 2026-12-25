@@ -77,6 +77,7 @@ def _uniform_token_count(
         num_scheduled_tokens={req_id: query_len for req_id in req_states},
         total_num_scheduled_tokens=query_len * len(req_states),
         scheduled_spec_decode_tokens={},
+        has_structured_output_requests=False,
     )
     runner = _make_runner(req_states, decode_query_len=query_len)
     _, uniform_tok_count = runner.gather_batch_req_state(scheduler_output, dummy_run)
@@ -95,7 +96,11 @@ def test_adaptive_verification_sizes_only_batches_with_drafts():
     seen_eligible: list[bool | None] = []
 
     def _get_num_tokens(
-        scheduled, drafts, slots, *, decode_graph_eligible: bool | None = None
+        scheduled,
+        drafts,
+        slots,
+        *,
+        decode_graph_eligible: bool | None = None,
     ):
         seen_eligible.append(decode_graph_eligible)
         return int((scheduled - drafts).sum())
@@ -106,6 +111,7 @@ def test_adaptive_verification_sizes_only_batches_with_drafts():
         num_scheduled_tokens={req_id: 8 for req_id in decodes},
         total_num_scheduled_tokens=16,
         scheduled_spec_decode_tokens={},
+        has_structured_output_requests=False,
     )
 
     state, uniform_tok_count = runner.gather_batch_req_state(scheduler_output, False)

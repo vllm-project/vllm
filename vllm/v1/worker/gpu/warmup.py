@@ -285,7 +285,15 @@ def run_mixed_prefill_decode_warmup(
     max_prefill_len = model_runner.max_model_len - 1
     # The decode request verifies a full set of drafts, as in serving: some
     # backends allocate their largest decode workspace only to verify.
+    # Decode-only tree backends that cannot verify branching trees alongside
+    # prefill rows warm mixed batches with an ordinary 1-root decode row.
     num_spec_steps = model_runner.vllm_config.num_scheduled_spec_tokens
+    if (
+        num_spec_steps
+        and model_runner.spec_tree_inputs is not None
+        and not model_runner.supports_mixed_prefill_tree_verify
+    ):
+        num_spec_steps = 0
     decode_query_len = model_runner.decode_query_len if num_spec_steps else 1
     num_draft_slots = _num_draft_slots(model_runner)
     if spread_prefills:
@@ -677,14 +685,37 @@ def warmup_kernels(
             _warmup_kernels(
                 model_runner, worker_execute_model, worker_sample_tokens, greedy=True
             )
+        # Dual Tree+Chain AV can dynamically switch into ordinary causal
+        # verification + linear RejectionSampler at runtime; compile filtered
+        # stochastic (FP32, mask=True), unfiltered temperature-only stochastic
+        # (FP32, mask=False), and greedy (model dtype, mask=False) kernels
+        # before JIT monitor activation.
+        if (
+            model_runner.speculator is not None
+            and model_runner.speculator.supports_dual_chain_mode
+        ):
+            with model_runner.ordinary_verify_warmup():
+                _warmup_kernels(
+                    model_runner, worker_execute_model, worker_sample_tokens
+                )
+                _warmup_kernels(
+                    model_runner,
+                    worker_execute_model,
+                    worker_sample_tokens,
+                    # Unfiltered stochastic warmup (temp>0, no top_p/top_k mask).
+                    sampling_params_override=SamplingParams(temperature=0.7),
+                )
+                _warmup_kernels(
+                    model_runner,
+                    worker_execute_model,
+                    worker_sample_tokens,
+                    greedy=True,
+                )
     adaptive_verification = model_runner.adaptive_verification
     if adaptive_verification is not None:
         adaptive_verification.warmup_budget_kernel()
-    acceptance_estimator = getattr(
-        model_runner.speculator, "acceptance_estimator", None
-    )
-    if acceptance_estimator is not None:
-        acceptance_estimator.warmup()
+    if model_runner.speculator is not None:
+        model_runner.speculator.warmup_estimators()
 
 
 def _warmup_kernels(
@@ -692,6 +723,7 @@ def _warmup_kernels(
     worker_execute_model: Callable[[SchedulerOutput], Any],
     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
     greedy: bool = False,
+    sampling_params_override: SamplingParams | None = None,
 ) -> None:
     if model_runner.vllm_config.is_mm_encoder_only:
         return
@@ -708,6 +740,7 @@ def _warmup_kernels(
         not model_runner.is_pooling_model
         and num_spec_steps > 0
         and getattr(model_runner, "spec_tree_inputs", None) is not None
+        and bool(getattr(model_runner, "supports_mixed_prefill_tree_verify", True))
     )
     num_decode_steps = 1
     if not model_runner.is_pooling_model:
@@ -775,9 +808,13 @@ def _warmup_kernels(
         pooling_params.verify(model_runner.model_config)
     else:
         sampling_params = (
-            SamplingParams(temperature=0)
-            if greedy
-            else SamplingParams.for_sampler_warmup()
+            sampling_params_override
+            if sampling_params_override is not None
+            else (
+                SamplingParams(temperature=0)
+                if greedy
+                else SamplingParams.for_sampler_warmup()
+            )
         )
         pooling_params = None
 

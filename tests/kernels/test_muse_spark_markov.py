@@ -51,6 +51,8 @@ def test_fused_markov_chain_feeds_confidence_head_its_sampled_tokens(rows):
         )
         spec = DSparkSpeculator.__new__(DSparkSpeculator)
         spec.model = draft
+        spec.tree_spec_config = None
+        spec._output_logit_transform = None
         spec.num_speculative_steps = steps
         spec.max_num_reqs = rows
         spec.use_confidence_head = True

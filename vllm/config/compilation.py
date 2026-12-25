@@ -816,10 +816,12 @@ class CompilationConfig:
     `max_decode_cudagraph_capture_requests`.
 
     With adaptive verification, the target model's decode batches mix query
-    lengths, so they take token-keyed FULL graphs instead: the token-count grid
-    up to `max_decode_cudagraph_capture_requests * (1 + num_speculative_tokens)`
-    tokens, within `max_decode_cudagraph_capture_tokens`. These request counts
-    then set the draft decode graphs alone."""
+    lengths, so they take token-keyed FULL graphs instead: up to
+    `max_decode_cudagraph_capture_requests * (1 + num_speculative_tokens)`
+    tokens when decode request sizes/caps are explicitly configured, or up to
+    the resolved decode token ceiling (`max_decode_cudagraph_capture_tokens` /
+    default decode budget) otherwise. These request counts then set the draft
+    decode graphs alone."""
     max_decode_cudagraph_capture_requests: int | None = Field(default=None, ge=0)
     """Largest request count of a decode CUDA graph; with adaptive verification
     it also bounds the verify graphs' tokens (see
@@ -946,6 +948,10 @@ class CompilationConfig:
     static_all_moe_layers: list[str] = field(default_factory=list, init=False)
     """The names of all the MOE layers in the model
     """
+    has_explicit_decode_request_cap: bool | None = field(default=None, init=False)
+    """Whether the user explicitly set decode request capture sizes/cap."""
+    resolved_decode_cudagraph_token_limit: int | None = field(default=None, init=False)
+    """Effective decode token ceiling frozen before prefill-grid union."""
 
     # Attention ops; used for piecewise cudagraphs
     # Use PyTorch operator format: "namespace::name"
@@ -997,6 +1003,8 @@ class CompilationConfig:
             "static_forward_context",
             "cudagraph_copy_inputs",
             "compile_mm_encoder",
+            "has_explicit_decode_request_cap",
+            "resolved_decode_cudagraph_token_limit",
         }
 
         if self.mode == CompilationMode.NONE:
@@ -1020,6 +1028,8 @@ class CompilationConfig:
             "compilation_time": True,
             "encoder_compilation_time": True,
             "traced_files": True,
+            "has_explicit_decode_request_cap": True,
+            "resolved_decode_cudagraph_token_limit": True,
             "inductor_compile_config": {
                 "post_grad_custom_post_pass": True,
             },
