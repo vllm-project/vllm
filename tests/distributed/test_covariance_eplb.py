@@ -4,6 +4,7 @@
 import math
 from dataclasses import replace
 from itertools import combinations
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -21,8 +22,15 @@ from vllm.distributed.eplb.policy.covariance import (
 )
 from vllm.distributed.eplb.policy.default import DefaultEplbPolicy
 from vllm.distributed.eplb.policy_process import EplbPolicyProcessError
+from vllm.model_executor.layers.fused_moe.config import fp8_w8a8_moe_quant_config
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     DeepGemmMegaMoEExperts,
+)
+from vllm.model_executor.layers.fused_moe.experts import (
+    deep_gemm_moe as dg_moe,
+)
+from vllm.model_executor.layers.fused_moe.experts import (
+    triton_deep_gemm_moe as tdg_moe,
 )
 from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
 
@@ -78,6 +86,62 @@ def test_dispatch_deduplicates_only_replicated_tp_before_rounding(default_vllm_c
     assert torch.equal(gram[0], gram[2])
     assert gram[0, 0, 0] > gram[0, 1, 1]
     assert gram[1, 0, 0] == gram[1, 1, 1]
+
+
+def test_window_metadata_reads_wrapped_moe_runner_first_layer(
+    default_vllm_config, monkeypatch
+):
+    default_vllm_config.parallel_config.enable_expert_parallel = True
+    monkeypatch.setattr(
+        dg_moe, "get_mk_alignment_for_contiguous_layout", lambda: [128, 128]
+    )
+    with override_parallel_groups(SingleRankGroup()), torch.device("cpu"):
+        small, large = [
+            FusedMoEFactory(
+                4,
+                1,
+                2048,
+                inter,
+                params_dtype=torch.bfloat16,
+                tp_size=2,
+                enable_eplb=True,
+                is_sequence_parallel=sp,
+                prefix=f"layers.{idx}.experts",
+            )
+            for idx, (inter, sp) in enumerate(((384, False), (1024, True)))
+        ]
+    assert _window_metadata([small], tp_size=2) == (None, (2,))
+
+    quant = fp8_w8a8_moe_quant_config(
+        w1_scale=torch.ones(1), w2_scale=torch.ones(1), block_shape=[128, 128]
+    )
+    for layer in (small, large):
+        wrapper = tdg_moe.TritonOrDeepGemmExperts(layer.moe_config, quant)
+        layer.routed_experts.quant_method.moe_kernel = SimpleNamespace(
+            fused_experts=wrapper
+        )
+
+    monkeypatch.setattr(tdg_moe, "is_deep_gemm_e8m0_used", lambda: True)
+    monkeypatch.setattr(tdg_moe, "has_deep_gemm", lambda: True)
+    assert _window_metadata([small, large], tp_size=2) == (128, (2, 1))
+
+    monkeypatch.setattr(tdg_moe, "is_deep_gemm_e8m0_used", lambda: False)
+    assert _window_metadata([small, large], tp_size=2)[0] is None
+    assert _window_metadata([large, small], tp_size=2)[0] == 128
+    for changes in (
+        {"intermediate_size": 512},
+        {"intermediate_size": 1000},
+        {"hidden_dim": 2000},
+    ):
+        cfg = replace(large.moe_config, **changes)
+        assert tdg_moe.TritonOrDeepGemmExperts(cfg, quant).eplb_tile_m_hint is None
+
+    def _fail_align():
+        raise AssertionError("alignment getter should not run without DeepGEMM")
+
+    monkeypatch.setattr(dg_moe, "get_mk_alignment_for_contiguous_layout", _fail_align)
+    monkeypatch.setattr(tdg_moe, "has_deep_gemm", lambda: False)
+    assert _window_metadata([large], tp_size=2)[0] is None
 
 
 def test_covariance_swaps_match_exhaustive_search_with_ties():

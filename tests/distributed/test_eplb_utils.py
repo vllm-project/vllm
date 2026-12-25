@@ -291,6 +291,7 @@ _EPLB_TEST_MODEL_CONFIGS = (
     _EplbTestModelConfig("target"),
     _EplbTestModelConfig("draft"),
 )
+_PLANNED_MODEL_CONFIG = _EplbTestModelConfig("planned")
 
 
 class _TopologyEncodingPolicy(AbstractEplbPolicy):
@@ -852,7 +853,7 @@ def _add_planned_model(
     monkeypatch.setattr(eplb_state_module, "create_eplb_communicator", create)
     monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
     state = EplbState(parallel_config, torch.device("cpu"))
-    model_config = _EplbTestModelConfig("planned")
+    model_config = _PLANNED_MODEL_CONFIG
     state.add_model(_PlannedEplbTestModel(initial), model_config)
     model_state = state.model_states[hash_config_cached(model_config)]
     assert (model_state.communicator is not None) == rebalance == bool(created)
@@ -862,7 +863,7 @@ def _add_planned_model(
 def test_default_policy_preserves_history_on_resize(monkeypatch):
     state, ms = _add_planned_model(monkeypatch, None)
     ms.expert_load_window.fill_(7)
-    state.reconfigure_physical_expert_slots(_EplbTestModelConfig("planned"), 4)
+    state.reconfigure_physical_expert_slots(_PLANNED_MODEL_CONFIG, 4)
     assert ms.expert_load_window.shape == (4, 2, 4)
     assert ms.expert_load_window.eq(7).all()
 

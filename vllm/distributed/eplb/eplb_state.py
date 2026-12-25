@@ -71,28 +71,11 @@ def _window_metadata(
     layers: Sequence[object], tp_size: int
 ) -> tuple[int | None, tuple[int, ...]]:
     """Read the selected dispatch and expert tile once at registration."""
-    # MoERunner imports EplbLayerState.
-    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
-
-    def route_copies(layer: object) -> int:
-        if not isinstance(layer, MoERunner):
-            return getattr(layer, "eplb_route_copies", tp_size)
-        # SP routes distinct tokens. Pre-gathered routes have local valid lengths.
-        config = layer.moe_config.moe_parallel_config
-        if (
-            config.is_sequence_parallel
-            or layer.do_naive_dispatch_combine
-            or (config.pcp_size > 1 and not config.use_all2all_kernels)
-        ):
-            return 1
-        return tp_size
-
     experts = layers[0]
-    if isinstance(experts, MoERunner):
-        kernel = experts.routed_experts.quant_method.moe_kernel
-        experts = getattr(kernel, "fused_experts", None)
     tile_m = getattr(experts, "eplb_tile_m_hint", None)
-    return tile_m, tuple(route_copies(layer) for layer in layers)
+    return tile_m, tuple(
+        getattr(layer, "eplb_route_copies", None) or tp_size for layer in layers
+    )
 
 
 def _compute_eplb_load_stats(
