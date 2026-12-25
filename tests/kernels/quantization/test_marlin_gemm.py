@@ -502,8 +502,7 @@ def test_marlin_gemm_with_bias(size_m):
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_marlin_gemm_nvfp4_small_block_scales(dtype):
     # Block scales near 448 and E4M3 subnormals (below 2^-6) in one tensor, as
-    # in ModelOpt NVFP4 checkpoints. Half activations decode the subnormals
-    # exactly; bfloat16 activations drop their blocks.
+    # in ModelOpt NVFP4 checkpoints. Both activation types decode every scale.
     size_n, size_k, group_size = 256, 1024, 16
     e2m1 = torch.tensor(
         [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6]
@@ -531,9 +530,8 @@ def test_marlin_gemm_nvfp4_small_block_scales(dtype):
         size_n=size_n,
         group_size=group_size,
     )
-    marlin_s, scale_factor = nvfp4_marlin_process_scales(marlin_s, a_dtype=dtype)
+    marlin_s = nvfp4_marlin_process_scales(marlin_s)
     marlin_s2 = nvfp4_marlin_process_global_scale(global_scale.cuda(), dtype)
-    marlin_s2 = marlin_s2 / scale_factor
 
     # Rows of the identity: the output is the dequantized weight, exactly.
     a_input = torch.eye(size_k, dtype=dtype, device="cuda")
@@ -555,10 +553,7 @@ def test_marlin_gemm_nvfp4_small_block_scales(dtype):
         is_zp_float=False,
     )
 
-    block_scales = scales.float()
-    if dtype == torch.bfloat16:
-        block_scales[block_scales < 2**-6] = 0
-    w_ref = e2m1[codes.long()] * block_scales.repeat_interleave(group_size, 1)
+    w_ref = e2m1[codes.long()] * scales.float().repeat_interleave(group_size, 1)
     torch.testing.assert_close(
         output.float().cpu(), (w_ref * global_scale).T, rtol=0, atol=0
     )

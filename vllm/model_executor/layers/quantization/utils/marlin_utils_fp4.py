@@ -33,51 +33,14 @@ def is_fp4_marlin_supported():
     return current_platform.is_cuda() and current_platform.has_device_capability(75)
 
 
-def _nvfp4_compute_scale_factor(
-    marlin_scales: torch.Tensor,
-    a_dtype: torch.dtype | None = None,
-) -> float:
-    """Compute the power-of-2 scale_factor needed so that all non-zero
-    values in marlin_scales * 2^7 are >= 2 after rescaling.
-    Returns a Python float (power of 2, >= 1.0)."""
-    # Since half has a smaller dynamic range compared to bfloat16,
-    # no rescaling is applied here if active dtype is half.
-    if a_dtype is not None and a_dtype == torch.half:
-        return 1.0
+def nvfp4_marlin_process_scales(marlin_scales: torch.Tensor) -> torch.Tensor:
+    """Convert NVFP4 block scales to the FP8-S0E5M3 codes of the Marlin kernel.
 
-    ws_float = marlin_scales.float() * (2**7)
-    nonzero_mask = ws_float > 0
-    if nonzero_mask.any():
-        max_val = ws_float[nonzero_mask].max()
-        if max_val < 448 * (2**7):
-            sf = (448 * (2**7) / max_val).log2().floor().exp2()
-            return sf.item()
-    return 1.0
-
-
-def nvfp4_marlin_process_scales(
-    marlin_scales: torch.Tensor,
-    scale_factor: float | None = None,
-    a_dtype: torch.dtype | None = None,
-) -> tuple[torch.Tensor, float]:
-    """Process NVFP4 weight scales into the special S0E5M3 format for Marlin.
+    Every non-negative E4M3 value, times 2^7, is an S0E5M3 value, and the kernel
+    decodes each of them exactly for float16 and bfloat16 activations.
 
     Args:
-        marlin_scales: Weight scales tensor in half precision, already
-            permuted for the Marlin kernel layout.
-        scale_factor: Optional power-of-2 rescaling factor. If None, the
-            factor is computed automatically so that every non-zero scale
-            satisfies ``scale * 2^7 >= 2`` (i.e., the MSB of the S0E5M3
-            representation is always 1). When provided (e.g., for MoE
-            layers where all experts must share the same factor), the
-            given value is used directly. The caller is responsible for
-            dividing ``global_scale`` by the returned ``scale_factor`` to
-            preserve numerical correctness.
-        a_dtype: dtype of the activations the scales will be used with. None
-            keeps the dtype of ``marlin_scales``.
-
-    Returns:
-        A tuple of (processed_scales, scale_factor).
+        marlin_scales: Block scales, already permuted for the Marlin layout.
 
     """
     if not (marlin_scales >= 0).all():
@@ -88,9 +51,6 @@ def nvfp4_marlin_process_scales(
             "FP8-S0E5M3 format to speedup the dequantization."
         )
 
-    if a_dtype is None:
-        a_dtype = marlin_scales.dtype
-
     # convert to half first, we would convert to fp8 later
     marlin_scales = marlin_scales.to(torch.half)
 
@@ -99,41 +59,10 @@ def nvfp4_marlin_process_scales(
         marlin_scales.size(0), -1
     )
 
-    # We assume that weight_scale (FP8-S1E4M3) is always greater
-    # than or equal to 0. So we can convert
-    # (weight_scale * (2 ** 7) to a special FP8-S0E5M3 format.
-    # After multiplying by 2 ** 7, the top bit of FP8-S0E5M3 would always be 1
-    # when weight_scale > 0. This allows us to have an exponent bias
-    # closer to zero after dequantization.
-
-    # Rescale weight_scale so that all non-zero values have MSB=1
-    # after multiplying by 2^7 (i.e., weight_scale * 2^7 >= 2).
-    # This is needed for models whose E4M3 scales were not normalized
-    # to fully utilize the E4M3 dynamic range (e.g., global_scale=1).
-    # The caller must compensate by dividing global_scale by scale_factor.
-    if scale_factor is None:
-        scale_factor = _nvfp4_compute_scale_factor(marlin_scales, a_dtype)
-    if scale_factor > 1.0:
-        marlin_scales = (marlin_scales.float() * scale_factor).to(torch.half)
-
     marlin_scales = marlin_scales * (2**7)
-    # The half kernel path decodes every S0E5M3 value exactly. The bfloat16
-    # path cannot represent values below 2 (top bit 0), so drop those.
-    if a_dtype != torch.half:
-        too_small = marlin_scales < 2
-        if (too_small & (marlin_scales > 0)).any():
-            logger.warning_once(
-                "NVFP4 Marlin with bfloat16 activations sets block scales below "
-                "about 2^-14 of the largest block scale of a layer (E4M3 "
-                "subnormal scales, for example) to zero, which drops the "
-                "weights of their blocks. float16 activations keep them."
-            )
-        marlin_scales[too_small] = 0
     marlin_scales = marlin_scales.view(torch.int16) << 1
     marlin_scales = marlin_scales.view(torch.float8_e4m3fn)
-    marlin_scales = marlin_scales[:, 1::2].contiguous()
-
-    return marlin_scales, scale_factor
+    return marlin_scales[:, 1::2].contiguous()
 
 
 def mxfp4_marlin_process_scales(marlin_scales):
@@ -250,16 +179,13 @@ def prepare_fp4_layer_for_marlin(layer: torch.nn.Module) -> None:
     )
 
     if is_nvfp4:
-        weight_scale, scale_factor = nvfp4_marlin_process_scales(
-            weight_scale, a_dtype=param_dtype
-        )
+        weight_scale = nvfp4_marlin_process_scales(weight_scale)
         replace_parameter(layer, "weight_scale", weight_scale)
 
         weight_global_scale = layer.weight_global_scale.to(torch.float32)
         weight_global_scale = nvfp4_marlin_process_global_scale(
             weight_global_scale, param_dtype
         )
-        weight_global_scale = weight_global_scale / scale_factor
         replace_parameter(layer, "weight_global_scale", weight_global_scale)
     else:
         weight_scale = mxfp4_marlin_process_scales(weight_scale)
@@ -386,10 +312,6 @@ def prepare_nvfp4_moe_layer_for_marlin(
             scales = pad_w2(scales, packing=GROUP_SIZE)
             size_n, size_k = K, padded_N
 
-        # All experts share one global_scale, so compute the max
-        # scale_factor across all experts first, then apply uniformly.
-        combined_scale_factor = _nvfp4_compute_scale_factor(scales, param_dtype)
-
         for i in range(E):
             scale = scales[i].T
             marlin_scales = marlin_permute_scales(
@@ -398,14 +320,10 @@ def prepare_nvfp4_moe_layer_for_marlin(
                 size_n=size_n,
                 group_size=GROUP_SIZE,
             )
-            marlin_scales, _ = nvfp4_marlin_process_scales(
-                marlin_scales, scale_factor=combined_scale_factor, a_dtype=param_dtype
-            )
-            tensor_list.append(marlin_scales)
+            tensor_list.append(nvfp4_marlin_process_scales(marlin_scales))
 
         scales = torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
         g_scales = nvfp4_marlin_process_global_scale(g_scales, param_dtype)
-        g_scales = g_scales / combined_scale_factor
         return scales, g_scales
 
     w13_scale, w13_scale_2 = permute_scales(w13_scale, w13_scale_2, "w13")
@@ -459,11 +377,6 @@ def prepare_moe_fp4_layer_for_marlin(layer: torch.nn.Module) -> None:
         else:
             size_n, size_k = k, n
 
-        # For NVFP4: compute unified scale_factor across all experts
-        combined_scale_factor = None
-        if is_nvfp4:
-            combined_scale_factor = _nvfp4_compute_scale_factor(scales, param_dtype)
-
         for i in range(e):
             scale = scales[i].T
 
@@ -474,11 +387,7 @@ def prepare_moe_fp4_layer_for_marlin(layer: torch.nn.Module) -> None:
                 group_size=group_size,
             )
             if is_nvfp4:
-                marlin_scales, _ = nvfp4_marlin_process_scales(
-                    marlin_scales,
-                    scale_factor=combined_scale_factor,
-                    a_dtype=param_dtype,
-                )
+                marlin_scales = nvfp4_marlin_process_scales(marlin_scales)
             else:
                 marlin_scales = mxfp4_marlin_process_scales(marlin_scales)
             tensor_list.append(marlin_scales)
@@ -487,9 +396,7 @@ def prepare_moe_fp4_layer_for_marlin(layer: torch.nn.Module) -> None:
         replace_parameter(layer, name + "_weight_scale", scales)
 
         if is_nvfp4:
-            assert combined_scale_factor is not None
             global_scale = nvfp4_marlin_process_global_scale(global_scale, param_dtype)
-            global_scale = global_scale / combined_scale_factor
             replace_parameter(layer, name + "_weight_scale_2", global_scale)
 
     # BIAS
@@ -638,10 +545,9 @@ def rand_marlin_weight_nvfp4_like(weight, group_size):
         size_n=size_n,
         group_size=group_size,
     )
-    marlin_scales, scale_factor = nvfp4_marlin_process_scales(marlin_scales)
+    marlin_scales = nvfp4_marlin_process_scales(marlin_scales)
 
     global_scale = nvfp4_marlin_process_global_scale(global_scale).to(torch.float32)
-    global_scale = global_scale / scale_factor
 
     return weight_ref.T, marlin_qweight, marlin_scales, global_scale
 
