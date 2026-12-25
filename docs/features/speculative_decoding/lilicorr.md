@@ -38,7 +38,8 @@ with Mamba2 targets.
   step of the correlator's conditional walk.
 - `"draft_sample_method":"probabilistic"` samples from those conditional scores
   using the request's temperature scaled by `draft_temperature_scale` (if set) and
-  supplies the realized proposal distributions to the rejection sampler.
+  its `top_p` (ignored with adaptive verification), and supplies the realized
+  proposal distributions to the rejection sampler.
 
 These settings control proposals; they do not replace the target model's
 sampling settings. Request temperature zero also makes probabilistic proposals

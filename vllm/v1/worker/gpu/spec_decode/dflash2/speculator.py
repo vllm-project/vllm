@@ -9,7 +9,9 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.triton_utils import tl, triton
 from vllm.v1.watermarking.spec_decode import DraftWatermarker
+from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
+from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.draft_logits import (
     DraftLogitsCache,
@@ -24,6 +26,7 @@ def _selector_walk_kernel(
     sample_pos_ptr,
     req_state_ptr,
     temperature_ptr,
+    top_p_ptr,
     seeds_ptr,
     tokens_ptr,
     realized_scores_ptr,
@@ -40,6 +43,7 @@ def _selector_walk_kernel(
     valid = req_state >= 0
     temperature = tl.load(temperature_ptr + req_state, mask=valid, other=0.0)
     seed = tl.load(seeds_ptr + req_state, mask=valid, other=0)
+    top_p = tl.load(top_p_ptr + req_state, mask=valid, other=1.0)
     previous = 0
     for step in range(num_steps):
         flat = row * num_steps + step
@@ -55,6 +59,18 @@ def _selector_walk_kernel(
             mask=mask & valid,
             other=0,
         )
+
+        if SAMPLE_PROBABILISTIC and temperature > 0.0 and top_p < 1.0:
+            # Keep a candidate if the ones ahead of it hold less than top_p. Ties go
+            # to the lowest token ID, as in the target's top-p filter.
+            probs = tl.exp((scores - tl.max(scores, axis=0)) / temperature)
+            ahead = (scores[None, :] > scores[:, None]) | (
+                (scores[None, :] == scores[:, None])
+                & (candidates[None, :] < candidates[:, None])
+            )
+            mass_ahead = tl.sum(tl.where(ahead, probs[None, :], 0.0), axis=1)
+            keep = mass_ahead < top_p * tl.sum(probs, axis=0)
+            scores = tl.where(keep, scores, float("-inf"))
 
         # sample_pos is the predicted token's position P. Sampling keys a draw
         # by the position before the sampled token, P-1.
@@ -136,6 +152,7 @@ class CandidateSampler:
         sample_pos: torch.Tensor,
         idx_mapping: torch.Tensor,
         temperature: torch.Tensor,
+        top_p: torch.Tensor,
         seeds: torch.Tensor,
         draft_tokens: torch.Tensor,
         draft_logits: DraftLogitsCache | None,
@@ -164,6 +181,7 @@ class CandidateSampler:
                 sample_pos,
                 idx_mapping,
                 temperature,
+                top_p,
                 seeds,
                 draft_tokens,
                 self.scores,
@@ -218,6 +236,19 @@ class DFlash2Speculator(DFlashSpeculator):
         self.candidate_sampler = CandidateSampler(
             self.max_num_reqs, self.num_speculative_steps, self.top_k, device
         )
+        self.top_p = torch.ones(self.max_num_reqs, dtype=torch.float32, device=device)
+
+    def prepare_propose(
+        self,
+        input_batch: InputBatch,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        sampler: Sampler,
+    ) -> None:
+        super().prepare_propose(input_batch, num_sampled, num_rejected, sampler)
+        # The acceptance estimator needs the unfiltered scores.
+        if not self.enable_adaptive_verification:
+            self.top_p.copy_(sampler.sampling_states.top_p.gpu)
 
     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
         # fp32 so the walk and the rejection that checks it read the same
@@ -249,6 +280,7 @@ class DFlash2Speculator(DFlashSpeculator):
             self.sample_pos,
             self.sample_idx_mapping,
             self.temperature,
+            self.top_p,
             self.seeds,
             self.draft_tokens,
             self.draft_logits,

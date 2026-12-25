@@ -83,7 +83,8 @@ request). Checkpoints whose `dflash_config` (or speculators config) sets
 query predicts the first draft token, so `K` drafts take `K` queries. vLLM
 reads the layout from the checkpoint; no extra flag is needed.
 Draft sampling defaults to `greedy`; set `draft_sample_method` to
-`probabilistic` for probabilistic proposals.
+`probabilistic` for probabilistic proposals. Probabilistic DFlash2 proposals also
+apply the request's `top_p`, except with adaptive verification.
 Set `enable_adaptive_verification` to `true` in the speculative config to
 enable [adaptive verification](adaptive_verification.md).
 
