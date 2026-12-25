@@ -152,7 +152,7 @@ class RawChatParams(_BaseChatParams):
     def resolve(self, config: "ChatTemplateConfig") -> "ChatParams":
         """Apply chat defaults without consulting the model or tokenizer."""
         kwargs = filter_unset_kwargs(self.chat_template_kwargs)
-        nested = kwargs.pop("chat_template", config.chat_template)
+        nested = kwargs.pop("chat_template", None)
         template = self.chat_template or nested
         content_format = config.resolve_content_format(
             self.chat_template_content_format
@@ -168,7 +168,7 @@ class RawChatParams(_BaseChatParams):
         validate_chat_template_type(template)
 
         return ChatParams(
-            chat_template=template,
+            chat_template=template or config.chat_template,
             chat_template_content_format=content_format,
             chat_template_kwargs=kwargs,
             media_io_kwargs=self.media_io_kwargs or None,

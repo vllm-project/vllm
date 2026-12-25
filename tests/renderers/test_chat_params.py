@@ -108,7 +108,7 @@ class TestResolveChatParamsReasoningEffort:
 
 
 class TestResolveChatParamsTemplate:
-    """An empty top-level template falls back to the nested or server template."""
+    """Empty request templates fall back to the next available template."""
 
     @pytest.mark.parametrize(
         "requested, nested, expected",
@@ -117,6 +117,8 @@ class TestResolveChatParamsTemplate:
             ("request", {}, "request"),
             ("", "nested", "nested"),
             ("", None, "server"),
+            ("", "", "server"),
+            (None, "", "server"),
             (None, "nested", "nested"),
             (None, "auto", "server"),
             (None, None, "server"),
