@@ -1,8 +1,6 @@
 # `torch.compile` integration
 
-This guide follows a Llama model that uses vLLM's `torch.compile` integration.
-New models such as Qwen3.5 on NVIDIA GPUs capture CUDA graphs directly
-from the forward pass. See [CUDA Graphs](cuda_graphs.md) for that path.
+This guide follows a Llama model that uses vLLM's `torch.compile` integration. New models such as Qwen3.5 on NVIDIA GPUs capture CUDA graphs directly from the forward pass. See [CUDA Graphs](cuda_graphs.md) for that path.
 
 Throughout the example, we will run a common Llama model, and turn on debug level logging to show all the details. The command to be used is `VLLM_LOGGING_LEVEL=DEBUG vllm serve meta-llama/Llama-3.2-1B`.
 
@@ -249,19 +247,11 @@ Unfortunately, because auto-tuning takes quite a long time (from seconds to minu
 
 ## Cudagraph Capture
 
-For the compiled model in this example, vLLM can use the boundaries
-between compiled subgraphs to capture piecewise CUDA graphs. When attention
-is a splitting operation, vLLM replays the compiled work before attention,
-calls attention eagerly, then replays the work that consumes its output.
-Attention writes into a preallocated buffer so the next graph can read
-from the same address on every replay.
+For the compiled model in this example, vLLM can use the boundaries between compiled subgraphs to capture piecewise CUDA graphs. When attention is a splitting operation, vLLM replays the compiled work before attention, calls attention eagerly, then replays the work that consumes its output. Attention writes into a preallocated buffer so the next graph can read from the same address on every replay.
 
-Models using [breakable CUDA graphs](cuda_graphs.md#how-piecewise-replay-works-without-compilation)
-mark these boundaries directly in the forward pass. Both paths use the
-same [capture size settings](cuda_graphs.md#usage-guide).
+Models using [breakable CUDA graphs](cuda_graphs.md#how-piecewise-replay-works-without-compilation) mark these boundaries directly in the forward pass. Both paths use the same [capture size settings](cuda_graphs.md#usage-guide).
 
-Model Runner V2 deprecates `cudagraph_capture_sizes` and
-`max_cudagraph_capture_size`. It uses two independent sets of sizes.
+Model Runner V2 deprecates `cudagraph_capture_sizes` and `max_cudagraph_capture_size`. It uses two independent sets of sizes.
 
 - `prefill_cudagraph_capture_token_sizes` and `max_prefill_cudagraph_capture_tokens`, in **tokens**: graphs for batches with a prefill, and for any batch whose requests have different query lengths.
 - `decode_cudagraph_capture_request_sizes` and `max_decode_cudagraph_capture_requests`, in **requests**: FULL graphs for uniform decode batches, whose requests all have the same query length `q` (1 + `num_speculative_tokens` for the target model; K or K + 1 for DSpark, DFlash and multi-module MTP drafters). A graph of `n` requests holds `n * q` tokens.
@@ -281,7 +271,4 @@ vllm serve meta-llama/Llama-3.2-1B \
 
 ### Full Cudagraph capture
 
-When the attention backend supports the batch shape, the runner can capture
-the entire forward pass, including attention, in one CUDA graph. See
-[configuration and runtime modes](cuda_graphs.md#configuration-and-runtime-modes)
-for how vLLM chooses between full and piecewise replay.
+When the attention backend supports the batch shape, the runner can capture the entire forward pass, including attention, in one CUDA graph. See [configuration and runtime modes](cuda_graphs.md#configuration-and-runtime-modes) for how vLLM chooses between full and piecewise replay.
