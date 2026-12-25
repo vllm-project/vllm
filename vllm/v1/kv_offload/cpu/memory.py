@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import ctypes
 import mmap
 import os
 import sys
@@ -16,6 +17,7 @@ logger = init_logger(__name__)
 DEFAULT_SHM_PATH = "/dev/shm"
 HUGEPAGE_2MB = 2 << 20
 HUGEPAGE_1GB = 1 << 30
+_HUGETLBFS_MAGIC = 0x958458F6
 HUGEPAGE_BLOCK_SIZES = {
     "2M": HUGEPAGE_2MB,
     "2MB": HUGEPAGE_2MB,
@@ -157,26 +159,61 @@ def _validate_hugetlbfs_directory(directory: str, expected_page_size: int) -> No
         )
 
     mount_info = _get_mount_info(real_path)
-    if mount_info is None:
-        logger.warning(
-            "Could not determine filesystem type for cpu_memory_path=%s; "
-            "continuing with hugetlbfs allocation attempt.",
-            directory,
-        )
-        return
-    if mount_info.fs_type != "hugetlbfs":
+    if mount_info is not None and mount_info.fs_type != "hugetlbfs":
         raise ValueError(
             "cpu_memory_path for cpu_memory_backend='hugetlbfs' must be backed "
             f"by hugetlbfs; found filesystem type {mount_info.fs_type!r} at "
             f"{mount_info.mount_point!r}"
         )
-    mount_page_size = _get_hugetlbfs_page_size(mount_info)
-    if mount_page_size is not None and mount_page_size != expected_page_size:
+    mount_page_size = (
+        _get_hugetlbfs_page_size(mount_info) if mount_info is not None else None
+    )
+    if mount_page_size is None:
+        statfs_info = _get_statfs_info(real_path)
+        if statfs_info is None:
+            raise ValueError(
+                "Could not determine filesystem type and page size for "
+                f"cpu_memory_path {directory!r}; /proc/self/mountinfo is "
+                "unavailable or incomplete and statfs failed"
+            )
+        fs_type, statfs_page_size = statfs_info
+        if fs_type != _HUGETLBFS_MAGIC:
+            raise ValueError(
+                "cpu_memory_path for cpu_memory_backend='hugetlbfs' must be backed "
+                f"by hugetlbfs; found filesystem type 0x{fs_type:x} at "
+                f"{real_path!r}"
+            )
+        mount_page_size = statfs_page_size
+    if mount_page_size != expected_page_size:
         raise ValueError(
             "cpu_hugepage_block_size does not match hugetlbfs mount page size: "
             f"expected {expected_page_size} bytes, mount uses "
             f"{mount_page_size} bytes"
         )
+
+
+class _StatFSHeader(ctypes.Structure):
+    _fields_ = [
+        ("f_type", ctypes.c_long),
+        ("f_bsize", ctypes.c_long),
+    ]
+
+
+def _get_statfs_info(path: str) -> tuple[int, int] | None:
+    """Return ``(f_type, f_bsize)`` from statfs, or None when unavailable."""
+    try:
+        statfs_fn = ctypes.CDLL(None, use_errno=True).statfs
+    except (AttributeError, OSError):
+        return None
+    statfs_fn.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
+    statfs_fn.restype = ctypes.c_int
+    buf = ctypes.create_string_buffer(256)
+    if statfs_fn(os.fsencode(path), ctypes.cast(buf, ctypes.c_void_p)) != 0:
+        err = ctypes.get_errno()
+        logger.warning("statfs(%s) failed: %s", path, os.strerror(err))
+        return None
+    header = _StatFSHeader.from_buffer(buf)
+    return int(header.f_type), int(header.f_bsize)
 
 
 def _decode_mountinfo_path(value: str) -> str:

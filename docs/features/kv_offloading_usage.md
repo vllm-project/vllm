@@ -787,12 +787,15 @@ also use pre-reserved Linux HugeTLB pages. This is opt-in and uses the same
 ```
 
 Before starting vLLM, reserve enough hugepages and mount a writable hugetlbfs
-directory on the host. vLLM validates and maps the existing mount; it does not
-reserve hugepages or create the mount for you. For example:
+directory on the host. Mount the filesystem first, then create the subdirectory
+inside the mounted filesystem and make it writable by the worker; creating it
+before the mount hides it. vLLM validates and maps the existing mount; it does
+not reserve hugepages or create the mount for you. For example:
 
 ```bash
-sudo mkdir -p /dev/hugepages/vllm
 sudo mount -t hugetlbfs -o pagesize=2M none /dev/hugepages
+sudo mkdir -p /dev/hugepages/vllm
+sudo chown <worker-user>:<worker-group> /dev/hugepages/vllm
 ```
 
 Containers must mount the hugetlbfs directory and have a matching hugepage

@@ -174,3 +174,111 @@ def test_validate_rejects_hugetlbfs_path_under_dev_shm(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="must not be under /dev/shm"):
         config.validate()
+
+
+def test_validate_uses_statfs_when_mount_info_missing(tmp_path, monkeypatch):
+    config = CPUOffloadMemoryConfig.from_extra_config(
+        {
+            "cpu_memory_backend": "hugetlbfs",
+            "cpu_memory_path": str(tmp_path),
+            "cpu_hugepage_block_size": "2MB",
+        }
+    )
+    monkeypatch.setattr(memory_module, "_get_mount_info", lambda _: None)
+    monkeypatch.setattr(
+        memory_module,
+        "_get_statfs_info",
+        lambda _: (memory_module._HUGETLBFS_MAGIC, HUGEPAGE_2MB),
+    )
+
+    config.validate()
+
+
+def test_validate_rejects_regular_dir_via_statfs_when_mount_info_missing(
+    tmp_path, monkeypatch
+):
+    config = CPUOffloadMemoryConfig.from_extra_config(
+        {
+            "cpu_memory_backend": "hugetlbfs",
+            "cpu_memory_path": str(tmp_path),
+            "cpu_hugepage_block_size": "2MB",
+        }
+    )
+    monkeypatch.setattr(memory_module, "_get_mount_info", lambda _: None)
+    monkeypatch.setattr(
+        memory_module, "_get_statfs_info", lambda _: (0xEF53, 4096)
+    )
+
+    with pytest.raises(ValueError, match="must be backed by hugetlbfs"):
+        config.validate()
+
+
+def test_validate_rejects_statfs_page_size_mismatch(tmp_path, monkeypatch):
+    config = CPUOffloadMemoryConfig.from_extra_config(
+        {
+            "cpu_memory_backend": "hugetlbfs",
+            "cpu_memory_path": str(tmp_path),
+            "cpu_hugepage_block_size": "1GB",
+        }
+    )
+    monkeypatch.setattr(memory_module, "_get_mount_info", lambda _: None)
+    monkeypatch.setattr(
+        memory_module,
+        "_get_statfs_info",
+        lambda _: (memory_module._HUGETLBFS_MAGIC, HUGEPAGE_2MB),
+    )
+
+    with pytest.raises(ValueError, match="does not match hugetlbfs mount"):
+        config.validate()
+
+
+def test_validate_uses_statfs_when_mount_pagesize_unparseable(
+    tmp_path, monkeypatch
+):
+    config = CPUOffloadMemoryConfig.from_extra_config(
+        {
+            "cpu_memory_backend": "hugetlbfs",
+            "cpu_memory_path": str(tmp_path),
+            "cpu_hugepage_block_size": "1GB",
+        }
+    )
+    monkeypatch.setattr(
+        memory_module,
+        "_get_mount_info",
+        lambda _: MountInfo(str(tmp_path), "hugetlbfs", ("pagesize=1024M",)),
+    )
+    monkeypatch.setattr(
+        memory_module,
+        "_get_statfs_info",
+        lambda _: (memory_module._HUGETLBFS_MAGIC, HUGEPAGE_2MB),
+    )
+
+    with pytest.raises(ValueError, match="does not match hugetlbfs mount"):
+        config.validate()
+
+
+def test_validate_rejects_when_mount_info_and_statfs_unavailable(
+    tmp_path, monkeypatch
+):
+    config = CPUOffloadMemoryConfig.from_extra_config(
+        {
+            "cpu_memory_backend": "hugetlbfs",
+            "cpu_memory_path": str(tmp_path),
+            "cpu_hugepage_block_size": "2MB",
+        }
+    )
+    monkeypatch.setattr(memory_module, "_get_mount_info", lambda _: None)
+    monkeypatch.setattr(memory_module, "_get_statfs_info", lambda _: None)
+
+    with pytest.raises(ValueError, match="Could not determine filesystem type"):
+        config.validate()
+
+
+def test_cpu_offloading_spec_accepts_memory_config_keys():
+    from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+
+    assert {
+        "cpu_memory_backend",
+        "cpu_memory_path",
+        "cpu_hugepage_block_size",
+    } <= CPUOffloadingSpec.extra_config_keys
