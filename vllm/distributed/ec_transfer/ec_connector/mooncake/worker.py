@@ -547,9 +547,7 @@ class ECMooncakeWorker:
                 for load_id, read_spec in metadata.store_loads.items():
                     self._store_loader.submit(load_id, read_spec, self._buffer_device)
                 self._store_read_results, self._store_copy_done = (
-                    self._store_loader.progress(
-                        encoder_cache, self._buffer_device, self._bind_push_source
-                    )
+                    self._store_loader.progress(encoder_cache, self._bind_push_source)
                 )
                 return
             loaded = self._output_store.resolve_inputs(

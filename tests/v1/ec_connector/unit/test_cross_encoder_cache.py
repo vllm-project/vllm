@@ -1099,7 +1099,7 @@ def test_demand_read_preserves_reservations_until_completion(
             loader.submit(load_id, spec, "cpu")
         assert entered.wait(5)
         cache = {}
-        assert loader.progress(cache, "cpu", lambda *args: None) == ({}, set())
+        assert loader.progress(cache, lambda *args: None) == ({}, set())
         assert not cache
         if outcome == "shared-cancel":
             scheduler.request_finished(request)
@@ -1110,7 +1110,7 @@ def test_demand_read_preserves_reservations_until_completion(
 
         def progress():
             while True:
-                results, copied = loader.progress(cache, "cpu", lambda *args: None)
+                results, copied = loader.progress(cache, lambda *args: None)
                 if results or copied:
                     return results, copied
                 assert time.monotonic() < deadline
