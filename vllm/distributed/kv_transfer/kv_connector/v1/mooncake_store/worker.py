@@ -559,6 +559,7 @@ class KVTransferThread(threading.Thread):
         self.done_task_lock = threading.Lock()
         self.request_queue: queue.Queue[Any] = request_queue or queue.Queue()
         self.finished_requests: set[str] = set()
+        self.finished_request_generations: dict[str, int] = {}
         self.kv_event_lock = threading.Lock()
         self.kv_events: list[BlockStored] = []
 
@@ -566,14 +567,26 @@ class KVTransferThread(threading.Thread):
         self.request_queue.put(request)
 
     def get_and_clear_finished_requests(self) -> set[str]:
-        with self.done_task_lock:
-            finished = self.finished_requests.copy()
-            self.finished_requests.clear()
+        finished, _ = self.get_and_clear_finished_requests_with_generations()
         return finished
 
-    def set_finished_request(self, req_id: str):
+    def get_and_clear_finished_requests_with_generations(
+        self,
+    ) -> tuple[set[str], dict[str, int]]:
+        with self.done_task_lock:
+            finished = self.finished_requests.copy()
+            generations = self.finished_request_generations.copy()
+            self.finished_requests.clear()
+            self.finished_request_generations.clear()
+        return finished, generations
+
+    def set_finished_request(self, req_id: str, generation: int | None = None):
         with self.done_task_lock:
             self.finished_requests.add(req_id)
+            if generation is None:
+                self.finished_request_generations.pop(req_id, None)
+            else:
+                self.finished_request_generations[req_id] = generation
 
     def run(self):
         self.ready_event.set()
@@ -1483,7 +1496,11 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             )
             logger.exception("Mooncake load failed for request %s", req_meta.req_id)
         finally:
-            self.set_finished_request(req_meta.req_id)
+            load_spec = getattr(req_meta, "load_spec", None)
+            self.set_finished_request(
+                req_meta.req_id,
+                load_spec.transfer_generation if load_spec is not None else None,
+            )
             self.request_queue.task_done()
 
     def _load_request(self, req_meta: ReqMeta):
@@ -2833,6 +2850,7 @@ class MooncakeStoreWorker:
 
         Loads are issued in start_load_kv() and stores in wait_for_save().
         """
+        self._last_recv_generations = {}
         if self._capacity_only:
             return set(), set()
 
@@ -2865,9 +2883,16 @@ class MooncakeStoreWorker:
         # on a `finished_sending` signal to get its blocks back.
         done_sending: set[str] = set()
         done_recving: set[str] = set()
+        done_recving_generations: dict[str, int] = {}
         if self.load_async:
             for recv_thread in self.kv_recv_threads:
-                done_recving |= recv_thread.get_and_clear_finished_requests()
+                finished, generations = (
+                    recv_thread.get_and_clear_finished_requests_with_generations()
+                )
+                done_recving |= finished
+                done_recving_generations.update(generations)
+
+        self._last_recv_generations = done_recving_generations
 
         if done_recving:
             logger.debug(
@@ -2961,7 +2986,11 @@ class MooncakeStoreWorker:
         done_sending, done_recving = self.get_finished(finished_req_ids, meta)
 
         if self._capacity_only:
-            return KVConnectorTransferResults(done_sending, done_recving)
+            return KVConnectorTransferResults(
+                done_sending,
+                done_recving,
+                finished_recving_generations=self._last_recv_generations,
+            )
 
         failed_recving: set[str] = set()
         if self.load_async:
@@ -2972,6 +3001,7 @@ class MooncakeStoreWorker:
             finished_sending=done_sending,
             finished_recving=done_recving,
             failed_recving=failed_recving,
+            finished_recving_generations=self._last_recv_generations,
         )
 
     def _record_kv_connector_operation(
