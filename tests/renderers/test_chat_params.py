@@ -108,14 +108,15 @@ class TestResolveChatParamsReasoningEffort:
 
 
 class TestResolveChatParamsTemplate:
-    """Request template beats config template; config fills `None`."""
+    """An empty top-level template falls back to the nested or server template."""
 
     @pytest.mark.parametrize(
         "requested, nested, expected",
         [
             ("request", "nested", "request"),
             ("request", {}, "request"),
-            ("", "nested", ""),
+            ("", "nested", "nested"),
+            ("", None, "server"),
             (None, "nested", "nested"),
             (None, "auto", "server"),
             (None, None, "server"),
