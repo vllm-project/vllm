@@ -302,12 +302,16 @@ async fn collect_completion(
     if prompt_only {
         // The one token sampled for a prompt-only echo only drives the engine
         // to a finish, so everything downstream sees no output: like Python,
-        // the usage and `token_ids` count none, and the weight-version spans
-        // cover the empty `token_ids`.
+        // the usage and `token_ids` count none, the weight-version spans
+        // cover the empty `token_ids`, and the finish is the zero-token
+        // limit rather than a stop the sample hit.
         collected.text.clear();
         collected.token_ids.clear();
         collected.usage.output_token_count = 0;
         collected.weight_versions = Some(Vec::new());
+        if collected.finish_reason.is_stop() {
+            collected.finish_reason = FinishReason::Length;
+        }
     }
     let finish_reason = collected.finish_reason.clone();
     let stop_reason = finish_reason.as_stop_reason().map(stop_reason_to_json);
@@ -557,10 +561,14 @@ async fn completion_chunk_stream(
                 // so hide its delta and forward only the terminal finish/usage metadata.
                 if prompt_only {
                     if let Some(mut finished) = finished {
-                        // Like Python, the usage counts no output either, and
-                        // the weight-version spans cover no tokens.
+                        // Like Python, the usage counts no output either, the
+                        // weight-version spans cover no tokens, and the finish
+                        // is the zero-token limit rather than a stop.
                         finished.usage.output_token_count = 0;
                         finished.weight_versions = Some(Vec::new());
+                        if finished.finish_reason.is_stop() {
+                            finished.finish_reason = FinishReason::Length;
+                        }
                         if enable_log_requests {
                             info!(
                                 stream = true,
@@ -1446,7 +1454,8 @@ mod tests {
                         output_token_count: 1,
                         prompt_cache_usage: Default::default(),
                     },
-                    finish_reason: FinishReason::Length,
+                    // The internal sample hits a `stop_token_ids` entry.
+                    finish_reason: FinishReason::Stop(Some(StopReason::TokenId(3))),
                     kv_transfer_params: None,
                     ec_transfer_params: None,
                     spec_decode_metrics: None,
@@ -1483,6 +1492,8 @@ mod tests {
         .expect("collect completion");
 
         assert_eq!(response.choices[0].text, "hello");
+        assert_eq!(response.choices[0].finish_reason.as_deref(), Some("length"));
+        assert_eq!(response.choices[0].stop_reason, None);
         assert_eq!(response.choices[0].token_ids.as_deref(), Some(&[][..]));
         assert_eq!(response.choices[0].weight_versions, Some(vec![]));
         assert_eq!(
@@ -1578,7 +1589,8 @@ mod tests {
                         output_token_count: 1,
                         prompt_cache_usage: Default::default(),
                     },
-                    finish_reason: FinishReason::Length,
+                    // The internal sample hits a `stop_token_ids` entry.
+                    finish_reason: FinishReason::Stop(Some(StopReason::TokenId(3))),
                     kv_transfer_params: Some(Box::new(
                         serde_json::json!({"remote_block_ids": [1, 2]}),
                     )),
@@ -1643,6 +1655,7 @@ mod tests {
             CompletionSseChunk::Chunk(chunk) => {
                 assert_eq!(chunk.choices[0].text, "");
                 assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some("length"));
+                assert_eq!(chunk.choices[0].stop_reason, None);
                 assert_eq!(chunk.choices[0].token_ids.as_deref(), Some(&[][..]));
                 assert_eq!(chunk.choices[0].weight_versions, Some(vec![]));
                 assert_eq!(

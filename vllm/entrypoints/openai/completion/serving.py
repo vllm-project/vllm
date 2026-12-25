@@ -783,7 +783,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
     ) -> AsyncGenerator[str, None]:
         num_choices = 1 if request.n is None else request.n
         # Echo-only requests still sample one token internally; the response
-        # drops it, so usage and token_ids must drop it too.
+        # drops it, so nothing derived from it is reported either.
         echo_only = bool(request.echo and request.max_tokens == 0)
         next_text_offsets = [0] * num_choices * num_prompts
         previous_num_tokens = [0] * num_choices * num_prompts
@@ -836,6 +836,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     i = output.index + prompt_idx * num_choices
                     finish_reason = output.finish_reason
                     self._raise_if_error(finish_reason, request_id)
+                    if echo_only and finish_reason == "stop":
+                        finish_reason = "length"
 
                     if (
                         self.enable_per_request_metrics
@@ -982,7 +984,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
 
                     if not echo_only:
                         previous_num_tokens[i] += len(output.token_ids)
-                    stop_reason = output.stop_reason
+                    stop_reason = None if echo_only else output.stop_reason
 
                     if self.enable_log_outputs and self.request_logger:
                         delta_content = output.text
@@ -1025,7 +1027,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                                     else None
                                 ),
                                 weight_versions=(
-                                    output.weight_versions
+                                    ([] if echo_only else output.weight_versions)
                                     if request.return_weight_versions
                                     else None
                                 ),
@@ -1243,8 +1245,12 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     index=len(choices),
                     text=output_text,
                     logprobs=logprobs,
-                    finish_reason=output.finish_reason,
-                    stop_reason=output.stop_reason,
+                    finish_reason=(
+                        "length"
+                        if echo_only and output.finish_reason == "stop"
+                        else output.finish_reason
+                    ),
+                    stop_reason=None if echo_only else output.stop_reason,
                     prompt_logprobs=final_res.prompt_logprobs,
                     prompt_token_ids=(
                         prompt_token_ids if request.return_token_ids else None
@@ -1256,7 +1262,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     ),
                     routed_experts=routed_experts_b64,
                     weight_versions=(
-                        output.weight_versions
+                        ([] if echo_only else output.weight_versions)
                         if request.return_weight_versions
                         else None
                     ),
