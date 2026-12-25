@@ -76,7 +76,15 @@ class KdaStream(KdaWide):
 
     @cute.jit
     def __call__(self, *args):
-        launch(self.kernel, args, self.ctas, THREADS, min_blocks_per_mp=CTAS_PER_SM)
+        *args, pdl = args
+        launch(
+            self.kernel,
+            args,
+            self.ctas,
+            THREADS,
+            pdl=pdl,
+            min_blocks_per_mp=CTAS_PER_SM,
+        )
 
     @cute.jit
     def item_slots(self, args, item):
