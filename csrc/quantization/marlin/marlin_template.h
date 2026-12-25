@@ -662,19 +662,14 @@ __global__ void Marlin(
   // Shared memory storage for global fetch pipelines.
   constexpr int sh_red_size = (2 * thread_n_blocks + 1) * 16 * thread_m_blocks;
   constexpr int sh_b_size = stages * b_sh_stage;
+  constexpr int sh_bias_size = (thread_n_blocks * 16 / 8);
+  constexpr int sh_red_bias_size = sh_red_size + sh_bias_size;
+  constexpr int sh_b_red_bias_size =
+      sh_b_size > sh_red_bias_size ? sh_b_size : sh_red_bias_size;
+
   int4* sh_b = sh;
   int4* sh_red = sh;
-  constexpr int sh_size_b_red_min =
-      (sh_red_size < sh_b_size ? sh_red_size : sh_b_size);
-  constexpr int sh_size_b_red_max =
-      (sh_red_size > sh_b_size ? sh_red_size : sh_b_size);
-  constexpr int sh_bias_size = (thread_n_blocks * 16 / 8);
-  constexpr int sh_b_red_bias_size =
-      sh_size_b_red_max > (sh_size_b_red_min + sh_bias_size)
-          ? sh_size_b_red_max
-          : (sh_size_b_red_min + sh_bias_size);
-
-  int4* sh_bias = sh + sh_size_b_red_min;
+  int4* sh_bias = sh_red + sh_red_size;
   int4* sh_zp = sh + sh_b_red_bias_size;
   constexpr int sh_s_size = stages * s_sh_stage;
   int4* sh_s = sh_zp + (stages * zp_sh_stage);
