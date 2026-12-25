@@ -51,8 +51,27 @@ of one. The bytes backing the slice can be scattered in memory.
 
 ## Who needs which slice?
 
-Follow just `conv/k`. Suppose P0 holds eight channels. The numbers below
-are channel indices, and each box shows the channels a rank owns.
+Suppose P0 holds eight channels each for `conv/q` and `conv/k`. With
+TP2 decode, D0 holds four channels of each. The two views on D0 have
+the same shape. How does P0 know which one corresponds to its `conv/k`?
+
+[`pair_shards`][vllm.distributed.kv_transfer.kv_connector.utils.pair_shards]
+**matches views by name**. For each key in the dictionary returned by
+`slice_for_tp_transfer`, it looks up the same key in the peer's dictionary.
+Here are the three convolution views for this layer.
+
+```text
+P0 (TP1)                              D0 (TP2)
+views["conv/q"]   8 channels  <-->   other_views["conv/q"]   4 channels
+views["conv/k"]   8 channels  <-->   other_views["conv/k"]   4 channels
+views["conv/v"]  16 channels  <-->   other_views["conv/v"]   8 channels
+```
+
+Both specs must agree on the key. `pair_shards` never needs to interpret
+the string `"conv/k"`.
+
+Now that we have the two `conv/k` views, **which channels go to D0?**
+The numbers below are channel indices.
 
 ```text
 Prefill TP1   +---------------------------------------+
@@ -73,12 +92,9 @@ Decode TP4    +---------+---------+---------+---------+
 P0 exposes the same eight-channel view in both cases. With TP2, D0
 needs channels 0 through 3. With TP4, D0 needs only channels 0 and 1.
 
-**The peer's TP size first matters when matching shards.**
-[`pair_shards`][vllm.distributed.kv_transfer.kv_connector.utils.pair_shards]
-matches views by name, then uses the TP sizes and the length of each
-view along dimension 1 to pair slices at the same logical position
-across ranks. If several senders hold the same slice, each receiver
-needs just one copy.
+`pair_shards` uses the TP sizes and the length of each view along
+dimension 1 to pair slices at the same logical position across ranks.
+If several senders hold the same slice, each receiver needs just one copy.
 
 **What if the numbers in the diagram were KV heads?** Every box would
 stay in the same place. The same reasoning applies to recurrent state
