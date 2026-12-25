@@ -21,6 +21,7 @@ from typing import (
     Any,
     ClassVar,
     Literal,
+    NamedTuple,
     Protocol,
     Self,
     TypeAlias,
@@ -1715,7 +1716,19 @@ class LocalArgmaxMixin:
         return top
 
 
+class AuxHiddenStateReads(NamedTuple):
+    """What the draft reads of a step's aux hidden states. A target may return
+    them in `dtype` and leave every other row undefined, e.g. to gather less of a
+    token-sharded step."""
+
+    dtype: torch.dtype
+    rows: Callable[[Sequence[int]], list[tuple[int, int]]]
+    """The `[start, end)` row ranges read, from the step's query_start_loc."""
+
+
 class EagleModelMixin:
+    # Set by the speculator; None: every row, in the dtype of the taps.
+    aux_hidden_state_reads: AuxHiddenStateReads | None = None
     start_layer: int
     end_layer: int
     aux_hidden_state_layers: tuple[int, ...] = ()

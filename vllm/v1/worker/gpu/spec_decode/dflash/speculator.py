@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+from collections.abc import Sequence
+from itertools import pairwise
 from typing import Any
 
 import torch
@@ -11,9 +13,14 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.models.interfaces import (
+    AuxHiddenStateReads,
+    get_eagle_decoder,
+)
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
@@ -39,7 +46,15 @@ from vllm.v1.worker.utils import AttentionGroup
 logger = init_logger(__name__)
 
 
+# Fewer consecutive rows than this are projected with their neighbours: a range of
+# its own costs several launches.
+MIN_SKIPPED_CONTEXT_ROWS = 256
+
+
 class DFlashSpeculator(DraftModelSpeculator):
+    # `DFlashSlidingWindowManager.backed_chunk_rows` of the draft's KV cache
+    # groups; None: any row can have a slot.
+    _backed_chunk_rows: tuple[int, int] | None = None
     # The target's dtype when the draft shares the target's LM head but runs in
     # another dtype (DFlashSpeculatorConfig.resolve_draft_dtype); set by
     # load_draft_model.
@@ -253,8 +268,9 @@ class DFlashSpeculator(DraftModelSpeculator):
         num_reqs = input_batch.num_reqs
         num_target_tokens = input_batch.num_tokens
         num_context = self._num_graph_context_tokens(num_graph_reqs)
+        rows = self._batch_context_rows(input_batch)
         self._store_hidden_states(
-            num_target_tokens, last_hidden_states, aux_hidden_states, num_context
+            num_target_tokens, last_hidden_states, aux_hidden_states, num_context, rows
         )
         if self._num_rejected is not None:
             self._num_rejected[:num_reqs].copy_(num_rejected[:num_reqs])
@@ -268,7 +284,8 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
         else:
             # Prefill context beyond the graph's rows is stored before replay.
-            self._precompute_context_kv(num_context, num_target_tokens)
+            for start, end in _clip_ranges(rows, num_context):
+                self._precompute_context_kv(start, end)
 
     def load_draft_model(
         self,
@@ -311,6 +328,11 @@ class DFlashSpeculator(DraftModelSpeculator):
 
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)
+        decoder = get_eagle_decoder(target_model)
+        if decoder is not None:
+            decoder.aux_hidden_state_reads = AuxHiddenStateReads(
+                self.dtype, self.context_rows
+            )
         if self.dcp_size == 1:
             return
         # The default draft DCP is resolved from config; catch drafts whose built
@@ -355,6 +377,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         ]
         assert self.draft_kv_cache_group_ids, "No draft attention groups found."
         self.draft_kv_cache_group_id = self.draft_kv_cache_group_ids[0]
+        self._backed_chunk_rows = self._get_backed_chunk_rows(kv_cache_config)
 
         # Per-group context slot buffers for the precompute (one row per group).
         self._context_slot_mappings = make_slot_mappings(
@@ -451,6 +474,55 @@ class DFlashSpeculator(DraftModelSpeculator):
         # Context rows a captured draft step stores: one full verify per request.
         return min(num_reqs * (self.num_speculative_steps + 1), self.max_num_tokens)
 
+    def _get_backed_chunk_rows(
+        self, kv_cache_config: KVCacheConfig
+    ) -> tuple[int, int] | None:
+        groups = kv_cache_config.kv_cache_groups
+        draft_groups = [groups[gid] for gid in self.draft_kv_cache_group_ids]
+        if (
+            self._has_target_pcp
+            or any(
+                g.manager_cls is not DFlashSlidingWindowManager for g in draft_groups
+            )
+            # A replay starts a chunk any distance below the backed blocks.
+            or any(g.prefix_replay_tokens > 0 for g in groups)
+        ):
+            return None
+        bounds = [
+            DFlashSlidingWindowManager.backed_chunk_rows(g.manager_config, g.block_size)
+            for g in draft_groups
+        ]
+        head, tail = (max(bound) for bound in zip(*bounds))
+        logger.info_once(
+            "%s projects the draft context of the first %d and last %d rows of a "
+            "prefill chunk; its KV cache backs no others.",
+            self._speculator_name,
+            head,
+            tail,
+        )
+        return head, tail
+
+    def context_rows(self, query_start_loc: Sequence[int]) -> list[tuple[int, int]]:
+        """Ascending `[start, end)` ranges with every batch row whose context K/V
+        has a slot. The rows between them belong to null blocks."""
+        if self._backed_chunk_rows is None:
+            return [(query_start_loc[0], query_start_loc[-1])]
+        head, tail = self._backed_chunk_rows
+        ranges: list[tuple[int, int]] = []
+        range_start = query_start_loc[0]
+        for start, end in pairwise(query_start_loc):
+            if end - start - head - tail >= MIN_SKIPPED_CONTEXT_ROWS:
+                ranges.append((range_start, start + head))
+                range_start = end - tail
+        ranges.append((range_start, query_start_loc[-1]))
+        return ranges
+
+    def _batch_context_rows(self, input_batch: InputBatch) -> list[tuple[int, int]]:
+        if self._backed_chunk_rows is None:
+            return [(0, input_batch.num_tokens)]
+        query_start_loc = input_batch.query_start_loc_np[: input_batch.num_reqs + 1]
+        return self.context_rows(query_start_loc.tolist())
+
     def _precompute_context_kv(
         self, start: int, end: int, dummy_run: bool = False
     ) -> None:
@@ -475,29 +547,30 @@ class DFlashSpeculator(DraftModelSpeculator):
         last_hidden_states: torch.Tensor,
         aux_hidden_states: list[torch.Tensor] | None,
         num_graph_tokens: int = 0,
+        rows: list[tuple[int, int]] | None = None,
     ) -> None:
         # A FULL graph combines its first num_graph_tokens rows from the staged
-        # aux hidden states; the remaining rows are combined here.
-        start = 0
+        # aux hidden states; the remaining rows are combined here, or only those
+        # in `rows`.
+        num_staged = 0
         if num_graph_tokens and self._aux_staging is not None:
             assert aux_hidden_states
-            start = min(num_tokens, num_graph_tokens)
+            num_staged = min(num_tokens, num_graph_tokens)
             torch.cat(
-                [h[:start] for h in aux_hidden_states],
+                [h[:num_staged] for h in aux_hidden_states],
                 dim=-1,
-                out=self._aux_staging[:start],
+                out=self._aux_staging[:num_staged],
             )
-        if start == num_tokens:
-            return
-        if aux_hidden_states:
-            hidden_states = self.model.combine_hidden_states(
-                _concat_columns([h[start:num_tokens] for h in aux_hidden_states]).to(
-                    self.dtype
+        for start, end in _clip_ranges(rows or [(0, num_tokens)], num_staged):
+            if aux_hidden_states:
+                hidden_states = self.model.combine_hidden_states(
+                    _concat_columns([h[start:end] for h in aux_hidden_states]).to(
+                        self.dtype
+                    )
                 )
-            )
-        else:
-            hidden_states = last_hidden_states[start:num_tokens]
-        self.hidden_states[start:num_tokens].copy_(hidden_states)
+            else:
+                hidden_states = last_hidden_states[start:end]
+            self.hidden_states[start:end].copy_(hidden_states)
 
     def prepare_context_anchor(
         self,
@@ -671,10 +744,12 @@ class DFlashSpeculator(DraftModelSpeculator):
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
+            rows = self._batch_context_rows(input_batch)
             self._store_hidden_states(
-                num_target_tokens, last_hidden_states, aux_hidden_states
+                num_target_tokens, last_hidden_states, aux_hidden_states, 0, rows
             )
-            self._precompute_context_kv(0, num_target_tokens, dummy_run)
+            for start, end in rows:
+                self._precompute_context_kv(start, end, dummy_run)
             return self.draft_tokens[:num_reqs]
 
         batch_sync, num_batch_tokens = (
@@ -714,13 +789,15 @@ class DFlashSpeculator(DraftModelSpeculator):
                 dummy_run,
             )
         else:
+            rows = self._batch_context_rows(input_batch)
             self._store_hidden_states(
-                num_target_tokens, last_hidden_states, aux_hidden_states
+                num_target_tokens, last_hidden_states, aux_hidden_states, 0, rows
             )
             self.prepare_context_anchor(
                 num_reqs, input_batch.query_start_loc, num_rejected
             )
-            self._precompute_context_kv(0, num_target_tokens, dummy_run)
+            for start, end in rows:
+                self._precompute_context_kv(start, end, dummy_run)
 
         is_full_cudagraph = batch_desc.cg_mode == CUDAGraphMode.FULL
         # During FULL cudagraph with a model that supports decode metadata updates,
@@ -760,6 +837,11 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
 
         return self.draft_tokens[:num_reqs]
+
+
+def _clip_ranges(ranges: list[tuple[int, int]], start: int) -> list[tuple[int, int]]:
+    """The parts of `ranges` from row `start` on."""
+    return [(max(s, start), e) for s, e in ranges if e > start]
 
 
 def _concat_columns(parts: list[torch.Tensor]) -> torch.Tensor:
