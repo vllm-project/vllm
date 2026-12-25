@@ -187,3 +187,92 @@ def test_whitespace_argument_state_resets_between_calls(suffix, chunking):
         suffix,
         chunking,
     )
+
+
+@pytest.mark.parametrize("chunking", ["whole", "tokens", "characters"])
+@pytest.mark.parametrize(
+    "marker_template",
+    [
+        "</tool_call{suffix}>",
+        "</tool_calls{suffix}>",
+        "<tool_call{suffix}>",
+        "<tool_calls{suffix}>",
+        "</tool_call{suffix}></tool_calls{suffix}>",
+    ],
+)
+def test_structural_markers_inside_string_arg_value(suffix, chunking, marker_template):
+    marker = marker_template.format(suffix=suffix)
+    text_val = f"The call ends with {marker} and then stops."
+    _assert_streaming_matches(
+        {"path": {"type": "string"}, "text": {"type": "string"}},
+        [[("path", "notes.txt"), ("text", text_val)]],
+        [{"path": "notes.txt", "text": text_val}],
+        suffix,
+        chunking,
+    )
+
+
+@pytest.mark.parametrize("chunking", ["whole", "tokens", "characters"])
+def test_structural_markers_inside_multiple_calls(suffix, chunking):
+    first = f"First contains </tool_call{suffix}> and <tool_call{suffix}>."
+    second = f"Second contains </tool_calls{suffix}> and <tool_calls{suffix}>."
+    _assert_streaming_matches(
+        {"path": {"type": "string"}, "text": {"type": "string"}},
+        [
+            [("path", "a.txt"), ("text", first)],
+            [("path", "b.txt"), ("text", second)],
+        ],
+        [
+            {"path": "a.txt", "text": first},
+            {"path": "b.txt", "text": second},
+        ],
+        suffix,
+        chunking,
+    )
+
+
+def test_structural_markers_inside_bare_tool_call(suffix):
+    tokenizer = _StubTokenizer(suffix)
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "record",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}},
+                    },
+                },
+            }
+        ],
+    )
+    parser = HYV4ToolParser(tokenizer, tools=request.tools)
+    val = f"Has </tool_calls{suffix}> and </tool_call{suffix}>."
+    bare = _tool_call([("text", val)], suffix)
+    res = parser.extract_tool_calls(bare, request)
+    assert res.tools_called
+    assert len(res.tool_calls) == 1
+    assert json.loads(res.tool_calls[0].function.arguments) == {"text": val}
+
+
+@pytest.mark.parametrize(
+    "malformed_template",
+    [
+        "<tool_calls{s}><tool_call{s}>record<arg_key{s}>text</arg_key{s}><arg_value{s}>ok</arg_value{s}></tool_calls{s}>",
+        "<tool_calls{s}><tool_call{s}>record</tool_call{s}></tool_call{s}></tool_calls{s}>",
+        "<tool_calls{s}><tool_call{s}><tool_call{s}>record</tool_call{s}></tool_calls{s}>",
+        "<tool_calls{s}><tool_call{s}>record<arg_key{s}>text</arg_key{s}><arg_value{s}>unclosed</tool_call{s}></tool_calls{s}>",
+    ],
+)
+def test_strict_rejects_malformed_tags_outside_arg_value(suffix, malformed_template):
+    tokenizer = _StubTokenizer(suffix)
+    request = ChatCompletionRequest(model="test-model", messages=[], tools=[])
+    parser = HYV4ToolParser(tokenizer, tools=request.tools)
+    raw = malformed_template.format(s=suffix)
+    res = parser.extract_tool_calls(raw, request)
+    assert not res.tools_called
+    assert res.tool_calls == []
+    assert res.content == raw
