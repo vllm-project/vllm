@@ -93,6 +93,7 @@ from .expert_replicas import (
     LayerExpertReplicas,
     attach_expert_replicas,
 )
+from .int8_reduce import int8_reduce_enabled
 from .mono import MuseSparkMono, maybe_attach_mono
 from .muse_moe_runner import (
     MuseMoERunner,
@@ -1961,6 +1962,7 @@ class MuseSparkForCausalLM(
             fused_allreduce.init(
                 next(self.parameters()).device,
                 micro_batched=self.vllm_config.parallel_config.use_ubatching,
+                int8=int8_reduce_enabled(self.vllm_config),
             )
         if self.model.ulysses_prefill:
             # Built here rather than on the first Ulysses step, so that the KV

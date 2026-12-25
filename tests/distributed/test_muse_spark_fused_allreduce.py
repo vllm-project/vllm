@@ -22,6 +22,8 @@ NUM_EXPERTS = 256
 # that change between calls of the same row (the boundary up to one row per CU).
 ROWS = [1, 8, 9, 64, 192, 7, 320, 64]
 BF16_EPS = 2.0**-8
+# Whether this worker's first hop sends INT8 partials.
+INT8 = False
 # One bf16 ulp, relative: up to 2**-7 just above a power of two.
 BF16_ULP = 2.0**-7
 FP8_EPS = 2.0**-4
@@ -101,17 +103,19 @@ def _one_block_mode(fused, rows: int, finalize: bool) -> int:
     from vllm.models.muse_spark.amd.ops import fused_allreduce as far
 
     two_hop = far.FINALIZE_TWO_HOP_MODE[fused.world] if finalize else far._TWO_HOP
-    return far._mode(rows, two_hop)
+    return far._mode(rows, two_hop, fused.int8)
 
 
 def _int8_first_hop(rows: int, finalize: bool) -> bool:
     """Whether a call at `rows` sends INT8 partials (from more rows than the
     multi-block kernels take)."""
+    if not INT8:
+        return False
     from vllm.models.muse_spark.amd.ops import fused_allreduce as far
 
     world = torch.distributed.get_world_size()
     two_hop = far.FINALIZE_TWO_HOP_MODE[world] if finalize else far._TWO_HOP
-    return far._mode(rows, two_hop) == far._TWO_HOP_INT8
+    return far._mode(rows, two_hop, INT8) == far._TWO_HOP_INT8
 
 
 def _finalize_inputs(rows: int, rank: int, generator: torch.Generator) -> dict:
@@ -423,8 +427,10 @@ def _prefetch_keeps_the_outputs(fused, rank, generator, shared) -> None:
 
 
 def fused_allreduces_match_the_unfused_kernels(
-    env: dict[str, str], world_size: int, inbox: str
+    env: dict[str, str], world_size: int, inbox: str, int8: bool
 ) -> None:
+    global INT8
+    INT8 = int8
     set_env_vars_and_device(env)
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.distributed import get_tp_group
@@ -438,7 +444,11 @@ def fused_allreduces_match_the_unfused_kernels(
 
     def build():
         fused = fused_allreduce.MuseFusedAllReduce(
-            tp.cpu_group, tp.device_group, torch.device("cuda", rank), inbox=inbox
+            tp.cpu_group,
+            tp.device_group,
+            torch.device("cuda", rank),
+            inbox=inbox,
+            int8=int8,
         )
         assert fused.inbox_kind == inbox
         return fused
@@ -466,20 +476,23 @@ def fused_allreduces_match_the_unfused_kernels(
         fused.close()
 
 
-@pytest.mark.parametrize("inbox", ["symm_mem", "ipc"])
+@pytest.mark.parametrize(
+    ("inbox", "int8"), [("symm_mem", False), ("symm_mem", True), ("ipc", False)]
+)
 @pytest.mark.parametrize(
     "world_size",
     [pytest.param(w, marks=multi_gpu_marks(num_gpus=w)) for w in WORLD_SIZES],
 )
 @create_new_process_for_each_test()
-def test_muse_spark_fused_allreduces_match_the_unfused_kernels(world_size, inbox):
+def test_muse_spark_fused_allreduces_match_the_unfused_kernels(world_size, inbox, int8):
     """The fused finalize + all-reduce (bf16 and FP8 outputs) and the fused
     attention all-reduce + boundary match the kernels they replace, with the
-    same values on every rank, with either inbox allocation: across the epilogue
+    same values on every rank, with either inbox allocation and with INT8
+    partials on the first hop: across the epilogue
     variants, back to back and in a replayed CUDA graph, with bounded row
     states; the L2 prefetch of the next GEMM's weight changes no output."""
     from vllm.models.muse_spark.amd.ops.fused_allreduce import is_supported
 
     if not is_supported():
         pytest.skip("the fused all-reduce kernels run on gfx950")
-    distributed_run(fused_allreduces_match_the_unfused_kernels, world_size, inbox)
+    distributed_run(fused_allreduces_match_the_unfused_kernels, world_size, inbox, int8)

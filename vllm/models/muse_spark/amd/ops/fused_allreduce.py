@@ -38,8 +38,9 @@ BOUNDARY_HIDDEN = 8192
 TOP_K = 8
 # Communication modes of the kernels.
 _TWO_HOP, _ONE_HOP, _TWO_HOP_CHUNKED, _MULTI_BLOCK = 0, 1, 2, 3
-# Two hops with the first hop's partials sent as INT8 with per-64-value scales:
-# half its bytes, where the transfer dominates (from this many rows).
+# Opt-in (`int8_reduce`): two hops with the first hop's partials sent as INT8 with
+# per-64-value scales: half its bytes, where the transfer dominates (from this
+# many rows).
 _TWO_HOP_INT8 = 4
 INT8_FIRST_HOP_MIN_ROWS = 65
 # Up to this many rows every rank pushes its partial to every peer (one hop, 2x
@@ -91,10 +92,10 @@ def is_supported() -> bool:
     return on_gfx950() and hasattr(torch.ops._rocm_C, "muse_fused_allreduce_fill")
 
 
-def _mode(rows: int, two_hop: int = _TWO_HOP) -> int:
+def _mode(rows: int, two_hop: int = _TWO_HOP, int8: bool = False) -> int:
     if rows <= ONE_HOP_MAX_ROWS:
         return _ONE_HOP
-    if two_hop == _TWO_HOP and rows >= INT8_FIRST_HOP_MIN_ROWS:
+    if int8 and two_hop == _TWO_HOP and rows >= INT8_FIRST_HOP_MIN_ROWS:
         logger.info_once(
             "Muse Spark fused all-reduces: INT8 first hop from %d rows.",
             INT8_FIRST_HOP_MIN_ROWS,
@@ -191,9 +192,11 @@ class MuseFusedAllReduce:
         device_group: dist.ProcessGroup,
         device: torch.device,
         inbox: str | None = None,
+        int8: bool = False,
     ):
         """`inbox` forces the inbox allocation ("symm_mem" or "ipc"); by default
-        torch symmetric memory, else vLLM's IPC-shared buffers."""
+        torch symmetric memory, else vLLM's IPC-shared buffers. `int8`: the first
+        of two hops sends INT8 partials."""
         if inbox not in (None, "symm_mem", "ipc"):
             raise ValueError(f"unknown inbox allocation {inbox!r}")
         world = dist.get_world_size(group=cpu_group)
@@ -204,6 +207,7 @@ class MuseFusedAllReduce:
         if device.index is None:
             device = torch.device(device.type, torch.accelerator.current_device_index())
         self.device = device
+        self.int8 = int8
         self._cpu_group = cpu_group
         self.closed = False
         self._symm_buffer: torch.Tensor | None = None
@@ -464,7 +468,7 @@ class MuseFusedAllReduce:
             mode = (
                 _MULTI_BLOCK
                 if m <= self.mb_max_rows
-                else _mode(m, FINALIZE_TWO_HOP_MODE[self.world])
+                else _mode(m, FINALIZE_TWO_HOP_MODE[self.world], self.int8)
             )
         op = self.mb_finalize_op if mode == _MULTI_BLOCK else self.finalize_op
         pf_weight, pf = self._prefetch(
@@ -523,7 +527,7 @@ class MuseFusedAllReduce:
         q = partial.new_empty(partial.shape, dtype=_FP8)
         qs = partial.new_empty((m,), dtype=torch.float32)
         if mode is None:
-            mode = _MULTI_BLOCK if m <= self.mb_max_rows else _mode(m)
+            mode = _MULTI_BLOCK if m <= self.mb_max_rows else _mode(m, int8=self.int8)
         op = self.mb_boundary_op if mode == _MULTI_BLOCK else self.boundary_op
         pf_weight, pf = self._prefetch(
             prefetch,
@@ -573,10 +577,11 @@ def _on_group_destroy(group: object) -> None:
 
 
 def init(
-    device: torch.device, micro_batched: bool = False
+    device: torch.device, micro_batched: bool = False, int8: bool = False
 ) -> MuseFusedAllReduce | None:
     """Build the fused all-reduces of the TP group (collective; outside graph
-    capture), or return those already built over it. None for other TP sizes,
+    capture), or return those already built over it. `int8`: see
+    `MuseFusedAllReduce`. None for other TP sizes,
     under micro-batching (the calls of concurrent micro-batches would share the
     row state and inboxes), or where the kernels are unavailable on any rank."""
     global _instance, _instance_group
@@ -598,7 +603,7 @@ def init(
     if not supported.item():
         return None
     try:
-        instance = MuseFusedAllReduce(tp.cpu_group, tp.device_group, device)
+        instance = MuseFusedAllReduce(tp.cpu_group, tp.device_group, device, int8=int8)
     except _InitFailed as e:
         logger.warning("Muse Spark fused all-reduces unavailable: %s", e)
         return None
