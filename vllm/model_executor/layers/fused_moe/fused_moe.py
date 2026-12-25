@@ -446,6 +446,8 @@ def fused_moe_kernel(
     USE_TMA_B: tl.constexpr = False,
     USE_TMA_A: tl.constexpr = False,
     C_IS_SORTED: tl.constexpr = False,
+    # Nontemporal B loads: for weight tiles that are read once.
+    STREAM_B: tl.constexpr = False,
 ):
     """Implements the fused computation for a Mixture of Experts (MOE) using
     token and expert matrices.
@@ -646,9 +648,11 @@ def fused_moe_kernel(
                 other=0.0,
             )
             if not USE_TMA_B:
-                b = tl.load(
-                    b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_SIZE_K, other=0.0
-                )
+                b_mask = offs_k[:, None] < K - k * BLOCK_SIZE_K
+                if STREAM_B:
+                    b = tl.load(b_ptrs, mask=b_mask, other=0.0, cache_modifier=".cs")
+                else:
+                    b = tl.load(b_ptrs, mask=b_mask, other=0.0)
         if USE_TMA_B:
             b = b_desc.load(
                 [off_experts.to(tl.int32), pid_n * BLOCK_SIZE_N, k * BLOCK_SIZE_K]
@@ -1053,7 +1057,10 @@ def invoke_fused_moe_triton_kernel(
     per_out_ch_quant: bool | None = None,
     A_is_sorted: bool = False,
     C_is_sorted: bool = False,
+    stream_weights: bool = False,
 ):
+    """`stream_weights` (`moe_config_streams_weights`): load the weights past the
+    caches on the unswapped pointer path; the results do not depend on it."""
     assert topk_weights is not None or not mul_routed_weight
     if topk_weights is not None and not topk_weights.is_contiguous():
         raise ValueError("topk_weights must be contiguous")
@@ -1233,6 +1240,7 @@ def invoke_fused_moe_triton_kernel(
         USE_TMA_B=use_tma_b,
         USE_TMA_A=use_tma_a,
         C_IS_SORTED=C_is_sorted,
+        STREAM_B=stream_weights,
         **config,
     )
 
@@ -1755,6 +1763,12 @@ def get_default_config(
     return config
 
 
+# Optional key of a tuned config's batch size: whether the weights may be loaded
+# past the caches (`moe_config_streams_weights`). Not a kernel argument:
+# `try_get_optimal_moe_config` drops it.
+STREAM_WEIGHTS_KEY = "STREAM_WEIGHTS"
+
+
 def _moe_config_shape(w2_shape: tuple[int, ...], dtype: str | None) -> tuple[int, int]:
     """(E, N) as used by both the tuned-config lookup and the default heuristic."""
     E, _, N = w2_shape
@@ -1812,7 +1826,32 @@ def try_get_optimal_moe_config(
     if config is None:
         E, N = _moe_config_shape(w2_shape, dtype)
         config = get_default_config(M, E, N, w1_shape[2], top_k, dtype, block_shape)
+    if STREAM_WEIGHTS_KEY in config:
+        config = {k: v for k, v in config.items() if k != STREAM_WEIGHTS_KEY}
     return config
+
+
+def moe_config_streams_weights(
+    w2_shape: tuple[int, ...],
+    dtype: str | None,
+    M: int,
+    top_k: int,
+    global_num_experts: int,
+    block_shape: list[int] | None = None,
+) -> bool:
+    """Whether to load the weights past the caches with the config that
+    `try_get_optimal_moe_config` picks.
+
+    That is faster while an expert's tokens fit in one `BLOCK_SIZE_M` block, so
+    that each weight tile is read once, and slower when further blocks reuse the
+    tile. A config is tuned per token count, but the tokens per expert also depend
+    on the model's experts and `top_k`: require room for experts with four times
+    the mean.
+    """
+    config = _get_configured_moe_config(w2_shape, dtype, M, block_shape)
+    if config is None or not config.get(STREAM_WEIGHTS_KEY, False):
+        return False
+    return 4 * M * top_k <= config["BLOCK_SIZE_M"] * global_num_experts
 
 
 def fused_experts_op(

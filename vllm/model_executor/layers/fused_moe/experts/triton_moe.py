@@ -24,6 +24,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe import (
     get_moe_configs,
     invoke_fused_moe_triton_kernel,
     invoke_fused_moe_wna16_triton_kernel,
+    moe_config_streams_weights,
     try_get_optimal_moe_config,
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
@@ -388,6 +389,15 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             block_shape=self.block_shape,
         )
 
+        stream_weights = moe_config_streams_weights(
+            w2.size(),
+            self.quant_config.config_name(hidden_states.dtype),
+            num_tokens,
+            top_k_num,
+            global_num_experts,
+            block_shape=self.block_shape,
+        )
+
         compute_dtype = (
             self.moe_config.in_dtype
             if self.activation_key == kInt8StaticTensorSym
@@ -573,6 +583,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 block_shape=self.block_shape,
                 B_bias=self.w1_bias,
                 C_is_sorted=use_sorted_a,
+                stream_weights=stream_weights,
             )
 
         if lora_context is not None and aux_stream is not None:
@@ -757,6 +768,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 block_shape=self.block_shape,
                 B_bias=self.w2_bias,
                 A_is_sorted=use_sorted_a,
+                stream_weights=stream_weights,
             )
 
         if lora_context is not None and aux_stream is not None:

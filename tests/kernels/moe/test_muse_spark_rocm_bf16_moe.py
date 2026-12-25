@@ -908,6 +908,66 @@ def test_rocm_triton_experts_numeric_and_graph_replay() -> None:
     )
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires a ROCm GPU")
+@pytest.mark.parametrize("num_tokens", [1, 8, 64, 136, 512, 1024])
+@torch.inference_mode()
+def test_rocm_triton_experts_match_fp32_math_at_the_served_shape(
+    num_tokens: int,
+) -> None:
+    """Every local route of a rank with 32 of 256 experts is its own expert's fp32
+    output, on weight rows padded as the unquantized method pads them. The token
+    counts cover each tile of the tuned config, on both sides of its weight
+    streaming, and hot experts that take several row blocks."""
+    torch.manual_seed(num_tokens)
+    num_experts, local, top_k, hidden = 256, 32, 8, 4096
+    device, dtype = torch.device("cuda"), torch.bfloat16
+
+    def _weights(rows: int) -> torch.Tensor:
+        padded = torch.randn(local, rows, hidden + 128, dtype=dtype, device=device)
+        return padded.mul_(hidden**-0.5)[..., :hidden]
+
+    w13, w2 = _weights(2 * hidden), _weights(hidden)
+    x = torch.randn(num_tokens, hidden, dtype=dtype, device=device)
+    score = torch.randn(num_tokens, num_experts, device=device)
+    score[:, 40:43] += 2
+    topk_ids = score.topk(top_k, dim=-1).indices.to(torch.int32)
+    expert_map = torch.full((num_experts,), -1, dtype=torch.int32, device=device)
+    expert_map[local : 2 * local] = torch.arange(local, device=device)
+    config = _moe_config(
+        parallel_config=_parallel_config(ep_size=num_experts // local),
+        num_experts=num_experts,
+        top_k=top_k,
+        hidden_size=hidden,
+        intermediate_size=hidden,
+        device="cuda",
+        routing_method=RoutingMethodType.Renormalize,
+    )
+    experts = MuseSparkTritonExperts(config, _quant_config(_rms_norm))
+    _, launch = _route_launcher(
+        experts,
+        x,
+        w13,
+        w2,
+        torch.ones(num_tokens, top_k, device=device),
+        topk_ids,
+        intermediate_size=hidden,
+        num_experts=num_experts,
+        num_local_experts=local,
+        expert_map=expert_map,
+    )
+    launch()
+    routes = experts._take_route_output()
+    assert routes is not None
+
+    expert = expert_map[topk_ids.long()]
+    for e in expert[expert >= 0].unique().tolist():
+        t, k = torch.nonzero(expert == e, as_tuple=True)
+        gate, up = (x[t].float() @ w13[e].float().T).chunk(2, dim=1)
+        expected = (torch.nn.functional.silu(gate) * up) @ w2[e].float().T
+        error = (routes[t, k].float() - expected).norm(dim=1)
+        assert (error <= 1e-2 * expected.norm(dim=1)).all(), e
+
+
 @pytest.mark.skipif(not ROCM_AVAILABLE, reason="requires a ROCm GPU")
 @pytest.mark.parametrize("routing", ["random", "first_rank_only"])
 @pytest.mark.parametrize("backend", ["triton", "aiter_mxfp4", "aiter_fp8"])

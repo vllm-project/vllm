@@ -693,6 +693,52 @@ def test_fused_moe(
         )
 
 
+@pytest.mark.parametrize("stream_weights", [False, True])
+@pytest.mark.parametrize("m", [5, 16, 222])
+def test_tuned_config_with_weight_streaming(
+    m: int, stream_weights: bool, workspace_init
+) -> None:
+    """A tuned config that sets how the weights are loaded gives the reference
+    output through the modular experts, which read the setting, and through the
+    functional path, whose launchers pass a config on as kernel arguments."""
+    set_random_seed(7)
+    n, k, e, topk = 1024, 512, 8, 2
+    dtype = torch.bfloat16
+    a = torch.randn((m, k), device=DEVICE_TYPE, dtype=dtype) / 10
+    w1 = torch.randn((e, 2 * n, k), device=DEVICE_TYPE, dtype=dtype) / 10
+    w2 = torch.randn((e, k, n), device=DEVICE_TYPE, dtype=dtype) / 10
+    score = torch.randn((m, e), device=DEVICE_TYPE, dtype=dtype)
+    config = {
+        "BLOCK_SIZE_M": 16,
+        "BLOCK_SIZE_N": 64,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 1,
+        "num_warps": 4,
+        "num_stages": 2,
+        fused_moe_module.STREAM_WEIGHTS_KEY: stream_weights,
+    }
+    experts = modular_triton_fused_moe(
+        make_dummy_moe_config(), FUSED_MOE_UNQUANTIZED_CONFIG
+    )
+    with set_current_vllm_config(vllm_config), override_config(config):
+        expected = iterative_moe(a, w1, w2, score, topk, e)
+        topk_weights, topk_ids, _ = fused_topk(a, score, topk, False)
+        modular = experts.apply(
+            a,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=e,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+        )
+        functional = fused_moe(a, w1, w2, score, topk, global_num_experts=e)
+    torch.testing.assert_close(modular, expected, atol=2e-2, rtol=0)
+    torch.testing.assert_close(functional, expected, atol=2e-2, rtol=0)
+
+
 @pytest.mark.parametrize("m", [16, 222])
 def test_fused_moe_in_a_workspace_over_2_gib(m: int, workspace_init) -> None:
     """The experts' output does not depend on how large the shared workspace is."""
