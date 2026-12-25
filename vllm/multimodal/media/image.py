@@ -107,6 +107,7 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
         *,
         decoded_budget: MediaDecodedBudget | None = None,
         max_filesize_mb: int | float | None = 256,
+        resize_long_edge: int | None = None,
         **kwargs,
     ) -> None:
         super().__init__(max_filesize_mb=max_filesize_mb)
@@ -115,6 +116,13 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
         # (i.e. no conversion, alpha channel is preserved as-is).
         self.image_mode = image_mode
         self.decoded_budget = decoded_budget
+        if resize_long_edge is not None and (
+            isinstance(resize_long_edge, bool)
+            or not isinstance(resize_long_edge, int)
+            or resize_long_edge < 1
+        ):
+            raise ValueError("resize_long_edge must be a positive integer.")
+        self.resize_long_edge = resize_long_edge
 
         # The torchcodec backend returns CHW uint8 tensors instead of PIL
         # images, for the images it supports.
@@ -202,8 +210,12 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
                 self._charge_decode_size(*_decode_size(image, data))
             elif image.size != webp_size:
                 raise Image.UnidentifiedImageError("Inconsistent WebP canvas size")
+            edge = self.resize_long_edge
+            if edge is not None and max(image.size) <= edge:
+                edge = None
             if (
                 self.image_backend == "torchcodec"
+                and edge is None
                 and self.image_mode == "RGB"
                 and can_decode_with_torchcodec(image, data)
                 and (tensor := decode_image_torchcodec(data)) is not None
@@ -213,6 +225,10 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
             image = normalize_image(image)
             image.load()
             converted = self._convert_image_mode(image)
+            io_config = self._io_config(converted is not image)
+            if edge is not None:
+                converted.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+                io_config = {**(io_config or {}), "resize_long_edge": edge}
         # Pillow can raise SyntaxError for corrupt chunks and RuntimeError
         # for decoder failures.
         except (
@@ -224,7 +240,7 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
         ) as e:
             raise ValueError(f"Failed to load image: {e}") from e
 
-        return MediaWithBytes(converted, data, self._io_config(converted is not image))
+        return MediaWithBytes(converted, data, io_config)
 
     def load_base64(
         self, media_type: str, data: str
