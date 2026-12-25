@@ -930,6 +930,11 @@ def test_collect_stats_false_clears_queued_encoder_events_and_stats(make_worker)
     assert worker._stats.is_empty()
     assert worker.get_ec_connector_stats() is None
 
+    # Repeated calls with the same state must be a no-op (no per-step reset).
+    stats_data = worker._stats.data
+    worker.set_collect_stats(False)
+    assert worker._stats.data is stats_data
+
 
 def test_collect_stats_false_skips_transfer_timing_events_and_stats(
     make_worker, monkeypatch

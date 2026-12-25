@@ -185,6 +185,8 @@ class ECCPUScheduler:
                 raise
 
     def set_collect_stats(self, collect_stats: bool) -> None:
+        if self._collect_stats == collect_stats:
+            return
         self._collect_stats = collect_stats
         if not collect_stats:
             self._stats.reset()
