@@ -68,7 +68,13 @@ class JobState(Generic[_JobIdT]):
     def maybe_exception(self) -> Exception | None:
         return self._exc
 
-    def task_done(self, success: bool, start_time: float, finish_time: float) -> bool:
+    def task_done(
+        self,
+        success: bool,
+        start_time: float,
+        finish_time: float,
+        exc: Exception | None,
+    ) -> bool:
         """Returns if job completed."""
         assert finish_time >= start_time
         with self._lock:
@@ -76,6 +82,7 @@ class JobState(Generic[_JobIdT]):
             self._success = self._success and success
             self._start_time = min(self._start_time, start_time)
             self._finish_time = max(self._finish_time, finish_time)
+            self._exc = exc if self._exc is None else self._exc
             return self._is_job_completed()
 
     def as_finished_job(self) -> FinishedJob[_JobIdT]:
@@ -224,9 +231,9 @@ class DualQueueThreadPool(Generic[_JobIdT]):
                 task_success = True
                 finish_time = time.monotonic()
             except Exception as exc:
+                task_exc = exc
                 task_success = False
                 finish_time = time.monotonic()
-                task_exc = exc
 
             if state.task_done(task_success, start_time, finish_time, task_exc):
                 finished_job = state.as_finished_job()

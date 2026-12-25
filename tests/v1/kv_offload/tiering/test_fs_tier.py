@@ -768,7 +768,7 @@ def test_transfer_time_is_job_wall_time(
     """
     job = JobState(job_id=1, n_tasks=len(task_times))
     for start, end in task_times:
-        job.task_done(True, start, end)
+        job.task_done(True, start, end, None)
 
     result = job.as_finished_job()
 
