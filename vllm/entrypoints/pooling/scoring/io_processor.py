@@ -618,6 +618,11 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         base_prompt_extras = dict(ctx.prompt_extras) if ctx.prompt_extras else {}
         if request.chat_template_kwargs is not None:
             base_prompt_extras["chat_template_kwargs"] = request.chat_template_kwargs
+        kwargs = base_prompt_extras.get("chat_template_kwargs")
+        self.renderer.validate_chat_template(
+            None, kwargs, template_config=self.chat_template_config
+        )
+        self.renderer.validate_request_chat_template_kwargs(kwargs)
         prompt_extras = base_prompt_extras or None
 
         requests = [
@@ -627,7 +632,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 tok_params=chat_tok_params
                 if isinstance(data_1[i], list)
                 else cmpl_tok_params,
-                chat_template=self.chat_template_config.chat_template,
+                chat_template=None,
                 chat_template_content_format=(
                     self.chat_template_config.chat_template_content_format
                 ),
@@ -687,11 +692,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 yield ScoringRenderParams(
                     data_1=data_1[i],
                     data_2=data_2[i],
-                    chat_template=(
-                        self.chat_template_config.chat_template
-                        if ctx.chat_template is None
-                        else ctx.chat_template
-                    ),
+                    chat_template=ctx.chat_template,
                     chat_template_content_format=ctx.chat_template_content_format,
                     max_tokens_per_query=max_tokens_per_query,
                     max_tokens_per_doc=max_tokens_per_doc,
@@ -816,11 +817,13 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
 
         chat_params = self.renderer.resolve_chat_params(
             RawChatParams(
+                chat_template=chat_template,
                 chat_template_content_format=chat_template_content_format or "auto",
                 chat_template_kwargs=chat_template_kwargs,
             ),
             template_config=self.chat_template_config,
         )
+        chat_template = chat_params.chat_template
         chat_template_kwargs = chat_params.chat_template_kwargs
         if chat_template is None and self.saved_chat_template is not None:
             chat_template = self.saved_chat_template
@@ -921,13 +924,10 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             # If that fails because there is no such template,
             # fall back to the default implementation.
             try:
-                _safe_kwargs = chat_template_kwargs or {}
-                _reserved = {"chat_template", "tools", "tokenize"}
-                _unexpected = _reserved & _safe_kwargs.keys()
-                if _unexpected:
+                if reserved := {"tools", "tokenize"} & chat_template_kwargs.keys():
                     raise ValueError(
                         "chat_template_kwargs contains reserved keys that "
-                        f"conflict with fixed scorer arguments: {_unexpected}"
+                        f"conflict with fixed scorer arguments: {reserved}"
                     )
                 full_prompt = safe_apply_chat_template(
                     model_config,
@@ -936,7 +936,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                     chat_template=chat_template,
                     tools=None,
                     tokenize=False,
-                    **_safe_kwargs,
+                    **chat_template_kwargs,
                 )
                 self._validate_text_length(len(full_prompt), "prompt")
                 prompt_inputs = tokenizer(full_prompt, **encode_kwargs)
