@@ -227,7 +227,14 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
             converted = self._convert_image_mode(image)
             io_config = self._io_config(converted is not image)
             if edge is not None:
-                converted.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+                # Blending a transparent color key with its neighbors makes
+                # the resulting edge pixels opaque.
+                resample = (
+                    Image.Resampling.NEAREST
+                    if "transparency" in converted.info
+                    else Image.Resampling.LANCZOS
+                )
+                converted.thumbnail((edge, edge), resample)
                 io_config = {**(io_config or {}), "resize_long_edge": edge}
         # Pillow can raise SyntaxError for corrupt chunks and RuntimeError
         # for decoder failures.

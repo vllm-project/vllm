@@ -424,6 +424,36 @@ def test_resize_long_edge_after_exif_and_mode_conversion():
     assert result.io_config["resize_long_edge"] == 10
 
 
+@pytest.mark.parametrize(
+    ("mode", "key", "opaque"),
+    [("RGB", (255, 0, 0), (0, 0, 255)), ("L", 0, 255)],
+)
+def test_resize_long_edge_png_preserves_color_key(mode, key, opaque):
+    image = Image.new(mode, (48, 24), key)
+    image.paste(opaque, (11, 3, 37, 20))
+    data = _encode(image, "PNG", transparency=key)
+
+    result = ImageMediaIO(image_mode=None, resize_long_edge=16).load_bytes(data).media
+    assert result.size == (16, 8)
+    assert result.mode == mode
+    assert result.info["transparency"] == key
+    assert set(result.get_flattened_data()) == {key, opaque}
+
+
+@pytest.mark.parametrize("image_mode", ["RGB", "RGBA"])
+def test_resize_long_edge_png_filters_after_conversion(image_mode):
+    image = Image.new("RGB", (48, 24), "red")
+    image.paste("blue", (11, 3, 37, 20))
+    data = _encode(image, "PNG", transparency=(255, 0, 0))
+
+    expected = ImageMediaIO(image_mode=image_mode).load_bytes(data).media
+    expected.thumbnail((16, 16), Image.Resampling.LANCZOS)
+    loader = ImageMediaIO(image_mode=image_mode, resize_long_edge=16)
+    result = loader.load_bytes(data).media
+    assert result.mode == image_mode
+    np.testing.assert_array_equal(np.asarray(result), np.asarray(expected))
+
+
 def test_resize_long_edge_only_applies_to_image_inputs():
     data = _encode(Image.new("RGB", (40, 20)), "JPEG")
     payload = base64.b64encode(data).decode()

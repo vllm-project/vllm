@@ -1205,6 +1205,11 @@ Images that need resizing use Pillow after EXIF orientation and color conversion
 Pixel limits and the request decode budget apply to the original dimensions.
 The option applies to image inputs only.
 
+When `"image_mode": null` preserves a PNG transparency color key, the loader
+uses nearest-neighbor sampling to keep the key intact. This can leave sharp
+edges. For models that accept RGBA, set `"image_mode": "RGBA"` to expand the
+key into an alpha channel before Lanczos downscaling.
+
 #### Image Decoding Backend
 
 vLLM decodes image bytes with one of these backends:
