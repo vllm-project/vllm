@@ -32,12 +32,24 @@ class InterpolatedPosEmbed(PluggableLayer):
         align_corners: bool | None = False,
         num_prefix_tokens: int = 0,
         max_bytes: int = _MAX_POS_EMBED_CACHE_BYTES,
+        preserve_input_dtype: bool = False,
     ) -> None:
+        """Initialize cached 2-D positional embedding interpolation.
+
+        When ``preserve_input_dtype`` is ``False`` (default), native
+        interpolation casts to contiguous FP32 and copies uncached fallback
+        outputs into a contiguous buffer, matching existing callers. When
+        ``True``, native interpolation preserves the input dtype and memory
+        layout and returns uncached non-Triton fallback outputs directly under
+        ``torch.no_grad()``, avoiding redundant layout/dtype conversions and
+        copies for models using native bilinear interpolation.
+        """
         super().__init__()
         self.mode = mode
         self.antialias = antialias
         self.align_corners = align_corners
         self.num_prefix_tokens = num_prefix_tokens
+        self.preserve_input_dtype = preserve_input_dtype
         self._use_triton_bicubic = (
             HAS_TRITON and mode == "bicubic" and antialias and not align_corners
         )
@@ -68,17 +80,19 @@ class InterpolatedPosEmbed(PluggableLayer):
             if weight.ndim == 4
             else weight.squeeze(0)[self.num_prefix_tokens :].view(1, src_h, src_w, dim)
         )
-        new_pos = (
-            F.interpolate(
-                grid.permute(0, 3, 1, 2).contiguous().to(torch.float32),
-                size=(tgt_h, tgt_w),
-                mode=self.mode,
-                align_corners=self.align_corners,
-                antialias=self.antialias,
-            )
-            .to(weight.dtype)
-            .permute(0, 2, 3, 1)
+        x = grid.permute(0, 3, 1, 2)
+        if not self.preserve_input_dtype:
+            x = x.contiguous().to(torch.float32)
+        new_pos = F.interpolate(
+            x,
+            size=(tgt_h, tgt_w),
+            mode=self.mode,
+            align_corners=self.align_corners,
+            antialias=self.antialias,
         )
+        if not self.preserve_input_dtype:
+            new_pos = new_pos.to(weight.dtype)
+        new_pos = new_pos.permute(0, 2, 3, 1)
         if weight.ndim == 4:
             return new_pos
         new_pos = new_pos.reshape(tgt_h * tgt_w, dim)
@@ -150,6 +164,11 @@ class InterpolatedPosEmbed(PluggableLayer):
                     self._weight_id = weight_id
                     return slot
 
+        if self.preserve_input_dtype and not (
+            self._use_triton_bicubic and weight.is_cuda
+        ):
+            with torch.no_grad():
+                return self._interpolate_native(weight, *tgt, *src)
         out = weight.new_empty(out_shape)
         self._compute(out, weight, tgt, src)
         return out
