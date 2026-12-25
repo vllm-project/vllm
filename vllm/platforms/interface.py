@@ -1367,6 +1367,11 @@ class Platform:
         return "vllm.distributed.device_communicators.base_device_communicator.DeviceCommunicatorBase"  # noqa
 
     @classmethod
+    def get_vmm_driver_cls(cls) -> str | None:
+        """Qualified class name of a platform VmmDriver, or None."""
+        return None
+
+    @classmethod
     def kv_cache_transient_reserve_bytes(cls, vllm_config: "VllmConfig") -> int:
         """Bytes of torch memory growth to keep free for serving transients
         when sizing the KV cache from the profile run (without the extensible

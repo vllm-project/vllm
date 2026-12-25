@@ -626,6 +626,28 @@ def _nixl_config_for_extensible_kv_cache(
     )
 
 
+@pytest.mark.parametrize("driver", [None, "plugin.VmmDriver"])
+def test_extensible_kv_cache_platform_driver(monkeypatch, driver):
+    from vllm.config import VllmConfig
+    from vllm.platforms.interface import Platform, PlatformEnum
+
+    class CustomPlatform(Platform):
+        _enum = PlatformEnum.OOT
+        device_type = "custom"
+
+        @classmethod
+        def get_vmm_driver_cls(cls):
+            return driver
+
+    config = _nixl_config_for_extensible_kv_cache(
+        monkeypatch, rocm=False, requested=None, imex_channel=True
+    )
+    config.kv_transfer_config = None
+    monkeypatch.setattr("vllm.platforms.current_platform", CustomPlatform())
+    VllmConfig._resolve_extensible_kv_cache(config)
+    assert config.cache_config.enable_extensible_kv_cache is (driver is not None)
+
+
 @pytest.mark.parametrize("platform", ["cuda", "rocm", "xpu"])
 @pytest.mark.parametrize("requested", [None, True])
 def test_extensible_kv_cache_off_for_registering_connector(

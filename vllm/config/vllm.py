@@ -3685,8 +3685,12 @@ class VllmConfig:
             else self.kv_transfer_config.kv_cache_access()
         )
         unsupported = None
-        if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
-            unsupported = "it is only supported on CUDA, ROCm and XPU"
+        if not (
+            current_platform.is_cuda_alike()
+            or current_platform.is_xpu()
+            or current_platform.get_vmm_driver_cls() is not None
+        ):
+            unsupported = f"it is not supported on {current_platform.device_type}"
         elif cache_config.kv_cache_memory_bytes is not None:
             unsupported = (
                 "it sizes the KV cache from measured memory, which "

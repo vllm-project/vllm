@@ -24,6 +24,16 @@ _MAPS = [
 ]
 
 
+def test_platform_driver_takes_precedence(monkeypatch):
+    from vllm.platforms import current_platform
+    from vllm.utils.vmm_driver import get_vmm_driver
+
+    monkeypatch.setattr(current_platform, "get_vmm_driver_cls", lambda: "builtins.dict")
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: True)
+    # Exercise dispatch without caching the stand-in for later tests.
+    assert get_vmm_driver.__wrapped__() == {}
+
+
 def test_find_loaded_library_matches_the_file_name_not_a_substring():
     """Torch maps libcudart before the driver; the driver lookup must not pick
     it (its symbols differ), nor match a path component."""
