@@ -20,6 +20,7 @@ steps:
   - vllm/utils/humming.py
   - vllm/v1/attention/ops/int4_per_token_head.py
   - vllm/v1/attention/ops/turboquant_soa/triton_turboquant_store.py
+  - vllm/v1/attention/ops/turboquant_soa/triton_turboquant_unified_attention.py
   - tests/quantization
   - tests/config_utils.py
   - tests/single_rank_group.py
@@ -50,6 +51,7 @@ steps:
       - vllm/model_executor/models/utils.py
       - vllm/v1/attention/ops/int4_per_token_head.py
       - vllm/v1/attention/ops/turboquant_soa/triton_turboquant_store.py
+      - vllm/v1/attention/ops/turboquant_soa/triton_turboquant_unified_attention.py
       - tests/quantization
       - tests/config_utils.py
       - tests/single_rank_group.py
