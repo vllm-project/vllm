@@ -39,6 +39,7 @@ from pydantic import ValidationError
 from starlette.requests import Request
 
 import vllm.envs as envs
+from tests.config_utils import create_test_vllm_config
 from tests.entrypoints.unit_tests.openai.chat_completion.test_serving_chat import (
     MockModelConfig,
 )
@@ -73,17 +74,20 @@ from vllm.entrypoints.openai.responses.streaming_events import (
     StreamingState,
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import tokens_input
 from vllm.logprobs import Logprob as SampleLogprob
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser.harmony import ChunkResult, HarmonyParser, Segment
 from vllm.renderers import BaseRenderer, TokenizeParams
+from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import (
     OnlineRenderer,
     _extract_allowed_tools_from_mcp_requests,
 )
 from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams
+from vllm.tokenizers import get_tokenizer
 from vllm.v1.metrics.stats import RequestStateStats
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -92,7 +96,9 @@ pytestmark = pytest.mark.skip_global_cleanup
 def _mock_responses_renderer(
     *, chat_template_config: ChatTemplateConfig | None = None, **kwargs
 ) -> MagicMock:
-    renderer = MagicMock(chat_template_config=chat_template_config, **kwargs)
+    renderer = MagicMock(
+        chat_template_config=chat_template_config or ChatTemplateConfig(), **kwargs
+    )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     return renderer
 
@@ -440,63 +446,53 @@ async def test_online_renderer_renders_non_harmony_responses_with_explicit_histo
     assert chat_params.chat_template_kwargs["request_default"] == "kept"
 
 
-_REFERENCE_TEMPLATE = "{{ m.content.0.type == 'tool_reference' }}"
+_REFERENCE_TEMPLATE = (
+    "Tools: {% for message in messages %}{% for part in message.content %}"
+    "{% if part.type == 'tool_reference' %}{{ part.name }}{% endif %}"
+    "{% endfor %}{% endfor %}"
+)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("chat_template", "content_format", "exclude_tools", "expected"),
+    ("server", "nested", "content_format", "exclude_tools", "references"),
     [
-        (
-            _REFERENCE_TEMPLATE,
-            "openai",
-            False,
-            [{"type": "tool_reference", "name": "jira_search"}],
-        ),
-        ("{{ messages }}", "openai", False, None),
+        (_REFERENCE_TEMPLATE, None, "openai", False, True),
+        ("{{ messages }}", None, "openai", False, False),
+        (_REFERENCE_TEMPLATE, "{{ messages }}", "openai", False, False),
+        ("{{ messages }}", _REFERENCE_TEMPLATE, "auto", False, True),
         # Parts would be flattened to their names.
-        (_REFERENCE_TEMPLATE, "string", False, None),
+        (_REFERENCE_TEMPLATE, None, "string", False, False),
         # tool_choice="none" with the tools left out of the template.
-        (_REFERENCE_TEMPLATE, "openai", True, None),
+        (_REFERENCE_TEMPLATE, None, "openai", True, False),
     ],
     ids=[
         "template_renders_tool_reference",
         "template_does_not",
+        "nested_template_disables_server_references",
+        "nested_template_enables_server_references",
         "string_content_format",
         "tools_excluded",
     ],
 )
 async def test_online_renderer_tool_search_output_follows_template(
-    monkeypatch: pytest.MonkeyPatch,
-    chat_template,
-    content_format,
-    exclude_tools,
-    expected,
+    server, nested, content_format, exclude_tools, references
 ):
-    import vllm.renderers.online_renderer as online_renderer_module
-    from vllm.renderers.hf import HfRenderer
-
-    renderer = _new_online_renderer()
-    renderer.use_harmony = False
-    renderer.chat_template_config.chat_template = None
-    renderer.chat_template_config.chat_template_content_format = "string"
-    renderer.chat_template_config.default_chat_template_kwargs = {}
-    renderer.model_config = MockModelConfig()
-    renderer.renderer = MagicMock(
-        spec=HfRenderer, chat_template_config=renderer.chat_template_config
+    hf = HfRenderer(
+        create_test_vllm_config(), get_tokenizer("vllm/tiny-random-LlamaForCausalLM")
     )
-    renderer.renderer.tokenizer = MagicMock()
-    renderer.exclude_tools_when_tool_choice_none = exclude_tools
-    renderer.renderer.resolve_chat_template.return_value = chat_template
-    monkeypatch.setattr(
-        online_renderer_module,
-        "resolve_chat_template_content_format",
-        MagicMock(return_value=content_format),
+    hf.set_chat_template_config(
+        ChatTemplateConfig(
+            chat_template=server,
+            chat_template_content_format=content_format,
+            trust_request_chat_template=True,
+        )
     )
-    monkeypatch.setattr(
-        renderer,
-        "preprocess_chat",
-        AsyncMock(return_value=([], [tokens_input([1, 2])])),
+    renderer = OnlineRenderer(
+        hf.model_config,
+        hf,
+        request_logger=None,
+        exclude_tools_when_tool_choice_none=exclude_tools,
     )
     jira = {
         "type": "function",
@@ -511,16 +507,20 @@ async def test_online_renderer_tool_search_output_follows_template(
         ],
         tools=[{"type": "tool_search", "execution": "client"}, jira],
         tool_choice="none" if exclude_tools else "auto",
+        chat_template_kwargs={"chat_template": nested} if nested else None,
     )
 
-    result = await renderer.render_responses(request)
+    try:
+        result = await renderer.render_responses(request)
+    finally:
+        hf.shutdown()
 
     assert not isinstance(result, ErrorResponse)
     content = result.messages[-1]["content"]
-    if expected is None:
-        assert json.loads(content)["name"] == "jira_search"
+    if references:
+        assert content == [{"type": "tool_reference", "name": "jira_search"}]
     else:
-        assert content == expected
+        assert json.loads(content)["name"] == "jira_search"
 
 
 _REUSED_IDS = [10, 20, 30]
@@ -536,7 +536,9 @@ async def _render_responses_with_reuse(
 ):
     online_renderer = OnlineRenderer(
         model_config=MockModelConfig(),
-        renderer=MagicMock(chat_template_config=None, is_mistral_tokenizer=False),
+        renderer=MagicMock(
+            chat_template_config=ChatTemplateConfig(), is_mistral_tokenizer=False
+        ),
         request_logger=None,
     )
     online_renderer.renderer.config.kv_transfer_config = KVTransferConfig(
@@ -629,32 +631,48 @@ async def test_responses_kv_transfer_prompt_token_ids_kept_with_text_input(
 
 
 @pytest.mark.asyncio
-async def test_online_renderer_rejects_untrusted_responses_chat_template(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    renderer = _new_online_renderer()
-    renderer.use_harmony = False
-    renderer.chat_template_config.chat_template = "server-template"
-    renderer.chat_template_config.chat_template_content_format = "string"
-    renderer.chat_template_config.default_chat_template_kwargs = {}
-    renderer.exclude_tools_when_tool_choice_none = False
-    renderer.chat_template_config.trust_request_chat_template = False
-    renderer.parser = None
-    preprocess_chat = AsyncMock(
-        return_value=([], [tokens_input([1])]),
-    )
-    monkeypatch.setattr(renderer, "preprocess_chat", preprocess_chat)
+@pytest.mark.parametrize(
+    ("parameter", "value"),
+    [
+        ("chat_template_kwargs", {"return_dict": True}),
+        ("mm_processor_kwargs", {"num_crops": 2}),
+        ("media_io_kwargs", {"video": {"num_frames": 8}}),
+    ],
+)
+async def test_responses_validates_kwargs_before_template_resolution(parameter, value):
+    # An invalid template would fail first if resolution ran before validation.
+    overrides = {parameter: value.copy()}
+    overrides.setdefault("chat_template_kwargs", {})["chat_template"] = {}
+    request = ResponsesRequest(input="hello", **overrides)
+    hf = HfRenderer(create_test_vllm_config(), tokenizer=None)
+    hf.set_chat_template_config(ChatTemplateConfig(trust_request_chat_template=True))
+    renderer = OnlineRenderer(hf.model_config, hf, request_logger=None)
+    try:
+        with pytest.raises(VLLMValidationError) as exc:
+            await renderer.render_responses(request)
+        assert exc.value.parameter == parameter
+    finally:
+        hf.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_online_renderer_rejects_untrusted_responses_chat_template():
+    hf = HfRenderer(create_test_vllm_config(), tokenizer=None)
+    hf.set_chat_template_config(ChatTemplateConfig(chat_template="server-template"))
+    renderer = OnlineRenderer(hf.model_config, hf, request_logger=None)
     request = ResponsesRequest(
         input="hello",
         chat_template_kwargs={"chat_template": "{{ messages }}"},
     )
 
-    result = await renderer.render_responses(request)
+    try:
+        result = await renderer.render_responses(request)
+    finally:
+        hf.shutdown()
 
     assert isinstance(result, ErrorResponse)
     assert result.error.code == 400
     assert "untrusted chat template" in result.error.message.lower()
-    preprocess_chat.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -694,8 +712,8 @@ async def test_online_renderer_adjusts_harmony_tool_choice(
     monkeypatch: pytest.MonkeyPatch,
 ):
     class StubParser:
-        def __init__(self, tokenizer, tools, *, model_config):
-            pass
+        def __init__(self, tokenizer, tools, *, model_config, chat_template_kwargs):
+            assert chat_template_kwargs == {}
 
         def adjust_request(self, request):
             request.cache_salt = "adjusted"
@@ -991,7 +1009,9 @@ class TestInitializeToolSessions:
         instance = OpenAIServingResponses(
             engine_client=engine_client,
             models=models,
-            online_renderer=MagicMock(),
+            online_renderer=OnlineRenderer(
+                model_config, engine_client.renderer, request_logger=None
+            ),
             request_logger=None,
             tool_server=tool_server,
         )
@@ -1012,9 +1032,7 @@ class TestInitializeToolSessions:
         serving._preflight = MagicMock()
         serving._maybe_get_adapters = MagicMock(return_value=None)
         serving._validate_generator_input = MagicMock(return_value=None)
-        serving._make_response_parser = MagicMock(return_value=None)
         serving._get_trace_headers = AsyncMock(return_value=None)
-        serving.online_renderer.validate_chat_template.return_value = None
         serving._render_resolved_response_inputs = AsyncMock(
             return_value=SimpleNamespace(messages=[], engine_input=tokens_input([1, 2]))
         )
@@ -1055,7 +1073,7 @@ class TestInitializeToolSessions:
         self,
         serving_responses_instance,
     ):
-        serving_responses_instance.use_harmony = True
+        serving_responses_instance.online_renderer.use_harmony = True
         serving_responses_instance.online_renderer.render_responses = AsyncMock(
             return_value=SimpleNamespace(
                 messages=[],
@@ -1162,9 +1180,6 @@ class TestInitializeToolSessions:
         )
         online_renderer = serving_responses_instance.online_renderer
         online_renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
-        serving_responses_instance.online_renderer.render_responses_harmony_messages = (
-            OnlineRenderer.render_responses_harmony_messages.__get__(online_renderer)
-        )
         serving_responses_instance._extract_prompt_len = MagicMock(return_value=2)
 
         async for _ in serving_responses_instance._generate_with_builtin_tools(
@@ -1368,7 +1383,9 @@ class TestValidateGeneratorInput:
         instance = OpenAIServingResponses(
             engine_client=engine_client,
             models=models,
-            online_renderer=MagicMock(),
+            online_renderer=OnlineRenderer(
+                model_config, engine_client.renderer, request_logger=None
+            ),
             request_logger=None,
         )
 
@@ -1427,10 +1444,12 @@ def _make_qwen3_serving() -> tuple[OpenAIServingResponses, _Qwen3FakeTokenizer]:
         engine_client=engine_client,
         models=MagicMock(),
         online_renderer=OnlineRenderer(
-            model_config, engine_client.renderer, request_logger=None
+            model_config,
+            engine_client.renderer,
+            request_logger=None,
+            reasoning_parser="qwen3",
         ),
         request_logger=None,
-        reasoning_parser="qwen3",
     )
     return serving, tokenizer
 
@@ -1481,11 +1500,8 @@ async def test_reasoning_tokens_counted_for_text_reasoning_model(monkeypatch):
 
     serving, tokenizer = _make_qwen3_serving()
     request = ResponsesRequest(input="hi", tools=[], stream=False)
-    response_parser = serving._make_response_parser(
-        request,
-        tokenizer,
-        serving.online_renderer.effective_chat_template_kwargs(request),
-    )
+    response_parser, _ = serving.online_renderer.prepare_parser(request)
+    assert response_parser is not None
 
     # Build a SimpleContext with thinking tokens in the output.
     context = SimpleContext(response_parser=response_parser)
@@ -1798,6 +1814,7 @@ def _make_simple_context_with_output(
 
 def _make_serving_instance(
     *,
+    model_type: str = "test",
     reasoning_parser: str = "",
     tool_parser: str | None = None,
     enable_per_request_metrics: bool = False,
@@ -1805,7 +1822,7 @@ def _make_serving_instance(
     engine_client = MagicMock()
     model_config = MagicMock()
     model_config.max_model_len = 100
-    model_config.hf_config.model_type = "test"
+    model_config.hf_config.model_type = model_type
     model_config.hf_text_config = MagicMock()
     model_config.get_diff_sampling_param.return_value = {}
     engine_client.model_config = model_config
@@ -1815,11 +1832,15 @@ def _make_serving_instance(
     return OpenAIServingResponses(
         engine_client=engine_client,
         models=MagicMock(),
-        online_renderer=MagicMock(),
+        online_renderer=OnlineRenderer(
+            model_config,
+            engine_client.renderer,
+            request_logger=None,
+            reasoning_parser=reasoning_parser,
+            enable_auto_tools=tool_parser is not None,
+            tool_parser=tool_parser,
+        ),
         request_logger=None,
-        reasoning_parser=reasoning_parser,
-        enable_auto_tools=tool_parser is not None,
-        tool_parser=tool_parser,
         enable_per_request_metrics=enable_per_request_metrics,
     )
 
@@ -2002,7 +2023,7 @@ def _identity_increment(event):
 
 
 def _mock_parser_with_reasoning(serving, delta_sequence: list[DeltaMessage]):
-    """Set up serving.parser so that it returns a mock parser instance
+    """Set up the renderer to return a mock parser instance
     with a reasoning parser that returns the given delta_sequence.
 
     The mock has reasoning_parser set (truthy) but tool_parser as None,
@@ -2023,7 +2044,7 @@ def _mock_parser_with_reasoning(serving, delta_sequence: list[DeltaMessage]):
     mock_parser_instance.tool_parser = None
     mock_parser_instance.parse_delta = mock_parse_delta
     mock_parser_instance.is_reasoning_end = MagicMock(return_value=False)
-    serving.parser = MagicMock(return_value=mock_parser_instance)
+    serving.online_renderer.parser = MagicMock(return_value=mock_parser_instance)
     return mock_parser_instance
 
 
@@ -2567,9 +2588,8 @@ async def _harmony_stream_events(
     segment_chunks: list[list[Segment]], *, enable_per_request_metrics: bool = False
 ):
     serving = _make_serving_instance(
-        enable_per_request_metrics=enable_per_request_metrics
+        model_type="gpt_oss", enable_per_request_metrics=enable_per_request_metrics
     )
-    serving.use_harmony = True
     parser = MagicMock(spec=HarmonyParser)
     parser.process_chunk.side_effect = [
         ChunkResult(segments=segments, reasoning_token_count=0)
@@ -2671,7 +2691,7 @@ async def test_streaming_parallel_tool_calls(
         stream=True,
     )
     context = SimpleContext(
-        response_parser=serving._make_response_parser(request, MagicMock(), {})
+        response_parser=serving.online_renderer.make_parser(request, {})
     )
     args = [f'{{"city": "{city}"}}' for city in ("Paris", "Berlin", "Tokyo")]
 

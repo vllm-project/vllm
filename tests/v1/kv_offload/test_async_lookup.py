@@ -264,42 +264,58 @@ class TestAsyncLookupManager:
         assert _key(1) not in mgr._lookup_state
         mgr.shutdown()
 
-    def test_cleanup_reuses_in_flight_probe(self, monkeypatch: pytest.MonkeyPatch):
-        """A replacement request shares the in-flight probe and its verdict."""
+    @pytest.mark.parametrize("reset, expected_hit", [(False, True), (True, False)])
+    def test_in_flight_probe_reuse_after_cleanup(self, reset: bool, expected_hit: bool):
+        """A replacement request shares an orphaned probe only until reset."""
         key = _key(1)
-        mgr = InMemoryLookupManager(existing_keys={key})
+        existing = {key}
         ctx_b = _ctx("req_b")
         probe_started = threading.Event()
         release_probe = threading.Event()
-        batch_lookup = mgr.batch_lookup
+        probed_requests: list[str] = []
 
-        def blocking_lookup(keys, req_context):
-            probe_started.set()
-            if not release_probe.wait(timeout=5):
-                raise TimeoutError("Test did not release the backend probe")
-            return batch_lookup(keys, req_context)
+        class PausedLookup(InMemoryLookupManager):
+            def batch_lookup(
+                self, keys: list[OffloadKey], req_context: ReqContext
+            ) -> list[bool]:
+                probed_requests.append(req_context.req_id)
+                hits = list(super().batch_lookup(keys, req_context))
+                probe_started.set()
+                if not release_probe.wait(timeout=5):
+                    raise TimeoutError("Test did not release the backend probe")
+                return hits
 
-        monkeypatch.setattr(mgr, "batch_lookup", blocking_lookup)
+        mgr = PausedLookup(existing)
         try:
             assert mgr.lookup(key, _ctx("req_a")) is None
+            # Same batch as the paused probe, so reset must skip it.
+            assert mgr.lookup(_key(3), _ctx("req_c")) is None
             mgr.flush()
             assert probe_started.wait(timeout=5)
             assert mgr._lookup_state[key].phase is LookupPhase.IN_FLIGHT
             mgr.cleanup("req_a")
+            existing.clear()
+            if reset:
+                # Reset must drop this queued batch before the worker probes it.
+                assert mgr.lookup(_key(2), ctx_b) is None
+                mgr.flush()
+                mgr.reset()
             assert mgr.lookup(key, ctx_b) is None
-            assert mgr._lookup_state[key].phase is LookupPhase.IN_FLIGHT
             mgr.flush()
+            assert mgr._lookup_state[key].phase is LookupPhase.IN_FLIGHT
 
+            # Release the old result only after the replacement has been flushed.
             release_probe.set()
-            batch = mgr._pending_results.get(timeout=5)
-            mgr._pending_results.put(batch)
-            replacement_result = mgr.lookup(key, ctx_b)
+            while (result := mgr.lookup(key, ctx_b)) is None:
+                assert mgr._results_ready.wait(timeout=5)
+                mgr._results_ready.clear()
+                mgr.drain_results()
+            assert result is expected_hit
         finally:
             release_probe.set()
             mgr.shutdown()
 
-        assert mgr.batch_lookup_calls == 1
-        assert replacement_result is True
+        assert probed_requests == ["req_a", "req_b" if reset else "req_c"]
 
     @pytest.mark.parametrize(
         "reclaim_at_shutdown", [False, True], ids=["flush", "shutdown"]

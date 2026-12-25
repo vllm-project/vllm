@@ -150,8 +150,9 @@ pub trait Llm: Any + Send + Sync {
     }
 
     /// Abort in-flight requests by their external (user-supplied) request ids.
-    /// An empty slice aborts every in-flight request.
-    async fn abort(&self, external_ids: &[String]) -> Result<()>;
+    /// An empty slice aborts every in-flight request. Returns the number of
+    /// engine requests aborted, where each of a request's `n` samples is one.
+    async fn abort(&self, external_ids: &[String]) -> Result<usize>;
 
     /// Shut down and stop background tasks.
     async fn shutdown(self: Box<Self>) -> Result<()>;
@@ -516,7 +517,7 @@ impl EngineCoreLlm {
     /// or already-finished ids resolve to nothing and are a safe no-op. The
     /// tracking entries themselves are removed when the corresponding output
     /// streams are dropped, not here.
-    pub async fn abort(&self, external_ids: &[String]) -> Result<()> {
+    pub async fn abort(&self, external_ids: &[String]) -> Result<usize> {
         // Empty `external_ids` means abort every in-flight request.
         let internal_ids = if external_ids.is_empty() {
             self.inflight.all_internal_ids()
@@ -524,10 +525,9 @@ impl EngineCoreLlm {
             self.inflight.resolve(external_ids)
         };
         if internal_ids.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
-        self.client.abort(&internal_ids).await?;
-        Ok(())
+        Ok(self.client.abort(&internal_ids).await?)
     }
 
     /// Shut down the underlying engine-core client and its background tasks.
@@ -568,7 +568,7 @@ impl Llm for EngineCoreLlm {
         EngineCoreLlm::encode(self, request).await
     }
 
-    async fn abort(&self, external_ids: &[String]) -> Result<()> {
+    async fn abort(&self, external_ids: &[String]) -> Result<usize> {
         EngineCoreLlm::abort(self, external_ids).await
     }
 

@@ -31,8 +31,6 @@ MODELS = [
     "nvidia/nemotron-colembed-vl-4b-v2",
 ]
 
-NEMOTRON_MODEL = "nvidia/nemotron-colembed-vl-4b-v2"
-
 EMBED_DIMS = {
     "TomoroAI/tomoro-colqwen3-embed-4b": 320,
     "OpenSearch-AI/Ops-Colqwen3-4B": 2560,
@@ -267,15 +265,7 @@ class TestColQwen3:
 
         embedding = results.query
         assert embedding.shape == expected.shape
-        try:
-            torch.testing.assert_close(embedding, expected, atol=ATOL, rtol=0)
-        except AssertionError:
-            if model == NEMOTRON_MODEL:
-                pytest.xfail(
-                    "Nemotron Colembed needs bidirectional attention and a skipped "
-                    "final norm; tracked in #73801."
-                )
-            raise
+        torch.testing.assert_close(embedding, expected, atol=ATOL, rtol=0)
 
     def test_colqwen3_late_interaction_scoring(self, results) -> None:
         _run_late_interaction_test(results)

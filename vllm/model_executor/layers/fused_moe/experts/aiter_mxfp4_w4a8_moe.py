@@ -12,13 +12,16 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     RoutingMethodType,
 )
+from vllm.model_executor.layers.fused_moe.moe_output import permuted_moe_output
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8StaticTensorSym,
     kMxfp4Static,
+    kMxfp8Dynamic,
 )
 
 __all__ = [
+    "AiterTritonMxfp4Mxfp8Experts",
     "AiterW4A8ExpertsMonolithic",
     "aiter_triton_kernel_w4a8_moe_forward",
 ]
@@ -316,4 +319,189 @@ class AiterW4A8ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             unpadded_N_w2=self.moe_config.hidden_dim_unpadded,
             unpadded_K_w2=self.moe_config.intermediate_size_per_partition_unpadded,
             routing_replay_out=routing_replay_out,
+        )
+
+
+class AiterTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
+    """Non-gated ReLU² MXFP4 experts with MXFP8 activations on AITER's
+    Triton/Gluon `moe_gemm_a8w4` (gfx1250).
+
+    With a `post_gemm2_hook`, hands it one unweighted GEMM2 row per route;
+    otherwise GEMM2 applies the router weights and reduces over top-k.
+    """
+
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+            prepare_triton_mxfp4_weights,
+        )
+
+        return prepare_triton_mxfp4_weights(
+            layer,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+        )
+
+    @property
+    def expects_unquantized_inputs(self) -> bool:
+        return True
+
+    @staticmethod
+    def activation_format() -> mk.FusedMoEActivationFormat:
+        return mk.FusedMoEActivationFormat.Standard
+
+    @staticmethod
+    def _supports_current_device() -> bool:
+        from vllm.platforms.rocm import on_gfx1250
+
+        return rocm_aiter_ops.is_enabled() and on_gfx1250()
+
+    @staticmethod
+    def _supports_no_act_and_mul() -> bool:
+        return True
+
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        return (weight_key, activation_key) == (kMxfp4Static, kMxfp8Dynamic)
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        return activation == MoEActivation.RELU2_NO_MUL
+
+    @staticmethod
+    def _supports_parallel_config(
+        moe_parallel_config: FusedMoEParallelConfig,
+    ) -> bool:
+        return (
+            not moe_parallel_config.use_all2all_kernels
+            and not moe_parallel_config.enable_eplb
+        )
+
+    def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
+        from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
+            TopKWeightAndReduceNoOP,
+        )
+
+        return TopKWeightAndReduceNoOP()
+
+    def workspace_shapes(
+        self,
+        M: int,
+        N: int,
+        K: int,
+        topk: int,
+        global_num_experts: int,
+        local_num_experts: int,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        activation: MoEActivation,
+    ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+        # The AITER kernels allocate their own intermediates.
+        return (0,), (0,), (M, K)
+
+    def apply(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        apply_router_weight_on_input: bool,
+    ) -> None:
+        from aiter.ops.triton.moe.moe_op_gemm_a8w4 import moe_gemm_a8w4
+        from aiter.ops.triton.quant import dynamic_mxfp8_quant
+
+        from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a4_moe import (
+            _aiter_ep_sort,
+        )
+        from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+            get_aiter_mx_scale_swizzle,
+            weight_mx_scale,
+        )
+
+        assert not apply_router_weight_on_input
+        num_tokens, top_k = topk_ids.shape
+        if num_tokens == 0:
+            return
+        num_local_experts = w1.storage.data.shape[0]
+        if expert_map is None:
+            expert_map = torch.arange(num_local_experts, device=topk_ids.device)
+        routing_data, gather_idx, row_of_route, gate_valid = _aiter_ep_sort(
+            topk_weights.to(torch.float32),
+            topk_ids.to(torch.int32),
+            expert_map.to(torch.int32),
+            num_local_experts,
+            expert_map.numel(),
+            None,
+        )
+
+        def gemm(x, x_scale, w, w_precision, **kwargs):
+            return moe_gemm_a8w4(
+                x,
+                w.storage.data,
+                x_scale,
+                weight_mx_scale(w_precision).storage.data,
+                routing_data=routing_data,
+                swizzle_mx_scale=get_aiter_mx_scale_swizzle(),
+                **kwargs,
+            )
+
+        x, x_scale = dynamic_mxfp8_quant(
+            hidden_states.to(torch.bfloat16), quant_dtype=torch.float8_e4m3fn
+        )
+        # ep_sort_routing leaves gather slots past the live gates unwritten;
+        # MXFP8 quantizes per row, so gather after quant.
+        token_of_row = (gather_idx.to(torch.long) // top_k).clamp_(0, num_tokens - 1)
+        act = gemm(
+            x[token_of_row], x_scale[token_of_row], w1, self.quant_config.w1_precision
+        )
+        act, act_scale = dynamic_mxfp8_quant(
+            act.relu_().square_(), quant_dtype=torch.float8_e4m3fn
+        )
+        w2_precision = self.quant_config.w2_precision
+        if self.post_gemm2_hook is None:
+            # gate_valid skips the routes to other ranks' experts.
+            output.copy_(
+                gemm(
+                    act,
+                    act_scale,
+                    w2,
+                    w2_precision,
+                    scatter_indx=row_of_route,
+                    gammas=routing_data.gate_scal,
+                    gate_valid=gate_valid,
+                )
+            )
+            return
+        # Without scatter indices the kernel returns the rows unreduced.
+        rows = gemm(act, act_scale, w2, w2_precision)
+        self._run_post_gemm2_hook(
+            permuted_moe_output(
+                rows, topk_weights, topk_ids, expert_map, row_of_route.to(torch.int32)
+            ),
+            output,
         )
