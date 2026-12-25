@@ -111,3 +111,10 @@ the per-position acceptance rate, accepted over drafted at each position. A
 draft shorter than `num_speculative_tokens` (for example under dynamic
 speculative decoding) does not count toward the positions it did not reach, so divide by the per-position draft counter rather than by
 `vllm:spec_decode_num_drafts_total`.
+
+When verification skips drafted tokens (for example under
+[adaptive verification](adaptive_verification.md)), a skipped token is never
+accepted, so the rate over drafted tokens falls. Divide by
+`vllm:spec_decode_num_verified_tokens_per_pos_total` instead for the rate over
+the tokens that were verified. The periodic log and `vllm bench serve` report
+both rates in that case.

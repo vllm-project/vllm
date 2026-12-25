@@ -266,6 +266,7 @@ class SpecDecodeMetrics:
     accepted_per_pos: dict[int, int]
     num_verified_tokens: int
     draft_per_pos: dict[int, int]
+    verified_per_pos: dict[int, int]
 
 
 def parse_spec_decode_metrics(text: str) -> SpecDecodeMetrics | None:
@@ -278,6 +279,7 @@ def parse_spec_decode_metrics(text: str) -> SpecDecodeMetrics | None:
     num_accepted_tokens = 0
     accepted_per_pos: dict[int, int] = {}
     draft_per_pos: dict[int, int] = {}
+    verified_per_pos: dict[int, int] = {}
     num_verified_tokens = 0
     found_spec_decode = False
 
@@ -299,6 +301,8 @@ def parse_spec_decode_metrics(text: str) -> SpecDecodeMetrics | None:
                 per_pos = accepted_per_pos
             elif "num_draft_tokens_per_pos" in metric_name:
                 per_pos = draft_per_pos
+            elif "num_verified_tokens_per_pos" in metric_name:
+                per_pos = verified_per_pos
             if per_pos is not None:
                 pos_label = 'position="'
                 if pos_label in line:
@@ -323,6 +327,7 @@ def parse_spec_decode_metrics(text: str) -> SpecDecodeMetrics | None:
         accepted_per_pos=accepted_per_pos,
         num_verified_tokens=num_verified_tokens,
         draft_per_pos=draft_per_pos,
+        verified_per_pos=verified_per_pos,
     )
 
 
@@ -1258,6 +1263,7 @@ async def benchmark(
             - spec_decode_metrics_before.num_verified_tokens
         )
         per_pos_rates: list[float] = []
+        per_pos_verified_rates: list[float] = []
         if delta_drafts > 0:
             positions = sorted(
                 set(spec_decode_metrics_before.accepted_per_pos.keys())
@@ -1273,6 +1279,12 @@ async def benchmark(
                 per_pos_rates.append(
                     (after_val - before_val) / drafted if drafted > 0 else math.nan
                 )
+                # over the drafts verified at this position
+                before_verified = before_m.verified_per_pos.get(pos, 0)
+                verified = after_m.verified_per_pos.get(pos, 0) - before_verified
+                per_pos_verified_rates.append(
+                    (after_val - before_val) / verified if verified > 0 else math.nan
+                )
 
         if delta_draft_tokens > 0:
             acceptance_rate = (delta_accepted / delta_draft_tokens) * 100
@@ -1287,6 +1299,7 @@ async def benchmark(
                 "acceptance_rate": acceptance_rate,
                 "acceptance_length": acceptance_length,
                 "per_position_acceptance_rates": per_pos_rates,
+                "per_position_verified_acceptance_rates": per_pos_verified_rates,
             }
 
     diffusion_metrics_after = await fetch_diffusion_metrics(base_url, session)
@@ -1518,6 +1531,9 @@ async def benchmark(
         result["spec_decode_per_position_acceptance_rates"] = spec_decode_stats.get(
             "per_position_acceptance_rates", []
         )
+        result["spec_decode_per_position_verified_acceptance_rates"] = (
+            spec_decode_stats.get("per_position_verified_acceptance_rates", [])
+        )
 
     if diffusion_stats is not None:
         result["diffusion_committed_throughput"] = diffusion_stats[
@@ -1629,6 +1645,13 @@ async def benchmark(
         if per_pos:
             print("Per-position acceptance (%):")
             for i, rate in enumerate(per_pos):
+                print("{:<40} {:<10.2f}".format(f"  Position {i}:", rate * 100))
+        # Verification can skip drafted tokens (e.g. adaptive verification).
+        if spec_decode_stats["verified_tokens"] < spec_decode_stats["draft_tokens"]:
+            print("Per-position acceptance of verified tokens (%):")
+            for i, rate in enumerate(
+                spec_decode_stats.get("per_position_verified_acceptance_rates", [])
+            ):
                 print("{:<40} {:<10.2f}".format(f"  Position {i}:", rate * 100))
 
     print("=" * 50)

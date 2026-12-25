@@ -83,6 +83,7 @@ class SpecDecodingLogging:
         self.num_accepted_tokens: list[int] = []
         self.accepted_tokens_per_pos_lists: list[list[int]] = []
         self.draft_tokens_per_pos_lists: list[list[int]] = []
+        self.verified_tokens_per_pos_lists: list[list[int]] = []
         self.last_log_time = time.monotonic()
 
     def observe(self, spec_decoding_stats: SpecDecodingStats):
@@ -95,6 +96,9 @@ class SpecDecodingLogging:
         )
         self.draft_tokens_per_pos_lists.append(
             spec_decoding_stats.num_draft_tokens_per_pos
+        )
+        self.verified_tokens_per_pos_lists.append(
+            spec_decoding_stats.num_verified_tokens_per_pos
         )
 
     def log(self, log_fn=logger.info):
@@ -138,14 +142,25 @@ class SpecDecodingLogging:
         # than num_speculative_tokens, e.g. under dynamic speculative decoding.
         # A position no draft reached reports nan.
         accepted_per_pos = np.sum(self.accepted_tokens_per_pos_lists, axis=0)
-        drafted_per_pos = np.sum(self.draft_tokens_per_pos_lists, axis=0)
-        acceptance_rates = np.divide(
-            accepted_per_pos,
-            drafted_per_pos,
-            out=np.full(drafted_per_pos.shape, np.nan),
-            where=drafted_per_pos > 0,
-        )
-        rates_str = ", ".join(f"{p:.3f}" for p in acceptance_rates)
+
+        def format_rates(counts_per_pos_lists: list[list[int]]) -> str:
+            counts_per_pos = np.sum(counts_per_pos_lists, axis=0)
+            rates = np.divide(
+                accepted_per_pos,
+                counts_per_pos,
+                out=np.full(counts_per_pos.shape, np.nan),
+                where=counts_per_pos > 0,
+            )
+            return ", ".join(f"{p:.3f}" for p in rates)
+
+        rates_str = format_rates(self.draft_tokens_per_pos_lists)
+        # Verification can skip drafted tokens (e.g. adaptive verification). A
+        # skipped token is never accepted, so also report the verified ones.
+        if num_verified_tokens < num_draft_tokens:
+            rates_str += (
+                ", Per-position acceptance rate of verified tokens: "
+                + format_rates(self.verified_tokens_per_pos_lists)
+            )
 
         log_fn(
             "SpecDecoding metrics: "
@@ -237,6 +252,12 @@ class SpecDecodingProm:
     Dividing by vllm:spec_decode_num_drafts_total instead under-reports later
     positions whenever drafts are shorter than num_speculative_tokens, e.g.
     under dynamic speculative decoding.
+
+    When verification skips drafted tokens (e.g. adaptive verification), a
+    skipped token is never accepted. The rate over the verified tokens is
+
+      vllm:spec_decode_num_accepted_tokens_per_pos_total[$interval] /
+      vllm:spec_decode_num_verified_tokens_per_pos_total[$interval]
     """
 
     _counter_cls = prometheus_client.Counter

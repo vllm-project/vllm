@@ -101,6 +101,7 @@ pub(crate) struct SpecDecodeMetrics {
     accepted_per_pos: HashMap<u64, u64>,
     num_verified_tokens: u64,
     draft_per_pos: HashMap<u64, u64>,
+    verified_per_pos: HashMap<u64, u64>,
 }
 
 /// Computed speculative decoding statistics (delta between before/after benchmark).
@@ -113,6 +114,7 @@ pub struct SpecDecodeStats {
     pub acceptance_rate: f64,
     pub acceptance_length: f64,
     pub per_position_acceptance_rates: Vec<f64>,
+    pub per_position_verified_acceptance_rates: Vec<f64>,
 }
 
 /// Fetch speculative decoding metrics from the server's Prometheus `/metrics` endpoint.
@@ -160,6 +162,7 @@ pub(crate) fn parse_spec_decode_metrics(text: &str) -> Option<SpecDecodeMetrics>
     let mut num_accepted_tokens: u64 = 0;
     let mut accepted_per_pos: HashMap<u64, u64> = HashMap::new();
     let mut draft_per_pos: HashMap<u64, u64> = HashMap::new();
+    let mut verified_per_pos: HashMap<u64, u64> = HashMap::new();
     let mut num_verified_tokens: u64 = 0;
     let mut found_spec_decode = false;
 
@@ -187,6 +190,8 @@ pub(crate) fn parse_spec_decode_metrics(text: &str) -> Option<SpecDecodeMetrics>
             Some(&mut accepted_per_pos)
         } else if metric_name.contains("num_draft_tokens_per_pos") {
             Some(&mut draft_per_pos)
+        } else if metric_name.contains("num_verified_tokens_per_pos") {
+            Some(&mut verified_per_pos)
         } else {
             None
         };
@@ -222,6 +227,7 @@ pub(crate) fn parse_spec_decode_metrics(text: &str) -> Option<SpecDecodeMetrics>
         accepted_per_pos,
         num_verified_tokens,
         draft_per_pos,
+        verified_per_pos,
     })
 }
 
@@ -240,6 +246,7 @@ pub(crate) fn compute_spec_decode_stats(
     }
 
     let mut per_pos_rates = Vec::new();
+    let mut per_pos_verified_rates = Vec::new();
     if delta_drafts > 0 {
         let mut positions: Vec<u64> = before
             .accepted_per_pos
@@ -264,6 +271,15 @@ pub(crate) fn compute_spec_decode_stats(
             } else {
                 f64::NAN
             });
+            // Over the drafts verified at this position.
+            let after_verified = after.verified_per_pos.get(&pos).copied().unwrap_or(0);
+            let before_verified = before.verified_per_pos.get(&pos).copied().unwrap_or(0);
+            let verified = after_verified.saturating_sub(before_verified);
+            per_pos_verified_rates.push(if verified > 0 {
+                delta_pos as f64 / verified as f64
+            } else {
+                f64::NAN
+            });
         }
     }
 
@@ -282,6 +298,7 @@ pub(crate) fn compute_spec_decode_stats(
         acceptance_rate,
         acceptance_length,
         per_position_acceptance_rates: per_pos_rates,
+        per_position_verified_acceptance_rates: per_pos_verified_rates,
     })
 }
 
@@ -2137,6 +2154,7 @@ vllm:num_requests_running{engine=\"1\"} 16
             num_verified_tokens: 0,
             // fixed-length drafts: every draft reaches every position
             draft_per_pos: per_pos.iter().map(|&(pos, _)| (pos, drafts)).collect(),
+            verified_per_pos: per_pos.iter().map(|&(pos, _)| (pos, drafts)).collect(),
         }
     }
 
@@ -2163,6 +2181,7 @@ vllm:num_requests_running{model_name=\"m\"} 0
         assert_eq!(m.num_verified_tokens, 500);
         assert_eq!(m.accepted_per_pos, [(0, 80), (1, 40)].into_iter().collect());
         assert_eq!(m.draft_per_pos, [(0, 150), (1, 120)].into_iter().collect());
+        assert_eq!(m.verified_per_pos, [(0, 150)].into_iter().collect());
     }
 
     #[test]
@@ -2236,6 +2255,27 @@ vllm:prefix_cache_queries_total{model_name=\"m\"} 0
         assert!((stats.per_position_acceptance_rates[0] - 0.9).abs() < 1e-9);
         assert!((stats.per_position_acceptance_rates[1] - 0.8).abs() < 1e-9);
         assert!((stats.per_position_acceptance_rates[2] - 0.7).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_compute_spec_decode_stats_per_position_rate_over_verified_drafts() {
+        // 100 drafts of 3 tokens; verification skipped half of them at
+        // position 1 and all of them at position 2.
+        let before = make_metrics(100, 300, 100, &[(0, 60), (1, 40), (2, 0)]);
+        let after = SpecDecodeMetrics {
+            verified_per_pos: [(0, 200), (1, 150), (2, 100)].into_iter().collect(),
+            ..make_metrics(200, 600, 230, &[(0, 150), (1, 80), (2, 0)])
+        };
+
+        let stats = compute_spec_decode_stats(&before, &after).unwrap();
+
+        assert_eq!(stats.per_position_acceptance_rates[..2], [0.9, 0.4]);
+        assert_eq!(
+            stats.per_position_verified_acceptance_rates[..2],
+            [0.9, 0.8]
+        );
+        assert_eq!(stats.per_position_acceptance_rates[2], 0.0);
+        assert!(stats.per_position_verified_acceptance_rates[2].is_nan());
     }
 
     #[test]
