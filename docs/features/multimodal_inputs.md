@@ -298,7 +298,9 @@ print("caption:", caption_out)
 You can pass a list of NumPy arrays directly to the `'video'` field of the multi-modal dictionary
 instead of using multi-image input.
 
-Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown in this example using Qwen2.5-VL:
+Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown in this example using Qwen2.5-VL.
+When `mm_device_do_normalize` is enabled (the default for models that support it), the arrays and tensors must be `uint8`.
+`qwen_vl_utils` returns `float32` frames, so the example turns it off:
 
 ??? code
 
@@ -314,6 +316,7 @@ Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown 
         model=model_path,
         enforce_eager=True,
         limit_mm_per_prompt={"video": 1},
+        mm_device_do_normalize=False,
     )
 
     sampling_params = SamplingParams(max_tokens=1024)
@@ -345,7 +348,9 @@ Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown 
         add_generation_prompt=True,
     )
 
-    image_inputs, video_inputs = process_vision_info(messages)
+    image_inputs, video_inputs = process_vision_info(
+        messages, return_video_metadata=True
+    )
     mm_data = {}
     if video_inputs is not None:
         mm_data["video"] = video_inputs
@@ -390,6 +395,9 @@ vllm serve Qwen/Qwen3-VL-8B-Instruct \
     `vidcom2` is currently supported by Qwen3-VL only. Unsupported combinations
     are rejected at startup. Enabling video pruning also disables encoder CUDA
     graphs, since the retained token count becomes data-dependent.
+
+On Qwen3-VL, chunked prefill can split a pruned video within a frame.
+The retained tokens use the same M-RoPE positions as in a single prefill step.
 
 ### Audio Inputs
 
@@ -813,7 +821,7 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
     export VLLM_IMAGE_FETCH_TIMEOUT=<timeout>
     ```
 
-    For synchronous media fetching, vLLM limits response-body streaming and
+    For synchronous media fetching, the Python frontend limits response-body streaming and
     retries to twice the configured per-read timeout. This prevents a server
     that continuously sends a few response-body bytes from occupying a
     renderer worker indefinitely. The same limit applies to audio and video
@@ -823,9 +831,16 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
 
 !!! note
     If an image, video or audio URL cannot be fetched, the request fails with HTTP 422 (`UnprocessableEntityError`).
-    This covers 4xx responses from the media host, malformed URLs, and DNS failures, connection errors, timeouts
-    and 5xx responses that persist after `VLLM_MEDIA_FETCH_MAX_RETRIES` attempts (default `3`).
-    The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) returns the same status after a single fetch attempt.
+    `VLLM_MEDIA_FETCH_MAX_RETRIES` counts the initial attempt. Python defaults to three attempts
+    and retries connection errors (including DNS failures), timeouts, response-body transfer failures and HTTP 5xx responses.
+
+    The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) defaults to one attempt. When retries are enabled,
+    it retries fetch timeouts, transport errors after a connection is established (such as an interrupted response body),
+    and HTTP 408, 429, 500, 502, 503 and 504.
+    DNS failures, refused connections and TLS handshake failures fail on the first attempt.
+
+    Each Rust attempt has its own timeout. A request holds a media processing slot across all attempts and backoff delays.
+    If all slots are busy (four by default), other requests that need media processing wait, including those with inline images.
 
 ### Video Inputs
 

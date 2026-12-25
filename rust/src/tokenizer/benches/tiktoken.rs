@@ -17,6 +17,7 @@ The service should stop cleanly at EOS, avoid leaking the next template turn, an
 ";
 
 struct BenchFixture {
+    fastokens: TiktokenTokenizer,
     riptoken: TiktokenTokenizer,
     tiktoken_rs: TiktokenTokenizer,
     text: String,
@@ -30,28 +31,39 @@ impl BenchFixture {
             model_type: Some("kimi_k25"),
             vocab_size: Some(vocab_size),
         };
+        let fastokens =
+            TiktokenTokenizer::new_fastokens(&path, options).expect("load fastokens tokenizer");
         let riptoken =
             TiktokenTokenizer::new_riptoken(&path, options).expect("load riptoken tokenizer");
         let tiktoken_rs =
             TiktokenTokenizer::new_tiktoken_rs(&path, options).expect("load tiktoken-rs tokenizer");
 
         let text = SAMPLE_TEXT.repeat(32);
+        let fastokens_token_ids = fastokens
+            .encode(text.as_str(), false)
+            .expect("encode sample text with fastokens");
         let riptoken_token_ids =
             riptoken.encode(text.as_str(), false).expect("encode sample text with riptoken");
         let tiktoken_rs_token_ids = tiktoken_rs
             .encode(text.as_str(), false)
             .expect("encode sample text with tiktoken-rs");
+        assert_eq!(fastokens_token_ids, riptoken_token_ids);
         assert_eq!(riptoken_token_ids, tiktoken_rs_token_ids);
 
+        let fastokens_decoded = fastokens
+            .decode(riptoken_token_ids.as_slice(), false)
+            .expect("decode sample token ids with fastokens");
         let riptoken_decoded = riptoken
             .decode(riptoken_token_ids.as_slice(), false)
             .expect("decode sample token ids with riptoken");
         let tiktoken_rs_decoded = tiktoken_rs
             .decode(riptoken_token_ids.as_slice(), false)
             .expect("decode sample token ids with tiktoken-rs");
+        assert_eq!(fastokens_decoded, riptoken_decoded);
         assert_eq!(riptoken_decoded, tiktoken_rs_decoded);
 
         Self {
+            fastokens,
             riptoken,
             tiktoken_rs,
             text,
@@ -90,6 +102,14 @@ fn bench_encode(c: &mut Criterion) {
     let mut group = c.benchmark_group("tiktoken_encode");
     group.throughput(Throughput::Bytes(fixture.text.len() as u64));
 
+    group.bench_function("fastokens", |b| {
+        b.iter(|| {
+            fixture
+                .fastokens
+                .encode(black_box(fixture.text.as_str()), black_box(false))
+                .expect("encode sample text with fastokens")
+        })
+    });
     group.bench_function("riptoken", |b| {
         b.iter(|| {
             fixture
@@ -115,6 +135,14 @@ fn bench_decode(c: &mut Criterion) {
     let mut group = c.benchmark_group("tiktoken_decode");
     group.throughput(Throughput::Elements(fixture.token_ids.len() as u64));
 
+    group.bench_function("fastokens", |b| {
+        b.iter(|| {
+            fixture
+                .fastokens
+                .decode(black_box(fixture.token_ids.as_slice()), black_box(false))
+                .expect("decode sample token ids with fastokens")
+        })
+    });
     group.bench_function("riptoken", |b| {
         b.iter(|| {
             fixture
