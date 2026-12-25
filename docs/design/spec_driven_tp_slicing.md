@@ -38,8 +38,10 @@ def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
 
 The only input is the local cache tensor. The method returns a dictionary
 of *views*. A view lets us work with part of a tensor while sharing its
-underlying storage. P0 exposes the same four heads whether decode uses
-TP2 or TP4.
+underlying storage.
+
+Whether decode uses TP2 or TP4, P0 exposes the same four KV heads
+along dimension 1 (`dim=1`) of its view.
 
 ### What is dimension 1?
 
