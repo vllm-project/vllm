@@ -203,6 +203,28 @@ GPU output is ready for use; `False` means the transfer has safely stopped and
 local encoding may proceed. Finishing a CPU read alone is not GPU completion.
 Uncertain I/O must retain its resources rather than report a safe failure.
 
+On the worker, subclass `ECAsyncLoadWorker` from the same module. It owns the
+thread pool, deduplicates submitted load IDs, polls reads, starts device copies,
+and publishes tensors only after copy completion. Implement the backend hooks:
+
+* `read(spec)` performs the blocking read on a background thread.
+* `start_copy(spec, device)` starts the device copy on the calling thread.
+* `copy_completed(copy, wait=False)` checks completion without blocking;
+  `wait=True` drains a copy during reset or shutdown.
+* `get_output(spec, copy)` returns the cache identifier and completed tensor.
+* Optionally override `prepare_read(spec, device)` to validate and prepare staging
+  resources on the calling thread before dispatch. Return `False` only when
+  rejection is safe; uncertain I/O errors must propagate.
+
+Pass admitted load metadata to `submit()`, then call `progress()` on subsequent
+worker steps with the local encoder cache and an output callback. It returns
+read results and completed-copy IDs for the connector's worker metadata. Only
+failed reads and completed copies are terminal scheduler results. `reset()` and
+`shutdown()` drain transfers before releasing task state. The connector still
+owns its metadata transport, staging allocation, and native client lifetime.
+Mooncake's `StoreLoadWorker` uses this execution flow and supplies only its
+buffer validation, GET and copy operations; other backends can supply their own.
+
 Base also handles request completion, pending-work polling, and reset for this
 optional coordinator. Connectors overriding those hooks must preserve that
 handling. Reset requires paused dispatch and drained transfers. Capacity,
