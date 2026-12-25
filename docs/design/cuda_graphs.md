@@ -126,19 +126,17 @@ With seven decode requests at `q = 3`, the largest full graph is too small. The 
 
 **Capture sizes** determine which batch shapes a graph can hold. The **runtime mode** describes how the runner executes a step. It replays the entire forward pass (`FULL`), replays segments around eager operations (`PIECEWISE`), or runs without replay (`NONE`).
 
-[`CUDAGraphMode`][vllm.config.compilation.CUDAGraphMode] determines which graphs vLLM captures at each set of sizes. For example, a prefill size of 24 tokens gives a full graph under `FULL` and a piecewise graph under `FULL_AND_PIECEWISE`.
+The default mode of vLLM is `FULL_AND_PIECEWISE`. Model and backend constraints can change the effective mode. Each [`cudagraph_mode`][vllm.config.compilation.CUDAGraphMode] setting maps batch types to runtime modes. If no compatible graph fits, the runner uses `NONE`.
 
-| `cudagraph_mode` | Graphs captured at decode sizes | Graphs captured at prefill sizes |
+| `cudagraph_mode` | Uniform decode | Prefill or mixed batch |
 | --- | --- | --- |
-| `NONE` | None | None |
-| `PIECEWISE` | None | `PIECEWISE` |
-| `FULL` | None | `FULL` |
-| `FULL_DECODE_ONLY` | `FULL` | None |
-| `FULL_AND_PIECEWISE` | `FULL` | `PIECEWISE` |
+| `FULL_AND_PIECEWISE` | `FULL` with `PIECEWISE` fallback | `PIECEWISE` |
+| `FULL_DECODE_ONLY` | `FULL` | `NONE` |
+| `FULL` | `FULL` | `FULL` |
+| `PIECEWISE` | `PIECEWISE` | `PIECEWISE` |
+| `NONE` | `NONE` | `NONE` |
 
-In `FULL` and `PIECEWISE` modes, all batches use the prefill capture sizes, including uniform decode batches.
-
-The default mode of vLLM is `FULL_AND_PIECEWISE`. Model and backend constraints can change the effective mode.
+`FULL_AND_PIECEWISE` and `FULL_DECODE_ONLY` use the decode capture sizes for uniform decode. In the seven-request example above, `FULL_AND_PIECEWISE` falls back to the 24-token piecewise graph, while `FULL_DECODE_ONLY` runs without replay. In `FULL` and `PIECEWISE` modes, all batches use the prefill capture sizes, including uniform decode batches.
 
 The model architecture and platform determine the default capture path. For example, Qwen3.5 on NVIDIA GPUs uses breakable CUDA graphs by default. Vision encoders have [a separate capture path](cuda_graphs_multimodal.md).
 
