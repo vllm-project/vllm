@@ -4,6 +4,7 @@
 
 import itertools
 import math
+from bisect import bisect_left
 from collections.abc import Hashable
 from dataclasses import dataclass
 from typing import Any, TypeAlias
@@ -179,6 +180,13 @@ class EncoderCudaGraphManager:
                     max_budget // min_budget,
                     min(self.token_budgets),
                 )
+
+        per_item = self.config.max_output_tokens_per_item
+        if not user_budgets and per_item is not None:
+            # Keep the first graph that can fit a full batch. Rounding the
+            # budget down would change the padded shape used for replay.
+            limit = self.max_batch_size * per_item
+            del self.token_budgets[bisect_left(self.token_budgets, limit) + 1 :]
 
         assert multimodal_config is not None
         if multimodal_config.get_limit_per_prompt("video") == 0:
