@@ -1663,9 +1663,10 @@ class MooncakeConnectorScheduler:
             for req, prompt_blocks in self.far.arm(
                 scheduler_output, self._kv_cache_manager
             ):
-                assert req.kv_transfer_params is not None
+                transfer_id = self._resolve_transfer_id(req)
+                assert transfer_id is not None
                 meta.reqs_to_arm[req.request_id] = (
-                    req.kv_transfer_params["transfer_id"],
+                    transfer_id,
                     self.get_exchange_clipped_blocks(prompt_blocks),
                 )
             meta.reqs_to_commit, self._reqs_to_commit = self._reqs_to_commit, set()
@@ -1735,20 +1736,11 @@ class MooncakeConnectorScheduler:
             if self._layerwise:
                 self._completed_layerwise_sends.discard(request.request_id)
             return was_armed, None
-        if was_armed:
-            # The worker holds the armed send's completion until committed.
-            self._reqs_to_commit.add(params["transfer_id"])
-            return True, None
-
-        # TODO: check whether block_ids actually ever be 0. If not we could
-        # remove the conditional below
-        delay_free_blocks = any(len(group) > 0 for group in block_ids)
-
         if (
-            delay_free_blocks
-            and not self._layerwise
+            not self._layerwise
             and not self._worker_addrs
             and not params.get("transfer_id")
+            and (was_armed or any(len(group) > 0 for group in block_ids))
         ):
             logger.error_once(
                 "MooncakeConnector cannot return kv_transfer_params because "
@@ -1757,17 +1749,25 @@ class MooncakeConnectorScheduler:
             )
             self._reqs_need_send.pop(request.request_id, None)
             self._reqs_not_processed.add(transfer_id)
-            return False, None
+            return was_armed, None
 
-        if delay_free_blocks:
-            if self._layerwise:
-                self._pending_layerwise_sends.add(request.request_id)
-            self._reqs_need_send[request.request_id] = (
-                request,
-                list(self.kv_cache_config.select_transfer_block_ids(block_ids))
-                if self._layerwise
-                else self.get_exchange_clipped_blocks(block_ids),
-            )
+        if was_armed:
+            # The worker holds the armed send's completion until committed.
+            self._reqs_to_commit.add(transfer_id)
+            delay_free_blocks = True
+        else:
+            # TODO: check whether block_ids actually ever be 0. If not we could
+            # remove the conditional below
+            delay_free_blocks = any(len(group) > 0 for group in block_ids)
+            if delay_free_blocks:
+                if self._layerwise:
+                    self._pending_layerwise_sends.add(request.request_id)
+                self._reqs_need_send[request.request_id] = (
+                    request,
+                    list(self.kv_cache_config.select_transfer_block_ids(block_ids))
+                    if self._layerwise
+                    else self.get_exchange_clipped_blocks(block_ids),
+                )
 
         if self._layerwise or not delay_free_blocks or not self._worker_addrs:
             return delay_free_blocks, None

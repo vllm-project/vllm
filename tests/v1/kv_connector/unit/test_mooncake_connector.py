@@ -1076,7 +1076,12 @@ def test_handshake_metadata_and_opaque_kv_transfer_params_roundtrip():
     assert request.kv_transfer_params == original_params
 
     alloc_meta = p_sched.build_connector_meta(
-        SimpleNamespace(kv_checksums_to_send=None)
+        SimpleNamespace(
+            kv_checksums_to_send=None,
+            has_sync_kv_loads=False,
+            kv_checksum_scheduled=None,
+            num_scheduled_tokens={},
+        )
     )
     assert alloc_meta.reqs_to_send[request.request_id] == (request.request_id, [])
 
