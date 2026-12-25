@@ -746,9 +746,13 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 group_size = dim // n_groups
                 scale_f32 = torch.pow(2.0, s_sub.to(torch.float32) - 127.0)
                 dequant = (
-                    w_sub.to(torch.float32).view(rows, n_groups, group_size)
-                    * scale_f32.unsqueeze(-1)
-                ).view(rows, dim).to(parameter.dtype)
+                    (
+                        w_sub.to(torch.float32).view(rows, n_groups, group_size)
+                        * scale_f32.unsqueeze(-1)
+                    )
+                    .view(rows, dim)
+                    .to(parameter.dtype)
+                )
                 dst_s = overlap_start - start_idx
                 dst_e = overlap_end - start_idx
                 parameter.data[dst_s:dst_e].copy_(dequant)

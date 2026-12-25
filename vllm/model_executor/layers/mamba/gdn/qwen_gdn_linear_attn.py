@@ -302,11 +302,14 @@ def fused_mtp_decode_impl() -> Callable[..., torch.Tensor]:
 
 def xpu_gdn_kernel_available() -> bool:
     """Whether an XPU fused GDN backend (vllm-xpu-kernels or DeepKLOX) is available."""
-    if hasattr(torch.ops._xpu_C, "gdn_attention"):
-        return True
     from vllm._xpu_ops import _DEEPKLOX_AVAILABLE
 
-    return _DEEPKLOX_AVAILABLE
+    if _DEEPKLOX_AVAILABLE:
+        return True
+    is_xe3p_arch = getattr(torch.ops._xpu_C, "is_xe3p_arch", None)
+    if is_xe3p_arch is not None and is_xe3p_arch():
+        return False
+    return hasattr(torch.ops._xpu_C, "gdn_attention")
 
 
 def _aiter_flydsl_unsupported_reasons(

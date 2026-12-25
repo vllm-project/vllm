@@ -137,6 +137,14 @@ class GDNAttentionBackend(AttentionBackend):
 
     @staticmethod
     def get_builder_cls() -> type["GDNAttentionMetadataBuilder"]:
+        from vllm.platforms import current_platform
+
+        if current_platform.is_xpu():
+            from vllm.v1.attention.backends.xpu_gdn_attn import (
+                XPUGDNAttentionMetadataBuilder,
+            )
+
+            return XPUGDNAttentionMetadataBuilder
         return GDNAttentionMetadataBuilder
 
     @classmethod
