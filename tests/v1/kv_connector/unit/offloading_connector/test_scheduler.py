@@ -18,9 +18,11 @@ import torch
 from transformers import OPTConfig
 
 from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+    _full_attention_spec,
     _make_kv_cache_config,
     _make_mamba_hybrid_kv_cache_config,
     _make_vllm_config,
+    _swa_group,
 )
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     GPUBlock,
@@ -65,6 +67,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
     scheduler as scheduler_module,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
+    state as state_module,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
@@ -3048,6 +3053,19 @@ def _record_key_reports(manager: OffloadingManager) -> list[Any]:
 
 
 @pytest.mark.cpu_test
+def test_key_report_builds_no_keys_for_the_default_hook():
+    """The build count is the only observable of a lazy report: the lookup walk
+    builds the same keys anyway."""
+    scheduler, _, status, _ = _make_connector_over(CPUOffloadingManager(num_chunks=4))
+    with patch.object(
+        state_module, "make_offload_key", wraps=make_offload_key
+    ) as build:
+        scheduler._report_request_keys(status)
+    assert status.num_reported_hashes == 3
+    build.assert_not_called()
+
+
+@pytest.mark.cpu_test
 def test_gpu_hit_keys_are_reported_once_before_a_waiting_load():
     """The manager gets the keys of the GPU prefix, which the load leaves out,
     and committing the waiting plan again does not repeat any key."""
@@ -3066,7 +3084,9 @@ def test_gpu_hit_keys_are_reported_once_before_a_waiting_load():
         assert scheduler.get_num_new_matched_tokens(request, 16) == (None, False)
 
     assert events == [
-        [(b"h3", 0, 16), (b"h3", 1, 16), (b"h6", 0, 28), (b"h6", 1, 28)],
+        [(b"h3", 0, 16)],
+        [(b"h3", 1, 16)],
+        [(b"h6", 0, 28), (b"h6", 1, 28)],
         "commit",
         "commit",
     ]
@@ -3083,13 +3103,9 @@ def test_tail_that_ends_a_chunk_of_one_group_is_reported_once():
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (48, True)
     assert events == [
-        [
-            (b"h7", 0, 32),
-            (b"h3", 1, 16),
-            (b"h7", 1, 32),
-            (b"h11", 1, 48),
-            (b"h11", 0, 48),
-        ]
+        [(b"h7", 0, 32)],
+        [(b"h3", 1, 16), (b"h7", 1, 32), (b"h11", 1, 48)],
+        [(b"h11", 0, 48)],
     ]
 
 
@@ -3108,14 +3124,19 @@ def test_streaming_turn_reports_new_and_rewritten_keys():
     request.block_hashes += [BlockHash(f"h{i}".encode()) for i in range(7, 11)]
     assert scheduler.get_num_new_matched_tokens(request, 0) == (44, True)
     assert events == [
-        [(b"h7", 0, 32), (b"h7", 1, 32), (b"h10", 0, 44), (b"h10", 1, 44)]
+        [(b"h7", 0, 32)],
+        [(b"h7", 1, 32)],
+        [(b"h10", 0, 44), (b"h10", 1, 44)],
     ]
     events.clear()
 
     request.block_hashes[3:] = [BlockHash(f"new{i}".encode()) for i in range(3, 11)]
     assert scheduler.get_num_new_matched_tokens(request, 0) == (44, True)
-    chunks = [(b"new3", 0, 16), (b"new7", 0, 32), (b"new3", 1, 16), (b"new7", 1, 32)]
-    assert events == [[*chunks, (b"new10", 0, 44), (b"new10", 1, 44)]]
+    assert events == [
+        [(b"new3", 0, 16), (b"new7", 0, 32)],
+        [(b"new3", 1, 16), (b"new7", 1, 32)],
+        [(b"new10", 0, 44), (b"new10", 1, 44)],
+    ]
     events.clear()
 
     # A rewrite can also leave fewer hashes than were reported.
@@ -3124,7 +3145,9 @@ def test_streaming_turn_reports_new_and_rewritten_keys():
     request.block_hashes[3:] = [BlockHash(f"cut{i}".encode()) for i in range(3, 7)]
     assert scheduler.get_num_new_matched_tokens(request, 0) == (28, True)
     assert events == [
-        [(b"cut3", 0, 16), (b"cut3", 1, 16), (b"cut6", 0, 28), (b"cut6", 1, 28)]
+        [(b"cut3", 0, 16)],
+        [(b"cut3", 1, 16)],
+        [(b"cut6", 0, 28), (b"cut6", 1, 28)],
     ]
 
 
@@ -3441,9 +3464,10 @@ class RecordingLRUCachePolicy(LRUCachePolicy):
         super().mark_non_evictable(key)
         self.transitions.append("pin")
 
-    def mark_evictable(self, key: OffloadKey) -> None:
-        super().mark_evictable(key)
-        self.transitions.append("unpin")
+    def mark_evictable(self, keys: Iterable[OffloadKey]) -> None:
+        keys = list(keys)
+        super().mark_evictable(keys)
+        self.transitions.extend(["unpin"] * len(keys))
 
 
 @pytest.mark.parametrize(
@@ -4123,7 +4147,9 @@ def test_handoff_reports_the_partial_tail_before_storing_it():
     )
     assert len(_partial_tail_store_jobs(scheduler, output)) == 1
     assert events == [
-        [(b"h3", 0, 16), (b"h3", 1, 16), (b"h6", 0, 28), (b"h6", 1, 28)],
+        [(b"h3", 0, 16)],
+        [(b"h3", 1, 16)],
+        [(b"h6", 0, 28), (b"h6", 1, 28)],
         "store",
     ]
 
@@ -6175,6 +6201,40 @@ def test_sliding_window_chunk_with_null_block_is_not_stored(
         decoded_tokens=[EOS_TOKEN_ID],
         expected_stored=((0, 0), (0, 1), (1, 0), (1, 1)),
     )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("chunk,stored_blocks", [([0, 0, 7, 8], 0), ([0, 6, 7, 8], 4)])
+def test_swa_store_with_different_chunk_sizes(chunk: list[int], stored_blocks: int):
+    config = create_vllm_config(
+        block_size=4,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"blocks_per_chunk": 4, "cpu_bytes_to_use": 1 << 24},
+    )
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=32,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                _swa_group(["a"], _full_attention_spec(12), sliding_window=5),
+                _swa_group(["b"], _full_attention_spec(8), sliding_window=5),
+            ],
+        )
+    )
+    spec = CPUOffloadingSpec(build_offloading_config(config, kv_cache_config))
+    scheduler = OffloadingConnectorScheduler(spec, config, kv_cache_config)
+
+    # B's 32-token chunks can end a hit at 64, 16 tokens into A's chunk [48, 96).
+    # A needs [60, 64) in its second block, so only the first can be null.
+    request = _make_real_partial_tail_request(scheduler, "req", 96)
+    output = SchedulerOutput.make_empty()
+    _schedule_new_request(output, request, ([0] * 4 + chunk, list(range(9, 21))), 96)
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [job] = meta.store_jobs.values()
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.group_sizes[0] == stored_blocks
 
 
 def test_single_block_window_retries_last_store(request_runner):
