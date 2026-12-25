@@ -116,7 +116,23 @@ class ThreadedWatchDog(WatchDog):
             # is invoked as `handler(reason)`, not `handler(self, reason)`.
             handlers = type(self).handlers
             for handler in handlers:
-                handler(reason)
+                try:
+                    handler(reason)
+                except Exception as e:
+                    def _handler_name(handler):
+                        for attr in ("__qualname__", "__name__"):
+                            name = getattr(handler, attr, None)
+                            if isinstance(name, str) and name:
+                                return name
+                        func = getattr(handler, "func", None)
+                        if callable(func) and func is not handler:
+                            return f"partial({_handler_name(func, 2)})"
+                        return type(handler).__name__
+
+                    name = _handler_name(handler)
+                    self.logger.warning(
+                        "[Watchdog]Handler %s failed for %s: %s", name, reason, e
+                    )
 
     def dump_stack(self, reason: str) -> None:
         try:

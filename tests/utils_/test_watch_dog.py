@@ -260,6 +260,25 @@ def test_handle_failure_invokes_all_registered_handlers(tmp_path):
     assert os.path.exists(wd.dump_file)
 
 
+def test_handle_failure_isolates_failing_handler(tmp_path):
+    calls = []
+
+    def failing_handler(reason):
+        raise RuntimeError("boom")
+
+    def next_handler(reason):
+        calls.append(reason)
+
+    ThreadedWatchDog.register_handler(failing_handler)
+    ThreadedWatchDog.register_handler(next_handler)
+    wd = _make_watch_dog(tmp_path)
+
+    # A raising handler must not skip the remaining handlers or propagate.
+    wd.handle_failure("feed timeout")
+
+    assert calls == ["feed timeout"]
+
+
 def test_handle_failure_invokes_plain_function_handler(tmp_path):
     # Regression: a plain `def` (or lambda) registered on the class must not be
     # auto-bound by the function descriptor, which would make `handler(reason)`
