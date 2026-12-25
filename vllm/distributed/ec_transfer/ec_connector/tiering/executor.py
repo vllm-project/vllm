@@ -73,7 +73,7 @@ class ECFileIOExecutor:
         if n_read_threads <= 0 or n_write_threads <= 0:
             raise ValueError("filesystem I/O thread counts must be positive")
 
-        self._pool = DualQueueThreadPool(
+        self._pool: DualQueueThreadPool[int] = DualQueueThreadPool(
             n_read_threads=n_read_threads,
             n_write_threads=n_write_threads,
             thread_name_prefix="vllm_ec_fs",
@@ -214,6 +214,12 @@ class ECFileIOExecutor:
         """Return current pending counts, bytes, and oldest queue ages."""
         now = time.monotonic()
         with self._lock:
+            oldest_submit: dict[ECFileIOOperation, float] = {}
+            for job in self._pending.values():
+                if job.start_time is None:
+                    prev = oldest_submit.get(job.operation)
+                    if prev is None or job.submit_time < prev:
+                        oldest_submit[job.operation] = job.submit_time
             return ECFileIOStats(
                 pending_read_jobs=self._pending_read_jobs,
                 pending_read_bytes=self._pending_read_bytes,
@@ -221,9 +227,9 @@ class ECFileIOExecutor:
                 pending_write_bytes=self._pending_write_bytes,
                 pending_delete_jobs=self._pending_delete_jobs,
                 pending_delete_bytes=self._pending_delete_bytes,
-                oldest_read_queue_age=self._oldest_queue_age("read", now),
-                oldest_write_queue_age=self._oldest_queue_age("write", now),
-                oldest_delete_queue_age=self._oldest_queue_age("delete", now),
+                oldest_read_queue_age=now - oldest_submit.get("read", now),
+                oldest_write_queue_age=now - oldest_submit.get("write", now),
+                oldest_delete_queue_age=now - oldest_submit.get("delete", now),
             )
 
     def drain(self) -> None:
@@ -290,12 +296,3 @@ class ECFileIOExecutor:
         else:
             self._pending_delete_jobs -= 1
             self._pending_delete_bytes -= file_size_bytes
-
-    def _oldest_queue_age(self, operation: ECFileIOOperation, now: float) -> float:
-        submit_times = (
-            job.submit_time
-            for job in self._pending.values()
-            if job.operation == operation and job.start_time is None
-        )
-        oldest_submit_time = min(submit_times, default=now)
-        return now - oldest_submit_time

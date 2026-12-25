@@ -12,10 +12,10 @@ import numpy as np
 import numpy.typing as npt
 
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_constants import MiB_bytes
 
 from .base import (
-    PYNVVIDEOCODEC_DEFAULT_HW_DECODERS,
     VideoSourceMetadata,
     VideoTargetMetadata,
     charge_sampled_frames,
@@ -37,7 +37,7 @@ def decode_pynvvideocodec(
     target: VideoTargetMetadata,
     sampling_kwargs: dict,
     *,
-    hw_decoders: int = PYNVVIDEOCODEC_DEFAULT_HW_DECODERS,
+    hw_decoders: int | None = None,
     max_width: int | None = None,
     max_height: int | None = None,
     keyframe_sampling: str | None = None,
@@ -98,6 +98,27 @@ def validate_pynvvideocodec_hw_decoders(hw_decoders: object) -> int:
         or hw_decoders < 1
     ):
         raise ValueError("hw_decoders must be a positive integer")
+    return hw_decoders
+
+
+def get_pynvvideocodec_hw_decoders(hw_decoders: object, api_process_count: int) -> int:
+    """Hardware decoders for each API process: `hw_decoders` when set, otherwise
+    the current GPU's NVDEC engines divided among the API processes."""
+    if hw_decoders is not None:
+        return validate_pynvvideocodec_hw_decoders(hw_decoders)
+    import PyNvVideoCodec as nvc
+    import torch
+
+    device_index = torch.accelerator.current_device_index()
+    engines = nvc.GetDecoderCaps(device_index)["num_decoder_engines"]
+    hw_decoders = max(1, cdiv(engines, api_process_count))
+    logger.info_once(
+        "PyNvVideoCodec: %d NVDEC engines, %d hardware decoders in each of %d API "
+        "process(es).",
+        engines,
+        hw_decoders,
+        api_process_count,
+    )
     return hw_decoders
 
 
@@ -325,12 +346,15 @@ class _PyNvDecoderPool:
         self.active: int = 0
         self.cond: threading.Condition = threading.Condition()
         self.max_slots: int | None = None
+        self.api_process_count = 1
 
-    def configure(self, hw_decoders: int) -> None:
+    def configure(self, hw_decoders: int | None) -> None:
         with self.cond:
             if self.max_slots is None:
-                self.max_slots = hw_decoders
-            elif self.max_slots != hw_decoders:
+                self.max_slots = get_pynvvideocodec_hw_decoders(
+                    hw_decoders, self.api_process_count
+                )
+            elif hw_decoders is not None and self.max_slots != hw_decoders:
                 raise RuntimeError(
                     "PyNvVideoCodec decoder count is already configured as "
                     f"{self.max_slots}, got {hw_decoders}"
@@ -338,6 +362,11 @@ class _PyNvDecoderPool:
 
 
 _pynv_decoder_pool = _PyNvDecoderPool()
+
+
+def set_pynvvideocodec_api_process_count(api_process_count: int) -> None:
+    """Record how many API processes share the GPU's decoders."""
+    _pynv_decoder_pool.api_process_count = api_process_count
 
 
 class PyNvVideoCodecVideoBackendMixin:
@@ -353,7 +382,8 @@ class PyNvVideoCodecVideoBackendMixin:
 
     @classmethod
     def _configure_decoder_slots(cls, hw_decoders: object) -> None:
-        hw_decoders = validate_pynvvideocodec_hw_decoders(hw_decoders)
+        if hw_decoders is not None:
+            hw_decoders = validate_pynvvideocodec_hw_decoders(hw_decoders)
         _pynv_decoder_pool.configure(hw_decoders)
 
     @staticmethod

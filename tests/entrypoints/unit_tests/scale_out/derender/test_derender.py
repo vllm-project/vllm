@@ -19,6 +19,7 @@ from vllm.outputs import CompletionOutput
 from vllm.renderers import BaseRenderer
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers import get_tokenizer
 from vllm.utils.mistral import is_mistral_tokenizer
 
@@ -120,7 +121,8 @@ def _derender_hermes_chat(
 ):
     tokenizer = get_tokenizer(MODEL_NAME)
     renderer = MagicMock(
-        chat_template_config=None, is_mistral_tokenizer=is_mistral_tokenizer(tokenizer)
+        chat_template_config=ChatTemplateConfig(),
+        is_mistral_tokenizer=is_mistral_tokenizer(tokenizer),
     )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = tokenizer
@@ -134,9 +136,9 @@ def _derender_hermes_chat(
         enable_auto_tools=True,
         tool_parser="hermes",
     )
-    derenderer = OnlineDerenderer(online_renderer)
     if parser_cls is not None:
-        derenderer.parser = parser_cls
+        online_renderer.parser = parser_cls
+    derenderer = OnlineDerenderer(online_renderer)
     request = ChatCompletionRequest(
         model=MODEL_NAME,
         messages=[{"role": "user", "content": "Weather in Paris?"}],
@@ -239,7 +241,8 @@ def _make_derenderer(
     **kwargs,
 ):
     renderer = MagicMock(
-        chat_template_config=None, is_mistral_tokenizer=is_mistral_tokenizer(tokenizer)
+        chat_template_config=ChatTemplateConfig(),
+        is_mistral_tokenizer=is_mistral_tokenizer(tokenizer),
     )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = tokenizer
@@ -488,3 +491,29 @@ async def test_derender_completion_preserves_requested_token_ids(
         )
     assert choices[0].token_ids == (token_ids if return_token_ids else None)
     assert choices[0].prompt_token_ids == (prompt_ids if return_token_ids else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["chat", "completion"])
+@pytest.mark.parametrize("routed_experts", [None, "k05VTVBZAQAA"])
+async def test_derender_preserves_routed_experts(tokenizer, endpoint, routed_experts):
+    """Non-streaming chat and completion derender preserve choice.routed_experts."""
+    derenderer = _make_derenderer(tokenizer)
+    token_ids = tokenizer.encode("Hello world", add_special_tokens=False)
+    payload = _make_generate_response(token_ids, finish_reason="stop")
+    payload["choices"][0]["routed_experts"] = routed_experts
+    gen_response = GenerateTokensResponse.model_validate(payload)
+
+    if endpoint == "chat":
+        request = ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[{"role": "user", "content": "Hi"}],
+        )
+        choices, _, _ = await derenderer.derender_chat(gen_response, request)
+    else:
+        request = CompletionRequest(model=MODEL_NAME, prompt="Hi")
+        choices, _, _ = await derenderer.derender_completion(
+            [gen_response], completion_request=request
+        )
+
+    assert choices[0].routed_experts == routed_experts

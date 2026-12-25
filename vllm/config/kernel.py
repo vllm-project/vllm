@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from dataclasses import asdict, fields
 from typing import TYPE_CHECKING, Any, Final, Literal, get_args
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from vllm.config.utils import (
     CompileFactors,
@@ -151,6 +151,7 @@ InTreeMoEBackend = Literal[
     "aiter_mega_moe",
     "aiter_triton_mxfp4_bf16",
     "aiter_triton_mxfp4_mxfp4",
+    "aiter_triton_mxfp4_mxfp8",
     "aiter_flydsl_mxfp4_bf16",
     "aiter_triton_mxfp8_mxfp8",
     "flydsl",
@@ -312,6 +313,7 @@ LinearBackend = Literal[
     "deep_gemm",
     "torch",
     "aiter",
+    "flydsl",
     "machete",
     "fbgemm",
     "conch",
@@ -381,6 +383,26 @@ class AmdKernelsConfig:
     MXFP8 weights with `--quantization-config` targets (W8A16 in the route and
     the `--monokernel` decode kernel; the stock online MXFP8 linears are W8A8).
     Off: no copy, both routes stay on the stock linears."""
+
+    ergo_fused_ep_prefill: bool = False
+    """Ergo `moe_fused_ep` route: on token-sharded prefill steps
+    (`VLLM_RESIDUAL_SP_MIN_TOKENS`), run `amd_kernels` fused expert-parallel
+    MoE (`moe.relu2_norm_expert_parallel`, BF16 combine) together with
+    replicated shared-expert weights so the MoE block needs no TP all-gather
+    or reduce-scatter. Requires expert parallelism without EPLB."""
+
+    ergo_fused_ep_shared_mxfp8: bool = False
+    """With `ergo_fused_ep_prefill` on MX-capable ROCm hardware (CDNA4+), store
+    the replicated prefill shared expert as preshuffled MXFP8 and quantize its
+    activations to MXFP8 (~8.1 GiB vs ~15.8 GiB per GPU at TP8 for BF16). Off
+    by default: on real checkpoint layers MXFP8 adds about 2-4% relative error
+    on the shared expert's output against BF16's 0.2-0.3%. Falls back to BF16
+    when MXFP8 is unavailable."""
+
+    ergo_prefill_fp8kv_max_query_len: int = Field(default=4096, gt=0)
+    """Ergo `attn_prefill_fp8kv` route: largest `max_seqlen_q` routed to
+    `amd_kernels` `fp8kv_prefill` (default 4096; raising to 8192 covers
+    8K-token chunked-prefill extends over long FP8 global KV prefixes)."""
 
     @field_validator("disabled_routes", mode="before")
     @classmethod
@@ -497,13 +519,15 @@ class KernelConfig:
       activation format ([E_local, max_num_tokens, K])
     - "deep_gemm": Use DeepGEMM kernels (FP8 block-quantized only)
     - "deep_gemm_mega_moe": Use DeepGEMM mega MoE kernels with MXFP4, MXFP8,
-      NVFP4 or BF16 experts on SM100, or MXFP4 or 128x128 block-FP8 on SM90
+      NVFP4 or BF16 experts on SM100, or MXFP4, 128x128 block-FP8 or
+      (Inkling2) NVFP4 on SM90
     - "cutlass": Use vLLM CUTLASS kernels
     - "flashinfer_trtllm": Use FlashInfer with TRTLLM-GEN kernels
     - "flashinfer_cutlass": Use FlashInfer with CUTLASS kernels
-    - "flashinfer_cutedsl": Use FlashInfer with CuteDSL kernels (NVFP4, and
-      MXFP8 with `--all2all-backend deepep_low_latency` or `nixl_ep`, on
-      Blackwell; unquantized bf16/fp16 on Hopper)
+    - "flashinfer_cutedsl": Use FlashInfer with CuteDSL kernels (NVFP4,
+      MXFP4 with the clamped squared ReLU activation, and MXFP8 with
+      `--all2all-backend deepep_low_latency` or `nixl_ep`, on Blackwell;
+      unquantized bf16/fp16 on Hopper)
     - "flashinfer_moe_ep_cutedsl": Use FlashInfer's CuTeDSL MoE-EP
       mega-kernel with NVFP4 or MXFP4 weights on Blackwell (SM100/SM103,
       where MXFP4 checkpoints are requantized to NVFP4 at load, or SM107,
@@ -527,6 +551,8 @@ class KernelConfig:
       (moe_gemm_a16w4) MoE kernel (ROCm gfx942/gfx950/gfx1250)
     - "aiter_triton_mxfp4_mxfp4": Use the AITER Triton/Gluon MXFP4 W4A4
       (moe_gemm_a4w4) MoE kernel (ROCm gfx1250)
+    - "aiter_triton_mxfp4_mxfp8": Use the AITER Triton/Gluon MXFP4 MoE kernel with
+      MXFP8 activations (moe_gemm_a8w4, ROCm gfx1250; non-gated ReLU² only)
     - "aiter_flydsl_mxfp4_bf16": Use the AITER FlyDSL MXFP4 SiTU MoE kernel
       (a8w4/a4w4, ROCm gfx1250; Kimi-K3). Opt-in only, never auto-selected.
     - "aiter_triton_mxfp8_mxfp8": Use the AITER Triton MXFP8 W8A8
@@ -611,6 +637,8 @@ class KernelConfig:
     - "deep_gemm": Use DeepGEMM kernels
     - "torch": Use PyTorch native scaled_mm kernels
     - "aiter": Use AMD AITer kernels (ROCm only)
+    - "flydsl": Use FlyDSL MXFP4 weights with static or per-token FP8 activations on
+      ROCm RDNA4 (gfx1200/gfx1201)
     - "machete": Use Machete kernels (mixed-precision)
     - "fbgemm": Use FBGEMM kernels
     - "conch": Use Conch mixed-precision kernels
@@ -642,11 +670,22 @@ class KernelConfig:
       the budget
     """
 
+    enable_compressed_scales: bool | None = None
+    """Keep quantized weight scales losslessly compressed in GPU memory, on the
+    kernel backends that support it. The backend expands the scales it needs on
+    each call, which saves memory at some latency at higher batch sizes.
+
+    - None: Use the default of each backend (default). The B12X MoE backend
+      keeps NVFP4 `csf` checkpoint scales compressed (2.57 GiB less on
+      Qwen3.8-Flash-Next-FP4-Local). Other scales stay uncompressed.
+    - True: Compress wherever the selected backend supports it. B12X also
+      compresses the MXFP4 scales of eligible W4A8 MoE layers at load (3.53 GiB
+      less per rank on GLM-5.3-Flash TP2).
+    - False: Keep every scale uncompressed. B12X decodes NVFP4 `csf` scales at
+      load."""
+
     b12x_moe_uncompressed_scales: bool = False
-    """Decode `csf`-compressed NVFP4 MoE block scales at load. By default the
-    B12X MoE backend keeps them compressed on the GPU and expands the routed
-    experts' scales on each call, which saves memory (2.57 GiB on
-    Qwen3.8-Flash-Next-FP4-Local) at some latency at higher batch sizes."""
+    """Deprecated: use `enable_compressed_scales=False` instead."""
 
     @field_validator("moe_backend", mode="before")
     @classmethod
@@ -681,6 +720,28 @@ class KernelConfig:
         if isinstance(value, str):
             return value.lower().replace("-", "_")
         return value
+
+    @model_validator(mode="after")
+    def _validate_compressed_scales(self) -> "KernelConfig":
+        if not self.b12x_moe_uncompressed_scales:
+            return self
+        if self.enable_compressed_scales:
+            raise ValueError(
+                "b12x_moe_uncompressed_scales conflicts with "
+                "enable_compressed_scales=True"
+            )
+        logger.warning_once(
+            "b12x_moe_uncompressed_scales is deprecated. Use "
+            "enable_compressed_scales=False instead."
+        )
+        return self
+
+    def compressed_scales_enabled(self, *, backend_default: bool) -> bool:
+        """Whether a backend keeps its scales compressed, given its default."""
+        if self.enable_compressed_scales is not None:
+            return self.enable_compressed_scales
+        # The deprecated option only turned off the B12X NVFP4 default.
+        return backend_default and not self.b12x_moe_uncompressed_scales
 
     def compile_factors(self, *, include_ir_impls: bool = True) -> CompileFactors:
         """Produces a hash unique to the pass configuration.
