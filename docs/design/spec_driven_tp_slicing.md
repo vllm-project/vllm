@@ -34,8 +34,7 @@ splits independently. All these views follow the same convention.
 
 ### What is dimension 1?
 
-PyTorch numbers tensor dimensions from zero, so dimension 1 is the
-second axis. For grouped-query attention (GQA), it selects KV heads.
+For grouped-query attention (GQA), dimension 1 indexes the local KV heads.
 
 ```text
 Dimension        0          1          2          3
