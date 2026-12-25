@@ -683,6 +683,13 @@ This cache is disabled by default. If another request evicts an entry while it
 is being read, vLLM downloads the media again. The source URL must still be
 accessible when this happens.
 
+When processes share a cache directory, they use advisory directory locks
+to coordinate eviction with file replacement and timestamp updates.
+Use a filesystem that supports `flock` on directories. Eviction skips
+busy or changed entries until a later pass, so the cache can temporarily
+exceed its size budget. Temporary files are eligible for cleanup after
+the cache TTL expires.
+
 ### Image Inputs
 
 Image input is supported according to [OpenAI Vision API](https://platform.openai.com/docs/guides/vision).
