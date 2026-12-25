@@ -19,6 +19,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.parakeet import ExtractorConfig, ParakeetConfig
+from vllm.utils.torch_utils import async_tensor_h2d
 
 logger = init_logger(__name__)
 
@@ -72,6 +73,59 @@ class ProjectedParakeet(nn.Module):
         outputs = outputs.to(dtype=torch.bfloat16)
         outputs = self.projection(outputs)
         return outputs
+
+    @property
+    def clip_gap(self) -> int:
+        return self.config.conv_kernel_size // 2
+
+    def pack_clips(
+        self,
+        input_features: torch.Tensor,
+        attention_mask: torch.Tensor,
+        clip_tokens: list[int],
+    ) -> dict[str, torch.Tensor]:
+        hidden_states = self.encoder.subsampling(input_features, attention_mask)
+        hidden_states = hidden_states * self.encoder.input_scale
+
+        max_tokens = hidden_states.shape[1]
+        clip_idx, token_idx = (
+            torch.arange(max_tokens) < torch.tensor(clip_tokens)[:, None]
+        ).nonzero(as_tuple=True)
+        token_rows = torch.arange(len(clip_idx)) + clip_idx * self.clip_gap
+        num_rows = len(clip_idx) + (len(clip_tokens) - 1) * self.clip_gap
+        clip_ids = torch.zeros(num_rows, dtype=torch.long)
+        clip_ids[token_rows] = clip_idx + 1
+
+        device = hidden_states.device
+        token_rows = async_tensor_h2d(token_rows, device=device)
+        source_rows = async_tensor_h2d(clip_idx * max_tokens + token_idx, device=device)
+        packed = hidden_states.new_zeros(num_rows, hidden_states.shape[-1])
+        tokens = hidden_states.flatten(0, 1).index_select(0, source_rows)
+        packed.index_copy_(0, token_rows, tokens.where(tokens.isfinite(), 0.0))
+        return {
+            "hidden_states": packed,
+            "clip_ids": async_tensor_h2d(clip_ids, device=device),
+            "token_rows": token_rows,
+        }
+
+    def forward_packed(
+        self,
+        hidden_states: torch.Tensor,
+        clip_ids: torch.Tensor,
+        token_rows: torch.Tensor,
+    ) -> torch.Tensor:
+        hidden_states = hidden_states.unsqueeze(0)
+        position_embeddings = self.encoder.encode_positions(hidden_states)
+        same_clip = clip_ids[:, None] == clip_ids[None]
+        attention_mask = (same_clip & (clip_ids > 0))[None, None]
+        for layer in self.encoder.layers:
+            hidden_states = layer(
+                hidden_states,
+                attention_mask=attention_mask,
+                position_embeddings=position_embeddings,
+            )
+        outputs = hidden_states[0].index_select(0, token_rows)
+        return self.projection(outputs.to(dtype=torch.bfloat16))
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded_params: set[str] = set()

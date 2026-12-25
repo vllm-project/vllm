@@ -9,10 +9,10 @@
 
 import math
 import warnings
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from functools import cached_property
 from io import BytesIO
-from typing import Annotated, Literal, TypeAlias, TypedDict, cast
+from typing import Annotated, Any, Literal, TypeAlias, TypedDict, cast
 
 import torch
 import torch.nn as nn
@@ -38,6 +38,7 @@ from vllm.model_executor.models.interfaces import (
     IsHybrid,
     MultiModalEmbeddings,
     SupportsEagle3,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsMultiModalPruning,
@@ -51,6 +52,7 @@ from vllm.model_executor.models.radio import (
     radio_config_from_args,
 )
 from vllm.model_executor.models.utils import (
+    StageMissingLayer,
     WeightsMapper,
     init_vllm_registered_model,
     maybe_prefix,
@@ -94,6 +96,7 @@ from vllm.multimodal.video_prune.evs import (
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers import cached_tokenizer_from_config
+from vllm.transformers_utils.configs.parakeet import ExtractorConfig
 from vllm.transformers_utils.processors.internvl import get_internvl_target_ratios
 from vllm.transformers_utils.processors.nano_nemotron_vl import (
     AUDIO_CONTEXT,
@@ -106,12 +109,22 @@ from vllm.transformers_utils.processors.nano_nemotron_vl import (
     cvcuda_bicubic_resize,
     get_video_target_size_and_feature_size,
 )
+from vllm.utils.math_utils import round_up
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
-from vllm.utils.torch_utils import set_default_torch_dtype
+from vllm.utils.torch_utils import async_tensor_h2d, set_default_torch_dtype
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 from .utils import _merge_multimodal_embeddings
 
 logger = init_logger(__name__)
+
+_MIN_AUDIO_CUDAGRAPH_BUDGET = 64
+_MAX_AUDIO_CUDAGRAPH_BUDGET = 1024
 
 MAX_AUDIO_LEN_S = 10 * 60  # 10 minutes
 
@@ -434,7 +447,7 @@ class NanoNemotronVLMultiModalProcessor(
                 "audio", audio_num_clips
             ),
             feature_attention_mask=MultiModalFieldConfig.flat_from_sizes(
-                "audio", audio_num_clips
+                "audio", audio_num_clips, keep_on_cpu=True
             ),
             audio_num_clips=MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
         )
@@ -956,6 +969,7 @@ class NemotronH_Nano_VL_V2(
     SupportsMultiModalPruning,
     SupportsLoRA,
     SupportsReplaySSM,
+    SupportsEncoderCudaGraph,
 ):
     supports_mm_device_do_normalize = True
 
@@ -1399,6 +1413,12 @@ class NemotronH_Nano_VL_V2(
 
         return tuple(results)
 
+    def _get_audio_clip_tokens(self, feature_attention_mask: torch.Tensor) -> list[int]:
+        assert self.sound_encoder is not None
+        return self.sound_encoder.encoder._get_subsampling_output_length(
+            feature_attention_mask.sum(dim=1)
+        ).tolist()
+
     def _process_audio_input(
         self, audio_input: NanoNemotronVLAudioFeatureInputs
     ) -> tuple[torch.Tensor, ...]:
@@ -1411,13 +1431,12 @@ class NemotronH_Nano_VL_V2(
         input_audio_features = input_audio_features.to(
             dtype=self.llm_dtype, device=target_device
         )
-        feature_attention_mask = feature_attention_mask.to(device=target_device)
-        sound_embeds = self.sound_encoder(input_audio_features, feature_attention_mask)
+        sound_embeds = self.sound_encoder(
+            input_audio_features,
+            async_tensor_h2d(feature_attention_mask, device=target_device),
+        )
 
-        valid_input_lens = feature_attention_mask.sum(dim=1)
-        valid_output_lens = self.sound_encoder.encoder._get_subsampling_output_length(
-            valid_input_lens
-        ).tolist()
+        valid_output_lens = self._get_audio_clip_tokens(feature_attention_mask)
         grouped_embeds = []
         clip_offset = 0
         for num_clips in audio_num_clips:
@@ -1693,6 +1712,129 @@ class NemotronH_Nano_VL_V2(
         )
 
         return hidden_states
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        mm_config = self.model_config.multimodal_config
+        assert mm_config is not None
+        supported = (
+            self.sound_encoder is not None
+            and not isinstance(self.sound_encoder, StageMissingLayer)
+            and mm_config.get_limit_per_prompt("audio") > 0
+            and all(p.device.type != "cpu" for p in self.sound_encoder.parameters())
+        )
+        return EncoderCudaGraphConfig(
+            modalities=["audio"] if supported else [],
+            buffer_keys=["hidden_states", "clip_ids", "token_rows"],
+            out_hidden_size=self.config.text_config.hidden_size,
+            eager_fallback_fast_path=True,
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self, vllm_config: VllmConfig
+    ) -> tuple[int, int]:
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+            _MAX_AUDIO_CUDAGRAPH_BUDGET,
+        )
+        return min(_MIN_AUDIO_CUDAGRAPH_BUDGET, max_budget), max_budget
+
+    def get_encoder_cudagraph_item_specs(
+        self, mm_kwargs: dict[str, Any]
+    ) -> list[EncoderItemSpec]:
+        feature_attention_mask = mm_kwargs["feature_attention_mask"]
+        clip_frames = feature_attention_mask.sum(dim=1).tolist()
+        clip_tokens = self._get_audio_clip_tokens(feature_attention_mask)
+        specs = []
+        start = 0
+        for num_clips in mm_kwargs["audio_num_clips"].tolist():
+            end = start + num_clips
+            specs.append(
+                EncoderItemSpec(
+                    input_size=sum(clip_frames[start:end]),
+                    output_tokens=sum(clip_tokens[start:end]),
+                )
+            )
+            start = end
+        return specs
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        audio_num_clips = mm_kwargs["audio_num_clips"]
+        selected = {"audio_num_clips": audio_num_clips[indices]}
+        for key in ("input_audio_features", "feature_attention_mask"):
+            audios = mm_kwargs[key].split(audio_num_clips.tolist())
+            selected[key] = torch.cat([audios[i] for i in indices])
+        return selected
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        assert self.sound_encoder is not None
+        extractor_config = ExtractorConfig.from_hf_config(self.config.sound_config)
+        full_clip_tokens = (
+            extractor_config.clip_duration_s
+            * extractor_config.sampling_rate
+            // extractor_config.hop_length
+            // extractor_config.subsampling_factor
+        )
+        max_clips = max_batch_size + token_budget // full_clip_tokens
+        num_rows = round_up(token_budget + max_clips * self.sound_encoder.clip_gap, 8)
+        return EncoderCudaGraphCaptureInputs(
+            values={
+                "hidden_states": torch.zeros(
+                    num_rows,
+                    self.sound_encoder.config.hidden_size,
+                    device=device,
+                    dtype=self.llm_dtype,
+                ),
+                "clip_ids": torch.zeros(num_rows, device=device, dtype=torch.long),
+                "token_rows": torch.zeros(
+                    token_budget, device=device, dtype=torch.long
+                ),
+            }
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        assert self.sound_encoder is not None
+        feature_attention_mask = mm_kwargs["feature_attention_mask"]
+        input_audio_features = mm_kwargs["input_audio_features"].to(
+            dtype=self.llm_dtype
+        )
+        return EncoderCudaGraphReplayBuffers(
+            values=self.sound_encoder.pack_clips(
+                input_audio_features,
+                async_tensor_h2d(
+                    feature_attention_mask, device=input_audio_features.device
+                ),
+                self._get_audio_clip_tokens(feature_attention_mask),
+            )
+        )
+
+    def encoder_cudagraph_forward(
+        self, values: dict[str, torch.Tensor], path: str = "default"
+    ) -> torch.Tensor:
+        assert self.sound_encoder is not None
+        return self.sound_encoder.forward_packed(**values)
+
+    def encoder_eager_forward(
+        self, mm_kwargs: dict[str, Any], path: str = "default"
+    ) -> torch.Tensor:
+        return torch.cat(self.embed_multimodal(**mm_kwargs))
 
     def get_mm_mapping(self) -> MultiModelKeys:
         """Get the module prefix in multimodal models"""
