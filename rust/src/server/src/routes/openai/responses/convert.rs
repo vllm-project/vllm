@@ -49,7 +49,7 @@ use crate::routes::openai::utils::types::{
 };
 use crate::utils::{
     ResolvedRequestContext, convert_logit_bias, merge_ec_transfer_params, merge_kv_transfer_params,
-    resolve_session_id, strip_system_billing_headers,
+    resolve_session_id, strip_billing_header_line, strip_system_billing_headers,
 };
 
 /// Response payload metadata echoed back on the final response object and
@@ -456,16 +456,16 @@ fn convert_input(
     declared: &[ChatTool],
 ) -> Result<ConvertedInput, ApiError> {
     let mut messages = Vec::new();
-    if let Some(instructions) = instructions
-        && !instructions.is_empty()
-    {
-        let mut instructions = ChatContent::Text(instructions.clone());
-        strip_system_billing_headers(&mut instructions);
-        messages.push(ChatMessage::system(instructions));
-    }
+    let instructions = instructions
+        .as_deref()
+        .filter(|text| !text.is_empty())
+        .map(strip_billing_header);
 
     let items = match input {
         ResponsesInput::Text(text) => {
+            if let Some(instructions) = instructions {
+                messages.push(ChatMessage::system(system_content(instructions)));
+            }
             messages.push(ChatMessage::user(text));
             return Ok(ConvertedInput {
                 messages,
@@ -478,6 +478,21 @@ fn convert_input(
     };
 
     let continue_final = should_continue_final_message(&items);
+
+    let mut items = items.into_iter().peekable();
+    if let Some(instructions) = instructions {
+        // Merge the system items that directly follow `instructions`, as the Python
+        // frontend does: chat templates such as Qwen3.5's reject a second system message.
+        // Each piece loses its billing header before the join, since only the
+        // start of a system text is checked for it.
+        let mut texts = vec![instructions];
+        while let Some(text) = items.peek().and_then(system_message_text) {
+            texts.push(text);
+            items.next();
+        }
+        texts.retain(|text| !text.is_empty());
+        messages.push(ChatMessage::system(system_content(texts.join("\n\n"))));
+    }
 
     let mut assistant = AssistantTurn::default();
     let mut tool_search_call_ids = ToolSearchCallIds::new(&items);
@@ -603,6 +618,56 @@ fn convert_input(
         loaded_tools,
         additional_tools,
     })
+}
+
+/// The text of a system message item whose parts are all text parts, or `None`.
+fn system_message_text(item: &ResponseInputItem) -> Option<String> {
+    let ResponseInputItem::Message(message) = item else {
+        return None;
+    };
+    if message.role != ResponseInputRole::System {
+        return None;
+    }
+    match &message.content {
+        ResponseMessageContent::Text(text) => Some(strip_billing_header(text)),
+        ResponseMessageContent::Parts(parts) => parts
+            .iter()
+            .map(|part| match part {
+                ResponseInputContentPart::InputText { text }
+                | ResponseInputContentPart::OutputText { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|texts| {
+                // A part that held only the header leaves no line, as in
+                // `strip_system_billing_headers`.
+                texts
+                    .into_iter()
+                    .filter_map(|text| {
+                        let stripped = strip_billing_header(text);
+                        (text.is_empty() || !stripped.is_empty()).then_some(stripped)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }),
+    }
+}
+
+/// `text` without Claude Code's billing header line.
+fn strip_billing_header(text: &str) -> String {
+    let mut text = text.to_owned();
+    strip_billing_header_line(&mut text);
+    text
+}
+
+/// System content for merged text; nothing left after the billing header is
+/// stripped gives no parts, as `strip_system_billing_headers` does.
+fn system_content(text: String) -> ChatContent {
+    if text.is_empty() {
+        ChatContent::Parts(Vec::new())
+    } else {
+        ChatContent::Text(text)
+    }
 }
 
 /// Convert message content into internal chat content.
@@ -1866,6 +1931,114 @@ mod tests {
                 "{input_audio} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn instructions_merge_only_leading_system_items() {
+        let input = serde_json::from_value(json!([
+            {"role": "system", "content": "a"},
+            {
+                "type": "message",
+                "role": "system",
+                "content": [
+                    {"type": "input_text", "text": "b"},
+                    {"type": "input_text", "text": "c"}
+                ]
+            },
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": "d"}
+        ]))
+        .expect("deserialize Responses input");
+
+        let (messages, _) =
+            convert_input(&Some("inst".to_string()), input).expect("convert Responses input");
+        assert_eq!(
+            messages,
+            [
+                ChatMessage::system("inst\n\na\n\nb\nc".to_string()),
+                ChatMessage::user("hi".to_string()),
+                ChatMessage::system(ChatContent::Text("d".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn instructions_merge_stops_at_a_system_item_with_media() {
+        let input = serde_json::from_value(json!([
+            {
+                "type": "message",
+                "role": "system",
+                "content": [
+                    {"type": "input_text", "text": "a"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AA=="}
+                ]
+            },
+            {"role": "system", "content": "b"},
+            {"role": "user", "content": "hi"}
+        ]))
+        .expect("deserialize Responses input");
+
+        let (messages, _) =
+            convert_input(&Some("inst".to_string()), input).expect("convert Responses input");
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0], ChatMessage::system("inst".to_string()));
+        assert_eq!(
+            messages[2],
+            ChatMessage::system(ChatContent::Text("b".to_string()))
+        );
+    }
+
+    #[test]
+    fn instructions_merge_strips_each_billing_header() {
+        let header = "x-anthropic-billing-header: cc_version=2.1.220.300; cch=7adab;";
+        let input = serde_json::from_value(json!([
+            {"role": "system", "content": format!("{header}\na")},
+            {
+                "type": "message",
+                "role": "system",
+                "content": [
+                    {"type": "input_text", "text": header},
+                    {"type": "input_text", "text": "b"}
+                ]
+            },
+            {"role": "system", "content": header},
+            {"role": "user", "content": "hi"}
+        ]))
+        .expect("deserialize Responses input");
+
+        let (messages, _) = convert_input(&Some(format!("{header}\ninst")), input)
+            .expect("convert Responses input");
+        assert_eq!(
+            messages,
+            [
+                ChatMessage::system("inst\n\na\n\nb".to_string()),
+                ChatMessage::user("hi".to_string()),
+            ]
+        );
+
+        // Nothing left after stripping gives an empty system message, as for
+        // a header-only system item.
+        let input = serde_json::from_value(json!("hi")).expect("deserialize Responses input");
+        let (messages, _) =
+            convert_input(&Some(header.to_string()), input).expect("convert Responses input");
+        assert_eq!(
+            messages[0],
+            ChatMessage::system(ChatContent::Parts(Vec::new()))
+        );
+    }
+
+    #[test]
+    fn instructions_precede_text_input() {
+        let input = serde_json::from_value(json!("hi")).expect("deserialize Responses input");
+        let (messages, _) =
+            convert_input(&Some("inst".to_string()), input).expect("convert Responses input");
+        assert_eq!(
+            messages,
+            [
+                ChatMessage::system("inst".to_string()),
+                ChatMessage::user("hi".to_string()),
+            ]
+        );
     }
 
     #[test]
