@@ -28,7 +28,7 @@ an unusable one. Charging a roundoff per operation instead declares the router's
 scores to 1.5e-3 of themselves and leaves 61 of the sweep's 642 rows with the
 top-6 boundary inside the bound, one row in eleven. Replayed, the scores come
 out between 4e-5 and 1.6e-4, within a factor of two of the floor the router's
-own GEMV sets, and 2 rows of 642 overlap.
+own GEMV sets, and 3 rows of 642 overlap.
 
 **The routing is read, not inferred.** `DSV41MonoLayer.route_view` hands back
 the experts the kernel picked. Which expert ran is a discrete choice that no
@@ -38,9 +38,17 @@ that as a numerical failure somewhere else entirely. The router's own path is
 deep (the collapse, the RMSNorm, a GEMV over K=5120, an exponential, a softplus
 and a square root), and the one piece of it that cannot be replayed is
 `hw_rsq`, one ulp by the ISA, which is a single common factor a token rather
-than a per-column noise. `max_undetermined` is 0.0: of the two rows in the
-sweep whose score bounds overlap the top-6 boundary, neither may be excused
-unless the kernel actually picks differently there.
+than a per-column noise. `max_undetermined` is 0.0: of the three rows in the
+sweep whose score bounds overlap the top-6 boundary, none may be excused unless
+the kernel picks differently there first, and over the measured sweep none did.
+
+`max_overlapping` is 2, which is the separate claim that the bound is tight.
+It caps how many rows of one width may overlap at all, which is the only thing
+holding the declared scores down from above: a bound declared far too wide
+excuses nothing, matches every pick and makes `Routing.admissible` easier, so
+without this cap it would be invisible to every other assertion in the suite.
+The measured maximum at any width is 1, and 2 leaves one row of headroom for
+an arch whose RNG stream puts its near-ties elsewhere.
 
 **The MoE output is not declared, and cannot be.** `out` is two FP8 GEMVs with
 an FP8 requantization between them. The requantization's step (an E4M3 ulp, 12%
@@ -56,6 +64,15 @@ reproduced expert operand and the tightest defensible rounding fallback. So
 this is a property of the arithmetic, not of how hard this file tries, and
 nothing short of a non-worst-case model of `bounds._FP8_BLOCK_PRECISION` would
 change it. Reported to RFC #68016 rather than papered over with a tolerance.
+
+Not bounding `out` is not the same as not looking at it, though, and the two
+should not be confused. No other check here reaches the expert path at all: the
+bound checks compare `res_out`, which the fold produces before any expert runs,
+and the routing check compares which experts were picked rather than what they
+produced. So `test_the_moe_output_is_live` holds `out` to the two things that
+can be asserted of it without a tolerance, that it is finite and that every
+token row was written, which is what an all-NaN expert path or a combine that
+never ran would fail.
 
 Deliberate limits, each with its reason:
 
@@ -90,7 +107,6 @@ from tests.utils import (
 from vllm.platforms import current_platform
 
 TP = 4
-PACKAGE = "vllm/models/deepseek_v41/amd/mono"
 
 # ---------------------------------------------------------------- shapes
 # Mirrored from the kernel rather than imported, so that one of them changing
@@ -645,7 +661,7 @@ def declare_ffn(inputs: FFNInputs) -> Declared:
 class DSV41MonoFFN:
     """`DecodeSpec` over `DSV41MonoLayer.ffn` on one TP rank.
 
-    Stateful only in its caches. All four checks of the suite run against one
+    Stateful only in its caches. Every check of the suite runs against one
     instance at one width, and the declaration is the expensive half of this
     file, so `build`, `declare` and `run` are each memoized: recomputing the
     declaration for the routing check would double the step for nothing, and
@@ -658,17 +674,27 @@ class DSV41MonoFFN:
     device: torch.device
     widths: tuple[int, ...]
     max_width: int
-    # Both stay at zero. Over the 29 widths of the sweep (642 rows, seed =
-    # width) exactly 2 rows have the top-6 boundary inside the declared score
-    # bound, at widths 5 and 41, and width 41's survives a seam declared
-    # exactly, so it is a near-tie of the router rather than slack in this
-    # file. Neither is charged here: the cap counts rows the excusal actually
-    # carried, and the kernel has to pick the other side first.
+    # Nothing is excused, and over the sweep nothing has needed to be: across
+    # the 29 widths (642 rows, seed = width) the kernel picked the reference's
+    # six experts in every row. This cap counts only rows the excusal actually
+    # carried, so it stays at zero whether or not a bound happens to overlap.
     max_undetermined: float = 0.0
+    # How wide the score bound is, which is the separate question. Measured on
+    # a TP4 MI355X over the same sweep: 3 rows of 642 have the top-6 boundary
+    # inside the declared score bound, at widths 18, 19 and 48, one row each,
+    # so the measured maximum at any one width is 1.
+    #
+    # Declared at 2, one row of headroom. `build_inputs` draws on the device,
+    # so a different arch walks a different RNG stream and lands its near-ties
+    # in different rows; the gfx942 arm has not been swept yet. The headroom
+    # costs nothing against what this cap is for: an unpinned router bound
+    # leaves 14 of 48 rows overlapping at the widest width (see the PR's
+    # measurement), which 2 still rejects by a factor of seven.
+    max_overlapping: int = 2
     max_excused: float = 0.0  # `vllm()` is None, so there is nothing to excuse
     _built: dict[int, FFNInputs] = field(default_factory=dict)
     _declared: dict[int, Declared] = field(default_factory=dict)
-    _ran: dict[int, torch.Tensor] = field(default_factory=dict)
+    _ran: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
 
     def build(self, width: int, seed: int) -> FFNInputs:
         if width not in self._built:
@@ -683,15 +709,14 @@ class DSV41MonoFFN:
     def declare(self, inputs: FFNInputs) -> B.Bounded:
         return self._declaration(inputs).res
 
-    def run(self, inputs: FFNInputs) -> torch.Tensor:
-        """The launch's `res_out`, the folded mHC streams the next layer reads.
+    def _launch(self, inputs: FFNInputs) -> tuple[torch.Tensor, torch.Tensor]:
+        """One memoized launch, as `(out, res_out)`.
 
         The whole FFN runs: the router, both expert paths and the MoE's
         all-reduce all execute, and `route` reads the picks the same launch
-        made. `out` is the one thing this file does not compare, for the reason
-        the module docstring gives."""
+        made."""
         if inputs.width not in self._ran:
-            _, res_out, *_ = self.layer.ffn(
+            out, res_out, *_ = self.layer.ffn(
                 inputs.weights[self.rank],
                 inputs.part[self.rank],
                 inputs.residual,
@@ -701,8 +726,22 @@ class DSV41MonoFFN:
                 topk=TOPK,
             )
             torch.accelerator.synchronize()
-            self._ran[inputs.width] = res_out
+            self._ran[inputs.width] = (out, res_out)
         return self._ran[inputs.width]
+
+    def run(self, inputs: FFNInputs) -> torch.Tensor:
+        """The launch's `res_out`, the folded mHC streams the next layer reads.
+
+        `out` is the one thing this file does not *bound*, for the reason the
+        module docstring gives. It is still held to being finite and written,
+        by `test_the_moe_output_is_live`, which reads it through
+        `moe_output`."""
+        return self._launch(inputs)[1]
+
+    def moe_output(self, inputs: FFNInputs) -> torch.Tensor:
+        """The launch's `out`, the MoE result after the top-6 combine and the
+        all-reduce. Same launch as `run`, not a second one."""
+        return self._launch(inputs)[0]
 
     def supports(self, width: int) -> bool:
         return self.layer.supports(width)
@@ -752,19 +791,44 @@ class DSV41MonoFFNNumerics(N.DecodeNumerics):
     process has no TP group. The collected surface is
     `test_the_ffn_meets_its_declared_numerics` below, which starts the workers;
     this class is what each of them instantiates once and walks with
-    `check_one`."""
+    `check_all`."""
 
-    package = PACKAGE
+    # A string literal rather than `PACKAGE`: the static gate reads this
+    # without importing the file, and a name it would have to resolve reads as
+    # no declaration at all.
+    package = "vllm/models/deepseek_v41/amd/mono"
+    # Which collected test runs this class, since pytest does not collect it by
+    # name. Without it the gate cannot tell a deliberately uncollected adapter
+    # from one that is silently never run.
+    driven_by = "test_the_ffn_meets_its_declared_numerics"
     widths = _widths()
     max_width = _max_width()
 
+    def test_the_moe_output_is_live(self, spec: "DSV41MonoFFN", width: int):
+        """`out` cannot be bounded, for the reason the module docstring gives,
+        but it is still two FP8 GEMVs, a requantization, the top-6 combine and
+        an all-reduce, and no other check here reaches any of it.
 
-CHECKS = (
-    "test_the_decode_lands_within_its_declared_bound",
-    "test_the_declared_bound_can_tell_the_answer_from_a_wrong_one",
-    "test_the_routing_matches_the_reference_exactly",
-    "test_a_width_past_the_maximum_is_refused",
-)
+        Left unexamined that is a whole expert path which can return NaN, or
+        never be written at all, with this suite green: the two bound checks
+        compare `res_out`, which the fold produces before the experts run, and
+        the routing check compares picks rather than what was done with them.
+        Being unable to say how close `out` is to right is not a reason to
+        decline to notice that it is missing. Finiteness and a non-empty row
+        are what can be asserted without inventing a tolerance, and an all-NaN
+        or never-written expert path fails both."""
+        out = spec.moe_output(spec.build(width, seed=width))
+        assert out.shape == (width, HIDDEN), (
+            f"width {width}: the MoE output is {tuple(out.shape)}, not "
+            f"{(width, HIDDEN)}"
+        )
+        N.assert_finite(out, "the MoE output", width)
+        empty = ~(out != 0).any(dim=-1)
+        assert not empty.any(), (
+            f"width {width}: {int(empty.sum())} token rows of the MoE output "
+            f"are entirely zero, first at {int(empty.nonzero()[0])}. Nothing "
+            "the experts or the combine produced reached those tokens."
+        )
 
 
 def _numerics_worker(monkeypatch, tp_size, pp_size, rank, port, width):
@@ -790,8 +854,15 @@ def _numerics_worker(monkeypatch, tp_size, pp_size, rank, port, width):
             widths=suite.widths,
             max_width=suite.max_width,
         )
-        for name in CHECKS:
-            suite.check_one(name, spec, width)
+        # Every check the suite has, read off the class rather than listed
+        # here: a check added to the contract has to reach this adapter without
+        # this file being edited, or the gate goes on reporting the package
+        # covered while one fewer check runs.
+        ran = suite.check_all(spec, width)
+        assert len(ran) >= 5, (
+            f"rank {rank} ran only {len(ran)} checks ({list(ran)}), which is "
+            "fewer than the four of the contract plus this adapter's own"
+        )
 
 
 @ray.remote(num_gpus=1, max_calls=1)
@@ -825,11 +896,11 @@ class _At:
 def test_the_ffn_meets_its_declared_numerics(
     monkeypatch: pytest.MonkeyPatch, width: int
 ):
-    """All four checks of the T2 suite at one width, at TP4.
+    """Every check of the T2 suite at one width, at TP4.
 
     One id a width rather than one a check, because each id costs a Ray cluster,
     a layer build on every rank and a float64 declaration over most of 384
-    experts: four launches a width would pay all of that four times over to
-    assert four things about the same numbers. The sweep stays one id a width,
-    which is what lets a CI step name a single one."""
+    experts: a launch per check would pay all of that over again to assert one
+    more thing about the same numbers. The sweep stays one id a width, which is
+    what lets a CI step name a single one."""
     multi_process_parallel(monkeypatch, TP, 1, _At(width))

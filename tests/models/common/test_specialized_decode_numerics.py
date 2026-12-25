@@ -23,6 +23,7 @@ No GPU, no FlyDSL, no device code.
 
 import math
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 import torch
@@ -90,6 +91,7 @@ class SyntheticDecode:
     widths: tuple[int, ...] = WIDTHS
     max_width: int = MAX_WIDTH
     max_undetermined: float = 0.0
+    max_overlapping: int = 0
     max_excused: float = 0.0
 
     def build(self, width: int, seed: int) -> _Weights:
@@ -398,6 +400,85 @@ def test_an_adapter_naming_a_package_that_does_not_exist_is_refused_at_import():
         )
 
 
+def test_a_real_package_is_accepted_from_the_layout_ci_actually_runs():
+    """The `package` check has to pass where CI runs it, not only in a
+    checkout.
+
+    `docker/Dockerfile.rocm` copies the tree with `--exclude=vllm` and puts the
+    package under `/vllm-workspace/src`, so `/vllm-workspace/vllm` does not
+    exist and rooting the check at this file alone rejects every correct
+    `package` the moment CI imports one. The roots are therefore the checkout
+    *and* the directory `vllm` imports from, and this holds both to being real
+    and to one of them actually containing a package that exists."""
+    roots = N.package_roots()
+    assert roots, "no root at all would make the check vacuous"
+    assert N.CHECKOUT_ROOT in roots
+
+    import vllm
+
+    installed = Path(vllm.__file__).resolve().parents[1]
+    assert installed in roots, (
+        f"the directory vllm imports from ({installed}) has to be a root, or "
+        "an adapter is refused wherever vllm is not beside tests/"
+    )
+
+    # An arbitrary real package, declared the way an adapter declares it. Held
+    # against the installed root specifically, because in the CI image that is
+    # the only one of the two that resolves.
+    real = "vllm/models/deepseek_v41/amd/mono"
+    assert (installed / real).is_dir(), (
+        f"{real} is not under {installed}, so an adapter naming it would be "
+        "refused wherever the checkout root is not also the import root"
+    )
+    type(
+        "Placed",
+        (N.DecodeNumerics,),
+        {"package": real, "widths": WIDTHS, "max_width": MAX_WIDTH},
+    )
+
+
+def test_the_suite_runs_every_check_it_has_rather_than_a_written_list():
+    """A multi-GPU adapter reaches the suite through `check_all`, not through
+    collection, so what it runs has to be read off the class.
+
+    A written list of check names is the failure this prevents: it stays green
+    while running one fewer check than the suite has, and the static gate goes
+    on reporting the package covered."""
+    declared = set(N.DecodeNumerics.checks())
+    expected = {
+        name
+        for name in vars(N.DecodeNumerics)
+        if name.startswith("test_") and callable(vars(N.DecodeNumerics)[name])
+    }
+    assert declared == expected, "every check of the contract, and only those"
+    assert len(declared) >= 4, "the contract has not shrunk silently"
+
+    ran: list[str] = []
+
+    class Recording(N.DecodeNumerics):
+        package = None
+        widths = WIDTHS
+        max_width = MAX_WIDTH
+
+        def check_one(self, name, spec, width):
+            ran.append(name)
+
+    assert Recording().check_all(SyntheticDecode(), WIDTHS[0]) == tuple(ran)
+    assert set(ran) == declared, "check_all walks the whole suite"
+
+    # A subclass that adds a check of its own gets it run too, which is how a
+    # model-specific check reaches the same walk.
+    class Extended(Recording):
+        package = None
+        widths = WIDTHS
+        max_width = MAX_WIDTH
+
+        def test_something_only_this_decode_has(self, spec, width):
+            pass
+
+    assert "test_something_only_this_decode_has" in Extended.checks()
+
+
 def test_an_adapter_whose_declared_widths_are_empty_is_refused_at_import():
     """An empty sweep collects nothing, which reads as "this decode has no
     tests to run" rather than as a bad declaration."""
@@ -520,11 +601,61 @@ def test_a_near_tie_the_kernel_got_right_is_reported_and_not_charged():
 
     @dataclass(frozen=True)
     class Tied(SyntheticDecode):
+        # Every row of this construction overlaps, and the width is the whole
+        # sample, so the overlap is declared rather than charged to the cap
+        # that counts excusals. The two caps are separate on purpose: this one
+        # says the bound is wide, the other says the excusal was used, and only
+        # the second is at 0.0 here.
+        max_overlapping: int = WIDTHS[0]
+
         def route(self, inputs: _Weights) -> N.Routing:
             return seated
 
     # Passes at `max_undetermined` of 0.0, where charging the row would not.
     N.DecodeNumerics().test_the_routing_matches_the_reference_exactly(Tied(), WIDTHS[0])
+
+
+def test_a_score_bound_wide_enough_to_excuse_everything_is_rejected():
+    """The cap that holds the score bound down from above.
+
+    `max_undetermined` cannot do it: widen the declared scores without limit
+    and a correct kernel still picks what the reference picks, so nothing is
+    ever excused and that cap stays satisfied at 0.0. `admissible` cannot do
+    it either, because a wider bound only makes more choices admissible. A
+    declaration could therefore claim scores it has no right to and stay green
+    on every other assertion in the suite, which is what this one catches."""
+    spec = SyntheticDecode()
+    inputs = spec.build(WIDTHS[0], seed=WIDTHS[0])
+    routing = spec.route(inputs)
+    assert not routing.undetermined().any(), "the honest bound overlaps nowhere"
+
+    # Nothing about the kernel changes. Only the declared error widens, past
+    # the gap between the k-th and (k+1)-th scores.
+    gap = routing.scores.value.sort(dim=-1, descending=True).values
+    slack = (gap[:, TOPK - 1] - gap[:, TOPK]).max().item()
+    inflated = N.Routing(
+        routing.chosen,
+        B.Bounded(routing.scores.value, torch.full_like(routing.scores.value, slack)),
+        TOPK,
+    )
+    assert inflated.undetermined().all(), "a bound this wide reaches every expert"
+    chosen = inflated.chosen.sort(dim=-1).values
+    assert (chosen == inflated.reference_choice()).all(), (
+        "the picks are unchanged, which is why the excusal cap cannot see this"
+    )
+    assert inflated.admissible().all(), "and a wider bound only admits more"
+
+    @dataclass(frozen=True)
+    class Overwide(SyntheticDecode):
+        def route(self, inputs: _Weights) -> N.Routing:
+            return inflated
+
+    _rejects(
+        Overwide(),
+        "test_the_routing_matches_the_reference_exactly",
+        "too wide to pin the routing",
+        width=WIDTHS[0],
+    )
 
 
 def test_a_wider_bound_further_down_the_order_leaves_the_route_undetermined():

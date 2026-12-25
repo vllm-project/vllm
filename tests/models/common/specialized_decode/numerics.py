@@ -27,10 +27,11 @@ undetermined, and the excused count is itself asserted.
 A model subclasses `DecodeNumerics`, names the package it covers, and
 overrides the `spec` fixture. A decode that needs more than one GPU cannot
 build its spec in the collecting process, so for those the subclass carries
-the declarations and dispatches into its own workers; see `check_one` for
-that path.
+the declarations and dispatches into its own workers, which walk the suite
+with `check_all`; see `check_one` and `check_all` for that path.
 """
 
+import importlib.util
 import inspect
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -43,10 +44,34 @@ import torch
 from tests.models.common.specialized_decode import bounds as B
 from tests.models.common.specialized_decode import reference as R
 
-# tests/models/common/specialized_decode/numerics.py -> the checkout root, which
-# is what `package` is relative to. Taken from this file rather than from
-# `vllm.__file__`, which only lands in the checkout for an editable install.
-REPO_ROOT = Path(__file__).resolve().parents[4]
+# tests/models/common/specialized_decode/numerics.py -> the checkout root.
+CHECKOUT_ROOT = Path(__file__).resolve().parents[4]
+
+
+def package_roots() -> tuple[Path, ...]:
+    """The directories a repo-relative `package` path may be rooted at.
+
+    Three layouts have to work and no single root covers them. A working
+    checkout has `vllm/` beside `tests/`, so the root is this file's own
+    ancestor. The ROCm CI image does not: `docker/Dockerfile.rocm` copies the
+    tree with `--exclude=vllm` and puts the package under `/vllm-workspace/src`,
+    leaving `/vllm-workspace/vllm` absent, so rooting at this file alone would
+    reject every correct `package` the moment CI ran it. A wheel install puts
+    the package in site-packages, further from the tests again. The last two are
+    both the directory `vllm` imports from, so both roots are tried and a
+    `package` naming a real directory under either one is accepted.
+
+    `find_spec` rather than `import vllm`, so that validating a declaration
+    does not drag the whole package in at class-definition time.
+    """
+    roots = [CHECKOUT_ROOT]
+    try:
+        spec = importlib.util.find_spec("vllm")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None and spec.origin is not None:
+        roots.append(Path(spec.origin).resolve().parents[1])
+    return tuple(dict.fromkeys(roots))
 
 
 # ---------------------------------------------------------------- metrics
@@ -197,7 +222,31 @@ class DecodeSpec(Protocol):
     to one scalar. A row whose bounds overlap but whose experts match the
     reference is reported and not charged: the excusal did no work there, and
     the sweep's small widths would otherwise turn one such row into a fifth of
-    a declared rate."""
+    a declared rate.
+
+    This says how often the excusal was *used*. How wide the bound that offers
+    it is, is `max_overlapping`, and both are needed."""
+
+    max_overlapping: int
+    """How many rows of one width may have the top-k boundary inside their
+    declared score bound at all, asserted.
+
+    Nothing else in this contract constrains the score bound from above.
+    Declare it far too wide and every row becomes undetermined, but a correct
+    kernel still picks what the reference picks, so `max_undetermined` stays at
+    zero and `admissible` only gets easier to satisfy: the declaration would be
+    meaningless and the suite would still be green. This is the check that
+    notices, and it is why charging a row the excusal did not carry was
+    replaced rather than simply dropped.
+
+    An absolute count a width rather than a fraction, because a fraction is not
+    comparable across a sweep: one overlapping row is 20% at width 5 and 2% at
+    width 48, so a single declared fraction either passes vacuously at the wide
+    end or cannot be met at the narrow one.
+
+    Raising it claims the router's scores really do sit that close together
+    that often. Lowering it is always safe, and a decode whose arithmetic
+    tightens should lower it."""
 
     max_excused: float
     """The fraction of elements the vLLM path may excuse, asserted.
@@ -231,7 +280,7 @@ class DecodeSpec(Protocol):
 
 
 # --------------------------------------------------------------- the suite
-def _assert_finite(tensor: torch.Tensor, what: str, width: int) -> None:
+def assert_finite(tensor: torch.Tensor, what: str, width: int) -> None:
     """A NaN is invisible to every comparison below: `nan > bound` is False,
     so a kernel that returns one would pass without a bound ever rejecting
     it. Checked explicitly rather than trusted."""
@@ -307,10 +356,13 @@ class DecodeNumerics:
                     "inherited these would be collected under another decode's "
                     "widths and counted as covering another decode's package."
                 )
-        if cls.package is not None and not (REPO_ROOT / cls.package).is_dir():
+        roots = package_roots()
+        if cls.package is not None and not any(
+            (root / cls.package).is_dir() for root in roots
+        ):
             raise ValueError(
-                f"{cls.__name__}.package is not a directory in this checkout: "
-                f"{cls.package}"
+                f"{cls.__name__}.package is not a directory under any of "
+                f"{[str(root) for root in roots]}: {cls.package}"
             )
         # Fails here rather than at the first parametrized test, where an empty
         # sweep reads as "collected nothing" instead of as a bad declaration.
@@ -345,6 +397,42 @@ class DecodeNumerics:
         else:
             check(spec)
 
+    @classmethod
+    def checks(cls) -> tuple[str, ...]:
+        """Every check of this suite, named, in `dir`'s alphabetical order.
+
+        Read off the class rather than written down, so that a check added to
+        the contract reaches a multi-GPU adapter without that adapter being
+        edited. A written list is the failure this exists to prevent: it stays
+        green while silently running one fewer check than the suite has, and
+        the static gate goes on reporting the package covered.
+
+        Alphabetical rather than source order because `dir` sorts. The checks
+        are independent, so the order only decides which failure a worker
+        reports first, and a stable order is worth more there than a
+        meaningful one. A subclass's own checks are included, which is how a
+        model-specific check joins the same walk."""
+        return tuple(
+            name
+            for name in dir(cls)
+            if name.startswith("test_") and callable(getattr(cls, name, None))
+        )
+
+    def check_all(self, spec: DecodeSpec, width: int) -> tuple[str, ...]:
+        """Run every check of this suite against `spec` at `width`.
+
+        What a multi-GPU adapter's worker calls. Returns the names it ran, so
+        the caller can say in its own assertion how many it expected rather
+        than trusting a walk that found none."""
+        names = self.checks()
+        assert names, (
+            f"{type(self).__name__} has no checks to run, so a worker calling "
+            "this would pass having asserted nothing"
+        )
+        for name in names:
+            self.check_one(name, spec, width)
+        return names
+
     def test_the_decode_lands_within_its_declared_bound(
         self, spec: DecodeSpec, width: int
     ):
@@ -366,9 +454,9 @@ class DecodeNumerics:
             "Every comparison below broadcasts, so a missing or extra "
             "dimension would be compared against without complaint."
         )
-        _assert_finite(result, "the kernel's output", width)
-        _assert_finite(declared.value, "the declared reference", width)
-        _assert_finite(declared.error, "the declared bound", width)
+        assert_finite(result, "the kernel's output", width)
+        assert_finite(declared.value, "the declared reference", width)
+        assert_finite(declared.error, "the declared bound", width)
         gap = (result - declared.value).abs()
         over = gap > declared.error
         advisory = spec.vllm(inputs)
@@ -447,7 +535,13 @@ class DecodeNumerics:
         What the hard assertion holds is narrower than the excusal: the set
         the kernel chose has to be reachable as the top-k within the declared
         bounds (`Routing.admissible`), not merely sit in a row that had some
-        tie somewhere."""
+        tie somewhere.
+
+        The rows that merely overlap are not free either. They are asserted
+        separately against `max_overlapping`, which is what keeps the score
+        bound from widening without limit: a bound that is too wide excuses
+        nothing, matches every pick and makes `admissible` easier, so it is
+        invisible to every other assertion here."""
         _assert_declares_width(spec, width)
         inputs = spec.build(width, seed=width)
         routing = spec.route(inputs)
@@ -458,10 +552,11 @@ class DecodeNumerics:
         differs = (chosen != routing.reference_choice()).any(dim=-1)
         excused = differs & undetermined
         fraction = excused.double().mean().item()
+        overlapping = int(undetermined.sum())
         print(
             f"width {width}: {int(differs.sum())} of {undetermined.numel()} "
             f"rows picked differently, {int(excused.sum())} excused as a "
-            f"near-tie ({fraction:.3%}); {int(undetermined.sum())} rows had "
+            f"near-tie ({fraction:.3%}); {overlapping} rows had "
             "overlapping bounds at all"
         )
         assert fraction <= spec.max_undetermined, (
@@ -470,6 +565,17 @@ class DecodeNumerics:
             f"score bound, over the declared {spec.max_undetermined:.3%}. "
             "Either the router really does near-tie that often or the "
             "declaration overstates its scores."
+        )
+        # The one thing holding the score bound down. Without it a declaration
+        # could widen without limit: the picks would still match, nothing would
+        # be excused, and `admissible` below would only get easier to satisfy.
+        assert overlapping <= spec.max_overlapping, (
+            f"width {width}: {overlapping} of {undetermined.numel()} rows have "
+            "the top-k boundary inside their declared score bound, over the "
+            f"declared {spec.max_overlapping}. The bound offers an excusal on "
+            "that many rows whether or not it was used, so it is too wide to "
+            "pin the routing: emulate more of the router's rounding, or "
+            "declare the reduction depth its GEMV actually has."
         )
         rejected = ~routing.admissible()
         assert not rejected.any(), (

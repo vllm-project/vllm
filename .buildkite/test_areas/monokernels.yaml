@@ -25,7 +25,11 @@ steps:
   dind: false
   device: mi355_4
   num_devices: 4
-  timeout_in_minutes: 40
+  # 60 rather than 40: the DecodeNumerics sweep below adds a measured
+  # 14m48s (29 widths, TP4, MI355X) to a step that was already sized for
+  # what it had. A timeout is a cap and not a reservation, so raising it
+  # costs nothing when the step finishes early.
+  timeout_in_minutes: 60
   working_dir: /vllm-workspace/
   depends_on:
   - image-build-amd
@@ -132,7 +136,11 @@ steps:
   dind: false
   device: mi300_4
   num_devices: 4
-  timeout_in_minutes: 40
+  # 60 rather than 40: the DecodeNumerics sweep below adds a measured
+  # 14m48s (29 widths, TP4, MI355X) to a step that was already sized for
+  # what it had. A timeout is a cap and not a reservation, so raising it
+  # costs nothing when the step finishes early.
+  timeout_in_minutes: 60
   working_dir: /vllm-workspace/
   depends_on:
   - image-build-amd
