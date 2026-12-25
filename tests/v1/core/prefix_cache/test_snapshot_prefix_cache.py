@@ -1829,6 +1829,24 @@ def test_free_queue_walker_uses_block_mode(lazy: bool, nesting: int):
             config._verify_prefix_caching_mode()
 
 
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+@pytest.mark.parametrize("layout", ["mamba", "kimi"])
+def test_delayed_free_keeps_the_last_state(layout: str, mode: str):
+    """The step in flight when a turn stops reaches the next boundary, whose KV is
+    never cached. The connector frees the blocks later. The next turn must still
+    resume from the state at the end of the turn."""
+    scheduler = _load_scheduler(True, mode, groups=LAYOUTS[layout](), num_blocks=64)
+    scheduler.connector.request_finished_all_groups = lambda *_: (True, None)
+    request = _request(list(range(40)), max_tokens=24)
+    scheduler.add_request(request)
+    while not request.is_finished():
+        _step(scheduler)
+    request.num_computed_tokens += 1
+    _step(scheduler, finished_sending={request.request_id})
+    assert not scheduler.requests
+    assert _hit(scheduler, [*request.all_token_ids, 1]) == 48
+
+
 @pytest.mark.parametrize("layout,first_end", [("mamba", 112), ("mamba32", 96)])
 def test_pd_decode_extends_only_kv(layout, first_end):
     scheduler = _load_scheduler(

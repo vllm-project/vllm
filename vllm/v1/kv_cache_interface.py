@@ -935,7 +935,7 @@ class PrefixLookupGroup(NamedTuple):
     ) -> tuple[int, int]:
         """Block indices [start, end) needed to resume this request at the hit."""
         context = self.manager_cls.get_num_required_context_tokens(
-            self.manager_config.params, hit_length, num_request_tokens
+            self.manager_config, hit_length, num_request_tokens
         )
         end = cdiv(hit_length, self.block_size)
         if not context:

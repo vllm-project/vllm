@@ -84,12 +84,10 @@ class SingleTypeKVCacheManager(ABC):
 
     @classmethod
     def get_num_required_context_tokens(
-        cls, params: Params, hit_length: int, num_request_tokens: int
+        cls, config: ManagerConfig, hit_length: int, num_request_tokens: int
     ) -> int:
         """How far back from a hit this group needs cached context to resume.
-
-        Zero means the remaining prefill provides all required context.
-        """
+        Zero means the remaining prefill provides all of it."""
         return hit_length
 
     @classmethod
@@ -700,9 +698,9 @@ class SingleTypeKVCacheManager(ABC):
         # Token boundaries whose reachable tail must be retained under sparse
         # retention: every position a replaying sibling can resume at (see
         # ``replay_boundaries``) and any detected shared-prefix junction.
-        reachable_boundaries = replay_boundaries
+        reachable_boundaries = [*replay_boundaries]
         if request.shared_prefix_boundary:
-            reachable_boundaries = (*replay_boundaries, request.shared_prefix_boundary)
+            reachable_boundaries.append(request.shared_prefix_boundary)
 
         block_mask = self.reachable_block_mask(
             start_block=num_cached_blocks,
@@ -1137,19 +1135,11 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         launch both writes and reads across requests (Inkling's short-conv
         taps) cannot: such a request waits a step, as with Mamba."""
 
-        @property
-        def window_reach(self) -> int:
-            return self.sliding_window - 1 + self.extra_retained_tokens
-
     @classmethod
     def get_num_required_context_tokens(
-        cls,
-        params: SingleTypeKVCacheManager.Params,
-        hit_length: int,
-        num_request_tokens: int,
+        cls, config: ManagerConfig, hit_length: int, num_request_tokens: int
     ) -> int:
-        assert isinstance(params, SlidingWindowManager.Params)
-        return params.window_reach
+        return cls.sliding_window_reach(config)
 
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
@@ -1167,7 +1157,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
     def sliding_window_reach(cls, config: ManagerConfig) -> int:
         params = config.params
         assert isinstance(params, SlidingWindowManager.Params)
-        return params.window_reach
+        return params.sliding_window - 1 + params.extra_retained_tokens
 
     @classmethod
     def max_admission_blocks(
@@ -1726,14 +1716,11 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
 
     @classmethod
     def get_num_required_context_tokens(
-        cls,
-        params: SingleTypeKVCacheManager.Params,
-        hit_length: int,
-        num_request_tokens: int,
+        cls, config: ManagerConfig, hit_length: int, num_request_tokens: int
     ) -> int:
-        assert isinstance(params, DFlashSlidingWindowManager.Params)
         # The drafter first reads its window after the remaining prefill.
-        return max(0, params.window_reach - (num_request_tokens - hit_length))
+        reach = cls.sliding_window_reach(config)
+        return max(0, reach - (num_request_tokens - hit_length))
 
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
         # Draft steps read only from the tail below the target tokens.
@@ -1964,13 +1951,10 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
 
     @classmethod
     def get_num_required_context_tokens(
-        cls,
-        params: SingleTypeKVCacheManager.Params,
-        hit_length: int,
-        num_request_tokens: int,
+        cls, config: ManagerConfig, hit_length: int, num_request_tokens: int
     ) -> int:
-        assert isinstance(params, ChunkedLocalAttentionManager.Params)
-        return hit_length % params.attention_chunk_size
+        assert isinstance(config.params, ChunkedLocalAttentionManager.Params)
+        return hit_length % config.params.attention_chunk_size
 
     @classmethod
     def max_admission_blocks(
@@ -2291,7 +2275,6 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         if (
             self.enable_caching
-            and self.on_checkpoint is None
             and new_computed_blocks
             and new_computed_blocks[-1].block_hash is not None
         ):
@@ -2454,7 +2437,12 @@ class MambaManager(SingleTypeKVCacheManager):
             resume_idx = self._decode_resume_block_idx(
                 request_id, processed_computed_tokens, num_prompt_tokens
             )
-            if resume_idx is not None:
+            blocks = self.req_to_blocks.get(request_id, [])
+            if (
+                resume_idx is not None
+                and resume_idx < len(blocks)
+                and not blocks[resume_idx].is_null
+            ):
                 # Hold one common-boundary state; `_remove_blocks_in_range`
                 # retires the previous one and the states in between.
                 self._decode_resume_blocks[request_id] = resume_idx
@@ -2895,10 +2883,7 @@ class MambaManager(SingleTypeKVCacheManager):
 
     @classmethod
     def get_num_required_context_tokens(
-        cls,
-        params: SingleTypeKVCacheManager.Params,
-        hit_length: int,
-        num_request_tokens: int,
+        cls, config: ManagerConfig, hit_length: int, num_request_tokens: int
     ) -> int:
         return 1
 
@@ -2911,10 +2896,6 @@ class MambaManager(SingleTypeKVCacheManager):
 
     def _record_cached_boundary(self, request_id: str, block: KVCacheBlock) -> None:
         assert block.block_hash is not None and block.block_hash_num_tokens is not None
-        if self.on_checkpoint is not None:
-            self.on_checkpoint(
-                request_id, self.kv_cache_group_id, block.block_hash_num_tokens, block
-            )
         self._record_tip(request_id, block)
         self._pending_boundary_state_offloads.append(
             (request_id, self.kv_cache_group_id, block, block.block_hash_num_tokens)
@@ -2951,24 +2932,16 @@ class MambaManager(SingleTypeKVCacheManager):
                     self._record_cached_boundary(request.request_id, block)
 
     def _decode_resume_block_idx(
-        self,
-        request_id: str,
-        processed_tokens: int,
-        num_prompt_tokens: int,
-        *,
-        preempted: bool = False,
+        self, request_id: str, processed_tokens: int, num_prompt_tokens: int
     ) -> int | None:
-        """Decode retains the latest boundary. A preempted prefill can only
-        reuse the state at the exact end of its last completed chunk."""
+        """Index of the state block at the latest common boundary past the
+        prompt, or `None` if there is none."""
         boundary = round_down(processed_tokens, self.scheduler_block_size)
         idx = boundary // self.block_size - 1
-        if idx < 0 or (
-            idx < num_prompt_tokens // self.block_size
-            and not (preempted and processed_tokens == boundary)
-        ):
+        if idx < num_prompt_tokens // self.block_size:
             return None
         blocks = self.req_to_blocks.get(request_id, ())
-        if idx >= len(blocks) or blocks[idx].is_null:
+        if idx < len(blocks) and blocks[idx].is_null:
             return None
         if self.prefix_caching and idx in self._mid_block_states.get(request_id, ()):
             return None
@@ -2976,34 +2949,40 @@ class MambaManager(SingleTypeKVCacheManager):
 
     def cache_retained_blocks(self, request: Request) -> None:
         """Cache the held latest decode-crossed boundary state."""
-        processed = request.num_processed_tokens
+        # A preempted prefill resumes at the end of its last chunk.
         preempted = (
             self.on_checkpoint is not None
             and request.status == RequestStatus.PREEMPTED
-            and 0 < processed < request.num_prompt_tokens
+            and request.num_processed_tokens < request.num_prompt_tokens
+            and request.num_processed_tokens % self.scheduler_block_size == 0
         )
-        if not self.keep_decode_resume_state and not preempted:
-            return
-        rid = request.request_id
-        idx = self._decode_resume_block_idx(
-            rid, processed, request.num_prompt_tokens, preempted=preempted
-        )
-        if idx is None:
-            return
-        blocks = self.req_to_blocks[rid]
-        hashed = len(request.block_hashes) * self.block_pool.hash_block_size
-        if blocks[idx].block_hash is not None or hashed < (idx + 1) * self.block_size:
-            return
-        self.block_pool.cache_full_blocks(
-            request=request,
-            blocks=blocks,
-            num_cached_blocks=idx,
-            num_full_blocks=idx + 1,
-            block_size=self.block_size,
-            kv_cache_group_id=self.kv_cache_group_id,
-            materialized=True,
-        )
-        self._record_tip(rid, blocks[idx])
+        if self.keep_decode_resume_state or preempted:
+            blocks = self.req_to_blocks.get(request.request_id, [])
+            idx = self._decode_resume_block_idx(
+                request.request_id,
+                max(0, request.num_computed_tokens - request.num_in_flight_tokens),
+                0 if preempted else request.num_prompt_tokens,
+            )
+            num_hashed_tokens = (
+                len(request.block_hashes) * self.block_pool.hash_block_size
+            )
+            if (
+                idx is not None
+                and idx < len(blocks)
+                and not blocks[idx].is_null
+                and blocks[idx].block_hash is None
+                and num_hashed_tokens >= (idx + 1) * self.block_size
+            ):
+                self.block_pool.cache_full_blocks(
+                    request=request,
+                    blocks=blocks,
+                    num_cached_blocks=idx,
+                    num_full_blocks=idx + 1,
+                    block_size=self.block_size,
+                    kv_cache_group_id=self.kv_cache_group_id,
+                    materialized=True,
+                )
+                self._record_tip(request.request_id, blocks[idx])
 
     def cache_blocks_on_free(self, request: Request) -> None:
         """Cache the held latest decode-crossed boundary state and deprioritize
@@ -3016,18 +2995,17 @@ class MambaManager(SingleTypeKVCacheManager):
             table = self.req_to_blocks.get(request.request_id, ())
             i = end // self.block_size - 1
             if 0 <= i < len(table) and table[i].block_hash_num_tokens == end:
-                self.on_checkpoint(
-                    request.request_id, self.kv_cache_group_id, end, table[i]
-                )
+                self._record_tip(request.request_id, table[i])
         elif self.enable_caching:
             self._deprioritize_superseded_state(request)
 
     def _record_tip(self, request_id: str, block: KVCacheBlock) -> None:
-        if (
-            self.on_checkpoint is not None
-            or block.block_hash is None
-            or block.block_hash_num_tokens is None
-        ):
+        if block.block_hash is None or block.block_hash_num_tokens is None:
+            return
+        if self.on_checkpoint is not None:
+            self.on_checkpoint(
+                request_id, self.kv_cache_group_id, block.block_hash_num_tokens, block
+            )
             return
         prev = self._req_tip.get(request_id)
         if prev is None or block.block_hash_num_tokens > prev[0]:
@@ -3136,14 +3114,10 @@ class MambaManager(SingleTypeKVCacheManager):
             kv_cache_group_id=self.kv_cache_group_id,
             block_size=self.block_size,
         )
-        if partial_hash is not None:
-            if (
-                self.on_checkpoint is not None
-                and block_idx >= self.num_cached_block.get(request.request_id, 0)
-            ):
-                self.on_checkpoint(
-                    request.request_id, self.kv_cache_group_id, num_tokens, source_block
-                )
+        if partial_hash is not None and (
+            self.on_checkpoint is None
+            or block_idx >= self.num_cached_block.get(request.request_id, 0)
+        ):
             self._record_tip(request.request_id, source_block)
         if partial_hash is not None and num_tokens % self.block_size:
             self._partial_hit_reqs[request.request_id] = (block_idx, source_block)
