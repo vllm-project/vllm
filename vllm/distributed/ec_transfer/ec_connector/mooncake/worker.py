@@ -369,14 +369,26 @@ class ECMooncakeWorker:
         results: list[_T | None] = [None] * len(tasks)
         error: BaseException | None = None
         for index, task in enumerate(tasks[1:], 1):
+            accepted: Future[bool] = Future()
+            ready = False
             try:
-                future = self._shard_executor().submit(task)
+                future = cast(
+                    Future[_T],
+                    self._shard_executor().submit(
+                        lambda task=task, accepted=accepted: (
+                            task() if accepted.result() else None
+                        )
+                    ),
+                )
+                futures.append((index, future))
+                if on_submit is not None:
+                    on_submit(index, future)
+                ready = True
             except Exception as exc:
                 error = exc
                 break
-            futures.append((index, future))
-            if on_submit is not None:
-                on_submit(index, future)
+            finally:
+                accepted.set_result(ready)
         if error is None:
             try:
                 results[0] = tasks[0]()
@@ -753,7 +765,7 @@ class ECMooncakeWorker:
                     registered_sources = self._transfer.acquire_sources(tensors)
                 addresses = [tensor.data_ptr() for tensor in sources]
                 shared_put = False
-                p2p_done = False
+                p2p_settled = False
                 try:
                     if staged is not None and self._output_store is not None:
                         backend = self._output_store
@@ -815,11 +827,16 @@ class ECMooncakeWorker:
                     writes: list[Callable[[], None]] = [
                         partial(write, *session) for session in sessions
                     ]
-                    self._run_fanout(writes, track_write)
-                    p2p_done = True
+                    try:
+                        self._run_fanout(writes, track_write)
+                    except _FanoutError:
+                        # Every started write settled before the fanout failed.
+                        p2p_settled = True
+                        raise
+                    p2p_settled = True
                 finally:
                     if staged is not None:
-                        if shared_put and not p2p_done:
+                        if shared_put and not p2p_settled:
                             self._producer_memory.poison(staged)
                             self._output_store.store_client._poison(
                                 [self._producer_memory, staged]

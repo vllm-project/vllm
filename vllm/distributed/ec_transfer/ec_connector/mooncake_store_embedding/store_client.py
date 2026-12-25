@@ -342,12 +342,16 @@ class MooncakeEmbeddingStoreClient:
         if not keys:
             return []
 
-        states = self.store.batch_is_exist(keys)
-        if len(states) != len(keys):
-            raise RuntimeError(
-                "Mooncake Store returned an unexpected number of lookup results"
-            )
-        return [state == 1 for state in states]
+        # Lookup does not borrow payload buffers, so failure permits fallback.
+        try:
+            states = self.store.batch_is_exist(keys)
+            if len(states) != len(keys):
+                raise ValueError("Unexpected number of Store lookup results")
+            return [state == 1 for state in states]
+        except Exception as error:
+            raise EmbeddingStoreOperationError(
+                f"Mooncake Store lookup failed: {error}"
+            ) from error
 
     def load_tensors(
         self, expected: Mapping[str, TensorSpec], device: torch.device | str

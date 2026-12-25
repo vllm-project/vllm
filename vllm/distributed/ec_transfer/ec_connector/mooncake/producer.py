@@ -197,10 +197,20 @@ class ProducerPushManager:
                     grouped.setdefault(key, []).append(record)
             batches = list(grouped.values())
             for records in batches:
-                future = executor.submit(run_batch, records)
-                for record in records:
-                    record.batch_future = future
-                    self._batch_ids[record.spec.transfer_id] = None
+                accepted: Future[bool] = Future()
+                ready = False
+                try:
+                    future = executor.submit(
+                        lambda records=records, accepted=accepted: (
+                            run_batch(records) if accepted.result() else None
+                        )
+                    )
+                    for record in records:
+                        record.batch_future = future
+                        self._batch_ids[record.spec.transfer_id] = None
+                    ready = True
+                finally:
+                    accepted.set_result(ready)
         return pending_event
 
     def resolve_reservations(self, record: ProducerPushRecord) -> list[dict[str, Any]]:
