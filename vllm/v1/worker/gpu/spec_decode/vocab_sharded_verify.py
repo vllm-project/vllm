@@ -783,20 +783,6 @@ def shard_columns(
     )
 
 
-def gather_draft_logits(
-    cache: DraftLogitsCache, idx_mapping: torch.Tensor, num_steps: int
-) -> None:
-    """Complete the rows `idx_mapping` of a cache whose ranks each wrote only
-    their vocabulary columns, for verification on full rows."""
-    assert cache.vocab_shard is not None and cache.row_mapping is None
-    start, end, width = cache.vocab_shard
-    rows = idx_mapping.long()
-    local = cache.values.new_zeros(rows.numel(), num_steps, width)
-    local[..., : end - start] = cache.values[rows, :num_steps, start:end]
-    full = tensor_model_parallel_all_gather(local, dim=-1)
-    cache.values[rows, :num_steps] = full[..., : cache.values.shape[-1]]
-
-
 class VocabShardedVerifier:
     """Verifies a step's drafts on the vocabulary shards when the batch allows
     it, and otherwise leaves the step to the gathered path."""
@@ -872,14 +858,7 @@ class VocabShardedVerifier:
         verifier = cls(
             model, sampler, rejection_sampler, start, end - start, masked_columns
         )
-        draft_logits = None
-        if speculator is not None:
-            # A drafter may then draft on these columns only.
-            speculator.vocab_shard = (start, end, width)
-            draft_logits = speculator.draft_logits
-        if draft_logits is not None:
-            # A drafter may then write only these columns of its rows.
-            draft_logits.vocab_shard = (start, end, width)
+        draft_logits = speculator.draft_logits if speculator is not None else None
         _VerifierWarmup(verifier, local_logits, draft_logits).register_warmup()
         return verifier
 
@@ -977,16 +956,6 @@ class VocabShardedVerifier:
         reason = self.unsupported_reason(input_batch, grammar_output)
         if reason is not None:
             logger.debug_once("Vocab-sharded verification skipped a step: %s.", reason)
-            if (
-                draft_logits is not None
-                and draft_logits.vocab_shard_only
-                and input_batch.num_draft_tokens
-            ):
-                gather_draft_logits(
-                    draft_logits,
-                    input_batch.idx_mapping,
-                    self.rejection_sampler.num_speculative_steps,
-                )
             return None
 
         states = self.sampler.sampling_states

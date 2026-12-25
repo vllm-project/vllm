@@ -88,9 +88,6 @@ class BaseSpeculator(ABC):
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
-    # (start, end, shard width) when verification reads only this TP rank's
-    # vocabulary columns [start, end) (vocab-sharded verification).
-    vocab_shard: tuple[int, int, int] | None = None
 
     @abstractmethod
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
