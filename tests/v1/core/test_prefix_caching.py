@@ -729,7 +729,9 @@ def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
     retry = make_request("retry", tokens, HISPARSE_BLOCK_SIZE, sha256)
     connector.on_new_request(retry)
     if available_tokens:
-        assert store.lookup(keys[0], ReqContext(retry.request_id)) is LookupResult.HIT
+        assert (
+            store.lookup([keys[0]], ReqContext(retry.request_id))[0] is LookupResult.HIT
+        )
     _, local, _, _ = Scheduler._get_local_prefix_cache_hit(scheduler, retry)
     assert local == 0
     assert connector.get_num_new_matched_tokens(retry, local) == (0, False)

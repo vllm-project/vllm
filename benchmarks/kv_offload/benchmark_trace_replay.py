@@ -124,9 +124,9 @@ def replay(
         gpu_hits = 0
         while gpu_hits < max_hits and keys[gpu_hits] in gpu_cache:
             gpu_hits += 1
-        hits = gpu_hits
-        while hits < max_hits and manager.lookup(keys[hits], ctx) is LookupResult.HIT:
-            hits += 1
+        found = manager.lookup(keys[gpu_hits:max_hits], ctx)
+        misses = (n for n, result in enumerate(found) if result is not LookupResult.HIT)
+        hits = gpu_hits + next(misses, len(found))
 
         loaded = keys[gpu_hits:hits]
         if loaded:

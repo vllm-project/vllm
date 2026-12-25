@@ -11,6 +11,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     ClassVar,
+    Generic,
     NamedTuple,
     NewType,
     Protocol,
@@ -19,6 +20,7 @@ from typing import (
 
 import numpy as np
 import torch
+from typing_extensions import TypeVar
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
@@ -211,6 +213,9 @@ class LoadStoreSpec:
     """
 
 
+_LoadStoreSpecT = TypeVar("_LoadStoreSpecT", bound=LoadStoreSpec, default=LoadStoreSpec)
+
+
 @runtime_checkable
 class SupportsChunkSelection(Protocol):
     """Select destination chunks by index in PrepareStoreOutput.keys_to_store."""
@@ -219,11 +224,11 @@ class SupportsChunkSelection(Protocol):
 
 
 @dataclass(slots=True)
-class PrepareStoreOutput:
+class PrepareStoreOutput(Generic[_LoadStoreSpecT]):
     # Accepted keys in offered order. When store_spec implements
     # SupportsChunkSelection, keys are unique with one destination chunk per key.
     keys_to_store: list[OffloadKey]
-    store_spec: LoadStoreSpec
+    store_spec: _LoadStoreSpecT
     evicted_keys: list[OffloadKey]
     # Offered keys to offer again because the manager had no room. Within a
     # group (get_offload_group_idx), they are the offered keys from the first
@@ -316,7 +321,7 @@ This class runs in the scheduler, tracks which blocks are offloaded
 and their address.
 
 The class provides the following primitives:
-    lookup() - check whether a single block is offloaded and ready.
+    lookup() - check whether the given blocks are offloaded and ready.
     prepare_load() - prepare given blocks to be read.
         The given blocks will be protected from eviction.
         This function returns a LoadSpec which encapsulates
@@ -430,23 +435,33 @@ class OffloadingManager(ABC):
     @abstractmethod
     def lookup(
         self,
-        key: OffloadKey,
+        keys: Sequence[OffloadKey],
         req_context: ReqContext,
         *,
         record_sync: bool = True,
-    ) -> LookupResult:
-        """Checks whether a single block is offloaded and ready to be read.
+    ) -> Sequence[LookupResult]:
+        """Checks whether the given blocks are offloaded and ready to be read.
+
+        The call is total: it returns exactly one result per key, in order,
+        and never stops at a miss or searches for a window. Those scan rules
+        depend on the group type and stay with the caller, which also decides
+        how the keys are sliced and paged. A batch may probe past the point
+        where the caller's scan stops, so a manager can be asked about keys
+        that will not be loaded; work it does ahead of that stop must stay
+        discovery-only, with no pins or reservations. A key is addressed by
+        its value alone: lookup must not depend on per-key positions carried
+        by the request context.
 
         Args:
-            key: the key identifying the block to lookup.
+            keys: the keys identifying the blocks to look up.
             req_context: per-request context (e.g. kv_transfer_params).
             record_sync: record blocking lookup time and queried keys. False
                 for an off-step refresh, which does not block the scheduler.
 
         Returns:
-            HIT if the block is offloaded and ready, MISS if not found,
-            HIT_PENDING if found but not yet readable, or RETRY if the
-            lookup should be retried later.
+            One result per key: HIT if the block is offloaded and ready, MISS
+            if not found, HIT_PENDING if found but not yet readable, or RETRY
+            if the lookup should be retried later.
 
         """
         pass
@@ -566,14 +581,16 @@ class OffloadingManager(ABC):
         positions: Sequence[int],
         req_context: ReqContext,
     ) -> None:
-        """Called with the keys a request gained since the previous call.
+        """Called with the keys a request gained since the previous report.
+        One report may take several calls.
 
         This covers all complete chunks of the request, including those it never
         loads or stores, such as a prefix that is already on the GPU, and any
         other key it selects for a load or a store. It runs before the
         commit_hits() or prepare_store() that first passes the keys, and before
         on_request_finished(). A key is reported again only after the request's
-        tokens change.
+        tokens change. The sequences are valid only during the call, so copy
+        what must outlive it.
 
         Args:
             keys: The new keys.

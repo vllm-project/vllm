@@ -255,18 +255,18 @@ steps:
         tests/models/test_muse_spark_rocm_fp8_dense.py
         tests/models/test_muse_spark_rocm_draft_fp8.py
         tests/models/test_utils.py::test_merge_multimodal_embeddings_no_sync
+        tests/models/hy_v4/test_triton_ihc.py
+        tests/models/hy_v4/test_dfly_config.py
+        tests/models/hy_v4/test_rocm_aiter_mla_sparse.py
+        tests/models/hy_v4/test_hy_v4_mrope.py
+        tests/models/hy_v4_flash/test_rocm_sparse_indices.py
+        tests/models/hy_v4_flash/test_rocm_modules.py
+        tests/models/hy_v4/test_flash_decode_bench_config.py
+        tests/models/hy_v4/test_flash_dp_config.py
+        tests/models/test_dsv4_mono_decode.py
+        tests/models/ergo/test_amd_moe.py
+        tests/models/ergo/test_amd_kernels_routes.py
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not distributed'
-      - pytest -v -s tests/models/hy_v4/test_triton_ihc.py
-      - pytest -v -s tests/models/hy_v4/test_dfly_config.py
-      - pytest -v -s tests/models/hy_v4/test_rocm_aiter_mla_sparse.py
-      - pytest -v -s tests/models/hy_v4/test_hy_v4_mrope.py
-      - pytest -v -s tests/models/hy_v4_flash/test_rocm_sparse_indices.py
-      - pytest -v -s tests/models/hy_v4_flash/test_rocm_modules.py
-      - pytest -v -s tests/models/hy_v4/test_flash_decode_bench_config.py
-      - pytest -v -s tests/models/hy_v4/test_flash_dp_config.py
-      - pytest -v -s tests/models/test_dsv4_mono_decode.py
-      - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'not distributed'
-      - pytest -v -s tests/models/ergo/test_amd_kernels_routes.py
 
 - label: ":nvidia: (B200) Inkling"
   key: inkling-unit-tests-b200
