@@ -48,11 +48,19 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
 from vllm.model_executor.layers.fused_moe.eep_reconfigure import (
     make_eep_staged_quant_method,
 )
+from vllm.model_executor.model_loader.utils import process_weights_after_loading
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+from vllm.model_executor.utils import weights_already_processed, weights_from_peers
 from vllm.model_executor.warmup.flashinfer_autotune_cache import (
     sync_flashinfer_autotune_cache,
 )
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.platforms import current_platform
+from vllm.preload.protocol import (
+    UnsupportedQuantForIPCError,
+    check_ipc_quant_support,
+)
+from vllm.preload.utils import collect_tensors
 from vllm.utils import is_moe_layer
 from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
 from vllm.v1.worker.dp_utils import skip_dp_coordination
@@ -60,6 +68,30 @@ from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 from vllm.v1.worker.workspace import lock_workspace, unlock_workspace
 
 logger = init_logger(__name__)
+
+
+def _non_expert_tensors(
+    model: nn.Module, expert_weights: Sequence[Iterable[torch.Tensor]]
+) -> list[torch.Tensor]:
+    """Tensors a joining rank receives from a peer at scale-up.
+
+    Parameters and all buffers, including non-persistent ones that
+    `state_dict()` misses, with each tied tensor listed once. Routed experts
+    (moved by EPLB), expert maps, shared experts and rotary caches, which
+    every rank builds itself, are left out.
+    """
+    expert_ptrs = {w.data_ptr() for group in expert_weights for w in group}
+    tensors, _, _ = collect_tensors(model)
+    return [
+        tensor.data
+        for name, tensor in tensors.items()
+        if not (
+            name.endswith(("expert_map", "cos_sin_cache"))
+            or "._shared_experts" in name
+            or tensor.data_ptr() in expert_ptrs
+        )
+    ]
+
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
@@ -147,20 +179,7 @@ class ElasticEPScalingExecutor:
         if device_comm is None:
             raise ValueError("No device communicator found")
 
-        expert_weights_set = set()
-        for weight_group in expert_weights:
-            for weight in weight_group:
-                expert_weights_set.add(weight.data_ptr())
-
-        state_dict = model.state_dict()
-        all_params = []
-
-        for name, param in state_dict.items():
-            if name.endswith("expert_map") or name.find("._shared_experts") != -1:
-                continue
-            if param.data_ptr() not in expert_weights_set:
-                all_params.append(param.data)
-
+        all_params = _non_expert_tensors(model, expert_weights)
         assert len(all_params) > 0
         p2p_ops = []
         for param in all_params:
@@ -291,7 +310,8 @@ class ElasticEPScalingExecutor:
             self._async_executor.shutdown()
 
     def load_model(self) -> None:
-        self.worker.load_model(load_dummy_weights=True)
+        with weights_from_peers():
+            self.worker.load_model(load_dummy_weights=True)
 
     def prepare_reconfiguration(
         self, reconfig_request: ReconfigureDistributedRequest, use_all2all: bool
@@ -713,6 +733,24 @@ class ElasticEPScalingExecutor:
             expert_weights=expert_weights,
         )
         torch.accelerator.synchronize()
+        # kernel-format weights: rebuild derived state, transform nothing
+        with (
+            set_current_vllm_config(self.worker.vllm_config),
+            weights_already_processed(),
+        ):
+            try:
+                check_ipc_quant_support(model)
+            except UnsupportedQuantForIPCError as e:
+                logger.warning(
+                    "Elastic EP scale-up rebuilds only module-owned state, not "
+                    "quantization state derived from the transferred weights: %s",
+                    e,
+                )
+                finalize_model_weights(model, self.worker.device)
+            else:
+                process_weights_after_loading(
+                    model, self.worker.model_config, self.worker.device
+                )
         if not current_platform.is_rocm():
             self._warm_target_groups(get_dp_group(), get_ep_group())
         if self._can_reuse_fused_moe_kernel():
