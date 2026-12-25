@@ -837,24 +837,38 @@ def test_speculator_request_hooks(gpu_model_runner_for_requests):
 
 
 @pytest.mark.parametrize("speculative", [False, True])
-def test_aux_output_window_through_llm(vllm_runner, monkeypatch, speculative):
+@pytest.mark.parametrize("cudagraph_mode", ["NONE", "FULL"])
+def test_aux_output_window_through_llm(
+    vllm_runner, monkeypatch, speculative, cudagraph_mode
+):
     """Real async generation exports the same hidden rows through a window."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    sampling_kwargs = {"allowed_token_ids": [1]} if speculative else {}
+    # A one-token match in the alternating prompt proposes 1 after 2, which
+    # the target rejects. Repeated generated 2s also supply accepted drafts.
+    sampling_kwargs = {"allowed_token_ids": [2]} if speculative else {}
+    prompt_tokens = [2, 1] * 20 if speculative else [1] * 40
     with vllm_runner(
         "Qwen/Qwen3-0.6B",
         max_model_len=128,
         disable_log_stats=False,
         speculative_config=(
-            {"method": "ngram", "num_speculative_tokens": 3} if speculative else None
+            {
+                "method": "ngram",
+                "num_speculative_tokens": 3,
+                "prompt_lookup_min": 1,
+                "prompt_lookup_max": 1,
+            }
+            if speculative
+            else None
         ),
         block_size=16,
         max_num_batched_tokens=16,
         enable_chunked_prefill=True,
         enable_prefix_caching=True,
         async_scheduling=True,
-        enforce_eager=True,
+        enforce_eager=cudagraph_mode == "NONE",
+        compilation_config={"cudagraph_mode": cudagraph_mode},
         aux_output_config=AuxOutputConfig(
             enable_return_hidden_states=True,
             return_topk_logprobs=4,
@@ -862,7 +876,7 @@ def test_aux_output_window_through_llm(vllm_runner, monkeypatch, speculative):
             object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
         ),
     ) as runner:
-        prompt = {"prompt_token_ids": [1] * 40, "cache_salt": "trajectory"}
+        prompt = {"prompt_token_ids": prompt_tokens, "cache_salt": "trajectory"}
         full = runner.llm.generate(
             prompt,
             SamplingParams(
@@ -932,7 +946,7 @@ def test_aux_output_window_through_llm(vllm_runner, monkeypatch, speculative):
 
         def collect(salt, start=None):
             output = runner.llm.generate(
-                {"prompt_token_ids": [1] * 40, "cache_salt": salt},
+                {"prompt_token_ids": prompt_tokens, "cache_salt": salt},
                 SamplingParams(
                     max_tokens=8,
                     **sampling_kwargs,
@@ -978,4 +992,13 @@ def test_aux_output_window_through_llm(vllm_runner, monkeypatch, speculative):
         if speculative:
             counters = {metric.name: metric for metric in runner.llm.get_metrics()}
             assert counters["vllm:spec_decode_num_draft_tokens"].value > 0
-            assert counters["vllm:spec_decode_num_accepted_tokens"].value > 0
+            accepted = counters["vllm:spec_decode_num_accepted_tokens"].value
+            verified = counters["vllm:spec_decode_num_verified_tokens"].value
+            assert 0 < accepted < verified
+        if cudagraph_mode == "FULL":
+            assert any(
+                metric.name == "vllm:cudagraph_step_tokens"
+                and metric.labels.get("runtime_mode") == "FULL"
+                and metric.count > 0
+                for metric in runner.llm.get_metrics()
+            )

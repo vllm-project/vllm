@@ -25,7 +25,7 @@ from tests.v1.core.utils import (
     new_mamba_spec,
     sliding_window_layer,
 )
-from vllm.config import AuxOutputConfig, CacheConfig, ParallelConfig
+from vllm.config import AuxOutputConfig, CacheConfig, KVTransferConfig, ParallelConfig
 from vllm.distributed.aux_output_connector import worker as aux_worker
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputConnectorMetadata,
@@ -775,10 +775,11 @@ def test_scheduler_connector_config_validation(
         hash_block_size=_BLOCK,
         enable_partial_hash_hits=partial,
         kv_cache_config=SimpleNamespace(
+            num_blocks=4,
             kv_cache_groups=[
                 SimpleNamespace(manager_cls=t, prefix_replay_tokens=replay)
                 for t in types
-            ]
+            ],
         ),
     )
     if key_prefix is None:
@@ -1154,12 +1155,13 @@ def test_open_window_backfills_only_missing_prefix(async_scheduling, layout):
     engine.close()
 
 
-def test_open_window_external_hit_requires_shared_aux_coverage():
-    """External KV of a producer that skipped rows cannot imply Aux availability."""
+def test_external_hit_reuses_unknown_full_coverage_and_repairs_known_holes():
+    """Another replica's full Aux objects need not have been written locally."""
     engine = _Engine()
     (request,) = _requests(["remote"], 72, 1, aux_output_start=35)
-    assert engine.connector.cap_external_hit(request, 0, 64) == 0
-    assert engine.connector.cap_external_hit(request, 0, 32) == 32
+    assert engine.connector.cap_external_hit(request, 0, 64) == 64
+    (remote_full,) = _requests(["remote-full"], 72, 1)
+    assert engine.connector.cap_external_hit(remote_full, 0, 64) == 64
     _turn(engine, "open", 72, aux_output_start=35)
     assert engine.connector.cap_external_hit(request, 0, 64) == 64
     (full,) = _requests(["full"], 72, 1)
@@ -1213,3 +1215,75 @@ def test_window_listings_survive_preemption(end):
     assert any(request.num_preemptions for request in requests)
     assert len(engine.listings) == len(requests)
     engine.close()
+
+
+def test_dropped_objects_before_open_window_do_not_disable_prefix_hits():
+    """A dropped span outside the requested suffix never needs backfill."""
+    engine = _Engine()
+    request = _add(engine, "full", 72, 1)
+    engine.run()
+    engine.pause()
+    engine.connector.objects_dropped(_block_keys(request, 1))
+    _turn(engine, "suffix", 72, aux_output_start=35)
+    _turn(engine, "again", 72, aux_output_start=35)
+    assert engine.hits["suffix"] == engine.hits["again"] == 64
+    engine.close()
+
+
+@pytest.mark.parametrize("start", [None, 35])
+def test_aux_coverage_eviction_recomputes_unknown_spans(start):
+    """Bounded bookkeeping may lose hits, but cannot lose required rows."""
+    engine = _Engine(num_blocks=10, max_model_len=128)
+    requests = []
+    for i in range(5):
+        request = _add(engine, f"seed-{i}", 64, 1, token=i, aux_output_start=start)
+        requests.append(request)
+        engine.run()
+        engine.pause()
+    connector = engine.connector
+    assert len(connector._coverage) <= 10
+    assert connector._coverage_evicted == (start is not None)
+    # External KV can outlive the local blocks and their coverage records.
+    first = requests[0]
+    assert connector.cap_external_hit(first, 0, 48) == (0 if start else 48)
+    _turn(engine, "repair-evicted", 64, token=0)
+    assert engine.hits["repair-evicted"] == 0
+    assert sum(end - start for _, start, end in engine.listings["repair-evicted"]) == 64
+    engine.close()
+
+
+@pytest.mark.parametrize(
+    "window", [(35, None), (None, None), (0, None), (35, 45), (None, 0)]
+)
+def test_remote_kv_rejects_only_open_windows_with_unknown_aux_coverage(window):
+    """Admission must reject unsupported coverage before external KV is loaded."""
+    config = create_test_vllm_config(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="ExampleConnector", kv_role="kv_both"
+        ),
+        aux_output_config=AuxOutputConfig(
+            enable_return_hidden_states=True,
+            object_key_prefix=_PREFIX,
+        ),
+    )
+    request = EngineCoreRequest(
+        request_id="remote",
+        prompt_token_ids=[0] * 40,
+        mm_features=None,
+        sampling_params=SamplingParams(
+            aux_output_start=window[0], aux_output_end=window[1]
+        ),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+    if window == (35, None):
+        with pytest.raises(
+            VLLMValidationError, match="remote KV does not carry Aux coverage"
+        ):
+            prepare_object_request(config, request)
+    else:
+        prepare_object_request(config, request)
+        assert request.cache_salt is not None

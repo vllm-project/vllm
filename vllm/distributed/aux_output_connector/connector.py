@@ -637,9 +637,13 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         self._requests: dict[str, _ObjectRequest] = {}
         self._runs: list[str] = []
         self._writes: dict[str, list[AuxObject]] = {}
-        self._dropped: set[bytes] = set()
-        self._unwritten_enclosing: set[bytes] = set()
-        self._shared_written: set[bytes] = set()
+        # Unknown entries remain reusable until a missing entry has been evicted.
+        # Thereafter unknown coverage requires recomputation, never a false hit.
+        self._coverage: OrderedDict[bytes, bool] = OrderedDict()
+        self._coverage_limit = max(1, kv_cache_manager.kv_cache_config.num_blocks)
+        self._coverage_evicted = False
+        self._missing_coverage = 0
+        self._skipping_requests: dict[str, _ObjectRequest] = {}
 
     def build_connector_meta(
         self,
@@ -660,6 +664,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             # Only settled steps publish; most steps complete no span.
             if (
                 state.running
+                and (state.emit_end is None or state.written < state.emit_end)
                 and (settled := self._settled(state.request)) > state.written
                 and (
                     settled >= state.written + size
@@ -697,9 +702,10 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         self, request: Request, num_computed_tokens: int, num_tokens: int
     ) -> None:
         self._start_run(request, num_computed_tokens)
-        self._record_unwritten(
-            self._requests[request.request_id], num_computed_tokens + num_tokens
-        )
+        state = self._requests[request.request_id]
+        if not state.windowed and self._capture_start(state) > 0:
+            self._skipping_requests[request.request_id] = state
+        self._record_unwritten(state, num_computed_tokens + num_tokens)
 
     def _record_unwritten(self, state: _ObjectRequest, limit: int) -> None:
         if state.windowed:
@@ -714,8 +720,8 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             block_hash = state.request.block_hashes[
                 (start + size) // self._hash_block_size - 1
             ]
-            if block_hash not in self._shared_written:
-                self._unwritten_enclosing.add(block_hash)
+            if not self._coverage.get(block_hash, False):
+                self._record_coverage(block_hash, False)
             state.unwritten = start + size
 
     def _start_run(self, request: Request, computed: int | None = None) -> None:
@@ -780,9 +786,8 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             self._writes.setdefault(request.request_id, []).extend(writes)
             state.written = writes[-1][2]
             hashes = {bytes.fromhex(key.rpartition("/")[2]) for key, _, _ in writes}
-            self._shared_written.update(hashes)
-            self._unwritten_enclosing.difference_update(hashes)
-            self._dropped.difference_update(hashes)
+            for block_hash in hashes:
+                self._record_coverage(block_hash, True)
 
     def _write_window(self, state: _ObjectRequest, end: int) -> None:
         if end <= state.written:
@@ -849,7 +854,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
                 return request.num_tokens - 1
             return min(window[0], request.num_tokens - 1)
         # Hashes of generated tokens may only become available after admission.
-        for state in self._requests.values():
+        for state in self._skipping_requests.values():
             self._record_unwritten(state, state.request.num_computed_tokens)
         return min(self._before_missing(request), request.num_tokens - 1)
 
@@ -866,19 +871,6 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         )
         if not usable:
             return 0
-        window = aux_output_window(request.sampling_params)
-        first = window[0] if window is not None else self._emit_start(request)
-        first -= first % self._object_size
-        step = self._object_size // self._hash_block_size
-        # A remote producer may have skipped Aux rows. Reuse external KV only
-        # where this engine has queued the corresponding shared objects.
-        for end in range(step, num_hit // self._hash_block_size + 1, step):
-            block_hash = request.block_hashes[end - 1]
-            start = (end - step) * self._hash_block_size
-            if block_hash not in self._shared_written:
-                if start >= first:
-                    return 0
-                self._unwritten_enclosing.add(block_hash)
         return num_external
 
     def request_loading(self, request: Request, num_tokens: int) -> None:
@@ -898,12 +890,21 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         for key in keys or ():
             if not (name := key.rpartition("/")[2]).startswith("tail-"):
                 block_hash = bytes.fromhex(name)
-                self._dropped.add(block_hash)
-                self._shared_written.discard(block_hash)
+                self._record_coverage(block_hash, False)
+
+    def _record_coverage(self, block_hash: bytes, written: bool) -> None:
+        self._missing_coverage -= self._coverage.get(block_hash) is False
+        self._missing_coverage += not written
+        self._coverage[block_hash] = written
+        self._coverage.move_to_end(block_hash)
+        if len(self._coverage) > self._coverage_limit:
+            _, evicted_written = self._coverage.popitem(last=False)
+            self._missing_coverage -= not evicted_written
+            self._coverage_evicted |= not evicted_written
 
     def _before_missing(self, request: Request) -> int:
         """Start of the first required object that was skipped or dropped."""
-        if self._dropped or self._unwritten_enclosing:
+        if self._missing_coverage or self._coverage_evicted:
             assert request.sampling_params is not None
             window = aux_output_window(request.sampling_params)
             first = window[0] if window is not None else self._emit_start(request)
@@ -911,9 +912,8 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             for end in range(step, len(request.block_hashes) + 1, step):
                 start = (end - step) * self._hash_block_size
                 block_hash = request.block_hashes[end - 1]
-                if block_hash in self._dropped or (
-                    start + self._object_size > first
-                    and block_hash in self._unwritten_enclosing
+                if start + self._object_size > first and not self._coverage.get(
+                    block_hash, not self._coverage_evicted
                 ):
                     return start
         return request.num_tokens
@@ -944,6 +944,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             state.computed = num_computed
             return
         del self._requests[request_id]
+        self._skipping_requests.pop(request_id, None)
         if state.in_worker:
             self._finished_requests[request_id] = None
         if request.status == RequestStatus.FINISHED_ERROR:
@@ -975,6 +976,6 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         for state in self._requests.values():
             state.in_worker = False
         if clear_dropped:
-            self._dropped.clear()
-            self._unwritten_enclosing.clear()
-            self._shared_written.clear()
+            self._coverage.clear()
+            self._coverage_evicted = False
+            self._missing_coverage = 0

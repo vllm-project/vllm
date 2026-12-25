@@ -50,6 +50,17 @@ def prepare_object_request(vllm_config: VllmConfig, request: EngineCoreRequest) 
                 else "aux_output_end",
             )
         return
+    if (
+        windowed
+        and params.aux_output_end is None
+        and params.aux_output_start
+        and getattr(vllm_config, "kv_transfer_config", None) is not None
+    ):
+        raise _unsupported(
+            "open-ended aux_output_start > 0 with a KV connector; "
+            "remote KV does not carry Aux coverage",
+            "aux_output_start",
+        )
     if params.stop:
         raise _unsupported("stop strings; use stop_token_ids", "stop")
     if request.resumable:

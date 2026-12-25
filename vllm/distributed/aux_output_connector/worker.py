@@ -117,12 +117,14 @@ class _ObjectRun:
         fields: dict[str, np.ndarray],
         *,
         extra_metadata: dict[str, str] | None = None,
+        row_start: int = 0,
+        num_rows: int | None = None,
     ) -> None:
         if self.closed:
             return
         if extra_metadata:
             self.extra_metadata.update(extra_metadata)
-        num_rows = len(fields["token_ids"])
+        num_rows = len(fields["token_ids"]) if num_rows is None else num_rows
         if 0 <= self.end < token_start:
             # A step scheduled while drafts were in flight starts after the
             # ones rejected: its rows follow those kept.
@@ -134,8 +136,10 @@ class _ObjectRun:
         if stop <= start:
             return
         fields = {
-            k: v[start - token_start : stop - token_start] for k, v in fields.items()
+            k: v[start - token_start - row_start : stop - token_start - row_start]
+            for k, v in fields.items()
         }
+        assert all(len(rows) == stop - start for rows in fields.values())
         token_start, num_rows = start, stop - start
         size = self.block_size
         if token_start < previous_end:
@@ -265,6 +269,7 @@ class PendingAuxOutput:
     # Object delivery: the run each request's rows go to.
     runs: dict[str, _ObjectRun] = field(default_factory=dict)
     copy_slices: list[slice] | None = None
+    compact: bool = False
 
     def enqueue_cpu_copy(
         self, num_sampled: np.ndarray, num_rejected: np.ndarray
@@ -275,17 +280,18 @@ class PendingAuxOutput:
         if self.copy_slices == []:
             return
         slot = self.connector._next_d2h_slot()
+        copy_slices = None if self.compact else self.copy_slices
         if self.routed_experts_gpu is not None:
             self.routed_experts = self.connector._copy_to_pinned_cpu(
-                self.routed_experts_gpu, "routed_experts", slot, self.copy_slices
+                self.routed_experts_gpu, "routed_experts", slot, copy_slices
             )
         for name, tensor in self.field_tensors_gpu.items():
             self.field_arrays[name] = self.connector._copy_to_pinned_cpu(
-                tensor, name, slot, self.copy_slices
+                tensor, name, slot, copy_slices
             )
         if self.input_ids_gpu is not None:
             self.input_ids = self.connector._copy_to_pinned_cpu(
-                self.input_ids_gpu, "input_ids", slot, self.copy_slices
+                self.input_ids_gpu, "input_ids", slot, copy_slices
             )
 
     def process_output(self) -> dict[str, AuxRequestOutput]:
@@ -480,10 +486,13 @@ class AuxOutputWorkerConnector(ABC):
         query_start_loc = input_batch.query_start_loc_np[: len(request_ids) + 1]
         num_rows = int(query_start_loc[-1])
         slices = self._capture_slices(input_batch)
-        capture_ctx = replace(capture_ctx or FieldCaptureContext(), row_slices=slices)
+        compact = bool(slices)
+        capture_ctx = replace(
+            capture_ctx or FieldCaptureContext(), row_slices=slices, compact=compact
+        )
         field_tensors_gpu: dict[str, torch.Tensor] = {}
         extra_metadata: dict[str, str] = {}
-        if self._field_capturer is not None:
+        if self._field_capturer is not None and slices != []:
             field_tensors_gpu, extra_metadata = self._field_capturer.snapshot(
                 num_rows, capture_ctx
             )
@@ -494,6 +503,8 @@ class AuxOutputWorkerConnector(ABC):
             if self._capturer is not None and slices != []
             else None
         )
+        if routed_experts_gpu is not None and compact:
+            routed_experts_gpu = torch.cat([routed_experts_gpu[s] for s in slices])
         pending_output = PendingAuxOutput(
             connector=self,
             request_ids=request_ids,
@@ -503,6 +514,7 @@ class AuxOutputWorkerConnector(ABC):
             field_tensors_gpu=field_tensors_gpu,
             extra_metadata=extra_metadata,
             copy_slices=slices,
+            compact=compact,
         )
         with self._lock:
             assert len(self._pending_outputs) < self._max_concurrent_batches, (
@@ -513,7 +525,10 @@ class AuxOutputWorkerConnector(ABC):
         if pending_output.runs and pending_output.copy_slices != []:
             # The next step overwrites the input buffer in stream order after
             # this copy.
-            pending_output.input_ids_gpu = input_batch.input_ids[:num_rows].clone()
+            ids = input_batch.input_ids[:num_rows]
+            pending_output.input_ids_gpu = (
+                torch.cat([ids[s] for s in slices]) if compact else ids.clone()
+            )
         return pending_output
 
     def take_dropped_objects(self) -> list[str] | None:
@@ -835,6 +850,7 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         self._writer: AuxObjectWriter | None = None
         self._runs: dict[str, _ObjectRun] = {}
         self._capture_windows: dict[str, tuple[int, int | None]] = {}
+        self._window_generation = -1
         speculative = getattr(vllm_config, "speculative_config", None)
         self._position_slack = (
             self._max_concurrent_batches * speculative.num_speculative_tokens
@@ -887,9 +903,9 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
     def begin_step(self, metadata: AuxOutputConnectorMetadata | None) -> None:
         # All TP ranks need identical row selections for collective field binders.
         if metadata is not None:
-            previous = self._step_metadata
-            if previous is not None and metadata.generation > previous.generation:
+            if metadata.generation > self._window_generation:
                 self._capture_windows.clear()
+                self._window_generation = metadata.generation
             for request_id in metadata.finished_requests:
                 self._capture_windows.pop(request_id, None)
             for request_id in metadata.object_runs or ():
@@ -940,6 +956,8 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 field_arrays = pending.field_arrays
                 extra_meta = pending.extra_metadata or None
                 input_ids = pending.input_ids
+                slices = pending.copy_slices or ()
+                slice_index, offset = 0, 0
                 for request_id, token_start, _, _, kept in pending.kept_slices():
                     run = pending.runs[request_id]
                     if input_ids is None:
@@ -956,11 +974,38 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                         run.end = end
                         objects.extend(run.take_ready(recyclable=recyclable))
                         continue
-                    fields: dict[str, np.ndarray] = {"token_ids": input_ids[kept]}
+                    selected, row_start = kept, 0
+                    if pending.compact:
+                        selected = slice(0, 0)
+                        while (
+                            slice_index < len(slices)
+                            and slices[slice_index].stop <= kept.start
+                        ):
+                            span = slices[slice_index]
+                            offset += span.stop - span.start
+                            slice_index += 1
+                        if slice_index < len(slices):
+                            span = slices[slice_index]
+                            lo, hi = (
+                                max(span.start, kept.start),
+                                min(span.stop, kept.stop),
+                            )
+                            if lo < hi:
+                                selected = slice(
+                                    offset + lo - span.start, offset + hi - span.start
+                                )
+                                row_start = lo - kept.start
+                    fields: dict[str, np.ndarray] = {"token_ids": input_ids[selected]}
                     if routed_experts is not None:
-                        fields["routed_experts"] = routed_experts[kept]
-                    fields.update((n, a[kept]) for n, a in field_arrays.items())
-                    run.add(token_start, fields, extra_metadata=extra_meta)
+                        fields["routed_experts"] = routed_experts[selected]
+                    fields.update((n, a[selected]) for n, a in field_arrays.items())
+                    run.add(
+                        token_start,
+                        fields,
+                        extra_metadata=extra_meta,
+                        row_start=row_start,
+                        num_rows=kept.stop - kept.start,
+                    )
                     objects.extend(run.take_ready(recyclable=recyclable))
                 writer = self._writer
             finally:

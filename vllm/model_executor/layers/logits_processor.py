@@ -8,6 +8,7 @@ from functools import cache
 import torch
 import torch.nn.functional as F
 
+import vllm.envs as envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     tensor_model_parallel_all_gather,
@@ -309,6 +310,18 @@ class LogitsProcessor(PluggableLayer):
                 logits = logits * self.scale
 
         self._mask_outside_vocab(logits, lm_head)
+
+        if (
+            return_log_probs
+            and envs.VLLM_BATCH_INVARIANT
+            and logits.is_cuda
+            and lm_head.tp_size == 1
+        ):
+            from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
+
+            # torch.logsumexp can choose a different reduction for compact batches.
+            _, ids = _topk(logits, k)
+            return ids.to(torch.int64), compute_token_logprobs(logits, ids)
 
         if return_log_probs:
             log_partition = torch.logsumexp(logits.float(), dim=-1, keepdim=True)

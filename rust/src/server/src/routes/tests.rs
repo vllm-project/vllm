@@ -1855,6 +1855,49 @@ async fn scale_out_generate_route_can_be_enabled() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn generate_rejects_aux_collection_windows() {
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-generate-aux-windows",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    let mut app = build_router_with_gates(
+        Arc::new(AppState::new(vec!["model".to_string()], chat)),
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+    for field in ["aux_output_start", "aux_output_end"] {
+        for value in [json!(0), json!(35), json!(-1)] {
+            let response = app
+                .call(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/inference/v1/generate")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "token_ids": [11, 22], "sampling_params": {(field): value},
+                            })
+                            .to_string(),
+                        ))
+                        .expect("build request"),
+                )
+                .await
+                .expect("call app");
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{field}={value}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn generate_rejects_unparsable_data_parallel_rank_header() {
     let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
         b"engine-generate-dp-rank-header",

@@ -50,7 +50,7 @@ Requests without a salt share one scope across the engine, directory `@none`. Re
 
 `routed_experts_prompt_start` is a `SamplingParams` field, accepted on `POST /inference/v1/generate` (inside `sampling_params`), top-level on the OpenAI routes, and by the offline `LLM` API. The listing is returned there and offline; the OpenAI routes return none. With `object_key_prefix` configured, every request is rejected with a validation error (`VLLMValidationError`) with `n > 1` (send each sample as its own request), with `stop` strings (the frontend would end the request before the engine returns its listing; use `stop_token_ids`), and as a streaming-input request. The input processor rejects `n > 1`, since the engine core receives each sample as its own request; the engine core rejects the other two and returns the error to the client.
 
-The final output of a request that stops or is aborted (the last chunk when streaming) carries `aux_objects`, in order of `start`. With the default collection range, the entries cover `[S, num_tokens - 1)` for a stopped request without a gap or an overlap, one key per span. They include the spans the request took from the prefix cache, so the first entry is the object that holds position `S` and can start before it. A non-default window instead lists only its intersection with the computed positions, using private objects; opt-out requests list no objects. A key is listed whether its write has landed, is pending, or was dropped. A stopped request with nothing to list gets an empty listing.
+The final output of a request that stops or is aborted (the last chunk when streaming) carries `aux_objects`, in order of `start`. With the default collection range, the entries cover `[S, num_tokens - 1)` for a stopped request without a gap or an overlap, one key per span. They include the spans the request took from the prefix cache, so the first entry is the object that holds position `S` and can start before it. A finite window instead lists only its intersection with the computed positions, using private objects; open-ended windows reuse shared objects, including an enclosing leading span; opt-out requests list no objects. A key is listed whether its write has landed, is pending, or was dropped. A stopped request with nothing to list gets an empty listing.
 
 - **Aborted.** An aborted request lists the positions its returned tokens cover from `S`: full objects for the spans they complete, then a tail for the rest, or nothing (`aux_objects` is null) if they cover no position at or after `S`. One whose rows were dropped before it ran again (a prefix-cache reset while it was preempted, or a `recompute` of a failed load below its written spans) lists only its written spans, with no tail, so its listing can end before its returned tokens; continue the trajectory from the listing's end. When a client aborts its own request, `AsyncLLM.abort` delivers a final output with `finish_reason` `abort` and no listing (`aux_objects` is null), while offline `LLMEngine.abort_request` produces no final output at all; either way, the engine still writes the request's spans and an unlisted tail, removed with the scope.
 - **Preempted.** A preempted request writes the full spans it computed. It resumes from its prefix-cache hit, a span boundary, and computes the positions after it again; as for inline rows, its listing holds that recomputation.
@@ -159,6 +159,14 @@ without changing the shared objects. Hits can extend past `start` when the
 corresponding objects are available. If an earlier request skipped required
 spans, the later request recomputes from the first missing span and backfills
 the shared objects, including with hybrid cache groups.
+
+Open-ended windows with `aux_output_start > 0` are rejected when a KV connector
+is configured: external KV currently carries no Aux coverage information. Default
+full collection retains external KV reuse. Local shared-prefix reuse and backfill
+remain available without a KV connector. Coverage bookkeeping is bounded by the KV
+block count; evicted coverage is treated conservatively as requiring recomputation.
+The Rust `/inference/v1/generate` frontend currently rejects non-null collection
+bounds with HTTP 400; use the Python frontend for per-request windows.
 
 Finite windows (`aux_output_end` set) write private objects containing exactly
 the selected rows. Their KV cache namespace is separate from full collection

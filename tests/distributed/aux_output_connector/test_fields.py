@@ -613,10 +613,11 @@ def test_worker_window_copies_selected_rows_in_a_mixed_batch(dist_init):
             kv_cache_groups=[],
         )
     )
-    batch = InputBatch.make_dummy(2, 16, InputBuffers(2, 16, torch.device("cpu")))
-    first, off = batch.req_ids
-    hidden = torch.arange(64).reshape(16, 4).to(torch.bfloat16)
+    batch = InputBatch.make_dummy(3, 24, InputBuffers(3, 24, torch.device("cpu")))
+    first, second, off = batch.req_ids
+    hidden = torch.arange(96).reshape(24, 4).to(torch.bfloat16)
     span = ("window/@none/tail-test", 3, 6)
+    other = ("window/@none/tail-other", 2, 4)
     worker.begin_step(
         AuxOutputConnectorMetadata(
             0,
@@ -625,7 +626,7 @@ def test_worker_window_copies_selected_rows_in_a_mixed_batch(dist_init):
             (),
             object_runs=batch.req_ids,
             object_block_size=4,
-            object_windows={first: (3, 6), off: (0, 0)},
+            object_windows={first: (3, 6), second: (2, 4), off: (0, 0)},
         )
     )
     try:
@@ -633,10 +634,12 @@ def test_worker_window_copies_selected_rows_in_a_mixed_batch(dist_init):
             batch, FieldCaptureContext(hidden_states=hidden)
         )
         assert pending is not None
-        assert pending.copy_slices == [slice(3, 6)]
+        assert pending.copy_slices == [slice(3, 6), slice(10, 12)]
+        assert pending.field_tensors_gpu[HIDDEN_STATES].shape == (5, 4)
         pending.enqueue_cpu_copy(
-            np.ones(2, dtype=np.int32), np.zeros(2, dtype=np.int32)
+            np.ones(3, dtype=np.int32), np.zeros(3, dtype=np.int32)
         )
+        assert pending.field_arrays[HIDDEN_STATES].shape == (5, 4)
         pending.process_output()
         worker.begin_step(
             AuxOutputConnectorMetadata(
@@ -644,14 +647,17 @@ def test_worker_window_copies_selected_rows_in_a_mixed_batch(dist_init):
                 {},
                 {},
                 tuple(batch.req_ids),
-                object_writes={first: [span]},
+                object_writes={first: [span], second: [other]},
             )
         )
         store = DictObjectStore.created[-1]
         got, _, positions = read_aux_tensors(store, [span], HIDDEN_STATES, timeout_s=5)
         assert torch.equal(got, hidden[3:6])
         assert positions.tolist() == [3, 4, 5]
-        assert set(store.objects) == {span[0]}
+        got, _, positions = read_aux_tensors(store, [other], HIDDEN_STATES, timeout_s=5)
+        assert torch.equal(got, hidden[10:12])
+        assert positions.tolist() == [2, 3]
+        assert set(store.objects) == {span[0], other[0]}
     finally:
         worker.close()
 
@@ -767,6 +773,12 @@ def test_window_skips_head_rows_before_topk(dist_init, window):
             pending = worker.prepare_output(batch, FieldCaptureContext(hidden))
         assert pending is not None
         assert head.rows == ([3] if window == (3, 6) else [])
+        if window == (3, 6):
+            assert {t.shape[0] for t in pending.field_tensors_gpu.values()} == {3}
+            assert pending.input_ids_gpu.shape == (3,)
+        else:
+            assert pending.field_tensors_gpu == {}
+            assert pending.extra_metadata == {}
         pending.enqueue_cpu_copy(
             np.ones(2, dtype=np.int32), np.zeros(2, dtype=np.int32)
         )
