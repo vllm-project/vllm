@@ -4,7 +4,6 @@
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, ClassVar, Literal
 
-import regex as re
 import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
@@ -1412,17 +1411,12 @@ class Glm5NextForConditionalGeneration(
     # Weight prefixes follow the GLM-OCR / GLM-4V serialization convention
     # (``model.visual.`` -> ``visual.``, ``model.language_model.`` ->
     # ``language_model.model.``, ``lm_head.`` -> ``language_model.lm_head.``).
-    # The FP8 checkpoint's ``modules_to_not_convert`` names the attention
-    # modules ``model.layers.N.self_attn`` instead, so map those too. Other
-    # ``model.layers.N`` names are left alone: the NVFP4 checkpoint uses them
-    # for the MTP layer, which shares this quant config.
+    # The FP8 and NVFP4 checkpoints' quant configs also name layers
+    # ``model.layers.N``, so map those too. The MTP layer shares this quant config
+    # and is built under the same names (Glm5NextMTP).
     hf_to_vllm_mapper = Glm4vForConditionalGeneration.hf_to_vllm_mapper | (
         WeightsMapper(
-            orig_to_new_regex={
-                re.compile(r"^model\.layers\.(\d+)\.self_attn\."): (
-                    r"language_model.model.layers.\1.self_attn."
-                )
-            }
+            orig_to_new_prefix={"model.layers.": "language_model.model.layers."}
         )
     )
 

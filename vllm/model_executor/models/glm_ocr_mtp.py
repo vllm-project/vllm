@@ -139,8 +139,11 @@ class GlmOcrMTP(nn.Module, SupportsPP):
         self.config = vllm_config.model_config.hf_config.text_config
         quant_config = vllm_config.quant_config
         self.quant_config = quant_config
+        # The draft shares the target's quant config, whose layer names follow the
+        # target's modules.
         self.model = GlmOcrMultiTokenPredictor(
-            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
+            vllm_config=vllm_config,
+            prefix=maybe_prefix(prefix, "language_model.model"),
         )
 
         self.num_layers = self.config.num_nextn_predict_layers
