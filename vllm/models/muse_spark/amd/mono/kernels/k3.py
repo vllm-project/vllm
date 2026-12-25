@@ -2248,6 +2248,9 @@ def build(key: Build):
     FA_HOOKS = {} if FA is None else FA.hooks
     SPLIT_CTAS = BLOCKS if FA is None else FA.split_ctas
     O_EARLY = SPLIT_CTAS < BLOCKS
+    # s_sleep between polls of the merged rows. SWA: every CTA polls the lines the merges are
+    # storing, and each poll delays those stores.
+    AO_SLEEP = 32 if key.attn == "swa" else 1
 
     def o_loads_if(ok, w_o, bid, lane, wave):
         """o_loads as predicated loads (bf_tile_load_mma addresses and policy; zeros and no
@@ -2342,6 +2345,7 @@ def build(key: Build):
                         (ao[0], (t * OK_K + kk) // 2 + 2, 2),
                     ],
                     43,
+                    sleep=AO_SLEEP,
                 )
                 ow = got[0] + got[1]
             if e < npc:
