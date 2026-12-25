@@ -1,66 +1,206 @@
 # Disaggregated Encoder
 
-A **disaggregated encoder** runs the vision-encoder stage of a multimodal LLM in a process that is separate from the pre-fill / decoder stage. Deploying these two stages in independent vLLM instances brings three practical benefits:
+A multimodal request needs **encoding (E)** to turn media into embeddings,
+**prefill (P)** to process the prompt, and **decode (D)** to generate output
+tokens. Disaggregating the encoder lets you scale media processing independently
+of the language model. Text-only requests bypass E in the example proxy.
 
-1. **Independent, fine-grained scaling**  
-2. **Lower time-to-first-token (TTFT)**  
-3. **Cross-process reuse and caching of encoder outputs**
+## Choose a topology
 
-Design doc: <https://docs.google.com/document/d/1aed8KtC6XkXtdoV87pWT0a8OJlZ-CpnuLLzmR8l9BAE>
+| Topology | Where the work runs | When to use it |
+| --- | --- | --- |
+| **E + PD** | E produces embeddings. One language model instance handles both prefill and decode. | Start here to scale encoding independently with a single transfer between stages. |
+| **E + P + D** | P consumes embeddings and builds the KV cache. D uses that cache to continue generation. | Use [disaggregated prefilling](disagg_prefill.md) when prefill and decode also need different capacity. |
 
----
+For example, if requests start carrying more images and the encoder queue grows,
+add E replicas. More images can also increase the number of prompt tokens.
+Check prefill queue time and decode latency before and after scaling.
+The effect on time to first token depends on how much queueing and computation
+you save relative to the extra routing and transfer time.
 
-## 1  Motivation
+### Follow one request
 
-### 1. Independent, fine-grained scaling
+Suppose a client sends two images in one chat request, asking the model to
+compare A with B. With two encoders, the example proxy can process both images
+in parallel. The diagram shows E + P + D. In E + PD, P also generates the
+response and the KV transfer disappears.
 
-* Vision encoders are lightweight, while language models are orders of magnitude larger.  
-* The language model can be parallelised without affecting the encoder fleet.  
-* Encoder nodes can be added or removed independently.
-
-### 2. Lower time-to-first-token (TTFT)
-
-* Language-only requests bypass the vision encoder entirely.  
-* Encoder output is injected only at required attention layers, shortening the pre-fill critical path.
-
-### 3. Cross-process reuse and caching
-
-* In-process encoders confine reuse to a single worker.  
-* A remote, shared cache lets any worker retrieve existing embeddings, eliminating redundant computation.
-
----
-
-## 2  Usage Example
-
-### ExampleConnector
-
-The following scripts demonstrate the workflow with **ExampleConnector**:
-
-1 Encoder instance + 1 PD instance:
-`examples/disaggregated/disaggregated_encoder/disagg_1e1pd_example.sh`
-
-1 Encoder instance + 1 Prefill instance + 1 Decode instance:
-`examples/disaggregated/disaggregated_encoder/disagg_1e1p1d_example.sh`
-
-### ECMooncakeConnector
-
-**ECMooncakeConnector** transfers encoder outputs using the Mooncake TransferEngine.
-See the [ECMooncakeConnector Usage Guide](mooncake_ec_connector_usage.md) for
-producer/consumer `--ec-transfer-config`, proxy `--ec-consumer-zmq-addrs`, and
-transport options. The [Mooncake integration example](../../tests/v1/ec_connector/integration/run_epd_mooncake_ec_full_pipeline.sh)
-is a complete 1 Encoder instance + 1 PD instance setup.
-
-With vLLM and Mooncake installed, run the example from the repository root:
-
-```bash
-GPU_E=0 GPU_PD=1 MOONCAKE_EC_PROTOCOL=tcp \
-    bash tests/v1/ec_connector/integration/run_epd_mooncake_ec_full_pipeline.sh
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Proxy
+    participant E0 as Encoder 0
+    participant E1 as Encoder 1
+    participant P as Prefill
+    participant D as Decode
+    Client->>Proxy: Compare image A with image B
+    par Encode A
+        Proxy->>E0: Image A
+        E0-->>Proxy: A metadata and transfer info
+    and Encode B
+        Proxy->>E1: Image B
+        E1-->>Proxy: B metadata and transfer info
+    end
+    Proxy->>P: Prompt with references in A, B order
+    E0-->>P: Embedding A via EC
+    E1-->>P: Embedding B via EC
+    P-->>Proxy: KV transfer parameters
+    Proxy->>D: Continue generation
+    P-->>D: KV cache via KV connector
+    D-->>Proxy: Output tokens
+    Proxy-->>Client: Response
 ```
 
-The script uses `Qwen/Qwen2.5-VL-3B-Instruct` by default, runs a single-GPU baseline,
-and compares the disaggregated outputs against it. Set `MODEL` to use another model
-or `MOONCAKE_EC_PROTOCOL=rdma` to use RDMA on supported hardware. See the script for
-additional configuration options.
+The diagram shows the **pull** path. With a **push** connector, the proxy
+selects the destination before encoding so E can send embeddings directly
+to that consumer. In both cases the proxy waits for the encoder responses
+before submitting the prompt to P or PD. The embedding tensors bypass the proxy.
+
+## Choose an encoder cache connector
+
+Set `--ec-transfer-config` on E (`ec_producer`) and P or PD (`ec_consumer`).
+Use the same connector on both sides.
+
+| Connector | How embeddings reach P or PD | Configuration |
+| --- | --- | --- |
+| `ECExampleConnector` | E writes files and the consumer reads them. | Use a shared directory visible to both processes. See the [example scripts](../../examples/disaggregated/disaggregated_encoder/README.md). |
+| [ECCPUConnector](ec_cpu_connector.md) | The consumer pulls from E's CPU cache into its own CPU cache. | Set `ec_enable_p2p` to `true` on both sides. Select `nixl` (default) or `moriio` (AMD MoRI-IO) with `ec_transport`. |
+| [ECMooncakeConnector](mooncake_ec_connector_usage.md) | E pushes embeddings to the selected consumer using Mooncake TransferEngine over TCP or RDMA. | For static E + PD routing, align `--ec-consumer-zmq-addrs` with `--decode-servers-urls`. For E + P + D, register `ec_zmq_addrs` on P through [dynamic registration](../../examples/disaggregated/disaggregated_encoder/README.md#dynamic-registration). |
+
+Sharing outputs **between encoders** is a separate feature. For example,
+[Mooncake Store](cross_encoder_cache.md) lets one E reuse another E's output
+while retaining point-to-point delivery to P or PD. A prefix-cache hit at P
+alone does not prevent the example proxy from dispatching media to E.
+
+## Run E + PD with NIXL
+
+Use two CUDA GPUs on one Linux host with vLLM and the NIXL package installed.
+Check the [connector requirements](../../requirements/kv_connectors.txt) for
+the NIXL version. Run the commands from the repository root in separate
+terminals. Keep the model revision, dtype and multimodal processing settings
+consistent across workers.
+
+Each instance below reserves 1 GiB in `/dev/shm` for its CPU cache. Check
+`df -h /dev/shm` for space for both regions and other shared memory users.
+The loopback addresses assume all processes share a network namespace.
+
+### Start the encoder on GPU 0
+
+```bash
+CUDA_VISIBLE_DEVICES=0 VLLM_EC_SIDE_CHANNEL_HOST=127.0.0.1 \
+    vllm serve Qwen/Qwen2.5-VL-3B-Instruct \
+    --host 127.0.0.1 --port 8001 --max-model-len 8192 \
+    --ec-transfer-config '{
+        "ec_connector": "ECCPUConnector",
+        "ec_role": "ec_producer",
+        "ec_connector_extra_config": {
+            "ec_enable_p2p": true,
+            "ec_transport": "nixl",
+            "ec_cpu_bytes": 1073741824
+        }
+    }'
+```
+
+### Start the combined prefill and decode worker on GPU 1
+
+Enable debug logging on PD for the first request to verify the remote read.
+
+```bash
+CUDA_VISIBLE_DEVICES=1 VLLM_EC_SIDE_CHANNEL_HOST=127.0.0.1 VLLM_LOGGING_LEVEL=DEBUG \
+    vllm serve Qwen/Qwen2.5-VL-3B-Instruct \
+    --host 127.0.0.1 --port 8002 --max-model-len 8192 \
+    --ec-transfer-config '{
+        "ec_connector": "ECCPUConnector",
+        "ec_role": "ec_consumer",
+        "ec_connector_extra_config": {
+            "ec_enable_p2p": true,
+            "ec_transport": "nixl",
+            "ec_cpu_bytes": 1073741824
+        }
+    }'
+```
+
+### Start the example proxy
+
+Wait for both `/health` endpoints to return HTTP 200. Setting
+`--prefill-servers-urls disable` routes the full prompt to the combined
+worker listed under `--decode-servers-urls`.
+
+```bash
+curl -fsS http://127.0.0.1:8001/health
+curl -fsS http://127.0.0.1:8002/health
+python examples/disaggregated/disaggregated_encoder/disagg_epd_proxy.py \
+    --host 127.0.0.1 --port 8000 \
+    --encode-servers-urls http://127.0.0.1:8001 \
+    --prefill-servers-urls disable \
+    --decode-servers-urls http://127.0.0.1:8002
+```
+
+### Send a request and verify the transfer
+
+Use the test image from the repository so the workers do not need access
+to a media server or a local file path.
+
+```bash
+image=$(base64 < tests/v1/ec_connector/integration/hato.jpg | tr -d '\n')
+curl --fail-with-body http://127.0.0.1:8000/v1/chat/completions \
+    -H 'Content-Type: application/json' --data-binary @- <<EOF
+{
+  "model": "Qwen/Qwen2.5-VL-3B-Instruct",
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,$image"}},
+    {"type": "text", "text": "Describe this image in one sentence."}
+  ]}],
+  "max_tokens": 64
+}
+EOF
+```
+
+On a cold cache, check both logs for the same request:
+
+- **Proxy** logs `Rewrote 1 media item(s) as metadata references` when it
+  replaces the image with a reference. If this is missing, check whether E
+  returned the metadata required by the model and whether `--no-rewrite` is set.
+- **PD** logs `EC consumer: NIXL READ completed` with the multimodal hash
+  after a successful read. If the read fails, check the side-channel address,
+  available shared memory and P2P settings on both workers.
+
+A successful HTTP response alone cannot confirm a remote read. Repeating
+the same image can hit a local cache. Use a new image to check another transfer.
+
+## Split prefill and decode
+
+Keep E's configuration and move the EC consumer configuration from PD to P.
+Add `--kv-transfer-config` to P and D. For example, the
+[three-worker script](../../examples/disaggregated/disaggregated_encoder/disagg_1e1p1d_example.sh)
+uses `ECExampleConnector` for embeddings and `NixlConnector` for KV:
+
+| Worker | `--ec-transfer-config` role | `--kv-transfer-config` role | Proxy flag |
+| --- | --- | --- | --- |
+| E | `ec_producer` | — | `--encode-servers-urls` |
+| P | `ec_consumer` | `kv_producer` | `--prefill-servers-urls` |
+| D | — | `kv_consumer` | `--decode-servers-urls` |
+
+When using `NixlConnector` on the same host, give P and D distinct
+`VLLM_NIXL_SIDE_CHANNEL_PORT` values. These ports belong to KV transfer.
+`ECCPUConnector` uses a separate EC side channel even when both connectors
+use NIXL.
+
+## Request formats
+
+### Chat completions
+
+For `/v1/chat/completions`, the proxy assigns media items to encoders in
+round-robin order. It batches images assigned to the same E within a request.
+Set `ENCODER_MAX_BATCH_SIZE` on the proxy to cap that batch size (`0` means
+unlimited). Each audio clip or video is sent intact.
+
+For supported image models, the proxy replaces `image_url` parts with
+metadata-only `image_embeds` parts. For example, Qwen2.5-VL uses the image
+grid to determine how many placeholder tokens to insert and how to assign
+multimodal positions. The consumer matches each placeholder span to its
+embedding using the multimodal hash. This preserves the prompt order even
+when the second image finishes first.
 
 ### Audio inputs
 
@@ -88,7 +228,7 @@ proxy.
 
 ### Token-level HTTP handoff
 
-Enable `--enable-scale-out` on every worker. Call the proxy's
+Enable `--enable-scale-out` on every worker and restrict access to a [trusted network](../usage/security.md). Call the proxy's
 `/inference/v1/generate` with unexpanded media markers in `token_ids` and
 `content_parts` in marker order. A media part has a `type` such as `image_url`,
 a `url`, and an optional `uuid`. For inline audio, use `type: "input_audio"`
@@ -96,7 +236,7 @@ with `input_audio: {"data": "...", "format": "wav"}`. Workers that handle raw
 media accept `mm_processor_kwargs` (including supported `use_audio_in_video`)
 and `media_io_kwargs` when started with `--trust-request-mm-kwargs`.
 
-With `return_prompt_features`, E returns the expanded tokens and layout-only
+The proxy sets `return_prompt_features` on E. E returns the expanded tokens and layout-only
 `features`. The proxy forwards them with EC parameters to P/PD and sends
 P's KV parameters with the same layout to a KV-only D. With Mooncake EC
 and separate P/D, advertise P's control address via dynamic registration.
@@ -121,16 +261,7 @@ streaming starts, using fresh transfer handles. It applies to requests without
 externally prepared features or handles. `--no-rewrite` forwards raw media to
 P/PD for debugging.
 
----
-
-## 3  Test Script
-
-For optional cross-Encoder output reuse while retaining Mooncake P2P delivery,
-see [Cross-encoder output reuse](cross_encoder_cache.md).
-
-Please refer to the directories `tests/v1/ec_connector`
-
-## 4  Encoder cache events
+## Encoder cache events
 
 Encoder cache (EC) events mirror [KV cache events](kv_offloading_usage.md) so a
 router or cache-aware orchestrator can tell which instances already hold the
@@ -140,7 +271,7 @@ hash (`mm_hash`) and use the same ZMQ publisher and replay buffer as KV events.
 Enable them on the scheduler with `--ec-events-config`:
 
 ```bash
-vllm serve <model> \
+vllm serve Qwen/Qwen2.5-VL-3B-Instruct \
   --ec-events-config '{"enable_ec_cache_events": true, "publisher": "zmq", "topic": "ec-events"}'
 ```
 
@@ -166,29 +297,23 @@ the same way as for KV events, decoding `ECEventBatch` from
 [kv_events_subscriber.py](../../examples/features/kv_events/kv_events_subscriber.py)
 for the ZMQ client loop.
 
-## 5  Development
+## Development and integration tests
 
-Disaggregated encoding is implemented by running two parts:
+[ECConnectorBase](../../vllm/distributed/ec_transfer/ec_connector/base.py)
+defines the scheduler and worker interfaces. The scheduler calls
+`ensure_cache_available` to check whether an output can be loaded.
+The worker calls `start_load_caches` to load embeddings for the scheduled work.
+See the [design document](https://docs.google.com/document/d/1aed8KtC6XkXtdoV87pWT0a8OJlZ-CpnuLLzmR8l9BAE)
+and [EC connector tests](../../tests/v1/ec_connector).
 
-* **Encoder instance** – a vLLM instance to performs vision encoding.  
-* **Prefill/Decode (PD) instance(s)** – runs language pre-fill and decode.
-    * PD can be in either a single normal instance with `disagg_encoder_example.sh` (E->PD) or in disaggregated instances with `disagg_epd_example.sh` (E->P->D)
+For an end-to-end comparison against a single-GPU baseline, install Mooncake
+and run the [Mooncake integration script](../../tests/v1/ec_connector/integration/run_epd_mooncake_ec_full_pipeline.sh)
+from the repository root:
 
-A connector transfers encoder-cache (EC) embeddings from the encoder instance to the PD instance.  
-All related code is under `vllm/distributed/ec_transfer`.
+```bash
+GPU_E=0 GPU_PD=1 MOONCAKE_EC_PROTOCOL=tcp \
+    bash tests/v1/ec_connector/integration/run_epd_mooncake_ec_full_pipeline.sh
+```
 
-### Key abstractions
-
-* **ECConnector** – interface for retrieving EC caches produced by the encoder.  
-    * *Scheduler role* – checks cache existence and schedules loads.  
-    * *Worker role* – loads the embeddings into memory.
-
-Here is a figure illustrating disaggregate encoder flow:
-
-![Disaggregated Encoder Flow](../assets/features/disagg_encoder/disagg_encoder_flow.png)
-
-For the PD disaggregation part, the Prefill instance receives cache exactly the same as the disaggregated encoder flow above. Prefill instance executes 1 step (prefill -> 1 token output) and then transfers KV cache to the Decode instance for the remaining execution. The KV transfer part purely happens after the execution of the PD instance.
-
-`docs/features/disagg_prefill.md` shows the brief idea about the disaggregated prefill (v0)
-
-We create the example setup with the **NixlConnector** from `vllm/distributed/kv_transfer/kv_connector/v1/nixl/` and referred to the `tests/v1/kv_connector/nixl_integration/toy_proxy_server.py` to facilitate the kv transfer between P and D;
+The script defaults to `Qwen/Qwen2.5-VL-3B-Instruct`. Set `MODEL` to change
+the model or `MOONCAKE_EC_PROTOCOL=rdma` to use RDMA on supported hardware.

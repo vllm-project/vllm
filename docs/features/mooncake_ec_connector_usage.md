@@ -15,7 +15,7 @@ Overview of disaggregated encoding:
 
 !!! important
     Static proxy flags (`--ec-consumer-zmq-addrs`) support Mooncake EC only in
-    **1E + 1PD** mode (`--prefill-servers-urls disable`). For 1E + 1P + 1D,
+    **E + PD** mode (`--prefill-servers-urls disable`). For E + P + D,
     register `ec_zmq_addrs` on the **prefill** consumer through the proxy's
     dynamic registration API instead of the static CLI flag. See
     `examples/disaggregated/disaggregated_encoder/README.md`.
@@ -52,7 +52,6 @@ CUDA_VISIBLE_DEVICES=0 vllm serve Qwen/Qwen2.5-VL-3B-Instruct \
   --port 19534 \
   --gpu-memory-utilization 0.35 \
   --enable-request-id-headers \
-  --disable-prefix-caching \
   --max-num-batched-tokens 16384 \
   --allowed-local-media-path /path/to/media \
   --ec-transfer-config '{
@@ -69,9 +68,7 @@ CUDA_VISIBLE_DEVICES=0 vllm serve Qwen/Qwen2.5-VL-3B-Instruct \
 ```bash
 CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen2.5-VL-3B-Instruct \
   --port 19537 \
-  --enable-mm-embeds \
   --enable-request-id-headers \
-  --disable-prefix-caching \
   --allowed-local-media-path /path/to/media \
   --ec-transfer-config '{
     "ec_connector": "ECMooncakeConnector",
@@ -84,8 +81,7 @@ CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen2.5-VL-3B-Instruct \
   }'
 ```
 
-`--enable-mm-embeds` lets the PD instance inject transferred embeddings
-instead of re-running the vision encoder.
+The EC consumer accepts metadata-only references from the proxy automatically.
 
 ### Proxy
 
