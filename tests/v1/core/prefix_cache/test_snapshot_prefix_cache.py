@@ -876,6 +876,33 @@ def test_a_state_that_conversations_share_outlives_their_turns():
     pool.free_blocks(held)
 
 
+def test_conversations_share_attention_that_no_snapshot_ends_at():
+    """The shared prefix ends inside a Mamba block, so there is no state to resume
+    from. The conversations must still not hold a copy of its attention each."""
+    scheduler = _scheduler(LAYOUTS["mamba32"](), num_blocks=128)
+    for i in range(1, 4):
+        _run(scheduler, _request([*range(3 * BS), *[1000 * i] * 40]))
+    pool = scheduler.kv_cache_manager.block_pool
+    held = [block.block_hash for block in pool.blocks if block.cache_ref_cnt]
+    assert len(held) == len(set(held))
+
+
+def test_a_shared_prefix_keeps_the_copy_in_use():
+    """A request that recomputed a shared prefix uses its own copy. The older one
+    must become free, not stay for the only other conversation that held it."""
+    scheduler = _scheduler(LAYOUTS["mamba32"](), num_blocks=128)
+    _run(scheduler, _request([*range(3 * BS), *[1000] * 40]))
+    request = _request([*range(3 * BS), *[2000] * 40], max_tokens=8)
+    scheduler.add_request(request)
+    _step(scheduler)
+    _step(scheduler)
+    pool = scheduler.kv_cache_manager.block_pool
+    keys = {make_block_hash_with_group_id(h, 0) for h in request.block_hashes[:3]}
+    held = [b for b in pool.blocks if b.block_hash in keys and b.cache_ref_cnt]
+    assert len(held) == 3
+    assert all(block.ref_cnt for block in held)
+
+
 @pytest.mark.parametrize("layout", ["swa", "chunked"])
 @pytest.mark.parametrize("num_branches", [2, 3])
 def test_a_fork_outlives_its_branches_only_if_new_ones_come(
