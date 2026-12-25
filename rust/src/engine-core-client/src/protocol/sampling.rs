@@ -170,6 +170,20 @@ pub struct EngineCoreSamplingParams {
 }
 
 impl EngineCoreSamplingParams {
+    /// Entries per sample logprobs row this request asks for: the sampled token
+    /// plus Python's `SamplingParams.num_logprobs` candidates (`logprobs`, else
+    /// one per `logprob_token_ids` entry). `None` keeps the whole row: `-1`
+    /// asks for the full vocabulary, and a request without sample logprobs gets
+    /// no rows.
+    pub(crate) fn sample_logprobs_width(&self) -> Option<usize> {
+        let num_logprobs = match (self.logprobs, &self.logprob_token_ids) {
+            (Some(num_logprobs), _) => usize::try_from(num_logprobs).ok()?,
+            (None, Some(token_ids)) if !token_ids.is_empty() => token_ids.len(),
+            (None, _) => return None,
+        };
+        Some(num_logprobs + 1)
+    }
+
     /// Constructs a default sampling params for testing purposes only.
     pub fn for_test() -> Self {
         Self {

@@ -27,7 +27,7 @@ use tonic_health::pb::health_check_response::ServingStatus as HealthServingStatu
 use tonic_health::pb::health_client::HealthClient;
 use tonic_health::server::health_reporter;
 use tower::service_fn;
-use vllm_chat::multimodal::{MmLimitPerPrompt, MmLimitSpec, MmModality};
+use vllm_chat::multimodal::{MmLimitPerPrompt, MmLimitSpec, MmModality, MmProcessorCache};
 use vllm_chat::{
     ChatBackend, ChatLlm, ChatRenderer, ChatRequest, ChatTextBackend, DefaultChatOutputProcessor,
     DynChatOutputProcessor, DynChatRenderer, NewChatOutputProcessorOptions, ParserSelection,
@@ -39,7 +39,9 @@ use vllm_engine_core_client::mock_engine::{
 };
 use vllm_engine_core_client::protocol::decode_value;
 use vllm_engine_core_client::protocol::dtype::TensorDtype;
-use vllm_engine_core_client::protocol::handshake::{EngineCoreReadyResponse, KvEventsConfig};
+use vllm_engine_core_client::protocol::handshake::{
+    EngineCoreReadyResponse, KvEventsConfig, PrefixHashConfig,
+};
 use vllm_engine_core_client::protocol::kv_events::{
     BlockRemoved, BlockStored, ExternalBlockHash, ExtraKeyValue, KvCacheEvent, KvEventBatch,
 };
@@ -50,7 +52,7 @@ use vllm_engine_core_client::protocol::output::{
     EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs, StopReason,
     UtilityCallOutput,
 };
-use vllm_engine_core_client::protocol::request::EngineCoreRequest;
+use vllm_engine_core_client::protocol::request::{BlockHash, EngineCoreRequest};
 use vllm_engine_core_client::protocol::tensor::WireTensor;
 use vllm_engine_core_client::protocol::utility::{UtilityOutput, UtilityResultEnvelope};
 use vllm_engine_core_client::test_utils::{
@@ -60,7 +62,7 @@ use vllm_engine_core_client::test_utils::{
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, EngineId, TransportMode};
 use vllm_llm::EngineCoreLlm;
 use vllm_metrics::METRICS;
-use vllm_mm_cache::{MmCacheConfig, MmProcessorShmCache};
+use vllm_mm_cache::{MmCacheConfig, MmHandouts, MmProcessorShmCache};
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{Prompt, SamplingHints, TextBackend};
 use vllm_tokenizer::test_utils::{PanickingTokenizer, TestTokenizer};
@@ -78,7 +80,8 @@ use super::{
 use crate::listener::{Listener, MaybeTlsListener};
 use crate::state::AppState;
 use crate::tls;
-use crate::tls_tests::{TestCerts, server_tls};
+use crate::tls::ReloadableTls;
+use crate::tls::tests::{TestCerts, server_tls};
 
 mod remote_llm;
 
@@ -184,6 +187,17 @@ async fn reply_utility_bool(
     expected_method: &str,
     result: bool,
 ) {
+    reply_utility(dealer, push, expected_method, Value::Boolean(result)).await;
+}
+
+/// Answer the next utility call, which must be `expected_method`, and return
+/// its arguments.
+async fn reply_utility(
+    dealer: &mut DealerSocket,
+    push: &mut PushSocket,
+    expected_method: &str,
+    result: Value,
+) -> Value {
     let frames = recv_engine_message(dealer).await;
     assert_eq!(frames[0].as_ref(), &[0x03]);
     let payload = decode_value(&frames[1]).expect("decode utility payload");
@@ -196,15 +210,14 @@ async fn reply_utility_bool(
             output: UtilityOutput {
                 call_id: call_id.into(),
                 failure_message: None,
-                result: Some(UtilityResultEnvelope::without_type_info(Value::Boolean(
-                    result,
-                ))),
+                result: Some(UtilityResultEnvelope::without_type_info(result)),
             },
             ..Default::default()
         }
         .into(),
     )
     .await;
+    fields[3].clone()
 }
 
 async fn recv_engine_message(dealer: &mut DealerSocket) -> Vec<bytes::Bytes> {
@@ -327,6 +340,36 @@ impl ChatBackend for FakeMultimodalBackend {
 
 const QWEN_IMAGE_TOKEN_ID: u32 = 151655;
 const TINY_PNG_DATA_URI: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+/// An image item from `source`, keyed by `uuid` unless it is empty.
+fn image_media(source: pb::media_item::Source, uuid: &str) -> pb::MediaItem {
+    pb::MediaItem {
+        modality: pb::Modality::Image as i32,
+        source: Some(source),
+        uuid: uuid.to_string(),
+        ..Default::default()
+    }
+}
+
+/// The 1x1 test PNG as a `data_uri` image item.
+fn tiny_png_media(uuid: &str) -> pb::MediaItem {
+    image_media(
+        pb::media_item::Source::DataUri(TINY_PNG_DATA_URI.to_string()),
+        uuid,
+    )
+}
+
+/// A `modality` item carrying preprocessed `features`.
+fn features_media(
+    modality: pb::Modality,
+    features: pb::PreprocessedMediaFeatures,
+) -> pb::MediaItem {
+    pb::MediaItem {
+        modality: modality as i32,
+        source: Some(pb::media_item::Source::Features(features)),
+        ..Default::default()
+    }
+}
 
 fn multimodal_backend() -> Arc<dyn ChatTextBackend> {
     multimodal_backend_with_limits(Default::default())
@@ -460,8 +503,37 @@ async fn setup_grpc_service_with_engine_script<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
+    setup_grpc_service_with_state(
+        engine_id,
+        ready,
+        backend,
+        engine_shutdown,
+        |state| state,
+        script,
+    )
+    .await
+}
+
+/// Like [`setup_grpc_service_with_engine_script`], with `configure_state`
+/// applied to the server state.
+async fn setup_grpc_service_with_state<F>(
+    engine_id: impl Into<EngineId>,
+    ready: EngineCoreReadyResponse,
+    backend: Arc<dyn ChatTextBackend>,
+    engine_shutdown: Option<tokio_util::sync::CancellationToken>,
+    configure_state: impl FnOnce(AppState) -> AppState,
+    script: F,
+) -> (
+    InferenceServer<InferenceServiceImpl>,
+    ControlServer<ControlServiceImpl>,
+    EngineHealth,
+    MockEngineTask,
+)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
     let (state, engine_health, engine_task) =
-        setup_app_state_with_engine_script(engine_id, ready, backend, script).await;
+        setup_app_state_with_chat(engine_id, ready, backend, None, configure_state, script).await;
     (
         InferenceServer::new(InferenceServiceImpl::new(state.clone()))
             .max_decoding_message_size(crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES),
@@ -482,16 +554,17 @@ async fn setup_app_state_with_engine_script<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
-    setup_app_state_with_chat(engine_id, ready, backend, |chat| chat, script).await
+    setup_app_state_with_chat(engine_id, ready, backend, None, |state| state, script).await
 }
 
-/// Like [`setup_app_state_with_engine_script`], with `customize` applied to
-/// the chat LLM.
+/// Like [`setup_app_state_with_engine_script`], with the shm processor cache
+/// wired as `build_state` does and `configure_state` applied to the state.
 async fn setup_app_state_with_chat<F>(
     engine_id: impl Into<EngineId>,
     ready: EngineCoreReadyResponse,
     backend: Arc<dyn ChatTextBackend>,
-    customize: impl FnOnce(ChatLlm) -> ChatLlm,
+    mm_cache: Option<Arc<MmProcessorCache>>,
+    configure_state: impl FnOnce(AppState) -> AppState,
     script: F,
 ) -> (Arc<AppState>, EngineHealth, MockEngineTask)
 where
@@ -518,14 +591,17 @@ where
     )
     .await
     .expect("connect client");
-    let llm = EngineCoreLlm::new(client);
+    let llm = EngineCoreLlm::new(client)
+        .with_mm_handouts(mm_cache.clone().map(|cache| cache as Arc<dyn MmHandouts>));
     let engine_health = EngineHealth::subscribe(&llm);
 
-    let chat = ChatLlm::from_shared_backend(llm, backend).with_served_model_name("test-model");
-    let state = Arc::new(AppState::new(
+    let chat = ChatLlm::from_shared_backend(llm, backend)
+        .with_served_model_name("test-model")
+        .with_mm_processor_cache(mm_cache);
+    let state = Arc::new(configure_state(AppState::new(
         vec!["test-model".to_string()],
-        customize(chat),
-    ));
+        chat,
+    )));
     (state, engine_health, engine_task)
 }
 
@@ -611,7 +687,7 @@ async fn grpc_tls_test_server(
     let addr = listener.local_addr().expect("local addr").to_string();
 
     let server_task = tokio::spawn(async move {
-        let incoming = MaybeTlsListener::tls(Listener::Tcp(listener), context);
+        let incoming = MaybeTlsListener::tls(Listener::Tcp(listener), ReloadableTls::new(context));
         TonicServer::builder()
             .add_service(control_service)
             .add_service(inference_service)
@@ -1174,17 +1250,7 @@ async fn prompt_media_round_trips_to_an_ec_or_kv_consumer() {
             prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
                 ids: vec![11, QWEN_IMAGE_TOKEN_ID, 12, QWEN_IMAGE_TOKEN_ID, 13],
             })),
-            media: ["image-1", "image-2"]
-                .into_iter()
-                .map(|uuid| pb::MediaItem {
-                    modality: pb::Modality::Image as i32,
-                    source: Some(pb::media_item::Source::DataUri(
-                        TINY_PNG_DATA_URI.to_string(),
-                    )),
-                    mime_type: String::new(),
-                    uuid: uuid.to_string(),
-                })
-                .collect(),
+            media: ["image-1", "image-2"].into_iter().map(tiny_png_media).collect(),
             response: Some(pb::ResponseOptions {
                 prompt_token_ids: true,
                 prompt_media: true,
@@ -1370,12 +1436,12 @@ async fn prompt_media_keeps_cpu_kwargs_with_the_shm_processor_cache() {
         .expect("create shm cache"),
     );
     cache.set_n_readers(1);
-    let state_cache = Arc::clone(&cache);
     let (state, engine_health, engine_task) = setup_app_state_with_chat(
         b"engine-grpc-prompt-media-shm",
         default_ready_response(),
         multimodal_backend(),
-        |chat| chat.with_mm_processor_cache(Some(state_cache)),
+        Some(Arc::clone(&cache)),
+        |state| state,
         |dealer, push| {
             boxed_test_future(async move {
                 for _ in 0..2 {
@@ -1415,14 +1481,7 @@ async fn prompt_media_keeps_cpu_kwargs_with_the_shm_processor_cache() {
             prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
                 ids: vec![11, QWEN_IMAGE_TOKEN_ID, 12],
             })),
-            media: vec![pb::MediaItem {
-                modality: pb::Modality::Image as i32,
-                source: Some(pb::media_item::Source::DataUri(
-                    TINY_PNG_DATA_URI.to_string(),
-                )),
-                mime_type: String::new(),
-                uuid: "image-1".to_string(),
-            }],
+            media: vec![tiny_png_media("image-1")],
             response: Some(pb::ResponseOptions {
                 prompt_media: true,
                 ..Default::default()
@@ -1444,6 +1503,344 @@ async fn prompt_media_keeps_cpu_kwargs_with_the_shm_processor_cache() {
         assert!(cache.is_cached(&feature.identifier));
     }
     engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+fn tiny_png_bytes() -> Vec<u8> {
+    use base64::Engine as _;
+    let encoded = TINY_PNG_DATA_URI.strip_prefix("data:image/png;base64,").expect("png data uri");
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .expect("decode tiny png")
+}
+
+/// `mm_hash` of the test PNG on the Qwen2-VL test model (policy
+/// `composite_over_white`), computed from the recipe documented on
+/// `ExpandedMedia.mm_hash` without the worker's hasher.
+const TINY_PNG_MM_HASH: &str =
+    "content:9c686c296de044f0ff67ecc0a8d0fee99e01c5e42dce03213cde6e2743bb80f8";
+
+/// The 1x1 test PNG as `raw_bytes` whose prompt tokens are already expanded at
+/// `[offset, offset + length)`.
+fn png_media_at_placeholder(
+    offset: usize,
+    length: usize,
+    mm_hash: Option<String>,
+) -> pb::MediaItem {
+    image_media(
+        pb::media_item::Source::Expanded(pb::ExpandedMedia {
+            source: Some(pb::expanded_media::Source::RawBytes(tiny_png_bytes())),
+            offset: offset as u64,
+            length: length as u64,
+            mm_hash,
+        }),
+        "",
+    )
+}
+
+/// A token-ID prompt with `media` that asks for its prompt token IDs and media
+/// back.
+fn media_generate_request(token_ids: Vec<u32>, media: Vec<pb::MediaItem>) -> pb::GenerateRequest {
+    pb::GenerateRequest {
+        request_id: "test-media".to_string(),
+        model: "test-model".to_string(),
+        prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+            ids: token_ids,
+        })),
+        media,
+        response: Some(pb::ResponseOptions {
+            prompt_token_ids: true,
+            prompt_media: true,
+            ..Default::default()
+        }),
+        stopping: Some(pb::StoppingCriteria {
+            max_new_tokens: 10,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// Serve `request` on the Qwen2-VL test model, returning its prompt info and
+/// the prompt token IDs and features the engine received.
+async fn generate_on_multimodal_engine(
+    engine_id: impl Into<EngineId>,
+    ready: EngineCoreReadyResponse,
+    request: pb::GenerateRequest,
+    stream: bool,
+) -> (pb::PromptInfo, Vec<u32>, Vec<MmFeatureSpec>) {
+    let (submitted_tx, submitted_rx) = tokio::sync::oneshot::channel();
+    let (inference_service, control_service, engine_health, engine_task) =
+        setup_grpc_service_with_ready(
+            engine_id,
+            ready,
+            default_stream_output_specs(),
+            multimodal_backend(),
+            move |request| {
+                let token_ids = decode_prompt_token_ids(request).expect("prompt token ids");
+                let features = request.mm_features.clone().expect("multimodal features");
+                submitted_tx.send((token_ids, features)).unwrap();
+            },
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let prompt_info = generate_prompt_info(&mut InferenceClient::new(channel), request, stream)
+        .await
+        .expect("generate");
+    let (token_ids, features) = submitted_rx.await.expect("engine request");
+    engine_task.await.expect("engine task");
+    server_task.abort();
+    (prompt_info, token_ids, features)
+}
+
+/// Raw images at caller-expanded placeholders keep `token_ids` untouched,
+/// verify `mm_hash` and the placeholder layout against the worker's own
+/// preprocessing, and come back through `prompt_media` as the features the
+/// worker's own expansion produces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn raw_image_at_placeholder_validates_without_re_expanding() {
+    let expected_hash = TINY_PNG_MM_HASH.to_string();
+    let (_, expanded_tokens, baseline_features) = generate_on_multimodal_engine(
+        b"engine-grpc-media-placeholder-probe",
+        default_ready_response(),
+        media_generate_request(
+            vec![11, QWEN_IMAGE_TOKEN_ID, 12],
+            vec![image_media(
+                pb::media_item::Source::RawBytes(tiny_png_bytes()),
+                "",
+            )],
+        ),
+        false,
+    )
+    .await;
+    let span = &baseline_features[0].mm_position;
+    assert_eq!(baseline_features[0].identifier, expected_hash);
+
+    for stream in [false, true] {
+        let request = media_generate_request(
+            expanded_tokens.clone(),
+            vec![png_media_at_placeholder(
+                span.offset,
+                span.length,
+                Some(expected_hash.clone()),
+            )],
+        );
+        let (prompt_info, got_tokens, got_features) = generate_on_multimodal_engine(
+            b"engine-grpc-media-placeholder-run",
+            default_ready_response(),
+            request,
+            stream,
+        )
+        .await;
+
+        assert_eq!(got_tokens, expanded_tokens);
+        assert_eq!(prompt_info.token_ids, expanded_tokens);
+        assert_eq!(got_features, baseline_features);
+        assert_eq!(prompt_info.media.len(), 1);
+        let Some(pb::media_item::Source::Features(returned)) = &prompt_info.media[0].source else {
+            panic!("prompt_media must return preprocessed features");
+        };
+        assert_eq!(returned.identifier, expected_hash);
+        assert_eq!(returned.offset as usize, span.offset);
+        assert_eq!(returned.length as usize, span.length);
+    }
+}
+
+/// Partial EC miss: metadata-only `features` (cache hit) and `raw_bytes` at a
+/// placeholder (cache miss) may be mixed in either order within one request
+/// without shifting `token_ids`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn raw_image_at_placeholder_can_mix_with_metadata_only_features() {
+    let expected_hash = TINY_PNG_MM_HASH.to_string();
+    let (probe_info, _, baseline) = generate_on_multimodal_engine(
+        b"engine-grpc-partial-ec-probe",
+        default_ready_response(),
+        media_generate_request(
+            vec![11, QWEN_IMAGE_TOKEN_ID, 12],
+            vec![image_media(
+                pb::media_item::Source::RawBytes(tiny_png_bytes()),
+                "cached-img",
+            )],
+        ),
+        false,
+    )
+    .await;
+
+    let span_len = baseline[0].mm_position.length;
+    let mut prompt_tokens = vec![11];
+    prompt_tokens.extend(std::iter::repeat_n(QWEN_IMAGE_TOKEN_ID, span_len));
+    prompt_tokens.push(12);
+    let second_offset = prompt_tokens.len();
+    prompt_tokens.extend(std::iter::repeat_n(QWEN_IMAGE_TOKEN_ID, span_len));
+    prompt_tokens.push(13);
+
+    for (cached_offset, raw_offset) in [(1, second_offset), (second_offset, 1)] {
+        let mut cached = probe_info.media[0].clone();
+        let Some(pb::media_item::Source::Features(feature)) = &mut cached.source else {
+            panic!("prompt_media must return preprocessed features");
+        };
+        feature.offset = cached_offset as u64;
+        let missed_raw =
+            png_media_at_placeholder(raw_offset, span_len, Some(expected_hash.clone()));
+
+        let mut ready = default_ready_response();
+        ready.allow_missing_mm_embeddings = true;
+        let (_, got_tokens, got_features) = generate_on_multimodal_engine(
+            b"engine-grpc-partial-ec-consumer",
+            ready,
+            media_generate_request(prompt_tokens.clone(), vec![missed_raw, cached]),
+            true,
+        )
+        .await;
+
+        assert_eq!(got_tokens, prompt_tokens);
+        let got = got_features
+            .iter()
+            .map(|feature| {
+                (
+                    feature.mm_position.offset,
+                    feature.identifier.as_str(),
+                    feature.is_metadata_only,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut expected = vec![
+            (cached_offset, "uuid:cached-img", true),
+            (raw_offset, expected_hash.as_str(), false),
+        ];
+        expected.sort_unstable();
+        assert_eq!(got, expected);
+    }
+}
+
+/// Every check on an item at a placeholder answers `INVALID_ARGUMENT`, each for its
+/// own reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn raw_image_at_placeholder_rejects_mismatched_hash_span_and_tokens() {
+    // The worker's own expansion of the test PNG, which each case departs
+    // from in one way.
+    let (probe_info, valid_tokens, baseline) = generate_on_multimodal_engine(
+        b"engine-grpc-media-placeholder-errors-probe",
+        default_ready_response(),
+        media_generate_request(
+            vec![11, QWEN_IMAGE_TOKEN_ID, 12],
+            vec![image_media(
+                pb::media_item::Source::RawBytes(tiny_png_bytes()),
+                "",
+            )],
+        ),
+        false,
+    )
+    .await;
+    let (offset, span_len) = (
+        baseline[0].mm_position.offset,
+        baseline[0].mm_position.length,
+    );
+    let expected_hash = Some(TINY_PNG_MM_HASH.to_string());
+    let valid = |length, mm_hash| png_media_at_placeholder(offset, length, mm_hash);
+
+    let mut wrong_tokens = valid_tokens.clone();
+    wrong_tokens[offset + 1] = 999;
+    let video = pb::MediaItem {
+        modality: pb::Modality::Video as i32,
+        ..valid(span_len, None)
+    };
+    let with_uuid = pb::MediaItem {
+        uuid: "image-1".to_string(),
+        ..valid(span_len, expected_hash.clone())
+    };
+    let short_length = format!(
+        "placeholder[0] length {} does not match expected {span_len}",
+        span_len - 1
+    );
+
+    let valid_item = valid(span_len, expected_hash.clone());
+    // The same image as a cache hit, at the raw image's own span.
+    let overlapping = probe_info.media[0].clone();
+    // `pixel_values` is flat in the worker's features, batched here.
+    let other_batching = preprocessed_grpc_media(pb::Modality::Image, "image-b", 0, 1);
+
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
+    let (inference_service, control_service, engine_health, _engine_task) =
+        setup_grpc_service_with_ready(
+            b"engine-grpc-media-placeholder-errors",
+            ready,
+            default_stream_output_specs(),
+            multimodal_backend_with_limits(MmLimitPerPrompt::from([(
+                MmModality::Image,
+                MmLimitSpec::Count(2),
+            )])),
+            |_| {},
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = InferenceClient::new(channel);
+    for (expected_message, tokens, media) in [
+        (
+            "mm_hash mismatch",
+            valid_tokens.clone(),
+            vec![valid(span_len, Some("content:0000000000000000".to_owned()))],
+        ),
+        (
+            "both mm_hash and uuid",
+            valid_tokens.clone(),
+            vec![with_uuid],
+        ),
+        (
+            short_length.as_str(),
+            valid_tokens.clone(),
+            vec![valid(span_len - 1, expected_hash.clone())],
+        ),
+        (
+            "positive length",
+            valid_tokens.clone(),
+            vec![valid(0, expected_hash.clone())],
+        ),
+        ("prompt token_ids", wrong_tokens, vec![valid_item.clone()]),
+        (
+            "only supported for image media",
+            valid_tokens.clone(),
+            vec![video],
+        ),
+        (
+            "ranges overlap",
+            valid_tokens.clone(),
+            vec![overlapping.clone(), valid_item.clone()],
+        ),
+        (
+            "At most 2 image(s)",
+            valid_tokens.clone(),
+            vec![overlapping, valid_item.clone(), valid_item.clone()],
+        ),
+        (
+            "incompatible batching",
+            valid_tokens,
+            vec![other_batching, valid_item],
+        ),
+    ] {
+        let err = client
+            .generate(media_generate_request(tokens, media))
+            .await
+            .expect_err(&format!("{expected_message} must be rejected"));
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+        assert!(err.message().contains(expected_message), "{err:?}");
+    }
     server_task.abort();
 }
 
@@ -1505,21 +1902,17 @@ async fn generate_forwards_preprocessed_multimodal_features() {
             prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
                 ids: vec![11, 99, 99, 12],
             })),
-            media: vec![pb::MediaItem {
-                modality: pb::Modality::Image as i32,
-                source: Some(pb::media_item::Source::Features(
-                    pb::PreprocessedMediaFeatures {
-                        kwargs: Some(encoded_kwargs),
-                        identifier: "image-hash-a".to_string(),
-                        offset: 1,
-                        length: 2,
-                        mm_hash: Some("image-hash-a".to_string()),
-                        is_embed: vec![true, false],
-                    },
-                )),
-                mime_type: String::new(),
-                uuid: String::new(),
-            }],
+            media: vec![features_media(
+                pb::Modality::Image,
+                pb::PreprocessedMediaFeatures {
+                    kwargs: Some(encoded_kwargs),
+                    identifier: "image-hash-a".to_string(),
+                    offset: 1,
+                    length: 2,
+                    mm_hash: Some("image-hash-a".to_string()),
+                    is_embed: vec![true, false],
+                },
+            )],
             stopping: Some(pb::StoppingCriteria {
                 max_new_tokens: 10,
                 ..Default::default()
@@ -1556,21 +1949,17 @@ fn preprocessed_grpc_media(
             field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
         },
     )]);
-    pb::MediaItem {
-        modality: modality as i32,
-        source: Some(pb::media_item::Source::Features(
-            pb::PreprocessedMediaFeatures {
-                kwargs: Some(rmp_serde::to_vec_named(&kwargs).expect("encode kwargs")),
-                identifier: identifier.to_string(),
-                offset,
-                length,
-                mm_hash: Some(identifier.to_string()),
-                is_embed: Vec::new(),
-            },
-        )),
-        mime_type: String::new(),
-        uuid: String::new(),
-    }
+    features_media(
+        modality,
+        pb::PreprocessedMediaFeatures {
+            kwargs: Some(rmp_serde::to_vec_named(&kwargs).expect("encode kwargs")),
+            identifier: identifier.to_string(),
+            offset,
+            length,
+            mm_hash: Some(identifier.to_string()),
+            is_embed: Vec::new(),
+        },
+    )
 }
 
 fn preprocessed_grpc_request(media: Vec<pb::MediaItem>) -> pb::GenerateRequest {
@@ -1857,14 +2246,7 @@ async fn generate_rejects_media_without_placeholder_in_token_ids() {
             prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
                 ids: vec![11, 12, 13],
             })),
-            media: vec![pb::MediaItem {
-                modality: pb::Modality::Image as i32,
-                source: Some(pb::media_item::Source::DataUri(
-                    TINY_PNG_DATA_URI.to_string(),
-                )),
-                mime_type: String::new(),
-                uuid: "image-1".to_string(),
-            }],
+            media: vec![tiny_png_media("image-1")],
             ..Default::default()
         })
         .await
@@ -1894,14 +2276,7 @@ async fn streaming_generate_rejects_text_prompt_with_media() {
             prompt: Some(pb::generate_request::Prompt::Text(
                 "describe this".to_string(),
             )),
-            media: vec![pb::MediaItem {
-                modality: pb::Modality::Image as i32,
-                source: Some(pb::media_item::Source::DataUri(
-                    TINY_PNG_DATA_URI.to_string(),
-                )),
-                mime_type: String::new(),
-                uuid: "image-1".to_string(),
-            }],
+            media: vec![tiny_png_media("image-1")],
             ..Default::default()
         })
         .await
@@ -1929,10 +2304,11 @@ async fn unary_generate_accepts_request_larger_than_tonic_default() {
                 "describe this".to_string(),
             )),
             media: vec![pb::MediaItem {
-                modality: pb::Modality::Image as i32,
-                source: Some(pb::media_item::Source::RawBytes(vec![0; 5 * 1024 * 1024])),
                 mime_type: "image/png".to_string(),
-                uuid: "image-1".to_string(),
+                ..image_media(
+                    pb::media_item::Source::RawBytes(vec![0; 5 * 1024 * 1024]),
+                    "image-1",
+                )
             }],
             ..Default::default()
         })
@@ -2208,6 +2584,102 @@ async fn unary_generate_invalid_structured_outputs_returns_invalid_argument() {
         assert!(status.message().contains(message), "{}", status.message());
     }
 
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn streaming_prefill_progress_survives_a_mixed_output() {
+    let (inference, control, health, engine_task) = setup_grpc_service_with_engine_script(
+        b"engine-grpc-prefill-progress".to_vec(),
+        default_ready_response(),
+        Arc::new(FakeTextBackend::default()),
+        None,
+        |dealer, push| {
+            boxed_test_future(async move {
+                let frames = recv_engine_message(dealer).await;
+                let request: EngineCoreRequest =
+                    rmp_serde::from_slice(&frames[1]).expect("decode generation request");
+                assert_eq!(request.external_req_id.as_deref(), Some("progress-request"));
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![
+                            EngineCoreOutput {
+                                remaining_prefill_tokens: Some(1),
+                                ..request_output(&request.request_id, vec![], None)
+                            },
+                            // One output, as the scheduler emits it: progress,
+                            // the token and the finish reason.
+                            EngineCoreOutput {
+                                remaining_prefill_tokens: Some(0),
+                                ..request_output(
+                                    &request.request_id,
+                                    vec![b'h' as u32],
+                                    Some(EngineCoreFinishReason::Length),
+                                )
+                            },
+                        ],
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            })
+        },
+    )
+    .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference,
+        control,
+        health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = InferenceClient::new(channel);
+    let request = pb::GenerateRequest {
+        request_id: "progress-request".to_string(),
+        model: "test-model".to_string(),
+        prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+            ids: vec![1, 2, 3, 4, 5],
+        })),
+        ..Default::default()
+    };
+    let mut stream = client.generate_stream(request).await.expect("stream request").into_inner();
+    let first = tokio::time::timeout(Duration::from_secs(10), stream.message())
+        .await
+        .expect("progress timeout")
+        .expect("progress response")
+        .expect("progress frame");
+    assert!(first.prompt_info.is_none());
+    assert!(first.outputs.is_none());
+    let progress = first.prefill_progress.expect("prefill progress");
+    assert_eq!(progress.remaining_prefill_tokens, 1);
+
+    let responses: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(10),
+        stream.map(|item| item.expect("stream output")).collect(),
+    )
+    .await
+    .expect("stream completion timeout");
+    assert!(responses.iter().any(|response| response.prompt_info.is_some()));
+    // The frontend splits that output, so the progress frame comes first.
+    let terminal = responses
+        .iter()
+        .position(|response| {
+            response.outputs.as_ref().is_some_and(|output| output.finish_info.is_some())
+        })
+        .expect("a terminal output frame");
+    assert!(!responses[terminal].outputs.as_ref().unwrap().text.is_empty());
+    assert_eq!(
+        responses[..terminal]
+            .iter()
+            .filter_map(|response| response.prefill_progress.as_ref())
+            .map(|progress| progress.remaining_prefill_tokens)
+            .next_back(),
+        Some(0)
+    );
+    engine_task.await.expect("mock engine task");
     server_task.abort();
 }
 
@@ -2897,6 +3369,12 @@ async fn control_abort_resolves_external_id_and_empty_is_noop() {
 async fn control_reports_server_and_model_info() {
     let mut ready = default_ready_response();
     ready.effective_attention_block_size = Some(64);
+    ready.prefix_hash_config = Some(PrefixHashConfig {
+        hash_algo: "sha256".to_string(),
+        hash_block_size: DEFAULT_MOCK_BLOCK_SIZE,
+        none_hash: BlockHash(vec![0; 32]),
+        num_lookahead_tokens: 1,
+    });
     let (generate_service, control_service, engine_health, _engine_task) =
         setup_grpc_service_with_engine_script(
             b"engine-grpc-info".to_vec(),
@@ -2922,6 +3400,7 @@ async fn control_reports_server_and_model_info() {
         .into_inner();
     assert_eq!(server.engine_version, "test-vllm-version");
     assert_eq!(server.effective_attention_block_size, Some(64));
+    assert_eq!(server.num_hash_lookahead_tokens, Some(1));
     assert_eq!(server.api_version, "vllm");
     assert_eq!(server.proto_version, pb::VERSION);
     assert_eq!(server.instance_id, "test-instance");
@@ -3223,6 +3702,203 @@ async fn control_forwards_weight_update_without_pause_guard() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn control_resets_prefix_cache() {
+    let (inference_service, control_service, engine_health, engine_task) =
+        setup_grpc_service_with_engine_script(
+            b"engine-grpc-cache-reset".to_vec(),
+            default_ready_response(),
+            Arc::new(FakeTextBackend::default()),
+            None,
+            |dealer, push| {
+                boxed_test_future(async move {
+                    // The engine declines while requests hold KV blocks.
+                    let args =
+                        reply_utility(dealer, push, "reset_prefix_cache", Value::Boolean(false))
+                            .await;
+                    assert_eq!(
+                        args,
+                        Value::Array(vec![Value::Boolean(false), Value::Boolean(true)])
+                    );
+                })
+            },
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = ControlClient::new(channel);
+
+    let response = client
+        .reset_prefix_cache(pb::ResetPrefixCacheRequest {
+            reset_running_requests: false,
+            reset_external: true,
+        })
+        .await
+        .expect("reset prefix cache")
+        .into_inner();
+    assert!(!response.success, "the engine's refusal reaches the caller");
+
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn control_profile_requires_profiler() {
+    let (inference_service, control_service, engine_health, engine_task) =
+        setup_grpc_service_with_engine_script(
+            b"engine-grpc-no-profiler".to_vec(),
+            default_ready_response(),
+            Arc::new(FakeTextBackend::default()),
+            None,
+            |_, _| boxed_test_future(async move {}),
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = ControlClient::new(channel);
+
+    let start = client
+        .start_profile(pb::StartProfileRequest::default())
+        .await
+        .expect_err("start needs a profiler");
+    let stop = client
+        .stop_profile(pb::StopProfileRequest {})
+        .await
+        .expect_err("stop needs a profiler");
+    for status in [start, stop] {
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            status.message(),
+            "the profiler is not configured; start vLLM with --profiler-config"
+        );
+    }
+
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn control_profile_session_forwards_options() {
+    let (inference_service, control_service, engine_health, engine_task) =
+        setup_grpc_service_with_state(
+            b"engine-grpc-profile".to_vec(),
+            default_ready_response(),
+            Arc::new(FakeTextBackend::default()),
+            None,
+            |state| state.with_profiler(Some("torch".to_string())),
+            |dealer, push| {
+                boxed_test_future(async move {
+                    let start = reply_utility(dealer, push, "profile", Value::Nil).await;
+                    let stop = reply_utility(dealer, push, "profile", Value::Nil).await;
+                    expect_test::expect![[r#"
+                        (
+                            Array(
+                                [
+                                    Boolean(
+                                        true,
+                                    ),
+                                    String(
+                                        Utf8String {
+                                            s: Ok(
+                                                "bench.1",
+                                            ),
+                                        },
+                                    ),
+                                    Integer(
+                                        PosInt(
+                                            2,
+                                        ),
+                                    ),
+                                    Integer(
+                                        PosInt(
+                                            8,
+                                        ),
+                                    ),
+                                    Map(
+                                        [
+                                            (
+                                                String(
+                                                    Utf8String {
+                                                        s: Ok(
+                                                            "with_stack",
+                                                        ),
+                                                    },
+                                                ),
+                                                Boolean(
+                                                    true,
+                                                ),
+                                            ),
+                                        ],
+                                    ),
+                                ],
+                            ),
+                            Array(
+                                [
+                                    Boolean(
+                                        false,
+                                    ),
+                                    Nil,
+                                ],
+                            ),
+                        )
+                    "#]]
+                    .assert_debug_eq(&(start, stop));
+                })
+            },
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = ControlClient::new(channel);
+    let request = pb::StartProfileRequest {
+        profile_prefix: Some("bench.1".to_string()),
+        delay_iterations: Some(2),
+        max_iterations: Some(8),
+        profiler_kwargs_json: br#"{"with_stack":true}"#.to_vec(),
+    };
+
+    // Invalid requests are rejected before reaching the engine.
+    for invalid in [
+        pb::StartProfileRequest {
+            profile_prefix: Some("../trace".to_string()),
+            ..request.clone()
+        },
+        pb::StartProfileRequest {
+            profiler_kwargs_json: b"[]".to_vec(),
+            ..request.clone()
+        },
+    ] {
+        let status = client.start_profile(invalid).await.expect_err("invalid start request");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
+
+    client.start_profile(request.clone()).await.expect("start profile");
+    let status = client.start_profile(request).await.expect_err("one session at a time");
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    client.stop_profile(pb::StopProfileRequest {}).await.expect("stop profile");
+
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn control_aggregates_multi_engine_capacity() {
     // Local capacity and ownership must not expand to the deployment-wide DP size.
     for (start_rank, global_size) in [(0, 2), (0, 8), (4, 8)] {
@@ -3242,6 +3918,12 @@ async fn control_aggregates_multi_engine_capacity() {
         ready_0.enable_sleep_mode = true;
         ready_0.supports_draft_weight_updates = true;
         ready_0.effective_attention_block_size = Some(64);
+        ready_0.prefix_hash_config = Some(PrefixHashConfig {
+            hash_algo: "sha256".to_string(),
+            hash_block_size: DEFAULT_MOCK_BLOCK_SIZE,
+            none_hash: BlockHash(vec![0; 32]),
+            num_lookahead_tokens: 1,
+        });
 
         let mut ready_1 = default_ready_response();
         ready_1.max_model_len = 4_096;
@@ -3251,6 +3933,11 @@ async fn control_aggregates_multi_engine_capacity() {
         ready_1.pipeline_parallel_size = 3;
         ready_1.world_size = 12;
         ready_1.data_parallel_rank = start_rank + 1;
+        // Both engines hash blocks, but with different lookaheads.
+        ready_1.prefix_hash_config = Some(PrefixHashConfig {
+            num_lookahead_tokens: 2,
+            ..ready_0.prefix_hash_config.clone().expect("prefix hash config")
+        });
 
         let listener_fd = |address: &str| {
             let path = address.strip_prefix("ipc://").expect("IPC test endpoint");
@@ -3263,7 +3950,7 @@ async fn control_aggregates_multi_engine_capacity() {
                 engine_start_index: start_rank,
                 engine_count: 2,
                 data_parallel_size: global_size,
-                ready_timeout: Duration::from_secs(2),
+                ready_timeout: Some(Duration::from_secs(2)),
             },
             coordinator_mode: None,
             model_name: "test-model".to_string(),
@@ -3309,6 +3996,7 @@ async fn control_aggregates_multi_engine_capacity() {
         assert_eq!(server.max_model_len, 4_096);
         assert_eq!(server.total_kv_blocks, 30);
         assert!(server.effective_attention_block_size.is_none());
+        assert!(server.num_hash_lookahead_tokens.is_none());
         let rl = server.rl_capabilities.expect("RL capabilities");
         assert!(!rl.weight_transfer_enabled);
         assert!(rl.weight_transfer_backend.is_empty());
@@ -3739,7 +4427,11 @@ async fn subscribe_kv_events(service: &KvEventsServiceImpl) -> Result<KvEventStr
 }
 
 async fn next_kv_event_batch(stream: &mut KvEventStream) -> Result<pb::KvEventBatch, Status> {
-    stream.next().await.expect("the stream never ends on its own")
+    let response = stream.next().await.expect("the stream never ends on its own")?;
+    match response.item {
+        Some(pb::subscribe_kv_events_response::Item::Batch(batch)) => Ok(batch),
+        item => panic!("expected a batch, got {item:?}"),
+    }
 }
 
 fn kv_event_batch(events: Vec<KvCacheEvent>) -> KvEventBatch {

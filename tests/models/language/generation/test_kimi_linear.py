@@ -108,7 +108,7 @@ def _make_tiny_checkpoint(model_dir: Path) -> None:
     save_file(weights, model_dir / "model.safetensors", metadata={"format": "pt"})
 
 
-@create_new_process_for_each_test()
+@create_new_process_for_each_test("spawn")
 def test_kimi_linear_moe_generation(
     vllm_runner: type[VllmRunner], tmp_path: Path
 ) -> None:

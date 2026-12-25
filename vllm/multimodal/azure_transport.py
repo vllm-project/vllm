@@ -5,6 +5,10 @@
 from collections.abc import Callable
 from typing import Any
 
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
 import vllm.envs as envs
 from vllm.config.mm_tensor_refs import MMTensorRefsConfig
 from vllm.exceptions import RetryableRequestError
@@ -37,15 +41,35 @@ class AzureBlobMMReference(ObjectStorageMMReference):
     """Reference to one processed multimodal tensor bundle in Azure Blob Storage."""
 
 
+def _create_transport(config: MMTensorRefsConfig) -> Any:
+    """Build a pooled HTTP transport for the Azure SDK.
+
+    azure-core 1.38 silently drops `connection_pool_maxsize`: its
+    `ConnectionConfiguration` accepts and ignores unknown keywords, so the
+    pool would stay at requests' default of ten connections. Size it through a
+    mounted adapter instead, keeping the retry settings azure-core applies to
+    its own session.
+    """
+    pool_size = max(10, config.max_concurrent_reads)
+    retry = Retry(total=False, redirect=False, raise_on_status=False)
+    adapter = HTTPAdapter(
+        max_retries=retry,
+        pool_connections=pool_size,
+        pool_maxsize=pool_size,
+    )
+    session = requests.Session()
+    for scheme in ("http://", "https://"):
+        session.mount(scheme, adapter)
+    return RequestsTransport(session=session)
+
+
 def _create_blob_service_client(config: MMTensorRefsConfig) -> Any:
     """Create a BlobServiceClient from environment credentials.
 
     Priority matches runai-model-streamer-azure: connection string, then
     account name with SAS token, account key, or DefaultAzureCredential.
     """
-    transport = RequestsTransport(
-        connection_pool_maxsize=max(10, config.max_concurrent_reads)
-    )
+    transport = _create_transport(config)
     if connection_string := envs.AZURE_STORAGE_CONNECTION_STRING:
         return BlobServiceClient.from_connection_string(
             connection_string, transport=transport

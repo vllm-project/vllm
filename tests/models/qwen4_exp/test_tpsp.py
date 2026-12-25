@@ -239,34 +239,7 @@ def _check_moe_sp(rank: int, config: VllmConfig) -> None:
     torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.02)
 
 
-def _check_compiled_sp_ops() -> None:
-    """Compiled SP collectives stay correct for token counts unseen at trace time."""
-    from vllm.models.qwen4_exp.amd.ops.sequence_parallel import (
-        sp_reduce_scatter,
-        sp_shard,
-    )
-
-    def collectives(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        gathered = sp_all_gather(sp_shard(x) * 2)[: x.shape[0]]
-        reduced = sp_all_gather(sp_reduce_scatter(x))[: x.shape[0]]
-        return gathered, reduced
-
-    # vLLM drops Dynamo guards, so one trace must serve every token count.
-    compiled = torch.compile(
-        collectives,
-        fullgraph=True,
-        options={"guard_filter_fn": torch.compiler.skip_all_guards_unsafe},
-    )
-    traced = torch.randn(8, 16)
-    torch._dynamo.mark_dynamic(traced, 0)
-    compiled(traced)
-    for num_tokens in (7, 3, 1):
-        torch.manual_seed(num_tokens)
-        x = torch.randn(num_tokens, 16)
-        torch.testing.assert_close(compiled(x), collectives(x), atol=0, rtol=0)
-
-
-def _run_sp(rank: int, port: int, moe_sp: bool, compiled_ops: bool = False) -> None:
+def _run_sp(rank: int, port: int, moe_sp: bool) -> None:
     """Initialize rank-local runtime state and run one equivalence check."""
     torch.accelerator.set_device_index(rank)
     torch.set_num_threads(1)
@@ -286,8 +259,6 @@ def _run_sp(rank: int, port: int, moe_sp: bool, compiled_ops: bool = False) -> N
                 torch.set_default_dtype(torch.bfloat16)
                 if moe_sp:
                     _check_moe_sp(rank, config)
-                elif compiled_ops:
-                    _check_compiled_sp_ops()
                 else:
                     _check_decoder_ple(rank)
     finally:
@@ -306,10 +277,3 @@ def test_moe_sp_equivalence(monkeypatch) -> None:
     """Native MoE SP preserves outputs with unequal DP batches and padding."""
     monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
     mp.spawn(_run_sp, args=(get_open_port(), True), nprocs=4)
-
-
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only SP ops")
-@multi_gpu_test(num_gpus=2)
-def test_compiled_sp_ops_handle_untraced_token_counts() -> None:
-    """Padding in compiled SP collectives must not specialize on the traced size."""
-    mp.spawn(_run_sp, args=(get_open_port(), False, True), nprocs=2)

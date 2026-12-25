@@ -176,6 +176,7 @@ class GatedResidual(nn.Module):
             current_platform.is_device_capability_family(100)
             or current_platform.is_device_capability(90)
             or current_platform.is_device_capability_family(120)
+            or current_platform.is_device_capability_family(80)
         ):
             # CuTe DSL is imported only where the kernel can run.
             from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
@@ -198,16 +199,19 @@ class GatedResidual(nn.Module):
             return hc_silu(self.input_mix_weight_down(xn), self.hc_count), None
 
         num_tokens = xn.shape[0]
-        use_sm100 = self._use_hc_down_silu_sm100 and isinstance(
+        # LoRA wraps the module after __init__; its delta must not be skipped.
+        is_plain_linear = isinstance(
             self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
         )
+        use_sm100 = self._use_hc_down_silu_sm100 and is_plain_linear
         if use_sm100 and num_tokens >= self._sm100_down_min_m:
             return hc_down_silu_sm100(
                 xn, self.input_mix_weight_down_block_inject.weight
             )
         cutedsl_max_m = self._sm100_down_min_m - 1 if use_sm100 else MAX_FUSED_M
         if (
-            self._use_hc_down_silu
+            is_plain_linear
+            and self._use_hc_down_silu
             and not envs.VLLM_BATCH_INVARIANT
             and 1 <= num_tokens <= cutedsl_max_m
         ):
@@ -250,10 +254,13 @@ class GatedResidual(nn.Module):
                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)
             return hc_up_gate_mix_tcgen05(lowrank, xn, w_up)
 
-        if not lora and sm120 and self._use_hc_up_gate_mix_small_m and num_tokens <= 32:
-            from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
+        if not lora and sm120:
+            if self._use_hc_up_gate_mix_small_m and num_tokens <= 32:
+                from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
 
-            return hc_up_gate_mix_small_m(lowrank, xn, w_up)
+                return hc_up_gate_mix_small_m(lowrank, xn, w_up)
+            if self._use_hc_up_gate_mix_triton and num_tokens > 32:
+                return hc_up_gate_mix_triton(lowrank, xn, w_up)
 
         if not lora and sm90:
             if self._use_hc_up_gate_mix_small_m and num_tokens <= 16:
@@ -264,8 +271,13 @@ class GatedResidual(nn.Module):
             if self._use_hc_up_gate_mix_triton and num_tokens >= 512:
                 return hc_up_gate_mix_triton(lowrank, xn, w_up)
 
-        if not lora and sm80 and self._use_hc_up_gate_mix_triton and num_tokens >= 32:
-            return hc_up_gate_mix_triton(lowrank, xn, w_up)
+        if not lora and sm80:
+            if self._use_hc_up_gate_mix_small_m and num_tokens < 32:
+                from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
+
+                return hc_up_gate_mix_small_m(lowrank, xn, w_up)
+            if self._use_hc_up_gate_mix_triton and num_tokens >= 32:
+                return hc_up_gate_mix_triton(lowrank, xn, w_up)
 
         gate = self.input_mix_weight_up(lowrank)  # [M, D]
         return hc_gate_mix(xn, gate, self.hc_count)
