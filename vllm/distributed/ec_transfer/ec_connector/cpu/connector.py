@@ -19,6 +19,7 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorMetadata,
     ECConnectorRole,
     ECConnectorWorkerMetadata,
+    ECLookupResult,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
@@ -142,6 +143,11 @@ class ECCPUConnector(ECConnectorBase):
     def has_cache_item(self, identifier: str) -> bool:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.has_cache_item(identifier)
+
+    def lookup_cache_item(self, identifier: str) -> ECLookupResult:
+        """Distinguish pending saves from misses for the scheduler."""
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.lookup_cache_item(identifier)
 
     def get_cache_publication_rows(
         self, request: "Request", input_id: int

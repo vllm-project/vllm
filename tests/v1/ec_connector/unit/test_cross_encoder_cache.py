@@ -18,21 +18,19 @@ from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
 from vllm.config import MultiModalConfig
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 from vllm.distributed.ec_transfer.ec_connector.mooncake.config import MooncakeECConfig
+from vllm.distributed.ec_transfer.ec_connector.mooncake.connector import (
+    ECMooncakeConnector,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
     ECMooncakeConnectorMetadata,
     ECMooncakePushSpec,
     ECMooncakeWorkerMetadata,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake_ec_connector import (
-    ECMooncakeConnector,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding import (
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store import (
     backend as store_backend,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding import (
-    store_client,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store import store_client
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import (
     TensorSpec,
     build_embedding_namespace,
     make_embedding_key,
