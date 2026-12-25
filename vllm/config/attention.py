@@ -124,7 +124,10 @@ class AttentionConfig:
     """
 
     qsa_prefill_indexer_sharding: bool | None = None
-    """Shard BF16 indexer rows on single-node SM89 and SM90 TP4/TP8."""
+    """Shard BF16 indexer rows on single-node SM89 and SM90 TP4/TP8.
+
+    H20 TP2 supports explicit indexer sharding for single long prefills.
+    """
 
     indexer_kv_dtype: IndexerKVDType | str = "auto"
     """Data type for the sparse-attention indexer K cache. "auto" picks the

@@ -539,6 +539,13 @@ def _run_qsa_tp_prefill(rank: int, port: int, tp_size: int = 4) -> None:
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA QSA indexer")
+@multi_gpu_test(num_gpus=2)
+def test_qsa_tp_prefill_preserves_selection_tp2() -> None:
+    """Both KV heads consume the gathered selection from two indexer ranks."""
+    mp.spawn(_run_qsa_tp_prefill, args=(get_open_port(), 2), nprocs=2)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA QSA indexer")
 @multi_gpu_test(num_gpus=4)
 def test_qsa_tp_prefill_preserves_selection() -> None:
     mp.spawn(_run_qsa_tp_prefill, args=(get_open_port(),), nprocs=4)

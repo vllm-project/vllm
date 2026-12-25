@@ -3223,6 +3223,7 @@ def test_qsa_tp_prefill_chunk_crosses_context_threshold(rows, first_length) -> N
         (8, 1, 1, "PIECEWISE", None, True),
         (1, 1, 1, "PIECEWISE", None, True),
         (2, 1, 1, "PIECEWISE", None, True),
+        (2, 1, 1, "PIECEWISE", None, False),
         (4, 2, 1, "PIECEWISE", None, True),
         (4, 1, 2, "PIECEWISE", None, True),
         (4, 1, 1, "FULL", None, True),
@@ -3261,10 +3262,15 @@ def test_qsa_tp_prefill_configuration_fallbacks(
     expected = (
         opt_in
         and current_platform.is_cuda()
-        and tp in (4, 8)
         and (
-            current_platform.is_device_capability(89)
-            or current_platform.is_device_capability(90)
+            (tp in (4, 8) and current_platform.is_device_capability(89))
+            or (
+                current_platform.is_device_capability(90)
+                and (
+                    tp in (4, 8)
+                    or (tp == 2 and "H20" in current_platform.get_device_name().split())
+                )
+            )
         )
         and (dcp, pcp, graph, disabled_env) == (1, 1, "PIECEWISE", None)
     )

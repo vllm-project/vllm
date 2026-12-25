@@ -114,7 +114,16 @@ def _tp_prefill_sharding_supported(
     graph = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
     return (
         (automatic or vllm_config.attention_config.qsa_prefill_indexer_sharding is True)
-        and supports_qsa_prefill_tp(parallel.tensor_parallel_size)
+        and (
+            supports_qsa_prefill_tp(parallel.tensor_parallel_size)
+            or (
+                parallel.tensor_parallel_size == 2
+                and not automatic
+                and current_platform.is_cuda()
+                and current_platform.is_device_capability(90)
+                and "H20" in current_platform.get_device_name().split()
+            )
+        )
         and parallel.nnodes == 1
         and parallel.distributed_executor_backend == "mp"
         and parallel.decode_context_parallel_size == 1
@@ -270,6 +279,7 @@ class QSAIndexer(nn.Module):
             raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
 
         self.automatic_prefill = automatic
+        self.tp2_indexer = vllm_config.parallel_config.tensor_parallel_size == 2
         self.tp_prefill_sharding = _tp_prefill_sharding_supported(
             vllm_config, automatic=automatic
         )
@@ -633,6 +643,10 @@ class QSAIndexer(nn.Module):
             tp_group = None
             if _use_tp_prefill_sharding(
                 self.tp_prefill_sharding
+                and (
+                    not self.tp2_indexer
+                    or (not num_decodes and compressed_metadata.num_prefills == 1)
+                )
                 and compressed_metadata.max_query_len >= self.min_prefill_query_len
                 and (not self.automatic_prefill or allow_auto_sharding),
                 prefill_q,
