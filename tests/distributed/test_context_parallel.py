@@ -587,7 +587,7 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
     reason="This test uses FA3 on SM90 or FA4 on SM100-family GPUs",
 )
 @pytest.mark.parametrize(
-    "case", ["diffkv", "helix", "helix_mha", "unused_q_proj", "draft"]
+    "case", ["diffkv", "helix", "helix_mha", "fa2", "unused_q_proj", "draft"]
 )
 @multi_gpu_test(num_gpus=2)
 def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
@@ -604,12 +604,12 @@ def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
         hidden_size=256,
         intermediate_size=512,
         num_hidden_layers=1,
-        num_attention_heads=2 if case == "helix_mha" else 4,
+        num_attention_heads=2 if case in ("helix_mha", "fa2") else 4,
         max_position_embeddings=128,
     )
     backend = "FLASH_ATTN"
     speculative_config = None
-    if case in ("helix", "helix_mha"):
+    if case in ("helix", "helix_mha", "fa2"):
         config = Qwen3Config(**common, num_key_value_heads=2, head_dim=64)
     elif case == "draft":
         config = Qwen3Config(**common, num_key_value_heads=1, head_dim=64)
@@ -640,8 +640,10 @@ def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
         torch.manual_seed(0)
         AutoModelForCausalLM.from_config(config).save_pretrained(tmp_path)
 
+    # The short prompts start while another request is decoding.
     prompts = [
-        TokensPrompt(prompt_token_ids=list(range(3, 3 + length))) for length in (8, 80)
+        TokensPrompt(prompt_token_ids=list(range(3, 3 + length)))
+        for length in (8, 80, *[4] * 8)
     ]
     sampling_params = SamplingParams(
         temperature=0, max_tokens=4, ignore_eos=True, logprobs=5
@@ -658,7 +660,10 @@ def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
             decode_context_parallel_size=dcp_size,
             speculative_config=speculative_config,
             distributed_executor_backend="mp",
-            attention_config={"backend": backend},
+            attention_config={
+                "backend": backend,
+                "flash_attn_version": 2 if case == "fa2" else None,
+            },
             max_model_len=128,
             max_num_seqs=2,
             max_num_batched_tokens=32,
@@ -692,6 +697,9 @@ def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
         name_0="TP",
         name_1="TP+DCP",
     )
+    for (tokens, _, tp_logprobs), (_, _, dcp_logprobs) in zip(*results):
+        expected = tp_logprobs[0][tokens[0]].logprob
+        assert dcp_logprobs[0][tokens[0]].logprob == pytest.approx(expected, abs=0.02)
 
 
 def _collect_dcp_routing_rows(vllm_runner, tp_size: int, dcp_size: int) -> np.ndarray:
