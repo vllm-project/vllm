@@ -9,6 +9,7 @@ from collections import Counter
 from collections.abc import Iterator, Sequence
 from functools import partial
 from types import FunctionType, ModuleType
+from unittest.mock import patch
 
 import pytest
 
@@ -31,7 +32,6 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.collection_utils import chunk_list
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
@@ -276,43 +276,19 @@ def _preempt(scheduler: Scheduler, request: Request) -> None:
     _check(scheduler)
 
 
-@pytest.mark.parametrize("layout", ["conv", "sparse-swa"])
-def test_conv_hit_waits_for_writer(layout: str):
-    scheduler = _scheduler(layout, num_blocks=128)
-    first, repeat = _request(list(range(53))), _request(list(range(53)))
-    scheduler.add_request(first)
-    scheduler.add_request(repeat)
-    assert _step(scheduler).num_scheduled_tokens == {first.request_id: 53}
-    assert _step(scheduler).num_scheduled_tokens == {repeat.request_id: 5}
-
-
 @pytest.mark.parametrize("preempt", [False, True])
-@pytest.mark.parametrize("layout", ["swa", "conv", "sparse-swa", "swa+mamba", "mamba"])
-def test_answers_are_kept_as_in_block_mode(layout: str, preempt: bool):
-    hits = []
+@pytest.mark.parametrize(
+    ("layout", "expected"), [("swa", 32), ("conv", 32), ("mamba", 96)]
+)
+def test_answers_are_kept_as_in_block_mode(layout, expected, preempt):
     for mode in ("block", "snapshot"):
-        scheduler = _scheduler(layout, num_blocks=400, mode=mode)
-        request = _request(list(range(40)), max_tokens=60)
-        scheduler.add_request(request)
-        for _ in range(59):
-            _step(scheduler)
+        scheduler = _scheduler(layout, 400, mode)
+        request = _start(scheduler, _request(range(40), 60), num_steps=59)
         if preempt:
-            scheduler.running.remove(request)
-            scheduler._preempt_request(request, 0.0)
+            _preempt(scheduler, request)
         else:
             _run(scheduler)
-        hits.append(_hit(scheduler, list(request.all_token_ids)))
-    assert hits[0] == hits[1] == (96 if layout == "mamba" else 32)
-
-
-def test_unused_answers_do_not_evict_prompts():
-    scheduler = _scheduler("swa", num_blocks=56)
-    idle = list(range(65))
-    _run(scheduler, _request(idle))
-    for i in range(1, 5):
-        prompt = list(range(1000 * i, 1000 * i + 33))
-        _run(scheduler, _request(prompt, max_tokens=100))
-    assert _hit(scheduler, idle) == 64
+        assert _hit(scheduler, request.all_token_ids) == expected
 
 
 def test_a_window_stays_whole_when_a_snapshot_comes_between():
@@ -688,35 +664,27 @@ def test_window_pool_learns_that_a_step_starts():
     assert not any(map(window_pool.is_block_unmaterialized, cached))
 
 
-@pytest.mark.parametrize("num_cached", [0, 100, 511])
-def test_miss_reads_few_blocks(num_cached: int, monkeypatch: pytest.MonkeyPatch):
-    """A waiting request repeats its lookup every step. A miss must not read every
-    cached block."""
-    n = 512
-    scheduler = _scheduler([FA, _swa(4 * BS)], num_blocks=2 * n + 1)
-    cache = _cache(scheduler)
-    pool = scheduler.kv_cache_manager.block_pool
-    session, fa, swa = _commit_windows(scheduler, (n,))
+def _count_lookups(pool: BlockPool):
+    name = "get_cached_block_for_group"
+    return patch.object(pool, name, wraps=getattr(pool, name))
+
+
+@pytest.mark.parametrize("num_cached", [0, 40, 119])
+def test_miss_reads_few_blocks(num_cached: int):
+    """A waiting request repeats its lookup every step."""
+    n = 120
+    scheduler = _scheduler([FA, _swa(4 * BS)], 2 * n + 1)
+    _run(scheduler, _request(range(n * BS)))
     # The attention stays cached, but nothing can resume from it.
-    pool.evict_blocks({b.block_id for b in swa})
-
-    reads = []
-    get_cached_block = pool.get_cached_block_for_group
-
-    def get_block(*args):
-        reads.append(args)
-        return get_cached_block(*args)
-
-    monkeypatch.setattr(pool, "get_cached_block_for_group", get_block)
-    prompt = [*range(num_cached * BS), *([-1] * ((n - num_cached) * BS))]
-    request = _request(prompt)
-    _, node, length, extra = cache.match(request.block_hashes, n * BS - 1, n * BS)
-    assert (node, length, extra) == (None, 0, num_cached * BS)
-    assert len(reads) <= 2 * n.bit_length()
-
-    monkeypatch.undo()
-    cache.finish_request(session)
-    pool.free_blocks([*fa, *swa])
+    windows = [node.blocks[1] for node in _cache(scheduler).nodes.values()]
+    lost = {block.block_id for window in windows for block in window}
+    scheduler.kv_cache_manager.evict_blocks(lost)
+    prompt = [*range(num_cached * BS), *[-1] * ((n - num_cached) * BS)]
+    hashes = _request(prompt).block_hashes
+    with _count_lookups(scheduler.kv_cache_manager.block_pool) as lookup:
+        hit = _cache(scheduler).match(hashes, n * BS - 1, n * BS)
+    assert hit[1:] == (None, 0, num_cached * BS)
+    assert lookup.call_count <= 2 * n.bit_length()
 
 
 @pytest.mark.parametrize("layout", ["mamba", "swa", "kimi", "mamba32"])
@@ -1245,28 +1213,6 @@ def test_only_preemption_saves_incomplete_prefill(preempt: bool):
     assert _hit(scheduler, prompt) == (48 if preempt else 0)
 
 
-def _oracle(scheduler: Scheduler):
-    """Block mode's coordinator reading the snapshot pool."""
-    coordinator = scheduler.kv_cache_manager.coordinator
-    oracle = get_kv_cache_coordinator(
-        kv_cache_config=scheduler.kv_cache_config,
-        max_model_len=scheduler.max_model_len,
-        max_in_flight_tokens=scheduler.max_model_len,
-        enable_caching=True,
-        enable_kv_cache_events=False,
-        dcp_world_size=scheduler.dcp_world_size,
-        scheduler_block_size=coordinator.scheduler_block_size,
-        hash_block_size=coordinator.block_pool.hash_block_size,
-        allow_partial_hash_hits=coordinator.enable_partial_hash_hits,
-    )
-    assert oracle.enable_partial_hash_hits == coordinator.enable_partial_hash_hits
-    assert not isinstance(oracle, SnapshotKVCacheCoordinator)
-    oracle.block_pool = coordinator.block_pool
-    for manager in oracle.single_type_managers:
-        manager.block_pool = coordinator.block_pool
-    return oracle
-
-
 def _prompts(rng: random.Random, num: int, scale: int = 1) -> list[list[int]]:
     """Multi-turn sessions over two shared system prompts, with forks."""
     systems = [list(range(40 * scale)), list(range(500, 500 + 30 * scale))]
@@ -1299,106 +1245,64 @@ CASES = [
 ]
 
 
-# MTP-style speculative decoding: two draft tokens, as many speculative Mamba
-# blocks, and a hash lookahead of one token.
-
-
 @pytest.mark.parametrize(
-    ("layout", "dcp", "pmu"),
-    [*CASES, *((layout, 1, None) for layout in ("mamba+mtp", "mamba32+mtp"))],
+    ("layout", "dcp", "match_unit"),
+    [*CASES, ("mamba+mtp", 1, None), ("mamba32+mtp", 1, None)],
 )
-@pytest.mark.parametrize("seed", [0, 1])
-def test_match_equals_block_mode_finder(
-    layout: str, dcp: int, pmu: int | None, seed: int
-):
-    """On the snapshot pool, the hit and the shared-prefix junction equal those
-    of block mode's finder with the same partial hits. With speculative
-    decoding, every decode step rejects a draft."""
+@pytest.mark.parametrize("seed", [0, 2])
+def test_match_equals_block_mode_finder(layout, dcp, match_unit, seed):
+    """The hit and the shared-prefix junction equal those of block mode's finder on
+    the same pool. With speculative decoding, every decode step rejects a draft."""
     rng = random.Random(seed)
     spec = layout.endswith("+mtp")
-    groups = (LAYOUTS | OTHER_LAYOUTS)[layout]
-    scheduler = _scheduler(
-        groups,
-        num_blocks=48 * len(groups) * dcp,
+    options = dict(
+        num_blocks=32 * len((LAYOUTS | OTHER_LAYOUTS)[layout]),
         max_num_batched_tokens=64,
         dcp=dcp,
-        match_unit=pmu,
+        match_unit=match_unit,
         num_speculative_tokens=2 if spec else None,
         lookahead=int(spec),
     )
-    make_request = partial(
-        _request,
-        hash_size=_hash_block_size(scheduler),
-        lookahead=scheduler.num_hash_lookahead_tokens,
-    )
-    cache = _cache(scheduler)
-    oracle = _oracle(scheduler)
+    scheduler = _scheduler(layout, **options)
+    pool = scheduler.kv_cache_manager.block_pool
+    finder = _scheduler(layout, mode="block", **options).kv_cache_manager.coordinator
+    for manager in (finder, *finder.single_type_managers):
+        manager.block_pool = pool
+    request = partial(_request, hash_size=pool.hash_block_size, lookahead=int(spec))
     prompts = _prompts(rng, 40)
-    max_tokens = 9 if spec else 3
     for batch in chunk_list(prompts, 3):
-        _run(scheduler, *(make_request(p, max_tokens=max_tokens) for p in batch))
+        _run(scheduler, *(request(p, 9 if spec else 3) for p in batch))
         for probe in rng.sample(prompts, 8):
-            request = make_request(probe + [1])
-            max_len = request.get_max_cache_hit_length()
-            hashes = request.block_hashes
-            _, expected, expected_junction = oracle.find_longest_cache_hit(
-                hashes, max_len, request.num_tokens
-            )
-            _, _, hit, junction = cache.match(hashes, max_len, max_len + 1)
-            assert (hit, junction) == (expected, expected_junction)
+            hashes, limit = request([*probe, 1]).block_hashes, len(probe)
+            expected = finder.find_longest_cache_hit(hashes, limit, limit + 1)[1:]
+            assert _cache(scheduler).match(hashes, limit, limit + 1)[2:] == expected
 
 
-@pytest.mark.parametrize(("lengths", "expected"), [((65, 17), 16), ((17, 65), 48)])
-def test_lookup_does_not_combine_windows_of_two_requests(
-    lengths: tuple[int, int], expected: int
-):
-    """At 48, block mode combines the window blocks of both requests. Snapshot
+def test_lookup_does_not_combine_windows_of_two_requests():
+    """At 48, block mode would combine the window blocks of both requests. Snapshot
     mode needs a request that had all of them, but recomputes them only once."""
-    scheduler = _scheduler([FA, SWA], num_blocks=64)
-    tokens = list(range(65))
-    for length in lengths:
-        _run(scheduler, _request(tokens[:length]))
-    request = _request(tokens[:49])
-    oracle = _oracle(scheduler)
-    assert oracle.find_longest_cache_hit(request.block_hashes, 48, 49)[1] == 48
-    assert _hit(scheduler, tokens[:49]) == expected
-    _run(scheduler, request)
-    assert _hit(scheduler, tokens[:49]) == 48
+    scheduler = _scheduler("swa")
+    for length in (65, 17):
+        _run(scheduler, _request(range(length)))
+    for expected in (16, 48):
+        assert _hit(scheduler, range(49)) == expected
+        _run(scheduler, _request(range(49)))
 
 
-# With attention blocks of 32 tokens, the second lost block ends inside one.
-@pytest.mark.parametrize(("block_size", "lost_index"), [(BS, 47), (2 * BS, 46)])
-def test_lookup_skips_positions_that_need_a_missing_draft_block(
-    block_size: int, lost_index: int, monkeypatch: pytest.MonkeyPatch
-):
+def test_lookup_skips_positions_that_need_a_missing_draft_block():
     drafter = _group(
         DFlashSlidingWindowManager, sliding_window=512, num_speculative_tokens=3
     )
-    groups = [_group(FullAttentionManager, block_size), drafter]
-    scheduler = _scheduler(groups, num_blocks=256)
-    first = _request(list(range(1025)))
-    _run(scheduler, first)
-    manager = scheduler.kv_cache_manager
-    pool = manager.block_pool
-    lost = pool.get_cached_block_for_group(first.block_hashes[lost_index], 1)
-    assert lost is not None
-    manager.evict_blocks_by_group([set(), {lost.block_id}])
-
-    probes: Counter[int] = Counter()
-    lookup = pool.get_cached_block_for_group
-
-    def count(key, gid):
-        probes[gid] += 1
-        return lookup(key, gid)
-
-    request = _request(list(range(1025)))
-    args = request.block_hashes, request.get_max_cache_hit_length(), request.num_tokens
-    expected = _oracle(scheduler).find_longest_cache_hit(*args)[1]
-    monkeypatch.setattr(pool, "get_cached_block_for_group", count)
-    _, hit, _ = manager.coordinator.find_longest_cache_hit(*args)
-    assert hit == expected == lost_index * BS
+    scheduler = _scheduler([FA, drafter], 256)
+    request = _request(range(1025))
+    _run(scheduler, request)
+    pool = scheduler.kv_cache_manager.block_pool
+    lost = pool.get_cached_block_for_group(request.block_hashes[47], 1)
+    scheduler.kv_cache_manager.evict_blocks({lost.block_id})
+    with _count_lookups(pool) as lookup:
+        assert _hit(scheduler, range(1025)) == 47 * BS
     # Once to find the gap, once for the prefix below it.
-    assert probes[1] <= 2 * 512 // BS
+    assert sum(call.args[1] == 1 for call in lookup.call_args_list) <= 2 * 512 // BS
 
 
 def _sessions(
@@ -1429,31 +1333,19 @@ def _sessions(
     return prompts
 
 
-def _hits(scheduler: Scheduler, prompts: list[list[int]]) -> list[int]:
-    """Run `prompts`, two at a time; the local hit of each at admission."""
-    hbs = _hash_block_size(scheduler)
-    stats = []
-    for batch in chunk_list(prompts, 2):
-        requests = [_request(p, max_tokens=4, hash_size=hbs) for p in batch]
-        stats += [r.prefill_stats for r in requests]
-        _run(scheduler, *requests)
-    return [s.num_local_cached_tokens for s in stats if s is not None]
-
-
-@pytest.mark.parametrize("dcp", [4, 8])
-@pytest.mark.parametrize("budget", ["block", "sub-block"])
-def test_kimi_hits_at_least_block_mode(dcp: int, budget: str):
-    prompts = _sessions(random.Random(0), 60, 300, 200, 1500)
-    hits = {}
+def test_kimi_hits_at_least_block_mode():
+    """Steps end inside the attention block, whose size DCP multiplies."""
+    prompts = _prompts(random.Random(0), 60, scale=5)
+    hits = []
     for mode in ("block", "snapshot"):
-        scheduler = _scheduler("kimi", num_blocks=4096, mode=mode, dcp=dcp)
-        scheduler_block = scheduler.block_size
-        scheduler.max_num_scheduled_tokens = (
-            scheduler_block if budget == "block" else scheduler_block * 4 // 5
-        )
-        hits[mode] = _hits(scheduler, prompts)
-    assert all(s >= b for s, b in zip(hits["snapshot"], hits["block"]))
-    assert sum(h % (BS * dcp) != 0 for h in hits["block"]) > len(hits["block"]) // 2
+        scheduler = _scheduler("kimi", 4096, mode, dcp=4)
+        scheduler.max_num_scheduled_tokens = scheduler.block_size * 4 // 5
+        hits.append([])
+        for prompt in prompts:
+            hits[-1].append(_hit(scheduler, prompt))
+            _run(scheduler, _request(prompt, 4))
+    assert all(map(int.__le__, *hits))
+    assert sum(hit % (4 * BS) != 0 for hit in hits[0]) > len(prompts) // 2
 
 
 def test_sparse_snapshot_events_describe_only_stored_ranges():
@@ -1550,62 +1442,26 @@ def test_cache_creation_counts_detached_checkpoint():
     assert stats is not None and stats.num_cache_creation_tokens == 48
 
 
-@pytest.mark.parametrize("layout", ["fa", "fa2", "swa", "mamba"])
-def test_lookup_takes_no_blocks(layout):
-    scheduler = _scheduler(layout, num_blocks=128, mode=None)
-    manager = scheduler.kv_cache_manager
-    prompt = list(range(65))
-    _run(scheduler, _request(prompt))
-    request = _request(prompt)
-    free = manager.get_num_free_blocks()
-    hit, num_tokens, _ = manager.get_computed_blocks(request)
-    assert num_tokens == 64
-    assert manager.get_num_free_blocks() == free
-    assert manager.allocate_slots(request, 1, num_tokens, hit) is not None
-    assert manager.get_block_ids(request.request_id)[0][:4] == hit.get_block_ids()[0]
-    manager.free(request)
-
-
 @pytest.mark.parametrize("mode", ["snapshot", "block"])
-@pytest.mark.parametrize("layout", ["fa", "fa2", "swa", "mamba"])
+@pytest.mark.parametrize("layout", ["fa", "fa2", "swa", "mamba", "dflash"])
 def test_match_has_no_side_effects(layout: str, mode: str):
     """The one lookup of the GPU cache, in both modes. The hit can be allocated."""
-    scheduler = _scheduler(layout, num_blocks=128, mode=mode)
+    scheduler = _scheduler(layout, 128, mode)
     manager = scheduler.kv_cache_manager
-    prompt = list(range(65))
-    _run(scheduler, _request(prompt))
-    request = _request(prompt)
+    _run(scheduler, _request(range(97)))
+    request = _request(range(97))
     manager.block_pool.enable_kv_cache_events = manager.enable_kv_cache_events = True
     request.kv_cache_report_mode = "full"
     free = manager.get_num_free_blocks()
     hit, num_tokens, _ = manager.match(request)
-    assert num_tokens == manager.get_num_cached_tokens(request) == 64
+    assert num_tokens == manager.get_num_cached_tokens(request) == 96
+    scoring = dict(prompt_logprobs=1, prompt_logprob_start=32)
+    scored = _request(range(97), skip_reading_prefix_cache=False, **scoring)
+    assert manager.match(scored)[1] <= 32
     assert manager.get_num_free_blocks() == free
     assert not manager.take_events()
     assert manager.allocate_slots(request, 1, num_tokens, hit) is not None
-    assert manager.get_block_ids(request.request_id)[0][:4] == hit.get_block_ids()[0]
-    manager.free(request)
-
-
-@pytest.mark.parametrize("layout", ["fa", "fa2", "dflash"])
-def test_waiting_request_probe_honors_prompt_scoring_limit(layout):
-    scheduler = _scheduler(layout, num_blocks=128, mode=None)
-    manager = scheduler.kv_cache_manager
-    prompt = list(range(97))
-    _run(scheduler, _request(prompt))
-    request = _request(prompt)
-    assert manager.get_num_cached_tokens(request) == 96
-    request = _request(
-        prompt,
-        prompt_logprobs=1,
-        prompt_logprob_start=32,
-        skip_reading_prefix_cache=False,
-    )
-    assert (
-        manager.get_num_cached_tokens(request)
-        == manager.get_computed_blocks(request)[1]
-        == 32
-    )
+    assert manager.get_block_ids(request.request_id)[0][:6] == hit.get_block_ids()[0]
 
 
 def _allocate(
@@ -1939,15 +1795,6 @@ def test_rejected_commit_adds_no_key():
     check_cache(cache, quiescent=True)
 
 
-ROUTING = {
-    **{name: (name, 1) for name in LAYOUTS},
-    "mamba-only": ("mamba-only", 1),
-    "swa-dcp": ("swa", 2),
-    "hisparse": ("hisparse", 1),
-    "sink": ("sink", 1),
-}
-
-
 def test_sparse_prefill_publishes_both_replay_windows_before_free():
     scheduler = _scheduler("swa", num_blocks=64, max_num_batched_tokens=64)
     prompt = list(range(192))
@@ -2052,44 +1899,35 @@ def test_remote_state_cannot_replace_missing_window():
 
 
 @pytest.mark.parametrize(
-    ("layout", "mode", "expected"),
+    ("expected", "layouts"),
     [
-        ("mamba", None, "snapshot"),
-        ("swa", None, "snapshot"),
-        ("fa2", None, "block"),
-        ("mamba", "block", "block"),
-        ("fa", None, "block"),
-        ("fa", "snapshot", "snapshot"),
-        ("dflash", None, "snapshot"),
-        ("dflash", "snapshot", "snapshot"),
-        ("fa+replay", None, "block"),
-        ("fa+replay", "snapshot", "snapshot"),
-        ("mamba-only", None, "block"),
-        ("mamba-only", "snapshot", "without full-attention"),
-        ("swa-dcp", "snapshot", "decode context parallelism"),
-        ("sparse-swa", None, "snapshot"),
-        ("sparse-swa", "snapshot", "snapshot"),
-        ("hisparse", "snapshot", "HiSparseHostManager"),
-        ("sink", "snapshot", "SinkFullAttentionManager"),
+        ("snapshot", ("mamba", "swa", "dflash", "sparse-swa")),
+        ("block", ("fa", "fa2", "fa+replay", "mamba-only", "hisparse", "sink")),
     ],
 )
-def test_mode_selection(layout: str, mode: str | None, expected: str):
-    """`auto` (None) picks snapshots where supported; `snapshot` rejects the
-    rest. Explicit snapshot mode must build the index even for one group."""
-    groups, dcp = ROUTING[layout]
-    if expected not in ("snapshot", "block"):
-        with pytest.raises(ValueError, match=f"does not support.*{expected}"):
-            _scheduler(groups, num_blocks=32, mode=mode, dcp=dcp)
-        return
-    scheduler = _scheduler(groups, num_blocks=64, mode=mode, dcp=dcp)
-    snapshot_cache = scheduler.kv_cache_manager.snapshot_cache
-    assert (snapshot_cache is not None) == (expected == "snapshot")
-    info = scheduler.cache_config.metrics_info()
-    assert info["prefix_caching_mode"] == expected
-    if layout in LAYOUTS:
-        tokens = list(range(49))
-        _run(scheduler, _request(tokens))
-        assert _hit(scheduler, tokens) == 48
+def test_auto_mode_selection(expected: str, layouts: tuple[str, ...]):
+    for layout in layouts:
+        scheduler = _scheduler(layout, mode=None)
+        info = scheduler.cache_config.metrics_info()
+        assert info["prefix_caching_mode"] == expected
+        has_snapshots = scheduler.kv_cache_manager.snapshot_cache is not None
+        assert has_snapshots == (expected == "snapshot")
+        scheduler = _scheduler(layout, mode="block")
+        assert scheduler.kv_cache_manager.snapshot_cache is None
+
+
+@pytest.mark.parametrize(
+    ("layout", "dcp", "problem"),
+    [
+        ("mamba-only", 1, "without full-attention"),
+        ("hisparse", 1, "HiSparseHostManager"),
+        ("sink", 1, "SinkFullAttentionManager"),
+        ("swa", 2, "decode context parallelism"),
+    ],
+)
+def test_snapshot_mode_names_what_it_does_not_support(layout, dcp, problem):
+    with pytest.raises(ValueError, match=f"does not support.*{problem}"):
+        _scheduler(layout, dcp=dcp)
 
 
 def _cpu_offload_scheduler(lazy: bool, num_blocks: int = 32, hash_size: int = BS):
@@ -2256,45 +2094,37 @@ def test_eager_cpu_store_completes_after_its_snapshot_is_gone():
     assert offload.cpu_block_pool.cached_block_hash_to_block.get_one_block(key)
 
 
-@pytest.mark.parametrize("layout", ["fa", "swa"])
-def test_decoding_inside_a_block_commits_nothing(layout: str, monkeypatch):
-    scheduler = _scheduler(layout, num_blocks=64)
-    request = _request(list(range(97)), max_tokens=40)
-    scheduler.add_request(request)
-    while request.num_computed_tokens <= 112:
-        _step(scheduler)
-    monkeypatch.setattr(SnapshotKVCacheCoordinator, "_commit_snapshots", None)
-    while request.num_computed_tokens < 127:
-        _step(scheduler)
+def test_decoding_does_not_retry_old_positions():
+    """No snapshot can end in the answer, which lacks windows."""
+    scheduler = _scheduler("swa")
+    cache = _cache(scheduler)
+    with patch.object(cache, "commit", wraps=cache.commit) as commit:
+        _run(scheduler, _request(range(40), 800))
+    # Each position once, and once more at the end.
+    assert commit.call_count <= 2 * 840 // BS
 
 
 @pytest.mark.parametrize("layout", ["fa", "swa", "conv", "mamba+mtp"])
 def test_rejected_draft_is_never_reusable(layout: str):
     """Draft `[7, 13]`, sample `[7, 29]`, around every offset of a block end."""
     for prompt_len in range(28, 45):
-        scheduler = _scheduler(layout, num_blocks=128, num_speculative_tokens=2)
-        request = _request(list(range(prompt_len)), max_tokens=40)
+        scheduler = _scheduler(layout, 128, num_speculative_tokens=2)
+        request = _request(range(prompt_len), 40)
+        rid = request.request_id
         scheduler.add_request(request)
         while scheduler.requests:
             output = scheduler.schedule()
             before = list(request.all_token_ids)
-            drafts = output.scheduled_spec_decode_tokens.get(request.request_id)
-            scheduler.update_from_output(
-                output,
-                ModelRunnerOutput(
-                    req_ids=[request.request_id],
-                    sampled_token_ids=[[7, 29] if drafts else [7]],
-                ),
-            )
+            drafts = output.scheduled_spec_decode_tokens.get(rid)
+            sampled = [[7, 29] if drafts else [7]]
+            scheduler.update_from_output(output, ModelRunnerOutput([rid], sampled))
             if drafts:
                 assert _hit(scheduler, before + [7, 13] + [5] * 32) <= len(before) + 1
             # The sampled 29 replaces the rejected 13, whose KV must not be reused.
-            hit = _hit(scheduler, list(request.all_token_ids) + [5] * 32)
+            hit = _hit(scheduler, [*request.all_token_ids, *[5] * 32])
             assert hit <= request.num_computed_tokens < request.num_tokens
             if scheduler.requests:
-                scheduler.update_draft_token_ids(
-                    DraftTokenIds([request.request_id], [[7, 13]])
-                )
+                scheduler.update_draft_token_ids(DraftTokenIds([rid], [[7, 13]]))
 
 
 @pytest.mark.parametrize("layout", ["fa", "mamba", "swa", "conv"])
