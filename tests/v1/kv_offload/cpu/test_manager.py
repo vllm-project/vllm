@@ -4028,7 +4028,7 @@ def test_on_new_request_lazily_allocates_request_access_state(monkeypatch):
     miss_ctx = make_req_context("miss-only")
     manager.on_new_request(miss_ctx)
     assert "miss-only" not in manager._request_accesses
-    assert manager.lookup(to_key(1), miss_ctx) is LookupResult.MISS
+    assert manager.lookup(to_keys([1]), miss_ctx) == [LookupResult.MISS]
     manager.on_request_finished(miss_ctx)
     assert "miss-only" not in manager._request_accesses
     assert policy_finishes == []
