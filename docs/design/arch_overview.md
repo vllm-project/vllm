@@ -168,11 +168,7 @@ For how to reduce preemption, see
 
 ### Async Scheduling
 
-With async scheduling,
-[vllm/v1/core/sched/async_scheduler.py](../../vllm/v1/core/sched/async_scheduler.py)
-overlaps CPU scheduling with GPU execution: while the GPU executes step *N*,
-the CPU schedules step *N+1*, using placeholders for the tokens that step *N*
-will produce.
+With [async scheduling](async_scheduling.md), the CPU can schedule step *N+1* while the GPU executes step *N*. The scheduler reserves positions for pending outputs, and the worker fills them with the sampled token IDs on the GPU.
 
 If a request is preempted while it still has output in flight, that output is
 normally still delivered when it arrives. It is dropped instead when delivering
