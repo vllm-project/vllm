@@ -548,6 +548,11 @@ def has_mooncake_ep() -> bool:
     return _has_module("mooncake") and _has_module("mooncake.ep")
 
 
+def has_mooncake_ep_v2() -> bool:
+    """Whether Mooncake's V2 ElasticBuffer implementation is available."""
+    return _has_module("mooncake") and _has_module("mooncake.mooncake_elastic_buffer")
+
+
 def has_nixl_ep() -> bool:
     """Whether the optional `nixl_ep` package is available."""
     return _has_module("nixl_ep")
