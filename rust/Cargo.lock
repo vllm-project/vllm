@@ -1295,9 +1295,9 @@ dependencies = [
 
 [[package]]
 name = "fastokens"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d915324fcf00aa9cade45192ffb7eb49f44a66eb9e7059914d87a2a34b58d88d"
+checksum = "0be8546320283272d557580aa5c49a060731f6a30a083af569ec3425c9c62f46"
 dependencies = [
  "aho-corasick",
  "daachorse",
