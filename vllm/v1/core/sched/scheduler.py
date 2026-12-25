@@ -408,11 +408,6 @@ class Scheduler(SchedulerInterface):
             ),
             prefix_caching_mode=self.cache_config.prefix_caching_mode,
         )
-        if self.cache_config.enable_prefix_caching:
-            # Report the mode that the KV cache layout resolved "auto" to.
-            self.cache_config.prefix_caching_mode = (
-                "block" if self.kv_cache_manager.snapshot_cache is None else "snapshot"
-            )
         # Slots the first decode step adds past a request's full sequence.
         self._decode_step_tokens = (
             1 + self.num_spec_tokens + self.num_lookahead_tokens

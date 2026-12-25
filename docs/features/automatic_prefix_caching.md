@@ -135,7 +135,7 @@ Choose the mode with `--prefix-caching-mode`:
 - `snapshot` requires the snapshot index, including on full-attention layouts. Unsupported setups fail at startup.
 
 The mode does not enable prefix caching; `--no-enable-prefix-caching` turns off both.
-With prefix caching enabled, the `prefix_caching_mode` label of `vllm:cache_config_info` shows the mode in use, `block` or `snapshot`.
+With prefix caching enabled and a mode other than `block` set, the engine logs the mode in use at startup.
 
 Without memory pressure, hits usually match block mode. On hybrid and sliding-window models, states are saved and freed at slightly different points, and under pressure the two modes evict different blocks, so a hit can be shorter or longer. Block mode can also build a sliding window from blocks that different requests saved. Snapshot mode does not, so the first request that would need such a window gets a shorter hit. Idle snapshot blocks count as free, so admission and `vllm:kv_cache_usage_perc` keep their meaning. `BlockRemoved` is sent when the last cached copy of a key is gone, one event per copy. With `kv_cache_report_mode="full"`, a hit re-sends `BlockStored` without adding a copy.
 

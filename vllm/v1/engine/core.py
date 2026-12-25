@@ -2242,7 +2242,6 @@ class EngineCoreProc(EngineCore):
             num_gpu_blocks=self.vllm_config.cache_config.num_gpu_blocks or 0,
             block_size=self.vllm_config.cache_config.block_size,
             mamba_block_size=self.vllm_config.cache_config.mamba_block_size,
-            prefix_caching_mode=self.vllm_config.cache_config.prefix_caching_mode,
             effective_attention_block_size=(
                 self.vllm_config.cache_config.effective_attention_block_size
             ),

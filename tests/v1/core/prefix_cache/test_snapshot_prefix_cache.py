@@ -1783,7 +1783,6 @@ def test_remote_state_cannot_replace_missing_window():
 def test_layout_selects_the_mode(layout, problem):
     scheduler = _scheduler(layout, mode="auto")
     mode = "snapshot" if problem is None else "block"
-    assert scheduler.cache_config.metrics_info()["prefix_caching_mode"] == mode
     assert (_cache(scheduler) is None) == (mode == "block")
     assert _cache(_scheduler(layout, mode="block")) is None
     if problem:

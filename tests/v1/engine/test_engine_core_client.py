@@ -504,7 +504,6 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
             max_model_len=8192,
             num_gpu_blocks=100,
             block_size=1056,
-            prefix_caching_mode="snapshot",
             dp_stats_address=None,
             dtype="bfloat16",
             vllm_version="test",
@@ -532,7 +531,6 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
         fields["effective_attention_block_size"] = effective_size
     client._apply_ready_response(msgspec.msgpack.encode(fields))
     assert client.vllm_config.cache_config.block_size == 1056
-    assert client.vllm_config.cache_config.prefix_caching_mode == "snapshot"
     assert client.get_kv_cache_group_metadata() == groups
     cache_config = client.vllm_config.cache_config
     assert cache_config.effective_attention_block_size == effective_size
