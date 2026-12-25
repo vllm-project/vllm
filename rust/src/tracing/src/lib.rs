@@ -18,7 +18,7 @@ use time::macros::format_description;
 use tracing::level_filters::LevelFilter;
 use tracing::subscriber::DefaultGuard;
 use tracing::{Event, Level, Subscriber};
-use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard};
+use tracing_appender::non_blocking::{ErrorCounter, NonBlocking, NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
@@ -130,10 +130,10 @@ pub enum LogFormatter {
     Json,
 }
 
-/// Guard of the background stderr writer of the process-wide subscriber. It
-/// stays here until [`flush_tracing`] drops it, which writes out the lines
-/// still queued.
-static STDERR_WRITER_GUARD: Mutex<Option<WorkerGuard>> = Mutex::new(None);
+/// Background stderr writer of the process-wide subscriber: its guard and the
+/// count of lines it dropped. It stays here until [`flush_tracing`] takes it,
+/// which writes out the lines still queued.
+static STDERR_WRITER: Mutex<Option<(WorkerGuard, ErrorCounter)>> = Mutex::new(None);
 
 /// Install the process-wide vLLM-style tracing subscriber at `log_level`.
 ///
@@ -141,10 +141,11 @@ static STDERR_WRITER_GUARD: Mutex<Option<WorkerGuard>> = Mutex::new(None);
 /// [`flush_tracing`] before the process exits so queued lines are not lost.
 pub fn init_tracing(process_label: &str, log_level: LogLevel, formatter: LogFormatter) {
     let (writer, guard) = non_blocking_writer(std::io::stderr());
+    let dropped = writer.error_counter();
     let installed = tracing_subscriber::registry()
         .with(vllm_fmt_layer(process_label, log_level, formatter, writer))
         .try_init();
-    keep_stderr_writer_guard(installed.is_ok(), guard);
+    keep_stderr_writer(installed.is_ok(), guard, dropped);
 }
 
 /// Install the vLLM-style tracing subscriber at `log_level` on the current
@@ -170,6 +171,7 @@ where
     L: Layer<Registry> + Send + Sync + 'static,
 {
     let (writer, guard) = non_blocking_writer(std::io::stderr());
+    let dropped = writer.error_counter();
     let installed = tracing_subscriber::registry()
         .with(layer)
         .with(vllm_fmt_layer(
@@ -179,21 +181,63 @@ where
             writer,
         ))
         .try_init();
-    keep_stderr_writer_guard(installed.is_ok(), guard);
+    keep_stderr_writer(installed.is_ok(), guard, dropped);
 }
 
 /// Write out the log lines still queued for stderr and stop the background
 /// writer. Later log lines are dropped, so call this only right before exit.
+///
+/// If the queue overflowed while the process ran, this reports how many lines
+/// were dropped.
 pub fn flush_tracing() {
-    drop(STDERR_WRITER_GUARD.lock().unwrap_or_else(PoisonError::into_inner).take());
+    let writer = STDERR_WRITER.lock().unwrap_or_else(PoisonError::into_inner).take();
+    finish_stderr_writer(writer);
 }
 
-/// Keep the guard of a newly installed subscriber's writer. When a subscriber
-/// was already installed, the new writer was never used and its guard drops
-/// here, leaving the installed subscriber's writer running.
-fn keep_stderr_writer_guard(installed: bool, guard: WorkerGuard) {
-    if installed {
-        *STDERR_WRITER_GUARD.lock().unwrap_or_else(PoisonError::into_inner) = Some(guard);
+/// Like [`flush_tracing`], for the panic hook: it must not wait on a lock the
+/// panicking thread may already hold.
+#[cfg(panic = "abort")]
+fn flush_tracing_on_panic() {
+    let writer = match STDERR_WRITER.try_lock() {
+        Ok(mut writer) => writer.take(),
+        Err(std::sync::TryLockError::Poisoned(writer)) => writer.into_inner().take(),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    finish_stderr_writer(writer);
+}
+
+/// Drop the writer's guard, which writes out the queued lines (it waits about
+/// a second at most), then report lines dropped while the queue was full.
+fn finish_stderr_writer(writer: Option<(WorkerGuard, ErrorCounter)>) {
+    let Some((guard, dropped)) = writer else {
+        return;
+    };
+    drop(guard);
+    let dropped = dropped.dropped_lines();
+    if dropped > 0 {
+        eprintln!("{dropped} log lines were dropped because stderr could not keep up");
+    }
+}
+
+/// Keep a newly installed subscriber's writer. When a subscriber was already
+/// installed, the new writer was never used and its guard drops here, leaving
+/// the installed subscriber's writer running.
+///
+/// With `panic = "abort"` (the vLLM release and dev profiles) a panic ends the
+/// process before `main` returns, so a panic hook writes out the queued lines
+/// first; they are often the ones that explain the panic.
+fn keep_stderr_writer(installed: bool, guard: WorkerGuard, dropped: ErrorCounter) {
+    if !installed {
+        return;
+    }
+    *STDERR_WRITER.lock().unwrap_or_else(PoisonError::into_inner) = Some((guard, dropped));
+    #[cfg(panic = "abort")]
+    {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            flush_tracing_on_panic();
+            default_hook(info);
+        }));
     }
 }
 
@@ -564,6 +608,7 @@ mod tests {
     fn logging_does_not_block_when_the_sink_stalls() {
         let (release, stalled) = std::sync::mpsc::channel();
         let (writer, guard) = non_blocking_writer(StalledSink(stalled));
+        let dropped = writer.error_counter();
         let subscriber = tracing_subscriber::registry().with(vllm_fmt_layer(
             "Test",
             LogLevel::Info,
@@ -587,5 +632,9 @@ mod tests {
         drop(release);
         drop(guard);
         assert!(finished.is_ok(), "logging blocked on a stalled sink");
+        assert!(
+            dropped.dropped_lines() > 0,
+            "the full queue should drop lines"
+        );
     }
 }
