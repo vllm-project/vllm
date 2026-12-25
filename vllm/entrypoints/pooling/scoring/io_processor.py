@@ -177,16 +177,21 @@ class ScoringIOProcessor(PoolingIOProcessor):
         """Truncate query/document texts to token limits."""
         data_1 = scoring_data.data_1
         data_2 = scoring_data.data_2
+        is_mistral = self.renderer.is_mistral_tokenizer
         if max_tokens_per_query > 0:
             data_1 = [
-                truncate_text_to_tokens(d, self.tokenizer, max_tokens_per_query)
+                truncate_text_to_tokens(
+                    d, self.tokenizer, max_tokens_per_query, is_mistral=is_mistral
+                )
                 if isinstance(d, str)
                 else d
                 for d in data_1
             ]
         if max_tokens_per_doc > 0:
             data_2 = [
-                truncate_text_to_tokens(d, self.tokenizer, max_tokens_per_doc)
+                truncate_text_to_tokens(
+                    d, self.tokenizer, max_tokens_per_doc, is_mistral=is_mistral
+                )
                 if isinstance(d, str)
                 else d
                 for d in data_2
@@ -848,13 +853,14 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         )
 
         # Limit text before composing the pair, preserving image blocks.
+        is_mistral = self.renderer.is_mistral_tokenizer
         for message, limit in zip(
             conversation, (max_tokens_per_query, max_tokens_per_doc)
         ):
             if limit > 0:
                 assert message["content"] is not None
                 message["content"] = truncate_score_content(
-                    message["content"], tokenizer, limit
+                    message["content"], tokenizer, limit, is_mistral=is_mistral
                 )
 
         prompt_1, prompt_2 = (message["content"] for message in conversation)
@@ -948,11 +954,17 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 assert isinstance(prompt_1, str) and isinstance(prompt_2, str)
                 if max_tokens_per_query > 0:
                     prompt_1 = truncate_text_to_tokens(
-                        prompt_1, tokenizer, max_tokens_per_query
+                        prompt_1,
+                        tokenizer,
+                        max_tokens_per_query,
+                        is_mistral=is_mistral,
                     )
                 if max_tokens_per_doc > 0:
                     prompt_2 = truncate_text_to_tokens(
-                        prompt_2, tokenizer, max_tokens_per_doc
+                        prompt_2,
+                        tokenizer,
+                        max_tokens_per_doc,
+                        is_mistral=is_mistral,
                     )
                 full_prompt, prompt_inputs = default_tokenizer_encode()
 

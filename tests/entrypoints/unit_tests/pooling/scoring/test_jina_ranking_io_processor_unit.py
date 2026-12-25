@@ -40,7 +40,8 @@ def offline_processor_and_context():
     proc.tokenizer = TokenizersBackend(tokenizer_object=backend)
     proc.model_config = SimpleNamespace(max_model_len=1024, is_encoder_decoder=False)
     proc.renderer = SimpleNamespace(
-        default_cmpl_tok_params=TokenizeParams(max_total_tokens=1024)
+        default_cmpl_tok_params=TokenizeParams(max_total_tokens=1024),
+        is_mistral_tokenizer=False,
     )
     ctx = OfflineScoringInputsContext(
         pooling_task="token_embed",
