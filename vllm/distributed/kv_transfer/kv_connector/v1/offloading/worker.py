@@ -17,8 +17,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
-from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SinkFullAttentionManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheBlockSpan,
@@ -51,15 +53,19 @@ class _LoadJob(NamedTuple):
     dst_spec: GPULoadStoreSpec
 
 
+# Exact classes: RSWA subclasses FullAttentionManager but nulls prefix gaps.
+_DENSE_PREFIX_MANAGERS = frozenset(
+    {
+        FullAttentionManager,
+        SinkFullAttentionManager,
+    }
+)
+
+
 def _supports_block_error_recovery(kv_cache_config: KVCacheConfig) -> bool:
     """Whether rewinding to failed block ids is safe for every group."""
     groups = kv_cache_config.kv_cache_groups
-    if len(groups) != 1:
-        return False
-    group = groups[0]
-    if isinstance(group.manager_config.params, SlidingWindowManager.Params):
-        return False
-    return not is_mamba_prefix_caching_group(group)
+    return len(groups) == 1 and groups[0].manager_cls in _DENSE_PREFIX_MANAGERS
 
 
 class OffloadingConnectorWorker:
@@ -91,7 +97,7 @@ class OffloadingConnectorWorker:
         # job_id -> the load's request and destination spec.
         self._load_jobs: dict[int, _LoadJob] = {}
         self._load_error_block_ids: set[int] = set()
-        # Invalid-block recovery needs a single full-attention group.
+        # Invalid-block recovery needs one dense-prefix attention group.
         self._block_error_recovery = _supports_block_error_recovery(kv_cache_config)
         self._failed_recving: set[ReqId] = set()
         # Loads rejected at submit time, reported on the next get_finished().

@@ -346,11 +346,20 @@ def test_load_completion(sync: bool):
     assert meta.transfer_stats.store.is_empty()
 
 
-def _kv_cache_config(num_groups: int) -> KVCacheConfig:
+def _kv_cache_config(num_groups: int, manager_cls=None) -> KVCacheConfig:
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+    if manager_cls is None:
+        manager_cls = FullAttentionManager
+    groups = []
+    for _ in range(num_groups):
+        group = MagicMock()
+        group.manager_cls = manager_cls
+        groups.append(group)
     return KVCacheConfig(
         num_blocks=0,
         kv_cache_tensors=[],
-        kv_cache_groups=[MagicMock() for _ in range(num_groups)],
+        kv_cache_groups=groups,
     )
 
 
@@ -380,13 +389,18 @@ def test_failed_store_is_dropped_and_still_completes():
     assert meta.failed_jobs == {11}
 
 
-def test_failed_load_fails_its_request():
+@pytest.mark.parametrize(
+    "manager_name", ["FullAttentionManager", "SinkFullAttentionManager"]
+)
+def test_failed_load_fails_its_request(manager_name: str):
     """A failed load leaves undefined KV in its destination blocks.
 
     The request is reported as finished, per the base contract, and as failed,
     which the scheduler handles for any number of KV cache groups.
     """
-    worker, _ = _make_worker(_kv_cache_config(1))
+    from vllm.v1.core import single_type_kv_cache_manager as managers
+
+    worker, _ = _make_worker(_kv_cache_config(1, getattr(managers, manager_name)))
     worker.start_kv_transfers(_load_metadata(12))
     worker.worker.get_finished.return_value = _failed(12)
 
@@ -479,8 +493,25 @@ def test_fatal_load_is_terminal():
         worker.get_finished(set())
 
 
-def test_async_load_failure_with_multiple_groups_uses_failed_recving():
-    worker, _ = _make_worker(_kv_cache_config(2))
+@pytest.mark.parametrize(
+    "num_groups,manager_name",
+    [
+        (2, "FullAttentionManager"),
+        (1, "MambaManager"),
+        (1, "ChunkedLocalAttentionManager"),
+        (1, "RSWAManager"),
+        (1, "SlidingWindowManager"),
+    ],
+)
+def test_async_load_failure_without_block_recovery_uses_failed_recving(
+    num_groups: int, manager_name: str
+):
+    """Layouts that cannot rewind report the request, not the failed blocks."""
+    from vllm.v1.core import single_type_kv_cache_manager as managers
+
+    worker, _ = _make_worker(
+        _kv_cache_config(num_groups, getattr(managers, manager_name))
+    )
     worker.start_kv_transfers(_load_metadata(20))
     worker.worker.get_finished.return_value = _failed(20)
 
@@ -1325,26 +1356,50 @@ def test_block_error_recovery_requires_one_full_attention_group():
         _supports_block_error_recovery,
     )
     from vllm.v1.core.single_type_kv_cache_manager import (
+        ChunkedLocalAttentionManager,
+        FullAttentionManager,
         MambaManager,
-        SingleTypeKVCacheManager,
+        RSWAManager,
+        SinkFullAttentionManager,
         SlidingWindowManager,
     )
 
-    def config(params, count: int = 1):
+    def config(manager_cls, params, count: int = 1):
         group = SimpleNamespace(
+            manager_cls=manager_cls,
             manager_config=SimpleNamespace(params=params),
         )
         return SimpleNamespace(kv_cache_groups=[group] * count)
 
-    assert _supports_block_error_recovery(config(SingleTypeKVCacheManager.Params()))
-    assert not _supports_block_error_recovery(
-        config(SlidingWindowManager.Params(sliding_window=32))
+    assert _supports_block_error_recovery(
+        config(FullAttentionManager, FullAttentionManager.Params())
+    )
+    assert _supports_block_error_recovery(
+        config(
+            SinkFullAttentionManager,
+            SinkFullAttentionManager.Params(sink_len=32),
+        )
     )
     assert not _supports_block_error_recovery(
-        config(MambaManager.Params(enable_prefix_caching=True))
+        config(SlidingWindowManager, SlidingWindowManager.Params(sliding_window=32))
     )
     assert not _supports_block_error_recovery(
-        config(SingleTypeKVCacheManager.Params(), count=2)
+        config(MambaManager, MambaManager.Params(enable_prefix_caching=True))
+    )
+    assert not _supports_block_error_recovery(
+        config(MambaManager, MambaManager.Params(enable_prefix_caching=False))
+    )
+    assert not _supports_block_error_recovery(
+        config(
+            ChunkedLocalAttentionManager,
+            ChunkedLocalAttentionManager.Params(attention_chunk_size=32),
+        )
+    )
+    assert not _supports_block_error_recovery(
+        config(RSWAManager, RSWAManager.Params(rswa_window=32))
+    )
+    assert not _supports_block_error_recovery(
+        config(FullAttentionManager, FullAttentionManager.Params(), count=2)
     )
 
 
