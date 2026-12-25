@@ -964,6 +964,7 @@ def _dspark_adaptive_vllm_config(
     ).create_engine_config()
 
 
+@blackwell_only
 def test_varlen_gate_keeps_trtllm_sparse_backend_selectable(blackwell_selection):
     from vllm.v1.attention.selector import get_attn_backend
 
@@ -974,6 +975,7 @@ def test_varlen_gate_keeps_trtllm_sparse_backend_selectable(blackwell_selection)
     assert backend.get_name() == "FLASHINFER_MLA_SPARSE"
 
 
+@blackwell_only
 def test_dspark_adaptive_verification_rejects_flashmla_sparse(blackwell_selection):
     from vllm.v1.attention.selector import get_attn_backend
 
@@ -988,6 +990,7 @@ def test_dspark_adaptive_verification_rejects_flashmla_sparse(blackwell_selectio
     assert "qk_nope_head_dim" in reasons
 
 
+@blackwell_only
 def test_varlen_gate_defers_without_current_config():
     """Selection contexts without a current config must not reject."""
     from vllm.v1.attention.backends.flashinfer import FlashInferBackend
@@ -997,6 +1000,7 @@ def test_varlen_gate_defers_without_current_config():
     assert FlashInferBackend.supports_varlen_decode_cudagraph()
 
 
+@blackwell_only
 def test_flashinfer_backend_varlen_support(blackwell_selection):
     from vllm.v1.attention.backends.flashinfer import FlashInferBackend
 
