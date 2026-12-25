@@ -109,19 +109,13 @@ The slots illustrate memory placement only. They do not determine prompt
 order. With `ECCPUConnector` and NIXL, both workers register CPU cache
 regions and the consumer initiates the read.
 
-### Reuse an image across encoders
-
-If another request for image A reaches a different encoder, that worker can
-check a shared [Mooncake Store](cross_encoder_cache.md) on a local cache miss.
-
-![Encoder 0 publishes the embedding for image A to Mooncake Store. Encoder 1 reuses it on a later hit. Both send the embedding to prefill via Mooncake P2P.](../assets/features/disagg_encoder/encoder_reuse.svg)
-
-Enable `cross_encoder_cache` on the Mooncake producers. Both encoders still
-deliver embeddings to P or PD through the usual point-to-point path. A
-prefix-cache hit at P alone does not prevent the proxy from dispatching media
-to E.
+For reuse between encoders, see [Cross-encoder output reuse](cross_encoder_cache.md).
 
 ## Run E + PD with NIXL
+
+The producer role automatically enables encoder-only mode on E.
+On a cache miss, PD uses the handle in `ec_transfer_params` to pull
+the embedding from E's CPU cache.
 
 Use two CUDA GPUs on one Linux host with vLLM and the NIXL package installed.
 Check the [connector requirements](../../requirements/kv_connectors.txt) for
@@ -216,6 +210,10 @@ On a cold cache, check both logs for the same request:
 
 A successful HTTP response alone cannot confirm a remote read. Repeating
 the same image can hit a local cache. Use a new image to check another transfer.
+
+For repeated requests, use the [consumer metrics](ec_cpu_connector.md#monitoring)
+to distinguish remote reads from local cache hits and
+[diagnose failed reads](ec_cpu_connector.md#troubleshooting).
 
 ## Split prefill and decode
 
@@ -345,7 +343,7 @@ the same way as for KV events, decoding `ECEventBatch` from
 [kv_events_subscriber.py](../../examples/features/kv_events/kv_events_subscriber.py)
 for the ZMQ client loop.
 
-## Development and integration tests
+## Connector interfaces
 
 [ECConnectorBase](../../vllm/distributed/ec_transfer/ec_connector/base.py)
 defines the scheduler and worker interfaces. The scheduler calls
@@ -353,15 +351,3 @@ defines the scheduler and worker interfaces. The scheduler calls
 The worker calls `start_load_caches` to load embeddings for the scheduled work.
 See the [design document](https://docs.google.com/document/d/1aed8KtC6XkXtdoV87pWT0a8OJlZ-CpnuLLzmR8l9BAE)
 and [EC connector tests](../../tests/v1/ec_connector).
-
-For an end-to-end comparison against a single-GPU baseline, install Mooncake
-and run the [Mooncake integration script](../../tests/v1/ec_connector/integration/run_epd_mooncake_ec_full_pipeline.sh)
-from the repository root:
-
-```bash
-GPU_E=0 GPU_PD=1 MOONCAKE_EC_PROTOCOL=tcp \
-    bash tests/v1/ec_connector/integration/run_epd_mooncake_ec_full_pipeline.sh
-```
-
-The script defaults to `Qwen/Qwen2.5-VL-3B-Instruct`. Set `MODEL` to change
-the model or `MOONCAKE_EC_PROTOCOL=rdma` to use RDMA on supported hardware.

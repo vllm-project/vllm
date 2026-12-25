@@ -18,10 +18,13 @@ Two settings work together:
 
 ## Basic Usage
 
-Local CPU-tier offload only, within a single engine instance:
+### Local CPU offloading
+
+Use `ec_both` to offload and reload embeddings within a single instance.
+This mode does not require a separate encoder or a P2P transport.
 
 ```bash
-vllm serve <model> --ec-transfer-config '{
+vllm serve Qwen/Qwen2.5-VL-3B-Instruct --ec-transfer-config '{
   "ec_connector": "ECCPUConnector",
   "ec_role": "ec_both",
   "ec_connector_extra_config": {"ec_cpu_bytes": 1073741824}
@@ -37,43 +40,31 @@ vllm serve <model> --ec-transfer-config '{
 
 ## Usage With P2P NIXL
 
-Producer — offloads to its CPU tier and serves reads from consumers:
+For the complete producer, consumer and proxy commands, follow
+[Run E + PD with NIXL](disagg_encoder.md#run-e-pd-with-nixl).
+The same EC configuration applies to a dedicated prefill worker in
+[E + P + D](disagg_encoder.md#split-prefill-and-decode).
 
-```bash
-vllm serve <model> --ec-transfer-config '{
-  "ec_connector": "ECCPUConnector",
-  "ec_role": "ec_producer",
-  "ec_connector_extra_config": {"ec_enable_p2p": true, "ec_cpu_bytes": 1073741824}
-}'
+## Usage With P2P MoRI-IO
+
+On AMD GPUs, use the same producer and consumer roles as in the
+[deployment guide](disagg_encoder.md). Select the AMD devices
+for each worker and set the following `ec_connector_extra_config` on both:
+
+```json
+{
+  "ec_enable_p2p": true,
+  "ec_transport": "moriio",
+  "ec_cpu_bytes": 1073741824
+}
 ```
 
-`ec_role="ec_producer"` alone already enables mm_encoder_only on the multimodal config, so vllm_config.is_mm_encoder_only is True (skips the language model, sampler, and pooler); add `--mm-encoder-only` only if you need encoder-only execution independent of `ec_transfer_config`.
+MoRI-IO uses the same control protocol and fallback behavior as NIXL.
+Its engine and completion socket bind to `VLLM_EC_SIDE_CHANNEL_HOST` or the
+detected host IP on OS-assigned ports. Each peer must be able to reach the
+other's advertised address.
 
-Consumer — pulls encodings named in a request's `ec_transfer_params` before falling back to local encoding:
-
-```bash
-vllm serve <model> --ec-transfer-config '{
-  "ec_connector": "ECCPUConnector",
-  "ec_role": "ec_consumer",
-  "ec_connector_extra_config": {"ec_enable_p2p": true, "ec_cpu_bytes": 1073741824}
-}'
-```
-
-### Usage With P2P MoRI-IO
-
-On AMD GPUs the data plane can run over MoRI-IO instead of NIXL. Add `"ec_transport": "moriio"` to `ec_connector_extra_config` on both the producer and the consumer. The MoRI-IO engine and the completion-notification socket bind to `VLLM_EC_SIDE_CHANNEL_HOST` (or the detected host IP when unset) on OS-assigned ports, so that address must be reachable from the peer on both sides:
-
-```bash
-vllm serve <model> --ec-transfer-config '{
-  "ec_connector": "ECCPUConnector",
-  "ec_role": "ec_consumer",
-  "ec_connector_extra_config": {"ec_enable_p2p": true, "ec_transport": "moriio", "ec_cpu_bytes": 1073741824}
-}'
-```
-
-`ec_enable_p2p` is still required: it turns P2P on for any transport, and `ec_transport` picks the data plane. With `"moriio"` the embeddings never touch NIXL or UCX. The control plane, protocol and fallback behaviour are the same for both transports. Set `ec_transport` identically on the producer and the consumer.
-
-### Orchestration flow
+## Orchestration flow
 
 1. A request finishes on the producer. `ECCPUConnector.request_finished()` returns, for each `mm_hash` still resident in its CPU tier:
 
@@ -85,9 +76,9 @@ vllm serve <model> --ec-transfer-config '{
 
    The two halves are published together or not at all. An `mm_hash` the producer cannot serve — never saved because the region was full, or evicted since — is reported with empty `metadata` and no address, so an orchestrator leaves the media on the request and the consumer encodes it locally.
 2. The orchestrator issues a follow-up request with the same `mm_hash` to a consumer instance, passing the producer's `ec_transfer_params` through `SamplingParams.extra_args["ec_transfer_params"]`.
-3. On the consumer, `ECCPUScheduler.ensure_cache_available()` checks `request.ec_transfer_params`. A ready CPU-tier entry or a runner encoder-cache entry with a matching embedding count avoids a remote transfer. For each announced `mm_hash` without either cache hit, it opens a ZMQ session to `(peer_host, peer_port)`, sends an `XferReq`, and on an `OK` `XferAck` issues a NIXL READ that pulls the blocks straight from the producer's mmap into its own. The request is deferred until the READ completes.
+3. On the consumer, `ECCPUScheduler.ensure_cache_available()` checks `request.ec_transfer_params`. A ready CPU-tier entry or a runner encoder-cache entry with a matching embedding count avoids a remote transfer. For each announced `mm_hash` without either cache hit, it opens a ZMQ session to `(peer_host, peer_port)`, sends an `XferReq`, and on an `OK` `XferAck` issues a READ that pulls the blocks straight from the producer's mmap into its own. The request is deferred until the READ completes.
 4. A `NACK_NOT_READY` means the producer announced the encoding but its GPU→mmap save has not landed yet. The consumer releases the in-flight entry without recording a failure and re-requests the read on a later step, so a save that lands a few steps late costs latency rather than a recompute.
-5. On any other NACK (`NACK_MISSING`, `NACK_INCOMPAT`, `NACK_VERSION`, `NACK_INTERNAL`), ack timeout, read timeout, or peer disconnect, the consumer discards the in-flight entry and falls back to local encoding for that `mm_hash` — a P2P failure never blocks the request indefinitely.
+5. On any other NACK (`NACK_MISSING`, `NACK_INCOMPAT`, `NACK_VERSION`, `NACK_INTERNAL`), ack timeout, read timeout, or peer disconnect, the consumer discards the in-flight entry and uses local input when available. A metadata-only request fails if the consumer has no usable local input.
 
 Before starting READs, the consumer reserves space for a request's remaining
 remote encodings, counting each shared encoding once. A request starts its
@@ -116,7 +107,7 @@ existing completion paths release them.
 - **Ack statuses**: `OK`, `NACK_MISSING` (the producer no longer holds the encoding), `NACK_NOT_READY` (held, but its save has not landed), `NACK_INCOMPAT`, `NACK_VERSION`, `NACK_INTERNAL`. Only `NACK_NOT_READY` is retryable — `RETRYABLE_NACKS` in `cpu/protocol.py` is what both ends consult, so the classification lives with the wire vocabulary rather than at each call site.
 - **Data plane**: NIXL (`UCX` backend) or MoRI-IO (RDMA backend), chosen by `ec_transport`; consumer-initiated `READ` either way — the consumer pulls bytes directly out of the producer's registered mmap region; the producer never pushes. MoRI-IO has no per-transfer notification equivalent to NIXL's, so the MoRI-IO transport tells the producer a READ finished over a ZMQ `PUSH`→`PULL` pair; the producer's `PULL` endpoint travels in its agent metadata.
 - **Producer restart recovery**: the `XferAck` carries the producer's NIXL agent metadata, so a consumer can recover a READ against a restarted producer without a fresh handshake round-trip.
-- **Timeouts**: consumer XferAck wait 2s; NIXL read 20s (then quarantined — not evicted — for up to 60s to let an unabortable DMA settle); the producer releases an unclaimed pinned grant after a 30s pin lease.
+- The consumer waits up to `consumer_ack_timeout_s` (default 30 seconds) for a grant. The NIXL read timeout is 20 seconds, bounded by the remaining 30-second pin lease.
 
 A dedicated encoder-only `ECCPUConnector` P2P producer can reuse a ready CPU entry
 when the same encoding has been evicted from its GPU cache. It publishes the
@@ -196,9 +187,25 @@ to distinguish the outcomes.
 | `vllm:ec_cpu_local_recomputes_total` | The scheduler commits a local encode after fallback, excluding passthrough embeddings. |
 | `vllm:ec_cpu_unavailable_requests_total` | A request has no usable local input after a remote item becomes unavailable. |
 
+## Troubleshooting
+
+Start with a new image and [verify the transfer](disagg_encoder.md#send-a-request-and-verify-the-transfer).
+Check the [consumer metrics](#monitoring) before interpreting a successful HTTP response.
+
+| Symptom | What to check |
+| --- | --- |
+| No remote reads | Check for a local cache hit. Verify that both workers enable `ec_enable_p2p`, use the same `ec_transport` and receive the correct roles. |
+| Connection fails | Check that the consumer can reach the advertised `VLLM_EC_SIDE_CHANNEL_HOST` and port. Loopback works only within one network namespace. |
+| `NACK_INCOMPAT` | Compare the vLLM version, model, dtype and embedding block size on both workers. |
+| `NACK_NOT_READY` | E is still saving the embedding. The consumer retries on a later step. Check the retry counter before treating this as a failed read. |
+| `NACK_MISSING` | E no longer holds the embedding. Check the producer's CPU cache capacity and eviction rate. |
+| Local fallback or a failed request | If the embedding is unavailable, the consumer needs usable local input. Metadata alone cannot reconstruct the embedding. Try `--no-rewrite` to debug with raw media. |
+
+See the [protocol](#protocol) for timeout and retry behavior.
+
 ## Limitations
 
-- No mechanism to notify an orchestrator or peer instance when an encoding is evicted from the CPU tier before it's consumed. A consumer only discovers a miss when its `XferReq` is NACKed (`NACK_MISSING`) and falls back to local recompute.
+- A producer can evict an embedding before the consumer requests it. The consumer detects this through `NACK_MISSING`.
 - At the moment, Mmap cleanup on process shutdown is best-effort: if the creating process is `SIGKILL`ed before `ECSharedRegion.cleanup()` runs, the `/dev/shm/vllm_ec_*.mmap` file leaks and must be removed manually.
 - `NixlDataTransport` hardcodes the `UCX` backend.
 - A retried read releases its destination blocks and re-allocates them on the next step, so a producer whose save is slow to land makes the consumer evict ready entries to win the same blocks back, once per engine step.

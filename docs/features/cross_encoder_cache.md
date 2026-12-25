@@ -1,14 +1,18 @@
 # Cross-Encoder Output Reuse
 
-Cross-Encoder output reuse lets an Encoder load image embeddings computed by
-another Encoder from a shared Mooncake Store. Local cache misses check the Store
-before encoding; newly computed outputs are published asynchronously. Both paths
-use the existing `ECMooncakeConnector` P2P delivery to Prefill.
+If another request for image A reaches a different encoder, that worker can
+check a shared Mooncake Store on a local cache miss. Encoders publish newly
+computed image embeddings asynchronously. A hit skips vision model execution.
+
+![Encoder 0 publishes the embedding for image A to Mooncake Store. Encoder 1 reuses it on a later hit. Both send the embedding to prefill via Mooncake P2P.](../assets/features/disagg_encoder/encoder_reuse.svg)
+
+Both encoders still deliver embeddings to P or PD through the usual point-to-point path. A
+prefix-cache hit at P alone does not prevent the proxy from dispatching media
+to E.
 
 ## Requirements
 
-- A working [disaggregated Encoder](disagg_encoder.md) deployment using
-  `ECMooncakeConnector`. See the [Mooncake integration example](../../tests/v1/ec_connector/integration/run_epd_mooncake_ec_full_pipeline.sh)
+- A working [ECMooncakeConnector deployment](mooncake_ec_connector_usage.md). See the [Mooncake integration example](../../tests/v1/ec_connector/integration/run_epd_mooncake_ec_full_pipeline.sh)
   for the base E/PD configuration.
 - Encoder TP=1 and no dynamic LoRA.
 - `--mm-processor-cache-gb` greater than zero to preserve content identifiers.

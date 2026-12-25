@@ -117,7 +117,9 @@ MOONCAKE_EC_PROTOCOL=rdma \
   bash tests/v1/ec_connector/integration/run_epd_mooncake_ec_full_pipeline.sh
 ```
 
-The TCP path sets `MC_FORCE_TCP=1` so Transfer Engine does not auto-select
+The script compares disaggregated outputs against a single-GPU baseline.
+Use `GPU_E` and `GPU_PD` to select devices and `MODEL` to override the default
+`Qwen/Qwen2.5-VL-3B-Instruct` model. The TCP path sets `MC_FORCE_TCP=1` so Transfer Engine does not auto-select
 RDMA when an HCA is present.
 
 ## Configuration

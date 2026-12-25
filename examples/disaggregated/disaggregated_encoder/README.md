@@ -2,7 +2,7 @@
 
 Use [disagg_epd_proxy.py](disagg_epd_proxy.py) to route requests between
 encoder (E), prefill (P) and decode (D) workers. See the
-[feature guide](../../../docs/features/disagg_encoder.md) for a two-GPU
+[deployment guide](../../../docs/features/disagg_encoder.md#run-e-pd-with-nixl) for a two-GPU
 NIXL walkthrough and the differences between chat and token-level requests.
 
 ## Run the examples
