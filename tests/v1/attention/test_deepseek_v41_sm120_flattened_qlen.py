@@ -116,7 +116,7 @@ def test_sm120_indexer_backend_rejects_without_deep_gemm(
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "num_spec_tokens,fixed_flattens", [(1, False), (2, True), (3, False)]
+    "num_spec_tokens,fixed_flattens", [(1, False), (2, True), (3, False), (4, True)]
 )
 def test_sm120_adaptive_verification_selects_flattening(
     monkeypatch: pytest.MonkeyPatch,
@@ -144,7 +144,7 @@ def test_sm120_adaptive_verification_selects_flattening(
         )
         == AttentionCGSupport.ALWAYS
     )
-    # A fixed MTP decodes natively unless next_n is 3.
+    # A fixed MTP decodes natively when next_n is even.
     assert indexer._use_flattening(fixed) == fixed_flattens
     assert DeepseekV32IndexerMetadataBuilder.get_cudagraph_support(
         cast(Any, fixed), cast(Any, None)
