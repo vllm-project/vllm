@@ -58,6 +58,10 @@ class Gemma4Speculator(TargetDependentARSpeculator):
         config = copy.copy(self.vllm_config)
         config.attention_config = copy.copy(config.attention_config)
         config.attention_config.backend = backend
+        # A per-kind entry outranks `backend` in the selector, so the target's
+        # map would keep draft layers of those kinds on the target's backend.
+        # Rebound, not cleared: the shallow copy shares the dict with the target.
+        config.attention_config.backend_per_kind = {}
         return config
 
     def load_draft_model(
