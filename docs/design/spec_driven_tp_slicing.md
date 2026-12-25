@@ -11,9 +11,9 @@ ranks and translates them into byte ranges.
 
 ## Why cutting a page in half fails
 
-Consider a Gated DeltaNet (GDN) layer with TP1 on prefill and TP2 on
-decode. Each decode rank needs exactly half the bytes in the prefill
-page. **Which half?**
+Consider a [Gated DeltaNet (GDN) layer][vllm.model_executor.layers.mamba.gdn.base.GatedDeltaNetAttention]
+with TP1 on prefill and TP2 on decode. Each decode rank needs exactly
+half the bytes in the prefill page. **Which half?**
 
 A GDN page stores the convolution state followed by the recurrent state.
 The convolution state holds input history for three sets of channels,
@@ -64,18 +64,21 @@ Shared TP logic           Match shards across ranks
 Connectors                NIXL                 Mooncake
 ```
 
-**The cache spec describes what a rank holds.** It exposes a named view
-for each independently partitioned component. Dimension 1 always marks
-the axis TP partitions. It can mean KV heads for attention, channels for
-a GDN convolution, or heads for the recurrent state. Views preserve the
-original storage offsets and strides, so describing a page requires no
-data movement.
+**The [cache spec][vllm.v1.kv_cache_interface.KVCacheSpec] describes what a rank holds.**
+Its [`slice_for_tp_transfer`][vllm.v1.kv_cache_interface.KVCacheSpec.slice_for_tp_transfer]
+method exposes a named view for each independently partitioned component.
+Dimension 1 always marks the axis TP partitions. It can mean KV heads for
+attention, channels for a GDN convolution, or heads for the recurrent
+state. Views preserve the original storage offsets and strides, so
+describing a page requires no data movement.
 
-**The shared TP logic decides which bytes go where.** It matches
-components by name and pairs the slices that cover the same logical
+**The shared TP logic decides which bytes go where.**
+[`pair_shards`][vllm.distributed.kv_transfer.kv_connector.utils.pair_shards]
+matches components by name and pairs slices that cover the same logical
 state. If several senders hold the same slice, each receiver needs just
-one copy. The strides on both sides determine whether a pair maps to
-one contiguous range or several.
+one copy. [`contiguous_byte_ranges`][vllm.distributed.kv_transfer.kv_connector.utils.contiguous_byte_ranges]
+uses the strides on both sides to determine whether a pair maps to one
+contiguous range or several.
 
 **The connectors move the bytes.** [NIXL](https://docs.vllm.ai/en/latest/features/nixl_connector_compatibility/)
 and [Mooncake](https://docs.vllm.ai/en/latest/features/mooncake_connector_usage/) combine the ranges
