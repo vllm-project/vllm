@@ -1543,10 +1543,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for hashes in prefetches:
             batch = self._plan_prefetch(hashes)
             try:
-                if batch is None:
-                    self.manager.prefetch_ignored()
-                else:
-                    self.manager.prefetch(batch.keys, batch.positions, req_context)
+                self.manager.prefetch(batch.keys, batch.positions, req_context)
             except AssertionError:
                 raise
             except Exception:
@@ -2885,15 +2882,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
         with self._manager_locked():
             self._manager_results.add(self.manager.on_step_end(StepEndContext()))
 
-    def _plan_prefetch(self, hashes: Sequence[bytes]) -> KeyBatch | None:
+    def _plan_prefetch(self, hashes: Sequence[bytes]) -> KeyBatch:
         """Return the keys and end tokens of the load a prefetch hint precedes.
 
         The hint names the block-hash prefix of a request still on its way.
         That load ends at the longest whole-chunk boundary every non-DFlash KV
         cache group shares within the prefix, and reads the range the load path
         reads for it. DFlash groups are skipped: their anchor needs the
-        request's length, not the hinted prefix. None when the prefix holds no
-        such boundary or reads no key.
+        request's length, not the hinted prefix. The batch is empty when the
+        prefix holds no such boundary or reads no key.
         """
         tokens_per_hash = self.config.tokens_per_hash
         prefetch_group_configs = [
@@ -2903,14 +2900,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
         ]
         assert tokens_per_hash > 0
         if not prefetch_group_configs:
-            return None
+            return KeyBatch((), ())
         boundary_hashes = math.lcm(
             *(config.hashes_per_chunk for config in prefetch_group_configs)
         )
         assert boundary_hashes > 0
         num_hashes = len(hashes) // boundary_hashes * boundary_hashes
         if num_hashes == 0:
-            return None
+            return KeyBatch((), ())
         num_cached_tokens = num_hashes * tokens_per_hash
         group_states = tuple(
             RequestGroupState(
@@ -2936,7 +2933,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             keys.extend(batch.keys)
             positions.extend(batch.positions)
         if not keys:
-            return None
+            return KeyBatch((), ())
         return KeyBatch(keys, positions)
 
     def get_stats(self) -> OffloadingConnectorStats | None:

@@ -5046,11 +5046,7 @@ def _promoted_keys(jobs):
     return {key for job in jobs for key in job.keys}
 
 
-def test_prefetch_waits_out_a_retry_then_promotes_and_closes(monkeypatch):
-    from vllm.v1.kv_offload.tiering import manager as manager_module
-
-    now = [100.0]
-    monkeypatch.setattr(manager_module.time, "monotonic", lambda: now[0])
+def test_prefetch_retries_each_step_then_promotes_and_closes():
     mgr, sec = _make_hint_tiering(2)
     keys = to_keys([1, 2])
     sec.lookup_result = LookupResult.RETRY
@@ -5058,13 +5054,13 @@ def test_prefetch_waits_out_a_retry_then_promotes_and_closes(monkeypatch):
     mgr.prefetch(keys, [16, 32], _prefetch_ctx())
     mgr.on_schedule_end(_PREFETCH_STEP)
 
-    # The tier has not answered yet: nothing is committed and the job waits.
+    # The tier has not answered yet: nothing is committed and the job needs
+    # another step to probe again.
     assert sec.submitted_loads == []
     (hint_id,) = mgr._prefetch_jobs
     assert hint_id.startswith("kv-prefetch-")
-    assert not mgr.has_pending_work()
+    assert mgr.has_pending_work()
 
-    now[0] += manager_module._PREFETCH_RETRY_INTERVAL_S
     sec.lookup_result = LookupResult.HIT
     mgr.on_schedule_end(_PREFETCH_STEP)
     jobs = _finish_promotions(sec)
@@ -5079,7 +5075,7 @@ def test_prefetch_waits_out_a_retry_then_promotes_and_closes(monkeypatch):
     # What the hint warmed is now part of the primary tier for any request.
     ctx = ReqContext("next")
     mgr.on_new_request(ctx)
-    assert [mgr.lookup(key, ctx) for key in keys] == [LookupResult.HIT] * 2
+    assert mgr.lookup(keys, ctx) == [LookupResult.HIT] * 2
 
 
 def test_prefetch_drops_a_hint_that_keeps_answering_retry(monkeypatch):
@@ -5121,9 +5117,9 @@ def test_prefetch_declines_the_whole_hint_when_a_chunk_is_gone():
     mgr, sec = _make_hint_tiering(6)
     full = [make_offload_key(bytes([i]), 0) for i in range(4)]
     windowed = [make_offload_key(bytes([i]), 1) for i in (2, 3)]
-    sec.lookup = lambda key, ctx: (
-        LookupResult.MISS if key == windowed[1] else LookupResult.HIT
-    )
+    sec.lookup = lambda keys, ctx: [
+        LookupResult.MISS if key == windowed[1] else LookupResult.HIT for key in keys
+    ]
 
     mgr.prefetch(full + windowed, [8, 16, 24, 32, 16, 32], _prefetch_ctx())
     mgr.on_schedule_end(_PREFETCH_STEP)
@@ -5233,35 +5229,36 @@ def test_live_commit_reclaims_hint_slots_only_when_needed():
     assert mgr._prefetch_jobs == {}
 
 
-def test_live_commit_keeps_hints_when_reclaiming_does_not_make_it_fit():
-    mgr, sec = _make_hint_tiering(2)
+def test_live_commit_closes_hints_even_when_the_retry_does_not_fit():
+    mgr, sec = _make_hint_tiering(4)
     sec.lookup_result = LookupResult.HIT
-    mgr.prefetch(to_keys([1, 2]), [16, 32], _prefetch_ctx())
+    first = ReqContext("first")
+    mgr.on_new_request(first)
+    assert mgr.commit_hits(to_keys([1, 2, 3]), [16, 32, 48], first) is not None
+
+    mgr.prefetch(to_keys([4]), [64], _prefetch_ctx())
     mgr.on_schedule_end(_PREFETCH_STEP)
+    assert len(mgr._prefetch_jobs) == 1
 
     live = ReqContext("live")
     mgr.on_new_request(live)
-    assert mgr.commit_hits(to_keys([3, 4, 5]), [16, 32, 48], live) is None
-    assert len(mgr._prefetch_jobs) == 1
+    assert mgr.commit_hits(to_keys([5, 6]), [16, 32], live) is None
+    assert mgr._prefetch_jobs == {}
 
 
-def test_prefetch_probes_each_key_once_and_reprobes_only_retry_keys(monkeypatch):
-    from vllm.v1.kv_offload.tiering import manager as manager_module
-
-    now = [100.0]
-    monkeypatch.setattr(manager_module.time, "monotonic", lambda: now[0])
+def test_prefetch_probes_each_key_once_and_reprobes_only_retry_keys():
     mgr, sec = _make_hint_tiering(4)
     keys = to_keys([1, 2, 3, 4])
     retry_keys = (keys[1], keys[3])
-    sec.lookup = lambda key, ctx: (
-        LookupResult.RETRY if key in retry_keys else LookupResult.HIT
-    )
+    sec.lookup = lambda keys, ctx: [
+        LookupResult.RETRY if key in retry_keys else LookupResult.HIT for key in keys
+    ]
     lookup = mgr.lookup
     calls = []
 
-    def spy(key, req_context, *, record_sync=True):
-        calls.append((key, record_sync))
-        return lookup(key, req_context, record_sync=record_sync)
+    def spy(keys, req_context, *, record_sync=True):
+        calls.extend((key, record_sync) for key in keys)
+        return lookup(keys, req_context, record_sync=record_sync)
 
     mgr.lookup = spy
     mgr.prefetch(keys, [8, 16, 24, 32], _prefetch_ctx())
@@ -5271,12 +5268,8 @@ def test_prefetch_probes_each_key_once_and_reprobes_only_retry_keys(monkeypatch)
     calls.clear()
 
     mgr.on_schedule_end(_PREFETCH_STEP)
-    assert calls == []
 
-    now[0] += manager_module._PREFETCH_RETRY_INTERVAL_S
-    mgr.on_schedule_end(_PREFETCH_STEP)
-
-    # The settled keys are not looked up again; retries are sync progress too.
+    # Retries need no time gate; settled keys are not looked up again.
     assert calls == [(key, True) for key in retry_keys]
 
 
@@ -5363,6 +5356,19 @@ def test_prefetch_caps_open_hint_jobs(monkeypatch):
     assert stats.data["data"][CPUOffloadingMetrics.HINT_ACTIONS] == {
         ("cpu.prefetch", "applied"): 1,
         ("cpu.prefetch", "ignored"): 1,
+    }
+
+
+def test_prefetch_counts_an_empty_plan_as_ignored():
+    mgr, sec = _make_hint_tiering(2)
+
+    mgr.prefetch([], [], _prefetch_ctx())
+
+    assert mgr._prefetch_jobs == {}
+    stats = mgr.get_stats()
+    assert stats is not None
+    assert stats.data["data"][CPUOffloadingMetrics.HINT_ACTIONS] == {
+        ("cpu.prefetch", "ignored"): 1
     }
 
 

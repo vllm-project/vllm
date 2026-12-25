@@ -98,11 +98,11 @@ RETRY past a bounded wait. Nothing is loaded into GPU memory and no GPU block is
 reserved: the request later loads the chunks through the ordinary load path.
 
 The manager probes each hinted key once and re-probes only keys still answering
-RETRY at a bounded pace, then commits the whole key set after a bounded wait; a
-key that is gone declines the hint. A hint that arrives while the offloading
-workers are not ready yet is dropped. Valid hints dropped by a bound or declined
-during planning are counted as `ignored`. The `applied` outcome is counted where
-a tiering manager accepts the hand-over.
+RETRY on each step until the bounded wait, then commits the whole key set once
+every key settles; a key that is gone declines the hint. A hint that arrives
+while the offloading workers are not ready yet is dropped. Valid hints dropped
+by a bound or declined during planning are counted as `ignored`. The `applied`
+outcome is counted where a tiering manager accepts the hand-over.
 
 !!! warning
     Prefetch hints are experimental and subject to change.
@@ -351,12 +351,12 @@ All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_
 
 ## KV hint action metrics
 
-`vllm:kv_offload_hint_actions` counts the KV hint actions the offloading managers acted on, labeled by `action_type` and `outcome`. The `action_type` label is `cpu.retain`, `cpu.release`, `cpu.invalidate`, `cpu.prefetch`, or `cpu.unknown` for a `cpu.*` type this tier does not know; caller-provided text never becomes a label value. Malformed or ignored actions are counted where the CPU tier parses them; a valid `cpu.prefetch` is counted as `applied` where a tiering manager accepts the hand-over, so a connector with no tiering manager never counts it.
+`vllm:kv_offload_hint_actions` counts the KV hint actions the offloading managers acted on, labeled by `action_type` and `outcome`. The `action_type` label is `cpu.retain`, `cpu.release`, `cpu.invalidate`, `cpu.prefetch`, or `cpu.unknown` for a `cpu.*` type this tier does not know; caller-provided text never becomes a label value. Malformed or ignored retain, release, and invalidate actions are counted where the CPU tier parses them. A valid `cpu.prefetch` is counted at the tiering hand-over: `applied` when the manager accepts it, and `ignored` when the plan is empty or a cap drops it. A connector with no tiering manager never counts it.
 
 | Outcome | Meaning |
 | --- | --- |
 | `applied` | The action parsed and was accepted: a retain's lease holds the key, an invalidate drops it now or once its transfers finish, or a tiering manager took the prefetch hint. A later release can still cancel a pending retain. |
-| `ignored` | Unknown action type, unsupported action or protocol version, a duplicate `action_id`, or a valid prefetch hint dropped by an action or job cap. |
+| `ignored` | Unknown action type, unsupported action or protocol version, a duplicate `action_id`, a valid prefetch hint declined during planning, or a valid prefetch hint dropped by an action or job cap. |
 | `rejected` | Malformed payload: invalid lease id, scope, TTL, or `block_hashes`. |
 
 ## KV hint key metrics
