@@ -38,10 +38,6 @@ from vllm.v1.core.snapshot import Snapshot, SnapshotLayout
 from vllm.v1.request import Request
 
 
-def _is_held(block: KVCacheBlock) -> bool:
-    return block.cache_ref_cnt > 0
-
-
 class SnapshotCache:
     """Track reusable prefixes independently of request block tables. Pins
     affect eviction order only, not block reference counts."""
@@ -64,6 +60,11 @@ class SnapshotCache:
         # then other snapshots keep their own copies.
         self.pending_loads: set[str] = set()
         self.loads: dict[str, str] = {}
+        # By request, new snapshots whose blocks it is yet to compute, with the
+        # start in each group and the blocks. Meanwhile snapshots keep older copies.
+        self.uncomputed: dict[
+            str, list[tuple[Snapshot, Sequence[int], list[list[KVCacheBlock]]]]
+        ] = {}
         # The position where each running request resumed.
         self.resumed: dict[str, int] = {}
 
@@ -389,24 +390,29 @@ class SnapshotCache:
             old = node.blocks
             blocks, start, need = found
             node.load = self._pending_load(request)
+            inherits = position <= request.shared_prefix_boundary and not (
+                old or kv_only or node.load
+            )
+            if (old or inherits or layout.sub_block) and not node.load:
+                own = [group.copy() for group in blocks]
+                entries = self.uncomputed.setdefault(request.request_id, [])
+                entries.append((node, start, own))
+            else:
+                own = blocks
             if old:
-                # Hold the attention that requests use, or eviction can take it
-                # from under them. Snapshots below use all of these blocks, so do
-                # not replace them with loaded ones that can go.
-                gids = layout.kv_group_ids
-                if node.load:
-                    gids = layout.prefix_group_ids
-                for gid in gids:
+                # Snapshots below use these blocks, and the new ones can still go.
+                for gid in layout.prefix_group_ids:
                     for i, mine in enumerate(old[gid], node.start[gid] - start[gid]):
-                        if i >= 0 and (node.load or mine.ref_cnt):
+                        if i >= 0:
                             blocks[gid][i] = mine
+                            if mine.ref_cnt:
+                                # Requests keep it from going, so hold on to it.
+                                own[gid][i] = mine
             node.blocks = gc_untrack(blocks)
             # The GC stops tracking tuples of numbers by itself.
             node.start, node.need = tuple(start), tuple(need)
             node.resumable = not kv_only
             assert parent is not None
-            if layout.sub_block and not (old or node.load):
-                self._hand_over(node, parent)
             for group in blocks:
                 if group:
                     for block in gc_untrack(group):
@@ -417,10 +423,7 @@ class SnapshotCache:
                 else:
                     self._release({gid: group})
             self._add_draft_blocks(node, tables)
-            if (
-                not (old or kv_only or node.load)
-                and position <= request.shared_prefix_boundary
-            ):
+            if inherits:
                 self._inherit(node, parent)
             if not parent.resumable:
                 # It can have less to keep now.
@@ -452,24 +455,26 @@ class SnapshotCache:
             root.pins = 1
         return root
 
-    def _hand_over(self, node: Snapshot, parent: Snapshot) -> None:
+    def _hand_over(self, node: Snapshot) -> None:
         """Let the sibling that holds older copies of the new blocks of `node` take
         these instead. The request uses them, so the older ones become free."""
+        assert node.parent is not None
         for gid in self.layout.kv_group_ids:
             size = self.layout.block_sizes[gid]
             blocks = node.blocks[gid][: node.position // size - node.start[gid]]
-            # Before the new blocks are those that several others hold.
-            skip = sum(1 for _ in itertools.takewhile(_is_held, blocks))
+            # Before the new blocks are those that others hold too.
+            shared = itertools.takewhile(lambda block: block.cache_ref_cnt > 1, blocks)
+            skip = sum(1 for _ in shared)
             if skip == len(blocks):
                 continue
             name = blocks[skip].block_hash
             assert name is not None
             pool = self.pools[gid]
             old = pool.cached_block_hash_to_block.get_held_block(name)
-            if old is None:
+            if old is None or old is blocks[skip]:
                 continue
             first = node.start[gid] + skip
-            for key in parent.children[:-1]:
+            for key in node.parent.children:
                 other = self.nodes[key]
                 start = other.start[gid]
                 theirs = other.blocks[gid]
@@ -489,7 +494,7 @@ class SnapshotCache:
 
     def _inherit(self, node: Snapshot, parent: Snapshot) -> None:
         """Move the children of `parent` that continue the path of `node` below it.
-        They give up their older copies of its blocks."""
+        It holds their copies of its blocks, as its own are not computed yet."""
         gid = self.layout.kv_group_ids[0]
         last = cdiv(node.position, self.layout.block_sizes[gid]) - 1
         name = make_block_hash_with_group_id(node.key, gid)
@@ -512,6 +517,11 @@ class SnapshotCache:
                 if (num_shared := end - start[g]) > 0:
                     stale = child.blocks[g][:num_shared]
                     del child.blocks[g][:num_shared]
+                    offset = start[g] - node.start[g]
+                    # A load that `child` depends on must not take `node` along.
+                    if offset >= 0 and child.load not in self.pending_loads:
+                        own = slice(offset, offset + num_shared)
+                        stale, node.blocks[g][own] = node.blocks[g][own], stale
                     start[g] = end
                     self._release({g: stale})
             child.start, child.need = tuple(start), tuple(need)
@@ -531,6 +541,33 @@ class SnapshotCache:
                 self._release({g: stale})
             if not (child.resumable or child.children or any(child.blocks)):
                 self._drop(child)
+
+    def hold_own_blocks(self, request_id: str, num_computed: int) -> None:
+        """Let the new snapshots up to `num_computed` tokens hold the blocks of their
+        request instead of older copies."""
+        entries = self.uncomputed.pop(request_id, [])
+        for n, (node, starts, blocks) in enumerate(entries):
+            if node.position > num_computed:
+                self.uncomputed[request_id] = entries[n:]
+                break
+            if not node.alive:
+                continue
+            for gid in self.layout.prefix_group_ids:
+                held, stale = node.blocks[gid], []
+                for i, block in enumerate(blocks[gid], starts[gid] - node.start[gid]):
+                    if (
+                        0 <= i < len(held)
+                        and block is not held[i]
+                        and block.ref_cnt
+                        and block.block_hash is not None
+                        and block.block_hash == held[i].block_hash
+                    ):
+                        block.cache_ref_cnt += 1
+                        stale.append(held[i])
+                        held[i] = block
+                self._release({gid: stale})
+            if self.layout.sub_block:
+                self._hand_over(node)
 
     def _collect(
         self,
@@ -635,6 +672,8 @@ class SnapshotCache:
         tip = self.tips.get(rid)
         self._move_pin(rid, None)
         self.loads.pop(rid, None)
+        self.hold_own_blocks(rid, request.num_processed_tokens)
+        self.uncomputed.pop(rid, None)
         resumed = self.resumed.pop(rid, 0)
         is_remote = rid in self.remote_state
         self.remote_state.discard(rid)
@@ -738,6 +777,14 @@ class SnapshotCache:
 
     def evict(self, pool: BlockPool, num_blocks: int) -> None:
         """Evict the next snapshot that frees blocks of `pool`."""
+        if self.uncomputed:
+            # Give up older copies before other conversations, although a request
+            # that is preempted later in this step can take the new ones along.
+            num_free = pool.free_block_queue.num_free_blocks
+            for rid in list(self.uncomputed):
+                self.hold_own_blocks(rid, sys.maxsize)
+            if pool.free_block_queue.num_free_blocks > num_free:
+                return
         if self.layout.ranges:
             if self._evict_end(pool, num_blocks):
                 return
@@ -992,5 +1039,6 @@ class SnapshotCache:
         self.eviction.clear()
         self.pending_loads.clear()
         self.loads.clear()
+        self.uncomputed.clear()
         self.tips.clear()
         self.resumed.clear()

@@ -136,6 +136,8 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         rid = request.request_id
+        if rid in self.snapshot_cache.uncomputed:
+            self.snapshot_cache.hold_own_blocks(rid, request.num_processed_tokens)
         start = 0
         if not self.layout.pending_group_ids:
             # In most steps, no block has filled. All attention groups cache alike.

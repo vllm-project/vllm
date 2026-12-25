@@ -34,6 +34,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.prefix_cache_eviction import SnapshotLRU
+from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
@@ -458,6 +459,84 @@ def test_eviction_keeps_a_prefix_that_a_request_computed_too(
     assert (_hit(scheduler, second.all_token_ids) == 0) == pending_load
 
 
+@pytest.mark.parametrize("case", ["running", "finished", "lost fork"])
+@pytest.mark.parametrize("layout", ["mamba", "swa", "kimi", "mamba32"])
+def test_preempted_prefill_costs_no_other_request(layout: str, case: str, monkeypatch):
+    """`low` is scheduled to compute a prefix that it shares with another request,
+    then preempted for `high` in the same step. The snapshots of the other one must
+    not depend on the blocks that `low` never computed."""
+    scheduler = _scheduler(layout, num_blocks=400)
+    scheduler.policy = SchedulingPolicy.PRIORITY
+    scheduler.scheduler_config.long_prefill_token_threshold = 2 * BS
+    prefix = list(range(6 * BS))
+    other = _start(scheduler, _request([*prefix, *[900] * 33], 20), num_steps=6)
+    if case != "running":
+        _run(scheduler)
+        _start(scheduler, _request([7000] * 20, 60))
+    if case == "lost fork":
+        _run(scheduler, _request([*prefix, *[800] * 33]))
+        cache = _cache(scheduler)
+        for node in list(cache.nodes.values()):
+            if len(node.children) > 1:
+                cache._drop(node)
+        _start(scheduler, _request([7000] * 20, 60))
+    low = _start(scheduler, _request([*prefix, *[901] * 40]))
+    low.priority = 9
+    high = _start(scheduler, _request([5000] * 5, 30))
+    high.priority = 1
+    running = list(scheduler.running)
+    tokens = [*other.all_token_ids, 1]
+    before = _hit(scheduler, tokens)
+    allocate, seen = scheduler.kv_cache_manager.allocate_slots, []
+
+    def no_room_once(request, *args, **kwargs):
+        seen.append(request)
+        return None if seen == running else allocate(request, *args, **kwargs)
+
+    monkeypatch.setattr(scheduler.kv_cache_manager, "allocate_slots", no_room_once)
+    _step(scheduler)
+    assert low.status == RequestStatus.PREEMPTED
+    assert _hit(scheduler, tokens) == before > 0
+
+
+@pytest.mark.parametrize("layout", ["mamba", "swa", "kimi"])
+def test_older_copies_go_before_other_conversations(layout: str):
+    """A prefix is computed again. Its older copies stay for that step, but must not
+    cost an idle conversation its blocks when another request needs room."""
+    scheduler = _scheduler(layout, num_blocks=256)
+    scheduler.scheduler_config.long_prefill_token_threshold = 0
+    prefix = list(range(40 * BS))
+    idle = [5000 + i for i in range(20 * BS + 1)]
+    _run(scheduler, _request([*prefix, *[900] * 33]))
+    _run(scheduler, _request(idle))
+    before = _hit(scheduler, idle)
+    pool = scheduler.kv_cache_manager.block_pool
+    num_free = pool.free_block_queue.num_free_blocks
+    scheduler.add_request(_request([*prefix, *[901] * 40], 5))
+    scheduler.schedule()
+    num_used = sum(block.ref_cnt > 0 for block in pool.blocks if not block.is_null)
+    # All that was free, and 30 of the 40 older copies.
+    pool.get_new_blocks(num_free - num_used + 30)
+    assert _hit(scheduler, idle) == before > 0
+
+
+@pytest.mark.parametrize("layout", ["mamba", "swa", "kimi", "mamba32"])
+def test_a_prefix_in_use_twice_is_held_once(layout: str):
+    """A request computes a prefix again that another one uses. When that one ends,
+    its copy must be free."""
+    scheduler = _scheduler(layout, num_blocks=256)
+    scheduler.scheduler_config.long_prefill_token_threshold = 2 * BS
+    prefix = list(range(6 * BS))
+    first = _start(scheduler, _request([*prefix, *[900] * 33], 20), num_steps=6)
+    second = _start(scheduler, _request([*prefix, *[901] * 40], 60))
+    while first.request_id in scheduler.requests:
+        _step(scheduler)
+    pool = scheduler.kv_cache_manager.block_pool
+    keys = {b.block_hash for b in pool.blocks if b.ref_cnt and b.block_hash}
+    idle = [b for b in pool.iter_cached_idle_blocks() if b.block_hash in keys]
+    assert second.request_id in scheduler.requests and not idle
+
+
 def test_attention_pool_in_use_costs_one_conversation():
     """The snapshots of each conversation end inside one attention block, so none
     frees it alone. All of the oldest conversation go, and no other, also if a
@@ -571,9 +650,8 @@ def test_a_shared_prefix_keeps_the_copy_in_use():
     scheduler = _scheduler("mamba32", num_blocks=128)
     _run(scheduler, _request([*range(3 * BS), *[1000] * 40]))
     request = _request([*range(3 * BS), *[2000] * 40], max_tokens=8)
-    scheduler.add_request(request)
-    _step(scheduler)
-    _step(scheduler)
+    # Two steps compute the prompt.
+    _start(scheduler, request, num_steps=3)
     pool = scheduler.kv_cache_manager.block_pool
     keys = {make_block_hash_with_group_id(h, 0) for h in request.block_hashes[:3]}
     held = [b for b in pool.blocks if b.block_hash in keys and b.cache_ref_cnt]
