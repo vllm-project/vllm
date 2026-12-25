@@ -8,6 +8,7 @@ R8c4/R128c4 layout and its four-or-six quantization and outer row scales.
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 from .block_scales import _scale_offsets
@@ -189,7 +190,7 @@ def bmm(
     n, k = weight.shape[1], weight.shape[2] * 2
     if plan.tile <= 64:
         block_m, block_n, num_warps = 32, 64, 4
-    elif plan.tile <= 128:
+    elif plan.tile <= 128 and not current_platform.is_device_capability(121):
         block_m, block_n, num_warps = 64, 128, 4
     else:
         block_m, block_n, num_warps = 128, 128, 8
