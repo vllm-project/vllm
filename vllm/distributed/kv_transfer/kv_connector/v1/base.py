@@ -132,6 +132,13 @@ class KVConnectorTransferResults:
     # request from scratch, without loading it again, or fails it, per
     # kv_load_failure_policy.
     failed_sync_recving: set[str] = field(default_factory=set)
+    # req_id -> the transfer-attempt generation the worker's actual receive
+    # writer completed, emitted alongside the legacy `finished_recving` set.
+    # Only connectors that opt into `supports_attempt_terminal_identity`
+    # populate it; an absent entry for an opted-in attempt is ambiguous and
+    # the scheduler fails closed. Appended last: positional construction of
+    # the legacy fields is unchanged.
+    finished_recving_generations: dict[str, int] = field(default_factory=dict)
 
 
 class SupportsHMA(ABC):
@@ -554,6 +561,24 @@ class KVConnectorBase_V1(ABC):
             finished_sending=set(finished_sending or ()),
             finished_recving=set(finished_recving or ()),
         )
+
+    @property
+    def supports_attempt_terminal_identity(self) -> bool:
+        """Whether this connector echoes the attempt generation on terminal
+        receive records.
+
+        The scheduler assigns a globally monotonic transfer generation when
+        it admits an external-KV load attempt and delivers it through
+        `note_transfer_attempt`. A connector that opts in captures that
+        identity at dispatch, carries it to the worker performing the
+        transfer, and reports it in `KVConnectorTransferResults.
+        finished_recving_generations` only when the actual writer completes.
+        The scheduler then matches terminal records to the specific attempt
+        they settle instead of trusting a request-id-only event. The default
+        is False so legacy connectors keep their existing ID-only behavior
+        for ordinary transfers.
+        """
+        return False
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Get the set of block IDs that failed to load.

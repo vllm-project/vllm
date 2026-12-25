@@ -247,7 +247,18 @@ class KVOutputAggregator:
         # [req_id -> n_remaining_workers]
         self._recv_remaining_count = dict[str, int]()
         self._send_remaining_count = dict[str, int]()
-        self._failed_recving_pending = set[str]()
+        # Terminal receive votes by voter identity (the rank for live
+        # outputs, a unique key for rank-less salvaged outputs). Each
+        # voter contributes at most one vote per req_id per quorum, so a
+        # duplicate report from one rank cannot complete the quorum while
+        # another rank is still writing. The vote value is the transfer
+        # generation the rank echoed (None for legacy connectors).
+        self._recv_votes: dict[str, dict[object, int | None]] = {}
+        self._recv_generation_conflicts: set[str] = set()
+        # req_id -> generations that reported a failed receive. Released
+        # only with the matching terminal quorum; a stale failure cannot
+        # attach to a newer attempt's terminal.
+        self._failed_recving_pending: dict[str, set[int | None]] = {}
         self._expected_finished_count = expected_finished_count
 
         self._salvaged_outputs: list[KVConnectorOutput] = []
@@ -264,7 +275,7 @@ class KVOutputAggregator:
 
         # Aggregate kv_connector_output from all workers
 
-        def update_finished_set(
+        def update_send_finished_set(
             req_ids: set[str] | None,
             remaining_count_dict: dict[str, int],
             finished_set: set[str],
@@ -278,8 +289,60 @@ class KVOutputAggregator:
                     finished_set.add(req_id)
                     del remaining_count_dict[req_id]
 
+        def update_recv_finished_set(
+            req_ids: set[str] | None,
+            generations: dict[str, int] | None,
+            finished_set: set[str],
+            finished_generations: dict[str, int],
+            voter: object,
+        ) -> None:
+            for req_id in req_ids or ():
+                votes = self._recv_votes.setdefault(req_id, {})
+                generation = (generations or {}).get(req_id)
+                if voter in votes:
+                    if votes[voter] != generation:
+                        self._recv_generation_conflicts.add(req_id)
+                        logger.error(
+                            "KV terminal receive for request %s has conflicting "
+                            "attempt identities from the same rank: %r vs %r",
+                            req_id,
+                            votes[voter],
+                            generation,
+                        )
+                    # A duplicate report from one voter is not a new vote.
+                    continue
+                votes[voter] = generation
+                remaining = self._expected_finished_count - len(votes)
+                if remaining > 0 or self._expected_finished_count <= 0:
+                    self._recv_remaining_count[req_id] = remaining
+                    continue
+                self._recv_remaining_count.pop(req_id, None)
+                finished_set.add(req_id)
+                conflict = req_id in self._recv_generation_conflicts
+                self._recv_generation_conflicts.discard(req_id)
+                self._recv_votes.pop(req_id, None)
+                values = set(votes.values())
+                if not conflict and len(values) == 1:
+                    only = next(iter(values))
+                    if isinstance(only, int) and not isinstance(only, bool):
+                        finished_generations[req_id] = only
+                        continue
+                    if only is not None:
+                        conflict = True
+                else:
+                    conflict = True
+                if conflict or (values - {None}):
+                    logger.error(
+                        "KV terminal receive for request %s has no unambiguous "
+                        "transfer-attempt identity across ranks (votes=%r); "
+                        "omitting the generation so the scheduler fails closed",
+                        req_id,
+                        list(votes.values()),
+                    )
+
         finished_sending = set[str]()
         finished_recving = set[str]()
+        finished_recving_generations: dict[str, int] = {}
         aggregated_kv_connector_stats = None
         aggregated_kv_connector_worker_meta = None
         aggregated_kv_checksums: list[KVChecksumRecord] = []
@@ -310,7 +373,9 @@ class KVOutputAggregator:
             assert o is not None
             kv_outputs.append(o.kv_connector_output)
 
-        def absorb_kv_output(kv_output: KVConnectorOutput, rank: int | None) -> None:
+        def absorb_kv_output(
+            kv_output: KVConnectorOutput, rank: int | None, voter: object
+        ) -> None:
             # Absorb one per-rank (or salvaged, rank-less) connector
             # output into the aggregate, stamping its transfer evidence
             # with the authoritative source rank.
@@ -332,15 +397,29 @@ class KVOutputAggregator:
                 )
                 self._expected_finished_count = kv_output.expected_finished_count
 
-            update_finished_set(
+            update_send_finished_set(
                 kv_output.finished_sending,
                 self._send_remaining_count,
                 finished_sending,
             )
-            update_finished_set(
+            stray_generations = (
+                set(kv_output.finished_recving_generations or ())
+                - set(kv_output.finished_recving or ())
+                - set(kv_output.failed_recving)
+            )
+            if stray_generations:
+                logger.error(
+                    "KV connector output reported finished_recving_generations "
+                    "for request(s) %s without a finished_recving terminal; "
+                    "ignoring the identity",
+                    sorted(stray_generations),
+                )
+            update_recv_finished_set(
                 kv_output.finished_recving,
-                self._recv_remaining_count,
+                kv_output.finished_recving_generations,
                 finished_recving,
+                finished_recving_generations,
+                voter,
             )
 
             # Aggregate kv_connector_stats from all workers.
@@ -385,7 +464,10 @@ class KVOutputAggregator:
 
             invalid_block_ids |= kv_output.invalid_block_ids
             failed_sync_recving |= kv_output.failed_sync_recving
-            self._failed_recving_pending |= kv_output.failed_recving
+            for req_id in kv_output.failed_recving:
+                self._failed_recving_pending.setdefault(req_id, set()).add(
+                    (kv_output.finished_recving_generations or {}).get(req_id)
+                )
             # Every rank computes the same deltas for the requests it adds.
             if kv_output.mrope_position_deltas:
                 mrope_position_deltas.update(kv_output.mrope_position_deltas)
@@ -421,15 +503,55 @@ class KVOutputAggregator:
         # not tracked across the replay), so it is stamped None: the
         # scheduler's evidence gates treat a rank-less attestation as absent
         # and fail closed rather than trust an unattributable statement.
-        for salvaged_output in salvaged:
+        for salvaged_index, salvaged_output in enumerate(salvaged):
             if salvaged_output:
-                absorb_kv_output(salvaged_output, None)
+                absorb_kv_output(
+                    salvaged_output,
+                    None,
+                    ("salvaged", salvaged_index, id(salvaged_output)),
+                )
         for rank, live_output in enumerate(kv_outputs):
             if live_output:
-                absorb_kv_output(live_output, rank)
+                absorb_kv_output(live_output, rank, rank)
 
-        failed_recving = self._failed_recving_pending & finished_recving
-        self._failed_recving_pending -= failed_recving
+        failed_recving = set[str]()
+        for req_id in list(self._failed_recving_pending):
+            if req_id not in finished_recving:
+                continue
+            pending_generations = self._failed_recving_pending.pop(req_id)
+            terminal_generation = finished_recving_generations.get(req_id)
+            if (
+                terminal_generation is None
+                or terminal_generation in pending_generations
+            ):
+                failed_recving.add(req_id)
+            elif None in pending_generations:
+                # An early failure report may not carry the attempt
+                # generation yet (the connector learns it with the
+                # terminal pass). Keep a current-attempt failure; the
+                # scheduler validates the terminal generation against the
+                # request's current attempt before honoring it.
+                logger.warning(
+                    "KV failed receive for request %s carries no attempt "
+                    "identity; preserving the current-attempt failure "
+                    "(terminal generation=%r, failure generations=%r)",
+                    req_id,
+                    terminal_generation,
+                    sorted(pending_generations, key=lambda g: (g is None, g)),
+                )
+                failed_recving.add(req_id)
+            else:
+                logger.error(
+                    "KV failed receive for request %s names no matching "
+                    "terminal attempt (terminal generation=%r, failure "
+                    "generations=%r); dropping the stale failure",
+                    req_id,
+                    terminal_generation,
+                    sorted(
+                        pending_generations,
+                        key=lambda g: (g is None, g),
+                    ),
+                )
 
         # select output of the worker specified by output_rank
         output = outputs[output_rank]
@@ -450,6 +572,7 @@ class KVOutputAggregator:
             load_failure_reports=load_failure_reports or None,
             load_attestations=load_attestations or None,
             repair_results=repair_results or None,
+            finished_recving_generations=finished_recving_generations or None,
         )
 
         return output

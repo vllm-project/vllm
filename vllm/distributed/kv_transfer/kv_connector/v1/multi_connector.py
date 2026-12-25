@@ -3,7 +3,7 @@
 import copy
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import lcm
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -87,6 +87,9 @@ class AsyncLoadProgress:
     unfinished_connector_indices: set[int]
     has_error: bool = False
     request_finished: bool = False
+    # The transfer generations echoed by the children that already finished
+    # this range load; retained across polls until the last child completes.
+    generation_votes: list[int | None] = field(default_factory=list)
 
 
 @dataclass
@@ -267,6 +270,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self._load_plans: dict[str, RequestLoadPlan] = {}
         self._async_load_connectors_to_send: dict[str, tuple[int, ...]] = {}
         self._async_load_progress: dict[str, AsyncLoadProgress] = {}
+        # Range-load children are notified of the attempt identity only once
+        # update_state_after_alloc resolves the final prefix plan; the
+        # generation captured at admission is held here until then.
+        self._pending_attempt_generations: dict[str, int] = {}
 
         # Keeps track of *additional* remaining async saves (beyond 1) to be
         # finished per request. Propagated from scheduler to worker side via
@@ -287,6 +294,15 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def supports_transfer_polling(self) -> bool:
         return bool(self._connectors) and all(
             c.supports_transfer_polling for c in self._connectors
+        )
+
+    @property
+    def supports_attempt_terminal_identity(self) -> bool:
+        """A MultiConnector can echo the attempt generation on terminal
+        receives only when every child that may serve a load can."""
+        return bool(self._connectors) and all(
+            getattr(c, "supports_attempt_terminal_identity", False) is True
+            for c in self._connectors
         )
 
     @classmethod
@@ -525,6 +541,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> KVConnectorTransferResults:
         results = KVConnectorTransferResults()
         completed_loads: list[str] = []
+        child_generation_votes: dict[str, list[int | None]] = {}
+
+        def record_child_generation(req_id: str, child_results) -> None:
+            child_generation_votes.setdefault(req_id, []).append(
+                (child_results.finished_recving_generations or {}).get(req_id)
+            )
+
         if self._range_load:
             for req_id in finished_req_ids:
                 progress = self._async_load_progress.get(req_id)
@@ -541,6 +564,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             if not self._range_load:
                 results.finished_recving.update(child_results.finished_recving)
                 results.failed_recving.update(child_results.failed_recving)
+                for req_id in child_results.finished_recving:
+                    record_child_generation(req_id, child_results)
             else:
                 for req_id in child_results.failed_recving:
                     progress = self._async_load_progress.get(req_id)
@@ -555,14 +580,27 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                         if i not in progress.unfinished_connector_indices:
                             continue
                         progress.unfinished_connector_indices.remove(i)
+                        progress.generation_votes.append(
+                            (child_results.finished_recving_generations or {}).get(
+                                req_id
+                            )
+                        )
                         if progress.unfinished_connector_indices:
                             continue
                         if progress.has_error:
                             results.failed_recving.add(req_id)
                         if progress.request_finished:
                             completed_loads.append(req_id)
+                        generation = self._terminal_generation_from_votes(
+                            req_id, progress.generation_votes
+                        )
+                        if generation is not None:
+                            results.finished_recving_generations[req_id] = generation
                     elif req_id in child_results.failed_recving:
                         results.failed_recving.add(req_id)
+                        record_child_generation(req_id, child_results)
+                    else:
+                        record_child_generation(req_id, child_results)
                     results.finished_recving.add(req_id)
             # Aggregate finished sending request ids - only include
             # once we've drained the "extra" count (for cases where
@@ -577,10 +615,44 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                         del self._extra_async_saves[req_id]
                     else:
                         self._extra_async_saves[req_id] = extra_pending - 1
+        for req_id, votes in child_generation_votes.items():
+            if req_id not in results.finished_recving:
+                continue
+            generation = self._terminal_generation_from_votes(req_id, votes)
+            if generation is not None:
+                results.finished_recving_generations[req_id] = generation
         # Keep completed entries through this poll to suppress duplicate notices.
         for req_id in completed_loads:
             del self._async_load_progress[req_id]
         return results
+
+    @staticmethod
+    def _terminal_generation_from_votes(
+        req_id: str, votes: list[int | None]
+    ) -> int | None:
+        """The attempt generation all contributing children agree on.
+
+        All-legacy votes (every child reported no identity) return None
+        without an error, preserving legacy behavior. A mix of identity-less
+        and identified children, or two different identities, is ambiguous:
+        log it and return None so the scheduler fails closed.
+        """
+        values = set(votes)
+        if len(values) == 1:
+            only = next(iter(values))
+            if isinstance(only, int) and not isinstance(only, bool):
+                return only
+            if only is None:
+                return None
+        if votes:
+            logger.error(
+                "MultiConnector terminal receive for request %s has no "
+                "unambiguous transfer-attempt identity across children "
+                "(votes=%r); omitting the generation so the scheduler fails closed",
+                req_id,
+                votes,
+            )
+        return None
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         agg_block_ids: set[int] = set()
@@ -606,7 +678,14 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         identity-less evidence, which the scheduler's gates loudly reject
         under the repair policy -- fail-closed, never silent.
         """
-        chosen = self._requests_to_connector.get(request.request_id)
+        req_id = request.request_id
+        if getattr(self, "_range_load", False):
+            if req_id in self._load_plans:
+                # The final prefix plan is resolved in update_state_after_alloc
+                # (which may drop connectors); hold the identity until then.
+                self._pending_attempt_generations[req_id] = transfer_generation
+            return
+        chosen = self._requests_to_connector.get(req_id)
         if chosen is None:
             # No child was selected for this request: no load attempt
             # exists to notify anyone about (the scheduler only calls this
@@ -981,6 +1060,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     ):
         req_id = request.request_id
         if self._range_load:
+            generation = self._pending_attempt_generations.pop(req_id, None)
             if num_external_tokens > 0:
                 start = self._load_plans[req_id].assignments[0].load_range.start_token
                 plan = self._resolve_plan_for_prefix(
@@ -989,6 +1069,15 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 self._load_plans[req_id] = plan
                 if plan.is_async:
                     self._async_load_connectors_to_send[req_id] = plan.connector_indices
+                if generation is not None:
+                    # Every child that actually loads part of the resolved
+                    # range receives the attempt identity captured at
+                    # admission; the children that load nothing are not
+                    # notified.
+                    for assignment in plan.assignments:
+                        self._connectors[
+                            assignment.connector_index
+                        ].note_transfer_attempt(request, generation)
                 assignments = {a.connector_index: a for a in plan.assignments}
             else:
                 assignments = {}
@@ -1130,6 +1219,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self._requests_to_connector.pop(request.request_id, None)
         self._load_plans.pop(request.request_id, None)
         self._async_load_connectors_to_send.pop(request.request_id, None)
+        self._pending_attempt_generations.pop(request.request_id, None)
 
         return async_saves > 0, kv_txfer_params
 

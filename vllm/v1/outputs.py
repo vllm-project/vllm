@@ -491,6 +491,12 @@ class KVConnectorOutput:
     # The repair-only step's commit verdicts (one per repair work item).
     # None on every ordinary step.
     repair_results: list[RepairResultReport] | None = None
+    # req_id -> the transfer-attempt generation that the worker's actual
+    # receive writer completed (the attempt identity the scheduler bound at
+    # admission). Only connectors that opt into the attempt-terminal
+    # identity contract populate it; the legacy `finished_recving` set and
+    # every earlier field keep their ABI and positional meaning.
+    finished_recving_generations: dict[str, int] | None = None
 
     def is_empty(self):
         return (
@@ -504,6 +510,7 @@ class KVConnectorOutput:
             and not self.load_failure_reports
             and not self.load_attestations
             and not self.repair_results
+            and not self.finished_recving_generations
             and not self.kv_connector_worker_meta
             and not self.mrope_position_deltas
             and not self.kv_checksums

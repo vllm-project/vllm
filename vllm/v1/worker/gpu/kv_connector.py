@@ -55,6 +55,24 @@ def _merge_transfer_results(dst: KVConnectorOutput, src: KVConnectorOutput) -> N
         dst.finished_sending = src.finished_sending | (dst.finished_sending or set())
     if src.finished_recving:
         dst.finished_recving = src.finished_recving | (dst.finished_recving or set())
+    if src.finished_recving_generations:
+        merged_generations = dict(dst.finished_recving_generations or {})
+        for req_id, generation in src.finished_recving_generations.items():
+            if (
+                req_id in merged_generations
+                and merged_generations[req_id] != generation
+            ):
+                logger.error(
+                    "Held terminal receive for request %s has conflicting "
+                    "attempt identities: %r vs %r",
+                    req_id,
+                    merged_generations[req_id],
+                    generation,
+                )
+                merged_generations.pop(req_id)
+            else:
+                merged_generations[req_id] = generation
+        dst.finished_recving_generations = merged_generations or None
     dst.failed_recving |= src.failed_recving
     dst.failed_sync_recving |= src.failed_sync_recving
     dst.invalid_block_ids |= src.invalid_block_ids
@@ -401,6 +419,7 @@ class ActiveKVConnector(KVConnector):
         return KVConnectorOutput(
             finished_sending=results.finished_sending or None,
             finished_recving=results.finished_recving or None,
+            finished_recving_generations=(results.finished_recving_generations or None),
             failed_recving=results.failed_recving,
             failed_sync_recving=results.failed_sync_recving,
             invalid_block_ids=self.kv_connector.get_block_ids_with_load_errors(),

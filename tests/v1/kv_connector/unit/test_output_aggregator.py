@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import logging
+
 import pytest
 
 from vllm.distributed.kv_events import (
@@ -75,6 +77,7 @@ class DummyModelRunnerOutput(ModelRunnerOutput):
         self,
         finished_sending: set[str] | None = None,
         finished_recving: set[str] | None = None,
+        finished_recving_generations: dict[str, int] | None = None,
         invalid_block_ids: set[int] | None = None,
         failed_recving: set[str] | None = None,
         failed_sync_recving: set[str] | None = None,
@@ -89,6 +92,7 @@ class DummyModelRunnerOutput(ModelRunnerOutput):
         self.kv_connector_output = KVConnectorOutput(
             finished_sending=finished_sending,
             finished_recving=finished_recving,
+            finished_recving_generations=finished_recving_generations,
             invalid_block_ids=invalid_block_ids or set(),
             failed_recving=failed_recving or set(),
             failed_sync_recving=failed_sync_recving or set(),
@@ -484,10 +488,11 @@ def test_connector_output_positional_fields_unchanged():
     import dataclasses
 
     names = [f.name for f in dataclasses.fields(KVConnectorOutput)]
-    assert names[-3:] == [
+    assert names[-4:] == [
         "load_failure_reports",
         "load_attestations",
         "repair_results",
+        "finished_recving_generations",
     ]
     # A positional call through every pre-existing field (including
     # upstream's failed_sync_recving and kv_checksums) still binds those
@@ -500,6 +505,7 @@ def test_connector_output_positional_fields_unchanged():
     assert output.load_failure_reports is None
     assert output.load_attestations is None
     assert output.repair_results is None
+    assert output.finished_recving_generations is None
 
 
 def test_model_runner_output_transport_roundtrip_with_report():
@@ -627,3 +633,137 @@ def test_single_rank_passes_verdicts_through():
     aggregator = KVOutputAggregator(expected_finished_count=1)
     aggregated = aggregator.aggregate([output1])
     assert aggregated.kv_connector_output.repair_results == mixed_verdicts
+
+
+def test_terminal_generation_quorum_requires_distinct_ranks():
+    """A duplicate report from one rank does not complete the quorum while
+    another rank is still writing; the generation is emitted only when every
+    expected rank agreed."""
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    rank0 = DummyModelRunnerOutput(
+        finished_recving={"req-1"},
+        finished_recving_generations={"req-1": 5},
+    )
+    quiet = DummyModelRunnerOutput()
+    first = aggregator.aggregate([rank0, quiet])
+    assert not first.kv_connector_output.finished_recving
+    duplicate = aggregator.aggregate([rank0, quiet])
+    assert not duplicate.kv_connector_output.finished_recving
+    rank1 = DummyModelRunnerOutput(
+        finished_recving={"req-1"},
+        finished_recving_generations={"req-1": 5},
+    )
+    complete = aggregator.aggregate([quiet, rank1])
+    assert complete.kv_connector_output.finished_recving == {"req-1"}
+    assert complete.kv_connector_output.finished_recving_generations == {"req-1": 5}
+
+
+def test_terminal_generation_conflict_omits_generation_and_logs(caplog):
+    """Ranks naming different attempts for the same request id fail closed:
+    the terminal set still completes the quorum, but no generation is emitted."""
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    rank0 = DummyModelRunnerOutput(
+        finished_recving={"req-1"},
+        finished_recving_generations={"req-1": 5},
+    )
+    rank1 = DummyModelRunnerOutput(
+        finished_recving={"req-1"},
+        finished_recving_generations={"req-1": 6},
+    )
+    with caplog.at_level(
+        logging.ERROR, logger="vllm.distributed.kv_transfer.kv_connector.utils"
+    ):
+        aggregated = aggregator.aggregate([rank0, rank1])
+    kv = aggregated.kv_connector_output
+    assert kv.finished_recving == {"req-1"}
+    assert kv.finished_recving_generations is None
+    assert "no unambiguous transfer-attempt identity" in caplog.text
+
+
+def test_terminal_generation_absent_on_one_rank_omits_generation():
+    """One rank echoing the generation and another omitting it is ambiguous."""
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    rank0 = DummyModelRunnerOutput(
+        finished_recving={"req-1"},
+        finished_recving_generations={"req-1": 5},
+    )
+    rank1 = DummyModelRunnerOutput(finished_recving={"req-1"})
+    aggregated = aggregator.aggregate([rank0, rank1])
+    kv = aggregated.kv_connector_output
+    assert kv.finished_recving == {"req-1"}
+    assert kv.finished_recving_generations is None
+
+
+def test_early_failed_recving_without_generation_is_preserved():
+    """A rank can report a failure before the terminal pass supplies the
+    attempt identity; a later terminal generation must not drop that failure."""
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    # Rank 0 reports the failure early, without the terminal or generation.
+    rank0_early = DummyModelRunnerOutput(failed_recving={"req-1"})
+    quiet = DummyModelRunnerOutput()
+    early = aggregator.aggregate([rank0_early, quiet])
+    assert not early.kv_connector_output.finished_recving
+    assert not early.kv_connector_output.failed_recving
+    # The terminal pass arrives with the generation on both ranks.
+    rank0_terminal = DummyModelRunnerOutput(
+        finished_recving={"req-1"},
+        finished_recving_generations={"req-1": 5},
+    )
+    rank1_terminal = DummyModelRunnerOutput(
+        finished_recving={"req-1"},
+        finished_recving_generations={"req-1": 5},
+    )
+    complete = aggregator.aggregate([rank0_terminal, rank1_terminal])
+    kv = complete.kv_connector_output
+    assert kv.finished_recving == {"req-1"}
+    assert kv.finished_recving_generations == {"req-1": 5}
+    assert kv.failed_recving == {"req-1"}
+
+
+def test_same_step_failed_recving_with_generation_is_preserved():
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    kv0 = DummyModelRunnerOutput(
+        finished_recving={"req-1"},
+        failed_recving={"req-1"},
+        finished_recving_generations={"req-1": 5},
+    )
+    kv1 = DummyModelRunnerOutput(
+        finished_recving={"req-1"},
+        failed_recving={"req-1"},
+        finished_recving_generations={"req-1": 5},
+    )
+    aggregated = aggregator.aggregate([kv0, kv1])
+    assert aggregated.kv_connector_output.finished_recving == {"req-1"}
+    assert aggregated.kv_connector_output.failed_recving == {"req-1"}
+    assert aggregated.kv_connector_output.finished_recving_generations == {"req-1": 5}
+
+
+def test_stale_failed_recving_with_older_generation_is_dropped(caplog):
+    """A failure explicitly naming an older attempt does not attach to the
+    newer attempt's terminal."""
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    # Rank 0 reports an older attempt's failure (generation 4) before the
+    # newer attempt's terminal (generation 5) arrives.
+    rank0_old_failure = DummyModelRunnerOutput(
+        failed_recving={"req-1"},
+        finished_recving_generations={"req-1": 4},
+    )
+    quiet = DummyModelRunnerOutput()
+    aggregator.aggregate([rank0_old_failure, quiet])
+    rank0_terminal = DummyModelRunnerOutput(
+        finished_recving={"req-1"},
+        finished_recving_generations={"req-1": 5},
+    )
+    rank1_terminal = DummyModelRunnerOutput(
+        finished_recving={"req-1"},
+        finished_recving_generations={"req-1": 5},
+    )
+    with caplog.at_level(
+        logging.ERROR, logger="vllm.distributed.kv_transfer.kv_connector.utils"
+    ):
+        aggregated = aggregator.aggregate([rank0_terminal, rank1_terminal])
+    kv = aggregated.kv_connector_output
+    assert kv.finished_recving == {"req-1"}
+    assert kv.finished_recving_generations == {"req-1": 5}
+    assert not kv.failed_recving
+    assert "dropping the stale failure" in caplog.text

@@ -134,6 +134,9 @@ class ActiveKVConnector(KVConnector):
         transfer_results = self.kv_connector.get_transfer_results(finished_req_ids)
         output.finished_sending = transfer_results.finished_sending or None
         output.finished_recving = transfer_results.finished_recving or None
+        output.finished_recving_generations = (
+            transfer_results.finished_recving_generations or None
+        )
         output.failed_recving = transfer_results.failed_recving
         output.failed_sync_recving = transfer_results.failed_sync_recving
         output.invalid_block_ids = self.kv_connector.get_block_ids_with_load_errors()

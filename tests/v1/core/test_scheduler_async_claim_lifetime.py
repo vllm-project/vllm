@@ -54,7 +54,17 @@ TP = 2
 def hit_connector(scheduler: Scheduler, hits: list[tuple[Request, int]]) -> None:
     """A connector Mock answering an async external hit for the listed
     requests and no hit for any other."""
+    recorded = getattr(scheduler, "_test_recorded_generations", None)
+    if recorded is None:
+        recorded = {}
+        scheduler._test_recorded_generations = recorded
     scheduler.connector = Mock()
+    scheduler.connector.supports_attempt_terminal_identity = True
+
+    def record_generation(request, generation):
+        recorded[request.request_id] = generation
+
+    scheduler.connector.note_transfer_attempt.side_effect = record_generation
     scheduler.connector.get_external_cache_hit_sources.return_value = None
     scheduler.connector.get_loaded_kv_cache_group_ids_for_prefix.return_value = ()
 
@@ -183,13 +193,26 @@ def expire(scheduler: Scheduler, request: Request) -> set[int]:
     return claim
 
 
-def late_record(scheduler: Scheduler, request: Request) -> None:
-    """Rank 1's GET returns: both ranks report the request finished."""
+def late_record(
+    scheduler: Scheduler, request: Request, generation: int | None = None
+) -> None:
+    """Rank 1's GET returns: both ranks report the request finished.
+
+    The generation is the attempt identity the connector captured at
+    dispatch (`note_transfer_attempt`); pass it explicitly to deliver a
+    retired attempt's record."""
+    if generation is None:
+        generation = getattr(scheduler, "_test_recorded_generations", {}).get(
+            request.request_id
+        )
+    kv = {"finished_recving": {request.request_id}}
+    if generation is not None:
+        kv["finished_recving_generations"] = {request.request_id: generation}
     step_output(
         scheduler,
         aggregated(
-            rank_output(finished_recving={request.request_id}),
-            rank_output(finished_recving={request.request_id}),
+            rank_output(**kv),
+            rank_output(**kv),
         ).kv_connector_output,
     )
 
@@ -263,6 +286,7 @@ def test_late_record_after_the_request_finished_releases_the_claim_once():
     r1 = create_request(request_id=1, num_tokens=PROMPT)
     free0 = free_blocks(scheduler)
     admit_loads(scheduler, [r1])
+    generation = scheduler._req_transfer_generation[r1.request_id]
     expire(scheduler, r1)
 
     # The request is aborted while the slow rank is still inside its GET.
@@ -273,7 +297,10 @@ def test_late_record_after_the_request_finished_releases_the_claim_once():
     scheduler.schedule()
     step = scheduler.schedule()
     output = create_model_runner_output([], use_eos=False)
-    output.kv_connector_output = KVConnectorOutput(finished_recving={r1.request_id})
+    output.kv_connector_output = KVConnectorOutput(
+        finished_recving={r1.request_id},
+        finished_recving_generations={r1.request_id: generation},
+    )
     scheduler.update_from_output(step, output)
 
     assert r1.request_id not in scheduler.requests
@@ -348,6 +375,7 @@ def test_abort_during_the_transport_write_holds_the_blocks(policy):
     r1 = create_request(request_id=1, num_tokens=PROMPT)
     free0 = free_blocks(scheduler)
     admit_loads(scheduler, [r1])
+    generation = scheduler._req_transfer_generation[r1.request_id]
 
     scheduler.finish_requests(r1.request_id, RequestStatus.FINISHED_ABORTED)
     assert r1.request_id in scheduler._aborted_kv_loads
@@ -356,7 +384,10 @@ def test_abort_during_the_transport_write_holds_the_blocks(policy):
     scheduler.schedule()
     step = scheduler.schedule()
     output = create_model_runner_output([], use_eos=False)
-    output.kv_connector_output = KVConnectorOutput(finished_recving={r1.request_id})
+    output.kv_connector_output = KVConnectorOutput(
+        finished_recving={r1.request_id},
+        finished_recving_generations={r1.request_id: generation},
+    )
     scheduler.update_from_output(step, output)
 
     assert free_blocks(scheduler) == free0
@@ -440,6 +471,7 @@ def test_late_evidence_of_a_failed_closed_attempt_is_absorbed(caplog):
     generation = scheduler._req_transfer_generation[r1.request_id]
     late = rank_output(
         finished_recving={r1.request_id},
+        finished_recving_generations={r1.request_id: generation},
         load_failure_reports=[failure_report(r1, claim[FAILED_BLOCK], generation)],
         load_attestations=[attestation_for(r1, generation, 1, failed=1)],
     )
@@ -448,7 +480,11 @@ def test_late_evidence_of_a_failed_closed_attempt_is_absorbed(caplog):
     def deliver():
         output = create_model_runner_output([r1], use_eos=False)
         output.kv_connector_output = aggregated(
-            rank_output(finished_recving={r1.request_id}), late
+            rank_output(
+                finished_recving={r1.request_id},
+                finished_recving_generations={r1.request_id: generation},
+            ),
+            late,
         ).kv_connector_output
         scheduler.update_from_output(scheduler.schedule(), output)
 
@@ -565,6 +601,7 @@ def test_non_terminal_receive_quarantines_the_claim_permanently(policy, order, c
     )
     peer = rank_output(
         finished_recving={r1.request_id},
+        finished_recving_generations={r1.request_id: generation},
         load_attestations=[healthy(r1, generation, 1)],
     )
 

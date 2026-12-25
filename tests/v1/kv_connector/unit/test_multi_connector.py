@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import filecmp
+import logging
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -41,6 +42,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorStats,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+    AsyncLoadProgress,
     MultiConnector,
     MultiKVConnectorMetadata,
     MultiKVConnectorPromMetrics,
@@ -2677,3 +2679,141 @@ def test_multi_connector_mixed_hma_disables_hybrid_kv_cache(monkeypatch):
             assert mc._all_support_hma is False
         finally:
             llm.llm_engine.engine_core.shutdown()
+
+
+def test_multi_connector_terminal_generation_merges_children(mc):
+    """Both children agreeing on the attempt identity produce one terminal
+    with that identity; a failed child's failure annotation is preserved."""
+    child0, child1 = mc._connectors
+    for child in mc._connectors:
+        child.supports_attempt_terminal_identity = True
+    assert mc.supports_attempt_terminal_identity is True
+    child0.get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_recving={"req-1"},
+        finished_recving_generations={"req-1": 7},
+    )
+    child1.get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_recving={"req-1"},
+        failed_recving={"req-1"},
+        finished_recving_generations={"req-1": 7},
+    )
+
+    results = mc.get_transfer_results(set())
+
+    assert results.finished_recving == {"req-1"}
+    assert results.failed_recving == {"req-1"}
+    assert results.finished_recving_generations == {"req-1": 7}
+
+
+def test_multi_connector_healthy_child_terminal_not_dropped(mc):
+    """Only the chosen child reports for a non-range load; the healthy
+    terminal and its generation must survive without a false failure."""
+    child0, child1 = mc._connectors
+    for child in mc._connectors:
+        child.supports_attempt_terminal_identity = True
+    child0.get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_recving={"req-1"},
+        finished_recving_generations={"req-1": 7},
+    )
+    child1.get_transfer_results.return_value = KVConnectorTransferResults()
+
+    results = mc.get_transfer_results(set())
+
+    assert results.finished_recving == {"req-1"}
+    assert results.finished_recving_generations == {"req-1": 7}
+    assert not results.failed_recving
+
+
+def test_multi_connector_conflicting_child_generations_fail_closed(mc, caplog):
+    """Children naming different attempts are ambiguous: the terminal is
+    surfaced without an identity so the scheduler fails closed."""
+    child0, child1 = mc._connectors
+    for child in mc._connectors:
+        child.supports_attempt_terminal_identity = True
+    child0.get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_recving={"req-1"},
+        finished_recving_generations={"req-1": 7},
+    )
+    child1.get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_recving={"req-1"},
+        finished_recving_generations={"req-1": 8},
+    )
+
+    with caplog.at_level(
+        logging.ERROR,
+        logger="vllm.distributed.kv_transfer.kv_connector.v1.multi_connector",
+    ):
+        results = mc.get_transfer_results(set())
+
+    assert results.finished_recving == {"req-1"}
+    assert not results.finished_recving_generations
+    assert "no unambiguous transfer-attempt identity" in caplog.text
+
+
+def test_multi_connector_range_generation_votes_persist_across_polls(mc):
+    """A range load's children finish on different polls; their generation
+    votes are retained until the last child completes."""
+    child0, child1 = mc._connectors
+    for child in mc._connectors:
+        child.supports_attempt_terminal_identity = True
+    mc._range_load = True
+    mc._async_load_progress = {"req-1": AsyncLoadProgress({0, 1})}
+    child0.get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_recving={"req-1"},
+        finished_recving_generations={"req-1": 7},
+    )
+    child1.get_transfer_results.return_value = KVConnectorTransferResults()
+
+    first = mc.get_transfer_results(set())
+
+    assert not first.finished_recving
+    assert mc._async_load_progress["req-1"].generation_votes == [7]
+
+    child0.get_transfer_results.return_value = KVConnectorTransferResults()
+    child1.get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_recving={"req-1"},
+        finished_recving_generations={"req-1": 7},
+    )
+    second = mc.get_transfer_results({"req-1"})
+
+    assert second.finished_recving == {"req-1"}
+    assert second.finished_recving_generations == {"req-1": 7}
+    assert "req-1" not in mc._async_load_progress
+
+
+def test_multi_connector_range_conflicting_generations_fail_closed(mc, caplog):
+    child0, child1 = mc._connectors
+    for child in mc._connectors:
+        child.supports_attempt_terminal_identity = True
+    mc._range_load = True
+    mc._async_load_progress = {"req-1": AsyncLoadProgress({0, 1})}
+    child0.get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_recving={"req-1"},
+        finished_recving_generations={"req-1": 7},
+    )
+    child1.get_transfer_results.return_value = KVConnectorTransferResults()
+    mc.get_transfer_results(set())
+
+    child0.get_transfer_results.return_value = KVConnectorTransferResults()
+    child1.get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_recving={"req-1"},
+        finished_recving_generations={"req-1": 8},
+    )
+    with caplog.at_level(
+        logging.ERROR,
+        logger="vllm.distributed.kv_transfer.kv_connector.v1.multi_connector",
+    ):
+        results = mc.get_transfer_results(set())
+
+    assert results.finished_recving == {"req-1"}
+    assert not results.finished_recving_generations
+    assert "no unambiguous transfer-attempt identity" in caplog.text
+
+
+def test_multi_connector_attempt_identity_requires_all_children(mc):
+    child0, child1 = mc._connectors
+    child0.supports_attempt_terminal_identity = True
+    child1.supports_attempt_terminal_identity = False
+    assert mc.supports_attempt_terminal_identity is False
+    child1.supports_attempt_terminal_identity = True
+    assert mc.supports_attempt_terminal_identity is True

@@ -185,9 +185,11 @@ class _ParkedClaim(NamedTuple):
     blocks: list[KVCacheBlock]
     # The transfer generation of the attempt that owns the blocks.
     generation: int | None
-    # True when no terminal record can arrive: the connector reported the
-    # receive failed with its transport writer's state unknown. Nothing
-    # releases the claim; new async external loads stay held until restart.
+    # True when no terminal record can prove this claim's writer stopped:
+    # the connector reported the receive failed with its transport writer's
+    # state unknown, or it cannot echo the attempt identity on terminal
+    # records. Nothing releases the claim; new async external loads stay
+    # held until restart.
     permanent: bool = False
 
 
@@ -211,6 +213,9 @@ class Scheduler(SchedulerInterface):
     # state (bare instances never park a claim).
     _parked_async_claims: dict[str, _ParkedClaim] = {}
     _async_loads_held = False
+    # Transfer-attempt generation of an async load aborted while its claim
+    # is held for the terminal record; read by _update_from_kv_xfer_finished.
+    _aborted_kv_load_generations: dict[str, int | None] = {}
 
     def __init__(
         self,
@@ -822,6 +827,7 @@ class Scheduler(SchedulerInterface):
         )
         self._kv_fetch_counts: dict[str, int] = dict.fromkeys(KV_FETCH_STAGES, 0)
         self._aborted_kv_loads: set[str] = set()
+        self._aborted_kv_load_generations: dict[str, int | None] = {}
         # Requests with an async KV load in progress or blocks held for a send.
         # Workers poll for finished transfers while it is non-empty.
         self._kv_transfer_req_ids: set[str] = set()
@@ -3452,11 +3458,23 @@ class Scheduler(SchedulerInterface):
                 and kv_connector_output.load_attestations
             )
         ):
-            terminal_async_req_ids = self.finished_recving_kv_req_ids | (
-                kv_connector_output.finished_recving
-                if kv_connector_output is not None
-                and kv_connector_output.finished_recving
-                else set()
+            validated_finished = set()
+            if kv_connector_output is not None and kv_connector_output.finished_recving:
+                terminal_generations = (
+                    kv_connector_output.finished_recving_generations or {}
+                )
+                for req_id in kv_connector_output.finished_recving:
+                    request = self.requests.get(req_id)
+                    if (
+                        request is not None
+                        and request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                        and self._terminal_matches_tracked_attempt(
+                            req_id, terminal_generations.get(req_id)
+                        )
+                    ):
+                        validated_finished.add(req_id)
+            terminal_async_req_ids = (
+                self.finished_recving_kv_req_ids | validated_finished
             )
         if self._evidence_state_initialized and self._req_pending_async_reports:
             retrigger = [
@@ -3517,7 +3535,10 @@ class Scheduler(SchedulerInterface):
                 # still be inside its GET, so the claim is parked (kept out
                 # of the block pool) and its late terminal record releases
                 # it (_settle_parked_async_claim).
-                self._park_async_claim(request)
+                self._park_async_claim(
+                    request,
+                    permanent=not self._connector_echoes_attempt_identity(),
+                )
                 # The request itself cannot leave WAITING_FOR_REMOTE_KVS
                 # through the promotion path:
                 # transition it here exactly as the promotion would, or
@@ -3608,7 +3629,13 @@ class Scheduler(SchedulerInterface):
                 repair_dispositions[req_id] = self._consume_repair_result(missing)
         if kv_connector_output and kv_connector_output.failed_recving:
             failed_kv_load_req_ids.update(
-                self._handle_failed_recving(kv_connector_output.failed_recving)
+                self._handle_failed_recving(
+                    kv_connector_output.failed_recving,
+                    terminal_generations=(
+                        kv_connector_output.finished_recving_generations
+                    ),
+                    validate_identity=True,
+                )
             )
         if kv_connector_output and kv_connector_output.failed_sync_recving:
             failed_kv_load_req_ids.update(
@@ -4557,6 +4584,13 @@ class Scheduler(SchedulerInterface):
                 self.failed_recving_kv_req_ids.discard(request.request_id)
 
             request.status = finished_status
+            if delay_free_blocks:
+                # Keep the aborted attempt's identity beside the delayed
+                # blocks so its terminal record can be matched after
+                # _free_request drops the per-request bookkeeping.
+                self._aborted_kv_load_generations[request.request_id] = (
+                    self._req_transfer_generation.get(request.request_id)
+                )
             self._free_request(request, delay_free_blocks=delay_free_blocks)
             if delay_free_blocks:
                 self._aborted_kv_loads.add(request.request_id)
@@ -4620,6 +4654,7 @@ class Scheduler(SchedulerInterface):
         self._free_request_blocks(request)
         del self.requests[request.request_id]
         self._kv_transfer_req_ids.discard(request.request_id)
+        self._aborted_kv_load_generations.pop(request.request_id, None)
 
     @property
     def pause_state(self) -> PauseState:
@@ -5159,7 +5194,8 @@ class Scheduler(SchedulerInterface):
             if permanent:
                 logger.error(
                     "Quarantined %d block(s) of req=%s: the receive failed with an "
-                    "unknown transport writer state; they stay out of the block "
+                    "unknown transport writer state, or the connector cannot "
+                    "identify the completed attempt; they stay out of the block "
                     "pool for the rest of the engine's life",
                     len(parked),
                     req_id,
@@ -5272,6 +5308,7 @@ class Scheduler(SchedulerInterface):
             if aborted_in_flight:
                 # Its blocks were kept for a record that will never come.
                 self._aborted_kv_loads.discard(req_id)
+                self._aborted_kv_load_generations.pop(req_id, None)
                 del self.requests[req_id]
                 continue
             # Exactly the bound's own transition, so the policy's disposition
@@ -5452,6 +5489,96 @@ class Scheduler(SchedulerInterface):
 
         return True
 
+    def _connector_echoes_attempt_identity(self) -> bool:
+        """Whether the connector opted into echoing the attempt generation on
+        terminal receive records. Legacy connectors (and test doubles that do
+        not explicitly opt in) keep the ID-only behavior for ordinary loads."""
+        connector = self.connector
+        if connector is None:
+            return False
+        return getattr(connector, "supports_attempt_terminal_identity", False) is True
+
+    def _terminal_identity_matches(
+        self,
+        req_id: str,
+        expected_generation: int | None,
+        terminal_generation: int | None,
+        *,
+        require_identity: bool,
+        context: str,
+    ) -> bool:
+        """Whether a terminal receive record belongs to the attempt the
+        scheduler is tracking. Ambiguous or absent provenance fails closed
+        with an observable reason; it never releases or promotes a newer
+        attempt."""
+        if expected_generation is None:
+            if terminal_generation is None:
+                return True
+            logger.error(
+                "Ignoring finished_recving for req=%s (%s): the record names "
+                "transfer attempt %r but no attempt is tracked for the request",
+                req_id,
+                context,
+                terminal_generation,
+            )
+            return False
+        if terminal_generation is None:
+            if require_identity:
+                logger.error(
+                    "Ignoring finished_recving for req=%s (%s): the record "
+                    "carries no transfer-attempt identity while the connector "
+                    "declares attempt-terminal identity support (expected %d)",
+                    req_id,
+                    context,
+                    expected_generation,
+                )
+                return False
+            return True
+        if terminal_generation != expected_generation:
+            if terminal_generation > expected_generation:
+                logger.error(
+                    "Ignoring finished_recving for req=%s (%s): the record names "
+                    "transfer attempt %d but the tracked attempt is %d (an "
+                    "identity the scheduler never issued for this attempt)",
+                    req_id,
+                    context,
+                    terminal_generation,
+                    expected_generation,
+                )
+            else:
+                logger.warning(
+                    "Ignoring stale finished_recving for req=%s (%s): the "
+                    "record names transfer attempt %d but the tracked attempt "
+                    "is %d",
+                    req_id,
+                    context,
+                    terminal_generation,
+                    expected_generation,
+                )
+            return False
+        return True
+
+    def _terminal_matches_tracked_attempt(
+        self, req_id: str, terminal_generation: int | None
+    ) -> bool:
+        """Quiet predicate used to filter terminal records before the main
+        handler logs their disposition."""
+        require_identity = self._connector_echoes_attempt_identity()
+        parked = self._parked_async_claims.get(req_id)
+        if parked is not None:
+            if parked.permanent or parked.generation is None:
+                return False
+            return (
+                terminal_generation is not None
+                and terminal_generation == parked.generation
+            )
+        current = self._req_transfer_generation.get(req_id)
+        if current is None:
+            return terminal_generation is None
+        if terminal_generation is None:
+            return not require_identity
+        return terminal_generation == current
+
     def _update_from_kv_xfer_finished(self, kv_connector_output: KVConnectorOutput):
         """KV Connector: update the scheduler state based on the output.
 
@@ -5460,18 +5587,50 @@ class Scheduler(SchedulerInterface):
         * if finished_sending: free the blocks
         # if finished_recving: add to state so we can
             schedule the request during the next step.
+
+        Terminal receive records are matched to the specific transfer
+        attempt they settle. An opted-in connector echoes the attempt
+        generation the scheduler bound at admission; a record without it, or
+        naming another attempt, releases/promotes nothing and is logged.
         """
         if self.connector is not None:
             self.connector.update_connector_output(kv_connector_output)
 
+        require_identity = self._connector_echoes_attempt_identity()
+        terminal_generations = kv_connector_output.finished_recving_generations or {}
         # KV Connector:: update recv and send status from last step.
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
-            self._kv_transfer_req_ids.discard(req_id)
-            if self._settle_parked_async_claim(req_id):
-                # The terminal record of an attempt the scheduler stopped
-                # waiting for: it releases the parked claim and nothing else,
-                # whatever became of the request since.
+            terminal_generation = terminal_generations.get(req_id)
+            parked = self._parked_async_claims.get(req_id)
+            if parked is not None:
+                if parked.permanent:
+                    logger.warning(
+                        "Ignoring finished_recving for req=%s: its claim is "
+                        "quarantined (the receive failed with an unknown "
+                        "transport writer state, or the connector cannot "
+                        "identify the completed attempt)",
+                        req_id,
+                    )
+                    self._kv_transfer_req_ids.discard(req_id)
+                    continue
+                if parked.generation is None:
+                    logger.error(
+                        "Ignoring finished_recving for req=%s: its parked claim "
+                        "has no transfer-attempt identity to match",
+                        req_id,
+                    )
+                    continue
+                if not self._terminal_identity_matches(
+                    req_id,
+                    parked.generation,
+                    terminal_generation,
+                    require_identity=True,
+                    context="parked claim",
+                ):
+                    continue
+                self._kv_transfer_req_ids.discard(req_id)
+                self._settle_parked_async_claim(req_id)
                 continue
             if req_id not in self.requests:
                 # A record for a request the scheduler no longer knows holds
@@ -5479,14 +5638,43 @@ class Scheduler(SchedulerInterface):
                 logger.warning(
                     "Ignoring finished_recving for unknown request %s", req_id
                 )
+                self._kv_transfer_req_ids.discard(req_id)
                 continue
             req = self.requests[req_id]
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                current = self._req_transfer_generation.get(req_id)
+                if not self._terminal_identity_matches(
+                    req_id,
+                    current,
+                    terminal_generation,
+                    require_identity=require_identity,
+                    context="waiting load",
+                ):
+                    continue
+                self._kv_transfer_req_ids.discard(req_id)
                 self.finished_recving_kv_req_ids.add(req_id)
                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
-            elif RequestStatus.is_finished(req.status):
+            elif req.is_finished():
+                if req_id not in self._aborted_kv_loads:
+                    logger.warning(
+                        "Ignoring finished_recving for finished request %s "
+                        "that is not awaiting a receive terminal",
+                        req_id,
+                    )
+                    continue
+                expected = self._aborted_kv_load_generations.get(req_id)
+                if not self._terminal_identity_matches(
+                    req_id,
+                    expected,
+                    terminal_generation,
+                    require_identity=require_identity,
+                    context="aborted in-flight load",
+                ):
+                    continue
                 self._aborted_kv_loads.discard(req_id)
-                self._free_blocks(self.requests[req_id])
+                self._aborted_kv_load_generations.pop(req_id, None)
+                self._kv_transfer_req_ids.discard(req_id)
+                self._free_blocks(req)
             else:
                 # The request left WAITING_FOR_REMOTE_KVS on an earlier
                 # record: a duplicate settles nothing.
@@ -7290,7 +7478,12 @@ class Scheduler(SchedulerInterface):
             len(blocks_to_evict),
         )
 
-    def _handle_failed_recving(self, failed_req_ids: set[str]) -> set[str]:
+    def _handle_failed_recving(
+        self,
+        failed_req_ids: set[str],
+        terminal_generations: dict[str, int] | None = None,
+        validate_identity: bool = False,
+    ) -> set[str]:
         """Fail closed for layouts whose block IDs are not globally unique.
 
         Under the repair policy the flat request-level failure channel
@@ -7301,12 +7494,21 @@ class Scheduler(SchedulerInterface):
         promotion's failure arm. A recovery requires structured
         evidence; the flat channel never authorizes one."""
         affected_req_ids: set[str] = set()
+        require_identity = self._connector_echoes_attempt_identity()
         for req_id in failed_req_ids:
             request = self.requests.get(req_id)
             if (
                 request is not None
                 and request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
             ):
+                if validate_identity and not self._terminal_identity_matches(
+                    req_id,
+                    self._req_transfer_generation.get(req_id),
+                    (terminal_generations or {}).get(req_id),
+                    require_identity=require_identity,
+                    context="failed receive",
+                ):
+                    continue
                 affected_req_ids.add(req_id)
                 if self.recompute_kv_load_failures or self.repair_kv_load_failures:
                     if self._evidence_state_initialized:
