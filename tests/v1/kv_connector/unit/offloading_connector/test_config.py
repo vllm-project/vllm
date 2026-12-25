@@ -549,6 +549,8 @@ def test_kv_checksums_extend_offloaded_blocks_when_supported(
     for enabled in (False, True):
         config = _make_vllm_config(extra_config=extra_config)
         config.kv_transfer_config.enable_kv_checksum = enabled
+        if supported:
+            config.cache_config.kv_cache_layout = "LBHNC"
         configs[enabled] = (config, build_offloading_config(config, kv_cache_config))
     (_, plain), (config, checked) = configs[False], configs[True]
 

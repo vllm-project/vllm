@@ -965,10 +965,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for i in indices:
             on_mismatch = self._connectors[i].get_kv_checksum_mismatch_callback(request)
             if on_mismatch is not None:
-                assert len(indices) == 1, (
+                if len(indices) != 1:
                     # Guaranteed by the range_load check in __init__.
-                    "KV checksums require a single load source with range_aware loading"
-                )
+                    raise ValueError(
+                        "KV checksums require a single load source with "
+                        "range_aware loading"
+                    )
                 return on_mismatch
         return None
 

@@ -7394,7 +7394,7 @@ def test_wait_for_save_saves_block_checksums_before_the_store_event(monkeypatch)
     calls = MagicMock()
     w._kv_checksum_worker = calls.checksum_worker
     w.kv_send_thread = MagicMock()
-    monkeypatch.setattr(mooncake_store_worker.torch.cuda, "Event", calls.event)
+    monkeypatch.setattr(mooncake_store_worker.torch, "Event", calls.event)
     meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
     meta.add_request(
         ReqMeta(
@@ -7417,12 +7417,25 @@ def test_wait_for_save_saves_block_checksums_before_the_store_event(monkeypatch)
     assert list(runs) == [(0, 1, [2, 3], [b"h1", b"h2"])]
 
 
-def test_remove_blocks_removes_the_stored_keys_by_force(monkeypatch):
+def test_remove_blocks_removes_the_stored_keys_by_force(checksum_store):
     """With KV checksums, blocks are removed under the keys they are stored
     under (namespaced apart from values without checksums), even while
     leased; a key a rank never stored is not a failure."""
+    store_worker, _, _ = checksum_store
+    store = store_worker.store
+    block_hash = BlockHash(b"\x01\x02")
+    key = store_worker.token_dbs[0].store_layout.key_for(0, block_hash)
+    assert "@kv_checksums" in key
+
+    store.batch_remove.return_value = [-704]
+    assert store_worker.remove_blocks([(0, block_hash)])
+    store.batch_remove.assert_called_once_with([key], force=True)
+
+    store.batch_remove.return_value = [-706]
+    assert not store_worker.remove_blocks([(0, block_hash)])
 
 
+@pytest.fixture
 def checksum_store(monkeypatch):
     store = MagicMock()
     store.setup.return_value = store.register_buffer.return_value = 0

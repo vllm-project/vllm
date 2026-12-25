@@ -783,7 +783,7 @@ def test_kv_checksums_tag_stores_and_discard_bad_chunks():
     spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
     scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
     _as_mock(scheduler.manager.prepare_store).side_effect = (
-        lambda keys, req_context, trigger, **_: generate_store_output(keys)
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
     )
     assert scheduler.kv_checksums
     # 4 full blocks in 2 chunks, then a partial one; GPU block i + 1 holds block i.

@@ -2679,7 +2679,7 @@ class MooncakeStoreWorker:
                     self._kv_checksum_worker.save_block_checksums(
                         self._block_checksum_runs(metadata.requests)
                     )
-                current_event = torch.cuda.Event()
+                current_event = torch.Event()
                 current_event.record()
             request.current_event = current_event
             self.kv_send_thread.add_request(request)
