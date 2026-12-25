@@ -28,7 +28,7 @@ from vllm.v1.worker.gpu import dp_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.cudagraph_warmup import descs_to_warm
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
-from vllm.v1.worker.gpu.input_batch import InputBuffers
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
@@ -69,6 +69,31 @@ def _create_vllm_config() -> MagicMock:
     vllm_config.num_speculative_tokens = 0
     vllm_config.use_cumem_cudagraph_pool = False
     return vllm_config
+
+
+@pytest.mark.parametrize(
+    ("lengths", "prefill", "use_long_graph"),
+    [
+        ([8192, 8192, 8192, 8192], True, True),
+        ([32768, 8191, 32768, 32768], True, False),
+        ([32768, 32768], True, False),
+        ([32768] * 4, False, False),
+    ],
+)
+def test_long_kv_graph_checks_live_rows(lengths, prefill, use_long_graph):
+    """A padded prefill may use the compact graph only for its exact row count."""
+    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, num_tokens=64, num_reqs=8)
+    compact = replace(desc, num_reqs=4, min_kv_len=8192)
+    batch = InputBatch.make_dummy(
+        num_reqs=len(lengths),
+        num_tokens=49 if prefill else len(lengths),
+        input_buffers=InputBuffers(8, 64, torch.device("cpu")),
+        num_reqs_after_padding=8,
+        is_prefill=prefill,
+    )
+    batch.seq_lens_cpu_upper_bound[: len(lengths)] = torch.tensor(lengths)
+    actual = gpu_cudagraph_utils.select_long_kv_graph(desc, batch, {(desc, 4): compact})
+    assert actual == (compact if use_long_graph else desc)
 
 
 def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):

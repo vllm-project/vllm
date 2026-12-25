@@ -127,8 +127,10 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         mask: str = "causal"
 
     @staticmethod
-    def kernel(*args: Any, **kwargs: Any) -> Any:
+    def kernel(*args: Any, min_seqlen_k: int | None = None, **kwargs: Any) -> Any:
         assert flash_attn_varlen_func is not None
+        if min_seqlen_k is not None:
+            kwargs["min_seqlen_k"] = min_seqlen_k
         return flash_attn_varlen_func(*args, **kwargs)
 
     def dispatch(
@@ -733,6 +735,9 @@ class FlashAttentionMetadata:
     rswa_window: int | None = None
     rswa_window_tensor: torch.Tensor | None = None
 
+    # A host lower bound guaranteed for all replays of this graph.
+    min_seq_len: int | None = None
+
 
 def _get_sliding_window_configs(
     vllm_config: VllmConfig,
@@ -895,6 +900,12 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             }
         # FA3 layers need the AOT scheduler metadata under full CUDA graphs.
         self.aot_schedule = 3 in fa_versions
+        self.supports_long_kv_graph = (
+            self.headdim == 512
+            and self.kv_cache_dtype == torch.bfloat16
+            and fa_versions == {4}
+            and not envs.VLLM_BATCH_INVARIANT
+        )
 
         self.use_doc_segments = any(
             getattr(layer, "doc_range_segments", False) for layer in layers.values()
@@ -1293,6 +1304,7 @@ class FlashAttentionImpl(AttentionImpl):
             has_sinks=sinks is not None,
             requires_softcap=bool(self.logits_soft_cap),
             fp8_kv_cache=self.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR,
+            has_sliding_window=sliding_window is not None,
         )
         logger.info_once(
             "Using FlashAttention version %s",
@@ -1605,6 +1617,7 @@ class FlashAttentionImpl(AttentionImpl):
                 max_seqlen_q=max_seqlen_q,
                 seqused_k=seqused_k,
                 max_seqlen_k=max_seqlen_k,
+                min_seqlen_k=attn_metadata.min_seq_len,
                 softmax_scale=self.scale,
                 causal=causal,
                 alibi_slopes=self.alibi_slopes,

@@ -89,9 +89,27 @@ class BatchExecutionDescriptor:
     num_active_loras: int = 0
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
+    min_kv_len: int = 0
 
     def dummy_num_reqs(self, max_num_reqs: int) -> int:
         return self.num_reqs or min(self.num_tokens, max_num_reqs)
+
+
+def select_long_kv_graph(
+    desc: BatchExecutionDescriptor,
+    batch: InputBatch,
+    variants: Mapping[tuple[BatchExecutionDescriptor, int], BatchExecutionDescriptor],
+) -> BatchExecutionDescriptor:
+    """Select a compact prefill graph only when all live rows meet its bound."""
+    if not batch.has_prefill:
+        return desc
+    variant = variants.get((desc, batch.num_reqs))
+    if variant is None:
+        return desc
+    # Without speculative decoding the host lengths are exact. query_start_loc
+    # ends at the real token count, so token padding adds no requests.
+    lengths = batch.seq_lens_cpu_upper_bound[: batch.num_reqs]
+    return variant if int(lengths.min()) >= variant.min_kv_len else desc
 
 
 def make_cudagraph_stats(
@@ -696,6 +714,61 @@ class ModelCudaGraphManager(CudaGraphManager):
         self.intermediate_tensor_rows: dict[
             BatchExecutionDescriptor, dict[str, int]
         ] = {}
+        self.long_kv_graphs: dict[
+            tuple[BatchExecutionDescriptor, int], BatchExecutionDescriptor
+        ] = {}
+
+    def _add_long_kv_graphs(self, attn_groups: list[list[AttentionGroup]]) -> None:
+        config = self.vllm_config
+        shapes = config.attention_config.flash_attn_long_kv_graphs
+        if not shapes or self.long_kv_graphs:
+            return
+        if (
+            config.parallel_config.world_size != 1
+            or config.parallel_config.data_parallel_size != 1
+            or config.parallel_config.prefill_context_parallel_size != 1
+            or config.parallel_config.decode_context_parallel_size != 1
+            or config.speculative_config is not None
+            or config.model_config.is_hybrid
+            or config.model_config.is_encoder_decoder
+            or config.cache_config.kv_sharing_fast_prefill
+            or config.lora_config is not None
+            or self.ubatch_runner is not None
+            or not current_platform.is_cuda()
+            or not current_platform.is_device_capability(100)
+        ):
+            return
+        from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadataBuilder
+
+        eligible = False
+        for group in itertools.chain.from_iterable(attn_groups):
+            builder = group.get_metadata_builder()
+            if (
+                not isinstance(builder, FlashAttentionMetadataBuilder)
+                or builder.use_doc_segments
+            ):
+                return
+            eligible |= builder.supports_long_kv_graph
+        if not eligible:
+            return
+        full = self._capture_descs.get(CUDAGraphMode.FULL, [])
+        min_kv_len = 8192
+        for desc in full:
+            if desc.uniform_token_count is not None or desc.max_query_len is not None:
+                continue
+            for tokens, requests in shapes:
+                if (
+                    tokens == desc.num_tokens
+                    and requests < tokens
+                    and requests <= self.max_num_reqs
+                    and min_kv_len + tokens <= config.model_config.max_model_len
+                ):
+                    self.long_kv_graphs[desc, requests] = replace(
+                        desc, num_reqs=requests, min_kv_len=min_kv_len
+                    )
+        # Keep specialized graphs out of the ordinary token-only dispatch table.
+        full.extend(self.long_kv_graphs.values())
+        full.sort(key=lambda d: -d.num_tokens)
 
     def capture(
         self,
@@ -713,6 +786,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         pp_handler: "PPHandler | None" = None,
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
+        self._add_long_kv_graphs(attn_groups)
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
         own_outputs = model_state.full_graph_returns_outputs()
         if self.use_breakable_cg:
@@ -875,6 +949,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                 full_cudagraph=desc.cg_mode == CUDAGraphMode.FULL,
                 max_query_len=desc.max_query_len or desc.uniform_token_count,
                 pcp_manager=pcp_manager,
+                min_kv_len=desc.min_kv_len,
             )
 
             # Capture with dummy rows marked as padding.
@@ -919,9 +994,11 @@ class ModelCudaGraphManager(CudaGraphManager):
         super().capture(create_forward_fn, progress_bar_desc)
 
     def run_fullgraph(
-        self, desc: BatchExecutionDescriptor
+        self, desc: BatchExecutionDescriptor, input_batch: InputBatch | None = None
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         """Replay a captured FULL cudagraph and return hidden states."""
+        if self.long_kv_graphs and input_batch is not None:
+            desc = select_long_kv_graph(desc, input_batch, self.long_kv_graphs)
         super().run_fullgraph(desc)
         if not self.is_last_pp_rank:
             assert self.intermediate_tensors is not None
@@ -978,6 +1055,7 @@ def prepare_inputs_to_capture(
     max_query_len: int | None = None,
     pcp_manager: "PCPManager | None" = None,
     slot_mappings_buffer: torch.Tensor | None = None,
+    min_kv_len: int = 0,
 ) -> AttentionState:
     if full_cudagraph and max_query_len is None:
         # Mixed graphs can replay a single prefill spanning the entire batch,
@@ -991,6 +1069,16 @@ def prepare_inputs_to_capture(
 
     block_table_provider = pcp_manager or block_tables
     input_block_tables = block_table_provider.get_dummy_block_tables(num_reqs)
+    if min_kv_len:
+        # Use the reserved null block, as in DCP capture.
+        set_dummy_context(
+            input_batch,
+            block_tables,
+            min_kv_len,
+            [1] * len(input_block_tables),
+            min_kv_len + num_tokens,
+            input_block_tables,
+        )
     slot_mappings = block_table_provider.get_dummy_slot_mappings(num_tokens)
     if slot_mappings_buffer is not None:
         # CUDA graphs capture the slot-mapping pointer, so use the same buffer
@@ -1053,6 +1141,16 @@ def prepare_inputs_to_capture(
         kv_cache_config,
         for_capture=full_cudagraph,
     )
+    if min_kv_len:
+        from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadataBuilder
+
+        assert attn_metadata is not None
+        for group in itertools.chain.from_iterable(attn_groups):
+            builder = group.get_metadata_builder()
+            assert isinstance(builder, FlashAttentionMetadataBuilder)
+            if builder.supports_long_kv_graph:
+                for name in group.layer_names:
+                    attn_metadata[name].min_seq_len = min_kv_len
     return AttentionState(attn_metadata, slot_mappings_by_layer)
 
 

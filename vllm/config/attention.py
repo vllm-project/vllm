@@ -4,7 +4,7 @@
 from dataclasses import field
 from typing import Any, Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, PositiveInt, field_validator
 
 from vllm.config.utils import CompileFactors, config, get_compile_factors
 from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
@@ -71,6 +71,10 @@ class AttentionConfig:
 
     flash_attn_max_num_splits_for_cuda_graph: int = 32
     """Flash Attention max number splits for cuda graph decode."""
+
+    flash_attn_long_kv_graphs: tuple[tuple[PositiveInt, PositiveInt], ...] = ()
+    """Extra FULL prefill graphs keyed by (capture size, actual request count).
+    Requires at least 8192 KV tokens per request on single-GPU SM100 BF16 FA4 hd512."""
 
     tokenspeed_mla_min_split_kv: int = Field(default=1, ge=1, le=256)
     """Minimum KV splits for TokenSpeed MLA decode. The default of 1 preserves
