@@ -2,21 +2,24 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Optional cold-expert host placement for Mistral 5 MXFP4 MoE on ROCm.
 
-Off by default: with VLLM_MISTRAL5_COLD_EXPERTS unset or 0 all experts stay on
-the GPU exactly as in the base Mistral 5 ROCm path. When it names a count
-between 1 and the number of local experts, that many experts per layer are
-moved to pinned host memory (UVA) and the remaining experts stay on the GPU.
+Off by default: when Mistral5QuantConfig has no cold_experts setting, all
+experts stay on the GPU exactly as in the base Mistral 5 ROCm path. The one
+configuration field is an integer count or a mapping with a count and an
+optional routing counts file, for example:
 
-The hot expert list is chosen by VLLM_MISTRAL5_HOT_COUNTS (a JSON file with
-per-layer routing hit counts keyed by layer name): the experts with the most
-hits are hot, the rest cold. Without a counts file the lowest expert ids are
-hot and the highest are cold.
+    "cold_experts": {"count": 224, "hot_counts": "/path/counts.json"}
+
+When count is between 1 and the number of local experts, that many experts
+per layer are moved to pinned host memory (UVA) and the remaining experts
+stay on the GPU. The hot expert list is chosen from the optional counts file
+with per-layer routing hit counts keyed by layer name: the experts with the
+most hits are hot, the rest cold. Without a counts file the lowest expert ids
+are hot and the highest are cold.
 
 The GPU MoE math is vllm#75880's fused MXFP4 W4A16 GEMV/GEMM kernels extended
-with an optional separate cold weight pointer. For decode (M <= 16),
-VLLM_MISTRAL5_M4_COLD_STAGE=1 copies only the cold experts routed in this step
-into a persistent GPU scratch buffer before the GEMV. Without it the kernel
-reads cold weights directly from the pinned host view.
+with an optional separate cold weight pointer. For decode (M <= 16), the
+routed cold experts are always copied into a persistent GPU scratch buffer
+before the GEMV. Prefill reads the cold weights from the pinned host view.
 """
 
 import json
@@ -31,10 +34,6 @@ from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
-
-COLD_EXPERTS_ENV = "VLLM_MISTRAL5_COLD_EXPERTS"
-HOT_COUNTS_ENV = "VLLM_MISTRAL5_HOT_COUNTS"
-COLD_STAGE_ENV = "VLLM_MISTRAL5_M4_COLD_STAGE"
 
 _HUGE_PAGE = 2 * 2**20
 _STAGE_CACHE: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
@@ -273,7 +272,7 @@ def _stage_routed_cold(
 
 
 def split_layer_experts(
-    layer: torch.nn.Module, n_cold: int
+    layer: torch.nn.Module, n_cold: int, hot_counts_path: str = ""
 ) -> Mistral5ColdExpertPlan | None:
     """Move n_cold experts per layer to pinned host memory and keep the rest on GPU."""
     from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
@@ -282,8 +281,7 @@ def split_layer_experts(
     if src_w1 is None:
         return None
     experts = int(src_w1.shape[0])
-    counts_path = os.environ.get(HOT_COUNTS_ENV, "").strip()
-    counts = _read_layer_counts(counts_path, layer, experts)
+    counts = _read_layer_counts(hot_counts_path.strip(), layer, experts)
     selected = _select_hot_cold(experts, n_cold, counts)
     if selected is None:
         return None
@@ -386,8 +384,7 @@ def apply_cold_moe(
     mul_rw_gemm2 = experts._apply_router_weight_in_gemm2(apply_router_weight_on_input)
     w1_cold, w1_scale_cold = plan.w1_cold, plan.w1_scale_cold
     w2_cold, w2_scale_cold = plan.w2_cold, plan.w2_scale_cold
-    use_stage = num_tokens <= 16 and os.environ.get(COLD_STAGE_ENV, "0") == "1"
-    if use_stage:
+    if num_tokens <= 16:
         w1_stage, s1_stage, w2_stage, s2_stage = _stage_for(plan, plan.w1_hot.device)
         _stage_routed_cold(plan, topk_ids, w1_stage, s1_stage, w2_stage, s2_stage)
         w1_cold, w1_scale_cold = w1_stage, s1_stage
@@ -467,11 +464,15 @@ def apply_cold_moe(
     experts._finalize_expert_output(c3, output, topk_ids, None)
 
 
-def _make_cold_method():
+def _make_cold_method(cold_experts: Any):
     from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
     class Mistral5ColdMoEMethod(Mxfp4MoEMethod):
         """Mxfp4MoEMethod that splits cold experts after loading when enabled."""
+
+        def __init__(self, moe_config: Any) -> None:
+            super().__init__(moe_config)
+            self._ml5_cold_experts = cold_experts
 
         def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
             super().process_weights_after_loading(layer)
@@ -483,24 +484,19 @@ def _make_cold_method():
 
             if self.mxfp4_backend != Mxfp4MoeBackend.EMULATION:
                 return
-            raw = os.environ.get(COLD_EXPERTS_ENV, "0").strip()
-            try:
-                n_cold = int(raw) if raw else 0
-            except ValueError:
-                return
+            n_cold = int(self._ml5_cold_experts.count)
             if n_cold <= 0:
                 return
             fused = getattr(getattr(self, "moe_kernel", None), "fused_experts", None)
             if fused is None:
                 return
-            plan = split_layer_experts(layer, n_cold)
+            plan = split_layer_experts(layer, n_cold, self._ml5_cold_experts.hot_counts)
             if plan is None:
                 return
             layer._ml5_cold_split_done = True
             if hasattr(fused, "w1_scale_val"):
                 fused.w1_scale_val = layer.w13_weight_scale
                 fused.w2_scale_val = layer.w2_weight_scale
-            if os.environ.get(COLD_STAGE_ENV, "0") == "1":
-                _stage_for(plan, layer.w13_weight.device)
+            _stage_for(plan, layer.w13_weight.device)
 
     return Mistral5ColdMoEMethod

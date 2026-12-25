@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for the optional Mistral 5 ROCm cold-expert path."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -45,6 +46,39 @@ def test_read_layer_counts_matches_layer_name(tmp_path):
     assert cold._read_layer_counts(str(path), layer, 4) == [1, 2, 3, 4]
     assert cold._read_layer_counts(str(path), layer, 5) is None
     assert cold._read_layer_counts(str(tmp_path / "missing.json"), layer, 4) is None
+
+
+def test_quant_config_cold_experts_setting():
+    from vllm.models.mistral.mistral5.quant_config import Mistral5QuantConfig
+
+    off = Mistral5QuantConfig.from_config({"mxfp8_linears": True})
+    assert off.cold_experts is None
+
+    count_only = Mistral5QuantConfig.from_config(
+        {"mxfp8_linears": True, "cold_experts": 224}
+    )
+    assert count_only.cold_experts is not None
+    assert count_only.cold_experts.count == 224
+    assert count_only.cold_experts.hot_counts == ""
+
+    with_counts = Mistral5QuantConfig.from_config(
+        {
+            "mxfp8_linears": True,
+            "cold_experts": {"count": 224, "hot_counts": "/tmp/counts.json"},
+        }
+    )
+    assert with_counts.cold_experts is not None
+    assert with_counts.cold_experts.count == 224
+    assert with_counts.cold_experts.hot_counts == "/tmp/counts.json"
+
+    with pytest.raises(ValueError):
+        Mistral5QuantConfig.from_config(
+            {"mxfp8_linears": True, "cold_experts": {"count": 1, "bad": 2}}
+        )
+    with pytest.raises(ValueError):
+        Mistral5QuantConfig.from_config(
+            {"mxfp8_linears": True, "cold_experts": {"count": 0, "hot_counts": "x"}}
+        )
 
 
 @pytest.mark.skipif(
