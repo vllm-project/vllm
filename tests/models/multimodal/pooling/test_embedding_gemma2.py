@@ -274,6 +274,37 @@ def test_video_parity_portrait(vllm_runner, st_model):
     assert sim >= MM_COS, f"Portrait video cosine {sim} < {MM_COS}"
 
 
+def test_video_rejects_scoped_num_frames(vllm_runner):
+    import numpy as np
+
+    frames = np.zeros((2, 96, 96, 3), dtype=np.uint8)
+    metadata = {
+        "fps": 2.0,
+        "duration": 1.0,
+        "total_num_frames": 2,
+        "frames_indices": [0, 1],
+        "video_backend": "opencv",
+        "do_sample_frames": False,
+    }
+    prompt = {
+        "prompt": "<|video|>",
+        "multi_modal_data": {"video": [(frames, metadata)]},
+        "mm_processor_kwargs": {"videos_kwargs": {"num_frames": 8}},
+    }
+    with vllm_runner(
+        MODEL,
+        runner="pooling",
+        max_model_len=4096,
+        enforce_eager=True,
+        gpu_memory_utilization=0.6,
+        limit_mm_per_prompt={"image": 0, "audio": 0, "video": 1},
+    ) as vm:
+        with pytest.raises(ValueError, match="does not accept num_frames"):
+            vm.get_llm().embed([prompt])
+        prompt["mm_processor_kwargs"] = {}
+        assert len(vm.get_llm().embed([prompt])[0].outputs.embedding) == 768
+
+
 @needs_model
 def test_tower_skip(vllm_runner, monkeypatch):
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")

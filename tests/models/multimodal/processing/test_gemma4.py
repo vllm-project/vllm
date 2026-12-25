@@ -577,12 +577,13 @@ def test_mm_device_do_normalize(model_id: str):
 def test_embed_patches_normalizes_channel_last_patches():
     """Gemma 4 patches are (patch, patch, channel); per-channel parameters must
     reach the right pixels even when they differ across channels."""
+    device = current_platform.device_type
     mean, std = [0.1, 0.4, 0.7], [0.5, 0.25, 0.125]
     model = object.__new__(Gemma4ForConditionalGeneration)  # type: ignore[type-abstract]
     torch.nn.Module.__init__(model)
     model.vision_input_norm = FusedMMInputNorm(
         image_mean=mean, image_std=std, rescale_factor=1 / 255
-    )
+    ).to(device)
     model.config = SimpleNamespace(vision_config=SimpleNamespace(num_channels=3))
     model.vision_tower = SimpleNamespace(
         patch_embedder=SimpleNamespace(
@@ -593,7 +594,7 @@ def test_embed_patches_normalizes_channel_last_patches():
     model.model_dtype = torch.float32
 
     pixel_values = torch.randint(0, 256, (2, 6, 16 * 16 * 3), dtype=torch.uint8)
-    output = model._embed_patches(pixel_values, None, None)
+    output = model._embed_patches(pixel_values.to(device), None, None).cpu()
 
     # `_embed_patches` also applies the embedder's [0, 1] -> [-1, 1] rescale.
     expected = (

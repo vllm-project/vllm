@@ -12,6 +12,7 @@ from vllm import envs
 from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.encoder_budget import MultiModalBudget, get_mm_max_toks_per_item
 from vllm.multimodal.processing.context import (
     TimingContext,
@@ -108,6 +109,38 @@ def test_qwen3_vl_video_preflight_uses_patch_overrides(
     assert pixels.nbytes * 2 == budget
 
 
+def _embedding_gemma2_local_processor(tmp_path: Path, **tokenizer_kwargs: object):
+    pytest.importorskip("transformers.models.embedding_gemma2")
+    from transformers import (
+        AutoTokenizer,
+        EmbeddingGemma2Config,
+        EmbeddingGemma2Processor,
+        Gemma4AudioFeatureExtractor,
+        Gemma4ImageProcessor,
+        Gemma4VisionConfig,
+    )
+    from transformers.models.embedding_gemma2.video_processing_embedding_gemma2 import (
+        EmbeddingGemma2VideoProcessor,
+    )
+
+    hf_processor = EmbeddingGemma2Processor(
+        feature_extractor=Gemma4AudioFeatureExtractor(),
+        image_processor=Gemma4ImageProcessor(),
+        tokenizer=AutoTokenizer.from_pretrained(
+            "google/gemma-4-E2B-it", **tokenizer_kwargs
+        ),
+        video_processor=EmbeddingGemma2VideoProcessor(max_soft_tokens=140),
+    )
+    hf_processor.save_pretrained(tmp_path)
+    EmbeddingGemma2Config(
+        architectures=["EmbeddingGemma2Model"],
+        vision_config=Gemma4VisionConfig(),
+        image_token_id=hf_processor.image_token_id,
+        video_token_id=hf_processor.video_token_id,
+    ).save_pretrained(tmp_path)
+    return hf_processor
+
+
 @pytest.mark.parametrize(
     ("decoded_frames", "sampling_kwargs", "processed_frames"),
     [
@@ -125,32 +158,7 @@ def test_embedding_gemma2_video_budget_uses_effective_options(
     sampling_kwargs: dict[str, object],
     processed_frames: int,
 ):
-    pytest.importorskip("transformers.models.embedding_gemma2")
-    from transformers import (
-        AutoTokenizer,
-        EmbeddingGemma2Config,
-        EmbeddingGemma2Processor,
-        Gemma4AudioFeatureExtractor,
-        Gemma4ImageProcessor,
-        Gemma4VisionConfig,
-    )
-    from transformers.models.embedding_gemma2.video_processing_embedding_gemma2 import (
-        EmbeddingGemma2VideoProcessor,
-    )
-
-    hf_processor = EmbeddingGemma2Processor(
-        feature_extractor=Gemma4AudioFeatureExtractor(),
-        image_processor=Gemma4ImageProcessor(),
-        tokenizer=AutoTokenizer.from_pretrained("google/gemma-4-E2B-it"),
-        video_processor=EmbeddingGemma2VideoProcessor(max_soft_tokens=140),
-    )
-    hf_processor.save_pretrained(tmp_path)
-    EmbeddingGemma2Config(
-        architectures=["EmbeddingGemma2Model"],
-        vision_config=Gemma4VisionConfig(),
-        image_token_id=hf_processor.image_token_id,
-        video_token_id=hf_processor.video_token_id,
-    ).save_pretrained(tmp_path)
+    hf_processor = _embedding_gemma2_local_processor(tmp_path)
 
     # Only the effective frame count and soft-token limit fit the byte budget.
     # Both the output tensor and its concatenated copy count toward the budget.
@@ -188,6 +196,42 @@ def test_embedding_gemma2_video_budget_uses_effective_options(
     assert isinstance(pixels, torch.Tensor)
     assert pixels.shape == pixel_shape
     assert pixels.nbytes * 2 == budget
+
+
+@pytest.mark.parametrize("num_frames", [8, -1])
+def test_embedding_gemma2_num_frames_tokenizer_default(tmp_path: Path, num_frames: int):
+    hf_processor = _embedding_gemma2_local_processor(tmp_path, num_frames=num_frames)
+    config = ModelConfig(
+        model=str(tmp_path),
+        dtype="float32",
+        max_model_len=4096,
+        limit_mm_per_prompt={"image": 0, "video": 1, "audio": 0},
+        mm_device_do_normalize=False,
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(config)
+    frames = np.zeros((2, 64, 64, 3), dtype=np.uint8)
+    metadata = {
+        "fps": 2.0,
+        "duration": 1.0,
+        "total_num_frames": 2,
+        "frames_indices": [0, 1],
+        "do_sample_frames": num_frames == -1,
+    }
+    inputs = ProcessorInputs(
+        prompt=[hf_processor.video_token_id],
+        mm_data_items=processor.info.parse_mm_data({"video": [(frames, metadata)]}),
+        hf_processor_mm_kwargs={"videos_kwargs": {"fps": 2.0}},
+    )
+
+    if num_frames == 8:
+        with pytest.raises(ValueError, match="does not accept num_frames"):
+            processor.apply(inputs, TimingContext(enabled=False))
+    else:
+        (video,) = processor.apply(inputs, TimingContext(enabled=False))["mm_kwargs"][
+            "video"
+        ]
+        assert video is not None
+        assert video.get_data()["pixel_values_videos"].shape[0] == 2
 
 
 EMBEDDING_GEMMA2 = "google/embeddinggemma-2"
@@ -357,6 +401,175 @@ def _embedding_gemma2_processor(
         limit_mm_per_prompt={"image": 0, "audio": 0, "video": 1},
     )
     return MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+
+
+def _embedding_gemma2_video_inputs(
+    processor, kwargs: dict[str, object], *, do_sample_frames: bool
+) -> ProcessorInputs:
+    frames = np.zeros((2, 96, 96, 3), dtype=np.uint8)
+    metadata = {
+        "fps": 2.0,
+        "duration": 1.0,
+        "total_num_frames": 2,
+        "frames_indices": [0, 1],
+        "video_backend": "opencv",
+        "do_sample_frames": do_sample_frames,
+    }
+    return ProcessorInputs(
+        prompt=processor.info.get_tokenizer().encode(
+            "<|video|>", add_special_tokens=False
+        ),
+        mm_data_items=processor.info.parse_mm_data({"video": [(frames, metadata)]}),
+        hf_processor_mm_kwargs=kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    ("configured", "request_kwargs", "invalid"),
+    [
+        ({}, {"videos_kwargs": {"num_frames": 8}}, True),
+        ({"num_frames": 8}, {}, True),
+        ({"videos_kwargs": {"num_frames": 8}}, {}, True),
+        ({}, {"num_frames": 8, "videos_kwargs": {"num_frames": None}}, False),
+        ({"num_frames": 8}, {"videos_kwargs": {"num_frames": None}}, False),
+    ],
+)
+def test_embedding_gemma2_effective_num_frames(
+    configured: dict[str, object], request_kwargs: dict[str, object], invalid: bool
+):
+    processor = _embedding_gemma2_processor(configured)
+    inputs = _embedding_gemma2_video_inputs(
+        processor, request_kwargs, do_sample_frames=False
+    )
+
+    if invalid:
+        with pytest.raises(ValueError, match="does not accept num_frames"):
+            processor.apply(inputs, TimingContext(enabled=False))
+    else:
+        (video,) = processor.apply(inputs, TimingContext(enabled=False))["mm_kwargs"][
+            "video"
+        ]
+        assert video is not None
+        assert video.get_data()["pixel_values_videos"].shape[0] == 2
+
+
+@pytest.mark.parametrize(
+    ("configured", "kwargs"),
+    [
+        (False, {"fps": 2.0, "num_frames": -1}),
+        (True, {"videos_kwargs": {"fps": 2.0, "num_frames": -1.0}}),
+        (False, {"videos_kwargs": {"fps": 2.0, "num_frames": None}}),
+    ],
+)
+def test_embedding_gemma2_ignores_num_frames_sentinel(
+    configured: bool, kwargs: dict[str, object]
+):
+    processor = _embedding_gemma2_processor(kwargs if configured else None)
+    inputs = _embedding_gemma2_video_inputs(
+        processor, {} if configured else kwargs, do_sample_frames=True
+    )
+
+    (video,) = processor.apply(inputs, TimingContext(enabled=False))["mm_kwargs"][
+        "video"
+    ]
+    assert video is not None
+    pixels = video.get_data()["pixel_values_videos"]
+    assert pixels.shape[0] == 2
+
+    baseline = _embedding_gemma2_processor({"fps": 2.0} if configured else None)
+    baseline_inputs = _embedding_gemma2_video_inputs(
+        baseline, {} if configured else {"fps": 2.0}, do_sample_frames=True
+    )
+    (baseline_video,) = baseline.apply(baseline_inputs, TimingContext(enabled=False))[
+        "mm_kwargs"
+    ]["video"]
+    assert baseline_video is not None
+    torch.testing.assert_close(
+        pixels, baseline_video.get_data()["pixel_values_videos"], rtol=0, atol=0
+    )
+
+
+def test_embedding_gemma2_num_frames_multiple_videos():
+    ctx = build_model_context(
+        EMBEDDING_GEMMA2,
+        limit_mm_per_prompt={"image": 0, "audio": 0, "video": 2},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    frames = np.zeros((2, 96, 96, 3), dtype=np.uint8)
+    metadata = {
+        "fps": 2.0,
+        "duration": 1.0,
+        "total_num_frames": 2,
+        "frames_indices": [0, 1],
+        "video_backend": "opencv",
+    }
+    kwargs = {"videos_kwargs": {"fps": 1.0, "num_frames": -1}}
+    inputs = ProcessorInputs(
+        prompt=processor.info.get_tokenizer().encode(
+            "<|video|><|video|>", add_special_tokens=False
+        ),
+        mm_data_items=processor.info.parse_mm_data(
+            {
+                "video": [
+                    (frames, {**metadata, "do_sample_frames": False}),
+                    (frames, metadata),
+                ]
+            }
+        ),
+        hf_processor_mm_kwargs=kwargs,
+    )
+
+    first, second = processor.apply(inputs, TimingContext(enabled=False))["mm_kwargs"][
+        "video"
+    ]
+    assert first is not None and second is not None
+    assert first.get_data()["pixel_values_videos"].shape[0] == 2
+    assert second.get_data()["pixel_values_videos"].shape[0] == 1
+    assert kwargs == {"videos_kwargs": {"fps": 1.0, "num_frames": -1}}
+
+
+def test_embedding_gemma2_num_frames_sentinel_with_cached_video_and_image():
+    kwargs = {"videos_kwargs": {"num_frames": -1.0}}
+    ctx = build_model_context(
+        EMBEDDING_GEMMA2,
+        mm_processor_kwargs=kwargs,
+        mm_processor_cache_gb=1,
+        limit_mm_per_prompt={"image": 1, "audio": 0, "video": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    frames = np.zeros((2, 96, 96, 3), dtype=np.uint8)
+    metadata = {
+        "fps": 2.0,
+        "duration": 1.0,
+        "total_num_frames": 2,
+        "frames_indices": [0, 1],
+        "do_sample_frames": False,
+    }
+    cache = MultiModalProcessorOnlyCache(ctx.model_config)
+    video_inputs = ProcessorInputs(
+        prompt=processor.info.get_tokenizer().encode(
+            "<|video|>", add_special_tokens=False
+        ),
+        mm_data_items=processor.info.parse_mm_data({"video": [(frames, metadata)]}),
+        hf_processor_mm_kwargs={},
+        cache=cache,
+    )
+    video_outputs = processor.apply(video_inputs, TimingContext(enabled=False))
+    assert cache.is_cached(video_outputs["mm_hashes"]["video"]) == [True]
+    inputs = ProcessorInputs(
+        prompt=processor.info.get_tokenizer().encode(
+            "<|video|><|image|>", add_special_tokens=False
+        ),
+        mm_data_items=processor.info.parse_mm_data(
+            {"video": [(frames, metadata)], "image": [PILImage.new("RGB", (96, 96))]}
+        ),
+        hf_processor_mm_kwargs={},
+        cache=cache,
+    )
+
+    outputs = processor.apply(inputs, TimingContext(enabled=False))["mm_kwargs"]
+    assert len(outputs["image"]) == len(outputs["video"]) == 1
+    assert kwargs == {"videos_kwargs": {"num_frames": -1.0}}
 
 
 def _embedding_gemma2_video_budget(
