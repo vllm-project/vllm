@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Routing and eligibility of the TRITON_FA2 composite (runs without a GPU)."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -35,10 +37,26 @@ def test_routing(query_lens, expected):
     assert _select(query_lens) == expected
 
 
-def test_capture_stays_on_triton():
+@pytest.mark.parametrize(
+    ("num_speculative_tokens", "expected"),
+    [
+        (None, AttentionCGSupport.UNIFORM_BATCH),
+        (2, AttentionCGSupport.UNIFORM_BATCH),  # verify batches stay on Triton
+        (PREFILL_MIN_QUERY_LEN, AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE),
+    ],
+)
+def test_capture_stays_on_triton(num_speculative_tokens, expected):
     assert PrefillQueryRouting.capture_variant == 0
-    support = PrefillQueryRouting.get_cudagraph_support(None, None)  # type: ignore[arg-type]
-    assert support == AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+    config = SimpleNamespace(
+        speculative_config=None
+        if num_speculative_tokens is None
+        else SimpleNamespace(
+            num_speculative_tokens=num_speculative_tokens,
+            max_num_new_slots_for_drafting=0,
+        )
+    )
+    support = PrefillQueryRouting.get_cudagraph_support(config, None)  # type: ignore[arg-type]
+    assert support == expected
 
 
 @pytest.mark.parametrize(

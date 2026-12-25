@@ -9,7 +9,11 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.platforms.interface import DeviceCapability
-from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
+from vllm.v1.attention.backend import (
+    AttentionCGSupport,
+    CommonAttentionMetadata,
+    max_decode_query_len,
+)
 from vllm.v1.attention.backends.composite import (
     CompositeAttentionRouting,
     create_composite_attention_backend,
@@ -39,8 +43,10 @@ class PrefillQueryRouting(CompositeAttentionRouting):
     def get_cudagraph_support(
         vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec
     ) -> AttentionCGSupport:
-        # Captured batches are uniform decodes, which never exceed the
-        # threshold and so always stay on the Triton child.
+        # Captured batches are uniform decodes, including spec-decode
+        # verification, which stay on the Triton child below the threshold.
+        if max_decode_query_len(vllm_config) <= PREFILL_MIN_QUERY_LEN:
+            return AttentionCGSupport.UNIFORM_BATCH
         return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
 
     @staticmethod
