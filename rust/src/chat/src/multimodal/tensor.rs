@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 
 use half::{bf16, f16};
-use llm_multimodal::{EncoderInput, ModelSpecificValue, PreprocessedEncoderInputs};
+use llm_multimodal::{EncoderDtype, EncoderInput, ModelSpecificValue, PreprocessedEncoderInputs};
 use ndarray::ArrayD;
 use vllm_engine_core_client::protocol::dtype::{ModelDtype, TensorDtype};
 use vllm_engine_core_client::protocol::multimodal::MmKwargValue as ProtocolKwargValue;
@@ -39,11 +39,7 @@ pub(super) fn collect_tensors(
         ..
     } = preprocessed;
 
-    let encoder_input = match encoder_input {
-        EncoderInput::F32(array) => array,
-        encoder_input => encoder_input.as_f32().into_owned(),
-    };
-    let primary_value = KwargValue::from_f32_array(encoder_input, float_dtype)?;
+    let primary_value = KwargValue::from_encoder_input(encoder_input, float_dtype)?;
 
     let mut tensors = HashMap::new();
     tensors.insert(primary_key.to_string(), primary_value);
@@ -54,6 +50,32 @@ pub(super) fn collect_tensors(
 }
 
 impl KwargValue {
+    fn from_encoder_input(input: EncoderInput, float_dtype: ModelDtype) -> Result<Self> {
+        match input {
+            EncoderInput::F32(array) => Self::from_f32_array(array, float_dtype),
+            input => {
+                let dtype = match float_dtype {
+                    ModelDtype::Float16 => EncoderDtype::Float16,
+                    ModelDtype::BFloat16 => EncoderDtype::BFloat16,
+                    ModelDtype::Float32 => EncoderDtype::Float32,
+                };
+                let shape = input.shape().to_vec();
+                let bytes = input
+                    .into_bytes_as(dtype)
+                    .map_err(|error| multimodal!("failed to convert encoder input: {error}"))?;
+                let tensor_dtype = match dtype {
+                    EncoderDtype::Float16 => TensorDtype::F16,
+                    EncoderDtype::BFloat16 => TensorDtype::Bf16,
+                    EncoderDtype::Float32 => TensorDtype::F32,
+                    EncoderDtype::Uint8 => TensorDtype::U8,
+                };
+                Ok(Self::Tensor {
+                    wire: WireTensor::from_raw(tensor_dtype, shape, bytes),
+                })
+            }
+        }
+    }
+
     fn from_model_specific(value: ModelSpecificValue, float_dtype: ModelDtype) -> Result<Self> {
         use ProtocolKwargValue::*;
 
@@ -336,6 +358,34 @@ mod tests {
                 "{name} layout data"
             );
         }
+    }
+
+    #[test]
+    fn wire_encoder_input_keeps_target_dtype_bytes() {
+        let bytes = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+        let input = EncoderInput::wire(
+            bytes.clone(),
+            EncoderDtype::BFloat16,
+            vec![2, 2],
+            llm_multimodal::PixelNorm {
+                scale: 1.0,
+                offset: [0.0; 3],
+                divisor: [1.0; 3],
+                channel_block: 1,
+            },
+        )
+        .unwrap();
+        let preprocessed = PreprocessedEncoderInputs::new(input, vec![2], vec![(1, 2)]);
+        let tensors = collect_tensors(preprocessed, "pixel_values", ModelDtype::BFloat16).unwrap();
+
+        let ProtocolKwargValue::Tensor(tensor) =
+            ProtocolKwargValue::try_from(&tensors["pixel_values"]).unwrap()
+        else {
+            panic!("expected tensor");
+        };
+        assert_eq!(tensor.dtype, TensorDtype::Bf16);
+        assert_eq!(tensor.shape, vec![2, 2]);
+        assert_eq!(tensor.data.into_raw_view().unwrap(), bytes);
     }
 
     #[test]
