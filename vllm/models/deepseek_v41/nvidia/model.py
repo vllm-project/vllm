@@ -123,8 +123,7 @@ from .ops.mhc import (
     supports_mhc_overlap,
 )
 from .pipeline import PipelineBoundary, PipelineRelay, get_pipeline_boundaries
-from .specialized_decode import records_decode_metadata, specialized_decode_config
-from .specialized_decode.ampere import is_ampere
+from .specialized_decode import specialized_decode_config
 
 if typing.TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
@@ -249,18 +248,6 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
     FlashMLA path.
     """
     backend = vllm_config.attention_config.backend
-    if is_ampere():
-        # No FlashMLA or DeepGEMM build runs on SM80; its own kernels do.
-        if backend is not None or (
-            vllm_config.parallel_config.prefill_context_parallel_size > 1
-        ):
-            raise NotImplementedError(
-                "DeepSeek-V4.1 on SM80 runs its own sparse-MLA kernels: it takes "
-                "no attention backend choice and no prefill context parallelism."
-            )
-        from .specialized_decode.ampere.attention import DeepseekV41AmpereAttention
-
-        return DeepseekV41AmpereAttention
     if vllm_config.parallel_config.prefill_context_parallel_size > 1:
         if backend not in (
             None,
@@ -1031,15 +1018,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             ],
             vllm_config.scheduler_config.max_num_batched_tokens,
         )
-        # SM80 gathers the Engram columns, and the logits (in the causal LM),
-        # with the Lamport kernel of columns.py.
-        self.column_gathers = False
-        if is_ampere() and not self.use_sequence_parallel:
-            from .specialized_decode.ampere.columns import supports_column_gathers
-
-            self.column_gathers = supports_column_gathers(vllm_config)
-        if self.column_gathers:
-            self._init_engram_column_gathers(vllm_config)
         if self.fuse_mhc_all_reduce and vllm_config.lora_config is None:
             # A MoE's top-k finalize folds into the next layer's first mHC
             # boundary, which the last local layer lacks and an engram layer
@@ -1522,39 +1500,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             ),
         )
 
-    def _init_engram_column_gathers(self, vllm_config: VllmConfig) -> None:
-        """All-gather the TP-sharded Engram layers' heads and wkv output with
-        the side-by-side Lamport kernel (`columns.py`). Collective over the
-        TP group."""
-        from .specialized_decode.ampere.columns import (
-            all_gather_columns,
-            init_column_gathers,
-        )
-
-        engrams = [
-            layer.engram
-            for layer in islice(self.layers, self.start_layer, self.end_layer)
-            if getattr(layer, "engram", None) is not None
-            and layer.engram.embed_tokens.tp_size > 1
-            and layer.engram.embed_tokens.dp_size == 1
-            and layer.engram._batch is None
-        ]
-        if not engrams:
-            return
-        dtype = vllm_config.model_config.dtype
-        assert isinstance(dtype, torch.dtype)
-        dtype_bytes = dtype.itemsize
-        table = engrams[0].embed_tokens
-        init_column_gathers(
-            [
-                # The staged BF16 rows of a rank's heads, and its wkv columns.
-                table.part_n_hash_cols * table.dim * 2,
-                engrams[0].wkv.output_size_per_partition * dtype_bytes,
-            ]
-        )
-        for engram in engrams:
-            engram.set_column_gather(all_gather_columns)
-
     def _decoder_replay_supported(self, vllm_config: VllmConfig, cut: int) -> bool:
         """Whether this rank may replay from layer `cut` on; warns when not."""
         parallel_config = vllm_config.parallel_config
@@ -1852,8 +1797,6 @@ class DeepseekV41LLMForCausalLM(
         # by the model state once the weights are loaded.
         self.specialized_decode_config = specialized_decode_config(vllm_config)
         self.specialized_decode: SpecializedDecode | None = None
-        # SM80 records the metadata builds of FULL decode steps.
-        self.records_decode_metadata = records_decode_metadata(vllm_config)
         expert_dtype = getattr(config, "expert_dtype", "fp4")
         self.hf_to_vllm_mapper = _make_deepseek_v4_weights_mapper(
             expert_dtype, _linear_scale_param_name(vllm_config, expert_dtype)
@@ -1870,21 +1813,7 @@ class DeepseekV41LLMForCausalLM(
             )
         else:
             self.lm_head = PPMissingLayer()
-        if self.model.column_gathers and isinstance(self.lm_head, ParallelLMHead):
-            # The vocabulary shards go through the Lamport gather; the DSpark
-            # draft model's head (same shape) shares it.
-            from .specialized_decode.ampere.columns import (
-                AmpereLogitsProcessor,
-                init_column_gathers,
-            )
-
-            head_dtype = vllm_config.model_config.head_dtype
-            init_column_gathers(
-                [self.lm_head.num_embeddings_per_partition * head_dtype.itemsize]
-            )
-            self.logits_processor = AmpereLogitsProcessor(config.vocab_size)
-        else:
-            self.logits_processor = LogitsProcessor(config.vocab_size)
+        self.logits_processor = LogitsProcessor(config.vocab_size)
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.model.make_empty_intermediate_tensors
         )
@@ -1946,12 +1875,6 @@ class DeepseekV41LLMForCausalLM(
             )
 
             return DeepseekV41SpecializedDecodeModelState
-        if self.records_decode_metadata:
-            from .specialized_decode.runtime.model_state import (
-                DeepseekV41MetadataGraphModelState,
-            )
-
-            return DeepseekV41MetadataGraphModelState
         from .model_state import DeepseekV41ModelState
 
         return DeepseekV41ModelState

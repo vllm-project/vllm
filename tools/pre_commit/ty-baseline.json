@@ -1167,20 +1167,6 @@
         "lineCount": 1
       }
     ],
-    "tests/models/deepseek_v41/nvidia/test_quantization.py": [
-      {
-        "rule": "missing-argument",
-        "startColumn": 4,
-        "endColumn": 44,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-argument",
-        "startColumn": 4,
-        "endColumn": 32,
-        "lineCount": 1
-      }
-    ],
     "tests/models/glm5next/test_specialized_decode_mega_moe.py": [
       {
         "rule": "unknown-argument",
@@ -8972,30 +8958,6 @@
         "rule": "lost-keyword-for-regular-parameter",
         "startColumn": 8,
         "endColumn": 63,
-        "lineCount": 1
-      }
-    ],
-    "vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/gemv.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 17,
-        "endColumn": 38,
-        "lineCount": 1
-      }
-    ],
-    "vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/sparse_mla.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 17,
-        "endColumn": 38,
-        "lineCount": 1
-      }
-    ],
-    "vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/topk.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 17,
-        "endColumn": 38,
         "lineCount": 1
       }
     ],

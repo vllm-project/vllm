@@ -73,7 +73,6 @@ from .model import (
 )
 from .ops.fused_markov import FusedMarkovSampler
 from .specialized_decode import decode_backend, register_draft
-from .specialized_decode.ampere import is_ampere
 
 if TYPE_CHECKING:
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
@@ -343,18 +342,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
             self.config.hidden_size,
             prefix=maybe_prefix(prefix, "lm_head"),
         )
-        logits_processor_cls = LogitsProcessor
-        if is_ampere():
-            from .specialized_decode.ampere.columns import (
-                AmpereLogitsProcessor,
-                column_gathers_ready,
-            )
-
-            if column_gathers_ready():
-                # The target's Lamport gather of the vocabulary shards (same
-                # head).
-                logits_processor_cls = AmpereLogitsProcessor
-        self.logits_processor = logits_processor_cls(self.config.vocab_size)
+        self.logits_processor = LogitsProcessor(self.config.vocab_size)
         # decode_backend=latency_specialized: a decode executor over self.model, built
         # by the target model's state on the target's executor.
         specialized_decode_requested = (
@@ -365,16 +353,13 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
             register_draft(self)
         # additional_config={"dspark_fused_markov": true}, implied by the
         # specialized decode, replaces the speculator's loop when it would
-        # sample a full draft-logits cache with plain Gumbel noise. SM80
-        # replaces it unless the option is false.
+        # sample a full draft-logits cache with plain Gumbel noise.
         spec_config = vllm_config.speculative_config
         extra = vllm_config.additional_config
-        if not isinstance(extra, dict):
-            extra = {}
         if (
             (
                 specialized_decode_requested
-                or extra.get("dspark_fused_markov", is_ampere())
+                or (isinstance(extra, dict) and extra.get("dspark_fused_markov", False))
             )
             and spec_config.draft_sample_method == "probabilistic"
             and not spec_config.enable_adaptive_verification

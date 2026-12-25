@@ -50,7 +50,6 @@ def _config(backend=None, pcp=1):
 
 @pytest.fixture
 def sm90(monkeypatch):
-    monkeypatch.setattr(model, "is_ampere", lambda: False)
     monkeypatch.setattr(
         model.current_platform,
         "get_device_capability",

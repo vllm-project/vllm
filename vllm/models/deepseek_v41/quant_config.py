@@ -35,30 +35,14 @@ _EXPERTS_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.ffn\.experts$")
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.modelopt import (
-        ModelOptLinearMethod,
         ModelOptNvFp4Config,
     )
 
 
-def _mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
-    """The method of the MXFP8 linear layers; NVIDIA GPUs choose it in
-    `nvidia/quantization.py`."""
-    if current_platform.is_cuda():
-        from .nvidia.quantization import mxfp8_linear_method_cls
-
-        return mxfp8_linear_method_cls()
-    from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
-
-    return ModelOptLinearMethod
-
-
 def _mxfp4_moe_method(moe: FusedMoEConfig) -> Mxfp4MoEMethod:
-    """The method of the MXFP4 routed experts; NVIDIA GPUs choose it in
-    `nvidia/quantization.py`."""
+    """The method of the MXFP4 routed experts."""
     if current_platform.is_cuda():
-        from .nvidia.quantization import mxfp4_moe_method
-
-        return mxfp4_moe_method(moe)
+        return Mxfp4MoEMethod(moe, activation_key=kMxfp8Dynamic)
     # The checkpoint does not serialize an activation scheme for its experts;
     # MXFP8 is only a default the user may override.
     return Mxfp4MoEMethod(
@@ -263,10 +247,13 @@ class DeepseekV4FP8Config(Fp8Config):
                 match_mode=self.ignored_layers_match_mode,
             ):
                 return UnquantizedLinearMethod()
-            from vllm.model_executor.layers.quantization.modelopt import CkptCtx
+            from vllm.model_executor.layers.quantization.modelopt import (
+                CkptCtx,
+                ModelOptLinearMethod,
+            )
 
             rows, cols = self.weight_block_size
-            return _mxfp8_linear_method_cls()(
+            return ModelOptLinearMethod(
                 QuantSpec(weight=kMxfp8Static, activation=kMxfp8Dynamic),
                 CkptCtx(scale_block_size=(rows, cols)),
             )

@@ -1364,16 +1364,14 @@ def test_rocm_attention_wo_a_with_online_quant(
     import vllm.platforms.rocm as rocm_platform
     from vllm.config.model import ModelConfig
     from vllm.config.quantization import _ONLINE_SHORTHANDS
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
     from vllm.model_executor.layers.quantization.online.base import (
         OnlineQuantizationConfig,
     )
     from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
     from vllm.models.deepseek_v41.amd import rocm
     from vllm.models.deepseek_v41.attention import DeepseekV4Attention
-    from vllm.models.deepseek_v41.quant_config import (
-        DeepseekV4FP8Config,
-        _mxfp8_linear_method_cls,
-    )
+    from vllm.models.deepseek_v41.quant_config import DeepseekV4FP8Config
 
     monkeypatch.setattr(rocm_platform, "get_cdna_version", lambda: cdna_version)
     default_vllm_config.model_config = ModelConfig(dtype="bfloat16")
@@ -1402,7 +1400,7 @@ def test_rocm_attention_wo_a_with_online_quant(
 
     assert quant_config.online_quantization_config is online_config
     if cdna_version == 3:
-        assert type(wo_a.quant_method) is _mxfp8_linear_method_cls()
+        assert type(wo_a.quant_method) is ModelOptLinearMethod
     else:
 
         def build_wo_a(self, *args, **kwargs):
