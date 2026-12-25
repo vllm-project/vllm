@@ -131,6 +131,10 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # Registers the device KV cache with an RDMA engine.
         return KVCacheAccess.REGISTERS
 
+    @classmethod
+    def requires_layerwise_kv_hooks(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        return False
+
     @property
     def supports_transfer_polling(self) -> bool:
         return True

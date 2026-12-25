@@ -224,17 +224,25 @@ def test_kv_connectors_opt_in_to_process_checkpoints(
 
 
 @pytest.mark.parametrize(
-    ("connector", "expected"),
+    ("connector", "role", "expected"),
     [
-        ("ExampleConnector", True),
-        ("OffloadingConnector", False),
-        ("SimpleCPUOffloadConnector", False),
-        ("NixlConnector", False),
-        ("NixlPushConnector", False),
+        ("ExampleConnector", "kv_both", True),
+        ("OffloadingConnector", "kv_both", False),
+        ("SimpleCPUOffloadConnector", "kv_both", False),
+        ("UMBPStoreConnector", "kv_both", False),
+        ("MoRIIOConnector", "kv_consumer", False),
+        ("MoRIIOConnector", "kv_producer", True),
+        ("MoRIIOConnector", "kv_both", True),
+        ("MooncakeConnector", "kv_consumer", False),
+        ("MooncakeConnector", "kv_producer", True),
+        ("MooncakeConnector", "kv_both", True),
+        ("MooncakeStoreConnector", "kv_both", False),
+        ("NixlConnector", "kv_both", False),
+        ("NixlPushConnector", "kv_both", False),
     ],
 )
-def test_kv_connector_layerwise_hook_requirement(connector, expected):
-    config = KVTransferConfig(kv_connector=connector, kv_role="kv_both")
+def test_kv_connector_layerwise_hook_requirement(connector, role, expected):
+    config = KVTransferConfig(kv_connector=connector, kv_role=role)
     connector_cls = KVConnectorFactory.get_connector_class(config)
     assert connector_cls.requires_layerwise_kv_hooks(config) is expected
 
