@@ -31,7 +31,10 @@ from vllm.entrypoints.pooling.scoring.io_processor import (
     LateInteractionIOProcessor,
     _apply_post_tokenization_to_token_type_ids,
 )
-from vllm.entrypoints.pooling.scoring.protocol import ScoreDataRequest
+from vllm.entrypoints.pooling.scoring.protocol import (
+    ScoreDataRequest,
+    ScoreQueriesDocumentsRequest,
+)
 from vllm.entrypoints.pooling.scoring.types import (
     ScoreContentPartParam,
     ScoreData,
@@ -247,6 +250,46 @@ def test_offline_scoring_uses_default_template_unless_overridden(
 
     assert text == expected
     assert prompt["prompt_token_ids"] == processor.tokenizer.encode(expected)
+
+
+def _online_scoring_context(**kwargs):
+    return PoolingServeContext(
+        request=ScoreQueriesDocumentsRequest(
+            queries="a", documents="bc", chat_template_kwargs=kwargs
+        ),
+        model_name="reranker",
+        request_id="score",
+        pooling_params=PoolingParams(),
+        lora_request=None,
+        priorities=None,
+        prompt_extras=None,
+    )
+
+
+def test_online_scoring_rejects_untrusted_template(llm_reranker_processor):
+    ctx = _online_scoring_context(chat_template="{{ messages }}")
+    with pytest.raises(VLLMValidationError, match="trust-request-chat-template"):
+        llm_reranker_processor.get_request_factory_online(ctx)
+
+
+def test_online_scoring_rejects_server_owned_kwargs(llm_reranker_processor):
+    processor = llm_reranker_processor
+    processor.chat_template_config.trust_request_chat_template = True
+    ctx = _online_scoring_context(chat_template="{{ messages }}", return_dict=True)
+    with pytest.raises(VLLMValidationError, match="server-owned.*return_dict"):
+        processor.get_request_factory_online(ctx)
+
+
+def test_online_scoring_uses_trusted_template(llm_reranker_processor):
+    processor = llm_reranker_processor
+    processor.chat_template_config.trust_request_chat_template = True
+    processor.chat_template_config.chat_template = "{{ messages[0].content }}"
+    ctx = _online_scoring_context(
+        chat_template="{{ messages[1].content }} {{ instruction }}", instruction="a"
+    )
+    (request,) = processor.get_request_factory_online(ctx)
+    prompt = processor.render(request)["prompts"]
+    assert prompt["prompt_token_ids"] == processor.tokenizer.encode("bc a")
 
 
 @pytest.mark.parametrize(

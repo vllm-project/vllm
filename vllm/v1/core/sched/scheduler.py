@@ -236,6 +236,7 @@ class Scheduler(SchedulerInterface):
             self.ec_connector = ECConnectorFactory.create_connector(
                 config=self.vllm_config, role=ECConnectorRole.SCHEDULER
             )
+            self.ec_connector.set_collect_stats(self.collect_stats)
 
         num_gpu_blocks = self.cache_config.num_gpu_blocks
         assert num_gpu_blocks is not None and num_gpu_blocks > 0
@@ -1884,6 +1885,10 @@ class Scheduler(SchedulerInterface):
                 )
             }
         )
+        if self.ec_connector is not None:
+            self.encoder_cache_manager.evict_unreferenced(
+                self.ec_connector.take_evictable_items()
+            )
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
