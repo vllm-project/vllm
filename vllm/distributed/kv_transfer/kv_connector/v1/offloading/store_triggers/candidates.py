@@ -342,7 +342,7 @@ def store_boundaries(
     *,
     resume_tokens: int = 0,
 ) -> tuple[int, ...]:
-    """Prompt replay and optional decode resume points for sparse retention."""
+    """Prompt replay and optional resume points for sparse retention."""
     if config.retention_interval is None:
         return ()
     boundaries: tuple[int, ...] = replay_boundaries(
@@ -351,7 +351,7 @@ def store_boundaries(
     )
     if req.shared_prefix_boundary:
         boundaries += (req.shared_prefix_boundary,)
-    if resume_tokens > req.num_prompt_tokens:
+    if resume_tokens:
         boundaries += (resume_tokens,)
     return boundaries
 

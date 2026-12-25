@@ -25,7 +25,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.cand
     KeyChunk,
     add_store_job,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     LoadStoreSpec,
@@ -947,6 +951,96 @@ def test_preemption_hybrid_swa_evicts_obsolete_window_chunks(request_runner):
     (load_job,) = resume_meta.load_jobs.values()
     assert isinstance(load_job.dst_spec, GPULoadStoreSpec)
     assert load_job.dst_spec.group_sizes == [2, 6]
+
+
+def _attention(block_size: int) -> AttentionSpec:
+    return AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+
+
+def _sliding(block_size: int, window: int) -> KVCacheLayerConfig:
+    return SlidingWindowManager.layer_config(
+        _attention(block_size), sliding_window=window
+    )
+
+
+@pytest.mark.parametrize("retention_interval", [0, None])
+@pytest.mark.parametrize(
+    ("layers", "blocks_per_chunk", "prompt_len", "hit_tokens"),
+    [
+        pytest.param(
+            [_attention(16), _sliding(4, 8)], 1, 28, 16, id="larger_full_block"
+        ),
+        pytest.param(
+            [_attention(8), _sliding(16, 32), _sliding(4, 8)],
+            1,
+            60,
+            48,
+            id="larger_sliding_block",
+        ),
+        pytest.param([_attention(16), _sliding(4, 8)], 1, 12, 0, id="no_full_chunk"),
+        pytest.param(
+            [
+                _attention(4),
+                ChunkedLocalAttentionManager.layer_config(
+                    _attention(4), attention_chunk_size=16
+                ),
+            ],
+            3,
+            34,
+            24,
+            id="chunked_local",
+        ),
+    ],
+)
+def test_preemption_spills_the_window_a_resume_reads(
+    request_runner,
+    retention_interval: int | None,
+    layers: list[AttentionSpec | KVCacheLayerConfig],
+    blocks_per_chunk: int,
+    prompt_len: int,
+    hit_tokens: int,
+):
+    """A resume hits up to the last boundary that every group stored, below the
+    computed tokens, so the spilled window must cover that boundary. Without such
+    a boundary nothing is spilled."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=64,
+        blocks_per_chunk=blocks_per_chunk,
+        async_scheduling=False,
+        retention_interval=retention_interval,
+        kv_cache_groups=[
+            make_kv_cache_group([f"layer{i}"], layer) for i, layer in enumerate(layers)
+        ],
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    _attach_cpu_manager(runner)
+    sched = runner.scheduler
+    pool = sched.kv_cache_manager.block_pool
+
+    runner.new_request([1] * 4, req_id="req0")
+    runner.new_request([2] * prompt_len, req_id="victim")
+    _complete_step(sched, sched.schedule(), token_id=3)
+
+    # req0 needs a block for its next token, so it preempts the victim.
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
+    out = sched.schedule()
+    assert out.preempted_req_ids == {"victim"}
+    meta = out.kv_connector_metadata
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert bool(meta.store_jobs) == (hit_tokens > 0)
+    _complete_step(
+        sched, out, token_id=3, completed_jobs=dict.fromkeys(meta.store_jobs, 1)
+    )
+    pool.free_blocks(held)
+
+    sched.finish_requests(["req0"], RequestStatus.FINISHED_ABORTED)
+    assert sched.reset_prefix_cache()
+    victim = sched.requests["victim"]
+    hit = sched.connector.get_num_new_matched_tokens(victim, 0)
+    assert hit == (hit_tokens, hit_tokens > 0)
 
 
 def test_preemption_split_keeps_multiblock_chunk_atomic(request_runner):

@@ -30,6 +30,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.cand
     store_boundaries,
 )
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
     OffloadKey,
@@ -166,8 +167,24 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
                 sink,
             )
 
+        # A resume can hit no later than the last chunk that every group can
+        # store, and reads the local attention windows back from there.
+        hit_tokens = min(
+            (
+                req_status.storable_chunks(group_config, group_state, num_offloadable)
+                * group_config.tokens_per_chunk
+                for group_config, group_state in zip(
+                    self._config.kv_group_configs, req_status.group_states
+                )
+                if not group_config.requires_cow_source
+            ),
+            default=0,
+        )
+        if hit_tokens == 0:
+            return
+
         boundaries = store_boundaries(
-            self._config, req_status.req, resume_tokens=num_offloadable
+            self._config, req_status.req, resume_tokens=hit_tokens
         )
         candidate_keys: list[OffloadKey] = []
         positions: list[int] = []
@@ -180,10 +197,9 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             num_chunks = req_status.storable_chunks(
                 group_config, group_state, num_offloadable
             )
-            if num_chunks <= 0:
-                continue
-            window = group_config.load_window_size_in_chunks(num_offloadable)
-            start_chunk = 0 if window is None else max(0, num_chunks - window)
+            window = group_config.load_window_size_in_chunks(hit_tokens)
+            hit_chunks = cdiv(hit_tokens, group_config.tokens_per_chunk)
+            start_chunk = 0 if window is None else max(0, hit_chunks - window)
             for chunk_idx in iter_store_chunks(
                 self._config,
                 group_config,
