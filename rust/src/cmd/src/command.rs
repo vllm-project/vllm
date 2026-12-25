@@ -6,7 +6,7 @@
 use std::ffi::OsString;
 
 use clap::{Parser, Subcommand};
-use vllm_managed_engine::cli::repartition_managed_engine_args;
+use vllm_managed_engine::cli::{expand_dotted_json_args, repartition_managed_engine_args};
 
 use crate::bench::BenchCommand;
 use crate::frontend::FrontendCommand;
@@ -39,6 +39,7 @@ impl Cli {
             args.clone(),
             repartition_managed_engine_args::<Self>(&args, Some("serve"))?,
         );
+        let args = expand_dotted_json_args::<Self>(&args, &["bench", "serve"])?;
         let cli = <Self as Parser>::try_parse_from(&args)?;
         if let Command::Frontend(command) = &cli.command {
             command.debug_cli(&original_args, &args);
