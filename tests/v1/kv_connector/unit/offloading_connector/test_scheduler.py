@@ -59,6 +59,7 @@ from vllm.config import (
     ParallelConfig,
     SpeculativeConfig,
 )
+from vllm.config.cache import PrefixCachingMode
 from vllm.distributed.kv_events import MEDIUM_CPU, BlockRemoved, BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
@@ -10471,11 +10472,13 @@ class TestEagle:
 
     @pytest.mark.cpu_test
     @pytest.mark.parametrize("async_scheduling", [True, False])
+    @pytest.mark.parametrize("prefix_caching_mode", ["block", "snapshot"])
     @pytest.mark.parametrize("num_lookahead, expected_blocks", [(1, 4), (5, 2)])
     def test_lookahead_store_includes_block_hashed_by_sampled_token(
         self,
         request_runner,
         async_scheduling: bool,
+        prefix_caching_mode: PrefixCachingMode,
         num_lookahead: int,
         expected_blocks,
     ):
@@ -10493,6 +10496,7 @@ class TestEagle:
             async_scheduling=async_scheduling,
             blocks_per_chunk=blocks_per_chunk,
             speculative_config=spec,
+            prefix_caching_mode=prefix_caching_mode,
         )
         connector = runner.scheduler_connector
         assert connector.supports_lookahead_block_hashes(
@@ -11610,6 +11614,25 @@ class TestMambaHybridOffloadServing:
 
     def test_stored_mamba_checkpoint_is_reusable(self):
         assert self._roundtrip_served_tokens(self._make_scheduler()) == 16
+
+    def test_state_is_not_loaded_for_a_shorter_prefix(self):
+        """The attention hit ends at 28, inside the second Mamba block. The
+        state at 32 is stored, but it includes tokens after the hit."""
+        init_none_hash(sha256)
+        scheduler = self._make_scheduler()
+        request = Request(
+            request_id="req",
+            prompt_token_ids=list(range(36)),
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(self.BLOCK, sha256),
+        )
+        scheduler.on_new_request(request)
+        evicted = scheduler._req_status["req"].group_states[0].offload_keys[7]
+        _as_mock(scheduler.manager.lookup).side_effect = lambda keys, ctx: [
+            LookupResult.MISS if key == evicted else LookupResult.HIT for key in keys
+        ]
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (16, True)
 
 
 def _make_real_dcp_offload_scheduler(cache_hit_alignment=4, hash_size=4):

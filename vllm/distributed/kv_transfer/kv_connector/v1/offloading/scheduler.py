@@ -642,7 +642,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         tokens_per_chunk = group_config.tokens_per_chunk
         offload_keys = group_state.offload_keys
         max_for_group = min(max_hit_size_tokens, len(offload_keys) * tokens_per_chunk)
-        if req_status.max_load_tokens is not None:
+        # A recurrent state is only valid at the end of its chunk.
+        if req_status.max_load_tokens is not None or group_config.requires_cow_source:
             max_for_group = round_down(max_for_group, tokens_per_chunk)
         start_chunk_idx = req_status.num_locally_computed_tokens // tokens_per_chunk
         if max_for_group - req_status.num_locally_computed_tokens < tokens_per_chunk:
