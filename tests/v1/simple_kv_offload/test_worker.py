@@ -10,6 +10,7 @@ read partially written / stale blocks and silently corrupt the CPU cache.
 from __future__ import annotations
 
 import mmap
+import os
 import time
 from unittest.mock import MagicMock
 
@@ -226,7 +227,7 @@ def test_deferred_store_waits_for_draft_forward(active_cpu_offload_connector):
 
 
 def _launch_and_wait(
-    backend: DmaCopyBackend,
+    backend: DmaCopyBackend | DiskBackend,
     block_ids: list[int],
     *,
     is_store: bool,
@@ -798,6 +799,97 @@ def test_disk_backend_alignment_only_required_for_direct_io(
     _init()
     try:
         assert disk_path.stat().st_size == num_blocks * block_bytes
+    finally:
+        backend.shutdown()
+
+
+def test_disk_backend_partial_io_completes_round_trip(tmp_path, monkeypatch):
+    """POSIX allows preadv/pwritev to return fewer bytes than requested.
+
+    Capping each syscall below one layer's bytes-per-block forces multiple
+    retries across iovec boundaries on both store and load, and truncating
+    the file afterward verifies EOF raises instead of looping forever.
+    """
+    monkeypatch.setattr(
+        "vllm.v1.simple_kv_offload.disk_backend.pin_tensor", lambda t: None
+    )
+    monkeypatch.setattr(
+        "vllm.v1.simple_kv_offload.disk_backend.unpin_tensor",
+        lambda t: None,
+        raising=False,
+    )
+    real_pwritev = os.pwritev
+    real_preadv = os.preadv
+    cap_bytes = 1500
+    write_calls = 0
+    read_calls = 0
+
+    def _slice_iov(buffers, limit: int):
+        out = []
+        rem = limit
+        for buf in buffers:
+            if rem <= 0:
+                break
+            mv = memoryview(buf)
+            out.append(mv[:rem] if mv.nbytes > rem else mv)
+            rem -= min(mv.nbytes, rem)
+        return out
+
+    def capped_pwritev(fd, buffers, offset):
+        nonlocal write_calls
+        write_calls += 1
+        return real_pwritev(fd, _slice_iov(buffers, cap_bytes), offset)
+
+    def capped_preadv(fd, buffers, offset):
+        nonlocal read_calls
+        read_calls += 1
+        return real_preadv(fd, _slice_iov(buffers, cap_bytes), offset)
+
+    monkeypatch.setattr(os, "pwritev", capped_pwritev)
+    monkeypatch.setattr(os, "preadv", capped_preadv)
+
+    num_blocks, block_bytes = 4, 4096
+    gpu = {
+        "k": (torch.arange(num_blocks * block_bytes, device="cuda") % 127)
+        .to(torch.int8)
+        .view(num_blocks, block_bytes),
+        "v": ((torch.arange(num_blocks * block_bytes, device="cuda") + 31) % 127)
+        .to(torch.int8)
+        .view(num_blocks, block_bytes),
+    }
+    expected = {name: t.clone() for name, t in gpu.items()}
+    total_bytes = block_bytes * len(gpu)
+    disk_path = tmp_path / "partial-io.bin"
+    backend = DiskBackend()
+    backend.init(
+        gpu,
+        gpu["k"].device,
+        torch.cuda.Stream(),
+        torch.cuda.Stream(),
+        str(disk_path),
+        num_blocks,
+        total_bytes,
+        use_page_cache=True,
+    )
+    blocks = list(range(num_blocks))
+    try:
+        torch.accelerator.synchronize()
+        _launch_and_wait(backend, blocks, is_store=True)
+        for t in gpu.values():
+            t.zero_()
+        torch.accelerator.synchronize()
+        _launch_and_wait(backend, blocks, is_store=False)
+        for name, t in gpu.items():
+            assert torch.equal(t, expected[name])
+        assert write_calls > num_blocks
+        assert read_calls > num_blocks
+
+        os.truncate(disk_path, cap_bytes)
+        with pytest.raises(
+            OSError,
+            match=f"Short read: expected {total_bytes} bytes, got {cap_bytes}",
+        ):
+            backend._readv_slot(0, 0)
     finally:
         backend.shutdown()
 

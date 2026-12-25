@@ -13,6 +13,7 @@ import contextlib
 import os
 import queue
 import threading
+from collections.abc import Callable, Sequence
 
 import torch
 
@@ -252,20 +253,41 @@ class DiskBackend:
             events_list.append((event_idx, event))
 
     def _writev_slot(self, buf_slot: int, file_offset: int) -> None:
-        written = os.pwritev(self._fd, self._store_slot_views[buf_slot], file_offset)
-        if written < self._total_block_bytes:
-            raise OSError(
-                f"Short write: expected {self._total_block_bytes} bytes, "
-                f"wrote {written}"
-            )
+        self._io_slot(
+            "write", os.pwritev, self._store_slot_views[buf_slot], file_offset
+        )
 
     def _readv_slot(self, buf_slot: int, file_offset: int) -> None:
-        bytes_read = os.preadv(self._fd, self._load_slot_views[buf_slot], file_offset)
-        if bytes_read < self._total_block_bytes:
-            raise OSError(
-                f"Short read: expected {self._total_block_bytes} bytes, "
-                f"read {bytes_read}"
-            )
+        self._io_slot("read", os.preadv, self._load_slot_views[buf_slot], file_offset)
+
+    def _io_slot(
+        self,
+        op_name: str,
+        io_fn: Callable[[int, Sequence[memoryview], int], int],
+        views: list[memoryview],
+        file_offset: int,
+    ) -> None:
+        total = self._total_block_bytes
+        transferred = io_fn(self._fd, views, file_offset)
+        if transferred == total:
+            return
+        done = transferred
+        remaining = views
+        while done < total:
+            if transferred <= 0:
+                raise OSError(f"Short {op_name}: expected {total} bytes, got {done}")
+            skip = transferred
+            next_views: list[memoryview] = []
+            for mv in remaining:
+                nbytes = mv.nbytes
+                if skip >= nbytes:
+                    skip -= nbytes
+                    continue
+                next_views.append(mv[skip:] if skip else mv)
+                skip = 0
+            remaining = next_views
+            transferred = io_fn(self._fd, remaining, file_offset + done)
+            done += transferred
 
     def _load_loop(
         self,
