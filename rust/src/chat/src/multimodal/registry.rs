@@ -136,8 +136,9 @@ impl MultimodalRegistry {
     /// by the image's size alone: its replacements read nothing of a
     /// preprocessed batch but `feature_token_counts` and `item_sizes`, and its
     /// processor's token count does not depend on the request's token budget.
-    /// A frontend that leaves preprocessing to a remote worker serves the
-    /// images of only these specs.
+    /// A frontend that leaves preprocessing to a remote worker reads only the
+    /// headers of these specs' images, and preprocesses the images of the others
+    /// itself to expand them.
     pub fn expand_images_by_size(&mut self, spec_name: &'static str) -> &mut Self {
         self.image_expansion_by_size.insert(spec_name);
         self

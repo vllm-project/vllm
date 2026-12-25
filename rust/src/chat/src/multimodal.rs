@@ -1085,7 +1085,7 @@ pub(crate) async fn finalize_rendered_prompt(
             .await?,
         ),
         None => MmInputs::Images(
-            info.expand_encoded_images(media_parts, &mut prompt_token_ids)
+            info.expand_encoded_images(media_parts, &mut prompt_token_ids, max_model_len)
                 .instrument(span)
                 .await?,
         ),
@@ -1875,6 +1875,51 @@ mod tests {
         test_info_with_limits(model_type, config, tokenizer, HashMap::new())
     }
 
+    /// [`test_info`] with the checkpoint's image processor config.
+    fn test_info_with_image_config(
+        model_type: &str,
+        config: serde_json::Value,
+        image_config: &str,
+        tokenizer: TestTokenizer,
+    ) -> MultimodalModelInfo {
+        let context = MultimodalModelContext {
+            model_id: format!("{model_type}-test"),
+            model_type: Some(model_type.to_string()),
+            config,
+            tokenizer: TokenizerResolver(Arc::new(tokenizer)),
+        };
+        from_context(
+            context,
+            PreProcessorConfig::from_json(image_config).unwrap(),
+            PreProcessorConfig::default(),
+            PreProcessorConfig::default(),
+            HashMap::new(),
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("{model_type} multimodal support should resolve"))
+    }
+
+    fn pixtral_tokenizer() -> TestTokenizer {
+        TestTokenizer::new()
+            .with_regular_token("[IMG]", 1010)
+            .with_regular_token("[IMG_BREAK]", 1012)
+            .with_regular_token("[IMG_END]", 1013)
+    }
+
+    fn mistral3_info() -> MultimodalModelInfo {
+        test_info_with_image_config(
+            "mistral3",
+            serde_json::json!({
+                "model_type": "mistral3",
+                "image_token_index": 1010,
+                "spatial_merge_size": 2,
+                "vision_config": {"model_type": "pixtral", "patch_size": 14}
+            }),
+            r#"{"patch_size": 14}"#,
+            pixtral_tokenizer(),
+        )
+    }
+
     fn llama4_info() -> MultimodalModelInfo {
         let config = serde_json::json!({
             "model_type": "llama4",
@@ -2321,6 +2366,43 @@ mod tests {
         );
     }
 
+    fn nemotron_vl_tiled_info() -> MultimodalModelInfo {
+        test_info(
+            "NemotronH_Nano_Omni_Reasoning_V3",
+            serde_json::json!({
+                "model_type": "NemotronH_Nano_Omni_Reasoning_V3",
+                "patch_size": 16,
+                "downsample_ratio": 0.5,
+                "force_image_size": 512,
+                "norm_mean": [0.48145466, 0.4578275, 0.40821073],
+                "norm_std": [0.26862954, 0.26130258, 0.27577711],
+            }),
+            TestTokenizer::new()
+                .with_regular_token("<image>", 1018)
+                .with_regular_token("<img>", 1019)
+                .with_regular_token("</img>", 1020),
+        )
+    }
+
+    fn lfm2_vl_info() -> MultimodalModelInfo {
+        let mut tokenizer = TestTokenizer::new()
+            .with_regular_token("<image>", 396)
+            .with_regular_token("<|img_thumbnail|>", 497)
+            .with_regular_token("<|image_start|>", 498)
+            .with_regular_token("<|image_end|>", 499);
+        for (row, column) in itertools::iproduct!(1..=10, 1..=10) {
+            tokenizer = tokenizer.with_regular_token(
+                format!("<|img_row_{row}_col_{column}|>"),
+                1000 + 10 * row + column,
+            );
+        }
+        test_info(
+            "lfm2_vl",
+            serde_json::json!({"model_type": "lfm2_vl", "image_token_id": 396}),
+            tokenizer,
+        )
+    }
+
     pub(super) fn nemotron_omni_info() -> MultimodalModelInfo {
         let tokenizer = TestTokenizer::new()
             .with_regular_token("<image>", 1018)
@@ -2667,31 +2749,7 @@ mod tests {
     async fn mistral3_images_of_different_sizes_are_not_padded() {
         use vllm_engine_core_client::protocol::multimodal::MmKwargValue;
 
-        let tokenizer = TestTokenizer::new()
-            .with_regular_token("[IMG]", 1010)
-            .with_regular_token("[IMG_BREAK]", 1012)
-            .with_regular_token("[IMG_END]", 1013);
-        let config = serde_json::json!({
-            "model_type": "mistral3",
-            "image_token_index": 1010,
-            "spatial_merge_size": 2,
-            "vision_config": {"model_type": "pixtral", "patch_size": 14}
-        });
-        let context = MultimodalModelContext {
-            model_id: "mistral3-test".to_string(),
-            model_type: Some("mistral3".to_string()),
-            config,
-            tokenizer: TokenizerResolver(Arc::new(tokenizer)),
-        };
-        let info = from_context(
-            context,
-            PreProcessorConfig::from_json(r#"{"patch_size": 14}"#).unwrap(),
-            PreProcessorConfig::default(),
-            PreProcessorConfig::default(),
-            HashMap::new(),
-        )
-        .unwrap()
-        .expect("Mistral 3 multimodal support");
+        let info = mistral3_info();
         let small = MediaContentPart::ImageUrl {
             url: ONE_PIXEL_PNG.to_string().into(),
             detail: None,
@@ -4133,17 +4191,26 @@ mod tests {
         raw
     }
 
-    /// A worker preprocesses the image a frontend expanded by size, and takes
-    /// no `detail` with it. For every spec registered to expand by size, the
+    /// A worker preprocesses the image a frontend expanded, and takes no
+    /// `detail` with it. For every image spec, expanded by size or not, the
     /// frontend's expansion is the worker's, whatever the `detail` and the
     /// token budget.
     #[tokio::test]
-    async fn images_expanded_by_size_match_full_preprocessing() {
+    async fn encoded_images_expand_as_the_worker_expands_them() {
         use llm_multimodal::ImageDetail;
         use vllm_llm::EncodedImage;
 
-        let models: Vec<(&'static str, MultimodalModelInfo)> = vec![
+        let by_size: Vec<(&'static str, MultimodalModelInfo)> = vec![
             ("deepseek_v41", deepseek_v41_info()),
+            (
+                "dots_ocr",
+                test_info_with_image_config(
+                    "dots_ocr",
+                    serde_json::json!({"model_type": "dots_ocr", "image_token_id": 151_665}),
+                    r#"{"patch_size": 14, "temporal_patch_size": 1, "merge_size": 2}"#,
+                    TestTokenizer::new().with_regular_token("<|imgpad|>", 151_665),
+                ),
+            ),
             (
                 "gemma4",
                 test_info(
@@ -4168,6 +4235,14 @@ mod tests {
             (
                 "glm53_flash",
                 glm53_flash_info(PreProcessorConfig::default()),
+            ),
+            (
+                "hunyuan_vl",
+                test_info(
+                    "hunyuan_vl",
+                    serde_json::json!({"model_type": "hunyuan_vl", "image_token_id": 120_120}),
+                    TestTokenizer::new().with_regular_token("<image>", 120_120),
+                ),
             ),
             ("hy_v4_vl", hy4_vl_info()),
             (
@@ -4202,6 +4277,7 @@ mod tests {
                 ),
             ),
             ("kimi_k3", kimi_k3_info()),
+            ("lfm2_vl", lfm2_vl_info()),
             (
                 "llava",
                 test_info(
@@ -4241,6 +4317,7 @@ mod tests {
                 ),
             ),
             ("muse_spark", muse_spark_info()),
+            ("nemotron_vl_tiled", nemotron_vl_tiled_info()),
             (
                 "phi3_v",
                 test_info(
@@ -4250,6 +4327,24 @@ mod tests {
                         "img_processor": {"num_img_tokens": 144}
                     }),
                     TestTokenizer::new().with_regular_token("<|image|>", 555),
+                ),
+            ),
+            (
+                "qwen2_5_omni",
+                test_info(
+                    "qwen2_5_omni",
+                    serde_json::json!({
+                        "model_type": "qwen2_5_omni",
+                        "thinker_config": {
+                            "audio_token_index": 151_646,
+                            "image_token_index": QWEN3_IMAGE_PAD_ID,
+                            "video_token_index": QWEN3_VIDEO_PAD_ID,
+                        }
+                    }),
+                    TestTokenizer::new()
+                        .with_regular_token("<|AUDIO|>", 151_646)
+                        .with_regular_token("<|IMAGE|>", QWEN3_IMAGE_PAD_ID)
+                        .with_regular_token("<|VIDEO|>", QWEN3_VIDEO_PAD_ID),
                 ),
             ),
             (
@@ -4281,11 +4376,33 @@ mod tests {
             ),
         ];
 
-        let registry = models::test_helpers::builtin();
         assert_eq!(
-            models.iter().map(|&(name, _)| name).collect::<HashSet<_>>(),
-            registry.image_expansion_by_size
+            by_size.iter().map(|&(name, _)| name).collect::<HashSet<_>>(),
+            models::test_helpers::builtin().image_expansion_by_size
         );
+        let by_preprocessing = [
+            ("llama4", llama4_info()),
+            // A spec registered to expand by size, whose Pixtral tower does not.
+            (
+                "llava",
+                test_info(
+                    "llava",
+                    serde_json::json!({
+                        "model_type": "llava",
+                        "image_token_index": 1010,
+                        "vision_config": {
+                            "model_type": "pixtral",
+                            "patch_size": 16,
+                            "image_size": 1024
+                        }
+                    }),
+                    pixtral_tokenizer(),
+                ),
+            ),
+            ("mistral3", mistral3_info()),
+            ("nemotron_vl", nemotron_omni_info()),
+            ("step3_vl", step5_vl_info()),
+        ];
 
         let images = [
             solid_png(64, 64),
@@ -4304,7 +4421,7 @@ mod tests {
             images.iter().map(part).collect::<Vec<_>>()
         };
 
-        for (name, info) in &models {
+        for (name, info) in by_size.iter().chain(&by_preprocessing) {
             let image = info.image.as_ref().unwrap_or_else(|| panic!("{name}: no image support"));
             assert_eq!(image.spec.raw.name(), *name);
             let mut prompt = vec![10];
@@ -4313,7 +4430,8 @@ mod tests {
                 prompt.push(text_token);
             }
 
-            for max_model_len in [8192, 64] {
+            // 1600 tokens hold some of the images at a reduced size.
+            for max_model_len in [8192, 1600, 64] {
                 let mut worker_tokens = prompt.clone();
                 let features = info
                     .prepare_multimodal(
@@ -4340,7 +4458,11 @@ mod tests {
                 for detail in [None, Some(ImageDetail::Low), Some(ImageDetail::High)] {
                     let mut tokens = prompt.clone();
                     let encoded = info
-                        .expand_encoded_images(parts(detail, uuid.clone()), &mut tokens)
+                        .expand_encoded_images(
+                            parts(detail, uuid.clone()),
+                            &mut tokens,
+                            Some(max_model_len),
+                        )
                         .await
                         .unwrap_or_else(|error| panic!("{name}: {error}"));
                     assert_eq!(tokens, worker_tokens, "{name} {max_model_len} {detail:?}");
@@ -4350,10 +4472,10 @@ mod tests {
         }
     }
 
-    /// Images a worker could not expand to the frontend's tokens, and other
-    /// media, are the caller's error rather than a guess at the tokens.
+    /// Media the frontend cannot send a worker as encoded images is the
+    /// caller's error.
     #[tokio::test]
-    async fn encoded_images_reject_what_size_does_not_settle() {
+    async fn encoded_images_reject_other_media_and_unsent_options() {
         let image = |max_long_side_pixel| MediaContentPart::ImageUrl {
             url: Arc::new(format!(
                 "data:image/png;base64,{}",
@@ -4370,42 +4492,21 @@ mod tests {
             fps: None,
             max_long_side_pixel: None,
         };
-        // A spec registered to expand by size, whose Pixtral tower does not.
-        let llava_pixtral = test_info(
-            "llava",
-            serde_json::json!({
-                "model_type": "llava",
-                "image_token_index": 1010,
-                "vision_config": {
-                    "model_type": "pixtral",
-                    "patch_size": 16,
-                    "image_size": 1024
-                }
-            }),
-            TestTokenizer::new()
-                .with_regular_token("[IMG]", 1010)
-                .with_regular_token("[IMG_BREAK]", 1012)
-                .with_regular_token("[IMG_END]", 1013),
-        );
-
         let mut errors = String::new();
         for (info, part) in [
             (qwen3_vl_info(), video),
             (qwen3_vl_info(), image(Some(512))),
-            (llama4_info(), image(None)),
-            (llava_pixtral, image(None)),
         ] {
             let mut tokens = vec![1];
             tokens.extend_from_slice(&info.image.as_ref().unwrap().placeholder.marker_token_ids);
-            let error = info.expand_encoded_images(vec![part], &mut tokens).await.unwrap_err();
+            let error =
+                info.expand_encoded_images(vec![part], &mut tokens, None).await.unwrap_err();
             assert!(error.kind().is_invalid_request(), "{error:?}");
             errors.push_str(&format!("{error}\n"));
         }
         expect![[r#"
             unsupported multimodal content: media other than images with a remote worker
             unsupported multimodal content: max_long_side_pixel with a remote worker
-            unsupported multimodal content: images of this model with a remote worker
-            unsupported multimodal content: images of this model with a remote worker
         "#]]
         .assert_eq(&errors);
     }

@@ -137,12 +137,12 @@ impl MultimodalModelInfo {
     }
 
     /// Expand the image placeholders of a prompt whose images a remote worker
-    /// preprocesses, reading only each image's header. Returns the encoded
-    /// images in prompt order.
+    /// preprocesses. Returns the encoded images in prompt order.
     pub(super) async fn expand_encoded_images(
         &self,
         media_parts: Vec<MediaContentPart>,
         prompt_token_ids: &mut Vec<u32>,
+        max_model_len: Option<usize>,
     ) -> Result<Vec<EncodedImage>> {
         self.validate_mm_limits(&media_parts)?;
         let uuids = media_parts.iter().map(encoded_image_uuid).collect::<Result<Vec<_>>>()?;
@@ -150,9 +150,7 @@ impl MultimodalModelInfo {
             .image
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Image))?;
-        if !support.spec.expands_by_size {
-            return Err(unsupported_expansion());
-        }
+        let context = self.vision_preprocessing_context(prompt_token_ids, max_model_len);
 
         let mut frames = Vec::with_capacity(media_parts.len());
         for input in self.media_tracker().fetch_images(media_parts).await? {
@@ -161,7 +159,7 @@ impl MultimodalModelInfo {
         let prepared = PreparedMedia::from_preprocessed(
             Modality::Image,
             support.placeholder.clone(),
-            self.image_replacements_by_size(support, &frames)?,
+            self.image_replacements(support, &frames, context).await?,
             Vec::new(),
         );
         let ranges = expand_prompt_token_ids(prompt_token_ids, &[prepared])?
@@ -185,6 +183,28 @@ impl MultimodalModelInfo {
             .collect())
     }
 
+    /// The replacements of the images: from their sizes where those settle
+    /// them, else from preprocessing the images and dropping the tensors.
+    async fn image_replacements(
+        &self,
+        support: &VisionModalitySupport,
+        frames: &[Arc<ImageFrame>],
+        context: VisionPreprocessingContext,
+    ) -> Result<Vec<PromptReplacement>> {
+        if support.spec.expands_by_size {
+            match self.image_replacements_by_size(support, frames) {
+                // Some checkpoints of the spec need a field only preprocessing
+                // fills, such as LLaVA with a Pixtral tower.
+                Err(Error::MultimodalSpec(ModelRegistryError::InvalidPreprocessedField {
+                    ..
+                })) => {}
+                result => return result,
+            }
+        }
+        let preprocessed = self.preprocess_images(support, frames, context).await?;
+        support.spec.prompt_replacements_for(&self.context, &preprocessed)
+    }
+
     /// The replacements the spec would make from the images' preprocessed
     /// batch, made from a batch that has their sizes but no tensors.
     fn image_replacements_by_size(
@@ -203,23 +223,8 @@ impl MultimodalModelInfo {
             token_counts,
             sizes,
         );
-        support
-            .spec
-            .prompt_replacements_for(&self.context, &batch)
-            .map_err(|error| match error {
-                // Some checkpoints of the spec need a field only preprocessing
-                // fills, such as LLaVA with a Pixtral tower.
-                Error::MultimodalSpec(ModelRegistryError::InvalidPreprocessedField { .. }) => {
-                    unsupported_expansion()
-                }
-                error => error,
-            })
+        support.spec.prompt_replacements_for(&self.context, &batch)
     }
-}
-
-/// The error for an image whose placeholder only preprocessing can expand.
-fn unsupported_expansion() -> Error {
-    Error::UnsupportedMultimodalContent("images of this model with a remote worker")
 }
 
 /// The caller's uuid for an image a remote worker preprocesses, which must need

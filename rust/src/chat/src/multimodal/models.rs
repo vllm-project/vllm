@@ -68,21 +68,26 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         .preprocess_images_separately("llava");
 
     // Checked against full preprocessing by
-    // `images_expanded_by_size_match_full_preprocessing`.
+    // `encoded_images_expand_as_the_worker_expands_them`.
     for spec_name in [
         "deepseek_v41",
+        "dots_ocr",
         "gemma4",
         "glm53_flash",
+        "hunyuan_vl",
         "hy_v4_vl",
         "inkling",
         "inkling2",
         "kimi_k25",
         "kimi_k3",
+        "lfm2_vl",
         "llava",
         "llava_next",
         "minimax_m3",
         "muse_spark",
+        "nemotron_vl_tiled",
         "phi3_v",
+        "qwen2_5_omni",
         "qwen3_omni",
         "qwen3_vl",
         "qwen_vl",
