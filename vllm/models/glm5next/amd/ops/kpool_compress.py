@@ -16,6 +16,9 @@ from typing import Any
 
 import torch
 
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    get_fp8_min_max,
+)
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     DispatchSpec,
     TritonWarmupTensor,
@@ -71,6 +74,103 @@ def _hadamard128(x):
     x = _hadamard128_stage(x, 2, 32)
     x = _hadamard128_stage(x, 1, 64)
     return x * 0.08838834764831845  # 1/sqrt(128)
+
+
+# Fused Hadamard-128 rotation and FP8 quantization of the index query.
+
+
+@triton.jit
+def _fwht_stage(x, N: tl.constexpr, GROUPS: tl.constexpr, STRIDE: tl.constexpr):
+    # One FWHT butterfly stage on a flat tensor of N = GROUPS*2*STRIDE elems.
+    x3 = tl.reshape(x, (GROUPS, 2, STRIDE))
+    x3 = tl.trans(x3, 0, 2, 1)
+    a, b = tl.split(x3)
+    x3 = tl.join(a + b, a - b)
+    x3 = tl.trans(x3, 0, 2, 1)
+    return tl.reshape(x3, (N,))
+
+
+@triton.jit
+def _fwht_quant_kernel(
+    q_ptr,
+    qout_ptr,
+    sout_ptr,
+    n_rows,
+    BLOCK_R: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    USE_FNUZ: tl.constexpr,
+):
+    """Fused Hadamard-128 rotation + per-row absmax FP8 (ue8m0) quant.
+
+    Each row uses fp32 butterflies and scaling, rounds to bf16, then applies
+    absmax quantization with a power-of-two scale, in the platform's FP8.
+    """
+    pid = tl.program_id(0)
+    rows = pid * BLOCK_R + tl.arange(0, BLOCK_R)
+    rmask = rows < n_rows
+    offs = tl.arange(0, 128)
+    x = tl.load(
+        q_ptr + rows[:, None] * 128 + offs[None, :], mask=rmask[:, None], other=0.0
+    ).to(tl.float32)
+
+    # Flatten so each row's 128 lanes stay contiguous (2*STRIDE divides 128).
+    N: tl.constexpr = BLOCK_R * 128
+    x = tl.reshape(x, (N,))
+    x = _fwht_stage(x, N, BLOCK_R * 64, 1)
+    x = _fwht_stage(x, N, BLOCK_R * 32, 2)
+    x = _fwht_stage(x, N, BLOCK_R * 16, 4)
+    x = _fwht_stage(x, N, BLOCK_R * 8, 8)
+    x = _fwht_stage(x, N, BLOCK_R * 4, 16)
+    x = _fwht_stage(x, N, BLOCK_R * 2, 32)
+    x = _fwht_stage(x, N, BLOCK_R, 64)
+    x = x * 0.08838834764831845  # 1/sqrt(128), exact in fp32
+
+    # Match the unfused path's bf16 materialization before quantizing.
+    x = x.to(tl.bfloat16).to(tl.float32)
+    x = tl.reshape(x, (BLOCK_R, 128))
+
+    absmax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-4)
+    scale = tl.exp2(tl.ceil(tl.log2(absmax * (1.0 / FP8_MAX))))
+    y = tl.minimum(tl.maximum(x / scale[:, None], -FP8_MAX), FP8_MAX)
+    fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+    y = y.to(fp8_dtype)
+
+    tl.store(qout_ptr + rows[:, None] * 128 + offs[None, :], y, mask=rmask[:, None])
+    tl.store(sout_ptr + rows, scale, mask=rmask)
+
+
+def fwht128_quant_fp8(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate each 128-wide row by the Hadamard-128 transform, then FP8-quant.
+
+    Args:
+        q: `[rows, 128]` bf16 — one head vector per row.
+
+    Returns:
+        (q_fp8 `[rows, 128]` in the platform's FP8 dtype, scale `[rows, 1]`
+        float32).
+
+    """
+    assert q.ndim == 2 and q.shape[1] == 128, q.shape
+    assert q.dtype == torch.bfloat16
+    assert q.is_contiguous()
+    n_rows = q.shape[0]
+    q_fp8 = torch.empty((n_rows, 128), dtype=FP8_DTYPE, device=q.device)
+    q_scale = torch.empty((n_rows, 1), dtype=torch.float32, device=q.device)
+    if n_rows == 0:
+        return q_fp8, q_scale
+    BLOCK_R = 32
+    grid = (triton.cdiv(n_rows, BLOCK_R),)
+    _fwht_quant_kernel[grid](
+        q,
+        q_fp8,
+        q_scale,
+        n_rows,
+        BLOCK_R=BLOCK_R,
+        FP8_MAX=get_fp8_min_max()[1],
+        USE_FNUZ=current_platform.is_fp8_fnuz(),
+        num_warps=2,
+    )
+    return q_fp8, q_scale
 
 
 # Fused pool compression and cache write.

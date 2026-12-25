@@ -78,6 +78,35 @@ def _valid_deep_gemm_shape(M: int, N: int, K: int) -> bool:
     return align <= M and N % align == 0 and K % align == 0
 
 
+def _use_deep_gemm_for_shape(M: int, N: int, K: int) -> bool:
+    """N is the intermediate width after applying the activation."""
+    if not _valid_deep_gemm_shape(M, N, K):
+        align = get_mk_alignment_for_contiguous_layout()[0]
+        logger.debug_once(
+            "DeepGemm disabled due to unaligned problem size. "
+            "M: %s, N: %s, K: %s. M should >= %s "
+            "and N and K must be multiples of %s. "
+            "This is not an error and we will fall back to triton.",
+            M,
+            N,
+            K,
+            align,
+            align,
+        )
+        return False
+    if N <= 512:
+        logger.debug_once(
+            "DeepGemm disabled for N <= 512. M: %s, N: %s, K: %s. "
+            "This means we will fallback to triton "
+            "for this specific shape for further speed up.",
+            M,
+            N,
+            K,
+        )
+        return False
+    return True
+
+
 def _valid_deep_gemm(
     hidden_states: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
 ) -> bool:
@@ -91,31 +120,7 @@ def _valid_deep_gemm(
 
     M = hidden_states.size(0)
     _, K, N = w2.size()
-
-    align = get_mk_alignment_for_contiguous_layout()[0]
-
-    if not _valid_deep_gemm_shape(M, N, K):
-        logger.debug_once(
-            "DeepGemm disabled due to unaligned problem size. "
-            "M: %s, N: %s, K: %s. M should >= %s "
-            "and N and K must be multiples of %s. "
-            "This is not an error and we will fall back to triton.",
-            M,
-            N,
-            K,
-            align,
-            align,
-        )
-        return False
-    elif N <= 512:
-        logger.debug_once(
-            "DeepGemm disabled for N <= 512. M: %s, N: %s, K: %s. "
-            "This means we will fallback to triton "
-            "for this specific shape for further speed up.",
-            M,
-            N,
-            K,
-        )
+    if not _use_deep_gemm_for_shape(M, N, K):
         return False
 
     if w1.dtype != torch.float8_e4m3fn or w2.dtype != torch.float8_e4m3fn:
@@ -187,6 +192,29 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         )
         self.gemm1_beta = (
             quant_config.gemm1_beta if quant_config.gemm1_beta is not None else 0.0
+        )
+
+    @property
+    def _sm100_ue8m0(self) -> bool:
+        return (
+            current_platform.is_device_capability_family(100)
+            and DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0
+        )
+
+    @property
+    def expects_unquantized_inputs(self) -> bool:
+        # Mirror the NoDPEP branch of maybe_make_prepare_finalize.
+        par = self.moe_config.moe_parallel_config
+        return (
+            self._sm100_ue8m0
+            and not self.mxfp8
+            and self.block_shape == [128, 128]
+            and self.moe_config.in_dtype in (torch.bfloat16, torch.float16)
+            and self.a1_scale is None
+            and par.dp_size == 1
+            and par.pcp_size == 1
+            and not par.use_all2all_kernels
+            and not par.use_passthrough_all2all
         )
 
     @staticmethod
@@ -388,7 +416,6 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ):
-        assert a1q_scale is not None
         assert a2_scale is None
         assert self.block_shape is not None
         assert self.w1_scale is not None
@@ -407,10 +434,7 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         # The prefix-sum layout needs the activation quant to skip padding,
         # which the fused SM100 UE8M0 kernels do; MXFP8 is only tested there
         # with ReLU².
-        sm100_ue8m0 = (
-            current_platform.is_device_capability_family(100)
-            and DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0
-        )
+        sm100_ue8m0 = self._sm100_ue8m0
         gated = activation in (
             MoEActivation.SILU,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
@@ -428,6 +452,7 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         inv_perm = None
         expert_ids = None
         if grouped_input:
+            assert a1q_scale is not None
             assert align_used is not None
             assert topk_ids.size(1) == 1
             assert expert_tokens_meta is not None
@@ -452,6 +477,9 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             a1q_perm = _resize_cache(
                 workspace13.view(dtype=torch.float8_e4m3fn), (M_sum, K)
             )
+            if a1q_scale is None and not a1q.is_contiguous():
+                # Strided inputs use the Triton quantizer, with a different epsilon.
+                a1q, a1q_scale = per_token_group_quant_fp8(a1q, 128)
             a1q, a1q_scale, grouped_layout, inv_perm, align_used = deepgemm_moe_permute(
                 aq=a1q,
                 aq_scale=a1q_scale,
@@ -464,6 +492,10 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                 # FP8-block keeps the default (128) alignment.
                 block_size=self.block_shape[1] if self.mxfp8 else None,
                 use_psum_layout=use_psum_layout,
+                pack_fp32_ue8m0=sm100_ue8m0
+                and not self.mxfp8
+                and self.block_shape == [128, 128]
+                and (a1q_scale is None or a1q_scale.dtype == torch.float32),
             )
         assert a1q.size(0) == M_sum
 

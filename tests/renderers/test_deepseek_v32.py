@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from unittest.mock import MagicMock
 
 import pytest
 
 from tests.tokenizers_.test_deepseek_v4 import FakeHfTokenizer
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
-from vllm.renderers import BaseRenderer
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers.deepseek_v32 import get_deepseek_v32_tokenizer
 
 
@@ -104,9 +103,7 @@ def test_continue_final_message_through_chat_request():
         add_generation_prompt=False,
         continue_final_message=True,
     )
-    params = BaseRenderer.resolve_chat_params(
-        MagicMock(chat_template_config=None), request.build_chat_params()
-    )
+    params = request.build_chat_params().resolve(ChatTemplateConfig())
     kwargs = params.get_apply_chat_template_kwargs()
 
     prompt = render(request.messages, **kwargs)
