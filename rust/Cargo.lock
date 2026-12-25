@@ -4245,18 +4245,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "subenum"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5eee3fb942ed39f3971438fcc7e05e20717e599e14c5c7cb50edd0df2a44b274"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5336,7 +5324,6 @@ dependencies = [
  "tiktoken-rs",
  "tokenizers",
  "tokio",
- "tokio-stream",
  "tracing",
  "url",
  "uuid",
@@ -5384,7 +5371,6 @@ dependencies = [
  "serde_json",
  "serde_with",
  "strum",
- "subenum",
  "tempfile",
  "thiserror 2.0.21",
  "thiserror-ext",
@@ -5566,7 +5552,6 @@ name = "vllm-mock-engine"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "asynk-strim-attr",
  "clap",
  "futures",
  "rand 0.9.5",
