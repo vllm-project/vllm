@@ -44,6 +44,7 @@ from vllm.distributed.ec_transfer.ec_connector.tiering.primary import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ECConnectorOutput
     from vllm.v1.request import Request
@@ -164,10 +165,17 @@ class ECTieringScheduler(ECCPUScheduler):
         if feature.modality == "prompt_embeds":
             return
         super().prepare_local_save(request, index)
-        if self._tiering_manager is None:
-            return
-        self._tiering_manager.release_prefetch(request.request_id, feature.identifier)
-        if feature.identifier not in self._pending_saves:
+        if self._tiering_manager is not None:
+            self._tiering_manager.release_prefetch(
+                request.request_id, feature.identifier
+            )
+
+    def _prepare_save(self, feature: MultiModalFeatureSpec) -> None:
+        super()._prepare_save(feature)
+        if (
+            self._tiering_manager is None
+            or feature.identifier not in self._pending_saves
+        ):
             return
         self._tiering_manager.register_cpu_save(
             feature.identifier,
@@ -249,6 +257,11 @@ class ECTieringScheduler(ECCPUScheduler):
             self._tiering_manager is not None and self._tiering_manager.has_pending()
         )
         return secondary_pending or super().has_pending_push_work()
+
+    def reset(self) -> None:
+        if self._tiering_manager is not None:
+            self._tiering_manager.reset()
+        super().reset()
 
     def shutdown(self) -> None:
         try:

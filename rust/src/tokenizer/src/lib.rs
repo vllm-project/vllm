@@ -17,7 +17,9 @@ pub mod test_utils;
 mod tiktoken;
 mod unavailable;
 
-pub use checkpoint_json::{CheckpointJsonError, parse_checkpoint_json};
+pub use checkpoint_json::{
+    CheckpointJsonError, ReadCheckpointJsonError, parse_checkpoint_json, read_checkpoint_json,
+};
 pub use error::{Result, TokenizerError};
 pub use hf::HuggingFaceTokenizer;
 pub use incremental::{DecodedText, IncrementalDecoder, TokenAnchor, TokenAttribution};
@@ -36,6 +38,16 @@ pub enum AddedTokens {
     /// None: the base vocabulary only. What [`Tokenizer::encode_ordinary`]
     /// matches.
     None,
+}
+
+/// The token IDs of `encode(text, true)` with their special tokens mask.
+#[derive(Debug, Clone)]
+pub struct EncodingWithSpecialTokensMask {
+    pub token_ids: Vec<u32>,
+    /// One entry per token: `true` for each token the tokenizer added around
+    /// the text, such as BOS, `[CLS]`, `[SEP]` or EOS, and `false` for the
+    /// text's own tokens, including special tokens spelled in it.
+    pub special_tokens_mask: Vec<bool>,
 }
 
 pub trait Tokenizer: Send + Sync {
@@ -59,17 +71,30 @@ pub trait Tokenizer: Send + Sync {
         self.encode_with(text, false, AddedTokens::None)
     }
 
+    /// Equivalent to `encode(text, true)`, also returning the special tokens
+    /// mask of the tokens the tokenizer added around the text.
+    ///
+    /// The default marks no tokens, which is right for backends that add none.
+    fn encode_with_special_tokens_mask(&self, text: &str) -> Result<EncodingWithSpecialTokensMask> {
+        let token_ids = self.encode(text, true)?;
+        let special_tokens_mask = vec![false; token_ids.len()];
+        Ok(EncodingWithSpecialTokensMask {
+            token_ids,
+            special_tokens_mask,
+        })
+    }
+
     /// Decode one token sequence into text.
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String>;
 
-    /// Decode one token ID for per-token metadata, such as logprob token
-    /// strings.
+    /// Return the raw bytes one token ID contributes to decoded text.
     ///
-    /// Unlike sequence decoding, this preserves boundary whitespace encoded in
-    /// token pieces when a backend strips it from an isolated token. Special
-    /// tokens keep their spelling.
-    fn decode_token(&self, token_id: u32) -> Result<String> {
-        self.decode(&[token_id], false)
+    /// Only backends whose decode is the lossy UTF-8 of their tokens' bytes
+    /// joined in order (byte-level BPE, tiktoken) implement this; a token's
+    /// bytes may then hold part of a multi-byte character. Special tokens give
+    /// their spelling. `None` for other backends and for IDs without a token.
+    fn token_bytes(&self, _token_id: u32) -> Option<Vec<u8>> {
+        None
     }
 
     /// Convert one token string into a token ID, returning `None` if the token
