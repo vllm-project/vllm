@@ -5,6 +5,8 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 
+_CUDA_GRID_YZ_LIMIT = 65535
+
 
 @triton.jit
 def kv_cache_scatter_batch_kernel(
@@ -22,11 +24,16 @@ def kv_cache_scatter_batch_kernel(
     num_heads: tl.constexpr,
     content_size: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    SPLIT_GRID: tl.constexpr,
 ):
     layer_idx = tl.program_id(0)
-    flat_token = tl.program_id(1)
-    source_block = flat_token // tokens_per_block
-    token_pos = flat_token % tokens_per_block
+    if SPLIT_GRID:
+        source_block = tl.program_id(1)
+        token_pos = tl.program_id(2)
+    else:
+        flat_token = tl.program_id(1)
+        source_block = flat_token // tokens_per_block
+        token_pos = flat_token % tokens_per_block
     block_idx = tl.load(block_ids_ptr + source_block).to(tl.int64)
     if block_idx * tokens_per_block + token_pos >= total_token_in_kvcache:
         return
@@ -96,9 +103,13 @@ def scatter_kv_caches_batch(
         dtype=torch.int64,
     )
     dest_blocks = async_tensor_h2d(block_ids, device=anchor.device, dtype=torch.int64)
-    kv_cache_scatter_batch_kernel[
-        (len(kv_caches_ptrs), len(block_ids) * tokens_per_block)
-    ](
+    split_grid = len(block_ids) * tokens_per_block > _CUDA_GRID_YZ_LIMIT
+    grid = (
+        (len(kv_caches_ptrs), len(block_ids), tokens_per_block)
+        if split_grid
+        else (len(kv_caches_ptrs), len(block_ids) * tokens_per_block)
+    )
+    kv_cache_scatter_batch_kernel[grid](
         kv_caches_ptrs,
         source_ptrs,
         dest_blocks,
@@ -110,6 +121,7 @@ def scatter_kv_caches_batch(
         num_heads=num_heads,
         content_size=content_size,
         BLOCK_SIZE=128,
+        SPLIT_GRID=split_grid,
     )
 
 
@@ -129,11 +141,16 @@ def kv_cache_gather_batch_kernel(
     num_heads: tl.constexpr,
     content_size: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    SPLIT_GRID: tl.constexpr,
 ):
     layer_idx = tl.program_id(0)
-    flat_token = tl.program_id(1)
-    dest_block = flat_token // tokens_per_block
-    token_pos = flat_token % tokens_per_block
+    if SPLIT_GRID:
+        dest_block = tl.program_id(1)
+        token_pos = tl.program_id(2)
+    else:
+        flat_token = tl.program_id(1)
+        dest_block = flat_token // tokens_per_block
+        token_pos = flat_token % tokens_per_block
     block_idx = tl.load(block_ids_ptr + dest_block).to(tl.int64)
     if block_idx * tokens_per_block + token_pos >= total_token_in_kvcache:
         return
@@ -198,9 +215,13 @@ def gather_kv_caches_batch(
         dtype=torch.int64,
     )
     source_blocks = async_tensor_h2d(block_ids, device=anchor.device, dtype=torch.int64)
-    kv_cache_gather_batch_kernel[
-        (len(kv_caches_ptrs), len(block_ids) * tokens_per_block)
-    ](
+    split_grid = len(block_ids) * tokens_per_block > _CUDA_GRID_YZ_LIMIT
+    grid = (
+        (len(kv_caches_ptrs), len(block_ids), tokens_per_block)
+        if split_grid
+        else (len(kv_caches_ptrs), len(block_ids) * tokens_per_block)
+    )
+    kv_cache_gather_batch_kernel[grid](
         kv_caches_ptrs,
         dest_ptrs,
         source_blocks,
@@ -212,6 +233,7 @@ def gather_kv_caches_batch(
         num_heads=num_heads,
         content_size=content_size,
         BLOCK_SIZE=128,
+        SPLIT_GRID=split_grid,
     )
 
 
