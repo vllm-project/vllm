@@ -55,7 +55,7 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
                     assert tail in cache.pools[gid].block_keys(block)
             if node.resumable:
                 # The chain has every block that a hit needs, and the right ones.
-                table = cache.restore(node)[gid]
+                table = cache.restore(node, [gid])[gid]
                 needed = layout.first_needed(gid, node.position)
                 assert len(table) == cdiv(node.position, size)
                 assert all(b.is_null == (i < needed) for i, b in enumerate(table))
@@ -90,6 +90,7 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         assert num_free == len(idle), "lost block"
         offered = map(id, pool.iter_idle_blocks(num_free))
         assert sorted(offered) == sorted(map(id, idle))
+    assert all(b.ref_cnt for states in cache.held_states.values() for b in states)
     if quiescent:
         assert not cache.tips and not cache.remote_state and not cache.resumed
-        assert not cache.loads and not cache.pending_loads
+        assert not cache.loads and not cache.pending_loads and not cache.held_states

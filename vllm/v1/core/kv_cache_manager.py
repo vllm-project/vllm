@@ -428,7 +428,7 @@ class KVCacheManager:
 
         Returns:
             The blocks, their number of tokens, and how many more tokens of the
-            prefix only some groups have cached.
+            prefix other requests share.
 
         """
         if not self.prefix_cache_lookup_enabled(request):
@@ -844,6 +844,11 @@ class KVCacheManager:
         # additional watermark of headroom for waiting/preempted admissions.
         available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
         required_blocks = num_blocks_to_allocate + watermark_blocks
+        if required_blocks > available_blocks and self.snapshot_cache is not None:
+            # What it keeps for others must not stop it, or it could never finish. Those
+            # of other requests stay: losing them costs more than a preemption.
+            self.snapshot_cache.release_states(request.request_id)
+            available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
         deficit = required_blocks - available_blocks
         if full_sequence_shortfall > 0:
             deficit = max(deficit, full_sequence_shortfall)
@@ -875,6 +880,7 @@ class KVCacheManager:
                     num_local_computed_tokens,
                     remote_state,
                     num_external_computed_tokens > 0 and not delay_cache_blocks,
+                    is_load=num_external_computed_tokens > 0,
                 )
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.

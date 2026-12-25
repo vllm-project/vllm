@@ -124,6 +124,7 @@ def _scheduler(
     match_unit: int | None = None,
     lookahead: int = 0,
     retention_interval: int | None = 0,
+    partial_checkpoints: bool = False,
     **kwargs,
 ) -> Scheduler:
     """A scheduler over the groups of `layout`, built as the engine core does."""
@@ -132,6 +133,7 @@ def _scheduler(
         config.kv_transfer_config = None
     config.cache_config.prefix_caching_mode = mode
     config.cache_config.prefix_match_unit = match_unit
+    config.cache_config.enable_mamba_shared_prefix_checkpoint = partial_checkpoints
     config.parallel_config.decode_context_parallel_size = dcp
     config.num_hash_lookahead_tokens = lookahead
     config._verify_prefix_caching_mode()
@@ -692,6 +694,136 @@ def test_a_state_that_conversations_share_outlives_their_turns():
     assert _hit(scheduler, [*range(32), *[90] * 40]) == 32
 
 
+SYSTEM = [*range(64)]
+
+
+def _run_sharing(scheduler: Scheduler, system: list[int], evict: bool) -> Request:
+    """Make the end of `system` a known fork, then leave a request running that
+    resumed there or, with `evict`, had to save the states there again."""
+    for i in range(3):
+        _run(scheduler, _request(system + [50 + i] * 40))
+    if evict:
+        assert not _hit_if_all_idle_go(scheduler, system)
+    return _start(scheduler, _request(system + [60] * 90, 60), num_steps=20)
+
+
+def _hit_if_all_idle_go(scheduler: Scheduler, shared: list[int]) -> int:
+    pool = scheduler.kv_cache_manager.block_pool
+    taken = pool.get_new_blocks(pool.get_num_free_blocks())
+    _check(scheduler)
+    hit = _hit(scheduler, shared + [90] * 40)
+    pool.free_blocks(taken)
+    return hit
+
+
+@pytest.mark.parametrize("evict", [False, True], ids=["resumed", "saved"])
+@pytest.mark.parametrize("layout", ["mamba", "kimi", "swa", "conv", "swa+mamba"])
+def test_a_shared_prefix_in_use_stays_reusable(layout: str, evict: bool):
+    """A request keeps the attention KV of the prefix it shares. Others could not
+    use that without the states there."""
+    scheduler = _scheduler(layout, 128)
+    _run_sharing(scheduler, SYSTEM, evict)
+    assert _hit_if_all_idle_go(scheduler, SYSTEM) == 64
+    _run(scheduler)
+    assert not _hit_if_all_idle_go(scheduler, SYSTEM)
+
+
+@pytest.mark.parametrize("layout", ["mamba", "swa", "conv", "swa+mamba"])
+def test_states_are_held_in_the_copy_that_the_snapshot_keeps(layout: str):
+    """The states at a known fork are gone, but a snapshot further on has a part of
+    the window. A request that saves the fork again first shares that part, and the
+    snapshot then takes the copy of the request."""
+    scheduler = _scheduler(layout, 128)
+    for i in range(3):
+        _run(scheduler, _request(SYSTEM + [80 + i] * 20))
+    assert not _hit_if_all_idle_go(scheduler, SYSTEM)
+    _run(scheduler, _request(SYSTEM + [50] * 17, skip_reading_prefix_cache=True))
+    _start(scheduler, _request(SYSTEM + [60] * 90, 60), num_steps=20)
+    assert _hit_if_all_idle_go(scheduler, SYSTEM) == 64
+
+
+@pytest.mark.parametrize("layout", ["mamba", "swa"])
+@pytest.mark.parametrize("end", ["finish", "abort", "preempt"])
+def test_states_held_for_others_are_returned(layout: str, end: str):
+    scheduler = _scheduler(layout, 128)
+    pool = scheduler.kv_cache_manager.block_pool
+    num_free = pool.get_num_free_blocks()
+    request = _run_sharing(scheduler, SYSTEM, evict=False)
+    assert _cache(scheduler).held_states
+    if end == "preempt":
+        _preempt(scheduler, request)
+        assert not _cache(scheduler).held_states
+    elif end == "abort":
+        _step(scheduler, abort=request)
+    _run(scheduler)
+    assert pool.get_num_free_blocks() == num_free
+
+
+@pytest.mark.parametrize("layout", ["mamba", "kimi", "swa"])
+def test_states_held_for_others_never_cost_the_last_blocks(layout: str):
+    """A request that needs nearly the whole pool takes back what it holds, so that
+    it does not preempt itself for that, again and again."""
+
+    def finishes_at_once(num_blocks: int, *cached: Request) -> bool:
+        scheduler = _scheduler(layout, num_blocks)
+        _run(scheduler, *cached)
+        request = _start(scheduler, _request(SYSTEM + [60] * 90, 200), num_steps=400)
+        return request.is_finished() and not request.num_preemptions
+
+    fits = next(n for n in range(20, 60) if finishes_at_once(n))
+    assert finishes_at_once(fits, *(_request(SYSTEM + [i] * 16) for i in (50, 55)))
+
+
+@pytest.mark.parametrize("num_dropped", [0, 20])
+@pytest.mark.parametrize("layout", ["mamba", "kimi", "swa"])
+def test_a_conversation_alone_has_no_forks(layout: str, num_dropped: int):
+    """Only this conversation resumes at its last turns, also if each turn drops the
+    end of the last answer. So their states may go."""
+    scheduler = _scheduler(layout, 256)
+    turn = SYSTEM
+    for i in range(5):
+        request = _request(turn, 41)
+        _run(scheduler, request)
+        end = request.num_tokens - num_dropped
+        turn = [*request.all_token_ids[:end], *[60 + i] * 40]
+    assert not _cache(scheduler).forks
+
+
+@pytest.mark.parametrize(("layout", "length"), [("swa", 270), ("kimi", 385)])
+def test_a_load_holds_no_states_for_others(layout: str, length: int):
+    """The connector continues the local hit, so the request takes no states from
+    there, and admission did not count them. The pool has no block to spare."""
+    scheduler = _connector_scheduler(layout, num_blocks=32)
+    _run(scheduler, *(_request(SYSTEM + [i] * 20) for i in (50, 55)))
+    scheduler.connector.get_num_new_matched_tokens = lambda *_: (64, False)
+    scheduler.add_request(_request(SYSTEM + [60] * (length - 64), 8))
+    (new,) = _step(scheduler).scheduled_new_reqs
+    assert new.num_computed_tokens == 128
+
+
+def test_a_copied_state_is_held_in_place_of_the_original():
+    """A request writes on in the block of a state it saved inside a block. The
+    snapshot goes on with a copy, so that one must stay."""
+    scheduler = _scheduler("mamba32", match_unit=BS, partial_checkpoints=True)
+    _run_sharing(scheduler, SYSTEM[:48], evict=True)
+    assert _hit_if_all_idle_go(scheduler, SYSTEM[:48]) == 48
+
+
+@pytest.mark.parametrize("layout", ["mamba", "kimi", "mamba32"])
+def test_a_fork_is_saved_again_after_its_eviction(layout: str, monkeypatch):
+    """The first request that computes the shared prefix again saves the states at
+    the fork. Only the forks used last are remembered."""
+    monkeypatch.setattr("vllm.v1.core.snapshot_prefix_cache._MAX_KNOWN_FORKS", 2)
+    scheduler = _scheduler(layout, 128)
+    prefixes = [[i, *SYSTEM[1:]] for i in range(3)]
+    for i, prefix in enumerate((0, 0, 0, 1, 1, 1, 0, 2, 2, 2)):
+        _run(scheduler, _request(prefixes[prefix] + [100 + i] * 40))
+    assert not _hit_if_all_idle_go(scheduler, prefixes[0])
+    for prefix, hit in zip(prefixes, (64, 0)):
+        _run(scheduler, _request(prefix + [60] * 40))
+        assert _hit(scheduler, prefix + [90] * 40) == hit
+
+
 def test_conversations_share_attention_that_no_snapshot_ends_at():
     """The shared prefix ends inside a Mamba block, so there is no state to resume
     from. The conversations must still not hold a copy of its attention each."""
@@ -1010,7 +1142,8 @@ CASES = [
 @pytest.mark.parametrize("seed", [0, 2])
 def test_match_equals_block_mode_finder(layout, dcp, match_unit, seed):
     """The hit and the shared-prefix junction equal those of block mode's finder on
-    the same pool. With speculative decoding, every decode step rejects a draft."""
+    the same pool, unless a known fork is further on. With speculative decoding,
+    every decode step rejects a draft."""
     rng = random.Random(seed)
     spec = layout.endswith("+mtp")
     options = dict(
@@ -1033,13 +1166,16 @@ def test_match_equals_block_mode_finder(layout, dcp, match_unit, seed):
         for probe in rng.sample(prompts, 8):
             hashes, limit = request([*probe, 1]).block_hashes, len(probe)
             expected = finder.find_longest_cache_hit(hashes, limit, limit + 1)[1:]
-            hit, junction = _cache(scheduler).match(hashes, limit, limit + 1)[2:]
+            cache = _cache(scheduler)
+            _, _, hit, junction = cache.match(hashes, limit, limit + 1)
             if layout.endswith("-only"):
                 # Block mode can combine windows of two requests. Snapshot mode
                 # reports them as shared, so that the next snapshot ends there.
                 assert hit <= expected[0] and hit + junction >= sum(expected)
             else:
-                assert (hit, junction) == expected
+                # Block mode forgets a junction once its attention KV is gone.
+                last = cache._last_fork(hashes, sum(expected), limit)
+                assert (hit, hit + junction) == (expected[0], last)
 
 
 def test_lookup_does_not_combine_windows_of_two_requests():

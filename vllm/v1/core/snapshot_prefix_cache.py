@@ -19,6 +19,7 @@ import heapq
 import itertools
 import sys
 from bisect import bisect_left, bisect_right, insort
+from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
 from functools import partial
 
@@ -32,10 +33,14 @@ from vllm.v1.core.kv_cache_utils import (
     get_group_id,
     make_block_hash_with_group_id,
     null_head_len,
+    trim_null_head,
 )
 from vllm.v1.core.prefix_cache_eviction import SnapshotLRU
 from vllm.v1.core.snapshot import Snapshot, SnapshotLayout
 from vllm.v1.request import Request
+
+# `match` compares a prompt with each of them, which takes about 10 us.
+_MAX_KNOWN_FORKS = 128
 
 
 class SnapshotCache:
@@ -68,6 +73,11 @@ class SnapshotCache:
         ] = {}
         # The position where each running request resumed.
         self.resumed: dict[str, int] = {}
+        # States that running requests keep allocated for others.
+        self.held_states: dict[str, list[KVCacheBlock]] = {}
+        # Where prompts part, by the key of the shared prefix. The one used last is
+        # at the end. They outlive their snapshots.
+        self.forks: OrderedDict[BlockHash, int] = OrderedDict()
 
     def match(
         self,
@@ -82,9 +92,14 @@ class SnapshotCache:
         if layout.ranges:
             node, end = self._find(block_hashes, limit)
             none: list[list[KVCacheBlock]] = [[] for _ in layout.block_sizes]
-            return tuple(self.restore(node, end) if node else none), node, end, 0
+            return (
+                tuple(self.restore(node, layout.kv_group_ids, end) if node else none),
+                node,
+                end,
+                0,
+            )
         end = round_down(self._shared_end(block_hashes, limit), layout.alignment)
-        shared = end
+        shared = self._last_fork(block_hashes, end, limit)
         if not layout.kv_group_ids:
             # Only cached attention bounds the positions of snapshots.
             end = round_down(limit, layout.alignment)
@@ -103,11 +118,23 @@ class SnapshotCache:
                 # Every snapshot from there on needs the missing block, too.
                 i = bisect_left(positions, drafts)
                 continue
-            blocks = self.restore(node)
+            blocks = self.restore(node, layout.prefix_group_ids)
             for gid, window in drafts.items():
                 blocks[gid] = window
             return tuple(blocks), node, position, max(shared - position, 0)
         return tuple([] for _ in layout.block_sizes), None, 0, shared
+
+    def _last_fork(self, hashes: Sequence[BlockHash], start: int, end: int) -> int:
+        """The last known fork of this prompt in `(start, end]`, or `start`."""
+        size = self.layout.hash_block_size
+        return max(
+            (
+                position
+                for key, position in self.forks.items()
+                if start < position <= end and hashes[position // size - 1] == key
+            ),
+            default=start,
+        )
 
     def _find(
         self, hashes: Sequence[BlockHash], limit: int, node: Snapshot | None = None
@@ -273,14 +300,14 @@ class SnapshotCache:
         return windows
 
     def restore(
-        self, node: Snapshot, position: int | None = None
+        self, node: Snapshot, gids: Iterable[int], position: int | None = None
     ) -> list[list[KVCacheBlock]]:
         """Collect what a request resuming at `node`, or at `position` inside it,
-        needs, but for drafters."""
+        needs of the groups in `gids`, which are not of drafters."""
         layout = self.layout
         position = position or node.position
         blocks: list[list[KVCacheBlock]] = [[] for _ in layout.block_sizes]
-        for gid in layout.prefix_group_ids:
+        for gid in gids:
             first = layout.first_needed(gid, position)
             end = cdiv(position, layout.block_sizes[gid])
             parts = []
@@ -311,8 +338,10 @@ class SnapshotCache:
         num_local_tokens: int,
         remote_state: bool = False,
         sync_load: bool = False,
+        is_load: bool = False,
     ) -> None:
-        """Pin the hit that the scheduler accepted."""
+        """Pin the hit that the scheduler accepted. If a connector continues it
+        (`is_load`), admission did not count its states, so do not hold them."""
         layout = self.layout
         if layout.ranges and node is not None:
             node, end = self._find(request.block_hashes, num_local_tokens)
@@ -334,8 +363,32 @@ class SnapshotCache:
         elif node is not None and node.load in self.pending_loads:
             self.loads[request.request_id] = node.load
         if node is not None and node.alive:
+            if not is_load:
+                self._hold_shared_states(request.request_id, node)
             self._move_pin(request.request_id, node)
             self.resumed[request.request_id] = node.position
+
+    def _hold_shared_states(self, request_id: str, node: Snapshot) -> None:
+        """Keep the states at a fork allocated while the request runs. It keeps the
+        attention KV up to there, which others cannot use without them."""
+        # A single other user can be the last turn of the same conversation.
+        is_fork = len(node.children) + node.pins > 1 or node.key in self.forks
+        if not is_fork or not self.layout.state_groups:
+            return
+        self.forks[node.key] = node.position
+        self.forks.move_to_end(node.key)
+        if len(self.forks) > _MAX_KNOWN_FORKS:
+            self.forks.popitem(last=False)
+        tables = self.restore(node, self.layout.state_groups)
+        held = self.held_states.setdefault(request_id, [])
+        for gid in self.layout.state_groups:
+            states = trim_null_head(tables[gid])
+            self.pools[gid].touch(states)
+            held += states
+
+    def release_states(self, request_id: str) -> None:
+        """Give up the states that the request keeps for others."""
+        self.pools[0].free_blocks(self.held_states.pop(request_id, ()))
 
     def _move_pin(self, request_id: str, node: Snapshot | None) -> None:
         """Move the request's single pin. Only unpinned nodes can be evicted."""
@@ -451,6 +504,8 @@ class SnapshotCache:
                 first = parent.position if parent else 0
                 self._add_recomputed(request, node, first, position, tables)
         if not kv_only:
+            if position == request.shared_prefix_boundary:
+                self._hold_shared_states(request.request_id, node)
             self._move_pin(request.request_id, node)
         elif not node.children and not node.pins:
             self.eviction.discard(node)
@@ -603,6 +658,8 @@ class SnapshotCache:
                     ):
                         block.cache_ref_cnt += 1
                         stale.append(held[i])
+                        if gid in self.layout.state_groups:
+                            self._move_hold(held[i], block)
                         held[i] = block
                 self._release({gid: stale})
             if self.layout.sub_block:
@@ -713,6 +770,7 @@ class SnapshotCache:
         self.loads.pop(rid, None)
         self.hold_own_blocks(rid, request.num_processed_tokens)
         self.uncomputed.pop(rid, None)
+        self.release_states(rid)
         resumed = self.resumed.pop(rid, 0)
         is_remote = rid in self.remote_state
         self.remote_state.discard(rid)
@@ -1063,6 +1121,16 @@ class SnapshotCache:
                 copy.cache_ref_cnt += 1
                 block.cache_ref_cnt -= 1
         assert not block.cache_ref_cnt
+        self._move_hold(block, copy)
+
+    def _move_hold(self, old: KVCacheBlock, new: KVCacheBlock) -> None:
+        """Let requests that keep the state `old` for others keep `new` instead."""
+        for states in self.held_states.values():
+            for i, state in enumerate(states):
+                if state is old:
+                    states[i] = new
+                    self.pools[0].touch([new])
+                    self.pools[0].free_blocks([old])
 
     def invalidate(
         self, pool: BlockPool, lost: Set[int], keep_keys: bool = False
