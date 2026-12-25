@@ -847,7 +847,7 @@ class KVCacheManager:
         if required_blocks > available_blocks and self.snapshot_cache is not None:
             # What it keeps for others must not stop it, or it could never finish. Those
             # of other requests stay: losing them costs more than a preemption.
-            self.snapshot_cache.release_states(request.request_id)
+            self.snapshot_cache.release_states(request)
             available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
         deficit = required_blocks - available_blocks
         if full_sequence_shortfall > 0:
@@ -1155,7 +1155,7 @@ class KVCacheManager:
         """Estimate the number of tokens cached by the request."""
         if self.snapshot_cache is not None and not self.snapshot_cache.layout.ranges:
             # A detached checkpoint need not be in the request's block table.
-            tip = self.snapshot_cache.tips.get(request.request_id)
+            tip = self.snapshot_cache.tips.get(request)
             return tip.position if tip and tip.alive and tip.resumable else 0
         cached_tokens: int | None = None
         for group, manager in zip(

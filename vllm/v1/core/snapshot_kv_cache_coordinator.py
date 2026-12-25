@@ -130,7 +130,7 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             cache.commit_range(request, end, self.get_blocks(rid), start)
             return
         checkpoints = self._checkpoints.pop(rid, {})
-        start = max(cache.committed_length(rid), round_down(start or 0, step))
+        start = max(cache.committed_length(request), round_down(start or 0, step))
         positions: Iterable[int] = sorted(checkpoints)
         if not self.layout.pending_group_ids:
             end = self._num_cached_tokens(rid)
@@ -144,8 +144,8 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         rid = request.request_id
-        if rid in self.snapshot_cache.uncomputed:
-            self.snapshot_cache.hold_own_blocks(rid, request.num_processed_tokens)
+        if request in self.snapshot_cache.uncomputed:
+            self.snapshot_cache.hold_own_blocks(request, request.num_processed_tokens)
         start = 0
         if not self.layout.pending_group_ids:
             # In most steps, no block has filled. All these groups cache alike.
@@ -199,7 +199,7 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
                 )
                 for gid, blocks in zip(gids, found):
                     tables[gid] = blocks
-        if length <= cache.committed_length(rid):
+        if length <= cache.committed_length(request):
             return
         # Take them out of the free queue before the cache holds them.
         held = [(cache.pools[g], tables[g]) for g in self.layout.state_groups]
@@ -226,7 +226,7 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         # Windows borrowed from a sibling can appear behind the tried ones.
         self._commit_snapshots(request)
         completed_turn = self._completed_turn(request)
-        if completed_turn and rid in cache.remote_state:
+        if completed_turn and request in cache.remote_state:
             # The next state comes from the prefill node, so attention KV past the
             # last one here saves a part of that transfer. Hash lookahead can leave
             # a computed tail without a prefix key, and the connector can reuse
@@ -234,7 +234,7 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             hashed = len(request.block_hashes) * self.hash_block_size
             processed = min(request.num_processed_tokens, hashed)
             end = round_down(processed, self.scheduler_block_size)
-            if end > cache.committed_length(rid):
+            if end > cache.committed_length(request):
                 cache.commit(request, end, self.get_blocks(rid), kv_only=True)
         cache.finish_request(request, completed_turn)
         tables = [m.pop_blocks_for_free(rid) for m in self.single_type_managers]

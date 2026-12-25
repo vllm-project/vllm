@@ -247,7 +247,7 @@ def test_a_window_stays_whole_when_a_snapshot_comes_between():
     cache = _cache(scheduler)
     prompt = range(3 * BS + 1)
     request = _start(scheduler, _request(prompt), num_steps=2)
-    cache._drop(cache.tips[request.request_id])
+    cache._drop(cache.tips[request])
     _run(scheduler)
     assert _resumable(cache) == [BS, 3 * BS]
     _run(scheduler, _request([*prompt[: 2 * BS], 900]))
@@ -485,7 +485,7 @@ def test_eviction_keeps_a_prefix_that_a_request_computed_too(
     scheduler.add_request(second)
     if pending_load:
         _cache(scheduler).pending_loads.add("other")
-        _cache(scheduler).loads[second.request_id] = "other"
+        _cache(scheduler).loads[second] = "other"
     while first.request_id in scheduler.requests:
         _step(scheduler)
     pool = scheduler.kv_cache_manager.block_pool
@@ -1647,7 +1647,7 @@ def test_sparse_prefill_can_borrow_an_earlier_sibling_window():
     _run(scheduler, _request(range(129)))
     request = _request(range(512), skip_reading_prefix_cache=True)
     _start(scheduler, request)
-    assert _cache(scheduler).committed_length(request.request_id) == 128
+    assert _cache(scheduler).committed_length(request) == 128
 
 
 @pytest.mark.parametrize("abort", [False, True])

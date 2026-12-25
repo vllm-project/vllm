@@ -57,27 +57,27 @@ class SnapshotCache:
         self.roots: dict[BlockHash, Snapshot] = {}
         self.eviction = SnapshotLRU()
         # The deepest node on each request's path, which the request pins.
-        self.tips: dict[str, Snapshot] = {}
+        self.tips: dict[Request, Snapshot] = {}
         # Requests whose recurrent states a connector supplies.
-        self.remote_state: set[str] = set()
+        self.remote_state: set[Request] = set()
         # Synchronous loads that can still fail, by request, and the load that each
         # request depends on. A failure takes all blocks computed from it, so until
         # then other snapshots keep their own copies.
         self.pending_loads: set[str] = set()
-        self.loads: dict[str, str] = {}
+        self.loads: dict[Request, str] = {}
         # By request, the snapshots whose blocks it is yet to compute: up to which
         # position, from which index in each group, and the blocks. Meanwhile
         # snapshots keep older copies.
         self.uncomputed: dict[
-            str, list[tuple[Snapshot, int, Sequence[int], list[list[KVCacheBlock]]]]
+            Request, list[tuple[Snapshot, int, Sequence[int], list[list[KVCacheBlock]]]]
         ] = {}
         # The position where each running request resumed.
-        self.resumed: dict[str, int] = {}
+        self.resumed: dict[Request, int] = {}
         # How many of the last turns resumed at the end of the prompt of the turn
         # before, and how many behind it, in the answer.
         self.num_turns_from = [0, 0]
         # States that running requests keep allocated for others.
-        self.held_states: dict[str, list[KVCacheBlock]] = {}
+        self.held_states: dict[Request, list[KVCacheBlock]] = {}
         # Where prompts part, by the key of the shared prefix. The one used last is
         # at the end. They outlive their snapshots.
         self.forks: OrderedDict[BlockHash, int] = OrderedDict()
@@ -219,7 +219,7 @@ class SnapshotCache:
         """Pin the range that has this request's prefix up to `end`, and add what it
         lacks. A running request had cached `num_cached` tokens before."""
         layout, sizes = self.layout, self.layout.block_sizes
-        tip = self.tips.get(request.request_id)
+        tip = self.tips.get(request)
         last = tip if tip is not None and tip.alive else None
         node, start = self._find(request.block_hashes, end, last)
         if node is not None:
@@ -232,7 +232,7 @@ class SnapshotCache:
             if is_behind:
                 return
         if node is not tip:
-            self._move_pin(request.request_id, node)
+            self._move_pin(request, node)
         new = {
             gid: tables[gid][start // sizes[gid] : end // sizes[gid]]
             for gid in layout.kv_group_ids
@@ -252,7 +252,7 @@ class SnapshotCache:
             node.need = (0,) * len(sizes)
             node.resumable = True
             self.nodes[key] = node
-            self._move_pin(request.request_id, node)
+            self._move_pin(request, node)
         node.position = end
         for gid, blocks in new.items():
             for block in blocks:
@@ -355,21 +355,21 @@ class SnapshotCache:
             and len(layout.pending_group_ids) == len(layout.state_groups)
             and not layout.tail_groups
         ):
-            self.remote_state.add(request.request_id)
+            self.remote_state.add(request)
             if num_local_tokens:
                 # A transfer can reuse more KV than the last local recovery point.
                 key = layout.key(request.block_hashes, num_local_tokens)
                 node = self.nodes.get(key, node)
         if sync_load:
             self.pending_loads.add(request.request_id)
-            self.loads[request.request_id] = request.request_id
+            self.loads[request] = request.request_id
         elif node is not None and node.load in self.pending_loads:
-            self.loads[request.request_id] = node.load
+            self.loads[request] = node.load
         if node is not None and node.alive:
             if not is_load:
-                self._hold_shared_states(request.request_id, node)
-            self._move_pin(request.request_id, node)
-            self.resumed[request.request_id] = node.position
+                self._hold_shared_states(request, node)
+            self._move_pin(request, node)
+            self.resumed[request] = node.position
             children = (self.nodes[key] for key in node.children)
             # At a fork, others are not the next turn of the same conversation.
             if node.key not in self.forks and (
@@ -381,7 +381,7 @@ class SnapshotCache:
                     # Follow the traffic.
                     self.num_turns_from = [n // 2 for n in self.num_turns_from]
 
-    def _hold_shared_states(self, request_id: str, node: Snapshot) -> None:
+    def _hold_shared_states(self, request: Request, node: Snapshot) -> None:
         """Keep the states at a fork allocated while the request runs. It keeps the
         attention KV up to there, which others cannot use without them."""
         # A single other user can be the last turn of the same conversation.
@@ -393,15 +393,15 @@ class SnapshotCache:
         if len(self.forks) > _MAX_KNOWN_FORKS:
             self.forks.popitem(last=False)
         tables = self.restore(node, self.layout.state_groups)
-        held = self.held_states.setdefault(request_id, [])
+        held = self.held_states.setdefault(request, [])
         for gid in self.layout.state_groups:
             states = trim_null_head(tables[gid])
             self.pools[gid].touch(states)
             held += states
 
-    def release_states(self, request_id: str) -> None:
+    def release_states(self, request: Request) -> None:
         """Give up the states that the request keeps for others."""
-        self.pools[0].free_blocks(self.held_states.pop(request_id, ()))
+        self.pools[0].free_blocks(self.held_states.pop(request, ()))
 
     def _is_left_behind(self, node: Snapshot) -> bool:
         """Whether the state at the end of a running prompt can go like that of an
@@ -419,12 +419,12 @@ class SnapshotCache:
         here, behind = self.num_turns_from
         return here * num_blocks <= (here + behind) * num_states
 
-    def _move_pin(self, request_id: str, node: Snapshot | None) -> None:
+    def _move_pin(self, request: Request, node: Snapshot | None) -> None:
         """Move the request's single pin. Of a pinned node, eviction can only take the
         state."""
-        old = self.tips.pop(request_id, None)
+        old = self.tips.pop(request, None)
         if node is not None:
-            self.tips[request_id] = node
+            self.tips[request] = node
             node.pins += 1
             self.eviction.discard(node)
             if self._is_left_behind(node):
@@ -435,7 +435,7 @@ class SnapshotCache:
         if not old.alive or old.pins:
             return
         # A connector can supply the state that a KV-only tail lacks.
-        is_tail = request_id in self.remote_state and not old.children
+        is_tail = request in self.remote_state and not old.children
         if old.resumable or (is_tail and any(old.blocks)):
             queue = bool(self.layout.state_groups) or not old.children
             self.eviction.add(old, queue)
@@ -447,12 +447,12 @@ class SnapshotCache:
 
     def _pending_load(self, request: Request) -> str | None:
         """The load that the request depends on, if it can still fail."""
-        load = self.loads.get(request.request_id)
+        load = self.loads.get(request)
         return load if load in self.pending_loads else None
 
-    def committed_length(self, request_id: str) -> int:
+    def committed_length(self, request: Request) -> int:
         """A lost checkpoint still marks progress."""
-        node = self.tips.get(request_id)
+        node = self.tips.get(request)
         return node.position if node is not None else 0
 
     def commit(
@@ -466,7 +466,7 @@ class SnapshotCache:
     ) -> int:
         """Advance this request to the snapshot ending at `position`. A KV-only
         tail does not advance the pin. Return the next position worth trying."""
-        parent = self.tips.get(request.request_id)
+        parent = self.tips.get(request)
         if parent is not None and not parent.alive:
             return sys.maxsize
         layout = self.layout
@@ -493,7 +493,7 @@ class SnapshotCache:
             )
             if (old or inherits or layout.sub_block) and not node.load:
                 own = [group.copy() for group in blocks]
-                entries = self.uncomputed.setdefault(request.request_id, [])
+                entries = self.uncomputed.setdefault(request, [])
                 entries.append((node, position, start, own))
             else:
                 own = blocks
@@ -540,8 +540,8 @@ class SnapshotCache:
                 self._add_recomputed(request, node, first, position, tables)
         if not kv_only:
             if position == request.shared_prefix_boundary:
-                self._hold_shared_states(request.request_id, node)
-            self._move_pin(request.request_id, node)
+                self._hold_shared_states(request, node)
+            self._move_pin(request, node)
         elif not node.children and not node.pins:
             self.eviction.discard(node)
             self.eviction.add(node)
@@ -668,16 +668,16 @@ class SnapshotCache:
             passed.append((node, end, starts, own))
             node = node.parent
         if passed:
-            entries = self.uncomputed.setdefault(request.request_id, [])
+            entries = self.uncomputed.setdefault(request, [])
             entries.extend(reversed(passed))
 
-    def hold_own_blocks(self, request_id: str, num_computed: int) -> None:
+    def hold_own_blocks(self, request: Request, num_computed: int) -> None:
         """Let the new snapshots up to `num_computed` tokens hold the blocks of their
         request instead of older copies."""
-        entries = self.uncomputed.pop(request_id, [])
+        entries = self.uncomputed.pop(request, [])
         for n, (node, end, starts, blocks) in enumerate(entries):
             if end > num_computed:
-                self.uncomputed[request_id] = entries[n:]
+                self.uncomputed[request] = entries[n:]
                 break
             if not node.alive:
                 continue
@@ -799,16 +799,15 @@ class SnapshotCache:
 
     def finish_request(self, request: Request, completed_turn: bool = False) -> None:
         """Drop the request pin. Only completed turns affect retention."""
-        rid = request.request_id
-        tip = self.tips.get(rid)
-        self._move_pin(rid, None)
-        self.loads.pop(rid, None)
-        self.hold_own_blocks(rid, request.num_processed_tokens)
-        self.uncomputed.pop(rid, None)
-        self.release_states(rid)
-        resumed = self.resumed.pop(rid, 0)
-        is_remote = rid in self.remote_state
-        self.remote_state.discard(rid)
+        tip = self.tips.get(request)
+        self._move_pin(request, None)
+        self.loads.pop(request, None)
+        self.hold_own_blocks(request, request.num_processed_tokens)
+        self.uncomputed.pop(request, None)
+        self.release_states(request)
+        resumed = self.resumed.pop(request, 0)
+        is_remote = request in self.remote_state
+        self.remote_state.discard(request)
         if tip is None or not tip.alive:
             return
         reads_from, branch_from = map(self._windows_from, (tip.position, resumed))
@@ -915,8 +914,8 @@ class SnapshotCache:
             # Give up older copies before other conversations, although a request
             # that is preempted later in this step can take the new ones along.
             num_free = pool.free_block_queue.num_free_blocks
-            for rid in list(self.uncomputed):
-                self.hold_own_blocks(rid, sys.maxsize)
+            for request in list(self.uncomputed):
+                self.hold_own_blocks(request, sys.maxsize)
             if pool.free_block_queue.num_free_blocks > num_free:
                 return
         if self.layout.ranges:
