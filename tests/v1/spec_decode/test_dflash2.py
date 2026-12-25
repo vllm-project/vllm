@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import importlib
 from types import MethodType, SimpleNamespace
 from unittest import mock
 
@@ -592,6 +593,7 @@ def test_selector_cache_is_capped_at_the_candidate_vocabulary(monkeypatch):
     # it writes), so the base class default is unchanged.
     assert DFlashSpeculator.draft_logits_vocab_size(speculator) == 17
 
+
 def _alloc_speculator(monkeypatch, model):
     """Run `_init_draft_logits()` on a stubbed speculator with `model` attached."""
     _stub_base(monkeypatch, None)
@@ -624,9 +626,21 @@ def test_selector_cache_is_allocated_at_the_candidate_vocabulary(monkeypatch):
     assert torch.isneginf(speculator.draft_logits.values).all()
 
 
-@pytest.mark.parametrize("make_model", ["beam", "dspine"])
+@pytest.mark.parametrize(
+    "model_module, model_cls",
+    [
+        pytest.param(
+            "vllm.models.beam.nvidia.dflash2", "DFlash2BeamForCausalLM", id="beam"
+        ),
+        pytest.param(
+            "vllm.model_executor.models.qwen3_dspine",
+            "DSpineQwen3ForCausalLM",
+            id="dspine",
+        ),
+    ],
+)
 def test_selector_cache_keeps_draft_width_without_candidate_head(
-    monkeypatch, make_model
+    monkeypatch, model_module, model_cls
 ):
     """Models that score the full draft vocab have no `candidate_logits_processor`.
 
@@ -634,14 +648,23 @@ def test_selector_cache_keeps_draft_width_without_candidate_head(
     instead, and both run on this speculator (DSpineSpeculator subclasses it).
     With `draft_sample_method="probabilistic"` the cache is allocated at startup,
     so a missing candidate head must not raise.
-    """
-    speculator = _alloc_speculator(
-        monkeypatch,
-        SimpleNamespace(logits_processor=SimpleNamespace(vocab_size=17)),
-    )
 
+    Each case uses an instance of the real class so that a candidate head added
+    to either model later is caught here.
+    """
+    # Imported lazily: the NVIDIA beam module only loads on NVIDIA platforms.
+    cls = getattr(importlib.import_module(model_module), model_cls)
+    # Built without `__init__`, so no weights are loaded; attach the one
+    # attribute each class sets in `__init__` that the hook can observe.
+    model = cls.__new__(cls)
+    model.logits_processor = SimpleNamespace(vocab_size=17)
+
+    speculator = _alloc_speculator(monkeypatch, model)
+
+    assert not hasattr(model, "candidate_logits_processor")
     assert speculator.draft_logits_vocab_size() == 17
     assert speculator.draft_logits.values.shape == (2, 4, 17)
+
 
 def _dflash2_hf_config(dflash_flag, top_level_flag, block_size):
     hf_config = SimpleNamespace(
