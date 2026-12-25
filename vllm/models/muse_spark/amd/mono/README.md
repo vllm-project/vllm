@@ -78,8 +78,11 @@ op. 40-128 rows keep vLLM's op.
   `_k_scale` / `_v_scale` (fp32, one element) by address.
 - Fused attention: one descriptor table a build and step shape (12 words a
   layer: q, KV cache and block stride, block table and row stride, seq_lens,
-  output, scratch, request count, scale, K / V scale pointers). Tables are keyed by their contents
+  output, scratch, request count, scale, K / V scale pointers, the next SWA layer of the KV cache
+  group). Tables are keyed by their contents
   and written once (a pinned-buffer copy when first seen during graph capture).
+- Geometry records (K3): an SWA launch leaves seq_len and the page ids behind the descriptor rows
+  for the attention split of the group's next SWA layer (`kernels/attn_frag.py`).
 - q leaves without the QK scale: vLLM's attention applies
   `0.125 * qk_scale_factor` as its softmax scale.
 - Peers: one `cudaMalloc` buffer a rank and build, opened by every rank through

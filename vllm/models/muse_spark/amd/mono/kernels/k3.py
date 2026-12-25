@@ -535,6 +535,17 @@ def peer_layout(S, world=W):
 _BUILDS = {}
 
 
+def attn_options(S, attn):
+    """attn_frag.make options of an S-row build's fused attention (attn = "swa" / "full")."""
+    return dict(
+        if_flag=False,  # the merged rows are read through their P_AO pairs only
+        merge_top=True,
+        bal=attn == "full" and S // 8 == 2,
+        gate_eps=PRE_EPS,
+        rec=attn == "swa",
+    )
+
+
 def build(key: Build):
     if key in _BUILDS:
         return _BUILDS[key]
@@ -703,15 +714,11 @@ def build(key: Build):
         from . import attn_frag
 
         assert key.attn in ("swa", "full"), key
-        # no P_IF flags: the merged rows are read through their P_AO pairs only
         FA = attn_frag.make(
             S // 8,
             key.attn == "swa",
             kv_fp8=key.kv_fp8,
-            if_flag=False,
-            merge_top=True,
-            bal=key.attn == "full" and S // 8 == 2,
-            gate_eps=PRE_EPS,
+            **attn_options(S, key.attn),
         )
         FaLds = FA.Lds
         # the fragment's source hash: the disk cache does not follow FA.run
@@ -2994,6 +3001,10 @@ def build(key: Build):
         tok = rl.tok.ptr
         pl = [peer0, peer1, peer2, peer3, peer4, peer5, peer6, peer7]
         own_peer = sel_peer(pl, rank)
+        # issued before the epoch is read: one entry round trip
+        entry = None
+        if FA is not None and FA.rec:
+            entry = FA.entry_loads(attn_o, layer, tid, bid)
         ep = uniform(ld_i32(epoch, 0, CM_DEV))
         tag = (ep & 0x1FFFFFF) * 64 + layer + 1
         ao = None
@@ -3010,6 +3021,8 @@ def build(key: Build):
                 wave,
                 sl.fa_.peek(),
                 gate=(attn_g, g_stride),
+                entry=entry,
+                epoch=ep if const_expr(entry is not None) else None,
             )
             ao = (ao_t, health)
         o_ops = o_loads(w_o, bid, lane, wave)

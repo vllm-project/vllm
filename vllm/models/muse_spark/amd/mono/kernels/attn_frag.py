@@ -70,16 +70,27 @@ pairs (P_AO), which the consumer (K3 stage O, HA ng) polls directly.
 
 Descriptor (int64 words, device memory; vllm_desc): 0 q, 1 the KV cache base, 2 its block stride
 in elements (a value), 3 block table, 4 seq_lens, 5 attn_o (out), 6 part (scratch of
-part_bytes()), 7 block-table row stride (elements), 8 real requests (requests >= it are graph
+part_bytes()), 7 block-table row stride (elements, low half) and the next SWA layer that reads the
+same block table and seq_lens (high half; -1 = none), 8 real requests (requests >= it are graph
 padding: no split, zero output rows, their flags still set), 9 the softmax scale x log2(e) as
 fp32 bits, 10 / 11 the layer's K / V scale (fp32 [1]). A fragment's descriptor is row `layer` of a
-table of TABLE_ROWS rows.
+table of TABLE_ROWS rows, followed by the geometry records (table_words()).
+
+Geometry records (`rec`, SWA): a split CTA needs seq_len, then its page ids, before it can issue a
+K / V load: two dependent round trips a layer for values that are the same in every SWA layer of
+a KV cache group. So each split CTA writes what it used into the record of the group's next SWA
+layer, and that layer's CTA of the same index loads its record together with the descriptor. The
+epoch alone says whether a record counts: it belongs to one table, whose rows name writer and
+reader with the same block table and seq_lens, and each forward has its own epoch. Without a
+record of this forward (the group's first SWA layer) the CTA takes the two round trips. Records
+serve the split only: the merge reads seq_lens.
 
 kv_fp8: the cache holds e4m3 (`[block][2][16][K 64 | V 64]` bytes). A lane loads its 16 K and 16 V
 channels as 2 dwordx4 and widens them to bf16 (exact) before the MFMAs / LDS; the K scale
 multiplies the softmax scale and the V scale the merged output, so the MFMAs are the bf16 ones.
 """
 
+from functools import partial
 from types import SimpleNamespace
 
 import flydsl.expr as fx
@@ -99,6 +110,7 @@ from .dev import (
     ballot,
     bf16_pair,
     butterfly,
+    fresh,
     hw_exp2,
     ld_i32,
     ld_i32_if,
@@ -113,6 +125,7 @@ from .dev import (
     permlane_swap,
     readlane,
     rsrc,
+    st_if,
     traced,
     uniform,
     xred,
@@ -132,6 +145,12 @@ VLLM_MAX_KEYS = 1 << 20
 REGION_IDS = {"aseg": 40}
 DESC_WORDS = 12
 TABLE_ROWS = 64
+SWA_CPG = 17  # split CTAs a group at most (SWA): 2 tiles a CTA, 34 tiles at most in the window
+# geometry record of (layer, request, split CTA of a group), dwords: 0 epoch, 1 seq_len,
+# 8-15 the page ids of the CTA's 2 tiles (wave w uses id w)
+REC_NR = 2  # requests at most
+REC_DW = 16
+REC_BYTES = TABLE_ROWS * REC_NR * SWA_CPG * REC_DW * 4
 
 # parts of the scratch buffer (bytes); the segment count is always BLOCKS (G x CPG <= 256)
 P_O = 0  # partial o, fp32 [seg][row][64]
@@ -147,13 +166,18 @@ def part_bytes():
     return P_END
 
 
+def table_words():
+    """int64 words of a descriptor table: its rows, then the geometry records (zeroed when made)."""
+    return TABLE_ROWS * DESC_WORDS + REC_BYTES // 8
+
+
 BAL_CB = BLOCKS // HKV  # CTAs a kv head (bal: full attention, NR = 2)
 
 
 def default_cpg(NR, swa):
     g = NR * HKV
     if swa:
-        return min(BLOCKS // g, 17)  # 2 tiles a CTA (34 tiles at most in the window)
+        return min(BLOCKS // g, SWA_CPG)
     return BLOCKS // g
 
 
@@ -169,6 +193,7 @@ def make(
     merge_top=False,
     bal=False,
     gate_eps=None,
+    rec=False,
 ):
     """The fragment for NR requests; swa = SWA (window 2048) or full attention; kv_fp8 = an e4m3
     cache. It stages enough page ids a CTA for maxk keys a request (PGN); maxk = the most keys a
@@ -186,10 +211,12 @@ def make(
     partials.
     gate_eps: the merge publishes bf16(o rms(o) sigmoid(g)) per head (eps in the rms)
     instead of o; `run(..., gate=(g, g_stride))` gives the gate rows (bf16, row
-    stride g_stride elements, the output's columns)."""
+    stride g_stride elements, the output's columns).
+    rec (SWA): geometry records; `run` takes `entry_loads(...)` and the epoch read after it."""
     assert swa or (nq == NQ and qcm == 0), (
         "full attention: nq / qcm are SWA-only options"
     )
+    assert swa or not rec, "rec: SWA only"
     hooks = {}
     # K / V load cache policy: cached for SWA, nontemporal for full
     KCM = (0 if swa else CM_NT) if kvcm is None else kvcm
@@ -200,6 +227,8 @@ def make(
     NST = -(-(-(-(34 if swa else 512) // CPG)) // 2)
     PD = max(1, min(4, NST))  # K / V steps in flight
     assert G * CPG <= BLOCKS
+    # a record holds the page ids of one step
+    assert not rec or (CPG == SWA_CPG and NR <= REC_NR and PD == 1), (NR, CPG, PD)
     NI = NR * NQ * NH  # output rows
     if NI >= BLOCKS:
         IPC = NI // BLOCKS
@@ -265,16 +294,32 @@ def make(
         hi = uniform(dv[2 * i + 1])
         return (fx.Int64(hi) << fx.Int64(32)) | (fx.Int64(lo) & fx.Int64(0xFFFFFFFF))
 
-    def desc(dptr):
+    def desc_loads(dptr):
         dv = []
         for i in range(DESC_WORDS // 2):
             v4 = ld_vec(dptr, 4 * i, 4)
             dv += [v4[e] for e in range(4)]
-        qks = uniform(dv[18]).bitcast(fx.Float32)
-        vs = None
+        return dv
+
+    def scales(dv, issued=None):
+        """(softmax scale, V scale of e4m3 KV), waited for here; issued: their loads."""
+        qks, vs = uniform(dv[18]).bitcast(fx.Float32), None
         if const_expr(kv_fp8):
-            qks = qks * uniform(ld_i32(p64(dv, 10), 0)).bitcast(fx.Float32)
-            vs = uniform(ld_i32(p64(dv, 11), 0)).bitcast(fx.Float32)
+            k = ld_i32(p64(dv, 10), 0) if issued is None else issued[0]
+            qks = qks * uniform(k).bitcast(fx.Float32)
+            v = ld_i32(p64(dv, 11), 0) if issued is None else issued[1]
+            vs = uniform(v).bitcast(fx.Float32)
+        return qks, vs
+
+    def desc(dv):
+        """The descriptor from its loaded dwords. rec: the scale loads are only issued here, so
+        that no wait for them precedes the K / V loads; `scaled` reads them."""
+        issued = qks = vs = None
+        if const_expr(rec):
+            if const_expr(kv_fp8):
+                issued = [ld_i32(p64(dv, i), 0) for i in (10, 11)]
+        else:
+            qks, vs = scales(dv)
         return SimpleNamespace(
             q=p64(dv, 0),
             k=p64(dv, 1),
@@ -284,14 +329,25 @@ def make(
             out=p64(dv, 5),
             part=p64(dv, 6),
             pts=uniform(dv[14]),
+            nxt=dv[15],
             nreq=uniform(dv[16]),
             qks=qks,
             vs=vs,
+            scales=partial(scales, dv, issued),
         )
 
-    def geom(d, req):
-        """Run-time key-tile range of request req (uniform)."""
-        seq_len = uniform(ld_i32(d.used, req))
+    def scaled(d):
+        """D with its scales `qks` and `vs`; rec: waited for here."""
+        if not rec:
+            return d
+        qks, vs = d.scales()
+        return SimpleNamespace(**{**vars(d), "qks": qks, "vs": vs})
+
+    def seq_len_of(d, req):
+        return uniform(ld_i32(d.used, req))
+
+    def geom(seq_len):
+        """Run-time key-tile range of a request with seq_len keys (uniform)."""
         ctx = seq_len - nq
         if const_expr(swa):
             lo = fx.max(ctx - WIN + 1, 0)
@@ -403,13 +459,14 @@ def make(
             rocdl.ds_read_tr16_b64(T.vec(4, T.bf16), ptr).result, (4,), fx.BFloat16
         )
 
-    def kv_load(d, t0, t1, seq_len, kvh, step, pgl, ltl, lkey, lch, wlo=None):
+    def kv_load(d, t0, t1, seq_len, kvh, step, pgl, ltl, lkey, lch, wlo=None, pg=None):
         tile = t0 + 2 * step + ltl
         kg = tile * TILE + lkey
         ok = (tile < t1) & (kg < seq_len)
-        pg = fx.ptr_load(
-            pgl + fx.min((2 * step + ltl) * (TILE // BS) + lkey // BS, PGN - 1)
-        )
+        if const_expr(pg is None):
+            pg = fx.ptr_load(
+                pgl + fx.min((2 * step + ltl) * (TILE // BS) + lkey // BS, PGN - 1)
+            )
         if const_expr(swa):
             # keys before the window: no access (vLLM frees their blocks)
             ok = ok & (kg >= wlo)
@@ -593,15 +650,66 @@ def make(
                 acc[j] = mfma_bf16(a, pb, acc[j])
         return m, l, acc, kvn
 
+    def rec_index(layer, req, jseg):
+        return ((fx.Int32(layer) * NR + fx.min(req, NR - 1)) * CPG + jseg) * REC_DW
+
+    def entry_loads(dptr, layer, tid, bid):
+        """rec: issue the loads of the descriptor and of this CTA's geometry record. Called before
+        anything waits for a load (the epoch), so the entry is one round trip."""
+        row = DESC_WORDS * 8
+        recs = (
+            dptr
+            + fx.Int64(TABLE_ROWS * row)
+            - fx.Int64(fx.Int32(layer)) * fx.Int64(row)
+        )
+        dv = desc_loads(dptr)
+        rocdl.sched_barrier(0)
+        ok = bid < G * CPG
+        i = rec_index(layer, bid // CPG // HKV, bid % CPG)
+        entry = SimpleNamespace(
+            dv=dv,
+            recs=recs,
+            head=ld_vec_if(ok, recs, i, 2, OOB_BOUND),
+            page=ld_i32_if(ok, recs, i + 8 + tid // 64, OOB_BOUND),
+        )
+        rocdl.sched_barrier(0)
+        return entry
+
+    def rec_store(recs, own, page, req, jseg, tid):
+        """Write the record of the group's next SWA layer; own = (epoch, seq_len, that layer). No
+        drain: its reader is a later launch. The request's two kv heads write the same values."""
+        ep, seq_len, nxt = own
+        i = rec_index(fx.max(nxt, fx.Int32(0)), req, jseg)
+        ok = nxt >= 0
+        st_if(ok & (tid % 64 == 0), page, recs, i + 8 + tid // 64)
+        st_if(
+            ok & (tid == 0), fx.Vector.from_elements([ep, seq_len], fx.Int32), recs, i
+        )
+
     @traced
-    def split(d, tag, tid, bid, lane, wave, L):
+    def split(d, tag, tid, bid, lane, wave, L, entry, epoch):
         kvl = L.kv.ptr
         kvbase = fx.Int32(fx.ptrtoint(kvl))
         grp = bid // CPG
         jseg = bid % CPG
         req = grp // HKV
         kvh = grp % HKV
-        seq_len, ctx, lo_t, hi_t, tps, nseg = geom(d, req)
+        seq_len, hit, own = None, fx.Boolean(False), []
+        if const_expr(rec):
+            # The same in every wave of the CTA (the miss path has a barrier): a launch writes
+            # records of later layers only, never the one it reads.
+            seq_len = uniform(entry.head[1])
+            # seq_len 0: never written (the zeros must not match an epoch wrapped to 0)
+            hit = (bid < G * CPG) & (uniform(entry.head[0]) == epoch) & (seq_len > 0)
+            if ~hit:
+                seq_len = seq_len_of(d, req)
+        else:
+            seq_len = seq_len_of(d, req)
+        seq_len, ctx, lo_t, hi_t, tps, nseg = geom(seq_len)
+        if const_expr(rec):
+            # the next layer's record, in VGPRs until it is written: no SGPR stays live
+            # across the split for it
+            own = [fresh(v) for v in (epoch, seq_len, uniform(d.nxt))]
         t0 = lo_t + jseg * tps
         t1 = fx.min(t0 + tps, hi_t)
         wlo = None
@@ -640,16 +748,28 @@ def make(
                 if const_expr(swa):
                     # blocks before the window: stale ids, not read
                     pok = pok & ((pk + 1) * BS > wlo)
-                pgv = ld_i32_if(pok, d.pt, req * d.pts + pk, OOB_BOUND)
-                fx.ptr_store(pgv, pgl + fx.min(tid, PGMAX - 1))
-                gpu.barrier()
+                page = None
+                if const_expr(rec):
+                    page = entry.page
+                    if ~hit:
+                        pgv = ld_i32_if(pok, d.pt, req * d.pts + pk, OOB_BOUND)
+                        fx.ptr_store(pgv, pgl + fx.min(tid, PGMAX - 1))
+                        gpu.barrier()
+                        page = fx.ptr_load(pgl + ltl * (TILE // BS) + lkey // BS)
+                else:
+                    pgv = ld_i32_if(pok, d.pt, req * d.pts + pk, OOB_BOUND)
+                    fx.ptr_store(pgv, pgl + fx.min(tid, PGMAX - 1))
+                    gpu.barrier()
                 kvq = []
                 # in step order: the scheduler must not move slot 0 behind the others
                 for i in range_constexpr(PD):
                     kvq.append(
-                        kv_load(d, t0, t1, seq_len, kvh, i, pgl, ltl, lkey, lch, wlo)
+                        kv_load(
+                            d, t0, t1, seq_len, kvh, i, pgl, ltl, lkey, lch, wlo, page
+                        )
                     )
                     rocdl.sched_barrier(0)
+                ds = scaled(d)
                 m = fx.Float32(NEG)
                 l = fx.Float32(0.0)
                 acc = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(4)]
@@ -661,7 +781,7 @@ def make(
                     # edge behind a vmcnt wait)
                     for j in range_constexpr(PD):
                         m, l, acc, kvn = step(
-                            d,
+                            ds,
                             s + j,
                             kvq[j],
                             m,
@@ -690,7 +810,7 @@ def make(
                 for j in range_constexpr(PD - 1):
                     if s + j < nst:
                         m, l, acc, _ = step(
-                            d,
+                            ds,
                             s + j,
                             kvq[j],
                             m,
@@ -757,6 +877,8 @@ def make(
                             (seg * 64 + m_row) * 2,
                             cache_modifier=CM_DEV,
                         )
+                if const_expr(rec):
+                    rec_store(entry.recs, own, page, req, jseg, tid)
                 rocdl.s_waitcnt(vmcnt=0, expcnt=0, lgkmcnt=0)
                 gpu.barrier()
                 if tid == 0:
@@ -961,7 +1083,7 @@ def make(
             jseg = bid % CPG
             req = grp // HKV
             kvh = grp % HKV
-            seq_len, ctx, lo_t, hi_t, tps, nseg = geom(d, req)
+            seq_len, ctx, lo_t, hi_t, tps, nseg = geom(seq_len_of(d, req))
             nwg = NWG
             # set below (the names are shared with the bal path)
             u0 = nu = seg = fx.Int32(0)
@@ -1237,7 +1359,9 @@ def make(
                     nseg = fx.min(udiv(seq_len + (UK * WAVES - 1), UK * WAVES), cnt)
                     sbase = kvh * BAL_CB + first
             else:
-                seq_len, ctx, lo_t, hi_t, tps, nseg = geom(d, fx.min(req, d.nreq - 1))
+                seq_len, ctx, lo_t, hi_t, tps, nseg = geom(
+                    seq_len_of(d, fx.min(req, d.nreq - 1))
+                )
 
             def segi(x):
                 return sbase + x if const_expr(bal) else grp * CPG + x
@@ -1331,7 +1455,7 @@ def make(
                     )
                 f = fx.Float32(1.0) / (Ls > fx.Float32(0.0)).select(Ls, fx.Float32(1.0))
                 if const_expr(kv_fp8):
-                    f = f * d.vs
+                    f = f * scaled(d).vs
                 xw = [bf16_pair(A[0] * f, A[1] * f), bf16_pair(A[2] * f, A[3] * f)]
                 if const_expr(gate_eps is not None):
                     # the head's 64 d on lanes 0..15 (4 a lane): a lane pair sums its
@@ -1352,17 +1476,21 @@ def make(
                     if tt == 0:
                         mb_put(tag, d.part + fx.Int64(P_IF), item, fx.Int32(1))
 
-    def run(dptr, tag, health, tid, bid, lane, wave, L, gate=None):
-        """The whole fragment; returns (the attn_o pointer, the tagged attn_o rows)."""
+    def run(
+        dptr, tag, health, tid, bid, lane, wave, L, gate=None, entry=None, epoch=None
+    ):
+        """The whole fragment; returns (the attn_o pointer, the tagged attn_o rows). rec:
+        `entry` = entry_loads(...), `epoch` = this forward's epoch."""
         assert (gate is None) == (gate_eps is None)
-        d = desc(dptr)
+        assert rec == (entry is not None) == (epoch is not None)
+        d = desc(desc_loads(dptr) if entry is None else entry.dv)
         pl = None
         if const_expr(bal):
             sq = plan_seq(d)
             even = bal_even(d, sq)
             pl = (plan_c0(d, sq, even), sq, even)
         if const_expr(swa):
-            split(d, tag, tid, bid, lane, wave, L)
+            split(d, tag, tid, bid, lane, wave, L, entry, epoch)
         else:
             split_w(d, tag, tid, bid, lane, wave, L, pl)
         merge(d, tag, health, tid, bid, lane, wave, L, gate)
@@ -1371,6 +1499,8 @@ def make(
     return SimpleNamespace(
         Lds=Lds if swa else LdsW,
         run=run,
+        entry_loads=entry_loads,
+        rec=rec,
         hooks=hooks,
         split_ctas=G * CPG,
         key=f"attnfrag_nr{NR}_{'swa' if swa else 'full'}_c{CPG}_p{PD}_k{KCM}"
@@ -1381,6 +1511,7 @@ def make(
         + ("_bal" if bal else "")
         + (f"_pc{NCH}" if (not swa and NCH > 1) else "")
         + (f"_g{gate_eps:g}" if gate_eps is not None else "")
+        + ("_rec" if rec else "")
         + f"_{_SRC_HASH}",
     )
 
@@ -1399,13 +1530,24 @@ def vllm_scale_word(scale):
 
 
 def vllm_desc(
-    q, kv_cache, block_table, seq_lens, out, part, nreq, scale, k_scale, v_scale
+    q,
+    kv_cache,
+    block_table,
+    seq_lens,
+    out,
+    part,
+    nreq,
+    scale,
+    k_scale,
+    v_scale,
+    next_layer=-1,
 ):
     """The DESC_WORDS descriptor words of one layer: q [8 nreq.., 16 x 64] bf16 rows,
     kv_cache the layer's `[block][2][16][128]` bf16 or e4m3 (uint8) view (block stride = kv_cache.stride(0)), block_table int32
     `[>= nreq][stride]` of the layer's group, seq_lens int32 [>= nreq], out attn_o [rows, 1024] bf16, part the scratch
     (int32, part_bytes()), nreq the requests of the step (graph padding included: seq_len 0 = no keys, zero rows),
-    k_scale / v_scale the layer's fp32 [1] scales (read by kv_fp8 builds)."""
+    k_scale / v_scale the layer's fp32 [1] scales (read by kv_fp8 builds), next_layer the next SWA layer (a later
+    one) with this block_table and seq_lens, whose geometry record a `rec` build writes; -1 = none."""
     import torch
 
     assert (
@@ -1427,6 +1569,8 @@ def vllm_desc(
         block_table.dtype == torch.int32
         and block_table.stride(1) == 1
         and block_table.shape[0] >= nreq
+        and block_table.stride(0) < 1 << 31
+        and -1 <= next_layer < TABLE_ROWS
     )
     assert (
         seq_lens.dtype == torch.int32
@@ -1448,7 +1592,7 @@ def vllm_desc(
         seq_lens.data_ptr(),
         out.data_ptr(),
         part.data_ptr(),
-        block_table.stride(0),
+        block_table.stride(0) + (next_layer << 32),
         nreq,
         vllm_scale_word(scale),
         k_scale.data_ptr(),

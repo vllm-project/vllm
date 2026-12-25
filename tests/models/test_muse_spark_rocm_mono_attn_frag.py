@@ -30,6 +30,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 SCALE = 0.125
+LAYER = 3
 # launches a case: an intra-launch race shows as launches that disagree
 REPEATS = 10
 
@@ -42,12 +43,12 @@ def _launcher(nr: int, swa: bool, kv_fp8: bool, bal: bool = False, gate: bool = 
 
     from vllm.models.muse_spark.amd.mono.kernels import attn_frag, dev, k3
 
-    # the balanced split and the gated build as K3 builds them (no P_IF flags, merge
-    # items on the last CTAs)
-    kw = dict(if_flag=False, merge_top=True) if (bal or gate) else {}
+    # gated: K3's build; the balanced split as K3 builds it (no P_IF flags, merge items
+    # on the last CTAs)
+    kw = dict(if_flag=False, merge_top=True) if bal else {}
     if gate:
-        kw["gate_eps"] = k3.PRE_EPS
-    frag = attn_frag.make(nr, swa, kv_fp8=kv_fp8, bal=bal, **kw)
+        kw = k3.attn_options(8 * nr, "swa" if swa else "full")
+    frag = attn_frag.make(nr, swa, kv_fp8=kv_fp8, **(kw | dict(bal=bal)))
     key = frag.key + "_test"
 
     @flyc.kernel(
@@ -59,11 +60,16 @@ def _launcher(nr: int, swa: bool, kv_fp8: bool, bal: bool = False, gate: bool = 
     ):
         tid = fx.thread_idx.x
         lds = fx.SharedAllocator().allocate(frag.Lds).peek()
+        kw = {}
+        if fx.const_expr(frag.rec):
+            kw["entry"] = frag.entry_loads(dptr, layer, tid, fx.block_idx.x)
         ep = dev.uniform(dev.ld_i32(epoch, 0, dev.CM_DEV))
         tag = (ep & 0x1FFFFFF) * 64 + layer + 1
         args = (dptr, tag, health, tid, fx.block_idx.x, tid % 64, tid // 64, lds)
+        if fx.const_expr(frag.rec):
+            kw["epoch"] = ep
         if fx.const_expr(gate):
-            frag.run(*args, gate=(g, gs))
+            frag.run(*args, gate=(g, gs), **kw)
         else:
             frag.run(*args)
 
@@ -179,23 +185,25 @@ def _check(nr, ctxs, nreq, swa, kv_fp8, bal=False):
         case["k_scale"],
         case["v_scale"],
     )
-    desc = torch.tensor(words, dtype=torch.int64, device=device)
+    desc = torch.zeros(af.table_words(), dtype=torch.int64, device=device)
+    row = desc[LAYER * af.DESC_WORDS :][: af.DESC_WORDS]
+    row.copy_(torch.tensor(words, dtype=torch.int64))
     epoch = torch.ones(4, dtype=torch.int32, device=device)
     health = torch.zeros(4096, dtype=torch.int32, device=device)
     # gate rows with a wider stride than the output, as K3 passes them
     gs = af.NH * af.HD + 512
     g = torch.randn(nr * af.NQ, gs, generator=gen).to(torch.bfloat16).to(device)
-    args = (desc.data_ptr(), epoch.data_ptr(), health.data_ptr(), 3, g.data_ptr(), gs)
+    ptrs = (row.data_ptr(), epoch.data_ptr(), health.data_ptr())
+    args = (*ptrs, LAYER, g.data_ptr(), gs)
     launch = _launcher(nr, swa, kv_fp8, bal)
-    runs = []
+    launch_gated = _launcher(nr, swa, kv_fp8, bal, gate=True)
+    runs, gated = [], []
     for _ in range(REPEATS):
-        out.fill_(float("nan"))
-        launch(*args)
-        epoch.add_(1)
-        runs.append(out.clone())
-    out.fill_(float("nan"))
-    _launcher(nr, swa, kv_fp8, bal, gate=True)(*args)
-    gated = out.clone()
+        for run, outs in ((launch, runs), (launch_gated, gated)):
+            out.fill_(float("nan"))
+            run(*args)
+            epoch.add_(1)
+            outs.append(out.clone())
     torch.accelerator.synchronize()
     assert int(health[0]) == 0
     # the gated merge against a torch gate of the kernel's own ungated rows
@@ -204,10 +212,11 @@ def _check(nr, ctxs, nreq, swa, kv_fp8, bal=False):
     want = _gate_reference(
         af, runs[0].float(), g[:, : af.NH * af.HD].float(), k3.PRE_EPS
     )
-    torch.testing.assert_close(gated.float(), want, rtol=2**-7, atol=1e-6)
+    torch.testing.assert_close(gated[0].float(), want, rtol=2**-7, atol=1e-6)
     # same inputs, same reduction order: every launch writes the same bits
-    for run in runs[1:]:
-        assert torch.equal(run.view(torch.int16), runs[0].view(torch.int16))
+    for outs in (runs, gated):
+        for run in outs[1:]:
+            assert torch.equal(run.view(torch.int16), outs[0].view(torch.int16))
     got = runs[0].float().cpu()
     rows = nreq * af.NQ
     ref = _reference(af, case, ctxs[:nreq], swa)[:rows]
@@ -258,3 +267,89 @@ def test_balanced_split_matches_the_float32_reference(ctxs, nreq, kv_fp8):
     shortcut), the most keys a request beside a near-equal one (a wave's run at its
     page-id capacity), and a padding request."""
     _check(2, ctxs, nreq, False, kv_fp8, bal=True)
+
+
+@pytest.mark.parametrize(
+    "ctxs,nreq",
+    [([57], 1), ([130_000], 1), ([63, 2_000], 2), ([100_000, 31], 1)],
+)
+@pytest.mark.parametrize("kv_fp8", [False, True])
+@torch.inference_mode()
+def test_geometry_records_follow_the_block_table_of_the_forward(ctxs, nreq, kv_fp8):
+    """K3's SWA build on two layers of one KV cache group. In a forward the later
+    layer's split takes the page ids from the earlier layer's launch: the block table
+    is overwritten in between, which it must not see (seq_lens stays, the merge reads
+    it). In the next forward, launched on its own, the layer follows the new contents
+    of both."""
+    from vllm.models.muse_spark.amd.mono.kernels import attn_frag as af
+    from vllm.models.muse_spark.amd.mono.kernels import k3
+
+    device, nr, first, later = torch.device("cuda"), len(ctxs), LAYER, LAYER + 4
+    gen = torch.Generator().manual_seed(sum(ctxs))
+    # one case a launch: forward 1's two layers share a geometry, forward 2 has its own
+    cases = [_case(af, ctxs, kv_fp8, gen, device)]
+    q = torch.randn(cases[0]["q"].shape, generator=gen).to(torch.bfloat16)
+    cases.append(cases[0] | {"q": q})
+    ctxs2 = [c + 40 for c in ctxs]
+    cases.append(_case(af, ctxs2, kv_fp8, gen, device))
+    qs = [c["q"].to(device) for c in cases]
+    block_table = torch.zeros(
+        nr, cases[2]["table"].shape[1], dtype=torch.int32, device=device
+    )
+    seq_lens = torch.zeros(nr, dtype=torch.int32, device=device)
+
+    def set_group(case):
+        table = case["table"]
+        block_table.zero_()
+        block_table[:, : table.shape[1]] = table.to(device)
+        seq_lens.copy_(torch.tensor(case["seq"], dtype=torch.int32))
+
+    out = torch.zeros(nr * af.NQ, af.NH * af.HD, dtype=torch.bfloat16, device=device)
+    part = torch.zeros(af.part_bytes() // 4, dtype=torch.int32, device=device)
+    desc = torch.zeros(af.table_words(), dtype=torch.int64, device=device)
+    epoch = torch.ones(4, dtype=torch.int32, device=device)
+    health = torch.zeros(4096, dtype=torch.int32, device=device)
+    g = torch.randn(nr * af.NQ, af.NH * af.HD, generator=gen).to(torch.bfloat16)
+    g_dev = g.to(device)
+    launch = _launcher(nr, True, kv_fp8, gate=True)
+
+    def run(n, layer, next_layer=-1):
+        case = cases[n]
+        words = af.vllm_desc(
+            qs[n],
+            case["cache"],
+            block_table,
+            seq_lens,
+            out,
+            part,
+            nreq,
+            SCALE,
+            case["k_scale"],
+            case["v_scale"],
+            next_layer,
+        )
+        row = desc[layer * af.DESC_WORDS :][: af.DESC_WORDS]
+        row.copy_(torch.tensor(words, dtype=torch.int64))
+        out.fill_(float("nan"))
+        ptrs = (row.data_ptr(), epoch.data_ptr(), health.data_ptr())
+        launch(*ptrs, layer, g_dev.data_ptr(), g.shape[1])
+        return out.clone()
+
+    set_group(cases[0])
+    got = [run(0, first, next_layer=later)]
+    block_table.zero_()
+    got.append(run(1, later))
+    epoch.add_(1)
+    set_group(cases[2])
+    got.append(run(2, later))
+    torch.accelerator.synchronize()
+    assert int(health[0]) == 0
+
+    rows = nreq * af.NQ
+    for case, keys, o in zip(cases, (ctxs, ctxs, ctxs2), got):
+        ref = _reference(af, case, keys[:nreq], True)[:rows]
+        ref = _gate_reference(af, ref, g[:rows].float(), k3.PRE_EPS)
+        o = o.float().cpu()
+        assert torch.isfinite(o).all()
+        assert (o[:rows] - ref).norm() / ref.norm() < 5e-3
+        assert (o[rows:] == 0).all()
