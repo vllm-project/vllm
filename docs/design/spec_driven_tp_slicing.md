@@ -13,34 +13,35 @@ Consider a [Gated DeltaNet (GDN) layer](../../vllm/model_executor/layers/mamba/g
 with TP1 on prefill and TP2 on decode. Each decode rank needs exactly
 half the bytes in the prefill page. **Which half?**
 
-GDN packs three convolution states (Q, K and V) followed by a temporal
-state (T). Each rank needs its share of **every component**. In this
+GDN stores its recurrent state after the convolution states for Q, K
+and V. In this example, **Mamba state (M)** refers to that recurrent
+state. Each rank needs its share of **every component**. In this
 channel-first layout, the subscripts identify the destination ranks.
 The gaps show which parts of the source page each rank skips.
 
 ```text
-                         Convolution               Temporal
+                         Convolution             Mamba state
              +-----+-----+-----+-----+-----+-----+-----+-----+
-P0   TP1     | Q0  | Q1  | K0  | K1  | V0  | V1  | T0  | T1  |
+P0   TP1     | Q0  | Q1  | K0  | K1  | V0  | V1  | M0  | M1  |
              +-----+-----+-----+-----+-----+-----+-----+-----+
-D0   TP2     | Q0  |     | K0  |     | V0  |     | T0  |     |
-D1   TP2     |     | Q1  |     | K1  |     | V1  |     | T1  |
+D0   TP2     | Q0  |     | K0  |     | V0  |     | M0  |     |
+D1   TP2     |     | Q1  |     | K1  |     | V1  |     | M1  |
              +-----+-----+-----+-----+-----+-----+-----+-----+
 ```
 
 The cells have different sizes. In the [TP slicing test](../../tests/v1/kv_connector/unit/test_tp_slicing.py),
 Q, K and V have 8, 8 and 16 channels, each holding three FP16 values.
-The temporal state has eight heads of eight FP32 values each.
+The Mamba state has eight heads of eight FP32 values each.
 
 ```text
-Bytes                     Q     K     V     T     Total
+Bytes                     Q     K     V     M     Total
 P0                       48    48    96   256       448
 First half of P0         48    48    96    32       224
 What D0 needs            24    24    48   128       224
 ```
 
 Copying the first 224 bytes to D0 silently substitutes 96 bytes of D1's
-convolution state for 96 bytes of D0's temporal state. A size check
+convolution state for 96 bytes of D0's Mamba state. A size check
 would pass. The connector needs to know where each component starts
 and how TP partitions it.
 
@@ -51,7 +52,7 @@ to recover information the layer already had when it packed the page.
 For example, the old [Mooncake sender](https://github.com/vllm-project/vllm/blob/18abe905f660f5048ea4ef16b8345fd4c532ca64/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py#L342-L394)
 branched on the TP ratio and whether each side replicated KV heads.
 The old [NIXL worker](https://github.com/vllm-project/vllm/blob/a6e87997b5ae45214ec82fc8809ea1ed859579a3/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L2312-L2364)
-computed convolution offsets and temporal state sizes separately.
+computed convolution offsets and Mamba state sizes separately.
 Each connector needed its own rules for the layouts it supported.
 
 The shared interface separates three decisions.
@@ -61,7 +62,7 @@ move those bytes.
 
 ```text
             Attention                    GDN
-             KV heads             Q, K, V, temporal
+             KV heads           Q, K, V, Mamba state
                  |                        |
                  +------------+-----------+
                               |
@@ -95,9 +96,10 @@ For ordinary attention, the default `{"": cache}` exposes the heads in a
 `[blocks, heads, states, bytes]` view. For packed state, `MultiComponentSpec`
 recursively splits the page. GDN supplies the channel counts of `q`, `k`
 and `v` to [`create_conv_temporal_state_spec`](../../vllm/model_executor/layers/mamba/mamba_utils.py).
-Dimension 1 indexes channels in each convolution view and heads in the
-temporal view. The pairing code only uses component names to match
-views across peers.
+The helper uses the key `temporal` for the Mamba state. Dimension 1
+indexes channels in each convolution view and heads in the Mamba state
+view. The pairing code only uses component names to match views across
+peers.
 
 The connector uses `byte_view` to represent a layer as a meta tensor.
 Exchanging the names, shapes, byte strides and storage offsets lets peers
@@ -111,12 +113,12 @@ whose width is the greatest common divisor of the two local widths.
 In the GDN example, widths count channels for the first three rows
 and heads for the last.
 
-| Component | P0 width | Width per D rank | Shard width | D0 takes | D1 takes |
+| View key | P0 width | Width per D rank | Shard width | D0 takes | D1 takes |
 | --- | ---: | ---: | ---: | --- | --- |
 | `conv/q` | 8 | 4 | 4 | Q0 | Q1 |
 | `conv/k` | 8 | 4 | 4 | K0 | K1 |
 | `conv/v` | 16 | 8 | 8 | V0 | V1 |
-| `temporal` | 8 | 4 | 4 | T0 | T1 |
+| `temporal` | 8 | 4 | 4 | M0 | M1 |
 
 Number the shards on each side in rank order, then in order within a
 rank. Let `S` and `R` be the total sender and receiver shard counts for
