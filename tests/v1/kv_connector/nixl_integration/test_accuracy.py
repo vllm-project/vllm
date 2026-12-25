@@ -5,12 +5,17 @@ import os
 import lm_eval
 import openai
 import requests
+from prometheus_client.parser import text_string_to_metric_families
 
 BASE_URL = "http://localhost:8192/v1"
 # Comma-separated server URLs to sleep and wake up before the eval.
 SLEEP_WAKE_URLS = [
     url for url in os.environ.get("SLEEP_WAKE_URLS", "").split(",") if url
 ]
+# Comma-separated decode server URLs. When set, the eval must also have moved
+# KV over NIXL: a decoder that recomputed the prompt would still pass on
+# accuracy alone.
+DECODE_URLS = [url for url in os.environ.get("DECODE_URLS", "").split(",") if url]
 NUM_CONCURRENT = int(os.getenv("NUM_CONCURRENT", "100"))
 TASK = "gsm8k"
 FILTER = "exact_match,strict-match"
@@ -67,6 +72,20 @@ def run_simple_prompt():
     print("-" * 50)
 
 
+def decode_metric(name: str) -> float:
+    total = 0.0
+    for url in DECODE_URLS:
+        response = requests.get(f"{url}/metrics", timeout=30)
+        response.raise_for_status()
+        total += sum(
+            sample.value
+            for family in text_string_to_metric_families(response.text)
+            for sample in family.samples
+            if sample.name == name
+        )
+    return total
+
+
 def sleep_and_wake_up(urls: list[str]):
     for url in urls:
         requests.post(f"{url}/sleep", params={"level": 1}).raise_for_status()
@@ -76,6 +95,8 @@ def sleep_and_wake_up(urls: list[str]):
 
 def test_accuracy():
     """Run the end to end accuracy test."""
+    transfers = decode_metric("vllm:nixl_bytes_transferred_count")
+    failed = decode_metric("vllm:nixl_num_failed_transfers_total")
     run_simple_prompt()
     if SLEEP_WAKE_URLS:
         sleep_and_wake_up(SLEEP_WAKE_URLS)
@@ -107,6 +128,10 @@ def test_accuracy():
             model_args=model_args,
             tasks=TASK,
         )
+
+    if DECODE_URLS:
+        assert decode_metric("vllm:nixl_bytes_transferred_count") > transfers
+        assert decode_metric("vllm:nixl_num_failed_transfers_total") == failed
 
     measured_value = results["results"][TASK][FILTER]
     expected_value = EXPECTED_VALUES.get(MODEL_NAME)

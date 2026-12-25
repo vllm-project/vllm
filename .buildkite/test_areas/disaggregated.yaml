@@ -543,6 +543,30 @@ steps:
       commands:
       - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy
 
+- label: ":aws: (2x p5en) NixlConnector PD accuracy, 2 nodes over EFA"
+  key: nixlconnector-pd-accuracy-2-nodes-efa
+  optional: true
+  soft_fail: true
+  automatic_shard: false
+  # Run by the AWS p5en runner, not the Docker plugin: it starts these commands
+  # in this image on both nodes with NODE_RANK and IPADDRS set, rank 1 first,
+  # and reports rank 0's exit code. Its steps may not set env or artifact_paths.
+  # The timeout covers the runner getting, starting and stopping the two nodes:
+  # about 55 minutes when capacity is there (the test is under five), and over
+  # two hours when the runner has to retry the launch.
+  device: p5en
+  no_plugin: true
+  num_nodes: 2
+  num_devices: 8
+  timeout_in_minutes: 240
+  working_dir: "/vllm-workspace"
+  source_file_dependencies:
+  - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+  - tests/v1/kv_connector/nixl_integration/
+  - .buildkite/aws/
+  commands:
+  - bash .buildkite/aws/run_two_node_accuracy_test.sh
+
 - label: ":nvidia: (L4) [Nightly] P2P KV-Offload tier PD accuracy"
   key: p2p-kv-offload-pd-accuracy-4-gpus
   automatic_shard: true
