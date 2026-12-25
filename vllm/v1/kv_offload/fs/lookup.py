@@ -33,7 +33,7 @@ class FsAsyncLookupManager(AsyncLookupManager):
     ) -> Iterable[bool]:
         fm = self._file_mapper
         if fm.source_tp is not None:
-            return self._batch_lookup_any_writer_tp(fm, keys)
+            return [tp is not None for tp in fm.lookup_writer_tps(keys, _batch_exists)]
         found = [True] * len(keys)
         # One rank at a time, probing only keys whose files all exist so far.
         for rank in self._ranks:
@@ -49,19 +49,6 @@ class FsAsyncLookupManager(AsyncLookupManager):
             for i, hit in zip(alive, hits, strict=True):
                 found[i] = hit
         return found
-
-    def _batch_lookup_any_writer_tp(
-        self, fm: FileMapper, keys: list[OffloadKey]
-    ) -> list[bool]:
-        """Rank-major canonical pages: a block is present when any compatible
-        writer TP published it (the loader then re-maps that writer's layout)."""
-        candidates = fm.source_tp_candidates
-        paths = [
-            fm.get_file_name(key, source_tp=tp) for key in keys for tp in candidates
-        ]
-        hits = _batch_exists(paths)
-        width = len(candidates)
-        return [any(hits[i * width : (i + 1) * width]) for i in range(len(keys))]
 
 
 def _batch_exists(paths: list[str]) -> list[bool]:
