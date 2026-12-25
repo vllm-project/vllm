@@ -20,6 +20,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
     ECCPUWorkerMetadata,
 )
+from vllm.distributed.ec_transfer.ec_connector.cpu.metrics import ECCPUConnectorStats
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import (
     ECCPUScheduler,
 )
@@ -44,6 +45,7 @@ from vllm.distributed.ec_transfer.ec_connector.tiering.primary import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ECConnectorOutput
     from vllm.v1.request import Request
@@ -55,10 +57,13 @@ class ECTieringScheduler(ECCPUScheduler):
     def __init__(self, vllm_config: VllmConfig) -> None:
         self._tiering_manager: ECTieringManager | None = None
         self._filesystem: ECFileSystemTierManager | None = None
+        self._collect_stats = True
         tiering_config = ECTieringConfig.from_vllm_config(vllm_config)
-        super().__init__(vllm_config)
-        self._primary = ECCPUPrimaryAdapter(self._region, self._cache)
         fs_config = tiering_config.filesystem_tier
+        # Filesystem prefetch already pins CPU entries on behalf of waiting
+        # requests. Combining its holds with P2P reservations could deadlock.
+        super().__init__(vllm_config, enable_admission_reservations=fs_config is None)
+        self._primary = ECCPUPrimaryAdapter(self._region, self._cache)
         if fs_config is None:
             return
 
@@ -87,7 +92,22 @@ class ECTieringScheduler(ECCPUScheduler):
             super().shutdown()
             raise
 
+    def set_collect_stats(self, collect_stats: bool) -> None:
+        self._collect_stats = collect_stats
+
+    def get_ec_connector_stats(self) -> ECCPUConnectorStats | None:
+        if self._filesystem is not None and self._collect_stats:
+            snapshot, failures = self._filesystem.take_io_metrics()
+            if snapshot is not None:
+                for field, value in vars(snapshot).items():
+                    suffix = "_seconds" if field.endswith("_age") else ""
+                    self._stats.set_gauge(f"vllm:ec_fs_{field}{suffix}", value)
+            for operation, count in failures.items():
+                self._stats.increase_counter(f"vllm:ec_fs_{operation}_failures", count)
+        return super().get_ec_connector_stats()
+
     def on_new_request(self, request: Request) -> None:
+        super().on_new_request(request)
         if self._tiering_manager is None or not self._is_consumer:
             return
         for feature in request.mm_features:
@@ -144,21 +164,34 @@ class ECTieringScheduler(ECCPUScheduler):
             ),
         )
 
-    def update_state_after_alloc(self, request: Request, index: int) -> None:
+    def reserve_load(self, request: Request, index: int) -> None:
         feature = request.mm_features[index]
         # Caller-supplied text embeddings use the runner's passthrough path.
         if feature.modality == "prompt_embeds":
             return
-        super().update_state_after_alloc(request, index)
-        if self._tiering_manager is None:
+        super().reserve_load(request, index)
+        if self._tiering_manager is not None:
+            # The CPU scheduler acquired the H2D pin before we release ours.
+            self._tiering_manager.release_prefetch(
+                request.request_id, feature.identifier
+            )
+
+    def prepare_local_save(self, request: Request, index: int) -> None:
+        feature = request.mm_features[index]
+        if feature.modality == "prompt_embeds":
             return
-        # The CPU scheduler has acquired the H2D pin before we release ours.
-        self._tiering_manager.release_prefetch(
-            request.request_id, request.mm_features[index].identifier
-        )
-        if not self._is_producer:
-            return
-        if feature.identifier not in self._pending_saves:
+        super().prepare_local_save(request, index)
+        if self._tiering_manager is not None:
+            self._tiering_manager.release_prefetch(
+                request.request_id, feature.identifier
+            )
+
+    def _prepare_save(self, feature: MultiModalFeatureSpec) -> None:
+        super()._prepare_save(feature)
+        if (
+            self._tiering_manager is None
+            or feature.identifier not in self._pending_saves
+        ):
             return
         self._tiering_manager.register_cpu_save(
             feature.identifier,
@@ -239,7 +272,19 @@ class ECTieringScheduler(ECCPUScheduler):
         secondary_pending = (
             self._tiering_manager is not None and self._tiering_manager.has_pending()
         )
-        return secondary_pending or super().has_pending_push_work()
+        filesystem_pending = (
+            self._collect_stats
+            and self._filesystem is not None
+            and self._filesystem.has_pending_metrics()
+        )
+        return (
+            secondary_pending or filesystem_pending or super().has_pending_push_work()
+        )
+
+    def reset(self) -> None:
+        if self._tiering_manager is not None:
+            self._tiering_manager.reset()
+        super().reset()
 
     def shutdown(self) -> None:
         try:

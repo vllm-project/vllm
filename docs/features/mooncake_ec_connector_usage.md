@@ -103,6 +103,12 @@ python examples/disaggregated/disaggregated_encoder/disagg_epd_proxy.py \
 combined PD instances). For data-parallel consumers, list each replica
 consecutively and set `--ec-consumer-dp-size`.
 
+For each consumer replica, give the proxy the address of PCP rank 0, TP rank 0
+on the first pipeline stage. This address uses
+`ec_port + dp_index * pcp_size * tp_size`. The connector discovers the other
+shards at the same host. The full range of ports assigned to the replica must
+fit within 1–65535.
+
 ### Correctness script
 
 ```bash
@@ -125,12 +131,17 @@ Producer and consumer must use the same `mooncake_protocol`.
 | Setting | Where | Default | Notes |
 | --------- | ------- | --------- | ------- |
 | `mooncake_protocol` | `ec_connector_extra_config` | `rdma` | Set `tcp` when no verbs device is available. With TCP, also export `MC_FORCE_TCP=1`. |
-| `ec_ip` / `ec_port` | consumer `ECTransferConfig` | `127.0.0.1` / `14579` | First ZMQ control port. Tensor-parallel rank `r` listens on `ec_port + dp_index * tp_size + r`. |
-| `ec_buffer_size` | `ECTransferConfig` | `1e9` | Registered receive arena on the consumer, in bytes. |
+| `ec_ip` / `ec_port` | consumer `ECTransferConfig` | `127.0.0.1` / `14579` | ZMQ control host and base port. Each PCP/TP shard on the first pipeline stage listens on `ec_port + (dp_index * pcp_size + pcp_rank) * tp_size + tp_rank`. |
+| `ec_buffer_size` | `ECTransferConfig` | `1e9` | Registered receive arena on the consumer, in bytes. On an `ec_consumer`, proactive eviction makes slots reusable after the requests using them finish, subject to outstanding pushes needed by waiting requests. |
 | `control_timeout_s` | `ec_connector_extra_config` | `30` | Reservation RPC timeout. |
-| `push_wait_timeout_s` | `ec_connector_extra_config` | `60` | How long the consumer waits for a matching encoder push. |
+| `push_wait_timeout_s` | `ec_connector_extra_config` | `60` | How long the consumer waits for a matching encoder push. Requests without `ec_transfer_params` do not wait and are encoded locally. |
 | `WITH_NVIDIA_PEERMEM` | process environment | `1` | Read by Mooncake. Set `0` on hosts without `nvidia-peermem` (DMA-BUF path). |
 | `--ec-consumer-zmq-addrs` | proxy | empty | `tcp://<ec_ip>:<ec_port>` for each PD replica. Required for Mooncake EC. |
+
+Caller-supplied `prompt_embeds` stay local. When sending `ec_items` without
+`mm_hash`, list only media in prompt order. For example, a prompt embedding
+followed by one image needs just one entry for the image. Token-level EPD
+still uses the full feature index for `transfer_id_prefix` (index 1 here).
 
 ## 1E + 1P + 1D
 

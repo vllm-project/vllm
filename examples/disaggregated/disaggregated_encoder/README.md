@@ -111,7 +111,18 @@ If you enable prefill instance (`--prefill-servers-urls` not disabled), you will
 | `--decode-servers-urls` | Comma-separated list of decode endpoints. Non-stream and stream paths both round-robin over this list. |
 | `--ec-consumer-zmq-addrs` | Mooncake EC consumer control addresses, aligned with `--decode-servers-urls`. Required for `ECMooncakeConnector`. Supported only in E+PD mode (`--prefill-servers-urls disable`). |
 | `--ec-consumer-dp-size` | Data-parallel replicas per EC consumer (default 1). |
+| `--enable-per-video-kwargs-slicing` | Enable processor-side partitioning of request-level per-video kwargs. Requires compatible encoder processors and EC consumer cache hashing. Defaults to off. |
 | `--host`, `--port` | Bind address for the proxy itself (defaults: `0.0.0.0:8000`). |
+
+When using `--enable-per-video-kwargs-slicing`, partitioning is applied only to
+requests with non-empty `mm_processor_kwargs`. Processors declare the fields they
+can partition. Other kwargs pass through, while explicit lists for known per-video
+fields that a processor does not support are rejected. For audio extracted from
+video, put per-video `fps` or `num_frames` lists inside
+`mm_processor_kwargs.videos_kwargs` so the audio cache keys match across stages.
+
+For streaming requests, encoder errors are returned as HTTP errors before the
+proxy starts the SSE response.
 
 ### Dynamic registration
 
@@ -148,9 +159,11 @@ For E+P+D, register P with `role: "prefill"` and D with `role: "decode"`.
 Example and NIXL EC connectors need no additional registration fields.
 For Mooncake, register `ec_zmq_addrs` on the **EC consumer** (`prefill_decode`
 or `prefill`), using its configured `ec_ip` and `ec_port`. Keep the fixed-port
-layout: supply the TP-rank-0 address for each DP replica, in DP-rank order;
-replica `r` uses `ec_port + r * tensor_parallel_size`. The connector discovers
-the remaining TP ranks itself. For example, DP=2, TP=2, `ec_port=19019`:
+layout. Supply the PCP-rank-0, TP-rank-0 address for each DP replica in DP-rank
+order. Replica `r` uses
+`ec_port + r * prefill_context_parallel_size * tensor_parallel_size`. The
+connector discovers the other shards on the first pipeline stage. For example,
+DP=2, PCP=1, TP=2, `ec_port=19019`:
 
 ```json
 {

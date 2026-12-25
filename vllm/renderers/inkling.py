@@ -26,7 +26,7 @@ from vllm.renderers.chat_utils import (
 from vllm.tokenizers.hf import HfTokenizer
 from vllm.utils.async_utils import make_async
 
-from .base import BaseRenderer
+from .hf import BaseHfRenderer
 from .inkling_encoding import (
     CONTENT_MODEL_END_SAMPLING,
     DEFAULT_REASONING_EFFORT,
@@ -117,7 +117,7 @@ class _HfBackedTmlTokenizer:
             raise ValueError(f"Inkling tokenizer does not define {token}") from None
 
 
-class InklingRenderer(BaseRenderer[HfTokenizer]):
+class InklingRenderer(BaseHfRenderer[HfTokenizer]):
     def __init__(
         self,
         config: VllmConfig,
@@ -140,9 +140,9 @@ class InklingRenderer(BaseRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> list[int]:
-        kwargs = params.chat_template_kwargs or {}
+        kwargs = params.chat_template_kwargs
 
-        if not self._is_inkling2 and kwargs.get("continue_final_message"):
+        if not self._is_inkling2 and params.continue_final_message:
             raise ValueError("Inkling renderer does not support continue_final_message")
 
         try:
@@ -159,12 +159,12 @@ class InklingRenderer(BaseRenderer[HfTokenizer]):
                     reasoning_effort=_resolve_inkling2_reasoning_effort(
                         kwargs.get("reasoning_effort")
                     ),
-                    continue_final_message=bool(kwargs.get("continue_final_message")),
+                    continue_final_message=params.continue_final_message,
                 )
             return render_inkling_messages(
                 messages,
                 self._inkling_tokenizer,
-                add_generation_prompt=kwargs.get("add_generation_prompt", True),
+                add_generation_prompt=params.add_generation_prompt,
                 tools=kwargs.get("tools"),
                 reasoning_effort=_resolve_reasoning_effort(
                     kwargs.get("reasoning_effort")

@@ -105,6 +105,10 @@ class InputBatch:
     # existing context and so compute exactly like decodes.
     prefill_runs_as_decode_np: np.ndarray | None = None
 
+    # Per-Mamba-group explicit prefill checkpoints indexed by batch row:
+    # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
+    mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
+
     @classmethod
     def make_dummy(
         cls,

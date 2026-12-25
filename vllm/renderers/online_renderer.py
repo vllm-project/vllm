@@ -4,7 +4,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
 
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputItem
 from openai.types.responses.tool import Mcp, Tool
@@ -12,7 +12,6 @@ from openai_harmony import Message as OpenAIMessage
 from openai_harmony import ToolNamespaceConfig
 
 from vllm.config import ModelConfig
-from vllm.entrypoints.generate.base.protocol import validate_request_mm_kwargs
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
@@ -38,6 +37,7 @@ from vllm.entrypoints.openai.responses.utils import (
     construct_input_messages,
     construct_tool_dicts,
     extract_tool_types,
+    has_tool_search_output,
 )
 from vllm.entrypoints.serve import create_error_response
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
@@ -52,32 +52,37 @@ from vllm.inputs import (
 )
 from vllm.logger import init_logger
 from vllm.parser import Parser, ParserManager
-from vllm.renderers import (
-    BaseRenderer,
-    ChatParams,
-    TokenizeParams,
-    map_reasoning_effort,
-    merge_kwargs,
-)
+from vllm.renderers import BaseRenderer, ChatParams, RawChatParams, TokenizeParams
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
-    ChatTemplateContentFormatOption,
     ConversationMessage,
     has_non_text_content,
 )
+from vllm.renderers.hf import HfRenderer
 from vllm.renderers.inputs.preprocess import (
     extract_prompt_components,
     parse_model_prompt,
     prompt_to_seq,
 )
 from vllm.renderers.metrics import observe_request_render_duration
-from vllm.utils.mistral import is_mistral_tokenizer, is_mistral_tool_parser
+from vllm.renderers.types import ChatTemplateConfig
+from vllm.utils.mistral import is_mistral_tool_parser
 from vllm.utils.mistral import mt as _mt
 
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.entrypoints.mcp.tool_server import ToolServer
+
+
+class _SupportsChatParams(Protocol):
+    def build_chat_params(
+        self, *, tools: list[dict[str, Any]] | None = None
+    ) -> RawChatParams: ...
+
+
+class _ChatRequest(_SupportsChatParams, Protocol):
+    def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams: ...
 
 
 ResponsesPreviousMessages: TypeAlias = (
@@ -110,8 +115,35 @@ def _extract_allowed_tools_from_mcp_requests(
     return allowed_tools_map
 
 
+_OFFLOAD_ONLY_CONNECTORS = frozenset(
+    {
+        "HiSparseConnector",
+        "LMCacheMPConnector",
+        "OffloadingConnector",
+        "SimpleCPUOffloadConnector",
+    }
+)
+
+
+def _has_prompt_token_id_reuse_connector(renderer: BaseRenderer) -> bool:
+    config = renderer.config.kv_transfer_config
+    if config is None or config.kv_connector is None:
+        return False
+    if config.kv_connector == "MultiConnector":
+        return any(
+            (name := child.get("kv_connector")) is not None
+            and name not in _OFFLOAD_ONLY_CONNECTORS
+            for child in config.kv_connector_extra_config.get("connectors", [])
+        )
+    return config.kv_connector not in _OFFLOAD_ONLY_CONNECTORS
+
+
 def _reused_prompt_token_ids(
-    request: Any, renderer: BaseRenderer, messages: list[Any] | None = None
+    request: Any,
+    renderer: BaseRenderer,
+    messages: list[Any] | None = None,
+    *,
+    enable_prompt_token_ids: bool = False,
 ) -> list[int] | None:
     """Pop prompt token ids forwarded for decode-side reuse, if any.
 
@@ -122,13 +154,17 @@ def _reused_prompt_token_ids(
     Returns None when token ids alone are not enough. For example, the
     user may want the rendered prompt back, or may have sent media for
     the model to see. In those cases, conversation is re-rendered instead.
-    Otherwise raises VLLMValidationError if the ids are malformed or out of
-    vocabulary.
+    Also returns None when the server has no KV transfer connector and
+    direct token-id reuse was not explicitly enabled. Otherwise raises
+    VLLMValidationError if the ids are malformed or out of vocabulary.
     """
     kv = getattr(request, "kv_transfer_params", None)
     if not isinstance(kv, dict):
         return None
     ids = kv.pop("prompt_token_ids", None)
+    # Forwarded features only have meaning together with the ids. Consume both
+    # so a request never retains half of the pre-rendered payload.
+    kv.pop("prompt_features", None)
     if ids is None:
         return None
     if getattr(request, "echo", False):
@@ -147,6 +183,22 @@ def _reused_prompt_token_ids(
         logger.debug(
             "Ignoring kv_transfer_params['prompt_token_ids']: "
             "messages have non-text content and are rendered instead."
+        )
+        return None
+    # Without a connector, accepting forwarded ids would skip chat templating,
+    # truncate_prompt_tokens, and tokenization on any client-supplied text.
+    # Render messages by default so aggregated routers keep working; an explicit
+    # server opt-in preserves direct reuse for trusted pre-rendered requests.
+    if (
+        not _has_prompt_token_id_reuse_connector(renderer)
+        and not enable_prompt_token_ids
+    ):
+        logger.warning_once(
+            "Ignoring kv_transfer_params['prompt_token_ids']: "
+            "the server has no KV transfer connector configured for prompt id "
+            "reuse and --enable-prompt-token-ids is not set, so messages are rendered "
+            "instead. Set --enable-prompt-token-ids to keep reusing ids "
+            "forwarded by a trusted caller."
         )
         return None
     # bool is an int subclass, hence the exact type check.
@@ -172,17 +224,12 @@ class OnlineRenderer:
         renderer: BaseRenderer,
         *,
         request_logger: RequestLogger | None,
-        chat_template: str | None,
-        chat_template_content_format: ChatTemplateContentFormatOption,
-        trust_request_chat_template: bool = False,
-        trust_request_mm_kwargs: bool = False,
+        enable_prompt_token_ids: bool = False,
         enable_auto_tools: bool = False,
         exclude_tools_when_tool_choice_none: bool = False,
         tool_parser: str | None = None,
         reasoning_parser: str | None = None,
         tool_strict_level: str | None = None,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
-        reasoning_effort_map: dict[str, str] | None = None,
         log_error_stack: bool = False,
     ) -> None:
         self.model_config = model_config
@@ -192,6 +239,7 @@ class OnlineRenderer:
         self.enable_auto_tools = enable_auto_tools
         self.exclude_tools_when_tool_choice_none = exclude_tools_when_tool_choice_none
         self.use_harmony = model_config.hf_config.model_type == "gpt_oss"
+        self.include_reasoning_tokens_details = bool(reasoning_parser)
         self.parser: type[Parser] | None = ParserManager.get_parser(
             tool_parser_name=tool_parser,
             reasoning_parser_name=reasoning_parser,
@@ -202,41 +250,69 @@ class OnlineRenderer:
             tokenizer=renderer.tokenizer,
         )
 
-        self.chat_template = chat_template
-        self.chat_template_content_format: ChatTemplateContentFormatOption = (
-            chat_template_content_format
-        )
-        self.default_chat_template_kwargs: dict[str, Any] = (
-            default_chat_template_kwargs or {}
-        )
-        self.reasoning_effort_map: dict[str, str] = reasoning_effort_map or {}
-        self.trust_request_chat_template = trust_request_chat_template
-        self.trust_request_mm_kwargs = trust_request_mm_kwargs
-
+        self.enable_prompt_token_ids = enable_prompt_token_ids
         self.log_error_stack = log_error_stack
         self.supports_browsing = False
         self.supports_code_interpreter = False
 
+    @property
+    def chat_template_config(self) -> ChatTemplateConfig:
+        return self.renderer.chat_template_config
+
     def warmup(self) -> None:
-        self.renderer.warmup(
-            ChatParams(
-                chat_template=self.chat_template,
-                chat_template_content_format=self.chat_template_content_format,
-                chat_template_kwargs=self.default_chat_template_kwargs,
-            )
+        self.renderer.warmup()
+
+    def effective_chat_params(
+        self,
+        request: _SupportsChatParams,
+        tool_dicts: list[dict[str, Any]] | None = None,
+    ) -> ChatParams:
+        return self.renderer.resolve_chat_params(
+            request.build_chat_params(tools=tool_dicts)
         )
 
-    def effective_chat_template_kwargs(
+    def get_chat_response_role(
+        self,
+        request: ChatCompletionRequest | None,
+        response_role: str,
+        chat_params: ChatParams | None = None,
+    ) -> str:
+        """Use the last message's role when continuing an existing message."""
+        if request is None or not request.messages:
+            return response_role
+        if chat_params is None:
+            chat_params = self.effective_chat_params(request)
+        if chat_params.add_generation_prompt:
+            return response_role
+        return request.messages[-1]["role"]
+
+    def parser_kwargs(self, chat_params: ChatParams | None) -> dict[str, Any]:
+        """Harmony renders messages without applying a chat template."""
+        if self.use_harmony or chat_params is None:
+            return {}
+        return chat_params.chat_template_kwargs
+
+    def prepare_parser(
         self, request: ChatCompletionRequest | ResponsesRequest
-    ) -> dict[str, Any]:
-        return (
-            request.build_chat_params(
-                self.chat_template,
-                self.chat_template_content_format,
-                self.reasoning_effort_map,
-            )
-            .with_defaults(self.default_chat_template_kwargs)
-            .chat_template_kwargs
+    ) -> tuple[Parser | None, ChatParams | None]:
+        """Return the parser and the resolved chat parameters used to build it."""
+        if self.parser is None:
+            return None, None
+        chat_params = self.effective_chat_params(request)
+        return self.make_parser(request, self.parser_kwargs(chat_params)), chat_params
+
+    def make_parser(
+        self,
+        request: ChatCompletionRequest | ResponsesRequest,
+        chat_template_kwargs: dict[str, Any],
+    ) -> Parser:
+        """Create a fresh parser with the caller's resolved template arguments."""
+        assert self.parser is not None
+        return self.parser(
+            self.renderer.get_tokenizer(),
+            request.tools,
+            chat_template_kwargs=chat_template_kwargs,
+            model_config=self.model_config,
         )
 
     async def render_chat(
@@ -258,11 +334,11 @@ class OnlineRenderer:
         detokenized (text-out).
         """
         render_start = time.perf_counter()
-        tokenizer = self.renderer.tokenizer
+        is_mistral = self.renderer.is_mistral_tokenizer
 
         tool_parser = self.parser.tool_parser_cls if self.parser is not None else None
 
-        if is_mistral_tokenizer(tokenizer):
+        if is_mistral:
             # because of issues with pydantic we need to potentially
             # re-serialize the tool_calls field of the request
             _mt.maybe_serialize_tool_calls(request)  # type: ignore[arg-type]
@@ -271,9 +347,7 @@ class OnlineRenderer:
 
         # Check if tool parsing is unavailable (common condition)
         tool_parsing_unavailable = (
-            tool_parser is None
-            and not is_mistral_tokenizer(tokenizer)
-            and not self.use_harmony
+            tool_parser is None and not is_mistral and not self.use_harmony
         )
 
         # Validate tool_choice when tool parsing is required but unavailable
@@ -311,7 +385,6 @@ class OnlineRenderer:
             error_check_ret = self.validate_chat_template(
                 request_chat_template=request.chat_template,
                 chat_template_kwargs=request.chat_template_kwargs,
-                trust_request_chat_template=self.trust_request_chat_template,
             )
             if error_check_ret is not None:
                 return error_check_ret
@@ -319,11 +392,7 @@ class OnlineRenderer:
             conversation, engine_inputs = await self.preprocess_chat(
                 request,
                 request.messages,
-                default_template=self.chat_template,
-                default_template_content_format=self.chat_template_content_format,
-                default_template_kwargs=self.default_chat_template_kwargs,
                 tool_dicts=tool_dicts,
-                parser=self.parser,
                 skip_mm_cache=skip_mm_cache,
                 tok_params=tok_params,
             )
@@ -357,7 +426,6 @@ class OnlineRenderer:
         template_error = self.validate_chat_template(
             request_chat_template=None,
             chat_template_kwargs=request.chat_template_kwargs,
-            trust_request_chat_template=self.trust_request_chat_template,
         )
         if template_error is not None:
             return template_error
@@ -380,15 +448,17 @@ class OnlineRenderer:
             )
 
         tool_dicts = construct_tool_dicts(
-            request.tools,
+            request.template_tools(),
             request.tool_choice,
             exclude_tools_when_tool_choice_none=(
                 self.exclude_tools_when_tool_choice_none
             ),
         )
+        chat_params = self._validate_and_resolve_chat_params(request, tool_dicts)
         messages = construct_input_messages(
             request_instructions=request.instructions,
             request_input=request.input,
+            tool_reference_names=self._tool_reference_names(chat_params, request.input),
             prev_msg=list(previous_messages) if previous_messages is not None else None,
             prev_response_output=(
                 list(previous_response_outputs)
@@ -396,18 +466,31 @@ class OnlineRenderer:
                 else None
             ),
         )
-        chat_template_kwargs = self.effective_chat_template_kwargs(request)
-        _, engine_inputs = await self.preprocess_chat(
-            request,
-            messages,
-            default_template=self.chat_template,
-            default_template_content_format=self.chat_template_content_format,
-            default_template_kwargs=chat_template_kwargs,
-            tool_dicts=tool_dicts,
-            parser=self.parser,
-            skip_mm_cache=skip_mm_cache,
+        _, engine_inputs = await self._preprocess_chat(
+            request, messages, chat_params, skip_mm_cache=skip_mm_cache
         )
         return self._responses_render_result(messages, engine_inputs)
+
+    def _tool_reference_names(
+        self, params: ChatParams, request_input: str | list[Any]
+    ) -> frozenset[str] | None:
+        """Only reference functions the template can expand from its tools."""
+        tools = params.chat_template_kwargs.get("tools")
+        if not isinstance(tools, list) or not tools:
+            return None
+        renderer = self.renderer
+        if (
+            not isinstance(renderer, HfRenderer)
+            or not has_tool_search_output(request_input)
+            or not renderer.supports_tool_reference(params)
+        ):
+            return None
+        names = set()
+        for tool in tools:
+            match tool:
+                case {"function": {"name": str(name)}}:
+                    names.add(name)
+        return frozenset(names)
 
     def _render_responses_with_harmony(
         self,
@@ -443,14 +526,14 @@ class OnlineRenderer:
                 tool_types,
                 tool_server,
             )
+            reasoning_effort = self.chat_template_config.resolve_reasoning_effort(
+                request.reasoning.effort if request.reasoning else None
+            )
             messages.extend(
                 build_harmony_preamble(
                     instructions=instructions,
                     tools=request.tools if with_custom_tools else None,
-                    reasoning_effort=map_reasoning_effort(
-                        request.reasoning.effort if request.reasoning else None,
-                        self.reasoning_effort_map,
-                    ),
+                    reasoning_effort=reasoning_effort,
                     with_custom_tools=with_custom_tools,
                     **descriptions,
                 )
@@ -547,20 +630,9 @@ class OnlineRenderer:
     def adjust_harmony_request(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> None:
-        """Apply the Harmony parser's `adjust_request` to `request` in place.
-
-        Every Harmony render path must call this before sampling params are
-        built from `request`.
-        """
-        if self.parser is None:
-            return
-        # HarmonyParser doesn't need chat_template_kwargs
-        # TODO: Unify adjust_request() call with non-harmony branch
-        self.parser(
-            self.renderer.get_tokenizer(),
-            request.tools,
-            model_config=self.model_config,
-        ).adjust_request(request=request)
+        """Apply Harmony adjustments before rendering and building sampling params."""
+        if self.parser is not None:
+            self.make_parser(request, {}).adjust_request(request=request)
 
     def _make_request_with_harmony(
         self,
@@ -569,10 +641,12 @@ class OnlineRenderer:
         tok_params: TokenizeParams | None = None,
     ):
         """Build Harmony (GPT-OSS) messages and engine prompt from a chat request."""
-        reuse_ids = _reused_prompt_token_ids(request, self.renderer)
+        reuse_ids = _reused_prompt_token_ids(
+            request,
+            self.renderer,
+            enable_prompt_token_ids=self.enable_prompt_token_ids,
+        )
         if reuse_ids:
-            # Decode-side token reuse: feed the forwarded ids straight to the
-            # engine. Harmony has no adjust_request hook to preserve.
             engine_input = tokens_input(reuse_ids, cache_salt=request.cache_salt)
             return [], [engine_input]
 
@@ -591,8 +665,8 @@ class OnlineRenderer:
         # if the model supports it. TODO: Support browsing.
         assert not self.supports_browsing
         assert not self.supports_code_interpreter
-        reasoning_effort = map_reasoning_effort(
-            request.reasoning_effort, self.reasoning_effort_map
+        reasoning_effort = self.chat_template_config.resolve_reasoning_effort(
+            request.reasoning_effort
         )
         if reasoning_effort == "none":
             raise VLLMValidationError(
@@ -726,21 +800,13 @@ class OnlineRenderer:
         self,
         request_chat_template: str | None,
         chat_template_kwargs: dict[str, Any] | None,
-        trust_request_chat_template: bool,
     ) -> ErrorResponse | None:
-        """Copied from GenerateBaseServing._validate_chat_template."""
-        if not trust_request_chat_template and (
-            request_chat_template is not None
-            or (
-                chat_template_kwargs
-                and chat_template_kwargs.get("chat_template") is not None
+        try:
+            self.renderer.validate_chat_template(
+                request_chat_template, chat_template_kwargs
             )
-        ):
-            return self.create_error_response(
-                "Chat template is passed with request, but "
-                "--trust-request-chat-template is not set. "
-                "Refused request with untrusted chat template."
-            )
+        except VLLMValidationError as error:
+            return self.create_error_response(error)
         return None
 
     async def preprocess_completion(
@@ -773,10 +839,9 @@ class OnlineRenderer:
         """Copied from GenerateBaseServing._preprocess_cmpl."""
         renderer = self.renderer
         model_config = self.model_config
-        validate_request_mm_kwargs(
+        renderer.validate_request_mm_kwargs(
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
             media_io_kwargs=getattr(request, "media_io_kwargs", None),
-            trust_request_mm_kwargs=self.trust_request_mm_kwargs,
         )
 
         parsed_prompts = [
@@ -795,123 +860,109 @@ class OnlineRenderer:
             tok_params,
             prompt_extras={
                 k: v
-                for k in ("mm_processor_kwargs", "cache_salt")
+                for k in ("mm_processor_kwargs", "media_io_kwargs", "cache_salt")
                 if (v := getattr(request, k, None)) is not None
             },
             skip_mm_cache=skip_mm_cache,
         )
 
+    def _validate_and_resolve_chat_params(
+        self, request: _ChatRequest, tool_dicts: list[dict[str, Any]] | None
+    ) -> ChatParams:
+        self.renderer.validate_request_chat_template_kwargs(
+            getattr(request, "chat_template_kwargs", None)
+        )
+        self.renderer.validate_request_mm_kwargs(
+            mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
+            media_io_kwargs=getattr(request, "media_io_kwargs", None),
+        )
+        return self.effective_chat_params(request, tool_dicts)
+
     async def preprocess_chat(
         self,
-        request: Any,
+        request: _ChatRequest,
         messages: list[Any],
-        default_template: str | None,
-        default_template_content_format: ChatTemplateContentFormatOption,
-        default_template_kwargs: dict[str, Any] | None,
         tool_dicts: list[dict[str, Any]] | None = None,
-        parser: type[Parser] | None = None,
         *,
         skip_mm_cache: bool = False,
         tok_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], list[EngineInput]]:
-        """Copied from GenerateBaseServing._preprocess_chat."""
+        chat_params = self._validate_and_resolve_chat_params(request, tool_dicts)
+        return await self._preprocess_chat(
+            request,
+            messages,
+            chat_params,
+            skip_mm_cache=skip_mm_cache,
+            tok_params=tok_params,
+        )
+
+    async def _preprocess_chat(
+        self,
+        request: _ChatRequest,
+        messages: list[Any],
+        chat_params: ChatParams,
+        *,
+        skip_mm_cache: bool,
+        tok_params: TokenizeParams | None = None,
+    ) -> tuple[list[ConversationMessage], list[EngineInput]]:
+        """Render messages and apply parser adjustments to generation requests."""
         renderer = self.renderer
-        validate_request_mm_kwargs(
-            mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
-            media_io_kwargs=getattr(request, "media_io_kwargs", None),
-            trust_request_mm_kwargs=self.trust_request_mm_kwargs,
-        )
-        mm_config = self.model_config.multimodal_config
-
-        default_template_kwargs = merge_kwargs(
-            default_template_kwargs,
-            dict(
-                tools=tool_dicts,
-                tokenize=(
-                    is_mistral_tokenizer(renderer.tokenizer)
-                    or self.model_config.enable_prompt_embeds
-                ),
-            ),
-        )
-
         if tok_params is None:
             tok_params = request.build_tok_params(self.model_config)
-        build_kwargs: dict[str, Any] = {}
-        if isinstance(request, (ChatCompletionRequest, ResponsesRequest)):
-            build_kwargs["reasoning_effort_map"] = self.reasoning_effort_map
-        chat_params = request.build_chat_params(
-            default_template, default_template_content_format, **build_kwargs
-        ).with_defaults(
-            default_template_kwargs,
-            default_media_io_kwargs=(mm_config.media_io_kwargs if mm_config else None),
-            default_mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
-        )
 
-        reuse_ids = _reused_prompt_token_ids(request, renderer, messages)
+        reuse_ids = _reused_prompt_token_ids(
+            request,
+            renderer,
+            messages,
+            enable_prompt_token_ids=self.enable_prompt_token_ids,
+        )
+        cache_salt = getattr(request, "cache_salt", None)
         if reuse_ids:
             # Decode-side token reuse: feed the forwarded ids straight to the
             # engine, skipping templating and tokenization. ``messages`` are not
             # tokenized, so conversation is empty. The adjust_request tail below
             # still runs.
             conversation: list[ConversationMessage] = []
-            engine_input = tokens_input(
-                reuse_ids, cache_salt=getattr(request, "cache_salt", None)
-            )
+            engine_input = tokens_input(reuse_ids, cache_salt=cache_salt)
         else:
             (conversation,), (engine_input,) = await renderer.render_chat_async(
                 [messages],
                 chat_params,
                 tok_params,
-                prompt_extras={
-                    k: v
-                    for k in ("mm_processor_kwargs", "cache_salt")
-                    if (v := getattr(request, k, None)) is not None
-                },
+                prompt_extras=(
+                    {"cache_salt": cache_salt} if cache_salt is not None else None
+                ),
                 skip_mm_cache=skip_mm_cache,
             )
 
-        # tool parsing is done only if a tool_parser has been set and if
-        # tool_choice is not "none" (if tool_choice is "none" but a tool_parser
-        # is set, we want to prevent parsing a tool_call hallucinated by the LLM
-        #
-        # Exception: Mistral grammar-capable tokenizers always call
-        # adjust_request — even for tool_choice="none" — so that the grammar
-        # factory can prevent special-token leakage.
-        if parser is not None:
-            tokenizer = renderer.get_tokenizer()
+        parser = self.parser
+        if parser is not None and isinstance(
+            request, ChatCompletionRequest | ResponsesRequest
+        ):
+            # Mistral's grammar prevents special-token leakage even with no tools.
             tool_parser = parser.tool_parser_cls
-            tool_choice = getattr(request, "tool_choice", "none")
             is_mistral_grammar_eligible = (
                 tool_parser is not None
                 and is_mistral_tool_parser(tool_parser)
-                and is_mistral_tokenizer(tokenizer)
-                and tokenizer.supports_grammar
+                and renderer.is_mistral_tokenizer
+                and cast(
+                    "_mt.MistralTokenizer", renderer.get_tokenizer()
+                ).supports_grammar
             )
-            should_adjust_request = (
+            if (
                 parser.always_adjust_request
                 or parser.reasoning_parser_cls is not None
-                or tool_choice != "none"
+                or request.tool_choice != "none"
                 or is_mistral_grammar_eligible
-            )
-            if should_adjust_request:
-                if not isinstance(request, ChatCompletionRequest | ResponsesRequest):
-                    msg = (
-                        "Tool usage is only supported "
-                        "for Chat Completions API or Responses API requests, "
-                        f"but got {type(request).__name__}"
-                    )
-                    raise NotImplementedError(msg)
-                request_parser = parser(
-                    tokenizer,
-                    request.tools,
-                    model_config=self.model_config,
-                    chat_template_kwargs=chat_params.chat_template_kwargs,
+            ):
+                request_parser = self.make_parser(
+                    request, chat_params.chat_template_kwargs
                 )
                 prompt_token_ids = extract_prompt_components(
                     self.model_config, engine_input
                 ).token_ids
                 if prompt_token_ids is not None:
                     request_parser.set_prompt_token_ids(prompt_token_ids)
-                request = request_parser.adjust_request(request=request)
+                request_parser.adjust_request(request=request)
 
         return conversation, [engine_input]

@@ -50,7 +50,12 @@ from vllm.v1.engine.output_processor import (
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
-from vllm.v1.metrics.stats import IterationStats, PrefillStats, SchedulerStats
+from vllm.v1.metrics.stats import (
+    IterationStats,
+    PrefillStats,
+    RequestStateStats,
+    SchedulerStats,
+)
 from vllm.v1.outputs import SamplingMaskLists
 
 
@@ -71,6 +76,7 @@ def test_delta_output_without_new_tokens_returns_empty_logprobs(
     state.request_index = 0
     state.sampling_mask_chunks = []
     state.routed_experts_chunks = []
+    state.aux_objects = None
     state.spec_decode_metrics = None
 
     output = state._new_completion_output([], None, None)
@@ -96,6 +102,7 @@ def test_completion_output_preserves_each_sampling_mask_position() -> None:
         SamplingMaskLists(token_ids=np.array([30, 31, 32])),
     ]
     state.routed_experts_chunks = []
+    state.aux_objects = None
     state.spec_decode_metrics = None
     state.weight_version_starts = []
 
@@ -778,7 +785,9 @@ def test_logprobs_processor(
             break
 
         # Step the logprobs processor.
-        processed_outputs = output_processor.process_outputs(outputs)
+        processed_outputs = output_processor.process_outputs(
+            outputs, packed_logprobs=engine_core.packed_logprobs
+        )
         request_outputs = processed_outputs.request_outputs
         requests_to_abort = processed_outputs.reqs_to_abort
         assert len(requests_to_abort) == 0
@@ -966,7 +975,9 @@ def test_stop_token(
             break
 
         # Step the Detokenizer.
-        processed_outputs = output_processor.process_outputs(outputs)
+        processed_outputs = output_processor.process_outputs(
+            outputs, packed_logprobs=engine_core.packed_logprobs
+        )
         request_outputs = processed_outputs.request_outputs
         assert len(request_outputs) == 1
         # Stop token does not rely on abort
@@ -1076,7 +1087,9 @@ def test_stop_string(
             break
 
         # Step the Detokenizer.
-        processed_outputs = output_processor.process_outputs(outputs)
+        processed_outputs = output_processor.process_outputs(
+            outputs, packed_logprobs=engine_core.packed_logprobs
+        )
         request_outputs = processed_outputs.request_outputs
         requests_to_abort = processed_outputs.reqs_to_abort
         for request_output in request_outputs:
@@ -1190,7 +1203,9 @@ def test_iteration_stats(dummy_test_vectors):
     # First iteration has 2 prefills.
     outputs = engine_core.get_outputs(num_active)
     iteration_stats = IterationStats()
-    output_processor.process_outputs(outputs, engine_core_timestamp, iteration_stats)
+    first_outputs = output_processor.process_outputs(
+        outputs, engine_core_timestamp, iteration_stats
+    ).request_outputs
     total_prompt_tokens = sum(
         [
             len(prompt_tokens)
@@ -1204,7 +1219,19 @@ def test_iteration_stats(dummy_test_vectors):
     # Just decodes in this step.
     outputs = engine_core.get_outputs(num_active)
     iteration_stats = IterationStats()
-    output_processor.process_outputs(outputs, engine_core_timestamp, iteration_stats)
+    next_outputs = output_processor.process_outputs(
+        outputs, engine_core_timestamp + 1.0, iteration_stats
+    ).request_outputs
+
+    assert len(first_outputs) == len(next_outputs) == num_active
+    for first, next_output in zip(first_outputs, next_outputs, strict=True):
+        assert isinstance(first, RequestOutput)
+        assert isinstance(next_output, RequestOutput)
+        assert first.metrics is not None
+        assert next_output.metrics is not None
+        assert first.metrics.last_token_ts == engine_core_timestamp
+        assert next_output.metrics.last_token_ts == engine_core_timestamp + 1.0
+    engine_core_timestamp += 1.0
 
     assert iteration_stats.num_prompt_tokens == 0
     assert iteration_stats.num_generation_tokens == num_active
@@ -1519,6 +1546,7 @@ async def test_request_output_collector():
                     )
                 ],
                 finished=(idx == NUM_REQS - 1),
+                metrics=RequestStateStats(last_token_ts=2.0 + idx),
             )
             for idx in range(NUM_REQS)
         ]
@@ -1536,6 +1564,8 @@ async def test_request_output_collector():
     assert collector.output is None
     assert output.outputs[0].text == "a"
     assert output.outputs[0].token_ids == [0]
+    assert output.metrics is not None
+    assert output.metrics.last_token_ts == 2.0
 
     # CASE 2: 2 puts then get.
     num_to_put = 2
@@ -1548,6 +1578,8 @@ async def test_request_output_collector():
     assert collector.output is None
 
     assert not output.finished
+    assert output.metrics is not None
+    assert output.metrics.last_token_ts == 3.0
     # Text, token_ids, and logprobs should get merged.
     assert output.outputs[0].text == TEXT * num_to_put
     for tok_0, tok_1 in zip(output.outputs[0].token_ids, list(range(num_to_put))):
@@ -1569,6 +1601,8 @@ async def test_request_output_collector():
     assert collector.output is None
 
     assert output.finished
+    assert output.metrics is not None
+    assert output.metrics.last_token_ts == 4.0
     assert output.outputs[0].finish_reason == "length"
     np.testing.assert_array_equal(output.outputs[0].routed_experts, routed_experts)
     # Text, token_ids, and logprobs should get merged.
@@ -1949,6 +1983,7 @@ def test_sampling_masks_follow_output_kind(output_kind):
     state.request_index = 0
     state.sampling_mask_chunks = []
     state.routed_experts_chunks = []
+    state.aux_objects = None
     state.spec_decode_metrics = None
     state.weight_version_starts = []
 
@@ -2132,3 +2167,43 @@ def test_weight_version_spans(output_kind: RequestOutputKind, steps, expected):
     assert final is not None and final.finished
     assert isinstance(final.outputs, list)
     assert final.outputs[0].weight_versions == [WeightVersionSpan(*s) for s in expected]
+
+
+@pytest.mark.parametrize("output_kind", list(RequestOutputKind))
+def test_aux_objects_reach_the_final_output(output_kind: RequestOutputKind):
+    # Unread outputs merge in the collector; the listing of the final
+    # engine output survives the merge.
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    queue = RequestOutputCollector(output_kind, request_id="request-0-int")
+    request = EngineCoreRequest(
+        request_id="request-0-int",
+        external_req_id="request-0",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        sampling_params=SamplingParams(detokenize=False, output_kind=output_kind),
+        pooling_params=None,
+    )
+    output_processor.add_request(request, prompt=None, queue=queue)
+    listing = [("p/g/ab", 0, 3), ("p/g/tail-cd", 3, 4)]
+    output_processor.process_outputs(
+        [EngineCoreOutput(request_id="request-0-int", new_token_ids=[10])]
+    )
+    output_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="request-0-int",
+                new_token_ids=[11],
+                finish_reason=FinishReason.STOP,
+                aux_objects=listing,
+            )
+        ]
+    )
+    final = queue.get_nowait()
+    assert final is not None and final.finished
+    assert isinstance(final.outputs, list)
+    assert final.outputs[0].token_ids == [10, 11]
+    assert final.outputs[0].aux_objects == listing

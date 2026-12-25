@@ -23,7 +23,9 @@
 """Inference-only Qwen3-ASR model."""
 
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any
+from copy import copy, deepcopy
+from types import new_class
+from typing import Any, cast
 
 import regex as re
 import torch
@@ -33,11 +35,18 @@ from transformers.feature_extraction_utils import BatchFeature
 from transformers.models.qwen3_asr import Qwen3ASRFeatureExtractor, Qwen3ASRProcessor
 from transformers.models.whisper import WhisperFeatureExtractor
 
+from vllm import envs
 from vllm.config import ModelConfig, SpeechToTextConfig, VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.config.speech_to_text import SpeechToTextParams
-from vllm.inputs import ModalityData, MultiModalDataDict, PromptType, TokensPrompt
-from vllm.logger import init_logger
+from vllm.exceptions import VLLMValidationError
+from vllm.inputs import (
+    ModalityData,
+    MultiModalDataDict,
+    MultiModalInput,
+    PromptType,
+    TokensPrompt,
+)
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
     StreamingTranscriptionPostProcessor,
@@ -52,6 +61,13 @@ from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.qwen2_5_omni_thinker import (
     Qwen2_5OmniAudioFeatureInputs,
     unpad_and_flat_audio_features,
+)
+from vllm.model_executor.models.qwen2_audio import (
+    audio_int_option,
+    audio_lengths,
+    audio_padding,
+    audio_prompt_update,
+    prepare_audio_budget_inputs,
 )
 from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
 from vllm.model_executor.models.qwen3_omni_moe_thinker import (
@@ -84,15 +100,18 @@ from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
     BaseProcessingInfo,
+    ProcessorInputs,
     PromptReplacement,
     PromptUpdate,
+    TimingContext,
     cached_encode,
 )
+from vllm.multimodal.processing.context import is_profiling_media
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.transformers_utils.processor import cached_processor_from_config
+from vllm.utils.math_utils import cdiv, round_up
 
-logger = init_logger(__name__)
 _ASR_TEXT_TAG = "<asr_text>"
 # User-supplied `prompt` / `response_prefix` must not inject extra ChatML turns.
 _CHATML_LIKE_TOKEN = re.compile(r"<\|[^|]+\|>")
@@ -182,10 +201,20 @@ class Qwen3ASRProcessingInfo(BaseProcessingInfo):
         return self.ctx.get_hf_config(Qwen3ASRConfig)
 
     def get_hf_processor(self, **kwargs: object) -> Qwen3ASRProcessor:
-        return self.ctx.get_hf_processor(
-            Qwen3ASRProcessor,
-            **kwargs,
-        )
+        processor = self.ctx.get_hf_processor(Qwen3ASRProcessor, **kwargs)
+        defaults = getattr(processor.valid_processor_kwargs, "_defaults", {})
+        if (
+            "common_kwargs" in defaults
+            and "common_kwargs" in self.ctx.get_merged_mm_kwargs(kwargs)
+        ):
+            # Transformers 5.18 merges common_kwargs into class defaults in place.
+            request_kwargs = new_class(
+                "RequestKwargs", (processor.valid_processor_kwargs,)
+            )
+            request_kwargs._defaults = deepcopy(defaults)
+            processor = copy(processor)
+            processor.valid_processor_kwargs = cast(Any, request_kwargs)
+        return processor
 
     def get_feature_extractor(
         self, **kwargs: object
@@ -272,6 +301,83 @@ class Qwen3ASRMultiModalDataParser(MultiModalDataParser):
 class Qwen3ASRMultiModalProcessor(
     BaseMultiModalProcessor[Qwen3ASRProcessingInfo],
 ):
+    def apply(
+        self, inputs: ProcessorInputs, timing_ctx: TimingContext
+    ) -> MultiModalInput:
+        inputs, lengths = prepare_audio_budget_inputs(self.info, inputs, timing_ctx)
+        if lengths:
+            self._validate_audio_preprocessing_budget(
+                lengths,
+                {"truncation": False, **inputs.hf_processor_mm_kwargs},
+            )
+        return super().apply(inputs, timing_ctx)
+
+    def _validate_audio_preprocessing_budget(
+        self, lengths: list[int], hf_kwargs: Mapping[str, object]
+    ) -> None:
+        limit = envs.VLLM_MAX_MEDIA_PREPROCESSING_BYTES
+        if limit <= 0 or is_profiling_media():
+            return
+
+        processor = self.info.get_hf_processor(**hf_kwargs)
+        extractor = processor.feature_extractor
+        options = self.info.ctx.get_hf_processor_kwargs(
+            processor, hf_kwargs, scope="audio_kwargs"
+        )
+        padding = options.get("padding")
+        max_length, pad_multiple = audio_padding(options, extractor.n_samples)
+        n_window = 0
+        if isinstance(extractor, Qwen3ASRFeatureExtractor):
+            n_window = audio_int_option(options, "n_window", extractor.n_window)
+
+        bins = extractor.n_fft // 2 + 1
+        fixed_bytes = (extractor.n_fft + bins * extractor.feature_size) * 4
+        retained_bytes = sum(lengths) * 4
+        postprocess_bytes = 0
+        extraction_peak = 0
+        for samples in lengths:
+            # Each clip is its own batch for longest padding.
+            valid_samples = max(samples, getattr(extractor, "min_length", 0))
+            if options.get("truncation"):
+                valid_samples = min(valid_samples, max_length)
+            padded_samples = valid_samples
+            if padding == "max_length":
+                padded_samples = max(valid_samples, max_length)
+            elif padding in (True, "longest"):
+                padded_samples = round_up(valid_samples, pad_multiple)
+            frames = padded_samples // extractor.hop_length
+            valid_frames = min(frames, cdiv(valid_samples, extractor.hop_length))
+            mel_frames = frames
+            if n_window > 0:
+                mel_frames = round_up(frames, 2 * n_window)
+            mel_bytes = frames * extractor.feature_size * 4
+            feature_bytes = mel_frames * extractor.feature_size * 4
+            spectrum_values = (frames + 1) * bins
+            # Scaling holds the complex STFT, power and four unpadded Mel tensors.
+            scratch_bytes = max(
+                spectrum_values * 20,  # Complex magnitude and its temporary copy
+                spectrum_values * 12 + 4 * mel_bytes,
+                mel_bytes + feature_bytes + mel_frames * 4,
+            )
+            extraction_peak = max(
+                extraction_peak, retained_bytes + padded_samples * 8 + scratch_bytes
+            )
+            # Downsampled masks retain the int32 sample buffer unless padded.
+            mask_samples = padded_samples if mel_frames == frames else mel_frames
+            retained_bytes += mask_samples * 4 + feature_bytes
+            # Masked copies and the concatenated output exclude padding.
+            postprocess_bytes += 2 * valid_frames * extractor.feature_size * 4
+
+        if (
+            fixed_bytes + max(extraction_peak, retained_bytes + postprocess_bytes)
+            > limit
+        ):
+            raise VLLMValidationError(
+                "Qwen3-ASR audio preprocessing exceeds "
+                f"VLLM_MAX_MEDIA_PREPROCESSING_BYTES={limit}.",
+                parameter="audio",
+            )
+
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
 
@@ -284,6 +390,7 @@ class Qwen3ASRMultiModalProcessor(
         if not audios:
             return BatchFeature()
         assert isinstance(audios, list)
+        self._validate_audio_preprocessing_budget(audio_lengths(audios), hf_kwargs)
 
         if len(audios) == 1:
             return super()._call_hf_processor(hf_data, hf_kwargs)
@@ -370,7 +477,9 @@ class Qwen3ASRMultiModalProcessor(
                     "to be represented inside the model"
                 )
 
-            return [audio_token_id] * num_features
+            return audio_prompt_update(
+                mm_items, item_idx, [audio_token_id] * num_features
+            )
 
         return [
             PromptReplacement(

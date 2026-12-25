@@ -23,7 +23,7 @@ from vllm.config.quantization import (
     resolve_quantization_config,
 )
 from vllm.logger import _print_warning_once
-from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedExperts
 from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
 from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
@@ -205,9 +205,7 @@ def _write_minimal_moe_config(
         "rope_theta": 10000,
         "quantization_config": _QUARK_MXFP4_CONFIG,
     }
-    if architecture == "AXK1ForCausalLM":
-        config["model_type"] = "axk1"
-    elif architecture == "MiniMaxM3SparseForCausalLM":
+    if architecture == "MiniMaxM3SparseForCausalLM":
         text_config = {
             **config,
             "model_type": "minimax_m3_text",
@@ -486,7 +484,6 @@ def test_online_shared_expert_reload_compatibility(
 @pytest.mark.parametrize(
     "architecture",
     [
-        "AXK1ForCausalLM",
         "DeepseekForCausalLM",
         "DeepseekV2ForCausalLM",
         "DeepseekV32ForCausalLM",
@@ -615,6 +612,79 @@ def test_online_quantization(
             f"(from targets: {target_pattern}, mxfp4)"
         )
     ]
+
+
+@pytest.mark.parametrize("n_shared_experts", [1, 2])
+def test_transformers_backend_fuses_shared_expert(
+    tmp_path: Path,
+    monkeypatch,
+    single_rank_parallel_state,
+    workspace_init,
+    n_shared_experts: int,
+) -> None:
+    """The Transformers modeling backend runs the shared expert as extra routed
+    experts, each loaded from its slice of the checkpoint's shared expert."""
+    from transformers import DeepseekV3Config, DeepseekV3ForCausalLM
+
+    _enable_aiter(monkeypatch, fse=True)
+    config = DeepseekV3Config(
+        hidden_size=256,
+        intermediate_size=512,
+        moe_intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        num_hidden_layers=1,
+        vocab_size=256,
+        q_lora_rank=64,
+        kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        n_routed_experts=4,
+        num_experts_per_tok=1,
+        n_group=1,
+        topk_group=1,
+        n_shared_experts=n_shared_experts,
+        first_k_dense_replace=0,
+    )
+    hf_model = DeepseekV3ForCausalLM(config).to(torch.bfloat16)
+    # Make routed expert j a copy of slice j of the shared expert, so each fused
+    # slot can be compared with it after any layout processing.
+    mlp = hf_model.model.layers[0].mlp
+    shared = mlp.shared_experts
+    width = config.moe_intermediate_size
+    with torch.no_grad():
+        for param in hf_model.parameters():
+            torch.nn.init.normal_(param, std=0.02)
+        for j in range(n_shared_experts):
+            rows = slice(j * width, (j + 1) * width)
+            gate_up = torch.cat(
+                [shared.gate_proj.weight[rows], shared.up_proj.weight[rows]]
+            )
+            mlp.experts.gate_up_proj[j] = gate_up
+            mlp.experts.down_proj[j] = shared.down_proj.weight[:, rows]
+    hf_model.save_pretrained(tmp_path)
+
+    model, _ = load_model_without_vllm_runner(
+        str(tmp_path), model_config_kwargs={"model_impl": "transformers"}
+    )
+
+    moe = next(
+        module
+        for module in model.modules()
+        if getattr(module, "is_fused_shared_expert_enabled", False)
+    )
+    assert moe.shared_experts is None
+    routed_experts = moe.experts.routed_experts
+    num_fused = routed_experts.expert_map_manager.num_fused_shared_experts
+    assert num_fused == n_shared_experts
+    w13, w2 = routed_experts.w13_weight, routed_experts.w2_weight
+    for j in range(n_shared_experts):
+        slot = config.n_routed_experts + j
+        torch.testing.assert_close(w13[slot], w13[j])
+        torch.testing.assert_close(w2[slot], w2[j])
+    untouched = n_shared_experts
+    assert not torch.equal(w13[config.n_routed_experts], w13[untouched])
 
 
 _MINIMAX_NVFP4_ROUTED_MXFP8_SHARED_QUANT_CONFIG: dict[str, Any] = {
@@ -1281,11 +1351,7 @@ def test_nvfp4_moe_requantization_on_rocm(
     workspace_init,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """NVFP4 routed experts must be requantized online on ROCm.
-
-    NVFP4 -> MXFP4 requantization with `--moe-backend aiter` skips the NVFP4 oracle:
-    `aiter` is not an NVFP4 backend.
-    """
+    """Keep shipped NVFP4 experts in emulation or requantize them for AITER."""
     _enable_aiter(monkeypatch)
     if not requantize:
         _write_minimal_moe_config(
@@ -1294,17 +1360,20 @@ def test_nvfp4_moe_requantization_on_rocm(
             _MINIMAX_NVFP4_ROUTED_MXFP8_SHARED_QUANT_CONFIG,
         )
         _use_checkpoint_quantization(monkeypatch)
-        with pytest.raises(
-            NotImplementedError,
-            match="NVFP4 MoE experts .* is not supported on ROCm",
-        ):
-            load_model_without_vllm_runner(
-                str(tmp_path),
-                dtype="bfloat16",
-                model_loader_cls=DummyModelLoader,
-            )
+        model, _ = load_model_without_vllm_runner(
+            str(tmp_path),
+            dtype="bfloat16",
+            model_loader_cls=DummyModelLoader,
+        )
+        experts = next(m for m in model.modules() if isinstance(m, RoutedExperts))
+        method = experts.quant_method
+        assert isinstance(method, CompressedTensorsW4A4Nvfp4MoEMethod)
+        assert method.nvfp4_backend == NvFp4MoeBackend.EMULATION
+        assert method.per_token_activation
+        assert experts.w13_weight.dtype == experts.w2_weight.dtype == torch.uint8
         return
 
+    # AITER is not an NVFP4 backend; requantization must skip the NVFP4 oracle.
     if not ROCM_GFX950:
         pytest.skip("AITER MXFP4 MoE requires gfx950")
     default_vllm_config.model_config = ModelConfig()

@@ -55,7 +55,12 @@ record uses:
   CTA works on a token tile the call does not use;
 * the warp that loads A loads it at the item's expert `record[4 + c]`;
 * the MMAs run in ascending K order without split-K, the order of the
-  TRT-LLM-gen `t128x8` tactics, so every output is bitwise theirs;
+  TRT-LLM-gen `t128x8` tactics, so every output is bitwise theirs. Their
+  instruction is that of the tactics on the device: `m128x8x32` on
+  Blackwell (sm100f), the K = 64 `kind::mxf8f6f4` MMA on Rubin (sm107a,
+  `m128x8x64`), whose 64-term products round differently from two K = 32 ones
+  and which reads E2M1 A packed from shared memory (Blackwell's reads it
+  unpacked, one byte per element);
 * the accumulator has two tensor-memory stages, so the epilogue of one item
   overlaps the MMAs of the next.
 
@@ -63,24 +68,32 @@ Warps: 0 loads A and its scales, 1 loads B and its scales, 2 issues the MMAs,
 4-7 run the epilogue (warp 3 is idle).
 
 Programmatic dependent launch. GEMM1 needs the record to pick its experts, so
-all its warps wait for the kernel before it first; it then triggers its
-dependents at once. GEMM2 never waits for the GEMM1 grid. It reads the record
+all its warps wait for the kernel before it first; it triggers its dependents
+later (below). GEMM2 never waits for the GEMM1 grid. It reads the record
 without waiting (the record comes from the kernel before GEMM1, and GEMM1
 triggers only after its own wait for that kernel). Its CTAs take the SMs that
-GEMM1's CTAs leave (one CTA of either fills an SM's shared memory) and stream
-their weights at once. Its B load warp waits for each item's token tile
-alone: GEMM1 counts a tile's finished items in the record's ready words
-(`record[ready + c]`, zeroed with the record). After an item's epilogue
-stores, GEMM1's four epilogue warps meet at a barrier and one thread adds 1
-with release semantics at GPU scope. GEMM2's B load warp spins with acquire
-loads until tile `c` counts all of GEMM1's m tiles, then fences the async
-proxy before its TMA loads of H and HS. So GEMM2 works on the tiles of
-GEMM1's first waves while GEMM1's last, partial wave runs. A record serves
-one GEMM1 and GEMM2 pair: the ready words are zeroed only when the record is
-built. GEMM2 completes only after every GEMM1 item's epilogue, after which
-GEMM1 reads and writes no global memory (its CTAs read the record's tile
-count before triggering, and a release fence precedes the trigger); so a
-kernel that waits for GEMM2 also sees GEMM1's work done.
+GEMM1's CTAs leave (on Blackwell one CTA of either fills an SM's shared
+memory; on Rubin the packed E2M1 stages halve A's share, so a GEMM1 and a
+GEMM2 CTA can share an SM) and stream their weights at once. Its B load
+warp waits for each item's token tile alone: GEMM1 counts a tile's finished
+items in the record's ready words (`record[ready + c]`, zeroed with the
+record). After an item's epilogue stores, GEMM1's four epilogue warps meet
+at a barrier and one thread adds 1 with release semantics at GPU scope.
+GEMM2's B load warp spins with acquire loads until tile `c` counts all of
+GEMM1's m tiles, then fences the async proxy before its TMA loads of H and
+HS. So GEMM2 works on the tiles of GEMM1's first waves while GEMM1's last,
+partial wave runs. A record serves one GEMM1 and GEMM2 pair: the ready words
+are zeroed only when the record is built. GEMM2 completes only after every
+GEMM1 item's epilogue, after which GEMM1 reads and writes no global memory
+(its CTAs read the record's tile count before triggering, and a release
+fence precedes the trigger); so a kernel that waits for GEMM2 also sees
+GEMM1's work done.
+
+GEMM1's A load warp triggers after the CTA's `GEMM1_TRIGGER_K_TILE`-th k
+tile, counted over its items; a CTA with fewer exits without triggering. GEMM2
+can launch only once every GEMM1 CTA has triggered or exited, so other streams'
+kernels that are ready earlier (the shared expert's down_proj) take the SMs
+GEMM1 leaves first. GEMM1 waits on nothing GEMM2 does, so it always completes.
 
 The weights are those vLLM prepares for the TRT-LLM-gen backend, whose rows are
 shuffled for 128-row epilogue tiles: in each block of 32, shuffled row
@@ -113,7 +126,7 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
-from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.cutlass_dsl import Arch, BaseDSL, T, dsl_user_op
 from cutlass.pipeline import (
     Agent,
     CooperativeGroup,
@@ -129,12 +142,20 @@ TILE = 8  # token rows per tile
 TMEM_COLUMNS = 128
 # L2 eviction priority of the streamed weights: evict first.
 EVICT_FIRST = 0x12F0000000000000
+# A GEMM1 CTA lets GEMM2 launch after issuing this many k tiles of its items.
+GEMM1_TRIGGER_K_TILE = 21
 
 
 def tile_scale_bytes(k: int) -> int:
     """Bytes of one 8-row tile's block scales over `k` columns in the
     per-tile layout B's scales use (one 512-byte atom per 128 columns)."""
     return k // 128 * 512
+
+
+def _rubin_target() -> bool:
+    """Whether the kernel being compiled targets the SM107 (Rubin) family,
+    whose TRT-LLM-gen tactics use the K = 64 block-scaled MMA."""
+    return BaseDSL._get_dsl().get_arch_enum().is_family_of(Arch.sm_107)
 
 
 class RoutedExpertGemm:
@@ -148,9 +169,9 @@ class RoutedExpertGemm:
     # loading B tiles with TMA.
     gather_b = False
     # GEMM1 counts each token tile's finished items in the record's ready
-    # words and triggers its dependents right after its wait; GEMM2 waits,
-    # item by item, for its tile's count to reach ``ready_target`` (GEMM1's
-    # m tiles) instead of for the GEMM1 grid (module docstring).
+    # words and triggers its dependents after ``GEMM1_TRIGGER_K_TILE`` k tiles;
+    # GEMM2 waits, item by item, for its tile's count to reach ``ready_target``
+    # (GEMM1's m tiles) instead of for the GEMM1 grid (module docstring).
     signal_ready = False
     ready_target = 0
     # Operand types, which a subclass's ``__call__`` sets.
@@ -179,10 +200,14 @@ class RoutedExpertGemm:
         mma_inst_shape_k = cute.size(tiled_mma.shape_mnk, mode=[2])
         self.mma_inst_tile_k = self.cta_k // mma_inst_shape_k
         self.num_acc_tmem_cols = self.cta_n * self.num_acc_stage
-        self.num_sfa_tmem_cols = (self.cta_m // 32) * self.mma_inst_tile_k
-        num_sfb_tmem_cols = self.mma_inst_tile_k * 4
+        # The scales' tensor-memory layout follows their per-stage shared
+        # layout, not the instruction's K, so their columns are budgeted for
+        # K = 32 instructions also when Rubin's K = 64 one runs.
+        sf_tile_k = self.cta_k // 32
+        self.num_sfa_tmem_cols = (self.cta_m // 32) * sf_tile_k
+        self.num_sfb_tmem_cols = sf_tile_k * 4
         assert (
-            self.num_acc_tmem_cols + self.num_sfa_tmem_cols + num_sfb_tmem_cols
+            self.num_acc_tmem_cols + self.num_sfa_tmem_cols + self.num_sfb_tmem_cols
             <= TMEM_COLUMNS
         )
         self.cluster_layout_vmnk = cute.tiled_divide(
@@ -207,7 +232,21 @@ class RoutedExpertGemm:
         )
 
     def _tiled_mma(self, mn: tuple) -> cute.TiledMma:
-        """The block-scaled MMA of an (M, N) tile."""
+        """The block-scaled MMA of an (M, N) tile: the instruction of the
+        TRT-LLM-gen tactics on the compile target (module docstring)."""
+        if _rubin_target():
+            op = tcgen05.SM107BlockScaledMmaMXF8F6F4Op(
+                self.a_dtype,
+                self.b_dtype,
+                self.sf_dtype,
+                self.sf_vec_size,
+                (*mn, 64),
+                self.cta_group,
+                tcgen05.OperandSource.SMEM,
+                self.a_major_mode,
+                self.b_major_mode,
+            )
+            return cute.make_tiled_mma(cute.make_mma_atom(op))
         return sm100_utils.make_blockscaled_trivial_tiled_mma(
             self.a_dtype,
             self.b_dtype,
@@ -237,7 +276,10 @@ class RoutedExpertGemm:
         """Build the TMA atoms and launch `ctas` persistent CTAs. `sfb`
         None: the B load warp writes B's scales itself (`b_side`).
         `ready`: the record's first ready word."""
-        self.mxf8f6f4 = self.a_dtype.width != self.b_dtype.width
+        # Blackwell's `kind::mxf8f6f4` MMA reads a sub-byte operand of a
+        # mixed-width pair unpacked to one byte per element (TMA unpacks it);
+        # Rubin's K = 64 one reads it packed, as it is in global memory.
+        self.mxf8f6f4 = self.a_dtype.width != self.b_dtype.width and not _rubin_target()
         self.smem_alloc_a_dtype = (
             cutlass.Int8 if self.mxf8f6f4 and self.a_dtype.width < 8 else self.a_dtype
         )
@@ -465,8 +507,8 @@ class RoutedExpertGemm:
         if bid < total:
             count = (total - 1 - bid) // grid + 1
         if cutlass.const_expr(self.signal_ready):
-            # Every warp has read the tile count before warp 0 triggers
-            # GEMM2, which may finish before a CTA without items exits.
+            # Every warp reads the tile count before warp 0 triggers GEMM2
+            # (module docstring).
             cute.arch.barrier()
 
         thr_mma = tiled_mma.get_slice(mma_tile_coord_v)
@@ -497,11 +539,6 @@ class RoutedExpertGemm:
             )
             tAsSFA = cute.filter_zeros(tAsSFA)
             tAgSFA = cute.filter_zeros(tAgSFA)
-            if cutlass.const_expr(self.signal_ready):
-                # A release fence first, so that GEMM2's start synchronizes
-                # with the record (and its zeroed ready words) GEMM1 waited for.
-                cute.arch.fence_acq_rel_gpu()
-                cute.arch.griddepcontrol_launch_dependents()
             policy = Int64(EVICT_FIRST)
             state = make_pipeline_state(PipelineUserType.Producer, AB_Stage)
             for i in cutlass.range(count, unroll=1):
@@ -532,6 +569,13 @@ class RoutedExpertGemm:
                         cache_policy=policy,
                     )
                     state.advance()
+                    if cutlass.const_expr(self.signal_ready):  # noqa: SIM102
+                        if i * self.k_tiles + k_tile == GEMM1_TRIGGER_K_TILE - 1:
+                            # A release fence first, so that GEMM2's start
+                            # synchronizes with the record (and its zeroed
+                            # ready words) GEMM1 waited for.
+                            cute.arch.fence_acq_rel_gpu()
+                            cute.arch.griddepcontrol_launch_dependents()
             if cutlass.const_expr(not self.signal_ready):
                 cute.arch.griddepcontrol_launch_dependents()
             # Keep shared memory alive until the MMA warp releases every stage.
@@ -720,6 +764,11 @@ class RoutedExpertGemm:
                 cute.slice_(sfb_smem_layout_staged, (None, None, None, 0)),
             ),
         )
+        # The S2T copies fill each scale tensor's whole tensor-memory span:
+        # it must fit the columns `_setup_attributes` budgets for it, or the
+        # scales of A would overlap those of B (checked at compile time).
+        assert tcgen05.find_tmem_tensor_col_offset(tCtSFA) <= self.num_sfa_tmem_cols
+        assert tcgen05.find_tmem_tensor_col_offset(tCtSFB) <= self.num_sfb_tmem_cols
         copy_sfa, tCsSFA_s2t, tCtSFA_s2t = self._s2t_copy(sSFA, tCtSFA)
         copy_sfb, tCsSFB_s2t, tCtSFB_s2t = self._s2t_copy(sSFB, tCtSFB)
 
@@ -1409,7 +1458,14 @@ class RoutedExpertGemm1(RoutedExpertGemm):
         waits for a copy it has just issued: each stage is published two
         stages late (after issuing a stage's copies, the warp waits for those
         of two stages before, fences them to the async proxy and arrives on
-        that stage's full barrier)."""
+        that stage's full barrier).
+
+        The addresses are computed here, not taken from `sB` and `sSFB`'s
+        layouts: they assume B is the K-major MXFP8 operand (one byte per
+        element) in the 128-byte-swizzled layout `make_smem_layout_b` gives,
+        and B's scales in the 128x4 atoms of `make_smem_layout_sfb`. Both
+        hold on Blackwell and on Rubin (only A's E2M1 storage differs between
+        their MMAs); recheck them when changing the MMA or B's type."""
         x, b_scale = b_side
         bid, _, _ = cute.arch.block_idx()
         grid, _, _ = cute.arch.grid_dim()
