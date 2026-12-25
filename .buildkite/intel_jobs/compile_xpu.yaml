@@ -4,49 +4,30 @@ depends_on:
 steps:
 - label: ':nvidia: (H100) Distributed Compile'
   key: distributed-compile-unit-tests-2xh100
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 90
   num_devices: 2
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 2+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - export VLLM_TEST_CLEAN_GPU_MEMORY=1
-  - pytest -s -v tests/compile/passes/distributed
+  resource_claim_template: b70-2
   source_file_dependencies:
   - vllm/compilation/
   - vllm/model_executor/layers
   - tests/compile/passes/distributed/
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'export VLLM_TEST_CLEAN_GPU_MEMORY=1 || true &&
-    pytest --continue-on-collection-errors -s -v tests/compile/passes/distributed || true'
+  - export VLLM_TEST_CLEAN_GPU_MEMORY=1 || true
+  - pytest --continue-on-collection-errors -s -v tests/compile/passes/distributed || true
 - label: ':nvidia: (B200) Fusion and Compile'
   key: fusion-and-compile-unit-tests-2xb200
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 60
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
   _raw_old_commands:
   - nvidia-smi
   - pytest -v -s tests/compile/passes/test_fusion_attn.py -k FLASHINFER
@@ -54,6 +35,7 @@ steps:
   - pytest -v -s tests/compile/passes/test_silu_mul_quant_fusion.py
   - pytest -v -s tests/compile/passes/test_silu_mul_quant_manual_fusion.py
   - pytest -v -s tests/compile/passes/distributed/test_fusion_all_reduce.py
+  resource_claim_template: b70-1
   source_file_dependencies:
   - csrc/quantization/fp4/
   - vllm/model_executor/layers/quantization/
@@ -69,6 +51,7 @@ steps:
   - tests/compile/passes/test_silu_mul_quant_manual_fusion.py
   - tests/compile/passes/distributed/test_fusion_all_reduce.py
   - tests/compile/fullgraph/test_full_graph.py
+  - tests/fusion/test_quant_activation_contract.py
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
@@ -79,25 +62,14 @@ steps:
     pytest --continue-on-collection-errors -v -s tests/compile/passes/distributed/test_fusion_all_reduce.py || true'
 - label: ':nvidia: (H200 MIG 35GB) Fusion E2E Quick'
   key: fusion-e2e-quick-h100
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 60
   num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - nvidia-smi
-  - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and not +rms_norm and not +quant_fp8 and not DeepSeek-V3"
-  - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and not +rms_norm and +quant_fp8 and (qwen3 or deepseek) and not DeepSeek-V3"
+  resource_claim_template: b70-1
   source_file_dependencies:
   - csrc/quantization/
   - vllm/model_executor/
@@ -105,30 +77,18 @@ steps:
   - vllm/compilation/
   - tests/compile/fusions_e2e/
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k inductor_partition and not +rms_norm and not +quant_fp8 and not DeepSeek-V3 || true &&
-    pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k inductor_partition and not +rms_norm and +quant_fp8 and (qwen3 or deepseek) and not DeepSeek-V3 || true'
+  - pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and not +rms_norm and not +quant_fp8 and not DeepSeek-V3" || true
+  - pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and not +rms_norm and +quant_fp8 and (qwen3 or deepseek) and not DeepSeek-V3" || true
 - label: ':nvidia: (H100) Fusion E2E Quick (DeepSeek-V3)'
   key: fusion-e2e-quick-deepseek-v3-h100
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 40
   num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - nvidia-smi
-  - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and not +rms_norm and +quant_fp8 and DeepSeek-V3"
+  resource_claim_template: b70-1
   source_file_dependencies:
   - csrc/quantization/
   - vllm/model_executor/
@@ -136,29 +96,17 @@ steps:
   - vllm/compilation/
   - tests/compile/fusions_e2e/
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k inductor_partition and not +rms_norm and +quant_fp8 and DeepSeek-V3 || true'
+  - pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and not +rms_norm and +quant_fp8 and DeepSeek-V3" || true
 - label: ':nvidia: (H200 MIG 18GB) [Nightly] Fusion E2E Config Sweep'
   key: fusion-e2e-config-sweep-h100
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 50
   num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - nvidia-smi
-  - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "llama-3"
+  resource_claim_template: b70-1
   source_file_dependencies:
   - csrc/quantization/
   - vllm/compilation/
@@ -168,53 +116,29 @@ steps:
   - vllm/model_executor/layers/quantization/input_quant_fp8.py
   - tests/compile/fusions_e2e/
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k llama-3 || true'
+  - pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "llama-3" || true
 - label: ':nvidia: (B200) [Nightly] Fusion E2E Config Sweep'
   key: fusion-e2e-config-sweep-b200
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 60
   num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - nvidia-smi
-  - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and (FLASHINFER and not +rms_norm and (not +quant_fp8 or +quant_fp8 and (qwen3 or deepseek)) or llama-3)"
+  resource_claim_template: b70-1
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k inductor_partition and (FLASHINFER and not +rms_norm and (not +quant_fp8 or +quant_fp8 and (qwen3 or deepseek)) or llama-3) || true'
+  - pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and (FLASHINFER and not +rms_norm and (not +quant_fp8 or +quant_fp8 and (qwen3 or deepseek)) or llama-3)" || true
 - label: ':nvidia: (H100) Fusion E2E TP2 Quick'
   key: fusion-e2e-tp2-quick-h100
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 70
   num_devices: 2
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 2+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - nvidia-smi
-  - pytest -v -s tests/compile/fusions_e2e/test_tp2_ar_rms.py -k "inductor_partition and not +rms_norm and (not +quant_fp8 or +quant_fp8 and (qwen3 or deepseek))"
+  resource_claim_template: b70-2
   source_file_dependencies:
   - csrc/quantization/
   - vllm/model_executor/
@@ -222,29 +146,17 @@ steps:
   - vllm/compilation/
   - tests/compile/fusions_e2e/
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp2_ar_rms.py -k inductor_partition and not +rms_norm and (not +quant_fp8 or +quant_fp8 and (qwen3 or deepseek)) || true'
+  - pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp2_ar_rms.py -k "inductor_partition and not +rms_norm and (not +quant_fp8 or +quant_fp8 and (qwen3 or deepseek))" || true
 - label: ':nvidia: (H100) [Nightly] Fusion E2E TP2 AR-RMS Config Sweep'
   key: fusion-e2e-tp2-ar-rms-config-sweep-h100
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 60
   num_devices: 2
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 2+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - nvidia-smi
-  - pytest -v -s tests/compile/fusions_e2e/test_tp2_ar_rms.py -k "llama-3"
+  resource_claim_template: b70-2
   source_file_dependencies:
   - csrc/quantization/
   - vllm/compilation/
@@ -254,29 +166,17 @@ steps:
   - vllm/model_executor/layers/quantization/input_quant_fp8.py
   - tests/compile/fusions_e2e/
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp2_ar_rms.py -k llama-3 || true'
+  - pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp2_ar_rms.py -k "llama-3" || true
 - label: ':nvidia: (B200) Fusion E2E TP2'
   key: fusion-e2e-tp2-b200
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 90
   num_devices: 2
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 2+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - nvidia-smi
-  - pytest -v -s tests/compile/fusions_e2e/test_tp2_ar_rms.py -k "(FLASHINFER and inductor_partition and not +rms_norm and (not +quant_fp8 or +quant_fp8 and (qwen3 or deepseek))) or Llama-3.1-8B-Instruct-FP4"
+  resource_claim_template: b70-2
   source_file_dependencies:
   - csrc/quantization/
   - vllm/model_executor/
@@ -284,6 +184,4 @@ steps:
   - vllm/compilation/
   - tests/compile/fusions_e2e/
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp2_ar_rms.py -k (FLASHINFER and inductor_partition and not +rms_norm and (not +quant_fp8 or +quant_fp8 and (qwen3 or deepseek))) or Llama-3.1-8B-Instruct-FP4 || true'
+  - pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp2_ar_rms.py -k "(FLASHINFER and inductor_partition and not +rms_norm and (not +quant_fp8 or +quant_fp8 and (qwen3 or deepseek))) or Llama-3.1-8B-Instruct-FP4" || true

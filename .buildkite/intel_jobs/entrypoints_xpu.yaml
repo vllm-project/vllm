@@ -4,24 +4,16 @@ depends_on:
 steps:
 - label: ':nvidia: (H200) [Nightly] Initialized Snapshot E2E'
   key: initialized-snapshot-e2e
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 120
   num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-    SNAPSHOT_E2E_RUN_LIMIT_S: "1200"
-    NVIDIA_VISIBLE_DEVICES: "0"
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  _raw_old_commands:
-  - bash .buildkite/scripts/initialized-snapshot-e2e.sh "$IMAGE_TAG" "$BUILDKITE_COMMIT"
+    SNAPSHOT_E2E_RUN_LIMIT_S: '1200'
+    NVIDIA_VISIBLE_DEVICES: '0'
+  resource_claim_template: b70-1
   source_file_dependencies:
   - .buildkite/scripts/initialized-snapshot-e2e.sh
   - .buildkite/test_areas/entrypoints.yaml
@@ -30,30 +22,17 @@ steps:
   - vllm/entrypoints/cli/
   - vllm/snapshot/
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'bash .buildkite/scripts/initialized-snapshot-e2e.sh "$IMAGE_TAG" "$BUILDKITE_COMMIT" || true'
+  - bash .buildkite/scripts/initialized-snapshot-e2e.sh "$IMAGE_TAG" "$BUILDKITE_COMMIT" || true
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Unit'
   key: entrypoints-unit-tests
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 80
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - pytest -v -s tests/entrypoints/unit_tests/misc
-  - pytest -v -s tests/entrypoints/unit_tests/cli
-  - pytest -v -s tests/entrypoints/unit_tests/launchers
-  - pytest -v -s tests/entrypoints/unit_tests/common
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/entrypoints
   - vllm/snapshot/
@@ -63,31 +42,20 @@ steps:
   - tests/entrypoints/unit_tests/launchers
   - tests/entrypoints/unit_tests/common
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/misc || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/cli || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/launchers || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/common || true'
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/misc || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/cli || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/launchers || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/common || true
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Unit (API)'
   key: entrypoints-unit-tests-api
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 80
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/unit_tests/serve tests/entrypoints/unit_tests/scale_out tests/entrypoints/unit_tests/openai tests/entrypoints/unit_tests/generate tests/entrypoints/unit_tests/anthropic tests/entrypoints/unit_tests/cohere tests/entrypoints/unit_tests/tool_use
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -99,68 +67,41 @@ steps:
   - tests/entrypoints/unit_tests/cohere
   - tests/entrypoints/unit_tests/tool_use
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/serve tests/entrypoints/unit_tests/scale_out tests/entrypoints/unit_tests/openai tests/entrypoints/unit_tests/generate tests/entrypoints/unit_tests/anthropic tests/entrypoints/unit_tests/cohere tests/entrypoints/unit_tests/tool_use || true'
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/serve tests/entrypoints/unit_tests/scale_out tests/entrypoints/unit_tests/openai tests/entrypoints/unit_tests/generate tests/entrypoints/unit_tests/anthropic tests/entrypoints/unit_tests/cohere tests/entrypoints/unit_tests/tool_use || true
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Integration (LLM)'
   key: entrypoints-integration-llm
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 120
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/unit_tests/llm --ignore=tests/entrypoints/unit_tests/llm/test_generate.py --ignore=tests/entrypoints/unit_tests/llm/test_collective_rpc.py --ignore=tests/entrypoints/unit_tests/llm/offline_mode
-  - pytest -v -s tests/entrypoints/unit_tests/llm/test_generate.py
-  - pytest -v -s tests/entrypoints/unit_tests/llm/offline_mode
-  - pytest -v -s tests/entrypoints/unit_tests/multimodal
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
   - tests/entrypoints/unit_tests/llm
   - tests/entrypoints/unit_tests/multimodal
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/llm --ignore=tests/entrypoints/unit_tests/llm/test_generate.py --ignore=tests/entrypoints/unit_tests/llm/test_collective_rpc.py --ignore=tests/entrypoints/unit_tests/llm/offline_mode || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/llm/test_generate.py || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/llm/offline_mode || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/multimodal || true'
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/llm --ignore=tests/entrypoints/unit_tests/llm/test_generate.py --ignore=tests/entrypoints/unit_tests/llm/test_collective_rpc.py --ignore=tests/entrypoints/unit_tests/llm/offline_mode || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/llm/test_generate.py || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/llm/offline_mode || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/multimodal || true
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Integration (API Server)'
   key: entrypoints-integration-api-server
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 150
   parallelism: 4
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-    VLLM_USE_RUST_FRONTEND: "0"
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/serve --ignore=tests/entrypoints/serve/dev/rpc
-  - PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/serve/dev/rpc
-  - pytest -v -s tests/entrypoints/scale_out
+    VLLM_USE_RUST_FRONTEND: '0'
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -170,99 +111,63 @@ steps:
   - tests/entrypoints/e2e/launchers
   - tests/entrypoints/e2e/rl
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/serve --ignore=tests/entrypoints/e2e/serve/dev/rpc --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true &&
-    if [ "$$BUILDKITE_PARALLEL_JOB" = "1" ]; then PYTHONPATH=/vllm-workspace pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/serve/dev/rpc; fi || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/scale_out --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true &&
-    if [ "$$BUILDKITE_PARALLEL_JOB" = "2" ]; then pytest -v -s tests/entrypoints/e2e/launchers || true; fi &&
-    if [ "$$BUILDKITE_PARALLEL_JOB" = "3" ]; then pytest -v -s tests/entrypoints/e2e/rl || true; fi'
+  - export PYTEST_ADDOPTS="--num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB" || true
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/serve --ignore=tests/entrypoints/e2e/serve/dev/rpc || true
+  - PYTHONPATH=/vllm-workspace pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/serve/dev/rpc || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/scale_out || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/launchers || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/rl || true
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Integration (OpenAI API completion)'
   key: entrypoints-integration-api-server-openai-completion
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 136
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-    VLLM_USE_RUST_FRONTEND: "0"
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/e2e/openai/completion --ignore=tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py
-  - pytest -v -s tests/entrypoints/e2e/openai --ignore=tests/entrypoints/e2e/openai/completion --ignore=tests/entrypoints/e2e/openai/chat_completion --ignore=tests/entrypoints/e2e/openai/responses --ignore=tests/entrypoints/e2e/openai/correctness
+    VLLM_USE_RUST_FRONTEND: '0'
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
   - tests/entrypoints/e2e/conftest.py
   - tests/entrypoints/e2e/openai
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/openai/completion --ignore=tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/openai --ignore=tests/entrypoints/e2e/openai/completion --ignore=tests/entrypoints/e2e/openai/chat_completion --ignore=tests/entrypoints/e2e/openai/responses --ignore=tests/entrypoints/e2e/openai/correctness || true'
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/openai/completion --ignore=tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/openai --ignore=tests/entrypoints/e2e/openai/completion --ignore=tests/entrypoints/e2e/openai/chat_completion --ignore=tests/entrypoints/e2e/openai/responses --ignore=tests/entrypoints/e2e/openai/correctness || true
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Integration (OpenAI API chat_completion)'
   key: entrypoints-integration-api-server-openai-chat_completion
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 166
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-    VLLM_USE_RUST_FRONTEND: "0"
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/e2e/openai/chat_completion
+    VLLM_USE_RUST_FRONTEND: '0'
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
   - tests/entrypoints/e2e/conftest.py
   - tests/entrypoints/e2e/openai
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/openai/chat_completion || true'
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/openai/chat_completion || true
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Integration (API Server Generate)'
   key: entrypoints-integration-api-server-generate
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 100
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-    VLLM_USE_RUST_FRONTEND: "0"
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 24+
-  automatic_shard: true
-  _raw_old_commands:
-  - pytest -v -s tests/entrypoints/e2e/tool_use
-  - pytest -v -s tests/entrypoints/e2e/tool_parsers
-  - pytest -v -s tests/entrypoints/e2e/generate
-  - pytest -v -s tests/entrypoints/e2e/anthropic
-  - pytest -v -s tests/entrypoints/e2e/cohere
+    VLLM_USE_RUST_FRONTEND: '0'
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -273,117 +178,75 @@ steps:
   - tests/entrypoints/e2e/anthropic
   - tests/entrypoints/e2e/cohere
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/tool_use || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/tool_parsers || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/generate || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/anthropic || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/cohere || true'
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/tool_use || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/tool_parsers || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/generate || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/anthropic || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/cohere || true
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Integration (Responses API)'
   key: entrypoints-integration-responses-api
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 100
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-    VLLM_USE_RUST_FRONTEND: "0"
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 24+
-  automatic_shard: true
-  _raw_old_commands:
-  - pytest -v -s tests/entrypoints/e2e/openai/responses
+    VLLM_USE_RUST_FRONTEND: '0'
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
   - tests/entrypoints/e2e/conftest.py
   - tests/entrypoints/e2e/openai/responses
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/openai/responses || true'
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/openai/responses || true
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Integration (Multimodal)'
   key: entrypoints-integration-multimodal
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 90
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-    VLLM_USE_RUST_FRONTEND: "0"
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 24+
-  automatic_shard: true
-  _raw_old_commands:
-  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/e2e/multimodal
+    VLLM_USE_RUST_FRONTEND: '0'
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
   - tests/entrypoints/e2e/conftest.py
   - tests/entrypoints/e2e/multimodal
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/multimodal || true'
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/multimodal || true
 - label: ':nvidia: (H200 MIG 18GB) OpenAI API Correctness'
   key: openai-api-correctness
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 40
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-    VLLM_USE_RUST_FRONTEND: "0"
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - pytest -s tests/entrypoints/e2e/openai/correctness/
+    VLLM_USE_RUST_FRONTEND: '0'
+  resource_claim_template: b70-1
   source_file_dependencies:
   - csrc/
   - vllm/entrypoints/openai/
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -s tests/entrypoints/e2e/openai/correctness/ || true'
+  - pytest --continue-on-collection-errors -s tests/entrypoints/e2e/openai/correctness/ || true
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Integration (Speech to Text)'
   key: entrypoints-integration-speech_to_text
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 150
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-    VLLM_USE_RUST_FRONTEND: "0"
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 24+
-  automatic_shard: true
-  _raw_old_commands:
-  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/unit_tests/speech_to_text tests/entrypoints/e2e/speech_to_text
+    VLLM_USE_RUST_FRONTEND: '0'
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -391,30 +254,19 @@ steps:
   - tests/entrypoints/e2e/conftest.py
   - tests/entrypoints/e2e/speech_to_text
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/speech_to_text tests/entrypoints/e2e/speech_to_text || true'
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/speech_to_text tests/entrypoints/e2e/speech_to_text || true
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Integration (Pooling)'
   key: entrypoints-integration-pooling
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 150
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-    VLLM_USE_RUST_FRONTEND: "0"
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 24+
-  automatic_shard: true
-  _raw_old_commands:
-  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/unit_tests/pooling tests/entrypoints/e2e/pooling
+    VLLM_USE_RUST_FRONTEND: '0'
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -422,7 +274,5 @@ steps:
   - tests/entrypoints/e2e/conftest.py
   - tests/entrypoints/e2e/pooling
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/pooling tests/entrypoints/e2e/pooling || true'
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/pooling tests/entrypoints/e2e/pooling || true

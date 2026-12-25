@@ -1,0 +1,21 @@
+group: Torch ABI XPU
+depends_on:
+  - image-build-xpu
+steps:
+- label: ':nvidia: (L4) Torch Stable ABI Audit'
+  key: torch-stable-abi-audit
+  device: intel_gpu_k8s
+  timeout_in_minutes: 20
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+  resource_claim_template: b70-1
+  source_file_dependencies:
+  - .buildkite/check-torch-abi.py
+  - csrc/
+  - cmake/
+  - setup.py
+  commands:
+  - python3 /vllm-workspace/.buildkite/check-torch-abi.py || true

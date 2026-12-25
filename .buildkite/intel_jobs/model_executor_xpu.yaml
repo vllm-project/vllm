@@ -4,25 +4,14 @@ depends_on:
 steps:
 - label: ':nvidia: (B200) Model Loading and Weight Reload'
   key: weight-reload-refit
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 90
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 24+
-  automatic_shard: true
-  _raw_old_commands:
-  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - export PYTHONFAULTHANDLER=1
-  - pytest -v -s tests/model_executor/model_loader/test_direct_reload.py tests/model_executor/model_loader/test_load_plan.py tests/model_executor/model_loader/test_expert_substitution.py tests/model_executor/model_loader/test_weight_checksum.py
-  - pytest -v -s tests/model_executor/model_loader/test_reload_refit.py -m "not distributed and not slow_test" --timeout=900 --timeout-method=thread
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/config/
   - vllm/device_allocator/
@@ -39,6 +28,7 @@ steps:
   - vllm/model_executor/parameter.py
   - vllm/v1/worker/extensible_kv_cache.py
   - vllm/v1/worker/gpu_worker.py
+  - vllm/v1/worker/weight_checker.py
   - tests/conftest.py
   - tests/utils.py
   - tests/model_executor/model_loader/test_direct_reload.py
@@ -47,32 +37,20 @@ steps:
   - tests/model_executor/model_loader/test_reload_refit.py
   - tests/model_executor/model_loader/test_weight_checksum.py
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    export PYTHONFAULTHANDLER=1 || true &&
-    pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_direct_reload.py tests/model_executor/model_loader/test_load_plan.py tests/model_executor/model_loader/test_expert_substitution.py tests/model_executor/model_loader/test_weight_checksum.py || true &&
-    pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_reload_refit.py -m not distributed and not slow_test --timeout=900 --timeout-method=thread || true'
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - export PYTHONFAULTHANDLER=1 || true
+  - pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_direct_reload.py tests/model_executor/model_loader/test_load_plan.py tests/model_executor/model_loader/test_expert_substitution.py tests/model_executor/model_loader/test_weight_checksum.py || true
+  - pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_reload_refit.py -m "not distributed and not slow_test" --timeout=900 --timeout-method=thread || true
 - label: ':nvidia: (B200) [Nightly] Weight Reload Refit Extra Cases'
   key: weight-reload-refit-nightly
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 90
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 24+
-  automatic_shard: true
-  _raw_old_commands:
-  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - export PYTHONFAULTHANDLER=1
-  - pytest -v -s tests/model_executor/model_loader/test_reload_refit.py -m "slow_test and not distributed" --timeout=900 --timeout-method=thread
+  resource_claim_template: b70-1
   source_file_dependencies: &weight-reload-refit-nightly-deps
   - vllm/config/vllm.py
   - vllm/envs.py
@@ -100,38 +78,24 @@ steps:
   - vllm/v1/attention/backends/flashinfer.py
   - vllm/v1/worker/extensible_kv_cache.py
   - vllm/v1/worker/gpu_worker.py
+  - vllm/v1/worker/weight_checker.py
   - tests/model_executor/model_loader/test_reload_refit.py
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    export PYTHONFAULTHANDLER=1 || true &&
-    pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_reload_refit.py -m slow_test and not distributed --timeout=900 --timeout-method=thread || true'
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - export PYTHONFAULTHANDLER=1 || true
+  - pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_reload_refit.py -m "slow_test and not distributed" --timeout=900 --timeout-method=thread || true
 - label: ':nvidia: (2xB200) [Nightly] Weight Reload Refit'
   key: weight-reload-refit-2gpu
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 90
   num_devices: 2
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 2+
-    mem: 24+
-  automatic_shard: true
-  _raw_old_commands:
-  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - export PYTHONFAULTHANDLER=1
-  - pytest -v -s tests/model_executor/model_loader/test_reload_refit.py -m distributed --timeout=1500 --timeout-method=thread
+  resource_claim_template: b70-2
   source_file_dependencies: *weight-reload-refit-nightly-deps
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    export PYTHONFAULTHANDLER=1 || true &&
-    pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_reload_refit.py -m distributed --timeout=1500 --timeout-method=thread || true'
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - export PYTHONFAULTHANDLER=1 || true
+  - pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_reload_refit.py -m distributed --timeout=1500 --timeout-method=thread || true
