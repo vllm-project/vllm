@@ -291,12 +291,10 @@ class LlavaNextForConditionalGeneration(
         )
 
         with self._mark_tower_model(vllm_config, "image"):
-            self.input_norm = build_mm_input_norm(
-                vllm_config.model_config, layout="bchw"
-            )
             self.vision_tower = init_vision_tower_for_llava(
                 config,
                 quant_config=quant_config,
+                input_norm=build_mm_input_norm(vllm_config.model_config),
                 require_post_norm=False,
                 prefix=maybe_prefix(prefix, "vision_tower"),
             )
@@ -361,7 +359,7 @@ class LlavaNextForConditionalGeneration(
         # NOTE: we skip the step to select the vision feature layer since
         # this is already done inside the vision tower
         return vision_tower(
-            self.input_norm(pixel_values, vision_tower.dtype),
+            pixel_values,
             select_layers=self.select_layers,
             feature_select_strategy=self.config.vision_feature_select_strategy,
         )

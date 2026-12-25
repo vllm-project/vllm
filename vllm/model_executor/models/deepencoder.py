@@ -911,9 +911,8 @@ class DeepCLIPVisionEmbeddings(CLIPVisionEmbeddings):
     ) -> torch.Tensor:
         batch_size = pixel_values.shape[0]
         if patch_embeds is None:
-            patch_embeds = self.project_patches(pixel_values)
-        else:
-            patch_embeds = patch_embeds.flatten(2).transpose(1, 2)
+            patch_embeds = self.patch_embedding(pixel_values)
+        patch_embeds = patch_embeds.flatten(2).transpose(1, 2)
 
         class_embeds = self.class_embedding.expand(batch_size, 1, -1)
         embeddings = torch.cat([class_embeds, patch_embeds], dim=1)

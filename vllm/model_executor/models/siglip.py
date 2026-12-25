@@ -33,8 +33,6 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.pooler import DispatchPooler
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.utils import set_weight_attrs
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -66,14 +64,12 @@ from .interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsQuant
 from .interfaces_base import default_pooling_type
 from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
 from .vision import (
+    PatchProjection,
     VisionEncoderInfo,
     VisionFeatureSelectStrategy,
     VisionFeatureSelectStrategyStr,
     get_num_selected_vision_tokens,
     is_vit_use_data_parallel,
-    normalize_patch_pixels,
-    patch_shape,
-    patchify_pixels,
     resolve_visual_encoder_outputs,
 )
 
@@ -81,12 +77,13 @@ from .vision import (
 class SiglipImagePixelInputs(TensorSchema):
     """Dimensions:
     - bn: Batch size * number of images
-    - n: Number of patches per image
-    - d: Flattened patch size (channels * patch_size ** 2)
+    - c: Number of channels (3)
+    - h: Height of each image
+    - w: Width of each image
     """
 
     type: Literal["pixel_values"]
-    data: Annotated[torch.Tensor, TensorShape("bn", "n", "d")]
+    data: Annotated[torch.Tensor, TensorShape("bn", 3, "h", "w")]
 
 
 _POOLING_TYPE_TO_STRATEGY: dict[str, VisionFeatureSelectStrategyStr] = {
@@ -268,14 +265,7 @@ class SiglipVisionEmbeddings(nn.Module):
         self.image_size = config.image_size
         self.patch_size = config.patch_size
 
-        self.patch_embedding = nn.Linear(
-            config.num_channels * self.patch_size**2, self.embed_dim, bias=True
-        )
-        # Flatten Conv2d kernels in CHW order. Linear weights are already flat.
-        set_weight_attrs(
-            self.patch_embedding.weight,
-            {"weight_loader": lambda p, w: default_weight_loader(p, w.flatten(1))},
-        )
+        self.patch_embedding = PatchProjection(config, bias=True)
 
         self.num_patches = (self.image_size // self.patch_size) ** 2
         self.num_positions = self.num_patches
@@ -318,14 +308,16 @@ class SiglipVisionEmbeddings(nn.Module):
         return patch_pos_embed
 
     def forward(
-        self, pixel_values: torch.Tensor, interpolate_pos_encoding: bool = False
+        self,
+        pixel_values: torch.Tensor,
+        interpolate_pos_encoding: bool = False,
+        input_norm: nn.Module | None = None,
     ) -> torch.Tensor:
-        patches = patchify_pixels(pixel_values, self.patch_size)
-        embeddings = self.patch_embedding(patches)
+        _, _, height, width = pixel_values.shape
+        patch_embeds = self.patch_embedding(pixel_values, input_norm=input_norm)
+        embeddings = patch_embeds.flatten(2).transpose(1, 2)
 
-        # Packed patches use the configured grid and carry no image dimensions.
-        if interpolate_pos_encoding and pixel_values.ndim == 4:
-            height, width = pixel_values.shape[-2:]
+        if interpolate_pos_encoding:
             embeddings += self.interpolate_pos_encoding(embeddings, height, width)
         else:
             embeddings += self.position_embedding(self.position_ids)
@@ -748,12 +740,10 @@ class SiglipVisionTransformer(nn.Module):
         select_layers: list[int] | None = None,
         feature_select_strategy: VisionFeatureSelectStrategy | None = None,
     ) -> torch.Tensor:
-        pixel_values = normalize_patch_pixels(
-            self.input_norm, pixel_values.to(device=self.device), self.dtype
-        )
         hidden_states = self.embeddings(
-            pixel_values,
+            pixel_values.to(device=self.device),
             interpolate_pos_encoding=interpolate_pos_encoding,
+            input_norm=self.input_norm,
         )
         # Produces either the last layer output or all of the hidden states,
         # depending on if we have select_layers or not
@@ -1058,14 +1048,11 @@ class SiglipEmbeddingModel(nn.Module, SupportsMultiModal, SupportsQuant):
         if pixel_values is None:
             return None
 
-        config = self.config.vision_config
-        count, dim = patch_shape(config)
+        expected_h = expected_w = self.config.vision_config.image_size
         return SiglipImagePixelInputs(
             type="pixel_values",
-            data=patchify_pixels(
-                pixel_values, config.patch_size, image_size=config.image_size
-            ),
-            resolve_bindings={"n": count, "d": dim},
+            data=pixel_values,
+            resolve_bindings={"h": expected_h, "w": expected_w},
         )
 
     def _process_image_inputs(self, inputs: SiglipImagePixelInputs) -> torch.Tensor:

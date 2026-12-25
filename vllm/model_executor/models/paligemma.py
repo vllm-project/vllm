@@ -50,22 +50,19 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-from .vision import (
-    get_vision_encoder_info,
-    patch_shape,
-    patchify_pixels,
-)
+from .vision import get_vision_encoder_info
 
 
 class PaliGemmaImagePixelInputs(TensorSchema):
     """Dimensions:
     - bn: Batch size * number of images
-    - n: Number of SigLIP patches per image tile
-    - d: Flattened patch size
+    - c: Number of channels (3)
+    - h: Height
+    - w: Width
     """
 
     type: Literal["pixel_values"] = "pixel_values"
-    data: Annotated[torch.Tensor, TensorShape("bn", "n", "d")]
+    data: Annotated[torch.Tensor, TensorShape("bn", 3, "h", "w")]
 
 
 class PaliGemmaImageEmbeddingInputs(TensorSchema):
@@ -311,14 +308,12 @@ class PaliGemmaForConditionalGeneration(
             return None
 
         if pixel_values is not None:
-            config = self.config.vision_config
-            count, dim = patch_shape(config)
+            h = w = self.config.vision_config.image_size
+
             return PaliGemmaImagePixelInputs(
                 type="pixel_values",
-                data=patchify_pixels(
-                    pixel_values, config.patch_size, image_size=config.image_size
-                ),
-                resolve_bindings={"n": count, "d": dim},
+                data=pixel_values,
+                resolve_bindings={"h": h, "w": w},
             )
 
         if image_embeds is not None:
@@ -334,7 +329,10 @@ class PaliGemmaForConditionalGeneration(
         vision_tower: SiglipVisionModel,
         pixel_values: torch.Tensor,
     ) -> torch.Tensor:
-        return vision_tower(pixel_values)
+        target_dtype = vision_tower.get_input_embeddings().weight.dtype
+        image_features = vision_tower(pixel_values.to(dtype=target_dtype))
+
+        return image_features
 
     def _process_image_input(
         self,

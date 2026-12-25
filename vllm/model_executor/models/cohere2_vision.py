@@ -58,24 +58,24 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-from .vision import (
-    patch_shape,
-    patchify_pixels,
-)
 
 
 class Cohere2VisionImagePixelInputs(TensorSchema):
     """Dimensions:
     - np: The total number of patches over each image over each prompt in
           the batch
-    - n: Number of SigLIP patches per image tile
-    - d: Flattened patch size
+    - c: Number of channels
+    - h: Height of each image patch
+    - w: Width of each image patch
     - bn: Batch size * number of images
     """
 
     type: Literal["pixel_values"]
 
-    pixel_values: Annotated[torch.Tensor, TensorShape("np", "n", "d")]
+    pixel_values: Annotated[
+        torch.Tensor,
+        TensorShape("np", 3, "h", "w"),
+    ]
 
     num_patches: Annotated[
         torch.Tensor,
@@ -404,15 +404,14 @@ class Cohere2VisionForConditionalGeneration(
         if pixel_values is None:
             return None
 
-        config = self.config.vision_config
-        count, dim = patch_shape(config)
         return Cohere2VisionImagePixelInputs(
             type="pixel_values",
-            pixel_values=patchify_pixels(
-                pixel_values, config.patch_size, image_size=config.image_size
-            ),
+            pixel_values=pixel_values,
             num_patches=num_patches,
-            resolve_bindings={"n": count, "d": dim},
+            resolve_bindings={
+                "h": self.config.vision_config.image_size,
+                "w": self.config.vision_config.image_size,
+            },
         )
 
     def _patch_quant_config(

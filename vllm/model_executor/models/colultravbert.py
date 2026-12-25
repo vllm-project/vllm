@@ -3,7 +3,6 @@
 
 import math
 from collections.abc import Iterable, Mapping
-from typing import Annotated
 
 import torch
 from torch import nn
@@ -45,7 +44,6 @@ from vllm.transformers_utils.configs.colultravbert import (
     UltraBertConfig,
 )
 from vllm.transformers_utils.processor import cached_get_image_processor
-from vllm.utils.tensor_schema import TensorShape
 
 from .idefics3 import (
     Idefics3DummyInputsBuilder,
@@ -61,10 +59,6 @@ from .interfaces import (
 from .interfaces_base import default_pooling_type
 from .siglip import SiglipVisionModel
 from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
-from .vision import (
-    patch_shape,
-    patchify_pixels,
-)
 
 
 class UltraBertAttention(nn.Module):
@@ -403,10 +397,6 @@ class ColUltraVBertDummyInputsBuilder(Idefics3DummyInputsBuilder):
         }
 
 
-class ColUltraVBertImagePixelInputs(Idefics3ImagePixelInputs):
-    pixel_values: Annotated[torch.Tensor, TensorShape("bnp", "n", "d")]
-
-
 class ColUltraVBertMultiModalProcessor(Idefics3MultiModalProcessor):
     info: ColUltraVBertProcessingInfo
 
@@ -498,21 +488,13 @@ class ColUltraVBertForRetrieval(nn.Module, SupportsMultiModal, SupportsLateInter
         if pixel_values is None:
             return None
 
-        config = self.config.vision_config
-        count, dim = patch_shape(config)
-        return ColUltraVBertImagePixelInputs(
+        size = self.config.vision_config.image_size
+        return Idefics3ImagePixelInputs(
             type="pixel_values",
-            pixel_values=patchify_pixels(
-                pixel_values, config.patch_size, image_size=config.image_size
-            ),
+            pixel_values=pixel_values,
             pixel_attention_mask=kwargs.pop("pixel_attention_mask"),
             num_patches=kwargs.pop("num_patches"),
-            resolve_bindings={
-                "n": count,
-                "d": dim,
-                "h": config.image_size,
-                "w": config.image_size,
-            },
+            resolve_bindings={"h": size, "w": size},
         )
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:

@@ -188,14 +188,5 @@ def test_get_image_size_with_most_features(
         mm_kwargs_data = processed_inputs["mm_kwargs"].get_data()
         num_patches_tensor = mm_kwargs_data["num_patches"]
         assert isinstance(num_patches_tensor, torch.Tensor)
-        pixels = mm_kwargs_data["pixel_values"]
-        config = processor.info.get_hf_config().vision_config
-        assert isinstance(pixels, torch.Tensor)
-        assert pixels.shape == (
-            num_patches_tensor.item(),
-            config.num_channels,
-            config.image_size,
-            config.image_size,
-        )
         tokens = int(num_patches_tensor.item()) * image_seq_length
         assert tokens <= max_tokens

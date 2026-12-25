@@ -54,10 +54,6 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-from .vision import (
-    patch_shape,
-    patchify_pixels,
-)
 
 logger = init_logger(__name__)
 
@@ -66,14 +62,15 @@ class Gemma3ImagePixelInputs(TensorSchema):
     """Dimensions:
     - p: Number of patches total (over each image over each prompt in the
       batch)
-    - n: Number of SigLIP patches per image tile
-    - d: Flattened patch size
+    - c: Number of channels (3)
+    - h: Height of each patch
+    - w: Width of each patch
     - bn: Batch size * number of images
     """
 
     type: Literal["pixel_values"] = "pixel_values"
 
-    pixel_values: Annotated[torch.Tensor, TensorShape("p", "n", "d")]
+    pixel_values: Annotated[torch.Tensor, TensorShape("p", 3, "h", "w")]
 
     num_patches: Annotated[torch.Tensor, TensorShape("bn")]
 
@@ -593,14 +590,12 @@ class Gemma3ForConditionalGeneration(
         if pixel_values is None:
             return None
 
-        config = self.config.vision_config
-        count, dim = patch_shape(config)
+        image_size = self.config.vision_config.image_size
+
         return Gemma3ImagePixelInputs(
-            pixel_values=patchify_pixels(
-                pixel_values, config.patch_size, image_size=config.image_size
-            ),
+            pixel_values=pixel_values,
             num_patches=num_patches,
-            resolve_bindings={"n": count, "d": dim},
+            resolve_bindings={"h": image_size, "w": image_size},
         )
 
     def _image_pixels_to_features(
@@ -786,10 +781,13 @@ class Gemma3ForConditionalGeneration(
             max_batch_size,
         )
 
+        image_size = self.config.vision_config.image_size
         dtype = self.vision_tower.vision_model.input_norm.input_dtype or dtype
         dummy_pixel_values = torch.zeros(
             num_images,
-            *patch_shape(self.config.vision_config),
+            3,
+            image_size,
+            image_size,
             device=device,
             dtype=dtype,
         )
@@ -810,9 +808,9 @@ class Gemma3ForConditionalGeneration(
             EncoderCudaGraphReplayBuffers,
         )
 
-        pixels = mm_kwargs["pixel_values"]
-        pixels = patchify_pixels(pixels, self.config.vision_config.patch_size)
-        return EncoderCudaGraphReplayBuffers(values={"pixel_values": pixels})
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": mm_kwargs["pixel_values"]},
+        )
 
     def encoder_cudagraph_forward(
         self,

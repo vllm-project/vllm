@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
 from collections.abc import Hashable, Iterable
-from typing import Annotated, Any
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -27,11 +27,6 @@ from vllm.model_executor.models.internvl import (
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.siglip import SiglipVisionModel
-from vllm.model_executor.models.vision import (
-    normalize_patch_pixels,
-    patch_shape,
-    patchify_pixels,
-)
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.processor import cached_image_processor_from_config
@@ -44,7 +39,6 @@ from vllm.transformers_utils.processors.nemotron_vl import (
     LlamaNemotronVLEmbedProcessor,
 )
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
-from vllm.utils.tensor_schema import TensorShape
 
 from .interfaces import (
     MultiModalEmbeddings,
@@ -61,10 +55,6 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-
-
-class NemotronImagePixelInputs(InternVLImagePixelInputs):
-    pixel_values_flat: Annotated[torch.Tensor, TensorShape("bnp", "n", "d")]
 
 
 class NemotronVLProcessingInfo(BaseInternVLProcessingInfo):
@@ -215,14 +205,11 @@ class LlamaNemotronVLChatModel(
         total_tiles = max(token_budget // self.num_image_token, 1)
         image_size = self.config.force_image_size
         input_norm = getattr(self, "input_norm", None)
-        tile_shape = (
-            patch_shape(self.config.vision_config, image_size)
-            if isinstance(self.vision_model, SiglipVisionModel)
-            else (3, image_size, image_size)
-        )
         dummy_pixel_values = torch.zeros(
             total_tiles,
-            *tile_shape,
+            3,
+            image_size,
+            image_size,
             device=device,
             dtype=getattr(input_norm, "input_dtype", None) or torch.float32,
         )
@@ -242,10 +229,9 @@ class LlamaNemotronVLChatModel(
             EncoderCudaGraphReplayBuffers,
         )
 
-        pixels = mm_kwargs["pixel_values_flat"]
-        if isinstance(self.vision_model, SiglipVisionModel):
-            pixels = patchify_pixels(pixels, self.config.vision_config.patch_size)
-        return EncoderCudaGraphReplayBuffers(values={"pixel_values_flat": pixels})
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values_flat": mm_kwargs["pixel_values_flat"]},
+        )
 
     def encoder_cudagraph_forward(
         self,
@@ -285,12 +271,7 @@ class LlamaNemotronVLChatModel(
 
         with self._mark_tower_model(vllm_config, "image"):
             self.input_norm = (
-                FusedMMInputNorm(
-                    image_mean=[0.0, 0.0, 0.0],
-                    image_std=[1.0, 1.0, 1.0],
-                    rescale_factor=1 / 255,
-                    layout="bchw",
-                )
+                self._init_input_norm()
                 if multimodal_config.mm_device_do_normalize
                 else IdentityInputNorm()
             )
@@ -327,6 +308,14 @@ class LlamaNemotronVLChatModel(
                 llm_quant_config is not None
             ):
                 quant_config.modules_to_not_convert.append("vision_model")
+
+    def _init_input_norm(self) -> FusedMMInputNorm:
+        return FusedMMInputNorm(
+            image_mean=[0.0, 0.0, 0.0],
+            image_std=[1.0, 1.0, 1.0],
+            rescale_factor=1 / 255,
+            layout="bchw",
+        )
 
     def _init_vision_model(
         self,
@@ -428,23 +417,14 @@ class LlamaNemotronVLChatModel(
         self.img_context_token_id = image_token_id
 
         if pixel_values_flat is not None:
-            config = self.config.vision_config
-            size = self.config.force_image_size or config.image_size
-            if not isinstance(self.vision_model, SiglipVisionModel):
-                return InternVLImagePixelInputs(
-                    type="pixel_values",
-                    pixel_values_flat=pixel_values_flat,
-                    num_patches=image_num_patches,
-                    resolve_bindings={"h": size, "w": size},
-                )
-            count, dim = patch_shape(config, size)
-            return NemotronImagePixelInputs(
+            return InternVLImagePixelInputs(
                 type="pixel_values",
-                pixel_values_flat=patchify_pixels(
-                    pixel_values_flat, config.patch_size, image_size=size
-                ),
+                pixel_values_flat=pixel_values_flat,
                 num_patches=image_num_patches,
-                resolve_bindings={"n": count, "d": dim},
+                resolve_bindings={
+                    "h": self.config.force_image_size,
+                    "w": self.config.force_image_size,
+                },
             )
 
         raise AssertionError("This line should be unreachable.")
@@ -679,19 +659,17 @@ class LlamaNemotronVLForEmbedding(LlamaNemotronVLChatModel, VllmModelForPooling)
         # Override: get img_context_token_id from config (parent sets None)
         self.img_context_token_id = getattr(config, "img_context_token_id", None)
 
-        if self.model_config.get_multimodal_config().mm_device_do_normalize:
-            self.input_norm = FusedMMInputNorm(
-                image_mean=list(SIGLIP_MEAN),
-                image_std=list(SIGLIP_STD),
-                rescale_factor=1 / 255,
-            )
-        else:
-            self.input_norm = IdentityInputNorm()
-
         # Initialize pooler for embedding output
         pooler_config = vllm_config.model_config.pooler_config
         assert pooler_config is not None
         self.pooler = DispatchPooler.for_embedding(pooler_config)
+
+    def _init_input_norm(self) -> FusedMMInputNorm:
+        return FusedMMInputNorm(
+            image_mean=list(SIGLIP_MEAN),
+            image_std=list(SIGLIP_STD),
+            rescale_factor=1 / 255,
+        )
 
     def _init_vision_model(
         self,
@@ -704,6 +682,7 @@ class LlamaNemotronVLForEmbedding(LlamaNemotronVLChatModel, VllmModelForPooling)
         return SiglipVisionModel(
             config.vision_config,
             quant_config=quant_config,
+            input_norm=self.input_norm,
             prefix=prefix,
             use_head=False,
         )
@@ -727,10 +706,7 @@ class LlamaNemotronVLForEmbedding(LlamaNemotronVLChatModel, VllmModelForPooling)
 
     def _call_vision_model(self, pixel_values: torch.Tensor) -> torch.Tensor:
         """Override to handle SigLIP interface."""
-        pixels = normalize_patch_pixels(
-            self.input_norm, pixel_values, self.vision_model.dtype
-        )
-        return self.vision_model(pixels)
+        return self.vision_model(pixel_values)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Override to use different weight mapping for SigLIP."""

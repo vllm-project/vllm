@@ -63,13 +63,7 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-from .vision import (
-    get_num_selected_vision_tokens,
-    get_vision_encoder_info,
-    normalize_patch_pixels,
-    patch_shape,
-    patchify_pixels,
-)
+from .vision import get_num_selected_vision_tokens, get_vision_encoder_info
 
 # For profile run
 _MAX_FRAMES_PER_VIDEO = 16
@@ -780,8 +774,9 @@ class LlavaOnevisionForConditionalGeneration(
         if pixel_items:
             return torch.cat(pixel_items, dim=0)
 
+        image_size = self.config.vision_config.image_size
         return torch.empty(
-            (0, *patch_shape(self.config.vision_config)),
+            (0, 3, image_size, image_size),
             device=self.image_newline.device,
             dtype=self.image_newline.dtype,
         )
@@ -801,9 +796,14 @@ class LlavaOnevisionForConditionalGeneration(
         del max_batch_size, max_frames_per_batch, axis_keys
         assert path == "default"
         num_tiles = max(token_budget // self._encoder_tokens_per_tile, 1)
+        vision_config = self.config.vision_config
         pixel_values = torch.zeros(
-            num_tiles,
-            *patch_shape(self.config.vision_config),
+            (
+                num_tiles,
+                getattr(vision_config, "num_channels", 3),
+                vision_config.image_size,
+                vision_config.image_size,
+            ),
             device=device,
             dtype=self.input_norm.input_dtype or dtype,
         )
@@ -820,9 +820,9 @@ class LlavaOnevisionForConditionalGeneration(
 
         del max_batch_size, max_frames_per_batch
         assert path == "default"
-        pixels = self._flatten_encoder_pixels(mm_kwargs)
-        pixels = patchify_pixels(pixels, self.config.vision_config.patch_size)
-        return EncoderCudaGraphReplayBuffers(values={"pixel_values": pixels})
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": self._flatten_encoder_pixels(mm_kwargs)}
+        )
 
     def encoder_cudagraph_forward(
         self,
@@ -920,6 +920,7 @@ class LlavaOnevisionForConditionalGeneration(
             self.vision_tower = init_vision_tower_for_llava(
                 config,
                 quant_config=quant_config,
+                input_norm=self.input_norm,
                 require_post_norm=False,
                 prefix=maybe_prefix(prefix, "vision_tower"),
             )
@@ -1023,7 +1024,7 @@ class LlavaOnevisionForConditionalGeneration(
         # NOTE: we skip the step to select the vision feature layer since
         # this is already done inside the vision tower
         return vision_tower(
-            normalize_patch_pixels(self.input_norm, pixel_values, vision_tower.dtype),
+            pixel_values,
             feature_select_strategy=self.config.vision_feature_select_strategy,
         )
 
@@ -1201,8 +1202,15 @@ class LlavaOnevisionForConditionalGeneration(
         vision_tower: CLIPVisionModel | SiglipVisionModel,
         pixel_values: torch.Tensor,
     ) -> torch.Tensor:
-        features = self._image_pixels_to_features(vision_tower, pixel_values)
-        return self.apply_pooling(self.multi_modal_projector(features))
+        # NOTE: we skip the step to select the vision feature layer since
+        # this is already done inside the vision tower
+        video_features = vision_tower(
+            pixel_values,
+            feature_select_strategy=self.config.vision_feature_select_strategy,
+        )
+        video_features = self.multi_modal_projector(video_features)
+        video_features = self.apply_pooling(video_features)
+        return video_features
 
     def _process_video_pixels(self, inputs: LlavaOnevisionVideoPixelInputs):
         video_pixels = inputs["pixel_values_videos"]

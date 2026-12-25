@@ -461,7 +461,7 @@ def init_vision_tower_for_llava(
     hf_config: LlavaLikeConfig,
     quant_config: QuantizationConfig | None,
     *,
-    pixtral_input_norm: nn.Module | None = None,
+    input_norm: nn.Module | None = None,
     require_post_norm: bool | None = None,
     prefix: str = "",
 ) -> CLIPVisionModel | SiglipVisionModel | PixtralHFVisionModel:
@@ -474,6 +474,7 @@ def init_vision_tower_for_llava(
         return CLIPVisionModel(
             vision_config,
             quant_config=quant_config,
+            input_norm=input_norm,
             num_hidden_layers_override=num_hidden_layers,
             require_post_norm=require_post_norm,
             prefix=prefix,
@@ -482,6 +483,7 @@ def init_vision_tower_for_llava(
         return SiglipVisionModel(
             vision_config,
             quant_config=quant_config,
+            input_norm=input_norm,
             num_hidden_layers_override=num_hidden_layers,
             require_post_norm=require_post_norm,
             prefix=prefix,
@@ -490,7 +492,7 @@ def init_vision_tower_for_llava(
         return PixtralHFVisionModel(
             vision_config,
             quant_config=quant_config,
-            input_norm=pixtral_input_norm,
+            input_norm=input_norm,
             num_hidden_layers_override=num_hidden_layers,
             require_post_norm=require_post_norm,
             prefix=prefix,
@@ -566,15 +568,11 @@ class LlavaForConditionalGeneration(
         ):
             config.projector_hidden_act = "gelu"
 
-        is_pixtral = config.vision_config.model_type == "pixtral"
         with self._mark_tower_model(vllm_config, "image"):
-            self.input_norm = build_mm_input_norm(
-                vllm_config.model_config, layout="pcl" if is_pixtral else "bchw"
-            )
             self.vision_tower = init_vision_tower_for_llava(
                 config,
                 quant_config=quant_config,
-                pixtral_input_norm=self.input_norm if is_pixtral else None,
+                input_norm=build_mm_input_norm(vllm_config.model_config),
                 require_post_norm=False,
                 prefix=maybe_prefix(prefix, "vision_tower"),
             )
@@ -649,8 +647,6 @@ class LlavaForConditionalGeneration(
         inputs: LlavaImagePixelInputs | PixtralHFImagePixelInputs,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         pixel_values = inputs["pixel_values"]
-        if inputs["type"] == "pixel_values":
-            pixel_values = self.input_norm(pixel_values, self.vision_tower.dtype)
 
         return self._image_pixels_to_features(self.vision_tower, pixel_values)
 

@@ -57,11 +57,6 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     maybe_prefix,
 )
-from vllm.model_executor.models.vision import (
-    normalize_patch_pixels,
-    patch_shape,
-    patchify_pixels,
-)
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.sequence import IntermediateTensors
@@ -610,8 +605,7 @@ class Granite4VisionForConditionalGeneration(
         vt = self.vision_tower
         vm = vt.vision_model if hasattr(vt, "vision_model") else vt
 
-        pixels = normalize_patch_pixels(self.input_norm, pixel_values, vt.dtype)
-        hidden_states = vm.embeddings(pixels)
+        hidden_states = vm.embeddings(pixel_values, input_norm=self.input_norm)
         all_hidden_states = vm.encoder(
             inputs_embeds=hidden_states,
             return_all_hidden_states=True,
@@ -1135,7 +1129,9 @@ class Granite4VisionForConditionalGeneration(
         vision_config = self.config.vision_config
         dummy_pixel_values = torch.zeros(
             num_tiles,
-            *patch_shape(vision_config),
+            vision_config.num_channels,
+            vision_config.image_size,
+            vision_config.image_size,
             device=device,
             dtype=self.input_norm.input_dtype or dtype,
         )
@@ -1150,9 +1146,9 @@ class Granite4VisionForConditionalGeneration(
         max_frames_per_batch: int,
         path: str = "default",
     ) -> EncoderCudaGraphReplayBuffers:
-        pixels = self._flatten_valid_tiles(mm_kwargs)
-        pixels = patchify_pixels(pixels, self.config.vision_config.patch_size)
-        return EncoderCudaGraphReplayBuffers(values={"pixel_values": pixels})
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": self._flatten_valid_tiles(mm_kwargs)}
+        )
 
     def encoder_cudagraph_forward(
         self,

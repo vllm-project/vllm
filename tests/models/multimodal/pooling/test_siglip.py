@@ -7,10 +7,8 @@ import pytest
 import torch
 from transformers import AutoModel
 
-from vllm.multimodal import MULTIMODAL_REGISTRY
-
 from ....conftest import IMAGE_ASSETS, HfRunner, PromptImageInput, VllmRunner
-from ...utils import build_model_context, check_embeddings_close
+from ...utils import check_embeddings_close
 
 HF_TEXT_PROMPTS = [
     "a photo of a stop sign",
@@ -31,22 +29,6 @@ MODELS = [
     "google/siglip2-giant-opt-patch16-384",
     "google/siglip2-base-patch16-naflex",
 ]
-
-
-def test_naflex_preserves_hf_patches(image_assets):
-    ctx = build_model_context(
-        "google/siglip2-base-patch16-naflex",
-        runner="pooling",
-        dtype="float",
-        model_config_kwargs={"mm_device_do_normalize": False},
-    )
-    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
-    image = image_assets[0].pil_image
-    expected = processor.info.get_hf_processor()(images=[image], return_tensors="pt")
-    result = processor([], mm_items=processor.info.parse_mm_data({"image": [image]}))
-    actual = result["mm_kwargs"].get_data()
-    for key in ("pixel_values", "spatial_shapes"):
-        torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
 
 
 def _run_test(

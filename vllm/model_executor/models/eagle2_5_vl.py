@@ -43,10 +43,6 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-from .vision import (
-    patch_shape,
-    patchify_pixels,
-)
 
 if TYPE_CHECKING:
     from vllm.v1.worker.encoder_cudagraph_defs import (
@@ -61,12 +57,13 @@ class Eagle2_5_VLImagePixelInputs(TensorSchema):
     """Dimensions:
     - bn: Batch size * number of images
     - bnp: Batch size * number of images * (1 + num_patches)
-    - n: Number of SigLIP patches per image tile
-    - d: Flattened patch size
+    - c: Number of channels (3)
+    - h: Height of each image patch
+    - w: Width of each image patch
     """
 
     type: Literal["pixel_values"]
-    pixel_values_flat: Annotated[torch.Tensor, TensorShape("bnp", "n", "d")]
+    pixel_values_flat: Annotated[torch.Tensor, TensorShape("bnp", 3, "h", "w")]
     num_patches: Annotated[torch.Tensor, TensorShape("bn")]
 
 
@@ -299,7 +296,7 @@ class Eagle2_5_VLForConditionalGeneration(
         """Extract visual features from pixel values.
 
         Args:
-            pixel_values: Raw tiles or flattened SigLIP patches.
+            pixel_values: Input pixel values of shape (batch, channels, height, width)
 
         Returns:
             Visual embeddings
@@ -339,15 +336,17 @@ class Eagle2_5_VLForConditionalGeneration(
             self.img_context_token_id = image_token_id
 
         if pixel_values_flat is not None:
-            config = self.config.vision_config
-            count, dim = patch_shape(config, self.image_size)
+            image_size = getattr(self.config, "force_image_size", None)
+            if image_size is None:
+                image_size = self.config.vision_config.image_size
+            expected_h = expected_w = image_size
+            resolve_bindings = {"h": expected_h, "w": expected_w}
+
             return Eagle2_5_VLImagePixelInputs(
                 type="pixel_values",
-                pixel_values_flat=patchify_pixels(
-                    pixel_values_flat, config.patch_size, image_size=self.image_size
-                ),
+                pixel_values_flat=pixel_values_flat,
                 num_patches=image_num_patches,
-                resolve_bindings={"n": count, "d": dim},
+                resolve_bindings=resolve_bindings,
             )
 
         raise AssertionError("This line should be unreachable.")
@@ -582,7 +581,9 @@ class Eagle2_5_VLForConditionalGeneration(
         input_dtype = self.vision_model.vision_model.input_norm.input_dtype or dtype
         dummy_pixel_values = torch.zeros(
             total_tiles,
-            *patch_shape(self.config.vision_config, self.image_size),
+            3,
+            self.image_size,
+            self.image_size,
             device=device,
             dtype=input_dtype,
         )
@@ -602,9 +603,9 @@ class Eagle2_5_VLForConditionalGeneration(
         )
 
         del max_batch_size, max_frames_per_batch, path
-        pixels = mm_kwargs["pixel_values_flat"]
-        pixels = patchify_pixels(pixels, self.config.vision_config.patch_size)
-        return EncoderCudaGraphReplayBuffers(values={"pixel_values_flat": pixels})
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values_flat": mm_kwargs["pixel_values_flat"]},
+        )
 
     def encoder_cudagraph_forward(
         self,

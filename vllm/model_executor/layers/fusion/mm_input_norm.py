@@ -36,7 +36,7 @@ def _fused_mm_input_norm_kernel(
     w_ptr,
     b_ptr,
     numel,
-    L: tl.constexpr,
+    L,
     C: tl.constexpr,
     BLOCK: tl.constexpr,
 ):

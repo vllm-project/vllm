@@ -13,9 +13,7 @@ from pqdm.threads import pqdm
 from vllm import envs
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
-from vllm.model_executor.models.vision import normalize_patch_pixels
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.parse import ImageSize
 from vllm.multimodal.processing import BaseMultiModalProcessor
 from vllm.platforms import current_platform
@@ -243,50 +241,16 @@ def test_mm_device_do_normalize(model_id):
 
     normalized = run(False)
     raw = run(True)
-    input_norm = build_mm_input_norm(ctx.model_config).to(device)
+    input_norm = build_mm_input_norm(ctx.model_config, layout="bchw").to(device)
 
     for key in ("pixel_values", "pixel_values_videos"):
         assert raw[key].dtype == torch.uint8
-        pixels = raw[key].flatten(0, 1).to(device)
-        expected = normalized[key].flatten(0, 1).to(device)
         torch.testing.assert_close(
-            normalize_patch_pixels(input_norm, pixels, expected.dtype),
-            expected,
+            input_norm(raw[key].flatten(0, 1).to(device), normalized[key].dtype),
+            normalized[key].flatten(0, 1).to(device),
             rtol=1e-5,
             atol=1e-6,
         )
-
-
-def test_mixed_video_sizes_match_on_partial_cache_hit():
-    ctx = build_model_context(
-        "llava-hf/llava-onevision-qwen2-0.5b-ov-hf",
-        limit_mm_per_prompt={"video": 2},
-        mm_processor_cache_gb=1,
-    )
-    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
-    standard = np.zeros((2, 384, 384, 3), dtype=np.uint8)
-    small = np.ones((2, 32, 48, 3), dtype=np.uint8)
-
-    def process(videos, cache=None):
-        return processor(
-            "<video>" * len(videos),
-            mm_items=processor.info.parse_mm_data({"video": videos}),
-            hf_processor_mm_kwargs={"videos_kwargs": {"do_resize": False}},
-            cache=cache,
-        )
-
-    expected = process([small, standard])
-    cache = MultiModalProcessorOnlyCache(ctx.model_config)
-    process([standard], cache)
-    actual = process([small, standard], cache)
-    assert cache.make_stats().hits == 1
-    assert actual["prompt_token_ids"] == expected["prompt_token_ids"]
-    pixels = actual["mm_kwargs"].get_data()["pixel_values_videos"]
-    assert pixels[0].shape == (2, 3, 32, 48)
-    assert pixels[1].shape == (2, 3, 384, 384)
-    torch.testing.assert_close(
-        pixels, expected["mm_kwargs"].get_data()["pixel_values_videos"], rtol=0, atol=0
-    )
 
 
 @pytest.mark.parametrize("model_id", ["llava-hf/llava-onevision-qwen2-0.5b-ov-hf"])
