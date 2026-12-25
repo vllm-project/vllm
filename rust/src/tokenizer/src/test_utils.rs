@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::{
     AddedTokens, DecodedText, EncodingWithSpecialTokensMask, IncrementalDecoder, Result, Tokenizer,
@@ -320,7 +321,7 @@ impl Tokenizer for TestTokenizer {
 /// incremental decoder once, so every chunk carries the attributions of the
 /// tokens that produced it, and a token split across chunks keeps its anchor in
 /// the chunk holding its first byte.
-pub fn decode_chunks(tokenizer: &dyn Tokenizer, chunks: &[&str]) -> Vec<DecodedText> {
+pub fn decode_chunks(tokenizer: &TestTokenizer, chunks: &[&str]) -> Vec<DecodedText> {
     let mut rest = decode_ids(
         tokenizer,
         &tokenizer.encode(&chunks.concat(), false).unwrap(),
@@ -330,8 +331,8 @@ pub fn decode_chunks(tokenizer: &dyn Tokenizer, chunks: &[&str]) -> Vec<DecodedT
 
 /// Decode generated `token_ids` through the incremental decoder, as the
 /// frontend does, keeping each token's attribution.
-pub fn decode_ids(tokenizer: &dyn Tokenizer, token_ids: &[u32]) -> DecodedText {
-    let mut decoder = tokenizer.create_decode_stream(&[], false);
+pub fn decode_ids(tokenizer: &TestTokenizer, token_ids: &[u32]) -> DecodedText {
+    let mut decoder = Arc::new(tokenizer.clone()).create_decode_stream(&[], false);
     for &token_id in token_ids {
         decoder.push_token(token_id).unwrap();
     }
@@ -370,10 +371,10 @@ impl Tokenizer for PanickingTokenizer {
     }
 
     fn create_decode_stream(
-        &self,
+        self: Arc<Self>,
         _prompt_token_ids: &[u32],
         _skip_special_tokens: bool,
-    ) -> Box<dyn IncrementalDecoder + '_> {
+    ) -> Box<dyn IncrementalDecoder> {
         panic!("unexpected tokenizer call: create_decode_stream")
     }
 }

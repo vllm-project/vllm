@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::sync::Arc;
+
 use super::attribution::AttributedTextBuffer;
 use super::{DecodedText, IncrementalDecoder};
 use crate::{Result, Tokenizer};
@@ -17,8 +19,8 @@ const MAX_INCOMPLETE_LEN: usize = 3;
 /// soon as it is determined: only the bytes of a character not yet complete
 /// stay pending. Each token is anchored at the character holding its first
 /// byte.
-pub(crate) struct ByteDecodeStream<'a, T: Tokenizer + ?Sized> {
-    tokenizer: &'a T,
+pub(crate) struct ByteDecodeStream<T: Tokenizer + ?Sized> {
+    tokenizer: Arc<T>,
     skip_special_tokens: bool,
     /// The bytes of a character not yet complete, then those of the token being
     /// pushed.
@@ -29,9 +31,9 @@ pub(crate) struct ByteDecodeStream<'a, T: Tokenizer + ?Sized> {
     decoded: AttributedTextBuffer,
 }
 
-impl<'a, T: Tokenizer + ?Sized> ByteDecodeStream<'a, T> {
+impl<T: Tokenizer + ?Sized> ByteDecodeStream<T> {
     pub(crate) fn new(
-        tokenizer: &'a T,
+        tokenizer: Arc<T>,
         prompt_token_ids: &[u32],
         skip_special_tokens: bool,
     ) -> Self {
@@ -121,7 +123,7 @@ fn decode_complete(bytes: &[u8], byte_index: Option<usize>) -> Decoded {
     }
 }
 
-impl<T: Tokenizer + ?Sized> IncrementalDecoder for ByteDecodeStream<'_, T> {
+impl<T: Tokenizer + ?Sized> IncrementalDecoder for ByteDecodeStream<T> {
     fn push_token(&mut self, token_id: u32) -> Result<()> {
         let Some(token_bytes) = self.token_bytes(token_id) else {
             self.decoded.record_zero_width_token(token_id);
@@ -251,7 +253,8 @@ mod tests {
         token_ids: &[u32],
         skip_special_tokens: bool,
     ) -> (Vec<usize>, String, Vec<TokenAnchor>) {
-        let mut decoder = ByteDecodeStream::new(&BytePieceBackend, prompt, skip_special_tokens);
+        let mut decoder =
+            ByteDecodeStream::new(Arc::new(BytePieceBackend), prompt, skip_special_tokens);
         let new_bytes = token_ids.iter().map(|&id| push_text(&mut decoder, id).len()).collect();
         let (_, full) = decoder.flush().unwrap();
         let anchors = full.attributions.iter().map(|attribution| attribution.anchor).collect();
@@ -388,8 +391,11 @@ mod tests {
         for skip_special_tokens in [false, true] {
             for prompt in alphabet.clone() {
                 for token_ids in &sequences {
-                    let mut decoder =
-                        ByteDecodeStream::new(&BytePieceBackend, &[prompt], skip_special_tokens);
+                    let mut decoder = ByteDecodeStream::new(
+                        Arc::new(BytePieceBackend),
+                        &[prompt],
+                        skip_special_tokens,
+                    );
                     let mut chunks = String::new();
                     for (i, &token_id) in token_ids.iter().enumerate() {
                         // A preview is the text pushing the token releases.

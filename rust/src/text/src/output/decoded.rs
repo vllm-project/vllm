@@ -221,7 +221,7 @@ pub async fn decoded_text_event_stream(
     // Rows received so far, checked against the token count at the end.
     let mut sampling_mask_row_count: Option<usize> = None;
     let mut routed_experts = AuxOutputRows::default();
-    let text_tokenizer = decode_options.detokenize.then_some(tokenizer.as_ref());
+    let text_tokenizer = decode_options.detokenize.then_some(&tokenizer);
     let mut stop_matcher = decode_options
         .stop_strings
         .take()
@@ -254,7 +254,7 @@ pub async fn decoded_text_event_stream(
             prompt_token_count = prompt_token_ids.len();
 
             let dec = match text_tokenizer {
-                Some(tokenizer) => tokenizer.create_decode_stream(
+                Some(tokenizer) => tokenizer.clone().create_decode_stream(
                     prompt_token_ids,
                     decode_options.skip_special_tokens.unwrap_or(true),
                 ),
@@ -1057,8 +1057,7 @@ mod tests {
         // of 🐱. Scoring the next token must not release the space again.
         let prompt = tokenizer.encode(" 🐱!", false).unwrap();
         let decoded =
-            decode_prompt_logprobs(Some(tokenizer.as_ref()), &prompt, &logprobs(&prompt[1..]))
-                .unwrap();
+            decode_prompt_logprobs(Some(&tokenizer), &prompt, &logprobs(&prompt[1..])).unwrap();
         let tokens = std::iter::once(decoded.first_token.as_str())
             .chain(decoded.scored_positions.iter().map(|row| row.entries[0].token.as_str()))
             .collect::<Vec<_>>();

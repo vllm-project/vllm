@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+#[cfg(test)]
+use std::sync::Arc;
+
 use serde_json::json;
 use vllm_tokenizer::DecodedText;
 #[cfg(test)]
-use vllm_tokenizer::{DynTokenizer, Tokenizer};
+use vllm_tokenizer::{DynTokenizer, Tokenizer, test_utils::TestTokenizer};
 
 use super::{ToolParser, ToolParserOutput};
 use crate::tool::Tool;
@@ -95,7 +98,7 @@ pub fn test_tools() -> Vec<Tool> {
 /// A tokenizer for parsers that do not resolve any tokens.
 #[cfg(test)]
 pub fn test_tokenizer() -> DynTokenizer {
-    std::sync::Arc::new(vllm_tokenizer::test_utils::TestTokenizer::new())
+    Arc::new(vllm_tokenizer::test_utils::TestTokenizer::new())
 }
 
 /// Push chunks through a streaming parser and coalesce its tool-call deltas.
@@ -113,8 +116,8 @@ pub fn collect_stream<T: ToolParser + ?Sized>(parser: &mut T, chunks: &[&str]) -
 /// Run token IDs through the real incremental decoder to obtain attributed
 /// output, as the frontend does.
 #[cfg(test)]
-pub fn decode_ids(tokenizer: &dyn Tokenizer, ids: &[u32]) -> DecodedText {
-    let mut decoder = tokenizer.create_decode_stream(&[], false);
+pub fn decode_ids(tokenizer: &TestTokenizer, ids: &[u32]) -> DecodedText {
+    let mut decoder = Arc::new(tokenizer.clone()).create_decode_stream(&[], false);
     for &id in ids {
         decoder.push_token(id).unwrap();
     }
@@ -128,7 +131,7 @@ pub fn skipped_special_token() -> DecodedText {
     const ID: u32 = 0xF000;
     let tokenizer =
         vllm_tokenizer::test_utils::TestTokenizer::new().with_special_token("<|skipped|>", ID);
-    let mut decoder = tokenizer.create_decode_stream(&[], true);
+    let mut decoder = Arc::new(tokenizer).create_decode_stream(&[], true);
     decoder.push_token(ID).unwrap();
     let piece = decoder.next_chunk().expect("a piece for the skipped token");
     assert_eq!(piece.text, "");
@@ -146,7 +149,7 @@ pub fn skipped_special_token() -> DecodedText {
 #[cfg(test)]
 pub fn collect_attributed_stream<T: ToolParser + ?Sized>(
     parser: &mut T,
-    tokenizer: &dyn Tokenizer,
+    tokenizer: &TestTokenizer,
     chunks: &[&str],
 ) -> ToolParserOutput {
     let mut rest = decode_ids(

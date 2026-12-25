@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::attribution::AttributedTextBuffer;
 use super::{DecodedText, IncrementalDecoder};
@@ -10,8 +11,8 @@ use crate::{Result, Tokenizer};
 /// [`IncrementalDecoder`] built on [`Tokenizer::decode()`] with prefix-diffing.
 ///
 /// This is the same sliding-window algorithm used by `tokenizers::DecodeStream`
-pub(crate) struct DecodeStream<'a, T: Tokenizer + ?Sized> {
-    tokenizer: &'a T,
+pub(crate) struct DecodeStream<T: Tokenizer + ?Sized> {
+    tokenizer: Arc<T>,
     skip_special_tokens: bool,
     // mutated state
     ids: Vec<u32>,
@@ -25,9 +26,9 @@ pub(crate) struct DecodeStream<'a, T: Tokenizer + ?Sized> {
     decoded: AttributedTextBuffer,
 }
 
-impl<'a, T: Tokenizer + ?Sized> DecodeStream<'a, T> {
+impl<T: Tokenizer + ?Sized> DecodeStream<T> {
     pub(crate) fn new(
-        tokenizer: &'a T,
+        tokenizer: Arc<T>,
         prompt_token_ids: &[u32],
         skip_special_tokens: bool,
     ) -> Self {
@@ -58,7 +59,7 @@ const MAX_PARTIAL_CHAR_TOKENS: usize = 3;
 /// per byte, and a character has at most 3 bytes before its last.
 const MAX_PENDING_REPLACEMENTS: usize = 3;
 
-impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
+impl<T: Tokenizer + ?Sized> DecodeStream<T> {
     /// Decide whether `token_id` can be anchored at its own first byte inside
     /// `new_chunk`, separately from the older tokens still pending.
     ///
@@ -232,7 +233,7 @@ fn determined_len(string: &str) -> usize {
     end
 }
 
-impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
+impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<T> {
     fn push_token(&mut self, token_id: u32) -> Result<()> {
         self.ensure_seeded()?;
 
@@ -403,8 +404,8 @@ mod tests {
 
     #[test]
     fn releases_each_character_a_straddling_token_completes() {
-        let backend = BytePieceBackend::default();
-        let mut decoder = backend.create_decode_stream(&[], false);
+        let backend = Arc::new(BytePieceBackend::default());
+        let mut decoder = backend.clone().create_decode_stream(&[], false);
 
         let new_bytes = [1, 2, 2, 3].map(|id| push_text(&mut *decoder, id).len());
         assert_eq!(new_bytes, [0, 3, 3, 3]);
@@ -422,8 +423,8 @@ mod tests {
     /// no clean boundary, yet the decoded window stays short.
     #[test]
     fn straddling_run_keeps_decode_window_short() {
-        let backend = BytePieceBackend::default();
-        let mut decoder = backend.create_decode_stream(&[], false);
+        let backend = Arc::new(BytePieceBackend::default());
+        let mut decoder = backend.clone().create_decode_stream(&[], false);
 
         decoder.push_token(1).unwrap();
         for _ in 0..100 {
@@ -437,8 +438,8 @@ mod tests {
     /// long run of them never makes a preview carry the whole run.
     #[test]
     fn replacement_run_is_released_as_it_grows() {
-        let backend = BytePieceBackend::default();
-        let mut decoder = backend.create_decode_stream(&[], false);
+        let backend = Arc::new(BytePieceBackend::default());
+        let mut decoder = backend.clone().create_decode_stream(&[], false);
 
         for i in 0..100 {
             assert!(decoder.preview_token(5).unwrap().len() <= "\u{FFFD}\u{FFFD}\u{FFFD}!".len());
@@ -483,7 +484,7 @@ mod tests {
     /// U+FFFD too; none of those is released.
     #[test]
     fn byte_fallback_run_releases_only_complete_characters() {
-        let backend = ByteFallbackBackend;
+        let backend = Arc::new(ByteFallbackBackend);
         let mut decoder = backend.create_decode_stream(&[], false);
 
         // 鑫 = E9 91 AB, twice.
@@ -495,7 +496,7 @@ mod tests {
 
     #[test]
     fn prompt_context_filters_unknown_ids() {
-        let tokenizer = TestTokenizer::new();
+        let tokenizer = Arc::new(TestTokenizer::new());
         assert_eq!(tokenizer.id_to_token(10_000), None);
 
         let cases: &[(&str, &[u32], u32, &str)] = &[
@@ -528,18 +529,18 @@ mod tests {
         ];
 
         for &(name, prompt, token_id, output) in cases {
-            let mut decoder = tokenizer.create_decode_stream(prompt, false);
+            let mut decoder = tokenizer.clone().create_decode_stream(prompt, false);
             assert_eq!(push_text(&mut *decoder, token_id), output, "{name}");
         }
     }
 
     #[test]
     fn generated_unknown_ids_still_return_decode_error() {
-        let tokenizer = TestTokenizer::new();
+        let tokenizer = Arc::new(TestTokenizer::new());
         assert_eq!(tokenizer.id_to_token(10_000), None);
 
         let prompt = &[10_000, b'H' as u32, b'i' as u32];
-        let mut decoder = tokenizer.create_decode_stream(prompt, false);
+        let mut decoder = tokenizer.clone().create_decode_stream(prompt, false);
 
         let error = decoder.push_token(10_000).unwrap_err();
         assert!(
@@ -591,7 +592,7 @@ mod tests {
     /// Without the char-boundary fix, this panics slicing mid-emoji.
     #[test]
     fn non_monotonic_decode_does_not_panic() {
-        let backend = NonMonotonicBackend;
+        let backend = Arc::new(NonMonotonicBackend);
         let mut decoder = backend.create_decode_stream(&[], false);
 
         // Token 1: "abc", prefix="abc"

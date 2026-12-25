@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::sync::Arc;
+
 use super::*;
 use crate::IncrementalDecoder;
 use crate::incremental::tests::decoders;
-use crate::{AddedTokens, Result, Tokenizer, test_utils::TestTokenizer};
+use crate::{AddedTokens, DynTokenizer, Result, Tokenizer, test_utils::TestTokenizer};
 
 const SPECIAL_TOKEN_ID: u32 = 0x100;
 
@@ -376,8 +378,8 @@ fn decoded_text_drain_prefix_panics_off_char_boundary() {
     let _ = dt.drain_prefix(2);
 }
 
-struct AttributionCase<'a> {
-    tokenizer: &'a dyn Tokenizer,
+struct AttributionCase {
+    tokenizer: DynTokenizer,
     prompt_token_ids: Vec<u32>,
     token_ids: Vec<u32>,
     skip_special_tokens: bool,
@@ -385,9 +387,9 @@ struct AttributionCase<'a> {
     expected_full: DecodedText,
 }
 
-fn run_attribution_case(case: AttributionCase<'_>) {
+fn run_attribution_case(case: AttributionCase) {
     for mut decoder in decoders(
-        case.tokenizer,
+        &case.tokenizer,
         &case.prompt_token_ids,
         case.skip_special_tokens,
     ) {
@@ -395,7 +397,7 @@ fn run_attribution_case(case: AttributionCase<'_>) {
     }
 }
 
-fn check_attribution(case: &AttributionCase<'_>, decoder: &mut dyn IncrementalDecoder) {
+fn check_attribution(case: &AttributionCase, decoder: &mut dyn IncrementalDecoder) {
     let mut chunks = Vec::new();
 
     for token_id in &case.token_ids {
@@ -466,7 +468,7 @@ fn check_attribution(case: &AttributionCase<'_>, decoder: &mut dyn IncrementalDe
 fn attribution_ascii_tokens_have_one_visible_anchor_each() {
     let tokenizer = TestTokenizer::new();
     run_attribution_case(AttributionCase {
-        tokenizer: &tokenizer,
+        tokenizer: Arc::new(tokenizer),
         prompt_token_ids: vec![],
         token_ids: vec![b'o' as u32, b'k' as u32],
         skip_special_tokens: false,
@@ -482,7 +484,7 @@ fn attribution_ascii_tokens_have_one_visible_anchor_each() {
 fn attribution_byte_fallback_tokens_share_one_visible_anchor() {
     let tokenizer = TestTokenizer::new();
     run_attribution_case(AttributionCase {
-        tokenizer: &tokenizer,
+        tokenizer: Arc::new(tokenizer),
         prompt_token_ids: vec![],
         token_ids: vec![0xe4, 0xbd, 0xa0],
         skip_special_tokens: false,
@@ -503,7 +505,7 @@ fn attribution_byte_fallback_tokens_share_one_visible_anchor() {
 fn attribution_filtered_special_token_is_zero_width_at_its_byte_boundary() {
     let tokenizer = tokenizer_with_special_token();
     run_attribution_case(AttributionCase {
-        tokenizer: &tokenizer,
+        tokenizer: Arc::new(tokenizer),
         prompt_token_ids: vec![],
         token_ids: vec![b'a' as u32, SPECIAL_TOKEN_ID, b'b' as u32],
         skip_special_tokens: true,
@@ -523,7 +525,7 @@ fn attribution_filtered_special_token_is_zero_width_at_its_byte_boundary() {
 #[test]
 fn attribution_zero_width_preserves_order_inside_byte_fallback_group() {
     run_attribution_case(AttributionCase {
-        tokenizer: &Utf8SpecialBackend,
+        tokenizer: Arc::new(Utf8SpecialBackend),
         prompt_token_ids: vec![],
         token_ids: vec![0xe4, SPECIAL_TOKEN_ID, 0xbd, 0xa0],
         skip_special_tokens: true,
@@ -543,7 +545,7 @@ fn attribution_zero_width_preserves_order_inside_byte_fallback_group() {
 #[test]
 fn attribution_retained_special_token_has_visible_anchor() {
     run_attribution_case(AttributionCase {
-        tokenizer: &Utf8SpecialBackend,
+        tokenizer: Arc::new(Utf8SpecialBackend),
         prompt_token_ids: vec![],
         token_ids: vec![SPECIAL_TOKEN_ID],
         skip_special_tokens: false,
@@ -555,7 +557,7 @@ fn attribution_retained_special_token_has_visible_anchor() {
 #[test]
 fn attribution_empty_decode_resolves_to_zero_width_on_flush() {
     run_attribution_case(AttributionCase {
-        tokenizer: &PieceBackend,
+        tokenizer: Arc::new(PieceBackend),
         prompt_token_ids: vec![],
         token_ids: vec![4],
         skip_special_tokens: false,
@@ -568,7 +570,7 @@ fn attribution_empty_decode_resolves_to_zero_width_on_flush() {
 fn attribution_incomplete_utf8_tokens_share_replacement_anchor_on_flush() {
     let tokenizer = TestTokenizer::new();
     run_attribution_case(AttributionCase {
-        tokenizer: &tokenizer,
+        tokenizer: Arc::new(tokenizer),
         prompt_token_ids: vec![],
         token_ids: vec![0xe4, 0xbd],
         skip_special_tokens: false,
@@ -584,7 +586,7 @@ fn attribution_special_token_after_incomplete_utf8_anchors_at_its_own_spelling()
     // its own first byte instead of sharing the group's anchor at 0.
     let tokenizer = tokenizer_with_special_token();
     run_attribution_case(AttributionCase {
-        tokenizer: &tokenizer,
+        tokenizer: Arc::new(tokenizer),
         prompt_token_ids: vec![],
         token_ids: vec![0xe4, SPECIAL_TOKEN_ID],
         skip_special_tokens: false,
@@ -607,7 +609,7 @@ fn attribution_ascii_token_after_incomplete_utf8_anchors_at_its_own_byte() {
     // equality, not by the token being special.
     let tokenizer = TestTokenizer::new();
     run_attribution_case(AttributionCase {
-        tokenizer: &tokenizer,
+        tokenizer: Arc::new(tokenizer),
         prompt_token_ids: vec![],
         token_ids: vec![0xe4, b'a' as u32],
         skip_special_tokens: false,
@@ -626,7 +628,7 @@ fn attribution_byte_fallback_completion_keeps_shared_anchor_before_special_token
     // token that follows a complete character is an ordinary independent token.
     let tokenizer = tokenizer_with_special_token();
     run_attribution_case(AttributionCase {
-        tokenizer: &tokenizer,
+        tokenizer: Arc::new(tokenizer),
         prompt_token_ids: vec![],
         token_ids: vec![0xe4, 0xbd, 0xa0, SPECIAL_TOKEN_ID],
         skip_special_tokens: false,
@@ -652,7 +654,7 @@ fn attribution_filtered_special_between_incomplete_utf8_and_independent_token() 
     // token; it stays zero-width in generation order and the split still applies.
     let tokenizer = tokenizer_with_special_token();
     run_attribution_case(AttributionCase {
-        tokenizer: &tokenizer,
+        tokenizer: Arc::new(tokenizer),
         prompt_token_ids: vec![],
         token_ids: vec![0xe4, SPECIAL_TOKEN_ID, b'a' as u32],
         skip_special_tokens: true,
@@ -673,7 +675,7 @@ fn attribution_filtered_special_between_incomplete_utf8_and_independent_token() 
 fn attribution_excludes_prompt_context() {
     let tokenizer = TestTokenizer::new();
     run_attribution_case(AttributionCase {
-        tokenizer: &tokenizer,
+        tokenizer: Arc::new(tokenizer),
         prompt_token_ids: vec![b'H' as u32, b'i' as u32],
         token_ids: vec![b'!' as u32],
         skip_special_tokens: false,
