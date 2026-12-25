@@ -1156,8 +1156,8 @@ class TieringOffloadingManager(OffloadingManager):
         blocks are allocated; an unscheduled request's pins are released at
         the end of the step. A repeat call reconciles the plan, promotes a key
         evicted since, or else re-pins readable keys; an empty set releases it.
-        A repeat call for a set that waits only on pending stores checks just
-        those stores and returns the recorded plan.
+        A repeat call for the same set rechecks only its unlanded keys and
+        returns the recorded plan while all of them are still pending.
 
         Args:
             keys: Every key the load will read.
@@ -1175,14 +1175,9 @@ class TieringOffloadingManager(OffloadingManager):
         waiting = state.pending_commit
         if (
             waiting is not None
-            and len(state.plan_sources) == len(waiting.keys)
             and self.primary_tier.invalidation_epoch == waiting.invalidation_epoch
             and tuple(keys) == waiting.keys
-            and all(
-                self._locate(key, req_context, promote=False)[0]
-                is LookupResult.HIT_PENDING
-                for key in waiting.unlanded
-            )
+            and all(self._is_pending(key, req_context) for key in waiting.unlanded)
         ):
             return CommittedHits(state.plan_sources.copy(), readable=False)
         state.pending_commit = None
@@ -1549,10 +1544,15 @@ class TieringOffloadingManager(OffloadingManager):
         if len(state.plan_sources) == len(state.commit_pins):
             return False
         return any(
-            self._locate(key, state.req_context, promote=False)[0]
-            is LookupResult.HIT_PENDING
+            self._is_pending(key, state.req_context)
             for key in state.plan_sources
             if key not in state.commit_pins
+        )
+
+    def _is_pending(self, key: OffloadKey, req_context: ReqContext) -> bool:
+        """Whether `key` has not landed in the primary tier yet."""
+        return (
+            self._locate(key, req_context, promote=False)[0] is LookupResult.HIT_PENDING
         )
 
     def _pin_for_plans(self, keys: Collection[OffloadKey]) -> None:

@@ -5140,9 +5140,9 @@ def _commit_waiting_plan(primary):
 
 def test_recommit_checks_only_pending_writes():
     class RecordingPrimary(CPUPrimaryTierOffloadingManager):
-        def lookup(self, key, req_context, *, record_sync=True):
-            checked.append(key)
-            return super().lookup(key, req_context, record_sync=record_sync)
+        def lookup(self, keys, req_context, *, record_sync=True):
+            checked.extend(keys)
+            return super().lookup(keys, req_context, record_sync=record_sync)
 
     checked = []
     primary = RecordingPrimary(num_chunks=3, mmap_region=None)
