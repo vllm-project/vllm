@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 import time
 from types import SimpleNamespace
 
@@ -315,7 +316,12 @@ def test_shutdown_drains_prefetch_and_releases_ready_reservations():
 
 
 @pytest.fixture
-def indexed_scheduler(tmp_path, request):
+def full_filesystem():
+    return False
+
+
+@pytest.fixture
+def indexed_scheduler(tmp_path, request, full_filesystem):
     """Real local config, mmap, index, executor and scheduler."""
     from transformers import LlamaConfig
 
@@ -356,21 +362,22 @@ def indexed_scheduler(tmp_path, request):
     ec_config.mm_encoder_output_widths = getattr(request, "param", None) or {
         "image": 32
     }
+    file_size = 2 * ec_config.mm_encoder_output_widths["image"] * 2
     ec_config.ec_connector_extra_config = {
         "ec_cpu_bytes": 1 << 20,
         "secondary_tiers": [
             {
                 "type": "fs",
                 "root_dir": str(tmp_path),
-                "capacity_bytes": 2 << 20,
+                "capacity_bytes": file_size if full_filesystem else 2 << 20,
                 "n_read_threads": 1,
                 "n_write_threads": 1,
             }
         ],
     }
     digest = ECTieringScheduler._build_namespace(config).digest()
-    file_size = 2 * ec_config.mm_encoder_output_widths["image"] * 2
-    for identifier in ("A", "B"):
+    identifiers = ("A",) if full_filesystem else ("A", "B")
+    for mtime, identifier in enumerate(identifiers, start=1):
         key = build_ec_cache_key(digest, identifier, "image", 2, file_size)
         path = get_ec_entry_path(tmp_path, digest, key)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -380,6 +387,8 @@ def indexed_scheduler(tmp_path, request):
             [memoryview(bytes(file_size))],
             file_size,
         )
+        # Index recovery orders entries by mtime, so make A older than B.
+        os.utime(path, (mtime, mtime))
     scheduler = ECTieringScheduler(config)
     try:
         yield scheduler
@@ -407,6 +416,219 @@ def image_request(*identifiers, request_id="gpu-hint", num_embeds=2, modalities=
             for i, identifier in enumerate(identifiers)
         ],
     )
+
+
+def _collect_idle_stats(scheduler, max_steps: int = 200):
+    import time
+
+    collected = []
+    for _ in range(max_steps):
+        if not scheduler.has_pending_push_work():
+            return collected
+        stats = scheduler.get_ec_connector_stats()
+        if stats is not None:
+            collected.append(stats)
+        time.sleep(0.001)
+    raise AssertionError("scheduler failed to quiesce")
+
+
+def test_filesystem_metrics_idle_keepalive_read_and_write(
+    indexed_scheduler, monkeypatch
+):
+    from threading import Event
+
+    from vllm.distributed.ec_transfer.ec_connector.cpu.metrics import (
+        _StatsKey,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.tiering import executor
+
+    scheduler = indexed_scheduler
+    release = Event()
+
+    def failed_read(*args, **kwargs):
+        assert release.wait(timeout=10)
+        raise FileNotFoundError("read failed")
+
+    monkeypatch.setattr(executor, "load_entry", failed_read)
+    scheduler.on_new_request(image_request("A"))
+    try:
+        queued = scheduler.get_ec_connector_stats()
+        assert queued is not None
+        assert queued.data[_StatsKey.DATA]["vllm:ec_fs_pending_read_jobs"] == 1
+        assert queued.data[_StatsKey.DATA]["vllm:ec_fs_pending_read_bytes"] == 128
+        # FS gauges are exported via Prometheus only, not periodic log reduce().
+        assert queued.reduce() == {}
+    finally:
+        release.set()
+
+    # Let the worker finish before polling so the last read completes inside
+    # has_pending_push_work(); the engine must still step once to deliver the
+    # zero snapshot and failure counter.
+    scheduler._filesystem._executor._pool.wait_idle()
+    assert scheduler.has_pending_push_work()
+    drained = scheduler.get_ec_connector_stats()
+    assert drained is not None
+    assert drained.data[_StatsKey.DATA]["vllm:ec_fs_pending_read_jobs"] == 0
+    assert drained.data[_StatsKey.DATA]["vllm:ec_fs_pending_read_bytes"] == 0
+    assert drained.reduce() == {"vllm:ec_fs_read_failures": 1}
+    assert not scheduler.has_pending_push_work()
+    assert scheduler.get_ec_connector_stats() is None
+
+    # Repeat for an asynchronous write failure on the idle keepalive path.
+    write_release = Event()
+
+    def failed_write(*args, **kwargs):
+        assert write_release.wait(timeout=10)
+        raise OSError("write failed")
+
+    monkeypatch.setattr(executor, "store_entry", failed_write)
+    entry = scheduler._primary.alloc("W", 2, (2, 32))
+    assert entry is not None
+    scheduler._primary.mark_ready("W")
+    scheduler._tiering_manager.register_cpu_save("W", "image", 2)
+    scheduler._tiering_manager.on_cpu_save_completed("W")
+    try:
+        queued_write = scheduler.get_ec_connector_stats()
+        assert queued_write is not None
+        assert queued_write.data[_StatsKey.DATA]["vllm:ec_fs_pending_write_jobs"] == 1
+    finally:
+        write_release.set()
+
+    scheduler._filesystem._executor._pool.wait_idle()
+    idle_stats = _collect_idle_stats(scheduler)
+    assert idle_stats
+    assert idle_stats[-1].data[_StatsKey.DATA]["vllm:ec_fs_pending_write_jobs"] == 0
+    assert idle_stats[-1].data[_StatsKey.DATA]["vllm:ec_fs_pending_delete_jobs"] == 0
+    write_failures = sum(
+        s.reduce().get("vllm:ec_fs_write_failures", 0) for s in idle_stats
+    )
+    assert write_failures == 1
+    assert not scheduler.has_pending_push_work()
+    assert scheduler.get_ec_connector_stats() is None
+
+
+def test_filesystem_metrics_idle_keepalive_delete_and_temp_cleanup(
+    indexed_scheduler, monkeypatch, tmp_path
+):
+    from threading import Event
+
+    from vllm.distributed.ec_transfer.ec_connector.cpu.metrics import _StatsKey
+    from vllm.distributed.ec_transfer.ec_connector.tiering import executor
+
+    scheduler = indexed_scheduler
+    fs = scheduler._filesystem
+    assert fs is not None
+
+    # 1. Eviction delete-only job (no pending reads/writes in manager).
+    delete_release = Event()
+
+    def failed_delete(*args, **kwargs):
+        assert delete_release.wait(timeout=10)
+        raise OSError("delete failed")
+
+    monkeypatch.setattr(executor, "remove_entry", failed_delete)
+    fs._capacity_bytes = 128
+    fs._evict_to_capacity()
+    try:
+        assert not scheduler._tiering_manager.has_pending()
+        assert scheduler.has_pending_push_work()
+        queued = scheduler.get_ec_connector_stats()
+        assert queued is not None
+        assert queued.data[_StatsKey.DATA]["vllm:ec_fs_pending_delete_jobs"] == 1
+        assert queued.data[_StatsKey.DATA]["vllm:ec_fs_pending_delete_bytes"] == 128
+    finally:
+        delete_release.set()
+
+    fs._executor._pool.wait_idle()
+    assert scheduler.has_pending_push_work()
+    drained = scheduler.get_ec_connector_stats()
+    assert drained is not None
+    assert drained.data[_StatsKey.DATA]["vllm:ec_fs_pending_delete_jobs"] == 0
+    assert drained.reduce() == {"vllm:ec_fs_delete_failures": 1}
+    assert not scheduler.has_pending_push_work()
+
+    # 2. Temporary-file cleanup delete-only job.
+    temp_release = Event()
+
+    def failed_temp_delete(*args, **kwargs):
+        assert temp_release.wait(timeout=10)
+        raise OSError("temp cleanup failed")
+
+    monkeypatch.setattr(executor, "remove_entry", failed_temp_delete)
+    temp_path = tmp_path / "orphan.tmp"
+    temp_path.write_bytes(b"x" * 64)
+    fs._temporary_cleanup[temp_path] = 64
+    fs._temporary_cleanup_bytes += 64
+    fs._retry_temporary_cleanup()
+    try:
+        assert scheduler.has_pending_push_work()
+        queued_temp = scheduler.get_ec_connector_stats()
+        assert queued_temp is not None
+        assert queued_temp.data[_StatsKey.DATA]["vllm:ec_fs_pending_delete_jobs"] == 1
+    finally:
+        temp_release.set()
+
+    fs._executor._pool.wait_idle()
+    assert scheduler.has_pending_push_work()
+    drained_temp = scheduler.get_ec_connector_stats()
+    assert drained_temp is not None
+    assert drained_temp.data[_StatsKey.DATA]["vllm:ec_fs_pending_delete_jobs"] == 0
+    assert drained_temp.reduce() == {"vllm:ec_fs_delete_failures": 1}
+    assert not scheduler.has_pending_push_work()
+    assert scheduler.get_ec_connector_stats() is None
+
+
+def test_collect_stats_false_skips_fs_sampling_and_metrics_keepalive(
+    indexed_scheduler, monkeypatch
+):
+    from threading import Event
+
+    from vllm.distributed.ec_transfer.ec_connector.tiering import executor
+
+    scheduler = indexed_scheduler
+    fs = scheduler._filesystem
+    assert fs is not None
+    scheduler.set_collect_stats(False)
+
+    def fail_if_sampled():
+        raise AssertionError("io_stats() must not be called when collect_stats=False")
+
+    monkeypatch.setattr(fs, "io_stats", fail_if_sampled)
+
+    # 1. Delete-only work must not keep stepping or sample FS stats.
+    delete_release = Event()
+
+    def blocked_delete(*args, **kwargs):
+        assert delete_release.wait(timeout=10)
+
+    monkeypatch.setattr(executor, "remove_entry", blocked_delete)
+    fs._capacity_bytes = 128
+    fs._evict_to_capacity()
+    try:
+        assert not scheduler.has_pending_push_work()
+        assert scheduler.get_ec_connector_stats() is None
+    finally:
+        delete_release.set()
+    fs.drain()
+
+    # 2. Transfer completion polling still works, with no extra metrics step.
+    read_release = Event()
+
+    def failed_read(*args, **kwargs):
+        assert read_release.wait(timeout=10)
+        raise FileNotFoundError("read failed")
+
+    monkeypatch.setattr(executor, "load_entry", failed_read)
+    scheduler.on_new_request(image_request("B"))
+    try:
+        assert scheduler.has_pending_push_work()
+        assert scheduler.get_ec_connector_stats() is None
+    finally:
+        read_release.set()
+
+    fs._executor._pool.wait_idle()
+    assert not scheduler.has_pending_push_work()
+    assert scheduler.get_ec_connector_stats() is None
 
 
 @pytest.mark.parametrize("deleted_before_open", [False, True])
@@ -941,3 +1163,37 @@ def test_default_connector_hooks_preserve_cpu_cache(indexed_scheduler):
         assert entry.ready and entry.evictable
     finally:
         connector.shutdown()
+
+
+@pytest.mark.parametrize("full_filesystem", [False, True], ids=["room", "full"])
+def test_gpu_republish_writes_through_to_filesystem(
+    indexed_scheduler, tmp_path, full_filesystem
+):
+    from vllm.distributed.ec_transfer.ec_connector.cpu.common import ECCPUWorkerMetadata
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.outputs import ECConnectorOutput
+
+    scheduler = indexed_scheduler
+    request = image_request("hot")
+    scheduler.bind_encoder_cache_query(lambda req, i: req.get_num_encoder_embeds(i))
+    scheduler.on_new_request(request)
+    assert scheduler.ensure_cache_available(request, 0, {"hot"})
+    step = SchedulerOutput.make_empty()
+    step.num_scheduled_tokens[request.request_id] = 2
+    meta = scheduler.build_connector_meta(step)
+    assert set(meta.saves) == {"hot"}
+    before = set(tmp_path.rglob("*.ec"))
+    worker = ECCPUWorkerMetadata(completed_saves=["hot"])
+    scheduler.update_connector_output(
+        ECConnectorOutput(ec_connector_worker_meta=worker)
+    )
+    filesystem = scheduler._filesystem
+    assert filesystem is not None
+    filesystem.drain()
+    scheduler._tiering_manager.poll()
+    assert scheduler.has_cache_item("hot")
+    after = set(tmp_path.rglob("*.ec"))
+    assert len(after - before) == 1
+    assert len(before - after) == int(full_filesystem)
+    scheduler.request_finished(request)
+    assert scheduler._cache.get("hot").evictable
