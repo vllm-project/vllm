@@ -23,6 +23,9 @@ Configuration via kv_connector_extra_config:
       - module_path: (optional) Python import path to load 'type' from
         when it names an out-of-tree SecondaryTierManager not registered
         via SecondaryTierFactory.register_tier()
+      - For a filesystem tier (`type: "fs"`), `batch_read_threads`
+        (optional, default: 1) sets the total number of block files that may
+        be read in parallel across all promotions.
       - Additional tier-specific parameters are passed directly to the tier
         constructor. See each tier's documentation for supported parameters.
 
@@ -35,6 +38,18 @@ Example configuration:
         {
             "type": "example",
             "custom_param": 67
+        }
+    ]
+}
+
+Filesystem tier example:
+{
+    "cpu_bytes_to_use": 10737418240,
+    "secondary_tiers": [
+        {
+            "type": "fs",
+            "root_dir": "/path/to/storage",
+            "batch_read_threads": 16
         }
     ]
 }
