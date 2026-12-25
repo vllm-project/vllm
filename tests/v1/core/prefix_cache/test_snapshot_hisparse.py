@@ -40,7 +40,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.hisparse.snapshot import HiSparseSnapshotCoordinator
-from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
 pytestmark = pytest.mark.cpu_test
@@ -56,7 +56,8 @@ def _none_hash():
 class Engine:
     """A HiSparse scheduler whose write-backs finish `delay` steps later. With
     `mixed`, the block sizes relate as in GLM-5.3-Flash: a turn can end inside an
-    indexer block and inside a state's block."""
+    indexer block and inside a state's block. With `drafts`, every decode step
+    verifies that many drafts, as MTP does, and accepts some of them."""
 
     def __init__(
         self,
@@ -68,8 +69,10 @@ class Engine:
         detached: bool = False,
         mixed: bool = False,
         max_num_batched_tokens: int = 64,
+        drafts: int = 0,
     ):
         self.delay = delay
+        self.drafts = drafts
         self.writes: deque[dict[int, int]] = deque()
         template = create_scheduler(
             enable_prefix_caching=True,
@@ -77,8 +80,10 @@ class Engine:
             max_num_batched_tokens=max_num_batched_tokens,
             max_num_seqs=4,
             num_blocks=gpu,
+            num_speculative_tokens=drafts or None,
         )
         config = template.vllm_config
+        config.num_hash_lookahead_tokens = int(drafts > 0)
         config.cache_config.prefix_caching_mode = mode
         config.kv_transfer_config = KVTransferConfig(
             kv_connector="HiSparseConnector", kv_role="kv_both"
@@ -131,7 +136,10 @@ class Engine:
         for rid in ids:
             request = self.scheduler.requests.get(rid)
             ready = request and request.num_computed_tokens >= request.num_tokens
-            sampled.append([7] if ready else [])
+            accepted = 0
+            if output.scheduled_spec_decode_tokens.get(rid):
+                accepted = request.num_tokens % (self.drafts + 1)
+            sampled.append([7] * (1 + accepted) if ready else [])
         self.scheduler.update_from_output(
             output,
             ModelRunnerOutput(
@@ -145,13 +153,21 @@ class Engine:
                 ),
             ),
         )
+        if self.drafts:
+            rids = [request.request_id for request in self.scheduler.running]
+            drafts = [[7] * self.drafts for _ in rids]
+            self.scheduler.update_draft_token_ids(DraftTokenIds(rids, drafts))
         if isinstance(self.coordinator, HiSparseSnapshotCoordinator):
             check_cache(self.cache)
 
+    def _request(self, prompt: list[int], rid: str | None = None, **kwargs: Any):
+        lookahead = self.manager.block_pool.num_hash_lookahead_tokens
+        kwargs["num_hash_lookahead_tokens"] = lookahead
+        return make_request(rid or f"r{next(_ids)}", prompt, BS, sha256, **kwargs)
+
     def add(self, prompt: list[int], max_tokens: int = 1, rid: str | None = None):
         params = SamplingParams(max_tokens=max_tokens, ignore_eos=True)
-        rid = rid or f"r{next(_ids)}"
-        request = make_request(rid, prompt, BS, sha256, sampling_params=params)
+        request = self._request(prompt, rid, sampling_params=params)
         self.scheduler.add_request(request)
         return request
 
@@ -172,7 +188,7 @@ class Engine:
 
     def hit(self, prompt: list[int]) -> int:
         """Length of the hit. A snapshot must hold blocks of this prompt only."""
-        probe = make_request(f"r{next(_ids)}", prompt, BS, sha256)
+        probe = self._request(prompt)
         hit, length, _ = self.manager.get_computed_blocks(probe)
         if not isinstance(self.coordinator, HiSparseSnapshotCoordinator):
             return length
@@ -444,10 +460,15 @@ def test_loaded_prefix_is_committed():
 
 
 @pytest.mark.parametrize("delay", [0, 2])
-@pytest.mark.parametrize(("seed", "detached"), [(0, False), (1, True), (2, True)])
-def test_hits_equal_block_mode_without_pressure(seed: int, detached: bool, delay: int):
+@pytest.mark.parametrize(
+    ("seed", "detached", "drafts"),
+    [(0, False, 0), (1, True, 0), (2, True, 0), (0, False, 2), (1, True, 2)],
+)
+def test_hits_equal_block_mode_without_pressure(
+    seed: int, detached: bool, drafts: int, delay: int
+):
     snapshot, block = (
-        Engine(mode, gpu=2000, host=2000, delay=delay, detached=detached)
+        Engine(mode, gpu=2000, host=2000, delay=delay, detached=detached, drafts=drafts)
         for mode in ("snapshot", "block")
     )
     assert not isinstance(block.coordinator, HiSparseSnapshotCoordinator)
@@ -459,16 +480,25 @@ def test_hits_equal_block_mode_without_pressure(seed: int, detached: bool, delay
 
 
 @pytest.mark.parametrize(("gpu", "host"), [(48, 400), (400, 20), (48, 24)])
-@pytest.mark.parametrize(("seed", "detached"), [(0, False), (1, True), (2, True)])
+@pytest.mark.parametrize(
+    ("seed", "detached", "drafts"),
+    [(0, False, 0), (1, True, 0), (2, True, 0), (0, False, 2), (1, True, 2)],
+)
 @pytest.mark.parametrize("mixed", [False, True])
 def test_pressure_leaks_nothing(
-    seed: int, detached: bool, gpu: int, host: int, mixed: bool
+    seed: int, detached: bool, drafts: int, gpu: int, host: int, mixed: bool
 ):
     """Short pools force evictions and preemptions while writes are in flight."""
     if mixed:
         gpu = gpu * 3 // 5  # Its indexer blocks and states cover more tokens.
     engine = Engine(
-        "snapshot", gpu=gpu, host=host, delay=2, detached=detached, mixed=mixed
+        "snapshot",
+        gpu=gpu,
+        host=host,
+        delay=2,
+        detached=detached,
+        mixed=mixed,
+        drafts=drafts,
     )
     prompts = _prompts(seed)
     requests = []

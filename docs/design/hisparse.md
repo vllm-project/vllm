@@ -307,8 +307,8 @@ states in the GPU pool:
   whose host KV was evicted serves again once that KV is recomputed and published.
 - The pools are reset together or not at all.
 
-Without recurrent layers, or with sliding-window or drafter groups, HiSparse uses
-block mode.
+Without recurrent layers, with sliding-window groups, or with a DFlash or DSpark
+drafter, HiSparse uses block mode.
 
 ## Write-back transaction
 

@@ -1501,7 +1501,7 @@ def test_a_failed_load_does_not_cost_others_their_cache(layout: str, case: str):
         ("NixlConnector", "mtp", True),
         ("MultiConnector", "mtp", True),
         ("MultiConnector", "dflash", False),
-        ("HiSparseConnector", "mtp", False),
+        ("HiSparseConnector", "mtp", True),
     ],
 )
 def test_connector_with_drafts_selects_the_mode(name, method, supported):
