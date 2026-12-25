@@ -1,48 +1,86 @@
 # CUDA Graphs
 
-A CUDA graph records GPU work so the CPU can launch it again with a single replay. This is especially useful during decode, when launching many small kernels can take as much time as running them.
+During decode, the CPU can spend as much time launching small GPU kernels as the GPU spends running them. A CUDA graph records a sequence of GPU operations once and lets the CPU launch the whole sequence with a single replay.
 
-The challenge is that batches change from step to step. [Model Runner V2 (MRV2)](model_runner_v2.md) can replay the entire forward pass when the captured kernels fit the batch. When an operation such as attention needs to choose a kernel at runtime, the runner can replay the work around it and call the operation directly.
+## Motivation
 
-New models such as Qwen3.5 on NVIDIA GPUs use **breakable CUDA graphs** by default. vLLM captures GPU work directly from the model's forward pass without running `torch.compile`. Vision encoders have [a separate capture path](cuda_graphs_multimodal.md).
+Initial [piecewise compilation](torch_compile.md#cudagraph-capture) was built to allow piecewise CUDA graph capture, excluding operations that did not support CUDA graphs (mainly attention). This allowed some speedup from CUDA graphs while maintaining compatibility with all attention backends. We later added support for full CUDA graphs by disabling piecewise compilation, so that we could further reduce latency when attention supported CUDA graphs.
 
-## What stays fixed during replay?
+However, this tight coupling between compilation and CUDA graph capture led to an all-or-nothing experience with little flexibility. Many attention backends could capture a full graph for uniform decode batches but needed to run eagerly for prefill or mixed batches. Choosing a single strategy for the entire model meant giving up full graph replay for decode or losing the benefits of piecewise replay for prefill.
 
-Consider one layer with a projection on each side of attention. During capture, vLLM runs the Python code that launches the GPU operations. The graph records the operations and the memory addresses they use. On replay, the GPU reads new values from those same addresses. Python decisions made during capture do not run again.
+This led us to a more fine-grained design with four goals.
 
-```text
-                           captured once
-                 +------------------------------+
-                 |                              |
-input buffer --> projection --> attention --> projection --> output buffer
-     ^                                                            |
-     |                                                            v
-write new values                                           read new results
-```
+- Capture prefill and mixed batches separately from uniform decode batches.
+- Separate CUDA graph capture from compilation so the same compiled model can use both full and piecewise graphs, and models can also use CUDA graphs without compilation.
+- Dispatch between full and piecewise graphs at runtime depending on the composition of each batch.
+- Centralize capture and dispatch in [Model Runner V2 (MRV2)](model_runner_v2.md).
 
-For example, the token IDs and positions can change on every step. The runner writes them into persistent buffers before replay. If attention chooses a different kernel for a prompt chunk than for a decode token, changing those buffer contents alone cannot change the captured kernel.
+## Why use piecewise CUDA graphs?
 
-### How piecewise replay works without compilation
-
-The model author marks operations that need to make a fresh decision on each step with [`@eager_break_during_capture`][vllm.compilation.breakable_cudagraph.eager_break_during_capture]. During piecewise capture, vLLM ends the current graph at each marked operation, runs the operation eagerly and starts a new graph. It saves the eager call alongside the graph segments, in order.
+Consider two ways to process 128 new tokens in a dense Transformer decoder. During **decode**, 128 requests each contribute one token. During **prefill**, one request contributes a 128-token prompt. vLLM packs the new tokens into a matrix with one row per token.
 
 ```text
-                    projection        attention         projection
-                         |                |                  |
-FULL                [-------------- one graph -------------------]
+                     Decode                       Prefill
+                 128 requests                    1 request
 
-PIECEWISE capture   [  graph A  ]     eager call       [  graph B  ]
-                         |                |                  |
-PIECEWISE replay    replay A  ---->  call attention  ---->  replay B
-                                          |
-                                 current step's metadata
+Row   1          Request 1, next token           Prompt token 1
+Row   2          Request 2, next token           Prompt token 2
+  ...                    ...                          ...
+Row 128          Request 128, next token         Prompt token 128
+
+Input shape      [128, hidden size]              [128, hidden size]
 ```
 
-The eager call runs on every replay and can choose a kernel using the current attention metadata. Its output must land in the buffer that graph B recorded as its input. Returning a newly allocated tensor from Python would leave graph B reading the old address.
+**Most operations in this layer treat rows independently.** RMSNorm computes a scale from the values in each row. The query, key and value projections and the dense feed-forward network (MLP) apply the same weights to every row. A graph captured for 128 rows can replay these operations for either batch.
 
-For a model author, this determines where to place a break. Put any Python work needed on every step inside the eager call. For example, when a layer also transfers KV cache, place `@eager_break_during_capture` outside `@maybe_transfer_kv_layer` so the wait and save hooks run on every piecewise replay. The decorator does not split a `FULL` capture.
+**Attention needs to know which rows belong together.** In the prompt, row 2 can attend to row 1. In the decode batch, those rows belong to different requests. Each new token attends to its own request's history in the KV cache. The attention backend may choose different kernels for these two patterns.
 
-**CUDA graph replay and model compilation are separate decisions.** On the breakable path, vLLM sets `CompilationConfig.mode` to `NONE` and can still use `cudagraph_mode=FULL_AND_PIECEWISE`. The model architecture and platform determine the default capture path. Models that use [`torch.compile`](torch_compile.md#cudagraph-capture) can also replay piecewise graphs around operations excluded by the compiler.
+With **piecewise CUDA graphs**, vLLM captures the work on either side of attention. It runs attention eagerly, so the backend can choose a kernel for the current batch on every step.
+
+```text
+                    Decode                       Prefill
+                       |                            |
+          +------------+----------------------------+------------+
+Graph A   |          RMSNorm and Q, K, V projections             |
+          +------------+----------------------------+------------+
+                       |                            |
+Eager          Decode attention             Prefill attention
+                       |                            |
+          +------------+----------------------------+------------+
+Graph B   |          Output projection, RMSNorm and MLP          |
+          +------------------------------------------------------+
+```
+
+In this example, both batches replay the same graphs A and B. Only the eager call between them needs to interpret the request boundaries. In a stack of layers, graph B can continue through the next layer's input projection until it reaches the next attention call.
+
+When the backend can also capture attention, vLLM can replay the **full** forward pass with a single launch. For example, a backend that can capture only uniform decode can use a full graph for the 128 decode requests and piecewise replay for the 128-token prompt.
+
+## How piecewise replay works without compilation
+
+With piecewise compilation, the compiler splits the model around operations such as attention so vLLM can capture the compiled pieces separately.
+
+New models such as Qwen3.5 on NVIDIA GPUs use **breakable CUDA graphs** by default. The model author marks the operations that should run eagerly with [`@eager_break_during_capture`][vllm.compilation.breakable_cudagraph.eager_break_during_capture]. vLLM discovers the boundaries as it runs the model's forward pass, without invoking `torch.compile`.
+
+```text
+Full capture        [ projection ----- attention ----- projection ]
+
+Piecewise capture   [  graph A  ]       eager call      [  graph B  ]
+                         |                  |                 |
+Piecewise replay     replay A  ---->  run attention  ---->  replay B
+                                            ^
+                                            |
+                                  current batch metadata
+```
+
+During piecewise capture, vLLM ends graph A at the marked operation, runs the operation eagerly and starts graph B. It saves the two graphs and the Python call in execution order. The same decorator leaves a full capture intact.
+
+### What stays fixed during replay?
+
+A captured kernel reads and writes the same memory addresses on every replay. The runner can change token IDs and positions by writing new values into persistent input buffers. The same rule applies where the graph breaks. Attention must write its output into the buffer that graph B recorded as its input. Returning a newly allocated tensor would leave graph B reading the old address.
+
+Python code inside a captured region runs only during capture. Put work that must run on every piecewise replay inside the eager call. For example, when a layer also transfers KV cache, place `@eager_break_during_capture` outside `@maybe_transfer_kv_layer` so the wait and save hooks run on every replay.
+
+**CUDA graph replay and model compilation are separate decisions.** On the breakable path, vLLM sets `CompilationConfig.mode` to `NONE` and can still use `cudagraph_mode=FULL_AND_PIECEWISE`. The model architecture and platform determine the default capture path. Vision encoders have [a separate capture path](cuda_graphs_multimodal.md).
 
 ## How the runner chooses a graph
 
@@ -99,12 +137,14 @@ With `FULL`, even uniform decode uses the shared token sizes. With `FULL_DECODE_
 
 A full graph must be valid for every attention layer it captures. For a model with multiple attention backends, vLLM uses the most restrictive [`AttentionCGSupport`][vllm.v1.attention.backend.AttentionCGSupport] reported by their metadata builders for the current configuration.
 
-| Support level | Batches eligible for full capture |
-| --- | --- |
-| `ALWAYS` | Including prefill and mixed batches |
-| `UNIFORM_BATCH` | Decode with equal query lengths, including multi-token verification |
-| `UNIFORM_SINGLE_TOKEN_DECODE` | Decode with one token per request |
-| `NEVER` | None |
+| Support level | Batches eligible for full capture | Examples on NVIDIA GPUs |
+| --- | --- | --- |
+| `ALWAYS` | All batches, including prefill and mixed batches | FlashAttention 3 and 4, Triton Attention, FlashInfer MLA |
+| `UNIFORM_BATCH` | Decode with equal query lengths, including multi-token verification | FlashAttention 2, FlashMLA, GDN, Mamba2 |
+| `UNIFORM_SINGLE_TOKEN_DECODE` | Decode with one token per request | FlashInfer with decode context parallelism |
+| `NEVER` | None | Default for builders that declare no support |
+
+The same backend can report different levels. For example, FlashInfer can report `UNIFORM_BATCH` for causal attention with its native FlashAttention 2 decode path. With decode context parallelism across multiple ranks, it reports `UNIFORM_SINGLE_TOKEN_DECODE`.
 
 A backend limited to uniform decode cannot use a shared `FULL` graph for mixed batches. vLLM can select a dedicated decode mode instead. Some combinations fail at startup, such as requesting `FULL` with a backend that reports `NEVER`. See [`resolve_cudagraph_mode_and_sizes`][vllm.config.compilation.CompilationConfig.resolve_cudagraph_mode_and_sizes] for the resolution rules.
 
