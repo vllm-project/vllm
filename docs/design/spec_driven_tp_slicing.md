@@ -2,38 +2,31 @@
 
 In [disaggregated prefilling](https://docs.vllm.ai/en/latest/features/disagg_prefill/),
 prefill (P) and decode (D) can use different tensor parallel (TP) sizes.
-Suppose a single prefill rank, P0, has just computed the cache for a
-Gated DeltaNet (GDN) layer. A decode engine with either two or four
-ranks could pick up the request.
+Suppose two prefill ranks hand a request to four decode ranks. Should
+P0 split its cache between D0 and D1, or send both ranks a full copy?
 
-Does the layer need to know which engine will read its cache?
-**The cache spec needs no information about the peer.** It describes
-what P0 holds. Shared TP logic decides which parts each decode rank
-needs.
+Both answers are possible, even for the same attention backend.
+**The cache spec describes what a rank holds without knowing anything
+about its peer.** Shared TP logic uses the descriptions from both sides
+to work out who needs which slice.
 
-## What does the layer know?
+## Splitting KV heads in GQA
 
-The layer knows how it packed its state. In this example, one tensor
-stores convolution history for three channel groups, `conv/q`, `conv/k`
-and `conv/v`. TP splits each group independently by channel. A second
-tensor holds the recurrent state, which TP splits by head.
+Consider a grouped-query attention (GQA) layer with eight KV heads.
+Each prefill rank holds four heads and each decode rank needs two.
 
 ```text
-P0 (TP1)            Tensor 1                  Tensor 2
-           +---------+---------+---------+-----------------+
-           | conv/q  | conv/k  | conv/v  | recurrent state |
-           +---------+---------+---------+-----------------+
-TP axis     channels  channels  channels        heads
+Prefill (TP2)                     Decode (TP4)
+
+P0 [ H0 H1 H2 H3 ] ----+-------> D0 [ H0 H1 ]
+                       +-------> D1 [ H2 H3 ]
+
+P1 [ H4 H5 H6 H7 ] ----+-------> D2 [ H4 H5 ]
+                       +-------> D3 [ H6 H7 ]
 ```
 
-If each connector had to recover those boundaries from the model type
-and page size, every new layout could add a branch to every connector.
-The [cache spec][vllm.v1.kv_cache_interface.KVCacheSpec] gives the layer
-one place to describe the layout.
-
-Should the spec also decide which channels P0 sends to decode rank D0?
-That would require every spec to understand how ranks on the two
-engines map to each other. Consider the signature of
+How much does P0 need to know about D0? Consider the
+[cache spec][vllm.v1.kv_cache_interface.KVCacheSpec] method
 [`slice_for_tp_transfer`][vllm.v1.kv_cache_interface.KVCacheSpec.slice_for_tp_transfer].
 
 ```python
@@ -41,72 +34,110 @@ def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
     ...
 ```
 
-The only argument is the local cache tensor. The spec exposes a named
-view for each independently partitioned component. For GDN, that gives
-us **four views over two tensors** without moving any data.
+The only input is the local cache tensor. For this layer the spec
+returns a single view, with KV heads along dimension 1. P0 exposes
+the same four heads whether decode uses TP2 or TP4.
 
-The views share one convention. **Dimension 1 is the axis TP splits.**
+**Dimension 1 of every returned view is the axis TP partitions.**
 Each rank holds a contiguous slice along that logical axis or a replica
-of one. The bytes backing the slice can be scattered in memory.
+of one. The underlying bytes can be scattered in memory.
 
-## Who needs which slice?
-
-Suppose P0 holds eight channels each for `conv/q` and `conv/k`. With
-TP2 decode, D0 holds four channels of each. The two views on D0 have
-the same shape. How does P0 know which one corresponds to its `conv/k`?
-
+The peer's TP size first matters when matching shards.
 [`pair_shards`][vllm.distributed.kv_transfer.kv_connector.utils.pair_shards]
-**matches views by name**. For each key in the dictionary returned by
-`slice_for_tp_transfer`, it looks up the same key in the peer's dictionary.
-Here are the three convolution views for this layer.
+uses both TP sizes and the lengths of the views along dimension 1 to
+match slices at the same logical position. Here it pairs the first two
+heads of P0's view with all of D0's view, and the last two with D1's.
+
+## Replicating KV heads in GQA
+
+Keep the same TP sizes and reduce the number of KV heads to two.
+Each prefill rank now holds one head. Four decode ranks still need
+one head each, so each head has two replicas on the decode side.
 
 ```text
-P0 (TP1)                              D0 (TP2)
+Prefill (TP2)                     Decode (TP4)
+
+P0 [ H0 ] -------------+-------> D0 [ H0 ]
+                       +-------> D1 [ H0 ]
+
+P1 [ H1 ] -------------+-------> D2 [ H1 ]
+                       +-------> D3 [ H1 ]
+```
+
+The TP ratio is unchanged, but P0 now sends its entire view to both
+D0 and D1. **Each receiver needs one copy of its slice.** One sender
+can supply several receivers. What happens when several senders hold
+the same slice?
+
+## Replicating the latent cache in MLA
+
+Multi-head latent attention (MLA) caches a latent representation for
+each token that all attention heads share. For TP transfer, the spec
+exposes a single logical head. Every TP rank holds the full latent
+cache for the block.
+
+```text
+Prefill (TP2)                     Decode (TP4)
+
+P0 [ latent ] ---------+-------> D0 [ latent ]
+                       +-------> D1 [ latent ]
+
+P1 [ latent ] ---------+-------> D2 [ latent ]
+                       +-------> D3 [ latent ]
+```
+
+Compare the last two diagrams. In GQA, P0 and P1 hold different heads.
+In MLA, either source can supply any receiver. The same pairing works
+for both. Each local view has length one along the TP axis, and each
+receiver gets one copy. `pair_shards` needs no MLA-specific branch.
+
+## Partitioning multiple components in GDN
+
+A Gated DeltaNet (GDN) layer packs convolution history for three channel
+groups into one tensor. TP splits each group independently by channel.
+A second tensor holds the recurrent state, which TP splits by head.
+
+```text
+                    Tensor 1                  Tensor 2
+           +---------+---------+---------+-----------------+
+           | conv/q  | conv/k  | conv/v  | recurrent state |
+           +---------+---------+---------+-----------------+
+TP axis     channels  channels  channels        heads
+```
+
+If each connector had to recover these boundaries from the model type
+and page size, every new layout could add a branch to every connector.
+Instead, the GDN spec exposes **four named views over two tensors**
+without moving any data. Each view puts its own TP axis at dimension 1.
+
+### How do the two sides identify the same component?
+
+Consider a single prefill rank and two decode ranks. Suppose P0 holds
+eight channels each for `conv/q` and `conv/k`. D0 holds four of each.
+The two views on D0 have the same shape. Which one matches P0's `conv/k`?
+
+`pair_shards` **matches views by name**. For each key in the dictionary
+returned by `slice_for_tp_transfer`, it looks up the same key in the
+peer's dictionary. Here are the three convolution views for this layer.
+
+```text
+P0 (TP1)                             D0 (TP2)
 views["conv/q"]   8 channels  <-->   other_views["conv/q"]   4 channels
 views["conv/k"]   8 channels  <-->   other_views["conv/k"]   4 channels
 views["conv/v"]  16 channels  <-->   other_views["conv/v"]   8 channels
 ```
 
 Both specs must agree on the key. `pair_shards` never needs to interpret
-the string `"conv/k"`.
-
-Now that we have the two `conv/k` views, **which channels go to D0?**
-The numbers below are channel indices.
-
-```text
-Prefill TP1   +---------------------------------------+
-              |  0    1    2    3    4    5    6    7 |  P0
-              +---------------------------------------+
-
-Decode TP2    +-------------------+-------------------+
-              |  0    1    2    3 |  4    5    6    7 |
-              +-------------------+-------------------+
-                       D0                  D1
-
-Decode TP4    +---------+---------+---------+---------+
-              |  0    1 |  2    3 |  4    5 |  6    7 |
-              +---------+---------+---------+---------+
-                  D0        D1        D2        D3
-```
-
-P0 exposes the same eight-channel view in both cases. With TP2, D0
-needs channels 0 through 3. With TP4, D0 needs only channels 0 and 1.
-
-`pair_shards` uses the TP sizes and the length of each view along
-dimension 1 to pair slices at the same logical position across ranks.
-If several senders hold the same slice, each receiver needs just one copy.
-
-**What if the numbers in the diagram were KV heads?** Every box would
-stay in the same place. The same reasoning applies to recurrent state
-heads. Once the spec exposes the TP axis, one matching algorithm works
-for all three.
+the string `"conv/k"`. Once the views match, the same rule that split
+KV heads now splits channels. D0 gets channels 0 through 3 of `conv/k`
+and D1 gets channels 4 through 7.
 
 ## Where are the bytes?
 
-Return to TP2. Label the two halves of each component by destination
-rank. For example, `k0` holds channels 0 through 3 of `conv/k`, and
-`R0` holds D0's recurrent state. The pages below have no padding and
-use a channel-first convolution layout.
+Label the two halves of each component by destination rank. For example,
+`k0` holds channels 0 through 3 of `conv/k`, and `R0` holds D0's recurrent
+state. The pages below have no padding and use a channel-first
+convolution layout.
 
 ```text
 P0  | q0 | q1 | k0 | k1 | v0 | v1 | R0 | R1 |
