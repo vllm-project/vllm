@@ -4,9 +4,10 @@
 
 Part of `additional_config={"ulysses_prefill": "full"}` on ROCm; the exchanges
 fall back to RCCL when the copy engines are unavailable. On eager steps of at
-least `COPY_ENGINE_MIN_TOKENS` tokens the two Ulysses all-to-all exchanges and the
-MoE output's token reduce-scatter move as SDMA pushes into the peers' receive
-buffers (`sdma_exchange`) instead of RCCL collectives. They use no compute units,
+least `COPY_ENGINE_MIN_TOKENS` tokens the two Ulysses all-to-all exchanges, and with
+`additional_config={"int8_reduce": true}` the MoE output's token reduce-scatter,
+move as SDMA pushes into the peers' receive buffers (`sdma_exchange`) instead of
+RCCL collectives. They use no compute units,
 so the GEMMs beside them keep all of them, and the consuming kernels wait for the
 peers' flags themselves:
 
@@ -15,10 +16,10 @@ peers' flags themselves:
   are pushed while the rank's own block is projected. Steps with fewer than
   `_PIPE_MIN_ROWS` rows per rank project once and run the O-gate GEMM while the
   QKV pushes are in flight; otherwise it runs while the O pushes are.
-* MoE: the expert finalize writes each row as INT8 with one scale per `RS_GROUP`
-  values straight into the send buffer, and the receiver sums the ranks' rows in
-  float32. Between two layers the rows leave in two halves, and the next layer's
-  boundary norm and QKV projection run per half as each half lands
+* MoE (`int8_reduce`): the expert finalize writes each row as INT8 with one scale
+  per `RS_GROUP` values straight into the send buffer, and the receiver sums the
+  ranks' rows in float32. Between two layers the rows leave in two halves, and the
+  next layer's boundary norm and QKV projection run per half as each half lands
   (`PendingReduce`).
 
 The QKV and O-gate weight copies are separate (no fused QKV-gate copy), so the
@@ -55,10 +56,16 @@ RS_GROUP = 64
 class CopyEngine:
     """The copy-engine exchanges and send buffers of a model's Ulysses steps of
     up to `max_tokens` tokens; `qkv_cols` / `o_cols`: one rank's attention
-    columns."""
+    columns; `int8_reduce`: with the MoE reduce-scatter of INT8 rows."""
 
     def __init__(
-        self, max_tokens: int, qkv_cols: int, o_cols: int, head_dim: int, hidden: int
+        self,
+        max_tokens: int,
+        qkv_cols: int,
+        o_cols: int,
+        head_dim: int,
+        hidden: int,
+        int8_reduce: bool = False,
     ) -> None:
         from .sdma_exchange import SdmaExchange, SdmaLinks
 
@@ -79,11 +86,26 @@ class CopyEngine:
 
         self.qkv, self.qkv_send = kind(fp8_a2a.row_bytes(qkv_cols, head_dim))
         self.o, self.o_send = kind(fp8_a2a.row_bytes(o_cols, head_dim))
-        self.moe, self.moe_send = kind(fp8_a2a.row_bytes(hidden, RS_GROUP))
+        self._moe = kind(fp8_a2a.row_bytes(hidden, RS_GROUP)) if int8_reduce else None
         logger.info(
             "Muse Spark Ulysses copy-engine exchanges ready (SDMA engine per peer %s).",
             {p: e.bit_length() - 1 for p, e in links.engines.items()},
         )
+
+    @property
+    def reduces(self) -> bool:
+        """Whether the MoE reduce-scatter runs here (else on RCCL, in BF16)."""
+        return self._moe is not None
+
+    @property
+    def moe(self) -> "SdmaExchange":
+        assert self._moe is not None
+        return self._moe[0]
+
+    @property
+    def moe_send(self) -> torch.Tensor:
+        assert self._moe is not None
+        return self._moe[1]
 
     def covers(self, num_tokens: int) -> bool:
         return usp.COPY_ENGINE_MIN_TOKENS <= num_tokens <= self.max_tokens

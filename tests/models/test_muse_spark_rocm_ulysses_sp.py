@@ -695,7 +695,7 @@ def _ce_worker(rank: int, world_size: int, port: int, num_tokens: int) -> None:
         )
         initialize_model_parallel(tensor_model_parallel_size=world_size)
     head_dim, cols, hidden = 128, 3 * 128, 512
-    ce = uce.CopyEngine(num_tokens, cols, cols, head_dim, hidden)
+    ce = uce.CopyEngine(num_tokens, cols, cols, head_dim, hidden, int8_reduce=True)
     gen = torch.Generator(device="cuda").manual_seed(rank)
 
     def rand(*shape: int) -> torch.Tensor:
@@ -817,11 +817,16 @@ def test_copy_engine_exchanges_match_rccl() -> None:
     not current_platform.is_rocm(), reason="Muse Spark Ulysses needs ROCm"
 )
 @multi_gpu_test(num_gpus=2)
-@pytest.mark.parametrize("prompt_len", [5000, 5001])
-def test_ulysses_copy_engine_matches_rccl(tmp_path, monkeypatch, prompt_len) -> None:
+@pytest.mark.parametrize(
+    ("prompt_len", "int8"), [(5000, False), (5000, True), (5001, True)]
+)
+def test_ulysses_copy_engine_matches_rccl(
+    tmp_path, monkeypatch, prompt_len, int8
+) -> None:
     """With FP8 qkv/pooler/unpooler, prompt logprobs of a copy-engine Ulysses step
-    (QKV pipe, and on even shards the reduce-scatter chained into the next layer)
-    stay within the INT8 reduce-scatter's error of the RCCL Ulysses step."""
+    (QKV pipe, and with `int8_reduce` on even shards the reduce-scatter chained
+    into the next layer) stay within the INT8 reduce-scatter's error of the RCCL
+    Ulysses step."""
     from .test_muse_spark_rocm_fp8_dense import FP8_DENSE, _random_weights_fp8
 
     prompt = [t % 497 + 3 for t in range(prompt_len)]
@@ -835,7 +840,7 @@ def test_ulysses_copy_engine_matches_rccl(tmp_path, monkeypatch, prompt_len) -> 
         llm, _ = _tiny_llm(
             tmp_path,
             monkeypatch,
-            ON,
+            {**ON, "int8_reduce": int8},
             max_num_batched_tokens=8192,
             init=_random_weights_fp8,
             quantization_config=FP8_DENSE,
@@ -845,7 +850,7 @@ def test_ulysses_copy_engine_matches_rccl(tmp_path, monkeypatch, prompt_len) -> 
         llm.apply_model(_count_copy_engine_paths)
         values = _prompt_logprobs(llm, prompt)
         # Even shards chain the reduce-scatter into the next layer.
-        expected = (on, on, on and prompt_len % 4 == 0)
+        expected = (on, on, on and int8, on and int8 and prompt_len % 4 == 0)
         paths = llm.apply_model(_copy_engine_paths)
         assert paths == [expected] * 2, paths
         del llm
@@ -874,12 +879,15 @@ def _count_copy_engine_paths(model: torch.nn.Module) -> None:
         setattr(uce, fn.__name__, counted)
 
 
-def _copy_engine_paths(model: torch.nn.Module) -> tuple[bool, bool, bool]:
-    """Whether the copy engines carried every exchange kind, and whether the QKV
-    projection was pipelined and the reduce-scatter chained."""
+def _copy_engine_paths(model: torch.nn.Module) -> tuple[bool, bool, bool, bool]:
+    """Whether the copy engines carried both all-to-all exchanges, whether the QKV
+    projection was pipelined, and whether the copy engines carried the
+    reduce-scatter and chained it."""
     from vllm.models.muse_spark.amd.model import MuseSparkModel
 
     inner = next(m for m in model.modules() if isinstance(m, MuseSparkModel))
     ce = inner.copy_engine
-    ran = ce is not None and all(x.calls > 0 for x in (ce.qkv, ce.o, ce.moe))
-    return ran, model.ce_paths["pipelined"] > 0, model.ce_paths["chained"] > 0
+    ran = ce is not None and all(x.calls > 0 for x in (ce.qkv, ce.o))
+    reduced = ce is not None and ce.reduces and ce.moe.calls > 0
+    paths = model.ce_paths
+    return ran, paths["pipelined"] > 0, reduced, paths["chained"] > 0

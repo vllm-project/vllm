@@ -95,6 +95,7 @@ from .expert_replicas import (
     LayerExpertReplicas,
     attach_expert_replicas,
 )
+from .int8_reduce import int8_reduce_enabled
 from .mono import MuseSparkMono, maybe_attach_mono
 from .muse_moe_runner import (
     MuseMoERunner,
@@ -663,6 +664,7 @@ class MuseSparkMoE(nn.Module, WeightReloadValidator):
             if (
                 isinstance(shard, UlyssesShard)
                 and shard.copy_engine is not None
+                and shard.copy_engine.reduces
                 and self._experts_take_expanded_input
                 and not self.is_sequence_parallel
             ):
@@ -2060,6 +2062,7 @@ class MuseSparkForCausalLM(
                         max(a.q_size for a in attns),
                         attns[0].head_dim,
                         self.model.config.moe_hidden_size,
+                        int8_reduce_enabled(self.vllm_config),
                     )
                 except CopyEngineUnavailable as e:
                     logger.warning("Muse Spark Ulysses exchanges stay on RCCL: %s", e)
