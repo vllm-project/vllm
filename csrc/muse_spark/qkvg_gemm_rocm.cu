@@ -5,16 +5,22 @@
 // insert epilogue (qkvg_gemm_rocm.cuh): argument checks and the dispatch on
 // the tile configuration.
 
-#include <torch/all.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAException.h>
-#include <c10/cuda/CUDAGuard.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/macros.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/headeronly/util/Exception.h>
+
+#include <hip/hip_runtime.h>
 
 #include <optional>
 #include <vector>
 
 #include "qkvg_gemm_rocm.cuh"
 #include "../rocm/ops.h"
+#include "../torch_utils.h"
+
+using torch::headeronly::ScalarType;
 
 // The instantiated configurations, (MB, SX, SW, WM, WN, LMAX, SKMAX); the
 // Python table (vllm/models/muse_spark/amd/ops/qkvg_gemm.py) picks among
@@ -55,8 +61,8 @@ void fill_plan(uint32_t (&plan)[WORKGROUPS], int64_t heads, int64_t stages) {
     const int64_t split = i < big ? i % (base + 1) : (i - big) % base;
     const int64_t lo = split * stages / splits;
     const int64_t len = (split + 1) * stages / splits - lo;
-    TORCH_CHECK(head < 256 && splits < 16 && lo < 256 && len < 256,
-                "the K split plan does not fit its encoding");
+    STD_TORCH_CHECK(head < 256 && splits < 16 && lo < 256 && len < 256,
+                    "the K split plan does not fit its encoding");
     plan[g] = static_cast<uint32_t>(head | split << 8 | splits << 12 |
                                     lo << 16 | len << 24);
   }
@@ -64,88 +70,93 @@ void fill_plan(uint32_t (&plan)[WORKGROUPS], int64_t heads, int64_t stages) {
 
 }  // namespace
 
-void muse_qkvg_gemm(torch::Tensor& out, const torch::Tensor& x,
-                    const torch::Tensor& x_scale, const torch::Tensor& w,
-                    const torch::Tensor& w_scale, torch::Tensor& workspace,
-                    const torch::Tensor& positions,
-                    const std::optional<torch::Tensor>& cos_sin_cache,
-                    const torch::Tensor& slot_mapping, torch::Tensor& kv_cache,
-                    const torch::Tensor& k_scale, const torch::Tensor& v_scale,
-                    int64_t num_heads, int64_t num_kv_heads, double eps,
-                    const std::vector<int64_t>& config) {
+void muse_qkvg_gemm(
+    torch::stable::Tensor& out, const torch::stable::Tensor& x,
+    const torch::stable::Tensor& x_scale, const torch::stable::Tensor& w,
+    const torch::stable::Tensor& w_scale, torch::stable::Tensor& workspace,
+    const torch::stable::Tensor& positions,
+    const std::optional<torch::stable::Tensor>& cos_sin_cache,
+    const torch::stable::Tensor& slot_mapping, torch::stable::Tensor& kv_cache,
+    const torch::stable::Tensor& k_scale, const torch::stable::Tensor& v_scale,
+    int64_t num_heads, int64_t num_kv_heads, double eps,
+    const std::vector<int64_t>& config) {
   using vllm::muse_qkvg::HEAD_DIM;
-  TORCH_CHECK(config.size() == 5, "config is (MB, SX, SW, WM, WN), got ",
-              config.size(), " values");
-  TORCH_CHECK(x.dim() == 2 && w.dim() == 2 && x.size(1) == w.size(1),
-              "x [M, K] and w [N, K] expected");
-  TORCH_CHECK(x.scalar_type() == at::kFloat8_e4m3fn &&
-                  w.scalar_type() == at::kFloat8_e4m3fn,
-              "x and w must be float8_e4m3fn");
-  TORCH_CHECK(x.is_contiguous() && w.is_contiguous(),
-              "x and w must be contiguous");
+  STD_TORCH_CHECK(config.size() == 5, "config is (MB, SX, SW, WM, WN), got ",
+                  config.size(), " values");
+  STD_TORCH_CHECK(x.dim() == 2 && w.dim() == 2 && x.size(1) == w.size(1),
+                  "x [M, K] and w [N, K] expected");
+  STD_TORCH_CHECK(x.scalar_type() == ScalarType::Float8_e4m3fn &&
+                      w.scalar_type() == ScalarType::Float8_e4m3fn,
+                  "x and w must be float8_e4m3fn");
+  STD_TORCH_CHECK(x.is_contiguous() && w.is_contiguous(),
+                  "x and w must be contiguous");
   const int64_t m = x.size(0), n = w.size(0), k = w.size(1), mb = config[0];
-  TORCH_CHECK(0 < m && m <= mb * 16, "M=", m, " exceeds the tile's ", mb * 16,
-              " rows");
-  TORCH_CHECK(n % HEAD_DIM == 0 && k % 128 == 0 && n * k < (int64_t{1} << 31),
-              "unsupported weight shape [", n, ", ", k, "]");
+  STD_TORCH_CHECK(0 < m && m <= mb * 16, "M=", m, " exceeds the tile's ",
+                  mb * 16, " rows");
+  STD_TORCH_CHECK(
+      n % HEAD_DIM == 0 && k % 128 == 0 && n * k < (int64_t{1} << 31),
+      "unsupported weight shape [", n, ", ", k, "]");
   const int64_t heads = n / HEAD_DIM;
-  TORCH_CHECK(8 <= heads && heads <= vllm::muse_qkvg::MAX_TILES &&
-                  num_heads > 0 && num_kv_heads > 0 &&
-                  num_heads + 2 * num_kv_heads <= heads,
-              "unsupported head counts");
+  STD_TORCH_CHECK(8 <= heads && heads <= vllm::muse_qkvg::MAX_TILES &&
+                      num_heads > 0 && num_kv_heads > 0 &&
+                      num_heads + 2 * num_kv_heads <= heads,
+                  "unsupported head counts");
   const auto [lmax, skmax] = split_plan(heads, k / 128);
-  TORCH_CHECK(x_scale.scalar_type() == at::kFloat && x_scale.is_contiguous() &&
-                  x_scale.numel() == m,
-              "x_scale must be ", m, " contiguous float32");
-  TORCH_CHECK(w_scale.scalar_type() == at::kFloat && w_scale.is_contiguous() &&
-                  w_scale.numel() == n,
-              "w_scale must be ", n, " contiguous float32");
-  TORCH_CHECK(out.scalar_type() == at::kBFloat16 && out.is_contiguous() &&
-                  out.size(0) == m && out.size(1) == n,
-              "out must be a contiguous [M, N] bfloat16 tensor");
+  STD_TORCH_CHECK(x_scale.scalar_type() == ScalarType::Float &&
+                      x_scale.is_contiguous() && x_scale.numel() == m,
+                  "x_scale must be ", m, " contiguous float32");
+  STD_TORCH_CHECK(w_scale.scalar_type() == ScalarType::Float &&
+                      w_scale.is_contiguous() && w_scale.numel() == n,
+                  "w_scale must be ", n, " contiguous float32");
+  STD_TORCH_CHECK(out.scalar_type() == ScalarType::BFloat16 &&
+                      out.is_contiguous() && out.size(0) == m &&
+                      out.size(1) == n,
+                  "out must be a contiguous [M, N] bfloat16 tensor");
   const int64_t ws_bytes = vllm::muse_qkvg::MAX_TILES * 128 +
                            heads * skmax * mb * (HEAD_DIM / 16) * 1024;
-  TORCH_CHECK(workspace.scalar_type() == at::kInt &&
-                  workspace.is_contiguous() &&
-                  workspace.numel() * 4 >= ws_bytes,
-              "workspace must be at least ", ws_bytes / 4, " contiguous int32");
-  TORCH_CHECK(positions.scalar_type() == at::kLong &&
-                  slot_mapping.scalar_type() == at::kLong &&
-                  positions.is_contiguous() && slot_mapping.is_contiguous() &&
-                  positions.numel() >= m && slot_mapping.numel() >= m,
-              "positions and slot_mapping must be contiguous int64 of M rows");
+  STD_TORCH_CHECK(
+      workspace.scalar_type() == ScalarType::Int && workspace.is_contiguous() &&
+          workspace.numel() * 4 >= ws_bytes,
+      "workspace must be at least ", ws_bytes / 4, " contiguous int32");
+  STD_TORCH_CHECK(
+      positions.scalar_type() == ScalarType::Long &&
+          slot_mapping.scalar_type() == ScalarType::Long &&
+          positions.is_contiguous() && slot_mapping.is_contiguous() &&
+          positions.numel() >= m && slot_mapping.numel() >= m,
+      "positions and slot_mapping must be contiguous int64 of M rows");
   if (cos_sin_cache.has_value())
-    TORCH_CHECK(cos_sin_cache->scalar_type() == at::kFloat &&
-                    cos_sin_cache->is_contiguous() &&
-                    cos_sin_cache->dim() == 2 &&
-                    cos_sin_cache->size(1) == HEAD_DIM,
-                "cos_sin_cache must be a contiguous float32 [P, 64] tensor");
-  TORCH_CHECK(kv_cache.dim() == 4 && kv_cache.element_size() == 1 &&
-                  kv_cache.size(1) == num_kv_heads &&
-                  kv_cache.size(3) == 2 * HEAD_DIM && kv_cache.stride(3) == 1,
-              "kv_cache must be an FP8 [blocks, num_kv_heads, block_size, ",
-              2 * HEAD_DIM, "] tensor");
-  TORCH_CHECK(k_scale.scalar_type() == at::kFloat &&
-                  v_scale.scalar_type() == at::kFloat && k_scale.numel() == 1 &&
-                  v_scale.numel() == 1,
-              "k_scale and v_scale must be single float32 values");
+    STD_TORCH_CHECK(
+        cos_sin_cache->scalar_type() == ScalarType::Float &&
+            cos_sin_cache->is_contiguous() && cos_sin_cache->dim() == 2 &&
+            cos_sin_cache->size(1) == HEAD_DIM,
+        "cos_sin_cache must be a contiguous float32 [P, 64] tensor");
+  STD_TORCH_CHECK(kv_cache.dim() == 4 && kv_cache.element_size() == 1 &&
+                      kv_cache.size(1) == num_kv_heads &&
+                      kv_cache.size(3) == 2 * HEAD_DIM &&
+                      kv_cache.stride(3) == 1,
+                  "kv_cache must be an FP8 [blocks, num_kv_heads, block_size, ",
+                  2 * HEAD_DIM, "] tensor");
+  STD_TORCH_CHECK(k_scale.scalar_type() == ScalarType::Float &&
+                      v_scale.scalar_type() == ScalarType::Float &&
+                      k_scale.numel() == 1 && v_scale.numel() == 1,
+                  "k_scale and v_scale must be single float32 values");
 
   vllm::muse_qkvg::Args a{};
-  a.x = reinterpret_cast<const uint8_t*>(x.data_ptr());
-  a.xs = x_scale.data_ptr<float>();
-  a.w = reinterpret_cast<const uint8_t*>(w.data_ptr());
-  a.ws = w_scale.data_ptr<float>();
+  a.x = reinterpret_cast<const uint8_t*>(x.const_data_ptr());
+  a.xs = x_scale.const_data_ptr<float>();
+  a.w = reinterpret_cast<const uint8_t*>(w.const_data_ptr());
+  a.ws = w_scale.const_data_ptr<float>();
   a.y = reinterpret_cast<uint16_t*>(out.data_ptr());
   a.tickets = reinterpret_cast<uint32_t*>(workspace.data_ptr());
   a.part =
       reinterpret_cast<float*>(a.tickets + vllm::muse_qkvg::MAX_TILES * 32);
-  a.pos = positions.data_ptr<int64_t>();
-  a.cos_sin =
-      cos_sin_cache.has_value() ? cos_sin_cache->data_ptr<float>() : nullptr;
-  a.slot = slot_mapping.data_ptr<int64_t>();
+  a.pos = positions.const_data_ptr<int64_t>();
+  a.cos_sin = cos_sin_cache.has_value() ? cos_sin_cache->const_data_ptr<float>()
+                                        : nullptr;
+  a.slot = slot_mapping.const_data_ptr<int64_t>();
   a.kv = reinterpret_cast<uint8_t*>(kv_cache.data_ptr());
-  a.k_scale = k_scale.data_ptr<float>();
-  a.v_scale = v_scale.data_ptr<float>();
+  a.k_scale = k_scale.const_data_ptr<float>();
+  a.v_scale = v_scale.const_data_ptr<float>();
   a.kv_block_stride = kv_cache.stride(0);
   a.kv_head_stride = kv_cache.stride(1);
   a.kv_token_stride = kv_cache.stride(2);
@@ -158,21 +169,21 @@ void muse_qkvg_gemm(torch::Tensor& out, const torch::Tensor& x,
   a.nkv = static_cast<int>(num_kv_heads);
   fill_plan(a.plan, heads, k / 128);
 
-  const at::cuda::OptionalCUDAGuard guard(out.device());
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard guard(out.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream();
 #define MUSE_QKVG_LAUNCH(MB, SX, SW, WM, WN, LMAX, SKMAX)                  \
   if (mb == MB && config[1] == SX && config[2] == SW && config[3] == WM && \
       config[4] == WN && lmax == LMAX && skmax == SKMAX) {                 \
     vllm::muse_qkvg::gemm_kernel<MB, SX, SW, WM, WN, LMAX, SKMAX>          \
         <<<WORKGROUPS, 64 * WM * WN, 0, stream>>>(a);                      \
-    C10_CUDA_KERNEL_LAUNCH_CHECK();                                        \
+    STD_CUDA_KERNEL_LAUNCH_CHECK();                                        \
     return;                                                                \
   }
   MUSE_QKVG_CONFIGS(MUSE_QKVG_LAUNCH)
 #undef MUSE_QKVG_LAUNCH
-  TORCH_CHECK(false, "no muse_qkvg_gemm kernel for [", n, ", ", k,
-              "] with config (", mb, ", ", config[1], ", ", config[2], ", ",
-              config[3], ", ", config[4], ")");
+  STD_TORCH_CHECK(false, "no muse_qkvg_gemm kernel for [", n, ", ", k,
+                  "] with config (", mb, ", ", config[1], ", ", config[2], ", ",
+                  config[3], ", ", config[4], ")");
 }
 
 namespace {
@@ -192,12 +203,13 @@ __global__ void xcc_ids_kernel(int32_t* xcc) {
 
 }  // namespace
 
-void muse_xcc_ids(torch::Tensor& out) {
-  TORCH_CHECK(out.scalar_type() == at::kInt && out.is_contiguous() &&
-                  out.dim() == 1 && out.numel() > 0,
-              "out must be a contiguous 1-D int32 tensor");
-  const at::cuda::OptionalCUDAGuard guard(out.device());
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  xcc_ids_kernel<<<out.numel(), 64, 0, stream>>>(out.data_ptr<int32_t>());
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+void muse_xcc_ids(torch::stable::Tensor& out) {
+  STD_TORCH_CHECK(out.scalar_type() == ScalarType::Int && out.is_contiguous() &&
+                      out.dim() == 1 && out.numel() > 0,
+                  "out must be a contiguous 1-D int32 tensor");
+  const torch::stable::accelerator::DeviceGuard guard(out.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream();
+  xcc_ids_kernel<<<out.numel(), 64, 0, stream>>>(
+      out.mutable_data_ptr<int32_t>());
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
