@@ -2212,7 +2212,7 @@ mod tests {
     #[tokio::test]
     async fn transparent_pixels_reach_the_encoder_as_white() {
         let info = qwen3_vl_info();
-        let encoder_input = async |pixel: [u8; 4]| {
+        let rgba = |pixel: [u8; 4]| {
             let mut png = Vec::new();
             ::image::RgbaImage::from_pixel(32, 32, ::image::Rgba(pixel))
                 .write_to(
@@ -2220,12 +2220,14 @@ mod tests {
                     ::image::ImageFormat::Png,
                 )
                 .unwrap();
-            let media = MediaContentPart::ImageData {
+            MediaContentPart::ImageData {
                 data: png,
                 mime_type: Some("image/png".to_string()),
                 uuid: None,
                 detail: None,
-            };
+            }
+        };
+        let encoder_input = async |media: MediaContentPart| {
             let mut tokens = vec![11, QWEN3_IMAGE_PAD_ID, 12];
             let mut features = info
                 .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None, None)
@@ -2234,9 +2236,40 @@ mod tests {
             features.remove(0).data
         };
 
-        let transparent = encoder_input([0, 0, 0, 0]).await;
-        assert_eq!(transparent, encoder_input([255, 255, 255, 255]).await);
-        assert_ne!(transparent, encoder_input([0, 0, 0, 255]).await);
+        let white = encoder_input(rgba([255, 255, 255, 255])).await;
+        assert_eq!(white, encoder_input(rgba([0, 0, 0, 0])).await);
+        assert_ne!(white, encoder_input(rgba([0, 0, 0, 255])).await);
+        assert_ne!(white, encoder_input(rgba([255, 0, 0, 255])).await);
+
+        // Solid red 32x32 RGB PNGs with red marked transparent by a tRNS chunk.
+        for (depth, png) in [
+            (
+                8,
+                concat!(
+                    "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAABnRSTlMA/wAAAACkwsAdAAAAJ0lE",
+                    "QVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC",
+                ),
+            ),
+            (
+                16,
+                concat!(
+                    "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgEAIAAACsiDHgAAAABnRSTlP//wAAAABABmvRAAAANklE",
+                    "QVR42u3PsQ0AAAjDsP7/dOEFRiRnyO602f4+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAADXDys7+Gro",
+                    "SXE2AAAAAElFTkSuQmCC",
+                ),
+            ),
+        ] {
+            let media = MediaContentPart::ImageUrl {
+                url: format!("data:image/png;base64,{png}").into(),
+                detail: None,
+                uuid: None,
+                max_long_side_pixel: None,
+            };
+            assert!(
+                encoder_input(media).await == white,
+                "{depth}-bit RGB PNG colour key did not composite over white"
+            );
+        }
     }
 
     pub(super) fn kimi_k3_info() -> MultimodalModelInfo {
