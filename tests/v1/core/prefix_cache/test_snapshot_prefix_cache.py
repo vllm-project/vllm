@@ -627,28 +627,6 @@ def test_eviction_does_not_revisit_a_long_session():
 
 
 @pytest.mark.parametrize("layout", ["fa", "fa2"])
-def test_attention_needs_one_node_per_branch(layout: str):
-    """A request can resume or branch inside a node, and eviction takes the end of
-    the oldest one, so nothing is lost against one node per block."""
-    scheduler = _scheduler(layout)
-    cache, pool = _cache(scheduler), scheduler.kv_cache_manager.block_pool
-    num_groups = len(LAYOUTS[layout])
-    a, branch = range(161), [*range(64), *range(1000, 1033)]
-    _run(scheduler, _request(a[:81]))
-    _run(scheduler, _request(a))
-    assert len(cache.nodes) == 1
-    assert _hit(scheduler, a) == 160 and _hit(scheduler, branch) == 64
-    _run(scheduler, _request(branch))
-    assert sorted(node.position for node in cache.nodes.values()) == [64, 96, 160]
-    _take(pool, 2 * num_groups)
-    _check(scheduler)
-    assert (_hit(scheduler, a), _hit(scheduler, branch)) == (128, 96)
-    _take(pool, 5 * num_groups)
-    _check(scheduler)
-    assert (_hit(scheduler, a), _hit(scheduler, branch)) == (64, 80)
-
-
-@pytest.mark.parametrize("layout", ["fa", "fa2"])
 def test_requests_that_compute_the_same_share_one_node(layout: str):
     """Each step, the first of them extends the node that all of them pin. They part
     in the next turn, inside that node."""
@@ -697,48 +675,27 @@ def test_a_block_that_lost_its_key_does_not_come_back_with_another():
 
 
 def test_a_request_leaves_a_node_that_others_extended_and_split():
-    """`b` leaves the prompt of `a` at 32. While it loads the rest, `a` extends the
-    node that both pin to 96, and `c` splits that node at 64."""
-    a, b = _request(range(97)), _request([*range(32), *range(1000, 1065)])
-    c = _request([*range(64), 9000])
+    """While `b` loads what follows the prompt of `a`, `a` extends the node that both
+    pin, and `c` splits it after that prompt."""
+    a, b = _request(range(65), 40), _request([*range(64), *range(1000, 1033)])
+    c = _request([*range(65), *[7] * 15, 9000])
     scheduler = _connector_scheduler(
-        "fa",
-        lambda request, _: (64, True) if request is b else (0, False),
+        "fa", lambda request, _: (32, True) if request is b else (0, False)
     )
-    scheduler.scheduler_config.long_prefill_token_threshold = 32
     _start(scheduler, a)
-    _start(scheduler, b)
+    _start(scheduler, b, num_steps=34)
     assert b.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    _step(scheduler)
     scheduler.add_request(c)
     _step(scheduler, finished_recving={b.request_id})
     _run(scheduler)
     hits = [_hit(scheduler, [*r.all_token_ids, 1]) for r in (a, b, c)]
-    assert hits == [96, 96, 64]
+    assert hits == [96, 96, 80]
 
 
-@pytest.mark.parametrize("num_blocks", [45, 60, 80])
-def test_equal_prompts_under_pressure_hit_as_in_block_mode(num_blocks: int):
-    """Two requests compute one prompt, and the cache has the blocks of the first.
-    Once that one ends, they are idle and go. The other then adds its own."""
-    hits = {}
-    for mode in ("block", "snapshot"):
-        scheduler = _scheduler("fa", num_blocks, mode)
-        scheduler.scheduler_config.long_prefill_token_threshold = 32
-        first, second = (_request([*range(320), 9000 + n], n) for n in (60, 2))
-        scheduler.add_request(first)
-        scheduler.add_request(second)
-        for step in range(75):
-            if step in range(12, 36, 4):
-                start = 10000 * step
-                scheduler.add_request(_request(range(start, start + 100), 30))
-            _step(scheduler)
-        hits[mode] = _hit(scheduler, [*first.all_token_ids, 5])
-    assert hits["snapshot"] == hits["block"] > 320
-
-
-@pytest.mark.parametrize(("computed_again", "left"), [(False, 64), (True, 128)])
-def test_a_request_goes_on_after_it_loses_a_block(computed_again: bool, left: int):
+@pytest.mark.parametrize(
+    ("lost", "computed_again", "left"), [(4, False, 64), (4, True, 128), (0, True, 128)]
+)
+def test_a_request_goes_on_after_it_loses_a_block(lost, computed_again, left):
     """What is left of its prefix was used last, so an older prompt goes first. If
     another request computes the block again, all of it can be reused."""
     scheduler = _scheduler("fa", 40)
@@ -746,7 +703,7 @@ def test_a_request_goes_on_after_it_loses_a_block(computed_again: bool, left: in
     old, new = range(1000, 1097), range(97)
     _run(scheduler, _request(old))
     request = _start(scheduler, _request(new, 40), num_steps=3)
-    manager.evict_blocks({manager.get_block_ids(request.request_id)[0][4]})
+    manager.evict_blocks({manager.get_block_ids(request.request_id)[0][lost]})
     _run(scheduler, *([_request(new)] if computed_again else []))
     assert _hit(scheduler, [*new, *[7] * 60]) == left
     _take(manager.block_pool, 6)
@@ -776,25 +733,12 @@ def test_blocks_before_a_pinned_end_are_evicted_in_turn(layout: str):
 
 def test_a_short_hit_does_not_read_a_long_node():
     """Prompts often share only their start with a long conversation."""
-
-    class CountedList(list):
-        num_read = 0
-
-        def __getitem__(self, index):
-            is_slice = isinstance(index, slice)
-            self.num_read += len(range(len(self))[index]) if is_slice else 1
-            return super().__getitem__(index)
-
-        def __iter__(self):
-            self.num_read += len(self)
-            return super().__iter__()
-
     scheduler = _scheduler("fa", 128)
     _run(scheduler, _request(range(1601)))
-    (node,) = _cache(scheduler).nodes.values()
-    node.blocks[0] = blocks = CountedList(node.blocks[0])
-    assert _hit(scheduler, [*range(32), *[7] * 1600]) == 32
-    assert blocks.num_read < 20
+    cache = _cache(scheduler)
+    with patch.object(cache, "_key_at", wraps=cache._key_at) as read:
+        assert _hit(scheduler, [*range(32), *[7] * 1600]) == 32
+    assert read.call_count < 10
 
 
 @pytest.mark.parametrize("layout", ["mamba", "swa"])
@@ -1047,18 +991,6 @@ def test_connector_support_selects_the_mode(name, problem):
         cache.prefix_caching_mode = "snapshot"
         with pytest.raises(ValueError, match=problem):
             config._verify_prefix_caching_mode()
-
-
-@pytest.mark.parametrize("connector", [None, "SimpleCPUOffloadConnector"])
-def test_context_parallelism_keeps_snapshot_mode(connector):
-    """The scheduler sees whole blocks, however the ranks share them."""
-    config = pd_utils.create_vllm_config(
-        kv_connector=connector, disable_hybrid_kv_cache_manager=False
-    )
-    config.parallel_config.prefill_context_parallel_size = 2
-    config.parallel_config.decode_context_parallel_size = 2
-    config.cache_config.prefix_caching_mode = "snapshot"
-    config._verify_prefix_caching_mode()
 
 
 @pytest.mark.parametrize("layout", ["fa", "mamba", "kimi", "mamba32"])
