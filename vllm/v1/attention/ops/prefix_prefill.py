@@ -917,6 +917,8 @@ def context_attention_fwd(
         sm_scale = 1.0 / (Lq**0.5)
     batch, head = b_seq_len.shape[0], q.shape[1]
     num_queries_per_kv = q.shape[1] // num_kv_heads
+    if sinks is not None:
+        assert sinks.shape[0] == head, "Sinks must be num_query_heads size"
 
     assert batch + 1 == len(b_start_loc)
 
