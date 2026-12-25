@@ -2085,11 +2085,14 @@ def test_batch_sharded_sampling_rejects_return_sampling_mask():
         ),
     ],
 )
-def test_vocab_sharded_verification_refusals(overrides, speculative_overrides, message):
+def test_vocab_sharded_verification_refusals(
+    monkeypatch, overrides, speculative_overrides, message
+):
     """Every configuration the sharded verifier cannot serve is refused when
     the config is built, naming the blocker."""
     from vllm.engine.arg_utils import EngineArgs
 
+    monkeypatch.setattr(current_platform, "device_count", lambda: 4)
     kwargs = {
         "model": "Qwen/Qwen3-0.6B",
         "tensor_parallel_size": 2,
@@ -2105,12 +2108,13 @@ def test_vocab_sharded_verification_refusals(overrides, speculative_overrides, m
         EngineArgs(**kwargs).create_engine_config()
 
 
-def test_vocab_sharded_verification_refuses_watermarking():
+def test_vocab_sharded_verification_refuses_watermarking(monkeypatch):
     """Watermarked speculative decoding is only served by drafters that need
     their own checkpoints, so the config is built first and watermarked after."""
     from vllm.config.watermarking import WatermarkConfig
     from vllm.engine.arg_utils import EngineArgs
 
+    monkeypatch.setattr(current_platform, "device_count", lambda: 4)
     config = EngineArgs(
         model="Qwen/Qwen3-0.6B",
         tensor_parallel_size=2,
