@@ -2251,7 +2251,9 @@ def _batched_gemm_small_m_op() -> ModuleType | None:
     """AITER's grouped GEMM of up to 16 rows, None if absent or off."""
     from vllm._aiter_ops import rocm_aiter_ops
 
-    if not (_ON_GFX942 and rocm_aiter_ops.is_linear_enabled()):
+    if envs.VLLM_BATCH_INVARIANT or not (
+        _ON_GFX942 and rocm_aiter_ops.is_linear_enabled()
+    ):
         return None
     try:
         from aiter.ops.asm import batched_gemm_bf16_small_m
