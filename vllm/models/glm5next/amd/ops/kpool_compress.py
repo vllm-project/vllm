@@ -936,17 +936,21 @@ def _expand_pools_and_append_tail_kernel(
     BLOCK_COLS: tl.constexpr,
     SEQ_LEN_OFFSET: tl.constexpr,
     pid_s0,
+    pid_s1,
+    seq_s0,
     out_s0,
+    out_s1,
 ):
     # Fuses expand_pools_to_tokens + append_tail_to_topk (identity path) into a
     # single kernel. Each program writes one (row, column-tile) of the output.
-    row = tl.program_id(0)
+    # Offsets are int64 so large row/column strides cannot wrap in int32.
+    row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
     cols = tile * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
     mask = cols < out_cols
 
     # SEQ_LEN_OFFSET=1: callers pass positions, seq_len = pos + 1.
-    seq_len = tl.load(seq_lens_ptr + row).to(tl.int32) + SEQ_LEN_OFFSET
+    seq_len = tl.load(seq_lens_ptr + row * seq_s0).to(tl.int32) + SEQ_LEN_OFFSET
     pool_len = seq_len // POOL_SIZE
     tail_start = pool_len * POOL_SIZE
     tail_count = seq_len - tail_start  # in [0, POOL_SIZE)
@@ -957,7 +961,11 @@ def _expand_pools_and_append_tail_kernel(
     is_history = cols < history_len
     g = cols // POOL_SIZE
     o = cols % POOL_SIZE
-    pid = tl.load(pool_ids_ptr + row * pid_s0 + g, mask=mask & is_history, other=-1)
+    pid = tl.load(
+        pool_ids_ptr + row * pid_s0 + g.to(tl.int64) * pid_s1,
+        mask=mask & is_history,
+        other=-1,
+    )
     hist_val = (pid * POOL_SIZE + o).to(tl.int32)
     hist_out = tl.where(pid >= 0, hist_val, -1)
 
@@ -968,7 +976,7 @@ def _expand_pools_and_append_tail_kernel(
     tail_out = tl.where(is_tail, tail_val, -1)
 
     result = tl.where(is_history, hist_out, tail_out)
-    tl.store(out_ptr + row * out_s0 + cols, result, mask=mask)
+    tl.store(out_ptr + row * out_s0 + cols.to(tl.int64) * out_s1, result, mask=mask)
 
 
 def expand_pools_and_append_tail(
@@ -992,8 +1000,8 @@ def expand_pools_and_append_tail(
     kernel reads `seq_lens[row] + seq_len_offset`, so callers can pass
     `positions` with `seq_len_offset=1`.
 
-    `out` (optional, int32 `[rows, W]`, unit column stride, e.g. a row slice
-    of `topk_indices_buffer`) is filled in place, with -1 past column
+    `out` (optional, int32 `[rows, W]`, e.g. a row slice of
+    `topk_indices_buffer`) is filled in place, with -1 past column
     `topk + pool_size - 1`, so the caller skips its own -1 fill and copy.
     """
     rows, n_groups = pool_ids.shape
@@ -1005,8 +1013,7 @@ def expand_pools_and_append_tail(
         assert out.dtype == torch.int32
         assert out.ndim == 2 and out.shape[0] == rows
         assert out.shape[1] >= min_cols, (out.shape, min_cols)
-        assert out.stride(1) == 1
-    assert seq_lens.shape[0] >= rows and seq_lens.stride(0) == 1
+    assert seq_lens.shape[0] >= rows
     out_cols = out.shape[1]
     BLOCK_COLS = 128
     n_tiles = triton.cdiv(out_cols, BLOCK_COLS)
@@ -1020,6 +1027,9 @@ def expand_pools_and_append_tail(
         BLOCK_COLS=BLOCK_COLS,
         SEQ_LEN_OFFSET=seq_len_offset,
         pid_s0=pool_ids.stride(0),
+        pid_s1=pool_ids.stride(1),
+        seq_s0=seq_lens.stride(0),
         out_s0=out.stride(0),
+        out_s1=out.stride(1),
     )
     return out
