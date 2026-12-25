@@ -50,10 +50,7 @@ so a row costs its candidates (`2048 * 8` keys) whatever its length. The
 kernel scores the row's first `min(count, ceil(len / block))` candidate
 slots, where its valid blocks must lie, and writes that many blocks' keys as
 the row's compact length; a `-1` slot or a key at or past the row's length
-scores `-inf`. A key scores the same bits as in a dense launch. Compact rows also
-take SM90's FP8 index cache (pages of 128-byte E4M3 keys, then their FP32
-scales) and FP8 queries whose scales the head weights carry: a key then
-scores `scale * sum_h weights[m, h] * relu(q[m, h] . k)`.
+scores `-inf`. A key scores the same bits as in a dense launch.
 """
 
 from functools import cache
@@ -70,8 +67,6 @@ from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
 
 from .codecs import (
     e2m1,
-    e4m3,
-    f32_from_bits,
     load_s32,
     load_u32,
     store_u32,
@@ -92,16 +87,6 @@ GROUP_CTAS_PER_SM = 4
 
 
 @cute.jit
-def _decode_e4m3_chunk(values: Int64, chunk: Int32, out: cute.Tensor) -> None:
-    """Dims `8 chunk .. 8 chunk + 7` of an E4M3 row (128 bytes at
-    `values`) into `out[0:8]` as BF16."""
-    for half in cutlass.range_constexpr(2):
-        codes = load_u32(values + chunk * 8 + half * 4)
-        for i in cutlass.range_constexpr(4):
-            out[4 * half + i] = e4m3(codes >> (8 * i)).to(BFloat16)
-
-
-@cute.jit
 def _decode_mxfp4_chunk(
     values: Int64, scales: Int64, chunk: Int32, out: cute.Tensor
 ) -> None:
@@ -115,7 +100,7 @@ def _decode_mxfp4_chunk(
 
 
 class MqaLogits:
-    """MXFP4 (or, compact, FP8) indexer logits; see the module docstring."""
+    """MXFP4 indexer logits; see the module docstring."""
 
     def __init__(
         self,
@@ -123,22 +108,18 @@ class MqaLogits:
         heads: int,
         candidate_block: int = 0,
         group: int = 1,
-        fp8: bool = False,
     ):
         assert heads % 16 == 0 and heads <= MAX_HEADS
         assert group == 1 or (paged and group * heads <= THREADS)
         assert candidate_block == 0 or (
             paged and group == 1 and KEYS % candidate_block == 0
         )
-        assert not fp8 or candidate_block > 0
         self.paged = paged
         self.heads = heads
         # Rows of one request a CTA scores together (they share its keys).
         self.group = group
         # Keys per candidate block of compact rows, or 0 for dense rows.
         self.candidate_block = candidate_block
-        # FP8 keys and queries in place of MXFP4.
-        self.fp8 = fp8
 
     @cute.jit
     def __call__(
@@ -178,7 +159,7 @@ class MqaLogits:
             ]
             k: cute.struct.Align[cute.struct.MemRange[BFloat16, KEYS * DIM], 1024]
             w: cute.struct.MemRange[Float32, self.group * self.heads]
-            # A compact tile's key scales (FP8) or ones (MXFP4); 0: no key.
+            # A compact tile's keys: 1, or 0 for no key.
             scale: cute.struct.MemRange[Float32, KEYS]
 
         # 256 threads as 16 rows x 16 vectors of eight BF16 (one 128-dim row
@@ -293,15 +274,12 @@ class MqaLogits:
             rQ = cute.make_rmem_tensor_like(tQsQ, BFloat16)
             for m in cutlass.range_constexpr(group * heads // 16):
                 item = Int64(row) * heads + tid // 16 + 16 * m
-                if cutlass.const_expr(self.fp8):
-                    _decode_e4m3_chunk(q_values + item * DIM, chunk, rQ[None, m, None])
-                else:
-                    _decode_mxfp4_chunk(
-                        q_values + item * 64,
-                        q_scales + item * 4,
-                        chunk,
-                        rQ[None, m, None],
-                    )
+                _decode_mxfp4_chunk(
+                    q_values + item * 64,
+                    q_scales + item * 4,
+                    chunk,
+                    rQ[None, m, None],
+                )
             cute.copy(store, rQ, tQsQ)
             if tid < group * heads:
                 gW = cute.make_tensor(
@@ -377,26 +355,16 @@ class MqaLogits:
                             )
                             base = k_values + Int64(page) * block_bytes
                             offset = Int64(position % block_size)
-                            if cutlass.const_expr(self.fp8):
-                                values = base + offset * DIM
-                                scales = base + Int64(block_size) * DIM + offset * 4
-                            else:
-                                values = base + offset * 64
-                                scales = base + Int64(block_size) * 64 + offset * 4
+                            values = base + offset * 64
+                            scales = base + Int64(block_size) * 64 + offset * 4
                         else:
                             index = Int64(start + key)
                             values = k_values + index * 64
                             scales = k_scales + index * 4
-                        if cutlass.const_expr(self.fp8):
-                            _decode_e4m3_chunk(values, chunk, keys)
-                        else:
-                            _decode_mxfp4_chunk(values, scales, chunk, keys)
+                        _decode_mxfp4_chunk(values, scales, chunk, keys)
                         if cutlass.const_expr(block > 0):  # noqa: SIM102
                             if chunk == 0:
-                                scale = Float32(1.0)
-                                if cutlass.const_expr(self.fp8):
-                                    scale = f32_from_bits(load_u32(scales))
-                                sScale[tid // 16 + 16 * m] = scale
+                                sScale[tid // 16 + 16 * m] = Float32(1.0)
                     else:
                         keys.fill(0)
                         if cutlass.const_expr(block > 0):  # noqa: SIM102
@@ -468,13 +436,12 @@ def _kernel(
     heads: int,
     candidate_block: int = 0,
     group: int = 1,
-    fp8: bool = False,
 ):
     """`MqaLogits` compiled for a device, key source, head count, candidate
-    block size (0: dense rows), row group and key format."""
+    block size (0: dense rows) and row group."""
     with torch.accelerator.device_index(device_index):
         return cute.compile(
-            MqaLogits(paged, heads, candidate_block, group, fp8),
+            MqaLogits(paged, heads, candidate_block, group),
             Int64(0),
             Int64(0),
             _fake(Float32, 4),
@@ -617,7 +584,7 @@ def paged_mqa_logits(
 
 def candidate_mqa_logits(
     q_values: torch.Tensor,
-    q_scales: torch.Tensor | None,
+    q_scales: torch.Tensor,
     k_cache: torch.Tensor,
     weights: torch.Tensor,
     lens: torch.Tensor,
@@ -640,21 +607,10 @@ def candidate_mqa_logits(
     `lens[m]`; the compact length counts the scored slots' keys, and later
     columns are not written.
 
-    The queries are MXFP4 as in `paged_mqa_logits`, or with `q_scales`
-    `None` FP8 (`[rows, heads, 128]`, their scales in `weights`) against
-    the FP8 cache (`[blocks, block_size, ...]` uint8 pages of 128-byte keys,
-    then their FP32 scales). `splits` (CTAs per row) defaults to about eight
-    CTAs per SM over all rows."""
-    fp8 = q_scales is None
-    if q_scales is None:
-        rows, heads = q_values.shape[:2]
-        assert q_values.shape[2:] == (DIM,) and q_values.element_size() == 1
-        assert q_values.is_contiguous() and heads % 16 == 0 and heads <= MAX_HEADS
-        assert weights.shape == (rows, heads) and weights.dtype == torch.float32
-        assert weights.is_contiguous()
-    else:
-        rows, heads = _check_query(q_values, q_scales, weights)
-    record = DIM + 4 if fp8 else 68
+    The queries are MXFP4 as in `paged_mqa_logits`. `splits` (CTAs per row)
+    defaults to about eight CTAs per SM over all rows."""
+    rows, heads = _check_query(q_values, q_scales, weights)
+    record = 68
     assert lens.dtype == torch.int32 and lens.numel() == rows
     assert block_table.dtype == torch.int32 and block_table.stride(1) == 1
     assert k_cache.dtype == torch.uint8
@@ -672,9 +628,9 @@ def candidate_mqa_logits(
         tiles = (width + KEYS - 1) // KEYS
         target = _decode_splits_target(q_values.device.index, 1)
         splits = min(tiles, max(1, (target + rows - 1) // rows))
-    _kernel(q_values.device.index, True, heads, candidate_block_size, 1, fp8)(
+    _kernel(q_values.device.index, True, heads, candidate_block_size, 1)(
         Int64(q_values.data_ptr()),
-        Int64(q_scales.data_ptr() if q_scales is not None else 0),
+        Int64(q_scales.data_ptr()),
         _pointer(Float32, weights, 4),
         _pointer(Float32, out, 4),
         Int64(k_cache.data_ptr()),

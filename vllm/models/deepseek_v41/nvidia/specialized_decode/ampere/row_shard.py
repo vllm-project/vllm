@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The DeepSeek-V4.1 indexer's prefill rows split over the TP ranks, on SM80
-and SM90.
+"""The DeepSeek-V4.1 indexer's prefill rows split over the TP ranks, on SM80.
 
 Under tensor parallelism every rank holds the whole indexer: it scores each
 prefill row of a step against the row's compressed keys and keeps the row's
@@ -9,8 +8,8 @@ top-k. The rows are independent, so the ranks can split them instead: each
 rank scores a contiguous share, balanced by keys, and the ranks exchange the
 int32 top-k rows. vLLM's shared indexer no longer splits its rows (prefill
 is token-sharded in the sparse MLA instead, which DeepSeek-V4.1's attention
-layers do not use), so the SM80 and SM90 indexers keep the split here; their
-metadata builders decide when a step splits.
+layers do not use), so the SM80 indexer keeps the split here; its metadata
+builder decides when a step splits.
 
 * `RowShardedPrefillMetadata` is the indexer's prefill metadata with the
   ranks' shares (`row_shard_sizes`), which `balanced_prefill_row_shard`

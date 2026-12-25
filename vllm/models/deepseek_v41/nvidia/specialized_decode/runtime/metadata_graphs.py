@@ -11,9 +11,9 @@ serves, and replays it on the steps of that shape, returning the metadata
 objects captured with it. A step of a shape without a recording builds its
 metadata eagerly.
 
-The specialized decode records the builds of its FlashInfer backends; SM80 and
-SM90 record those of their own SWA and indexer backends and of the stock
-FlashMLA and indexer builders they keep (`DeepseekV41MetadataGraphModelState`).
+The specialized decode records the builds of its FlashInfer backends; SM80
+records those of its own SWA and indexer backends and of the stock FlashMLA
+and indexer builders it keeps (`DeepseekV41MetadataGraphModelState`).
 """
 
 from collections.abc import Callable, Sequence
@@ -53,13 +53,11 @@ def _recordable_builders() -> frozenset[type]:
     capture-safe work (no device-to-host reads, no pageable host-to-device
     copies) into persistent buffers, with host arguments set by the batch shape.
 
-    The SM80 and SM90 builders are imported here, not at module load: their
-    modules load CuTe DSL kernels, which need `cuda.bindings` and `cutlass`.
+    The SM80 builders are imported here, not at module load: their modules
+    load CuTe DSL kernels, which need `cuda.bindings` and `cutlass`.
     """
     from ..ampere.attention import AmpereSWAMetadataBuilder
     from ..ampere.indexer_metadata import AmpereIndexerMetadataBuilder
-    from ..hopper.attention import HopperSWAMetadataBuilder
-    from ..hopper.indexer_metadata import HopperIndexerMetadataBuilder
 
     return frozenset(
         {
@@ -71,8 +69,6 @@ def _recordable_builders() -> frozenset[type]:
             DeepseekV41SparseIndexerMetadataBuilder,
             DeepseekV4FlashInferSparseMLAMetadataBuilder,
             DeepseekV4FlashMLAMetadataBuilder,
-            HopperIndexerMetadataBuilder,
-            HopperSWAMetadataBuilder,
         }
     )
 

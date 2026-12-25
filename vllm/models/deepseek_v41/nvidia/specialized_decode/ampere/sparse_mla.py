@@ -32,14 +32,6 @@ Two kernels compute it:
 A token without keys outputs zeros. Scores are scaled in base 2
 (`scale * log2(e)`) and exponentiated with `exp2`.
 
-A variant (`v4_records`) reads DeepSeek's V4 records from both caches
-instead, as SM90 stores them: 448 E4M3 dims with one UE8M0 scale per 64 and
-64 BF16 RoPE dims. A page holds its tokens' 576 value bytes, then their 8
-scale bytes (7 used); the cache tensor names each token's 584 bytes. The
-RoPE dims are already BF16 and pass through; the others decode as above.
-Its callers apply the inverse RoPE in their output projection, so the
-variant's output keeps dims 448-511 rotated (`inverse_rope=False`).
-
 Gathering a chunk is a chain of dependent global loads (a key's slot, then
 its record), so the partial kernel keeps every load of a chunk in flight at
 once: the 64 slots of chunk `c + 1` are loaded (one per thread of the first
@@ -88,13 +80,8 @@ THREADS = 256
 WARPS = THREADS // 32
 SWA_RECORD = 528
 NVFP4_RECORD = 288
-# The V4 record (module docstring): 584 bytes per token, laid out per page as
-# the tokens' 576 value bytes (448 E4M3 dims, then 64 BF16 dims), then their
-# 8 scale bytes.
-V4_RECORD = 584
-V4_VALUES = 576
-V4_SCALES = 8
-V4_FP8_DIMS = 448
+# Record words a thread loads per key: its 8 dims' codes and their scales.
+RECORD_WORDS = 3
 LOG2E = math.log2(math.e)
 
 
@@ -107,26 +94,23 @@ def _finish_pair(
     dim: Int32,
     cos_sin_row: cute.Tensor,
     out_row: cute.Tensor,
-    inverse_rope: cutlass.Constexpr[bool],
 ):
     """Store output dims `dim, dim + 1` (`dim` even) of one (token, head):
     the accumulators over the softmax denominator rounded to BF16 (zeros when
-    the row's maximum `top` is -inf: no keys), with `inverse_rope`
-    inverse-RoPE'd on dims 448-511 with the token's cos/sin row and rounded
-    to BF16 again."""
+    the row's maximum `top` is -inf: no keys), inverse-RoPE'd on dims 448-511
+    with the token's cos/sin row and rounded to BF16 again."""
     even = Float32(0.0)
     odd = Float32(0.0)
     if top != -Float32.inf:
         even = (acc_even / denominator).to(BFloat16).to(Float32)
         odd = (acc_odd / denominator).to(BFloat16).to(Float32)
-    if cutlass.const_expr(inverse_rope):  # noqa: SIM102
-        if dim >= DIM - ROPE_DIM:
-            pair = (dim - (DIM - ROPE_DIM)) // 2
-            c = cos_sin_row[pair]
-            s = cos_sin_row[ROPE_DIM // 2 + pair]
-            rotated = even * c + odd * s
-            odd = odd * c - even * s
-            even = rotated
+    if dim >= DIM - ROPE_DIM:
+        pair = (dim - (DIM - ROPE_DIM)) // 2
+        c = cos_sin_row[pair]
+        s = cos_sin_row[ROPE_DIM // 2 + pair]
+        rotated = even * c + odd * s
+        odd = odd * c - even * s
+        even = rotated
     out_row[dim] = even.to(BFloat16)
     out_row[dim + 1] = odd.to(BFloat16)
 
@@ -137,39 +121,21 @@ def _cos_sin_row(
     cos_sin: cute.Pointer,
     row: Int32,
     cos_sin_stride: Int32,
-    inverse_rope: cutlass.Constexpr[bool],
 ) -> cute.Tensor:
-    """The RoPE (cos, sin) row of token `row`'s position; without
-    `inverse_rope` the table's first row, which nothing reads."""
-    offset = Int64(0)
-    if cutlass.const_expr(inverse_rope):
-        gPosition = cute.make_tensor(positions, cute.make_layout(row + 1))
-        offset = gPosition[row] * Int64(cos_sin_stride)
+    """The RoPE (cos, sin) row of token `row`'s position."""
+    gPosition = cute.make_tensor(positions, cute.make_layout(row + 1))
+    offset = gPosition[row] * Int64(cos_sin_stride)
     return cute.make_tensor(cos_sin + offset, cute.make_layout(ROPE_DIM))
 
 
 class SparseMlaPartial:
     """Partial sparse MLA of (token, split, head group) items; see the module
-    docstring. `head_rows` is the number of heads a CTA holds (8 or 16);
-    `v4_records` reads V4 records from both caches and `inverse_rope`
-    rotates the output's RoPE dims back."""
+    docstring. `head_rows` is the number of heads a CTA holds (8 or 16)."""
 
-    def __init__(
-        self,
-        has_compressed: bool,
-        head_rows: int,
-        v4_records: bool = False,
-        inverse_rope: bool = True,
-    ):
+    def __init__(self, has_compressed: bool, head_rows: int):
         assert head_rows in (8, HEADS)
         self.has_compressed = has_compressed
         self.head_rows = head_rows
-        self.v4_records = v4_records
-        self.inverse_rope = inverse_rope
-        # Per staged key, a V4 record's scale bytes relative to its values.
-        self.scale_offsets = 2 * KEYS if v4_records else 1
-        # Record words a thread loads per key: three, four for V4's BF16 dims.
-        self.words = 4 if v4_records else 3
 
     @cute.jit
     def __call__(
@@ -204,7 +170,6 @@ class SparseMlaPartial:
         stream: cuda.CUstream,
     ):
         head_rows = self.head_rows
-        scale_offsets = self.scale_offsets
         atom = cute.make_composed_layout(
             cute.make_swizzle(3, 3, 3), 0, cute.make_layout((8, 64), stride=(64, 1))
         )
@@ -227,7 +192,6 @@ class SparseMlaPartial:
             ]
             record: cute.struct.Align[cute.struct.MemRange[Int64, 2 * KEYS], 16]
             kind: cute.struct.MemRange[Int32, 2 * KEYS]
-            scale_offset: cute.struct.MemRange[Int32, scale_offsets]
             row_max: cute.struct.MemRange[Float32, HEADS]
             row_sum: cute.struct.MemRange[Float32, HEADS]
             factor: cute.struct.MemRange[Float32, HEADS]
@@ -347,50 +311,29 @@ class SparseMlaPartial:
         cmp_block_bytes: Int64,
         record: cute.Tensor,
         kind: cute.Tensor,
-        scale_offset: cute.Tensor,
     ):
         """Store a key's kind (0 none, 1 window, 2 compressed) and record
         address; a key without a record gets the first window record, a valid
-        address whose bytes are loaded and then ignored. A V4 record's
-        address is that of its values, and `scale_offset` holds its scale
-        bytes' offset from there."""
+        address whose bytes are loaded and then ignored."""
         address = swa_cache
         code = Int32(0)
-        offset = Int32(0)
         if slot >= 0:
-            if cutlass.const_expr(self.v4_records):
-                block_size = swa_block_size
-                row = slot % swa_block_size
-                address = swa_cache + Int64(slot // swa_block_size) * swa_block_bytes
+            if index < swa_len:
+                address = (
+                    swa_cache
+                    + Int64(slot // swa_block_size) * swa_block_bytes
+                    + Int64(slot % swa_block_size) * SWA_RECORD
+                )
                 code = Int32(1)
-                if index >= swa_len:
-                    block_size = cmp_block_size
-                    row = slot % cmp_block_size
-                    address = (
-                        cmp_cache + Int64(slot // cmp_block_size) * cmp_block_bytes
-                    )
-                    code = Int32(2)
-                address = address + Int64(row * V4_VALUES)
-                offset = block_size * V4_VALUES + row * (V4_SCALES - V4_VALUES)
             else:
-                if index < swa_len:
-                    address = (
-                        swa_cache
-                        + Int64(slot // swa_block_size) * swa_block_bytes
-                        + Int64(slot % swa_block_size) * SWA_RECORD
-                    )
-                    code = Int32(1)
-                else:
-                    address = (
-                        cmp_cache
-                        + Int64(slot // cmp_block_size) * cmp_block_bytes
-                        + Int64(slot % cmp_block_size) * NVFP4_RECORD
-                    )
-                    code = Int32(2)
+                address = (
+                    cmp_cache
+                    + Int64(slot // cmp_block_size) * cmp_block_bytes
+                    + Int64(slot % cmp_block_size) * NVFP4_RECORD
+                )
+                code = Int32(2)
         record[key] = address
         kind[key] = code
-        if cutlass.const_expr(self.v4_records):
-            scale_offset[key] = offset
 
     @cute.kernel
     def kernel(
@@ -445,9 +388,6 @@ class SparseMlaPartial:
         stages = cute.make_layout((2, KEYS), stride=(KEYS, 1))
         sRecord = storage.record.get_tensor(stages)
         sKind = storage.kind.get_tensor(stages)
-        sScaleOffset = sKind
-        if cutlass.const_expr(self.v4_records):
-            sScaleOffset = storage.scale_offset.get_tensor(stages)
         row_max = storage.row_max.get_tensor(cute.make_layout(HEADS))
         row_sum = storage.row_sum.get_tensor(cute.make_layout(HEADS))
         factor = storage.factor.get_tensor(cute.make_layout(HEADS))
@@ -535,14 +475,8 @@ class SparseMlaPartial:
         thr_store_k = store_k.get_slice(tid)
         tKsK = thr_store_k.partition_D(sK)
         rK = cute.make_rmem_tensor_like(tKsK, BFloat16)
-        raw = cute.make_rmem_tensor(cute.make_layout((KEYS // 4, self.words)), Uint32)
+        raw = cute.make_rmem_tensor(cute.make_layout((KEYS // 4, RECORD_WORDS)), Uint32)
         dim_chunk = tid % 64
-        # A V4 record's dims 8c..8c+7: E4M3 bytes 8c.. (scale byte c // 8)
-        # below dim 448, BF16 bytes 448 + 16 (c - 56).. above.
-        v4_bf16 = dim_chunk * 8 >= V4_FP8_DIMS
-        v4_value_offset = dim_chunk * 8
-        if v4_bf16:
-            v4_value_offset = V4_FP8_DIMS + (dim_chunk * 8 - V4_FP8_DIMS) * 2
         swa_len = load_s32(swa_lens + Int64(row) * 4)
         cmp_len = Int32(0)
         if cutlass.const_expr(self.has_compressed):
@@ -577,7 +511,6 @@ class SparseMlaPartial:
                 cmp_block_bytes,
                 sRecord[0, None],
                 sKind[0, None],
-                sScaleOffset[0, None],
             )
         cute.arch.cp_async_wait_group(0)
         cute.arch.barrier()
@@ -605,50 +538,23 @@ class SparseMlaPartial:
             for m in cutlass.range_constexpr(KEYS // 4):
                 key = tid // 64 + 4 * m
                 record = sRecord[stage, key]
-                if cutlass.const_expr(self.v4_records):
-                    first = record + Int64(v4_value_offset)
-                    third = first + 8
-                    if not v4_bf16:
-                        third = (
-                            record
-                            + Int64(sScaleOffset[stage, key])
-                            + Int64(dim_chunk // 32 * 4)
-                        )
-                    raw[m, 0] = issue_u32(first)
-                    raw[m, 1] = issue_u32(first + 4)
-                    raw[m, 2] = issue_u32(third)
-                    if v4_bf16:
-                        raw[m, 3] = issue_u32(first + 12)
-                else:
-                    first = record + Int64(dim_chunk * 8)
-                    second = first + 4
-                    scales = record + Int64(DIM + dim_chunk // 16 * 4)
-                    if cutlass.const_expr(self.has_compressed):  # noqa: SIM102
-                        if sKind[stage, key] == 2:
-                            first = record + Int64(dim_chunk * 4)
-                            second = first
-                            scales = record + Int64(DIM // 2 + dim_chunk // 8 * 4)
-                    raw[m, 0] = issue_u32(first)
-                    raw[m, 1] = issue_u32(second)
-                    raw[m, 2] = issue_u32(scales)
+                first = record + Int64(dim_chunk * 8)
+                second = first + 4
+                scales = record + Int64(DIM + dim_chunk // 16 * 4)
+                if cutlass.const_expr(self.has_compressed):  # noqa: SIM102
+                    if sKind[stage, key] == 2:
+                        first = record + Int64(dim_chunk * 4)
+                        second = first
+                        scales = record + Int64(DIM // 2 + dim_chunk // 8 * 4)
+                raw[m, 0] = issue_u32(first)
+                raw[m, 1] = issue_u32(second)
+                raw[m, 2] = issue_u32(scales)
             for m in cutlass.range_constexpr(KEYS // 4):
                 key = tid // 64 + 4 * m
                 kind = sKind[stage, key]
                 # The key's 8 dims as BF16 pairs (codecs.py: exact).
                 values = cute.recast_tensor(rK[None, m, None], Uint32)
-                if cutlass.const_expr(self.v4_records):
-                    if kind == 0:
-                        values.fill(0)
-                    elif v4_bf16:
-                        for i in cutlass.range_constexpr(4):
-                            values[i] = raw[m, i]
-                    else:
-                        scale_byte = dim_chunk // 8
-                        scale = ue8m0_bf16x2((raw[m, 2] >> (scale_byte % 4 * 8)) & 0xFF)
-                        for i in cutlass.range_constexpr(2):
-                            values[i] = e4m3x2_bf16(raw[m, 0], i, scale)
-                            values[2 + i] = e4m3x2_bf16(raw[m, 1], i, scale)
-                elif kind == 1:
+                if kind == 1:
                     scale_byte = dim_chunk // 4
                     scale = ue8m0_bf16x2((raw[m, 2] >> (scale_byte % 4 * 8)) & 0xFF)
                     for i in cutlass.range_constexpr(2):
@@ -676,7 +582,6 @@ class SparseMlaPartial:
                     cmp_block_bytes,
                     sRecord[1 - stage, None],
                     sKind[1 - stage, None],
-                    sScaleOffset[1 - stage, None],
                 )
             cute.arch.barrier()
 
@@ -771,9 +676,7 @@ class SparseMlaPartial:
                 factor[tid] = denominator
             cute.arch.barrier()
             if head0 + out_head < heads:
-                gCosSin = _cos_sin_row(
-                    positions, cos_sin, row, cos_sin_stride, self.inverse_rope
-                )
+                gCosSin = _cos_sin_row(positions, cos_sin, row, cos_sin_stride)
                 gOut = cute.make_tensor(
                     out
                     + Int64(row) * Int64(out_row_stride)
@@ -790,7 +693,6 @@ class SparseMlaPartial:
                         dim,
                         gCosSin,
                         gOut,
-                        self.inverse_rope,
                     )
         else:
             # ---- the item's partial output and row statistics ----
@@ -814,10 +716,7 @@ class SparseMlaPartial:
 
 class SparseMlaMerge:
     """Combine the splits of each (token, head), add the sink, normalize and
-    (with `inverse_rope`) inverse-RoPE; see the module docstring."""
-
-    def __init__(self, inverse_rope: bool = True):
-        self.inverse_rope = inverse_rope
+    inverse-RoPE; see the module docstring."""
 
     @cute.jit
     def __call__(
@@ -889,9 +788,7 @@ class SparseMlaMerge:
             denominator = denominator + cute.math.exp2(
                 gSink[head] * LOG2E - top, fastmath=True
             )
-        gCosSin = _cos_sin_row(
-            positions, cos_sin, row, cos_sin_stride, self.inverse_rope
-        )
+        gCosSin = _cos_sin_row(positions, cos_sin, row, cos_sin_stride)
         gOut = cute.make_tensor(
             out + Int64(row) * Int64(out_row_stride) + Int64(head) * DIM,
             cute.make_layout(DIM),
@@ -905,7 +802,6 @@ class SparseMlaMerge:
                 dim + 2 * i,
                 gCosSin,
                 gOut,
-                self.inverse_rope,
             )
 
 
@@ -922,17 +818,11 @@ def _pointer(dtype: type[cutlass.Numeric], tensor: torch.Tensor, align: int):
 
 
 @cache
-def _partial_kernel(
-    device_index: int,
-    has_compressed: bool,
-    head_rows: int,
-    v4_records: bool,
-    inverse_rope: bool,
-):
+def _partial_kernel(device_index: int, has_compressed: bool, head_rows: int):
     """`SparseMlaPartial` compiled for a device."""
     with torch.accelerator.device_index(device_index):
         return cute.compile(
-            SparseMlaPartial(has_compressed, head_rows, v4_records, inverse_rope),
+            SparseMlaPartial(has_compressed, head_rows),
             _fake(BFloat16, 16),
             _fake(Float32, 16),
             _fake(Float32, 8),
@@ -955,11 +845,11 @@ def _partial_kernel(
 
 
 @cache
-def _merge_kernel(device_index: int, inverse_rope: bool):
+def _merge_kernel(device_index: int):
     """`SparseMlaMerge` compiled for a device."""
     with torch.accelerator.device_index(device_index):
         return cute.compile(
-            SparseMlaMerge(inverse_rope),
+            SparseMlaMerge(),
             _fake(Float32, 16),
             _fake(Float32, 8),
             _fake(Float32, 4),
@@ -1004,19 +894,16 @@ def sparse_mla(
     compressed_lens: torch.Tensor | None,
     sink: torch.Tensor,
     scale: float,
-    positions: torch.Tensor | None,
-    cos_sin_cache: torch.Tensor | None,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
     out: torch.Tensor,
     splits: int | None = None,
-    v4_records: bool = False,
 ) -> None:
     """Sparse MLA of `q [T, H, 512]` (BF16) into `out [T, H, 512]`, with
     the arguments of `reference.sparse_mla`.
 
     `splits` CTAs share one token's key list (default:
-    `default_splits`). `v4_records` reads both caches as 584-byte V4
-    records; without `positions` and `cos_sin_cache` the output's RoPE
-    dims stay rotated.
+    `default_splits`).
     """
     tokens, heads, dim = q.shape
     if tokens == 0:
@@ -1025,23 +912,13 @@ def sparse_mla(
     assert q.stride(1) == DIM and out.stride(1) == DIM and out.stride(2) == 1
     assert q.stride(0) % 8 == 0 and q.data_ptr() % 16 == 0
     assert sink.dtype == torch.float32 and sink.is_contiguous()
-    inverse_rope = cos_sin_cache is not None
-    if positions is None or cos_sin_cache is None:
-        assert positions is None and cos_sin_cache is None
-        # Never read: any valid pointers.
-        positions_ptr = _pointer(cutlass.Int64, q, 8)
-        cos_sin_ptr = _pointer(Float32, q, 4)
-        cos_sin_stride = 0
-    else:
-        assert positions.dtype == torch.int64 and positions.is_contiguous()
-        assert cos_sin_cache.dtype == torch.float32 and cos_sin_cache.stride(1) == 1
-        positions_ptr = _pointer(cutlass.Int64, positions, 8)
-        cos_sin_ptr = _pointer(Float32, cos_sin_cache, 4)
-        cos_sin_stride = cos_sin_cache.stride(0)
+    assert positions.dtype == torch.int64 and positions.is_contiguous()
+    assert cos_sin_cache.dtype == torch.float32 and cos_sin_cache.stride(1) == 1
+    positions_ptr = _pointer(cutlass.Int64, positions, 8)
+    cos_sin_ptr = _pointer(Float32, cos_sin_cache, 4)
+    cos_sin_stride = cos_sin_cache.stride(0)
     assert swa_indices.dtype == torch.int32 and swa_indices.stride(1) == 1
     assert swa_lens.dtype == torch.int32 and swa_lens.is_contiguous()
-    swa_record = V4_RECORD if v4_records else SWA_RECORD
-    cmp_record = V4_RECORD if v4_records else NVFP4_RECORD
     has_compressed = compressed_cache is not None
     max_keys = swa_indices.shape[1]
     cmp_block_size, cmp_block_bytes = 1, 0
@@ -1053,7 +930,7 @@ def sparse_mla(
         assert compressed_lens.dtype == torch.int32
         assert compressed_lens.is_contiguous()
         max_keys += compressed_indices.shape[1]
-        cmp_block_size, cmp_block_bytes = _block_bytes(compressed_cache, cmp_record)
+        cmp_block_size, cmp_block_bytes = _block_bytes(compressed_cache, NVFP4_RECORD)
         cmp_cache_ptr = compressed_cache.data_ptr()
         cmp_indices_ptr = compressed_indices.data_ptr()
         cmp_lens_ptr = compressed_lens.data_ptr()
@@ -1065,7 +942,7 @@ def sparse_mla(
         splits = default_splits(tokens * head_groups, chunks, head_rows, q.device)
     chunks_per_split = (chunks + splits - 1) // splits
     splits = (chunks + chunks_per_split - 1) // chunks_per_split
-    swa_block_size, swa_block_bytes = _block_bytes(swa_cache, swa_record)
+    swa_block_size, swa_block_bytes = _block_bytes(swa_cache, SWA_RECORD)
     # The kernel loads records as aligned 32-bit words.
     for cache_ptr, block_bytes in (
         (swa_cache.data_ptr(), swa_block_bytes),
@@ -1078,7 +955,7 @@ def sparse_mla(
     stats = torch.empty((work, 2), dtype=torch.float32, device=q.device)
     device = q.device.index
     stream = current_cu_stream()
-    _partial_kernel(device, has_compressed, head_rows, v4_records, inverse_rope)(
+    _partial_kernel(device, has_compressed, head_rows)(
         _pointer(BFloat16, q, 16),
         _pointer(Float32, part, 16),
         _pointer(Float32, stats, 8),
@@ -1110,7 +987,7 @@ def sparse_mla(
     )
     if splits == 1:
         return
-    _merge_kernel(device, inverse_rope)(
+    _merge_kernel(device)(
         _pointer(Float32, part, 16),
         _pointer(Float32, stats, 8),
         _pointer(Float32, sink, 4),

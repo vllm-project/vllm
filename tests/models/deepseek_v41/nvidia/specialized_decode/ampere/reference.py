@@ -254,45 +254,6 @@ def decode_nvfp4_record(records: torch.Tensor) -> torch.Tensor:
     return (values * scales.unsqueeze(-1)).flatten(-2)
 
 
-def store_v4_records(cache: torch.Tensor, slots: torch.Tensor, x: torch.Tensor) -> None:
-    """Store FP32 rows `x [n, 512]` at `slots` of a V4-record cache
-    `[blocks, block_size, 584]`: dims 0-447 as E4M3 with one UE8M0 scale per
-    64 (`2^ceil(log2(amax / 448))`), dims 448-511 as BF16. Each page holds
-    its tokens' 576 value bytes, then their 8 scale bytes (the last zero)."""
-    block_size = cache.shape[1]
-    pages = index_key_pages(cache)
-    blocks = x[:, :448].unflatten(-1, (7, 64))
-    amax = blocks.abs().amax(-1).clamp_min(2.0**-100)
-    exponent = ceil_log2(amax / 448).clamp(-127, 127)
-    fp8 = f32_to_e4m3(blocks / ue8m0_to_f32(exponent + 127).unsqueeze(-1))
-    rope = x[:, 448:].bfloat16().view(torch.uint8)
-    values = torch.cat((fp8.flatten(-2), rope), dim=-1)
-    scales = torch.cat(
-        ((exponent + 127).to(torch.uint8), exponent.new_zeros(len(x), 1).byte()), -1
-    )
-    page, row = slots.long() // block_size, slots.long() % block_size
-    cols = torch.arange(576, device=x.device)
-    pages[page[:, None], (row * 576)[:, None] + cols] = values
-    cols = torch.arange(8, device=x.device)
-    pages[page[:, None], (block_size * 576 + row * 8)[:, None] + cols] = scales
-
-
-def decode_v4_records(cache: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
-    """The V4 records at `slots` (any shape) of `cache` as FP32
-    `[..., 512]`."""
-    block_size = cache.shape[1]
-    pages = index_key_pages(cache)
-    page, row = slots.long() // block_size, slots.long() % block_size
-    cols = torch.arange(576, device=cache.device)
-    values = pages[page[..., None], (row * 576)[..., None] + cols]
-    cols = torch.arange(7, device=cache.device)
-    scales = pages[page[..., None], (block_size * 576 + row * 8)[..., None] + cols]
-    fp8 = e4m3_to_f32(values[..., :448]).unflatten(-1, (7, 64))
-    fp8 = (fp8 * ue8m0_to_f32(scales).unsqueeze(-1)).flatten(-2)
-    rope = values[..., 448:].contiguous().view(torch.bfloat16).float()
-    return torch.cat((fp8, rope), dim=-1)
-
-
 def _gather_records(cache: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
     """Records of global `slots` from a paged cache [blocks, block_size, W]."""
     block_size = cache.shape[1]
@@ -310,28 +271,22 @@ def sparse_mla(
     compressed_lens: torch.Tensor | None,
     sink: torch.Tensor,
     scale: float,
-    positions: torch.Tensor | None,
-    cos_sin_cache: torch.Tensor | None,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
     chunk: int = 64,
-    v4_records: bool = False,
 ) -> torch.Tensor:
     """Sparse MLA of BF16 queries `q [T, H, 512]` over each token's window
     keys (528-byte records at `swa_indices[t, :swa_lens[t]]`) and compressed
     keys (288-byte records at `compressed_indices[t, :compressed_lens[t]]`);
-    a negative slot in either list names no key. `v4_records` reads both
-    caches as 584-byte V4 records instead.
+    a negative slot in either list names no key.
 
     Keys double as values. Per head: `softmax` with the sink logit
     `sink[h]` in the denominator, FP32 throughout; the output is rounded to
     BF16, inverse-RoPE'd on dims 448-511 at the token's position and rounded
-    to BF16 again (the input `wo_a` takes). Without `positions` and
-    `cos_sin_cache` the RoPE dims stay rotated. Tokens without keys output
-    0.
+    to BF16 again (the input `wo_a` takes). Tokens without keys output 0.
     """
 
     def decode(cache: torch.Tensor, slots: torch.Tensor, nvfp4: bool):
-        if v4_records:
-            return decode_v4_records(cache, slots)
         records = _gather_records(cache, slots)
         return decode_nvfp4_record(records) if nvfp4 else decode_mxfp8_record(records)
 
@@ -362,12 +317,10 @@ def sparse_mla(
         denominator = p.sum(-1) + torch.exp(sink.float() - top)
         o = torch.einsum("thl,tld->thd", p, k) / denominator[..., None]
         o = o.bfloat16().float()
-        if cos_sin_cache is not None:
-            assert positions is not None
-            cos, sin = _cos_sin(cos_sin_cache, positions[rows])
-            o[..., 448:] = rope_pairs(
-                o[..., 448:], cos[:, None], sin[:, None], inverse=True
-            )
+        cos, sin = _cos_sin(cos_sin_cache, positions[rows])
+        o[..., 448:] = rope_pairs(
+            o[..., 448:], cos[:, None], sin[:, None], inverse=True
+        )
         o = torch.where(mask.any(-1)[:, None, None], o, 0.0)
         out[rows] = o.bfloat16()
     return out

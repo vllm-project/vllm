@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The model states of the specialized decode and of SM80 and SM90.
+"""The model states of the specialized decode and of SM80.
 
 `DeepseekV41MetadataGraphModelState` is `DeepseekV41ModelState` plus:
 
@@ -11,7 +11,7 @@
   off to the forward's graph with no eager kernel between them;
 - no replay-start upload for decode steps whose starts are known to be zero.
 
-SM80 and SM90 use it as is. `DeepseekV41SpecializedDecodeModelState` adds
+SM80 uses it as is. `DeepseekV41SpecializedDecodeModelState` adds
 the decode executors of the target and of the DSpark draft model, built and
 warmed up once the weights are loaded (the model runner creates the model
 state after loading the target and draft models, and before memory

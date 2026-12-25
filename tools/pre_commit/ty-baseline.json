@@ -9021,38 +9021,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/models/deepseek_v41/nvidia/specialized_decode/hopper/indexer.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 15,
-        "endColumn": 27,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 12,
-        "endColumn": 16,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 51,
-        "endColumn": 63,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 12,
-        "endColumn": 44,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 12,
-        "endColumn": 44,
-        "lineCount": 1
-      }
-    ],
     "vllm/models/dots3_note/common/processor.py": [
       {
         "rule": "missing-union-attribute",

@@ -194,8 +194,8 @@ def _indexer_k_cache_head_dim(index_head_dim: int, use_fp4_kv: bool) -> int:
 
 
 # SM100 and Ampere use V4.1 MXFP8 records (512 E4M3 values including RoPE
-# and 16 UE8M0 scales). Hopper keeps the 584-byte V4 layout for both FlashMLA
-# and CuTe DSL (448 FP8 NoPE, 64 BF16 RoPE, 7 UE8M0 scales and a pad byte).
+# and 16 UE8M0 scales). Hopper keeps FlashMLA's 584-byte V4 layout (448 FP8
+# NoPE, 64 BF16 RoPE, 7 UE8M0 scales and a pad byte).
 def _use_v41_mxfp8_kv_record() -> bool:
     if current_platform.is_device_capability_family(100):
         return True

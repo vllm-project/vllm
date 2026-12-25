@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Which deployments record the attention metadata builds of FULL decode steps
 (SM80 only; SM90 builds them eagerly as stock), and that every metadata builder
-of the SM80 and SM90 layers is one the recording accepts."""
+of the SM80 layer is one the recording accepts."""
 
 from types import SimpleNamespace
 
@@ -18,13 +18,9 @@ from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.attention import 
 from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.indexer_metadata import (  # noqa: E501
     AmpereIndexerBackend,
 )
-from vllm.models.deepseek_v41.nvidia.specialized_decode.hopper.attention import (
-    DeepseekV41HopperAttention,
-)
 from vllm.models.deepseek_v41.nvidia.specialized_decode.runtime.metadata_graphs import (  # noqa: E501
     _recordable_builders,
 )
-from vllm.v1.attention.backends.mla.indexer import DeepseekV41IndexerBackend
 
 
 def _config(mode=CUDAGraphMode.FULL_AND_PIECEWISE, ubatching=False, dcp=1, pcp=1):
@@ -65,12 +61,8 @@ def test_other_deployments_build_eagerly(monkeypatch, config):
         DeepseekV41AmpereAttention.backend_cls,
         DeepseekV41AmpereAttention.swa_backend_cls,
         AmpereIndexerBackend,
-        DeepseekV41HopperAttention.backend_cls,
-        DeepseekV41HopperAttention.swa_backend_cls,
-        # The SM90 indexer keeps the stock backend without sparse logits.
-        DeepseekV41IndexerBackend,
         CompressorBackend,
     ],
 )
-def test_sm80_and_sm90_builders_are_recordable(backend):
+def test_sm80_builders_are_recordable(backend):
     assert backend.get_builder_cls() in _recordable_builders()

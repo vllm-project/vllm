@@ -45,10 +45,9 @@ from .row_shard import (
 logger = init_logger(__name__)
 
 # A step's prefill rows split over the TP ranks (``row_shard.py``) once their
-# scoring work (rows times compressed keys, an upper bound) reaches this. SM80
-# scores on BF16 tensor cores, several times slower per key than SM90's FP8
-# kernels, so it splits from a quarter of SM90's threshold; from there on,
-# exchanging the int32 top-k rows costs far less than the scoring it saves.
+# scoring work (rows times compressed keys, an upper bound) reaches this; from
+# there on, exchanging the int32 top-k rows costs far less than the scoring it
+# saves on SM80's BF16 tensor cores.
 _ROW_SHARD_MIN_WORK = 1 << 22
 
 
