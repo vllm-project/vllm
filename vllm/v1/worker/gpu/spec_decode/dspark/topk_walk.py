@@ -40,6 +40,7 @@ def _topk_markov_walk_kernel(
     draft_logits_stride_1,
     draft_logits_row_mapping_ptr,
     cached_ids_ptr,
+    cached_ids_stride,
     scale,
     RANK: tl.constexpr,
     NUM_STEPS: tl.constexpr,
@@ -64,7 +65,7 @@ def _topk_markov_walk_kernel(
         temperature = tl.load(temperature_ptr + req_state, mask=valid, other=0.0)
         seed = tl.load(seeds_ptr + req_state, mask=valid, other=0)
         for step in range(NUM_STEPS):
-            cached = cached_ids_ptr + (row_idx * NUM_STEPS + step) * TOP_K + k
+            cached = cached_ids_ptr + row_idx * cached_ids_stride + step * TOP_K + k
             stale_ids = tl.load(cached, mask=cache_mask, other=0)
             tl.store(
                 draft_logits_ptr + cache_row + step * draft_logits_stride_1 + stale_ids,
@@ -118,7 +119,7 @@ def _topk_markov_walk_kernel(
                 mask=cache_mask,
             )
             tl.store(
-                cached_ids_ptr + (row_idx * NUM_STEPS + step) * TOP_K + k,
+                cached_ids_ptr + row_idx * cached_ids_stride + step * TOP_K + k,
                 ids,
                 mask=cache_mask,
             )
@@ -220,6 +221,7 @@ class TopkMarkovWalk:
             cache.stride(1) if cache is not None else 0,
             draft_logits.row_mapping if draft_logits is not None else None,
             self.cached_ids,
+            self.cached_ids.stride(0),
             self.scale,
             RANK=rank,
             NUM_STEPS=self.num_steps,
