@@ -46,6 +46,7 @@ Both modes automatically deprioritize superseded Mamba checkpoints in multi-turn
 - **Shared-prefix protection**: shared-prefix junctions and multi-branch fork points keep normal LRU priority.
 
 Snapshot mode applies the same rule to whole snapshots: superseded snapshots are evicted first, in FIFO order, and the rest in LRU order. On a dedicated `kv_consumer` whose connector supplies the state, the immediate predecessor is superseded, too, because the prefill node serves rollbacks. Evicting a shared snapshot's state preserves the KV blocks its children need.
+With sliding-window attention, the oldest snapshots of a conversation can go before others that were used less recently, because only they still need the blocks in front of the newer windows. A snapshot where several cached branches part stays until only one of them is left, as a branch that loses its end resumes there.
 
 ### FlashInfer ReplaySSM
 

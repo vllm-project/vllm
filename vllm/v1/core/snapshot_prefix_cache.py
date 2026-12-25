@@ -938,6 +938,46 @@ class SnapshotCache:
             yield from node.blocks[gid][:first]
             yield from node.blocks[gid][stop:]
 
+    def last_users(self, node: Snapshot, gids: Iterable[int]) -> list[Snapshot]:
+        """The snapshots that need the first window block of `node`, unless one of
+        them stays: it was used after `node`, is in use, or has several branches."""
+
+        def stays(user: Snapshot) -> bool:
+            return bool(
+                user.pins
+                or len(user.children) > 1
+                or (user.resumable and user.last_use > node.last_use)
+            )
+
+        for gid in self.layout.state_groups:
+            first = min(node.need[gid], node.start[gid])
+            if (
+                gid not in gids
+                or first >= node.position // self.layout.block_sizes[gid]
+                # Mostly the next snapshot of the same request needs it, too.
+                or any(
+                    child.need[gid] <= first and stays(child)
+                    for child in map(self.nodes.__getitem__, node.children)
+                )
+            ):
+                continue
+            holder = node
+            while holder.start[gid] > first and holder.parent is not None:
+                holder = holder.parent
+            block = holder.blocks[gid][first - holder.start[gid]]
+            if block.ref_cnt or block.cache_ref_cnt > 1:
+                continue
+            users = [node, holder] if holder is not node else [node]
+            for user in users:
+                if stays(user):
+                    break
+                children = map(self.nodes.__getitem__, user.children)
+                users += [c for c in children if c.need[gid] <= first and c is not node]
+            else:
+                # The newest last, as eviction stops once it has enough.
+                return users[1:] + users[:1]
+        return []
+
     def _drop(self, node: Snapshot, keep_keys: bool = False) -> None:
         """Stop resuming at `node`. Its only child takes over what it still
         needs. Without a child nothing needs it, unless a request extends it."""

@@ -73,8 +73,10 @@ class SnapshotLRU:
                     if len(others) == spare.cache_ref_cnt:
                         together = others
             if spare is None:
+                # Its window is still needed, but maybe only by older ones.
+                victims = cache.last_users(node, gids)
                 every = cache.layout.prefix_group_ids
-                if next(cache.spare(node, every), None) is None:
+                if not victims and next(cache.spare(node, every), None) is None:
                     unused.append(node)
             if victims:
                 if not has_states and not node.children:

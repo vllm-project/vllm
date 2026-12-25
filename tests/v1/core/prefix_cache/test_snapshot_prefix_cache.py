@@ -381,12 +381,16 @@ def _resumable(cache: SnapshotCache) -> list[int]:
 
 
 @pytest.mark.parametrize(
-    ("layout", "pressed", "ends"),
-    [("tails", 0, range(96, 145, 48)), ("conv", 1, range(16, 145, 16))],
+    ("layout", "pressed", "ends", "left"),
+    [
+        ("tails", 0, range(96, 145, 48), slice(-1)),
+        ("conv", 1, range(16, 145, 16), slice(3, None)),
+    ],
 )
-def test_pressure_on_one_pool_evicts_no_more_than_needed(layout, pressed, ends):
+def test_pressure_on_one_pool_evicts_no_more_than_needed(layout, pressed, ends, left):
     """In `tails`, the last snapshot shares a block with an older one, but has one to
-    itself. In `conv`, each has a state of its own, but in the other pool."""
+    itself. In `conv`, each has a state of its own, but in the other pool, and the
+    first three share the oldest window block."""
     scheduler, *pools = _split_pools(
         layout,
         gid=2,
@@ -398,7 +402,7 @@ def test_pressure_on_one_pool_evicts_no_more_than_needed(layout, pressed, ends):
     before = _resumable(_cache(scheduler))
     assert before == [*ends]
     pools[pressed].free_blocks(_take(pools[pressed]))
-    assert _resumable(_cache(scheduler)) == before[:-1]
+    assert _resumable(_cache(scheduler)) == before[left]
     _check(scheduler, quiescent=True)
 
 
@@ -785,6 +789,40 @@ def test_eviction_does_not_revisit_a_long_session():
     assert policy.visits <= num_snapshots + 20
 
 
+@pytest.mark.parametrize("groups", [[FA, _swa(8 * BS)], [_swa(8 * BS)]])
+def test_window_pressure_shortens_a_path_from_its_start(groups):
+    """Overlapping windows share blocks. A conversation resumes at its end, so the
+    snapshots go that alone need the oldest block, without repeated scans."""
+    n = 40
+    scheduler = _scheduler(groups, 256, retention_interval=None)
+    policy = _cache(scheduler).eviction = _CountingLRU()
+    prompt = range(n * BS + 1)
+    _turn(scheduler, prompt)
+    pool = scheduler.kv_cache_manager.block_pool
+    _take(pool, 0)
+    policy.visits = 0
+    for _ in range(20):
+        pool.get_new_blocks(1)
+    assert _hit(scheduler, prompt) == n * BS
+    assert _resumable(_cache(scheduler))[0] > 20 * BS
+    assert policy.visits <= 2 * n
+    _check(scheduler, quiescent=True)
+
+
+@pytest.mark.parametrize("num_forks", [0, 1])
+def test_window_pressure_keeps_the_snapshot_at_a_fork(num_forks: int):
+    """A branch that loses its end resumes where it left the path."""
+    scheduler = _scheduler([FA, _swa(8 * BS)], 256, retention_interval=None)
+    prompt = [*range(40 * BS)]
+    for tokens in (prompt, [*prompt[: 20 * BS], *[2000] * (9 * BS)])[: 1 + num_forks]:
+        _turn(scheduler, tokens)
+    _take(scheduler.kv_cache_manager.block_pool, 20)
+    for num_blocks, stays in ((20, num_forks > 0), (15, False)):
+        tokens = [*prompt[: num_blocks * BS], *[3000] * BS]
+        assert _hit(scheduler, tokens) == (num_blocks * BS if stays else 0)
+    _check(scheduler, quiescent=True)
+
+
 @pytest.mark.parametrize("layout", ["fa", "fa2"])
 def test_requests_that_compute_the_same_share_one_node(layout: str):
     """Each step, the first of them extends the node that all of them pin. They part
@@ -911,7 +949,7 @@ def test_turn_eviction_order(layout: str):
     if layout == "mamba":
         expected = ["a1", "c1", "b", "a2", "a3", "c2", "c3"]
     else:
-        expected = ["b", "a3", "a2", "a1", "c3", "c2", "c1"]
+        expected = ["b", "a1", "a2", "a3", "c1", "c2", "c3"]
     assert _eviction_order(scheduler, labels) == expected
 
 
