@@ -4,7 +4,6 @@
 
 import math
 
-import numpy as np
 import pytest
 import torch
 
@@ -18,7 +17,7 @@ from vllm import LLM, SamplingParams, TokensPrompt
 from vllm.config import CUDAGraphMode
 from vllm.platforms import current_platform
 
-from .test_context_parallel import _random_prompt, _set_flashinfer_test_scales
+from .test_context_parallel import _set_flashinfer_test_scales
 
 _SM90 = pytest.mark.skipif(
     not current_platform.is_cuda() or not current_platform.is_device_capability(90),
@@ -83,6 +82,7 @@ def _lite_runner(vllm_runner, mode: CUDAGraphMode, **parallel):
         dtype="bfloat16",
         distributed_executor_backend="mp",
         attention_config={"backend": "FLASHMLA"},
+        enable_flashinfer_autotune=False,
         block_size=64,
         max_num_batched_tokens=256,
         max_model_len=2048,
@@ -94,10 +94,8 @@ def _lite_runner(vllm_runner, mode: CUDAGraphMode, **parallel):
     )
 
 
-def _natural_pcp_prompts(
-    model_id: str = "deepseek-ai/DeepSeek-V2-Lite-Chat",
-) -> tuple[TokensPrompt, list[TokensPrompt], TokensPrompt, TokensPrompt]:
-    """Build exact-length natural-text prompts so BF16 logits stay peaked."""
+def _passage_builder(model_id: str):
+    """Build exact-length natural-text passages so BF16 logits stay peaked."""
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(model_id)
@@ -137,13 +135,23 @@ def _natural_pcp_prompts(
         return "".join(parts)
 
     def passage(
-        intro: str, subject: str, start: int, num_tokens: int, ending: str
+        intro: str, subject: str, start: int, num_tokens: int, ending: str = ""
     ) -> list[int]:
         text = intro + " " + readings(subject, start)
-        tail = encode(ending)
+        tail = encode(ending) if ending else []
+        assert len(tail) <= num_tokens
         ids = encode(text)[: num_tokens - len(tail)] + tail
         assert len(ids) == num_tokens
         return ids
+
+    return encode, passage
+
+
+def _natural_pcp_prompts(
+    model_id: str = "deepseek-ai/DeepSeek-V2-Lite-Chat",
+) -> tuple[TokensPrompt, list[TokensPrompt], TokensPrompt, TokensPrompt]:
+    """Build exact-length natural-text prompts so BF16 logits stay peaked."""
+    encode, passage = _passage_builder(model_id)
 
     single = TokensPrompt(
         prompt_token_ids=passage(
@@ -207,9 +215,81 @@ def _natural_pcp_prompts(
     return single, batch, cold, hot
 
 
+def _natural_dcp_prompts(
+    model_id: str = "deepseek-ai/DeepSeek-V2-Lite-Chat",
+) -> list[TokensPrompt]:
+    """Build exact-length natural-text prompts across DCP interleave boundaries."""
+    _, passage = _passage_builder(model_id)
+    specs = (
+        (
+            1,
+            "Once upon a time, a traveler arrived at the village inn.",
+            "the history of the old bridge",
+            0,
+            "",
+        ),
+        (
+            63,
+            "A lighthouse guides ships safely into the harbor every night.",
+            "the visibility of the harbor lamp",
+            1,
+            "…\n\nA lighthouse guides ships safely",
+        ),
+        (
+            64,
+            "The city library opens early so students can read in quiet.",
+            "the use of the reading room",
+            2,
+            "…\n\nThe city library opens early so",
+        ),
+        (
+            65,
+            "A community garden gives neighbors a sunny plot for tomatoes.",
+            "the growth of garden tomatoes",
+            3,
+            "…\n\nA community garden gives neighbors a",
+        ),
+        (
+            127,
+            "Each spring the bird club records migrating swallows returning.",
+            "the arrival of migrating swallows",
+            4,
+            "…\n\nEach spring the bird club records",
+        ),
+        (
+            128,
+            "The town bakery fires its brick ovens before dawn for bread.",
+            "the temperature of the brick ovens",
+            5,
+            "…\n\nThe town bakery fires its brick",
+        ),
+        (
+            129,
+            "A mountain station measures wind speed across the snowy ridge.",
+            "the depth of winter snowfall",
+            6,
+            "…\n\nA mountain station measures wind speed",
+        ),
+        (
+            769,
+            "The water department publishes a monthly report on well water.",
+            "the quality of drinking water",
+            7,
+            "…\n\nThe water department publishes a monthly",
+        ),
+    )
+    prompts = []
+    for n, intro, subject, start, ending in specs:
+        ids = passage(intro, subject, start, n, ending)
+        assert len(ids) == n
+        prompts.append(TokensPrompt(prompt_token_ids=ids))
+    return prompts
+
+
 @_SM90
 @multi_gpu_test(num_gpus=2)
-def test_lite_pcp_owner_and_cache(vllm_runner):
+def test_lite_pcp_owner_and_cache(vllm_runner, monkeypatch):
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     single, batch, cold, hot = _natural_pcp_prompts()
     outputs = []
     for pcp in (1, 2):
@@ -278,9 +358,9 @@ def test_glm53_sparse_pcp_dcp(vllm_runner):
 @_SM90
 @multi_gpu_test(num_gpus=2)
 def test_lite_dcp_interleave(vllm_runner, monkeypatch):
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setenv("VLLM_USE_DIRECT_DCP_A2A", "0")
-    rng = np.random.default_rng(1)
-    prompts = [_random_prompt(rng, n) for n in (1, 63, 64, 65, 127, 128, 129, 769)]
+    prompts = _natural_dcp_prompts()
     outputs = []
     for dcp in (1, 2):
         with _lite_runner(
