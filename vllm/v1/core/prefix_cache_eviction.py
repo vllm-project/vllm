@@ -105,15 +105,17 @@ class SnapshotLRU:
         for n in (node, *reversed(older)):
             self.lru.move_to_end(n, last=False)
 
-    def finish_turn(self, tip: Snapshot, resumed: int) -> None:
-        """Keep the previous turn for rollback. If this one continued it, evict the
-        turn before it first."""
+    def finish_turn(self, tip: Snapshot, resumed: int, is_remote: bool) -> None:
+        """If this turn continued an earlier one, keep that for rollback and evict
+        the turn before it first. With a remote state, evict the earlier one first:
+        the engine that supplied the state serves rollbacks, too."""
         tip.ends_turn = True
         ends = (node for node in tip.chain() if node.ends_turn)
         last = list(itertools.islice(ends, 3))
-        if len(last) < 3 or last[1].position != resumed:
+        i = 1 if is_remote else 2
+        if len(last) <= i or not (is_remote or last[1].position == resumed):
             return
-        old = last[2]
+        old = last[i]
         if old in self.lru and len(old.children) == 1:
             del self.lru[old]
             self.deprioritized[old] = None

@@ -1124,9 +1124,27 @@ def test_load_that_ends_inside_a_dcp_block(layout: str):
         assert hits[0] == hits[1]
 
 
+def test_pd_decode_evicts_the_previous_state_first():
+    """The prefill node serves rollbacks, too."""
+    load = lambda request, local: (request.num_prompt_tokens - 1 - local, False)  # noqa: E731
+    scheduler = _connector_scheduler(load=load, role="kv_consumer")
+    other, first = (
+        _request([1000] * 100, 20, **REMOTE),
+        _request(range(100), 20, **REMOTE),
+    )
+    _run(scheduler, other)
+    _run(scheduler, first)
+    _run(scheduler, _request([*first.all_token_ids, *range(12)], 20, **REMOTE))
+    cache = _cache(scheduler)
+    assert _resumable(cache) == [112, 112, 144]
+    _take(scheduler.kv_cache_manager.block_pool)
+    assert _resumable(cache) == [112, 144]
+    assert _hit(scheduler, other.all_token_ids) == 112
+
+
 def test_pd_decode_extends_only_kv():
-    """The next turn gets a fresh state from the prefill node, so the decode node
-    keeps the KV alone."""
+    """No decode step ends at a boundary, so there is no state to keep. The KV alone
+    saves a part of the next transfer."""
     hits = []
 
     def load(request, local):
@@ -1150,7 +1168,8 @@ def test_pd_decode_extends_only_kv():
         ("kv_consumer", True, 100, 0, 112),
         ("kv_consumer", False, 100, 99, 112),
         ("kv_both", True, 100, 99, 112),
-        ("kv_consumer", True, 97, 96, 96),
+        ("kv_consumer", True, 100, 99, 112),
+        ("kv_consumer", True, 97, 96, 112),
     ],
 )
 def test_pd_decode_keeps_local_fallback(role, remote_state, length, external, expected):

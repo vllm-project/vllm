@@ -35,10 +35,7 @@ Choose a value that divides the block size of every prefix-cacheable KV cache gr
 
 Under sparse retention, a finished request on a layout without sliding windows normally retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.
 
-For disaggregated prefill and decode, a dedicated `kv_consumer` in snapshot mode can reuse attention KV when its connector supplies the recurrent state.
-With `--prefix-cache-retention-interval 0` and only attention KV and recurrent groups, a successful remote load lets the decoder retain the aligned KV prefix at normal completion without saving an extra decode checkpoint.
-A later request can skip transferring that prefix. If the connector cannot supply the new state, local computation resumes from the last complete checkpoint or starts over.
-Preemption still preserves the usual local recovery path.
+On a dedicated `kv_consumer` whose connector supplies the recurrent state, snapshot mode also keeps attention KV past the last saved state, so the next turn transfers less. This needs a model with only attention KV and recurrent groups. A turn that the prefill node does not serve resumes from the last saved state.
 
 ### Superseded Mamba state eviction
 
@@ -48,7 +45,7 @@ Both modes automatically deprioritize superseded Mamba checkpoints in multi-turn
 - **One-turn fallback protection**: when a finished request advances a conversation's cached Mamba tip, the immediate predecessor (`t-1`) stays in normal LRU to shield against small tail rollbacks (such as tool retries), while states two or more turns behind (`t-2` and older) are deprioritized.
 - **Shared-prefix protection**: shared-prefix junctions and multi-branch fork points keep normal LRU priority.
 
-Snapshot mode applies the same rule to whole snapshots: superseded snapshots are evicted first, in FIFO order, and the rest in LRU order. Evicting a shared snapshot's state preserves the KV blocks its children need.
+Snapshot mode applies the same rule to whole snapshots: superseded snapshots are evicted first, in FIFO order, and the rest in LRU order. On a dedicated `kv_consumer` whose connector supplies the state, the immediate predecessor is superseded, too, because the prefill node serves rollbacks. Evicting a shared snapshot's state preserves the KV blocks its children need.
 
 ### FlashInfer ReplaySSM
 

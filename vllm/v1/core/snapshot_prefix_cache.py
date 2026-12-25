@@ -631,9 +631,10 @@ class SnapshotCache:
         rid = request.request_id
         tip = self.tips.get(rid)
         self._move_pin(rid, None)
-        self.remote_state.discard(rid)
         self.loads.pop(rid, None)
         resumed = self.resumed.pop(rid, 0)
+        is_remote = rid in self.remote_state
+        self.remote_state.discard(rid)
         if tip is None or not tip.alive:
             return
         reads_from, branch_from = map(self._windows_from, (tip.position, resumed))
@@ -656,7 +657,7 @@ class SnapshotCache:
             # the parent. Evict the tip first.
             self.eviction.touch(tip.parent)
         if completed_turn:
-            self.eviction.finish_turn(tip, resumed)
+            self.eviction.finish_turn(tip, resumed, is_remote)
 
     def emit_hit_events(
         self, request: Request, tables: Sequence[Sequence[KVCacheBlock]], length: int

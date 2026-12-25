@@ -157,36 +157,25 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             RequestStatus.FINISHED_REPETITION,
         )
 
-    def _keep_kv_only(self, request: Request) -> bool:
-        """A dedicated consumer receives fresh recurrent state on the next turn."""
-        return (
-            self._completed_turn(request)
-            and self.retention_interval == 0
-            and not request.has_failed_kv_load
-            and request.request_id in self.snapshot_cache.remote_state
-        )
-
-    def cache_retained_blocks(self, request: Request) -> None:
-        if not self._keep_kv_only(request):
-            super().cache_retained_blocks(request)
-
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         # Finish cache bookkeeping while the managers still hold the blocks.
         cache = self.snapshot_cache
         rid = request.request_id
-        if self._keep_kv_only(request):
-            # Hash lookahead can leave a computed tail without a prefix key, and
-            # the connector can reuse only a scheduler-aligned prefix.
+        for manager in self.single_type_managers:
+            manager.cache_blocks_on_free(request)
+        # Windows borrowed from a sibling can appear behind the tried ones.
+        self._commit_snapshots(request)
+        completed_turn = self._completed_turn(request)
+        if completed_turn and rid in cache.remote_state:
+            # The next state comes from the prefill node, so attention KV past the
+            # last one here saves a part of that transfer. Hash lookahead can leave
+            # a computed tail without a prefix key, and the connector can reuse
+            # only a scheduler-aligned prefix.
             hashed = len(request.block_hashes) * self.hash_block_size
             processed = min(request.num_processed_tokens, hashed)
             end = round_down(processed, self.scheduler_block_size)
             if end > cache.committed_length(rid):
                 cache.commit(request, end, self.get_blocks(rid), kv_only=True)
-        else:
-            for manager in self.single_type_managers:
-                manager.cache_blocks_on_free(request)
-            # Windows borrowed from a sibling can appear behind the tried ones.
-            self._commit_snapshots(request)
-        cache.finish_request(request, self._completed_turn(request))
+        cache.finish_request(request, completed_turn)
         tables = [m.pop_blocks_for_free(rid) for m in self.single_type_managers]
         return list(chain.from_iterable(reversed(trim_null_head(t)) for t in tables))
