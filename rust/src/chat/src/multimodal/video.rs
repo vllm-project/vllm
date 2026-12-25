@@ -132,8 +132,10 @@ impl MultimodalModelInfo {
     ) -> Result<PreprocessedEncoderInputs> {
         let processor = Arc::clone(&support.processor);
         let needs_frame_indices = support.spec.field_layout_for("frames_indices").is_some();
+        let permit = super::media_permit_for_blocking();
 
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             // Request-scoped clip facts travel per call; the checkpoint's
             // config is bound in the processor.
             let clip_options = VideoClipOptions {

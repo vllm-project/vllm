@@ -29,6 +29,7 @@ use llm_multimodal::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
+use tokio::sync::OwnedSemaphorePermit;
 use tracing::{Instrument as _, warn};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::{
@@ -73,6 +74,25 @@ pub type MmProcessorCache = MmProcessorShmCache<MmCacheItem>;
 
 /// One request's pins on the [`MmProcessorCache`] items its media uses.
 pub type MmCachePins = vllm_mm_cache::MmCachePins<MmCacheItem>;
+
+tokio::task_local! {
+    /// Keeps the request's media permit alive while blocking preprocessing
+    /// tasks continue after the request future is cancelled.
+    static MEDIA_PERMIT: Arc<OwnedSemaphorePermit>;
+}
+
+/// Run media preparation with a permit shared by its blocking tasks.
+pub(crate) async fn with_media_permit<T>(
+    permit: OwnedSemaphorePermit,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    MEDIA_PERMIT.scope(Arc::new(permit), future).await
+}
+
+/// Clone the current request's media permit for a blocking task.
+pub(super) fn media_permit_for_blocking() -> Option<Arc<OwnedSemaphorePermit>> {
+    MEDIA_PERMIT.try_with(Arc::clone).ok()
+}
 
 /// One prepared media item as the SHM processor cache takes and returns it.
 ///
@@ -1733,7 +1753,7 @@ mod tests {
     use std::sync::Arc;
 
     use expect_test::expect;
-    use llm_multimodal::TokenId;
+    use llm_multimodal::{TokenId, TransformError};
     use serde_json::json;
     use vllm_tokenizer::test_utils::TestTokenizer;
 
@@ -1966,6 +1986,98 @@ mod tests {
             0,
             "tokenize must not put into the shm cache"
         );
+    }
+
+    struct BlockingVisionProcessor {
+        started: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl VisionPreProcessor for BlockingVisionProcessor {
+        fn default_mean(&self) -> [f64; 3] {
+            [0.0; 3]
+        }
+
+        fn default_std(&self) -> [f64; 3] {
+            [1.0; 3]
+        }
+
+        fn preprocess(
+            &self,
+            _images: &[&::image::DynamicImage],
+        ) -> std::result::Result<PreprocessedEncoderInputs, TransformError> {
+            self.started.lock().unwrap().send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            Err(TransformError::EmptyBatch)
+        }
+
+        fn calculate_num_tokens(
+            &self,
+            _width: u32,
+            _height: u32,
+        ) -> std::result::Result<usize, TransformError> {
+            Ok(1)
+        }
+
+        fn model_name(&self) -> &'static str {
+            "blocking-test"
+        }
+    }
+
+    /// Cancelling a request must not release its media permit while the
+    /// blocking preprocessing it started is still running.
+    #[tokio::test]
+    async fn media_preparation_keeps_permit_for_cancelled_blocking_task() {
+        use super::cache::TEST_PNG_BASE64;
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut info = qwen3_vl_info();
+        info.image.as_mut().expect("qwen3-vl image support").processor =
+            Arc::new(BlockingVisionProcessor {
+                started: std::sync::Mutex::new(started_tx),
+                release: std::sync::Mutex::new(release_rx),
+            });
+        let processor = ChatRequestProcessor::new(
+            Arc::new(MmTestBackend { info }),
+            Some(ModelDtype::Float32),
+            Some(4096),
+        )
+        .with_media_concurrency(std::num::NonZeroUsize::MIN);
+        let permits = Arc::clone(&processor.media_permits);
+        let request = ChatRequest {
+            messages: vec![ChatMessage::user(vec![ChatContentPart::ImageUrl {
+                image_url: format!("data:image/png;base64,{TEST_PNG_BASE64}"),
+                detail: None,
+                uuid: None,
+            }])],
+            ..ChatRequest::for_test()
+        };
+
+        let mut prepare = Box::pin(processor.prepare_for_tokenization(request));
+        let started = tokio::task::spawn_blocking(move || started_rx.recv().unwrap());
+        tokio::select! {
+            _ = &mut prepare => panic!("media prepared without blocking"),
+            _ = started => {}
+        }
+
+        drop(prepare);
+        assert!(
+            permits.try_acquire().is_err(),
+            "media permit released while blocking preprocessing is still running"
+        );
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if permits.try_acquire().is_ok() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("media permit should be released after preprocessing finishes");
     }
 
     /// Media preparation waits for a free media permit, so a burst of media

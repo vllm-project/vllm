@@ -74,9 +74,13 @@ impl MultimodalModelInfo {
     ) -> Result<PreprocessedEncoderInputs> {
         let processor = Arc::clone(&support.processor);
         let clips = clips.to_vec();
-        tokio::task::spawn_blocking(move || Ok(processor.preprocess(&clips)?))
-            .await
-            .map_err(|error| multimodal!("audio preprocessing task failed: {error}"))?
+        let permit = super::media_permit_for_blocking();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            Ok(processor.preprocess(&clips)?)
+        })
+        .await
+        .map_err(|error| multimodal!("audio preprocessing task failed: {error}"))?
     }
 }
 
