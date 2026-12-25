@@ -118,7 +118,7 @@ Every route checks its amd-kernels entry's blocker and runs the stock path
 | `ergo_aux_staging` | concatenation of DSpark aux hidden states and DBO micro-batch outputs | all | |
 | `ergo_lm_head` | TP8 `lm_head` shard GEMM (weight permuted in place at load, so every caller uses it) | all | |
 | `ergo_draft_markov` | the k sequential DSpark Markov steps in one launch | all | |
-| `ergo_draft_markov_sharded` | FP32 draft head: draft `lm_head` + Markov chain over the vocab shards (Triton), writing the replicated cache | all draft steps | |
+| `ergo_draft_markov_sharded` | FP32 draft head: draft `lm_head` + Markov chain over the vocab shards (Triton), writing the draft-logits cache (replicated, or the verifying rank's rows under batch-sharded sampling) | all draft steps | |
 | `ergo_draft_attention` | drafter sliding-window draft-block attention (TRITON_ATTN) | all | |
 | `ergo_draft_context_store` | drafter context K norm, RoPE and the K/V inserts of all draft layers | any | |
 

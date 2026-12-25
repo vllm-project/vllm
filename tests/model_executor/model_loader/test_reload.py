@@ -1850,6 +1850,7 @@ class TestModelHookOnSplitLoad:
             wrapper.base_layer = torch.nn.Linear(2, 2, bias=False)
         engine = object.__new__(SparseNCCLWeightTransferEngine)
         engine.model = model
+        engine._plan_metadata = None
 
         engine.start_weight_update()
         for name, value in (("a.weight", 5.0), ("b.weight", 6.0)):

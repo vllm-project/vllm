@@ -10,6 +10,7 @@ import torch
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
+    lm_head_quant_config,
     quantized_lm_head_copy,
     refresh_quantized_lm_heads,
 )
@@ -19,8 +20,10 @@ from vllm.model_executor.model_loader.reload import (
     initialize_layerwise_reload,
     record_metadata_for_reloading,
 )
+from vllm.model_executor.model_loader.weight_checksum import compute_tensor_digests
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.spec_decode.eagle.utils import share_target_lm_head
 from vllm.v1.worker.gpu_worker import Worker
 
 # Not a multiple of the vocab padding, so the head has padded rows.
@@ -33,6 +36,11 @@ requires_nvfp4 = pytest.mark.skipif(
     not current_platform.is_cuda(), reason="nvfp4 needs a CUDA W4A16 kernel"
 )
 NVFP4 = pytest.param("nvfp4_weight_only", marks=requires_nvfp4)
+# ROCm's FP8 W8A16 kernel dequantizes, which weight-only PTPC rejects.
+requires_cuda_w8a16 = pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="FP8 W8A16 needs a CUDA kernel"
+)
+FP8_WEIGHT_ONLY = {"weight": "fp8_per_channel_static", "activation": None}
 
 
 def _target_head(monkeypatch, seed: int = 0) -> ParallelLMHead:
@@ -48,7 +56,7 @@ def _target_head(monkeypatch, seed: int = 0) -> ParallelLMHead:
     return head.to("cuda", torch.bfloat16)
 
 
-def _copy(head: ParallelLMHead, quantization: str) -> ParallelLMHead:
+def _copy(head: ParallelLMHead, quantization: str | dict) -> ParallelLMHead:
     """`quantized_lm_head_copy` with a `quantization_config.draft_lm_head`."""
     spec = QuantizationConfigArgs(lm_head=quantization).lm_head
     assert spec is not None
@@ -64,6 +72,8 @@ def _tensors(module: torch.nn.Module) -> dict[str, torch.Tensor]:
     ("quantization", "max_rel_err", "min_top1"),
     [
         ("fp8_per_channel", 0.05, 0.9),
+        # Weight-only (W8A16).
+        pytest.param(FP8_WEIGHT_ONLY, 0.05, 0.9, marks=requires_cuda_w8a16),
         pytest.param("nvfp4_weight_only", 0.15, 0.75, marks=requires_nvfp4),
         # Mixed-precision kernels, which need the copy's weight layout.
         ("int8_per_channel_static", 0.05, 0.9),
@@ -92,6 +102,32 @@ def test_tracks_bf16_head_through_logits_processor(
     top1 = (out.argmax(-1) == ref.argmax(-1)).float().mean().item()
     assert rel_err < max_rel_err
     assert top1 > min_top1
+
+
+@requires_cuda
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="a ROCm model")
+def test_dsv41_target_logits_run_on_the_draft_fp8_copy(
+    default_vllm_config, dist_init, monkeypatch
+):
+    from vllm.models.deepseek_v41.amd.model import DeepseekV41LLMForCausalLM
+
+    target = object.__new__(DeepseekV41LLMForCausalLM)
+    torch.nn.Module.__init__(target)
+    target.lm_head = _target_head(monkeypatch)
+    target.logits_processor = LogitsProcessor(VOCAB)
+    hidden = torch.randn(12, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    bf16 = target.logits_processor(target.lm_head, hidden)
+    assert torch.equal(target.compute_logits(hidden), bf16)
+
+    drafter = torch.nn.Module()
+    drafter.lm_head = _copy(target.lm_head, "fp8_per_channel")
+    target.use_quantized_lm_head(drafter.lm_head)
+
+    fp8 = target.logits_processor(drafter.lm_head, hidden)
+    assert not torch.equal(fp8, bf16)
+    assert torch.equal(target.compute_logits(hidden), fp8)
+    assert torch.equal(target.compute_logits_local(hidden)[:, :VOCAB], fp8)
+    assert drafter.lm_head not in target.modules()
 
 
 @requires_cuda
@@ -138,6 +174,7 @@ def _draft_update_worker(vllm_config, drafter: torch.nn.Module, **engine) -> Wor
     worker._incomplete_weight_updates = set()
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
+    worker._staging_future = None
     worker._set_draft_weight_update_target = lambda: None  # type: ignore[method-assign]
     return worker
 
@@ -165,6 +202,59 @@ def test_draft_weight_update_refreshes_copy(
     expected = _tensors(_copy(head, "fp8_per_channel"))
     for name, tensor in _tensors(drafter.lm_head).items():
         assert torch.equal(tensor, expected[name]), name
+
+
+@requires_cuda
+@pytest.mark.parametrize("quantization", ["fp8_per_channel", NVFP4])
+def test_draft_reset_recovers_quantized_head_without_loading_source(
+    default_vllm_config, dist_init, monkeypatch, quantization
+):
+    """A draft reset zeroes the head copy; a draft update without lm_head
+    re-derives it from the untouched target head."""
+    target, drafter = torch.nn.Module(), torch.nn.Module()
+    target.lm_head = _target_head(monkeypatch)
+    drafter.private = torch.nn.Linear(1, 1, bias=False, device="cuda")
+    torch.nn.init.ones_(drafter.private.weight)
+    record_metadata_for_reloading(target)
+    record_metadata_for_reloading(drafter)
+    drafter.lm_head = draft_head = _copy(target.lm_head, quantization)
+    ptrs = {name: t.data_ptr() for name, t in _tensors(draft_head).items()}
+    target_before, draft_before = (
+        compute_tensor_digests(target),
+        compute_tensor_digests(drafter),
+    )
+    private_weight = drafter.private.weight.detach().clone()
+
+    worker = _draft_update_worker(
+        default_vllm_config,
+        drafter,
+        start_weight_update=lambda: initialize_layerwise_reload(drafter),
+        update_weights=lambda _: drafter.private.weight.weight_loader(
+            drafter.private.weight, private_weight
+        ),
+        finish_weight_update=lambda: finalize_layerwise_reload(drafter, None),
+    )
+    worker.speculative_config = SimpleNamespace(
+        draft_model_config=object(), prefill_context_kv_only=False
+    )
+    worker.model_runner = SimpleNamespace(
+        get_model=lambda: target, get_draft_model=lambda: drafter
+    )
+    worker.reset_weights("draft")
+    assert (
+        compute_tensor_digests(drafter)["lm_head.weight"]
+        != draft_before["lm_head.weight"]
+    )
+    assert compute_tensor_digests(target) == target_before
+
+    worker.start_draft_weight_update()
+    worker.update_weights({})
+    worker.finish_weight_update()
+
+    assert drafter.lm_head is draft_head
+    assert compute_tensor_digests(target) == target_before
+    assert compute_tensor_digests(drafter) == draft_before
+    assert {name: t.data_ptr() for name, t in _tensors(draft_head).items()} == ptrs
 
 
 @requires_cuda
@@ -234,3 +324,54 @@ def test_layerwise_reload_of_drafter_keeps_copy(
     assert after.keys() == before.keys()
     for name, tensor in before.items():
         assert torch.equal(after[name], tensor), name
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("quantization", "min_top1"),
+    [
+        ("fp8_per_channel", 0.9),
+        pytest.param("nvfp4_weight_only", 0.75, marks=requires_nvfp4),
+    ],
+)
+def test_quantized_draft_head_with_fp32_target_head(
+    default_vllm_config, dist_init, monkeypatch, quantization, min_top1
+):
+    """With an fp32 target head (`head_dtype=float32`), the drafter's quantized
+    copy runs its own kernel and returns fp32 logits like the target head. The
+    target's own logits still need an unquantized head."""
+    head = _target_head(monkeypatch)
+    target_processor = LogitsProcessor(VOCAB)
+    drafter = torch.nn.Module()
+    drafter.logits_processor = LogitsProcessor(VOCAB)
+    for processor in (target_processor, drafter.logits_processor):
+        processor.head_dtype = torch.float32
+    spec = QuantizationConfigArgs(lm_head=quantization).lm_head
+    draft_head = share_target_lm_head(drafter, head, spec)
+
+    hidden = torch.randn(2048, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    ref = target_processor(head, hidden)
+    out = drafter.logits_processor(draft_head, hidden)
+    assert ref.dtype == out.dtype == torch.float32
+    assert (out.argmax(-1) == ref.argmax(-1)).float().mean().item() > min_top1
+    with pytest.raises(ValueError, match="unquantized"):
+        target_processor(draft_head, hidden)
+
+
+@requires_cuda
+def test_quantized_target_head_with_fp32_head_dtype_raises(
+    default_vllm_config, dist_init, monkeypatch
+):
+    """Only the drafter is exempt: a quantized target head cannot run in
+    `head_dtype`, so it must not silently fall back to the model dtype."""
+    _target_head(monkeypatch)
+    spec = QuantizationConfigArgs(lm_head="fp8_per_channel").lm_head
+    assert spec is not None
+    head = ParallelLMHead(
+        VOCAB, HIDDEN, disable_tp=True, quant_config=lm_head_quant_config(spec)
+    )
+    logits_processor = LogitsProcessor(VOCAB)
+    logits_processor.head_dtype = torch.float32
+    hidden = torch.randn(4, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="unquantized lm_head"):
+        logits_processor(head, hidden)
