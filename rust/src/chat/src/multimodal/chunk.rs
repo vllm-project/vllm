@@ -1,29 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Native patch-budget video chunking in the Rust multimodal processor.
+//! Native patch-budget multimodal chunking in the Rust multimodal processor.
 
 use llm_multimodal::{ModelSpecificValue, PreprocessedEncoderInputs, PromptReplacement};
 
 use super::PreparedMedia;
 use crate::error::{Result, multimodal};
 
-/// How a model's preprocessed video splits along its temporal unit axis.
+/// How a model's preprocessed multimodal item splits along its independent unit axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct VideoChunkSpec {
-    /// Name of the `[1, 3]` i64 grid tensor `(t, h, w)` (e.g. `"video_grid_thw"`).
+pub(crate) struct ChunkSpec {
+    /// Name of the `[1, 3]` i64 grid tensor `(units, h, w)` (e.g. `"video_grid_thw"`).
     pub grid_key: &'static str,
-    /// Extra `model_specific` tensors whose first axis scales proportionally with `t`.
+    /// Extra `model_specific` tensors whose first axis scales proportionally with `units`.
     pub sliced_keys: &'static [&'static str],
 }
 
-/// Split one preprocessed video clip into K `(replacement, preprocessed, mm_hash)`
-/// chunks under `max_patches`, returning the single unsplit clip when it fits.
+/// Split one preprocessed multimodal item into K `(replacement, preprocessed, mm_hash)`
+/// chunks under `max_patches`, returning the single unsplit item when it fits.
 ///
 /// Chunk 0 keeps `mm_hash` so SHM cache lookup and FIFO eviction stay keyed on
 /// the parent media hash; subsequent chunks use `{mm_hash}@chunk={index}`.
-pub(super) fn chunk_preprocessed_video(
-    spec: VideoChunkSpec,
+pub(super) fn chunk_preprocessed_item(
+    spec: ChunkSpec,
     max_patches: usize,
     embed_token_id: u32,
     replacement: PromptReplacement,
@@ -62,7 +62,7 @@ pub(super) fn chunk_preprocessed_video(
     let split_inputs = preprocessed
         .encoder_input
         .split_axis0(&patch_lengths)
-        .map_err(|error| multimodal!("failed to split video encoder input: {error}"))?;
+        .map_err(|error| multimodal!("failed to split encoder input: {error}"))?;
 
     let mut chunks = Vec::with_capacity(spans.len());
     let mut token_start = 0;
@@ -244,8 +244,8 @@ mod tests {
         };
 
         let make_chunks = || -> Result<Vec<(PromptReplacement, PreparedItem)>> {
-            chunk_preprocessed_video(
-                info.video_chunk_spec.unwrap(),
+            chunk_preprocessed_item(
+                support.spec.chunk_spec.unwrap(),
                 32,
                 placeholder.embed_token_id,
                 replacement.clone(),

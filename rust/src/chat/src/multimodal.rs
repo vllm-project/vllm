@@ -55,7 +55,7 @@ mod timing;
 mod tracker;
 mod video;
 
-use self::chunk::{VideoChunkSpec, expand_chunked_markers};
+use self::chunk::{ChunkSpec, expand_chunked_markers};
 use self::expand::expand_prompt_token_ids;
 pub use self::input::MultimodalInput;
 pub(crate) use self::models::register_builtin;
@@ -162,7 +162,6 @@ pub struct MultimodalModelInfo {
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
-    video_chunk_spec: Option<VideoChunkSpec>,
     mm_encoder_max_patches_per_chunk: Option<usize>,
 }
 
@@ -276,6 +275,7 @@ struct ResolvedMultimodalSpec {
     /// differs from the per-modality default (e.g. `"patches"` for
     /// DeepSeek-V4.1 images).
     encoder_input_key: Option<String>,
+    chunk_spec: Option<ChunkSpec>,
 }
 
 impl ResolvedMultimodalSpec {
@@ -286,6 +286,7 @@ impl ResolvedMultimodalSpec {
             field_layouts: raw.encoder_field_layouts_for(modality),
             keep_on_cpu_keys: raw.keep_on_cpu_keys_for(modality).into_iter().collect(),
             encoder_input_key: raw.encoder_input_key_for(modality),
+            chunk_spec: None,
         }
     }
 
@@ -676,13 +677,23 @@ impl MultimodalModelInfo {
         media_access: &MediaAccess,
         registry: &MultimodalRegistry,
     ) -> Result<Option<Self>> {
-        let (image, video) = Self::resolve_vision_lanes(
+        let (mut image, mut video) = Self::resolve_vision_lanes(
             &context,
             model_spec,
             preprocessor_config,
             video_preprocessor_config,
         )?;
-        let audio = Self::resolve_audio_lane(&context, model_spec, &audio_preprocessor_config)?;
+        let mut audio = Self::resolve_audio_lane(&context, model_spec, &audio_preprocessor_config)?;
+        let metadata = context.metadata();
+        if let Some(image) = image.as_mut() {
+            image.spec.chunk_spec = registry.chunk_spec(&metadata, MmModality::Image);
+        }
+        if let Some(video) = video.as_mut() {
+            video.spec.chunk_spec = registry.chunk_spec(&metadata, MmModality::Video);
+        }
+        if let Some(audio) = audio.as_mut() {
+            audio.spec.chunk_spec = registry.chunk_spec(&metadata, MmModality::Audio);
+        }
 
         // The engine accepts the modalities the spec declares for this
         // checkpoint (read from its config), except those limited to 0.
@@ -770,8 +781,6 @@ impl MultimodalModelInfo {
             })
             .collect();
 
-        let video_chunk_spec = registry.video_chunk_spec(&context.metadata());
-
         Ok(Some(Self {
             context,
             placeholder_token_ids,
@@ -781,7 +790,6 @@ impl MultimodalModelInfo {
             unserved_modalities,
             media_connector,
             item_limits,
-            video_chunk_spec,
             mm_encoder_max_patches_per_chunk: None,
         }))
     }

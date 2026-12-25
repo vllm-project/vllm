@@ -36,6 +36,9 @@ impl MultimodalModelInfo {
             .audio
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Audio))?;
+        if support.spec.chunk_spec.is_some() && self.mm_encoder_max_patches_per_chunk.is_some() {
+            todo!("audio chunking is not implemented yet");
+        }
 
         self.prepare_media(
             Modality::Audio,

@@ -13,7 +13,7 @@
 
 use llm_multimodal::PreProcessorConfig;
 
-use super::chunk::VideoChunkSpec;
+use super::chunk::ChunkSpec;
 use super::{MmModality, MultimodalRegistry};
 
 mod hy_v4_vl;
@@ -55,9 +55,10 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
     }
 
     for model_type in ["glm53_flash", "glm5_next"] {
-        registry.set_video_chunk_spec(
+        registry.set_chunk_spec(
             model_type,
-            VideoChunkSpec {
+            MmModality::Video,
+            ChunkSpec {
                 grid_key: "video_grid_thw",
                 sliced_keys: &[],
             },

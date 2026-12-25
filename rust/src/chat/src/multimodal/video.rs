@@ -18,7 +18,7 @@ use vllm_engine_core_client::protocol::multimodal::{
     MmSlice, SliceSpec,
 };
 
-use super::chunk::chunk_preprocessed_video;
+use super::chunk::chunk_preprocessed_item;
 use super::timing::MM_STAGE_TARGET;
 use super::{
     MmCachePins, MultimodalModelInfo, PreparedItem, PreparedMedia, RawMediaInput,
@@ -92,7 +92,7 @@ impl MultimodalModelInfo {
     }
 
     /// Preprocess one video clip, emitting multiple `(replacement, item)` chunks
-    /// when a `VideoChunkSpec` and patch budget are configured.
+    /// when a `ChunkSpec` and patch budget are configured.
     async fn preprocess_video_chunks(
         &self,
         support: &VisionModalitySupport,
@@ -101,8 +101,8 @@ impl MultimodalModelInfo {
         model_dtype: ModelDtype,
     ) -> Result<Vec<(PromptReplacement, PreparedItem)>> {
         let (replacement, preprocessed) = self.preprocess_video_raw(support, clip).await?;
-        let parts = match self.video_chunk_spec.zip(self.mm_encoder_max_patches_per_chunk) {
-            Some((spec, max_patches)) => chunk_preprocessed_video(
+        let parts = match support.spec.chunk_spec.zip(self.mm_encoder_max_patches_per_chunk) {
+            Some((spec, max_patches)) => chunk_preprocessed_item(
                 spec,
                 max_patches,
                 support.placeholder.embed_token_id,
