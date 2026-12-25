@@ -2682,13 +2682,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return self.kv_connector.add_kv_checksums(output)
 
         assert self.pooling_runner is not None
-        pooler_output, finished_mask = self.pooling_runner.pool(
+        pooler_output, finished_mask, pooler_failed_reqs = self.pooling_runner.pool(
             hidden_states, input_batch, self.req_states
         )
 
         # Build the model runner output.
         model_runner_output = ModelRunnerOutput(
             req_ids=input_batch.req_ids,
+            pooler_failed_reqs=pooler_failed_reqs or None,
             kv_connector_output=kv_connector_output,
             ec_connector_output=ec_connector_output,
             cudagraph_stats=cudagraph_stats,

@@ -2699,6 +2699,7 @@ class Scheduler(SchedulerInterface):
         num_drafted_tokens_per_req = model_runner_output.num_drafted_tokens_per_req
         num_verified_tokens_per_req = model_runner_output.num_verified_tokens_per_req
         pooler_outputs = model_runner_output.pooler_output
+        pooler_failed_reqs = model_runner_output.pooler_failed_reqs
         num_nans_in_logits = model_runner_output.num_nans_in_logits
         kv_connector_output = model_runner_output.kv_connector_output
         ec_connector_output = model_runner_output.ec_connector_output
@@ -2853,6 +2854,9 @@ class Scheduler(SchedulerInterface):
             # Frees inputs held back by pending output placeholders.
             if request.has_encoder_inputs:
                 self._free_encoder_inputs(request)
+
+            if pooler_failed_reqs and req_id in pooler_failed_reqs:
+                continue
 
             stopped = False
             num_logprob_positions = None
@@ -3055,6 +3059,13 @@ class Scheduler(SchedulerInterface):
 
         request_errors = self.grammar_compile_error_reqs
         self.grammar_compile_error_reqs = {}
+        if pooler_failed_reqs:
+            for req_id, message in pooler_failed_reqs.items():
+                request_errors[req_id] = RequestError(
+                    code="late_interaction_query_cache_miss",
+                    message=message,
+                    retryable=True,
+                )
         error_req_ids = set(request_errors)
         error_req_ids.update(self.encoder_cache_mismatch_reqs)
         self.encoder_cache_mismatch_reqs.clear()

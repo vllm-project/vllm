@@ -2117,6 +2117,98 @@ def test_async_pooling_cache_miss_does_not_fail_output_processor():
     assert not output_processor.has_unfinished_requests()
 
 
+@pytest.mark.skip_global_cleanup
+def test_pooling_request_error_preserves_error_sync_and_async():
+    from vllm.exceptions import RetryableRequestError
+    from vllm.outputs import RequestError
+
+    miss_error = RequestError(
+        code="late_interaction_query_cache_miss",
+        message="late-interaction query cache miss for key 'q-0'.",
+        retryable=True,
+    )
+
+    # 1) Synchronous LLMEngine path (no per-request queue).
+    sync_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    for req_id in ("missed", "ok"):
+        sync_processor.add_request(
+            EngineCoreRequest(
+                request_id=f"{req_id}-int",
+                external_req_id=req_id,
+                prompt_token_ids=[1, 2],
+                mm_features=None,
+                arrival_time=0,
+                lora_request=None,
+                cache_salt=None,
+                data_parallel_rank=None,
+                sampling_params=None,
+                pooling_params=PoolingParams(task="token_embed"),
+            ),
+            prompt=None,
+        )
+
+    processed = sync_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="missed-int",
+                new_token_ids=[],
+                finish_reason=FinishReason.ERROR,
+                error=miss_error,
+            ),
+            EngineCoreOutput(
+                request_id="ok-int",
+                new_token_ids=[],
+                pooling_output=torch.tensor(3.5),
+                finish_reason=FinishReason.STOP,
+            ),
+        ]
+    )
+    assert len(processed.request_outputs) == 2
+    failed, succeeded = processed.request_outputs
+    assert isinstance(failed, PoolingRequestOutput)
+    assert failed.error == miss_error
+    assert isinstance(succeeded, PoolingRequestOutput)
+    assert succeeded.error is None
+    assert torch.equal(succeeded.outputs.data, torch.tensor(3.5))
+    assert not sync_processor.has_unfinished_requests()
+
+    # 2) AsyncLLM path (RequestOutputCollector queue).
+    async_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    queue = RequestOutputCollector(
+        output_kind=RequestOutputKind.FINAL_ONLY,
+        request_id="missed-async-int",
+    )
+    async_processor.add_request(
+        EngineCoreRequest(
+            request_id="missed-async-int",
+            external_req_id="missed-async",
+            prompt_token_ids=[1, 2],
+            mm_features=None,
+            arrival_time=0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+            sampling_params=None,
+            pooling_params=PoolingParams(task="token_embed"),
+        ),
+        prompt=None,
+        queue=queue,
+    )
+    async_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="missed-async-int",
+                new_token_ids=[],
+                finish_reason=FinishReason.ERROR,
+                error=miss_error,
+            )
+        ]
+    )
+    with pytest.raises(RetryableRequestError, match="query cache miss"):
+        queue.get_nowait()
+    assert not async_processor.has_unfinished_requests()
+
+
 @pytest.mark.parametrize(
     "output_kind", [RequestOutputKind.DELTA, RequestOutputKind.FINAL_ONLY]
 )

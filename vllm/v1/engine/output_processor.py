@@ -842,18 +842,16 @@ class OutputProcessor:
             if engine_core_output.spec_decode_metrics is not None:
                 req_state.spec_decode_metrics = engine_core_output.spec_decode_metrics
 
-            request_error = None
-            if (
-                req_state.detokenizer is None
-                and engine_core_output.mm_cache_miss_hashes
-                and finish_reason == FinishReason.ERROR
-            ):
-                request_error = RequestError(
-                    code="multimodal_cache_miss",
-                    message="Multi-modal processor cache miss.",
-                    retryable=True,
-                )
-                pooling_output = EMPTY_CPU_TENSOR
+            request_error = error
+            if req_state.detokenizer is None and finish_reason == FinishReason.ERROR:
+                if request_error is None and engine_core_output.mm_cache_miss_hashes:
+                    request_error = RequestError(
+                        code="multimodal_cache_miss",
+                        message="Multi-modal processor cache miss.",
+                        retryable=True,
+                    )
+                if pooling_output is None:
+                    pooling_output = EMPTY_CPU_TENSOR
 
             if pooling_output is None:
                 assert req_state.detokenizer is not None

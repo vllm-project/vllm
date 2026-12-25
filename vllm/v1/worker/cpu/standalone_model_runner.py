@@ -1295,7 +1295,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
 
         assert hidden_states is not None
         assert self.pooling_runner is not None
-        pooler_output, finished_mask = self.pooling_runner.pool(
+        pooler_output, finished_mask, pooler_failed_reqs = self.pooling_runner.pool(
             hidden_states, input_batch, self.req_states
         )
 
@@ -1310,6 +1310,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
                 None if output is None or not is_finished else output
                 for output, is_finished in zip(outputs, finished_mask, strict=True)
             ],
+            pooler_failed_reqs=pooler_failed_reqs or None,
             kv_connector_output=kv_connector_output,
             ec_connector_output=ec_connector_output,
         )
