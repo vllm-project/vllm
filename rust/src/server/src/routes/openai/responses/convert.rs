@@ -1397,6 +1397,46 @@ mod tests {
         );
     }
 
+    /// `function_call_output` now lowers through `convert_content_parts`, so a
+    /// tool result follows exactly the same validation rules as message
+    /// content: the shared image checks reject the cases below and report the
+    /// failure on the `input` parameter, as the Python frontend does.
+    #[test]
+    fn tool_output_parts_follow_the_shared_rejection_rules() {
+        for (output, message) in [
+            (
+                json!([{"type": "input_image", "file_id": "file_123"}]),
+                "input_image parts with file_id are not supported; pass an image_url instead.",
+            ),
+            (
+                json!([{"type": "input_image"}]),
+                "input_image parts require 'image_url'.",
+            ),
+            (
+                json!([{"type": "input_file", "file_id": "file_123"}]),
+                "input_file parts are not supported by this frontend.",
+            ),
+        ] {
+            let input = serde_json::from_value(json!([
+                {"role": "user", "content": "look"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": output
+                }
+            ]))
+            .expect("deserialize Responses input");
+
+            let error = match convert_input(&None, input, &mut ResponsesToolNames::default(), &[]) {
+                Ok(_) => panic!("unsupported tool output part must be rejected: {output}"),
+                Err(error) => error,
+            };
+            let response = error.to_error_response();
+            assert_eq!(response.error.param.as_deref(), Some("input"), "{output}");
+            assert_eq!(response.error.message, message, "{output}");
+        }
+    }
+
     #[test]
     fn each_assistant_message_holds_text_of_one_phase() {
         let messages = convert_messages(json!([
