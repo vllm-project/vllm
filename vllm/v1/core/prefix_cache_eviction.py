@@ -22,6 +22,9 @@ class SnapshotLRU:
     def __init__(self) -> None:
         self.deprioritized: OrderedDict[Snapshot, None] = OrderedDict()
         self.lru: OrderedDict[Snapshot, None] = OrderedDict()
+        # The same order for pools with only attention KV. A scan takes out those
+        # that cannot free any until their children are gone.
+        self.leaves: OrderedDict[Snapshot, None] = OrderedDict()
         self.clock = 0
 
     def __iter__(self) -> Iterator[Snapshot]:
@@ -30,37 +33,44 @@ class SnapshotLRU:
     def clear(self) -> None:
         self.deprioritized.clear()
         self.lru.clear()
+        self.leaves.clear()
 
     def discard(self, node: Snapshot) -> None:
         self.lru.pop(node, None)
         self.deprioritized.pop(node, None)
+        self.leaves.pop(node, None)
 
     def add(self, node: Snapshot, queue: bool = True) -> None:
         """`node` was used just now. Queue it unless it cannot free anything."""
         if queue:
-            self.lru[node] = None
+            self.lru[node] = self.leaves[node] = None
         self.touch(node)
 
     def touch(self, node: Snapshot) -> None:
         self.clock += 1
         node.last_use = self.clock
-        if node in self.lru:
-            self.lru.move_to_end(node)
+        for order in (self.lru, self.leaves):
+            if node in order:
+                order.move_to_end(node)
 
     def select(self, cache: SnapshotCache, gids: Sequence[int]) -> list[Snapshot]:
         """Choose the next snapshots that free blocks of the groups in `gids`.
         Pass over those that free none, as evicting them would not help."""
         together: list[Snapshot] = []
         holders: dict[int, list[Snapshot]] = {}
-        passed = set()
+        parents = []
         unused = []
         victims: list[Snapshot] = []
         has_states = not cache.layout.state_groups.keys().isdisjoint(gids)
-        for node in self:
-            if not has_states:
-                passed.add(node)
-            if node.children and not (has_states or cache.layout.sub_block):
+        sizes = cache.layout.block_sizes
+        # Then snapshots with children free nothing here.
+        only_leaves = not has_states and all(
+            sizes[gid] <= cache.layout.alignment for gid in gids
+        )
+        for node in self.leaves if only_leaves else self:
+            if only_leaves and node.children:
                 # Its attention KV stays for the snapshots below.
+                parents.append(node)
                 continue
             spare = None
             for spare in cache.spare(node, gids):
@@ -79,19 +89,9 @@ class SnapshotLRU:
                 if not victims and next(cache.spare(node, every), None) is None:
                     unused.append(node)
             if victims:
-                if not has_states and not node.children:
-                    # The parents passed above only waited for it.
-                    for parent in itertools.islice(node.chain(), 1, None):
-                        held = (b for gid in gids for b in parent.blocks[gid])
-                        if (
-                            parent not in passed
-                            or parent.pins
-                            or len(parent.children) > 1
-                            or all(b.ref_cnt or b.cache_ref_cnt > 1 for b in held)
-                        ):
-                            break
-                        victims.append(parent)
                 break
+        for node in parents:
+            del self.leaves[node]
         for node in unused:
             # Out of the way until a snapshot next to it goes.
             self.discard(node)
@@ -99,14 +99,20 @@ class SnapshotLRU:
 
     def restore_order(self, node: Snapshot) -> None:
         """Make `node` a candidate at its place by `last_use`."""
-        if node.pins or node in self.lru or node in self.deprioritized:
+        if node.pins:
             return
-        older = list(
-            itertools.takewhile(lambda n: n.last_use <= node.last_use, self.lru)
-        )
-        self.lru[node] = None
-        for n in (node, *reversed(older)):
-            self.lru.move_to_end(n, last=False)
+        first = node in self.deprioritized
+        for order in (self.leaves,) if first else (self.lru, self.leaves):
+            if node in order:
+                continue
+            older = []
+            if not first:
+                older = list(
+                    itertools.takewhile(lambda n: n.last_use <= node.last_use, order)
+                )
+            order[node] = None
+            for n in (node, *reversed(older)):
+                order.move_to_end(n, last=False)
 
     def finish_turn(self, tip: Snapshot, resumed: int, is_remote: bool) -> None:
         """If this turn continued an earlier one, keep that for rollback and evict

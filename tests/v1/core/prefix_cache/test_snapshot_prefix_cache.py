@@ -4,7 +4,7 @@
 
 import gc
 import random
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from functools import partial
 from threading import Event, Lock
@@ -446,7 +446,8 @@ def test_attention_pool_frees_a_conversation_from_its_end():
     _take(kv_pool, 5)
     _check(scheduler, quiescent=True)
     assert len(_cache(scheduler).nodes) == n + 1 - 5
-    kv_pool.get_new_blocks(kv_pool.get_num_free_blocks())
+    for _ in range(kv_pool.get_num_free_blocks()):
+        kv_pool.get_new_blocks(1)
     assert [*_cache(scheduler).nodes.values()] == [first]
     assert policy.visits <= 5 * n
 
@@ -952,7 +953,26 @@ def _eviction_order(scheduler: Scheduler, labels: dict[Snapshot, str]) -> list[s
 
 
 class _CountingLRU(SnapshotLRU):
+    """Counts the snapshots looked at to find victims."""
+
     visits = 0
+
+    def __init__(self) -> None:
+        super().__init__()
+        policy = self
+
+        class Leaves(OrderedDict[Snapshot, None]):
+            def __iter__(self) -> Iterator[Snapshot]:
+                for node in super().__iter__():
+                    policy.visits += 1
+                    yield node
+
+        self.leaves = Leaves()
+
+    def restore_order(self, node: Snapshot) -> None:
+        visits = self.visits
+        super().restore_order(node)
+        self.visits = visits
 
     def __iter__(self) -> Iterator[Snapshot]:
         for node in super().__iter__():
