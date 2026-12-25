@@ -84,6 +84,19 @@ class BlockHashToBlockMap:
         copies = map(self._blocks.__getitem__, self._dup_ids.get(key, ()))
         return next((copy for copy in copies if copy.cache_ref_cnt), None)
 
+    def get_used_copies(self) -> dict[int, KVCacheBlock]:
+        """Gets, by ID of each idle block that a snapshot holds, a block with the
+        same main key that a request uses."""
+        copies = {}
+        for key, ids in self._dup_ids.items():
+            blocks = [self._blocks[block_id] for block_id in ids]
+            if used := next((b for b in blocks if b.ref_cnt), None):
+                for b in blocks:
+                    # Under its other keys, a block can differ in its later tokens.
+                    if b.cache_ref_cnt and not b.ref_cnt and b.block_hash == key:
+                        copies[b.block_id] = used
+        return copies
+
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
         """Checks whether the key maps to the given block ID."""
         dup_ids = self._dup_ids.get(key)

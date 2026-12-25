@@ -749,6 +749,8 @@ class SnapshotCache:
                 if pool.num_missing_blocks(enough) <= 0:
                     break
             return
+        if self._hold_used_blocks(pool):
+            return
         # Requests pin the rest. Give up those with the oldest idle blocks.
         oldest = itertools.islice(pool.iter_cached_idle_blocks(), num_blocks)
         lost = {block.block_id for block in oldest}
@@ -773,6 +775,31 @@ class SnapshotCache:
         num_per_step = sum(step // layout.block_sizes[gid] for gid in gids)
         self._trim(node, step * (cdiv(end, step) - cdiv(num_blocks, num_per_step)))
         return True
+
+    def _hold_used_blocks(self, pool: BlockPool) -> bool:
+        """Several requests can compute the same blocks, while snapshots hold one
+        copy. Free the idle copies that a request has, too."""
+        if self.pending_loads:
+            # A copy can depend on a load that fails.
+            return False
+        used = pool.cached_block_hash_to_block.get_used_copies()
+        if not used:
+            return False
+        num_free = pool.free_block_queue.num_free_blocks
+        groups = self.layout.prefix_group_ids
+        gids = [gid for gid in groups if self.pools[gid] is pool]
+        for node in self.nodes.values():
+            for gid in gids:
+                # The partial tail has a key of its own.
+                end = node.position // self.layout.block_sizes[gid] - node.start[gid]
+                stale = []
+                for i, block in enumerate(node.blocks[gid][: max(end, 0)]):
+                    if copy := used.get(block.block_id):
+                        node.blocks[gid][i] = copy
+                        copy.cache_ref_cnt += 1
+                        stale.append(block)
+                self._release({gid: stale})
+        return pool.free_block_queue.num_free_blocks > num_free
 
     def _release(
         self, blocks: dict[int, list[KVCacheBlock]], keep_keys: bool = False

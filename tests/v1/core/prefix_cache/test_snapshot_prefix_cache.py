@@ -432,6 +432,32 @@ def test_attention_pool_takes_the_partial_block_of_an_older_turn():
     assert _resumable(_cache(scheduler)) == [4 * BS, 7 * BS]
 
 
+@pytest.mark.parametrize("pending_load", [False, True])
+@pytest.mark.parametrize("layout", ["mamba", "swa", "kimi"])
+def test_eviction_keeps_a_prefix_that_a_request_computed_too(
+    layout: str, pending_load: bool
+):
+    """Two requests compute the same prompt at once. Snapshots hold the blocks of the
+    first one, which ends. Under pressure they must hold the copy of the second one
+    instead, unless a load can still fail that the copy may depend on."""
+    prompt = list(range(20 * BS + 5))
+    scheduler = _scheduler(layout, num_blocks=64)
+    scheduler.scheduler_config.long_prefill_token_threshold = 4 * BS
+    first, second = _request(prompt, 2), _request(prompt, 40)
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+    while first.request_id in scheduler.requests:
+        _step(scheduler)
+    if pending_load:
+        _cache(scheduler).pending_loads.add("other")
+    pool = scheduler.kv_cache_manager.block_pool
+    pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks()))
+    _check(scheduler)
+    _cache(scheduler).pending_loads.clear()
+    _run(scheduler)
+    assert (_hit(scheduler, second.all_token_ids) == 0) == pending_load
+
+
 def test_attention_pool_in_use_costs_one_conversation():
     """The snapshots of each conversation end inside one attention block, so none
     frees it alone. All of the oldest conversation go, and no other, also if a
