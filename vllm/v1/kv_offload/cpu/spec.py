@@ -31,6 +31,7 @@ from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.hints import DEFAULT_RETENTION_TTL_S, MAX_RETENTION_TTL_S
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
+from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
@@ -268,8 +269,18 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.num_chunks = 0
         self.kv_bytes_per_chunk = 0
         self.cpu_page_size_per_worker = 0
+        # Mixed groups give some keys several slots. Use this layout only with
+        # a cache policy that evicts by slots.
+        mixed_layout = (
+            not config.replicated_layout
+            and any(g.replicated_layout for g in config.groups)
+            and CachePolicyFactory.get_cache_policy_cls(
+                self.extra_config.get("eviction_policy", "lru"),
+                self.extra_config.get("cache_policy_module_path"),
+            ).counts_slots
+        )
         self.replicated_layout = (
-            config.replicated_layout or any(g.replicated_layout for g in config.groups)
+            config.replicated_layout or mixed_layout
         ) and self._uses_shared_region()
         self._group_slot_counts, self._group_rank_slot_ids = (
             _group_slot_layout(config.groups, world_size)

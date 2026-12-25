@@ -35,6 +35,8 @@ class LRUCachePolicy(CachePolicy):
     class and rank. Updates avoid full rebuilds of the eviction order.
     """
 
+    counts_slots = True
+
     def __init__(self, cache_capacity: int):
         super().__init__(cache_capacity)
         self.chunks: dict[OffloadKey, ChunkStatus] = {}

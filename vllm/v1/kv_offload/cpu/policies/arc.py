@@ -61,6 +61,8 @@ class ARCCachePolicy(CachePolicy):
         - B2 hit: Frequent access patterns matter more → decrease T1.
     """
 
+    counts_slots = True
+
     def __init__(self, cache_capacity: int):
         super().__init__(cache_capacity)
         self.target_t1_size: float = 0.0

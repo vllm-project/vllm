@@ -34,6 +34,7 @@ from vllm.v1.kv_offload.config import (
 )
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo
 from vllm.v1.kv_offload.cpu.platforms.base import RuntimeCapabilities
+from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
@@ -283,6 +284,33 @@ def test_cpu_mixed_groups_size_slots_for_one_copy(
         sum(spec._group_slot_counts.values()) if shared_region else 2
     )
     assert _capacity_tokens(spec) == spec.num_chunks * 4096 // slots_per_request
+
+
+class KeyCountingPolicy(LRUCachePolicy):
+    counts_slots = False
+
+
+def test_cpu_mixed_groups_need_a_slot_counting_policy(monkeypatch):
+    _install_runtime(monkeypatch, shared_region=True)
+    spec = _create_spec(
+        cpu_bytes_to_use=1 << 20,
+        worker_kv_bytes_per_block=8192,
+        world_size=4,
+        extra_config={
+            "eviction_policy": "KeyCountingPolicy",
+            "cache_policy_module_path": __name__,
+        },
+        groups=(
+            OffloadingGroupConfig(
+                16, ("replicated",), 0, kv_bytes_per_block=8192, replicated_layout=True
+            ),
+            OffloadingGroupConfig(16, ("split",), 1, kv_bytes_per_block=1024),
+        ),
+    )
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert not spec.replicated_layout
+    assert spec._group_slot_counts == {}
+    assert spec.kv_bytes_per_chunk == 4 * round_up(8192, spec.BLOCK_SIZE_ALIGNMENT)
 
 
 @pytest.mark.parametrize("group_count", [1, 2])
