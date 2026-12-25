@@ -3213,6 +3213,136 @@ def test_lifecycle_kv_admission_stops_preemption_churn(reserve_lifecycle: bool):
         assert preempted
 
 
+def _scan_lifecycle_reserved_blocks(scheduler: Scheduler, excluding: Request | None):
+    """Full recomputation of lifecycle reservations, matching admission."""
+    reserved = scheduler._parked_lifecycle_blocks
+    if excluding is not None:
+        reserved -= scheduler._parked_lifecycle_reservations.get(excluding, 0)
+    seen: set[str] = set()
+    for request in scheduler.running:
+        if request is excluding:
+            continue
+        seen.add(request.request_id)
+        reserved += scheduler._request_remaining_blocks(
+            request,
+            full_num_tokens=scheduler._lifecycle_main_tokens(request),
+            num_encoder_tokens=scheduler._lifecycle_encoder_tokens(request),
+        )
+    for request in scheduler._inflight_prefills:
+        if (
+            request is excluding
+            or request.request_id in seen
+            or request in scheduler._parked_reservations
+        ):
+            continue
+        reserved += scheduler._request_remaining_blocks(
+            request,
+            full_num_tokens=scheduler._lifecycle_main_tokens(request),
+            num_encoder_tokens=scheduler._lifecycle_encoder_tokens(request),
+        )
+    return reserved
+
+
+def test_lifecycle_reservation_matches_recomputation_with_swa_prefix_hits(
+    monkeypatch,
+):
+    """Cached lifecycle reservations must match a full scan after every
+    admission, including sliding-window prefix hits that recycle blocks."""
+    scheduler = create_scheduler(
+        max_num_seqs=12,
+        max_num_batched_tokens=256,
+        max_model_len=256,
+        block_size=16,
+        num_blocks=80,
+        enable_prefix_caching=True,
+        scheduler_reserve_full_lifecycle=True,
+        kv_cache_layer_config=new_sliding_window_layer(sliding_window=32),
+    )
+    mismatches: list[tuple[int, int]] = []
+    recyclable_hits = 0
+    orig_reserved = scheduler._lifecycle_reserved_blocks
+    orig_recyclable = scheduler.kv_cache_manager.num_recyclable_hit_blocks
+
+    def reserved(excluding: Request | None = None) -> int:
+        got = orig_reserved(excluding)
+        expected = _scan_lifecycle_reserved_blocks(scheduler, excluding)
+        if got != expected:
+            mismatches.append((got, expected))
+        return got
+
+    def recyclable(blocks) -> int:
+        nonlocal recyclable_hits
+        n = orig_recyclable(blocks)
+        if n:
+            recyclable_hits += 1
+        return n
+
+    monkeypatch.setattr(scheduler, "_lifecycle_reserved_blocks", reserved)
+    monkeypatch.setattr(
+        scheduler.kv_cache_manager, "num_recyclable_hit_blocks", recyclable
+    )
+
+    rng = random.Random(0)
+    req_index = 0
+    for _ in range(40):
+        for _ in range(rng.choice((1, 2, 3))):
+            request = create_requests(
+                1,
+                num_tokens=rng.choice((32, 64, 96)),
+                max_tokens=rng.randrange(4, 24),
+                same_prompt=rng.random() < 0.7,
+                block_size=16,
+                req_ids=[f"life{req_index}"],
+            )[0]
+            req_index += 1
+            scheduler.add_request(request)
+        output = scheduler.schedule()
+        req_ids = list(output.num_scheduled_tokens)
+        if not req_ids:
+            if not scheduler.running and not scheduler.waiting:
+                break
+            continue
+        sampled_token_ids = [
+            [] if scheduler.requests[req_id].is_prefill_chunk else [7]
+            for req_id in req_ids
+        ]
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=sampled_token_ids,
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )
+
+    assert recyclable_hits > 0
+    assert mismatches == []
+
+
+def test_lifecycle_admission_burst_does_not_rescan_running(monkeypatch):
+    """A waiting-loop burst must not recompute every running request's
+    remaining blocks on each admission."""
+    num_requests = 64
+    scheduler = create_scheduler(
+        num_blocks=2048,
+        max_num_seqs=num_requests,
+        max_num_batched_tokens=16384,
+        max_model_len=2048,
+        scheduler_reserve_full_lifecycle=True,
+    )
+    for request in create_requests(num_requests, num_tokens=16, max_tokens=256):
+        scheduler.add_request(request)
+
+    remaining = Mock(wraps=scheduler._request_remaining_blocks)
+    monkeypatch.setattr(scheduler, "_request_remaining_blocks", remaining)
+    scheduler.schedule()
+
+    assert len(scheduler.running) == num_requests
+    assert remaining.call_count <= 2 * num_requests
+
+
 def test_pending_hisparse_block_frees_defer_preemption(monkeypatch):
     """Pending block frees must stall rather than preempt its owning request."""
     scheduler = create_scheduler(enable_prefix_caching=False)

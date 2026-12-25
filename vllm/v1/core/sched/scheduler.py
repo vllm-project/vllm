@@ -556,6 +556,11 @@ class Scheduler(SchedulerInterface):
         # from `_parked_reserved_blocks`, which tracks the current sequence.
         self._parked_lifecycle_reservations: dict[Request, int] = {}
         self._parked_lifecycle_blocks = 0
+        # Running and unparked in-flight peaks, cached for the waiting loop so
+        # each admission does not rescan `self.running`.
+        self._lifecycle_pool_reservations: dict[Request, int] = {}
+        self._lifecycle_pool_blocks = 0
+        self._lifecycle_pool_ready = False
 
         # Requests with an async KV load, by stage (KV_FETCH_STAGES).
         # None when not tracked (no KV connector, or no stats or load cap).
@@ -819,6 +824,7 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        self._lifecycle_pool_ready = False
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -1740,6 +1746,9 @@ class Scheduler(SchedulerInterface):
                 if num_recyclable_hit_blocks:
                     for parked in self._parked_reservations:
                         self._reserve_parked(parked)
+                    # Sharing a recyclable hit can raise another request's
+                    # capped remaining-block estimate.
+                    self._lifecycle_pool_ready = False
 
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
@@ -4201,6 +4210,44 @@ class Scheduler(SchedulerInterface):
             request.get_num_encoder_embeds(i) for i in range(request.num_encoder_inputs)
         )
 
+    def _lifecycle_request_blocks(self, request: Request) -> int:
+        return self._request_remaining_blocks(
+            request,
+            full_num_tokens=self._lifecycle_main_tokens(request),
+            num_encoder_tokens=self._lifecycle_encoder_tokens(request),
+        )
+
+    def _rebuild_lifecycle_pool(self) -> None:
+        reservations: dict[Request, int] = {}
+        seen: set[str] = set()
+        for request in self.running:
+            seen.add(request.request_id)
+            if request not in self._parked_reservations:
+                reservations[request] = self._lifecycle_request_blocks(request)
+        for request in self._inflight_prefills:
+            if request.request_id in seen or request in self._parked_reservations:
+                continue
+            reservations[request] = self._lifecycle_request_blocks(request)
+        self._lifecycle_pool_reservations = reservations
+        self._lifecycle_pool_blocks = sum(reservations.values())
+        self._lifecycle_pool_ready = True
+
+    def _sync_lifecycle_pool_request(self, request: Request) -> None:
+        if not self._lifecycle_pool_ready:
+            return
+        cached = self._lifecycle_pool_reservations.pop(request, 0)
+        self._lifecycle_pool_blocks -= cached
+        if request in self._parked_reservations:
+            return
+        if (
+            request.status != RequestStatus.RUNNING
+            and request not in self._inflight_prefills
+        ):
+            return
+        blocks = self._lifecycle_request_blocks(request)
+        self._lifecycle_pool_reservations[request] = blocks
+        self._lifecycle_pool_blocks += blocks
+
     def _lifecycle_reserved_blocks(self, excluding: Request | None = None) -> int:
         """Blocks still required for other requests already in the pool to reach
         prompt + max_tokens. Each request is counted once. Parked async loads
@@ -4210,39 +4257,16 @@ class Scheduler(SchedulerInterface):
         the cache until allocation succeeds, and its own peak is computed
         separately inside `allocate_slots`.
         """
-        reserved = self._parked_lifecycle_blocks
+        if not self._lifecycle_pool_ready:
+            self._rebuild_lifecycle_pool()
+        reserved = self._parked_lifecycle_blocks + self._lifecycle_pool_blocks
         if excluding is not None:
             reserved -= self._parked_lifecycle_reservations.get(excluding, 0)
-        seen: set[str] = set()
-        for request in self.running:
-            if request is excluding:
-                continue
-            seen.add(request.request_id)
-            reserved += self._request_remaining_blocks(
-                request,
-                full_num_tokens=self._lifecycle_main_tokens(request),
-                num_encoder_tokens=self._lifecycle_encoder_tokens(request),
-            )
-        for request in self._inflight_prefills:
-            if (
-                request is excluding
-                or request.request_id in seen
-                or request in self._parked_reservations
-            ):
-                continue
-            reserved += self._request_remaining_blocks(
-                request,
-                full_num_tokens=self._lifecycle_main_tokens(request),
-                num_encoder_tokens=self._lifecycle_encoder_tokens(request),
-            )
+            reserved -= self._lifecycle_pool_reservations.get(excluding, 0)
         return reserved
 
     def _cache_parked_lifecycle(self, request: Request) -> None:
-        blocks = self._request_remaining_blocks(
-            request,
-            full_num_tokens=self._lifecycle_main_tokens(request),
-            num_encoder_tokens=self._lifecycle_encoder_tokens(request),
-        )
+        blocks = self._lifecycle_request_blocks(request)
         cached = self._parked_lifecycle_reservations.get(request, 0)
         self._parked_lifecycle_blocks += blocks - cached
         self._parked_lifecycle_reservations[request] = blocks
@@ -4269,6 +4293,8 @@ class Scheduler(SchedulerInterface):
         if self.kv_cache_config.hisparse_host_num_blocks is not None:
             # HiSparse's depends on free host blocks, so it is summed on demand.
             self._inflight_prefills.add(request)
+            if self.scheduler_reserve_full_lifecycle:
+                self._sync_lifecycle_pool_request(request)
             return
         blocks = self._request_remaining_blocks(request)
         cached = self._parked_reservations.get(request, 0)
@@ -4276,12 +4302,15 @@ class Scheduler(SchedulerInterface):
         self._parked_reservations[request] = blocks
         if self.scheduler_reserve_full_lifecycle:
             self._cache_parked_lifecycle(request)
+            self._sync_lifecycle_pool_request(request)
 
     def _unreserve_parked(self, request: Request) -> None:
         self._parked_reserved_blocks -= self._parked_reservations.pop(request, 0)
         self._parked_lifecycle_blocks -= self._parked_lifecycle_reservations.pop(
             request, 0
         )
+        if self.scheduler_reserve_full_lifecycle:
+            self._sync_lifecycle_pool_request(request)
 
     def _load_restores_replay_window(self, request: Request, end_token: int) -> bool:
         """Whether the KV connector's load for `request` restores every DSV41
