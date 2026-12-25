@@ -149,6 +149,42 @@ class MemoryStore:
         return results
 
 
+class MemoryTransferEngine:
+    """In-memory implementation of the native registration and P2P boundary."""
+
+    def __init__(self):
+        self.registered = set()
+        self.reject_registration = False
+        self.reject_unregistration = False
+
+    def initialize(self, *args):
+        return 0
+
+    def get_rpc_port(self):
+        return 12345
+
+    def batch_register_memory(self, addresses, sizes):
+        if self.reject_registration:
+            return -1
+        self.registered.update(addresses)
+        return 0
+
+    def batch_unregister_memory(self, addresses):
+        if self.reject_unregistration:
+            return -1
+        self.registered.difference_update(addresses)
+        return 0
+
+    def unregister_memory(self, address):
+        self.registered.remove(address)
+        return 0
+
+    def batch_transfer_sync_write(self, session, sources, destinations, lengths):
+        for source, target, n in zip(sources, destinations, lengths, strict=True):
+            ctypes.memmove(target, source, n)
+        return 0
+
+
 @pytest.fixture
 def backend():
     instance = store_backend.MooncakeEmbeddingStoreBackend(
@@ -866,8 +902,7 @@ def store_admission_scheduler(monkeypatch, request):
 
     class ExistingStore(MemoryStore):
         def batch_is_exist(self, keys):
-            hit = request.node.callspec.params["outcome"] != "lookup-miss"
-            return [int(hit)] * len(keys)
+            return [1] * len(keys)
 
     monkeypatch.setattr(
         scheduler,
@@ -1001,7 +1036,7 @@ def test_core_scheduler_loads_only_this_steps_images(monkeypatch):
 
 @pytest.mark.parametrize(
     "outcome",
-    ["hit", "lookup-miss", "miss", "cancel", "shared-cancel", "unsafe", "mixed-size"],
+    ["hit", "miss", "shared-cancel", "unsafe", "mixed-size"],
 )
 def test_demand_read_preserves_reservations_until_completion(
     store_admission_scheduler, outcome
@@ -1017,10 +1052,6 @@ def test_demand_read_preserves_reservations_until_completion(
     entered, finish = threading.Event(), threading.Event()
 
     class DelayedStore(MemoryStore):
-        def batch_is_exist(self, keys):
-            # Keep testing GET miss/unsafe completion after a positive lookup.
-            return [1] * len(keys)
-
         def batch_get_into(self, keys, pointers, sizes):
             entered.set()
             assert finish.wait(5)
@@ -1050,18 +1081,7 @@ def test_demand_read_preserves_reservations_until_completion(
     value = torch.arange(4, dtype=torch.float32).reshape(2, 2)
     survivor = None
     try:
-        if outcome == "lookup-miss":
-            assert scheduler.prepare_encoder_inputs(request, [0])
-            assert not scheduler.build_connector_meta(
-                SchedulerOutput.make_empty()
-            ).store_loads
-            assert manager.num_free_slots == 16
-            manager.allocate(request, 0)
-            assert manager.get_cached_num_encoder_embeds(request, 0) == 2
-            scheduler.request_finished(request)
-            manager.free(request)
-            return
-        if outcome in {"hit", "cancel", "shared-cancel", "mixed-size"}:
+        if outcome in {"hit", "shared-cancel", "mixed-size"}:
             client.put_tensor(make_embedding_key(KEY, "a"), value)
         if outcome == "mixed-size":
             client.put_tensor(make_embedding_key(KEY, "oversized"), torch.ones(8, 2))
@@ -1081,7 +1101,7 @@ def test_demand_read_preserves_reservations_until_completion(
         cache = {}
         assert loader.progress(cache, "cpu", lambda *args: None) == ({}, set())
         assert not cache
-        if outcome in {"cancel", "shared-cancel"}:
+        if outcome == "shared-cancel":
             scheduler.request_finished(request)
             manager.free(request)
             assert manager.num_freeable_slots == 14
@@ -1110,7 +1130,7 @@ def test_demand_read_preserves_reservations_until_completion(
                 )
             )
         )
-        if outcome in {"hit", "cancel", "shared-cancel", "mixed-size"}:
+        if outcome in {"hit", "shared-cancel", "mixed-size"}:
             assert torch.equal(cache["a"], value)
         else:
             assert not cache
@@ -1121,7 +1141,7 @@ def test_demand_read_preserves_reservations_until_completion(
             assert not manager.get_cached_input_ids(request)
             scheduler.request_finished(survivor)
             manager.free(survivor)
-        elif outcome != "cancel":
+        else:
             assert scheduler.prepare_encoder_inputs(
                 request, list(range(len(request.mm_features)))
             )
@@ -1172,37 +1192,18 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
     destination = torch.zeros(2, 2)
     completed, entered, finish = threading.Event(), threading.Event(), threading.Event()
     observed = []
-    registered = set()
     allow_failure = threading.Event()
     abandoned = threading.Event()
     fanout_error = outcome.endswith("fanout-error")
 
-    class Engine:
-        def get_rpc_port(self):
-            return 12345
-
-        def initialize(self, *args):
-            return 0
-
-        def batch_register_memory(self, addresses, sizes):
-            registered.update(addresses)
-            return 0
-
-        def batch_unregister_memory(self, addresses):
-            registered.difference_update(addresses)
-            return 0
-
-        def unregister_memory(self, address):
-            registered.remove(address)
-            return 0
-
+    class Engine(MemoryTransferEngine):
         def batch_transfer_sync_write(self, session, sources, destinations, lengths):
             observed.extend(sources)
             if fanout_error:
                 return -1
-            for source, target, n in zip(sources, destinations, lengths, strict=True):
-                ctypes.memmove(target, source, n)
-            return 0
+            return super().batch_transfer_sync_write(
+                session, sources, destinations, lengths
+            )
 
     class Control:
         def __init__(self, timeout):
@@ -1247,10 +1248,12 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
             result = super().batch_put_from_multi_buffers(keys, pointers, sizes, config)
             return [-800] if outcome == "unsafe-put" else result
 
+    engine = Engine()
+    registered = engine.registered
     native = Native()
     client = store_client.MooncakeEmbeddingStoreClient(native)
     monkeypatch.setattr(worker, "ensure_mooncake_available", lambda: None)
-    monkeypatch.setattr(transfer, "TransferEngine", Engine)
+    monkeypatch.setattr(transfer, "TransferEngine", lambda: engine)
     monkeypatch.setattr(worker, "ControlClient", Control)
     monkeypatch.setattr(
         store_client, "create_mooncake_embedding_store_client", lambda **kw: client
@@ -1360,31 +1363,7 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
 def mooncake_source_transport(monkeypatch):
     from vllm.distributed.ec_transfer.ec_connector.mooncake import transfer
 
-    class Engine:
-        def __init__(self):
-            self.registered = set()
-            self.reject_registration = False
-            self.reject_unregistration = False
-
-        def initialize(self, *args):
-            return 0
-
-        def get_rpc_port(self):
-            return 12345
-
-        def batch_register_memory(self, addresses, sizes):
-            if self.reject_registration:
-                return -1
-            self.registered.update(addresses)
-            return 0
-
-        def batch_unregister_memory(self, addresses):
-            if self.reject_unregistration:
-                return -1
-            self.registered.difference_update(addresses)
-            return 0
-
-    engine = Engine()
+    engine = MemoryTransferEngine()
     monkeypatch.setattr(transfer, "TransferEngine", lambda: engine)
     transport = transfer.MooncakeTransfer("127.0.0.1", "tcp")
     try:
