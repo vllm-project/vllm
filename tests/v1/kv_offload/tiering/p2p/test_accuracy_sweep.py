@@ -250,7 +250,7 @@ SELECTORS = ("MLA", "DP_EP", "FEATURES")
 
 @pytest.mark.parametrize("config,flags", selected_configs(dict(os.environ)))
 def test_p2p_accuracy(config: dict[str, str], flags: tuple[str, ...]):
-    # The 1-GPU `V1 KV Offload` step ignores this file (misc.yaml); fail rather than skip.
+    # The 1-GPU `V1 KV Offload` step ignores this file (misc.yaml); fail, don't skip.
     num_gpus = current_platform.device_count()
     assert num_gpus >= 4, f"the P2P sweep needs a 4-GPU host, this one has {num_gpus}"
     env = {k: v for k, v in os.environ.items() if k not in SELECTORS}
