@@ -51,18 +51,15 @@ CHECKOUT_ROOT = Path(__file__).resolve().parents[4]
 def package_roots() -> tuple[Path, ...]:
     """The directories a repo-relative `package` path may be rooted at.
 
-    Three layouts have to work and no single root covers them. A working
-    checkout has `vllm/` beside `tests/`, so the root is this file's own
+    A checkout has `vllm/` beside `tests/`, so the root is this file's own
     ancestor. The ROCm CI image does not: `docker/Dockerfile.rocm` copies the
     tree with `--exclude=vllm` and puts the package under `/vllm-workspace/src`,
-    leaving `/vllm-workspace/vllm` absent, so rooting at this file alone would
-    reject every correct `package` the moment CI ran it. A wheel install puts
-    the package in site-packages, further from the tests again. The last two are
-    both the directory `vllm` imports from, so both roots are tried and a
-    `package` naming a real directory under either one is accepted.
+    so rooting at this file alone rejects every correct `package` the moment CI
+    runs it. A wheel install moves it further again. Both of those are the
+    directory `vllm` imports from, so that is the second root.
 
-    `find_spec` rather than `import vllm`, so that validating a declaration
-    does not drag the whole package in at class-definition time.
+    `find_spec` rather than `import vllm`, so validating a declaration does not
+    drag the package in at class-definition time.
     """
     roots = [CHECKOUT_ROOT]
     try:
@@ -216,37 +213,30 @@ class DecodeSpec(Protocol):
     """The fraction of rows that may route differently *and* be excused as a
     near-tie, asserted.
 
-    Raising it above 0.0 claims the router really does produce near-ties at
-    that rate *and* that the kernel takes the other side of them, which is the
-    one thing in this contract a reviewer has to take on trust, so it is kept
-    to one scalar. A row whose bounds overlap but whose experts match the
-    reference is reported and not charged: the excusal did no work there, and
-    the sweep's small widths would otherwise turn one such row into a fifth of
-    a declared rate.
+    Raising it above 0.0 claims the router really does near-tie at that rate
+    *and* that the kernel takes the other side, which is the one thing in this
+    contract a reviewer takes on trust, so it is kept to one scalar. A row
+    whose bounds overlap but whose experts match is reported and not charged:
+    the excusal did no work there, and at the sweep's small widths one such row
+    would otherwise be a fifth of a declared rate.
 
-    This says how often the excusal was *used*. How wide the bound that offers
-    it is, is `max_overlapping`, and both are needed."""
+    This counts excusals *used*. How wide the bound offering them is, is
+    `max_overlapping`, and both are needed."""
 
     max_overlapping: int
     """How many rows of one width may have the top-k boundary inside their
     declared score bound at all, asserted.
 
-    Nothing else in this contract constrains the score bound from above.
-    Declare it far too wide and every row becomes undetermined, but a correct
-    kernel still picks what the reference picks, so `max_undetermined` stays at
-    zero and `admissible` only gets easier to satisfy: the declaration would be
-    meaningless and the suite would still be green. This is the check that
-    notices, and it is why charging a row the excusal did not carry was
-    replaced rather than simply dropped.
+    The only thing constraining the score bound from above. Declare it far too
+    wide and every row becomes undetermined, but a correct kernel still picks
+    what the reference picks, so `max_undetermined` stays at zero and
+    `admissible` only gets easier: the declaration would mean nothing and the
+    suite would stay green.
 
-    An absolute count a width rather than a fraction, because a fraction is not
-    comparable across a sweep: one overlapping row is 20% at width 5 and 2% at
-    width 48, so a single declared fraction either passes vacuously at the wide
-    end or cannot be met at the narrow one.
-
-    Raising it claims the router's scores really do sit that close together
-    that often. Lowering it is always safe, and a decode whose arithmetic
-    tightens should lower it."""
+    An absolute count a width rather than a fraction, which is not comparable
+    across a sweep: one overlapping row is 20% at width 5 and 2% at width 48,
+    so one declared fraction either passes vacuously at the wide end or cannot
+    be met at the narrow one. Lowering it is always safe."""
 
     max_excused: float
     """The fraction of elements the vLLM path may excuse, asserted.
@@ -401,17 +391,14 @@ class DecodeNumerics:
     def checks(cls) -> tuple[str, ...]:
         """Every check of this suite, named, in `dir`'s alphabetical order.
 
-        Read off the class rather than written down, so that a check added to
-        the contract reaches a multi-GPU adapter without that adapter being
-        edited. A written list is the failure this exists to prevent: it stays
-        green while silently running one fewer check than the suite has, and
-        the static gate goes on reporting the package covered.
+        Read off the class rather than written down, so a check added to the
+        contract reaches a multi-GPU adapter without that adapter being edited.
+        A written list stays green while running one fewer check than the suite
+        has, with the static gate still reporting the package covered.
 
-        Alphabetical rather than source order because `dir` sorts. The checks
-        are independent, so the order only decides which failure a worker
-        reports first, and a stable order is worth more there than a
-        meaningful one. A subclass's own checks are included, which is how a
-        model-specific check joins the same walk."""
+        The checks are independent, so the order only decides which failure a
+        worker reports first. A subclass's own checks are included, which is
+        how a model-specific check joins the same walk."""
         return tuple(
             name
             for name in dir(cls)
@@ -522,26 +509,16 @@ class DecodeNumerics:
         """Which experts ran is a discrete choice, so it is compared by
         equality, not by tolerance.
 
-        A row is excused only where it picked different experts *and* the
-        declared score bounds leave the selected and unselected sets
-        overlapping, and the fraction of rows the excusal actually carried is
-        asserted against the spec's own `max_undetermined`. A row whose bounds
-        overlap but whose picks match the reference cost the comparison
-        nothing, so it is reported and not charged: charging it would make the
-        cap a statement about how wide the bound is rather than about how often
-        the kernel and the reference disagree, and at the small widths of the
-        sweep a single such row is a fifth of the sample.
+        A row is excused only where it picked different experts *and* its
+        declared bounds leave the selected and unselected sets overlapping,
+        charged against `max_undetermined`. The rows that merely overlap are
+        charged against `max_overlapping` instead; see both attributes on
+        `DecodeSpec` for why the two are separate.
 
-        What the hard assertion holds is narrower than the excusal: the set
-        the kernel chose has to be reachable as the top-k within the declared
+        What the hard assertion holds is narrower than either: the set the
+        kernel chose has to be reachable as the top-k within the declared
         bounds (`Routing.admissible`), not merely sit in a row that had some
-        tie somewhere.
-
-        The rows that merely overlap are not free either. They are asserted
-        separately against `max_overlapping`, which is what keeps the score
-        bound from widening without limit: a bound that is too wide excuses
-        nothing, matches every pick and makes `admissible` easier, so it is
-        invisible to every other assertion here."""
+        tie somewhere."""
         _assert_declares_width(spec, width)
         inputs = spec.build(width, seed=width)
         routing = spec.route(inputs)

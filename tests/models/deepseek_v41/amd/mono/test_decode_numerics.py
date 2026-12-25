@@ -9,76 +9,53 @@ top-k combine and the MoE's own all-reduce. The whole launch runs. Two of its
 results are declared, with no tolerance anywhere: `res_out`, the folded mHC
 streams the next layer reads, and the routing.
 
-Three things are worth reading before the arithmetic below.
-
-**The seam is replayed, not bounded, and `res_out` is declared exactly.** Every
+**The seam is replayed, not bounded, so `res_out` is an equality.** Every
 operand reaching the fold is a bf16 or fp32 input the kernel receives bit for
-bit, and nothing between them is a reduction whose order the kernel's source
-leaves open: the TP reduce, the mHC fold, the collapse and the RMSNorm's sum of
+bit, and no stage between them is a reduction whose order the source leaves
+open: the TP reduce, the mHC fold, the collapse and the RMSNorm's sum of
 squares all have their operation order written out in `mono/stages/seam.py`,
-and the package sets no fast-math flag anywhere, so no multiply is contracted
-into a following add. All four are therefore *replayed* operation for
-operation, which makes `res_out` an equality and not a comparison: its declared
-error is zero at every width of the sweep. Roundings that are not replayed are
-*emulated* instead (`_nearer`), carrying only the chance that the kernel's own
-value fell on the other side of a tie.
+and the package sets no fast-math flag, so no multiply is contracted into a
+following add. All four are replayed operation for operation, which makes the
+declared error on `res_out` zero at every width. Roundings that are not
+replayed are emulated instead (`_nearer`), carrying only the chance that the
+kernel's value fell on the other side of a tie.
 
-Replaying is not a refinement, it is the difference between a usable bound and
-an unusable one. Charging a roundoff per operation instead declares the router's
-scores to 1.5e-3 of themselves and leaves 61 of the sweep's 642 rows with the
-top-6 boundary inside the bound, one row in eleven. Replayed, the scores come
-out between 4e-5 and 1.6e-4, within a factor of two of the floor the router's
-own GEMV sets, and 3 rows of 642 overlap.
-
-**The routing is read, not inferred.** `DSV41MonoLayer.route_view` hands back
-the experts the kernel picked. Which expert ran is a discrete choice that no
-bound on an output can speak to: one flipped pick of a top-6-of-384 moves a
-token further than any roundoff, and a test comparing only outputs would report
-that as a numerical failure somewhere else entirely. The router's own path is
-deep (the collapse, the RMSNorm, a GEMV over K=5120, an exponential, a softplus
-and a square root), and the one piece of it that cannot be replayed is
-`hw_rsq`, one ulp by the ISA, which is a single common factor a token rather
-than a per-column noise. `max_undetermined` is 0.0: of the three rows in the
-sweep whose score bounds overlap the top-6 boundary, none may be excused unless
-the kernel picks differently there first, and over the measured sweep none did.
-
-`max_overlapping` is 2, which is the separate claim that the bound is tight.
-It caps how many rows of one width may overlap at all, which is the only thing
-holding the declared scores down from above: a bound declared far too wide
-excuses nothing, matches every pick and makes `Routing.admissible` easier, so
-without this cap it would be invisible to every other assertion in the suite.
-The measured maximum at any width is 1, and 2 leaves one row of headroom for
-an arch whose RNG stream puts its near-ties elsewhere.
+**The routing is read, not inferred.** `route_view` hands back the experts the
+kernel picked. One flipped pick of a top-6-of-384 moves a token further than
+any roundoff, so no bound on an output can speak to it. Two caps, separate on
+purpose: `max_undetermined` is 0.0, how often a near-tie excusal was *used*,
+and `max_overlapping` is 2, how many rows of a width may have the top-6
+boundary inside the bound *at all*. Only the second holds the declared scores
+down from above, because a bound too wide excuses nothing, matches every pick
+and only makes `Routing.admissible` easier. Measured maximum is 1 a width (3
+rows of 642 over the sweep); 2 leaves a row of headroom for an arch whose RNG
+stream lands its near-ties elsewhere.
 
 **The MoE output is not declared, and cannot be.** `out` is two FP8 GEMVs with
 an FP8 requantization between them. The requantization's step (an E4M3 ulp, 12%
-relative) is smaller than the first GEMV's own error envelope, so it cannot be
+relative) is smaller than the first GEMV's error envelope, so it cannot be
 emulated the way the seam's roundings are: the reference does not know which
-side of it the kernel landed. Charging it instead puts a whole step of error on
-every intermediate element, and the second GEMV then amplifies that by
-`sum |m||w| / |sum m w|`, about 7x at K=2304. The result is a declared bound 4.7
-times the answer it bounds, which is exactly the vacuity
+side of it the kernel landed. Charging it instead puts a whole step on every
+intermediate element and the second GEMV amplifies that by
+`sum |m||w| / |sum m w|`, about 7x at K=2304, for a bound 4.7x the answer it
+bounds, which is the vacuity
 `test_the_declared_bound_can_tell_the_answer_from_a_wrong_one` exists to
-reject. Measured at width 2, that 4.7 is the *ceiling*: it assumes a perfectly
-reproduced expert operand and the tightest defensible rounding fallback. So
-this is a property of the arithmetic, not of how hard this file tries, and
-nothing short of a non-worst-case model of `bounds._FP8_BLOCK_PRECISION` would
-change it. Reported to RFC #68016 rather than papered over with a tolerance.
+reject. That 4.7 is a ceiling measured at width 2, assuming a perfect expert
+operand and the tightest defensible rounding fallback, so it is a property of
+the arithmetic rather than of how hard this file tries. Reported to RFC #68016
+rather than papered over with a tolerance.
 
-Not bounding `out` is not the same as not looking at it, though, and the two
-should not be confused. No other check here reaches the expert path at all: the
-bound checks compare `res_out`, which the fold produces before any expert runs,
-and the routing check compares which experts were picked rather than what they
-produced. So `test_the_moe_output_is_live` holds `out` to the two things that
-can be asserted of it without a tolerance, that it is finite and that every
-token row was written, which is what an all-NaN expert path or a combine that
-never ran would fail.
+Not bounding `out` is not the same as not looking at it. No other check here
+reaches the expert path: the bound checks compare `res_out`, which the fold
+produces before any expert runs, and the routing check compares picks rather
+than what was done with them. `test_the_moe_output_is_live` holds `out` to what
+can be asserted without a tolerance, finite and no all-zero token row, which an
+all-NaN expert path or a combine that never ran would fail.
 
 Deliberate limits, each with its reason:
 
 - `vllm()` returns None. The two-sided comparison is advisory, it can only
-  suppress a failure, and composing an unfused vLLM FFN to compare against is a
-  separate piece of work.
+  suppress a failure, and composing an unfused vLLM FFN is separate work.
 - Only the FFN launch, not `DSV41MonoLayer.forward`. The full layer needs
   reference definitions for the indexer, SWA key selection, the `fp8_ds_mla`
   record layout and the four attention projections, none of which exist yet.
@@ -674,22 +651,18 @@ class DSV41MonoFFN:
     device: torch.device
     widths: tuple[int, ...]
     max_width: int
-    # Nothing is excused, and over the sweep nothing has needed to be: across
-    # the 29 widths (642 rows, seed = width) the kernel picked the reference's
-    # six experts in every row. This cap counts only rows the excusal actually
-    # carried, so it stays at zero whether or not a bound happens to overlap.
+    # Nothing is excused, and nothing has needed to be: over the 29 widths
+    # (642 rows, seed = width) the kernel picked the reference's six experts in
+    # every row. This cap counts only rows the excusal carried, so it stays at
+    # zero whether or not a bound happens to overlap.
     max_undetermined: float = 0.0
-    # How wide the score bound is, which is the separate question. Measured on
-    # a TP4 MI355X over the same sweep: 3 rows of 642 have the top-6 boundary
-    # inside the declared score bound, at widths 18, 19 and 48, one row each,
-    # so the measured maximum at any one width is 1.
-    #
-    # Declared at 2, one row of headroom. `build_inputs` draws on the device,
-    # so a different arch walks a different RNG stream and lands its near-ties
-    # in different rows; the gfx942 arm has not been swept yet. The headroom
-    # costs nothing against what this cap is for: an unpinned router bound
-    # leaves 14 of 48 rows overlapping at the widest width (see the PR's
-    # measurement), which 2 still rejects by a factor of seven.
+    # How wide the bound is, the separate question. Measured on a TP4 MI355X
+    # over the same sweep: 3 rows of 642 overlap the top-6 boundary, at widths
+    # 18, 19 and 48, one row each, so the maximum at any one width is 1.
+    # Declared at 2 because `build_inputs` draws on the device, so another arch
+    # walks another RNG stream and lands its near-ties elsewhere, and gfx942 is
+    # not swept yet. The headroom costs nothing: an unpinned router bound
+    # leaves 14 of 48 rows overlapping, which 2 rejects sevenfold.
     max_overlapping: int = 2
     max_excused: float = 0.0  # `vllm()` is None, so there is nothing to excuse
     _built: dict[int, FFNInputs] = field(default_factory=dict)
@@ -807,16 +780,10 @@ class DSV41MonoFFNNumerics(N.DecodeNumerics):
     def test_the_moe_output_is_live(self, spec: "DSV41MonoFFN", width: int):
         """`out` cannot be bounded, for the reason the module docstring gives,
         but it is still two FP8 GEMVs, a requantization, the top-6 combine and
-        an all-reduce, and no other check here reaches any of it.
-
-        Left unexamined that is a whole expert path which can return NaN, or
-        never be written at all, with this suite green: the two bound checks
-        compare `res_out`, which the fold produces before the experts run, and
-        the routing check compares picks rather than what was done with them.
-        Being unable to say how close `out` is to right is not a reason to
-        decline to notice that it is missing. Finiteness and a non-empty row
-        are what can be asserted without inventing a tolerance, and an all-NaN
-        or never-written expert path fails both."""
+        an all-reduce that no other check here reaches. Left unexamined, that
+        whole expert path could return NaN or never be written with this suite
+        green. Being unable to say how close `out` is to right is not a reason
+        to decline to notice it is missing."""
         out = spec.moe_output(spec.build(width, seed=width))
         assert out.shape == (width, HIDDEN), (
             f"width {width}: the MoE output is {tuple(out.shape)}, not "
@@ -854,10 +821,8 @@ def _numerics_worker(monkeypatch, tp_size, pp_size, rank, port, width):
             widths=suite.widths,
             max_width=suite.max_width,
         )
-        # Every check the suite has, read off the class rather than listed
-        # here: a check added to the contract has to reach this adapter without
-        # this file being edited, or the gate goes on reporting the package
-        # covered while one fewer check runs.
+        # Read off the class rather than listed here, so a check added to the
+        # contract reaches this adapter without this file being edited.
         ran = suite.check_all(spec, width)
         assert len(ran) >= 5, (
             f"rank {rank} ran only {len(ran)} checks ({list(ran)}), which is "
