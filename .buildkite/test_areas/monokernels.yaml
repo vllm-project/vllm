@@ -263,7 +263,15 @@ steps:
   dind: false
   device: mi355_8
   num_devices: 8
-  timeout_in_minutes: 60
+  # 90 rather than 60: the DecodeNumerics sweep below adds 20 widths to a step
+  # that was already sized for what it had, and each width is a Ray cluster,
+  # eight runner builds and a FlyDSL compile of both kernels at that width.
+  # Not measured yet: this is an extrapolation from the DeepSeek-V4.1 step
+  # above, where the same sweep measured 14m48s over 29 widths at TP4, scaled
+  # for 20 widths and twice the ranks a width. A timeout is a cap and not a
+  # reservation, so sizing it high costs nothing until the real number is in;
+  # re-measure and trim once the step has run green.
+  timeout_in_minutes: 90
   working_dir: /vllm-workspace/
   depends_on:
   - image-build-amd
@@ -274,6 +282,10 @@ steps:
   - vllm/models/deepseek_v4/amd/
   - tests/models/test_dsv4_mono_numerics.py
   - tests/models/test_dsv4_mono_layers.py
+  - tests/models/common/specialized_decode/reference.py
+  - tests/models/common/specialized_decode/bounds.py
+  - tests/models/common/specialized_decode/numerics.py
+  - tests/models/deepseek_v4/amd/mono/test_decode_numerics.py
   - csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu
   - csrc/attention/dsa/topk/top_k_per_row.cu
   - csrc/layernorm_kernels.cu
@@ -297,6 +309,10 @@ steps:
   commands:
   - pytest -v -s tests/models/test_dsv4_mono_numerics.py
   - pytest -v -s tests/models/test_dsv4_mono_layers.py
+  # The `DecodeNumerics` adapter: the whole layer launched, its FFN seam and
+  # its routing against what they declare, one case a step width. TP8 is the
+  # only topology this package is deployed at, so there is no narrower arm.
+  - pytest -v -s tests/models/deepseek_v4/amd/mono/test_decode_numerics.py
 
 - label: ':amd: (MI355) Ergo MonoKernel'
   key: ergo-monokernel-amd
