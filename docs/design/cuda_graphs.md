@@ -4,7 +4,7 @@ During decode, the CPU can spend as much time launching small GPU kernels as the
 
 ## Motivation
 
-Initial [piecewise compilation](torch_compile.md#cudagraph-capture) was built to allow piecewise CUDA graph capture, excluding operations that did not support CUDA graphs (mainly attention). This allowed some speedup from CUDA graphs while maintaining compatibility with all attention backends. We later added support for full CUDA graphs by disabling piecewise compilation, so that we could further reduce latency when attention supported CUDA graphs.
+Initial piecewise compilation was built to allow piecewise cudagraph capture, excluding cudagraph-unsupported operations (mainly attention). This allowed some speedup from cudagraphs while maintaining compatibility with all attention backends. We later added support for full CUDA graphs by disabling piecewise compilation, so that we could further reduce latency when attention supported CUDA graphs.
 
 However, this tight coupling between compilation and CUDA graph capture led to an all-or-nothing experience with little flexibility. Many attention backends could capture a full graph for uniform decode batches but needed to run eagerly for prefill or mixed batches. Choosing a single strategy for the entire model meant giving up full graph replay for decode or losing the benefits of piecewise replay for prefill.
 
