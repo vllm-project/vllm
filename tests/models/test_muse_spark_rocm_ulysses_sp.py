@@ -464,11 +464,12 @@ def _parts(w: "usp.UlyssesWeights") -> dict[str, list[torch.Tensor]]:
     }
 
 
-def _copies(options: dict, fp8: bool = False) -> list[str]:
-    """The Ulysses copies a layer holds with `options` (`fp8`: FP8 `qkv_proj`)."""
+def _copies(options: dict, fused: bool = False) -> list[str]:
+    """The Ulysses copies a layer holds with `options`. `fused`: the QKV and the
+    O-gate in one (FP8 `qkv_proj`, exchanges on RCCL)."""
     if options["ulysses_prefill"] == "output_only":
         return ["o"]
-    return ["o", "qkv_gate"] if fp8 else ["gate", "o", "qkv"]
+    return ["o", "qkv_gate"] if fused else ["gate", "o", "qkv"]
 
 
 def _aliased(m: torch.nn.Module) -> bool:
@@ -552,12 +553,12 @@ def _reload_attention(worker, exponent: int, output_only: bool) -> dict:
     }
 
 
-def _check_reloads(llm, options: dict, fp8: bool = False) -> None:
+def _check_reloads(llm, options: dict, fused: bool = False) -> None:
     """Reload the attention weights perturbed, then restored (`_reload_attention`):
-    the copies stay in place and equal fresh ones, an FP8 `qkv_proj` stays aliased
-    into its fused copy, and the logprobs move and come back."""
+    the copies stay in place and equal fresh ones, the `qkv_proj` of a `fused` copy
+    (`_copies`) stays aliased into it, and the logprobs move and come back."""
     output_only = options["ulysses_prefill"] == "output_only"
-    aliased = list(range(LAYERS)) if fp8 and not output_only else []
+    aliased = list(range(LAYERS)) if fused and not output_only else []
 
     def reload(exponent: int) -> list[int]:
         result = llm.collective_rpc(_reload_attention, args=(exponent, output_only))
