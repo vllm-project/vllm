@@ -166,12 +166,16 @@ and open-ended windows, including across replicas and external KV tiers. They
 can reuse KV before their window, but recompute positions inside it; opt-out
 requests can reuse their whole cached prefix.
 
-The worker clips D2H transfers and storage to the collected spans without disabling
-asynchronous scheduling. While speculative steps are in flight, CPU positions
-are optimistic: D2H conservatively includes the possible window intersection
-until rejection counts settle. Stored rows are clipped to the accepted window.
-A completed finite window releases its run's row buffers after publication.
-Windowing does not skip model computation or field-binder GPU work.
+The worker selects rows before hidden-state snapshots, raw top-k projection,
+and D2H transfers, without disabling asynchronous scheduling. All TP ranks
+use the same selection before collective top-k operations. While speculative
+steps are in flight, CPU positions are optimistic: capture conservatively
+includes every possible window intersection until rejection counts settle.
+Stored rows are clipped to the accepted window. A completed finite window
+releases its run's row buffers after publication. Windowing does not skip
+the transformer forward pass, sampling logits, or MoE routing computation.
+Custom field binders retain their existing snapshot behavior; D2H and storage
+still follow the selected window.
 
 ## Release
 

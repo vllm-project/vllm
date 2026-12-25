@@ -8,7 +8,7 @@ import os
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
@@ -457,6 +457,9 @@ class AuxOutputWorkerConnector(ABC):
     @abstractmethod
     def _close_output_storage(self) -> Callable[[], None] | None: ...
 
+    def _capture_slices(self, input_batch: InputBatch) -> list[slice] | None:
+        return None
+
     def prepare_output(
         self,
         input_batch: InputBatch,
@@ -476,6 +479,8 @@ class AuxOutputWorkerConnector(ABC):
         request_ids = list(input_batch.req_ids)
         query_start_loc = input_batch.query_start_loc_np[: len(request_ids) + 1]
         num_rows = int(query_start_loc[-1])
+        slices = self._capture_slices(input_batch)
+        capture_ctx = replace(capture_ctx or FieldCaptureContext(), row_slices=slices)
         field_tensors_gpu: dict[str, torch.Tensor] = {}
         extra_metadata: dict[str, str] = {}
         if self._field_capturer is not None:
@@ -486,7 +491,7 @@ class AuxOutputWorkerConnector(ABC):
             return None
         routed_experts_gpu = (
             self._capturer.snapshot_routing_data(num_rows)
-            if self._capturer is not None
+            if self._capturer is not None and slices != []
             else None
         )
         pending_output = PendingAuxOutput(
@@ -497,6 +502,7 @@ class AuxOutputWorkerConnector(ABC):
             routed_experts_gpu=routed_experts_gpu,
             field_tensors_gpu=field_tensors_gpu,
             extra_metadata=extra_metadata,
+            copy_slices=slices,
         )
         with self._lock:
             assert len(self._pending_outputs) < self._max_concurrent_batches, (
@@ -828,6 +834,13 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         super().__init__(vllm_config=vllm_config, model=model)
         self._writer: AuxObjectWriter | None = None
         self._runs: dict[str, _ObjectRun] = {}
+        self._capture_windows: dict[str, tuple[int, int | None]] = {}
+        speculative = getattr(vllm_config, "speculative_config", None)
+        self._position_slack = (
+            self._max_concurrent_batches * speculative.num_speculative_tokens
+            if speculative is not None
+            else 0
+        )
         self._array_pool = _HostArrayPool()
 
     def _submit_to_writer(
@@ -871,40 +884,47 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
     def _owns_output(self) -> bool:
         return self._writer is not None
 
+    def begin_step(self, metadata: AuxOutputConnectorMetadata | None) -> None:
+        # All TP ranks need identical row selections for collective field binders.
+        if metadata is not None:
+            previous = self._step_metadata
+            if previous is not None and metadata.generation > previous.generation:
+                self._capture_windows.clear()
+            for request_id in metadata.finished_requests:
+                self._capture_windows.pop(request_id, None)
+            for request_id in metadata.object_runs or ():
+                self._capture_windows[request_id] = (metadata.object_windows or {}).get(
+                    request_id, (0, None)
+                )
+        super().begin_step(metadata)
+
+    def _capture_slices(self, input_batch: InputBatch) -> list[slice] | None:
+        selected = []
+        for i, request_id in enumerate(input_batch.req_ids):
+            window_start, window_end = self._capture_windows[request_id]
+            if window_start == window_end:
+                continue
+            start, end = input_batch.query_start_loc_np[i : i + 2]
+            upper = int(input_batch.num_computed_tokens_np[i])
+            # CPU positions include at most the unresolved draft rejections.
+            # Keep their union on every rank without reading GPU acceptance state.
+            lower = max(0, upper - self._position_slack)
+            lo = int(start + max(0, window_start - upper))
+            hi = int(
+                end if window_end is None else min(end, start + window_end - lower)
+            )
+            if lo < hi:
+                if selected and selected[-1].stop == lo:
+                    selected[-1] = slice(selected[-1].start, hi)
+                else:
+                    selected.append(slice(lo, hi))
+        num_rows = int(input_batch.query_start_loc_np[len(input_batch.req_ids)])
+        return None if selected == [slice(0, num_rows)] else selected
+
     def _track_output(self, pending: PendingAuxOutput) -> None:
         pending.runs = {
             request_id: self._runs[request_id] for request_id in pending.request_ids
         }
-        if all(
-            run.window_start == 0 and run.window_end is None
-            for run in pending.runs.values()
-        ):
-            return
-        pending.copy_slices = []
-        for i, request_id in enumerate(pending.request_ids):
-            run = pending.runs[request_id]
-            if run.closed or run.window_start == run.window_end:
-                continue
-            start, end = pending.query_start_loc[i : i + 2]
-            token_start = int(pending.token_starts[i])
-            # CPU positions are optimistic while async speculative steps are
-            # in flight. Cover every possible accepted position without a sync.
-            slack = sum(
-                int(p.query_start_loc[j + 1] - p.query_start_loc[j])
-                for p in self._pending_outputs
-                if p is not pending
-                for j, r in enumerate(p.request_ids)
-                if r == request_id and p.runs.get(r) is run
-            )
-            lower = min(token_start, run.end) if run.end >= 0 else token_start - slack
-            lo = start + max(0, run.window_start - token_start)
-            hi = (
-                end
-                if run.window_end is None
-                else min(end, start + run.window_end - lower)
-            )
-            if lo < hi:
-                pending.copy_slices.append(slice(int(lo), int(hi)))
 
     def process_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
         """Add one consumed R3 snapshot to the runs it covers and write the

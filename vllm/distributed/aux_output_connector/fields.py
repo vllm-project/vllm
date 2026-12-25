@@ -30,6 +30,7 @@ class FieldCaptureContext:
     """Per-step model outputs passed to every registered `FieldSnapshot`."""
 
     hidden_states: torch.Tensor | None = None
+    row_slices: list[slice] | None = None
 
 
 FieldSnapshot = Callable[
@@ -55,6 +56,7 @@ def snapshot_field_tensor(
     field: str,
     tensor: torch.Tensor,
     num_rows: int,
+    row_slices: list[slice] | None = None,
 ) -> tuple[torch.Tensor, dict[str, str]]:
     """Copy the first `num_rows` rows of `tensor` into a contiguous GPU snapshot.
 
@@ -66,9 +68,13 @@ def snapshot_field_tensor(
     dtype_name = str(rows.dtype).removeprefix("torch.")
     if rows.dtype == torch.bfloat16:
         rows = rows.view(torch.int16)
-    return rows.clone(memory_format=torch.contiguous_format), {
-        f"{field}_dtype": dtype_name
-    }
+    if row_slices is None:
+        snapshot = rows.clone(memory_format=torch.contiguous_format)
+    else:
+        snapshot = torch.empty_like(rows, memory_format=torch.contiguous_format)
+        for selected in row_slices:
+            snapshot[selected].copy_(rows[selected])
+    return snapshot, {f"{field}_dtype": dtype_name}
 
 
 def _snapshot_hidden_states(
@@ -77,7 +83,9 @@ def _snapshot_hidden_states(
 ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
     if ctx.hidden_states is None:
         raise ValueError("enable_return_hidden_states requires LM-head hidden_states.")
-    tensor, meta = snapshot_field_tensor(HIDDEN_STATES, ctx.hidden_states, num_rows)
+    tensor, meta = snapshot_field_tensor(
+        HIDDEN_STATES, ctx.hidden_states, num_rows, ctx.row_slices
+    )
     return {HIDDEN_STATES: tensor}, meta
 
 
@@ -181,12 +189,22 @@ def _bind_topk_logprobs(
     ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
         if ctx.hidden_states is None:
             raise ValueError("return_topk_logprobs requires LM-head hidden_states.")
-        return (
-            _compute_topk_logprobs(
-                logits_processor, lm_head, ctx.hidden_states[:num_rows], k, chunk_size
-            ),
-            {},
-        )
+        rows = ctx.hidden_states[:num_rows]
+        selected = ctx.row_slices
+        if selected is not None:
+            parts = [rows[span] for span in selected]
+            rows = torch.cat(parts) if parts else rows[:0]
+        tensors = _compute_topk_logprobs(logits_processor, lm_head, rows, k, chunk_size)
+        if selected is not None:
+            for name, values in tensors.items():
+                expanded = values.new_empty((num_rows, k))
+                offset = 0
+                for span in selected:
+                    count = span.stop - span.start
+                    expanded[span].copy_(values[offset : offset + count])
+                    offset += count
+                tensors[name] = expanded
+        return tensors, {}
 
     return _snapshot
 

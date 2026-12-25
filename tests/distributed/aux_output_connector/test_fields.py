@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -701,3 +702,98 @@ def test_topk_logprobs_caps_chunk_size_for_large_vocab_per_rank():
     assert call_row_counts == [360, 360, 280]
     assert tensors[TOPK_TOKEN_IDS].shape == (1000, 32)
     assert tensors[TOPK_LOGPROBS].shape == (1000, 32)
+
+
+@pytest.mark.parametrize("window", [(3, 6), (0, 0), (24, None)])
+def test_window_skips_head_rows_before_topk(dist_init, window):
+    """Window filtering saves real LM-head rows and preserves stored top-k data."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    config = create_test_vllm_config(
+        model_config_kwargs={"dtype": "float32"},
+        aux_output_config=AuxOutputConfig(
+            enable_return_hidden_states=True,
+            return_topk_logprobs=4,
+            object_key_prefix="pre-topk",
+            object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
+        ),
+    )
+    model = torch.nn.Module()
+    with set_current_vllm_config(config):
+        model.lm_head = ParallelLMHead(32, 4, params_dtype=torch.float32)
+        model.logits_processor = LogitsProcessor(32)
+    with torch.no_grad():
+        model.lm_head.weight.copy_(
+            torch.arange(model.lm_head.weight.numel())
+            .reshape_as(model.lm_head.weight)
+            .float()
+            .sin()
+        )
+
+    class HeadRows(TorchDispatchMode):
+        def __init__(self):
+            self.rows = []
+
+        def __torch_dispatch__(
+            self, func, types, args: tuple[Any, ...] = (), kwargs=None
+        ):
+            if func is torch.ops.aten.mm.default:
+                self.rows.append(args[0].shape[0])
+            return func(*args, **(kwargs or {}))
+
+    worker = ObjectAuxOutputWorkerConnector(vllm_config=config, model=model)
+    worker.initialize_output_storage(KVCacheConfig(0, [], []))
+    batch = InputBatch.make_dummy(2, 16, InputBuffers(2, 16, torch.device("cpu")))
+    first, off = batch.req_ids
+    hidden = torch.arange(64).reshape(16, 4).float().cos()
+    span = ("pre-topk/@none/tail-window", 3, 6)
+    worker.begin_step(
+        AuxOutputConnectorMetadata(
+            0,
+            {},
+            {},
+            (),
+            object_runs=batch.req_ids,
+            object_block_size=4,
+            object_windows={first: window, off: (0, 0)},
+        )
+    )
+    try:
+        with torch.no_grad(), HeadRows() as head:
+            pending = worker.prepare_output(batch, FieldCaptureContext(hidden))
+        assert pending is not None
+        assert head.rows == ([3] if window == (3, 6) else [])
+        pending.enqueue_cpu_copy(
+            np.ones(2, dtype=np.int32), np.zeros(2, dtype=np.int32)
+        )
+        pending.process_output()
+        writes = {first: [span]} if window == (3, 6) else {}
+        worker.begin_step(
+            AuxOutputConnectorMetadata(
+                0,
+                {},
+                {},
+                tuple(batch.req_ids),
+                object_writes=writes,
+            )
+        )
+        worker.flush(timeout_s=5)
+        store = DictObjectStore.created[-1]
+        if window != (3, 6):
+            assert store.objects == {}
+            return
+        logits = hidden[3:6] @ model.lm_head.weight[:32].T
+        values, ids = logits.log_softmax(-1).topk(4, dim=-1)
+        got_ids, _, pos = read_aux_tensors(store, [span], TOPK_TOKEN_IDS)
+        got_lps, _, _ = read_aux_tensors(store, [span], TOPK_LOGPROBS)
+        got_hidden, _, _ = read_aux_tensors(store, [span], HIDDEN_STATES)
+        assert pos.tolist() == [3, 4, 5]
+        assert torch.equal(got_ids, ids.to(torch.int32))
+        torch.testing.assert_close(got_lps, values)
+        assert torch.equal(got_hidden, hidden[3:6])
+    finally:
+        worker.close()

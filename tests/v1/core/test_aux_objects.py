@@ -25,7 +25,7 @@ from tests.v1.core.utils import (
     new_mamba_spec,
     sliding_window_layer,
 )
-from vllm.config import AuxOutputConfig, CacheConfig
+from vllm.config import AuxOutputConfig, CacheConfig, ParallelConfig
 from vllm.distributed.aux_output_connector import worker as aux_worker
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputConnectorMetadata,
@@ -125,15 +125,17 @@ def _requests(
 
 
 def _worker(store):
-    worker = object.__new__(ObjectAuxOutputWorkerConnector)
+    worker = ObjectAuxOutputWorkerConnector(
+        vllm_config=create_test_vllm_config(
+            parallel_config=ParallelConfig(
+                pipeline_parallel_size=2,
+                distributed_executor_backend="mp",
+            ),
+        ),
+        model=torch.nn.Module(),
+    )
     worker._capturer = Mock()
     worker._writer = AuxObjectWriter(store, timeout_s=600.0)
-    worker._runs = {}
-    worker._generation = 0
-    worker._step_metadata = None
-    worker._pending_outputs = []
-    worker._lock = threading.Lock()
-    worker._max_concurrent_batches = 2
     return worker
 
 

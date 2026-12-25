@@ -836,13 +836,19 @@ def test_speculator_request_hooks(gpu_model_runner_for_requests):
     assert events == [("add", "a"), ("add", "b"), ("finished", "a")]
 
 
-def test_aux_output_window_through_llm(vllm_runner, monkeypatch):
+@pytest.mark.parametrize("speculative", [False, True])
+def test_aux_output_window_through_llm(vllm_runner, monkeypatch, speculative):
     """Real async generation exports the same hidden rows through a window."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    sampling_kwargs = {"allowed_token_ids": [1]} if speculative else {}
     with vllm_runner(
         "Qwen/Qwen3-0.6B",
         max_model_len=128,
+        disable_log_stats=False,
+        speculative_config=(
+            {"method": "ngram", "num_speculative_tokens": 3} if speculative else None
+        ),
         block_size=16,
         max_num_batched_tokens=16,
         enable_chunked_prefill=True,
@@ -851,6 +857,7 @@ def test_aux_output_window_through_llm(vllm_runner, monkeypatch):
         enforce_eager=True,
         aux_output_config=AuxOutputConfig(
             enable_return_hidden_states=True,
+            return_topk_logprobs=4,
             object_key_prefix="window-e2e",
             object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
         ),
@@ -860,6 +867,7 @@ def test_aux_output_window_through_llm(vllm_runner, monkeypatch):
             prompt,
             SamplingParams(
                 max_tokens=8,
+                **sampling_kwargs,
                 ignore_eos=True,
                 temperature=0,
             ),
@@ -868,11 +876,16 @@ def test_aux_output_window_through_llm(vllm_runner, monkeypatch):
         store = DictObjectStore.created[-1]
         assert full.aux_objects is not None
         reference, _, _ = read_aux_tensors(store, full.aux_objects, "hidden_states")
+        topk_reference = {
+            name: read_aux_tensors(store, full.aux_objects, name)[0]
+            for name in ("topk_token_ids", "topk_logprobs")
+        }
         outputs = runner.llm.generate(
             [prompt, prompt, prompt],
             [
                 SamplingParams(
                     max_tokens=8,
+                    **sampling_kwargs,
                     ignore_eos=True,
                     temperature=0,
                     aux_output_start=7,
@@ -880,13 +893,18 @@ def test_aux_output_window_through_llm(vllm_runner, monkeypatch):
                 ),
                 SamplingParams(
                     max_tokens=8,
+                    **sampling_kwargs,
                     ignore_eos=True,
                     temperature=0,
                     aux_output_start=39,
                     aux_output_end=43,
                 ),
                 SamplingParams(
-                    max_tokens=8, ignore_eos=True, temperature=0, aux_output_end=0
+                    max_tokens=8,
+                    ignore_eos=True,
+                    temperature=0,
+                    aux_output_end=0,
+                    **sampling_kwargs,
                 ),
             ],
         )
@@ -904,12 +922,20 @@ def test_aux_output_window_through_llm(vllm_runner, monkeypatch):
         )
         assert positions.tolist() == list(range(39, 43))
         assert torch.equal(got, reference[39:43])
+        for objects, start, end in (
+            (window.aux_objects, 7, 19),
+            (rollout.aux_objects, 39, 43),
+        ):
+            for name, expected in topk_reference.items():
+                actual, _, _ = read_aux_tensors(store, objects, name)
+                assert torch.equal(actual, expected[start:end])
 
         def collect(salt, start=None):
             output = runner.llm.generate(
                 {"prompt_token_ids": [1] * 40, "cache_salt": salt},
                 SamplingParams(
                     max_tokens=8,
+                    **sampling_kwargs,
                     ignore_eos=True,
                     temperature=0,
                     aux_output_start=start,
@@ -929,6 +955,11 @@ def test_aux_output_window_through_llm(vllm_runner, monkeypatch):
         )
         assert positions.tolist() == list(range(19, 47))
         assert torch.equal(got, reference[19:47])
+        for name, expected in topk_reference.items():
+            actual, _, _ = read_aux_tensors(
+                store, shared, name, token_ranges=[(19, 47)]
+            )
+            assert torch.equal(actual, expected[19:47])
 
         _, skipped = collect("backfill", 35)
         assert skipped[0][1] == 32
@@ -937,6 +968,14 @@ def test_aux_output_window_through_llm(vllm_runner, monkeypatch):
         got, _, positions = read_aux_tensors(store, complete, "hidden_states")
         assert positions.tolist() == list(range(47))
         assert torch.equal(got, reference)
+        for name, expected in topk_reference.items():
+            actual, _, _ = read_aux_tensors(store, complete, name)
+            assert torch.equal(actual, expected)
         hit, again = collect("backfill")
         assert hit.num_cached_tokens >= 32
         assert again[:2] == complete[:2]
+
+        if speculative:
+            counters = {metric.name: metric for metric in runner.llm.get_metrics()}
+            assert counters["vllm:spec_decode_num_draft_tokens"].value > 0
+            assert counters["vllm:spec_decode_num_accepted_tokens"].value > 0
