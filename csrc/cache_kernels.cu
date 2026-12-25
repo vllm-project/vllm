@@ -996,35 +996,33 @@ void concat_and_cache_mla(
   const int64_t row_bytes = kv_cache.size(2) * kv_cache.element_size();
   const bool has_rope_tail = row_bytes == 656;
 
+  const bool is_fp8_ds_mla = kv_cache_dtype == "fp8_ds_mla";
   const bool is_nvfp4_mla =
       kv_cache_dtype == "nvfp4_ds_mla" || kv_cache_dtype == "nvfp4";
-  if (kv_cache_dtype == "fp8_ds_mla") {
-    STD_TORCH_CHECK(kv_lora_rank == 512,
-                    "kv_lora_rank must be 512 for fp8_ds_mla");
-    STD_TORCH_CHECK(pe_dim == 64 || pe_dim == 0,
-                    "pe_dim must be 64 or 0 for fp8_ds_mla");
-    STD_TORCH_CHECK(has_rope_tail || (pe_dim == 0 && row_bytes == 528),
-                    "fp8_ds_mla requires 656-byte rows, or 528-byte rows with "
-                    "pe_dim == 0");
-    STD_TORCH_CHECK(kv_c.element_size() == 2,
-                    "kv_c.element_size() must be 2 for fp8_ds_mla");
-    STD_TORCH_CHECK(k_pe.element_size() == 2,
-                    "k_pe.element_size() must be 2 for fp8_ds_mla");
-  } else if (is_nvfp4_mla) {
-    constexpr int bytes_per_token = 352;
+  if (is_fp8_ds_mla || is_nvfp4_mla) {
     STD_TORCH_CHECK(kv_lora_rank == 512, "kv_lora_rank must be 512 for ",
                     kv_cache_dtype);
-    STD_TORCH_CHECK(pe_dim == 64, "pe_dim must be 64 for ", kv_cache_dtype);
-    STD_TORCH_CHECK(
-        kv_cache.size(2) == bytes_per_token / kv_cache.element_size(),
-        "kv_cache.size(2) must be ", bytes_per_token, " bytes for ",
-        kv_cache_dtype);
     STD_TORCH_CHECK(
         kv_c.scalar_type() == torch::headeronly::ScalarType::BFloat16,
         "kv_c must be bfloat16 for ", kv_cache_dtype);
     STD_TORCH_CHECK(
         k_pe.scalar_type() == torch::headeronly::ScalarType::BFloat16,
         "k_pe must be bfloat16 for ", kv_cache_dtype);
+  }
+
+  if (is_fp8_ds_mla) {
+    STD_TORCH_CHECK(pe_dim == 64 || pe_dim == 0,
+                    "pe_dim must be 64 or 0 for fp8_ds_mla");
+    STD_TORCH_CHECK(has_rope_tail || (pe_dim == 0 && row_bytes == 528),
+                    "fp8_ds_mla requires 656-byte rows, or 528-byte rows with "
+                    "pe_dim == 0");
+  } else if (is_nvfp4_mla) {
+    constexpr int bytes_per_token = 352;
+    STD_TORCH_CHECK(pe_dim == 64, "pe_dim must be 64 for ", kv_cache_dtype);
+    STD_TORCH_CHECK(
+        kv_cache.size(2) == bytes_per_token / kv_cache.element_size(),
+        "kv_cache.size(2) must be ", bytes_per_token, " bytes for ",
+        kv_cache_dtype);
   } else {
     STD_TORCH_CHECK(kv_cache.size(2) == kv_lora_rank + pe_dim);
   }
@@ -1038,7 +1036,7 @@ void concat_and_cache_mla(
       kv_c.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
 
-  if (kv_cache_dtype == "fp8_ds_mla") {
+  if (is_fp8_ds_mla) {
     dim3 grid(num_tokens);
     // For the NoPE part, each tile of 128 elements is handled by half of one
     // warp (16 threads). There are 4 total tiles, so 2 warps (64 threads).
