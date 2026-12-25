@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
+from vllm.config import MultiModalConfig
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache import (
     EmbeddingCache,
 )
@@ -181,7 +183,7 @@ def test_scheduler_admission_publishes_completion_and_preserves_h2d_pin(
     scheduler._is_consumer = True
     scheduler._is_producer = True
     scheduler._nixl_enabled = False
-    scheduler._vllm_config = object()
+    scheduler._vllm_config = create_ec_vllm_config()
     scheduler._dtype = SimpleNamespace(itemsize=4)
     scheduler._pending_loads = {}
     scheduler._pending_saves = {}
@@ -629,6 +631,18 @@ def test_collect_stats_false_skips_fs_sampling_and_metrics_keepalive(
     fs._executor._pool.wait_idle()
     assert not scheduler.has_pending_push_work()
     assert scheduler.get_ec_connector_stats() is None
+
+
+def test_embeds_of_unloaded_encoder_skip_secondary_lookup(indexed_scheduler):
+    """Items of a modality limited to 0 are embeddings, with no measured width."""
+    config = indexed_scheduler._vllm_config
+    config.model_config.multimodal_config = MultiModalConfig(
+        limit_per_prompt={"image": 0}
+    )
+    config.ec_transfer_config.mm_encoder_output_widths = {}
+    request = image_request("embeds")
+    indexed_scheduler.on_new_request(request)
+    assert indexed_scheduler.ensure_cache_available(request, 0)
 
 
 @pytest.mark.parametrize("deleted_before_open", [False, True])
