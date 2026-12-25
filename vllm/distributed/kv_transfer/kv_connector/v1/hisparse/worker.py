@@ -23,6 +23,7 @@ from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tp_group,
 )
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import new_unpooled_stream
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
@@ -59,6 +60,49 @@ class _DMADescriptors(NamedTuple):
     src_np: np.ndarray
     dst_np: np.ndarray
     sizes_np: np.ndarray
+
+
+class _HostDeviceMap(NamedTuple):
+    """Map the host side of DMA copies to the device view of each registration."""
+
+    host: np.ndarray
+    device: np.ndarray
+
+    @classmethod
+    def from_pools(cls, pools: list[torch.Tensor]) -> _HostDeviceMap | None:
+        if not pools or not current_platform.is_cuda():
+            return None
+        from cuda.bindings import runtime as cudart
+
+        # Each cudaHostRegister range can have its own device mapping on WSL2.
+        starts = sorted(pool.data_ptr() for pool in pools)
+        bases = []
+        for ptr in starts:
+            err, attr = cudart.cudaPointerGetAttributes(ptr)
+            if err != cudart.cudaError_t.cudaSuccess:
+                cudart.cudaGetLastError()
+                raise RuntimeError(f"HiSparse host pointer query failed: {err}")
+            if (
+                attr.type != cudart.cudaMemoryType.cudaMemoryTypeHost
+                or not attr.devicePointer
+            ):
+                raise RuntimeError("HiSparse host pool has no CUDA device mapping.")
+            bases.append(int(attr.devicePointer))
+        if bases == starts:
+            return None
+        return cls(np.array(starts, dtype=np.uint64), np.array(bases, dtype=np.uint64))
+
+    def translate(self, addresses: np.ndarray) -> None:
+        ptrs = addresses.view(np.uint64)
+        if len(self.host) == 1:
+            ptrs -= self.host[0]
+            ptrs += self.device[0]
+            return
+        # host_registration_ranges covers the pool without splitting a host
+        # block. Each page or row span therefore uses just one registration.
+        index = np.searchsorted(self.host, ptrs, side="right") - 1
+        ptrs -= self.host[index]
+        ptrs += self.device[index]
 
 
 @dataclass(slots=True)
@@ -230,6 +274,7 @@ class HiSparseConnectorWorker:
     """Own HiSparse host/hot state and execute its worker-side transfers."""
 
     _in_step = False
+    _host_device_map: _HostDeviceMap | None = None
     kv_sharing_handles: tuple[HiSparseCacheHandle, ...] = ()
 
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> None:
@@ -427,6 +472,7 @@ class HiSparseConnectorWorker:
             self._pending_invalid_block_ids.clear()
 
     def _init_dma(self) -> None:
+        self._host_device_map = _HostDeviceMap.from_pools(self.pinned_host_pools)
         host_caches = tuple(cache.runtime.host_cache for cache in self.cache_handles)
         device_caches = []
         for cache in self.cache_handles:
@@ -659,6 +705,8 @@ class HiSparseConnectorWorker:
     ) -> None:
         stream = self.dma_stream
         assert stream is not None
+        if self._host_device_map is not None:
+            self._host_device_map.translate(descriptors.dst_np[:descriptor_count])
         if ready_event is None:
             stream.wait_stream(torch.accelerator.current_stream())
         else:
@@ -848,6 +896,8 @@ class HiSparseConnectorWorker:
                 + device_blocks * destination.stride(0) * destination.element_size()
             )
             descriptors.sizes_np[descriptor_slice] = self.kernel_block_size * row_bytes
+        if self._host_device_map is not None:
+            self._host_device_map.translate(descriptors.src_np[:descriptor_count])
         stream = torch.accelerator.current_stream()
         self.backend.swap_blocks_batch(
             descriptors.src[:descriptor_count],

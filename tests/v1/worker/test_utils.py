@@ -15,11 +15,15 @@ import torch
 
 import vllm.v1.attention.backends.mla.index_group as index_group_module
 import vllm.v1.hisparse.runtime as hisparse_runtime_module
+from tests.config_utils import create_test_vllm_config
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import CacheConfig, CUDAGraphMode
 from vllm.config.mamba import MambaBackendEnum, MambaConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import (
     worker as hisparse_worker_module,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
+    HiSparseConnectorMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import (
     HiSparseConnectorWorker,
@@ -39,7 +43,11 @@ from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.hisparse.backend import CUDAHiSparseBackend, HiSparseBackend
 from vllm.v1.hisparse.runtime import HiSparseCacheHandle, HiSparseForwardState
-from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseRowMirror
+from vllm.v1.hisparse.types import (
+    HiSparsePageTransfer,
+    HiSparseRowMirror,
+    HiSparseTransferCommand,
+)
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayout,
@@ -793,76 +801,178 @@ def test_hisparse_eager_mirror_records_transfer_without_page_copy(monkeypatch):
     enqueue_transfers.assert_not_called()
 
 
+def test_hisparse_dma_addresses_across_registrations():
+    # Adjacent host registrations need not be adjacent on the device.
+    mapping = hisparse_worker_module._HostDeviceMap(
+        host=np.array([0x2000, 0x3000], dtype=np.uint64),
+        device=np.array([0x8000, 0x1000], dtype=np.uint64),
+    )
+    addresses = np.array([0x3040, 0x2FE0, 0x3000, 0x2000], dtype=np.int64)
+    mapping.translate(addresses)
+    assert addresses.tolist() == [0x1040, 0x8FE0, 0x1000, 0x8000]
+
+
+@pytest.fixture
+def hisparse_dma_pool():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required for the device copy check")
+    # Use the same cudaHostRegister pool as the worker, including its padding.
+    pool, registered = hisparse_runtime_module.allocate_pinned_host_pool(
+        2 * 12 * 4 * torch.float32.itemsize
+    )
+    pinned = [registered]
+    try:
+        yield pool.view(torch.float32).view(2, 12, 4), pinned
+    finally:
+        hisparse_runtime_module.release_pinned_state(pinned)
+
+
+def _make_hisparse_dma_worker(request, pool, is_host_writer=True):
+    host, pinned = pool
+    device = torch.device("cuda")
+    worker = HiSparseConnectorWorker(
+        create_test_vllm_config(),
+        KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[]),
+    )
+    indices = torch.zeros(1, dtype=torch.int32, device=device)
+    handles = []
+    for i, layer in enumerate(host):
+        runtime = hisparse_runtime_module.HiSparseRuntime(
+            config=hisparse_runtime_module.ResolvedHiSparseConfig(
+                top_k=4, device_buffer_size=4, max_union_rows=4, eager_host_mirror=False
+            ),
+            max_num_reqs=1,
+            row_width=4,
+            kv_dtype=host.dtype,
+            device=device,
+        )
+        runtime.bind_host_cache(layer, registered_host_pool=pinned[0])
+        runtime.device_group_index = i
+        runtime.request_state_indices = indices
+        handle = HiSparseCacheHandle(runtime)
+        cache = torch.full((4, 4, 4), -1.0, dtype=host.dtype, device=device)
+        handle.bind_cache(
+            cache.view(torch.int8).flatten(),
+            byte_offset=0,
+            block_stride=cache[0].nbytes,
+            num_blocks=4,
+            block_size=4,
+            block_table=indices.view(1, 1),
+            slot_mapping=torch.empty(0, dtype=torch.int64, device=device),
+        )
+        handles.append(handle)
+    worker.initialize(
+        handles,
+        ["layer0", "layer1"],
+        max_num_reqs=1,
+        host_num_blocks=3,
+        device=device,
+        pinned_host_pools=pinned,
+        is_host_writer=is_host_writer,
+    )
+    request.addfinalizer(worker.shutdown)
+    return worker
+
+
+@pytest.fixture
+def hisparse_dma_step(monkeypatch):
+    import vllm.utils.gpu_sync_debug as gpu_sync_debug
+
+    monkeypatch.setattr(gpu_sync_debug, "_SYNC_CHECK_MODE", "error")
+    monkeypatch.setattr(gpu_sync_debug, "_sync_check_enabled", False)
+    gpu_sync_debug.enable_gpu_sync_check()
+
+    @gpu_sync_debug.with_gpu_sync_check
+    def step(worker, transfer):
+        metadata = HiSparseConnectorMetadata(
+            command=HiSparseTransferCommand([transfer]),
+            host_cow_copies=(),
+            host_block_ids=(),
+            row_mirrors={},
+            all_context_pages_on_device=False,
+            residency_updates={},
+        )
+        worker.start_step(metadata, request_state_indices=None)
+        worker.finish_forward()
+
+    return step
+
+
 @pytest.mark.parametrize("is_host_writer", [False, True])
-# Restores are one batched driver copy (cuMemcpyBatchAsync), so they need a device.
-@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("stream", ["default", "nondefault"])
 def test_hisparse_tail_restore_preserves_imported_rows(
-    monkeypatch, request, is_host_writer, device
+    request, is_host_writer, stream, hisparse_dma_pool, hisparse_dma_step
 ):
     """Restore externally pinned host rows on every rank under sync checking."""
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA is required for the device copy check")
-    monkeypatch.setattr(
-        hisparse_runtime_module, "get_hisparse_backend", CUDAHiSparseBackend
-    )
-    worker = _make_hisparse_worker()
-    worker.is_host_writer = is_host_writer
-    worker.kernel_block_size = 4
-    worker.host_caches = tuple(
-        torch.arange(24, dtype=torch.float32).reshape(12, 2) + layer * 100
-        for layer in range(2)
-    )
-    if device == "cuda":
-        # Match production's cudaHostRegister pool, which torch.is_pinned()
-        # does not recognize, rather than torch's caching pinned allocator.
-        host_pool, registered = hisparse_runtime_module.allocate_pinned_host_pool(
-            sum(cache.nbytes for cache in worker.host_caches)
-        )
-        request.addfinalizer(
-            lambda: hisparse_runtime_module.release_pinned_state([registered])
-        )
-        host_caches = host_pool.view(torch.float32).view(2, 12, 2).unbind()
-        for destination, source in zip(host_caches, worker.host_caches):
-            destination.copy_(source)
-        worker.host_caches = host_caches
-    worker.device_caches = tuple(
-        torch.full((4, 4, 2), -1.0, device=device) for _ in range(2)
-    )
-    worker.cache_handles = _as_cache_handles(
-        *(
-            SimpleNamespace(
-                runtime=SimpleNamespace(device_group_index=i, eager_host_mirror=True)
-            )
-            for i in range(2)
-        )
-    )
-    record_transfer_completion = MagicMock()
-    monkeypatch.setattr(
-        worker, "_record_transfer_completion", record_transfer_completion
-    )
-    stream = torch.cuda.current_stream() if device == "cuda" else MagicMock()
-    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: stream)
-    transfer = HiSparsePageTransfer(7, 2, (1, 3), is_restore=True)
-
-    restore_pages = worker._restore_pages
-    if device == "cuda":
-        import vllm.utils.gpu_sync_debug as gpu_sync_debug
-
-        monkeypatch.setattr(gpu_sync_debug, "_SYNC_CHECK_MODE", "error")
-        monkeypatch.setattr(gpu_sync_debug, "_sync_check_enabled", False)
-        gpu_sync_debug.enable_gpu_sync_check()
-        restore_pages = gpu_sync_debug.with_gpu_sync_check(restore_pages)
-    restore_pages([transfer])
-
-    # Appending into unused capacity must preserve every imported prompt row.
-    for cache, host, block in zip(
-        worker.device_caches, worker.host_caches, transfer.device_block_ids
+    host, _ = hisparse_dma_pool
+    host.copy_(torch.arange(host.numel()).view_as(host))
+    # The legacy default stream bypasses cuMemcpyBatchAsync.
+    with torch.cuda.stream(
+        torch.cuda.default_stream() if stream == "default" else torch.cuda.Stream()
     ):
-        assert torch.equal(cache[block].cpu(), host[8:12])
-        cache[block, 2:] = 999
-        assert torch.equal(cache[block, :2].cpu(), host[8:10])
-        assert torch.all(cache[0] == -1)
-    record_transfer_completion.assert_called_once_with([transfer], stream=stream)
+        worker = _make_hisparse_dma_worker(request, hisparse_dma_pool, is_host_writer)
+        transfer = HiSparsePageTransfer(7, 2, (1, 3), is_restore=True)
+        hisparse_dma_step(worker, transfer)
+
+        # Appending into unused capacity must preserve every imported prompt row.
+        for cache, layer, block in zip(
+            worker.device_caches, host, transfer.device_block_ids
+        ):
+            assert torch.equal(cache[block].cpu(), layer[8:12])
+            cache[block, 2:] = 999
+            assert torch.equal(cache[block, :2].cpu(), layer[8:10])
+            assert torch.all(cache[0] == -1)
+        assert worker.take_transfer_updates() == ([7], [7])
+
+
+@pytest.mark.parametrize(
+    "remap", [False, True] if current_platform.is_cuda() else [False]
+)
+def test_hisparse_dma_round_trip(
+    request, monkeypatch, hisparse_dma_pool, hisparse_dma_step, remap
+):
+    """Verify both sides of a page transfer even on systems with identical pointers."""
+    host, pinned = hisparse_dma_pool
+    host.fill_(-1)
+    mapped = host
+    if remap:
+        from cuda.bindings import runtime as cudart
+
+        # Redirect the CUDA query to a second, valid allocation. A missed
+        # translation in either direction must change the observed data.
+        mapped = torch.full_like(host, -1, pin_memory=True)
+        base = pinned[0].data_ptr()
+        query = cudart.cudaPointerGetAttributes
+
+        def attributes(ptr):
+            return query(mapped.data_ptr() if ptr == base else ptr)
+
+        monkeypatch.setattr(cudart, "cudaPointerGetAttributes", attributes)
+
+    with torch.cuda.stream(torch.cuda.Stream()):
+        worker = _make_hisparse_dma_worker(request, hisparse_dma_pool)
+        expected_device = torch.arange(128, dtype=host.dtype).view(2, 4, 4, 4)
+        for cache, data in zip(worker.device_caches, expected_device):
+            cache.copy_(data)
+        write = HiSparsePageTransfer(7, 2, (1, 3))
+        restore = HiSparsePageTransfer(8, 2, (2, 0), is_restore=True)
+        # The next step submits the preceding write before restoring the page.
+        hisparse_dma_step(worker, write)
+        hisparse_dma_step(worker, restore)
+
+        actual = torch.stack(worker.device_caches).cpu()
+        assert worker.take_transfer_updates() == ([7, 8], [7, 8])
+
+    expected_host = torch.full_like(host, -1)
+    for i, (src, dst) in enumerate(
+        zip(write.device_block_ids, restore.device_block_ids)
+    ):
+        expected_host[i, 8:12] = expected_device[i, src]
+        expected_device[i, dst] = expected_device[i, src]
+    assert torch.equal(mapped, expected_host)
+    assert torch.equal(actual, expected_device)
+    if remap:
+        assert torch.all(host == -1)
 
 
 def test_hisparse_lazy_mirror_copies_transfer_pages(monkeypatch):
