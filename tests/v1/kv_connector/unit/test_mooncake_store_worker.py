@@ -6795,10 +6795,13 @@ def test_failed_get_frees_hbm_and_request_recomputes(
     scheduler.update_from_output(output, combined)
     assert all(block.ref_cnt > 0 for block in old_blocks)
     waiting_output = scheduler.schedule()
+    # The terminal receive contract counts one terminal per rank (distinct
+    # voters), so the second rank must report its own terminal to complete
+    # the TP2 quorum.
     combined = aggregator.aggregate(
         [
-            create_model_runner_output([], finished_recving={request.request_id}),
             create_model_runner_output([]),
+            create_model_runner_output([], finished_recving={request.request_id}),
         ]
     )
     scheduler.update_from_output(waiting_output, combined)
