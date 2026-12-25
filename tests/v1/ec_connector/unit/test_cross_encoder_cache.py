@@ -575,6 +575,47 @@ def test_lookup_failure_releases_publication_without_poisoning(
     assert torch.equal(loaded["retry"], value)
 
 
+def test_fallback_put_failure_is_isolated_to_the_failed_item(backend):
+    """A rejected middle PUT preserves earlier success and later publication."""
+    native = backend.store_client.store
+    put = native.batch_put_from_multi_buffers
+    keys = {identifier: make_embedding_key(KEY, identifier) for identifier in "abc"}
+    attempts = []
+    settled = threading.Event()
+    releases = []
+
+    def failing_put(pool_keys, pointers, sizes, config):
+        attempts.extend(pool_keys)
+        if pool_keys == [keys["b"]]:
+            return [-200]
+        return put(pool_keys, pointers, sizes, config)
+
+    def release(safe):
+        releases.append(safe)
+        settled.set()
+
+    native.batch_put_from_multi_buffers = failing_put
+    values = {
+        identifier: torch.full((2, 2), float(i)) for i, identifier in enumerate("abc")
+    }
+    backend.prepare_saves(dict.fromkeys("abc", SPEC))
+    for identifier, value in values.items():
+        backend.save_output(identifier, value)
+    futures = [backend._pending[identifier][0] for identifier in "abc"]
+    backend.submit_deferred(list("abc"), release=release)
+    assert settled.wait(5)
+    errors = [future.exception(timeout=5) for future in futures]
+    assert [error is not None for error in errors] == [False, True, False]
+    assert isinstance(errors[1], store_client.EmbeddingStoreOperationError)
+    assert attempts == list(keys.values())
+    assert releases == [True]
+    loaded = backend.store_client.load_tensors({keys[k]: SPEC for k in "ac"}, "cpu")
+    assert all(torch.equal(loaded[keys[k]], values[k]) for k in "ac")
+    assert keys["b"] not in native.objects
+    backend.reap()
+    assert not backend._pending and backend._pending_bytes == 0
+
+
 def test_partial_registration_rejection_releases_publication(backend):
     """A rejected header registration must not prevent a later publication."""
     native = backend.store_client.store
