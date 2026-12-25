@@ -39,6 +39,12 @@ class EncoderItemSpec:
     default path.
     """
 
+    batch_key: Hashable | None = None
+    """Optional compatibility key for fixed-shape encoder microbatches.
+    Items with different keys must run separately. Unset preserves the
+    single-batch execution policy.
+    """
+
     def get_path_output_tokens(self, path: str) -> int:
         if path == "default" and not self.path_output_tokens:
             return self.output_tokens
@@ -102,7 +108,8 @@ class EncoderCudaGraphConfig:
     capture_axes: tuple[tuple[Hashable, ...], ...] = ()
     """Extra capture axes beyond the token budget; empty to disable.
 
-    Each entry is the ordered key set of one axis. When non-empty, one graph
+    Each entry is the key set of one axis, ordered from the smallest graph to
+    the largest; graphs are captured in reverse order. When non-empty, one graph
     is captured per token budget per combination of axis keys (cartesian
     product), so the total number of captured graphs is
     `num_budgets * prod(len(axis) for axis in capture_axes)`."""
