@@ -7,28 +7,52 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
 from .common import _launch_palette_impl, _output_coordinates
-from .config import THREADS, WAVE, Config
+from .config import BLOCK, BLOCK_M, DOWN, TAIL_ROWS, THREADS, WAVE, situ_config_error
 from .cooperative import _launch_cooperative_impl
-from .direct import (
+from .dot import (
     _launch_direct_impl,
     _launch_direct_reduce_impl,
+    _launch_dot_gate_impl,
 )
-from .grouped import _launch_dot_gate_impl, _launch_wave_impl
+from .grouped import _launch_wave_impl
 from .schedule import _launch_schedule_impl, _launch_worklist_impl
+from .selector import Schedule
 from .workspace import workspace_plan
 
 
 def moe_nvfp4(
-    x, w1, w2, s1, s2, g1, g2, topk_weights, topk_ids, out, activated, workspace
+    x,
+    w1,
+    w2,
+    s1,
+    s2,
+    g1,
+    g2,
+    topk_weights,
+    topk_ids,
+    out,
+    activated,
+    workspace,
+    *,
+    activation: MoEActivation = MoEActivation.SILU,
+    situ_beta: float | None = None,
+    situ_linear_beta: float | None = None,
 ):
+    if activation == MoEActivation.SITU:
+        reason = situ_config_error(situ_beta, situ_linear_beta)
+        if reason:
+            raise ValueError(reason)
+    gate_act = (activation.value, situ_beta or 0.0, situ_linear_beta or 0.0)
     T, H = x.shape
     E, intermediate, TOP_K = w1.size(0), w1.size(1) // 2, topk_ids.size(1)
     if not T:
         return
-    shape = T, H, E, intermediate, TOP_K
+    shape = H, E, intermediate, TOP_K
     plan = workspace_plan(T, TOP_K, E, H, intermediate)
-    R, preset = plan.routes, plan.schedule
+    R, schedule = plan.routes, plan.schedule
     s1, s2 = s1.view(torch.uint8), s2.view(torch.uint8)
     storage = plan.views(activated, workspace)
     act, parts = storage["activated"], storage["parts"]
@@ -36,9 +60,9 @@ def moe_nvfp4(
     ids, weights = topk_ids.view(-1), topk_weights.view(-1)
     with torch.accelerator.device_index(x.device.index):
         stream = fx.Stream(torch.cuda.current_stream(x.device))
-        if preset in (Config.DIRECT, Config.STRIPS):
+        if schedule is Schedule.STRIPS:
             banks = min(E, R)
-            strips = preset is Config.STRIPS
+            strips = not plan.direct_order
             _launch_palette_impl(g1, g2, table, ids, E, banks, False, stream)
             _launch_direct_impl(
                 x,
@@ -53,7 +77,8 @@ def moe_nvfp4(
                 intermediate,
                 H,
                 TOP_K,
-                True,
+                gate_act,
+                plan.gate_dot,
                 _aligned(x, w1, s1, 4),
                 strips,
                 stream,
@@ -71,7 +96,8 @@ def moe_nvfp4(
                 H,
                 intermediate,
                 TOP_K,
-                False,
+                DOWN,
+                plan.down_dot,
                 _aligned(act, w2, s2, 4),
                 strips,
                 stream,
@@ -91,11 +117,13 @@ def moe_nvfp4(
                 sparse,
                 stream,
             )
-            if preset is Config.LONG:
-                _cooperative(x, w1, w2, s1, s2, weights, storage, shape, stream)
-            else:
-                _grouped(x, w1, w2, s1, s2, weights, storage, shape, plan, stream)
-            _launch_moe_nvfp4(parts, ids, out, storage["total"], T, H, E, TOP_K, stream)
+            _gate(x, w1, s1, weights, storage, shape, plan, gate_act, stream)
+            _down(w2, s2, weights, storage, shape, plan, stream)
+            wide = schedule is Schedule.LONG and H == 2048 and TOP_K == 8
+            workers = 768 if wide else THREADS
+            _launch_moe_nvfp4(
+                parts, ids, out, storage["total"], T, H, E, TOP_K, workers, stream
+            )
 
 
 def _aligned(a, w, scales, width):
@@ -107,8 +135,8 @@ def _aligned(a, w, scales, width):
 
 
 def _schedule(ids, storage, routes, experts, plan, stream):
-    rows, preset = plan.rows, plan.schedule
-    mixed = preset is Config.MIXED
+    rows, schedule = plan.rows, plan.schedule
+    mixed = schedule is Schedule.MIXED
     sorted_ids, tiles, total = storage["sorted_ids"], storage["tiles"], storage["total"]
     # The JIT removes unused lists. Pass an existing rank-two
     # tensor for each absent argument, without allocating extra descriptors.
@@ -124,6 +152,7 @@ def _schedule(ids, storage, routes, experts, plan, stream):
             routes,
             experts,
             rows,
+            plan.gate_rows,
             mixed,
             threads,
             stream,
@@ -142,21 +171,40 @@ def _schedule(ids, storage, routes, experts, plan, stream):
             routes,
             experts,
             rows,
+            plan.gate_rows,
             mixed,
             stream,
         )
 
 
-def _grouped(x, w1, w2, s1, s2, weights, storage, shape, plan, stream):
-    _, H, E, intermediate, TOP_K = shape
-    rows, preset = plan.rows, plan.schedule
-    act, parts, table = storage["activated"], storage["parts"], storage["palette"]
+def _gate(x, w1, s1, weights, storage, shape, plan, activation, stream):
+    H, E, intermediate, TOP_K = shape
+    rows, schedule = plan.rows, plan.schedule
+    act, table = storage["activated"], storage["palette"]
     ids, tiles, total = storage["sorted_ids"], storage["tiles"], storage["total"]
-    mixed = preset is Config.MIXED
-    light = storage.get("light", tiles)
-    # MEDIUM uses only WMMA. BATCHED uses only dot for gate/up.
-    # MIXED issues both gates against disjoint subsets of the same worklist.
-    if preset is not Config.BATCHED:
+    if schedule is Schedule.LONG:
+        rows, tiles, total = plan.gate_rows, storage["gate_tiles"], total[2:]
+    if schedule is Schedule.LONG and rows != BLOCK_M:
+        _launch_cooperative_impl(
+            x,
+            w1,
+            s1,
+            table[:E],
+            weights,
+            ids,
+            tiles,
+            total,
+            act,
+            intermediate,
+            H,
+            TOP_K,
+            activation,
+            rows,
+            _aligned(x, w1, s1, 2),
+            tiles.shape[0],
+            stream,
+        )
+    elif schedule is not Schedule.BATCHED:
         _launch_wave_impl(
             x,
             w1,
@@ -165,13 +213,13 @@ def _grouped(x, w1, w2, s1, s2, weights, storage, shape, plan, stream):
             weights,
             ids,
             tiles,
-            light,
+            tiles,
             total,
             act,
             intermediate,
             H,
             TOP_K,
-            True,
+            activation,
             _aligned(x, w1, s1, 8),
             rows,
             False,
@@ -179,8 +227,9 @@ def _grouped(x, w1, w2, s1, s2, weights, storage, shape, plan, stream):
             tiles.shape[0],
             stream,
         )
-    if preset is not Config.MEDIUM:
-        dots = light if mixed else storage["gate_tiles"]
+    if schedule in (Schedule.BATCHED, Schedule.MIXED):
+        dots = storage["light"] if schedule is Schedule.MIXED else storage["gate_tiles"]
+        stride = 16 if schedule is Schedule.MIXED and plan.routes > 5 * E else 0
         _launch_dot_gate_impl(
             x,
             w1,
@@ -193,61 +242,46 @@ def _grouped(x, w1, w2, s1, s2, weights, storage, shape, plan, stream):
             intermediate,
             H,
             TOP_K,
+            activation,
+            plan.gate_dot,
             _aligned(x, w1, s1, 4),
             dots.shape[0],
+            stride,
             stream,
         )
-    _launch_wave_impl(
-        act,
-        w2,
-        s2,
-        table[E:],
-        weights,
-        ids,
-        tiles,
-        light,
-        total,
-        parts,
-        H,
-        intermediate,
-        TOP_K,
-        False,
-        _aligned(act, w2, s2, 8),
-        rows,
-        mixed,
-        w2.numel() >= 2**31,
-        tiles.shape[0],
-        stream,
-    )
 
 
-def _cooperative(x, w1, w2, s1, s2, weights, storage, shape, stream):
-    _, H, E, intermediate, TOP_K = shape
+def _down(w2, s2, weights, storage, shape, plan, stream):
+    H, E, intermediate, TOP_K = shape
     act, parts, table = storage["activated"], storage["parts"], storage["palette"]
     ids, tiles, total = storage["sorted_ids"], storage["tiles"], storage["total"]
-    gate_tiles = storage["gate_tiles"]
-    _launch_cooperative_impl(
-        x,
-        w1,
-        s1,
-        table[:E],
-        weights,
-        ids,
-        gate_tiles,
-        total[2:],
-        act,
-        intermediate,
-        H,
-        TOP_K,
-        True,
-        False,
-        _aligned(x, w1, s1, 2),
-        gate_tiles.shape[0],
-        stream,
-    )
-    for work, count, tail in (
-        (tiles, total, False),
-        (storage["short_down"], total[3:], True),
+    if plan.schedule is not Schedule.LONG:
+        _launch_wave_impl(
+            act,
+            w2,
+            s2,
+            table[E:],
+            weights,
+            ids,
+            tiles,
+            storage.get("light", tiles),
+            total,
+            parts,
+            H,
+            intermediate,
+            TOP_K,
+            DOWN,
+            _aligned(act, w2, s2, 8),
+            plan.rows,
+            plan.schedule is Schedule.MIXED,
+            w2.numel() >= 2**31,
+            tiles.shape[0],
+            stream,
+        )
+        return
+    for work, count, height in (
+        (tiles, total, BLOCK),
+        (storage["short_down"], total[3:], TAIL_ROWS),
     ):
         _launch_cooperative_impl(
             act,
@@ -262,8 +296,8 @@ def _cooperative(x, w1, w2, s1, s2, weights, storage, shape, stream):
             H,
             intermediate,
             TOP_K,
-            False,
-            tail,
+            DOWN,
+            height,
             _aligned(act, w2, s2, 2),
             work.shape[0],
             stream,
@@ -280,8 +314,9 @@ def _moe_nvfp4(
     H: fx.Constexpr,
     E: fx.Constexpr,
     TOP_K: fx.Constexpr,
+    WORKERS: fx.Constexpr,
 ):
-    token, channel = _output_coordinates(T, H, THREADS)
+    token, channel = _output_coordinates(T, H, WORKERS)
     if channel < H:
         total = fx.Float32(0)
         # A full worklist proves that down wrote every route. This test
@@ -314,10 +349,11 @@ def _launch_moe_nvfp4(
     H: fx.Constexpr,
     E: fx.Constexpr,
     TOP_K: fx.Constexpr,
+    WORKERS: fx.Constexpr,
     stream: fx.Stream,
 ):
-    _moe_nvfp4(contributions, ids, out, tile_count, T, H, E, TOP_K).launch(
-        grid=(fx.ceildiv(H, THREADS), T, 1),
-        block=(THREADS, 1, 1),
+    _moe_nvfp4(contributions, ids, out, tile_count, T, H, E, TOP_K, WORKERS).launch(
+        grid=(fx.ceildiv(H, WORKERS), T, 1),
+        block=(WORKERS, 1, 1),
         stream=stream,
     )

@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm
 
-from .config import GROUP_K, PALETTE_WORDS, SCALE_CODES, WAVE
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+from .config import PALETTE_WORDS, SCALE_CODES
 
 
 def _expert_rows(packed, scales, expert):
@@ -18,10 +20,36 @@ def _expert_rows(packed, scales, expert):
     return weights, factors
 
 
-def _silu(gate):
-    # vLLM's pointwise activation rounds SiLU before multiplying by up.
-    value = gate / (1.0 + fx.exp2(gate * -1.4426950408889634))
-    return value.to(fx.BFloat16).to(fx.Float32)
+def _softcap(x, beta):
+    # Compute beta * tanh(x / beta) without a tanhf libcall or exp overflow.
+    z = fx.absf(x) * (1.0 / beta)
+    decay = fx.exp2(z * (-2.0 * math.log2(math.e)))
+    capped = fx.copysign((1.0 - decay) / (1.0 + decay) * beta, x)
+    # Avoid cancellation near zero, where tanh(z) rounds to z in FP32.
+    return (z < 2.0**-12).select(x, capped)
+
+
+def _activate_and_mul(gate, up, act):
+    activation, beta, linear_beta = act
+    # Match vLLM's BF16 projection rounding.
+    gate = gate.to(fx.BFloat16).to(fx.Float32)
+    up = up.to(fx.BFloat16).to(fx.Float32)
+    if activation == MoEActivation.SITU.value:
+        # SiTU uses the original gate for sigmoid and rounds only the product.
+        sigmoid = 1.0 / (1.0 + fx.exp2(gate * -math.log2(math.e)))
+        if linear_beta > 0:
+            up = _softcap(up, linear_beta)
+        return (_softcap(gate, beta) * sigmoid * up).to(fx.BFloat16)
+    if activation == MoEActivation.SILU.value:
+        arg = gate
+    elif activation == MoEActivation.GELU_TANH.value:
+        # (1 + tanh(x)) / 2 = sigmoid(2x). Avoid a device tanhf libcall.
+        cube = gate * gate * gate
+        arg = (gate + cube * 0.044715) * math.sqrt(8.0 / math.pi)
+    else:
+        raise ValueError(f"Unsupported RDNA 3 NVFP4 MoE activation: {activation}")
+    value = gate / (1.0 + fx.exp2(arg * -math.log2(math.e)))
+    return (value.to(fx.BFloat16).to(fx.Float32) * up).to(fx.BFloat16)
 
 
 def _output_coordinates(rows, columns, threads):
@@ -65,15 +93,6 @@ def _decode_word(word, palette):
         decoded[2 * half] = _permute(high, low, 0x05010400)
         decoded[2 * half + 1] = _permute(high, low, 0x07030602)
     return decoded.load().bitcast(fx.BFloat16)
-
-
-def _dot_bf16_pair(left, right, acc):
-    pair_type = ir.VectorType.get([2], fx.BFloat16.ir_type)
-    left = llvm.bitcast(pair_type, fx.Uint32(left).ir_value())
-    right = llvm.bitcast(pair_type, fx.Uint32(right).ir_value())
-    return fx.Float32(
-        fx.rocdl.fdot2_f32_bf16_(fx.Float32.ir_type, left, right, acc.ir_value())
-    )
 
 
 def _write_palette(table, row, key, scale, factor):
@@ -138,60 +157,3 @@ def _lookup_palette(rows, load, bank, code):
     entry = fx.make_rmem_tensor(PALETTE_WORDS, fx.Int32)
     fx.copy(load, source, entry)
     return entry.load().bitcast(fx.Uint32)
-
-
-def _dot_layout(k, pair):
-    # A power-of-two lane group must partition the complete K windows.
-    steps = 4 if k % (4 * GROUP_K) == 0 else 1
-    chunks = k // (GROUP_K * steps)
-    return steps, min(WAVE if pair else 8, chunks & -chunks)
-
-
-def _dot_loads(a, STEPS, ALIGNED):
-    # K group j spans 16 activations, eight checkpoint bytes and one scale.
-    # A single lane per column can give the entire wave a common address.
-    # Offset BF16 rows still need a 16-bit load at the exact byte address.
-    source_a = a if ALIGNED else fx.rocdl.make_buffer_tensor(a, max_size=False)
-    a_groups = fx.flat_divide(source_a, (1, GROUP_K))
-    load_a = fx.make_copy_atom(
-        fx.UniversalCopy128b() if ALIGNED else fx.rocdl.BufferCopy16b(0), fx.BFloat16
-    )
-    load_w = fx.make_copy_atom(
-        (fx.UniversalCopy128b() if STEPS > 1 else fx.UniversalCopy64b())
-        if ALIGNED
-        else fx.UniversalCopy8b(),
-        fx.Uint8,
-    )
-    load_s = fx.make_copy_atom(
-        fx.UniversalCopy32b() if ALIGNED and STEPS > 1 else fx.UniversalCopy8b(),
-        fx.Uint8,
-    )
-    return a_groups, load_a, load_w, load_s
-
-
-def _read_group(groups, scales_view, col, block, load_w, load_s, octets, codes):
-    coord = (0, None, col, block)
-    fx.copy(load_w, fx.slice(groups, coord), octets)
-    fx.copy(load_s, fx.slice(scales_view, coord), codes)
-
-
-def _gather_group(a_groups, row, stage, load_a, aligned):
-    gathered = fx.make_rmem_tensor(GROUP_K, fx.BFloat16)
-    src = fx.slice(a_groups, (0, None, row, stage))
-    if aligned:
-        fx.copy(load_a, src, gathered)
-    else:
-        for j in fx.range_constexpr(GROUP_K):
-            fx.copy(
-                load_a,
-                fx.slice(fx.flat_divide(src, (1,)), (None, j)),
-                fx.slice(fx.flat_divide(gathered, (1,)), (None, j)),
-            )
-    return gathered.load().bitcast(fx.Uint32)
-
-
-def _combine(result, row, lanes):
-    value = result[2 * row] + result[2 * row + 1]
-    for i in fx.range_constexpr(lanes.bit_length() - 1):
-        value = value + fx.Float32(fx.shuffle_xor(value, 1 << i, WAVE))
-    return value

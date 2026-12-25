@@ -4,8 +4,8 @@
 
 Experts are sharded contiguously over the TP group (EP size = TP size); each
 rank returns the full all-reduced bf16 output. Checkpoint names under
-`model.llm.layers.N.mlp` map 1:1 to parameters, kept in the checkpoint's
-layout.
+`model.llm.layers.N.mlp` map 1:1 to parameters. FlyDSL separates the
+interleaved gate/up rows at load time.
 """
 
 from typing import Literal
@@ -26,6 +26,14 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.model_executor.kernels.rdna3_nvfp4 import rdna3_nvfp4_support
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.experts.rdna3_nvfp4.config import (
+    situ_config_error,
+)
+from vllm.model_executor.layers.fused_moe.experts.rdna3_nvfp4.workspace import (
+    workspace_plan,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp8Dynamic,
@@ -36,7 +44,7 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from .ops import nvfp4_bmm, triton_bmm
 from .ops.activation import swiglu_quantize
-from .ops.moe import NUM_COUNTERS, combine, route
+from .ops.moe import NUM_COUNTERS, combine, route, route_topk
 from .ops.nvfp4 import nvfp4_quantize
 
 QuantFormat = Literal["nvfp4", "mxfp8"]
@@ -181,6 +189,22 @@ class Inkling2Experts(nn.Module):
         self.up_cap = config.mlp_up_softcap
         hidden, inter = config.hidden_size, config.intermediate_size
         self.hidden_size, self.intermediate_size = hidden, inter
+        vllm_config = get_current_vllm_config_or_none()
+        self.use_flydsl = (
+            self.nvfp4
+            and vllm_config is not None
+            and vllm_config.kernel_config.moe_backend == "flydsl"
+        )
+        if self.use_flydsl:
+            supported, reason = rdna3_nvfp4_support()
+            if not supported:
+                raise ValueError(reason)
+            if self.ep_size != 1 or not self.bf16_activations:
+                raise ValueError("Inkling2 FlyDSL requires TP=1 and BF16 activations")
+            if hidden % 16 or inter % 16 or hidden * inter >= 2**31:
+                raise ValueError("Invalid Inkling2 FlyDSL NVFP4 expert dimensions")
+            if reason := situ_config_error(self.gate_cap, self.up_cap):
+                raise ValueError(reason)
         pack, group = (2, 16) if self.nvfp4 else (1, 32)
         weight_dtype = torch.uint8 if self.nvfp4 else torch.float8_e4m3fn
         scale_dtype = torch.float8_e4m3fn if self.nvfp4 else torch.uint8
@@ -228,7 +252,15 @@ class Inkling2Experts(nn.Module):
         assert loaded.shape == param.shape and loaded.dtype == param.dtype, (
             f"{loaded.shape} {loaded.dtype} != {param.shape} {param.dtype}"
         )
-        param.data.copy_(loaded)
+        if self.use_flydsl and (
+            param is self.w13_weight or param is self.w13_weight_scale
+        ):
+            # Copy interleaved checkpoint rows directly into the two packed halves.
+            param.data.unflatten(1, (2, -1)).transpose(1, 2).copy_(
+                loaded.unflatten(1, (-1, 2))
+            )
+        else:
+            param.data.copy_(loaded)
 
     def plan(self, tokens: int) -> triton_bmm.ExpertPlan:
         return triton_bmm.expert_plan(tokens, self.topk, self.num_experts)
@@ -246,6 +278,39 @@ class Inkling2Experts(nn.Module):
             getattr(self, f"{name}_weight_amax"),
             getattr(self, f"{name}_weight_outer_scale_denominator"),
         )
+
+    def forward_flydsl(
+        self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor
+    ) -> torch.Tensor:
+        from vllm.model_executor.layers.fused_moe.experts.rdna3_nvfp4.launch import (
+            moe_nvfp4,
+        )
+
+        plan = workspace_plan(
+            x.shape[0],
+            self.topk,
+            self.num_experts,
+            self.hidden_size,
+            self.intermediate_size,
+        )
+        out = torch.empty_like(x)
+        moe_nvfp4(
+            x,
+            self.w13_weight,
+            self.w2_weight,
+            self.w13_weight_scale,
+            self.w2_weight_scale,
+            self.w13_expert_scale,
+            self.w2_expert_scale,
+            weights,
+            ids,
+            out,
+            *(x.new_empty(shape) for shape in plan.shapes),
+            activation=MoEActivation.SITU,
+            situ_beta=self.gate_cap,
+            situ_linear_beta=self.up_cap,
+        )
+        return out
 
     def _gemm(self, quantized, name: str, tiles, plan, tokens: int) -> torch.Tensor:
         if self.bf16_activations:
@@ -349,10 +414,15 @@ class Inkling2MoE(nn.Module):
         no expert and come out as 0."""
         x = x.contiguous()
         gate, experts = self.gate, self.experts
-        plan = experts.plan(x.shape[0])
         is_padding = None
         if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
             is_padding = get_forward_context().is_padding
+        if experts.use_flydsl:
+            ids, weights = route_topk(
+                x, gate.weight, gate.bias, gate.topk, gate.route_scale, is_padding
+            )
+            return experts.forward_flydsl(x, ids, weights)
+        plan = experts.plan(x.shape[0])
         routing, quantized = route(
             x,
             gate.weight,

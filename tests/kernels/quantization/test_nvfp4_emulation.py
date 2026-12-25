@@ -906,17 +906,26 @@ def _attach_processed_moe_weights(source, engine):
 
 
 def _nvfp4_moe_config(
-    moe_backend: str, experts: int = 4, top_k: int = 2, dim: int = 256
+    moe_backend: str,
+    experts: int = 4,
+    top_k: int = 2,
+    dim: int | tuple[int, int] = 256,
+    activation: MoEActivation = MoEActivation.SILU,
+    situ_beta: float | None = None,
+    situ_linear_beta: float | None = None,
 ) -> FusedMoEConfig:
+    hidden, width = dim if isinstance(dim, tuple) else (dim, dim)
     return FusedMoEConfig(
         num_experts=experts,
         experts_per_token=top_k,
-        hidden_dim=dim,
-        intermediate_size=dim,
+        hidden_dim=hidden,
+        intermediate_size=width,
         num_local_experts=experts,
         num_logical_experts=experts,
         moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
-        activation=MoEActivation.SILU,
+        activation=activation,
+        activation_situ_beta=situ_beta,
+        activation_situ_linear_beta=situ_linear_beta,
         in_dtype=torch.bfloat16,
         device="cuda",
         routing_method=RoutingMethodType.TopK,
@@ -952,21 +961,97 @@ def test_rdna_nvfp4_moe_selection(backend, quant_method, strict, monkeypatch):
             assert method.nvfp4_backend == NvFp4MoeBackend.EMULATION
 
 
+@pytest.mark.skipif(not rdna3_nvfp4_support()[0], reason="Requires RDNA 3 and FlyDSL")
+@pytest.mark.parametrize(
+    "beta,linear_beta",
+    [
+        (None, None),
+        (0.0, None),
+        (-1.0, None),
+        (float("nan"), None),
+        (4.0, float("inf")),
+    ],
+)
+def test_rdna_nvfp4_moe_rejects_invalid_situ_beta(beta, linear_beta):
+    config = ModelOptNvFp4Config(
+        quant_method="W4A16_NVFP4", is_checkpoint_nvfp4_serialized=True
+    )
+    with set_current_vllm_config(VllmConfig()):
+        moe = _nvfp4_moe_config(
+            "flydsl",
+            activation=MoEActivation.SITU,
+            situ_beta=beta,
+            situ_linear_beta=linear_beta,
+        )
+        with pytest.raises(ValueError, match="activation_situ_(linear_)?beta"):
+            ModelOptNvFp4FusedMoE(config, moe)
+
+
+def test_rdna_nvfp4_moe_shape_selection():
+    """The tuned worklists must stay local to the measured shape and GPU."""
+    from vllm.model_executor.layers.fused_moe.experts.rdna3_nvfp4.selector import (
+        Schedule,
+        select_config,
+    )
+
+    shape = (2048, 768, 128, 8)
+    tuned = select_config(*shape, gfx1151=True)
+    fallback = select_config(*shape, gfx1151=False)
+    assert tuned.schedule(128) is Schedule.MIXED
+    assert tuned.schedule(288) is Schedule.MIXED
+    assert tuned.schedule(320) is Schedule.LONG
+    assert tuned.schedule(3) is Schedule.STRIPS
+    assert tuned.direct_order(3)
+    assert not tuned.direct_order(4)
+    assert tuned.block_rows(Schedule.MIXED) == 48
+    assert fallback.schedule(128) is Schedule.BATCHED
+    assert fallback.block_rows(Schedule.MIXED) == 16
+    assert select_config(2048, 768, 128, 4, gfx1151=True) == fallback
+    assert select_config(2048, 768, 256, 8, gfx1151=True) == fallback
+
+
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm NVFP4 MoE")
 @pytest.mark.parametrize(
-    "tokens,experts,top_k,dim,restore",
+    "tokens,experts,top_k,dim,restore,activation",
     [
-        *((t, 4, 2, 256, False) for t in (1, 4, 16, 316, 632, 1537)),
-        (16, 4, 2, 256, True),
-        (16, 513, 16, 256, False),  # partial final wave, more experts than routes
-        (316, 513, 2, 2048, False),  # last gate/up expert starts at byte 2**31
-        (64, 1024, 16, 256, False),  # global worklist even at 1024 routes
-        (64, 1025, 16, 256, False),  # sparse worklist with a partial final block
+        *(
+            (t, 4, 2, 256, False, MoEActivation.SILU)
+            for t in (1, 4, 16, 316, 632, 1537)
+        ),
+        (16, 4, 2, 256, True, MoEActivation.SILU),
+        (16, 4, 2, 256, True, MoEActivation.GELU_TANH),
+        (16, 4, 2, 256, True, MoEActivation.SITU),
+        # One and two K16 groups per lane on the direct down projection.
+        (1, 128, 8, (2816, 704), False, MoEActivation.GELU_TANH),
+        (4, 128, 8, (2304, 1152), False, MoEActivation.SITU),
+        # Local and global mixed lists, then separate gate and down tiles.
+        (32, 128, 8, (2304, 1152), False, MoEActivation.SITU),
+        (128, 128, 8, (2048, 768), False, MoEActivation.SILU),
+        (129, 128, 8, (2048, 768), False, MoEActivation.SILU),
+        (512, 128, 8, (2048, 768), False, MoEActivation.SILU),
+        (2048, 128, 8, (2816, 704), False, MoEActivation.GELU_TANH),
+        # Skewed routing with 128-row gates and the wide top-8 reduction.
+        (1537, 97, 8, 2048, False, MoEActivation.SITU),
+        # Partial final wave, more experts than routes.
+        (16, 513, 16, 256, False, MoEActivation.SILU),
+        # Last gate/up expert starts at byte 2**31.
+        (316, 513, 2, 2048, False, MoEActivation.SILU),
+        # Global worklist at 1024 routes, including a sparse partial final block.
+        (64, 1024, 16, 256, False, MoEActivation.SILU),
+        (64, 1025, 16, 256, False, MoEActivation.SILU),
     ],
 )
 @torch.inference_mode()
 def test_rdna_nvfp4_moe_replay(
-    tokens, experts, top_k, dim, restore, workspace_init, dist_init, monkeypatch
+    tokens,
+    experts,
+    top_k,
+    dim,
+    restore,
+    activation,
+    workspace_init,
+    dist_init,
+    monkeypatch,
 ):
     from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
@@ -974,7 +1059,16 @@ def test_rdna_nvfp4_moe_replay(
     if not rdna3_nvfp4_support()[0]:
         pytest.skip("Requires RDNA 3 and FlyDSL")
     monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "0")
-    moe = _nvfp4_moe_config("auto", experts, top_k, dim)
+    situ = activation == MoEActivation.SITU
+    moe = _nvfp4_moe_config(
+        "auto",
+        experts,
+        top_k,
+        dim,
+        activation,
+        situ_beta=2.0 if situ else None,
+        situ_linear_beta=1.5 if situ else None,
+    )
     config = ModelOptNvFp4Config(is_checkpoint_nvfp4_serialized=True)
     manager = ExpertMapManager(
         max_num_batched_tokens=tokens,
@@ -997,7 +1091,7 @@ def test_rdna_nvfp4_moe_replay(
         for name, param in layer.named_parameters():
             param.fill_(1 if "scale" in name else 0)
         layer.w13_weight[-1, 0, 0] = 2
-        layer.w13_weight[-1, dim, 0] = 2
+        layer.w13_weight[-1, moe.intermediate_size_per_partition, 0] = 2
         layer.w2_weight[-1, 0, 0] = 2
         method.process_weights_after_loading(layer)
         if restore:
@@ -1008,7 +1102,7 @@ def test_rdna_nvfp4_moe_replay(
             _attach_processed_moe_weights(layer, engine)
             layer = engine
             method = layer.quant_method
-        x = torch.zeros((tokens, dim), dtype=torch.bfloat16)
+        x = torch.zeros((tokens, moe.hidden_dim), dtype=torch.bfloat16)
         x[:, 0] = 1
         ids = torch.arange(top_k, dtype=torch.int32).repeat(tokens, 1)
         ids[:, 0] = experts - 1
@@ -1019,19 +1113,57 @@ def test_rdna_nvfp4_moe_replay(
         with torch.cuda.graph(graph):
             out = method.apply(layer, x, weights, ids, None, None)
         expected = torch.zeros_like(x)
-        expected[:, 0] = 0.25 * torch.nn.functional.silu(x[:, 0])
+        if situ:
+            # Both projections produce one. Check the configured caps against vLLM.
+            pair = x[:, :1].repeat(1, 2)
+            value = x.new_empty((tokens, 1))
+            torch.ops._C.situ_and_mul(value, pair, 2.0, 1.5)
+            expected[:, 0] = 0.25 * value[:, 0]
+        elif activation == MoEActivation.GELU_TANH:
+            expected[:, 0] = 0.25 * torch.nn.functional.gelu(
+                x[:, 0], approximate="tanh"
+            )
+        else:
+            expected[:, 0] = 0.25 * torch.nn.functional.silu(x[:, 0])
         graph.replay()
         torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        # Move the contributing expert to the light list on the same graph.
+        if tokens > 4:
+            ids[4:, 0] = 0
+            expected[4:] = 0
+            graph.replay()
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
         ids[:, 0] = 0
         graph.replay()
         torch.testing.assert_close(out, torch.zeros_like(x), rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not rdna3_nvfp4_support()[0], reason="Requires RDNA 3 and FlyDSL")
-@pytest.mark.parametrize("tokens", [3, 12, 13, 129, 513, 1537])
+@pytest.mark.parametrize(
+    "tokens,hidden,width,offset",
+    [
+        *((tokens, 80, 48, 0) for tokens in (3, 12, 13, 129, 513, 1537)),
+        # Exercise both four-group WMMA load patterns on gate/up and down.
+        (129, 384, 192, 0),
+        (513, 192, 384, 0),
+        (129, 384, 192, 1),
+        (513, 192, 384, 1),
+    ],
+)
+@pytest.mark.parametrize(
+    "activation,beta,linear_beta",
+    [
+        (MoEActivation.SILU, None, None),
+        (MoEActivation.GELU_TANH, None, None),
+        (MoEActivation.SITU, 4.0, 25.0),
+        (MoEActivation.SITU, 1.75, None),
+    ],
+)
 @torch.inference_mode()
-def test_rdna_nvfp4_moe_reference(tokens):
-    """Compare all schedules against unpacked SwiGLU, including masked routes."""
+def test_rdna_nvfp4_moe_reference(
+    tokens, hidden, width, offset, activation, beta, linear_beta
+):
+    """Compare all schedules against unpacked experts, including masked routes."""
     from vllm.model_executor.layers.fused_moe.experts.rdna3_nvfp4.launch import (
         moe_nvfp4,
     )
@@ -1039,8 +1171,12 @@ def test_rdna_nvfp4_moe_reference(tokens):
         workspace_plan,
     )
 
-    experts, hidden, width, top_k = 9, 80, 48, 3
+    experts, top_k = 9, 3
     rng = torch.Generator(device="cpu").manual_seed(50)
+
+    def to_device(tensor):
+        buf = torch.empty(tensor.numel() + offset, device="cuda", dtype=tensor.dtype)
+        return buf[offset:].view_as(tensor).copy_(tensor)
 
     def projection(n, k):
         packed = torch.randint(
@@ -1055,7 +1191,7 @@ def test_rdna_nvfp4_moe_reference(tokens):
         )
         blocks = scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, -1)
         dense = (weights * blocks * factors[:, None, None]).bfloat16().float()
-        return packed.cuda(), scales.cuda(), factors.cuda(), dense
+        return to_device(packed), to_device(scales), factors.cuda(), dense
 
     w1, s1, g1, gate_up = projection(2 * width, hidden)
     w2, s2, g2, down = projection(hidden, width)
@@ -1069,20 +1205,44 @@ def test_rdna_nvfp4_moe_reference(tokens):
     out = torch.empty_like(x, device="cuda")
     buffers = [out.new_full(shape, float("nan")) for shape in plan.shapes]
     moe_nvfp4(
-        x.cuda(), w1, w2, s1, s2, g1, g2, weights.cuda(), ids.cuda(), out, *buffers
+        x.cuda(),
+        w1,
+        w2,
+        s1,
+        s2,
+        g1,
+        g2,
+        weights.cuda(),
+        ids.cuda(),
+        out,
+        *buffers,
+        activation=activation,
+        situ_beta=beta,
+        situ_linear_beta=linear_beta,
     )
 
     parts = torch.zeros(tokens, top_k, hidden)
     for expert in range(experts):
         token, slot = (ids == expert).nonzero(as_tuple=True)
         gate, up = (x[token].float() @ gate_up[expert].T).bfloat16().chunk(2, -1)
-        act = torch.nn.functional.silu(gate.float()).bfloat16() * up
+        if activation == MoEActivation.SITU:
+            g, u = gate.float(), up.float()
+            if linear_beta is not None and linear_beta > 0:
+                u = linear_beta * torch.tanh(u / linear_beta)
+            act = (beta * torch.tanh(g / beta) * torch.sigmoid(g) * u).bfloat16()
+        elif activation == MoEActivation.GELU_TANH:
+            act = (
+                torch.nn.functional.gelu(gate.float(), approximate="tanh").bfloat16()
+                * up
+            )
+        else:
+            act = torch.nn.functional.silu(gate.float()).bfloat16() * up
         values = act.float() @ down[expert].T
         parts[token, slot] = (values * weights[token, slot, None]).bfloat16().float()
     expected = parts.sum(1).bfloat16().float()
     actual = out.cpu().float()
     assert torch.equal(actual[0], expected[0])
-    # FP32 reduction order and SiLU approximations can cross BF16 rounding ties.
+    # FP32 reduction order and activation approximations can cross BF16 rounding ties.
     assert (actual - expected).norm() <= 1e-3 * expected.norm()
 
 

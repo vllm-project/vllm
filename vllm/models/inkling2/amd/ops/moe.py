@@ -143,6 +143,73 @@ def _select_experts(
     return ids, _routing_weights(_log_sigmoid(selected), route_scale, TOPK)
 
 
+@triton.jit(do_not_specialize=["T"])
+def _topk_kernel(
+    Partials,
+    Bias,
+    Padding,
+    Ids,
+    Weights,
+    T,
+    route_scale,
+    E: tl.constexpr,
+    E_POW2: tl.constexpr,
+    GROUPS: tl.constexpr,
+    TOPK: tl.constexpr,
+    SORT: tl.constexpr,
+):
+    token = tl.full((1,), tl.program_id(0), tl.int64)
+    ids, weights = _select_experts(
+        Partials,
+        _load_bias(Bias, E, E_POW2),
+        token,
+        T,
+        route_scale,
+        E,
+        E_POW2,
+        GROUPS,
+        TOPK,
+        SORT,
+    )
+    if Padding is not None:
+        ids = tl.where(tl.load(Padding + token)[:, None], -1, ids)
+    slots = token[:, None] * TOPK + tl.arange(0, TOPK)[None, :]
+    tl.store(Ids + slots, ids)
+    tl.store(Weights + slots, weights)
+
+
+def route_topk(
+    x: torch.Tensor,
+    gate_weight: torch.Tensor,
+    bias: torch.Tensor,
+    topk: int,
+    route_scale: float,
+    is_padding: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-rank routing for backends that schedule their own expert rows."""
+    tokens, experts = x.shape[0], gate_weight.shape[0]
+    partials = k_group_partials(x, gate_weight)
+    ids = torch.empty((tokens, topk), dtype=torch.int32, device=x.device)
+    weights = torch.empty_like(ids, dtype=torch.float32)
+    _topk_kernel[(tokens,)](
+        partials,
+        bias,
+        is_padding,
+        ids,
+        weights,
+        tokens,
+        route_scale,
+        E=experts,
+        E_POW2=triton.next_power_of_2(experts),
+        GROUPS=partials.shape[0],
+        TOPK=topk,
+        SORT=tokens <= 128,
+        num_warps=4 if tokens <= 128 else 1,
+        enable_fp_fusion=False,
+    )
+    return ids, weights
+
+
 # Completion counters of the routing kernels, one 128-byte line apart.
 _ROUTERS_DONE = tl.constexpr(0)
 _TOKENS_DONE = tl.constexpr(32)

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
+from vllm.model_executor.kernels.rdna3_nvfp4 import rdna3_nvfp4_support
 from vllm.models.inkling2.amd import is_supported_rocm_arch
 from vllm.platforms import current_platform
 
@@ -23,7 +24,7 @@ if not (
     or (_is_rocm and is_supported_rocm_arch())
 ):
     pytest.skip(
-        "Inkling2 MoE requires Hopper, Blackwell, gfx942, gfx950 or RDNA4",
+        "Inkling2 MoE requires Hopper, Blackwell, gfx942, gfx950, gfx1151 or RDNA4",
         allow_module_level=True,
     )
 
@@ -492,6 +493,14 @@ def test_routing_matches_torch_and_breaks_ties_low(dist_init, tokens: int):
     assert (ids[:, :3] == torch.tensor([1, 2, 3], device="cuda")).all()
     torch.testing.assert_close(ids[:, 3:].long(), ref_ids[:, 3:])
     torch.testing.assert_close(weights, ref_weights)
+    if _is_rocm:
+        padding = torch.arange(tokens, device=x.device) == tokens - 1
+        flat_ids, flat_weights = route_module.route_topk(
+            x, gate.weight, gate.bias, gate.topk, gate.route_scale, padding
+        )
+        assert (flat_ids[-1] == -1).all()
+        torch.testing.assert_close(flat_ids[:-1], ids[:-1], atol=0, rtol=0)
+        torch.testing.assert_close(flat_weights[:-1], weights[:-1], atol=0, rtol=0)
 
 
 @pytest.mark.skipif(
@@ -799,6 +808,29 @@ def test_moe_layer_matches_reference(dist_init, fmt: str, tokens: int, a16: bool
     scale = ref.abs().max().item()
     assert scale > 0.1
     torch.testing.assert_close(out, ref, atol=1e-2 * scale, rtol=2e-2)
+
+
+@pytest.mark.skipif(not rdna3_nvfp4_support()[0], reason="Requires RDNA 3 and FlyDSL")
+@pytest.mark.parametrize("tokens", [1, 8, 33])
+def test_flydsl_nvfp4_inkling2(dist_init, tokens: int):
+    """Loading interleaved checkpoint weights and scales preserves SiTU output."""
+    from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
+    from vllm.models.inkling2.configs import Inkling2ModelConfig
+
+    cfg = Inkling2ModelConfig(**vars(MOE_CONFIG))
+    weights = _random_moe_weights("nvfp4")
+    vllm_config = VllmConfig(kernel_config=KernelConfig(moe_backend="flydsl"))
+    with set_current_vllm_config(vllm_config), torch.device("cuda"):
+        moe = moe_module.Inkling2MoE(cfg, "nvfp4")
+        for name, param in moe.named_parameters():
+            param.weight_loader(param, weights[name])
+        moe.experts.process_weights_after_loading()
+    assert moe.experts.use_flydsl
+    x = torch.randn(tokens, cfg.hidden_size, device="cuda").bfloat16()
+    ref = _moe_reference(moe, weights, x, cfg)
+    torch.testing.assert_close(
+        moe(x), ref, atol=1e-2 * ref.abs().max().item(), rtol=2e-2
+    )
 
 
 @pytest.mark.skipif(

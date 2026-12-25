@@ -19,11 +19,12 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
 )
 
+from .config import situ_config_error
 from .workspace import workspace_plan
 
 
 class Rdna3FlydslNvFp4Experts(mk.FusedMoEExpertsModular):
-    """Packed NVFP4 SwiGLU experts with BF16 activations and GPU routing."""
+    """Packed NVFP4 gated experts with BF16 activations and GPU routing."""
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -39,7 +40,11 @@ class Rdna3FlydslNvFp4Experts(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
-        return activation == MoEActivation.SILU
+        return activation in (
+            MoEActivation.SILU,
+            MoEActivation.GELU_TANH,
+            MoEActivation.SITU,
+        )
 
     @staticmethod
     def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
@@ -76,7 +81,13 @@ class Rdna3FlydslNvFp4Experts(mk.FusedMoEExpertsModular):
         if moe_config.hidden_dim * moe_config.intermediate_size_per_partition >= 2**31:
             return False, "requires signed 32-bit intra-expert indices"
         if moe_config.swiglu_alpha is not None or moe_config.swiglu_beta is not None:
-            return False, "requires standard SwiGLU"
+            return False, "does not support custom SwiGLU parameters"
+        if moe_config.activation == MoEActivation.SITU:
+            reason = situ_config_error(
+                moe_config.activation_situ_beta, moe_config.activation_situ_linear_beta
+            )
+            if reason:
+                return False, reason
         return mk.FusedMoEExperts.is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
@@ -161,4 +172,7 @@ class Rdna3FlydslNvFp4Experts(mk.FusedMoEExpertsModular):
             output,
             workspace13,
             workspace2,
+            activation=activation,
+            situ_beta=self.activation_config.activation_situ_beta,
+            situ_linear_beta=self.activation_config.activation_situ_linear_beta,
         )

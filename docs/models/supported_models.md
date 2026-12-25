@@ -814,13 +814,17 @@ Some models are supported only via the [Transformers modeling backend](#transfor
 !!! note
     On ROCm, `Inkling2ForConditionalGeneration` and Inkling 2 Mini
     (`Inkling2LoopForConditionalGeneration`) run on CDNA3 (MI300 series), CDNA4
-    (MI350 series) and RDNA4 (gfx1200/gfx1201, e.g. AMD Radeon AI PRO R9700), with
+    (MI350 series), gfx1151 and RDNA4 (gfx1200/gfx1201), with
     NVFP4 or MXFP8 routed experts. Inkling 2 Small is validated at
     `--tensor-parallel-size 4` on MI355X and `--tensor-parallel-size 8` on MI300X, with
     DSpark speculative decoding enabled by the same `--speculative-config` as on CUDA.
     LoRA and `--enable-return-routed-experts` are not supported on ROCm.
-    MXFP8 experts quantize their activations on CDNA3 and CDNA4 (W8A8); NVFP4 experts,
-    and every expert on RDNA4, use bf16 activations (W4A16/W8A16). Override this with
+    On gfx1151, Inkling 2 Mini uses Triton by default. With FlyDSL 0.4.1 or newer,
+    `--moe-backend flydsl` runs its NVFP4 SiTU experts on a single GPU with
+    BF16 activations. MXFP8 experts continue to use Triton.
+    MXFP8 experts quantize their activations on CDNA3 and CDNA4 (W8A8).
+    NVFP4 experts and all RDNA experts default to BF16 activations (W4A16/W8A16).
+    For Triton, override this with
     `--quantization-config.moe.activation` (`null` for bf16, `mxfp8` for MXFP8 experts,
     `nvfp4_per_token` for NVFP4 experts), or per layer with `quantization_config.targets`
     on mixed NVFP4/MXFP8 checkpoints (for example,

@@ -8,17 +8,12 @@ from functools import cache, lru_cache
 import torch
 
 from .config import (
-    BLOCK,
-    BLOCK_M,
-    DOT_ROWS,
-    GATE_M,
     MAX_LOCAL_ROUTES,
-    MMA,
     PALETTE_WORDS,
     SCALE_CODES,
-    Config,
+    dot_layout,
 )
-from .selector import select_config
+from .selector import Schedule, select_config
 
 
 def _tile_capacity(routes: int, experts: int, block_m: int) -> int:
@@ -26,56 +21,51 @@ def _tile_capacity(routes: int, experts: int, block_m: int) -> int:
     return max(0, min(routes, math.ceil(routes / block_m) + min(experts, routes) - 1))
 
 
-def _block_rows(config: Config) -> int:
-    if config is Config.LONG:
-        return BLOCK
-    if config is Config.MEDIUM:
-        return BLOCK_M
-    return MMA
-
-
-def _use_local_schedule(routes: int, experts: int, config: Config) -> bool:
+def _use_local_schedule(routes: int, experts: int, schedule: Schedule) -> bool:
     # At 1024 distinct routes the 10-bit tile count can overflow.
     return (
         routes <= MAX_LOCAL_ROUTES
         and experts < MAX_LOCAL_ROUTES
-        and config is not Config.LONG
+        and schedule is not Schedule.LONG
     )
 
 
 def _metadata_shapes(
-    routes: int, experts: int, config: Config
+    routes: int, experts: int, schedule: Schedule, rows: int, gate_rows: int
 ) -> dict[str, tuple[int, ...]]:
-    if config in (Config.DIRECT, Config.STRIPS):
+    if schedule is Schedule.STRIPS:
         return {"palette": (2 * min(experts, routes), SCALE_CODES, PALETTE_WORDS)}
 
     def descriptors(rows: int) -> tuple[int, int]:
         return (_tile_capacity(routes, experts, rows), 3)
 
-    counters = 4 if config is Config.LONG else 2 if config is Config.MEDIUM else 3
+    counters = 4 if schedule is Schedule.LONG else 3
     # Place the 128-bit palette first to keep it aligned.
     spec = {
         "palette": (2 * experts, SCALE_CODES, PALETTE_WORDS),
         "sorted_ids": (routes,),
-        "tiles": descriptors(_block_rows(config)),
+        "tiles": descriptors(rows),
         "total": (counters,),
     }
-    if config is Config.BATCHED:
-        spec["gate_tiles"] = descriptors(DOT_ROWS)
-    elif config is Config.MIXED:
+    if schedule in (Schedule.BATCHED, Schedule.LONG):
+        spec["gate_tiles"] = descriptors(gate_rows)
+    elif schedule is Schedule.MIXED:
         spec["light"] = (min(routes, experts), 3)
-    elif config is Config.LONG:
-        spec["gate_tiles"] = descriptors(GATE_M)
+    if schedule is Schedule.LONG:
         spec["short_down"] = (experts, 3)
-    if not _use_local_schedule(routes, experts, config):
+    if not _use_local_schedule(routes, experts, schedule):
         spec.update(dict.fromkeys(("counts", "offsets", "cursors"), (experts,)))
     return spec
 
 
 @dataclass(frozen=True)
 class WorkspacePlan:
-    schedule: Config
+    schedule: Schedule
+    direct_order: bool
     rows: int
+    gate_rows: int
+    gate_dot: tuple[int, int]
+    down_dot: tuple[int, int]
     routes: int
     hidden: int
     intermediate: int
@@ -132,13 +122,26 @@ def _workspace_plan(
         raise ValueError(
             "RDNA 3 NVFP4 MoE requires signed 32-bit intra-expert and workspace indices"
         )
-    schedule = select_config(tokens, topk, experts, hidden, intermediate, gfx1151)
-    shapes = _metadata_shapes(routes, experts, schedule)
+    config = select_config(hidden, intermediate, experts, topk, gfx1151)
+    schedule = config.schedule(tokens)
+    direct_order = schedule is Schedule.STRIPS and config.direct_order(tokens)
+    gate_steps = (
+        config.batched_steps if schedule is Schedule.BATCHED else config.gate_steps
+    )
+    rows = config.block_rows(schedule)
+    gate_rows = config.gate_rows(schedule, tokens, routes, experts)
+    shapes = _metadata_shapes(routes, experts, schedule, rows, gate_rows)
     return WorkspacePlan(
-        schedule,
-        _block_rows(schedule),
-        routes,
-        hidden,
-        intermediate,
-        tuple((name, shape, math.prod(shape)) for name, shape in shapes.items()),
+        schedule=schedule,
+        direct_order=direct_order,
+        rows=rows,
+        gate_rows=gate_rows,
+        gate_dot=dot_layout(hidden, True, gate_steps),
+        down_dot=dot_layout(intermediate, False, config.down_steps),
+        routes=routes,
+        hidden=hidden,
+        intermediate=intermediate,
+        metadata=tuple(
+            (name, shape, math.prod(shape)) for name, shape in shapes.items()
+        ),
     )
