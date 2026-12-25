@@ -60,10 +60,11 @@ class SnapshotCache:
         # then other snapshots keep their own copies.
         self.pending_loads: set[str] = set()
         self.loads: dict[str, str] = {}
-        # By request, new snapshots whose blocks it is yet to compute, with the
-        # start in each group and the blocks. Meanwhile snapshots keep older copies.
+        # By request, the snapshots whose blocks it is yet to compute: up to which
+        # position, from which index in each group, and the blocks. Meanwhile
+        # snapshots keep older copies.
         self.uncomputed: dict[
-            str, list[tuple[Snapshot, Sequence[int], list[list[KVCacheBlock]]]]
+            str, list[tuple[Snapshot, int, Sequence[int], list[list[KVCacheBlock]]]]
         ] = {}
         # The position where each running request resumed.
         self.resumed: dict[str, int] = {}
@@ -180,19 +181,23 @@ class SnapshotCache:
         request: Request,
         end: int,
         tables: Sequence[list[KVCacheBlock]],
-        is_running: bool = False,
+        num_cached: int | None = None,
     ) -> None:
         """Pin the range that has this request's prefix up to `end`, and add what it
-        lacks."""
+        lacks. A running request had cached `num_cached` tokens before."""
         layout, sizes = self.layout, self.layout.block_sizes
         tip = self.tips.get(request.request_id)
         last = tip if tip is not None and tip.alive else None
         node, start = self._find(request.block_hashes, end, last)
         if node is not None:
-            if is_running and start == end < node.position:
-                # Another request is ahead on this path. Do not cut it at each block.
+            # If another request is ahead on this path, do not cut it at each block.
+            is_behind = num_cached and start == end < node.position
+            if not is_behind:
+                node = self._split(node, start)
+            if num_cached is not None and not self._pending_load(request):
+                self._add_recomputed(request, node, num_cached, start, tables)
+            if is_behind:
                 return
-            node = self._split(node, start)
         if node is not tip:
             self._move_pin(request.request_id, node)
         new = {
@@ -396,7 +401,7 @@ class SnapshotCache:
             if (old or inherits or layout.sub_block) and not node.load:
                 own = [group.copy() for group in blocks]
                 entries = self.uncomputed.setdefault(request.request_id, [])
-                entries.append((node, start, own))
+                entries.append((node, position, start, own))
             else:
                 own = blocks
             if old:
@@ -437,6 +442,9 @@ class SnapshotCache:
                         )
         else:
             self._add_draft_blocks(node, tables)
+            if not (kv_only or self._pending_load(request)):
+                first = parent.position if parent else 0
+                self._add_recomputed(request, node, first, position, tables)
         if not kv_only:
             self._move_pin(request.request_id, node)
         elif not node.children and not node.pins:
@@ -542,12 +550,36 @@ class SnapshotCache:
             if not (child.resumable or child.children or any(child.blocks)):
                 self._drop(child)
 
+    def _add_recomputed(
+        self,
+        request: Request,
+        node: Snapshot | None,
+        first: int,
+        end: int,
+        tables: Sequence[list[KVCacheBlock]],
+    ) -> None:
+        """Let `node` and those above exchange idle blocks between `first` and `end`,
+        which the request computes again."""
+        sizes, passed = self.layout.block_sizes, []
+        while node is not None and node.position > first:
+            end = min(node.position, end)
+            starts = [max(i, first // size) for i, size in zip(node.start, sizes)]
+            own = [t[i : end // size] for t, i, size in zip(tables, starts, sizes)]
+            for gid in self.layout.prefix_group_ids:
+                held = node.blocks[gid][starts[gid] - node.start[gid] :]
+                own[gid] = [h if h.ref_cnt else b for h, b in zip(held, own[gid])]
+            passed.append((node, end, starts, own))
+            node = node.parent
+        if passed:
+            entries = self.uncomputed.setdefault(request.request_id, [])
+            entries.extend(reversed(passed))
+
     def hold_own_blocks(self, request_id: str, num_computed: int) -> None:
         """Let the new snapshots up to `num_computed` tokens hold the blocks of their
         request instead of older copies."""
         entries = self.uncomputed.pop(request_id, [])
-        for n, (node, starts, blocks) in enumerate(entries):
-            if node.position > num_computed:
+        for n, (node, end, starts, blocks) in enumerate(entries):
+            if end > num_computed:
                 self.uncomputed[request_id] = entries[n:]
                 break
             if not node.alive:

@@ -447,10 +447,11 @@ def test_eviction_keeps_a_prefix_that_a_request_computed_too(
     first, second = _request(prompt, 2), _request(prompt, 40)
     scheduler.add_request(first)
     scheduler.add_request(second)
-    while first.request_id in scheduler.requests:
-        _step(scheduler)
     if pending_load:
         _cache(scheduler).pending_loads.add("other")
+        _cache(scheduler).loads[second.request_id] = "other"
+    while first.request_id in scheduler.requests:
+        _step(scheduler)
     pool = scheduler.kv_cache_manager.block_pool
     pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks()))
     _check(scheduler)
@@ -535,6 +536,55 @@ def test_a_prefix_in_use_twice_is_held_once(layout: str):
     keys = {b.block_hash for b in pool.blocks if b.ref_cnt and b.block_hash}
     idle = [b for b in pool.iter_cached_idle_blocks() if b.block_hash in keys]
     assert second.request_id in scheduler.requests and not idle
+
+
+@pytest.mark.parametrize("layout", ["fa", "swa", "mamba", "kimi", "mamba32"])
+def test_a_cached_prefix_computed_again_is_held_once(layout: str):
+    """Some requests, such as those for prompt logprobs, do not read the cache. The
+    copies that they compute must replace the cached ones, not add to them."""
+    scheduler = _scheduler(layout, num_blocks=256)
+    prompt = list(range(8 * BS + 1))
+    _run(scheduler, _request(prompt))
+    again = _request(prompt, 40, skip_reading_prefix_cache=True)
+    _start(scheduler, again, num_steps=3)
+    pool = scheduler.kv_cache_manager.block_pool
+    keys = {
+        make_block_hash_with_group_id(block_hash, gid)
+        for block_hash in again.block_hashes
+        for gid in _cache(scheduler).layout.kv_group_ids
+    }
+    assert not [b for b in pool.iter_cached_idle_blocks() if b.block_hash in keys]
+
+
+@pytest.mark.parametrize("budget", [2 * BS, 2048])
+def test_a_shared_part_computed_again_is_held_once(budget: int):
+    """Many prompts share only their beginning, and long ones take several steps."""
+    scheduler = _scheduler("fa", num_blocks=256, max_num_batched_tokens=budget)
+    prompt = list(range(16 * BS + 1))
+    _run(scheduler, _request(prompt))
+    again = _request(prompt[: 8 * BS] + [5000] * 20, 40, skip_reading_prefix_cache=True)
+    _start(scheduler, again, num_steps=8)
+    pool = scheduler.kv_cache_manager.block_pool
+    keys = {make_block_hash_with_group_id(h, 0) for h in again.block_hashes}
+    assert not [b for b in pool.iter_cached_idle_blocks() if b.block_hash in keys]
+
+
+@pytest.mark.parametrize("layout", ["fa", "swa", "mamba", "kimi", "mamba32"])
+def test_a_short_request_leaves_the_copy_in_use(layout: str):
+    """A request computes a prefix again that another one goes on using. Once it is
+    gone, its copies must not stay next to those."""
+    scheduler = _scheduler(layout, num_blocks=256)
+    prompt = list(range(8 * BS + 1))
+    first = _request(prompt, 40)
+    _start(scheduler, first, num_steps=3)
+    again = _request(prompt, 2, skip_reading_prefix_cache=True)
+    scheduler.add_request(again)
+    while again.request_id in scheduler.requests:
+        _step(scheduler)
+    assert first.request_id in scheduler.requests
+    pool = scheduler.kv_cache_manager.block_pool
+    in_use = {b.block_hash for b in pool.blocks if b.ref_cnt and b.block_hash}
+    assert not [b for b in pool.iter_cached_idle_blocks() if b.block_hash in in_use]
 
 
 def test_attention_pool_in_use_costs_one_conversation():

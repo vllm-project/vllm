@@ -112,17 +112,18 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             for gid in self.layout.kv_group_ids
         )
 
-    def _commit_snapshots(self, request: Request, start: int = 0) -> None:
-        """Commit complete recovery points from a load, prefill or decode."""
+    def _commit_snapshots(self, request: Request, start: int | None = None) -> None:
+        """Commit complete recovery points from a load, prefill or decode after
+        `start`, or what is left when the request ends."""
         cache = self.snapshot_cache
         rid = request.request_id
         step = self.layout.alignment
         if self.layout.ranges:
             end = round_down(self._num_cached_tokens(rid), step)
-            cache.commit_range(request, end, self.get_blocks(rid), start > 0)
+            cache.commit_range(request, end, self.get_blocks(rid), start)
             return
         checkpoints = self._checkpoints.pop(rid, {})
-        start = max(cache.committed_length(rid), round_down(start, step))
+        start = max(cache.committed_length(rid), round_down(start or 0, step))
         positions: Iterable[int] = sorted(checkpoints)
         if not self.layout.pending_group_ids:
             end = self._num_cached_tokens(rid)
