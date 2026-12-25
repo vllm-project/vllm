@@ -14,6 +14,7 @@ from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_fp8_paged_mqa_logits
 
 from ..common.indexpool_cache import POOL_PAGE_SIZE, IndexPoolCache, IndexPoolMetadata
+from ..nvidia.indexpool_ops import pool_quantize_write, quantize_query
 from .indexpool_ops import (
     INDEX_DIM,
     expand_groups,
@@ -46,6 +47,11 @@ class FlashCompressedIndexer(nn.Module):
             else None,
             persistent=False,
         )
+        from vllm.platforms.rocm import on_gfx950
+
+        # The fused kernels write OCP FP8, rotate the last 64 lanes and are
+        # validated on gfx950 only.
+        self.fused = on_gfx950() and self.rope_dim == 64
         self.eps = config.rms_norm_eps
         self.topk_indices_buffer = topk_indices_buffer
         self.max_model_len = vllm_config.model_config.max_model_len
@@ -86,6 +92,74 @@ class FlashCompressedIndexer(nn.Module):
             self.ratio,
             tail=True,
         )
+
+    def _write_pool(self, raw, positions, cache, table, owners, groups, live):
+        values = self.key_value_projection(raw)
+        gates = self.key_gate_projection(raw)
+        if self.fused:
+            pool_quantize_write(
+                torch.cat((values, gates), -1),
+                self.intra_group_ape,
+                self.key_norm.weight,
+                self.eps,
+                positions,
+                self.rope_parameters,
+                cache,
+                table,
+                owners,
+                groups,
+                live,
+                False,
+                self.rope_inverse,
+            )
+            return
+        pooled = gated_pool(
+            values, gates, self.intra_group_ape, self.key_norm.weight, self.eps
+        ).bfloat16()
+        quant, scales = fwht_quantize(
+            rotate_indexer(
+                pooled,
+                positions,
+                self.rope_dim,
+                self.rope_parameters,
+                self.rope_inverse,
+            )
+        )
+        write_pool(cache, table, owners, groups, live, quant, scales)
+
+    def _quantize_query(self, hidden_states, q_c, positions, tokens):
+        query = self.query_projection(q_c)[0][:tokens].reshape(
+            tokens, self.num_heads, INDEX_DIM
+        )
+        weights = self.head_weight_projection(hidden_states)[0][:tokens]
+        positions = positions[..., :tokens]
+        # The Triton scorer needs a power-of-two head tile of at least 16.
+        heads = max(16, next_power_of_2(self.num_heads))
+        if self.fused:
+            return quantize_query(
+                query,
+                weights,
+                positions,
+                self.rope_parameters,
+                heads,
+                self.rope_inverse,
+            )
+        query = rotate_indexer(
+            query, positions, self.rope_dim, self.rope_parameters, self.rope_inverse
+        )
+        quant_q, scales_q = fwht_quantize(query.reshape(-1, INDEX_DIM).bfloat16())
+        quant_q = quant_q.reshape(tokens, self.num_heads, INDEX_DIM)
+        weights = weights.float() * (self.num_heads**-0.5 * INDEX_DIM**-0.5)
+        weights = weights * scales_q.reshape(tokens, self.num_heads)
+        if heads != self.num_heads:
+            quant_q = torch.cat(
+                (quant_q, quant_q.new_zeros(tokens, heads - self.num_heads, INDEX_DIM)),
+                1,
+            )
+            weights = torch.cat(
+                (weights, weights.new_zeros(tokens, heads - self.num_heads)), 1
+            )
+        return quant_q, weights
 
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
@@ -129,51 +203,19 @@ class FlashCompressedIndexer(nn.Module):
             self.ratio,
         )
         if raw.shape[0]:
-            values = self.key_value_projection(raw.float())
-            gates = self.key_gate_projection(raw.float())
-            pooled = gated_pool(
-                values, gates, self.intra_group_ape, self.key_norm.weight, self.eps
-            ).bfloat16()
-            quant, scales = fwht_quantize(
-                rotate_indexer(
-                    pooled,
-                    group_positions,
-                    self.rope_dim,
-                    self.rope_parameters,
-                    self.rope_inverse,
-                )
-            )
-            write_pool(
-                cache, km.block_table, group_owner, groups, group_live, quant, scales
+            self._write_pool(
+                raw.float(),
+                group_positions,
+                cache,
+                km.block_table,
+                group_owner,
+                groups,
+                group_live,
             )
         write_tails(
             keys, positions, tail, tm.block_table, km.query_start_loc, km.seq_lens
         )
-        query = self.query_projection(q_c)[0][:tokens].reshape(
-            tokens, self.num_heads, INDEX_DIM
-        )
-        query = rotate_indexer(
-            query,
-            positions[..., :tokens],
-            self.rope_dim,
-            self.rope_parameters,
-            self.rope_inverse,
-        )
-        quant_q, scales_q = fwht_quantize(query.reshape(-1, INDEX_DIM).bfloat16())
-        # The Triton scorer needs a power-of-two head tile of at least 16.
-        heads = max(16, next_power_of_2(self.num_heads))
-        quant_q = quant_q.reshape(tokens, self.num_heads, INDEX_DIM)
-        weights = self.head_weight_projection(hidden_states)[0][:tokens].float()
-        weights = weights * (self.num_heads**-0.5 * INDEX_DIM**-0.5)
-        weights = weights * scales_q.reshape(tokens, self.num_heads)
-        if heads != self.num_heads:
-            quant_q = torch.cat(
-                (quant_q, quant_q.new_zeros(tokens, heads - self.num_heads, INDEX_DIM)),
-                1,
-            )
-            weights = torch.cat(
-                (weights, weights.new_zeros(tokens, heads - self.num_heads)), 1
-            )
+        quant_q, weights = self._quantize_query(hidden_states, q_c, positions, tokens)
         quant_q = quant_q[:, None]
         max_seq_len = (
             self.max_model_len

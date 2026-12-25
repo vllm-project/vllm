@@ -262,6 +262,7 @@ steps:
       - pytest -v -s tests/models/hy_v4/test_hy_v4_mrope.py
       - pytest -v -s tests/models/hy_v4_flash/test_rocm_sparse_indices.py
       - pytest -v -s tests/models/hy_v4_flash/test_rocm_modules.py
+      - pytest -v -s tests/models/hy_v4_flash/test_rocm_indexpool_fused.py
       - pytest -v -s tests/models/hy_v4/test_flash_decode_bench_config.py
       - pytest -v -s tests/models/hy_v4/test_flash_dp_config.py
       - pytest -v -s tests/models/test_dsv4_mono_decode.py
