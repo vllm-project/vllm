@@ -419,6 +419,15 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         )
         return receiver()
 
+    def _combine(self, x, handle, combine_async):
+        return self.buffer.combine(
+            x=x,
+            handle=handle,
+            topk_weights=None,
+            async_with_compute_stream=combine_async,
+            allocate_on_comm_stream=combine_async,
+        )
+
     def _finalize(
         self,
         output: torch.Tensor,
@@ -453,12 +462,10 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         # DBO drives its own hook/receiver schedule; keep the combine
         # synchronous there (the receiver then only performs the copy).
         combine_async = do_async and not dbo_enabled()
-        combined_x, _, event = self.buffer.combine(
+        combined_x, _, event = self._combine(
             x=fused_expert_output,
             handle=handle,
-            topk_weights=None,
-            async_with_compute_stream=combine_async,
-            allocate_on_comm_stream=combine_async,
+            combine_async=combine_async,
         )
 
         if do_async:

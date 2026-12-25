@@ -13,9 +13,7 @@ class MooncakeEPV2PrepareAndFinalize(DeepEPV2PrepareAndFinalize):
     its output is allocated on the compute stream.
     """
 
-    def _combine(  # unref: ignore[unused-method]
-        self, x, handle, combine_async
-    ):
+    def _combine(self, x, handle, combine_async):
         return self.buffer.combine(
             x=x,
             handle=handle,
