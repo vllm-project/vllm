@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for `FIELD_BINDERS` registry and `hidden_states` object delivery."""
+"""Tests for `FIELD_BINDERS` registry, `hidden_states`, and `topk_logprobs`."""
 
 from __future__ import annotations
 
@@ -21,6 +21,8 @@ from vllm.distributed.aux_output_connector.connector import (
 from vllm.distributed.aux_output_connector.fields import (
     FIELD_BINDERS,
     HIDDEN_STATES,
+    TOPK_LOGPROBS,
+    TOPK_TOKEN_IDS,
     AuxFieldCapturer,
     FieldCaptureContext,
 )
@@ -47,6 +49,65 @@ def _make_vllm_config(aux_cfg: AuxOutputConfig) -> SimpleNamespace:
     )
 
 
+class _FakeLogitsProcessor:
+    def __init__(
+        self,
+        org_vocab_size: int,
+        *,
+        logits_as_input: bool = False,
+    ) -> None:
+        self.org_vocab_size = org_vocab_size
+        self.logits_as_input = logits_as_input
+        self.call_row_counts: list[int] = []
+
+    def get_top_k_tokens(
+        self,
+        lm_head,
+        hidden_states: torch.Tensor,
+        k: int,
+        embedding_bias: torch.Tensor | None = None,
+        *,
+        return_log_probs: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert return_log_probs is True
+        self.call_row_counts.append(len(hidden_states))
+        logits = hidden_states.float() @ lm_head.weight.float().T
+        if embedding_bias is not None:
+            logits = logits + embedding_bias.float()
+        values, ids = torch.log_softmax(logits, dim=-1).topk(k, dim=-1)
+        return ids, values
+
+
+def _make_lm_model(
+    hidden_dim: int,
+    vocab_size: int,
+    *,
+    tp_size: int = 1,
+    with_bias: bool = False,
+    vlm_wrapper: bool = False,
+    logits_as_input: bool = False,
+) -> tuple[torch.nn.Module, _FakeLogitsProcessor, SimpleNamespace]:
+    weight = torch.randn((vocab_size, hidden_dim), dtype=torch.float32)
+    bias = torch.randn(vocab_size, dtype=torch.float32) if with_bias else None
+    lm_head = SimpleNamespace(
+        weight=weight,
+        bias=bias,
+        tp_size=tp_size,
+        num_embeddings_per_partition=vocab_size // tp_size,
+    )
+    lp = _FakeLogitsProcessor(vocab_size, logits_as_input=logits_as_input)
+    inner = torch.nn.Module()
+    inner.lm_head = lm_head  # type: ignore[assignment]
+    inner.logits_processor = lp  # type: ignore[assignment]
+    if not vlm_wrapper:
+        return inner, lp, lm_head
+
+    outer = torch.nn.Module()
+    outer.language_model = inner
+    outer.get_language_model = lambda: inner  # type: ignore[method-assign]
+    return outer, lp, lm_head
+
+
 def test_field_binders_snapshot_bfloat16_and_extensibility(monkeypatch):
     aux_cfg = AuxOutputConfig(
         enable_return_hidden_states=True, object_key_prefix="run-1"
@@ -69,14 +130,14 @@ def test_field_binders_snapshot_bfloat16_and_extensibility(monkeypatch):
     with pytest.raises(ValueError, match="requires LM-head hidden_states"):
         capturer.snapshot(6, FieldCaptureContext(hidden_states=None))
 
-    # Registering a new custom field requires zero changes to AuxFieldCapturer.
+    # Registering a plain callable binder requires zero changes to AuxFieldCapturer.
     custom_data = torch.arange(24, dtype=torch.int32).reshape(6, 4)
     monkeypatch.setitem(
         FIELD_BINDERS,
         "custom_probe",
         lambda _model, _cfg: (
             lambda num_rows, _ctx: (
-                custom_data[:num_rows].clone(),
+                {"custom_probe": custom_data[:num_rows].clone()},
                 {"tag": "v1"},
             )
         ),
@@ -91,6 +152,157 @@ def test_field_binders_snapshot_bfloat16_and_extensibility(monkeypatch):
     assert set(t2) == {HIDDEN_STATES, "custom_probe"}
     assert m2 == {"hidden_states_dtype": "bfloat16", "tag": "v1"}
     assert torch.equal(t2["custom_probe"], custom_data[:4])
+
+
+@pytest.mark.parametrize("vlm_wrapper", [False, True], ids=["llm", "vlm"])
+def test_topk_logprobs_binder_chunking_tp_scaling_and_validation(
+    monkeypatch, vlm_wrapper
+):
+    import vllm.distributed.aux_output_connector.fields as aux_fields
+    import vllm.v1.worker.gpu.sample.prompt_logprob as plp
+
+    monkeypatch.setattr(
+        aux_fields,
+        "_TOPK_LOGITS_BUDGET_BYTES",
+        2 * 32 * aux_fields._TOPK_LOGITS_BYTES_PER_ELEM,
+    )
+    monkeypatch.setattr(plp, "TOPK_MAX_ELEMENTS", 1024)
+
+    # vocab_per_rank=16 (tp_size=2) doubles rows from 2 -> 4, so 9 rows run [4, 4, 1].
+    model, lp, lm_head = _make_lm_model(
+        hidden_dim=8, vocab_size=32, tp_size=2, with_bias=True, vlm_wrapper=vlm_wrapper
+    )
+    aux_cfg = AuxOutputConfig(return_topk_logprobs=5, object_key_prefix="topk-1")
+    capturer = AuxFieldCapturer(model, _make_vllm_config(aux_cfg))  # type: ignore[arg-type]
+
+    # Zero rows must not invoke get_top_k_tokens.
+    hs = torch.randn((11, 8), dtype=torch.bfloat16)
+    empty_t, empty_m = capturer.snapshot(0, FieldCaptureContext(hidden_states=hs))
+    assert lp.call_row_counts == []
+    assert empty_m == {}
+    assert empty_t[TOPK_TOKEN_IDS].shape == (0, 5)
+    assert empty_t[TOPK_TOKEN_IDS].dtype == torch.int32
+    assert empty_t[TOPK_LOGPROBS].shape == (0, 5)
+    assert empty_t[TOPK_LOGPROBS].dtype == torch.float32
+
+    tensors, meta = capturer.snapshot(9, FieldCaptureContext(hidden_states=hs))
+    assert lp.call_row_counts == [4, 4, 1]
+    assert meta == {}
+    assert tensors[TOPK_TOKEN_IDS].dtype == torch.int32
+    assert tensors[TOPK_LOGPROBS].dtype == torch.float32
+    expected_logits = hs[:9].float() @ lm_head.weight.T + lm_head.bias
+    exp_vals, exp_ids = torch.log_softmax(expected_logits, dim=-1).topk(5, dim=-1)
+    assert torch.equal(tensors[TOPK_TOKEN_IDS], exp_ids.to(torch.int32))
+    torch.testing.assert_close(tensors[TOPK_LOGPROBS], exp_vals)
+
+    with pytest.raises(ValueError, match="requires LM-head hidden_states"):
+        capturer.snapshot(4, FieldCaptureContext(hidden_states=None))
+
+    # Validation guards: k > org_vocab_size, k > shard size, logits_as_input,
+    # and models without logits_processor / lm_head.
+    bad_vocab_cfg = _make_vllm_config(
+        AuxOutputConfig(return_topk_logprobs=64, object_key_prefix="topk-1")
+    )
+    with pytest.raises(ValueError, match="exceeds vocab_size"):
+        AuxFieldCapturer(model, bad_vocab_cfg)  # type: ignore[arg-type]
+
+    bad_shard_cfg = _make_vllm_config(
+        AuxOutputConfig(return_topk_logprobs=20, object_key_prefix="topk-1")
+    )
+    with pytest.raises(ValueError, match="per-TP-rank vocab shard size"):
+        AuxFieldCapturer(model, bad_shard_cfg)  # type: ignore[arg-type]
+
+    lai_model, _, _ = _make_lm_model(8, 32, logits_as_input=True)
+    with pytest.raises(ValueError, match="logits_as_input"):
+        AuxFieldCapturer(lai_model, _make_vllm_config(aux_cfg))  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="logits_processor.get_top_k_tokens"):
+        AuxFieldCapturer(torch.nn.Linear(8, 8), _make_vllm_config(aux_cfg))  # type: ignore[arg-type]
+
+
+def test_worker_tp_collective_and_non_owning_rank_isolation(monkeypatch):
+    """Non-zero TP ranks on the last PP stage must execute collective binders
+    (like `topk_logprobs`) in lockstep with TP0 while skipping non-collective
+    binders (like `hidden_states`) and returning `None` (no D2H / no writes)."""
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_tp_group",
+        lambda: SimpleNamespace(is_first_rank=False),
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_pp_group",
+        lambda: SimpleNamespace(is_last_rank=True),
+    )
+
+    # 1) hidden_states only -> non-zero TP rank skips binding & prepare_output.
+    hs_only_cfg = AuxOutputConfig(
+        enable_return_hidden_states=True, object_key_prefix="tp-test"
+    )
+    w_hs = ObjectAuxOutputWorkerConnector(
+        vllm_config=_make_vllm_config(hs_only_cfg),  # type: ignore[arg-type]
+        model=torch.nn.Linear(8, 8),
+    )
+    w_hs.initialize_output_storage(kv_cache_config=SimpleNamespace())  # type: ignore[arg-type]
+    assert w_hs._writer is None
+    assert w_hs._field_capturer is None
+    assert not w_hs._owns_output()
+    w_hs.close()
+
+    # 2) topk_logprobs + hidden_states -> non-zero TP rank binds ONLY topk_logprobs
+    # and runs its collective in prepare_output without creating PendingAuxOutput.
+    model, lp, _ = _make_lm_model(hidden_dim=8, vocab_size=32, tp_size=2)
+    both_cfg = AuxOutputConfig(
+        enable_return_hidden_states=True,
+        return_topk_logprobs=4,
+        object_key_prefix="tp-test",
+    )
+    w_tp1 = ObjectAuxOutputWorkerConnector(
+        vllm_config=_make_vllm_config(both_cfg),  # type: ignore[arg-type]
+        model=model,
+    )
+    w_tp1.initialize_output_storage(kv_cache_config=SimpleNamespace())  # type: ignore[arg-type]
+    assert w_tp1._writer is None
+    assert not w_tp1._owns_output()
+    assert w_tp1._field_capturer is not None
+    assert set(w_tp1._field_capturer._snapshots) == {TOPK_LOGPROBS}
+
+    w_tp1.begin_step(
+        AuxOutputConnectorMetadata(
+            generation=0,
+            requests={"req-1": 0},
+            block_hashes={},
+            finished_requests=(),
+            object_runs=["req-1"],
+            object_block_size=4,
+        )
+    )
+    input_batch = SimpleNamespace(
+        req_ids=["req-1"],
+        query_start_loc_np=np.array([0, 6], dtype=np.int32),
+        num_computed_tokens_np=np.array([0], dtype=np.int32),
+        input_ids=torch.arange(6, dtype=torch.int32),
+    )
+    pending = w_tp1.prepare_output(
+        input_batch,  # type: ignore[arg-type]
+        FieldCaptureContext(hidden_states=torch.randn((6, 8), dtype=torch.bfloat16)),
+    )
+    assert pending is None
+    assert lp.call_row_counts == [6]
+    assert w_tp1._pending_outputs == []
+    w_tp1.close()
+
+    # 3) Non-last PP rank skips even collective binders.
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_pp_group",
+        lambda: SimpleNamespace(is_last_rank=False),
+    )
+    w_pp0 = ObjectAuxOutputWorkerConnector(
+        vllm_config=_make_vllm_config(both_cfg),  # type: ignore[arg-type]
+        model=model,
+    )
+    w_pp0.initialize_output_storage(kv_cache_config=SimpleNamespace())  # type: ignore[arg-type]
+    assert w_pp0._writer is None
+    assert w_pp0._field_capturer is None
+    w_pp0.close()
 
 
 def test_worker_standalone_hidden_states_end_to_end_and_cp_read(monkeypatch):
@@ -211,6 +423,115 @@ def test_worker_standalone_hidden_states_end_to_end_and_cp_read(monkeypatch):
     worker.close()
 
 
+def test_worker_topk_logprobs_end_to_end(monkeypatch):
+    """End-to-end `return_topk_logprobs` + `enable_return_hidden_states`
+    delivery and CP selective read via `read_aux_tensors(_batch)`."""
+    store = DictObjectStore()
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.create_aux_object_store",
+        lambda _name, _extra: store,
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_tp_group",
+        lambda: SimpleNamespace(is_first_rank=True),
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_pp_group",
+        lambda: SimpleNamespace(is_last_rank=True),
+    )
+
+    hidden_dim, vocab_size, k = 16, 64, 8
+    model, _, lm_head = _make_lm_model(hidden_dim, vocab_size, with_bias=True)
+    aux_cfg = AuxOutputConfig(
+        enable_return_hidden_states=True,
+        return_topk_logprobs=k,
+        object_key_prefix="sc-run",
+    )
+    worker = ObjectAuxOutputWorkerConnector(
+        vllm_config=_make_vllm_config(aux_cfg),  # type: ignore[arg-type]
+        model=model,
+    )
+    worker.initialize_output_storage(kv_cache_config=SimpleNamespace())  # type: ignore[arg-type]
+
+    block_size = 4
+    n_tok = 16
+    token_ids = torch.arange(200, 200 + n_tok, dtype=torch.int32)
+    hidden = torch.randn((n_tok, hidden_dim), dtype=torch.bfloat16)
+    spans = [
+        (f"sc-run/g0/b{i}", i * block_size, (i + 1) * block_size) for i in range(4)
+    ]
+
+    worker.begin_step(
+        AuxOutputConnectorMetadata(
+            generation=0,
+            requests={"req-1": 0},
+            block_hashes={},
+            finished_requests=(),
+            object_runs=["req-1"],
+            object_block_size=block_size,
+        )
+    )
+    input_batch = SimpleNamespace(
+        req_ids=["req-1"],
+        query_start_loc_np=np.array([0, n_tok], dtype=np.int32),
+        num_computed_tokens_np=np.array([0], dtype=np.int32),
+        input_ids=token_ids,
+    )
+    pending = worker.prepare_output(
+        input_batch,  # type: ignore[arg-type]
+        FieldCaptureContext(hidden_states=hidden),
+    )
+    assert pending is not None
+    pending.enqueue_cpu_copy(
+        num_sampled=np.array([1], dtype=np.int32),
+        num_rejected=np.array([0], dtype=np.int32),
+    )
+    worker.process_output(pending)
+    worker.begin_step(
+        AuxOutputConnectorMetadata(
+            generation=0,
+            requests={},
+            block_hashes={},
+            finished_requests={"req-1"},
+            object_writes={"req-1": spans},
+        )
+    )
+    assert worker._writer is not None
+    wait_for_writer(worker._writer)
+
+    expected_logits = hidden.float() @ lm_head.weight.T + lm_head.bias
+    exp_vals, exp_ids = torch.log_softmax(expected_logits, dim=-1).topk(k, dim=-1)
+
+    got_ids, got_tids, got_pos = read_aux_tensors(store, spans, TOPK_TOKEN_IDS)
+    got_lps, _, _ = read_aux_tensors(store, spans, TOPK_LOGPROBS)
+    got_hs, _, _ = read_aux_tensors(store, spans, HIDDEN_STATES)
+    assert torch.equal(got_ids, exp_ids.to(torch.int32))
+    torch.testing.assert_close(got_lps, exp_vals)
+    assert torch.equal(got_hs, hidden)
+    verify_aux_rows(token_ids.numpy(), np.arange(n_tok), got_tids, got_pos)
+
+    # Selective CP=4 zigzag read returns exact slices.
+    ranges = cp_token_ranges(n_tok, 0, 4, zigzag=True)
+    cp_ids, cp_tids, cp_pos = read_aux_tensors_batch(
+        store, [spans], TOPK_TOKEN_IDS, token_ranges_list=[ranges]
+    )[0]
+    cp_lps, _, _ = read_aux_tensors_batch(
+        store, [spans], TOPK_LOGPROBS, token_ranges_list=[ranges]
+    )[0]
+    assert torch.equal(
+        cp_ids, torch.cat([exp_ids[0:2], exp_ids[14:16]], dim=0).to(torch.int32)
+    )
+    torch.testing.assert_close(cp_lps, torch.cat([exp_vals[0:2], exp_vals[14:16]]))
+    verify_aux_rows(
+        np.concatenate([token_ids.numpy()[0:2], token_ids.numpy()[14:16]]),
+        np.array([0, 1, 14, 15], dtype=np.int64),
+        cp_tids,
+        cp_pos,
+    )
+
+    worker.close()
+
+
 def test_non_owning_pp_rank_skips_field_binding_and_writer(monkeypatch):
     monkeypatch.setattr(
         "vllm.distributed.aux_output_connector.worker.get_tp_group",
@@ -264,3 +585,51 @@ def test_read_aux_tensors_generic_field_preallocated_out_and_fp16():
     assert torch.equal(got, fp16)
     verify_aux_rows(tids, np.arange(8), got_tids, got_pos)
     writer.close()
+
+
+def test_topk_logprobs_caps_chunk_size_for_large_vocab_per_rank():
+    """Large per-rank vocabularies (e.g. 248k vocab) must cap top-k chunk size
+    so per-rank logits + fp32 workspace stays <= 512 MiB."""
+    call_row_counts: list[int] = []
+
+    class _RecordingLP:
+        org_vocab_size = 248_320
+        logits_as_input = False
+
+        def get_top_k_tokens(
+            self,
+            lm_head,
+            hidden_states: torch.Tensor,
+            k: int,
+            embedding_bias=None,
+            *,
+            return_log_probs: bool = False,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            call_row_counts.append(len(hidden_states))
+            return (
+                torch.zeros((len(hidden_states), k), dtype=torch.int64),
+                torch.zeros((len(hidden_states), k), dtype=torch.float32),
+            )
+
+    model = SimpleNamespace(
+        logits_processor=_RecordingLP(),
+        lm_head=SimpleNamespace(
+            bias=None,
+            tp_size=8,
+            num_embeddings_per_partition=248_320,
+        ),
+    )
+    cfg = _make_vllm_config(
+        AuxOutputConfig(
+            return_topk_logprobs=32,
+            object_key_prefix="large-vocab",
+        )
+    )
+    capturer = AuxFieldCapturer(model, cfg)  # type: ignore[arg-type]
+    hs = torch.zeros((1000, 8), dtype=torch.bfloat16)
+    tensors, _ = capturer.snapshot(1000, FieldCaptureContext(hidden_states=hs))
+    expected_cap = (512 * 1024 * 1024) // (248_320 * 6)
+    assert expected_cap == 360
+    assert call_row_counts == [360, 360, 280]
+    assert tensors[TOPK_TOKEN_IDS].shape == (1000, 32)
+    assert tensors[TOPK_LOGPROBS].shape == (1000, 32)

@@ -84,7 +84,7 @@ from vllm.logprobs import Logprob as SampleLogprob
 from vllm.logprobs import LogprobsOnePosition, SampleLogprobs
 from vllm.lora.request import LoRARequest
 from vllm.outputs import CompletionOutput
-from vllm.parser import Parser, ParserManager
+from vllm.parser import Parser
 from vllm.renderers import TokenizeParams
 from vllm.renderers.online_renderer import (
     OnlineRenderer,
@@ -108,10 +108,6 @@ class OpenAIServingResponses(GenerateBaseServing):
         *,
         request_logger: RequestLogger | None,
         return_tokens_as_token_ids: bool = False,
-        reasoning_parser: str = "",
-        enable_auto_tools: bool = False,
-        tool_parser: str | None = None,
-        tool_strict_level: str | None = None,
         tool_server: ToolServer | None = None,
         enable_prompt_tokens_details: bool = False,
         enable_force_include_usage: bool = False,
@@ -128,17 +124,6 @@ class OpenAIServingResponses(GenerateBaseServing):
         self.online_renderer = online_renderer
         self.enable_log_outputs = enable_log_outputs
 
-        # Set up the unified parser - either a unified parser or fall back to
-        # separate parsers accessed through the parser interface
-        self.parser = ParserManager.get_parser(
-            tool_parser_name=tool_parser,
-            reasoning_parser_name=reasoning_parser,
-            enable_auto_tools=enable_auto_tools,
-            tool_strict_level=tool_strict_level,
-            model_name=self.model_config.model,
-            is_harmony=self.model_config.hf_config.model_type == "gpt_oss",
-            tokenizer=self.renderer.tokenizer,
-        )
         self.enable_prompt_tokens_details = enable_prompt_tokens_details
         self.enable_force_include_usage = enable_force_include_usage
         self.enable_per_request_metrics = enable_per_request_metrics
@@ -164,13 +149,11 @@ class OpenAIServingResponses(GenerateBaseServing):
                 "the store."
             )
 
-        self.use_harmony = self.model_config.hf_config.model_type == "gpt_oss"
-        if self.use_harmony:
+        if online_renderer.use_harmony:
             logger.warning(
                 "For gpt-oss, we ignore --enable-auto-tool-choice "
                 "and always enable tool use."
             )
-        self.enable_auto_tools = enable_auto_tools
         # HACK(woosuk): This is a hack. We should use a better store.
         # FIXME: If enable_store=True, this may cause a memory leak since we
         # never remove responses from the store.
@@ -192,28 +175,6 @@ class OpenAIServingResponses(GenerateBaseServing):
         self.background_tasks: dict[str, asyncio.Task] = {}
 
         self.tool_server = tool_server
-
-    def _effective_chat_template_kwargs(
-        self, request: ResponsesRequest
-    ) -> dict[str, Any]:
-        return self.renderer.resolve_chat_params(
-            request.build_chat_params()
-        ).chat_template_kwargs
-
-    def _make_response_parser(
-        self,
-        request: ResponsesRequest,
-        tokenizer: TokenizerLike,
-        chat_template_kwargs: dict[str, Any],
-    ) -> Parser | None:
-        if self.parser is None:
-            return None
-        return self.parser(
-            tokenizer,
-            request.tools,
-            chat_template_kwargs=chat_template_kwargs,
-            model_config=self.model_config,
-        )
 
     def _validate_generator_input(
         self,
@@ -276,7 +237,7 @@ class OpenAIServingResponses(GenerateBaseServing):
         if prev_response is not None:
             stored_messages = (
                 self.msg_store[prev_response.id]
-                if self.use_harmony
+                if self.online_renderer.use_harmony
                 else self.msg_store.get(prev_response.id)
             )
             if stored_messages is not None:
@@ -425,10 +386,7 @@ class OpenAIServingResponses(GenerateBaseServing):
             session_id = self._get_session_id(request, raw_request)
             data_parallel_rank = self._get_data_parallel_rank(raw_request)
 
-            chat_template_kwargs = self._effective_chat_template_kwargs(request)
-            response_parser = self._make_response_parser(
-                request, tokenizer, chat_template_kwargs
-            )
+            response_parser, chat_params = self.online_renderer.prepare_parser(request)
             if response_parser is not None:
                 prompt_token_ids = self._extract_prompt_components(
                     engine_input
@@ -438,7 +396,7 @@ class OpenAIServingResponses(GenerateBaseServing):
 
             context: ConversationContext
             function_tool_names = extract_function_tool_names(request.tools)
-            if self.use_harmony:
+            if self.online_renderer.use_harmony:
                 context = HarmonyContext(
                     messages,
                     available_tools,
@@ -453,11 +411,11 @@ class OpenAIServingResponses(GenerateBaseServing):
                     context = ParsableContext(
                         response_messages=messages,
                         tokenizer=tokenizer,
-                        parser_cls=self.parser,
+                        parser_cls=self.online_renderer.parser,
                         request=request,
                         response_parser=response_parser,
                         available_tools=available_tools,
-                        enable_auto_tools=self.enable_auto_tools,
+                        enable_auto_tools=self.online_renderer.enable_auto_tools,
                     )
                 else:
                     context = SimpleContext(
@@ -470,7 +428,9 @@ class OpenAIServingResponses(GenerateBaseServing):
                 and context.response_parser.reasoning_parser is not None
             ):
                 reasoning_parser_kwargs = {
-                    "chat_template_kwargs": chat_template_kwargs,
+                    "chat_template_kwargs": self.online_renderer.parser_kwargs(
+                        chat_params
+                    ),
                 }
                 if (
                     isinstance(
@@ -770,7 +730,7 @@ class OpenAIServingResponses(GenerateBaseServing):
 
         input_messages: ResponseInputOutputMessage | None = None
         output_messages: ResponseInputOutputMessage | None = None
-        if self.use_harmony:
+        if self.online_renderer.use_harmony:
             assert isinstance(context, HarmonyContext)
             output = []
             harmony_msgs = context.messages[context.num_init_messages :]
@@ -1001,7 +961,7 @@ class OpenAIServingResponses(GenerateBaseServing):
         For gpt-oss, these are the token's raw bytes, so tokens that split a
         multi-byte character can be joined back into it.
         """
-        if self.use_harmony and not self.return_tokens_as_token_ids:
+        if self.online_renderer.use_harmony and not self.return_tokens_as_token_ids:
             raw = get_encoding().decode([token_id], errors="surrogateescape")
             return list(raw.encode("utf-8", errors="surrogateescape"))
         return list(text.encode("utf-8", errors="replace"))
@@ -1064,7 +1024,7 @@ class OpenAIServingResponses(GenerateBaseServing):
             reasoning, content, tool_calls = parser.parse(
                 final_output.text,
                 request,
-                enable_auto_tools=self.enable_auto_tools,
+                enable_auto_tools=self.online_renderer.enable_auto_tools,
                 model_output_token_ids=final_output.token_ids,
             )
             if not request.include_reasoning:
@@ -1402,7 +1362,7 @@ class OpenAIServingResponses(GenerateBaseServing):
             return event
 
         async with AsyncExitStack() as exit_stack:
-            if self.use_harmony:
+            if self.online_renderer.use_harmony:
                 # TODO: in streaming, we noticed this bug:
                 # https://github.com/vllm-project/vllm/issues/25697
                 await self._initialize_tool_sessions(request, context, exit_stack)

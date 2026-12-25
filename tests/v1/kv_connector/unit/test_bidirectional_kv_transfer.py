@@ -1339,6 +1339,12 @@ def test_host_pull_reuses_only_previously_staged_prefix(source):
         assert old_hash is not None
         assert scheduler.reset_prefix_cache()
         assert pool.blocks[old_id].block_hash is None
+        # Refill the same physical rows regardless of the pool's eviction order.
+        free = pool.get_new_blocks(pool.get_num_free_blocks())
+        pool.free_blocks(
+            [pool.blocks[i] for i in first]
+            + [b for b in free if b.block_id not in first]
+        )
         refill = create_request(
             request_id=6,
             block_size=bs,
