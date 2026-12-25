@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from transformers import AutoConfig
 
+from tests.config_utils import create_test_model_config
 from vllm.transformers_utils.config import get_config, uses_mrope
 from vllm.transformers_utils.configs.bailing_moe_v3_vl import (
     BailingMoeV3TextConfig,
@@ -140,6 +141,18 @@ def test_bailing_v3_vl_config_loads_nested_mrope_section(tmp_path: Path, field: 
     assert config.text_config.rope_parameters["mrope_section"] == sections
 
 
+def test_bailing_v3_legacy_text_checkpoint_without_layer_types():
+    config = create_test_model_config(
+        hf_overrides={
+            "architectures": ["BailingMoeV3ForCausalLM"],
+            "num_hidden_layers": 42,
+            "layer_group_size": 6,
+        }
+    )
+    group = ["linear_attention"] * 5 + ["full_attention"]
+    assert config.hf_text_config.layer_types == group * 7
+
+
 def test_bailing_v3_text_config_trailing_and_legacy_layers():
     expected = ["linear_attention", "linear_attention", "full_attention"] * 2 + [
         "full_attention"
@@ -149,6 +162,12 @@ def test_bailing_v3_text_config_trailing_and_legacy_layers():
         layer_group_size=3,
     )
     assert text_config.layer_types == expected
+
+    text_config = BailingMoeV3TextConfig(
+        num_hidden_layers=8,
+        layer_group_size=[1] * 7 + [0],
+    )
+    assert text_config.layer_types == ["linear_attention"] * 7 + ["full_attention"]
 
     text_config = BailingMoeV3TextConfig(
         num_hidden_layers=8,
