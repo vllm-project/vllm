@@ -6,9 +6,9 @@
 //! arguments.
 //!
 //! Spelling floats as Python does is a deliberate exception to not emulating
-//! it in prompts: models mostly write a tool-call argument as `1e-05`, and
-//! printing it as `0.00001` in the next turn's history loses the prefix cache
-//! from there on.
+//! it in prompts: where a model writes a tool-call argument as its reference
+//! encoder does, `1e-05`, printing it as `0.00001` in the next turn's history
+//! loses the prefix cache from there on.
 
 use std::io::{self, Write};
 

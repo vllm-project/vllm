@@ -999,7 +999,8 @@ fn write_assistant_text(out: &mut PromptWriter<'_>, content: &[AssistantContentB
 }
 
 /// JSON as deepseek-recipe writes it in prompts: V4.1 spells floats as Python
-/// does, V4 keeps `serde_json`'s spelling.
+/// does, V4 keeps `serde_json`'s spelling. The V4 checkpoint's own encoder uses
+/// Python's, but the model rarely writes `1e-05` unless the prompt does.
 fn json_dumps<T: Serialize>(value: &T, dialect: DsDialect) -> Result<String> {
     if dialect == DsDialect::V41 {
         return Ok(python_json::dumps(value));
