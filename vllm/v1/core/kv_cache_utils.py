@@ -743,6 +743,31 @@ def to_event_extra_keys(
     return event_keys or None
 
 
+def get_event_mm_lengths(
+    request: Request,
+    extra_keys: tuple[Any, ...] | None,
+    start_token_idx: int,
+    end_token_idx: int,
+) -> list[int]:
+    """Get the number of block tokens each multimodal input in `extra_keys` covers.
+
+    The length is 0 for an input that only covers lookahead tokens.
+    """
+    num_mm_keys = sum(key[0] == "mm" for key in extra_keys or ())
+    if not num_mm_keys:
+        return []
+    first, _ = get_mm_features_in_window(
+        request.mm_features, start_token_idx, end_token_idx
+    )
+    lengths = []
+    for feature in request.mm_features[first : first + num_mm_keys]:
+        pos = feature.mm_position
+        start = max(pos.offset, start_token_idx)
+        end = min(pos.offset + pos.length, end_token_idx)
+        lengths.append(max(end - start, 0))
+    return lengths
+
+
 def hash_block_tokens(
     hash_function: Callable[[Any], bytes],
     parent_block_hash: BlockHash | None,

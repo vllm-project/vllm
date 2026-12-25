@@ -5224,6 +5224,77 @@ def test_kv_events_reconstruct_lookahead_block_hashes(lookahead: int):
     assert reconstructed_hashes == request.block_hashes
 
 
+def test_kv_events_mm_lengths():
+    """Each multimodal key comes with the input's length inside its block, for
+    newly stored, partially stored and reused blocks."""
+    block_size = 8
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(block_size, num_blocks=20),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        enable_kv_cache_events=True,
+    )
+    token_ids = list(range(4 * block_size + 1))
+
+    def allocate(request_id, mm_positions=None):
+        mm_hashes = mm_positions and [f"mm{i}" for i in range(len(mm_positions))]
+        request = make_request(
+            request_id, token_ids, block_size, sha256, mm_positions, mm_hashes
+        )
+        computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(request)
+        assert (
+            manager.allocate_slots(
+                request,
+                request.num_tokens - num_computed_tokens,
+                num_computed_tokens,
+                computed_blocks,
+            )
+            is not None
+        )
+        return request, manager.take_events()
+
+    positions = [
+        PlaceholderRange(offset=1, length=2),
+        PlaceholderRange(offset=5, length=7),
+        PlaceholderRange(offset=13, length=3),
+    ]
+    request, (event,) = allocate("mm", positions)
+    assert event.extra_keys == [
+        (("mm0", 1), ("mm1", 5)),
+        (("mm1", -3), ("mm2", 5)),
+        None,
+        None,
+    ]
+    assert event.mm_lengths == [[2, 3], [4, 3], [], []]
+
+    manager.block_pool.emit_cached_block_events(request, 2, block_size, 0)
+    (reused,) = manager.take_events()
+    assert reused.mm_lengths == [[2, 3], [4, 3]]
+
+    _, (text_event,) = allocate("text")
+    assert text_event.extra_keys == [None] * 4
+    assert text_event.mm_lengths is None
+
+
+@pytest.mark.parametrize("lookahead,expected", [(0, [3]), (1, [3, 0]), (2, [3, 0])])
+def test_event_mm_lengths_exclude_lookahead_tokens(lookahead: int, expected: list[int]):
+    """An input that starts right after the block is in the hash window only."""
+    request = make_request(
+        "0",
+        list(range(20)),
+        8,
+        sha256,
+        [PlaceholderRange(offset=5, length=3), PlaceholderRange(offset=8, length=4)],
+        ["mm0", "mm1"],
+    )
+    extra_keys, _ = kv_cache_utils.generate_lookahead_block_hash_extra_keys(
+        request, 0, 8, 8 + lookahead, 0
+    )
+    lengths = kv_cache_utils.get_event_mm_lengths(request, extra_keys, 0, 8)
+    assert lengths == expected
+
+
 @pytest.mark.parametrize(
     "lookahead,prompt_len,expected_boundary",
     [

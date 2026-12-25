@@ -43,6 +43,7 @@ from vllm.distributed.kv_events import (
     BlockStored,
 )
 from vllm.lora.request import LoRARequest
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
@@ -210,21 +211,22 @@ def _do_eager_store(
     fix: SchedulerFixture,
     num_blocks: int = 2,
     lora_request: LoRARequest | None = None,
+    mm_features: list[MultiModalFeatureSpec] | None = None,
 ) -> tuple[object, Request]:
     """Run an eager store of `num_blocks` and complete it.
 
     Returns (meta, req) for further assertions.
     """
     sched = fix.scheduler
-    if lora_request is not None:
-        # lora_request must be set in the constructor so block_hashes
-        # (computed in __init__) include the lora extra_keys.
+    if lora_request is not None or mm_features is not None:
+        # These must be set in the constructor so block_hashes (computed in
+        # __init__) include their extra_keys.
         req = Request(
-            request_id="req-lora",
+            request_id="req-extra-keys",
             prompt_token_ids=list(range(num_blocks * BLOCK_SIZE + 1)),
             sampling_params=SamplingParams(max_tokens=1),
             pooling_params=None,
-            mm_features=None,
+            mm_features=mm_features,
             lora_request=lora_request,
             block_hasher=get_request_block_hasher(BLOCK_SIZE, sha256),
         )
@@ -336,6 +338,30 @@ def test_eager_store_lora_metadata() -> None:
         f"expected 'test-lora' in extra_keys, got {ev.extra_keys}"
     )
     assert len(ev.token_ids) == BLOCK_SIZE
+
+
+def test_eager_store_mm_lengths() -> None:
+    """BlockStored carries the multimodal input's length inside each block."""
+    fix = make_events_scheduler()
+    _do_eager_store(
+        fix,
+        num_blocks=3,
+        mm_features=[
+            MultiModalFeatureSpec(
+                data=None,
+                modality="image",
+                identifier="image",
+                mm_position=PlaceholderRange(offset=1, length=BLOCK_SIZE + 1),
+            )
+        ],
+    )
+
+    stored = [e for e in fix.scheduler.take_events() if isinstance(e, BlockStored)]
+    assert [(e.extra_keys, e.mm_lengths) for e in stored] == [
+        ([(("image", 1),)], [[BLOCK_SIZE - 1]]),
+        ([(("image", 1 - BLOCK_SIZE),)], [[2]]),
+        (None, None),
+    ]
 
 
 # ---------------------------------------------------------------------------

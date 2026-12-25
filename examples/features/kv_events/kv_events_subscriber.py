@@ -47,6 +47,7 @@ class BlockStored(KVCacheEvent):
     locality: str | None = None
     session_id: str | None = None
     lookahead_token_ids: list[list[int]] | None = None
+    mm_lengths: list[list[int]] | None = None
 
 
 class BlockRemoved(KVCacheEvent):

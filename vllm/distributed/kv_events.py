@@ -99,6 +99,11 @@ class BlockStored(KVCacheEvent):
     None when lookahead hashing is disabled.
     """
     lookahead_token_ids: list[list[int]] | None = None
+    """Tokens of each multimodal input that lie inside the block, one list per
+    block_hashes entry, in the order of the `(mm_identifier, offset)` pairs in
+    `extra_keys`. None when no block contains a multimodal input.
+    """
+    mm_lengths: list[list[int]] | None = None
 
     def __hash__(self) -> int:
         return hash(
@@ -118,6 +123,9 @@ class BlockStored(KVCacheEvent):
                 self.session_id,
                 tuple(map(tuple, self.lookahead_token_ids))
                 if self.lookahead_token_ids is not None
+                else None,
+                tuple(map(tuple, self.mm_lengths))
+                if self.mm_lengths is not None
                 else None,
             )
         )
