@@ -304,16 +304,6 @@ class SnapshotLayout:
         # A zero reach does not imply a bounded window.
         self.bounded_windows = self.composable and all(self.window_reach.values())
 
-    def can_resume_with_remote_state(
-        self, position: int, group_hits: Sequence[int]
-    ) -> bool:
-        """Only a missing recurrent state can be supplied at this boundary."""
-        return all(
-            group_hits[gid] == position
-            or (group_hits[gid] < position and gid in self.pending_group_ids)
-            for gid in self.cacheable_group_ids
-        )
-
     def partial_kv_groups(self, position: int) -> list[int]:
         """The groups where a recurrent state at `position` has a partial KV
         block. It goes with the state: children inherit complete blocks only."""

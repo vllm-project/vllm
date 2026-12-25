@@ -15,7 +15,7 @@ from vllm.v1.core.kv_cache_utils import (
     trim_null_head,
 )
 from vllm.v1.core.single_type_kv_cache_manager import SnapshotStorage
-from vllm.v1.core.snapshot import Snapshot, SnapshotLayout
+from vllm.v1.core.snapshot import SnapshotLayout
 from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
 from vllm.v1.kv_cache_interface import KVCacheGroup, PrefixLookupGroup
 from vllm.v1.request import Request, RequestStatus
@@ -109,27 +109,13 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             gids = [gid for gid in cached if cache.pools[gid] is pool]
             cache.pool_gids[pool] = gids if len(gids) < len(cached) else None
 
-    def match(
-        self,
-        block_hashes: list[BlockHash],
-        max_cache_hit_length: int,
-        num_request_tokens: int | None = None,
-    ) -> tuple[tuple[list[KVCacheBlock], ...], Snapshot | None, int, int]:
-        return self.snapshot_cache.match(
-            block_hashes, max_cache_hit_length, num_request_tokens
-        )
-
-    def estimate_cached_tokens(self, request_id: str) -> int:
-        # A detached checkpoint need not be in the request's block table.
-        return self.snapshot_cache.committed_length(request_id, resumable_only=True)
-
     def find_longest_cache_hit(
         self,
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
-        blocks, _, length, extra = self.match(
+        blocks, _, length, extra = self.snapshot_cache.match(
             block_hashes, max_cache_hit_length, num_request_tokens
         )
         return blocks, length, extra
@@ -245,13 +231,9 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
                     if not block.cache_ref_cnt and block.ref_cnt <= 1:
                         cache.pools[gid].evict_blocks((block.block_id,))
 
-    def _publish_blocks(
-        self,
-        request: Request,
-        num_cacheable_tokens: int,
-        prompt_boundaries: tuple[int, int],
-    ) -> None:
+    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         rid = request.request_id
+        num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
         if (
             not self.enable_partial_hash_hits
             and self._checked_windows.get(rid) == num_cacheable_tokens
@@ -259,7 +241,7 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             # No group can publish another full block before the next
             # scheduler boundary.
             return
-        super()._publish_blocks(request, num_cacheable_tokens, prompt_boundaries)
+        super().cache_blocks(request, num_computed_tokens)
         if self.layout.pending_group_ids and rid not in self._checkpoints:
             return
         self._commit_snapshots(request)

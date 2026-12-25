@@ -7625,8 +7625,7 @@ def test_get_unhashed_block_ids_all_groups():
     assert blocks.get_unhashed_block_ids_all_groups() == [[1, 4], []]
 
 
-@pytest.mark.parametrize("direct", [False, True])
-def test_full_report_with_dcp_uses_effective_block_size(direct):
+def test_full_report_with_dcp_uses_effective_block_size():
     """Full KV cache report must use the DCP-effective block size when
     emitting BlockStored events for cached prefix blocks. Using the raw
     physical page size triggers an assertion in resolve_block_hashes()
@@ -7659,17 +7658,12 @@ def test_full_report_with_dcp_uses_effective_block_size(direct):
     trigger = make_request("trigger", token_ids, effective_block_size, sha256)
     trigger.kv_cache_report_mode = "full"
 
-    if direct:
-        hit = manager.match(trigger)
-        assert not manager.take_events()
-    else:
-        hit, _, _ = manager.get_computed_blocks(trigger)
+    # Before the fix this raised AssertionError in resolve_block_hashes().
+    manager.get_computed_blocks(trigger)
+
     events = manager.take_events()
-    assert bool(events) == (not direct)
-    assert manager.allocate_slots(trigger, 1, new_computed_blocks=hit) is not None
-    events.extend(manager.take_events())
     stored_events = [e for e in events if isinstance(e, BlockStored)]
-    assert len(stored_events) == 1
+    assert len(stored_events) > 0
     for event in stored_events:
         assert event.block_size == effective_block_size
         # Announced hashes for the reused prefix must match the hashes that

@@ -950,10 +950,10 @@ def _resumable(cache: SnapshotCache) -> list[int]:
 def _match(scheduler: Scheduler, tokens: list[int]) -> tuple[int, int]:
     """The hit and the longer prefix that only attention shares."""
     request = _request(tokens, hash_block_size=_hash_block_size(scheduler))
-    hit = scheduler.kv_cache_manager.match(request)
+    hit, num_tokens, extra = scheduler.kv_cache_manager.match(request)
     for pool, blocks in zip(_cache(scheduler).pools, hit.blocks):
         assert all(pool.blocks[block.block_id] is block for block in blocks)
-    return hit.num_tokens, hit.extra
+    return num_tokens, extra
 
 
 def test_pressure_on_one_pool_keeps_snapshots_that_cannot_help():
@@ -1670,19 +1670,23 @@ def test_cache_creation_counts_detached_checkpoint():
     assert stats is not None and stats.num_cache_creation_tokens == 48
 
 
+@pytest.mark.parametrize("mode", ["snapshot", "block"])
 @pytest.mark.parametrize("layout", ["fa", "fa2", "swa", "mamba"])
-def test_allocate_from_prefix_match(layout):
-    """The hit carries its own reusable length, with or without a tree node."""
-    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=128, mode=None)
+def test_match_has_no_side_effects(layout: str, mode: str):
+    """The one lookup of the GPU cache, in both modes. The hit can be allocated."""
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=128, mode=mode)
     manager = scheduler.kv_cache_manager
     prompt = list(range(65))
     _run(scheduler, _request(prompt))
     request = _request(prompt)
+    manager.block_pool.enable_kv_cache_events = manager.enable_kv_cache_events = True
+    request.kv_cache_report_mode = "full"
     free = manager.get_num_free_blocks()
-    hit = manager.match(request)
-    assert hit.num_tokens == 64
+    hit, num_tokens, _ = manager.match(request)
+    assert num_tokens == manager.get_num_cached_tokens(request) == 64
     assert manager.get_num_free_blocks() == free
-    assert manager.allocate_slots(request, 1, new_computed_blocks=hit) is not None
+    assert not manager.take_events()
+    assert manager.allocate_slots(request, 1, num_tokens, hit) is not None
     assert manager.get_block_ids(request.request_id)[0][:4] == hit.get_block_ids()[0]
     manager.free(request)
 

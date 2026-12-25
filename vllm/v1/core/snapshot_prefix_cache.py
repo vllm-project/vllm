@@ -23,6 +23,7 @@ from vllm.v1.core.kv_cache_utils import (
     get_block_hash,
     get_group_id,
     make_block_hash_with_group_id,
+    null_head_len,
 )
 from vllm.v1.core.prefix_cache_eviction import SnapshotLRU, VictimSelector
 from vllm.v1.core.snapshot import Snapshot, SnapshotLayout
@@ -487,6 +488,31 @@ class SnapshotCache:
             max_tips = self.pools[self.layout.pending_group_ids[0]].num_gpu_blocks
             self.eviction.finish_turn(tip, hit, junction, self.nodes, max_tips)
         return self._take_released()
+
+    def emit_hit_events(
+        self, request: Request, tables: Sequence[Sequence[KVCacheBlock]], length: int
+    ) -> None:
+        """Report the blocks that `request` holds of a hit."""
+        for gid in self.layout.cacheable_group_ids:
+            pool, blocks = self.pools[gid], tables[gid]
+            size = self.layout.block_sizes[gid]
+            # The hit can skip the head of a window and end inside a block.
+            first = null_head_len(blocks)
+            full, tail = divmod(length, size)
+            stop = min(full, len(blocks))
+            if first < stop:
+                pool.emit_cached_block_events(
+                    request, stop - first, size, gid, start_block=first
+                )
+            if tail and first <= full < len(blocks):
+                # A longer physical block need not have a key at this boundary.
+                idx = length // pool.hash_block_size - 1
+                key = make_block_hash_with_group_id(request.block_hashes[idx], gid)
+                block_id = blocks[full].block_id
+                if pool.cached_block_hash_to_block.contain(key, block_id):
+                    pool.emit_cached_block_events(
+                        request, 1, pool.hash_block_size, gid, start_block=idx
+                    )
 
     def iter_eviction_candidates(
         self, limit: int, pool: BlockPool
