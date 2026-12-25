@@ -156,6 +156,10 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_manager
 
 from ...model_executor.model_loader import TensorizerLoader
+from .gpu.cudagraph_persistence import (
+    get_cuda_graph_persistence,
+    init_cuda_graph_persistence,
+)
 from .gpu.cudagraph_utils import has_compiled_submodule
 from .gpu.warmup import (
     preserve_serving_state,
@@ -243,6 +247,7 @@ class Worker(WorkerBase):
             is_driver_worker=is_driver_worker,
         )
         self._external_weight_charges = ExternalWeightCharges()
+        init_cuda_graph_persistence(vllm_config)
 
         # configure float32 matmul precision according to vLLM env.
         precision = envs.VLLM_FLOAT32_MATMUL_PRECISION
@@ -603,6 +608,7 @@ class Worker(WorkerBase):
             # memory snapshot
             # This ensures NCCL buffers are allocated before we measure
             # available memory
+            get_cuda_graph_persistence().before_distributed_init(self.vllm_config)
             init_worker_distributed_environment(
                 self.vllm_config,
                 self.rank,
@@ -610,6 +616,7 @@ class Worker(WorkerBase):
                 self.local_rank,
                 current_platform.dist_backend,
             )
+            get_cuda_graph_persistence().after_distributed_init(self.vllm_config)
 
             warn_if_flashinfer_kernels_missing()
 
@@ -827,8 +834,14 @@ class Worker(WorkerBase):
         # the microbatch runner, so its lane only needs microbatch 0.
         current_workspace_manager().reserve_ubatch_workspaces(lane=0)
 
-    @torch.inference_mode()
     def determine_available_memory(self) -> int:
+        """The KV cache budget in bytes; see `_profile_available_memory`."""
+        budget = self._profile_available_memory()
+        # Persisted CUDA graphs: SAVE records the budget, LOAD returns SAVE's.
+        return get_cuda_graph_persistence().record_kv_budget(budget)
+
+    @torch.inference_mode()
+    def _profile_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much
         memory can be used for KV cache without OOMs.
 

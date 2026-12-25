@@ -132,6 +132,7 @@ from vllm.v1.worker.gpu.cp_utils import (
     check_attention_cp_compatibility,
     prepare_dcp_local_seq_lens,
 )
+from vllm.v1.worker.gpu.cudagraph_persistence import get_cuda_graph_persistence
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     ModelCudaGraphManager,
@@ -449,11 +450,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logger.info_once("Loading model from scratch...")
 
             # Capture warmup providers selected while constructing the model.
+            get_cuda_graph_persistence().before_weight_load()
             with self.jit_warmup_registry.activate():
                 self.model = model or model_loader.load_model(
                     vllm_config=self.vllm_config,
                     model_config=self.vllm_config.model_config,
                 )
+            get_cuda_graph_persistence().after_weight_load(self.model)
             log_layer_backends(self.model, self.vllm_config.model_config)
             if self.lora_config:
                 self.model = self.load_lora_model(
@@ -1284,21 +1287,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_buffers = self.input_buffers
                     if self.pcp_manager is not None:
                         input_buffers = self.pcp_manager.input_buffers
-                    self.cudagraph_manager.capture(
-                        self.model,
-                        self.model_state,
-                        input_buffers,
-                        self.intermediate_tensors,
-                        self.block_tables,
-                        self.attn_groups,
-                        self.kv_cache_config,
-                        pcp_manager=self.pcp_manager,
-                        use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
-                        lora_capture_hook=create_lora_capture_hook(
-                            self.lora_config, self
-                        ),
-                        pp_handler=self.pp_handler,
-                    )
+                    # The throwaway memory profile is never persisted.
+                    with (
+                        nullcontext()
+                        if profile_only
+                        else get_cuda_graph_persistence().capture_scope("decoder")
+                    ):
+                        self.cudagraph_manager.capture(
+                            self.model,
+                            self.model_state,
+                            input_buffers,
+                            self.intermediate_tensors,
+                            self.block_tables,
+                            self.attn_groups,
+                            self.kv_cache_config,
+                            pcp_manager=self.pcp_manager,
+                            use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
+                            lora_capture_hook=create_lora_capture_hook(
+                                self.lora_config, self
+                            ),
+                            pp_handler=self.pp_handler,
+                        )
                     self.model_state.capture_inner_cudagraphs(
                         input_buffers,
                         self.block_tables,

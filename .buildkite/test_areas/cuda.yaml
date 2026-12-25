@@ -82,6 +82,8 @@ steps:
   - vllm/config/compilation.py
   - vllm/config/vllm.py
   - vllm/compilation
+  - vllm/v1/worker/gpu/cudagraph_persistence.py
+  - vllm/distributed/device_communicators/pynccl.py
   - vllm/v1/worker/gpu/cudagraph_utils.py
   - vllm/v1/worker/gpu/cudagraph_warmup.py
   - vllm/v1/worker/gpu/dp_utils.py
@@ -97,6 +99,8 @@ steps:
     - pytest -v -s tests/v1/cudagraph/test_breakable_cudagraph.py
     - pytest -v -s tests/v1/cudagraph/test_encoder_cudagraph.py
     - pytest -v -s tests/v1/cudagraph/test_encoder_only_full_cudagraph.py
+    # Skips unless foundry-core (integration API >= 1.3) is installed.
+    - pytest -v -s tests/v1/cudagraph/test_cudagraph_persistence.py
   mirror:
     amd:
       automatic_shard: true

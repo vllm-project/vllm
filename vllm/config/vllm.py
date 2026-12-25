@@ -988,6 +988,53 @@ class VllmConfig:
             shapes += [(2 * intermediate // tp, hidden), (hidden, intermediate // tp)]
         return any(shape in table for shape in shapes)
 
+    def _resolve_cuda_graph_persistence(self) -> None:
+        """Pin what persisted CUDA graphs cannot replay (--cuda-graph-persistence)."""
+        cc = self.compilation_config
+        if cc.cuda_graph_persistence is None:
+            return
+        if cc.cudagraph_mode == CUDAGraphMode.NONE:
+            logger.info("--cuda-graph-persistence is off: no CUDA graphs are captured.")
+            cc.cuda_graph_persistence = None
+            return
+        if not current_platform.is_cuda():
+            logger.warning(
+                "--cuda-graph-persistence is off: it needs CUDA (its backend "
+                "interposes the CUDA driver); CUDA graphs are captured natively."
+            )
+            cc.cuda_graph_persistence = None
+            return
+        pins = []
+        if cc.mode != CompilationMode.NONE:
+            cc.mode = CompilationMode.NONE
+            pins.append("torch.compile off: an archive holds uncompiled graphs")
+        if self.cache_config.enable_extensible_kv_cache is not False:
+            self.cache_config.enable_extensible_kv_cache = False
+            pins.append(
+                "extensible KV cache off: it maps KV memory after capture, "
+                "at addresses SAVE and LOAD do not share"
+            )
+        if not self.parallel_config.disable_custom_all_reduce:
+            self.parallel_config.disable_custom_all_reduce = True
+            pins.append(
+                "custom all-reduce off: it registers captured buffers with its "
+                "peers after capture, which LOAD does not run"
+            )
+        if self.kernel_config.enable_flashinfer_autotune is not False:
+            self.kernel_config.enable_flashinfer_autotune = False
+            pins.append(
+                "FlashInfer autotuning replays stored tactics and never tunes: "
+                "a tuning pass allocates differently on SAVE and LOAD"
+            )
+        if os.environ.get("VLLM_WORKER_MULTIPROC_METHOD") != "spawn":
+            os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+            pins.append(
+                "engine processes start with spawn: the backend's driver hook is "
+                "loaded through LD_PRELOAD, which a forked process never reads"
+            )
+        for pin in pins:
+            logger.info("CUDA graph persistence: %s.", pin)
+
     def _maybe_enable_breakable_cudagraph(self) -> bool:
         if "VLLM_USE_BREAKABLE_CUDAGRAPH" in os.environ:
             enabled = envs.VLLM_USE_BREAKABLE_CUDAGRAPH
@@ -2128,6 +2175,8 @@ class VllmConfig:
                 "This is equivalent to setting -cc.mode=none"
             )
             self.compilation_config.mode = CompilationMode.NONE
+
+        self._resolve_cuda_graph_persistence()
 
         breakable_cudagraph_enabled = self._maybe_enable_breakable_cudagraph()
 
