@@ -209,13 +209,12 @@ def test_a_dflash_hint_skips_the_anchored_draft_group(request_runner):
     assert handed_over(runner) == [(full_keys, full_positions, "carrier")]
 
 
-def test_a_hint_without_a_whole_chunk_is_declined_and_recorded(request_runner):
+def test_a_hint_without_a_whole_chunk_hands_over_an_empty_plan(request_runner):
     runner = make_runner(request_runner, blocks_per_chunk=2)
 
     add_hint(runner, HINT_HASHES[:1])
 
-    assert handed_over(runner) == []
-    runner.manager.prefetch_ignored.assert_called_once()
+    assert handed_over(runner) == [((), (), "carrier")]
 
 
 def test_a_hint_stops_at_a_boundary_every_group_shares(request_runner):
@@ -242,7 +241,8 @@ def test_a_hint_stops_at_a_boundary_every_group_shares(request_runner):
             group0_keys + group1_keys + group2_keys,
             group0_positions + group1_positions + group2_positions,
             "carrier",
-        )
+        ),
+        ((), (), "too-short"),
     ]
     assert group0_positions + group1_positions + group2_positions == (
         4,
