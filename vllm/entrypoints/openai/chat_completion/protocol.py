@@ -153,6 +153,16 @@ class ChatCompletionResponseChoice(OpenAIBaseModel):
     # not part of the OpenAI spec but is useful for tracing the tokens
     # in agent scenarios
     token_ids: list[int] | None = None
+    prompt_token_ids: list[int] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Input token IDs for this conversation (batch chat only).",
+    )
+    prompt_logprobs: list[dict[int, Logprob] | None] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Prompt log probabilities for this conversation (batch chat only).",
+    )
     # Per-token expert routing decisions, base64-encoded ``.npy`` bytes
     # (numpy serialization). Shape after decode:
     #   (num_tokens - 1, num_layers, num_experts_per_tok) dtype uint8/uint16/int32
@@ -1162,6 +1172,7 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     logit_bias: dict[str, float] | None = None
     logprobs: bool | None = False
     top_logprobs: TopLogprobsParam = 0
+    prompt_logprobs: int | None = None
     logprob_token_ids: list[int] | None = Field(
         default=None,
         description=(
@@ -1223,6 +1234,7 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
                 "Please set `use_beam_search` to False.",
                 parameter="use_beam_search",
             )
+        validate_integer_input(data.get("prompt_logprobs"), "prompt_logprobs")
         if data.get("logprob_token_ids") and not data.get("logprobs"):
             raise VLLMValidationError(
                 "when using `logprob_token_ids`, `logprobs` must be set to true.",
