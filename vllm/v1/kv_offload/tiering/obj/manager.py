@@ -112,8 +112,8 @@ class _RemoteWriter(LookupHit):
 class ObjAsyncLookupManager(AsyncLookupManager):
     """Async lookup manager for ObjectStoreSecondaryTierManager.
 
-    Batches existence probes into a single query_memory() call so the
-    background thread issues one round-trip per step instead of one per key.
+    Batch local probes into one query_memory() call. Cross-TP misses
+    require at most one additional round trip.
     """
 
     def __init__(
@@ -134,40 +134,23 @@ class ObjAsyncLookupManager(AsyncLookupManager):
         self, keys: list[OffloadKey], req_context: ReqContext
     ) -> Iterable[bool | LookupHit]:
         fm = self._tier._file_mapper
-        if fm.source_tp is not None:
-            return self._batch_lookup_any_writer_tp(fm, keys)
-        descriptors = [
-            (_PROBE_ADDR, _PROBE_LEN, _PROBE_DEV_ID, fm.get_file_name(k)) for k in keys
-        ]
+        if fm.source_tp is None:
+            return self._batch_exists([fm.get_file_name(k) for k in keys])
+
+        found: list[bool | LookupHit] = []
+        for tp in fm.lookup_writer_tps(keys, self._batch_exists):
+            if tp is None or tp == fm.source_tp:
+                found.append(tp is not None)
+            else:
+                found.append(_RemoteWriter(tp))
+        return found
+
+    def _batch_exists(self, paths: list[str]) -> Iterable[bool]:
+        descriptors = [(_PROBE_ADDR, _PROBE_LEN, _PROBE_DEV_ID, path) for path in paths]
         results = self._tier._agent.query_memory(
             descriptors, self._tier._backend, "OBJ"
         )
         return (r is not None for r in results)
-
-    def _batch_lookup_any_writer_tp(
-        self, fm: FileMapper, keys: list[OffloadKey]
-    ) -> list[bool | LookupHit]:
-        """Return the winning writer with the probe, preferring the local TP."""
-        candidates = fm.source_tp_candidates
-        origins = [(key, tp) for key in keys for tp in candidates]
-        descriptors = [
-            (
-                _PROBE_ADDR,
-                _PROBE_LEN,
-                _PROBE_DEV_ID,
-                fm.get_file_name(key, source_tp=tp),
-            )
-            for key, tp in origins
-        ]
-        results = self._tier._agent.query_memory(
-            descriptors, self._tier._backend, "OBJ"
-        )
-        found: list[bool | LookupHit] = [False] * len(keys)
-        for i, ((_, tp), result) in enumerate(zip(origins, results, strict=True)):
-            index = i // len(candidates)
-            if result is not None and not found[index]:
-                found[index] = True if tp == fm.source_tp else _RemoteWriter(tp)
-        return found
 
 
 class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
