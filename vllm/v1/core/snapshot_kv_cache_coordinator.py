@@ -240,7 +240,8 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         if checkpoints:
             for groups in checkpoints.values():
                 for gid, block in groups.items():
-                    # A connector may be copying it, and still needs its key.
+                    # A connector may be copying it, and still needs its key. The
+                    # key then stays until the block is reused.
                     if not block.cache_ref_cnt and block.ref_cnt <= 1:
                         cache.pools[gid].evict_blocks((block.block_id,))
 

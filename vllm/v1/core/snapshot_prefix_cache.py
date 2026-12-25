@@ -169,8 +169,7 @@ class SnapshotCache:
                     return node
                 position = round_up(missing, step)
             position -= step
-            if 0 < position <= bisect_at:
-                bisect_at = 0
+            if position > 0 and position == bisect_at:
                 # A partial block can extend the last full one.
                 end = self.cached_end(hashes, gid, size, position) + size - 1
                 position = round_down(min(position, end), step)
@@ -495,7 +494,8 @@ class SnapshotCache:
         """Offer up to `limit` idle blocks of `pool` for lazy offload, close to the
         order in which eviction releases them."""
         holds: dict[int, int] = {}
-        # Bound work even when the next candidates are all active or shared.
+        # Bound work even when the next candidates are all active or shared. Windows
+        # that many snapshots share can use it up; idle blocks then fill the rest.
         next_holds = self._next_holds(limit, self.pool_gids[pool])
         for block in itertools.islice(next_holds, 4 * limit):
             if block.ref_cnt:

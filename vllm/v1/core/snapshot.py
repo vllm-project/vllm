@@ -162,8 +162,8 @@ class Snapshot:
         return nodes
 
     def iter_blocks(self) -> Iterator[KVCacheBlock]:
-        """Every direct hold, last first: a conversation is reused from its end,
-        so that the blocks not reused yet still form a prefix."""
+        """Every direct hold, last first in each group: a conversation is reused
+        from its end, so that a group's blocks not reused yet still form a prefix."""
         groups = (*self.blocks, *(self.state or ()))
         return chain.from_iterable(map(reversed, reversed(groups)))
 

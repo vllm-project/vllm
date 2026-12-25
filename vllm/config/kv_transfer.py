@@ -199,12 +199,16 @@ class KVTransferConfig:
     def _extra_configs(self) -> Iterator[dict[str, Any]]:
         """The extra config of each connector, also nested in MultiConnector."""
 
-        def walk(extra: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        def walk(name: str | None, extra: dict[str, Any]) -> Iterator[dict[str, Any]]:
             yield extra
-            for child in extra.get("connectors", []):
-                yield from walk(child.get("kv_connector_extra_config", {}))
+            if name == "MultiConnector":
+                for child in extra.get("connectors", []):
+                    yield from walk(
+                        child.get("kv_connector"),
+                        child.get("kv_connector_extra_config", {}),
+                    )
 
-        return walk(self.kv_connector_extra_config)
+        return walk(self.kv_connector, self.kv_connector_extra_config)
 
     def _connector_children(self) -> list[dict[str, Any]]:
         if self.kv_connector == "MultiConnector":

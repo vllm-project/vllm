@@ -2264,8 +2264,9 @@ def test_eager_cpu_store_completes_after_its_snapshot_is_gone():
     (node,) = cache.nodes.values()
     assert node.state is not None
     key = node.state[0][0].block_hash
-    cache._remove(node)
-    scheduler.kv_cache_manager.block_pool.release_cache_held(cache._take_released())
+    # Losing an attention block, for example to a failed load, drops the snapshot.
+    scheduler.kv_cache_manager.evict_blocks({node.blocks[0][0].block_id})
+    assert not cache.nodes
     events += [_offload_step(scheduler) for _ in range(5)]
     for event in events:
         if event >= 0:
