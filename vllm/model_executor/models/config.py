@@ -8,6 +8,7 @@ from pydantic import Field
 from vllm import envs
 from vllm.config import utils as config_utils
 from vllm.config.diffusion import DiffusionConfig, DiffusionModelOptions
+from vllm.config.parallel import ParallelGroup
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
@@ -965,9 +966,20 @@ class NemotronLabsDiffusionForBlockDiffusionConfig(VerifyAndUpdateConfig):
             model_config.override_generation_config["max_new_tokens"] = None
 
 
+def _ignore_indexer_dcp(vllm_config: "VllmConfig") -> None:
+    """Drop `-dcp.indexer` for models whose indexer cache follows the model's DCP."""
+    dcp_groups = vllm_config.parallel_config.decode_context_parallel_group_sizes
+    if dcp_groups.pop(ParallelGroup.INDEXER, None) is not None:
+        logger.warning_once(
+            "Ignoring -dcp.indexer: this model's indexer cache uses the "
+            "model-wide DCP size."
+        )
+
+
 class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        _ignore_indexer_dcp(vllm_config)
         # indexer_sparse_logits=None (default): enable the sparse-logits
         # indexer wherever it is supported; True / False are kept as given.
         attention_config = vllm_config.attention_config
@@ -1054,6 +1066,7 @@ class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
         """Default the kv-cache dtype when the text backbone carries DSA:
         per-tensor fp8 for FLASHINFER_MLA_SPARSE, the default on SM10x, and
         "fp8_ds_mla" otherwise."""
+        _ignore_indexer_dcp(vllm_config)
         hf_config = vllm_config.model_config.hf_config
         # Multimodal composite configs carry dsa_config on text_config;
         # text-only models have it at the top level.
