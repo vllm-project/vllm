@@ -19,10 +19,7 @@ from typing import Any
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
-from vllm.distributed.kv_transfer.kv_connector.v1.base import (
-    AdmissionLimits,
-    KVConnectorMetadata,
-)
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     CachedBlockIds,
     OffloadingConnectorMetadata,
@@ -1151,7 +1148,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         request: Request,
         num_computed_tokens: int,
         max_num_new_tokens: int | None = None,
-        admission_limits: Callable[[Request, int, bool], AdmissionLimits] | None = None,
+        commit_readable_hits: bool = True,
     ) -> tuple[int | None, bool]:
         """Get number of new tokens that can be loaded beyond the
         num_computed_tokens.
@@ -1162,11 +1159,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 computed tokens for this request
             max_num_new_tokens (int | None): cap on the number of tokens that
                 may be loaded beyond `num_computed_tokens`, if any.
-            admission_limits (Callable[[Request, int, bool], AdmissionLimits] | None):
-                the scheduler's admission limits for a request, given its hit
-                tokens and whether its KV loads asynchronously, if known. A
-                hit whose required blocks exceed the available blocks is
-                returned without committing it.
+            commit_readable_hits (bool): if False, a hit that is readable
+                now is returned without committing it.
 
         Returns:
             A tuple with the following elements:
@@ -1214,7 +1208,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         else:
             lookup_start = time.monotonic()
             num_hit_tokens = self._plan_load(
-                req_status, max_num_new_tokens, _LookupProbe(), admission_limits
+                req_status, max_num_new_tokens, _LookupProbe(), commit_readable_hits
             )
             self._connector_stats.observe_histogram(
                 _ConnectorMetricName.LOOKUP_SYNC_DELAY,
@@ -1257,16 +1251,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
         req_status: RequestOffloadState,
         max_num_new_tokens: int | None,
         probe: _LookupProbe,
-        admission_limits: Callable[[Request, int, bool], AdmissionLimits] | None = None,
+        commit_readable_hits: bool = True,
     ) -> int | None:
         """Commit a waiting plan again while its keys are pending; otherwise
         walk and commit a new one, as the tiers may have changed meanwhile.
 
         Returns the hit count once the committed set is readable, None while
-        pending, and 0 if nothing can be committed. A readable hit whose
-        required blocks exceed the blocks `admission_limits` makes available
-        is returned uncommitted: its GPU allocation fails, so the request
-        keeps its place without pinning. An unreadable one is committed, so
+        pending, and 0 if nothing can be committed. Unless
+        `commit_readable_hits`, a readable hit is returned uncommitted:
+        `prepare_load` pins it once its GPU blocks are allocated, so a request
+        that waits for them pins nothing. An unreadable one is committed, so
         its promotion starts while the request waits.
         """
         inputs = req_status.load_plan_inputs(max_num_new_tokens)
@@ -1280,21 +1274,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
         num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe=probe)
         if not num_hit_tokens:
             return num_hit_tokens
-        if admission_limits is not None:
-            start = req_status.num_locally_computed_tokens
-            end = start + num_hit_tokens
-            limits = admission_limits(
-                req_status.req,
-                num_hit_tokens,
-                not self._admits_sync_load(req_status, start, num_hit_tokens),
-            )
-            if (
-                limits.num_required_blocks > limits.num_available_blocks
-                and probe.readable_keys.issuperset(
-                    self._keys_to_commit(req_status, end).keys
-                )
-            ):
+        if not commit_readable_hits:
+            keys = self._keys_to_commit(
+                req_status, req_status.num_locally_computed_tokens + num_hit_tokens
+            ).keys
+            if probe.readable_keys.issuperset(keys):
+                sources = req_status.load_sources
                 self._release_plan(req_status)
+                # A key no promotion delivered is read from the primary tier.
+                req_status.load_sources = {
+                    key: sources.get(key, CacheHitSource.HOST) for key in keys
+                }
                 return num_hit_tokens
         return self._commit_load(
             req_status, num_hit_tokens, max_num_new_tokens, probe, inputs
@@ -1577,22 +1567,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """Reserve the step's sync-load budget for a hit, if it fits."""
         req_id = req_status.req.request_id
         self._current_batch_sync_loads.discard(req_id)
-        if not self._admits_sync_load(req_status, num_computed_tokens, num_hit_tokens):
-            return False
-        assert num_hit_tokens is not None
-        self._current_batch_sync_load_bytes += (
-            num_hit_tokens * self.config.kv_bytes_per_token
-        )
-        self._current_batch_sync_loads.add(req_id)
-        return True
-
-    def _admits_sync_load(
-        self,
-        req_status: RequestOffloadState,
-        num_computed_tokens: int,
-        num_hit_tokens: int | None,
-    ) -> bool:
-        """Whether the step's sync-load budget admits a hit."""
         # Keep at least one token to compute, or the request can't be scheduled.
         if (
             not self.config.sync_load_budget_bytes
@@ -1603,7 +1577,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # Overestimates sliding-window and recurrent groups, which load less.
         num_bytes = num_hit_tokens * self.config.kv_bytes_per_token
         budget = self.config.sync_load_budget_bytes
-        return self._current_batch_sync_load_bytes + num_bytes <= budget
+        if self._current_batch_sync_load_bytes + num_bytes > budget:
+            return False
+        self._current_batch_sync_load_bytes += num_bytes
+        self._current_batch_sync_loads.add(req_id)
+        return True
 
     def get_external_cache_hit_sources(
         self,

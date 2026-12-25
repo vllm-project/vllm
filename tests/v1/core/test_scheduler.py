@@ -63,7 +63,6 @@ from vllm.outputs import RequestError
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.utils.hashing import sha256
-from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -9674,55 +9673,6 @@ def test_async_load_admission_reads_parked_reservations_from_cache(monkeypatch):
     assert [call.args[0].request_id for call in remaining.call_args_list] == new_ids
     parked = scheduler._parked_reservations
     assert scheduler._parked_reserved_blocks == sum(map(remaining, parked)) > 0
-
-
-def test_admission_limits_follow_allocate_slots():
-    """A connector reads the limits `allocate_slots` applies: the watermark
-    beside a running request, the reservations an async load must leave, and
-    the first decode step's slots."""
-    from tests.v1.kv_connector.unit.utils import create_model_runner_output
-
-    scheduler = create_scheduler(
-        use_kv_connector=mock_kv(matched_tokens=32, is_async=True)
-    )
-    scheduler._decode_step_tokens = 5
-    manager = scheduler.kv_cache_manager
-    manager.watermark_blocks = 3
-    running, parked, waiting = create_requests(3, num_tokens=80)
-    scheduler.add_request(running)
-    scheduler.update_from_output(
-        scheduler.schedule(),
-        create_model_runner_output([], finished_recving={running.request_id}),
-    )
-    scheduler.add_request(parked)
-    scheduler.schedule()
-    assert running.status == RequestStatus.RUNNING
-    reserved = scheduler._inflight_prefill_reserved_blocks()
-    assert reserved > 0
-
-    available = manager.get_num_free_blocks() - 3
-    required = cdiv(waiting.num_tokens + 5, scheduler.block_size)
-    assert scheduler._get_admission_limits(waiting, 0, False) == (required, available)
-    assert scheduler._get_admission_limits(waiting, 0, True) == (
-        required,
-        available - reserved,
-    )
-
-
-def test_admission_limits_count_the_local_hit():
-    """A local hit another request holds takes no free blocks."""
-    scheduler = create_scheduler(
-        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
-        num_blocks=6,
-        enable_prefix_caching=True,
-    )
-    holder, waiting = create_requests(2, num_tokens=80, same_prompt=True)
-    for request in (holder, waiting):
-        scheduler.add_request(request)
-        scheduler.schedule()
-    assert waiting.status == RequestStatus.WAITING
-
-    assert scheduler._get_admission_limits(waiting, 0, False) == (1, 0)
 
 
 def test_failed_load_reservation_keeps_new_async_loads_out():
