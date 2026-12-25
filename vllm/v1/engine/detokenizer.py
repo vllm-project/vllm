@@ -33,33 +33,37 @@ _MAX_UTF8_SEED_EXTENSION = 3
 _MAX_SEED_WINDOW = 256
 
 
-def _token_decodes_to_text(
-    tokenizer: Tokenizer, token_id: int, skip_special_tokens: bool
-) -> bool:
-    return bool(tokenizer.decode([token_id], skip_special_tokens=skip_special_tokens))
+def _skipped_special_token_ids(
+    tokenizer: Tokenizer, skip_special_tokens: bool
+) -> frozenset[int]:
+    """Special ids that `decode(..., skip_special_tokens=True)` removes.
 
-
-def _bound_decode_stream_seed(
-    tokenizer: Tokenizer,
-    seed: list[int],
-    skip_special_tokens: bool,
-) -> list[int]:
-    """Keep a bounded seed when `seed` ends in a long no-text run.
-
-    The trailing window preserves the prompt tail that the first output token
-    sees. Tokens before that window are kept only when they decode to text,
-    which is the context Metaspace, WordPiece, and leading-Strip decoders use.
+    Some added tokens are marked special but still decode to text, so each
+    candidate is checked once and cached on the tokenizer.
     """
-    if len(seed) <= _MAX_SEED_WINDOW:
-        return seed
-    head = seed[:-_MAX_SEED_WINDOW]
-    tail = seed[-_MAX_SEED_WINDOW:]
-    context = [
+    if not skip_special_tokens:
+        return frozenset()
+    cached = getattr(tokenizer, "_vllm_skipped_special_token_ids", None)
+    if cached is not None:
+        return cached
+    skipped = frozenset(
         token_id
-        for token_id in head
-        if _token_decodes_to_text(tokenizer, token_id, skip_special_tokens)
-    ]
-    return context + tail
+        for token_id, added in tokenizer.get_added_tokens_decoder().items()
+        if added.special and not tokenizer.decode([token_id], skip_special_tokens=True)
+    )
+    tokenizer._vllm_skipped_special_token_ids = skipped
+    return skipped
+
+
+def _token_decodes_to_text(
+    tokenizer: Tokenizer,
+    token_id: int,
+    skip_special_tokens: bool,
+    skipped_ids: frozenset[int],
+) -> bool:
+    if token_id in skipped_ids:
+        return False
+    return bool(tokenizer.decode([token_id], skip_special_tokens=skip_special_tokens))
 
 
 def get_decode_stream_seed(
@@ -78,6 +82,7 @@ def get_decode_stream_seed(
     """
     if not prompt_token_ids:
         return prompt_token_ids
+    skipped_ids = _skipped_special_token_ids(tokenizer, skip_special_tokens)
     start = len(prompt_token_ids)
     min_start = max(0, start - _MAX_SEED_WINDOW)
     needed = INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
@@ -85,7 +90,10 @@ def get_decode_stream_seed(
         while start > min_start and needed > 0:
             start -= 1
             if _token_decodes_to_text(
-                tokenizer, prompt_token_ids[start], skip_special_tokens
+                tokenizer,
+                prompt_token_ids[start],
+                skip_special_tokens,
+                skipped_ids,
             ):
                 needed -= 1
         if needed > 0:
@@ -103,18 +111,34 @@ def get_decode_stream_seed(
     # The last `_MAX_SEED_WINDOW` tokens did not contain enough text, e.g. the
     # prompt ends in a long run of skipped special tokens. Walk further back
     # for decoder context instead of seeding with the whole prompt.
+    decode = tokenizer.decode
     while start > 0 and needed > 0:
         start -= 1
-        if _token_decodes_to_text(
-            tokenizer, prompt_token_ids[start], skip_special_tokens
+        token_id = prompt_token_ids[start]
+        if token_id not in skipped_ids and decode(
+            [token_id], skip_special_tokens=skip_special_tokens
         ):
             needed -= 1
-    window = prompt_token_ids[start:]
-    if tokenizer.decode(window, skip_special_tokens=skip_special_tokens).endswith(
-        "\ufffd"
-    ):
+    n = len(prompt_token_ids)
+    tail_start = start if n - start <= _MAX_SEED_WINDOW else n - _MAX_SEED_WINDOW
+    context: list[int] = []
+    check_ids: list[int] = []
+    for i in range(start, n):
+        token_id = prompt_token_ids[i]
+        if token_id in skipped_ids:
+            continue
+        check_ids.append(token_id)
+        if i < tail_start:
+            context.append(token_id)
+    # Skipped specials do not affect the decoded text, so the incomplete-
+    # character check only needs the tokens decode would keep.
+    if not skipped_ids:
+        check_ids = prompt_token_ids[start:]
+    if decode(check_ids, skip_special_tokens=skip_special_tokens).endswith("\ufffd"):
         return prompt_token_ids
-    return _bound_decode_stream_seed(tokenizer, window, skip_special_tokens)
+    if tail_start == start or not skipped_ids:
+        return prompt_token_ids[start:]
+    return context + prompt_token_ids[tail_start:]
 
 
 def uses_fast_detokenizer(tokenizer: TokenizerLike) -> bool:

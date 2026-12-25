@@ -292,11 +292,11 @@ def test_seed_length_is_independent_of_prompt_length(hf_tokenizer, skip_special_
             # A long no-text tail must not seed DecodeStream with the prompt.
             assert seed != full_prompt
             assert len(seed) < len(full_prompt)
-            assert len(seed) <= (
-                detokenizer._MAX_SEED_WINDOW
-                + INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
-                + 3
-            )
+            # Context may include ordinary tokens that decode to nothing on
+            # their own, such as a bare space marker, so the bound is the
+            # trailing window plus that short context rather than text tokens
+            # alone.
+            assert len(seed) <= 2 * detokenizer._MAX_SEED_WINDOW
 
 
 def test_empty_and_missing_prompt(hf_tokenizer):
@@ -347,11 +347,11 @@ def test_long_special_run_streams_same_text_as_full_prompt(
         assert seed is not None
         if skip_special_tokens:
             assert seed != prompt
-            assert len(seed) <= (
-                detokenizer._MAX_SEED_WINDOW
-                + INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
-                + 3
-            )
+            # Context may include ordinary tokens that decode to nothing on
+            # their own, such as a bare space marker, so the bound is the
+            # trailing window plus that short context rather than text tokens
+            # alone.
+            assert len(seed) <= 2 * detokenizer._MAX_SEED_WINDOW
         _assert_streams_like_full_prompt(
             monkeypatch,
             hf_tokenizer,
@@ -388,14 +388,34 @@ def test_all_special_and_mixed_prompts_stream_same_text_as_full_prompt(
             and len(prompt) > detokenizer._MAX_SEED_WINDOW
             and not backend.decode(prompt, skip_special_tokens=True).endswith("\ufffd")
         ):
-            assert len(seed) <= (
-                detokenizer._MAX_SEED_WINDOW
-                + INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
-                + 3
-            )
+            # Context may include ordinary tokens that decode to nothing on
+            # their own, such as a bare space marker, so the bound is the
+            # trailing window plus that short context rather than text tokens
+            # alone.
+            assert len(seed) <= 2 * detokenizer._MAX_SEED_WINDOW
         _assert_streams_like_full_prompt(
             monkeypatch, hf_tokenizer, prompt, continuation, skip_special_tokens
         )
+
+
+@pytest.mark.parametrize("skip_special_tokens", [True, False])
+def test_emoji_separator_survives_long_special_run(
+    monkeypatch, hf_tokenizer, skip_special_tokens
+):
+    """A bare space marker between emoji byte runs must stay in the seed.
+
+    Byte-fallback tokenizers encode the space in `🙂 🙂` as `▁`, which decodes
+    to nothing on its own but separates the two byte sequences. Dropping it
+    merges those bytes and the streamed text no longer matches full-prompt
+    seeding.
+    """
+    ids = hf_tokenizer.encode("the 🙂 🙂", add_special_tokens=False)
+    special = hf_tokenizer.all_special_ids[0]
+    prompt = ids + [special] * (detokenizer._MAX_SEED_WINDOW + 44)
+    continuation = hf_tokenizer.encode("A red bridge.", add_special_tokens=False)
+    _assert_streams_like_full_prompt(
+        monkeypatch, hf_tokenizer, prompt, continuation, skip_special_tokens
+    )
 
 
 def test_prompt_ending_mid_character_with_long_special_run_keeps_full_prompt_seed():
