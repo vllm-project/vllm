@@ -16,6 +16,7 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 
 import json
 import os
+import time
 from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -66,6 +67,9 @@ class _JobRecord:
     job: TransferJob
     # Blocks actually read or written; reported as transfer_bytes.
     transferred_blocks: int | None = None
+    # Seconds in batch_load_block, a load's transfer_time. Its pool task also
+    # waits for the manager lock and materializes, which is not read time.
+    read_time: float | None = None
 
 
 class FileSystemTierManager(SecondaryTierManager):
@@ -235,6 +239,7 @@ class FileSystemTierManager(SecondaryTierManager):
             offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
             assert len(paths) == len(offsets)
 
+            read_start = time.monotonic()
             try:
                 batch_load_block(
                     paths,
@@ -260,6 +265,8 @@ class FileSystemTierManager(SecondaryTierManager):
                     exc,
                 )
                 raise
+            finally:
+                record.read_time = time.monotonic() - read_start
 
         self._pool.enqueue_load(job_id, 1, [load_task])
 
@@ -278,6 +285,9 @@ class FileSystemTierManager(SecondaryTierManager):
             block_count = record.transferred_blocks
             transfer_bytes = (
                 block_count * self._block_size if block_count is not None else None
+            )
+            transfer_time = (
+                record.read_time if record.job.is_promotion else finished.transfer_time
             )
 
             if (not record.job.is_promotion) and finished.success:
@@ -305,7 +315,7 @@ class FileSystemTierManager(SecondaryTierManager):
                         job_id=finished.job_id,
                         success=False,
                         successful_keys=tuple(successful) if successful else None,
-                        transfer_time=finished.transfer_time,
+                        transfer_time=transfer_time,
                         transfer_bytes=transfer_bytes,
                         finished_at=finished.finished_at,
                     )
@@ -316,7 +326,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 JobResult(
                     job_id=finished.job_id,
                     success=finished.success,
-                    transfer_time=finished.transfer_time,
+                    transfer_time=transfer_time,
                     transfer_bytes=transfer_bytes,
                     finished_at=finished.finished_at,
                 )

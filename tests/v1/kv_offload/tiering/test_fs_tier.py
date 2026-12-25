@@ -1811,6 +1811,44 @@ class TestFSPromotion:
         assert result.job_id == 42
         assert result.success
         assert result.successful_keys is None
+        # Nothing was read, so no read time is reported.
+        assert result.transfer_time is None
+
+    def test_promotion_read_time_excludes_materialization(self, fs_tier):
+        """transfer_time feeds kv_offload_tiering_read_time and must cover the
+        disk read only. Materialization (manager lock wait, CPU eviction) runs
+        before the read in the same pool task; its delay belongs to the
+        promotion latency metric."""
+        tier, _ = fs_tier
+        tier.submit_store(make_job(1, [key(1)], [0]))
+        drain(tier)
+
+        materialized_at: list[float] = []
+
+        def slow_alloc(req_keys, _positions, ctx):
+            # Stands in for eviction under the manager lock. The assertion
+            # below holds with the fix whatever this takes; on main it fails
+            # by at least this much.
+            time.sleep(0.05)
+            materialized_at.append(time.monotonic())
+            return list(req_keys), np.array([1], dtype=np.int32)
+
+        job = TieringTransferJob(
+            kind=JobKind.PROMOTION,
+            job_id=2,
+            req_context=_CTX,
+            keys=[key(1)],
+            alloc_fn=slow_alloc,
+        )
+        tier.submit_load(job)
+        (result,) = drain(tier)
+
+        assert result.success
+        assert result.transfer_time is not None
+        assert result.finished_at is not None
+        # The read starts after materialization returns and ends before the
+        # job finishes.
+        assert result.transfer_time <= result.finished_at - materialized_at[0]
 
     def test_promotion_primary_key_availability(self, fs_tier):
         """alloc_fn controls which subset of requested keys are loaded from FS.
