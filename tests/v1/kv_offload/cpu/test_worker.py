@@ -26,7 +26,12 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
-from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
+from vllm.v1.kv_offload.cpu.engines.base import (
+    CopyBatch,
+    CopyEngine,
+    CopyShutdownError,
+    CopyStream,
+)
 from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine, TorchEngineConfig
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
@@ -63,6 +68,7 @@ class FakeCopyStream(CopyStream):
         self.aborted = 0
         self.abort_error: Exception | None = None
         self.synchronize_error: Exception | None = None
+        self.make_compute_wait_error: Exception | None = None
         self.submitted: list[tuple[CopyBatch, int]] = []
 
     def wait_for_compute(self) -> None:
@@ -70,6 +76,8 @@ class FakeCopyStream(CopyStream):
 
     def make_compute_wait(self) -> None:
         self.compute_waited += 1
+        if self.make_compute_wait_error is not None:
+            raise self.make_compute_wait_error
 
     def wait_for(self, previous: CopyStream) -> None:
         assert isinstance(previous, FakeCopyStream)
@@ -304,7 +312,7 @@ def test_worker_logs_handler_error_and_cleans_region(
     assert calls[-2:] == ["sync", "region"]
 
 
-def test_handler_shutdown_skips_transfers_after_event_sync_failure() -> None:
+def test_handler_shutdown_keeps_transfers_when_it_cannot_quiesce() -> None:
     handler = SingleDirectionOffloadingHandler.__new__(SingleDirectionOffloadingHandler)
     failed_stream = MagicMock()
     failed_stream.synchronize.side_effect = RuntimeError("device lost")
@@ -320,14 +328,15 @@ def test_handler_shutdown_skips_transfers_after_event_sync_failure() -> None:
     handler._buffer_pool = [MagicMock()]
     handler._fatal = None
 
-    with pytest.raises(RuntimeError, match="device lost"):
+    with pytest.raises(CopyShutdownError, match="could not be quiesced"):
         handler.shutdown()
     failed_stream.synchronize.assert_called_once_with()
     skipped_stream.synchronize.assert_not_called()
-    assert not handler._transfers
-    assert not handler._job_transfers
-    assert not handler._stream_pool
-    assert not handler._buffer_pool
+    # The second transfer may still touch the rows; keep everything alive.
+    assert len(handler._transfers) == 2
+    assert handler._job_transfers
+    assert handler._stream_pool
+    assert handler._buffer_pool
 
 
 def _bare_handler(device_to_cpu: bool = True):
@@ -461,6 +470,51 @@ def test_wait_does_not_raise_a_fatal_store() -> None:
 
     assert transfer.failed
     assert transfer.num_bytes == 0
+
+
+@pytest.mark.parametrize("device_to_cpu", [True, False])
+def test_make_compute_wait_contains_a_failed_transfer(device_to_cpu: bool) -> None:
+    handler = _submittable_handler(device_to_cpu=device_to_cpu)
+    assert _submit(handler, 1) and _submit(handler, 2)
+    older, newest = (transfer.stream for transfer in handler._transfers)
+    newest.make_compute_wait_error = RuntimeError("failed")
+    newest.synchronize_error = RuntimeError("failed")
+
+    handler.make_compute_wait({1, 2})
+
+    assert older.synchronized == newest.synchronized == 1
+    assert handler.get_finished() == []
+    older.ready = newest.ready = True
+    results = {r.job_id: (r.success, r.fatal) for r in handler.get_finished()}
+    assert results == {1: (True, False), 2: (False, False)}
+
+
+def test_make_compute_wait_contains_a_fatal_store() -> None:
+    handler = _submittable_handler()
+    assert _submit(handler, 1) and _submit(handler, 2)
+    newest = handler._transfers[-1].stream
+    newest.make_compute_wait_error = TimeoutError("stalled")
+    newest.synchronize_error = TimeoutError("stalled")
+
+    handler.make_compute_wait({1, 2})
+
+    assert newest.synchronized == 1
+    results = {r.job_id: (r.success, r.fatal) for r in handler.get_finished()}
+    assert results == {1: (False, True), 2: (False, True)}
+
+
+def test_make_compute_wait_raises_a_fatal_load() -> None:
+    handler = _submittable_handler(device_to_cpu=False)
+    assert _submit(handler, 1)
+    stream = handler._transfers[0].stream
+    stream.make_compute_wait_error = TimeoutError("stalled")
+    stream.synchronize_error = TimeoutError("stalled")
+
+    with pytest.raises(TimeoutError, match="stalled"):
+        handler.make_compute_wait({1})
+    assert not _submit(handler, 2)
+    with pytest.raises(TimeoutError, match="stalled"):
+        handler.shutdown()
 
 
 def test_wait_ignores_a_fatal_for_other_handlers_jobs() -> None:
@@ -813,6 +867,7 @@ def test_transfer(
             engine_id=str(uuid.uuid4()),
             num_chunks=num_cpu_chunks,
             rank=0,
+            unlink_owner=True,
             kv_bytes_per_chunk=kv_bytes_per_chunk,
             cpu_page_size=cpu_page_size,
             registrar=get_device_runtime(),

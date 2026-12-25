@@ -65,10 +65,6 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         # and has at most one entry per GPU block.
         self._exported_row_hashes: dict[int, bytes] = {}
         if self._bidirectional_host:
-            if vllm_config.scheduler_config.async_scheduling:
-                raise ValueError(
-                    "Bidirectional host staging requires async scheduling disabled."
-                )
             pc = vllm_config.parallel_config
             if (
                 not current_platform.is_cuda()

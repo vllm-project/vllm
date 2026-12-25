@@ -22,6 +22,7 @@ import pytest
 from tests.v1.kv_offload.conftest import (
     elapse_p2p_retention_window,
     make_offloading_config,
+    positions_for,
 )
 from tests.v1.kv_offload.tiering.test_tiering_offloading import _mock_mmap_region
 from vllm.utils.hashing import sha256
@@ -46,6 +47,7 @@ from vllm.v1.kv_offload.tiering.base import (
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
+    JobKind,
     TieringOffloadingManager,
     TieringTransferJob,
 )
@@ -153,7 +155,7 @@ def _job_metadata(
         job_id=job_id,
         keys=keys,
         chunk_ids=np.array(chunk_ids),
-        is_promotion=False,
+        kind=JobKind.STORE,
         req_context=_req_context(kv_params, req_id=req_id),
     )
 
@@ -445,10 +447,10 @@ def test_primary_store_only_cascades_to_p2p_for_producers(
     try:
         tiering.on_new_request(ctx)
         assert (
-            tiering.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+            tiering.prepare_store(keys, [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
             is not None
         )
-        tiering.complete_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        tiering.complete_store(keys, [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
 
         # No P2P submission also means no primary read/pin or job accounting.
         assert {job.tier_idx for job in tiering._jobs.values()} == (
@@ -750,8 +752,8 @@ class TestPromotionLatency:
             tier_poll_interval_s=0.0,
         )
 
-        def primary_alloc_fn(keys, ctx):
-            return tiering_manager._promotion_allocation(0, keys, ctx)
+        def primary_alloc_fn(keys, _positions, ctx):
+            return tiering_manager._promotion_allocation(0, keys, {}, ctx)
 
         session = _FakeSession(
             peer_id="10.0.0.1:8000",
@@ -765,7 +767,7 @@ class TestPromotionLatency:
         job = TieringTransferJob(
             job_id=42,
             keys=[OffloadKey(b"key1")],
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             req_context=ctx,
             alloc_fn=primary_alloc_fn,
         )
@@ -831,7 +833,7 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
     # An in-flight write leaves only two chunks available for the PD prompt.
     other = ReqContext(req_id="other", kv_transfer_params=None)
     filler = OffloadKey(b"filler")
-    assert primary.prepare_write([filler], other) is not None
+    assert primary.prepare_write([filler], {}, other) is not None
     ctx = ReqContext(req_id="pd", kv_transfer_params=_remote_prefiller_kv_params())
     tiering.on_new_request(ctx)
     prompt = [OffloadKey(f"prompt-{i}".encode()) for i in range(3)]
@@ -851,19 +853,23 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
             if msg[TYPE_KEY] == FetchMsg.TYPE
         ]
 
-    expected = [LookupResult.HIT_PENDING, LookupResult.HIT_PENDING, LookupResult.MISS]
-    assert prefix_lookup() == expected
-    # Committing the chunks the primary can take issues the single PD fetch.
-    assert tiering.commit_hits(prompt[:2], ctx) is not None
+    pending = [LookupResult.HIT_PENDING] * len(prompt)
+    assert prefix_lookup() == pending
+    # The primary takes two chunks: the whole prompt is refused, and its
+    # prefix commits and issues the single PD fetch.
+    assert tiering.commit_hits(prompt, [16, 32, 48], ctx) is None
+    assert tiering.commit_hits(prompt[:2], [16, 32], ctx) is not None
     tiering.on_schedule_end(
         ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
     )
     assert sent_fetch_rounds() == [0]
 
-    # Free space before the deferred rescan: the tail must still MISS.
-    primary.complete_write([filler], other, success=False)
+    # Free space before the deferred rescan: the tail the fetch left out must
+    # still MISS, and the repeat commit fetches nothing more.
+    primary.complete_write([filler], {}, other, success=False)
     assert primary._get_num_free_chunks() == 1
-    assert prefix_lookup() == expected
+    assert prefix_lookup() == [*pending[:2], LookupResult.MISS]
+    assert tiering.commit_hits(prompt[:2], [16, 32], ctx) is not None
     tiering.on_schedule_end(
         ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
     )
@@ -912,11 +918,11 @@ def test_timed_out_load_holds_chunks_until_abort_ack(monkeypatch, manager_lock):
     key = OffloadKey(b"remote-block")
     ctx = _req_context(_remote_prefiller_kv_params())
     tiering.on_new_request(ctx)
-    prepared = primary.prepare_write([key], ctx)
+    prepared = primary.prepare_write([key], {}, ctx)
     assert prepared is not None
     assert isinstance(prepared.store_spec, CPULoadStoreSpec)
 
-    def alloc_fn(keys, _ctx):
+    def alloc_fn(keys, _positions, _ctx):
         chunk_ids = prepared.store_spec.chunk_ids  # type: ignore[attr-defined]
         tiering._metrics.on_promotion_allocated(0, len(chunk_ids))
         return (list(keys), chunk_ids)
@@ -924,7 +930,7 @@ def test_timed_out_load_holds_chunks_until_abort_ack(monkeypatch, manager_lock):
     job = TieringTransferJob(
         job_id=7,
         keys=[key],
-        is_promotion=True,
+        kind=JobKind.PROMOTION,
         req_context=ctx,
         alloc_fn=alloc_fn,
     )
@@ -2105,50 +2111,78 @@ class TestBidirectionalManager:
             for mgr in managers:
                 mgr.shutdown()
 
-    def test_lookup_expiry_allows_zmq_reconnect(self, lookup_clock):
-        """The peer must retire the timed-out session before a new handshake."""
+    @staticmethod
+    def _zmq_manager_pair():
+        """Two managers on real ZMQ transports, and a monitor on B's ROUTER."""
         import zmq
-        from zmq.utils.monitor import recv_monitor_message
 
         from .test_zmq_transport import _make_transport
 
-        managers = []
-        monitors = []
+        managers, transports = [], []
+        for _ in range(2):
+            mgr = _make_manager()
+            transport, port = _make_transport()
+            mgr._control = transport
+            mgr._local_id = f"127.0.0.1:{port}"
+            mgr._data = _FakeData(mgr._local_id)
+            managers.append(mgr)
+            transports.append(transport)
+        monitor = transports[1]._router.get_monitor_socket(
+            zmq.EVENT_HANDSHAKE_SUCCEEDED | zmq.EVENT_DISCONNECTED
+        )
+        return managers, monitor
+
+    @staticmethod
+    def _close_zmq_managers(managers, monitor) -> None:
+        monitor.close(linger=0)
+        # Avoid queuing shutdown messages to an already closed peer.
+        for mgr in managers:
+            mgr._control.close()
+            mgr.shutdown()
+
+    @staticmethod
+    def _poll_until(managers, condition) -> None:
+        deadline = time.perf_counter() + 5.0
+        while time.perf_counter() < deadline:
+            for mgr in managers:
+                list(mgr.get_finished_jobs())
+            if condition():
+                return
+            time.sleep(0.005)
+        pytest.fail("P2P session did not reach the expected state")
+
+    @staticmethod
+    def _both_ready(mgr_a, mgr_b) -> bool:
+        peer_a, peer_b = mgr_a._local_id, mgr_b._local_id
+        return (
+            peer_b in mgr_a._sessions
+            and peer_a in mgr_b._sessions
+            and mgr_a._sessions[peer_b].ready
+            and mgr_b._sessions[peer_a].ready
+        )
+
+    def test_lookup_expiry_allows_zmq_reconnect(self, lookup_clock):
+        """The peer must retire the timed-out session before a new handshake.
+
+        B is not polled between A's teardown and the reconnect's handshake, so
+        B's ROUTER still holds the old pipe, and A's goodbye and new ConnectMsg
+        reach B in the same poll.
+        """
+        import zmq
+
+        from .test_zmq_transport import _wait_for_router_event
+
+        (mgr_a, mgr_b), monitor = self._zmq_manager_pair()
         try:
-            for _ in range(2):
-                mgr = _make_manager()
-                mgr._control, port = _make_transport()
-                mgr._local_id = f"127.0.0.1:{port}"
-                mgr._data = _FakeData(mgr._local_id)
-                managers.append(mgr)
-                monitors.append(
-                    mgr._control._router.get_monitor_socket(zmq.EVENT_DISCONNECTED)  # type: ignore[attr-defined]
-                )
-            mgr_a, mgr_b = managers
             peer_a, peer_b = mgr_a._local_id, mgr_b._local_id
             port_b = int(peer_b.rsplit(":", 1)[1])
 
             def poll_until(condition):
-                deadline = time.perf_counter() + 5.0
-                while time.perf_counter() < deadline:
-                    list(mgr_a.get_finished_jobs())
-                    list(mgr_b.get_finished_jobs())
-                    if condition():
-                        return
-                    time.sleep(0.005)
-                pytest.fail("P2P session did not reach the expected state")
-
-            def both_ready():
-                return (
-                    peer_b in mgr_a._sessions
-                    and peer_a in mgr_b._sessions
-                    and mgr_a._sessions[peer_b].ready
-                    and mgr_b._sessions[peer_a].ready
-                )
+                self._poll_until((mgr_a, mgr_b), condition)
 
             ctx = _req_context(_remote_kv_source_kv_params("127.0.0.1", port_b))
             mgr_a.on_new_request(ctx)
-            poll_until(both_ready)
+            poll_until(lambda: self._both_ready(mgr_a, mgr_b))
             old_peer_session = mgr_b._sessions[peer_a]
             assert mgr_a.lookup(b"key", ctx) == LookupResult.RETRY
             mgr_a.on_schedule_end(
@@ -2161,26 +2195,76 @@ class TestBidirectionalManager:
             list(mgr_a.get_finished_jobs())
             assert mgr_a.lookup(b"key", ctx) == LookupResult.MISS
             assert peer_b not in mgr_a._sessions
-            poll_until(lambda: peer_a not in mgr_b._sessions)
-            # Wait for old TCP identities to retire before reconnecting.
-            for monitor in monitors:
-                assert monitor.poll(5000), "old TCP connection did not disconnect"
-                assert recv_monitor_message(monitor)["event"] == zmq.EVENT_DISCONNECTED
+            _wait_for_router_event(monitor, zmq.EVENT_DISCONNECTED)
 
             new_ctx = _req_context(
                 _remote_kv_source_kv_params("127.0.0.1", port_b, "req-2"), "test-2"
             )
             mgr_a.on_new_request(new_ctx)
-            poll_until(both_ready)
+            _wait_for_router_event(monitor, zmq.EVENT_HANDSHAKE_SUCCEEDED)
+            poll_until(lambda: self._both_ready(mgr_a, mgr_b))
             assert mgr_b._sessions[peer_a] is not old_peer_session
             assert mgr_a.lookup(b"key", ctx) == LookupResult.MISS
         finally:
-            for monitor in monitors:
-                monitor.close(linger=0)
-            # Avoid queuing shutdown messages to an already closed peer.
-            for mgr in managers:
-                mgr._control.close()
-                mgr.shutdown()
+            self._close_zmq_managers((mgr_a, mgr_b), monitor)
+
+    def test_reconnect_replaces_session_the_peer_left(self):
+        """A reconnect replaces the session its peer dropped without a word.
+
+        A's connection to B dies without a disconnect reaching B, so B's
+        session for A is still open when A's new ConnectMsg arrives.
+        """
+        (mgr_a, mgr_b), monitor = self._zmq_manager_pair()
+        try:
+            peer_a, peer_b = mgr_a._local_id, mgr_b._local_id
+            port_b = int(peer_b.rsplit(":", 1)[1])
+
+            def poll_until(condition):
+                self._poll_until((mgr_a, mgr_b), condition)
+
+            mgr_a.on_new_request(
+                _req_context(_remote_kv_source_kv_params("127.0.0.1", port_b))
+            )
+            poll_until(lambda: self._both_ready(mgr_a, mgr_b))
+            old_peer_session = mgr_b._sessions[peer_a]
+
+            mgr_a._sessions[peer_b]._conn.mark_dead()
+            list(mgr_a.get_finished_jobs())
+            assert peer_b not in mgr_a._sessions
+            assert old_peer_session.alive
+
+            mgr_a.on_new_request(
+                _req_context(
+                    _remote_kv_source_kv_params("127.0.0.1", port_b, "req-2"), "test-2"
+                )
+            )
+            poll_until(lambda: self._both_ready(mgr_a, mgr_b))
+            assert mgr_b._sessions[peer_a] is not old_peer_session
+        finally:
+            self._close_zmq_managers((mgr_a, mgr_b), monitor)
+
+    def test_rejected_connect_tells_the_peer(self):
+        """A peer whose ConnectMsg is rejected learns it before its own timeout.
+
+        A ROUTER keeps answering the peer's heartbeats after this side gives up
+        on the connection, so only a DisconnectMsg tells the peer.
+        """
+        (mgr_a, mgr_b), monitor = self._zmq_manager_pair()
+        try:
+            peer_b = mgr_b._local_id
+            port_b = int(peer_b.rsplit(":", 1)[1])
+
+            def reject(*args, **kwargs):
+                raise ValueError("unusable agent metadata")
+
+            mgr_b._data.add_remote_peer_async = reject
+            mgr_a.on_new_request(
+                _req_context(_remote_kv_source_kv_params("127.0.0.1", port_b))
+            )
+            assert peer_b in mgr_a._sessions
+            self._poll_until((mgr_a, mgr_b), lambda: peer_b not in mgr_a._sessions)
+        finally:
+            self._close_zmq_managers((mgr_a, mgr_b), monitor)
 
     def test_both_loads_succeed(self):
         mgr_a, mgr_b = _build_paired_managers()
@@ -2430,10 +2514,10 @@ class TestAcceptNewPeers:
 
 
 class TestPollOnce:
-    """_poll_once must drain control, accept new peers, poll every session,
-    surface results, and reap dead sessions — in that order."""
+    """_poll_once must drain control, poll every session, surface results,
+    and reap dead sessions."""
 
-    def test_orchestrates_accept_poll_and_reap(self):
+    def test_orchestrates_poll_and_reap(self):
         mgr = _make_manager()
 
         # Alive session whose poll() returns one load + one store.
@@ -3446,11 +3530,11 @@ def test_reset_cache_aborts_load_from_silent_peer(monkeypatch, manager_lock):
 
     key = OffloadKey(b"remote-block")
     ctx = _req_context(_remote_prefiller_kv_params())
-    prepared = primary.prepare_write([key], ctx)
+    prepared = primary.prepare_write([key], {}, ctx)
     assert prepared is not None
     assert isinstance(prepared.store_spec, CPULoadStoreSpec)
 
-    def alloc_fn(keys, _ctx):
+    def alloc_fn(keys, _positions, _ctx):
         chunk_ids = prepared.store_spec.chunk_ids  # type: ignore[attr-defined]
         tiering._metrics.on_promotion_allocated(0, len(chunk_ids))
         return (list(keys), chunk_ids)
@@ -3458,7 +3542,7 @@ def test_reset_cache_aborts_load_from_silent_peer(monkeypatch, manager_lock):
     job = TieringTransferJob(
         job_id=7,
         keys=[key],
-        is_promotion=True,
+        kind=JobKind.PROMOTION,
         req_context=ctx,
         alloc_fn=alloc_fn,
     )
@@ -3620,9 +3704,6 @@ class TestReconnectBackoff:
 
 
 def test_held_promotions_answer_peer_lookups_with_miss(monkeypatch, manager_lock):
-    """A P2P server looks a peer's keys up through its ParentManager, not the
-    scheduler, so the hold must stop the promotion such a lookup would start
-    and tell the peer the key is absent."""
     consumer, server = _build_paired_managers(manager_lock)
     region = _mock_mmap_region(4)
     example = ExampleSecondaryTierManager(
@@ -3673,8 +3754,14 @@ def test_held_promotions_answer_peer_lookups_with_miss(monkeypatch, manager_lock
         assert promotions == []
 
         tiering.on_reset_flushed()
-        peer_lookup("req-released")
+        assert peer_lookup("req-released") is LookupResult.HIT
+        assert promotions == []
+        params = _remote_kv_source_kv_params("B", 2, "req-released")
+        consumer.submit_load(_job_metadata(7, [key], [0], params))
+        tiering.on_schedule_end(step_end)
         assert [job.keys for job in promotions] == [[key]]
+        tiering.on_schedule_end(step_end)
+        assert list(consumer.get_finished_jobs()) == [JobResult(7, True)]
     finally:
         tiering.shutdown()
 
@@ -3707,12 +3794,12 @@ def _producer_with_cpu_hit(
     with tiering.lock:
         assert (
             tiering.primary_tier.prepare_store(
-                [key], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+                [key], [16], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
             )
             is not None
         )
         tiering.primary_tier.complete_store(
-            [key], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+            [key], [16], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
         )
     return consumer, tiering
 
@@ -3723,7 +3810,6 @@ def _peer_hit(
     key: OffloadKey,
     step_producer: bool,
 ) -> ReqContext:
-    """Drive a consumer lookup until the producer pins key as a HIT."""
     step_end = ScheduleEndContext(
         new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
     )
@@ -3752,6 +3838,30 @@ def _peer_hit(
 
 
 @pytest.mark.cpu_test
+def test_peer_hit_can_be_evicted_before_fetch(manager_lock):
+    key = OffloadKey(b"resident")
+    consumer, tiering = _producer_with_cpu_hit(
+        key, tier_poll_interval_s=0, manager_lock=manager_lock
+    )
+    try:
+        ctx = _peer_hit(consumer, tiering, key, step_producer=True)
+        replacement = tiering.primary_tier.prepare_write(
+            [OffloadKey(bytes([i])) for i in range(4)], {}, ReqContext(req_id="new")
+        )
+        assert replacement is not None and replacement.evicted_keys == [key]
+        consumer.submit_load(_job_metadata(7, [key], [0], ctx.kv_transfer_params))
+        producer = tiering.secondary_tiers[0]
+        assert not list(producer.get_finished_jobs())
+        assert producer.has_pending_work()
+        tiering.on_schedule_end(ScheduleEndContext([], (), ()))
+        assert list(consumer.get_finished_jobs()) == [JobResult(7, False)]
+        assert not producer.has_pending_work()
+    finally:
+        tiering.shutdown()
+        consumer.shutdown()
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("fetch", [False, True])
 def test_peer_lookup_counts_as_demand_only_after_fetch(fetch, manager_lock):
     key = OffloadKey(b"resident")
@@ -3763,17 +3873,18 @@ def test_peer_lookup_counts_as_demand_only_after_fetch(fetch, manager_lock):
         if fetch:
             consumer.submit_load(_job_metadata(7, [key], [0], ctx.kv_transfer_params))
         else:
-            # The peer releases its lookup pin with an empty fetch.
             consumer.on_request_finished(ctx)
-        tiering.on_schedule_end(ScheduleEndContext([], (), ()))
+        step = ScheduleEndContext([], (), ())
+        tiering.on_schedule_end(step)
+        assert tiering.primary_tier.is_evictable(key) is (not fetch)
         assert list(consumer.get_finished_jobs()) == (
             [JobResult(7, True)] if fetch else []
         )
+        tiering.on_schedule_end(step)
 
-        # Fill the four-slot primary tier so the pinned residency is evicted.
         primary = tiering.primary_tier
         replacement = primary.prepare_write(
-            [OffloadKey(bytes([i])) for i in range(4)], ReqContext(req_id="new")
+            [OffloadKey(bytes([i])) for i in range(4)], {}, ReqContext(req_id="new")
         )
         assert replacement is not None and replacement.evicted_keys == [key]
         stats = primary.get_stats()
@@ -3802,8 +3913,8 @@ def test_pd_store_counts_only_fetched_keys_as_demand(manager_lock):
     try:
         seed_ctx = ReqContext(req_id="seed")
         trigger = StoreTrigger.ON_COMPUTE
-        assert primary.prepare_store([unfetched], seed_ctx, trigger=trigger)
-        primary.complete_store([unfetched], seed_ctx, trigger=trigger)
+        assert primary.prepare_store([unfetched], [16], seed_ctx, trigger=trigger)
+        primary.complete_store([unfetched], [16], seed_ctx, trigger=trigger)
 
         ctx = _req_context(_remote_prefiller_kv_params("B", 2))
         consumer.on_new_request(ctx)
@@ -3813,7 +3924,11 @@ def test_pd_store_counts_only_fetched_keys_as_demand(manager_lock):
         consumer.submit_load(_job_metadata(10, [fetched], [0], ctx.kv_transfer_params))
         tiering.on_schedule_end(step_end)
         job = tiering._claim(
-            [fetched, unfetched], _req_context(_remote_decoder_kv_params()), 0
+            [fetched, unfetched],
+            {},
+            _req_context(_remote_decoder_kv_params()),
+            0,
+            kind=JobKind.STORE,
         ).job
         assert job is not None
         producer.submit_store(job)
@@ -3822,7 +3937,7 @@ def test_pd_store_counts_only_fetched_keys_as_demand(manager_lock):
         assert not tiering._jobs
 
         replacement = primary.prepare_write(
-            [OffloadKey(bytes([i])) for i in range(4)], ReqContext(req_id="new")
+            [OffloadKey(bytes([i])) for i in range(4)], {}, ReqContext(req_id="new")
         )
         assert replacement is not None
         assert set(replacement.evicted_keys) == {fetched, unfetched}
@@ -3837,7 +3952,7 @@ def test_pd_store_counts_only_fetched_keys_as_demand(manager_lock):
 
 class TestIdleWhileServingPeers:
     @pytest.mark.cpu_test
-    def test_pinned_peer_hit_does_not_block_idleness(self, manager_lock):
+    def test_peer_hit_does_not_block_idleness(self, manager_lock):
         """A lone-P2P producer with a live tier-poll thread serves a whole peer
         request without an engine step, so its pin must not count as pending
         work, and the fetch must still complete and release the pin."""
@@ -3847,10 +3962,10 @@ class TestIdleWhileServingPeers:
             assert tiering._tier_poll_thread is not None
             ctx = _peer_hit(consumer, tiering, key, step_producer=False)
             with tiering.lock:
-                assert tiering._jobs
+                assert not tiering._jobs
                 assert tiering.has_pending_work() is False
 
-            def alloc_fn(keys, _ctx):
+            def alloc_fn(keys, _positions, _ctx):
                 tiering._metrics.on_promotion_allocated(0, 1)
                 return (list(keys), np.array([0], dtype=np.int32))
 
@@ -3858,7 +3973,7 @@ class TestIdleWhileServingPeers:
                 TieringTransferJob(
                     job_id=7,
                     keys=[key],
-                    is_promotion=True,
+                    kind=JobKind.PROMOTION,
                     req_context=ctx,
                     alloc_fn=alloc_fn,
                 )
@@ -3878,7 +3993,7 @@ class TestIdleWhileServingPeers:
             tiering.shutdown()
 
     @pytest.mark.cpu_test
-    def test_pinned_peer_hit_without_poll_thread_is_pending(self, manager_lock):
+    def test_peer_hit_without_poll_thread_is_pending(self, manager_lock):
         """With the tier-poll thread disabled only a step completes the
         fetch, so the engine must keep stepping."""
         key = OffloadKey(b"cpu-resident")
@@ -3888,7 +4003,7 @@ class TestIdleWhileServingPeers:
         try:
             assert tiering._tier_poll_thread is None
             _peer_hit(consumer, tiering, key, step_producer=True)
-            assert tiering._jobs
+            assert not tiering._jobs
             assert tiering.has_pending_work() is True
         finally:
             tiering.shutdown()
@@ -3976,8 +4091,8 @@ def test_decoder_fetch_is_rejected_for_skipped_prefill(drain_peers, monkeypatch)
             1,
             decode,
             [OffloadKey(b"key")],
-            is_promotion=True,
-            alloc_fn=lambda keys, ctx: (list(keys), np.array([0])),
+            kind=JobKind.PROMOTION,
+            alloc_fn=lambda keys, _positions, ctx: (list(keys), np.array([0])),
         )
     )
     list(prefiller.get_finished_jobs())
@@ -4008,7 +4123,7 @@ def test_p2p_registration_only_enables_new_requests(drain_peers):
     assert warming.is_ready()
     assert warming.lookup(key, old) is LookupResult.MISS
     warming.submit_store(
-        TieringTransferJob(1, old, [key], is_promotion=False, chunk_ids=np.array([0]))
+        TieringTransferJob(1, old, [key], kind=JobKind.STORE, chunk_ids=np.array([0]))
     )
     assert list(warming.get_finished_jobs()) == [JobResult(1, False)]
     assert warming.on_new_request(new).policy is OffloadPolicy.REQUEST_LEVEL
@@ -4068,6 +4183,7 @@ def test_reset_cache_releases_parked_p2p_slots(drain_peers, manager_lock):
         rank=0,
         kv_bytes_per_chunk=mmap.PAGESIZE,
         cpu_page_size=mmap.PAGESIZE,
+        unlink_owner=True,
     )
     tiering = TieringOffloadingManager(
         lock=manager_lock,
@@ -4079,17 +4195,21 @@ def test_reset_cache_releases_parked_p2p_slots(drain_peers, manager_lock):
     keys = [OffloadKey(b"one"), OffloadKey(b"two")]
     try:
         tiering.on_new_request(ctx)
-        store = tiering.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        store = tiering.prepare_store(
+            keys, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         assert store is not None
         tiering.complete_store(
-            store.keys_to_store, ctx, trigger=StoreTrigger.ON_COMPUTE
+            store.keys_to_store, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         tiering.on_schedule_end(ScheduleEndContext([], (), ()))
         tiering.reset_cache()
         tiering.on_reset_flushed()
         assert all(tiering.lookup(key, ctx) is LookupResult.MISS for key in keys)
+        new_keys = [OffloadKey(str(i).encode()) for i in range(8)]
         replacement = tiering.prepare_store(
-            [OffloadKey(str(i).encode()) for i in range(8)],
+            new_keys,
+            positions_for(new_keys),
             ctx,
             trigger=StoreTrigger.ON_COMPUTE,
         )
@@ -4153,6 +4273,7 @@ def test_reset_symmetric_lookup_rounds(drain_peers, manager_lock, fetch_before_r
         rank=0,
         kv_bytes_per_chunk=mmap.PAGESIZE,
         cpu_page_size=mmap.PAGESIZE,
+        unlink_owner=True,
     )
     tiering = TieringOffloadingManager(
         lock=manager_lock,
@@ -4167,11 +4288,11 @@ def test_reset_symmetric_lookup_rounds(drain_peers, manager_lock, fetch_before_r
 
     def store():
         output = tiering.prepare_store(
-            [key], local_ctx, trigger=StoreTrigger.ON_COMPUTE
+            [key], [16], local_ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         assert output is not None
         tiering.complete_store(
-            output.keys_to_store, local_ctx, trigger=StoreTrigger.ON_COMPUTE
+            output.keys_to_store, [16], local_ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         tiering.on_schedule_end(step)
 

@@ -11,9 +11,13 @@ use vllm_tokenizer::test_utils::TestTokenizer;
 
 use super::Qwen4ChatRenderer;
 use crate::renderer::test_utils::{
-    FixtureRequestOptions, fixture_chat_request, tool_search_request,
+    FixtureRequestOptions, assert_tool_declaration_lists_tools_up_front,
+    assert_tool_search_keeps_prompt_prefix, fixture_chat_request, tool, tool_search_request,
 };
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, GenerationPromptMode};
+use crate::request::{
+    ChatContent, ChatContentPart, ChatMessage, GenerationPromptMode, OperatorRole,
+    ResolvedToolContext,
+};
 use crate::{AssistantContentBlock, AssistantToolCall, ChatRenderer, EffortValue};
 
 const IM_START_ID: u32 = 256;
@@ -140,18 +144,23 @@ fn assistant_text_trims_only_nonempty_outer_parts() {
         messages: vec![ChatMessage::assistant_blocks(vec![
             AssistantContentBlock::Text {
                 text: "  ".to_string(),
+                phase: None,
             },
             AssistantContentBlock::Text {
                 text: " first ".to_string(),
+                phase: None,
             },
             AssistantContentBlock::Text {
                 text: "".to_string(),
+                phase: None,
             },
             AssistantContentBlock::Text {
                 text: " second  ".to_string(),
+                phase: None,
             },
             AssistantContentBlock::Text {
                 text: " ".to_string(),
+                phase: None,
             },
         ])],
         ..crate::ChatRequest::for_test()
@@ -304,4 +313,153 @@ fn tool_references_render_as_schema_lines() {
         .map(|source| (source.message_index, source.content_part_index))
         .collect();
     assert_eq!(sources, [(2, 2)]);
+}
+
+/// Qwen4 has no form for a tool declaration: its tools are listed up front
+/// after the request's, and it writes only its text, so no turn without text.
+#[test]
+fn declared_tools_are_listed_up_front() {
+    let messages = vec![
+        ChatMessage::user("weather in Paris?"),
+        ChatMessage::tool_declaration(vec![tool(
+            "get_weather",
+            "Weather",
+            json!({"type": "object"}),
+            false,
+        )]),
+        ChatMessage::tool_declaration_with_text(
+            vec![tool("get_time", "Time", json!({"type": "object"}), false)],
+            OperatorRole::Developer,
+            "Prefer metric units.",
+        ),
+        ChatMessage::developer(""),
+    ];
+    let tools = vec![tool("lookup", "Look up", json!({"type": "object"}), false)];
+    let tool_context = ResolvedToolContext::new(&messages, tools, None, true).unwrap();
+    let mut request = crate::ChatRequest {
+        messages,
+        tool_context,
+        ..crate::ChatRequest::for_test()
+    };
+    request.chat_options.reasoning_effort = Some(EffortValue::String("off".to_string()));
+
+    let tokenizer: DynTokenizer = Arc::new(test_tokenizer());
+    let (token_ids, _) = render(&request);
+    let prompt = tokenizer.decode(&token_ids, false).unwrap();
+    expect![[r#"
+        <|im_start|>system
+        Reasoning effort is set to off.
+
+        # Tools
+
+        You may call one or more functions to assist with the user query.
+
+        You are provided with function signatures within <tools></tools> XML tags:
+        <tools>
+        {"type": "function", "function": {"name": "lookup", "description": "Look up", "parameters": {"type": "object"}}}
+        {"type": "function", "function": {"name": "get_weather", "description": "Weather", "parameters": {"type": "object"}}}
+        {"type": "function", "function": {"name": "get_time", "description": "Time", "parameters": {"type": "object"}}}
+        </tools>
+
+        If you choose to call a function, use exactly this format:
+        <tool_call>
+        <function={function-name}>
+        <parameter={parameter-name}>
+        {parameter-value}
+        </parameter>
+        </function>
+        </tool_call><|im_end|>
+        <|im_start|>user
+        weather in Paris?<|im_end|>
+        <|im_start|>system
+        Prefer metric units.<|im_end|>
+        <|im_start|>system
+        <|im_end|>
+        <|im_start|>assistant
+        <think></think>"#]]
+    .assert_eq(&prompt);
+}
+
+/// A tool declaration without text between parallel tool results writes no
+/// turn, so the results still form one run and follow the call order.
+#[test]
+fn tool_declaration_without_text_keeps_tool_results_in_call_order() {
+    let messages = vec![
+        ChatMessage::user("lookup"),
+        ChatMessage::assistant_blocks(vec![
+            AssistantContentBlock::ToolCall(AssistantToolCall {
+                id: "alpha".to_string(),
+                name: "first".to_string(),
+                arguments: "{}".to_string(),
+            }),
+            AssistantContentBlock::ToolCall(AssistantToolCall {
+                id: "beta".to_string(),
+                name: "second".to_string(),
+                arguments: "{}".to_string(),
+            }),
+        ]),
+        ChatMessage::tool_response(
+            vec![
+                ChatContentPart::text("result-beta"),
+                ChatContentPart::image_url("b"),
+            ],
+            "beta",
+        ),
+        ChatMessage::tool_declaration(vec![tool("city", "City", json!({"type": "object"}), false)]),
+        ChatMessage::tool_response(
+            vec![
+                ChatContentPart::text("result-alpha"),
+                ChatContentPart::image_url("a"),
+            ],
+            "alpha",
+        ),
+    ];
+    let tool_context = ResolvedToolContext::new(&messages, Vec::new(), None, true).unwrap();
+    let request = crate::ChatRequest {
+        messages,
+        tool_context,
+        ..crate::ChatRequest::for_test()
+    };
+
+    let tokenizer: DynTokenizer = Arc::new(test_tokenizer());
+    let (token_ids, media_order) = render(&request);
+    let prompt = tokenizer.decode(&token_ids, false).unwrap();
+    let results = prompt.split_once("</think><tool_call>").unwrap().1;
+    let results = &results[results.find("<|im_start|>tool").unwrap()..];
+    let results = results.split("<|im_start|>assistant").next().unwrap();
+    expect![[r#"
+        <|im_start|>tool
+        result-alpha<|vision_start|><|image_pad|><|vision_end|>
+        <|im_end|>
+        <|im_start|>tool
+        result-beta<|vision_start|><|image_pad|><|vision_end|>
+        <|im_end|>
+    "#]]
+    .assert_eq(results);
+    let sources: Vec<(usize, usize)> = media_order
+        .into_iter()
+        .map(|source| (source.message_index, source.content_part_index))
+        .collect();
+    assert_eq!(sources, [(4, 1), (2, 1)]);
+}
+
+#[test]
+fn tool_declaration_text_renders_as_its_message() {
+    assert_tool_declaration_lists_tools_up_front(render);
+}
+
+/// A tool that a search loaded is not listed up front with the declared
+/// ones, so the prompt before the search stays its prefix.
+#[test]
+fn tools_loaded_by_tool_search_are_not_listed_up_front() {
+    let tokenizer: DynTokenizer = Arc::new(test_tokenizer());
+    let prompt = assert_tool_search_keeps_prompt_prefix(|request| {
+        tokenizer.decode(&render(request).0, false).unwrap()
+    });
+    let result = prompt.split_once("<|im_start|>tool\n").unwrap().1;
+    let result = result.split_once("<|im_end|>").unwrap().0;
+    expect![[r#"
+        {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+    "#]]
+    .assert_eq(result);
 }

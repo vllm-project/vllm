@@ -123,7 +123,7 @@ class MCPToolServer(ToolServer):
                 tools=[
                     ToolDescription.new(
                         name=tool.name,
-                        description=tool.description,
+                        description=tool.description or "",
                         parameters=tool.input_schema,
                     )
                     for tool in list_tools_response.tools
