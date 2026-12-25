@@ -1,11 +1,12 @@
 # `torch.compile` integration
 
-This guide follows a Llama model that uses vLLM's `torch.compile` integration. New models such as Qwen3.5 on NVIDIA GPUs capture CUDA graphs directly from the forward pass. See [CUDA Graphs](cuda_graphs.md) for that path.
+!!! warning
+    vLLM no longer actively develops the `torch.compile` path.
 
-Throughout the example, we will run a common Llama model, and turn on debug level logging to show all the details. The command to be used is `VLLM_LOGGING_LEVEL=DEBUG vllm serve meta-llama/Llama-3.2-1B`.
+This guide covers models that still use `torch.compile`. The example runs Llama with debug logging enabled using `VLLM_LOGGING_LEVEL=DEBUG vllm serve meta-llama/Llama-3.2-1B`.
 
 !!! note
-    For more information and the latest progress of `torch.compile` integration, see this [Blog Post](https://blog.vllm.ai/2025/08/20/torch-compile.html).
+    For background on the design, see the [vLLM blog post on `torch.compile`](https://blog.vllm.ai/2025/08/20/torch-compile.html).
 
 ## Compilation Cache
 

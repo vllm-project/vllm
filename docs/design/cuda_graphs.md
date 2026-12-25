@@ -2,11 +2,9 @@
 
 A CUDA graph records GPU work so the CPU can launch it again with a single replay. This is especially useful during decode, when launching many small kernels can take as much time as running them.
 
-New models such as Qwen3.5 on NVIDIA GPUs use **breakable CUDA graphs** by default. vLLM captures GPU work directly from the model's forward pass without running `torch.compile`. It can replay the entire forward pass or leave selected operations, such as attention, free to run different kernels on each step.
+The challenge is that batches change from step to step. [Model Runner V2 (MRV2)](model_runner_v2.md) can replay the entire forward pass when the captured kernels fit the batch. When an operation such as attention needs to choose a kernel at runtime, the runner can replay the work around it and call the operation directly.
 
-Two batches each have five requests and 15 new tokens. Why might vLLM pad one to 18 tokens and replay the whole forward pass, but pad the other to 16 and run attention separately?
-
-The answer depends on **what the graph captured** and **which parts of the batch can change at replay**. This page follows the target model's decoder through [Model Runner V2 (MRV2)](model_runner_v2.md). Vision encoders have [a separate capture path](cuda_graphs_multimodal.md).
+New models such as Qwen3.5 on NVIDIA GPUs use **breakable CUDA graphs** by default. vLLM captures GPU work directly from the model's forward pass without running `torch.compile`. Vision encoders have [a separate capture path](cuda_graphs_multimodal.md).
 
 ## What stays fixed during replay?
 
@@ -60,7 +58,7 @@ FULL decode, q = 3        2 requests     4 requests     6 requests
 PIECEWISE                 8 tokens       16 tokens      24 tokens
 ```
 
-The runner pads each batch to fit a captured size. The extra positions do no useful work. Here is how the two 15-token batches fit.
+Compare two batches with five requests and 15 new tokens each. The tokens are distributed differently across requests, so the runner selects different graphs and pads each batch to fit the selected graph.
 
 ```text
                  New tokens per request
