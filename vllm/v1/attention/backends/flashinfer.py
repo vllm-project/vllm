@@ -1519,28 +1519,26 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # No head-count check: each attention layer asserts that its query heads
         # divide by its KV heads, and the model config holds the target's heads,
         # not a draft layer's.
-        # FlashInfer only applies to attention; this is for type checking.
-        assert isinstance(kv_cache_spec, AttentionSpec)
         has_uniform_batch_support = (
             force_use_trtllm_attention() is not False
             and supports_trtllm_attention(is_prefill=False)
-            and not (
-                is_xqa_arch
+        )
+        if is_xqa_arch:
+            # FlashInfer only applies to attention; this is for type checking.
+            assert isinstance(kv_cache_spec, AttentionSpec)
+            has_uniform_batch_support &= (
+                _is_xqa_head_dim_supported(kv_cache_spec.head_size)
                 and (
-                    (
-                        kv_cache_spec.kv_quant_mode.is_nvfp4
-                        and not current_platform.is_device_capability_family(120)
-                    )
-                    or not _is_xqa_head_dim_supported(kv_cache_spec.head_size)
-                    or (
-                        kv_cache_spec.kv_quant_mode != KVQuantMode.NONE
-                        and not _is_xqa_kv_cache_dtype_supported(
-                            vllm_config.cache_config.cache_dtype
-                        )
+                    not kv_cache_spec.kv_quant_mode.is_nvfp4
+                    or current_platform.is_device_capability_family(120)
+                )
+                and (
+                    kv_cache_spec.kv_quant_mode == KVQuantMode.NONE
+                    or _is_xqa_kv_cache_dtype_supported(
+                        vllm_config.cache_config.cache_dtype
                     )
                 )
             )
-        )
 
         if has_uniform_batch_support and (not use_non_causal or is_xqa_arch):
             return AttentionCGSupport.UNIFORM_BATCH

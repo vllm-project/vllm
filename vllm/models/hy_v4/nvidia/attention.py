@@ -345,6 +345,7 @@ class HYV4MLAAttention(nn.Module):
                     has_sink=False,
                     use_sparse=True,
                     num_heads=self.num_local_heads,
+                    use_adaptive_verification=False,
                 )
             except Exception as exc:
                 raise RuntimeError(
@@ -577,6 +578,7 @@ class HYV4MLAAttention(nn.Module):
                 use_mla=True,
                 use_sparse=self.is_sparse,
                 num_heads=self.num_local_heads,
+                use_adaptive_verification=False,
             )
         except Exception as exc:
             # Stringify before logging: warning_once dedupes on the arguments,
