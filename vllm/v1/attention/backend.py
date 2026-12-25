@@ -877,6 +877,8 @@ class AttentionImpl(AttentionImplBase[T], Generic[T]):
     """Standard attention implementation with forward method."""
 
     kv_cache_dtype: str
+    # A composite may route all queries requiring image ranges to a sibling.
+    handles_mm_prefix: bool = True
 
     @property
     def kv_quant_mode(self) -> "KVQuantMode":
