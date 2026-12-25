@@ -207,7 +207,7 @@ class EncoderRunner:
             )
             sanity_check_mm_encoder_outputs(batch_outputs, expected_num_items=num_items)
             encoder_outputs.extend(batch_outputs)
-        return [encoder_outputs[i] for i in np.argsort(order)]
+        return [encoder_outputs[i].to(self.dtype) for i in np.argsort(order)]
 
     @contextmanager
     def timed_encoder_operation(self, request_ids: Collection[str]):

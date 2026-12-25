@@ -21,6 +21,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
 from vllm.multimodal.inputs import (
+    MultiModalBatchedField,
     MultiModalFeatureSpec,
     MultiModalFieldElem,
     MultiModalKwargsItem,
@@ -633,3 +634,53 @@ def test_gather_attaches_batch_placement():
         mm_embeds, (masks["image"], masks["video"], masks["audio"])
     ):
         assert embeds.shape[0] == int(mask.sum())
+
+
+class _PassthroughEmbedModel(torch.nn.Module):
+    def embed_multimodal(self, image_embeds: torch.Tensor) -> list[torch.Tensor]:
+        return list(image_embeds.unbind(dim=0))
+
+
+def _image_embeds_item(embeds: torch.Tensor) -> MultiModalKwargsItem:
+    return MultiModalKwargsItem(
+        {
+            "image_embeds": MultiModalFieldElem(
+                data=embeds,
+                field=MultiModalBatchedField(),
+            )
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "input_dtypes",
+    [
+        [torch.float32],
+        [torch.float16],
+        [torch.bfloat16],
+        [torch.bfloat16, torch.float16],
+    ],
+    ids=["float32", "float16", "bfloat16", "mixed_bf16_fp16"],
+)
+def test_execute_mm_encoder_casts_outputs_to_model_dtype(input_dtypes):
+    """Encoder outputs must match model dtype regardless of client embed dtype."""
+    runner = EncoderRunner(
+        model=_PassthroughEmbedModel(),
+        max_num_tokens=64,
+        hidden_size=HIDDEN,
+        encoder_cache=EncoderCache(),
+        dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+    )
+    inputs = [
+        torch.arange(i * 8, (i + 1) * 8, dtype=dtype).reshape(2, HIDDEN) * 0.25
+        for i, dtype in enumerate(input_dtypes)
+    ]
+    mm_kwargs = [("image", _image_embeds_item(t)) for t in inputs]
+
+    outputs = runner.execute_mm_encoder(mm_kwargs)
+
+    assert len(outputs) == len(inputs)
+    for out, expected in zip(outputs, inputs, strict=True):
+        assert out.dtype == torch.bfloat16
+        torch.testing.assert_close(out, expected.to(torch.bfloat16), rtol=0, atol=0)
