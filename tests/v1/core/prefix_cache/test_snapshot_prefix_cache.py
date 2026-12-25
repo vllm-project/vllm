@@ -1341,6 +1341,15 @@ def test_lookup_skips_positions_that_need_a_missing_draft_block():
     assert sum(call.args[1] == 1 for call in lookup.call_args_list) == 3
 
 
+def test_a_conversation_with_a_drafter_is_one_node():
+    """One node per block costs several times the scheduler time of block mode."""
+    scheduler = _scheduler("dflash", 128)
+    for num_tokens in (193, 385):
+        _run(scheduler, _request(range(num_tokens)))
+        assert len(_cache(scheduler).nodes) == 1
+    assert _hit(scheduler, range(400)) == 384
+
+
 @pytest.mark.parametrize("layout", ["dflash", "swa+dflash", "mamba+dflash"])
 def test_old_drafter_windows_go_before_the_last_turn(layout: str):
     """A drafter reads only the window before the end of a request, so eviction must

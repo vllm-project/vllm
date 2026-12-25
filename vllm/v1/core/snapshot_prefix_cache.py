@@ -8,9 +8,10 @@ cache reference per block it adds; children inherit the parent's blocks.
 Drafter windows depend on the length of the request, too, so no snapshot holds
 them: each cached drafter block has one cache reference of its own.
 
-With attention alone (`SnapshotLayout.ranges`), every boundary is such a position.
-One node then serves all boundaries of the blocks it adds, and it is keyed by the
-hash at the first of them, so that it can grow, and be cut, at its end.
+Without window or recurrent groups (`SnapshotLayout.ranges`), every boundary is
+such a position. One node then serves all boundaries of the blocks it adds, and it
+is keyed by the hash at the first of them, so that it can grow, and be cut, at its
+end.
 
 Invariant: a live node implies that every block of its chain is cached. Every
 loss the cache did not choose reaches `invalidate`, which drops what needs the
@@ -101,14 +102,19 @@ class SnapshotCache:
         layout = self.layout
         limit = min(max_cache_hit_length, len(block_hashes) * layout.hash_block_size)
         if layout.ranges:
-            node, end = self._find(block_hashes, limit)
-            none: list[list[KVCacheBlock]] = [[] for _ in layout.block_sizes]
-            return (
-                tuple(self.restore(node, layout.kv_group_ids, end) if node else none),
-                node,
-                end,
-                0,
-            )
+            node, shared = self._find(block_hashes, limit)
+            end = shared
+            drafts = self._draft_windows(block_hashes, end, num_request_tokens)
+            while isinstance(drafts, int):
+                # Every boundary from there on needs the missing block, too.
+                node, end = self._find(block_hashes, drafts - 1, node)
+                drafts = self._draft_windows(block_hashes, end, num_request_tokens)
+            blocks: list[list[KVCacheBlock]] = [[] for _ in layout.block_sizes]
+            if node is not None:
+                blocks = self.restore(node, layout.kv_group_ids, end)
+                for gid, window in drafts.items():
+                    blocks[gid] = window
+            return tuple(blocks), node, end, shared - end
         end = round_down(self._shared_end(block_hashes, limit), layout.alignment)
         shared = self._last_fork(block_hashes, end, limit)
         if not layout.kv_group_ids:
@@ -897,9 +903,12 @@ class SnapshotCache:
             if self._evict_end(pool, num_blocks):
                 return
         else:
-            victims = self.eviction.select(self, self.pool_gids[pool])
-            if drafts := self._older_drafts(pool, victims, num_blocks):
-                self._release({self.pool_gids[pool][0]: drafts})
+            gids = self.pool_gids[pool]
+            victims = self.eviction.select(self, gids)
+            groups = (v.blocks[gid] for v in victims[:1] for gid in gids)
+            blocks = itertools.chain.from_iterable(groups)
+            is_superseded = victims and victims[0] in self.eviction.deprioritized
+            if not is_superseded and self._evict_drafts(pool, num_blocks, blocks):
                 return
         if victims:
             enough = pool.free_block_queue.num_free_blocks + num_blocks
@@ -918,19 +927,23 @@ class SnapshotCache:
         self.invalidate(pool, lost, keep_keys)
 
     def _evict_end(self, pool: BlockPool, num_blocks: int) -> bool:
-        """Free blocks from the end of the next range that has idle ones."""
-        layout, gids = self.layout, self.pool_gids[pool]
+        """Free blocks from the end of the next range that has idle ones, or the
+        drafter blocks used before them."""
+        layout = self.layout
+        gids = [g for g in self.pool_gids[pool] if g in layout.kv_group_ids]
+        last: list[KVCacheBlock] = []
         for node in self.eviction:
-            end = 0
             for gid in gids:
                 # A store can still read the last blocks. Those before are idle.
                 idle = (b for b in reversed(node.blocks[gid]) if not b.ref_cnt)
-                if block := next(idle, None):
-                    end = max(end, block.block_hash_num_tokens or 0)
-            if end:
+                last += itertools.islice(idle, 1)
+            if last:
                 break
-        else:
+        if self._evict_drafts(pool, num_blocks, last):
+            return True
+        if not last:
             return False
+        end = max(block.block_hash_num_tokens or 0 for block in last)
         step = layout.alignment
         num_per_step = sum(step // layout.block_sizes[gid] for gid in gids)
         self._trim(node, step * (cdiv(end, step) - cdiv(num_blocks, num_per_step)))
@@ -970,17 +983,14 @@ class SnapshotCache:
                 drafts[block.block_id] = block.idle_since
                 drafts.move_to_end(block.block_id)
 
-    def _older_drafts(
-        self, pool: BlockPool, victims: Sequence[Snapshot], num_blocks: int
-    ) -> list[KVCacheBlock]:
-        """Take up to `num_blocks` drafter blocks that went idle before the first of
-        `victims`."""
+    def _evict_drafts(
+        self, pool: BlockPool, num_blocks: int, others: Iterable[KVCacheBlock]
+    ) -> bool:
+        """Free up to `num_blocks` drafter blocks that went idle before `others`."""
         drafts = self.idle_drafts[pool]
-        if not drafts or (victims and victims[0] in self.eviction.deprioritized):
-            return []
-        groups = [v.blocks[gid] for v in victims[:1] for gid in self.pool_gids[pool]]
-        blocks = itertools.chain.from_iterable(groups)
-        idle = (block.idle_since for block in blocks if not block.ref_cnt)
+        if not drafts:
+            return False
+        idle = (block.idle_since for block in others if not block.ref_cnt)
         end = min(idle, default=sys.maxsize)
         older: list[KVCacheBlock] = []
         while drafts and len(older) < num_blocks:
@@ -991,7 +1001,8 @@ class SnapshotCache:
             block = pool.blocks[block_id]
             if block.idle_since == since and block.cache_ref_cnt and not block.ref_cnt:
                 older.append(block)
-        return older
+        self._release({self.pool_gids[pool][0]: older})
+        return bool(older)
 
     def _release(
         self, blocks: dict[int, list[KVCacheBlock]], keep_keys: bool = False
