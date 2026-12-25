@@ -56,9 +56,11 @@ from vllm.distributed.ec_transfer.ec_connector.utils import (
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ECConnectorOutput
+from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -119,6 +121,9 @@ class ECMooncakeScheduler:
         self._needed_by: dict[str, set[str]] = {}
         self._needs: dict[str, set[str]] = {}
         self._dropped: list[str] = []
+        self._released: dict[str, None] = {}
+        self._request_users: dict[str, dict[str, Request]] = {}
+        self._push_users: dict[tuple[str, str], dict[str, tuple[Any, int]]] = {}
 
     def _cancel_remote(self, consumer_zmq: str, transfer_id: str) -> bool:
         pending = None
@@ -395,6 +400,28 @@ class ECMooncakeScheduler:
             return f"{prefix}:{index}"
         return None
 
+    def on_new_request(self, request: Any) -> None:
+        if self._is_producer:
+            return
+        for index, media_index in self._media_indices(request):
+            feature = request.mm_features[index]
+            users = self._request_users.setdefault(feature.identifier, {})
+            users[request.request_id] = request
+            transfer_id = self._request_transfer_id(request, index, media_index)
+            if transfer_id is not None:
+                position = feature.mm_position
+                self._push_users.setdefault((transfer_id, feature.identifier), {})[
+                    request.request_id
+                ] = (request, position.offset + position.length)
+
+    def _is_push_awaited(self, transfer_id: str, mm_hash: str) -> bool:
+        return any(
+            request.num_computed_tokens < end
+            for request, end in self._push_users.get(
+                (transfer_id, mm_hash), {}
+            ).values()
+        )
+
     def ensure_cache_available(self, request: Any, num_computed_tokens: int) -> bool:
         if self._is_producer:
             for index, media_index in self._media_indices(request):
@@ -412,14 +439,22 @@ class ECMooncakeScheduler:
         # cannot disagree between features.
         now = time.monotonic()
         all_ready = True
+        awaiting_push = False
+        retired: dict[str, str] = {}
+        track_streaming_inputs = not self._is_producer and getattr(
+            request, "resumable", False
+        )
         for index, media_index in self._media_indices(request):
             feature = request.mm_features[index]
+            mm_hash = feature.identifier
+            if track_streaming_inputs:
+                users = self._request_users.setdefault(mm_hash, {})
+                users[request.request_id] = request
             if (
                 feature.mm_position.offset + feature.mm_position.length
                 <= num_computed_tokens
             ):
                 continue
-            mm_hash = feature.identifier
             self._needed_by.setdefault(mm_hash, set()).add(request.request_id)
             self._needs.setdefault(request.request_id, set()).add(mm_hash)
             transfer_id = self._request_transfer_id(request, index, media_index)
@@ -432,6 +467,12 @@ class ECMooncakeScheduler:
             if self._transfers.has_state(mm_hash, (SchedulerTransferState.READY,)):
                 continue
             if self._transfers.has_state(mm_hash, (SchedulerTransferState.LOADING,)):
+                all_ready = False
+                continue
+            if transfer_id is not None and self._transfers.is_retired_before_push(
+                mm_hash, transfer_id
+            ):
+                retired[mm_hash] = transfer_id
                 all_ready = False
                 continue
             record = self._transfers.begin_load(
@@ -448,6 +489,16 @@ class ECMooncakeScheduler:
                 waiting_id = transfer_id or f"{request.request_id}:{index}"
                 self._note_awaiting_push(mm_hash, waiting_id, request.request_id, now)
                 all_ready = False
+                awaiting_push = True
+        if not awaiting_push:
+            for mm_hash, transfer_id in retired.items():
+                self._transfers.begin_load(
+                    mm_hash,
+                    transfer_id,
+                    request.request_id,
+                    now + self._push_wait_timeout,
+                )
+                self._scheduler_pending_work = True
         return all_ready
 
     def _prepare_push_spec(
@@ -505,24 +556,50 @@ class ECMooncakeScheduler:
                     )
                 )
 
+    def take_evictable_items(self) -> list[str]:
+        now = time.monotonic()
+        evictable = []
+        for mm_hash in list(self._released):
+            # Admitted requests can need the image again after KV preemption.
+            # Waiters that have never run are covered by the push check below.
+            if any(
+                request.status == RequestStatus.RUNNING
+                or request.num_computed_tokens > 0
+                or request.num_preemptions > 0
+                for request in self._request_users.get(mm_hash, {}).values()
+            ):
+                continue
+            loaded = self._transfers.records_for_hash(
+                mm_hash, (SchedulerTransferState.READY, SchedulerTransferState.RESIDENT)
+            )
+            if any(
+                self._is_push_awaited(record.transfer_id, mm_hash)
+                if (record.transfer_id, mm_hash) in self._push_users
+                else record.needed_until > now
+                for record in loaded
+            ):
+                continue
+            if self._transfers.has_state(mm_hash, (SchedulerTransferState.READY,)):
+                evictable.append(mm_hash)
+            else:
+                del self._released[mm_hash]
+        return evictable
+
     def update_state_after_free(self, request: Any, index: int) -> None:
         if not self._is_consumer or not getattr(request, "ec_transfer_params", None):
             return
-        if request.mm_features[index].modality != "prompt_embeds":
-            self._cancel_feature_transfer(request, index, "encoder-cache free")
-
-    def _cancel_feature_transfer(
-        self, request: Any, index: int, where: str, media_index: int | None = None
-    ) -> None:
-        transfer_id = self._request_transfer_id(request, index, media_index)
-        if transfer_id is None:
-            self._warn_unresolved_transfer_id(request, index, where)
+        feature = request.mm_features[index]
+        if feature.modality == "prompt_embeds":
             return
-        self._queue_cancel(
-            transfer_id,
-            mm_hash=request.mm_features[index].identifier,
-            request_id=request.request_id,
-        )
+        transfer_id = self._request_transfer_id(request, index)
+        if transfer_id is None:
+            self._warn_unresolved_transfer_id(request, index, "encoder-cache free")
+            return
+        mm_hash = feature.identifier
+        if not self._is_push_awaited(transfer_id, mm_hash):
+            self._queue_cancel(
+                transfer_id, mm_hash=mm_hash, request_id=request.request_id
+            )
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -564,12 +641,12 @@ class ECMooncakeScheduler:
         meta = connector_output.ec_connector_worker_meta
         if not isinstance(meta, ECMooncakeWorkerMetadata):
             return
+        for mm_hash in meta.reclaimed:
+            self._transfers.reclaim(mm_hash, time.monotonic())
         for transfer_id in meta.loaded:
             self._transfers.complete_load(transfer_id)
         for transfer_id in meta.failed_loads:
             self._transfers.fail_load(transfer_id, time.monotonic())
-        for mm_hash in meta.reclaimed:
-            self._transfers.reclaim(mm_hash, time.monotonic())
         self._scheduler_pending_work = meta.pending_saves
         self._failed_saves.update(meta.failed_saves)
 
@@ -600,14 +677,31 @@ class ECMooncakeScheduler:
         unneeded = self._unneeded_loads(request) if self._is_consumer else []
         if self._is_consumer and getattr(request, "ec_transfer_params", None):
             for index, media_index in self._media_indices(request):
-                self._cancel_feature_transfer(
-                    request, index, "request finish", media_index
-                )
+                transfer_id = self._request_transfer_id(request, index, media_index)
+                if transfer_id is None:
+                    self._warn_unresolved_transfer_id(request, index, "request finish")
+                    continue
+                mm_hash = request.mm_features[index].identifier
+                users = self._push_users.get((transfer_id, mm_hash), {})
+                users.pop(request.request_id, None)
+                if not users:
+                    self._push_users.pop((transfer_id, mm_hash), None)
+                if not self._is_push_awaited(transfer_id, mm_hash):
+                    self._queue_cancel(
+                        transfer_id, mm_hash=mm_hash, request_id=request.request_id
+                    )
         now = time.monotonic()
         for mm_hash in unneeded:
             self._transfers.expire_loaded(mm_hash, now)
         self._dropped.extend(unneeded)
         if not self._is_producer:
+            for index, _ in self._media_indices(request):
+                mm_hash = request.mm_features[index].identifier
+                if (users := self._request_users.get(mm_hash)) is not None:
+                    users.pop(request.request_id, None)
+                    if not users:
+                        del self._request_users[mm_hash]
+                self._released[mm_hash] = None
             return False, None
 
         items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)
@@ -637,6 +731,7 @@ class ECMooncakeScheduler:
         reset concurrency-safe.
         """
         self._local_cache.clear()
+        self._released.clear()
         self._transfers.invalidate_local(time.monotonic())
         self._scheduler_pending_work = False
         self._pushes_to_prepare.clear()
