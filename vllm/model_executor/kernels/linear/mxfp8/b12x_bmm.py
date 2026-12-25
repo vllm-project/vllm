@@ -9,6 +9,7 @@ from types import ModuleType
 
 import torch
 
+from vllm import _custom_ops as ops
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_SCALE_DTYPE,
@@ -131,9 +132,27 @@ def _b12x_mxfp8_bmm_inv_rope(
     rope_dim: int,
 ) -> torch.Tensor:
     tokens = int(o.shape[0])
-    groups, out_per_group, _ = map(int, values_grd.shape)
+    groups, out_per_group, in_features = map(int, values_grd.shape)
     if tokens == 0:
         return o.new_empty((0, groups, out_per_group))
+    if in_features == 4096 and ops.dsv41_fused_inv_rope_wo_a_sm120_supported(
+        tokens,
+        groups,
+        out_per_group,
+        heads_per_group,
+        nope_dim,
+        rope_dim,
+    ):
+        return ops.dsv41_fused_inv_rope_wo_a_sm120(
+            o,
+            positions,
+            cos_sin_cache,
+            values_grd,
+            scale_rows,
+            heads_per_group,
+            nope_dim,
+            rope_dim,
+        )
     _, wo_shared = _get_b12x_wo_mxfp8()
     assert wo_shared is not None
     wo_a_rows = _reconstruct_mxfp8_rows(

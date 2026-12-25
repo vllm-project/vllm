@@ -2439,6 +2439,70 @@ def ihc_boundary(
     )
 
 
+def dsv41_fused_inv_rope_wo_a_sm120_supported(
+    num_tokens: int,
+    groups: int,
+    out_per_group: int,
+    heads_per_group: int,
+    nope_dim: int,
+    rope_dim: int,
+) -> bool:
+    if (
+        (heads_per_group, nope_dim, rope_dim) != (8, 448, 64)
+        or groups <= 0
+        or out_per_group <= 0
+        or not hasattr(torch.ops._C, "dsv41_fused_inv_rope_wo_a_sm120")
+    ):
+        return False
+    total_out_rows = groups * out_per_group
+    if num_tokens == 1:
+        return total_out_rows <= 2048
+    if num_tokens == 2:
+        return groups >= 2 and total_out_rows <= 2048
+    return False
+
+
+def dsv41_fused_inv_rope_wo_a_sm120(
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    values_grd: torch.Tensor,
+    scale_rows: torch.Tensor,
+    heads_per_group: int = 8,
+    nope_dim: int = 448,
+    rope_dim: int = 64,
+) -> torch.Tensor:
+    return torch.ops._C.dsv41_fused_inv_rope_wo_a_sm120(
+        o,
+        positions,
+        cos_sin_cache,
+        values_grd,
+        scale_rows,
+        heads_per_group,
+        nope_dim,
+        rope_dim,
+    )
+
+
+if hasattr(torch.ops, "_C") and hasattr(
+    torch.ops._C, "dsv41_fused_inv_rope_wo_a_sm120"
+):
+
+    @register_fake("_C::dsv41_fused_inv_rope_wo_a_sm120")
+    def _dsv41_fused_inv_rope_wo_a_sm120_fake(
+        o: torch.Tensor,
+        positions: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        values_grd: torch.Tensor,
+        scale_rows: torch.Tensor,
+        heads_per_group: int,
+        nope_dim: int,
+        rope_dim: int,
+    ) -> torch.Tensor:
+        del positions, cos_sin_cache, scale_rows, heads_per_group, nope_dim, rope_dim
+        return o.new_empty((o.shape[0], values_grd.shape[0], values_grd.shape[1]))
+
+
 def topk_softmax(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
