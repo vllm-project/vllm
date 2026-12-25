@@ -133,6 +133,8 @@ With `VLLM_MXFP8_MOE_BACKEND=amd_kernels` and `--data-parallel-size 8
 --enable-expert-parallel` on one node, the MXFP8 MoE of GLM-5.4 runs dispatch,
 experts and combine in one launch per rank (`moe.mxfp8_expert_parallel`) for
 steps of up to 256 tokens per DP rank, and also the shared expert for up to 48.
+One more launch (`moe.expert_routing`) routes these steps on ranks with up to 64
+tokens, if amd-kernels has it.
 Every rank logs `fused EP MoE active`, or why it keeps the staged path. It holds
 a second copy of the w13 scales (about 25 MiB per layer) and of the shared
 expert (about 37 MiB per layer).

@@ -14,6 +14,9 @@ from vllm.forward_context import DPMetadata, ForwardContext, override_forward_co
 from vllm.model_executor.kernels.linear.mxfp8.aiter import AiterFlyDSLMxfp8LinearKernel
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts import fused_ep_mxfp8_moe as fep
+from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
+    GroupedTopKRouter,
+)
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
 _PKG = "amd_kernels.moe.fused_ep_mxfp8_h6144_i2048_e32_top8_ranks8"
@@ -52,6 +55,7 @@ class _Launch:
     def __call__(self, x, x_scales, w, topk_weights, topk_ids, rows_hint):
         self.calls.append((x.shape[0], rows_hint, w.shared_expert))
         self.topk_ids = topk_ids
+        self.x = x
         return x
 
 
@@ -188,7 +192,7 @@ def test_other_deployments_keep_the_staged_path(launch, config):
     assert _make(**config) is None
 
 
-def _runner(scale_cols: int = 192):
+def _runner(scale_cols: int = 192, groups: int = 1):
     """The parts of a MoE runner that `bind_runner` reads."""
 
     def linear(n, k, cols):
@@ -199,8 +203,19 @@ def _runner(scale_cols: int = 192):
     mlp = types.SimpleNamespace(
         gate_up_proj=linear(4096, 6144, scale_cols), down_proj=linear(6144, 2048, 64)
     )
+    router = GroupedTopKRouter(
+        top_k=8,
+        global_num_experts=256,
+        num_expert_group=groups,
+        topk_group=1,
+        scoring_func="sigmoid",
+        e_score_correction_bias=torch.zeros(256),
+    )
     return types.SimpleNamespace(
-        shared_experts=types.SimpleNamespace(_layer=mlp), routed_scaling_factor=1.0
+        shared_experts=types.SimpleNamespace(_layer=mlp),
+        routed_scaling_factor=1.0,
+        gate=types.SimpleNamespace(weight=torch.ones(256, 6144, dtype=torch.bfloat16)),
+        router=router,
     )
 
 
@@ -241,15 +256,86 @@ def test_shared_expert_in_another_layout_stays_out(launch):
     assert launch.calls == [(2, 2, False)] * 2
 
 
+class _Routing:
+    codes = torch.empty(2, 6144)
+
+    def blocker(self, x):
+        return None if x.shape[0] <= 64 else "too many rows"
+
+    def __call__(self, x):
+        return types.SimpleNamespace(
+            topk_weights="weights", topk_ids="ids", codes=self.codes, scales=None
+        )
+
+
+def _route(layer, sizes: list[int]):
+    with _dp_context(sizes):
+        return layer.route(torch.zeros(sizes[1], 6144))
+
+
+def test_routing_launch_serves_fused_calls(launch, monkeypatch):
+    monkeypatch.setattr(
+        sys.modules["amd_kernels.moe"],
+        "prepare_expert_routing",
+        lambda *args, sort: _Routing(),
+        raising=False,
+    )
+    layer = _make()
+    layer.bind_runner(_runner())
+    assert _route(layer, [2] * 8) is None  # no launch yet
+    _apply(layer, [2] * 8)
+    assert _route(layer, [2] * 8) == ("weights", "ids")
+    _apply(layer, [2] * 8)
+    assert launch.x is _Routing.codes
+    # Too many rows here, a staged call, and routed-experts capture.
+    assert _route(layer, [65] * 8) is None
+    assert _route(layer, [257, 2, 1, 1, 1, 1, 1, 1]) is None
+    layer.router.capture_fn = lambda ids: None
+    assert _route(layer, [2] * 8) is None
+    _apply(layer, [2] * 8)
+    assert launch.x is not _Routing.codes  # rows of an earlier call
+
+
+@pytest.mark.parametrize("prepare", [None, lambda *args: _Routing(), "reason"])
+def test_vllm_routes_without_the_routing_launch(launch, monkeypatch, prepare):
+    if prepare is not None:  # else amd_kernels has no such entry
+        monkeypatch.setattr(
+            sys.modules["amd_kernels.moe"],
+            "prepare_expert_routing",
+            prepare if callable(prepare) else lambda *args, sort: prepare,
+            raising=False,
+        )
+    layer = _make()
+    layer.bind_runner(_runner())
+    assert layer.router is None
+
+
+def test_grouped_routing_stays_in_vllm(launch, monkeypatch):
+    monkeypatch.setattr(
+        sys.modules["amd_kernels.moe"],
+        "prepare_expert_routing",
+        lambda *args, sort: _Routing(),
+        raising=False,
+    )
+    layer = _make()
+    layer.bind_runner(_runner(groups=8))
+    assert layer.router is None
+
+
 @pytest.fixture
 def runner(monkeypatch):
     """A `MoERunner` whose experts return 10 x, plus x (the shared expert) if
     the launch takes it."""
     runner = MoERunner.__new__(MoERunner)
     torch.nn.Module.__init__(runner)
-    fused_ep = types.SimpleNamespace(takes_shared_expert=lambda: fused_ep.shared)
+    gate_calls: list[torch.Tensor] = []
+    fused_ep = types.SimpleNamespace(
+        takes_shared_expert=lambda: fused_ep.shared, route=lambda x: fused_ep.routed
+    )
+    fused_ep.shared, fused_ep.routed = False, None
 
     def forward_modular(x, topk_weights, topk_ids, **kwargs):
+        fused_ep.topk = topk_weights, topk_ids
         return 11 * x if fused_ep.shared else 10 * x
 
     class SharedExperts:
@@ -271,11 +357,12 @@ def runner(monkeypatch):
             hidden_dim_unpadded=4,
             skip_final_all_reduce=False,
         ),
-        router=types.SimpleNamespace(select_experts=lambda **kwargs: (None, None)),
+        router=types.SimpleNamespace(select_experts=lambda **kwargs: ("vLLM",) * 2),
         routed_input_transform=None,
         routed_output_transform=None,
         routed_scaling_factor=1.0,
-        gate=None,
+        gate=lambda x: gate_calls.append(x) or (x, None),
+        gate_calls=gate_calls,
         shared_expert_gate=None,
         routed_experts=types.SimpleNamespace(
             quant_method=types.SimpleNamespace(
@@ -311,3 +398,13 @@ def test_runner_adds_the_shared_expert_once(runner):
         for shared in (True, False):
             runner._fused_ep.shared = shared
             assert torch.equal(runner(x, x), 11 * x)
+
+
+def test_runner_skips_the_gate_of_a_routed_call(runner):
+    x = torch.ones(3, 4)
+    with _dp_context([3] * 8):
+        for routed, gate_calls in ((("launch",) * 2, 0), (None, 1)):
+            runner._fused_ep.routed = routed
+            runner(x, x)
+            assert runner._fused_ep.topk == (routed or ("vLLM",) * 2)
+            assert len(runner.gate_calls) == gate_calls

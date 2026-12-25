@@ -19,6 +19,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.mxfp8.aiter import row_major_weight
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
 )
@@ -115,6 +116,9 @@ class FusedEpMxfp8Moe:
         self.layer = layer
         self.weights: Any = None  # the experts and the shared expert
         self._with_shared = False
+        self.router: Any = None
+        self._routing: Any = None  # the launch that replaces the gate and router
+        self._rows: tuple[torch.Tensor, torch.Tensor] | None = None
         from amd_kernels.moe.fused_ep_mxfp8_h6144_i2048_e32_top8_ranks8 import (
             reference,
         )
@@ -125,14 +129,45 @@ class FusedEpMxfp8Moe:
         )
 
     def bind_runner(self, runner) -> None:
-        """Add the shared expert of `runner` to the experts, after all weights
-        are processed."""
+        """Take over the routing and the shared expert of `runner`, after all
+        weights are processed."""
+        self._bind_routing(runner.gate, runner.router)
+        self._bind_shared_expert(runner)
+
+    def _bind_routing(self, gate, router) -> None:
+        reason = "it needs a bf16 gate and sigmoid routing with bias over one group"
+        if (
+            gate.weight.dtype == torch.bfloat16
+            and router.routing_method_type == RoutingMethodType.DeepSeekV3
+            and router.num_expert_group == 1
+        ):
+            try:
+                from amd_kernels.moe import prepare_expert_routing
+
+                self._routing = prepare_expert_routing(
+                    gate.weight.data,
+                    router.e_score_correction_bias.data,
+                    router.top_k,
+                    router.routed_scaling_factor,
+                    sort=False,
+                )
+            except (ImportError, TypeError) as e:  # no such entry, or no `sort`
+                reason = str(e)
+            else:
+                if not isinstance(self._routing, str):
+                    self.router = router
+                    logger.info_once("One launch routes the fused EP MoE calls.")
+                    return
+                reason = self._routing
+        logger.info_once("vLLM routes the fused EP MoE calls: %s.", reason)
+
+    def _bind_shared_expert(self, runner) -> None:
+        if self.weights is not None:
+            return
         mlp = getattr(runner.shared_experts, "_layer", None)
         linears: list[Any] = [
             getattr(mlp, name, None) for name in ("gate_up_proj", "down_proj")
         ]
-        if self.weights is not None:
-            return
         if runner.routed_scaling_factor != 1.0 or any(
             getattr(linear, "weight_scale", None) is None
             or linear.weight_scale.shape != (n, k // 32)
@@ -201,6 +236,24 @@ class FusedEpMxfp8Moe:
         )
         return self._with_shared
 
+    def route(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The top-k weights and ids of a fused call, or None for the runner's
+        gate and router. Keeps the MXFP8 rows for `maybe_apply`."""
+        self._rows = None
+        if (
+            self.router is None
+            or self.router.capture_fn is not None
+            or self.router._routing_replay_out is not None
+            or _fused_rows() is None
+            or self._routing.blocker(hidden_states) is not None
+        ):
+            return None
+        out = self._routing(hidden_states.contiguous())
+        self._rows = out.codes, out.scales
+        return out.topk_weights, out.topk_ids
+
     def maybe_apply(
         self,
         hidden_states: torch.Tensor,
@@ -221,7 +274,9 @@ class FusedEpMxfp8Moe:
         if is_padding is not None:
             topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
         x, x_scale = hidden_states.bfloat16().contiguous(), None
-        if _launch.shared_expert:  # then it takes MXFP8 rows only
+        if self._rows is not None:
+            x, x_scale = self._rows
+        elif _launch.shared_expert:  # then it takes MXFP8 rows only
             x, x_scale = mxfp8_e4m3_quantize(x)
         weights = self._weights()
         return _launch(

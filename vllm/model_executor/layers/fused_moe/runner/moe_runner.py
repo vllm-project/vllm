@@ -635,6 +635,7 @@ class MoERunner(MoERunnerInterface):
         shared_experts_overlapping: bool = False,
         hidden_states_scale: torch.Tensor | None = None,
         shared_in_launch: bool = False,
+        routed: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | UnfinalizedMoEOutput]:
         """Run expert routing and the fused MoE kernel via the quant method.
 
@@ -649,7 +650,7 @@ class MoERunner(MoERunnerInterface):
         `hidden_states_scale` is set when `hidden_states` were quantized before
         the PCP all-gather. With `shared_in_launch`, the fused EP MoE adds the
         shared expert to its output, and an empty tensor stands for the shared
-        output.
+        output. `routed` is the top-k if the fused EP MoE has routed the call.
         """
         if not shared_in_launch:
             self._maybe_apply_shared_experts(
@@ -689,7 +690,7 @@ class MoERunner(MoERunnerInterface):
         else:
             assert hidden_states_scale is None
             # Modular kernels: select experts first, then call routed_experts
-            topk_weights, topk_ids = self.router.select_experts(
+            topk_weights, topk_ids = routed or self.router.select_experts(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
                 topk_indices_dtype=self._quant_method.topk_indices_dtype,
@@ -1015,10 +1016,14 @@ class MoERunner(MoERunnerInterface):
                 shared_experts_input
             )
 
+        routed = (
+            self._fused_ep.route(hidden_states) if self._fused_ep is not None else None
+        )
+
         # If the Runner holds the gate, apply it after the stream sync,
         # so it can run overlapped with the
         # NOTE: in future PR, MoE runner will always hold the gate.
-        if self.gate is not None:
+        if self.gate is not None and routed is None:
             if self._fse_fuse_gate:
                 router_logits = dispatch_unquantized_gemm()(
                     self, hidden_states, self._combined_gate_weight, None
@@ -1043,6 +1048,7 @@ class MoERunner(MoERunnerInterface):
                 shared_experts_overlapping=shared_experts_overlapping,
                 hidden_states_scale=hidden_states_scale,
                 shared_in_launch=shared_in_launch,
+                routed=routed,
             )
 
             return self._maybe_combine(
