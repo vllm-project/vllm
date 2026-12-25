@@ -12,15 +12,12 @@ import json
 import multiprocessing
 import os
 import shutil
-import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -202,216 +199,53 @@ def test_vmm_peer_copy_preserves_views_and_current_device():
         assert torch.accelerator.current_device_index() == 1
 
 
-class WeightCacheDaemon:
-    """Context manager running the real weight cache daemon as a subprocess."""
+class WeightVaultProcess:
+    """Context manager running `vllm preload` (zero-CUDA WeightVault)."""
 
-    def __init__(
-        self,
-        model: str,
-        tp_size: int,
-        extra_args: list[str] | None = None,
-        env_extra: dict[str, str] | None = None,
-        log_file: str | None = None,
-    ):
+    def __init__(self) -> None:
         # Short base path: Unix socket paths are limited to ~107 characters.
         self.socket_dir = tempfile.mkdtemp(prefix="vllm_ipc_")
-        self.health_port = get_open_port()
-        self._cmd = [
-            sys.executable,
-            "-m",
-            "vllm.entrypoints.cli.main",
-            "preload",
-            "--model",
-            model,
-            "--tensor-parallel-size",
-            str(tp_size),
-            "--weight-cache-socket-dir",
-            self.socket_dir,
-            "--enforce-eager",
-            "--weight-cache-health-host",
-            "127.0.0.1",
-            "--weight-cache-health-port",
-            str(self.health_port),
-            *(extra_args or []),
-        ]
-        self._env_extra = env_extra
-        self._log_file = log_file
-        self._log_chunks: list[str] = []
+        self.socket_path = os.path.join(self.socket_dir, "vllm_weight_vault.sock")
+        self._log_path = os.path.join(self.socket_dir, "vault.log")
+        self._log_file: Any = None
         self._proc: subprocess.Popen | None = None
 
-    def __enter__(self) -> "WeightCacheDaemon":
-        env = {**os.environ, **self._env_extra} if self._env_extra is not None else None
+    def __enter__(self) -> "WeightVaultProcess":
+        self._log_file = open(self._log_path, "w")
         self._proc = subprocess.Popen(
-            self._cmd,
-            stdout=subprocess.PIPE,
+            [
+                sys.executable,
+                "-m",
+                "vllm.entrypoints.cli.main",
+                "preload",
+                "--weight-cache-socket-dir",
+                self.socket_dir,
+            ],
+            stdout=self._log_file,
             stderr=subprocess.STDOUT,
             text=True,
-            env=env,
         )
-        threading.Thread(target=self._drain_output, daemon=True).start()
+        deadline = time.monotonic() + 30.0
+        while not os.path.exists(self.socket_path):
+            if self._proc.poll() is not None:
+                logs = Path(self._log_path).read_text(errors="replace")
+                raise AssertionError(f"vllm preload exited before ready: {logs}")
+            if time.monotonic() > deadline:
+                raise AssertionError("Timed out waiting for WeightVault socket")
+            time.sleep(0.1)
         return self
 
     def __exit__(self, *exc_info) -> None:
-        self._stop()
-
-    @property
-    def logs(self) -> str:
-        return "".join(self._log_chunks)
-
-    def _drain_output(self) -> None:
-        assert self._proc is not None and self._proc.stdout is not None
-        if self._log_file is None:
-            for line in self._proc.stdout:
-                self._log_chunks.append(line)
-            return
-        with open(self._log_file, "w") as out:
-            for line in self._proc.stdout:
-                self._log_chunks.append(line)
-                out.write(line)
-                out.flush()
-
-    def check_health(self) -> None:
-        url = f"http://127.0.0.1:{self.health_port}/health"
-        try:
-            with urllib.request.urlopen(url, timeout=5) as response:
-                assert response.status == 200
-        except urllib.error.HTTPError as error:
-            raise AssertionError(
-                f"Weight cache daemon is not ready: HTTP {error.code}"
-            ) from error
-
-    def wait_until_ready(self, timeout_s: float = 900) -> None:
-        """Poll until READY (which covers the autotune tuners) or the preload
-        process dies."""
-        deadline = time.monotonic() + timeout_s
-        while True:
+        if self._proc is not None:
+            self._proc.terminate()
             try:
-                self.check_health()
-                return
-            except (AssertionError, urllib.error.URLError):
-                if time.monotonic() > deadline:
-                    raise
-                if self._proc is not None and self._proc.poll() is not None:
-                    raise AssertionError(
-                        f"vllm preload exited before ready: {self.logs}"
-                    ) from None
-                time.sleep(2)
-
-    def wait_for_log(self, message: str, timeout_s: float = 60) -> None:
-        deadline = time.monotonic() + timeout_s
-        while message not in self.logs:
-            if self._proc is not None and self._proc.poll() is not None:
-                raise AssertionError(
-                    f"vllm preload exited before logging {message!r}: {self.logs}"
-                )
-            if time.monotonic() > deadline:
-                raise AssertionError(
-                    f"Timed out waiting for {message!r} in daemon logs: {self.logs}"
-                )
-            time.sleep(0.1)
-
-    def wait_for_exit(self, timeout_s: float = 300) -> int:
-        assert self._proc is not None
-        try:
-            return self._proc.wait(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            raise AssertionError(
-                f"vllm preload did not exit within {timeout_s}s: {self.logs}"
-            ) from None
-
-    def _stop(self) -> None:
-        assert self._proc is not None
-        self._proc.terminate()
-        try:
-            self._proc.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            self._proc.kill()
-            self._proc.wait()
+                self._proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait()
+        if self._log_file is not None:
+            self._log_file.close()
         shutil.rmtree(self.socket_dir, ignore_errors=True)
-
-
-@pytest.mark.parametrize(
-    "backend",
-    [
-        "torch_ipc",
-        pytest.param(
-            "vmm_ipc",
-            marks=pytest.mark.skipif(
-                not current_platform.is_cuda_alike(),
-                reason="VMM backend requires CUDA or ROCm",
-            ),
-        ),
-    ],
-)
-def test_weight_cache_backend_llm_restart(vllm_runner, tmp_path, monkeypatch, backend):
-    """Both backends load a real checkpoint without fallback and preserve logprobs."""
-    from transformers import LlamaConfig, LlamaForCausalLM
-
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(0)
-        model = LlamaForCausalLM(
-            LlamaConfig(
-                vocab_size=64,
-                hidden_size=128,
-                intermediate_size=256,
-                num_hidden_layers=2,
-                num_attention_heads=4,
-                num_key_value_heads=2,
-                max_position_embeddings=128,
-                tie_word_embeddings=True,
-            )
-        )
-        model.save_pretrained(tmp_path)
-    del model
-    sampling = SamplingParams(
-        temperature=0, max_tokens=4, ignore_eos=True, detokenize=False, logprobs=4
-    )
-    kwargs = dict(
-        skip_tokenizer_init=True,
-        dtype="float16",
-        enforce_eager=True,
-        max_model_len=128,
-        max_num_seqs=1,
-        kv_cache_memory_bytes=8 << 20,
-        gpu_memory_utilization=0.1,
-        attention_config={"backend": "TRITON_ATTN"},
-        compilation_config={"mode": 0},
-    )
-    with vllm_runner(str(tmp_path), **kwargs) as runner:
-        baseline = runner.generate([[1, 2, 3]], sampling, return_logprobs=True)
-    with WeightCacheDaemon(
-        str(tmp_path),
-        tp_size=1,
-        extra_args=[
-            "--weight-cache-backend",
-            backend,
-            "--skip-tokenizer-init",
-            "--enable-flashinfer-autotune"
-            if backend == "vmm_ipc"
-            else "--disable-flashinfer-autotune",
-            "--dtype",
-            "float16",
-            "--max-model-len",
-            "128",
-            "--attention-backend",
-            "TRITON_ATTN",
-            "--kernel-config",
-            '{"enable_jit_warmup": false}',
-        ],
-    ) as daemon:
-        daemon.wait_until_ready()
-        extra_config = {"socket_dir": daemon.socket_dir, "fallback": False}
-        with vllm_runner(
-            str(tmp_path),
-            load_format="ipc_cache",
-            model_loader_extra_config=extra_config,
-            **kwargs,
-        ) as runner:
-            assert (
-                runner.generate([[1, 2, 3]], sampling, return_logprobs=True) == baseline
-            )
 
 
 def _check_ple_table(
@@ -526,13 +360,15 @@ def test_ipc_cache_tiny_qwen4_exp_ple_restart(enable_pickle, dp_shared_memory):
     )
     prompts = [[3, 4, 5], [6, 7, 8]] if dp_shared_memory else [[3, 4, 5]]
 
-    async def run_engine(engine_args: AsyncEngineArgs, check_fn):
+    async def run_engine(engine_args: AsyncEngineArgs, check_fn=None):
         engine = AsyncLLM.from_engine_args(engine_args)
         try:
-            per_engine = await engine.engine_core.call_utility_all_async(
-                "collective_rpc", "apply_model", None, (check_fn,), None
-            )
-            checked = [res for workers in per_engine for res in workers]
+            checked = []
+            if check_fn is not None:
+                per_engine = await engine.engine_core.call_utility_all_async(
+                    "collective_rpc", "apply_model", None, (check_fn,), None
+                )
+                checked = [res for workers in per_engine for res in workers]
 
             async def generate_one(idx: int, prompt: list[int]):
                 async for out in engine.generate(
@@ -565,42 +401,29 @@ def test_ipc_cache_tiny_qwen4_exp_ple_restart(enable_pickle, dp_shared_memory):
         assert baseline_checked == ["cuda"]
         assert len(baseline[0][0]) == 4
 
-    daemon_args = [
-        "--disable-flashinfer-autotune",
-        "--dtype",
-        "bfloat16",
-        "--kv-cache-dtype",
-        "bfloat16",
-        "--max-model-len",
-        "128",
-        "--max-num-seqs",
-        "2",
-        "--max-num-batched-tokens",
-        "128",
-        "--enable-chunked-prefill",
-        "--engram-config",
-        json.dumps(engram_dict),
-        "--attention-config",
-        json.dumps(attention_dict),
-        "--kernel-config",
-        json.dumps(kernel_dict),
-    ]
-    if dp_size > 1:
-        daemon_args.extend(["--data-parallel-size", str(dp_size)])
-
-    with WeightCacheDaemon(model, tp_size=1, extra_args=daemon_args) as daemon:
-        daemon.wait_until_ready()
-        ipc_args = replace(
+    with WeightVaultProcess() as vault:
+        cold_args = replace(
             base_args,
             load_format="ipc_cache",
             model_loader_extra_config={
-                "socket_dir": daemon.socket_dir,
+                "socket_dir": vault.socket_dir,
+                "fallback": True,
+            },
+        )
+        _, cold = asyncio.run(run_engine(cold_args))
+        assert cold == baseline
+
+        warm_args = replace(
+            base_args,
+            load_format="ipc_cache",
+            model_loader_extra_config={
+                "socket_dir": vault.socket_dir,
                 "fallback": False,
             },
         )
         warm_inodes: list[int] = []
         for _ in range(2 if dp_shared_memory else 1):
-            checked, warm = asyncio.run(run_engine(ipc_args, check_offloaded))
+            checked, warm = asyncio.run(run_engine(warm_args, check_offloaded))
             assert warm == baseline
             if dp_shared_memory:
                 (pid0, ino0), (pid1, ino1) = checked
@@ -820,13 +643,8 @@ def test_ipc_cache_cold_start_and_warm_restart(
     if case is K3_CASE and not current_platform.is_device_capability_family(100):
         pytest.skip("Kimi K3 IPC weight cache requires an SM100 MXFP4 backend")
     if case.check_flashinfer_cache:
-        from vllm.utils.flashinfer import has_flashinfer
-
         if not (has_flashinfer() and current_platform.has_device_capability(90)):
             pytest.skip("FlashInfer autotune requires FlashInfer and SM90+")
-        # Isolate the on-disk autotune cache. The engines are in-process
-        # (envs read lazily); the daemon subprocesses spawn later and
-        # inherit it.
         monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path))
     run_cold_start_and_warm_restart(vllm_runner, case, tmp_path, capfd)
 
@@ -1019,19 +837,35 @@ def test_ipc_cache_nvfp4_cutlass(vllm_runner, tmp_path, monkeypatch):
     not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm"
 )
 def test_ipc_fallback_restores_memory_budget(vllm_runner, enable_pickle):
-    """A reachable but incompatible daemon must not reduce the disk-load budget."""
+    """A reachable but incompatible vault entry must not reduce the disk-load budget."""
     model = "Qwen/Qwen3-0.6B"
+    common = dict(
+        enforce_eager=True,
+        gpu_memory_utilization=0.1,
+        max_model_len=1024,
+        max_num_batched_tokens=1024,
+        max_num_seqs=1,
+        kernel_config={"enable_flashinfer_autotune": False},
+    )
     budgets = []
     outputs = []
-    with WeightCacheDaemon(
-        model,
-        tp_size=1,
-        extra_args=["--dtype", "bfloat16", "--disable-flashinfer-autotune"],
-    ) as daemon:
-        daemon.wait_until_ready()
+    with WeightVaultProcess() as vault:
+        # Deposit bfloat16 weights so the subsequent float16 run hits a mismatch.
+        with vllm_runner(
+            model,
+            dtype="bfloat16",
+            load_format="ipc_cache",
+            model_loader_extra_config={
+                "socket_dir": vault.socket_dir,
+                "fallback": True,
+            },
+            **common,
+        ):
+            pass
+
         for load_format in ("auto", "ipc_cache"):
             extra = (
-                {"socket_dir": daemon.socket_dir, "fallback": True}
+                {"socket_dir": vault.socket_dir, "fallback": True}
                 if load_format == "ipc_cache"
                 else {}
             )
@@ -1040,12 +874,7 @@ def test_ipc_fallback_restores_memory_budget(vllm_runner, enable_pickle):
                 dtype="float16",
                 load_format=load_format,
                 model_loader_extra_config=extra,
-                enforce_eager=True,
-                gpu_memory_utilization=0.1,
-                max_model_len=1024,
-                max_num_batched_tokens=1024,
-                max_num_seqs=1,
-                kernel_config={"enable_flashinfer_autotune": False},
+                **common,
             ) as llm:
                 budgets.append(
                     llm.collective_rpc(lambda worker: worker.requested_memory)[0]
@@ -1059,8 +888,8 @@ def test_ipc_fallback_restores_memory_budget(vllm_runner, enable_pickle):
 
 
 def test_ipc_cache_rejects_daemon_without_vision_tower(vllm_runner):
-    """A daemon started with `--language-model-only` exports no vision tower,
-    so an engine serving images must load from disk instead."""
+    """A vault entry deposited with `language_model_only=True` has no vision
+    tower, so an engine serving images must reject it and load from disk."""
     case = replace(
         QWEN_CASE,
         prompts=[
@@ -1072,15 +901,16 @@ def test_ipc_cache_rejects_daemon_without_vision_tower(vllm_runner):
         images=[ImageAsset("stop_sign").pil_image],
         llm_kwargs={**QWEN_CASE.llm_kwargs, "max_model_len": 4096},
     )
+    lm_only_case = replace(
+        QWEN_CASE,
+        llm_kwargs={**QWEN_CASE.llm_kwargs, "language_model_only": True},
+    )
     baseline_outputs = generate(vllm_runner, case, None, fallback=True)
-    with WeightCacheDaemon(
-        case.model, tp_size=1, extra_args=["--language-model-only"]
-    ) as daemon:
-        daemon.wait_until_ready()
-        outputs = generate(vllm_runner, case, daemon.socket_dir, fallback=True)
+    with WeightVaultProcess() as vault:
+        generate(vllm_runner, lm_only_case, vault.socket_dir, fallback=True)
+        outputs = generate(vllm_runner, case, vault.socket_dir, fallback=True)
 
     assert outputs == baseline_outputs
-    assert "mismatch on fields: ['language_model_only']" in daemon.logs
 
 
 @create_new_process_for_each_test()
@@ -1099,171 +929,6 @@ def test_ipc_cache_cold_start_and_warm_restart_pp2_mtp(vllm_runner, tmp_path):
     run_cold_start_and_warm_restart(vllm_runner, QWEN_MTP_PP2_CASE, tmp_path)
 
 
-@create_new_process_for_each_test()
-@pytest.mark.distributed(num_gpus=2)
-def test_d2d_warmup_cache_seeding(vllm_runner, tmp_path):
-    """A mirror daemon adopts the source's autotune cache over D2D, skips
-    re-tuning, and serves outputs identical to the default-loader baseline."""
-    if not current_platform.is_device_capability_family(100):
-        pytest.skip("Kimi K3 IPC weight cache requires an SM100 MXFP4 backend")
-    from vllm.utils.flashinfer import has_flashinfer
-
-    if not (has_flashinfer() and current_platform.has_device_capability(90)):
-        pytest.skip("FlashInfer autotune requires FlashInfer and SM90+")
-
-    case = replace(
-        K3_CASE,
-        llm_kwargs={**K3_CASE.llm_kwargs, "tensor_parallel_size": 2},
-    )
-    baseline_outputs = generate(vllm_runner, case, None, fallback=True)
-    assert all(text for _, texts in baseline_outputs for text in texts)
-
-    token = "d2d-test-token"
-    base_port = get_open_port()
-    log_dir = os.environ.get("D2D_E2E_LOG_DIR")
-    log_file = (
-        (lambda name: os.path.join(log_dir, name)) if log_dir else lambda name: None
-    )
-    # The v1 per-rank cache path needs a multi-rank tuning group (v2 is gated
-    # to single-rank), so both daemons run at tp=2.
-    with WeightCacheDaemon(
-        case.model,
-        tp_size=2,
-        extra_args=[
-            *case.daemon_args,
-            "--seed-listen-host",
-            "127.0.0.1",
-            "--seed-listen-port",
-            str(base_port),
-            "--seed-token",
-            token,
-        ],
-        env_extra={"VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR": str(tmp_path / "source")},
-        log_file=log_file("source.log"),
-    ) as source:
-        source.wait_until_ready()
-        # The source had an empty cache dir, so it must have tuned in place.
-        assert "Running FlashInfer autotune" in source.logs
-
-        with WeightCacheDaemon(
-            case.model,
-            tp_size=2,
-            extra_args=[
-                *case.daemon_args,
-                "--seed-source-host",
-                "127.0.0.1",
-                "--seed-source-port",
-                str(base_port),
-                "--seed-token",
-                token,
-            ],
-            env_extra={"VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR": str(tmp_path / "mirror")},
-            log_file=log_file("mirror.log"),
-        ) as mirror:
-            mirror.wait_until_ready()
-            # The mirror adopted both ranks' tables and skipped the sweep.
-            assert mirror.logs.count("Adopted remote flashinfer_autotune seed") == 2
-            assert "Running FlashInfer autotune" not in mirror.logs
-            mirror_tables = sorted(
-                (tmp_path / "mirror").rglob("autotune_configs_dp0_rank*.json")
-            )
-            assert len(mirror_tables) == 2
-
-            mirror_outputs = generate(
-                vllm_runner, case, mirror.socket_dir, fallback=False
-            )
-
-    assert mirror_outputs == baseline_outputs
-
-
-@create_new_process_for_each_test()
-@pytest.mark.distributed(num_gpus=2)
-def test_mooncake_warmup_cache_store_e2e(vllm_runner, tmp_path, monkeypatch):
-    """Autotune tables published to a Mooncake store let a fresh daemon
-    generation skip tuning with no source daemon online."""
-    if not current_platform.is_cuda_alike():
-        pytest.skip("Weight cache IPC sharing requires CUDA or ROCm")
-    if not current_platform.is_device_capability_family(100):
-        pytest.skip("Kimi K3 IPC weight cache requires an SM100 MXFP4 backend")
-    if not (has_flashinfer() and current_platform.has_device_capability(90)):
-        pytest.skip("FlashInfer autotune requires FlashInfer and SM90+")
-
-    monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
-    # tp=2 for the v1 per-rank path; small token budget keeps the sweep short.
-    case = replace(
-        K3_CASE,
-        prompts=K3_CASE.prompts[:2],
-        images=None,
-        llm_kwargs={
-            **K3_CASE.llm_kwargs,
-            "tensor_parallel_size": 2,
-            "max_model_len": 1024,
-            "max_num_batched_tokens": 256,
-        },
-        daemon_args=[
-            *K3_CASE.daemon_args,
-            "--max-num-batched-tokens",
-            "256",
-            # Keep the daemon's config hash identical to the engine's.
-            "--max-model-len",
-            "1024",
-            "--enforce-eager",
-            "--max-num-seqs",
-            "1",
-        ],
-    )
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-    # The baseline engine tunes from scratch in its own empty cache root.
-    monkeypatch.setenv(
-        "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path / "engine_baseline")
-    )
-    baseline_outputs = generate(vllm_runner, case, None, fallback=True)
-    assert all(text for _, texts in baseline_outputs for text in texts)
-
-    log_dir = os.environ.get("D2D_E2E_LOG_DIR")
-    log_file = (
-        (lambda name: os.path.join(log_dir, name)) if log_dir else lambda name: None
-    )
-    with MooncakeCluster(tmp_path, monkeypatch):
-        with WeightCacheDaemon(
-            case.model,
-            tp_size=2,
-            extra_args=[*case.daemon_args, "--warmup-cache-stores", "mooncake"],
-            env_extra={"VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR": str(tmp_path / "gen1")},
-            log_file=log_file("mooncake-gen1.log"),
-        ) as gen1:
-            gen1.wait_until_ready()
-            # The store started empty, so the first generation tuned in place.
-            assert "Running FlashInfer autotune" in gen1.logs
-            published = "Published the FlashInfer autotune table"
-            assert gen1.logs.count(published) == 2
-
-        # gen1 is fully stopped: only the Mooncake store can serve the tables.
-        with WeightCacheDaemon(
-            case.model,
-            tp_size=2,
-            extra_args=[*case.daemon_args, "--warmup-cache-stores", "mooncake"],
-            env_extra={"VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR": str(tmp_path / "gen2")},
-            log_file=log_file("mooncake-gen2.log"),
-        ) as gen2:
-            gen2.wait_until_ready()
-            adopted = "Adopted the FlashInfer autotune table from a shared store"
-            assert gen2.logs.count(adopted) == 2
-            assert "Running FlashInfer autotune" not in gen2.logs
-
-            # The engine hits the daemon-written table: same root, same hash.
-            monkeypatch.setenv(
-                "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path / "gen2")
-            )
-            cache_files = set((tmp_path / "gen2").rglob("*.json"))
-            gen2_outputs = generate(vllm_runner, case, gen2.socket_dir, fallback=False)
-            assert set((tmp_path / "gen2").rglob("*.json")) == cache_files, (
-                "gen2 engine re-tuned instead of hitting the daemon's cache"
-            )
-
-    assert gen2_outputs == baseline_outputs
-
-
 def _cache_files(root: Path, pattern: str = "*") -> set[str]:
     return {str(p.relative_to(root)) for p in root.rglob(pattern) if p.is_file()}
 
@@ -1275,14 +940,8 @@ def _cache_files(root: Path, pattern: str = "*") -> set[str]:
     not has_mooncake(), reason="The warmup cache store requires Mooncake"
 )
 def test_mooncake_compile_cache_store_e2e_rocm(vllm_runner, tmp_path, monkeypatch):
-    """AITER kernels published to a Mooncake store let a fresh daemon
-    generation skip compiling them with no source daemon online.
-
-    The ROCm counterpart of `test_mooncake_warmup_cache_store_e2e`: ROCm has
-    no FlashInfer autotune table, so the warmup artifact is the Triton cache
-    the AITER GEMM warmup compiles into. The first generation uses GPU 0; the second
-    generation and the engines use GPU 1.
-    """
+    """AITER kernels published to a Mooncake store let a fresh engine
+    skip compiling them with no source engine online."""
     from vllm._aiter_ops import rocm_aiter_ops
 
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
@@ -1292,7 +951,6 @@ def test_mooncake_compile_cache_store_e2e_rocm(vllm_runner, tmp_path, monkeypatc
     _set_visible_devices(monkeypatch, "1")
 
     kernel_config = {"enable_rocm_aiter_gemm_warmup": True}
-    # A small token budget keeps the warmup short.
     case = replace(
         QWEN_CASE,
         llm_kwargs={
@@ -1301,71 +959,79 @@ def test_mooncake_compile_cache_store_e2e_rocm(vllm_runner, tmp_path, monkeypatc
             "max_model_len": 1024,
             "max_num_batched_tokens": 256,
         },
-        daemon_args=[
-            *QWEN_CASE.daemon_args,
-            "--kernel-config",
-            json.dumps(kernel_config),
-            "--max-model-len",
-            "1024",
-            "--max-num-batched-tokens",
-            "256",
-            "--warmup-cache-stores",
-            "mooncake",
-        ],
     )
-    # The baseline engine compiles from scratch in its own empty cache root.
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "engine_baseline"))
     baseline_outputs = generate(vllm_runner, case, None, fallback=True)
     assert all(text for _, texts in baseline_outputs for text in texts)
 
-    log_dir = os.environ.get("D2D_E2E_LOG_DIR")
-    log_file = (
-        (lambda name: os.path.join(log_dir, name)) if log_dir else lambda name: None
-    )
     gen1_cache, gen2_cache = tmp_path / "gen1", tmp_path / "gen2"
-    # The compiled bundle is tens of MiB; the defaults fit JSON tables only.
+    gen1_log, gen2_log = tmp_path / "rocm_gen1.log", tmp_path / "rocm_gen2.log"
+    serve_args = [
+        "--enforce-eager",
+        "--enable-chunked-prefill",
+        "--gpu-memory-utilization",
+        "0.3",
+        "--max-model-len",
+        "1024",
+        "--max-num-batched-tokens",
+        "256",
+        "--max-num-seqs",
+        "1",
+        "--kernel-config",
+        json.dumps(kernel_config),
+        "--model-share-config",
+        json.dumps({"export": False, "warmup_cache_stores": ["mooncake"]}),
+    ]
     with MooncakeCluster(
         tmp_path, monkeypatch, local_buffer_size="512MB", segment_size="2GB"
     ):
-        with WeightCacheDaemon(
-            case.model,
-            tp_size=1,
-            extra_args=case.daemon_args,
-            env_extra={**_visibility_env("0"), "TRITON_CACHE_DIR": str(gen1_cache)},
-            log_file=log_file("mooncake-rocm-gen1.log"),
-        ) as gen1:
-            gen1.wait_until_ready()
-            # The store started empty, so the first generation compiled in place.
-            assert "Warmed up AITER GEMMs" in gen1.logs
-            assert "Published the compile cache" in gen1.logs
-            compiled = _cache_files(gen1_cache)
-            assert compiled
+        env = {
+            **_visibility_env("0"),
+            "VLLM_ROCM_USE_AITER": "1",
+            "VLLM_HOST_IP": "127.0.0.1",
+            "MOONCAKE_CONFIG_PATH": os.environ["MOONCAKE_CONFIG_PATH"],
+            "TRITON_CACHE_DIR": str(gen1_cache),
+        }
+        with (
+            _capture_fds(gen1_log),
+            RemoteOpenAIServer(
+                case.model, serve_args, env_dict=env, max_wait_seconds=600
+            ),
+        ):
+            pass
+        gen1_logs = gen1_log.read_text(errors="replace")
+        assert "Warmed up AITER GEMMs" in gen1_logs
+        assert "Published the compile cache" in gen1_logs
+        compiled = _cache_files(gen1_cache)
+        assert compiled
 
-        # gen1 is stopped and its root is gone, as on another host: only the
-        # Mooncake store can serve the bundle.
+        # gen1 is stopped and its root is gone: only Mooncake store can serve it.
         shutil.rmtree(gen1_cache)
         gen2_start = time.time()
-        with WeightCacheDaemon(
-            case.model,
-            tp_size=1,
-            extra_args=case.daemon_args,
-            env_extra={**_visibility_env("1"), "TRITON_CACHE_DIR": str(gen2_cache)},
-            log_file=log_file("mooncake-rocm-gen2.log"),
-        ) as gen2:
-            gen2.wait_until_ready()
-            assert "Adopted the compile cache from a shared store" in gen2.logs
-            # Installed kernels keep gen1's mtime; gen2 compiled none itself.
-            assert _cache_files(gen2_cache) == compiled
+        monkeypatch.setenv("TRITON_CACHE_DIR", str(gen2_cache))
+        with (
+            _capture_fds(gen2_log),
+            vllm_runner(
+                case.model,
+                max_num_seqs=1,
+                model_share_config={
+                    "export": False,
+                    "warmup_cache_stores": ["mooncake"],
+                },
+                **case.llm_kwargs,
+            ) as llm,
+        ):
+            assert compiled <= _cache_files(gen2_cache)
             assert all(
                 (gen2_cache / name).stat().st_mtime < gen2_start for name in compiled
             ), "gen2 recompiled instead of adopting the store's bundle"
+            sampling_params = SamplingParams(
+                temperature=0, max_tokens=16, ignore_eos=True
+            )
+            gen2_outputs = llm.generate(case.prompts, sampling_params)
 
-            monkeypatch.setenv("TRITON_CACHE_DIR", str(gen2_cache))
-            gen2_outputs = generate(vllm_runner, case, gen2.socket_dir, fallback=False)
-            # A cold engine compiles every kernel the daemon shipped under the
-            # same keys, and this engine wrote the rest into the adopted root.
-            assert compiled <= _cache_files(tmp_path / "engine_baseline")
-            assert _cache_files(gen2_cache) > compiled
+        gen2_logs = gen2_log.read_text(errors="replace")
+        assert "Adopted the compile cache from a shared store" in gen2_logs
 
     assert gen2_outputs == baseline_outputs
 
@@ -1380,41 +1046,16 @@ def run_cold_start_and_warm_restart(vllm_runner, case: ModelCase, tmp_path, capf
     )
     assert all(text for _, texts in baseline_outputs for text in texts)
 
-    # Cold start: no daemon is serving, so the loader falls back to disk.
-    with tempfile.TemporaryDirectory(prefix="vllm_ipc_empty_") as empty_socket_dir:
-        cold_outputs = generate(vllm_runner, case, empty_socket_dir, fallback=True)
-
-    if case.check_flashinfer_cache:
-        # The baseline engine already wrote its own (LLM_CLASS-keyed) table.
-        engine_cache_files = set(tmp_path.rglob("autotune_configs*.json"))
-
-    with WeightCacheDaemon(
-        case.model,
-        tp_size=case.llm_kwargs.get("tensor_parallel_size", 1),
-        extra_args=case.daemon_args,
-    ) as d:
-        d.wait_until_ready()
-        if "speculative_config" in case.llm_kwargs:
-            # Draft daemons serve only the GPUs of the last pipeline stage.
-            num_draft_sockets = len(list(Path(d.socket_dir).glob("*_draft.sock")))
-            assert num_draft_sockets == case.llm_kwargs.get("tensor_parallel_size", 1)
-        warm_outputs = generate(vllm_runner, case, d.socket_dir, fallback=False)
+    with WeightVaultProcess() as vault:
+        # Cold start: vault is empty, so engine falls back to disk and deposits.
+        cold_outputs = generate(vllm_runner, case, vault.socket_dir, fallback=True)
+        # Warm hit: maps weights zero-copy from WeightVault without disk fallback.
+        warm_outputs = generate(vllm_runner, case, vault.socket_dir, fallback=False)
+        # Warm restart: a second engine lifetime against the same vault.
         if case.check_flashinfer_cache:
-            # Each daemon tunes before its ready report; exactly one new file
-            # (their OPENAI_API_SERVER-keyed table) must appear.
-            tuner_files = set(tmp_path.rglob("autotune_configs*.json"))
-            tuner_files -= engine_cache_files
-            assert len(tuner_files) == 1, (
-                f"expected the tuner's tuned table, got {tuner_files}"
-            )
-        # Warm restart: a second engine lifetime against the same daemon.
+            capfd.readouterr()
+        restart_outputs = generate(vllm_runner, case, vault.socket_dir, fallback=False)
         if case.check_flashinfer_cache:
-            capfd.readouterr()  # drain: the assertion reads the increment
-        restart_outputs = generate(vllm_runner, case, d.socket_dir, fallback=False)
-        if case.check_flashinfer_cache:
-            # The restart's EngineCore subprocess inherits pytest's fds; the
-            # flashinfer autotuner logs "[Autotuner]: Loaded N configs from
-            # <path>" (INFO, not once-deduplicated) on a disk cache hit.
             out = capfd.readouterr()
             m = re.search(
                 r"\[Autotuner\]: Loaded (\d+) configs from", out.out + out.err
@@ -1536,6 +1177,8 @@ def test_weight_cache_key_distinguishes_nvfp4_activation_override(
     ) == ["quant_config_hash"]
 
 
+@create_new_process_for_each_test()
+@pytest.mark.distributed(num_gpus=1)
 def test_weight_vault_restart_e2e(vllm_runner, tmp_path, monkeypatch):
     """Cold start deposits VMM weights into `vllm preload`; warm restart maps them."""
     from transformers import LlamaConfig, LlamaForCausalLM
@@ -1543,7 +1186,6 @@ def test_weight_vault_restart_e2e(vllm_runner, tmp_path, monkeypatch):
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     model_dir = tmp_path / "model"
-    socket_dir = tempfile.mkdtemp(prefix="vllm_vault_")
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(0)
         LlamaForCausalLM(
@@ -1575,47 +1217,28 @@ def test_weight_vault_restart_e2e(vllm_runner, tmp_path, monkeypatch):
         load_format="ipc_cache",
     )
 
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "vllm.entrypoints.cli.main",
-            "preload",
-            "--weight-cache-socket-dir",
-            socket_dir,
-        ],
-    )
-    try:
-        sock_path = os.path.join(socket_dir, "vllm_weight_vault.sock")
-        deadline = time.monotonic() + 30.0
-        while not os.path.exists(sock_path):
-            assert proc.poll() is None, "vllm preload exited unexpectedly"
-            assert time.monotonic() < deadline, "Timed out waiting for WeightVault"
-            time.sleep(0.1)
-
+    with WeightVaultProcess() as vault:
         with vllm_runner(
             str(model_dir),
-            model_loader_extra_config={"socket_dir": socket_dir, "fallback": True},
+            model_loader_extra_config={
+                "socket_dir": vault.socket_dir,
+                "fallback": True,
+            },
             **base_kwargs,
         ) as runner:
             cold = runner.generate([[1, 2, 3]], sampling, return_logprobs=True)
 
         with vllm_runner(
             str(model_dir),
-            model_loader_extra_config={"socket_dir": socket_dir, "fallback": False},
+            model_loader_extra_config={
+                "socket_dir": vault.socket_dir,
+                "fallback": False,
+            },
             **base_kwargs,
         ) as runner:
             warm = runner.generate([[1, 2, 3]], sampling, return_logprobs=True)
 
         assert warm == cold
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-        shutil.rmtree(socket_dir, ignore_errors=True)
 
 
 @pytest.mark.parametrize(
@@ -1863,211 +1486,6 @@ def _set_visible_devices(monkeypatch, value: str) -> None:
         monkeypatch.setenv(name, env_value)
 
 
-def _daemon_socket(daemon: WeightCacheDaemon, *, is_draft: bool = False) -> str:
-    paths = sorted(
-        os.path.join(daemon.socket_dir, name)
-        for name in os.listdir(daemon.socket_dir)
-        if name.endswith(".sock") and name.endswith("_draft.sock") == is_draft
-    )
-    assert len(paths) == 1
-    return paths[0]
-
-
-def _exercise_lease_shutdown(
-    source: WeightCacheDaemon,
-    source_address: str | tuple[str, int],
-    backend,
-    token: str | None = None,
-) -> dict:
-    """Graceful source shutdown waits for an active D2D copy acknowledgement."""
-    import torch
-
-    from vllm.preload.transport import SeedConfig, SeedTransport
-    from vllm.preload.weight_seed.core import acknowledge_lease, get_mover
-
-    transport = SeedTransport(
-        seed_config=SeedConfig(source=source_address, token=token)
-    )
-    response = transport.request({"kind": "weights", "seed_backend": backend})
-    assert response is not None and response["status"] == "ok", response
-    payload = response["payload"]
-    manifest = payload["manifest"]
-    assert len(manifest["storages"]) > 1
-
-    assert source._proc is not None
-    source._proc.terminate()
-    source.wait_for_log("waiting for 1 weight-cache copy acknowledgement(s)")
-    assert source._proc.poll() is None, "source exited before the copy ack"
-
-    mover = get_mover(backend)
-    device = torch.device(
-        current_platform.device_type, torch.accelerator.current_device_index()
-    )
-    tensors = mover.fill(manifest, payload["seed"], device)
-    assert len(tensors) == len(manifest["tensors"])
-    acknowledge_lease(transport)
-    assert source.wait_for_exit(timeout_s=30) == 128 + signal.SIGTERM
-    return payload
-
-
-@create_new_process_for_each_test()
-@pytest.mark.distributed(num_gpus=2)
-def test_d2d_weight_seeding_same_host(vllm_runner, monkeypatch):
-    case = QWEN_MTP_CASE
-    """Seed target and draft shards over IPC despite different visible ordinals.
-
-    The source sees only physical GPU 1 as ordinal 0. The mirror and the test
-    process see both GPUs, so UUID resolution must reopen the source on local
-    ordinal 1 while the mirror and engines use physical GPU 0. Graceful source
-    shutdown waits for a second, manually driven mover copy and its Unix-socket
-    ack; identical mirror outputs prove every target and draft storage was copied.
-    """
-    _set_visible_devices(monkeypatch, "0,1")
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
-    _wait_for_previous_engines()
-
-    baseline_outputs = generate(vllm_runner, case, None, fallback=True)
-    assert all(text for _, texts in baseline_outputs for text in texts)
-
-    source_env = {**_visibility_env("1"), "VLLM_BATCH_INVARIANT": "0"}
-    mirror_env = {**_visibility_env("0,1"), "VLLM_BATCH_INVARIANT": "0"}
-    with WeightCacheDaemon(
-        case.model,
-        tp_size=1,
-        extra_args=case.daemon_args,
-        env_extra=source_env,
-    ) as source:
-        source.wait_until_ready()
-        source_sock = _daemon_socket(source)
-        _daemon_socket(source, is_draft=True)
-
-        with WeightCacheDaemon(
-            case.model,
-            tp_size=1,
-            extra_args=[
-                *case.daemon_args,
-                "--dtype",
-                "float16",
-                "--weight-cache-seed",
-                source_sock,
-            ],
-            env_extra=mirror_env,
-        ) as rejected:
-            assert rejected.wait_for_exit() != 0
-            assert "'dtype'" in rejected.logs
-            assert "refusing to mirror a different weight shard" in rejected.logs
-            assert "Mirrored " not in rejected.logs
-
-        with WeightCacheDaemon(
-            case.model,
-            tp_size=1,
-            extra_args=[*case.daemon_args, "--weight-cache-seed", source_sock],
-            env_extra=mirror_env,
-        ) as mirror:
-            mirror.wait_until_ready()
-            _daemon_socket(mirror)
-            _daemon_socket(mirror, is_draft=True)
-            expected_copies = 2
-            transfers = re.findall(
-                r"Mirrored .* in (\d+) storage\(s\) over peer_ipc in ([\d.]+)s",
-                mirror.logs,
-            )
-            assert len(transfers) == expected_copies, mirror.logs
-            assert all(int(storages) > 1 for storages, _ in transfers)
-            assert all(float(seconds) < 10.0 for _, seconds in transfers)
-
-            payload = _exercise_lease_shutdown(source, source_sock, "peer_ipc")
-            assert payload["seed"]["source_device_index"] == 0
-            source_uuid = payload["seed"]["source_gpu_uuid"]
-            assert source_uuid == current_platform.get_device_uuid(1)
-            assert source_uuid != current_platform.get_device_uuid(0)
-
-            mirror_outputs = generate(
-                vllm_runner, case, mirror.socket_dir, fallback=False
-            )
-
-    assert mirror_outputs == baseline_outputs
-
-
-@create_new_process_for_each_test()
-@pytest.mark.distributed(num_gpus=2)
-@pytest.mark.skipif(
-    not has_mooncake(),
-    reason="Cross-host weight seeding requires Mooncake TransferEngine",
-)
-def test_d2d_weight_seeding_cross_host(vllm_runner, monkeypatch):
-    """Hold a remote-copy lease through graceful source shutdown.
-
-    Both daemons run on this host, but the exchange uses the token-authenticated
-    TCP listener exactly as a cross-host seed would. The source uses GPU 0 and
-    the mirror and engines use GPU 1. A non-empty per-quant backend tuple must
-    survive the JSON fingerprint round trip. The data plane uses TCP so the
-    test does not require RDMA hardware or GPUDirect support.
-    """
-    monkeypatch.setenv("MC_FORCE_TCP", "1")
-    _wait_for_previous_engines()
-    _set_visible_devices(monkeypatch, "1")
-
-    kernel_config = {"linear_backend_per_quant": {"fp8": "cutlass"}}
-    engine_case = replace(
-        QWEN_CASE,
-        llm_kwargs={**QWEN_CASE.llm_kwargs, "kernel_config": kernel_config},
-    )
-    baseline_outputs = generate(vllm_runner, engine_case, None, fallback=True)
-    assert all(text for _, texts in baseline_outputs for text in texts)
-
-    token = "d2d-rdma-test-token"
-    base_port = get_open_port()
-    kernel_args = ["--kernel-config", json.dumps(kernel_config)]
-    with WeightCacheDaemon(
-        QWEN_CASE.model,
-        tp_size=1,
-        extra_args=[
-            *QWEN_CASE.daemon_args,
-            *kernel_args,
-            "--seed-listen-host",
-            "127.0.0.1",
-            "--seed-listen-port",
-            str(base_port),
-            "--seed-token",
-            token,
-        ],
-        env_extra=_visibility_env("0"),
-    ) as source:
-        source.wait_until_ready()
-        with WeightCacheDaemon(
-            QWEN_CASE.model,
-            tp_size=1,
-            extra_args=[
-                *QWEN_CASE.daemon_args,
-                *kernel_args,
-                "--weight-cache-seed",
-                f"127.0.0.1:{base_port}",
-                "--seed-token",
-                token,
-            ],
-            env_extra=_visibility_env("1"),
-        ) as mirror:
-            mirror.wait_until_ready()
-            transfers = re.findall(
-                r"Mirrored .* in (\d+) storage\(s\) over \w+ in ([\d.]+)s",
-                mirror.logs,
-            )
-            assert len(transfers) == 1, mirror.logs
-            assert int(transfers[0][0]) > 1
-            # Remote copies are latency-dominated; bound stalls, not bandwidth.
-            assert float(transfers[0][1]) < 30.0, transfers
-
-            _exercise_lease_shutdown(
-                source, ("127.0.0.1", base_port), "mooncake", token
-            )
-            mirror_outputs = generate(
-                vllm_runner, engine_case, mirror.socket_dir, fallback=False
-            )
-
-    assert mirror_outputs == baseline_outputs
-
-
 @contextmanager
 def _capture_fds(log_path: Path):
     sys.stdout.flush()
@@ -2222,56 +1640,50 @@ def _oversized_compile_cache(tmp_path: Path) -> Path:
 # Needs only one GPU; the marker selects it in the Distributed Preload step.
 @create_new_process_for_each_test()
 @pytest.mark.distributed(num_gpus=1)
-def test_preload_survives_oversized_compile_cache(vllm_runner, tmp_path):
-    """A source daemon without a shared store never scans its compiled cache,
-    so an oversized one cannot stop it from serving weights."""
+def test_preload_survives_oversized_compile_cache(tmp_path):
+    """A ModelShare source without a shared store never scans its compiled
+    cache, so an oversized one cannot stop it from serving."""
     from vllm.preload.transport import SeedConfig, SeedTransport
 
     seed_port = get_open_port()
-    case = ModelCase(
-        model="Qwen/Qwen3-0.6B",
-        prompts=["The capital of France is", "Hello, my name is"],
-        llm_kwargs=dict(
-            enforce_eager=True,
-            max_model_len=512,
-            max_num_batched_tokens=512,
-            gpu_memory_utilization=0.3,
-            kv_cache_memory_bytes=128 << 20,
-            attention_config={"backend": "TRITON_ATTN"},
-            enable_flashinfer_autotune=False,
+    log_path = tmp_path / "oversized.log"
+    serve_args = [
+        "--enforce-eager",
+        "--disable-flashinfer-autotune",
+        "--attention-backend",
+        "TRITON_ATTN",
+        "--max-model-len",
+        "512",
+        "--max-num-batched-tokens",
+        "512",
+        "--gpu-memory-utilization",
+        "0.3",
+        "--kv-cache-memory-bytes",
+        str(128 << 20),
+        "--model-share-config.port",
+        str(seed_port),
+        "--model-share-config.token",
+        "test-token",
+    ]
+    env = {
+        "FLASHINFER_CUBIN_DIR": str(_oversized_compile_cache(tmp_path)),
+        "FLASHINFER_WORKSPACE_BASE": str(tmp_path / "workspace"),
+    }
+    with (
+        _capture_fds(log_path),
+        RemoteOpenAIServer(
+            "Qwen/Qwen3-0.6B", serve_args, env_dict=env, max_wait_seconds=180
         ),
-    )
-    with WeightCacheDaemon(
-        case.model,
-        tp_size=1,
-        extra_args=[
-            "--disable-flashinfer-autotune",
-            "--attention-backend",
-            "TRITON_ATTN",
-            "--max-model-len",
-            "512",
-            "--seed-listen-host",
-            "127.0.0.1",
-            "--seed-listen-port",
-            str(seed_port),
-            "--seed-token",
-            "test-token",
-        ],
-        env_extra={
-            "FLASHINFER_CUBIN_DIR": str(_oversized_compile_cache(tmp_path)),
-            "FLASHINFER_WORKSPACE_BASE": str(tmp_path / "workspace"),
-        },
-    ) as daemon:
-        daemon.wait_until_ready(timeout_s=180)
-        assert "Cannot publish compile cache" not in daemon.logs
+    ):
+        assert "Cannot publish compile cache" not in log_path.read_text(
+            errors="replace"
+        )
         transport = SeedTransport(
             seed_config=SeedConfig(source=("127.0.0.1", seed_port), token="test-token")
         )
         assert transport.request({"kind": "compile_cache", "version": 1}) == {
             "status": "miss"
         }
-        outputs = generate(vllm_runner, case, daemon.socket_dir, fallback=False)
-        assert all(text for _, texts in outputs for text in texts)
 
 
 def test_compile_cache_bundle_round_trip(tmp_path):

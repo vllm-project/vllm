@@ -230,7 +230,7 @@ def _materialize_for_vault(model: nn.Module, target: VaultTarget) -> None:
     with torch.no_grad():
         for name, view in manifest["tensors"].items():
             buf = buffers[view["storage"]]
-            if buf is None:
+            if buf is None or not buf.is_cuda:
                 continue
             dtype = manifest_dtype(view["dtype"])
             offset = view["offset"] + buf.storage_offset() // dtype.itemsize
