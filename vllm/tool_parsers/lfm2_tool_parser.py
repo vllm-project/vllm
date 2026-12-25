@@ -39,6 +39,7 @@ logger = init_logger(__name__)
 
 TOOL_CALL_START = "<|tool_call_start|>"
 TOOL_CALL_END = "<|tool_call_end|>"
+_STRING_CLOSER_FOLLOWERS = frozenset({",", ")", "]", "}", ":", "'", '"'})
 
 
 class Lfm2ToolParser(ToolParser):
@@ -110,11 +111,73 @@ class Lfm2ToolParser(ToolParser):
         return tool_call
 
     @staticmethod
-    def _strip_echo(raw_after: str) -> str:
+    def _find_tool_call_end(text: str, start: int = 0) -> int:
+        """Find the first `<|tool_call_end|>` at or after `start` that lies
+        outside any Python string literal."""
+        if text.find(TOOL_CALL_END, start) == -1:
+            return -1
+
+        def _scan(require_closer_follower: bool) -> int:
+            quote: str | None = None
+            i = start
+            n = len(text)
+            while i < n:
+                ch = text[i]
+                if quote is not None:
+                    if ch == "\\":
+                        i += 2
+                        continue
+                    if text.startswith(quote, i):
+                        end_q = i + len(quote)
+                        if require_closer_follower and len(quote) == 1:
+                            k = end_q
+                            while k < n and text[k].isspace():
+                                k += 1
+                            if k < n and text[k] not in _STRING_CLOSER_FOLLOWERS:
+                                i += 1
+                                continue
+                        quote = None
+                        i = end_q
+                        continue
+                    i += 1
+                    continue
+
+                if text.startswith(TOOL_CALL_END, i):
+                    return i
+                if ch in ("'", '"'):
+                    if text.startswith(ch * 3, i):
+                        quote = ch * 3
+                        i += 3
+                    else:
+                        quote = ch
+                        i += 1
+                    continue
+                i += 1
+            return -1
+
+        pos = _scan(require_closer_follower=False)
+        if pos != -1:
+            return pos
+        return _scan(require_closer_follower=True)
+
+    @classmethod
+    def _strip_echo(cls, raw_after: str) -> str:
         """Drop any orphan <|tool_call_end|> (and the preceding text) from
         trailing content. LFM2 occasionally echoes the call body after the
         first end token and caps it with a second end token; everything
         through the last such orphan is model garbage, not user content."""
+        if raw_after.lstrip().startswith("["):
+            pos = 0
+            last_unquoted = -1
+            while True:
+                found = cls._find_tool_call_end(raw_after, pos)
+                if found == -1:
+                    break
+                last_unquoted = found
+                pos = found + len(TOOL_CALL_END)
+            if last_unquoted != -1:
+                return raw_after[last_unquoted + len(TOOL_CALL_END) :]
+            return raw_after
         last_orphan = raw_after.rfind(TOOL_CALL_END)
         if last_orphan != -1:
             return raw_after[last_orphan + len(TOOL_CALL_END) :]
@@ -133,15 +196,16 @@ class Lfm2ToolParser(ToolParser):
         if start_idx == -1:
             return None, model_output
 
-        end_idx = model_output.find(TOOL_CALL_END, start_idx)
+        body_start = start_idx + len(TOOL_CALL_START)
+        end_idx = cls._find_tool_call_end(model_output, body_start)
         if end_idx == -1:
             # Incomplete — treat entire text after start as tool call
-            tool_text = model_output[start_idx + len(TOOL_CALL_START) :]
+            tool_text = model_output[body_start:]
             content_before = model_output[:start_idx].strip()
             content = content_before or None
             return tool_text, content
 
-        tool_text = model_output[start_idx + len(TOOL_CALL_START) : end_idx]
+        tool_text = model_output[body_start:end_idx]
         content_before = model_output[:start_idx].strip()
         content_after = cls._strip_echo(
             model_output[end_idx + len(TOOL_CALL_END) :]
@@ -259,15 +323,24 @@ class Lfm2ToolParser(ToolParser):
         # prefix and the start token land in the same delta the prefix is
         # silently dropped — token-by-token streaming masked the bug because
         # the prefix tokens always arrived in earlier deltas.
+        start_idx = current_text.find(TOOL_CALL_START)
+        body_start = start_idx + len(TOOL_CALL_START)
         leading_content = ""
         if TOOL_CALL_START not in previous_text:
-            start_idx = current_text.find(TOOL_CALL_START)
             # previous_text contained no start token, so it has already been
             # streamed via the no-start-token branch above.
             leading_content = current_text[len(previous_text) : start_idx]
 
-        has_end_in_current = TOOL_CALL_END in current_text
-        has_end_in_previous = TOOL_CALL_END in previous_text
+        end_idx = self._find_tool_call_end(current_text, body_start)
+        has_end_in_current = end_idx != -1
+        has_end_in_previous = (
+            TOOL_CALL_START in previous_text
+            and self._find_tool_call_end(
+                previous_text,
+                previous_text.find(TOOL_CALL_START) + len(TOOL_CALL_START),
+            )
+            != -1
+        )
 
         # Compute trailing content (after <|tool_call_end|>) not yet
         # streamed. LFM2 frequently echoes the tool call body again
@@ -280,8 +353,7 @@ class Lfm2ToolParser(ToolParser):
         #     arrived yet, buffer it instead of emitting.
         trailing_content = ""
         if has_end_in_current:
-            end_idx = current_text.find(TOOL_CALL_END) + len(TOOL_CALL_END)
-            full_trailing = current_text[end_idx:]
+            full_trailing = current_text[end_idx + len(TOOL_CALL_END) :]
             stripped_trailing = self._strip_echo(full_trailing)
             if stripped_trailing == full_trailing:
                 # No second end token yet — possibly mid-echo.
@@ -305,10 +377,11 @@ class Lfm2ToolParser(ToolParser):
             return DeltaMessage(content="")
 
         # Extract the pythonic text between start and end tokens.
-        tool_text = current_text.split(TOOL_CALL_START, 1)[1]
-        # Strip the end token if present (entire call arrived at once).
-        if TOOL_CALL_END in tool_text:
-            tool_text = tool_text.split(TOOL_CALL_END, 1)[0]
+        tool_text = (
+            current_text[body_start:end_idx]
+            if has_end_in_current
+            else current_text[body_start:]
+        )
         # Leading whitespace after the start token would make every completion
         # candidate an IndentationError (the non-streaming path strips it too).
         tool_text = tool_text.lstrip()

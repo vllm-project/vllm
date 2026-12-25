@@ -125,6 +125,11 @@ NUL_BYTE_FUNCTION_CALL = FunctionCall(
     name="exec",
     arguments='{"command": "printf a\\u0000b"}',
 )
+END_MARKER_IN_ARG_FUNCTION_OUTPUT = f'write_file(text="see {TOOL_CALL_END} here")'
+END_MARKER_IN_ARG_FUNCTION_CALL = FunctionCall(
+    name="write_file",
+    arguments=f'{{"text": "see {TOOL_CALL_END} here"}}',
+)
 
 
 @pytest.fixture(scope="module")
@@ -383,6 +388,21 @@ TEST_CASES = [
         [NUL_BYTE_FUNCTION_CALL],
         None,
         id="nul_byte_string_arg_nonstreaming",
+    ),
+    # <|tool_call_end|> marker inside a quoted string argument (#77918)
+    pytest.param(
+        True,
+        _wrap(END_MARKER_IN_ARG_FUNCTION_OUTPUT),
+        [END_MARKER_IN_ARG_FUNCTION_CALL],
+        None,
+        id="end_marker_in_string_arg_streaming",
+    ),
+    pytest.param(
+        False,
+        _wrap(END_MARKER_IN_ARG_FUNCTION_OUTPUT),
+        [END_MARKER_IN_ARG_FUNCTION_CALL],
+        None,
+        id="end_marker_in_string_arg_nonstreaming",
     ),
 ]
 
@@ -681,3 +701,96 @@ def test_regex_timeout_handling(streaming: bool, lfm2_tokenizer: TokenizerLike):
         assert content == fake_input
         assert len(tool_calls) == 0
         mock_regex.match.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "body, expected_text",
+    [
+        (
+            f'[write_file(text="see {TOOL_CALL_END} here")]',
+            f"see {TOOL_CALL_END} here",
+        ),
+        (
+            f"[write_file(text='It\\'s {TOOL_CALL_END} fine')]",
+            f"It's {TOOL_CALL_END} fine",
+        ),
+        (
+            f'[write_file(text="line1\n{TOOL_CALL_END}\nline2")]',
+            f"line1\n{TOOL_CALL_END}\nline2",
+        ),
+    ],
+)
+def test_end_marker_in_string_arg_special_and_subtoken_streaming(
+    body: str,
+    expected_text: str,
+    lfm2_tokenizer: TokenizerLike,
+):
+    """<|tool_call_end|> inside a quoted string argument must not truncate the
+    call in non-streaming mode, when streamed as a single special-token delta,
+    when split across sub-token/char deltas, or when LFM2 echoes the body."""
+    import json
+
+    cls = ToolParserManager.get_tool_parser("lfm2")
+    full_output = f"{TOOL_CALL_START}{body}{TOOL_CALL_END}\nDone."
+
+    # 1. Non-streaming
+    content_ns, calls_ns = run_tool_extraction(
+        cls(lfm2_tokenizer), full_output, streaming=False
+    )
+    assert content_ns == "Done."
+    assert len(calls_ns) == 1
+    assert json.loads(calls_ns[0].function.arguments) == {"text": expected_text}
+
+    # 2. Streaming where the inner <|tool_call_end|> arrives as a single token
+    inner_idx = full_output.index(TOOL_CALL_END)
+    single_token_deltas = [
+        full_output[:inner_idx],
+        TOOL_CALL_END,
+        full_output[inner_idx + len(TOOL_CALL_END) : -len(f"{TOOL_CALL_END}\nDone.")],
+        TOOL_CALL_END,
+        "\nDone.",
+    ]
+    rec_special = run_tool_extraction_streaming(
+        cls(lfm2_tokenizer), single_token_deltas, assert_one_tool_per_delta=False
+    )
+    assert len(rec_special.tool_calls) == 1
+    assert json.loads(rec_special.tool_calls[0].function.arguments) == {
+        "text": expected_text
+    }
+    assert rec_special.other_content.strip() == "Done."
+
+    # 3. Sub-token/char streaming (inner marker split across chunks)
+    char_deltas = [TOOL_CALL_START, *list(body), TOOL_CALL_END, *list("\nDone.")]
+    rec_chars = run_tool_extraction_streaming(
+        cls(lfm2_tokenizer), char_deltas, assert_one_tool_per_delta=False
+    )
+    assert len(rec_chars.tool_calls) == 1
+    assert json.loads(rec_chars.tool_calls[0].function.arguments) == {
+        "text": expected_text
+    }
+    assert rec_chars.other_content.strip() == "Done."
+
+    # 4. Echoed body containing <|tool_call_end|> inside string argument
+    echoed_output = f"{TOOL_CALL_START}{body}{TOOL_CALL_END}{body}{TOOL_CALL_END}"
+    content_echo_ns, calls_echo_ns = run_tool_extraction(
+        cls(lfm2_tokenizer), echoed_output, streaming=False
+    )
+    assert content_echo_ns in (None, "")
+    assert len(calls_echo_ns) == 1
+    assert json.loads(calls_echo_ns[0].function.arguments) == {"text": expected_text}
+
+    echo_deltas = [
+        TOOL_CALL_START,
+        *list(body),
+        TOOL_CALL_END,
+        *list(body),
+        TOOL_CALL_END,
+    ]
+    rec_echo = run_tool_extraction_streaming(
+        cls(lfm2_tokenizer), echo_deltas, assert_one_tool_per_delta=False
+    )
+    assert len(rec_echo.tool_calls) == 1
+    assert json.loads(rec_echo.tool_calls[0].function.arguments) == {
+        "text": expected_text
+    }
+    assert rec_echo.other_content in ("", None)
