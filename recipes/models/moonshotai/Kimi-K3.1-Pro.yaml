@@ -1615,7 +1615,7 @@ presets:
       | 240 | 2 | 3 | 5 | 4 | 64 | 0.95 | 5 to 320 in steps of 5 |
       | 448 | 3 | 3 | 6 | 4 | 96 | 0.98 | 20 to 480 in steps of 20 |
 
-      Each point renders one prefill worker and one decode worker; start the table's number of workers per role with the same commands, one node each.
+      Each point renders one prefill worker and one decode worker; start the table's number of workers per role with the same commands, one node each, and set `VLLM_NIXL_SIDE_CHANNEL_HOST` to each worker's own node address.
 
       **Serving config.**
       - **Prefill:** TP8 + DCP8 with `--enable-expert-parallel` and `--moe-backend deep_gemm_mega_moe`, `--max-num-seqs 32`, `--gpu-memory-utilization 0.97` and `--enforce-eager`. The sparse-attention indexer computes its logits in BF16 (`"indexer_logits_dtype":"bfloat16"` in `--attention-config`) and selects its top-k with `--kernel-config '{"sparse_indexer_topk_backend":"deep_select"}'`. `--max-async-kv-loads-per-step 4` starts up to four Mooncake store loads per engine step, and `--long-prefill-token-threshold 4096` chunks prompts with more than 4096 new tokens so that one long prompt does not hold back the others. `VLLM_ENABLE_GEMM_RS=1` turns on the fused GEMM + reduce-scatter. `DYN_BACKEND_ADMISSION_ENGINE_REQUEST_LIMIT` and `DYN_BACKEND_ADMISSION_ENGINE_REQUEST_WAITING_LIMIT` set Dynamo's admission limits for the prefill engine to 1024 requests each.
@@ -1632,7 +1632,7 @@ presets:
 
       **Tool calling and reasoning** are on in this preset. Under Dynamo the builder renders `--dyn-tool-call-parser kimi_k3`, `--dyn-reasoning-parser kimi_k3` and vLLM's `--reasoning-parser kimi_k3`, and the preset adds `--dyn-enable-structural-tag`: the flags of the lane's accuracy runs.
 
-      The preset selects the distributed (embedded) Mooncake store on the **KV Offload** row, which wraps NIXL and the `MooncakeStoreConnector` in one `MultiConnector` on both roles; the preset sets the lane's connector options on it. Documented here only: the worker counts, the lane's Mooncake master options and store sizing (the builder's Mooncake option shows its own defaults), the Dynamo install command, and the frontend's router mode and session affinity (the builder renders round-robin).
+      The preset selects the distributed (embedded) Mooncake store on the **KV Offload** row, which wraps NIXL and the `MooncakeStoreConnector` in one `MultiConnector` on both roles; the preset sets the lane's connector options on it. Documented here only: the worker counts, the lane's Mooncake master options and store sizing (the builder's Mooncake option shows its own defaults), the Dynamo install command, and the frontend's router mode and session affinity (the builder renders round-robin). The image already contains the Mooncake build the lane ran, so skip the builder's `mooncake-transfer-engine` install step.
 
       ### Services
 
@@ -1786,7 +1786,7 @@ presets:
         concurrency: 1
         description: "One aggregated TP8 + DCP8 engine (8 GPUs)."
     runbook: |
-      The concurrency-1 point of the B300 Dynamo + vLLM AgentX lanes in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) (`kimik3.1-fp4-b300-dynamo-vllm-agentic-dspark-mooncake-agg`, [SemiAnalysisAI/InferenceX#6002](https://github.com/SemiAnalysisAI/InferenceX/pull/6002)): one engine serves prefill and decode with TP8 + DCP8 on one B300 node, without expert parallelism, on the low-latency decode backend, with the Mooncake store in host DRAM as its KV tier (no NIXL). The lane ran the image digest the preset pins and the Dynamo version of the [PD preset](#preset-b300_agentx_pd); the preset has been measured only on that combination.
+      The concurrency-1 point of the B300 Dynamo + vLLM AgentX lanes in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) (`kimik3.1-fp4-b300-dynamo-vllm-agentic-dspark-mooncake-agg`, [SemiAnalysisAI/InferenceX#6002](https://github.com/SemiAnalysisAI/InferenceX/pull/6002)): one engine serves prefill and decode with TP8 + DCP8 on one B300 node, without expert parallelism, on the low-latency decode backend, with the Mooncake store in host DRAM as its KV tier (no NIXL). The lane ran the image digest the preset pins and the Dynamo version of the [PD preset](#preset-b300_agentx_pd); the lane was measured only on that combination.
 
       **Serving config.**
       - **TP8 + DCP8** with the A2A DCP backend, `--cp-kv-cache-interleave-size 1` and the direct DCP paths (`VLLM_USE_DIRECT_DCP_*`). FP8 MLA KV cache with an MXFP4 indexer key cache; FP32 KDA conv and recurrent state.
