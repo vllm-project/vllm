@@ -1112,6 +1112,62 @@ def test_hisparse_prefill_mirrors_source_groups_and_flushes_partial_group(
     }
 
 
+@pytest.mark.parametrize(
+    ("use_mha", "num_actual", "expected_events"),
+    [
+        (True, 2, ["finish", "attn"]),
+        (False, 2, ["finish", "attn"]),
+        (False, 0, []),
+        (False, None, []),
+    ],
+)
+def test_deepseek_v32_attention_finishes_hisparse_kv_update(
+    monkeypatch, use_mha, num_actual, expected_events
+):
+    from vllm.models.deepseek_v32 import attention as dsv32_attn
+
+    events: list[str] = []
+    attn = object.__new__(dsv32_attn.DeepseekV32Attention)
+    attn.__dict__.update(
+        layer_name="layer.0",
+        indexer=None,
+        skip_topk=True,
+        use_pcp=False,
+        _fp8_kv_needs_view=False,
+        _fp8_query=False,
+        dcp_q_replicate=False,
+        num_local_heads=1,
+        kv_lora_rank=2,
+        v_head_dim=2,
+        W_UV=torch.zeros(1, 2, 2),
+        hisparse_cache=SimpleNamespace(
+            finish_kv_update=lambda: events.append("finish")
+        ),
+        impl=MagicMock(),
+        reserve_profile_memory=MagicMock(),
+        _use_sparse_mha=lambda _: use_mha,
+        forward_impl=lambda *a, **kw: events.append("attn"),
+        _forward_sparse_mqa=lambda *a, **kw: (
+            events.append("attn") or torch.zeros(2, 1, 2)
+        ),
+    )
+    metadata = (
+        None
+        if num_actual is None
+        else SimpleNamespace(num_actual_tokens=num_actual, shardq=None)
+    )
+    monkeypatch.setattr(
+        dsv32_attn, "get_attention_context", lambda _: (metadata, None, None, None)
+    )
+
+    x, out = torch.zeros(2, 1, 2), torch.zeros(2, 1, 2)
+    pos = torch.zeros(2, dtype=torch.long)
+    attn._sparse_indexer_and_attn(
+        pos, x, x, x, None, None, None, x, x, x, x, out, attn.layer_name
+    )
+    assert events == expected_events
+
+
 def test_hisparse_finish_forward_rejects_partial_per_layer_mirror(monkeypatch):
     slots = torch.tensor([7, 8], dtype=torch.int64)
     runtime = SimpleNamespace(

@@ -501,6 +501,7 @@ def test_deepseek_v32_dispatches_selected_mha(
         skip_topk=False,
         layer_name=MLA_LAYER,
         use_pcp=False,
+        hisparse_cache=None,
         dcp_q_replicate=False,
         _fp8_query=fp8_query,
         _use_sparse_mha=lambda _: True,
