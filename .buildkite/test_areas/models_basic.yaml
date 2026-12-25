@@ -220,6 +220,7 @@ steps:
       - vllm/model_executor/amd_kernels_routes.py
       - tests/models/ergo/test_amd_moe.py
       - tests/models/ergo/test_mega_moe.py
+      - tests/models/ergo/amd/test_moe_ops.py
       - tests/models/ergo/test_amd_kernels_routes.py
       commands:
       - >-
@@ -266,6 +267,7 @@ steps:
       - pytest -v -s tests/models/hy_v4/test_flash_dp_config.py
       - pytest -v -s tests/models/test_dsv4_mono_decode.py
       - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'not distributed'
+      - pytest -v -s tests/models/ergo/amd/test_moe_ops.py
       - pytest -v -s tests/models/ergo/test_amd_kernels_routes.py
 
 - label: ":nvidia: (B200) Inkling"

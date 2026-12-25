@@ -5070,6 +5070,7 @@ steps:
   - tests/models/test_utils.py
   - tests/models/ergo/test_amd_moe.py
   - tests/models/ergo/test_mega_moe.py
+  - tests/models/ergo/amd/test_moe_ops.py
   commands:
   - >-
     pytest -v -s
@@ -5084,6 +5085,7 @@ steps:
   - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not distributed'
   - pytest -v -s tests/models/test_vision.py::test_simple_mrope_vision_model_spatial_merge
   - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'not distributed'
+  - pytest -v -s tests/models/ergo/amd/test_moe_ops.py
 
 # A monokernel launch keeps one workgroup on each of the 256 CUs, so this needs a
 # whole GPU.

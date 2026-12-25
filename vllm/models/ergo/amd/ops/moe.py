@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Ergo MoE ops: the per-route GEMM2 rows from AITER's ReLU² MXFP4 stages;
-under TP, packing each token's partial route rows and shared-expert row densely
-so one all-reduce yields whole rows for the per-expert norm; and the
-`amd_kernels` routes of the FFN layers (`kernel_config.amd_kernels`):
+"""Ergo MoE ops: the per-route GEMM2 rows from AITER's ReLU² MXFP4 stages and
+their route-major permute map; under TP, packing each token's partial route
+rows and shared-expert row densely so one all-reduce yields whole rows for the
+per-expert norm; and the `amd_kernels` routes of the FFN layers
+(`kernel_config.amd_kernels`):
 
 - `moe_experts`: one EP rank's routed experts on MXFP8 rows with each expert's
   output RMSNorm and the weighted top-k sum (`moe.relu2_norm_experts`), in
@@ -121,6 +122,56 @@ def pack_routes(
     return out
 
 
+_ROUTE_BLOCK = 1024
+
+
+@triton.jit(do_not_specialize=["num_routes", "topk_ids_stride_m"])
+def _route_major_permuted_idx_kernel(
+    topk_ids,
+    expert_mask,
+    permuted_idx,
+    num_routes,
+    topk_ids_stride_m,
+    TOP_K: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    route = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = route < num_routes
+    ids = tl.load(
+        topk_ids + (route // TOP_K) * topk_ids_stride_m + route % TOP_K,
+        mask=valid,
+        other=-1,
+    )
+    local = ids >= 0
+    if expert_mask is not None:
+        local = tl.load(expert_mask + ids, mask=local, other=0) != 0
+    tl.store(permuted_idx + route, tl.where(local, route, -1), mask=valid)
+
+
+def route_major_permuted_idx(
+    topk_ids: torch.Tensor, expert_mask: torch.Tensor | None
+) -> torch.Tensor:
+    """`[num_tokens, top_k]` int32: `t * top_k + k` for route (t, k), `-1` for
+    padding (`topk_ids < 0`) and for experts AITER's 0/1 mask puts elsewhere."""
+    num_tokens, top_k = topk_ids.shape
+    assert topk_ids.stride(1) == 1
+    num_routes = num_tokens * top_k
+    permuted_idx = torch.empty(
+        num_tokens, top_k, dtype=torch.int32, device=topk_ids.device
+    )
+    if num_routes:
+        _route_major_permuted_idx_kernel[(triton.cdiv(num_routes, _ROUTE_BLOCK),)](
+            topk_ids,
+            expert_mask,
+            permuted_idx,
+            num_routes,
+            topk_ids.stride(0),
+            TOP_K=top_k,
+            BLOCK=_ROUTE_BLOCK,
+        )
+    return permuted_idx
+
+
 def _relu2_routes_block_m(num_routes: int) -> int:
     # Fastest CK-Tile block_m at Ergo's per-rank shapes on gfx950 (32 of 256
     # experts, hidden 8192, intermediate 4096); block_m 128 is not supported.
@@ -135,9 +186,11 @@ def rocm_aiter_relu2_mxfp4_routes(
     w2_scale: torch.Tensor,
     topk_ids: torch.Tensor,
     expert_mask: torch.Tensor | None,
+    ones: torch.Tensor,
 ) -> torch.Tensor:
     """One unweighted GEMM2 row per route, `[num_tokens * top_k, hidden]`, for
-    gate-only ReLU² MXFP4 experts with bf16 activations.
+    gate-only ReLU² MXFP4 experts with bf16 activations. `ones` holds the
+    `num_tokens * top_k` unit sort weights.
 
     Stage 1 runs on the unexpanded input with the top-k sort and writes the
     `[num_tokens, top_k, intermediate]` activations. Stage 2 runs on them
@@ -157,13 +210,10 @@ def rocm_aiter_relu2_mxfp4_routes(
     num_experts = w1.shape[0] if expert_mask is None else expert_mask.numel()
     block_m = _relu2_routes_block_m(num_tokens * top_k)
     topk_ids = topk_ids.to(torch.int32)
-    ones = torch.ones(
-        num_tokens, top_k, dtype=torch.float32, device=hidden_states.device
-    )
 
     sorted_ids, _, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
         topk_ids,
-        ones,
+        ones.view(num_tokens, top_k),
         num_experts,
         hidden_size,
         hidden_states.dtype,
@@ -196,7 +246,7 @@ def rocm_aiter_relu2_mxfp4_routes(
     # The second sort zeroes `routes`, which stage 2 accumulates into.
     sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, routes = moe_sorting(
         topk_ids.view(-1, 1),
-        ones.view(-1, 1),
+        ones,
         num_experts,
         hidden_size,
         hidden_states.dtype,
