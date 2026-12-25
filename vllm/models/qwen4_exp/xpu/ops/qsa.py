@@ -709,6 +709,8 @@ def qsa_sparse_paged_attention(
     positions: torch.Tensor | None = None,
     compress_ratio: int = 0,
     valid_counts: torch.Tensor | None = None,
+    sequence_lengths: torch.Tensor | None = None,
+    slot_mapping: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run sparse GQA directly over paged BF16, FP8-e4m3 or NVFP4 K/V caches.
 
@@ -795,6 +797,50 @@ def qsa_sparse_paged_attention(
     output_gate_view = output_gate.view_as(q)
     if not q.shape[0]:
         return out
+
+    if not is_nvfp4:
+        from .. import optimized_ops
+
+        optimized: torch.Tensor | None = None
+        if (
+            valid_counts is None
+            and positions is not None
+            and sequence_lengths is not None
+            and slot_mapping is not None
+        ):
+            optimized = optimized_ops.qsa_sparse_paged_attention_blocks(
+                q,
+                k_cache,
+                v_cache,
+                indices,
+                positions,
+                sequence_lengths,
+                slot_mapping,
+                compress_ratio,
+                block_table,
+                token_to_req,
+                out,
+                sm_scale=head_dim**-0.5,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                output_gate=output_gate_view,
+            )
+        elif valid_counts is not None:
+            optimized = optimized_ops.qsa_sparse_paged_attention(
+                q,
+                k_cache,
+                v_cache,
+                indices,
+                block_table,
+                token_to_req,
+                out,
+                sm_scale=head_dim**-0.5,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                output_gate=output_gate_view,
+            )
+        if optimized is not None:
+            return optimized
 
     return _qsa_sparse_paged_splitk(
         q,

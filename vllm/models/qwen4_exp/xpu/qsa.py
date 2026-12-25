@@ -137,6 +137,7 @@ class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
 class Qwen4ExpQSAXPUMetadata(Qwen4ExpQSAMetadata):
     # Decode requests lead the batch.
     num_decode_tokens: int
+    seq_lens: torch.Tensor | None = None
 
 
 class Qwen4ExpQSAXPUMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
@@ -169,6 +170,7 @@ class Qwen4ExpQSAXPUMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
             block_table=cm.block_table_tensor,
             slot_mapping=cm.slot_mapping,
             num_decode_tokens=num_decode_tokens,
+            seq_lens=cm.seq_lens,
         )
 
 
@@ -306,6 +308,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
         token_to_req = token_to_req[:num_tokens]
         out = output[:num_tokens]
         output_gate = output_gate[:num_tokens]
+        slot_mapping = attn_metadata.slot_mapping[:num_tokens]
         num_decode_tokens = attn_metadata.num_decode_tokens
         self.attend(
             layer,
@@ -317,6 +320,8 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
             out[:num_decode_tokens],
             output_gate[:num_decode_tokens],
             positions=positions[:num_decode_tokens],
+            sequence_lengths=attn_metadata.seq_lens,
+            slot_mapping=slot_mapping[:num_decode_tokens],
         )
         if num_decode_tokens == num_tokens:
             return output
@@ -331,6 +336,8 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
             out[prefill_rows],
             output_gate[prefill_rows],
             positions=positions[prefill_rows],
+            sequence_lengths=attn_metadata.seq_lens,
+            slot_mapping=slot_mapping[prefill_rows],
         )
         return output
 
@@ -345,6 +352,8 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
         output: torch.Tensor,
         output_gate: torch.Tensor,
         positions: torch.Tensor | None = None,
+        sequence_lengths: torch.Tensor | None = None,
+        slot_mapping: torch.Tensor | None = None,
     ) -> None:
         if query.shape[0] == 0:
             return
@@ -384,6 +393,8 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
             output_gate=output_gate,
             positions=positions,
             compress_ratio=layer.indexer.compress_ratio,
+            sequence_lengths=sequence_lengths,
+            slot_mapping=slot_mapping,
         )
 
 
