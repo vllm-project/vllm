@@ -100,7 +100,7 @@ class DualQueueThreadPool(Generic[_JobIdT]):
     same lock so job completion does not wake workers looking for tasks.
     """
 
-    # Registered callback that is invoked when work popped to be processed
+    # Registered callback that is invoked when work is popped to be processed
     # by the load/store threads. The Callback is invoked with the current
     # size of the load and store queues, indicating the pending work.
     WorkPopCallback = Callable[[int, int], None]
@@ -252,10 +252,10 @@ class DualQueueThreadPool(Generic[_JobIdT]):
 
 
 class BatchingDualQueueThreadPool(Generic[_JobIdT, _JobT]):
-    """Receives a prepare_batches_fn from the caller that inputs a _JobT and returns
-    a set of Callables that is eventually submitted to the  DualQueueThreadPool.
-    The submission to DualQueueThreadPool is throttled to achieve on-demand
-    materialization, governed by refill thresholds defined in the constructor.
+    """Receives a prepare_batches_fn that inputs a _JobT and returns a set of Callables
+    that is eventually submitted to the DualQueueThreadPool. The submission to
+    DualQueueThreadPool is throttled to achieve on-demand materialization, governed
+    by refill thresholds defined in the constructor.
     """
 
     BatchFn = Callable[[], None]

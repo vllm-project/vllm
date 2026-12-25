@@ -1172,7 +1172,7 @@ def test_mixed_job_results_emit_events_for_jobs_with_successful_keys(
     fs_tier_with_events, monkeypatch
 ):
     """With three store jobs, a successful job, a partially successful job,
-    and a failed job, in flight, jobs with at least one successful key must
+    and a failed job in flight, jobs with at least one successful key must
     emit an event.
     """
     import vllm.v1.kv_offload.tiering.fs.manager as mgr_mod
