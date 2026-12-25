@@ -510,6 +510,7 @@ class Scheduler(SchedulerInterface):
         # is called once per scheduled step in FIFO order, so these stay in sync.
         self.sched_step_seq = 0
         self.processed_step_seq = 0
+        self._draining_preemption_victim: Request | None = None
         # FIFO of (fence_seq, blocks): blocks become safe to free once
         # processed_step_seq >= fence_seq.
         self.deferred_frees: deque[tuple[int, list[KVCacheBlock]]] = deque()
@@ -873,11 +874,21 @@ class Scheduler(SchedulerInterface):
         )
 
         # First, schedule the RUNNING requests.
+        draining_victim = self._draining_preemption_victim
+        if draining_victim is not None and (
+            draining_victim.status != RequestStatus.RUNNING
+            or self._request_blocks_can_be_freed(draining_victim)
+        ):
+            self._draining_preemption_victim = draining_victim = None
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
             if input_budget <= draft_slots:
                 break
+
+            if request is draining_victim:
+                req_index += 1
+                continue
 
             if self._needs_no_more_steps(request):
                 # Async scheduling: Avoid scheduling an extra step when we are sure that
@@ -1013,9 +1024,16 @@ class Scheduler(SchedulerInterface):
                         prefer_recomputable=prefer_recomputable_victim
                     )
 
-                    if not self._request_blocks_can_be_freed(
-                        preempted_req
-                    ) or not self._connector_allows_preemption(preempted_req):
+                    if not self._connector_allows_preemption(preempted_req):
+                        break
+                    if not self._request_blocks_can_be_freed(preempted_req):
+                        if (
+                            prefer_recomputable_victim
+                            and preempted_req.request_id in num_scheduled_tokens
+                        ):
+                            # Let an earlier victim's in-flight writes drain
+                            # instead of extending its fence on every step.
+                            self._draining_preemption_victim = preempted_req
                         break
 
                     if (
@@ -2113,11 +2131,7 @@ class Scheduler(SchedulerInterface):
             and self.ec_connector is None
         )
 
-    def _select_preemption_victim(
-        self, *, prefer_recomputable: bool | None = None
-    ) -> Request:
-        if prefer_recomputable is None:
-            prefer_recomputable = self._prefer_recomputable_preemption_victim()
+    def _select_preemption_victim(self, *, prefer_recomputable: bool) -> Request:
         if self.policy == SchedulingPolicy.PRIORITY:
             if prefer_recomputable:
                 return max(

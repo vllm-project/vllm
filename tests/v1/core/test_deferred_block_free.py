@@ -13,11 +13,13 @@ the newest scheduled step's output has been processed.
 
 import os
 import time
+from collections import deque
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 
 from vllm.config import VllmConfig
+from vllm.multimodal.inputs import PlaceholderRange
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.metrics.stats import PrefixCacheStats
@@ -143,6 +145,67 @@ def test_gate_disabled_without_connector():
     assert request.is_finished()
     assert not scheduler.deferred_frees
     assert pool.get_num_free_blocks() == num_free_initially
+
+
+@pytest.mark.parametrize("scheduling_policy", ["fcfs", "priority"])
+def test_preemption_drains_recomputable_victim(scheduling_policy):
+    # Model one in-flight batch on a PD consumer, including on CPU.
+    with patch.object(VllmConfig, "max_concurrent_batches", new=2):
+        scheduler = create_scheduler(
+            model="llava-hf/llava-1.5-7b-hf",
+            async_scheduling=True,
+            scheduling_policy=scheduling_policy,
+            block_size=64,
+            num_blocks=5,
+            use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+            kv_role="kv_consumer",
+        )
+    (text,) = create_requests(1, num_tokens=66, max_tokens=80, req_ids=["text"])
+    scheduler.add_request(text)
+    mm_requests = []
+    for name, prompt_len in (("mm0", 60), ("mm1", 20)):
+        (request,) = create_requests(
+            1,
+            num_tokens=prompt_len,
+            req_ids=[name],
+            mm_positions=[[PlaceholderRange(offset=0, length=8)]],
+        )
+        request.mm_features[0].data = None
+        request.mm_features[0].is_metadata_only = True
+        request.priority = 1
+        scheduler.add_request(request)
+        mm_requests.append(request)
+
+    # External prompt KV is available for the original MM handoff only.
+    def match_remote_kv(request, _computed_tokens):
+        if request.has_encoder_inputs and not request.num_preemptions:
+            return request.num_prompt_tokens - 1, False
+        return 0, False
+
+    assert scheduler.connector is not None
+    with patch.object(
+        scheduler.connector, "get_num_new_matched_tokens", side_effect=match_remote_kv
+    ):
+        pending = deque([scheduler.schedule()])
+        stalled_steps = 0
+        for _ in range(80):
+            output = scheduler.schedule()
+            if output.total_num_scheduled_tokens or output.scheduled_new_reqs:
+                pending.append(output)
+            if all(r.status == RequestStatus.RUNNING for r in mm_requests):
+                stalled_steps += not any(
+                    r.request_id in output.num_scheduled_tokens for r in mm_requests
+                )
+            if pending:
+                prev = pending.popleft()
+                scheduler.update_from_output(prev, _make_model_runner_output(prev))
+            if all(r.is_finished() for r in mm_requests):
+                break
+
+    assert stalled_steps <= 2
+    assert all(r.status == RequestStatus.FINISHED_LENGTH_CAPPED for r in mm_requests)
+    assert all(r.num_preemptions == 0 for r in mm_requests)
+    assert text.num_preemptions == 1
 
 
 def test_finish_defers_free_until_inflight_step_done():
