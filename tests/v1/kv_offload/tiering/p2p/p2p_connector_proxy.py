@@ -41,7 +41,7 @@ async def lifespan(app: FastAPI):
     app.state.decode_clients = []
 
     for i, ((host, port), (p2p_host, p2p_port)) in enumerate(
-        zip(global_args.prefiller_instances, global_args.prefiller_pd_addrs)
+        zip(global_args.prefiller_instances, global_args.prefiller_p2p_addrs)
     ):
         app.state.prefill_clients.append(
             {
@@ -89,7 +89,7 @@ async def lifespan(app: FastAPI):
     mode = "decoder-first" if global_args.decoder_first else "prefiller-first"
     if global_args.p2p:
         mode += ",p2p"
-    p2p_addrs = ", ".join(f"{h}:{p}" for h, p in global_args.prefiller_pd_addrs)
+    p2p_addrs = ", ".join(f"{h}:{p}" for h, p in global_args.prefiller_p2p_addrs)
     n_pref = len(app.state.prefill_clients)
     n_dec = len(app.state.decode_clients)
     print(
@@ -174,18 +174,18 @@ def parse_args():
     args.prefiller_instances = list(zip(args.prefiller_hosts, args.prefiller_ports))
     args.decoder_instances = list(zip(args.decoder_hosts, args.decoder_ports))
     num_prefillers = len(args.prefiller_instances)
-    pd_hosts, pd_ports = args.p2p_connector_host, args.p2p_connector_port
-    for name, vals in (("host", pd_hosts), ("port", pd_ports)):
+    p2p_hosts, p2p_ports = args.p2p_connector_host, args.p2p_connector_port
+    for name, vals in (("host", p2p_hosts), ("port", p2p_ports)):
         if len(vals) not in (1, num_prefillers):
             raise ValueError(
                 f"--p2p-connector-{name} takes 1 or {num_prefillers} values, "
                 f"got {len(vals)}"
             )
-    if len(pd_hosts) == 1:
-        pd_hosts = pd_hosts * num_prefillers
-    if len(pd_ports) == 1:
-        pd_ports = pd_ports * num_prefillers
-    args.prefiller_pd_addrs = list(zip(pd_hosts, pd_ports))
+    if len(p2p_hosts) == 1:
+        p2p_hosts = p2p_hosts * num_prefillers
+    if len(p2p_ports) == 1:
+        p2p_ports = p2p_ports * num_prefillers
+    args.prefiller_p2p_addrs = list(zip(p2p_hosts, p2p_ports))
     return args
 
 

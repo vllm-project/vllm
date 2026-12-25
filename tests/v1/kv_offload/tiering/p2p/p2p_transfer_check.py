@@ -82,10 +82,13 @@ def _external_hits() -> float:
     total = 0.0
     for url in DECODE_METRICS_URLS:
         text = requests.get(url, timeout=30).text
+        found = False
         for family in text_string_to_metric_families(text):
             for sample in family.samples:
                 if sample.name == f"{HITS_METRIC}_total":
                     total += sample.value
+                    found = True
+        assert found, f"{HITS_METRIC}_total not exposed at {url}"
     return total
 
 

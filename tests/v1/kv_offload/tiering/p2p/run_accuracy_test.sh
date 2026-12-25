@@ -239,10 +239,7 @@ cleanup_instances() {
   done
 }
 
-# Sessions started by this run (see start_in_session) and the prefix of every
-# instance's engine_id. $$ repeats across containers, so add a random suffix:
-# two jobs sharing /dev/shm must not map (or clean up) each other's offload
-# .mmap files.
+# $$ repeats across containers, so two jobs sharing /dev/shm need a random suffix.
 SESSION_IDS=()
 RUN_ID="p2p_e2e_$$_$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
 trap 'cleanup_instances || true' EXIT
