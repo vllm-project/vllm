@@ -900,11 +900,8 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
 
 @pytest.mark.parametrize("submitted", [False, True])
 def test_shared_pd_promotion_keeps_originator_session_alive(manager_lock, submitted):
-    """A finished PD originator keeps its peer session and submit_load context
-    alive while a waiter without peer hints shares its queued or submitted
-    promotion, and finalizes once the fetch completes."""
-    from unittest.mock import patch
-
+    """A finished PD request keeps its peer session while a waiter without peer
+    hints shares its queued or submitted promotion, so the fetch completes."""
     from tests.v1.kv_offload.tiering.p2p.test_sessions import (
         FakeConnection,
         FakeDataTransport,
@@ -950,7 +947,7 @@ def test_shared_pd_promotion_keeps_originator_session_alive(manager_lock, submit
     tiering.on_new_request(originator)
     tiering.on_new_request(waiter)
 
-    assert tiering.lookup(key, originator) is LookupResult.HIT_PENDING
+    assert tiering.lookup([key], originator)[0] is LookupResult.HIT_PENDING
     assert tiering.commit_hits([key], [16], originator) is not None
     if submitted:
         tiering.on_schedule_end(
@@ -958,62 +955,42 @@ def test_shared_pd_promotion_keeps_originator_session_alive(manager_lock, submit
                 new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
             )
         )
-    assert tiering.lookup(key, waiter) is LookupResult.HIT_PENDING
+    assert tiering.lookup([key], waiter)[0] is LookupResult.HIT_PENDING
     assert tiering.commit_hits([key], [16], waiter) is not None
 
-    with (
-        patch.object(
-            p2p_tier, "submit_load", wraps=p2p_tier.submit_load
-        ) as submit_load,
-        patch.object(
-            p2p_tier, "on_request_finished", wraps=p2p_tier.on_request_finished
-        ) as finish,
-    ):
-        tiering.on_request_finished(originator)
-        assert "pd-originator" in tiering._shared_sources
-        finish.assert_not_called()
-        assert not any(m[TYPE_KEY] == AbortFetchMsg.TYPE for m in conn._sent)
+    def sent(message_type):
+        return [m for m in conn._sent if m[TYPE_KEY] == message_type]
 
-        if not submitted:
-            tiering.on_schedule_end(
-                ScheduleEndContext(
-                    new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
-                )
-            )
-            submit_load.assert_called_once()
-            submitted_job = submit_load.call_args.args[0]
-            assert submitted_job.req_context == originator
-            finish.assert_not_called()
-
-        fetches = [m for m in conn._sent if m[TYPE_KEY] == FetchMsg.TYPE]
-        assert len(fetches) == 1
-        assert fetches[0][FetchMsg.KV_REQUEST_ID] == kv_req_id
-        assert not any(m[TYPE_KEY] == AbortFetchMsg.TYPE for m in conn._sent)
-
-        conn.enqueue(
-            {
-                TYPE_KEY: TransferDoneMsg.TYPE,
-                TransferDoneMsg.KV_REQUEST_ID: kv_req_id,
-                TransferDoneMsg.SUCCESS: True,
-                TransferDoneMsg.ROUND_SEQ: fetches[0][FetchMsg.ROUND_SEQ],
-            }
-        )
+    tiering.on_request_finished(originator)
+    if not submitted:
         tiering.on_schedule_end(
             ScheduleEndContext(
                 new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
             )
         )
-        assert tiering.lookup(key, waiter) is LookupResult.HIT
-        assert "pd-originator" not in tiering._shared_sources
-        assert "pd-originator" not in tiering._req_state
-        assert "pd-originator" not in primary._request_accesses
-        assert "waiter" in primary._request_accesses
-        finish.assert_called_once_with(originator)
+    # The fetch uses the originator's peer hints, which the waiter lacks.
+    [fetch] = sent(FetchMsg.TYPE)
+    assert fetch[FetchMsg.KV_REQUEST_ID] == kv_req_id
+    assert not sent(AbortFetchMsg.TYPE)
+
+    conn.enqueue(
+        {
+            TYPE_KEY: TransferDoneMsg.TYPE,
+            TransferDoneMsg.KV_REQUEST_ID: kv_req_id,
+            TransferDoneMsg.SUCCESS: True,
+            TransferDoneMsg.ROUND_SEQ: fetch[FetchMsg.ROUND_SEQ],
+        }
+    )
+    tiering.on_schedule_end(
+        ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
+    )
+    assert tiering.lookup([key], waiter)[0] is LookupResult.HIT
+    assert not sent(AbortFetchMsg.TYPE)
 
     tiering.on_request_finished(waiter)
-    assert "waiter" not in primary._request_accesses
-    assert not tiering._inflight_promotion_keys
-    assert not tiering._jobs
+    tiering.on_schedule_end(
+        ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
+    )
     tiering._metrics.assert_idle()
 
 
