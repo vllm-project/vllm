@@ -642,8 +642,8 @@ impl ChatBackend for FakeChatBackend {
         (self.chat_renderer.clone()).unwrap_or_else(|| Arc::new(self.clone()))
     }
 
-    fn multimodal_model_info(&self) -> Option<&vllm_chat::multimodal::MultimodalModelInfo> {
-        self.multimodal_model_info.as_ref()
+    fn mm_support(&self) -> Option<vllm_chat::multimodal::MmSupport> {
+        self.multimodal_model_info.clone().map(|info| info.into_support())
     }
 
     fn new_chat_output_processor(

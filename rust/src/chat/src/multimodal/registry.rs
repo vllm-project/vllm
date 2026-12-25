@@ -2,14 +2,14 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use llm_multimodal::registry::{ModelRegistryError, RegistryResult};
 use llm_multimodal::{
     EncoderInputFormat, ModelMetadata, ModelProcessorSpec, ModelRegistry, TokenId,
 };
 
-use super::MmModality;
+use super::{MmBackend, MmModality};
 
 /// Checkpoint lookups the model specs make, as `llm-multimodal` makes them
 /// for its own specs.
@@ -48,6 +48,9 @@ pub(crate) impl ModelMetadata<'_> {
 /// `llm-multimodal` registry, model type aliases, and default item limits.
 #[derive(Clone, Default)]
 pub struct MultimodalRegistry {
+    /// Asked for a model's processor before `llm-multimodal`, in registration
+    /// order.
+    pub(super) backends: Vec<Arc<dyn MmBackend>>,
     /// Consulted before the `llm-multimodal` registry, first match in
     /// registration order.
     specs: Vec<&'static dyn ModelProcessorSpec>,
@@ -69,6 +72,13 @@ pub struct MultimodalRegistry {
 }
 
 impl MultimodalRegistry {
+    /// Add a backend, asked after those registered earlier and before
+    /// `llm-multimodal`. The rest of this registry configures `llm-multimodal`.
+    pub fn register_backend(&mut self, backend: Arc<dyn MmBackend>) -> &mut Self {
+        self.backends.push(backend);
+        self
+    }
+
     /// Add a spec, consulted after every spec registered earlier and before
     /// the `llm-multimodal` registry. A spec built at runtime is leaked once at
     /// startup with `Box::leak`.

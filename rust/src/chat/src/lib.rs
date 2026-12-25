@@ -210,7 +210,7 @@ impl ChatRequestProcessor {
         multimodal::finalize_rendered_prompt(
             request,
             rendered,
-            self.backend.multimodal_model_info(),
+            self.backend.mm_support(),
             self.model_dtype,
             self.max_model_len,
             mm_cache,
@@ -228,37 +228,36 @@ impl ChatRequestProcessor {
         if media.is_empty() {
             return Ok(None);
         }
-        let info = self
-            .backend
-            .multimodal_model_info()
-            .ok_or(Error::UnsupportedMultimodalRenderer)?;
+        let support = self.backend.mm_support().ok_or(Error::UnsupportedMultimodalRenderer)?;
         let multimodal::MultimodalInput { preprocessed, raw } = media;
-        let mut features = info.prepare_preprocessed(preprocessed, token_ids.len())?;
+        let mut features = support.prepare_preprocessed(preprocessed, token_ids.len())?;
         if !raw.is_empty() {
             let model_dtype = self.model_dtype.ok_or(Error::UnsupportedMultimodalRenderer)?;
             let _permit = self.acquire_media_permit().await;
             match raw {
                 multimodal::RawMedia::Unexpanded(parts) => {
-                    info.append_multimodal(
-                        &mut features,
-                        parts,
-                        token_ids,
-                        model_dtype,
-                        self.max_model_len,
-                        mm_cache,
-                    )
-                    .await?;
+                    support
+                        .append_unexpanded(
+                            &mut features,
+                            parts,
+                            token_ids,
+                            model_dtype,
+                            self.max_model_len,
+                            mm_cache,
+                        )
+                        .await?;
                 }
                 multimodal::RawMedia::AtPlaceholders(items) => {
-                    info.append_raw_at_placeholders(
-                        &mut features,
-                        items,
-                        token_ids,
-                        model_dtype,
-                        self.max_model_len,
-                        mm_cache,
-                    )
-                    .await?;
+                    support
+                        .append_at_placeholders(
+                            &mut features,
+                            items,
+                            token_ids,
+                            model_dtype,
+                            self.max_model_len,
+                            mm_cache,
+                        )
+                        .await?;
                 }
             }
         }
@@ -588,7 +587,7 @@ impl ChatLlm {
 
     /// Whether the loaded backend has a registered multimodal processor.
     pub fn supports_multimodal(&self) -> bool {
-        self.processor.backend.multimodal_model_info().is_some()
+        self.processor.backend.mm_support().is_some()
     }
 
     /// Prepare media for an already-tokenized request.

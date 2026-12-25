@@ -1,0 +1,572 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+//! What processes a model's media, and what is the same whichever backend does.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use itertools::izip;
+use llm_multimodal::{MediaConnector, MediaContentPart};
+use tracing::info;
+use vllm_engine_core_client::protocol::dtype::ModelDtype;
+use vllm_engine_core_client::protocol::multimodal::{MmFeatures, MmModality, PlaceholderRange};
+use vllm_llm::EncodedImage;
+use vllm_text::tokenizer::DynTokenizer;
+
+use super::tracker::{AsyncMultiModalTracker, RawMediaInput};
+use super::{
+    MediaAccess, MmCachePins, MmLimitPerPrompt, MultimodalConfigFiles, MultimodalModelInfo,
+    MultimodalRegistry, RawMediaAtPlaceholder, image::encoded_image_uuid, media_connector,
+    media_part_limit_modality, preprocessed,
+};
+use crate::error::{
+    Error, Result, bail_invalid_preprocessed_multimodal, bail_multimodal, multimodal,
+};
+
+/// Processes the media of one loaded model. A backend must only implement
+/// [`Self::modalities`] and [`Self::process`]; the other methods have defaults
+/// built on them, for a backend to replace with cheaper ones.
+#[async_trait::async_trait]
+pub trait MmProcessor: Send + Sync {
+    /// The modalities the model takes here.
+    fn modalities(&self) -> &HashMap<MmModality, ModalitySupport>;
+
+    /// Process a request's media and expand their markers in its prompt.
+    async fn process(&self, request: MmRequest<'_>, dtype: ModelDtype) -> Result<ProcessedPrompt>;
+
+    /// Expand the markers as [`Self::process`] does, without the features.
+    async fn layout(&self, request: MmRequest<'_>) -> Result<PromptLayout> {
+        layout_by_processing(self, request).await
+    }
+
+    /// Process media whose markers the caller has already expanded in the
+    /// prompt, and check them against the backend's own expansion. Returns one
+    /// feature per item, in order. The default expects an item to expand the
+    /// same whatever surrounds its marker.
+    async fn process_at_placeholders(
+        &self,
+        request: PlacedRequest<'_>,
+        dtype: ModelDtype,
+    ) -> Result<MmFeatures> {
+        process_placed_by_expanding(self, request, dtype).await
+    }
+
+    /// The error for media of a modality missing from [`Self::modalities`].
+    fn unsupported_modality(&self, modality: MmModality) -> Error {
+        Error::UnsupportedModality {
+            modality: modality.as_str().to_owned(),
+        }
+    }
+}
+
+/// A library that processes media. [`MultimodalRegistry::register_backend`]
+/// adds one.
+pub trait MmBackend: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    /// The processor of `model`, or `None` to leave it to the next backend.
+    fn load(&self, model: &MmModel<'_>) -> Result<Option<Arc<dyn MmProcessor>>>;
+}
+
+/// The model a backend loads a processor for.
+pub struct MmModel<'a> {
+    pub model_id: &'a str,
+    pub model_type: Option<&'a str>,
+    pub files: MultimodalConfigFiles<'a>,
+    pub tokenizer: DynTokenizer,
+    pub limit_mm_per_prompt: &'a MmLimitPerPrompt,
+    pub mm_processor_kwargs: &'a HashMap<String, serde_json::Value>,
+    /// Fetches media under the operator's access rules.
+    pub connector: Arc<MediaConnector>,
+}
+
+/// How a model takes one modality.
+#[derive(Clone, Debug)]
+pub struct ModalitySupport {
+    /// The marker of one item, which the chat template writes.
+    pub placeholder: String,
+    /// What some templates write instead, to be rewritten to `placeholder`.
+    /// Its tokens may depend on the text around it.
+    pub rendered_marker: Option<String>,
+    /// The tokens of the marker in a rendered prompt.
+    pub marker_token_ids: Vec<u32>,
+    /// Most items per prompt.
+    pub limit: usize,
+}
+
+/// A prompt with one marker per media item, and the items.
+pub struct MmRequest<'a> {
+    pub prompt_token_ids: Vec<u32>,
+    pub media: Vec<MediaContentPart>,
+    /// The length the expanded prompt should keep within, text included, which
+    /// some models size images by.
+    pub max_model_len: Option<usize>,
+    /// The shm processor cache of the engine that will read the features.
+    pub mm_cache: Option<&'a MmCachePins>,
+}
+
+/// A prompt the caller has expanded, and the media at their placeholders.
+pub struct PlacedRequest<'a> {
+    pub prompt_token_ids: &'a [u32],
+    pub media: Vec<RawMediaAtPlaceholder>,
+    /// Tokens the media may take together.
+    pub token_budget: Option<usize>,
+    pub mm_cache: Option<&'a MmCachePins>,
+}
+
+/// An expanded prompt with its features, in prompt order.
+pub struct ProcessedPrompt {
+    pub prompt_token_ids: Vec<u32>,
+    pub features: MmFeatures,
+}
+
+/// An expanded prompt and where its media are, in prompt order.
+#[derive(Debug, PartialEq)]
+pub struct PromptLayout {
+    pub prompt_token_ids: Vec<u32>,
+    pub items: Vec<ItemLayout>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ItemLayout {
+    pub modality: MmModality,
+    /// The key of the feature. A worker checks the one a remote frontend sends,
+    /// so every backend must derive it alike.
+    pub mm_hash: String,
+    pub range: PlaceholderRange,
+}
+
+/// The default [`MmProcessor::layout`].
+pub(super) async fn layout_by_processing<P: MmProcessor + ?Sized>(
+    processor: &P,
+    request: MmRequest<'_>,
+) -> Result<PromptLayout> {
+    // The dtype only decides how the dropped tensors are written.
+    let processed = processor.process(request, ModelDtype::Float32).await?;
+    let items = processed.features.into_iter().map(|feature| ItemLayout {
+        modality: feature.modality,
+        mm_hash: feature.mm_hash.unwrap_or(feature.identifier),
+        range: feature.mm_position,
+    });
+    Ok(PromptLayout {
+        prompt_token_ids: processed.prompt_token_ids,
+        items: items.collect(),
+    })
+}
+
+/// The default [`MmProcessor::process_at_placeholders`]: process the items in a
+/// prompt of their markers alone, and compare what each expands to.
+async fn process_placed_by_expanding<P: MmProcessor + ?Sized>(
+    processor: &P,
+    request: PlacedRequest<'_>,
+    dtype: ModelDtype,
+) -> Result<MmFeatures> {
+    let mut prompt = Vec::new();
+    let mut media = Vec::with_capacity(request.media.len());
+    let mut declared = Vec::with_capacity(request.media.len());
+    for item in request.media {
+        let modality = media_part_limit_modality(&item.part)
+            .ok_or_else(|| multimodal!("media item without a payload"))?;
+        let support = (processor.modalities().get(&modality))
+            .ok_or_else(|| processor.unsupported_modality(modality))?;
+        prompt.extend_from_slice(&support.marker_token_ids);
+        media.push(item.part);
+        declared.push((item.offset, item.length, item.expected_mm_hash));
+    }
+    let mut processed = processor
+        .process(
+            MmRequest {
+                prompt_token_ids: prompt,
+                media,
+                max_model_len: request.token_budget,
+                mm_cache: request.mm_cache,
+            },
+            dtype,
+        )
+        .await?;
+    if processed.features.len() != declared.len() {
+        bail_multimodal!(
+            "{} features for {} media items",
+            processed.features.len(),
+            declared.len()
+        );
+    }
+    for (index, (feature, (offset, length, mm_hash))) in
+        izip!(&mut processed.features, declared).enumerate()
+    {
+        if let Some(expected) = mm_hash
+            && feature.mm_hash.as_deref() != Some(&expected)
+        {
+            bail_invalid_preprocessed_multimodal!(
+                "image placeholder[{index}] mm_hash mismatch: wire declared `{expected}`, worker computed `{}`",
+                feature.mm_hash.as_deref().unwrap_or_default()
+            );
+        }
+        let own = &mut feature.mm_position;
+        if length != own.length {
+            bail_invalid_preprocessed_multimodal!(
+                "image placeholder[{index}] length {length} does not match expected {}",
+                own.length
+            );
+        }
+        if request.prompt_token_ids[offset..offset + length]
+            != processed.prompt_token_ids[own.offset..own.offset + own.length]
+        {
+            bail_invalid_preprocessed_multimodal!(
+                "image placeholder[{index}] prompt token_ids at [{offset}..{}) do not match the model's expansion",
+                offset + length
+            );
+        }
+        own.offset = offset;
+    }
+    Ok(processed.features)
+}
+
+/// A loaded model's media path: limits, fetching, and what each kind of
+/// request takes from the processor.
+#[derive(Clone)]
+pub struct MmSupport {
+    pub(crate) processor: Arc<dyn MmProcessor>,
+    pub(crate) connector: Arc<MediaConnector>,
+    pub(crate) tokenizer: DynTokenizer,
+}
+
+impl MmSupport {
+    /// The media path of a model, from the first registered backend that serves
+    /// it, else `llm-multimodal`. `None` for a text-only model.
+    pub fn load(
+        model_id: String,
+        model_type: Option<String>,
+        files: MultimodalConfigFiles<'_>,
+        tokenizer: DynTokenizer,
+        limit_mm_per_prompt: MmLimitPerPrompt,
+        mm_processor_kwargs: &HashMap<String, serde_json::Value>,
+        media_access: &MediaAccess,
+        registry: &MultimodalRegistry,
+    ) -> Result<Option<Self>> {
+        if !registry.backends.is_empty() {
+            let model = MmModel {
+                model_id: &model_id,
+                model_type: model_type.as_deref(),
+                files,
+                tokenizer: tokenizer.clone(),
+                limit_mm_per_prompt: &limit_mm_per_prompt,
+                mm_processor_kwargs,
+                connector: media_connector(media_access)?,
+            };
+            for backend in &registry.backends {
+                if let Some(processor) = backend.load(&model)? {
+                    info!(backend = backend.name(), "loaded multimodal processor");
+                    return Ok(Some(Self {
+                        processor,
+                        connector: model.connector,
+                        tokenizer,
+                    }));
+                }
+            }
+        }
+        let info = MultimodalModelInfo::from_paths(
+            model_id,
+            model_type,
+            files,
+            tokenizer,
+            limit_mm_per_prompt,
+            mm_processor_kwargs,
+            media_access,
+            registry,
+        )?;
+        Ok(info.map(MultimodalModelInfo::into_support))
+    }
+
+    pub fn placeholder_token(&self, modality: MmModality) -> Option<&str> {
+        Some(&self.processor.modalities().get(&modality)?.placeholder)
+    }
+
+    pub(crate) fn encode(
+        &self,
+        prompt: String,
+        media: &[MediaContentPart],
+        add_special_tokens: bool,
+    ) -> Result<Vec<u32>> {
+        let prompt = self.rewrite_rendered_markers(prompt, media);
+        self.tokenizer
+            .encode(&prompt, add_special_tokens)
+            .map_err(|error| multimodal!("{error}"))
+    }
+
+    /// Rewrite the text a template writes for media to their markers, at most
+    /// one occurrence per item, as Python does.
+    pub(super) fn rewrite_rendered_markers(
+        &self,
+        mut prompt: String,
+        media: &[MediaContentPart],
+    ) -> String {
+        for modality in [MmModality::Image, MmModality::Video, MmModality::Audio] {
+            let Some(support) = self.processor.modalities().get(&modality) else {
+                continue;
+            };
+            if let Some(marker) = &support.rendered_marker {
+                let items = media
+                    .iter()
+                    .filter(|part| media_part_limit_modality(part) == Some(modality))
+                    .count();
+                prompt = prompt.replacen(marker, &support.placeholder, items);
+            }
+        }
+        prompt
+    }
+
+    /// Reject items of modalities the model does not take, and more items of
+    /// one than it may take, before any is fetched.
+    pub(super) fn check_items(&self, items: impl IntoIterator<Item = MmModality>) -> Result<()> {
+        let mut counts = HashMap::<MmModality, usize>::new();
+        for modality in items {
+            *counts.entry(modality).or_default() += 1;
+        }
+        for (modality, count) in counts {
+            let support = (self.processor.modalities().get(&modality))
+                .ok_or_else(|| self.processor.unsupported_modality(modality))?;
+            if count > support.limit {
+                return Err(Error::MmLimitExceeded {
+                    modality: modality.as_str().to_owned(),
+                    limit: support.limit,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Features for an engine this process talks to.
+    pub(crate) async fn prepare(
+        &self,
+        request: MmRequest<'_>,
+        dtype: ModelDtype,
+    ) -> Result<ProcessedPrompt> {
+        let count = request.media.len();
+        self.check_items(request.media.iter().filter_map(media_part_limit_modality))?;
+        let processed = self.processor.process(request, dtype).await?;
+        if processed.features.len() != count {
+            bail_multimodal!(
+                "number of built multimodal features {} does not match number of media parts {count}",
+                processed.features.len(),
+            );
+        }
+        Ok(processed)
+    }
+
+    /// Encoded images for a remote worker, their markers expanded.
+    pub(crate) async fn prepare_encoded(
+        &self,
+        request: MmRequest<'_>,
+    ) -> Result<(Vec<u32>, Vec<EncodedImage>)> {
+        self.check_items(request.media.iter().filter_map(media_part_limit_modality))?;
+        let uuids = request
+            .media
+            .iter()
+            .map(encoded_image_uuid)
+            .collect::<Result<Vec<Option<String>>>>()?;
+        let fetched = AsyncMultiModalTracker::new(Arc::clone(&self.connector))
+            .fetch_images(request.media)
+            .await?;
+        let mut images = Vec::with_capacity(fetched.len());
+        for input in fetched {
+            let RawMediaInput::Fetched(raw, _) = input else {
+                bail_multimodal!("an image for a remote worker was not fetched");
+            };
+            images.push(raw.bytes);
+        }
+        // The worker gets the bytes alone, so they are all the layout goes by.
+        let media = images.iter().map(|bytes| MediaContentPart::ImageData {
+            data: bytes.to_vec(),
+            mime_type: None,
+            uuid: None,
+            detail: None,
+        });
+        let layout = self
+            .processor
+            .layout(MmRequest {
+                media: media.collect(),
+                ..request
+            })
+            .await?;
+        if layout.items.len() != images.len() {
+            bail_multimodal!(
+                "number of expanded image placeholders {} does not match number of images {}",
+                layout.items.len(),
+                images.len()
+            );
+        }
+        let images = izip!(images, uuids, layout.items)
+            .map(|(bytes, uuid, item)| EncodedImage {
+                bytes,
+                uuid,
+                mm_hash: item.mm_hash,
+                offset: item.range.offset,
+                length: item.range.length,
+            })
+            .collect();
+        Ok((layout.prompt_token_ids, images))
+    }
+
+    /// Check features the caller preprocessed. `prompt_len` includes all
+    /// expanded placeholders.
+    pub(crate) fn prepare_preprocessed(
+        &self,
+        mut features: MmFeatures,
+        prompt_len: usize,
+    ) -> Result<MmFeatures> {
+        preprocessed::validate_features(&mut features, prompt_len)?;
+        self.check_items(features.iter().map(|feature| feature.modality))?;
+        Ok(features)
+    }
+
+    /// Process media whose markers follow the already expanded `features`, and
+    /// append their features. The prompt before them is left as it is.
+    pub(crate) async fn append_unexpanded(
+        &self,
+        features: &mut MmFeatures,
+        media: Vec<MediaContentPart>,
+        prompt_token_ids: &mut Vec<u32>,
+        dtype: ModelDtype,
+        max_model_len: Option<usize>,
+        mm_cache: Option<&MmCachePins>,
+    ) -> Result<()> {
+        let start = features
+            .iter()
+            .map(|feature| feature.mm_position.offset + feature.mm_position.length)
+            .max()
+            .unwrap_or(0);
+        // Limits count every item of the prompt, not each input kind alone.
+        self.check_items(
+            features
+                .iter()
+                .map(|feature| feature.modality)
+                .chain(media.iter().filter_map(media_part_limit_modality)),
+        )?;
+        let tail = prompt_token_ids.split_off(start);
+        let appended = async {
+            let tail = self.rewrite_tokenized_markers(tail, &media)?;
+            self.prepare(
+                MmRequest {
+                    prompt_token_ids: tail,
+                    media,
+                    // The expanded prefix takes up context the media cannot use.
+                    max_model_len: max_model_len.map(|limit| limit.saturating_sub(start)),
+                    mm_cache,
+                },
+                dtype,
+            )
+            .await
+        }
+        .await
+        .map_err(|source| match start {
+            0 => source,
+            offset => Error::MediaAfterPreprocessed {
+                offset,
+                source: Box::new(source),
+            },
+        })?;
+        prompt_token_ids.extend(appended.prompt_token_ids);
+        preprocessed::validate_batching(features.iter().chain(&appended.features))?;
+        features.extend(appended.features.into_iter().map(|mut feature| {
+            feature.mm_position.offset += start;
+            feature
+        }));
+        Ok(())
+    }
+
+    pub(super) fn rewrite_tokenized_markers(
+        &self,
+        token_ids: Vec<u32>,
+        media: &[MediaContentPart],
+    ) -> Result<Vec<u32>> {
+        let rewrites = |support: &ModalitySupport| support.rendered_marker.is_some();
+        if !self.processor.modalities().values().any(rewrites) {
+            return Ok(token_ids);
+        }
+        let prompt = self
+            .tokenizer
+            .decode(&token_ids, false)
+            .map_err(|error| multimodal!("{error}"))?;
+        let rewritten = self.rewrite_rendered_markers(prompt.clone(), media);
+        if rewritten == prompt {
+            return Ok(token_ids);
+        }
+        self.tokenizer.encode(&rewritten, false).map_err(|error| multimodal!("{error}"))
+    }
+
+    /// Process images whose placeholders the caller has expanded anywhere in
+    /// the prompt, and merge their features into `features`.
+    pub(crate) async fn append_at_placeholders(
+        &self,
+        features: &mut MmFeatures,
+        media: Vec<RawMediaAtPlaceholder>,
+        prompt_token_ids: &[u32],
+        dtype: ModelDtype,
+        max_model_len: Option<usize>,
+        mm_cache: Option<&MmCachePins>,
+    ) -> Result<()> {
+        if media.is_empty() {
+            return Ok(());
+        }
+        let mut media_tokens: usize =
+            features.iter().map(|feature| feature.mm_position.length).sum();
+        for (index, item) in media.iter().enumerate() {
+            let modality = media_part_limit_modality(&item.part).ok_or_else(|| {
+                Error::InvalidPreprocessedMultimodal {
+                    message: "media item with a placeholder must carry a media payload".to_owned(),
+                }
+            })?;
+            if modality != MmModality::Image {
+                bail_invalid_preprocessed_multimodal!(
+                    "media placeholder is only supported for image media, got `{}`",
+                    modality.as_str()
+                );
+            }
+            // A uuid keys the item in place of the hash of its bytes, so a warm
+            // cache would serve it without the bytes `mm_hash` identifies.
+            let has_uuid = matches!(
+                &item.part,
+                MediaContentPart::ImageUrl { uuid: Some(_), .. }
+                    | MediaContentPart::ImageBase64 { uuid: Some(_), .. }
+                    | MediaContentPart::ImageData { uuid: Some(_), .. }
+            );
+            if item.expected_mm_hash.is_some() && has_uuid {
+                bail_invalid_preprocessed_multimodal!(
+                    "image placeholder[{index}] cannot carry both mm_hash and uuid"
+                );
+            }
+            preprocessed::validate_placeholder_span(
+                modality,
+                item.offset,
+                item.length,
+                prompt_token_ids.len(),
+            )?;
+            media_tokens = media_tokens.saturating_add(item.length);
+        }
+        self.check_items(
+            features
+                .iter()
+                .map(|feature| feature.modality)
+                .chain(std::iter::repeat_n(MmModality::Image, media.len())),
+        )?;
+        let text_tokens = prompt_token_ids.len().saturating_sub(media_tokens);
+        let appended = self
+            .processor
+            .process_at_placeholders(
+                PlacedRequest {
+                    prompt_token_ids,
+                    media,
+                    token_budget: max_model_len.map(|limit| limit.saturating_sub(text_tokens)),
+                    mm_cache,
+                },
+                dtype,
+            )
+            .await?;
+        preprocessed::validate_batching(features.iter().chain(&appended))?;
+        features.extend(appended);
+        features.sort_by_key(|feature| feature.mm_position.offset);
+        preprocessed::validate_overlaps(features)
+    }
+}

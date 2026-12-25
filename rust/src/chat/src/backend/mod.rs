@@ -9,7 +9,7 @@ use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
 use vllm_text::{DynTextBackend, GenerationConfigMode, TextBackend};
 
 use crate::error::Result;
-use crate::multimodal::{MediaAccess, MmLimitPerPrompt, MultimodalModelInfo};
+use crate::multimodal::{MediaAccess, MmLimitPerPrompt, MmSupport};
 use crate::output::DynChatOutputProcessor;
 use crate::registry::ModelRegistry;
 use crate::renderer::DynChatRenderer;
@@ -31,9 +31,8 @@ pub trait ChatBackend: Send + Sync {
     /// Return the renderer used for chat-prompt construction.
     fn chat_renderer(&self) -> DynChatRenderer;
 
-    /// Return model files/config needed for request-scoped multimodal
-    /// preprocessing, if supported.
-    fn multimodal_model_info(&self) -> Option<&MultimodalModelInfo> {
+    /// How the model takes media, if it does.
+    fn mm_support(&self) -> Option<MmSupport> {
         None
     }
 

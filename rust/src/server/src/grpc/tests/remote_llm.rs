@@ -277,8 +277,8 @@ impl ChatBackend for FrontendBackend {
         Arc::new(JoinedTextRenderer)
     }
 
-    fn multimodal_model_info(&self) -> Option<&vllm_chat::multimodal::MultimodalModelInfo> {
-        self.0.multimodal_model_info()
+    fn mm_support(&self) -> Option<vllm_chat::multimodal::MmSupport> {
+        self.0.mm_support()
     }
 
     fn new_chat_output_processor(

@@ -13,15 +13,14 @@ use llm_multimodal::{
     PreprocessedEncoderInputs, PromptReplacement, VisionPreprocessingContext,
 };
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
-use vllm_llm::EncodedImage;
 
 use super::expand::expand_prompt_token_ids;
 use super::timing::MM_STAGE_TARGET;
 use super::{
-    MmCachePins, MmModality, MultimodalModelInfo, PreparedMedia, RawMediaInput,
-    VisionModalitySupport,
+    ItemLayout, MmCachePins, MmModality, MmRequest, MultimodalModelInfo, PreparedMedia,
+    PromptLayout, RawMediaInput, VisionModalitySupport,
 };
-use crate::error::{Error, Result, bail_multimodal, multimodal};
+use crate::error::{Error, Result, multimodal};
 
 /// Forward-kwargs name of the primary image encoder input.
 pub(super) const IMAGE_PRIMARY_KEY: &str = "pixel_values";
@@ -43,10 +42,8 @@ impl MultimodalModelInfo {
         preprocessing_context: VisionPreprocessingContext,
         mm_cache: Option<&MmCachePins>,
     ) -> Result<PreparedMedia> {
-        let support = self
-            .image
-            .as_ref()
-            .ok_or_else(|| self.unsupported_modality(MmModality::Image))?;
+        let support =
+            self.image.as_ref().ok_or_else(|| self.unserved_modality(MmModality::Image))?;
 
         self.prepare_media(
             Modality::Image,
@@ -136,24 +133,16 @@ impl MultimodalModelInfo {
         .map_err(|error| multimodal!("image preprocessing task failed: {error}"))?
     }
 
-    /// Expand the image placeholders of a prompt whose images a remote worker
-    /// preprocesses. Returns the encoded images in prompt order.
-    pub(super) async fn expand_encoded_images(
-        &self,
-        media_parts: Vec<MediaContentPart>,
-        prompt_token_ids: &mut Vec<u32>,
-        max_model_len: Option<usize>,
-    ) -> Result<Vec<EncodedImage>> {
-        self.validate_mm_limits(&media_parts)?;
-        let uuids = media_parts.iter().map(encoded_image_uuid).collect::<Result<Vec<_>>>()?;
-        let support = self
-            .image
-            .as_ref()
-            .ok_or_else(|| self.unsupported_modality(MmModality::Image))?;
-        let context = self.vision_preprocessing_context(prompt_token_ids, max_model_len);
+    /// Expand the image markers of a prompt, preprocessing no more than that
+    /// takes.
+    pub(super) async fn image_layout(&self, request: MmRequest<'_>) -> Result<PromptLayout> {
+        let support =
+            self.image.as_ref().ok_or_else(|| self.unserved_modality(MmModality::Image))?;
+        let mut prompt_token_ids = request.prompt_token_ids;
+        let context = self.vision_preprocessing_context(&prompt_token_ids, request.max_model_len);
 
-        let mut frames = Vec::with_capacity(media_parts.len());
-        for input in self.media_tracker().fetch_images(media_parts).await? {
+        let mut frames = Vec::with_capacity(request.media.len());
+        for input in self.media_tracker().fetch_images(request.media).await? {
             frames.push(self.decode_image_input(input, None).await?);
         }
         let prepared = PreparedMedia::from_preprocessed(
@@ -162,25 +151,18 @@ impl MultimodalModelInfo {
             self.image_replacements(support, &frames, context).await?,
             Vec::new(),
         );
-        let ranges = expand_prompt_token_ids(prompt_token_ids, &[prepared])?
+        let ranges = expand_prompt_token_ids(&mut prompt_token_ids, &[prepared])?
             .remove(&Modality::Image)
             .unwrap_or_default();
-        if ranges.len() != frames.len() {
-            bail_multimodal!(
-                "number of expanded image placeholders {} does not match number of images {}",
-                ranges.len(),
-                frames.len()
-            );
-        }
-        Ok(izip!(frames, uuids, ranges)
-            .map(|(frame, uuid, range)| EncodedImage {
-                bytes: frame.raw_bytes.clone(),
-                uuid,
-                mm_hash: format!("content:{}", frame.hash),
-                offset: range.offset,
-                length: range.length,
-            })
-            .collect())
+        let items = izip!(frames, ranges).map(|(frame, range)| ItemLayout {
+            modality: MmModality::Image,
+            mm_hash: format!("content:{}", frame.hash),
+            range,
+        });
+        Ok(PromptLayout {
+            prompt_token_ids,
+            items: items.collect(),
+        })
     }
 
     /// The replacements of the images: from their sizes where those settle
@@ -229,7 +211,7 @@ impl MultimodalModelInfo {
 
 /// The caller's uuid for an image a remote worker preprocesses, which must need
 /// no more than its encoded bytes.
-fn encoded_image_uuid(part: &MediaContentPart) -> Result<Option<String>> {
+pub(super) fn encoded_image_uuid(part: &MediaContentPart) -> Result<Option<String>> {
     let (uuid, max_long_side_pixel) = match part {
         MediaContentPart::ImageUrl {
             uuid,

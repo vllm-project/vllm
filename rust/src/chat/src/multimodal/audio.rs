@@ -32,10 +32,8 @@ impl MultimodalModelInfo {
         sources: Vec<(RawMediaInput<AudioSource>, String)>,
         mm_cache: Option<&MmCachePins>,
     ) -> Result<PreparedMedia> {
-        let support = self
-            .audio
-            .as_ref()
-            .ok_or_else(|| self.unsupported_modality(MmModality::Audio))?;
+        let support =
+            self.audio.as_ref().ok_or_else(|| self.unserved_modality(MmModality::Audio))?;
 
         self.prepare_media(
             Modality::Audio,

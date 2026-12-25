@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 asynk-strim-attr.workspace = true
 chrono.workspace = true
 easy-ext.workspace = true
