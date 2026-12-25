@@ -449,7 +449,13 @@ impl Tokenizer for TiktokenTokenizer {
                     self.metadata.non_special_added_tokens.iter().map(String::as_str).collect();
                 match &self.backend {
                     Backend::Riptoken(backend) => backend.inner.encode(text, &allowed_special),
-                    Backend::TiktokenRs(backend) => backend.inner.encode(text, &allowed_special).0,
+                    Backend::TiktokenRs(backend) => {
+                        backend
+                            .inner
+                            .encode(text, &allowed_special)
+                            .map_err(|error| backend!("tiktoken-rs failed to encode: {error}"))?
+                            .0
+                    }
                 }
             }
             AddedTokens::None => match &self.backend {

@@ -1279,6 +1279,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fancy-regex"
+version = "0.19.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d301f5bf187b3c295fce6468d3875037a0bccc5f6b151c63cac2f85babf21912"
+dependencies = [
+ "bit-set 0.8.0",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "fast_image_resize"
 version = "6.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4441,7 +4452,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
- "tiktoken-rs",
+ "tiktoken-rs 0.9.1",
 ]
 
 [[package]]
@@ -4535,6 +4546,20 @@ dependencies = [
  "lazy_static",
  "regex",
  "rustc-hash 1.1.0",
+]
+
+[[package]]
+name = "tiktoken-rs"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2aeff724640cfe13037336ddf35befdffd2909cbdb65cf041cc8a4cf8c584cfa"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bstr",
+ "fancy-regex 0.19.2",
+ "regex",
+ "rustc-hash 2.1.5",
 ]
 
 [[package]]
@@ -5205,12 +5230,12 @@ dependencies = [
  "rayon",
  "reqwest 0.12.28",
  "rlimit",
- "rustc-hash 1.1.0",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "thiserror",
  "thiserror-ext",
- "tiktoken-rs",
+ "tiktoken-rs 0.12.1",
  "tokenizers",
  "tokio",
  "tracing",
@@ -5643,7 +5668,7 @@ dependencies = [
  "json5",
  "reqwest 0.12.28",
  "riptoken",
- "rustc-hash 1.1.0",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "smallvec",
@@ -5651,7 +5676,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "thiserror-ext",
- "tiktoken-rs",
+ "tiktoken-rs 0.12.1",
  "tokenizers",
  "tokio",
  "tracing",
