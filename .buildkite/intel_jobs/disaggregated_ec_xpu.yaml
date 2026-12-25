@@ -4,27 +4,41 @@ depends_on:
 steps:
 - label: ':nvidia: (L4) Scale-out EC Connector E2E'
   key: scale-out-ec-e2e-2-gpus
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 80
   num_devices: 2
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 2+
-    mem: 16+
-  _raw_old_commands:
-  - bash tests/entrypoints/e2e/scale_out/ec_integration/run_scale_out_ec_e2e_test.sh
+  resource_claim_template: b70-2
   source_file_dependencies:
   - vllm/distributed/ec_transfer/
   - vllm/entrypoints/scale_out/
   - tests/entrypoints/e2e/scale_out/ec_integration/
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'bash tests/entrypoints/e2e/scale_out/ec_integration/run_scale_out_ec_e2e_test.sh || true'
+  - bash tests/entrypoints/e2e/scale_out/ec_integration/run_scale_out_ec_e2e_test.sh || true
+- label: ':nvidia: (L4) EC CPU Connector NIXL P2P (2 GPUs)'
+  key: ec-cpu-connector-nixl-p2p-2-gpus
+  device: intel_gpu_k8s
+  timeout_in_minutes: 60
+  num_devices: 2
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+  resource_claim_template: b70-2
+  source_file_dependencies:
+  - vllm/config/ec_transfer.py
+  - vllm/distributed/ec_transfer/
+  - vllm/utils/host_memory.py
+  - vllm/v1/core/encoder_cache_manager.py
+  - vllm/v1/core/sched/scheduler.py
+  - vllm/v1/worker/gpu/ec_connector.py
+  - vllm/v1/worker/gpu/mm/
+  - vllm/v1/worker/gpu/model_runner.py
+  - vllm/v1/worker/mm_encoder_model_runner.py
+  - examples/disaggregated/disaggregated_encoder/disagg_epd_proxy.py
+  - tests/v1/ec_connector/integration/test_nixl_failure.py
+  commands:
+  - pytest --continue-on-collection-errors -v -s tests/v1/ec_connector/integration/test_nixl_failure.py || true

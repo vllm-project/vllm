@@ -4,23 +4,14 @@ depends_on:
 steps:
 - label: ':nvidia: (H200 MIG 35GB) Quantization'
   key: quantization-xpu
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 240
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - export PYTHONPATH=/opt/quantization-deps$${PYTHONPATH:+:$$PYTHONPATH}
-  - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s tests/quantization/ --ignore tests/quantization/test_blackwell_moe.py --ignore tests/quantization/test_rocm_moe.py -k 'not test_compressed_tensors_w4a8_fp8'
+  resource_claim_template: b70-1
   source_file_dependencies:
   - csrc/
   - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
@@ -31,32 +22,24 @@ steps:
   - vllm/models/deepseek_v41/quant_config.py
   - vllm/utils/humming.py
   - vllm/v1/attention/ops/int4_per_token_head.py
+  - vllm/v1/attention/ops/turboquant_soa/triton_turboquant_store.py
   - tests/quantization
+  - tests/config_utils.py
   - tests/single_rank_group.py
   - requirements/test/quantization_deps_cuda.txt
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'export PYTHONPATH=/opt/quantization-deps$${PYTHONPATH:+:$$PYTHONPATH} || true &&
-    VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest --continue-on-collection-errors -v -s tests/quantization/ --ignore tests/quantization/test_blackwell_moe.py --ignore tests/quantization/test_rocm_moe.py -k not test_compressed_tensors_w4a8_fp8 || true'
+  - export PYTHONPATH=/opt/quantization-deps$${PYTHONPATH:+:$$PYTHONPATH} || true
+  - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest --continue-on-collection-errors -v -s tests/quantization/ --ignore tests/quantization/test_blackwell_moe.py --ignore tests/quantization/test_rocm_moe.py -k 'not test_compressed_tensors_w4a8_fp8' || true
 - label: ':nvidia: (H200 MIG 35GB) Quantized Fusions'
   key: quantized-fusions
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 40
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - pytest -v -s tests/fusion/
+  resource_claim_template: b70-1
   source_file_dependencies:
   - tests/fusion
   - vllm/model_executor/layers/fusion
@@ -64,27 +47,17 @@ steps:
   - vllm/model_executor/layers/quantization/compressed_tensors
   - vllm/model_executor/layers/quantization/modelopt.py
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/fusion/ || true'
+  - pytest --continue-on-collection-errors -v -s tests/fusion/ || true
 - label: ':nvidia: (B200) Quantized MoE'
   key: quantized-moe-test-b200
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 240
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - pytest -v -s tests/quantization/test_blackwell_moe.py tests/quantization/test_auto_round.py::test_mxfp4_moe_rejects_incompatible_activation_in_llm tests/quantization/test_auto_round.py::test_mxfp4_moe_retains_bf16_activation_after_model_loading tests/quantization/test_keep_param_objects.py 'tests/quantization/test_online.py::test_online_moe_stages_quantized_weights_for_humming[False-mxfp4-True]' 'tests/quantization/test_online.py::test_online_moe_stages_quantized_weights_for_humming[True-mxfp4-True]' tests/quantization/test_online.py::test_quark_mxfp4_humming_activation_override_is_layer_local tests/model_executor/model_loader/test_reload_moe_kernels.py tests/benchmarks/test_forward_cli.py::test_bench_forward_muse_synthetic_routing
+  resource_claim_template: b70-1
   source_file_dependencies:
   - tests/quantization/test_blackwell_moe.py
   - tests/quantization/test_auto_round.py
@@ -113,28 +86,18 @@ steps:
   - vllm/distributed/localization.py
   - vllm/v1/attention/backends/flashinfer.py
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/quantization/test_blackwell_moe.py tests/quantization/test_auto_round.py::test_mxfp4_moe_rejects_incompatible_activation_in_llm tests/quantization/test_auto_round.py::test_mxfp4_moe_retains_bf16_activation_after_model_loading tests/quantization/test_keep_param_objects.py "tests/quantization/test_online.py::test_online_moe_stages_quantized_weights_for_humming[False-mxfp4-True]" "tests/quantization/test_online.py::test_online_moe_stages_quantized_weights_for_humming[True-mxfp4-True]" tests/quantization/test_online.py::test_quark_mxfp4_humming_activation_override_is_layer_local tests/model_executor/model_loader/test_reload_moe_kernels.py tests/benchmarks/test_forward_cli.py::test_bench_forward_muse_synthetic_routing || true'
+  - pytest --continue-on-collection-errors -v -s tests/quantization/test_blackwell_moe.py tests/quantization/test_auto_round.py::test_mxfp4_moe_rejects_incompatible_activation_in_llm tests/quantization/test_auto_round.py::test_mxfp4_moe_retains_bf16_activation_after_model_loading tests/quantization/test_keep_param_objects.py 'tests/quantization/test_online.py::test_online_moe_stages_quantized_weights_for_humming[False-mxfp4-True]' 'tests/quantization/test_online.py::test_online_moe_stages_quantized_weights_for_humming[True-mxfp4-True]' tests/quantization/test_online.py::test_quark_mxfp4_humming_activation_override_is_layer_local tests/model_executor/model_loader/test_reload_moe_kernels.py tests/benchmarks/test_forward_cli.py::test_bench_forward_muse_synthetic_routing || true
 - label: ':nvidia: (H200 MIG 35GB) Quantized Models'
   key: quantized-models-test
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 130
   parallelism: 3
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 24+
-  automatic_shard: true
-  _raw_old_commands:
-  - pytest -v -s tests/models/quantization tests/quantization/test_fp8_dequant.py
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/model_executor/layers/quantization
   - vllm/model_executor/layers/sparse_attn_indexer.py
@@ -147,6 +110,5 @@ steps:
   - tests/quantization/test_fp8_dequant.py
   - tests/single_rank_group.py
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/models/quantization tests/quantization/test_fp8_dequant.py --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true'
+  - export PYTEST_ADDOPTS="--num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB" || true
+  - pytest --continue-on-collection-errors -v -s tests/models/quantization tests/quantization/test_fp8_dequant.py || true

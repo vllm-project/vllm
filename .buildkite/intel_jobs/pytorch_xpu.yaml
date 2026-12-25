@@ -4,22 +4,14 @@ depends_on:
 steps:
 - label: ':nvidia: (H200 MIG 35GB) PyTorch Compilation'
   key: pytorch-compilation-unit-tests
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 60
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - pytest -s -v tests/compile/ --ignore-glob='tests/compile/*/*'
+  resource_claim_template: b70-1
   source_file_dependencies: &pytorch-compilation-deps
   - vllm/__init__.py
   - vllm/_aiter_ops.py
@@ -48,50 +40,30 @@ steps:
   - vllm/v1/
   - tests/compile
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -s -v tests/compile/ --ignore-glob="tests/compile/*/*" || true'
+  - pytest --continue-on-collection-errors -s -v tests/compile/ --ignore-glob='tests/compile/*/*' || true
 - label: ':nvidia: (H200 MIG 35GB) PyTorch Compilation / Dynamic Shapes'
   key: pytorch-compilation-dynamic-shapes
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 60
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - pytest -s -v tests/compile/dynamic_shapes/
+  resource_claim_template: b70-1
   source_file_dependencies: *pytorch-compilation-deps
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -s -v tests/compile/dynamic_shapes/ || true'
+  - pytest --continue-on-collection-errors -s -v tests/compile/dynamic_shapes/ || true
 - label: ':nvidia: (H200 MIG 18GB) PyTorch Compilation H100 Cases'
   key: pytorch-compilation-unit-tests-h100
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 60
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - find tests/compile/h100/ -name 'test_*.py' -print0 | xargs -0 -n1 -I{} pytest -s -v '{}'
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/__init__.py
   - vllm/_aiter_ops.py
@@ -120,28 +92,17 @@ steps:
   - vllm/v1/
   - tests/compile/h100/
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'find tests/compile/h100/ -name '\''test_*.py'\'' -print0 | xargs -0 -I{} pytest --continue-on-collection-errors -s -v '\''{}'\'' || true'
+  - find tests/compile/h100/ -name 'test_*.py' -print0 | xargs -0 -n1 -I{} pytest --continue-on-collection-errors -s -v '{}' || true
 - label: ':nvidia: (L4) PyTorch Compilation Passes'
   key: pytorch-compilation-passes-unit-tests
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 90
   num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - pytest -s -v tests/compile/passes --ignore tests/compile/passes/distributed
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/__init__.py
   - vllm/_aiter_ops.py
@@ -170,27 +131,17 @@ steps:
   - vllm/v1/
   - tests/compile/passes
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -s -v tests/compile/passes --ignore tests/compile/passes/distributed || true'
+  - pytest --continue-on-collection-errors -s -v tests/compile/passes --ignore tests/compile/passes/distributed || true
 - label: ':nvidia: (H200 MIG 35GB) PyTorch Fullgraph'
   key: pytorch-fullgraph-test
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 180
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - pytest -v -s tests/compile/fullgraph --ignore=tests/compile/fullgraph/test_full_cudagraph.py
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/__init__.py
   - vllm/_aiter_ops.py
@@ -220,28 +171,17 @@ steps:
   - tests/compile
   - csrc/
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/compile/fullgraph --ignore=tests/compile/fullgraph/test_full_cudagraph.py || true'
+  - pytest --continue-on-collection-errors -v -s tests/compile/fullgraph --ignore=tests/compile/fullgraph/test_full_cudagraph.py || true
 - label: ':nvidia: (L4) PyTorch Fullgraph CUDAGraph Compatibility'
   key: pytorch-fullgraph-cudagraph-l4-compatibility
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 120
   num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - pytest -s -v tests/compile/fullgraph/test_full_cudagraph.py
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/__init__.py
   - vllm/_aiter_ops.py
@@ -270,30 +210,18 @@ steps:
   - vllm/v1/
   - tests/compile
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -s -v tests/compile/fullgraph/test_full_cudagraph.py || true'
+  - pytest --continue-on-collection-errors -s -v tests/compile/fullgraph/test_full_cudagraph.py || true
 - label: ':nvidia: (H200 MIG 18GB) PyTorch Nightly Dependency Override Check'
   key: pytorch-nightly-dependency-override-check
-  device: intel_gpu
+  device: intel_gpu_k8s
+  num_devices: 1
   optional: true
   soft_fail: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - bash tests/standalone_tests/pytorch_nightly_dependency.sh
+  resource_claim_template: b70-1
   source_file_dependencies:
   - requirements/test/nightly-torch.txt
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'bash tests/standalone_tests/pytorch_nightly_dependency.sh || true'
+  - bash tests/standalone_tests/pytorch_nightly_dependency.sh || true

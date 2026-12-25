@@ -4,28 +4,18 @@ depends_on:
 steps:
 - label: ':nvidia: (H200 MIG 18GB) Benchmarks CLI'
   key: benchmarks-cli-test-xpu
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 110
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - pytest -v -s tests/benchmarks/
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
   - rust/
   - tests/benchmarks/
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/benchmarks/ || true'
+  - pytest --continue-on-collection-errors -v -s tests/benchmarks/ || true

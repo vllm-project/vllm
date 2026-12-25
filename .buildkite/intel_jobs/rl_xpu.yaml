@@ -4,29 +4,18 @@ depends_on:
 steps:
 - label: ':nvidia: (H200 MIG 35GB) RL Entrypoints'
   key: rl-entrypoints-tests
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 80
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - pytest -v -s tests/entrypoints/unit_tests/rl/weight_transfer
-  - VLLM_WORKER_MULTIPROC_METHOD=spawn pytest -v -s tests/entrypoints/unit_tests/rl --ignore=tests/entrypoints/unit_tests/rl/weight_transfer
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
   - tests/entrypoints/unit_tests/rl
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/rl/weight_transfer || true &&
-    VLLM_WORKER_MULTIPROC_METHOD=spawn pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/rl --ignore=tests/entrypoints/unit_tests/rl/weight_transfer || true'
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/rl/weight_transfer || true
+  - VLLM_WORKER_MULTIPROC_METHOD=spawn pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/rl --ignore=tests/entrypoints/unit_tests/rl/weight_transfer || true

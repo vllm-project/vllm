@@ -4,23 +4,14 @@ depends_on:
 steps:
 - label: ':nvidia: (H100) V1 Attention'
   key: v1-attention-h100-mi300
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 170
+  num_devices: 1
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - pytest -v -s tests/v1/attention
-  - pytest -v -s tests/models/hy_v4/test_flash_swa_kv_cache_dtype.py
+  resource_claim_template: b70-1
   source_file_dependencies:
   - vllm/config/attention.py
   - vllm/model_executor/layers/dash_attention.py
@@ -35,37 +26,36 @@ steps:
   - tests/v1/attention
   - vllm/models/hy_v4_flash/nvidia/
   - tests/models/hy_v4/test_flash_swa_kv_cache_dtype.py
+  - tests/distributed/test_dcp_direct_a2a_lse_reduce.py
+  - tests/distributed/test_dcp_a2a.py
+  - tests/distributed/test_flashinfer_dcp.py
+  - csrc/attention/dcp_utils/
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/v1/attention || true &&
-    pytest --continue-on-collection-errors -v -s tests/models/hy_v4/test_flash_swa_kv_cache_dtype.py || true'
+  - pytest --continue-on-collection-errors -v -s tests/v1/attention || true
+  - pytest --continue-on-collection-errors -v -s tests/models/hy_v4/test_flash_swa_kv_cache_dtype.py || true
+  - pytest --continue-on-collection-errors -v -s tests/distributed/test_dcp_a2a.py::TestPackedA2AKernels tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_dcp_workspace_covers_decode_width tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_dcp_chunk_workspace_alignment_covers_interleave tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_sparse_mla_workspace_preserves_non_dcp_size tests/distributed/test_flashinfer_dcp.py::test_dcp_valid_token_mask || true
 - label: ':nvidia: (B200) ShardQ Metadata'
   key: shardq-metadata-b200
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 20
   num_devices: 2
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 2+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - pytest -v -s tests/v1/attention/test_shardq.py -k builder_selects
+  resource_claim_template: b70-2
   source_file_dependencies:
   - vllm/config/attention.py
   - vllm/model_executor/layers/attention/
   - vllm/v1/attention/
   - vllm/v1/hisparse/
   - tests/v1/attention/test_shardq.py
+  - vllm/v1/attention/ops/dcp_shardq/
+  - vllm/v1/attention/ops/shardq.py
+  - vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py
+  - vllm/model_executor/layers/attention/sparse_mla_attention.py
+  - vllm/models/kimi_k3/nvidia/dsa.py
+  - tests/v1/attention/test_dcp_shardq.py
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/v1/attention/test_shardq.py -k builder_selects || true'
+  - pytest --continue-on-collection-errors -v -s tests/v1/attention/test_shardq.py -k builder_selects || true
+  - pytest --continue-on-collection-errors -v -s tests/v1/attention/test_dcp_shardq.py::test_dsa_layer_runs_dcp_prefill_as_shardq -k trtllm || true

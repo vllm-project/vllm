@@ -4,23 +4,14 @@ depends_on:
 steps:
 - label: ':nvidia: (L4) [Nightly] Qwen4 Exp SP'
   key: qwen4-exp-sp-tests-4-gpus
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 60
   num_devices: 4
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 4+
-    mem: 24+
-  automatic_shard: true
-  _raw_old_commands:
-  - pytest -v -s tests/models/qwen4_exp/test_tpsp.py
+  resource_claim_template: b70-4
   source_file_dependencies:
   - vllm/config/parallel.py
   - vllm/models/common/ops/sequence_parallel.py
@@ -30,35 +21,18 @@ steps:
   - tests/models/qwen4_exp/test_ple.py
   - tests/models/qwen4_exp/test_tpsp.py
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/models/qwen4_exp/test_tpsp.py || true'
+  - pytest --continue-on-collection-errors -v -s tests/models/qwen4_exp/test_tpsp.py || true
 - label: ':nvidia: (L4) Distributed Models'
   key: distributed-model-tests-2-gpus-xpu
-  device: intel_gpu
-  timeout_in_minutes: 140
+  device: intel_gpu_k8s
+  timeout_in_minutes: 70
   parallelism: 4
   num_devices: 2
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 2+
-    mem: 24+
-  automatic_shard: true
-  _raw_old_commands:
-  - TARGET_TEST_SUITE=L4 pytest tests/basic_correctness/ -v -s -m 'distributed(num_gpus=2)'
-  - CUDA_VISIBLE_DEVICES=0,1 pytest -v -s tests/model_executor/model_loader/test_sharded_state_loader.py -m '(not slow_test)'
-  - pytest tests/models/transformers/test_backend.py -v -s -m 'distributed(num_gpus=2)'
-  - pytest tests/models/language -v -s -m 'distributed(num_gpus=2)'
-  - pytest tests/models/multimodal -v -s -m 'distributed(num_gpus=2)' --ignore tests/models/multimodal/generation/test_whisper.py
-  - VLLM_WORKER_MULTIPROC_METHOD=spawn pytest tests/models/multimodal/generation/test_whisper.py -v -s -m 'distributed(num_gpus=2)'
-  - VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest -v -s tests/models/test_pp_equivalence.py -m 'distributed(num_gpus=2)'
+  resource_claim_template: b70-2
   source_file_dependencies:
   - vllm/model_executor/model_loader/sharded_state_loader.py
   - vllm/model_executor/models/
@@ -68,35 +42,25 @@ steps:
   - tests/model_executor/model_loader/test_sharded_state_loader.py
   - tests/models/
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'test "$$BUILDKITE_PARALLEL_JOB" == "0" || TARGET_TEST_SUITE=L4 pytest --continue-on-collection-errors tests/basic_correctness/ -v -s -m distributed(num_gpus=2) || true &&
-    test "$$BUILDKITE_PARALLEL_JOB" == "0" || CUDA_VISIBLE_DEVICES=0,1 pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_sharded_state_loader.py -m not slow_test || true &&
-    test "$$BUILDKITE_PARALLEL_JOB" == "1" || pytest --continue-on-collection-errors tests/models/transformers/test_backend.py -v -s -m distributed(num_gpus=2) || true &&
-    test "$$BUILDKITE_PARALLEL_JOB" == "1" || pytest --continue-on-collection-errors tests/models/language -v -s -m distributed(num_gpus=2) || true &&
-    test "$$BUILDKITE_PARALLEL_JOB" == "2" || pytest --continue-on-collection-errors tests/models/multimodal -v -s -m distributed(num_gpus=2) --ignore tests/models/multimodal/generation/test_whisper.py || true &&
-    test "$$BUILDKITE_PARALLEL_JOB" == "2" || VLLM_WORKER_MULTIPROC_METHOD=spawn pytest --continue-on-collection-errors tests/models/multimodal/generation/test_whisper.py -v -s -m distributed(num_gpus=2) || true &&
-    test "$$BUILDKITE_PARALLEL_JOB" == "3" || VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest --continue-on-collection-errors -v -s tests/models/test_pp_equivalence.py -m distributed(num_gpus=2) || true'
+  - export PYTEST_ADDOPTS="--num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB" || true
+  - TARGET_TEST_SUITE=L4 pytest --continue-on-collection-errors tests/basic_correctness/ -v -s -m 'distributed(num_gpus=2)' || true
+  - CUDA_VISIBLE_DEVICES=0,1 pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_sharded_state_loader.py -m '(not slow_test)' || true
+  - pytest --continue-on-collection-errors tests/models/transformers/test_backend.py -v -s -m 'distributed(num_gpus=2)' || true
+  - pytest --continue-on-collection-errors tests/models/language -v -s -m 'distributed(num_gpus=2)' || true
+  - pytest --continue-on-collection-errors tests/models/multimodal -v -s -m 'distributed(num_gpus=2)' --ignore tests/models/multimodal/generation/test_whisper.py || true
+  - VLLM_WORKER_MULTIPROC_METHOD=spawn pytest --continue-on-collection-errors tests/models/multimodal/generation/test_whisper.py -v -s -m 'distributed(num_gpus=2)' || true
+  - VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest --continue-on-collection-errors -v -s tests/models/test_pp_equivalence.py -m 'distributed(num_gpus=2)' || true
 - label: ':nvidia: (L4) [Nightly] PP Equivalence'
   key: pp-equivalence-4-gpus
-  device: intel_gpu
+  device: intel_gpu_k8s
   timeout_in_minutes: 480
   parallelism: 4
   num_devices: 4
   optional: true
-  working_dir: "."
-  no_plugin: true
+  working_dir: /vllm-workspace/
   env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
     VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 4+
-    mem: 24+
-  automatic_shard: true
-  _raw_old_commands:
-  - VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest -v -s tests/models/test_pp_equivalence.py -m 'distributed(num_gpus=4)'
+  resource_claim_template: b70-4
   source_file_dependencies:
   - vllm/model_executor/models/
   - vllm/distributed/
@@ -105,6 +69,5 @@ steps:
   - tests/models/registry.py
   - tests/models/utils.py
   commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest --continue-on-collection-errors -v -s tests/models/test_pp_equivalence.py -m distributed(num_gpus=4) --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT || true'
+  - export PYTEST_ADDOPTS="--num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB" || true
+  - VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest --continue-on-collection-errors -v -s tests/models/test_pp_equivalence.py -m 'distributed(num_gpus=4)' || true
