@@ -106,7 +106,14 @@ pub struct ChatRequestProcessor {
     /// One permit per request preparing media, which holds the fetched media
     /// and processed tensors until its features are built.
     media_permits: Semaphore,
+    /// One permit per render job. Rendering is CPU-bound, but Tokio's blocking
+    /// pool starts up to 512 threads, and a renderer that tokenizes leaves a
+    /// fastokens cache of 16 MiB or more on each thread it runs on.
+    render_permits: Arc<Semaphore>,
 }
+
+/// Cap on concurrent render jobs, for hosts with more cores.
+const MAX_RENDER_CONCURRENCY: usize = 32;
 
 static OUTPUT_GRAMMAR_SKIPPED_ONCE: Once = Once::new();
 
@@ -128,6 +135,11 @@ impl ChatRequestProcessor {
             exclude_tools_when_tool_choice_none: false,
             mm_processor_cache: None,
             media_permits: Semaphore::new(Semaphore::MAX_PERMITS),
+            render_permits: Arc::new(Semaphore::new(
+                std::thread::available_parallelism()
+                    .map_or(MAX_RENDER_CONCURRENCY, NonZeroUsize::get)
+                    .min(MAX_RENDER_CONCURRENCY),
+            )),
         }
     }
 
@@ -282,7 +294,11 @@ impl ChatRequestProcessor {
         {
             return Err(Error::UnsupportedRequestChatTemplate);
         }
+        let permit = (Arc::clone(&self.render_permits).acquire_owned().await)
+            .expect("render permits are never closed");
         let (mut rendered, prompt_text, request) = tokio::task::spawn_blocking(move || {
+            // Held by the job itself, which keeps running if the request is dropped.
+            let _permit = permit;
             let rendered = renderer.render(&request)?;
             // Taken before media placeholders are expanded, like Python.
             let prompt_text = prompt_text_tokenizer
@@ -691,15 +707,22 @@ impl ChatLlm {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::num::NonZeroU32;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
 
     use thiserror_ext::AsReport;
+    use tokio::sync::Semaphore;
+    use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+    use tokio::time::timeout;
     use vllm_engine_core_client::protocol::dtype::ModelDtype;
-    use vllm_text::TextRequestProcessor;
+    use vllm_text::{Prompt, TextRequestProcessor};
 
     use super::{
-        ChatContentPart, ChatMessage, ChatRequest, ChatRequestProcessor, ParserSelection,
-        load_model_backends,
+        ChatBackend, ChatContentPart, ChatMessage, ChatRenderer, ChatRequest, ChatRequestProcessor,
+        DynChatOutputProcessor, DynChatRenderer, NewChatOutputProcessorOptions, ParserSelection,
+        RenderedPrompt, Result, load_model_backends,
     };
     use crate::parser::reasoning::names;
     use crate::registry::{builtin, test_registry};
@@ -778,6 +801,80 @@ mod tests {
                 "{model_id}"
             );
         }
+    }
+
+    /// Reports each render's request ID when it starts, then blocks until the
+    /// test releases one render.
+    #[derive(Clone)]
+    struct BlockingRenderer {
+        started: UnboundedSender<String>,
+        release: Arc<Mutex<mpsc::Receiver<()>>>,
+    }
+
+    impl ChatRenderer for BlockingRenderer {
+        fn render(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
+            self.started.send(request.request_id.clone()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            Ok(RenderedPrompt {
+                prompt: Prompt::Text(String::new()),
+                media_order: None,
+                effective_template_kwargs: HashMap::new(),
+            })
+        }
+    }
+
+    impl ChatBackend for BlockingRenderer {
+        fn chat_renderer(&self) -> DynChatRenderer {
+            Arc::new(self.clone())
+        }
+
+        fn new_chat_output_processor(
+            &self,
+            _request: &mut ChatRequest,
+            _options: NewChatOutputProcessorOptions,
+        ) -> Result<DynChatOutputProcessor> {
+            unreachable!("the test only renders")
+        }
+    }
+
+    /// A render waits for a permit, and a dropped request's render holds its
+    /// permit until it returns, since a blocking job cannot be cancelled.
+    #[tokio::test]
+    async fn render_waits_for_running_renders_even_if_their_request_is_dropped() {
+        let (started_tx, mut started) = unbounded_channel();
+        let (release, release_rx) = mpsc::channel();
+        let renderer = BlockingRenderer {
+            started: started_tx,
+            release: Arc::new(Mutex::new(release_rx)),
+        };
+        let processor = Arc::new(ChatRequestProcessor {
+            render_permits: Arc::new(Semaphore::new(1)),
+            ..ChatRequestProcessor::new(Arc::new(renderer), None, None)
+        });
+        let prepare = |request_id: &str| {
+            let processor = Arc::clone(&processor);
+            let request = ChatRequest {
+                request_id: request_id.to_string(),
+                ..ChatRequest::for_test()
+            };
+            tokio::spawn(async move { processor.prepare_for_tokenization(request).await })
+        };
+
+        let dropped = prepare("dropped");
+        assert_eq!(started.recv().await.as_deref(), Some("dropped"));
+        dropped.abort();
+        assert!(dropped.await.unwrap_err().is_cancelled());
+
+        let waiting = prepare("waiting");
+        // No signal exists for a render that has not started, so a bounded wait
+        // stands in: with a free permit it starts within milliseconds.
+        let early = timeout(Duration::from_millis(200), started.recv()).await;
+        assert!(early.is_err(), "rendered without a permit");
+
+        release.send(()).unwrap();
+        assert_eq!(started.recv().await.as_deref(), Some("waiting"));
+        release.send(()).unwrap();
+        waiting.await.unwrap().unwrap();
     }
 
     #[test]
