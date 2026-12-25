@@ -91,7 +91,6 @@ vllm serve Qwen/Qwen4-35B-A3B \
     "method": "dflash",
     "model": "tencent/Qwen4-35B-A3B-DSpine2-b8",
     "num_speculative_tokens": 7,
-    "draft_sample_method": "greedy",
     "enable_adaptive_verification": false
   }'
 ```
