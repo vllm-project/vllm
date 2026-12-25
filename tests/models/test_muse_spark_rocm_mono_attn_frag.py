@@ -201,6 +201,7 @@ def _check(nr, ctxs, nreq, swa, kv_fp8, bal=False):
     for _ in range(REPEATS):
         for run, outs in ((launch, runs), (launch_gated, gated)):
             out.fill_(float("nan"))
+            part.fill_(-1)  # NaN partials under no launch's tag: read early, they show
             run(*args)
             epoch.add_(1)
             outs.append(out.clone())

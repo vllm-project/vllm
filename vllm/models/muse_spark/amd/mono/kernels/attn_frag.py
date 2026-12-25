@@ -38,7 +38,7 @@ SWA: vLLM's window (2047, 0), keys qpos - key < 2048, and only keys in the windo
 
 Split: group = (request, kv head), CPG CTAs a group; every split covers all 64 rows (8 tokens x
 8 heads) of its kv head and writes (m, l, unnormalized o) for them (fp32, device scope) + one
-tagged flag a CTA.
+tagged flag a CTA; with `tagged` the partials carry the tag themselves (below).
 
 SWA: CTA j of a group takes tiles [lo_t + j tps, +tps) of 64 keys (tps = ceil(n_t / CPG) at run
 time). 8 waves = 4 row quarters (16 rows) x 2 tile lanes; a step = 2 tiles. K / V tiles: global
@@ -67,6 +67,12 @@ NR / 2 items a CTA. Poll the group's flags, load the partials, merge (max trick;
 without keys for the row has m = -inf) per thread, over lanes and over waves, out = o / l ->
 bf16 (gate_eps, K3: then x rms(x) sigmoid(g) per head) -> attn_o and the same rows as tagged
 pairs (P_AO), which the consumer (K3 stage O, HA ng) polls directly.
+
+`tagged` (SWA, NR = 1): each 4 d of a partial row are two 16 B units, (o0, o1, o2, tag) and (o3, m, l,
+tag), in two planes `[seg][row][d quad]` of the scratch (P_T). A merge thread polls the two units
+it needs, so the split has no store drain and no flag, and the merge no second round trip after the
+flag. It needs a 16 B aligned dwordx4 store to be seen whole or not at all by a dwordx4 load. The
+ISA does not promise that for more than 8 B; it is how gfx950 behaves as far as we could observe.
 
 Descriptor (int64 words, device memory; vllm_desc): 0 q, 1 the KV cache base, 2 its block stride
 in elements (a value), 3 block table, 4 seq_lens, 5 attn_o (out), 6 part (scratch of
@@ -105,6 +111,7 @@ from .dev import (
     CM_DEV,
     CM_NT,
     OOB_BOUND,
+    OOB_DW,
     THREADS,
     WAVES,
     ballot,
@@ -125,6 +132,7 @@ from .dev import (
     permlane_swap,
     readlane,
     rsrc,
+    spin_bounded,
     st_if,
     traced,
     uniform,
@@ -158,7 +166,11 @@ P_ML = BLOCKS * 64 * HD * 4  # (m, l) [seg][row]
 P_SF = P_ML + BLOCKS * 64 * 2 * 4  # one tagged flag a segment
 P_IF = BLOCKS * 64 * (HD + 4) * 8  # one tagged flag an output row
 P_AO = P_IF + 16 * 128 * 8  # attn_o as tagged pairs [row][512 words]
-P_END = P_AO + 128 * 512 * 8
+# tagged partials: 2 planes [seg][row][16 d quads] of 16 B units
+P_T = P_AO + 128 * 512 * 8
+T_SEGS = HKV * SWA_CPG  # split CTAs of one request
+T_PLANE = T_SEGS * 64 * 16  # units a plane
+P_END = P_T + 2 * T_PLANE * 16
 assert P_SF + BLOCKS * 8 <= P_IF
 
 
@@ -194,6 +206,7 @@ def make(
     bal=False,
     gate_eps=None,
     rec=False,
+    tagged=False,
 ):
     """The fragment for NR requests; swa = SWA (window 2048) or full attention; kv_fp8 = an e4m3
     cache. It stages enough page ids a CTA for maxk keys a request (PGN); maxk = the most keys a
@@ -212,11 +225,12 @@ def make(
     gate_eps: the merge publishes bf16(o rms(o) sigmoid(g)) per head (eps in the rms)
     instead of o; `run(..., gate=(g, g_stride))` gives the gate rows (bf16, row
     stride g_stride elements, the output's columns).
-    rec (SWA): geometry records; `run` takes `entry_loads(...)` and the epoch read after it."""
+    rec (SWA): geometry records; `run` takes `entry_loads(...)` and the epoch read after it.
+    tagged (SWA, NR = 1): the split -> merge partials as tagged 16 B units, no flag."""
     assert swa or (nq == NQ and qcm == 0), (
         "full attention: nq / qcm are SWA-only options"
     )
-    assert swa or not rec, "rec: SWA only"
+    assert swa or not (rec or tagged), "rec / tagged: SWA only"
     hooks = {}
     # K / V load cache policy: cached for SWA, nontemporal for full
     KCM = (0 if swa else CM_NT) if kvcm is None else kvcm
@@ -229,6 +243,7 @@ def make(
     assert G * CPG <= BLOCKS
     # a record holds the page ids of one step
     assert not rec or (CPG == SWA_CPG and NR <= REC_NR and PD == 1), (NR, CPG, PD)
+    assert not tagged or (NR == 1 and G * CPG <= T_SEGS), (NR, CPG)
     NI = NR * NQ * NH  # output rows
     if NI >= BLOCKS:
         IPC = NI // BLOCKS
@@ -650,6 +665,38 @@ def make(
                 acc[j] = mfma_bf16(a, pb, acc[j])
         return m, l, acc, kvn
 
+    def t_unit(seg, row, dq):
+        """Dword index of a tagged unit in plane 0 of P_T."""
+        return ((seg * 64 + row) * 16 + dq) * 4
+
+    def t_store(d, tag, seg, row, dq, o, m, l):
+        """tagged: 4 d of a partial row (o, with the row's m and l) as two 16 B units."""
+        i = t_unit(seg, row, dq)
+        res = rsrc(d.part + fx.Int64(P_T))
+        for plane, unit in enumerate((o[:3], (o[3], m, l))):
+            w = [v.bitcast(fx.Int32) for v in unit]
+            v = fx.Vector.from_elements([*w, tag], fx.Int32)
+            bo.buffer_store(v, res, i + plane * 4 * T_PLANE, cache_modifier=CM_DEV)
+
+    def t_poll(d, tag, health, ok, seg, row, dq):
+        """tagged: wait for the two units of t_store; returns (m, l) and o as int32 vectors
+        (zeros when not ok)."""
+        i = P_T // 4 + t_unit(seg, row, dq)
+        at = [ok.select(x, fx.Int32(OOB_DW)) for x in (i, i + 4 * T_PLANE)]
+
+        def load():
+            v = [ld_vec(d.part, x, 4, CM_DEV, OOB_BOUND) for x in at]
+            return fx.Vector.from_elements(
+                [u[e] for u in v for e in range(4)], fx.Int32
+            )
+
+        def pending(v):
+            return (ok & (v[3] != tag)) | (ok & (v[7] != tag))
+
+        w = spin_bounded(load, pending, health, REGION_IDS["aseg"], seg, tag, tag_at=3)
+        ml = fx.Vector.from_elements([w[5], w[6]], fx.Int32)
+        return ml, fx.Vector.from_elements([w[0], w[1], w[2], w[4]], fx.Int32)
+
     def rec_index(layer, req, jseg):
         return ((fx.Int32(layer) * NR + fx.min(req, NR - 1)) * CPG + jseg) * REC_DW
 
@@ -860,29 +907,39 @@ def make(
                             acc[j][i] * a0 + fx.ptr_load(mrg + mb + 2 + 4 * j + i) * a1
                             for i in range(4)
                         ]
-                        bo.buffer_store(
-                            fx.Vector.from_elements(
-                                [v_.bitcast(fx.Int32) for v_ in ov], fx.Int32
-                            ),
-                            rsrc(po),
-                            ((seg * 64 + m_row) * HD + 16 * j + 4 * g),
-                            cache_modifier=CM_DEV,
-                        )
-                    if g == 0:
-                        bo.buffer_store(
-                            fx.Vector.from_elements(
-                                [mm.bitcast(fx.Int32), lf.bitcast(fx.Int32)], fx.Int32
-                            ),
-                            rsrc(d.part + fx.Int64(P_ML)),
-                            (seg * 64 + m_row) * 2,
-                            cache_modifier=CM_DEV,
-                        )
+                        if const_expr(tagged):
+                            t_store(d, tag, seg, m_row, 4 * j + g, ov, mm, lf)
+                        else:
+                            bo.buffer_store(
+                                fx.Vector.from_elements(
+                                    [v_.bitcast(fx.Int32) for v_ in ov], fx.Int32
+                                ),
+                                rsrc(po),
+                                ((seg * 64 + m_row) * HD + 16 * j + 4 * g),
+                                cache_modifier=CM_DEV,
+                            )
+                    if const_expr(not tagged):
+                        if g == 0:
+                            bo.buffer_store(
+                                fx.Vector.from_elements(
+                                    [mm.bitcast(fx.Int32), lf.bitcast(fx.Int32)],
+                                    fx.Int32,
+                                ),
+                                rsrc(d.part + fx.Int64(P_ML)),
+                                (seg * 64 + m_row) * 2,
+                                cache_modifier=CM_DEV,
+                            )
                 if const_expr(rec):
                     rec_store(entry.recs, own, page, req, jseg, tid)
-                rocdl.s_waitcnt(vmcnt=0, expcnt=0, lgkmcnt=0)
-                gpu.barrier()
-                if tid == 0:
-                    mb_put(tag, d.part + fx.Int64(P_SF), grp * CPG + jseg, fx.Int32(1))
+                if const_expr(tagged):
+                    gpu.barrier()  # the LDS is reused after the split
+                else:
+                    rocdl.s_waitcnt(vmcnt=0, expcnt=0, lgkmcnt=0)
+                    gpu.barrier()
+                    if tid == 0:
+                        mb_put(
+                            tag, d.part + fx.Int64(P_SF), grp * CPG + jseg, fx.Int32(1)
+                        )
 
     def unit_load(d, nleft, kvh, i, nu, pg0, pg1, r16, g):
         """Raw K / V of this wave's unit i (nleft = keys from the unit's first key to the end):
@@ -1373,8 +1430,14 @@ def make(
                 sg = sl + SL * k
                 specs.append((sf, segi(sg), 1))
                 oks.append((sg < nseg) & real)
-            mb_poll(tag, health, specs, REGION_IDS["aseg"], oks=oks)
-            for k in range_constexpr(SPT):
+            if const_expr(tagged):
+                assert SPT == 1, SPT
+                ml, o4 = t_poll(d, tag, health, oks[0], segi(sl), row, dq)
+                mls.append(ml)
+                os_.append(o4)
+            else:
+                mb_poll(tag, health, specs, REGION_IDS["aseg"], oks=oks)
+            for k in range_constexpr(0 if tagged else SPT):
                 seg = segi(sl) + SL * k
                 mls.append(
                     ld_vec_if(
@@ -1512,6 +1575,7 @@ def make(
         + (f"_pc{NCH}" if (not swa and NCH > 1) else "")
         + (f"_g{gate_eps:g}" if gate_eps is not None else "")
         + ("_rec" if rec else "")
+        + ("_tagged" if tagged else "")
         + f"_{_SRC_HASH}",
     )
 

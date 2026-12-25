@@ -543,6 +543,8 @@ def attn_options(S, attn):
         bal=attn == "full" and S // 8 == 2,
         gate_eps=PRE_EPS,
         rec=attn == "swa",
+        # one request only
+        tagged=attn == "swa" and S == 8,
     )
 
 

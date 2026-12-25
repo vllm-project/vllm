@@ -83,6 +83,9 @@ op. 40-128 rows keep vLLM's op.
   and written once (a pinned-buffer copy when first seen during graph capture).
 - Geometry records (K3): an SWA launch leaves seq_len and the page ids behind the descriptor rows
   for the attention split of the group's next SWA layer (`kernels/attn_frag.py`).
+- 8-row SWA launches hand the attention split's partials to the merge as 16 B units that carry
+  the launch's tag. A 16 B load must then see an aligned 16 B store whole: gfx950 does, as far as
+  we have observed, but its ISA does not promise it.
 - q leaves without the QK scale: vLLM's attention applies
   `0.125 * qk_scale_factor` as its softmax scale.
 - Peers: one `cudaMalloc` buffer a rank and build, opened by every rank through
