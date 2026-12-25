@@ -899,6 +899,18 @@ class StockLaunches:
         ]
         assert words[10:] == [attn._k_scale.data_ptr(), attn._v_scale.data_ptr()]
         assert words[8] == nreq
+        # the layer whose geometry record this launch writes: the next SWA layer that
+        # reads the same block table and seq_lens, or none
+        stride, later = words[7] & 0xFFFFFFFF, words[7] >> 32
+        assert stride == md.block_table.stride(0)
+        window = attn.impl.sliding_window
+        expected = -1
+        for j in reversed(range(i + 1, LAST_LAYER + 1)):
+            md_j, attn_j, *_ = _attention_context(self.model.layers[j])
+            ptrs = [md_j.block_table.data_ptr(), md_j.seq_lens.data_ptr()]
+            if attn_j.impl.sliding_window == window and ptrs == words[3:5]:
+                expected = j
+        assert later == (expected if window == (2047, 0) else -1)
         q = _device_view(words[0], (rows, d.q_rows), torch.bfloat16)
         out = _device_view(words[5], (rows, d.q_rows), torch.bfloat16)
         out.copy_(layer.self_attn.attn(q, None, None))
@@ -1009,8 +1021,22 @@ class _AttnFrag:
         return 4096
 
     @staticmethod
+    def table_words() -> int:
+        return 64 * _DESC_WORDS
+
+    @staticmethod
     def vllm_desc(
-        q, kv_cache, block_table, seq_lens, out, part, nreq, scale, k_scale, v_scale
+        q,
+        kv_cache,
+        block_table,
+        seq_lens,
+        out,
+        part,
+        nreq,
+        scale,
+        k_scale,
+        v_scale,
+        next_layer,
     ):
         return [
             q.data_ptr(),
@@ -1020,7 +1046,7 @@ class _AttnFrag:
             seq_lens.data_ptr(),
             out.data_ptr(),
             part.data_ptr(),
-            block_table.stride(0),
+            block_table.stride(0) + (next_layer << 32),
             nreq,
             0,
             k_scale.data_ptr(),

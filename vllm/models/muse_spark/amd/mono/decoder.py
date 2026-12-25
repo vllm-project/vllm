@@ -688,10 +688,11 @@ class _FusedAttention:
     """The fused attention of one build: its output, scratch and descriptor
     tables (`kernels/attn_frag.py`; row i = layer i).
 
-    A table holds pointers and counts only (q, KV cache, block table,
-    seq_lens, output, request count, scale). Tables are keyed by their
-    contents, so one is written once and never changes after a CUDA graph
-    captured a launch that reads it.
+    The rows hold pointers and counts only (q, KV cache, block table,
+    seq_lens, output, request count, scale, next SWA layer). Tables are keyed
+    by their rows, so the rows are written once and never change after a CUDA
+    graph captured a launch that reads them. The geometry records behind the
+    rows start as zeros; K3's SWA launches write and read them every step.
     """
 
     def __init__(
@@ -726,10 +727,19 @@ class _FusedAttention:
     ) -> torch.Tensor:
         """The descriptor table of this step; `q_of(i)` = layer i's q."""
         rows = {}
-        for i in self.layers:
+        # next_layer = the next SWA layer with the same block table and
+        # seq_lens. Last layer first, so it always runs later. The geometry
+        # records depend on both (kernels/attn_frag.py).
+        later: dict[tuple[int, int], int] = {}
+        for i in sorted(self.layers, reverse=True):
             md, attn, kv_cache, _ = get_attention_context(
                 layers[i].self_attn.attn.layer_name
             )
+            next_layer = -1
+            if self.layers[i] == "swa":
+                group = (md.block_table.data_ptr(), md.seq_lens.data_ptr())
+                next_layer = later.get(group, -1)
+                later[group] = i
             rows[i] = self.af.vllm_desc(
                 q_of(i),
                 kv_cache,
@@ -741,6 +751,7 @@ class _FusedAttention:
                 self.scales[i],
                 attn._k_scale,
                 attn._v_scale,
+                next_layer,
             )
         key = tuple((i, *w) for i, w in rows.items())
         table = self.tables.get(key)
@@ -761,8 +772,10 @@ class _FusedAttention:
         for i, w in rows.items():
             host[i * n : (i + 1) * n] = torch.tensor(w, dtype=torch.int64)
         self._keep.append(host)
-        table = torch.zeros(self.words, dtype=torch.int64, device=self.device)
-        table.copy_(host, non_blocking=True)
+        table = torch.zeros(
+            self.af.table_words(), dtype=torch.int64, device=self.device
+        )
+        table[: self.words].copy_(host, non_blocking=True)
         self.tables[key] = table
         return table
 

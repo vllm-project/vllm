@@ -535,6 +535,19 @@ def peer_layout(S, world=W):
 _BUILDS = {}
 
 
+def attn_options(S, attn):
+    """attn_frag.make options of an S-row build's fused attention (attn = "swa" / "full")."""
+    return dict(
+        if_flag=False,  # the merged rows are read through their P_AO pairs only
+        merge_top=True,
+        bal=attn == "full" and S // 8 == 2,
+        gate_eps=PRE_EPS,
+        rec=attn == "swa",
+        # one request only
+        tagged=attn == "swa" and S == 8,
+    )
+
+
 def build(key: Build):
     if key in _BUILDS:
         return _BUILDS[key]
@@ -703,15 +716,11 @@ def build(key: Build):
         from . import attn_frag
 
         assert key.attn in ("swa", "full"), key
-        # no P_IF flags: the merged rows are read through their P_AO pairs only
         FA = attn_frag.make(
             S // 8,
             key.attn == "swa",
             kv_fp8=key.kv_fp8,
-            if_flag=False,
-            merge_top=True,
-            bal=key.attn == "full" and S // 8 == 2,
-            gate_eps=PRE_EPS,
+            **attn_options(S, key.attn),
         )
         FaLds = FA.Lds
         # the fragment's source hash: the disk cache does not follow FA.run
@@ -2239,6 +2248,9 @@ def build(key: Build):
     FA_HOOKS = {} if FA is None else FA.hooks
     SPLIT_CTAS = BLOCKS if FA is None else FA.split_ctas
     O_EARLY = SPLIT_CTAS < BLOCKS
+    # s_sleep between polls of the merged rows. SWA: every CTA polls the lines the merges are
+    # storing, and each poll delays those stores.
+    AO_SLEEP = 32 if key.attn == "swa" else 1
 
     def o_loads_if(ok, w_o, bid, lane, wave):
         """o_loads as predicated loads (bf_tile_load_mma addresses and policy; zeros and no
@@ -2333,6 +2345,7 @@ def build(key: Build):
                         (ao[0], (t * OK_K + kk) // 2 + 2, 2),
                     ],
                     43,
+                    sleep=AO_SLEEP,
                 )
                 ow = got[0] + got[1]
             if e < npc:
@@ -2738,12 +2751,14 @@ def build(key: Build):
         pre = fin_pre_v(pre, cos_sin, bid, tid, lane)
         gpu.barrier()
         SO = S // 8  # tokens an owner (t = k8 + 8 j)
+        # qx [group][owner][src][n][row][j]: what an owner polls of one source is contiguous, and
+        # so is what a producer's consecutive threads write
         for it_ in range_constexpr((NQT * 8 * S + THREADS - 1) // THREADS):
             e = tid + THREADS * it_
             if e < NQT * 8 * S:
-                n = e // (8 * S)
-                rp = (e // S) % 8
-                tt = e % S
+                tt = e // (NQT * 8)
+                n = (e // 8) % NQT
+                rp = e % 8
                 v = []
                 for h2 in range_constexpr(2):
                     rr = 2 * rp + h2
@@ -2764,7 +2779,13 @@ def build(key: Build):
                         mb_put(
                             tag,
                             scratch + fx.Int64(lay["qx"][0]),
-                            (((gq * 8 + k8) * NQT + n) * 16 + 2 * rp + h2) * S + tt,
+                            (
+                                (((gq * 8 + tt % 8) * 8 + k8) * NQT + n) * 16
+                                + 2 * rp
+                                + h2
+                            )
+                            * SO
+                            + tt // 8,
                             v[h2],
                         )
         gpu.barrier()
@@ -2783,7 +2804,9 @@ def build(key: Build):
                     specs.append(
                         (
                             scratch + fx.Int64(lay["qx"][0]),
-                            (((gq * 8 + src) * NQT + n) * 16 + 2 * rp + h2) * S + tt,
+                            ((((gq * 8 + k8) * 8 + src) * NQT + n) * 16 + 2 * rp + h2)
+                            * SO
+                            + j,
                             1,
                         )
                     )
@@ -2994,6 +3017,10 @@ def build(key: Build):
         tok = rl.tok.ptr
         pl = [peer0, peer1, peer2, peer3, peer4, peer5, peer6, peer7]
         own_peer = sel_peer(pl, rank)
+        # issued before the epoch is read: one entry round trip
+        entry = None
+        if FA is not None and FA.rec:
+            entry = FA.entry_loads(attn_o, layer, tid, bid)
         ep = uniform(ld_i32(epoch, 0, CM_DEV))
         tag = (ep & 0x1FFFFFF) * 64 + layer + 1
         ao = None
@@ -3010,6 +3037,8 @@ def build(key: Build):
                 wave,
                 sl.fa_.peek(),
                 gate=(attn_g, g_stride),
+                entry=entry,
+                epoch=ep if const_expr(entry is not None) else None,
             )
             ao = (ao_t, health)
         o_ops = o_loads(w_o, bid, lane, wave)

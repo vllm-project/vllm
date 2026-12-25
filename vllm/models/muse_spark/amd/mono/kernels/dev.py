@@ -401,12 +401,15 @@ TIMEOUT_TICKS = 2 * 100_000_000  # 2 s at 100 MHz
 
 
 @traced
-def _spin_bounded(load_all, pending, health, region_id, index, tag, v0=None, sleep=1):
+def spin_bounded(
+    load_all, pending, health, region_id, index, tag, v0=None, sleep=1, tag_at=1
+):
     """Re-load until `pending` clears or TIMEOUT_TICKS pass; on a timeout the
     CTA's first record goes to `health` (word 0 = sticky FAILED, words
     8 + 8 bid .. = record) and later waits of this launch exit at once.
     `v0`: words already loaded (mb_issue), checked before the first re-load. `sleep`:
-    s_sleep between re-loads."""
+    s_sleep between re-loads. `tag_at`: the word of `load_all` that holds the first tag
+    (the record keeps the tag it found there)."""
     t0 = memrealtime()
     v = load_all() if v0 is None else v0
     late = fx.Int32(0)
@@ -418,7 +421,7 @@ def _spin_bounded(load_all, pending, health, region_id, index, tag, v0=None, sle
     if late != 0:
         bid = fx.block_idx.x
         at = fx.Int32(memrealtime() & 0x7FFFFFFF)
-        record = [1, region_id, index, tag, v[1], bid, at, 0]
+        record = [1, region_id, index, tag, v[tag_at], bid, at, 0]
         for h in range_constexpr(2):
             bo.buffer_store(
                 fx.Vector.from_elements(
@@ -567,7 +570,7 @@ def mb_poll(
             e += 2 * n
         return bad
 
-    v = _spin_bounded(
+    v = spin_bounded(
         lambda: _mb_load(specs, load_oks, cm),
         pending,
         health,
