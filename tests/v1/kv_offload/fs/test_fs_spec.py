@@ -130,3 +130,29 @@ def test_replicated_ranks_share_one_file(tmp_path, world_size):
     assert len(set(paths)) == 1
     assert "_r0/" in paths[0]
     assert all(spec.replicated_layout for spec in specs)
+
+
+def test_non_replicated_tp_keeps_per_rank_files(tmp_path):
+    """Each rank builds a real FS spec. Without a replicated layout the two
+    ranks map to distinct files and the spec does not mark a shared file."""
+    key = make_offload_key(b"tp-chunk", 0)
+    specs = [
+        FSOffloadingSpec(
+            make_offloading_config(
+                spec_name="FSOffloadingSpec",
+                cpu_bytes_to_use=None,
+                rank=rank,
+                world_size=2,
+                tp_size=2,
+                replicated_layout=False,
+                extra_config={"root_dir": str(tmp_path)},
+            )
+        )
+        for rank in range(2)
+    ]
+
+    paths = [spec.file_mapper.get_file_name(key) for spec in specs]
+    assert paths[0] != paths[1]
+    assert "_r0/" in paths[0]
+    assert "_r1/" in paths[1]
+    assert all(not spec.replicated_layout for spec in specs)
