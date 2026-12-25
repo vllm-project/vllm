@@ -763,9 +763,7 @@ class SnapshotCache:
                         if held is None and not found and gid in layout.kv_group_ids:
                             # With HiSparse, another request can publish it first.
                             held = copies.get_one_block(key)
-                            if held is not None:
-                                found, block = True, held
-                        elif held is not None and held.cache_ref_cnt > found:
+                        if held is not None and (not found or held.cache_ref_cnt > 1):
                             found, block = True, held
                 if not found:
                     # Later windows start after the missing block.
@@ -852,11 +850,8 @@ class SnapshotCache:
             # The hit can skip the head of a window and end inside a block.
             first = null_head_len(blocks)
             full, tail = divmod(length, size)
-            stop = min(full, len(blocks))
-            if first < stop:
-                pool.emit_cached_block_events(
-                    request, stop - first, size, gid, start_block=first
-                )
+            if (num_full := min(full, len(blocks)) - first) > 0:
+                pool.emit_cached_block_events(request, num_full, size, gid, first)
             if tail and first <= full < len(blocks):
                 # A longer physical block need not have a key at this boundary.
                 idx = length // pool.hash_block_size - 1
@@ -976,8 +971,7 @@ class SnapshotCache:
         if not used:
             return False
         num_free = pool.free_block_queue.num_free_blocks
-        groups = self.layout.prefix_group_ids
-        gids = [gid for gid in groups if self.pools[gid] is pool]
+        gids = [g for g in self.pool_gids[pool] if g not in self.layout.tail_groups]
         for node in self.nodes.values():
             for gid in gids:
                 # The partial tail has a key of its own.
@@ -1096,13 +1090,12 @@ class SnapshotCache:
                 start, need = list(node.start), list(old_need)
                 spare = []
                 for gid, blocks in enumerate(node.blocks):
+                    first = stop = 0
                     if blocks:
                         first, stop = self._kept(node, gid, needed[gid])
-                        spare.append(blocks[:first] + blocks[stop:])
-                        del blocks[stop:], blocks[:first]
-                        start[gid] += first
-                    else:
-                        spare.append(blocks)
+                    spare.append(blocks[:first] + blocks[stop:])
+                    del blocks[stop:], blocks[:first]
+                    start[gid] += first
                     end = start[gid] + len(blocks)
                     need[gid] = max(need[gid], min(needed[gid], end))
                 node.start, node.need = tuple(start), tuple(need)
