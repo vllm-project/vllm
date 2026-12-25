@@ -765,8 +765,7 @@ class SpeculativeConfig:
     its min_len).
     Steps with a larger or no top-k, penalties, logit bias, logprobs,
     structured output or other logits processors use the gathered logits as
-    usual, and so does every step of block verification. Needs a target model that
-    implements `compute_logits_local`."""
+    usual. Needs a target model that implements `compute_logits_local`."""
 
     fly_window_size: int | None = Field(default=None, ge=1)
     """Number of subsequent native acceptance decisions checked by FLy.

@@ -12,6 +12,7 @@ comparison, or a residual max(p - q, 0) holds no more mass than rounding moves.
 """
 
 import collections
+import math
 
 import pytest
 import torch
@@ -68,7 +69,7 @@ def _case(
     temps: list[float],
     top_ks: list[int],
     draft_noise: float,
-    synthetic: bool,
+    rule: str,
     draft_vocab: int | None = VOCAB,
     draft_scale: float = 1.0,
     top_ps: list[float] | None = None,
@@ -132,9 +133,10 @@ def _case(
         exp_idx=idx.repeat_interleave(ROWS),
         exp_pos=torch.arange(ROWS, dtype=torch.int32, device=DEVICE).repeat(num_reqs),
         pos=(pos + torch.arange(ROWS, device=DEVICE)).view(-1),
+        block=rule == "block",
         rates=(
             torch.tensor([0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3], device=DEVICE)
-            if synthetic
+            if rule == "synthetic"
             else None
         ),
     )
@@ -169,6 +171,7 @@ def _gathered(
         c["seeds"],
         NUM_SPEC,
         c["rates"],
+        use_block_verification=c["block"],
         draft_temperature=c["draft_temp"],
     )
 
@@ -233,6 +236,7 @@ def _sharded(c: dict, tp_size: int, max_top_k: int, **kwargs):
         c["min_p"],
         NUM_SPEC,
         c["rates"],
+        c["block"],
     )
 
 
@@ -241,6 +245,19 @@ def _same(sampled_g, num_g, sampled_s, num_s) -> bool:
         torch.equal(sampled_g[i, : num_g[i]], sampled_s[i, : num_s[i]])
         for i in range(num_g.shape[0])
     )
+
+
+def _accepted_ratio(c, logits, req, num_accepted) -> float:
+    """Block verification scales the target by the joint ratio of the accepted
+    prefix; 1 for the other rules."""
+    log_ratio = 0.0
+    for i in range(num_accepted if c["block"] else 0):
+        token = int(c["draft_sampled"][req * ROWS + i + 1])
+        x = torch.log_softmax(logits[req * ROWS + i].double(), dim=-1)
+        d = c["cache"].values[req, i].double() / c["draft_temp"][req].item()
+        d = torch.log_softmax(d, dim=-1)
+        log_ratio = min(log_ratio + float(x[token] - d[token]), 0.0)
+    return math.exp(log_ratio)
 
 
 def _rounding_decides(c, logits, req, sampled_g, num_g, sampled_s, num_s) -> bool:
@@ -263,7 +280,7 @@ def _rounding_decides(c, logits, req, sampled_g, num_g, sampled_s, num_s) -> boo
         return False
     x = logits[req * ROWS + n - 1].double()
     d = c["cache"].values[req, n - 1].double() / c["draft_temp"][req].item()
-    p = torch.softmax(x, dim=-1)
+    p = torch.softmax(x, dim=-1) * _accepted_ratio(c, logits, req, n - 1)
     q = torch.zeros_like(p)
     q[: d.shape[0]] = torch.softmax(d, dim=-1)
     magnitude = max(x[x.isfinite()].abs().max().item(), d.abs().max().item(), 1.0)
@@ -275,10 +292,10 @@ def _rounding_decides(c, logits, req, sampled_g, num_g, sampled_s, num_s) -> boo
 @pytest.mark.parametrize("tp_size", [2, 3])
 @pytest.mark.parametrize("batch", list(BATCHES))
 @pytest.mark.parametrize(("draft", "draft_scale"), DRAFT_SCALES)
-@pytest.mark.parametrize("synthetic", [False, True])
+@pytest.mark.parametrize("rule", ["standard", "synthetic", "block"])
 @pytest.mark.parametrize("draft_noise", [0.05, 0.7])
 def test_matches_gathered_verification(
-    tp_size, batch, draft, draft_scale, synthetic, draft_noise
+    tp_size, batch, draft, draft_scale, rule, draft_noise
 ):
     """Accepted lengths and sampled tokens match the gathered path trial by
     trial, and their distribution matches across trials."""
@@ -298,7 +315,7 @@ def test_matches_gathered_verification(
             temps,
             top_ks,
             draft_noise,
-            synthetic,
+            rule,
             DRAFTS[draft],
             draft_scale,
             *top_ps_min_ps,
@@ -325,7 +342,8 @@ def test_matches_gathered_verification(
 
 
 @pytest.mark.parametrize("tp_size", [2, 4])
-def test_rows_with_many_equal_logits(tp_size):
+@pytest.mark.parametrize("rule", ["standard", "block"])
+def test_rows_with_many_equal_logits(tp_size, rule):
     """Rows where far more tokens than the candidate buffer tie at the top
     still match the gathered path."""
     gen = torch.Generator(device=DEVICE)
@@ -338,7 +356,7 @@ def test_rows_with_many_equal_logits(tp_size):
             [1.0, 0.0, 1.0, 1.0],
             [64, 64, 7, 64],
             0.3,
-            False,
+            rule,
             top_ps=[1.0, 1.0, 1.0, 0.5],
             min_ps=[0.0, 0.0, 0.0, 0.1],
         )
@@ -360,7 +378,7 @@ def test_masked_tokens_and_nan_counts(tp_size):
     agree, trials = 0, 10
     for trial in range(trials):
         gen.manual_seed(100 + trial)
-        c = _case(gen, VOCAB, [1.0, 0.0, 0.7, 1.0], [64, 64, 20, 5], 0.3, False)
+        c = _case(gen, VOCAB, [1.0, 0.0, 0.7, 1.0], [64, 64, 20, 5], 0.3, "standard")
         # The rows' best tokens, so that masking them changes every row.
         masked = sorted(set(c["target"].argmax(dim=-1)[::3].tolist()))
         sampled_s, num_s = _sharded(c, tp_size, 64, masked_token_ids=masked)
@@ -385,14 +403,15 @@ def test_masked_tokens_and_nan_counts(tp_size):
 
 # The whole row, one logit, and all columns of the first rank.
 @pytest.mark.parametrize("nan_columns", [slice(None), slice(5, 6), slice(6000)])
-def test_nan_draft_logits(nan_columns):
+@pytest.mark.parametrize("rule", ["standard", "block"])
+def test_nan_draft_logits(nan_columns, rule):
     """A draft row with NaN logits is rejected and its token drawn from the
     target, as the gathered path does."""
     gen = torch.Generator(device=DEVICE)
     agree, trials = 0, 20
     for trial in range(trials):
         gen.manual_seed(200 + trial)
-        c = _case(gen, VOCAB, [1.0, 0.7, 1.0, 1.3], [64, 20, 1, 128], 0.3, False)
+        c = _case(gen, VOCAB, [1.0, 0.7, 1.0, 1.3], [64, 20, 1, 128], 0.3, rule)
         c["cache"].values[:, 2, nan_columns] = float("nan")
         sampled_g, num_g = _gathered(c)
         sampled_s, num_s = _sharded(c, 4, 128)
@@ -408,7 +427,7 @@ def test_rows_without_finite_logits(fill, temperature):
     Greedy rows match the gathered path with NaN read as -inf (token 0)."""
     gen = torch.Generator(device=DEVICE)
     gen.manual_seed(11)
-    c = _case(gen, VOCAB, [temperature] * 2, [64] * 2, 0.3, False)
+    c = _case(gen, VOCAB, [temperature] * 2, [64] * 2, 0.3, "standard")
     # The first request's rows; the second request keeps finite logits.
     c["target"][:ROWS] = fill
     sampled_s, num_s = _sharded(c, 4, 64)

@@ -614,7 +614,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ):
                 with self.jit_warmup_registry.activate():
                     self.vocab_sharded_verifier = VocabShardedVerifier.create(
-                        self.model,
+                        self.model_state,
                         self.sampler,
                         self.rejection_sampler,
                         self.speculator,

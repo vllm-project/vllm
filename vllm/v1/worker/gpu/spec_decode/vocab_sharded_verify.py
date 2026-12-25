@@ -20,6 +20,10 @@ sum-exp) of the draft row. One all-gather of the records replaces the
 full-row gather, and every rank runs the same verification on the merged
 records.
 
+Block verification reads nothing else: its residual masses sum
+max(p * target - draft, 0), which is 0 wherever the target has no mass, and its
+prefix ratios p need both distributions at the drafted tokens only.
+
 The global top-k set is the k largest of the union of the shards' top-K sets
 (K >= k), with ties ordered by lower token id. Acceptance draws the same
 uniform per (seed, position), and resampling the same Gumbel noise per (seed,
@@ -31,6 +35,7 @@ Batches the records cannot express use the gathered path (`unsupported_reason`).
 """
 
 from functools import partial
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -41,14 +46,19 @@ from vllm.logger import init_logger
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
+from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.gumbel import (
     _log1p_neg_stable,
     murmur3_uniform32,
+    spec_step_seed,
     tl_rand32,
 )
 from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.topk_topp_triton import (
+    is_supported as top_k_breaks_ties_by_id,
+)
 from vllm.v1.worker.gpu.spec_decode.draft_logits import (
     DraftLogitsCache,
     draft_logits_row,
@@ -122,7 +132,7 @@ def _shard_groupmax_kernel(
     gmax_ptr,
     # [num_logits, num_blocks, 2] (max, sum-exp) of the draft block
     dstat_ptr,
-    # [num_logits] NaN logits of the row's columns (COUNT_NANS), zeroed
+    # [num_logits] NaN logits of the row's columns, zeroed, or None
     nans_ptr,
     # [num_logits, >= vocab_local] this rank's logits columns
     logits_ptr,
@@ -145,7 +155,6 @@ def _shard_groupmax_kernel(
     BLOCK: tl.constexpr,
     GROUP: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
-    COUNT_NANS: tl.constexpr,
 ):
     r = tl.program_id(0).to(tl.int64)
     b = tl.program_id(1)
@@ -158,7 +167,7 @@ def _shard_groupmax_kernel(
     gmax = tl.max(tl.reshape(key, (NG, GROUP)), axis=1)
     tl.store(gmax_ptr + (r * num_blocks + b) * NG + tl.arange(0, NG), gmax)
 
-    if COUNT_NANS:
+    if nans_ptr is not None:
         cols = b * BLOCK + tl.arange(0, BLOCK)
         x = tl.load(
             logits_ptr + r * logits_stride + cols, mask=cols < vocab_local, other=0.0
@@ -334,7 +343,26 @@ def _shard_record_kernel(
     tl.store(rec + 3 * K + 1, dsum)
     tl.store(rec + 3 * K + 2, draft_at_token)
     tl.store(rec + 3 * K + 3, owner)
-    tl.store(rec + 3 * K + 4, tl.load(nans_ptr + r).to(tl.float32))
+    if nans_ptr is not None:
+        tl.store(rec + 3 * K + 4, tl.load(nans_ptr + r).to(tl.float32))
+
+
+@triton.jit
+def _residual_logits(target_log_probs, draft_log_probs):
+    """log(max(p - q, 0)) in the rejection sampler's form. A NaN draft
+    distribution leaves the target, as there."""
+    ratio = tl.exp(draft_log_probs - target_log_probs)
+    residual = tl.where(
+        ratio < 1.0, target_log_probs + tldevice.log1p(-ratio), float("-inf")
+    )
+    return tl.where(draft_log_probs == draft_log_probs, residual, target_log_probs).to(
+        tl.float32
+    )
+
+
+@triton.jit
+def _gumbel_noise(seed, pos, tokens):
+    return -tl.log(-_log1p_neg_stable(murmur3_uniform32(seed, pos, tokens)))
 
 
 @triton.jit
@@ -351,6 +379,9 @@ def _verify_rows_kernel(
     residual_sample_ptr,
     target_logprob_ptr,
     draft_logprob_ptr,
+    # [num_logits, TP_PADDED * K, 2] target and draft log-probs of the merged
+    # candidates (BLOCK_VERIFICATION with draft logits)
+    cand_logprobs_ptr,
     # [tp_size * num_logits, W] gathered records
     rec_u64_ptr,
     rec_f32_ptr,
@@ -371,6 +402,7 @@ def _verify_rows_kernel(
     # TP_SIZE rounded up to a power of 2 (tl.arange's sizes)
     TP_PADDED: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    BLOCK_VERIFICATION: tl.constexpr,
 ):
     r = tl.program_id(0).to(tl.int64)
     n = tl.arange(0, TP_PADDED * K)
@@ -385,8 +417,9 @@ def _verify_rows_kernel(
     if temp == 0.0:
         k = 1
     k = tl.minimum(k, K)
-    srt = tl.sort(keys, descending=True)
-    threshold = tl.max(tl.where(n == k - 1, srt, 0), axis=0)
+    # Best first; k <= K.
+    srt = tl.topk(keys, K)
+    threshold = tl.max(tl.where(tl.arange(0, K) == k - 1, srt, 0), axis=0)
     kept = (keys >= threshold) & (keys != 0)
     values = _key_value(keys)
     tokens = _key_token(keys)
@@ -417,8 +450,7 @@ def _verify_rows_kernel(
     seed = tl.load(seed_ptr + req)
     pos = tl.load(pos_ptr + r)
     if temp != 0.0:
-        u = murmur3_uniform32(seed, pos, tokens)
-        noise = -tl.log(-_log1p_neg_stable(u))
+        noise = _gumbel_noise(seed, pos, tokens)
     else:
         noise = tl.zeros([TP_PADDED * K], dtype=tl.float32)
     # Bonus token, or the row after a placeholder draft: the target itself.
@@ -449,31 +481,31 @@ def _verify_rows_kernel(
             draft_temp = tl.load(draft_temp_ptr + req).to(tl.float32)
             tl.store(draft_logprob_ptr + r, draft_at_token / draft_temp - draft_lse)
 
-            # The residual max(p - q, 0) this row resamples from if its draft
-            # is rejected, in the rejection sampler's log form.
             draft_values = tl.load(
                 rec_f32_ptr + src * rec_stride + 2 * K + j, mask=in_records
             )
             target_log_probs = values - target_lse
             draft_log_probs = draft_values / draft_temp - draft_lse
-            ratio = tl.exp(draft_log_probs - target_log_probs)
-            residual = tl.where(
-                ratio < 1.0,
-                target_log_probs + tldevice.log1p(-ratio),
-                float("-inf"),
-            ).to(tl.float32)
-            # As the rejection sampler: NaN draft logits leave the target.
-            residual = tl.where(draft_lse == draft_lse, residual, values)
+        # The residual max(p - q, 0) this row resamples from if its draft is
+        # rejected. In a block it depends on the accepted prefix, so
+        # _verify_accept_kernel takes it from the log-probs.
+        if BLOCK_VERIFICATION and HAS_DRAFT_LOGITS:
+            row = cand_logprobs_ptr + (r * TP_PADDED * K + n) * 2
+            tl.store(row, tl.where(kept, target_log_probs, float("-inf")))
+            tl.store(row + 1, draft_log_probs)
         else:
-            # One-hot draft: the target without the rejected token.
-            residual = tl.where(tokens != x, values, float("-inf"))
-        tl.store(
-            residual_sample_ptr + r,
-            _argmax_token(residual + noise, tokens, kept & (residual > float("-inf"))),
-        )
+            if HAS_DRAFT_LOGITS:
+                residual = _residual_logits(target_log_probs, draft_log_probs)
+            else:
+                # One-hot draft: the target without the rejected token.
+                residual = tl.where(tokens != x, values, float("-inf"))
+            resampled = _argmax_token(
+                residual + noise, tokens, kept & (residual > float("-inf"))
+            )
+            tl.store(residual_sample_ptr + r, resampled)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_logits"])
 def _verify_accept_kernel(
     # [num_reqs, num_speculative_steps + 1]
     sampled_ptr,
@@ -492,8 +524,18 @@ def _verify_accept_kernel(
     seed_ptr,
     pos_ptr,
     synthetic_conditional_rates_ptr,
+    # Merged candidates (BLOCK_VERIFICATION with draft logits): their log-probs
+    # and, for their tokens, the gathered records
+    cand_logprobs_ptr,
+    rec_u64_ptr,
+    rec_stride,
+    num_logits,
+    K: tl.constexpr,
+    TP_SIZE: tl.constexpr,
+    TP_PADDED: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     SYNTHETIC_MODE: tl.constexpr,
+    BLOCK_VERIFICATION: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
@@ -505,6 +547,11 @@ def _verify_accept_kernel(
     is_greedy = temp == 0.0
 
     accepted_length = tl.zeros((), tl.int64)
+    # Block verification: log of the running joint ratio after draft i, and
+    # after the accepted prefix.
+    log_p = 0.0
+    log_p_accepted = 0.0
+    n = tl.arange(0, TP_PADDED * K)
     verifying = True
     for i in range(num_draft_tokens):
         logit_idx = start_idx + i
@@ -516,7 +563,9 @@ def _verify_accept_kernel(
         if verifying:
             target_argmax = tl.full((), 0, tl.int64)
             pos = tl.load(pos_ptr + logit_idx)
-            u = tl_rand32(seed, pos, includes_zero=False)
+            step_seed = spec_step_seed(seed, i) if BLOCK_VERIFICATION else seed
+            u = tl_rand32(step_seed, pos, includes_zero=False)
+            accepted = False
             if is_greedy:
                 target_argmax = tl.load(target_argmax_ptr + logit_idx)
                 if SYNTHETIC_MODE:
@@ -524,6 +573,43 @@ def _verify_accept_kernel(
                 else:
                     accepted = target_argmax == draft_sampled
                 accepted &= is_valid_draft
+            elif BLOCK_VERIFICATION:
+                # Block verification (https://arxiv.org/abs/2403.10444), as
+                # _rejection_kernel: the longest prefix whose test passes.
+                draft_logprob = 0.0
+                if HAS_DRAFT_LOGITS:
+                    draft_logprob = tl.load(draft_logprob_ptr + logit_idx)
+                log_p += tl.load(target_logprob_ptr + logit_idx) - draft_logprob
+                log_p = tl.where(log_p == log_p, tl.minimum(log_p, 0.0), float("-inf"))
+                p = tl.exp(log_p)
+                h = p
+                next_draft = tl.load(
+                    draft_sampled_ptr + logit_idx + 2,
+                    mask=i < num_draft_tokens - 1,
+                    other=-1,
+                )
+                if next_draft >= 0:
+                    if HAS_DRAFT_LOGITS:
+                        row = (
+                            cand_logprobs_ptr
+                            + ((logit_idx + 1) * TP_PADDED * K + n) * 2
+                        )
+                        draft_probs = tl.exp(tl.load(row + 1))
+                        draft_probs = tl.where(
+                            draft_probs == draft_probs, draft_probs, 0.0
+                        )
+                        mass = p * tl.exp(tl.load(row)) - draft_probs
+                        mass = tl.sum(tl.maximum(mass, 0.0), axis=0)
+                    else:
+                        mass = p * (
+                            1.0 - tl.exp(tl.load(target_logprob_ptr + logit_idx + 1))
+                        )
+                    denom = mass + 1.0 - p
+                    h = tl.where(denom > 0.0, mass / denom, 1.0)
+                    h = tl.where(mass == mass, h, 0.0)
+                passed = u <= h
+                accepted_length = tl.where(passed, i + 1, accepted_length)
+                log_p_accepted = tl.where(passed, log_p, log_p_accepted)
             else:
                 if SYNTHETIC_MODE:
                     accepted = u < tl.load(synthetic_conditional_rates_ptr + i)
@@ -534,8 +620,9 @@ def _verify_accept_kernel(
                     else:
                         draft_logprob = 0.0
                     accepted = target_logprob > tl.log(u) + draft_logprob
-            verifying = accepted
-            accepted_length += accepted
+            if is_greedy or not BLOCK_VERIFICATION:
+                verifying = accepted
+                accepted_length += accepted
             tl.store(
                 sampled_ptr + req_idx * sampled_stride + i,
                 target_argmax if is_greedy and not accepted else draft_sampled,
@@ -549,6 +636,20 @@ def _verify_accept_kernel(
         )
         if is_bonus or rejected_draft < 0:
             token = tl.load(target_sample_ptr + resample_idx)
+        elif BLOCK_VERIFICATION and HAS_DRAFT_LOGITS:
+            src = (n // K).to(tl.int64) * num_logits + resample_idx
+            keys = tl.load(
+                rec_u64_ptr + src * (rec_stride // 2) + n % K,
+                mask=n < TP_SIZE * K,
+                other=0,
+            )
+            tokens = _key_token(keys)
+            row = cand_logprobs_ptr + (resample_idx * TP_PADDED * K + n) * 2
+            residual = _residual_logits(tl.load(row) + log_p_accepted, tl.load(row + 1))
+            noise = _gumbel_noise(seed, tl.load(pos_ptr + resample_idx), tokens)
+            token = _argmax_token(
+                residual + noise, tokens, (keys != 0) & (residual > float("-inf"))
+            )
         else:
             token = tl.load(residual_sample_ptr + resample_idx)
         tl.store(sampled_ptr + req_idx * sampled_stride + accepted_length, token)
@@ -556,9 +657,9 @@ def _verify_accept_kernel(
 
 
 def record_width(k: int) -> int:
-    """fp32 words per record: 2K key words, K draft values, 4 scalars and the
-    NaN count, and a word that keeps the keys 8-byte aligned."""
-    return 3 * k + 6
+    """fp32 words per record: 2K key words, K draft values, 4 scalars, the NaN
+    count, and padding to whole 16-byte packs (AITER's all-gather)."""
+    return 3 * k + 8
 
 
 def records_k(max_top_k: int) -> int:
@@ -596,7 +697,11 @@ def shard_records(
     num_groups = num_blocks * (SHARD_BLOCK // SHARD_GROUP)
     gmax = torch.empty(num_logits, num_groups, dtype=torch.uint64, device=device)
     dstat = torch.empty(num_logits, num_blocks, 2, dtype=torch.float32, device=device)
-    nans = torch.zeros(num_logits, dtype=torch.int32, device=device)
+    nans = (
+        torch.zeros(num_logits, dtype=torch.int32, device=device)
+        if count_nans
+        else None
+    )
     _shard_groupmax_kernel[(num_logits, num_blocks)](
         gmax,
         dstat,
@@ -619,7 +724,6 @@ def shard_records(
         BLOCK=SHARD_BLOCK,
         GROUP=SHARD_GROUP,
         HAS_DRAFT_LOGITS=has_draft,
-        COUNT_NANS=count_nans,
     )
     threshold = torch.empty(num_logits, dtype=torch.uint64, device=device)
     count = torch.empty(num_logits, dtype=torch.int32, device=device)
@@ -646,7 +750,7 @@ def shard_records(
         CAP=CANDIDATES_CAP,
     )
     width = record_width(k)
-    record = torch.zeros(num_logits, width, dtype=torch.float32, device=device)
+    record = torch.empty(num_logits, width, dtype=torch.float32, device=device)
     _shard_record_kernel[(num_logits,)](
         record.view(torch.uint64),
         record,
@@ -700,6 +804,7 @@ def verify_from_records(
     min_p: torch.Tensor,
     num_speculative_steps: int,
     synthetic_conditional_rates: torch.Tensor | None = None,
+    use_block_verification: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Accepted drafts and resampled tokens from the merged records, as
     `rejection_sample` returns them (sampled, num_sampled)."""
@@ -713,12 +818,19 @@ def verify_from_records(
     residual_sample = torch.empty_like(target_argmax)
     target_logprob = torch.empty(num_logits, dtype=torch.float32, device=device)
     draft_logprob = torch.empty_like(target_logprob)
+    tp_padded = triton.next_power_of_2(tp_size)
+    cand_logprobs = None
+    if use_block_verification and has_draft_logits:
+        cand_logprobs = torch.empty(
+            num_logits, tp_padded * k, 2, dtype=torch.float32, device=device
+        )
     _verify_rows_kernel[(num_logits,)](
         target_argmax,
         target_sample,
         residual_sample,
         target_logprob,
         draft_logprob,
+        cand_logprobs,
         gathered.view(torch.uint64),
         gathered,
         width,
@@ -735,8 +847,9 @@ def verify_from_records(
         num_logits,
         K=k,
         TP_SIZE=tp_size,
-        TP_PADDED=triton.next_power_of_2(tp_size),
+        TP_PADDED=tp_padded,
         HAS_DRAFT_LOGITS=has_draft_logits,
+        BLOCK_VERIFICATION=use_block_verification,
     )
     sampled = draft_sampled.new_empty(
         num_reqs, num_speculative_steps + 1, dtype=torch.int64
@@ -758,9 +871,18 @@ def verify_from_records(
         seed,
         pos,
         synthetic_conditional_rates,
+        cand_logprobs,
+        gathered.view(torch.uint64),
+        width,
+        num_logits,
+        K=k,
+        TP_SIZE=tp_size,
+        TP_PADDED=tp_padded,
         HAS_DRAFT_LOGITS=has_draft_logits,
         SYNTHETIC_MODE=synthetic_conditional_rates is not None,
-        num_warps=1,
+        BLOCK_VERIFICATION=use_block_verification,
+        # Only block verification reads rows of candidates here.
+        num_warps=4 if cand_logprobs is not None else 1,
     )
     return sampled, num_sampled
 
@@ -789,26 +911,28 @@ class VocabShardedVerifier:
 
     def __init__(
         self,
-        model: torch.nn.Module,
+        model_state: ModelState,
         sampler: Sampler,
         rejection_sampler: RejectionSampler,
         vocab_start: int,
         vocab_local: int,
+        vocab_size: int,
         # Local columns of the model's masked_token_ids (`shard_columns`).
         masked_columns: torch.Tensor | None = None,
     ) -> None:
         self.tp_size = get_tp_group().world_size
-        self.model = model
+        self.model_state = model_state
         self.sampler = sampler
         self.rejection_sampler = rejection_sampler
         self.vocab_start = vocab_start
         self.vocab_local = vocab_local
         self.masked_columns = masked_columns
+        self.top_k_breaks_ties_by_id = top_k_breaks_ties_by_id(vocab_size)
 
     @classmethod
     def create(
         cls,
-        model: torch.nn.Module,
+        model_state: ModelState,
         sampler: Sampler,
         rejection_sampler: object,
         speculator: BaseSpeculator | None,
@@ -820,17 +944,15 @@ class VocabShardedVerifier:
     ) -> "VocabShardedVerifier | None":
         """The verifier, or None (with a warning) if the model cannot use it."""
         tp = get_tp_group()
+        model = model_state.model
         reason = None
         if not isinstance(rejection_sampler, RejectionSampler):
             reason = "the model uses a custom rejection sampler"
-        elif rejection_sampler.use_block_verification:
-            # Its cumulative acceptance ratios sum residuals over whole rows.
-            reason = "block verification reads gathered logits"
         elif not hasattr(model, "compute_logits_local"):
             reason = f"{type(model).__name__} does not implement compute_logits_local"
         else:
             hidden = torch.zeros(2, hidden_size, dtype=dtype, device=device)
-            local_logits = model.compute_logits_local(hidden)
+            local_logits = cast(Any, model).compute_logits_local(hidden)
             width = local_logits.shape[-1]
             # Each rank must hold a contiguous, non-empty slice of the vocabulary.
             if not width * (tp.world_size - 1) < vocab_size <= width * tp.world_size:
@@ -856,7 +978,13 @@ class VocabShardedVerifier:
             else None
         )
         verifier = cls(
-            model, sampler, rejection_sampler, start, end - start, masked_columns
+            model_state,
+            sampler,
+            rejection_sampler,
+            start,
+            end - start,
+            vocab_size,
+            masked_columns,
         )
         draft_logits = speculator.draft_logits if speculator is not None else None
         _VerifierWarmup(verifier, local_logits, draft_logits).register_warmup()
@@ -907,6 +1035,7 @@ class VocabShardedVerifier:
             states.min_p.gpu,
             self.rejection_sampler.num_speculative_steps,
             self.rejection_sampler.synthetic_conditional_rates,
+            self.rejection_sampler.use_block_verification,
         )
 
     def unsupported_reason(
@@ -943,6 +1072,8 @@ class VocabShardedVerifier:
         sampled = states.temperature.np[idx] != 0.0
         if np.any(states.top_k.np[idx][sampled] > MAX_TOP_K):
             return f"top-k off or above {MAX_TOP_K}"
+        if np.any(sampled) and not self.top_k_breaks_ties_by_id:
+            return "the gathered path's top-k keeps ties for this vocabulary"
         return None
 
     def __call__(
@@ -967,8 +1098,8 @@ class VocabShardedVerifier:
             input_batch.expanded_local_pos,
             self.sampler.req_states.prefill_len.gpu,
         )
-        local_logits = self.model.compute_logits_local(
-            hidden_states[input_batch.logits_indices]
+        local_logits = cast(Any, self.model_state.model).compute_logits_local(
+            self.model_state.select_sample_hidden_states(hidden_states, input_batch)
         )
         if self.masked_columns is not None:
             # As the gathered path does `masked_token_ids`: before the thinking
@@ -1024,6 +1155,7 @@ class VocabShardedVerifier:
             states.min_p.gpu,
             self.rejection_sampler.num_speculative_steps,
             self.rejection_sampler.synthetic_conditional_rates,
+            self.rejection_sampler.use_block_verification,
         )
         num_sampled, num_rejected = get_num_sampled_and_rejected(
             num_sampled,

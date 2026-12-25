@@ -236,9 +236,18 @@ def _vocab_sharded_late_compiles(worker) -> list[str]:
     return worker.vocab_sharded_compiles
 
 
-@pytest.mark.parametrize("draft_sample_method", ["greedy", "probabilistic"])
+@pytest.mark.parametrize(
+    ("draft_sample_method", "rejection_sample_method"),
+    [
+        ("greedy", "standard"),
+        ("probabilistic", "standard"),
+        ("probabilistic", "block"),
+    ],
+)
 def test_vocab_sharded_verification_equivalence(
-    monkeypatch: pytest.MonkeyPatch, draft_sample_method: str
+    monkeypatch: pytest.MonkeyPatch,
+    draft_sample_method: str,
+    rejection_sample_method: str,
 ):
     """Vocab-sharded verification must match gathered verification for greedy
     and top-k requests (also with top-p and min_p, min_tokens, and a thinking
@@ -313,6 +322,7 @@ def test_vocab_sharded_verification_equivalence(
                     "model": model_name,
                     "num_speculative_tokens": 3,
                     "draft_sample_method": draft_sample_method,
+                    "rejection_sample_method": rejection_sample_method,
                     "vocab_sharded_verification": enabled,
                 },
                 max_model_len=2048,
