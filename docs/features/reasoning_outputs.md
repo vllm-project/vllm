@@ -358,6 +358,8 @@ This means you no longer need to manually pass `chat_template_kwargs: {"enable_t
 
     For models whose templates don't declare `enable_thinking` (e.g., DeepSeek R1), the injected kwarg is harmlessly filtered out by `resolve_chat_template_kwargs`.
 
+For Qwen3.5 and Qwen3.5-MoE, use `--reasoning-parser qwen3 --reasoning-config '{"prefer_reasoning_effort":true}'` if clients send a fixed `enable_thinking` value along with per-request effort. With this option, the mapped effort takes priority. If no effort is set, a positive `thinking_token_budget` enables thinking.
+
 ### Example
 
 ```python

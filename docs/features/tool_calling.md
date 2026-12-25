@@ -617,6 +617,12 @@ Supported models:
 
 Flags: `--tool-call-parser qwen3_xml`
 
+### Qwen3.5 Models
+
+Use `--enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3` for Qwen3.5 and Qwen3.5-MoE. The parser recognizes a streamed `<tool_call>\n<function=...` header even when ordinary tokens spell the opener. A bare text mention stays in the reply. Set `tool_choice="none"` to keep tool markup as text.
+
+If the tokenizer uses a different end-of-sequence token, the parser also stops at `<|im_end|>` unless the request sets `ignore_eos=true`.
+
 ### Qwen4 Models (`qwen4`)
 
 Supported models:

@@ -11,6 +11,7 @@ from transformers import GPT2Config
 
 from tests.entrypoints.unit_tests.openai import test_render_parity as render_parity
 from vllm.config import ModelConfig, VllmConfig
+from vllm.config.reasoning import ReasoningConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.serve.tokenize.protocol import TokenizeChatRequest
@@ -302,3 +303,49 @@ class TestReasoningRenderParity:
                 "tool_choice": "none",
             },
         )
+
+
+@pytest.fixture(scope="module")
+def qwen35_renderer():
+    model = ModelConfig(model="Qwen/Qwen3.5-0.8B", max_model_len=2048)
+    config = VllmConfig(
+        model_config=model,
+        reasoning_config=ReasoningConfig(
+            reasoning_parser="qwen3", prefer_reasoning_effort=True
+        ),
+    )
+    renderer = HfRenderer(config, tokenizer=None)
+    renderer.set_chat_template_config(
+        ChatTemplateConfig(reasoning_effort_map={"minimal": "none"})
+    )
+    try:
+        yield renderer
+    finally:
+        renderer.shutdown()
+
+
+@pytest.mark.parametrize("endpoint", ["chat", "responses"])
+@pytest.mark.parametrize(
+    "effort,budget,explicit,expected",
+    [
+        ("high", None, False, True),
+        ("minimal", None, True, False),
+        ("none", None, True, False),
+        ("none", 128, True, False),
+        (None, 128, False, True),
+        (None, None, False, False),
+    ],
+)
+def test_qwen35_prefer_effort(
+    qwen35_renderer, endpoint, effort, budget, explicit, expected
+):
+    request = _make_request(endpoint, effort, {"enable_thinking": explicit})
+    request.thinking_token_budget = budget
+    # Both OpenAI endpoints now normalize to RawChatParams before entering
+    # the shared renderer resolver.
+    resolve = qwen35_renderer.resolve_chat_params
+    params = resolve(request.build_chat_params())
+    assert params.chat_template_kwargs["enable_thinking"] is expected
+    params_again = resolve(request.build_chat_params())
+    assert params_again.chat_template_kwargs["enable_thinking"] is expected
+    assert request.chat_template_kwargs == {"enable_thinking": explicit}

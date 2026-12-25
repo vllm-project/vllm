@@ -655,6 +655,33 @@ class BaseRenderer(ABC, Generic[_T]):
             content_format = config.resolve_content_format(content_format)
             effort = config.resolve_reasoning_effort(effort)
             template_defaults = config.default_chat_template_kwargs
+
+        reasoning = self.config.reasoning_config
+        prefer_effort = (
+            reasoning is not None
+            and reasoning.prefer_reasoning_effort
+            and self.model_config.hf_config.model_type in ("qwen3_5", "qwen3_5_moe")
+        )
+        if effort is not None or (
+            prefer_effort and (chat_params.thinking_token_budget or 0) > 0
+        ):
+            # Remove request-level unset values before applying the
+            # Qwen3.5 preference.  Otherwise ``None``/``auto`` can survive
+            # into the template-default merge and incorrectly re-enable
+            # thinking after an explicit ``none`` effort.
+            kwargs = filter_unset_kwargs(chat_params.chat_template_kwargs)
+            kwargs = merge_kwargs(kwargs, {"reasoning_effort": effort})
+            if prefer_effort:
+                kwargs["enable_thinking"] = effort != "none"
+            else:
+                kwargs.setdefault("enable_thinking", effort != "none")
+            chat_params = replace(
+                chat_params,
+                chat_template_kwargs=kwargs,
+                reasoning_effort=None,
+                thinking_token_budget=None,
+            )
+            effort = None
         if template_kwargs:
             template_defaults = merge_kwargs(template_defaults, template_kwargs)
 

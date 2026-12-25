@@ -16,6 +16,7 @@ The `_qwen3_arg_converter` parses these into a JSON object.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json
 from typing import TYPE_CHECKING
@@ -330,6 +331,34 @@ def qwen3_config(
     )
 
 
+@functools.cache
+def _qwen35_config(thinking: bool) -> ParserEngineConfig:
+    config = qwen3_config(thinking, turn_boundary_tokens=CHATML_TURN_BOUNDARIES)
+    # Keep the control token in token_id_terminals. An ordinary text
+    # opener needs a function header, so a bare mention stays in the reply.
+    terminals = dict(config.terminals)
+    del terminals["TOOL_START"]
+    separators = ("", "\n", "\r\n", " ", "\t", "\n\n", "\n  ", "\n    ")
+    terminals["TEXT_TOOL_HEADER"] = tuple(
+        TOOL_CALL_START + sep + FUNC_PREFIX for sep in separators
+    )
+    transitions = dict(config.transitions)
+    for state in (ParserState.REASONING, ParserState.CONTENT):
+        transitions[state, "TEXT_TOOL_HEADER"] = Transition(
+            ParserState.TOOL_NAME,
+            (EventType.REASONING_END, EventType.TOOL_CALL_START),
+        )
+    # A text header includes <function=, which can also end an unfinished call.
+    for state in (
+        ParserState.TOOL_PREAMBLE,
+        ParserState.TOOL_NAME,
+        ParserState.TOOL_ARGS,
+        ParserState.TOOL_BETWEEN,
+    ):
+        transitions[state, "TEXT_TOOL_HEADER"] = transitions[state, "FUNC_PREFIX"]
+    return dataclasses.replace(config, terminals=terminals, transitions=transitions)
+
+
 class Qwen3Parser(ParserEngine):
     """Qwen3 parser: `<think>`/`</think>` reasoning +
     `<tool_call>` XML tool calls in a single engine.
@@ -357,7 +386,15 @@ class Qwen3Parser(ParserEngine):
     ) -> None:
         chat_kwargs = kwargs.get("chat_template_kwargs", {}) or {}
         thinking = chat_kwargs.get("enable_thinking", True)
-        if "parser_engine_config" not in kwargs:
+        model_config = kwargs.get("model_config")
+        self._is_qwen35 = (
+            self.CONFIG_NAME == "qwen3"
+            and model_config is not None
+            and model_config.hf_config.model_type in ("qwen3_5", "qwen3_5_moe")
+        )
+        if self._is_qwen35 and "parser_engine_config" not in kwargs:
+            kwargs["parser_engine_config"] = _qwen35_config(thinking)
+        elif "parser_engine_config" not in kwargs:
             kwargs["parser_engine_config"] = qwen3_config(
                 thinking=thinking,
                 name=self.CONFIG_NAME,
@@ -380,6 +417,31 @@ class Qwen3Parser(ParserEngine):
             self._arg_value_extender = functools.partial(
                 _qwen3_arg_value_extender, closed=closed
             )
+
+    def adjust_request(
+        self, request: ChatCompletionRequest | ResponsesRequest
+    ) -> ChatCompletionRequest | ResponsesRequest:
+        request = super().adjust_request(request)
+        if self._is_qwen35 and not request.ignore_eos:
+            # Some checkpoints use <|endoftext|> as EOS.
+            end = self.vocab.get("<|im_end|>")
+            stops = request.stop_token_ids or []
+            if (
+                end is not None
+                and end != self.model_tokenizer.eos_token_id
+                and end not in stops
+            ):
+                request.stop_token_ids = [*stops, end]
+        return request
+
+    def _check_skip_tool_parsing(
+        self, request: ChatCompletionRequest | ResponsesRequest
+    ) -> None:
+        if self._is_qwen35 and request.tool_choice == "none":
+            # Quoted tool markup must remain text when tools are disabled.
+            self.skip_tool_parsing = True
+            return
+        super()._check_skip_tool_parsing(request)
 
     def extract_reasoning(
         self,
