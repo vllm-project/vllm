@@ -16,6 +16,7 @@ import torch
 
 from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorBase,
+    ECConnectorMetadata,
     ECConnectorRole,
     ECConnectorWorkerMetadata,
 )
@@ -75,6 +76,13 @@ class ECCPUConnector(ECConnectorBase):
         return ECCPUScheduler(vllm_config)
 
     # Worker-side forwarders.
+    def bind_connector_metadata(self, connector_metadata: ECConnectorMetadata) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        if self.connector_worker is not None and isinstance(
+            connector_metadata, ECCPUConnectorMetadata
+        ):
+            self.connector_worker.set_collect_stats(connector_metadata.collect_stats)
+
     def start_save_caches(
         self, encoder_cache: dict[str, torch.Tensor] | None = None, **kwargs
     ) -> None:
@@ -107,6 +115,12 @@ class ECCPUConnector(ECConnectorBase):
         )
 
     # Scheduler-side forwarders.
+    def set_collect_stats(self, collect_stats: bool) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.set_collect_stats(collect_stats)
+        if self.connector_worker is not None:
+            self.connector_worker.set_collect_stats(collect_stats)
+
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)

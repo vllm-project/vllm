@@ -901,6 +901,108 @@ def test_get_ec_connector_stats_returns_none_when_empty(make_worker):
     assert worker.get_ec_connector_stats() is None
 
 
+def test_collect_stats_false_skips_encoder_timing_events(make_worker, monkeypatch):
+    worker = make_worker()
+    acquire = MagicMock(side_effect=AssertionError("must not acquire timing events"))
+    monkeypatch.setattr(worker, "_acquire_event", acquire)
+
+    worker.set_collect_stats(False)
+    with worker.time_encoder_forward():
+        pass
+
+    acquire.assert_not_called()
+    assert not worker._encoder_events
+    assert worker.get_ec_connector_stats() is None
+
+
+def test_collect_stats_false_clears_queued_encoder_events_and_stats(make_worker):
+    worker = make_worker()
+    worker._encoder_events.append((Mock(), Mock()))
+    worker._inflight_saves.append(
+        _fake_completed_transfer(completions=["h"], num_bytes=1024, elapsed_ms=1.0)
+    )
+    worker.build_connector_worker_meta()
+    assert not worker._stats.is_empty()
+
+    worker.set_collect_stats(False)
+
+    assert not worker._encoder_events
+    assert worker._stats.is_empty()
+    assert worker.get_ec_connector_stats() is None
+
+
+def test_collect_stats_false_skips_transfer_timing_events_and_stats(
+    make_worker, monkeypatch
+):
+    from contextlib import nullcontext
+
+    from vllm.distributed.ec_transfer.ec_connector.cpu import worker as worker_mod
+
+    worker = make_worker()
+    worker.set_collect_stats(False)
+    monkeypatch.setattr(worker_mod.logger, "isEnabledFor", lambda level: False)
+
+    fake_stream = Mock()
+    acquired_flags: list[bool] = []
+
+    def fake_acquire_event(*, enable_timing: bool = True):
+        acquired_flags.append(enable_timing)
+        ev = Mock()
+        ev.query.return_value = True
+        return ev
+
+    monkeypatch.setattr(worker, "_acquire_event", fake_acquire_event)
+    monkeypatch.setattr(worker, "_submit_transfer", MagicMock())
+    monkeypatch.setattr(
+        worker_mod.current_platform, "current_stream", lambda: MagicMock()
+    )
+    monkeypatch.setattr(worker_mod.current_platform, "stream", lambda s: nullcontext())
+
+    bufs = Mock()
+    worker._save_bufs = bufs
+    worker._save_stream = fake_stream
+    worker._save_count = 1
+    worker._save_bytes = 512
+    worker._save_mm_hashes = ["h1"]
+
+    worker.flush_saves()
+
+    # Only a single non-timing completion event is acquired (no start_event).
+    assert acquired_flags == [False]
+    assert len(worker._inflight_saves) == 1
+    transfer = worker._inflight_saves[0]
+    assert transfer.start_event is None
+    transfer.end_event.record.assert_called_once_with(fake_stream)
+
+    worker_meta = worker.build_connector_worker_meta()
+    assert worker_meta is not None
+    assert worker_meta.completed_saves == ["h1"]
+    assert worker.get_ec_connector_stats() is None
+    assert len(worker._sync_event_pool) == 1
+    assert len(worker._event_pool) == 0
+
+
+def test_collect_stats_false_preserves_debug_timing_without_stats(
+    make_worker, monkeypatch
+):
+    from vllm.distributed.ec_transfer.ec_connector.cpu import worker as worker_mod
+
+    worker = make_worker()
+    worker.set_collect_stats(False)
+    monkeypatch.setattr(worker_mod.logger, "isEnabledFor", lambda level: True)
+
+    assert worker._should_record_timing() is True
+    worker._inflight_saves.append(
+        _fake_completed_transfer(completions=["h"], num_bytes=1024, elapsed_ms=2.5)
+    )
+
+    worker_meta = worker.build_connector_worker_meta()
+    assert worker_meta is not None
+    assert worker_meta.completed_saves == ["h"]
+    assert worker.get_ec_connector_stats() is None
+    assert worker._stats.is_empty()
+
+
 # ── lifecycle ────────────────────────────────────────────────────────────────
 
 

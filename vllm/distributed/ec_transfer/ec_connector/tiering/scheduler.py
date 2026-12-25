@@ -57,7 +57,6 @@ class ECTieringScheduler(ECCPUScheduler):
     def __init__(self, vllm_config: VllmConfig) -> None:
         self._tiering_manager: ECTieringManager | None = None
         self._filesystem: ECFileSystemTierManager | None = None
-        self._collect_stats = True
         tiering_config = ECTieringConfig.from_vllm_config(vllm_config)
         fs_config = tiering_config.filesystem_tier
         # Filesystem prefetch already pins CPU entries on behalf of waiting
@@ -91,9 +90,6 @@ class ECTieringScheduler(ECCPUScheduler):
                 filesystem.shutdown()
             super().shutdown()
             raise
-
-    def set_collect_stats(self, collect_stats: bool) -> None:
-        self._collect_stats = collect_stats
 
     def get_ec_connector_stats(self) -> ECCPUConnectorStats | None:
         if self._filesystem is not None and self._collect_stats:

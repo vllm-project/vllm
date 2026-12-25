@@ -42,6 +42,7 @@ class _Feature:
         self.identifier = identifier if identifier is not None else mm_hash
         self.mm_position = _Pos(0, length)
         self.modality = "image"
+        self.data: dict | None = None
 
 
 class _Request:
@@ -729,3 +730,28 @@ def test_shutdown_disables_roles_and_cleans_region(monkeypatch):
 
     s.shutdown()
     assert s.has_cache_item("a") is False  # consumer role disabled
+
+
+# ── collect_stats ────────────────────────────────────────────────────────────
+
+
+def test_collect_stats_false_propagates_metadata_and_skips_stats(monkeypatch):
+    s = _make_scheduler(monkeypatch, num_blocks=4)
+    req = _Request([_Feature("a", 2)])
+
+    # Default collect_stats=True records counters and propagates True.
+    s._record_fallback(req, "a")
+    assert s.build_connector_meta(MagicMock()).collect_stats is True
+    assert s.get_ec_connector_stats() is not None
+
+    # Disabling collect_stats clears queued stats, skips future counters,
+    # and propagates collect_stats=False in step metadata.
+    s._record_fallback(_Request([_Feature("b", 2)]), "b")
+    s.set_collect_stats(False)
+    assert s.get_ec_connector_stats() is None
+
+    s.prepare_local_save(_Request([_Feature("c", 2)]), 0)
+    s._record_fallback(_Request([_Feature("d", 2)]), "d")
+    meta = s.build_connector_meta(MagicMock())
+    assert meta.collect_stats is False
+    assert s.get_ec_connector_stats() is None
