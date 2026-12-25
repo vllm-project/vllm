@@ -1164,6 +1164,27 @@ def test_rocm_attn_rejects_kv_connector(mock_vllm_config, mock_get_cdna_version)
         )
 
 
+def test_rdna_attn_supports_kv_connector(
+    mock_vllm_config,
+    mock_get_cdna_version,
+    cleared_attention_selector_cache,
+    monkeypatch,
+):
+    """gfx115x keeps ROCM_RDNA_ATTN when a KV connector is enabled."""
+    import vllm.platforms.rocm as rocm
+    from vllm.v1.attention.backends.rocm_rdna_attn import RocmRdnaAttentionBackend
+
+    assert RocmRdnaAttentionBackend.supports_kv_connector() is True
+    monkeypatch.setattr(rocm, "on_gfx1201", lambda: False)
+    monkeypatch.setattr(rocm, "on_gfx1100", lambda: False)
+    monkeypatch.setattr(rocm, "on_rdna4", lambda: False)
+    monkeypatch.setattr(rocm, "on_gfx115x", lambda: True)
+    backend_path = rocm.RocmPlatform.get_attn_backend_cls(
+        selected_backend=None, attn_selector_config=_kv_connector_selector_config()
+    )
+    assert backend_path == AttentionBackendEnum.ROCM_RDNA_ATTN.get_path()
+
+
 @pytest.mark.parametrize(
     "aiter_found, expected_backend",
     [
@@ -1172,12 +1193,15 @@ def test_rocm_attn_rejects_kv_connector(mock_vllm_config, mock_get_cdna_version)
     ],
 )
 def test_auto_selection_for_kv_connector(
-    aiter_found, expected_backend, mock_vllm_config, mock_get_cdna_version
+    aiter_found, expected_backend, mock_vllm_config, mock_get_cdna_version, monkeypatch
 ):
     """Auto-selection with a KV connector and AITER enabled resolves to unified attn,
     and to triton attn if AITER not enabled."""
+    import vllm.platforms.rocm as rocm
     from vllm.platforms.rocm import RocmPlatform
 
+    # Not the GPU the test runs on: gfx115x ranks ROCM_RDNA_ATTN first.
+    monkeypatch.setattr(rocm, "on_gfx115x", lambda: False)
     with patch(
         "vllm._aiter_ops.is_aiter_found_and_supported", return_value=aiter_found
     ):
