@@ -5,7 +5,6 @@ import json
 from collections.abc import Sequence
 from typing import Any
 
-import regex as re
 from openai.types.responses import ToolChoiceCustom, ToolChoiceFunction
 
 from vllm.entrypoints.generate.base.protocol import (
@@ -57,20 +56,6 @@ class K2HorizonToolParser(ToolParser):
     _ARG_VALUE_START = "<ifm|arg_value>"
     _ARG_VALUE_END = "</ifm|arg_value>"
 
-    _ARG_RE = re.compile(
-        re.escape(_ARG_KEY_START)
-        + r"(.*?)"
-        + re.escape(_ARG_KEY_END)
-        + r"\s*(?:"
-        + re.escape(_ARG_TYPE_START)
-        + r"(.*?)"
-        + re.escape(_ARG_TYPE_END)
-        + r"\s*)?"
-        + re.escape(_ARG_VALUE_START)
-        + r"(.*?)"
-        + re.escape(_ARG_VALUE_END),
-        re.DOTALL,
-    )
     _ARG_MARKERS = (
         _ARG_KEY_START,
         _ARG_KEY_END,
@@ -90,6 +75,7 @@ class K2HorizonToolParser(ToolParser):
         self._stream_text = ""
         self._stream_cursor = 0
         self._stream_group_start: int | None = None
+        self._stream_group_end_cursor = 0
         self._stream_resolved = False
         self._pending_content = ""
         self._content_seen = False
@@ -244,17 +230,18 @@ class K2HorizonToolParser(ToolParser):
         properties = find_tool_properties(request.tools, name)
         arguments: dict[str, Any] = {}
         position = first_arg
-        for match in cls._ARG_RE.finditer(body, first_arg):
-            if body[position : match.start()].strip():
+        while position < len(body) and body.startswith(cls._ARG_KEY_START, position):
+            parsed, _ = cls._scan_xml_arg(body, position)
+            if parsed is None:
                 raise ValueError("Malformed IFM XML argument tags.")
+            raw_name, explicit_type, raw_value, arg_end = parsed
 
-            arg_name = match.group(1).strip()
+            arg_name = raw_name.strip()
             if not arg_name:
                 raise ValueError("IFM XML argument is missing a name.")
             if arg_name in arguments:
                 raise ValueError(f"Duplicate IFM XML argument: {arg_name}.")
 
-            explicit_type = match.group(2)
             if explicit_type is not None:
                 explicit_type = explicit_type.strip()
             if tool_format == "xml" and explicit_type is not None:
@@ -262,13 +249,13 @@ class K2HorizonToolParser(ToolParser):
             if tool_format == "xml_typed" and not explicit_type:
                 raise ValueError("IFM typed XML argument is missing a type.")
             arguments[arg_name] = cls._coerce_xml_value(
-                match.group(3),
+                raw_value,
                 properties.get(arg_name),
                 explicit_type,
             )
-            position = match.end()
+            position = consume_space(arg_end, body)
 
-        if position == first_arg or body[position:].strip():
+        if position == first_arg or position < len(body):
             raise ValueError("Malformed IFM XML argument tags.")
         return name, arguments
 
@@ -336,6 +323,63 @@ class K2HorizonToolParser(ToolParser):
         return None, True
 
     @classmethod
+    def _find_arg_value_end(cls, text: str, val_start: int) -> int:
+        depth = 1
+        pos = val_start
+        while depth > 0:
+            next_open = text.find(cls._ARG_VALUE_START, pos)
+            next_close = text.find(cls._ARG_VALUE_END, pos)
+            if next_close == -1:
+                return -1
+            if next_open != -1 and next_open < next_close:
+                depth += 1
+                pos = next_open + len(cls._ARG_VALUE_START)
+            else:
+                depth -= 1
+                if depth == 0:
+                    return next_close
+                pos = next_close + len(cls._ARG_VALUE_END)
+        return -1
+
+    @classmethod
+    def _scan_xml_arg(
+        cls,
+        text: str,
+        pos: int,
+    ) -> tuple[tuple[str, str | None, str, int] | None, bool]:
+        key_end = text.find(cls._ARG_KEY_END, pos + len(cls._ARG_KEY_START))
+        if key_end == -1:
+            return None, False
+        arg_name = text[pos + len(cls._ARG_KEY_START) : key_end]
+        pos = consume_space(key_end + len(cls._ARG_KEY_END), text)
+
+        explicit_type: str | None = None
+        if text.startswith(cls._ARG_TYPE_START, pos):
+            type_end = text.find(cls._ARG_TYPE_END, pos + len(cls._ARG_TYPE_START))
+            if type_end == -1:
+                return None, False
+            explicit_type = text[pos + len(cls._ARG_TYPE_START) : type_end]
+            pos = consume_space(type_end + len(cls._ARG_TYPE_END), text)
+        elif cls._is_expected_prefix(text, pos, cls._ARG_TYPE_START):
+            return None, False
+
+        if not text.startswith(cls._ARG_VALUE_START, pos):
+            if cls._is_expected_prefix(text, pos, cls._ARG_VALUE_START):
+                return None, False
+            return None, True
+
+        val_start = pos + len(cls._ARG_VALUE_START)
+        val_end = cls._find_arg_value_end(text, val_start)
+        if val_end == -1:
+            return None, False
+        return (
+            arg_name,
+            explicit_type,
+            text[val_start:val_end],
+            val_end + len(cls._ARG_VALUE_END),
+        ), False
+
+    @classmethod
     def _scan_xml_call_end(
         cls,
         text: str,
@@ -348,28 +392,10 @@ class K2HorizonToolParser(ToolParser):
 
         pos = next_key
         while True:
-            key_end = text.find(cls._ARG_KEY_END, pos + len(cls._ARG_KEY_START))
-            if key_end == -1:
-                return None, False
-            pos = consume_space(key_end + len(cls._ARG_KEY_END), text)
-
-            if text.startswith(cls._ARG_TYPE_START, pos):
-                type_end = text.find(cls._ARG_TYPE_END, pos + len(cls._ARG_TYPE_START))
-                if type_end == -1:
-                    return None, False
-                pos = consume_space(type_end + len(cls._ARG_TYPE_END), text)
-            elif cls._is_expected_prefix(text, pos, cls._ARG_TYPE_START):
-                return None, False
-
-            if not text.startswith(cls._ARG_VALUE_START, pos):
-                if cls._is_expected_prefix(text, pos, cls._ARG_VALUE_START):
-                    return None, False
-                return None, True
-
-            val_end = text.find(cls._ARG_VALUE_END, pos + len(cls._ARG_VALUE_START))
-            if val_end == -1:
-                return None, False
-            pos = consume_space(val_end + len(cls._ARG_VALUE_END), text)
+            parsed, malformed = cls._scan_xml_arg(text, pos)
+            if parsed is None:
+                return None, malformed
+            pos = consume_space(parsed[3], text)
 
             if text.startswith(cls._ARG_KEY_START, pos):
                 continue
@@ -549,6 +575,7 @@ class K2HorizonToolParser(ToolParser):
                 return DeltaMessage(content=content) if content is not None else None
 
             self._stream_group_start = group_start
+            self._stream_group_end_cursor = group_start + len(self._TOOL_CALLS_START)
             content = self._emit_content(
                 self._stream_text[self._stream_cursor : group_start]
             )
@@ -556,8 +583,22 @@ class K2HorizonToolParser(ToolParser):
 
         group_start = self._stream_group_start
         body_start = group_start + len(self._TOOL_CALLS_START)
+        # Wait for a new </ifm|tool_calls> before walking the buffered group
+        # so large streaming calls remain O(N).
+        overlap = len(self._TOOL_CALLS_END) - 1
+        probe_from = max(body_start, self._stream_group_end_cursor)
+        end_idx = self._stream_text.find(self._TOOL_CALLS_END, probe_from)
+        if end_idx == -1:
+            self._stream_group_end_cursor = max(
+                probe_from, len(self._stream_text) - overlap
+            )
+            return DeltaMessage(content=content) if content is not None else None
+
         scan = self._scan_tool_call_group(self._stream_text, body_start, tool_format)
         if scan is None:
+            self._stream_group_end_cursor = max(
+                end_idx + 1, len(self._stream_text) - overlap
+            )
             return DeltaMessage(content=content) if content is not None else None
 
         group_end = scan[0] + len(self._TOOL_CALLS_END)
