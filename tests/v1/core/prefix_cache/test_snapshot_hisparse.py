@@ -320,6 +320,22 @@ def test_new_state_serves_with_attention_kv_that_no_snapshot_holds(short_pool: s
     engine.check_idle()
 
 
+@pytest.mark.parametrize("short_pool", ["gpu", "host"])
+def test_eviction_frees_a_block_in_the_short_pool(short_pool: str):
+    """The oldest snapshot shares its attention KV with the next turn, so dropping it
+    frees a state in the GPU pool, but nothing in the host pool."""
+    engine = Engine("snapshot", gpu=400, host=400, delay=0)
+    turn, other = list(range(BS + 1)), list(range(1000, 1000 + BS + 1))
+    next_turn = list(range(2 * BS + 1))
+    for prompt in (turn, next_turn, other, next_turn):
+        engine.run(prompt)
+    pool = engine.host_pool if short_pool == "host" else engine.manager.block_pool
+    pool.free_blocks(pool.get_new_blocks(pool.free_block_queue.num_free_blocks + 1))
+    hits = [engine.hit(prompt) // BS for prompt in (turn, next_turn, other)]
+    assert hits == ([1, 2, 0] if short_pool == "host" else [0, 2, 1])
+    engine.check_idle()
+
+
 @pytest.mark.parametrize(("detached", "delay"), [(False, 4), (True, 1)])
 def test_states_waiting_for_a_write_back_do_not_block_their_request(detached, delay):
     """They fill the rest of a GPU pool that is just large enough. Preempting the
