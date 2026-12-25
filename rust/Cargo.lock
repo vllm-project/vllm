@@ -5206,7 +5206,7 @@ name = "vllm-bench"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "clap",
@@ -5442,7 +5442,7 @@ dependencies = [
 name = "vllm-mm-cache"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "parking_lot",
  "rmp-serde",
  "rmpv",
@@ -5540,7 +5540,7 @@ dependencies = [
  "asynk-strim-attr",
  "auto_enums",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "clap",
  "criterion",
@@ -5653,7 +5653,7 @@ dependencies = [
 name = "vllm-tokenizer"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "criterion",
  "fastokens",
  "fs-err",
