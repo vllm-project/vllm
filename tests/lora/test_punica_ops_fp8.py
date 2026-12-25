@@ -958,3 +958,75 @@ def test_lora_expand_fp8(
         group_k=group_k,
         group_n=group_n,
     )
+
+
+# ============================================================================
+# Block-wise FP8 partial N-tile regression tests
+# ============================================================================
+
+
+@pytest.mark.parametrize("nslices", [1, 2])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("seed", SEED)
+def test_lora_shrink_fp8_blockwise_partial_n_tile(
+    nslices: int,
+    dtype: torch.dtype,
+    device: str,
+    seed: int,
+):
+    """Shrink block-wise FP8 with rank < BLOCK_N must stay in-bounds on b_scale.
+
+    Default shrink config uses BLOCK_N=16. rank=8 and group_n=8 make the last
+    (only) N-tile partial, so padded lanes previously indexed past b_scale.
+    """
+    torch.set_default_device(device)
+    set_random_seed(seed)
+
+    check_lora_shrink_fp8_kernel(
+        batches=1,
+        num_loras=1,
+        rank=8,
+        hidden_size=512,
+        nslices=nslices,
+        dtype=dtype,
+        device=device,
+        seq_length=128,
+        scaling=0.5,
+        quant_mode="blockwise",
+        group_k=128,
+        group_n=8,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("seed", SEED)
+def test_lora_expand_fp8_blockwise_partial_n_tile(
+    dtype: torch.dtype,
+    device: str,
+    seed: int,
+):
+    """Expand block-wise FP8 with hidden_size not divisible by BLOCK_N.
+
+    Default single-slice expand config uses BLOCK_N=128. hidden_size=192 and
+    group_n=64 make pid_n=1 a partial tile whose padded lanes previously
+    indexed past b_scale.
+    """
+    torch.set_default_device(device)
+    set_random_seed(seed)
+
+    check_lora_expand_fp8_kernel(
+        batches=1,
+        num_loras=1,
+        rank=16,
+        hidden_size=192,
+        nslices=1,
+        dtype=dtype,
+        device=device,
+        seq_length=128,
+        add_inputs=True,
+        quant_mode="blockwise",
+        group_k=16,
+        group_n=64,
+    )
