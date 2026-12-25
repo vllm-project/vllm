@@ -66,6 +66,7 @@ async def test_measured_failures_by_status(
         await main_async(args)
 
     saved = json.loads((tmp_path / "result.json").read_text())
+    assert saved["client"] == "python"
     assert saved["completed"] == 1
     assert saved["failed_by_status"] == {"429": 2, "503": 1, "unknown": 1}
     assert "errors" not in saved
