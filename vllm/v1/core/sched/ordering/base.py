@@ -24,9 +24,8 @@ class OrderingContext:
 
 class Ordering:
     """Which request goes first, of those the scheduler could serve: the order
-    waiting requests are admitted in, optionally the turn running prefill
-    chunks take among them, and the running request preempted when the KV
-    cache is exhausted.
+    waiting requests are admitted and running prefill chunks scheduled in, and
+    the running request preempted when the KV cache is exhausted.
 
     A scheduling policy (`--scheduling-policy`) is a subclass. It returns keys
     and choices; the scheduler owns the queues and applies them. Whether and
@@ -35,11 +34,10 @@ class Ordering:
 
     refreshes_queues: bool = False
     """Whether `refresh_queues` does anything."""
-    orders_running_prefills: bool = False
-    """Whether running prefill chunks take the token budget in `key` order,
-    each ahead of the waiting request next to be admitted if
-    `chunk_goes_first`. Otherwise the chunks go first, in the order they
-    started. Running decodes go before both either way."""
+    running_prefills_first: bool = False
+    """Whether every running prefill chunk takes the token budget before any
+    waiting request. Otherwise `chunk_goes_first` decides between the next
+    chunk and the next waiting request. Running decodes go before both."""
 
     def __init__(self, context: OrderingContext) -> None:
         self.context = context
@@ -48,20 +46,22 @@ class Ordering:
         """The request with the smallest key is admitted first.
 
         May read the clock and the request's state, so it can change while the
-        request is queued. The scheduler also calls it outside the queues: to
-        decide between the heads of two waiting queues, to order running
-        prefill chunks, and to estimate the order prefills run in.
-        A queue that does not sort by `key` must still hand out requests in an
-        order consistent with it."""
+        request is queued. The scheduler also calls it outside the queues, to
+        decide between the heads of two waiting queues and to estimate the
+        order waiting requests are admitted in. A queue that does not sort by
+        `key` must still hand out requests in an order consistent with it."""
         return (request.arrival_time,)
 
     def chunk_goes_first(self, chunk: Request, request: Request) -> bool:
         """Whether a running prefill chunk takes the token budget before the
-        waiting request next to be admitted."""
+        waiting request next to be admitted. Not called if
+        `running_prefills_first`."""
         return self.key(chunk) <= self.key(request)
 
     def create_queue(self) -> RequestQueue:
-        """A waiting queue that hands out requests in `key` order."""
+        """A queue that hands out requests in `key` order. The scheduler
+        creates one for each of its waiting queues and one for the running
+        prefill chunks."""
         return KeyedRequestQueue(self.key)
 
     def refresh_queues(

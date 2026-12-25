@@ -132,6 +132,6 @@ class SpeculatorsConfig(PreTrainedConfig):
         }
         if result["method"] == "peagle":
             raise ValueError("P-EAGLE (parallel drafting EAGLE-3) is not supported.")
-        if result["method"] in ("dflash2", "dspine"):
+        if result["method"] in ("dflash2", "dspine", "lilicorr"):
             result["method"] = "dflash"
         return result

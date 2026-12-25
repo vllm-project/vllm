@@ -61,6 +61,11 @@ class RequestQueue(ABC):
         `rekey`. A no-op for queues that track none."""
         return
 
+    def with_tally(self, tally: QueuedWorkloadTally | None) -> "RequestQueue":
+        """This queue, reporting the requests entering and leaving it to
+        `tally` if there is one."""
+        return self if tally is None else TalliedRequestQueue(self, tally)
+
     @abstractmethod
     def __bool__(self) -> bool:
         """Check if queue has any requests."""
@@ -190,8 +195,9 @@ class KeyedRequestQueue(RequestQueue):
 
     def remove_request(self, request: Request) -> None:
         """Remove a specific request from the queue."""
-        if self._entries.pop(request, None) is None:
+        if request not in self._entries:
             raise ValueError("the request is not in the queue")
+        del self._entries[request]
         self._drop_dead_entries()
 
     def remove_requests(self, requests: Iterable[Request]) -> None:

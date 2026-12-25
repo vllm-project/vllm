@@ -117,6 +117,73 @@ def fp4x8_fnuz(w):
     return even, odd
 
 
+# ---------------------------------------------------------------- routed w13 (ug)
+# The ug weights hold their e2m1 values in the fold encoding
+# (`weights942.fp4_fold_encode`). A dword's byte k holds two values of an
+# 8-value MFMA chunk: bits 0 .. 2 the table index of value 2 k (the A
+# operand's low dword, byte k), bits 4 .. 6 the index of value 2 k + 1 (its
+# high dword, byte k), bit 7 the sign of value 2 k and bit 3 the sign of value
+# 2 ((k + 3) % 4) + 1. Rotated right by 4 bits the dword then has each high
+# dword byte's index in bits 0 .. 2 and its sign in bit 7, as the low dword's
+# bytes are in the dword itself: one v_alignbit_b32, two masks, two
+# v_perm_b32 table lookups and two sign merges convert the 8 values.
+#
+# A table index is (m << 2) | e for the e2m1 value 2^(e - 1) (1 + m / 2),
+# e = 0 .. 3, and the zero takes the free index 4 (m = 1, e = 0, which would
+# be 0.75). Index 4 m + e selects byte e of the low table (m = 0) or of the
+# high table (m = 1): the e4m3 bytes ((1 + e + d) << 3) | (m << 2), the value
+# times 2^(d - 6). Every nonzero value is an e4m3 normal for d = 0 .. 11
+# (`weights942.FOLD_RANGE`: exponent 1 + 3 + d <= 15), so an exponent offset d
+# of the row's block (its E8M0 code minus the row's base) folds into the
+# conversion exactly; the zero stays 0x00 and a negative zero cannot arise (the
+# encoding stores none).
+FOLD_T1 = 0x20181008  # the low table at d = 0: 0.5, 1, 2, 4 times 2^-6
+FOLD_T0 = 0x241C1400  # the high table at d = 0: zero, 1.5, 3, 6 times 2^-6
+FOLD_MANT = 0x04040400  # the high table: the low one's bytes 1 .. 3 with m = 1
+LOW3_BYTES = 0x07070707
+
+
+def rotr4(w):
+    """The dword `w` rotated right by 4 bits (one v_alignbit_b32)."""
+    w = fx.Int32(w)
+    return fx.Int32(w.shrui(fx.Int32(4)) | (w << 28))
+
+
+def fp4x8_lut(w, t0, t1):
+    """A fold-encoded dword (see above) -> the A operand's two dwords of FNUZ
+    bytes through the tables (`t0` high, `t1` low): values 0, 2, 4, 6 and
+    values 1, 3, 5, 7 of the chunk."""
+    w, t0, t1 = fx.Int32(w), fx.Int32(t0), fx.Int32(t1)
+    r = rotr4(w)
+    lo = fx.Int32(rocdl.perm_b32(t0, t1, w & LOW3_BYTES)) | (w & SIGN_BYTES)
+    hi = fx.Int32(rocdl.perm_b32(t0, t1, r & LOW3_BYTES)) | (r & SIGN_BYTES)
+    return lo, hi
+
+
+def fold_tables(codes, b, t1, mant):
+    """The tables of K block `b` (0 .. 7) of a row whose round of 8 E8M0
+    codes is `codes` (two dwords, block b in byte b): the code in every byte
+    (one v_perm_b32), times 8 plus `t1` = FOLD_T1 - 8 base * 0x01010101 (the
+    row's base) -> the low table at d = code - base; the high table is its
+    bytes 1 .. 3 with the mantissa bit (`mant`, FOLD_MANT, best in a VGPR:
+    then one v_and_or_b32) and a zero byte 0. Exact in 32-bit arithmetic for
+    0 <= d <= `weights942.FOLD_RANGE`: no byte carries."""
+    rep = fx.Int32(rocdl.perm_b32(codes[1], codes[0], fx.Int32(b * 0x01010101)))
+    t1d = (rep << 3) + t1
+    t0d = (t1d & -256) | mant
+    return t0d, t1d
+
+
+def byte_exp2(word, q, add):
+    """2^(byte q of `word` + add - 127) as f32, its exponent field the byte
+    plus `add` (the same bits as ((word >> 8 q) & 0xFF) + add << 23): the
+    byte through one v_perm_b32, then one v_lshl_add_u32."""
+    b = fx.Int32(
+        rocdl.perm_b32(fx.Int32(word), fx.Int32(word), fx.Int32(0x0C0C0C00 + q))
+    )
+    return ((b + add) << 23).bitcast(fx.Float32)
+
+
 def fp8x2_f32(word, hi):
     """Two FNUZ bytes of a dword as f32: bytes 0 and 1, or 2 and 3 when `hi`."""
     v = fx.Vector(rocdl.cvt_pk_f32_fp8(T.vec(2, T.f32), fx.Int32(word), hi))
