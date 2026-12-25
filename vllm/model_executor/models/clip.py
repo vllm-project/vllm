@@ -60,7 +60,6 @@ from .interfaces import MultiModalEmbeddings, SupportsMultiModal
 from .interfaces_base import default_pooling_type
 from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
 from .vision import (
-    PatchProjection,
     VisionEncoderInfo,
     VisionFeatureSelectStrategy,
     VisionFeatureSelectStrategyStr,
