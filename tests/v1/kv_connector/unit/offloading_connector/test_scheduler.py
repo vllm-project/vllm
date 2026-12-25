@@ -5968,8 +5968,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
         blocks_per_chunk=blocks_per_chunk,
     )
 
-    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
-    num_free_blocks_empty = free_block_queue.num_free_blocks
+    pool = runner.scheduler.kv_cache_manager.block_pool
 
     # 2 blocks, store all, without flushing
     # blocks = [0, 1, 2], [3, 4, 5]
@@ -5992,7 +5991,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
     )
 
     # simulate KV cache running out of space
-    free_block_queue.num_free_blocks = 0
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
 
     # request should be preempted now
     runner.run(
@@ -6003,7 +6002,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
     )
 
     # restore KV cache space and reset GPU prefix cache
-    free_block_queue.num_free_blocks = num_free_blocks_empty
+    pool.free_blocks(held)
     runner.scheduler.reset_prefix_cache()
 
     runner.manager.prepare_store.side_effect = (
@@ -9181,8 +9180,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
         async_scheduling=True,
         blocks_per_chunk=blocks_per_chunk,
     )
-    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
-    num_free_blocks_empty = free_block_queue.num_free_blocks
+    pool = runner.scheduler.kv_cache_manager.block_pool
 
     req_id = "0"
     runner.new_request(token_ids=[0] * tokens_per_chunk * 2)
@@ -9204,7 +9202,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
         for jid in pending_store_jobs
     )
 
-    free_block_queue.num_free_blocks = 0
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
     preempt_output = runner.scheduler.schedule()
     assert preempt_output.preempted_req_ids == {req_id}
     assert preempt_output.kv_connector_metadata is not None
@@ -9213,7 +9211,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
 
     # Simulate the async batch-queue window: schedule again before the
     # preemption batch's ModelRunnerOutput is consumed by update_from_output().
-    free_block_queue.num_free_blocks = num_free_blocks_empty
+    pool.free_blocks(held)
     assert runner.scheduler.reset_prefix_cache()
     runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(None)
 

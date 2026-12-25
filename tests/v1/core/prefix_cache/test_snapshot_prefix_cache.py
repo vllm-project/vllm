@@ -1561,7 +1561,7 @@ def test_a_failed_load_does_not_cost_others_their_cache(layout: str, case: str):
         ("HiSparseConnector", "mtp", True),
     ],
 )
-def test_connector_with_drafts_selects_the_mode(name, method, supported):
+def test_connector_with_drafts_selects_the_mode(name, method, supported, monkeypatch):
     children = [
         {"kv_connector": child, "kv_role": "kv_both"}
         for child in ("NixlConnector", "OffloadingConnector")
@@ -1576,13 +1576,12 @@ def test_connector_with_drafts_selects_the_mode(name, method, supported):
         pd_utils.set_mtp_config(config)
         config.speculative_config.method = method
     cache = config.cache_config
-    cache.prefix_caching_mode = "auto"
+    cache.prefix_caching_mode = "snapshot"
+    warning = Mock()
+    monkeypatch.setattr("vllm.config.vllm.logger.warning_once", warning)
     config._verify_prefix_caching_mode()
-    assert cache.prefix_caching_mode == ("auto" if supported else "block")
-    if not supported:
-        cache.prefix_caching_mode = "snapshot"
-        with pytest.raises(ValueError, match="this drafter.*#supported"):
-            config._verify_prefix_caching_mode()
+    assert cache.prefix_caching_mode == ("snapshot" if supported else "block")
+    assert warning.called == (not supported)
 
 
 @pytest.mark.parametrize("layout", ["fa", "mamba", "kimi", "mamba32"])
@@ -2043,9 +2042,7 @@ def test_remote_state_cannot_replace_missing_window():
     [
         *((layout, None) for layout in ("mamba", "swa", "dflash", "sparse-swa")),
         *((layout, None) for layout in ("mamba-only", "swa-only", "swa+mamba-only")),
-        # Snapshots would work, but bring nothing.
-        ("fa2", ""),
-        ("fa+replay", ""),
+        *((layout, None) for layout in ("fa", "fa2", "fa+replay")),
         ([DFLASH], "without full-attention"),
         ([_swa(40, bounded_replay=True)], "without full-attention"),
         # A snapshot between two chunks holds no block, so nothing evicts it.
@@ -2055,14 +2052,16 @@ def test_remote_state_cannot_replace_missing_window():
         ([FA, MAMBA, DFLASH, HOST], "HiSparse with sliding-window or drafter groups"),
     ],
 )
-def test_layout_selects_the_mode(layout, problem):
-    scheduler = _scheduler(layout, mode="auto")
-    mode = "snapshot" if problem is None else "block"
-    assert (_cache(scheduler) is None) == (mode == "block")
+def test_layout_selects_the_mode(layout, problem, monkeypatch):
+    """Layouts that snapshots do not support yet start in block mode, and the log
+    says why."""
+    warning = Mock()
+    log = "vllm.v1.core.kv_cache_coordinator.logger.warning_once"
+    monkeypatch.setattr(log, warning)
+    assert (_cache(_scheduler(layout)) is None) == (problem is not None)
+    assert warning.called == (problem is not None)
+    assert (problem or "") in str(warning.call_args)
     assert _cache(_scheduler(layout, mode="block")) is None
-    if problem:
-        with pytest.raises(ValueError, match=f"does not support.*{problem}"):
-            _scheduler(layout)
 
 
 def test_lazy_cpu_store_recovers_an_evicted_conversation():

@@ -1579,15 +1579,11 @@ class VllmConfig:
             or not spec.speculator_config.projects_context_kv
         ):
             return
-        unsupported = f"this drafter with {transfer.kv_connector}"
-        if cache.prefix_caching_mode == "snapshot":
-            raise ValueError(
-                f"--prefix-caching-mode snapshot does not support {unsupported}; "
-                "use --prefix-caching-mode block. Supported setups: "
-                "https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/"
-                "#supported-setups"
-            )
-        logger.info_once("Using block prefix caching for %s.", unsupported)
+        logger.warning_once(
+            "Using block prefix caching: snapshots do not support this drafter "
+            "with %s yet.",
+            transfer.kv_connector,
+        )
         cache.prefix_caching_mode = "block"
 
     def _verify_sampling_replay_config(self) -> None:

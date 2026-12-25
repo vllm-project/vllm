@@ -526,6 +526,6 @@ def test_pressure_leaks_nothing(
 
 
 @pytest.mark.parametrize("mamba", [True, False])
-def test_auto_uses_snapshots_only_with_recurrent_layers(mamba: bool):
-    engine = Engine("auto", gpu=128, host=64, delay=0, mamba=mamba)
+def test_uses_snapshots_only_with_recurrent_layers(mamba: bool):
+    engine = Engine("snapshot", gpu=128, host=64, delay=0, mamba=mamba)
     assert isinstance(engine.coordinator, HiSparseSnapshotCoordinator) == mamba

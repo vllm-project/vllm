@@ -343,7 +343,7 @@ class RequestRunner:
         retention_interval: int | None = None,
         speculative_config: Any | None = None,
         enable_prefix_caching: bool = True,
-        prefix_caching_mode: PrefixCachingMode = "auto",
+        prefix_caching_mode: PrefixCachingMode = "snapshot",
     ):
         assert blocks_per_chunk == 1 or all(
             group.block_size == block_size for group in kv_cache_groups or ()
@@ -868,7 +868,7 @@ def request_runner():
         retention_interval=None,
         speculative_config=None,
         enable_prefix_caching=True,
-        prefix_caching_mode="auto",
+        prefix_caching_mode="snapshot",
     ):
         runner = RequestRunner(
             prefix_caching_mode=prefix_caching_mode,

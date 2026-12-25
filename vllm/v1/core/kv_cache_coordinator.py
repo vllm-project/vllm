@@ -993,24 +993,13 @@ def get_kv_cache_coordinator(
         from vllm.v1.core.snapshot_kv_cache_coordinator import (
             SnapshotKVCacheCoordinator,
             snapshot_layout_error,
-            snapshot_storage,
         )
 
         groups = kv_cache_config.kv_cache_groups
-        cached = [g for g in groups if g.prefix_cacheable]
-        if prefix_caching_mode == "auto" and (
-            (len(cached) == 1 and snapshot_storage(cached[0]) == "prefix")
-            or (groups and all(g.manager_cls is FullAttentionManager for g in groups))
-        ):
-            # Every common full-block boundary is already a recovery point.
-            logger.info_once("Using block prefix caching for full attention.")
-        elif reason := snapshot_layout_error(groups):
-            if prefix_caching_mode == "snapshot":
-                raise ValueError(
-                    f"--prefix-caching-mode snapshot does not support {reason}. "
-                    "Use --prefix-caching-mode block."
-                )
-            logger.info_once("Using block prefix caching for %s.", reason)
+        if reason := snapshot_layout_error(groups):
+            logger.warning_once(
+                "Using block prefix caching: snapshots do not support %s yet.", reason
+            )
         else:
             logger.info_once("Using snapshot prefix caching.")
             coordinator_cls = SnapshotKVCacheCoordinator
