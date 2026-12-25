@@ -1174,6 +1174,9 @@ class MooncakeConnectorScheduler:
             and not vllm_config.kv_transfer_config.enable_kv_checksum
             and current_platform.is_cuda_alike(),
         )
+        # A request-mode handoff owns its ID through worker completion.
+        self._active_transfer_ids: dict[TransferId, ReqId] = {}
+        self._sending_transfers: dict[ReqId, TransferId] = {}
 
         # D side: requests whose KV P still holds under a lease, from arrival
         # until the pull settles. A request can wait in the queue for longer
@@ -1354,7 +1357,13 @@ class MooncakeConnectorScheduler:
         for req_id in connector_output.finished_recving or ():
             self._lease_reqs.pop(req_id, None)
 
-        if not self._layerwise or not self.is_kv_producer:
+        if not self._layerwise:
+            for req_id in connector_output.finished_sending or ():
+                transfer_id = self._sending_transfers.pop(req_id, None)
+                if transfer_id is not None:
+                    self._active_transfer_ids.pop(transfer_id, None)
+            return
+        if not self.is_kv_producer:
             return
         # The executor aggregates ranks; defer early reports until request finish.
         for req_id in connector_output.finished_sending or ():
@@ -1465,7 +1474,19 @@ class MooncakeConnectorScheduler:
                     raise ValueError("Layerwise requires one P output token")
                 self._prefill_requests[request.request_id] = request
             else:
-                # Add an empty list to worker to create event.
+                transfer_id = params["transfer_id"]
+                owner = self._active_transfer_ids.setdefault(
+                    transfer_id, request.request_id
+                )
+                if (
+                    owner != request.request_id
+                    or transfer_id in self._reqs_not_processed
+                ):
+                    logger.warning(
+                        "Skipping duplicate Mooncake handoff for %s", request.request_id
+                    )
+                    params["do_remote_decode"] = False
+                    return
                 self._reqs_need_send[request.request_id] = (request, [])
                 self.far.track(request)
 
@@ -1527,6 +1548,10 @@ class MooncakeConnectorScheduler:
                 )
             meta.reqs_to_commit, self._reqs_to_commit = self._reqs_to_commit, set()
             meta.reqs_not_processed = self._reqs_not_processed
+            for transfer_id in self._reqs_not_processed:
+                owner = self._active_transfer_ids.get(transfer_id)
+                if owner is not None and owner not in self._sending_transfers:
+                    del self._active_transfer_ids[transfer_id]
             self._reqs_not_processed = set()
 
         if self._layerwise and self.is_kv_producer:
@@ -1569,11 +1594,18 @@ class MooncakeConnectorScheduler:
             return False, None
 
         assert not self.is_kv_consumer
+        transfer_id = params["transfer_id"]
+        # A request aborted before allocation cannot cancel another handoff.
+        owner = self._active_transfer_ids.get(transfer_id)
+        if owner is not None and owner != request.request_id:
+            return False, None
 
         was_armed = self.far.finish(request)
+        if was_armed:
+            self._sending_transfers[request.request_id] = transfer_id
         if request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
             # Cancel the handoff; layerwise sends may still read these blocks.
-            self._reqs_not_processed.add(params["transfer_id"])
+            self._reqs_not_processed.add(transfer_id)
             if (
                 self._layerwise
                 and request.request_id in self._completed_layerwise_sends
@@ -1592,7 +1624,7 @@ class MooncakeConnectorScheduler:
             return was_armed, None
         if was_armed:
             # The worker holds the armed send's completion until committed.
-            self._reqs_to_commit.add(params["transfer_id"])
+            self._reqs_to_commit.add(transfer_id)
             return True, None
 
         # TODO: check whether block_ids actually ever be 0. If not we could
@@ -1602,6 +1634,8 @@ class MooncakeConnectorScheduler:
         if delay_free_blocks:
             if self._layerwise:
                 self._pending_layerwise_sends.add(request.request_id)
+            else:
+                self._sending_transfers[request.request_id] = transfer_id
             self._reqs_need_send[request.request_id] = (
                 request,
                 list(self.kv_cache_config.select_transfer_block_ids(block_ids))
@@ -1609,6 +1643,8 @@ class MooncakeConnectorScheduler:
                 else self.get_exchange_clipped_blocks(block_ids),
             )
 
+        elif not self._layerwise:
+            self._reqs_not_processed.add(transfer_id)
         return delay_free_blocks, None
 
     def _build_layerwise_meta(
@@ -3354,6 +3390,10 @@ class MooncakeConnectorWorker:
                         ready=asyncio.Event(),
                     )
                     self.reqs_need_send[transfer_id] = send_meta
+                elif send_meta.p_req_id and send_meta.p_req_id != p_req_id:
+                    # Only the rejected handoff is safe to release.
+                    self.finished_sending_reqs.add(p_req_id)
+                    continue
                 send_meta.p_req_id = p_req_id
                 send_meta.local_block_ids = block_ids
                 send_meta.kv_checksums = metadata.kv_checksums.get(p_req_id)
