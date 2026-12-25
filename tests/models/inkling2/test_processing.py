@@ -19,7 +19,7 @@ from vllm.models.inkling2.processing import (
     Inkling2MultiModalProcessor,
     Inkling2ProcessingInfo,
 )
-from vllm.multimodal.media import MediaWithBytes
+from vllm.multimodal.media import ImageMediaIO, MediaWithBytes
 from vllm.multimodal.processing import (
     InputProcessingContext,
     ProcessorInputs,
@@ -80,6 +80,19 @@ def test_transparency_composited_on_checkerboard():
     for image_input in (image, _png(image), flattened):
         patches = processor.preprocess([image_input])["vision_pixels"]
         assert torch.equal(patches[0, :16, :16], _raw(expected))
+
+
+def test_loader_resize_preserves_inkling_transparency():
+    source = Image.new("RGBA", (1600, 800), (20, 40, 60, 0))
+    source.paste((200, 60, 30, 128), (401, 201, 1201, 601))
+    wrapped = ImageMediaIO(resize_long_edge=400).load_bytes(_png(source))
+    processor = Inkling2ImageProcessor()
+    actual = processor.preprocess([wrapped])
+    assert actual["vision_grid_thw"].tolist() == [[1, 5, 10]]
+
+    source.thumbnail((400, 400), Image.Resampling.LANCZOS)
+    reference = processor.preprocess([_png(source)])
+    assert torch.equal(actual["vision_pixels"], reference["vision_pixels"])
 
 
 def test_placeholder_expansion(processor):
