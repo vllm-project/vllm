@@ -843,6 +843,7 @@ def test_aux_output_window_through_llm(vllm_runner, monkeypatch):
     with vllm_runner(
         "Qwen/Qwen3-0.6B",
         max_model_len=128,
+        block_size=16,
         max_num_batched_tokens=16,
         enable_chunked_prefill=True,
         enable_prefix_caching=True,
@@ -903,3 +904,39 @@ def test_aux_output_window_through_llm(vllm_runner, monkeypatch):
         )
         assert positions.tolist() == list(range(39, 43))
         assert torch.equal(got, reference[39:43])
+
+        def collect(salt, start=None):
+            output = runner.llm.generate(
+                {"prompt_token_ids": [1] * 40, "cache_salt": salt},
+                SamplingParams(
+                    max_tokens=8,
+                    ignore_eos=True,
+                    temperature=0,
+                    aux_output_start=start,
+                ),
+            )[0]
+            runner.llm.llm_engine.step()
+            completion = output.outputs[0]
+            assert completion.token_ids == full.token_ids
+            assert completion.aux_objects is not None
+            return output, completion.aux_objects
+
+        reused, shared = collect("trajectory", 19)
+        assert reused.num_cached_tokens >= 32
+        assert shared[0] == full.aux_objects[1]
+        got, _, positions = read_aux_tensors(
+            store, shared, "hidden_states", token_ranges=[(19, 47)]
+        )
+        assert positions.tolist() == list(range(19, 47))
+        assert torch.equal(got, reference[19:47])
+
+        _, skipped = collect("backfill", 35)
+        assert skipped[0][1] == 32
+        repaired, complete = collect("backfill")
+        assert repaired.num_cached_tokens == 0
+        got, _, positions = read_aux_tensors(store, complete, "hidden_states")
+        assert positions.tolist() == list(range(47))
+        assert torch.equal(got, reference)
+        hit, again = collect("backfill")
+        assert hit.num_cached_tokens >= 32
+        assert again[:2] == complete[:2]

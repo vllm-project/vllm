@@ -54,9 +54,10 @@ def prepare_object_request(vllm_config: VllmConfig, request: EngineCoreRequest) 
         raise _unsupported("stop strings; use stop_token_ids", "stop")
     if request.resumable:
         raise _unsupported("streaming input")
-    # Private windows never populate the shared block-hash objects. Isolate
-    # their KV on every replica, including KV held in external tiers.
-    namespace = f"{key_prefix}/windowed" if windowed else key_prefix
+    # Only finite windows need private objects and a separate KV namespace.
+    namespace = (
+        f"{key_prefix}/windowed" if params.aux_output_end is not None else key_prefix
+    )
     request.cache_salt = aux_object_cache_salt(namespace, request.cache_salt)
     request.block_hashes = None
 

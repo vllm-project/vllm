@@ -16,7 +16,15 @@ from safetensors.numpy import save
 from tests.config_utils import create_test_vllm_config
 from tests.distributed.aux_output_connector.utils import fake_store, wait_for_writer
 from tests.v1.core.test_async_scheduler import PipelinedEngine
-from tests.v1.core.utils import EOS_TOKEN_ID, create_scheduler
+from tests.v1.core.utils import (
+    EOS_TOKEN_ID,
+    create_scheduler,
+    full_layer,
+    mamba_layer,
+    new_kv_cache_spec,
+    new_mamba_spec,
+    sliding_window_layer,
+)
 from vllm.config import AuxOutputConfig, CacheConfig
 from vllm.distributed.aux_output_connector import worker as aux_worker
 from vllm.distributed.aux_output_connector.connector import (
@@ -33,6 +41,7 @@ from vllm.distributed.aux_output_connector.object_store import (
     aux_salt_prefix,
     client_cache_salt,
     read_aux_rows,
+    read_aux_tensors,
 )
 from vllm.distributed.aux_output_connector.params import (
     aux_output_window,
@@ -106,9 +115,7 @@ def _requests(
                 sampling_params=params,
                 pooling_params=None,
                 cache_salt=aux_object_cache_salt(
-                    _PREFIX
-                    if aux_output_window(params) is None
-                    else f"{_PREFIX}/windowed",
+                    _PREFIX if params.aux_output_end is None else f"{_PREFIX}/windowed",
                     cache_salt,
                 ),
                 block_hasher=get_request_block_hasher(_BLOCK, sha256, lookahead),
@@ -320,7 +327,9 @@ def _check(engine: _Engine):
         if window is not None:
             start, stop = window
             first, end = (
-                start,
+                start
+                if stop is not None
+                else start - start % engine.connector._object_size,
                 min(stop if stop is not None else num_tokens - 1, num_tokens - 1),
             )
         else:
@@ -970,6 +979,7 @@ def test_abort_outputs_carry_listings_per_client():
         (7, 19),
         (39, 43),
         (100, None),
+        (47, None),
         (7, None),
     ],
 )
@@ -991,11 +1001,17 @@ def test_request_window_lists_only_selected_positions(async_scheduling, window):
     listing = engine.listings["window"]
     start, stop = window
     start = start or 0
-    expected = list(range(start, min(stop if stop is not None else 47, 47)))
+    first = start if stop is not None else start - start % _BLOCK
+    expected = (
+        list(range(first, min(stop if stop is not None else 47, 47)))
+        if start < 47
+        else []
+    )
     positions = [p for _, s, e in listing for p in range(s, e)]
     assert positions == expected
-    assert all("/tail-" in key for key, _, _ in listing)
-    assert engine.hits["full"] == 0
+    if stop is not None:
+        assert all("/tail-" in key for key, _, _ in listing)
+        assert engine.hits["full"] == 0
     engine.close()
 
 
@@ -1040,7 +1056,7 @@ def test_windowed_kv_namespace_isolates_missing_shared_objects():
     )
     init_none_hash(sha256)
     requests = []
-    for window in [(None, None), (7, 19), (None, 0)]:
+    for window in [(None, None), (7, 19), (None, 0), (7, None)]:
         request = EngineCoreRequest(
             request_id=str(window),
             prompt_token_ids=[0] * 40,
@@ -1063,12 +1079,121 @@ def test_windowed_kv_namespace_isolates_missing_shared_objects():
                 get_request_block_hasher(_BLOCK, sha256),
             )
         )
-    full, window, off = requests
+    full, window, off, open_ended = requests
     assert full.block_hashes != window.block_hashes == off.block_hashes
+    assert full.block_hashes == open_ended.block_hashes
     assert all(client_cache_salt(r.cache_salt) == _SALT for r in requests)
 
 
-def test_window_listings_survive_preemption():
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_open_window_shares_full_capture_objects(async_scheduling):
+    """An open window hits past its start and lists the original shared objects."""
+    engine = _Engine(async_scheduling=async_scheduling, max_num_batched_tokens=16)
+    _turn(engine, "full", 72, version=1)
+    _turn(engine, "open", 72, aux_output_start=19, version=2)
+    engine.pause()
+    assert engine.hits["open"] == 64
+    assert _keys(engine, "open")[:-1] == _keys(engine, "full")[1:-1]
+    assert _versions(engine, engine.listings["open"])[:48] == [1] * 48
+    selected, _, positions = read_aux_tensors(
+        engine.store,
+        engine.listings["open"],
+        "routed_experts",
+        timeout_s=0,
+        token_ranges=[(19, 72)],
+    )
+    assert selected[:, 0, 0].tolist() == list(range(19, 72))
+    assert positions.tolist() == list(range(19, 72))
+    engine.close()
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("layout", ["full", "swa", "mamba-partial"])
+def test_open_window_backfills_only_missing_prefix(async_scheduling, layout):
+    """Earlier windows backfill omitted objects; later requests reuse the repair."""
+    engine = _Engine(
+        async_scheduling=async_scheduling,
+        max_num_batched_tokens=32,
+        block_size=32 if layout == "mamba-partial" else 16,
+        hash_block_size=16,
+        kv_cache_layer_config=full_layer(new_kv_cache_spec(block_size=16)),
+        mamba_layer_config=(
+            sliding_window_layer(new_kv_cache_spec(block_size=16), sliding_window=16)
+            if layout == "swa"
+            else mamba_layer(
+                new_mamba_spec(block_size=32),
+                enable_prefix_caching=True,
+                num_speculative_blocks=0,
+                num_prefill_checkpoint_blocks=1,
+                prefill_checkpoint_alignment=16,
+            )
+            if layout == "mamba-partial"
+            else None
+        ),
+    )
+    first = _add(engine, "late", 72, 1, aux_output_start=35)
+    engine.run()
+    engine.pause()
+    assert not set(_block_keys(first, 2)) & engine.client.objects.keys()
+    _turn(engine, "same", 72, aux_output_start=35)
+    (earlier,) = _requests(["earlier"], 72, 1, aux_output_start=19)
+    assert engine.connector.max_cache_hit(earlier) == 16
+    engine.scheduler.add_request(earlier)
+    engine.run()
+    _turn(engine, "full", 72)
+    _turn(engine, "repaired", 72)
+    assert [engine.hits[r] for r in ("same", "earlier", "full", "repaired")] == [
+        64,
+        # The 32-token Mamba chunks left no state at the 16-token Aux boundary.
+        0 if layout == "mamba-partial" else 16,
+        0,
+        64,
+    ]
+    engine.close()
+
+
+def test_open_window_external_hit_requires_shared_aux_coverage():
+    """External KV of a producer that skipped rows cannot imply Aux availability."""
+    engine = _Engine()
+    (request,) = _requests(["remote"], 72, 1, aux_output_start=35)
+    assert engine.connector.cap_external_hit(request, 0, 64) == 0
+    assert engine.connector.cap_external_hit(request, 0, 32) == 32
+    _turn(engine, "open", 72, aux_output_start=35)
+    assert engine.connector.cap_external_hit(request, 0, 64) == 64
+    (full,) = _requests(["full"], 72, 1)
+    assert engine.connector.cap_external_hit(full, 0, 64) == 0
+    _turn(engine, "repair", 72)
+    assert engine.connector.cap_external_hit(full, 0, 64) == 64
+    engine.close()
+
+
+def test_open_window_backfills_hashes_completed_during_decode():
+    """A start past the prompt also records skipped spans hashed by later tokens."""
+    engine = _Engine(async_scheduling=True, max_num_batched_tokens=16)
+    _turn(engine, "skip", 40, max_tokens=33, aux_output_start=100)
+    _turn(engine, "full", 72)
+    _turn(engine, "repaired", 72)
+    assert engine.listings["skip"] == []
+    assert engine.hits["full"] == 0
+    assert engine.hits["repaired"] == 64
+    engine.close()
+
+
+@pytest.mark.parametrize("first", ["open", "full"])
+def test_open_window_siblings_do_not_hit_unwritten_objects(first):
+    """Admission in one step observes skipped spans before sibling KV lookups."""
+    engine = _Engine()
+    order = [first, "full" if first == "open" else "open"]
+    for name in order:
+        _add(engine, name, 72, 1, aux_output_start=35 if name == "open" else None)
+    out = engine.schedule()
+    assert engine.hits[order[1]] == (0 if first == "open" else 64)
+    engine.step(out, {"open": [0], "full": [0]})
+    engine.close()
+
+
+@pytest.mark.parametrize("end", [55, None])
+def test_window_listings_survive_preemption(end):
     """Distinct prompts force KV pressure while window listings survive recompute."""
     engine = _Engine(
         async_scheduling=True,
@@ -1077,7 +1202,7 @@ def test_window_listings_survive_preemption():
         max_model_len=128,
     )
     requests = [
-        _requests([str(i)], 64, 8, token=i, aux_output_start=19, aux_output_end=55)[0]
+        _requests([str(i)], 64, 8, token=i, aux_output_start=19, aux_output_end=end)[0]
         for i in range(6)
     ]
     for request in requests:

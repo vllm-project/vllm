@@ -285,6 +285,11 @@ class AuxOutputSchedulerConnector(ABC):
     @abstractmethod
     def request_loading(self, request: Request, num_tokens: int) -> None: ...
 
+    def request_scheduled(  # noqa: B027
+        self, request: Request, num_computed_tokens: int, num_tokens: int
+    ) -> None:
+        """Record admitted rows before another request can hit their KV."""
+
     @abstractmethod
     def take_output(
         self,
@@ -600,6 +605,7 @@ class _ObjectRequest:
     in_worker: bool = False
     windowed: bool = False
     emit_end: int | None = None
+    unwritten: int = 0
     listing: list[AuxObject] = field(default_factory=list)
 
 
@@ -632,6 +638,8 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         self._runs: list[str] = []
         self._writes: dict[str, list[AuxObject]] = {}
         self._dropped: set[bytes] = set()
+        self._unwritten_enclosing: set[bytes] = set()
+        self._shared_written: set[bytes] = set()
 
     def build_connector_meta(
         self,
@@ -666,16 +674,51 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             object_writes=self._writes or None,
             object_block_size=size,
             object_windows={
-                r: (self._requests[r].prompt_start, self._requests[r].emit_end)
+                r: (
+                    self._capture_start(self._requests[r]),
+                    self._requests[r].emit_end,
+                )
                 for r in self._runs
-                if self._requests[r].windowed
             }
             or None,
         )
         self._runs, self._writes = [], {}
         return metadata
 
-    def _start_run(self, request: Request) -> None:
+    def _capture_start(self, state: _ObjectRequest) -> int:
+        if state.windowed:
+            return state.prompt_start
+        assert state.request.sampling_params is not None
+        if aux_output_window(state.request.sampling_params) is None:
+            return 0
+        return state.prompt_start - state.prompt_start % self._object_size
+
+    def request_scheduled(
+        self, request: Request, num_computed_tokens: int, num_tokens: int
+    ) -> None:
+        self._start_run(request, num_computed_tokens)
+        self._record_unwritten(
+            self._requests[request.request_id], num_computed_tokens + num_tokens
+        )
+
+    def _record_unwritten(self, state: _ObjectRequest, limit: int) -> None:
+        if state.windowed:
+            return
+        size = self._object_size
+        end = min(
+            limit,
+            self._capture_start(state),
+            len(state.request.block_hashes) * self._hash_block_size,
+        )
+        for start in range(state.unwritten, end - end % size, size):
+            block_hash = state.request.block_hashes[
+                (start + size) // self._hash_block_size - 1
+            ]
+            if block_hash not in self._shared_written:
+                self._unwritten_enclosing.add(block_hash)
+            state.unwritten = start + size
+
+    def _start_run(self, request: Request, computed: int | None = None) -> None:
         """Start a run of a scheduled request, in which the worker keeps the
         rows it computes. A preempted request runs again from its
         prefix-cache hit, a span boundary: the positions after it are
@@ -688,7 +731,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             salt_dir = aux_salt_dir(client_cache_salt(request.cache_salt))
             assert request.sampling_params is not None
             window = aux_output_window(request.sampling_params)
-            windowed = window is not None
+            windowed = window is not None and window[1] is not None
             start, end = (
                 window if window is not None else (self._emit_start(request), None)
             )
@@ -698,14 +741,14 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             self._requests[request.request_id] = state
         if state.running:
             return
+        computed = request.num_computed_tokens if computed is None else computed
         state.running = state.in_worker = True
-        state.start = state.written = round_up(
-            request.num_computed_tokens, self._object_size
+        state.start = state.written = max(
+            round_up(computed, self._object_size), self._capture_start(state)
         )
+        state.unwritten = computed - computed % self._object_size
         if state.windowed:
-            state.start = state.written = max(
-                state.prompt_start, request.num_computed_tokens
-            )
+            state.start = state.written = max(state.prompt_start, computed)
             state.listing.clear()
         self._runs.append(request.request_id)
 
@@ -727,6 +770,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             self._write_window(state, end)
             return
         request, size = state.request, self._object_size
+        self._record_unwritten(state, limit)
         end = min(limit, len(request.block_hashes) * self._hash_block_size)
         writes = [
             (self._object_key(state, start), start, start + size)
@@ -735,10 +779,10 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         if writes:
             self._writes.setdefault(request.request_id, []).extend(writes)
             state.written = writes[-1][2]
-            if self._dropped:
-                self._dropped.difference_update(
-                    bytes.fromhex(key.rpartition("/")[2]) for key, _, _ in writes
-                )
+            hashes = {bytes.fromhex(key.rpartition("/")[2]) for key, _, _ in writes}
+            self._shared_written.update(hashes)
+            self._unwritten_enclosing.difference_update(hashes)
+            self._dropped.difference_update(hashes)
 
     def _write_window(self, state: _ObjectRequest, end: int) -> None:
         if end <= state.written:
@@ -773,6 +817,8 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
                 if start < end
             ]
         self._write_blocks(state, limit)
+        if end <= state.prompt_start:
+            return []
         size = self._object_size
         first = state.prompt_start - state.prompt_start % size
         written = min(state.written, end)
@@ -798,24 +844,42 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
     def max_cache_hit(self, request: Request) -> int:
         assert request.sampling_params is not None
         window = aux_output_window(request.sampling_params)
-        if window is not None:
+        if window is not None and window[1] is not None:
             if window[1] is not None and window[1] <= window[0]:
                 return request.num_tokens - 1
             return min(window[0], request.num_tokens - 1)
-        return min(self._before_dropped(request), request.num_tokens - 1)
+        # Hashes of generated tokens may only become available after admission.
+        for state in self._requests.values():
+            self._record_unwritten(state, state.request.num_computed_tokens)
+        return min(self._before_missing(request), request.num_tokens - 1)
 
     def cap_external_hit(
         self, request: Request, num_local: int, num_external: int
     ) -> int:
         num_hit = num_local + num_external
         assert request.sampling_params is not None
-        if aux_output_window(request.sampling_params) is not None:
+        if request.sampling_params.aux_output_end is not None:
             return num_external if num_hit <= self.max_cache_hit(request) else 0
         hashed = len(request.block_hashes) * self._hash_block_size
         usable = num_hit % self._object_size == 0 and num_hit <= min(
-            hashed, self._before_dropped(request)
+            hashed, self._before_missing(request)
         )
-        return num_external if usable else 0
+        if not usable:
+            return 0
+        window = aux_output_window(request.sampling_params)
+        first = window[0] if window is not None else self._emit_start(request)
+        first -= first % self._object_size
+        step = self._object_size // self._hash_block_size
+        # A remote producer may have skipped Aux rows. Reuse external KV only
+        # where this engine has queued the corresponding shared objects.
+        for end in range(step, num_hit // self._hash_block_size + 1, step):
+            block_hash = request.block_hashes[end - 1]
+            start = (end - step) * self._hash_block_size
+            if block_hash not in self._shared_written:
+                if start >= first:
+                    return 0
+                self._unwritten_enclosing.add(block_hash)
+        return num_external
 
     def request_loading(self, request: Request, num_tokens: int) -> None:
         """Hits are capped by `cap_external_hit` alone."""
@@ -833,15 +897,25 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         request computes and writes them again."""
         for key in keys or ():
             if not (name := key.rpartition("/")[2]).startswith("tail-"):
-                self._dropped.add(bytes.fromhex(name))
+                block_hash = bytes.fromhex(name)
+                self._dropped.add(block_hash)
+                self._shared_written.discard(block_hash)
 
-    def _before_dropped(self, request: Request) -> int:
-        """Start of the first object of `request` that was dropped."""
-        if self._dropped:
+    def _before_missing(self, request: Request) -> int:
+        """Start of the first required object that was skipped or dropped."""
+        if self._dropped or self._unwritten_enclosing:
+            assert request.sampling_params is not None
+            window = aux_output_window(request.sampling_params)
+            first = window[0] if window is not None else self._emit_start(request)
             step = self._object_size // self._hash_block_size
             for end in range(step, len(request.block_hashes) + 1, step):
-                if request.block_hashes[end - 1] in self._dropped:
-                    return (end - step) * self._hash_block_size
+                start = (end - step) * self._hash_block_size
+                block_hash = request.block_hashes[end - 1]
+                if block_hash in self._dropped or (
+                    start + self._object_size > first
+                    and block_hash in self._unwritten_enclosing
+                ):
+                    return start
         return request.num_tokens
 
     def loads_failed(self, request_ids: set[str]) -> None:
@@ -902,3 +976,5 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             state.in_worker = False
         if clear_dropped:
             self._dropped.clear()
+            self._unwritten_enclosing.clear()
+            self._shared_written.clear()

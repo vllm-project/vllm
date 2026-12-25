@@ -82,6 +82,7 @@ def create_scheduler(
     kv_role: str = "kv_both",
     num_blocks: int = 10000,
     block_size: int = 16,
+    hash_block_size: int | None = None,
     max_model_len: int | None = None,
     num_speculative_tokens: int | None = None,
     speculative_method: str | None = None,
@@ -276,6 +277,7 @@ def create_scheduler(
         kv_cache_config=kv_cache_config,
         block_size=block_size,
         collect_stats=True,
+        hash_block_size=hash_block_size,
         structured_output_manager=StructuredOutputManager(vllm_config),
     )
     return scheduler

@@ -463,6 +463,8 @@ class SamplingParams(
     """First absolute token position to collect through the auxiliary object
     store. `None` uses zero when an end is specified, otherwise preserves
     `routed_experts_prompt_start`. An explicit start overrides that legacy offset.
+    With an open end, the listing includes the shared object enclosing the
+    start; use `token_ranges` when reading to select the exact positions.
     """
     aux_output_end: int | None = None
     """Exclusive absolute end of auxiliary collection. `None` collects until
