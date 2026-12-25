@@ -418,6 +418,9 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
         "Aleph-Alpha/Kolibri-1", min_transformers_version="5.20.0"
     ),
     "LagunaForCausalLM": _HfExamplesInfo("poolside/Laguna-XS.2"),
+    "LaraMiniForCausalLM": _HfExamplesInfo(
+        "translated/Lara-4-Mini-Base", min_transformers_version="5.24.0"
+    ),
     "Lfm2ForCausalLM": _HfExamplesInfo("LiquidAI/LFM2-1.2B"),
     "Lfm2MoeForCausalLM": _HfExamplesInfo(
         "LiquidAI/LFM2-8B-A1B",
@@ -811,6 +814,11 @@ _SEQUENCE_CLASSIFICATION_EXAMPLE_MODELS = {
         "Alibaba-NLP/gte-multilingual-reranker-base",
         trust_remote_code=True,
         hf_overrides={"architectures": ["GteNewForSequenceClassification"]},
+    ),
+    "JevForAudioDecision": _HfExamplesInfo(
+        "FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny",
+        extras={"base": "FunAudioLLM/Qwen-Audio-3.1-Jev"},
+        max_model_len=4096,
     ),
     "LlamaBidirectionalForSequenceClassification": _HfExamplesInfo(
         "nvidia/llama-nemotron-rerank-1b-v2", trust_remote_code=True
