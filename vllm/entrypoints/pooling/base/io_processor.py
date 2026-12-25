@@ -10,7 +10,7 @@ from vllm.config import VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.renderers import BaseRenderer, ChatParams
+from vllm.renderers import BaseRenderer, ChatParams, RawChatParams
 from vllm.renderers.chat_utils import ChatTemplateConfig
 from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
@@ -283,11 +283,7 @@ class PoolingIOProcessor:
 
     @property
     def chat_template_config(self) -> ChatTemplateConfig:
-        return (
-            self._chat_template_config_override
-            or self.renderer.chat_template_config
-            or ChatTemplateConfig()
-        )
+        return self._chat_template_config_override or self.renderer.chat_template_config
 
     @property
     def has_chat_template(self) -> bool:
@@ -302,7 +298,7 @@ class PoolingIOProcessor:
             is not None
         )
 
-    def _resolve_chat_params(self, chat_params: ChatParams) -> ChatParams:
+    def _resolve_chat_params(self, chat_params: RawChatParams) -> ChatParams:
         renderer = self.renderer
         config = self.chat_template_config
         renderer.validate_chat_template(
