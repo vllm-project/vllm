@@ -55,6 +55,7 @@ from .llava_next import (
     BaseLlavaNextMultiModalProcessor,
     LlavaNextLikeConfig,
     LlavaNextProcessingInfo,
+    get_num_unpadded_features,
 )
 from .siglip import SiglipVisionModel
 from .utils import (
@@ -142,49 +143,6 @@ class LlavaOnevisionInputsByModality(TypedDict, total=False):
     video: LlavaOnevisionVideoPixelInputs | None
 
 
-# Based on: https://github.com/huggingface/text-generation-inference/blob/v3.0.1/server/text_generation_server/models/vlm_causal_lm.py#L86
-# with additional logic afterwards taken from LlavaOnevisionProcessor
-def _get_num_unpadded_features(
-    *,
-    original_height: int,
-    original_width: int,
-    npatches: int,
-    num_patch_height: int,
-    num_patch_width: int,
-    vision_aspect_ratio: str,
-) -> tuple[int, int]:
-    current_height = npatches * num_patch_height
-    current_width = npatches * num_patch_width
-
-    aspect_ratio = original_width / original_height
-    current_aspect_ratio = current_width / current_height
-
-    if aspect_ratio > current_aspect_ratio:
-        new_height = int(round(original_height * (current_width / original_width), 7))
-        padding = (current_height - new_height) // 2
-        current_height = current_height - (2 * padding)
-    else:
-        new_width = int(round(original_width * (current_height / original_height), 7))
-        padding = (current_width - new_width) // 2
-        current_width = current_width - (2 * padding)
-
-    unpadded_features = current_height * current_width
-    newline_features = current_height
-
-    if vision_aspect_ratio.startswith("anyres_max_"):
-        max_num_patches = int(vision_aspect_ratio.removeprefix("anyres_max_"))
-        ratio = math.sqrt(
-            current_height * current_width / (max_num_patches * npatches**2)
-        )
-        if ratio > 1.1:
-            height_factor = int(current_height // ratio)
-            width_factor = int(current_width // ratio)
-            unpadded_features = height_factor * width_factor
-            newline_features = height_factor
-
-    return (unpadded_features, newline_features)
-
-
 class LlavaOnevisionProcessingInfo(LlavaNextProcessingInfo):
     default_mm_limits = {"video": 32}
 
@@ -206,7 +164,7 @@ class LlavaOnevisionProcessingInfo(LlavaNextProcessingInfo):
         num_patch_height: int,
         num_patch_width: int,
     ) -> tuple[int, int]:
-        return _get_num_unpadded_features(
+        return get_num_unpadded_features(
             original_height=original_height,
             original_width=original_width,
             npatches=npatches,
@@ -616,7 +574,7 @@ class LlavaOnevisionForConditionalGeneration(
         patch_grid = (
             self.config.vision_config.image_size // self.config.vision_config.patch_size
         )
-        unpadded_features, newline_features = _get_num_unpadded_features(
+        unpadded_features, newline_features = get_num_unpadded_features(
             original_height=orig_height,
             original_width=orig_width,
             npatches=patch_grid,

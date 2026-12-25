@@ -174,6 +174,8 @@ def test_llava_onevision_video_postprocess_matches_eager_path():
             for vision_aspect_ratio in ("anyres_max_6", "anyres")
             for height, width in ((1152, 1152), (1536, 1536), (768, 1536))
         ],
+        # 1.0 < ratio <= 1.1: over the anyres_max budget, but not downscaled.
+        ("anyres_max_6", 4, 650, 1536),
     ],
 )
 def test_llava_onevision_image_token_count_matches_eager_merge(
