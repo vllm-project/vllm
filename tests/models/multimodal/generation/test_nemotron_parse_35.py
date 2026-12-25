@@ -8,53 +8,14 @@ from transformers import AutoModel
 from tests.models.registry import HF_EXAMPLE_MODELS
 from tests.models.utils import check_logprobs_close
 from vllm.assets.image import ImageAsset
-from vllm.logprobs import Logprob, SampleLogprobs
 
-from ....conftest import HfRunner, PromptImageInput, VllmRunner
+from ....conftest import HfRunner, VllmRunner
 from .test_nemotron_parse import mask_bbox_tokens
 
 MODEL = "nvidia/Nemotron-3.5-Parse"
 PROMPT = (
     "</s><s><predict_bbox><predict_classes><output_markdown><predict_no_text_in_pic>"
 )
-
-
-def generate_hf_logprobs_from_logits(
-    hf_model: HfRunner,
-    prompts: list[str],
-    images: PromptImageInput,
-    max_tokens: int,
-    num_logprobs: int,
-) -> list[tuple[list[int], str, SampleLogprobs]]:
-    """Parse 3.5 exposes generation logits but not decoder hidden states."""
-    inputs = hf_model.get_inputs(
-        prompts,
-        images=images,
-        tokenization_kwargs={"add_special_tokens": False},
-    )
-    outputs = []
-    for model_inputs in inputs:
-        generated = hf_model.model.generate(
-            **hf_model.wrap_device(model_inputs),
-            do_sample=False,
-            max_new_tokens=max_tokens,
-            output_logits=True,
-            return_dict_in_generate=True,
-        )
-        logprobs: SampleLogprobs = []
-        for logits in generated.logits:
-            values, indices = logits[0].float().log_softmax(dim=-1).topk(num_logprobs)
-            logprobs.append(
-                {
-                    int(token_id): Logprob(float(value))
-                    for token_id, value in zip(indices.tolist(), values.tolist())
-                }
-            )
-        token_ids = generated.sequences[0, -len(logprobs) :].tolist()
-        decoded = hf_model.tokenizer.decode(token_ids)
-        assert isinstance(decoded, str)
-        outputs.append((token_ids, decoded, logprobs))
-    return outputs
 
 
 @pytest.mark.parametrize("dtype", ["bfloat16"])
@@ -94,8 +55,12 @@ def test_model(
     with hf_runner(
         MODEL, dtype=dtype, auto_cls=AutoModel, trust_remote_code=True
     ) as hf_model:
-        hf_outputs = generate_hf_logprobs_from_logits(
-            hf_model, prompts, images, max_tokens, num_logprobs
+        hf_outputs = hf_model.generate_greedy_logprobs_limit(
+            prompts,
+            max_tokens,
+            num_logprobs=num_logprobs,
+            images=images,
+            tokenization_kwargs={"add_special_tokens": False},
         )
 
     check_logprobs_close(

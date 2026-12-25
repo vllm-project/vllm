@@ -257,9 +257,6 @@ def deepseekvl2_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
         return BatchFeature(data=inputs, tensor_type="pt")
 
     hf_model.processor = processor
-    hf_model.model.get_output_embeddings = lambda: (
-        hf_model.model.language.model.embed_tokens
-    )
     return hf_model
 
 
@@ -362,9 +359,6 @@ def glm4v_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
         )
 
     hf_model.processor = processor
-    hf_model.model.get_output_embeddings = lambda: (
-        hf_model.model.transformer.output_layer
-    )
     return hf_model
 
 
@@ -451,9 +445,6 @@ def h2ovl_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
     img_context_token_id = hf_model.tokenizer.convert_tokens_to_ids("<IMG_CONTEXT>")
     hf_model.model.img_context_token_id = img_context_token_id
     hf_model.processor = H2OVLProcessor(hf_model)
-    hf_model.model.get_output_embeddings = lambda: (
-        hf_model.model.language_model.get_output_embeddings()
-    )
     hf_model.model.generate = types.MethodType(_internvl_generate, hf_model.model)
     return hf_model
 
@@ -684,9 +675,6 @@ def skyworkr1v_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
     img_context_token_id = hf_model.tokenizer.convert_tokens_to_ids("<IMG_CONTEXT>")
     hf_model.model.img_context_token_id = img_context_token_id
     hf_model.processor = SkyworkR1VProcessor(hf_model)
-    hf_model.model.get_output_embeddings = lambda: (
-        hf_model.model.language_model.get_output_embeddings()
-    )
     hf_model.model.generate = types.MethodType(_internvl_generate, hf_model.model)
     return hf_model
 
@@ -793,9 +781,6 @@ def internvl_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
     img_context_token_id = hf_model.tokenizer.convert_tokens_to_ids("<IMG_CONTEXT>")
     hf_model.model.img_context_token_id = img_context_token_id
     hf_model.processor = InternVLProcessor(hf_model)
-    hf_model.model.get_output_embeddings = lambda: (
-        hf_model.model.language_model.get_output_embeddings()
-    )
     hf_model.model.generate = types.MethodType(_internvl_generate, hf_model.model)
     return hf_model
 
@@ -947,9 +932,6 @@ def molmo_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
 
 def ovis_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
     """Patches and returns an instance of the HfRunner to use for Ovis2."""
-    hf_model.model.get_output_embeddings = lambda: (
-        hf_model.model.llm.get_output_embeddings()
-    )
 
     def processor(*args, text="", images=None, **kwargs):
         text_tokenizer = hf_model.model.get_text_tokenizer()
@@ -983,9 +965,6 @@ def ovis_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
 
 def ovis2_5_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
     """Patches and returns an instance of the HfRunner to use for Ovis2."""
-    hf_model.model.get_output_embeddings = lambda: (
-        hf_model.model.llm.get_output_embeddings()
-    )
 
     def processor(*args, text="", images=None, videos=None, **kwargs):
         if images is None:
@@ -1047,42 +1026,7 @@ def paddleocr_vl_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
 def qwen2_5_omni_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
     """Patches and returns an instance of the HfRunner for Qwen2.5-Omni."""
     thinker = hf_model.model.thinker
-    thinker.get_output_embeddings = lambda: thinker.lm_head
     hf_model.model = thinker
-    return hf_model
-
-
-def gemma3n_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
-    """Patches and returns an instance of the HfRunner to use for Gemma 3n."""
-
-    def generate_greedy_logprobs_limit(
-        prompts, max_tokens, num_logprobs, images=None, audios=None, videos=None
-    ):
-        # Gemma 3n keeps one hidden state per altup branch, so the logprobs cannot
-        # be rebuilt from them; take the logits the model itself produced.
-        all_inputs = hf_model.get_inputs(
-            prompts, images=images, videos=videos, audios=audios
-        )
-        outputs = []
-        for inputs in all_inputs:
-            output = hf_model.model.generate(
-                **hf_model.wrap_device(inputs),
-                do_sample=False,
-                max_new_tokens=max_tokens,
-                output_logits=True,
-                return_dict_in_generate=True,
-            )
-            logprobs = []
-            for logits in output.logits:
-                topk = torch.log_softmax(logits[0].float(), dim=-1).topk(num_logprobs)
-                logprobs.append(dict(zip(topk.indices.tolist(), topk.values.tolist())))
-            output_ids = output.sequences[0][-len(logprobs) :].tolist()
-            outputs.append(
-                (output_ids, hf_model.tokenizer.decode(output_ids), logprobs)
-            )
-        return outputs
-
-    hf_model.generate_greedy_logprobs_limit = generate_greedy_logprobs_limit  # type: ignore[method-assign]
     return hf_model
 
 
@@ -1253,9 +1197,6 @@ def moondream3_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
 
     hf_model.processor = processor
 
-    # Expose the LM head for logprob extraction.
-    hf_model.model.get_output_embeddings = lambda: hf_model.model.model.text.lm_head
-
     native_model = hf_model.model.model  # MoondreamModel instance
 
     from torch.nn import functional as F
@@ -1329,14 +1270,14 @@ def moondream3_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
     ):
         max_new_tokens = kwargs.get("max_new_tokens", 128)
         return_dict = kwargs.get("return_dict_in_generate", False)
-        output_hs = kwargs.get("output_hidden_states", False)
+        output_logits = kwargs.get("output_logits", False)
 
         if pixel_values is None:
             sequences = input_ids
             if return_dict:
                 return types.SimpleNamespace(
                     sequences=sequences,
-                    hidden_states=() if output_hs else None,
+                    logits=() if output_logits else None,
                 )
             return sequences
 
@@ -1382,7 +1323,7 @@ def moondream3_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
                 if return_dict:
                     return types.SimpleNamespace(
                         sequences=sequences,
-                        hidden_states=() if output_hs else None,
+                        logits=() if output_logits else None,
                     )
                 return sequences
 
@@ -1393,7 +1334,7 @@ def moondream3_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
                 if return_dict:
                     return types.SimpleNamespace(
                         sequences=sequences,
-                        hidden_states=() if output_hs else None,
+                        logits=() if output_logits else None,
                     )
                 return sequences
 
@@ -1415,16 +1356,14 @@ def moondream3_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
             logits = native_model.text.lm_head(hidden_last.squeeze(1))
 
             generated = []
-            all_hidden_states = []
-            # Record the hidden state that predicted each generated token.
-            prev_hs = hidden_last
+            all_logits = []
             for _ in range(max_new_tokens):
                 next_token = logits.argmax(dim=-1).item()
                 if next_token == 0:
                     break
                 generated.append(next_token)
-                if output_hs:
-                    all_hidden_states.append((prev_hs,))
+                if output_logits:
+                    all_logits.append(logits)
 
                 next_emb = F.embedding(
                     torch.tensor([[next_token]], device=device),
@@ -1434,7 +1373,6 @@ def moondream3_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
                 pos_ids_step = torch.tensor([pos], dtype=torch.long, device=device)
                 hidden = native_model._prefill(next_emb, mask, pos_ids_step, None)
                 hidden_last = native_model.text.post_ln(hidden[:, -1:, :])
-                prev_hs = hidden_last
                 logits = native_model.text.lm_head(hidden_last.squeeze(1))
                 pos += 1
 
@@ -1444,7 +1382,7 @@ def moondream3_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
             if return_dict:
                 return types.SimpleNamespace(
                     sequences=sequences,
-                    hidden_states=tuple(all_hidden_states) if output_hs else None,
+                    logits=tuple(all_logits) if output_logits else None,
                 )
             return sequences
 
