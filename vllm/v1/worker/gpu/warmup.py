@@ -44,6 +44,10 @@ def preserve_serving_state(model_runner: GPUModelRunner) -> Generator[None]:
     # After the drain only parked streaming sessions still hold a slot, and
     # those are re-added from NewRequestData on their next chunk.
     _remove_all_requests(model_runner)
+    # The forward-pass tables still hold the ids an earlier warmup wrote past
+    # each row's block count. A warmup that runs on a shrunk extensible KV
+    # cache must not leave them for a kernel to load from.
+    model_runner.block_tables.clear_input_block_tables()
     model_runner.block_tables.redirect_writes_to_null_block = True
     try:
         yield

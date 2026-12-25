@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.worker.gpu import warmup
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.warmup import (
     _reserved_block_count,
     run_context_prefill_warmup,
@@ -918,3 +919,23 @@ def test_kernel_warmup_uses_the_null_block_while_writes_go_there(monkeypatch):
     device_ids, host_ids = _block_ids_per_group(outputs, num_groups=2)
     assert device_ids and host_ids and set(device_ids + host_ids) == {0}
     assert cache.commits == []
+
+
+def test_preserve_serving_state_clears_stale_block_table_entries():
+    """A warmup on a shrunk KV cache starts from empty forward-pass tables."""
+    block_tables = BlockTables([16], 4, 64, [6], torch.device("cuda"))
+    idx = torch.tensor([0], device="cuda")
+    block_tables.append_block_ids(0, ([5, 6, 7, 8],), overwrite=True)
+    block_tables.apply_staged_writes()
+    block_tables.gather_block_tables(idx, num_reqs_padded=1)
+    assert torch.count_nonzero(block_tables.input_block_tables[0]).item() > 0
+    runner = SimpleNamespace(
+        req_states=SimpleNamespace(req_id_to_index={}),
+        block_tables=block_tables,
+        kv_block_zeroer=None,
+    )
+    with warmup.preserve_serving_state(runner):
+        torch.accelerator.synchronize()
+        assert block_tables.redirect_writes_to_null_block
+        assert torch.count_nonzero(block_tables.input_block_tables[0]).item() == 0
+    assert not block_tables.redirect_writes_to_null_block
