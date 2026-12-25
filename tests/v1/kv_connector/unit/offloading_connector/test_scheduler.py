@@ -10443,6 +10443,80 @@ def test_sparse_mamba_decode_checkpoint_roundtrip(
 
 
 @pytest.mark.cpu_test
+def test_sparse_mamba_recovered_request_stores_finished_checkpoint():
+    """A KV-pressure preemption must not discard the recovered finish checkpoint."""
+    engine = _make_sparse_mamba_offload_engine(num_blocks=16)
+    try:
+        producer = create_request(num_tokens=52, block_size=16, max_tokens=56)
+        engine.add_request(producer)
+        for _ in range(16):
+            step = engine.schedule()
+            meta = step.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata)
+            engine.update_from_output(
+                step, _sparse_mamba_runner_output(producer, meta.store_jobs)
+            )
+            if producer.num_computed_tokens == 64:
+                break
+        assert producer.num_computed_tokens == 64
+
+        pool = engine.kv_cache_manager.block_pool
+        held = pool.get_new_blocks(pool.get_num_free_blocks())
+        try:
+            preempt = engine.schedule()
+            assert preempt.preempted_req_ids == {producer.request_id}
+            preempt_meta = preempt.kv_connector_metadata
+            assert isinstance(preempt_meta, OffloadingConnectorMetadata)
+            _report_jobs(engine, preempt, set(preempt_meta.store_jobs))
+        finally:
+            pool.free_blocks(held)
+
+        for _ in range(64):
+            step = engine.schedule()
+            meta = step.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata)
+            if producer.request_id in step.num_scheduled_tokens:
+                result = _sparse_mamba_runner_output(producer, meta.store_jobs)
+            else:
+                result = create_model_runner_output(
+                    [],
+                    finished_recving={job.req_id for job in meta.load_jobs.values()},
+                    kv_connector_worker_meta=OffloadingWorkerMetadata(
+                        completed_jobs=dict.fromkeys(
+                            [*meta.store_jobs, *meta.load_jobs], 1
+                        ),
+                    ),
+                )
+            engine.update_from_output(step, result)
+            if producer.is_finished():
+                break
+        assert producer.status == RequestStatus.FINISHED_LENGTH_CAPPED
+        assert producer.num_preemptions == 1
+        assert producer.num_computed_tokens == 107
+
+        sources = pool.get_cached_block(producer.block_hashes[5], [1])
+        assert sources is not None
+        [source] = sources
+        finish = engine.schedule()
+        finish_meta = finish.kv_connector_metadata
+        assert isinstance(finish_meta, OffloadingConnectorMetadata)
+        jobs = finish_meta.store_jobs
+        assert any(
+            isinstance(job.src_spec, GPULoadStoreSpec)
+            and job.src_spec.block_ids.tolist() == [source.block_id]
+            for job in jobs.values()
+        )
+        _report_jobs(engine, finish, set(jobs))
+        connector = engine.connector
+        assert isinstance(connector, OffloadingConnector)
+        manager = connector.scheduler.manager
+        key = make_offload_key(producer.block_hashes[5], 1)
+        assert manager.lookup(key, ReqContext(req_id="probe")) is LookupResult.HIT
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("reuse_in_store_step", [True, False])
 def test_sparse_mamba_decode_checkpoint_fences_reuse(reuse_in_store_step):
     """The checkpoint can be reallocated before its store reports completion."""

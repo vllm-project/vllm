@@ -5,10 +5,7 @@ from collections.abc import Collection, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from typing import ClassVar, Protocol
 
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
-    CachedBlockIds,
-    ReqId,
-)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import ReqId
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventsTracker,
 )
@@ -16,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     RequestOffloadState,
     SchedulerOffloadConfig,
 )
+from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
@@ -34,6 +32,12 @@ class StoreJobSink(Protocol):
     job with the wrong cause. The scheduler gives each job its ID and tracks
     it.
     """
+
+    def get_cached_block_ids(
+        self, block_hash: BlockHash, group_ids: list[int]
+    ) -> list[int] | None:
+        """Look up materialized Core blocks for the requested hash and groups."""
+        ...
 
     def prepare_store(
         self,
@@ -152,15 +156,6 @@ class StoreTriggerHandler(ABC):
 
     def reset(self) -> None:
         """Called when the scheduler resets the cache, after it clears the jobs."""
-        return
-
-    def bind_cached_block_ids(self, cached_block_ids: CachedBlockIds) -> None:
-        """Called once the scheduler's KV cache manager exists.
-
-        Args:
-            cached_block_ids: the scheduler's lookup of cached blocks by hash.
-
-        """
         return
 
     @abstractmethod

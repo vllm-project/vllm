@@ -35,9 +35,9 @@ def collect_finished_decode_states(
     config: SchedulerOffloadConfig,
     req_status: RequestOffloadState,
     block_ids: tuple[list[int], ...],
-    cached_block_ids: CachedBlockIds | None = None,
+    cached_block_ids: CachedBlockIds,
 ) -> list[tuple[int, int, int]]:
-    """Select recurrent block states at the last common-grid decode boundary."""
+    """Select the last decode states, using Core's cache after preemption."""
     request = req_status.req
     if request.resumable or request.status not in (
         RequestStatus.FINISHED_STOPPED,
@@ -54,7 +54,6 @@ def collect_finished_decode_states(
     if request.num_preemptions:
         # Core caches valid resume states before calling request_finished.
         # Recomputed mid-block prefill inputs are not eligible sources.
-        assert cached_block_ids is not None, "bind_cached_block_ids was not called"
         return resolve_cached_decode_states(
             config, req_status, cached_block_ids, confirmed_tokens
         )
