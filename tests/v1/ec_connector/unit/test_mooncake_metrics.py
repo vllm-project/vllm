@@ -518,3 +518,72 @@ def test_push_stats_recorded_before_complete_and_not_on_notify_failure(monkeypat
     fail_snap = worker.get_ec_connector_stats()
     assert fail_snap is not None
     assert fail_snap.reduce() == {ECMooncakeMetricName.PUSH_FAILURES: 1}
+
+
+def test_partial_fanout_write_failure_reports_failed_push_and_zero_bytes():
+    worker = _make_minimal_worker(is_producer=True, is_consumer=False)
+    worker._notify_completions = Mock()
+    worker._abandon_pushes = Mock()
+
+    written_sessions: list[str] = []
+
+    def partial_write(session, srcs, dsts, lengths):
+        written_sessions.append(session)
+        if session == "s1":
+            raise RuntimeError("shard s1 write failed")
+
+    worker._transfer.write.side_effect = partial_write
+
+    tensor = torch.ones((4, 8), dtype=torch.float32)
+    spec = ECMooncakePushSpec(
+        mm_hash="h_partial",
+        nbytes=tensor.nbytes,
+        shape=tuple(tensor.shape),
+        dtype="float32",
+        consumer_zmq="tcp://127.0.0.1:9000",
+        transfer_id="t_partial",
+        request_id="req_partial",
+    )
+    record, _ = worker._producer_pushes.reserve(spec, Future)
+    record.reservation_future.set_result(
+        [
+            {
+                "reservation_id": "r0",
+                "dst_session": "s0",
+                "dst_ptr": 1234,
+                "nbytes": tensor.nbytes,
+                "write": True,
+                "ready": False,
+                "cached": False,
+                "cancelled": False,
+            },
+            {
+                "reservation_id": "r1",
+                "dst_session": "s1",
+                "dst_ptr": 5678,
+                "nbytes": tensor.nbytes,
+                "write": True,
+                "ready": False,
+                "cached": False,
+                "cancelled": False,
+            },
+        ]
+    )
+    worker._producer_pushes.bind_source("h_partial", tensor, None)
+
+    try:
+        worker._push_batch([record])
+    finally:
+        if worker._shard_pool is not None:
+            worker._shard_pool.shutdown(wait=True)
+
+    assert sorted(written_sessions) == ["s0", "s1"]
+    worker._notify_completions.assert_not_called()
+    assert worker.get_ec_connector_stats() is None
+
+    worker._flush_pending_pushes = Mock()
+    worker.build_connector_worker_meta()
+    final_snap = worker.get_ec_connector_stats()
+    assert final_snap is not None
+    assert final_snap.reduce() == {ECMooncakeMetricName.PUSH_FAILURES: 1}
+    assert worker.get_ec_connector_stats() is None
