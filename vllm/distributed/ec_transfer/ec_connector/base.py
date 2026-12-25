@@ -265,6 +265,10 @@ class ECConnectorBase(ABC):
     # Scheduler-side methods
     # ==============================
 
+    def set_collect_stats(self, collect_stats: bool) -> None:
+        """Notify the scheduler-side connector whether core collects stats."""
+        return None
+
     def on_new_request(self, request: "Request") -> None:
         """Notify the connector after a new request is queued."""
         return
@@ -354,6 +358,10 @@ class ECConnectorBase(ABC):
         The Scheduler fails these; re-issuing the request re-runs the encode.
         """
         return set()
+
+    def take_evictable_items(self) -> Iterable[str]:
+        """Cached items to evict in this step unless a request references them."""
+        return ()
 
     def update_state_after_free(self, request: "Request", index: int):
         """Notify the connector that an encoder cache entry was released."""
