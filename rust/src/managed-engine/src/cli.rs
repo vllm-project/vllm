@@ -232,6 +232,169 @@ where
     Ok(repartitioned)
 }
 
+/// Expand dotted JSON flags (e.g. `--extra-body.top_k 5`, `--extra_body.top_k=5`,
+/// `--extra-body.tags+ a,b`) for a specific subcommand path, merging them
+/// left-to-right with any raw JSON object passed for the same flag.
+///
+/// Only long flags annotated with `value_name = "JSON"` on the target subcommand
+/// are expanded. Invocations for other subcommands, or without any matching dotted
+/// flag, are returned unchanged.
+pub fn expand_dotted_json_args<C>(
+    args: &[OsString],
+    subcommand_path: &[&str],
+) -> Result<Vec<OsString>, clap::Error>
+where
+    C: CommandFactory,
+{
+    let prefix_len = 1 + subcommand_path.len();
+    if args.len() <= prefix_len {
+        return Ok(args.to_vec());
+    }
+    let matches_path = subcommand_path
+        .iter()
+        .enumerate()
+        .all(|(i, expected)| args[1 + i].to_str() == Some(*expected));
+    if !matches_path {
+        return Ok(args.to_vec());
+    }
+
+    let root = C::command();
+    let mut subcmd = &root;
+    for name in subcommand_path {
+        subcmd = subcmd.find_subcommand(name).expect("target subcommand path should exist");
+    }
+
+    let json_flags: HashSet<String> = subcmd
+        .get_arguments()
+        .filter(|arg| arg.get_value_names().is_some_and(|names| names.iter().any(|n| n == "JSON")))
+        .flat_map(|arg| arg.get_long_and_visible_aliases().unwrap_or_default())
+        .map(str::to_owned)
+        .collect();
+
+    let (before_sep, after_sep, had_sep) = split_managed_engine_args(&args[prefix_len..]);
+
+    let mut dotted_flags_present = HashSet::new();
+    for arg in before_sep {
+        if let Some((flag, ..)) = match_dotted_json_flag(&arg.to_string_lossy(), &json_flags) {
+            dotted_flags_present.insert(flag);
+        }
+    }
+    if dotted_flags_present.is_empty() {
+        return Ok(args.to_vec());
+    }
+
+    let mut kept = Vec::with_capacity(before_sep.len());
+    let mut merged: Map<String, Value> = Map::new();
+    let mut iter = before_sep.iter();
+
+    while let Some(arg) = iter.next() {
+        let text = arg.to_string_lossy();
+        if let Some((flag, path, is_list_append, inline_value)) =
+            match_dotted_json_flag(&text, &json_flags)
+        {
+            let value = match inline_value {
+                Some(v) => v.to_owned(),
+                None => iter.next().map(|v| v.to_string_lossy().into_owned()).ok_or_else(|| {
+                    subcmd.clone().error(
+                        ErrorKind::InvalidValue,
+                        format!("a value is required for '{text}'"),
+                    )
+                })?,
+            };
+            let leaf = if is_list_append {
+                Value::from(value.split(',').collect::<Vec<_>>())
+            } else {
+                parse_dotted_value(&value)
+            };
+            let nested = path.rsplit('.').fold(leaf, |val, key| {
+                Value::Object(Map::from_iter([(key.to_owned(), val)]))
+            });
+            let existing = merged.entry(flag).or_insert_with(|| Value::Object(Map::new()));
+            merge_json(existing, nested);
+            continue;
+        }
+
+        if let Some((raw_flag, inline_value)) = split_raw_long_flag(&text) {
+            let flag = raw_flag.replace('_', "-");
+            if dotted_flags_present.contains(&flag) {
+                let value = match inline_value {
+                    Some(v) => v.to_owned(),
+                    None => {
+                        iter.next().map(|v| v.to_string_lossy().into_owned()).ok_or_else(|| {
+                            subcmd.clone().error(
+                                ErrorKind::InvalidValue,
+                                format!("a value is required for '{text}'"),
+                            )
+                        })?
+                    }
+                };
+                let parsed: Value = serde_json::from_str(&value).map_err(|_| {
+                    subcmd.clone().error(
+                        ErrorKind::InvalidValue,
+                        format!(
+                            "cannot combine non-object value '{value}' with dotted flags for '--{flag}'"
+                        ),
+                    )
+                })?;
+                if !parsed.is_object() {
+                    return Err(subcmd.clone().error(
+                        ErrorKind::InvalidValue,
+                        format!(
+                            "cannot combine non-object value '{value}' with dotted flags for '--{flag}'"
+                        ),
+                    ));
+                }
+                let existing = merged.entry(flag).or_insert_with(|| Value::Object(Map::new()));
+                merge_json(existing, parsed);
+                continue;
+            }
+        }
+
+        kept.push(arg.clone());
+    }
+
+    let mut out = Vec::with_capacity(args.len());
+    out.extend_from_slice(&args[..prefix_len]);
+    out.extend(kept);
+    for (flag, value) in merged {
+        out.push(format!("--{flag}").into());
+        out.push(value.to_string().into());
+    }
+    if had_sep {
+        out.push("--".into());
+        out.extend_from_slice(after_sep);
+    }
+    Ok(out)
+}
+
+fn match_dotted_json_flag<'a>(
+    arg: &'a str,
+    json_flags: &HashSet<String>,
+) -> Option<(String, &'a str, bool, Option<&'a str>)> {
+    let (raw_flag, raw_path, inline_value) = split_dotted_flag(arg)?;
+    let flag = raw_flag.replace('_', "-");
+    if !json_flags.contains(&flag) {
+        return None;
+    }
+    let (path, is_list_append) = match raw_path.strip_suffix('+') {
+        Some(p) => (p, true),
+        None => (raw_path, false),
+    };
+    if path.is_empty() || path.split('.').any(str::is_empty) {
+        return None;
+    }
+    Some((flag, path, is_list_append, inline_value))
+}
+
+fn split_raw_long_flag(arg: &str) -> Option<(&str, Option<&str>)> {
+    let rest = arg.strip_prefix("--")?;
+    let (flag, inline_value) = match rest.split_once('=') {
+        Some((f, v)) => (f, Some(v)),
+        None => (rest, None),
+    };
+    (!flag.contains('.') && !flag.is_empty()).then_some((flag, inline_value))
+}
+
 fn repartition_real_managed_engine_args(
     args: &[OsString],
     command: &clap::Command,
