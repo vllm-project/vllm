@@ -478,6 +478,209 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
         return stats
 
 
+@pytest.fixture
+def recording_tiers(manager_lock):
+    class RecordingPrimary(CPUPrimaryTierOffloadingManager):
+        def __init__(self):
+            super().__init__(num_chunks=3, mmap_region=None)
+            self.batches: list[list[OffloadKey]] = []
+            self.eviction_checks: list[OffloadKey] = []
+
+        def is_evictable(self, key):
+            self.eviction_checks.append(key)
+            return super().is_evictable(key)
+
+        def lookup(self, keys, req_context, **kwargs):
+            self.batches.append(list(keys))
+            return super().lookup(keys, req_context, **kwargs)
+
+    class RecordingTier(MetricsSecondaryTierManager):
+        def __init__(self, name):
+            super().__init__(spec, parent_ctx, name)
+            self.batches: list[list[OffloadKey]] = []
+            self.answers: dict[OffloadKey, LookupResult] = {}
+
+        def lookup(self, keys, req_context):
+            self.batches.append(list(keys))
+            return [self.answers.get(key, LookupResult.MISS) for key in keys]
+
+    class DiskTier(RecordingTier):
+        medium = Medium.STORAGE
+
+    primary = RecordingPrimary()
+    spec = TieringOffloadingSpec(make_offloading_config())
+    parent_ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
+    first, second, peer = (
+        RecordingTier("first"),
+        DiskTier("second"),
+        RecordingTier("peer"),
+    )
+    manager = TieringOffloadingManager(manager_lock, primary, [first, second, peer])
+    try:
+        yield manager, primary, first, second, peer
+    finally:
+        manager.shutdown()
+
+
+def test_commit_batches_unresolved_keys_by_tier(recording_tiers):
+    manager, primary, first, second, peer = recording_tiers
+    a, b = to_keys([1, 2])
+    first.answers = {a: LookupResult.RETRY, b: LookupResult.HIT}
+    second.answers = {a: LookupResult.HIT, b: LookupResult.HIT}
+    manager.on_new_request(_CTX)
+
+    plan = manager.commit_hits([a, b, a], [16, 32, 48], _CTX)
+
+    assert plan is not None and not plan.readable
+    assert plan.sources == {a: CacheHitSource.DISK, b: first.cache_hit_source}
+    assert primary.batches == [[a, b]]
+    assert first.batches == [[a, b]]
+    assert second.batches == [[a]]
+    assert not peer.batches
+
+
+def test_commit_batches_residents_once(recording_tiers):
+    manager, primary, first, _, _ = recording_tiers
+    keys = to_keys([1, 2])
+    manager.on_new_request(_CTX)
+    assert primary.prepare_write(keys, {}, _CTX) is not None
+    primary.complete_write(keys, {}, _CTX, success=True)
+
+    plan = manager.commit_hits(keys, positions_for(keys), _CTX)
+
+    assert plan is not None and plan.readable
+    assert primary.batches == [keys]
+    assert not first.batches
+
+
+def test_claim_batches_in_key_order_and_excludes_peer(recording_tiers):
+    """With one free slot the first key wins even when found on a later tier."""
+    manager, primary, first, second, peer = recording_tiers
+    resident, writing, a, b, retry, missing = to_keys(range(6))
+    first.answers = {b: LookupResult.HIT, retry: LookupResult.RETRY}
+    second.answers = {a: LookupResult.HIT}
+    parent = manager._tier_parents[peer]
+    parent.on_new_request(_CTX)
+    assert primary.prepare_write([resident], {}, _CTX) is not None
+    primary.complete_write([resident], {}, _CTX, success=True)
+    assert primary.prepare_write([writing], {}, _CTX) is not None
+
+    claim = parent.claim_hits([resident, a, b, retry, missing, writing, a], _CTX)
+
+    assert claim.job is not None and list(claim.job.keys) == [resident]
+    assert claim.pending_keys == [retry, writing, a]
+    assert claim.rejected_keys == [b]
+    assert claim.missing_keys == [missing]
+    assert primary.batches == [[resident, a, b, retry, missing, writing]]
+    assert first.batches == [[a, b, retry, missing]]
+    assert second.batches == [[a, retry, missing]]
+    assert not peer.batches
+
+
+def test_claim_with_promote_false_reports_missing(recording_tiers):
+    manager, primary, first, second, peer = recording_tiers
+    keys = to_keys([1, 2])
+    first.answers = dict.fromkeys(keys, LookupResult.HIT)
+    parent = manager._tier_parents[peer]
+    parent.on_new_request(_CTX)
+
+    claim = parent.claim_hits(keys, _CTX, promote=False)
+
+    assert claim.job is None and claim.missing_keys == keys
+    assert primary.batches == [keys]
+    assert not first.batches and not second.batches and not peer.batches
+
+
+def test_unscheduled_plan_stops_at_first_pending_key(recording_tiers):
+    manager, primary, first, _, _ = recording_tiers
+    resident, a, b = to_keys(range(3))
+    writer = ReqContext(req_id="writer")
+    manager.on_new_request(_CTX)
+    manager.on_new_request(writer)
+    assert primary.prepare_write([resident], {}, _CTX)
+    primary.complete_write([resident], {}, _CTX, success=True)
+    assert manager.prepare_store(
+        [a, b], [16, 32], writer, trigger=StoreTrigger.ON_COMPUTE
+    )
+    plan = manager.commit_hits([resident, a, b], [16, 32, 48], _CTX)
+    assert plan is not None and not plan.readable
+    primary.batches.clear()
+
+    manager.on_schedule_end(ScheduleEndContext((), (), ()))
+
+    assert primary.batches == [[a]]
+    assert primary.is_evictable(resident) is False
+    assert not first.batches
+
+
+@pytest.mark.parametrize("on_disk", [False, True])
+def test_recommit_stops_only_if_first_key_is_missing(recording_tiers, on_disk):
+    manager, primary, first, disk, _ = recording_tiers
+    keys = to_keys(range(3))
+    manager.on_new_request(_CTX)
+    assert primary.prepare_write(keys, {}, _CTX)
+    primary.complete_write(keys, {}, _CTX, success=True)
+    assert manager.commit_hits(keys, positions_for(keys), _CTX) is not None
+    manager.on_schedule_end(ScheduleEndContext((), (), ()))
+    extra = to_keys([3])
+    write = primary.prepare_write(extra, {}, _CTX)
+    assert write is not None and write.evicted_keys == keys[:1]
+    primary.complete_write(extra, {}, _CTX, success=True)
+    primary.batches.clear()
+
+    if on_disk:
+        disk.answers[keys[0]] = LookupResult.HIT
+    plan = manager.commit_hits(keys, positions_for(keys), _CTX)
+
+    assert first.batches == disk.batches == [keys[:1]]
+    if on_disk:
+        assert plan is not None and not plan.readable
+        assert plan.sources == {
+            keys[0]: CacheHitSource.DISK,
+            keys[1]: CacheHitSource.HOST,
+            keys[2]: CacheHitSource.HOST,
+        }
+        assert primary.batches == [keys[:1], keys[1:]]
+    else:
+        assert plan is None
+        assert primary.batches == [keys[:1]]
+
+
+def test_commit_checks_eviction_only_for_unpinned_hits(recording_tiers):
+    manager, primary, first, _, _ = recording_tiers
+    pinned, resident, remote = to_keys(range(3))
+    manager.on_new_request(_CTX)
+    assert primary.prepare_write([pinned, resident], {}, _CTX)
+    primary.complete_write([pinned, resident], {}, _CTX, success=True)
+    assert manager.commit_hits([pinned], [16], _CTX) is not None
+    first.answers[remote] = LookupResult.HIT
+
+    plan = manager.commit_hits([pinned, resident, remote], [16, 32, 48], _CTX)
+
+    assert plan is not None and not plan.readable
+    assert primary.eviction_checks == [resident]
+
+
+def test_discovery_and_rechecks_share_tier_order_without_double_counting(
+    recording_tiers,
+):
+    manager, _, first, second, peer = recording_tiers
+    a, b = to_keys([1, 2])
+    first.answers = {a: LookupResult.RETRY, b: LookupResult.HIT}
+    second.answers = {a: LookupResult.HIT}
+    manager.on_new_request(_CTX)
+
+    assert manager.lookup([a, b], _CTX) == [LookupResult.HIT_PENDING] * 2
+    assert manager.commit_hits([a, b], [16, 32], _CTX) is not None
+
+    assert first.batches == [[a, b], [a, b]]
+    assert second.batches == [[a], [a]]
+    assert not peer.batches
+    stats = manager.get_stats().reduce()
+    metric = TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED
+    assert sum(v for k, v in stats.items() if k.startswith(metric)) == 5
+
+
 def test_tier_requiring_pinned_memory_keeps_synchronous_setup():
     from vllm.platforms import current_platform
 
@@ -3117,20 +3320,6 @@ class TestTieringOffloadingManager:
         assert claim.pending_keys == [first]
         assert claim.rejected_keys == [second]
         assert count_residents.call_count == 1
-
-    def test_claim_with_promote_false_reports_missing(self, manager_setup, monkeypatch):
-        chunk = to_keys([43])[0]
-        self.secondary_tier1.chunks[chunk] = True
-        prepare_write = MagicMock(wraps=self.primary_tier.prepare_write)
-        monkeypatch.setattr(self.primary_tier, "prepare_write", prepare_write)
-
-        claim = self.manager._claim(
-            [chunk], {}, _CTX, 0, kind=JobKind.SERVE, promote=False
-        )
-
-        assert claim.job is None
-        assert claim.missing_keys == [chunk]
-        prepare_write.assert_not_called()
 
     def test_claim_does_not_repromote_for_a_failed_request(
         self, manager_setup, monkeypatch
