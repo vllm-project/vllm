@@ -1341,16 +1341,24 @@ class OffloadingConnectorScheduler(OffloadingParent):
         def apply_boundary(
             boundary: int,
             keys_for_boundary: Sequence[tuple[GroupOffloadConfig, OffloadKey]],
-        ) -> _TailCandidate:
-            """Record one probed boundary, accepting it when every key fits."""
+        ) -> _TailCandidate | None:
+            """Defer if an unresolved lookup could still win this boundary."""
+            statuses = [results[key] for _, key in keys_for_boundary]
             outcome = self._apply_partial_tail_candidate(
                 req_status,
                 boundary,
                 keys_for_boundary,
-                [results[key] for _, key in keys_for_boundary],
+                statuses,
                 bridge_pending=boundary >= bridge_boundary and bridge_pending,
                 probe=probe,
             )
+            # A tier may dispatch lookups only at step end. Committing a
+            # shorter tail now would discard the reply for this one.
+            if outcome.pending and (
+                LookupResult.RETRY in statuses
+                or (boundary >= bridge_boundary and bridge_retry)
+            ):
+                return None
             if outcome.hit:
                 req_status.partial_tail_boundary = boundary
             return outcome
@@ -1375,6 +1383,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             record_sync=probe.scheduling,
         )
 
+        bridge_retry = False
         for group_config, key in unconfirmed_bridge_keys:
             result = results[key]
             if result is LookupResult.MISS:
@@ -1390,8 +1399,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 probe.readable_keys.add(key)
             else:
                 probe.readable_keys.discard(key)
-            pending |= result is LookupResult.RETRY
-        bridge_pending = pending
+            bridge_retry |= result is LookupResult.RETRY
+        bridge_pending = pending or bridge_retry
 
         # Try the highest boundary before walking back over the rest; the
         # bridge may have tightened the bound below some of them.
@@ -1399,6 +1408,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if boundary > max_boundary:
                 continue
             outcome = apply_boundary(boundary, keys_for_boundary)
+            if outcome is None:
+                return None
             if outcome.hit:
                 return boundary - local_tokens
             pending |= outcome.pending
@@ -1425,6 +1436,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for boundary, keys_for_boundary in remaining:
             # A complete chunk this boundary also loads must be pending too.
             outcome = apply_boundary(boundary, keys_for_boundary)
+            if outcome is None:
+                return None
             if outcome.hit:
                 return boundary - local_tokens
             pending |= outcome.pending
