@@ -263,8 +263,6 @@ def serving_responses(
         models=MagicMock(),
         online_renderer=online_renderer,
         request_logger=None,
-        enable_auto_tools=True,
-        tool_parser="openai",
     )
 
 

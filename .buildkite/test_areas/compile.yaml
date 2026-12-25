@@ -57,6 +57,7 @@ steps:
   - tests/compile/passes/test_silu_mul_quant_manual_fusion.py
   - tests/compile/passes/distributed/test_fusion_all_reduce.py
   - tests/compile/fullgraph/test_full_graph.py
+  - tests/fusion/test_quant_activation_contract.py
   commands:
     # b200 runners are limited, so we limit the tests to the minimum set only supported on Blackwell
     - nvidia-smi
@@ -64,6 +65,8 @@ steps:
     - pytest -v -s tests/compile/passes/test_mla_attn_quant_fusion.py
     - pytest -v -s tests/compile/passes/test_silu_mul_quant_fusion.py
     - pytest -v -s tests/compile/passes/test_silu_mul_quant_manual_fusion.py
+    # The rest of this file runs in Quantized Fusions; block-scaled Humming needs SM100+.
+    - pytest -v -s tests/fusion/test_quant_activation_contract.py -k humming
     # this runner has 2 GPUs available even though num_devices=2 is not set
     - pytest -v -s tests/compile/passes/distributed/test_fusion_all_reduce.py
   mirror:
@@ -87,7 +90,7 @@ steps:
       - tests/compile/correctness_e2e/test_attn_quant.py
       - vllm/model_executor/kernels/linear/
       - vllm/model_executor/models/llama.py
-      - vllm/model_executor/models/muse_glimmer.py
+      - vllm/models/muse_glimmer/
       commands:
       - amd-smi
       # MLA static FP8 and distributed AR/RMS are owned by the existing ROCm jobs.

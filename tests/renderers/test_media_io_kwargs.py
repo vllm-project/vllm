@@ -360,7 +360,7 @@ class TestCmplPath:
         _, outputs = asyncio.run(
             online_renderer.preprocess_chat(
                 request,
-                [{"role": "user", "content": "hello"}],
+                request.messages,
                 tok_params=object(),
             )
         )
@@ -508,7 +508,7 @@ class TestChatPath:
     @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
     def test_prompt_extras_is_not_mutated(self, is_async):
         renderer = _StubRenderer()
-        chat_params = _make_chat_params()
+        chat_params = ChatParams(mm_processor_kwargs={"num_crops": 8})
         prompt_extras = {"media_io_kwargs": REQ_KW, "cache_salt": "request-1"}
         conversations = [[{"role": "user", "content": "hi"}]]
 
@@ -533,7 +533,10 @@ class TestChatPath:
             "media_io_kwargs": REQ_KW,
             "cache_salt": "request-1",
         }
-        assert renderer._applied_extras[-1] == {"cache_salt": "request-1"}
+        assert renderer._applied_extras[-1] == {
+            "cache_salt": "request-1",
+            "mm_processor_kwargs": {"num_crops": 8},
+        }
 
     def test_sync_async_parity(self):
         sync_r = self._run(REQ_KW, chat_media_io_kwargs=DEFAULT_KW, is_async=False)

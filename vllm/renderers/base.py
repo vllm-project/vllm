@@ -67,14 +67,7 @@ from .inputs import (
     TokPrompt,
 )
 from .inputs.preprocess import extract_target_prompt
-from .params import (
-    ChatParams,
-    RawChatParams,
-    TokenizeParams,
-    filter_unset_kwargs,
-    merge_kwargs,
-    recursively_merge_kwargs,
-)
+from .params import ChatParams, RawChatParams, TokenizeParams
 from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
@@ -447,10 +440,7 @@ class BaseRenderer(ABC, Generic[_T]):
         from vllm.exceptions import ChatTemplateResolutionError
 
         if chat_params is None:
-            config = self.chat_template_config
-            chat_params = (
-                config.to_chat_params() if config is not None else ChatParams()
-            )
+            chat_params = self.chat_template_config.to_chat_params()
 
         # prevent MM processor hangs
         with set_default_torch_num_threads(1):
@@ -641,52 +631,16 @@ class BaseRenderer(ABC, Generic[_T]):
         chat_params: RawChatParams,
         *,
         template_config: "ChatTemplateConfig | None" = None,
-        template_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> ChatParams:
-        """Filter unset request kwargs, resolve reasoning effort, and apply defaults."""
-        config = template_config or self.chat_template_config
-        template = chat_params.chat_template
-        content_format = chat_params.chat_template_content_format
-        effort = chat_params.reasoning_effort
-        template_defaults = None
-        if config is not None:
-            template = template or config.chat_template
-            content_format = config.resolve_content_format(content_format)
-            effort = config.resolve_reasoning_effort(effort)
-            template_defaults = config.default_chat_template_kwargs
-        if template_kwargs:
-            template_defaults = merge_kwargs(template_defaults, template_kwargs)
-
-        # Drop unset values even without defaults so templates and parsers agree.
-        kwargs = filter_unset_kwargs(chat_params.chat_template_kwargs)
-        if effort is not None:
-            kwargs = merge_kwargs(kwargs, {"reasoning_effort": effort})
-            kwargs.setdefault("enable_thinking", effort != "none")
-        if template_defaults:
-            kwargs = template_defaults | kwargs
-
-        resolved_mm_kwargs = chat_params.mm_processor_kwargs
-        if mm_processor_kwargs:
-            resolved_mm_kwargs = recursively_merge_kwargs(
-                mm_processor_kwargs, resolved_mm_kwargs
-            )
-
-        return ChatParams(
-            chat_template=template,
-            chat_template_content_format=content_format,
-            chat_template_kwargs=kwargs,
-            media_io_kwargs=(
-                merge_media_io_kwargs(
-                    self._get_default_media_io_kwargs(), chat_params.media_io_kwargs
-                )
-                if chat_params.media_io_kwargs
-                else None
+        """Apply the template config and model-specific media I/O defaults."""
+        params = chat_params.resolve(template_config or self.chat_template_config)
+        if not params.media_io_kwargs:
+            return params
+        return replace(
+            params,
+            media_io_kwargs=merge_media_io_kwargs(
+                self._get_default_media_io_kwargs(), params.media_io_kwargs
             ),
-            mm_processor_kwargs=resolved_mm_kwargs,
-            tool_choice=chat_params.tool_choice,
-            parallel_tool_calls=chat_params.parallel_tool_calls,
-            response_format=chat_params.response_format,
         )
 
     def validate_chat_template(
@@ -709,7 +663,7 @@ class BaseRenderer(ABC, Generic[_T]):
         if not has_request_chat_template(request_chat_template, chat_template_kwargs):
             return
         config = template_config or self.chat_template_config
-        if config is None or not config.trust_request_chat_template:
+        if not config.trust_request_chat_template:
             raise VLLMValidationError(
                 "Chat template is passed with request, but "
                 "--trust-request-chat-template is not set. "
@@ -1690,6 +1644,11 @@ class BaseRenderer(ABC, Generic[_T]):
     def _prepare_chat_params(
         self, chat_params: ChatParams, prompt_extras: dict[str, Any]
     ) -> ChatParams:
+        if chat_params.mm_processor_kwargs is not None:
+            prompt_extras.setdefault(
+                "mm_processor_kwargs", chat_params.mm_processor_kwargs
+            )
+
         media_io_kwargs = chat_params.media_io_kwargs
         if defaults := self._get_default_media_io_kwargs():
             media_io_kwargs = merge_media_io_kwargs(defaults, media_io_kwargs)
