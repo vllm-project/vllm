@@ -32,6 +32,18 @@ class MemfdStorageEntry:
     nbytes: int
 
     @classmethod
+    def allocate(cls, size: int, device_index: int) -> StorageRecord:
+        fd = SharedFileDescriptor(os.memfd_create("vllm_weight_cache", os.MFD_CLOEXEC))
+        try:
+            os.ftruncate(fd.fileno(), size)
+            entry = cls(fd, size)
+            rebuilt = entry.rebuild(device_index)
+        except BaseException:
+            fd.close()
+            raise
+        return StorageRecord(owner=entry, storage=rebuilt.storage)
+
+    @classmethod
     def from_storage(cls, source: torch.UntypedStorage) -> StorageRecord:
         size = source.nbytes()
         fd = SharedFileDescriptor(os.memfd_create("vllm_weight_cache", os.MFD_CLOEXEC))

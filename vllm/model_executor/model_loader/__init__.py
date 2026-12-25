@@ -143,13 +143,6 @@ def get_model_loader_cls(load_config: LoadConfig) -> type[BaseModelLoader]:
 
 def get_model_loader(load_config: LoadConfig) -> BaseModelLoader:
     """Get a model loader based on the load format."""
-    if load_config.enable_weight_vault and load_config.load_format not in (
-        "ipc_cache",
-        "dummy",
-    ):
-        inner_config = IpcWeightCacheLoader.strip_vault_extra_config(load_config)
-        inner_loader = get_model_loader_cls(inner_config)(inner_config)
-        return IpcWeightCacheLoader(load_config, inner_loader=inner_loader)
     return get_model_loader_cls(load_config)(load_config)
 
 

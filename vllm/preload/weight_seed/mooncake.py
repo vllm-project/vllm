@@ -105,8 +105,16 @@ class MooncakeMover(WeightMover):
         local_pointers, remote_pointers, lengths = (
             list(column) for column in zip(*transfers)
         )
+        allocations = {
+            buffer.untyped_storage().data_ptr(): buffer.untyped_storage().nbytes()
+            for buffer in buffers
+            if buffer.nbytes
+        }
+        reg_pointers, reg_lengths = (
+            list(column) for column in zip(*allocations.items())
+        )
         engine, _ = self._initialize_engine()
-        if engine.batch_register_memory(local_pointers, lengths) != 0:
+        if engine.batch_register_memory(reg_pointers, reg_lengths) != 0:
             raise RuntimeError("Mooncake failed to register mirror storages")
 
         try:
@@ -115,7 +123,7 @@ class MooncakeMover(WeightMover):
             )
             if ret != 0:
                 raise RuntimeError(f"Mooncake weight-cache read failed: {ret}")
-            ret = engine.batch_unregister_memory(local_pointers)
+            ret = engine.batch_unregister_memory(reg_pointers)
             if ret != 0:
                 raise RuntimeError(f"Mooncake mirror unregistration failed: {ret}")
         except Exception:

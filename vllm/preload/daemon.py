@@ -4,13 +4,21 @@
 
 import errno
 import fcntl
+import gc
 import os
 import socket
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
 
 from vllm.logger import init_logger
+from vllm.preload.ipc_backends.base import StorageRecord, record_bytes
+from vllm.preload.ipc_backends.memfd_storage import collect_shared_host_entries
 from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
+from vllm.preload.ipc_backends.vmm_ipc import VmmIPCBackend
 from vllm.preload.protocol import (
     VaultEntry,
     VaultRequest,
@@ -18,10 +26,18 @@ from vllm.preload.protocol import (
     VaultSlot,
     WeightCacheKey,
     WeightCacheUnavailableError,
+    check_ipc_quant_support,
     ensure_private_socket_dir,
     get_vault_socket_path,
     verify_peer_is_owner,
+    verify_socket_owner,
 )
+from vllm.preload.utils import (
+    collect_tensors,
+    export_model_attrs,
+    exported_weight_bytes,
+)
+from vllm.preload.weight_seed.utils import build_manifest, manifest_dtype
 
 logger = init_logger(__name__)
 _CLIENT_TIMEOUT_S = 10.0
@@ -150,3 +166,125 @@ class WeightVault:
     def _memory(self, req: VaultRequest) -> int:
         entry = self.entries.get(req.slot)
         return entry.memory_bytes if entry is not None else 0
+
+
+@dataclass(frozen=True, slots=True)
+class VaultTarget:
+    """Connection and slot metadata for depositing a model into `WeightVault`."""
+
+    socket_path: str
+    slot: VaultSlot
+    cache_key: WeightCacheKey
+    strict_perms: bool = True
+    timeout_s: float = 300.0
+
+
+def vault_rpc(
+    socket_path: str,
+    req: VaultRequest,
+    *,
+    timeout: float,
+    strict_perms: bool = True,
+) -> VaultResponse:
+    try:
+        verify_socket_owner(socket_path, strict_perms=strict_perms)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(socket_path)
+            send_msg(conn, req)
+            resp = recv_msg(conn)
+    except OSError as e:
+        raise WeightCacheUnavailableError(
+            f"Weight vault RPC {req.op!r} failed on {socket_path}: {e}"
+        ) from e
+    if isinstance(resp, Exception):
+        raise WeightCacheUnavailableError(f"Weight vault rejected {req.op!r}: {resp}")
+    return resp
+
+
+def put_vault_entry(target: VaultTarget, entry: VaultEntry) -> None:
+    try:
+        vault_rpc(
+            target.socket_path,
+            VaultRequest("put", target.slot, entry=entry),
+            timeout=target.timeout_s,
+            strict_perms=target.strict_perms,
+        )
+    finally:
+        entry.close()
+    logger.info(
+        "Deposited %d tensors into the weight vault",
+        len(entry.manifest["tensors"]),
+    )
+
+
+def _materialize_for_vault(model: nn.Module, cache_key: WeightCacheKey) -> VaultEntry:
+    """Move `model`'s weights into VMM/memfd storages, rebind in place, and export."""
+    check_ipc_quant_support(model)
+    tensors, kinds, aliases = collect_tensors(model)
+    manifest, source_storages = build_manifest(tensors, kinds)
+    attrs = export_model_attrs(model)
+    shared_entries = collect_shared_host_entries(tensors, manifest, source_storages)
+    backend = VmmIPCBackend()
+    try:
+        for idx in shared_entries:
+            source_storages[idx] = torch.UntypedStorage(0)
+        records = backend.materialize(source_storages)
+        for idx, entry in shared_entries.items():
+            records[idx] = StorageRecord(owner=entry, storage=torch.UntypedStorage(0))
+    except BaseException:
+        for entry in shared_entries.values():
+            entry.fd.close()
+        raise
+
+    buffers = [
+        None if idx in shared_entries else record_bytes(rec, storage["nbytes"])
+        for idx, (rec, storage) in enumerate(
+            zip(records, manifest["storages"], strict=True)
+        )
+    ]
+    with torch.no_grad():
+        for name, view in manifest["tensors"].items():
+            buf = buffers[view["storage"]]
+            if buf is None:
+                continue
+            dtype = manifest_dtype(view["dtype"])
+            offset = view["offset"] + buf.storage_offset() // dtype.itemsize
+            tensors[name].set_(
+                buf.untyped_storage(), offset, view["shape"], view["stride"]
+            )
+
+    return VaultEntry(
+        cache_key=cache_key,
+        backend="vmm_ipc",
+        manifest=manifest,
+        storages=[backend.export_storage(rec) for rec in records],
+        aliases=aliases,
+        attrs=attrs,
+        memory_bytes=exported_weight_bytes(records),
+    )
+
+
+_PENDING_VAULT_DEPOSITS: list[tuple[nn.Module, VaultTarget]] = []
+
+
+def schedule_vault_deposit(model: nn.Module, target: VaultTarget) -> None:
+    """Queue a synchronously loaded model to be materialized into `WeightVault`."""
+    _PENDING_VAULT_DEPOSITS.append((model, target))
+
+
+def flush_vault_deposits() -> None:
+    """Materialize and deposit any queued models into `WeightVault` before profiling."""
+    if not _PENDING_VAULT_DEPOSITS:
+        return
+    pending = list(_PENDING_VAULT_DEPOSITS)
+    _PENDING_VAULT_DEPOSITS.clear()
+    for model, target in pending:
+        try:
+            entry = _materialize_for_vault(model, target.cache_key)
+            put_vault_entry(target, entry)
+            del entry
+            gc.collect()
+            torch.accelerator.empty_cache()
+        except Exception as e:
+            logger.warning("Could not deposit model into weight vault (%s)", e)

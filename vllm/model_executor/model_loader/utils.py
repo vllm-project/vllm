@@ -47,18 +47,6 @@ from vllm.utils.torch_utils import (
 logger = init_logger(__name__)
 
 
-VAULT_EXTRA_CONFIG_KEYS = frozenset(
-    {
-        "socket_path",
-        "socket_dir",
-        "is_draft",
-        "fallback",
-        "connect_timeout_s",
-        "state_timeout_s",
-    }
-)
-
-
 def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
     """Get load config for the speculative draft model."""
     speculative_config = vllm_config.speculative_config
@@ -68,45 +56,26 @@ def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
     ):
         return speculative_config.draft_load_config
     load_config = vllm_config.load_config
-    if load_config is None:
+    if load_config is None or load_config.load_format not in (
+        "ipc_cache",
+        "model_share",
+    ):
         return load_config
-    uses_vault = load_config.load_format == "ipc_cache" or (
-        load_config.enable_weight_vault and load_config.load_format != "dummy"
-    )
-    if not uses_vault and load_config.load_format != "model_share":
-        return load_config
-    if uses_vault and is_draft_model_cacheable(speculative_config):
-        # Route the draft to the vault's draft role.
-        extra = (
-            {**load_config.model_loader_extra_config, "is_draft": True}
-            if isinstance(load_config.model_loader_extra_config, dict)
-            else load_config.model_loader_extra_config
-        )
-        kwargs: dict[str, Any] = {"model_loader_extra_config": extra}
-        if load_config.load_format == "model_share":
-            kwargs["load_format"] = "auto"
-        return replace(load_config, **kwargs)
-    if load_config.load_format in ("ipc_cache", "model_share"):
-        return replace(
-            load_config,
-            load_format="auto",
-            enable_weight_vault=False,
-            model_loader_extra_config={},
-        )
-    # Uncacheable draft with enable_weight_vault=True: bypass the vault and
-    # strip vault-only keys so the inner loader receives a clean extra config.
-    extra = (
+    kwargs = (
+        # Route the draft to the daemon's draft group.
         {
-            key: value
-            for key, value in load_config.model_loader_extra_config.items()
-            if key not in VAULT_EXTRA_CONFIG_KEYS
+            "model_loader_extra_config": {
+                **load_config.model_loader_extra_config,
+                "is_draft": True,
+            }
         }
-        if isinstance(load_config.model_loader_extra_config, dict)
-        else load_config.model_loader_extra_config
+        if load_config.load_format == "ipc_cache"
+        and is_draft_model_cacheable(speculative_config)
+        # No daemon draft group for this method; load from disk instead of
+        # hitting the target daemon with a mismatching fingerprint.
+        else {"load_format": "auto", "model_loader_extra_config": {}}
     )
-    return replace(
-        load_config, enable_weight_vault=False, model_loader_extra_config=extra
-    )
+    return replace(load_config, **kwargs)
 
 
 @instrument(span_name="Initialize model")

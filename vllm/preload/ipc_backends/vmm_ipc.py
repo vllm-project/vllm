@@ -5,9 +5,10 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Mapping
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 import torch
 
@@ -16,9 +17,13 @@ from vllm.preload.ipc_backends.base import (
     IPCBackendBase,
     StorageEntry,
     StorageRecord,
+    record_bytes,
     storage_bytes,
 )
-from vllm.preload.ipc_backends.memfd_storage import materialize_pinned_cpu_storages
+from vllm.preload.ipc_backends.memfd_storage import (
+    MemfdStorageEntry,
+    materialize_pinned_cpu_storages,
+)
 from vllm.preload.ipc_backends.serial_utils import SharedFileDescriptor
 from vllm.preload.ipc_backends.torch_ipc import export_tensor
 from vllm.utils.vmm_driver import (
@@ -225,6 +230,67 @@ class VmmIPCBackend(IPCBackendBase):
                     allocation.close()
             raise
         return records
+
+    def allocate_manifest(
+        self, manifest: Mapping[str, Any], device: torch.device
+    ) -> tuple[list[torch.Tensor], list[StorageRecord]]:
+        """Allocate VMM GPU slabs and pinned memfds directly for a seed manifest."""
+        from vllm.preload.weight_seed.utils import allocate_storage
+
+        storages = manifest["storages"]
+        records: list[StorageRecord | None] = [None] * len(storages)
+        gpu_indices: list[int] = []
+        gpu_sizes: list[int] = []
+        allocations: list[VmmAllocation] = []
+        memfds: list[MemfdStorageEntry] = []
+        assert device.index is not None
+
+        try:
+            for idx, storage in enumerate(storages):
+                nbytes = storage["nbytes"]
+                if storage["device"] != "cpu" and nbytes:
+                    gpu_indices.append(idx)
+                    gpu_sizes.append(nbytes)
+                elif storage["device"] == "cpu" and nbytes and storage.get("pinned"):
+                    rec = MemfdStorageEntry.allocate(nbytes, device.index)
+                    assert isinstance(rec.owner, MemfdStorageEntry)
+                    memfds.append(rec.owner)
+                    records[idx] = rec
+                else:
+                    buf = allocate_storage(storage, device)
+                    records[idx] = StorageRecord(
+                        owner=buf, storage=buf.untyped_storage()
+                    )
+
+            position = 0
+            for offsets in self._plan_packs(gpu_sizes, self.max_allocation_bytes):
+                pack_indices = gpu_indices[position : position + len(offsets)]
+                pack_sizes = gpu_sizes[position : position + len(offsets)]
+                position += len(offsets)
+                pack_nbytes = offsets[-1] + pack_sizes[-1]
+                with torch.accelerator.device_index(device.index):
+                    allocation = VmmAllocation(pack_nbytes, device.index)
+                    allocations.append(allocation)
+                    slab = allocation.tensor().untyped_storage()
+                for idx, offset in zip(pack_indices, offsets, strict=True):
+                    records[idx] = StorageRecord(
+                        owner=allocation, storage=slab, byte_offset=offset
+                    )
+        except BaseException:
+            for allocation in allocations:
+                with suppress(BaseException):
+                    allocation.close()
+            for entry in memfds:
+                with suppress(BaseException):
+                    entry.fd.close()
+            raise
+
+        final_records = [cast(StorageRecord, rec) for rec in records]
+        buffers = [
+            record_bytes(rec, storage["nbytes"])
+            for rec, storage in zip(final_records, storages, strict=True)
+        ]
+        return buffers, final_records
 
     def export_storage(self, record: StorageRecord) -> StorageEntry:
         if not record.storage.is_cuda or not record.storage.nbytes():

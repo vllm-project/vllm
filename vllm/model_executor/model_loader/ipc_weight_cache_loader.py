@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""L1 read-through GPU weight cache backed by a local zero-CUDA WeightVault."""
+"""Read-only GPU weight loader backed by a local zero-CUDA WeightVault."""
 
 import dataclasses
-import gc
-import socket
 from copy import copy
 
 import torch
@@ -16,46 +14,33 @@ from vllm.distributed import get_pp_group
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+from vllm.model_executor.model_loader.model_share_loader import ModelShareLoader
 from vllm.model_executor.model_loader.utils import (
-    VAULT_EXTRA_CONFIG_KEYS,
     build_model_from_processed_weights,
     get_draft_load_config,
 )
-from vllm.preload.ipc_backends.base import StorageRecord, rebuild_entries, record_bytes
-from vllm.preload.ipc_backends.memfd_storage import collect_shared_host_entries
-from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
-from vllm.preload.ipc_backends.vmm_ipc import VmmIPCBackend
-from vllm.preload.model_share import wait_for_async_model_load
+from vllm.preload.daemon import VaultTarget, schedule_vault_deposit, vault_rpc
+from vllm.preload.ipc_backends.base import rebuild_entries, record_bytes
 from vllm.preload.protocol import (
     CacheConfigMismatchError,
     VaultEntry,
     VaultRequest,
-    VaultResponse,
     VaultSlot,
     WeightCacheKey,
     WeightCacheState,
     WeightCacheUnavailableError,
-    check_ipc_quant_support,
     check_weight_cache_loader_support,
     get_current_device_uuid,
     get_vault_socket_path,
-    verify_socket_owner,
 )
 from vllm.preload.utils import (
     build_weight_cache_key,
-    collect_tensors,
-    export_model_attrs,
-    exported_weight_bytes,
     format_daemon_role,
     is_draft_model_cacheable,
     record_external_weight_charge,
     record_external_weight_fallback,
 )
-from vllm.preload.weight_seed.utils import (
-    build_manifest,
-    manifest_dtype,
-    rebuild_tensors,
-)
+from vllm.preload.weight_seed.utils import rebuild_tensors
 from vllm.tracing import instrument
 
 logger = init_logger(__name__)
@@ -64,83 +49,16 @@ _CONNECT_TIMEOUT_S = 5.0
 _STATE_TIMEOUT_S = 300.0
 
 
-def _materialize_for_vault(model: nn.Module, cache_key: WeightCacheKey) -> VaultEntry:
-    """Move `model`'s weights into VMM/memfd storages, rebind in place, and export."""
-    wait_for_async_model_load(model)
-    check_ipc_quant_support(model)
-    tensors, kinds, aliases = collect_tensors(model)
-    manifest, source_storages = build_manifest(tensors, kinds)
-    attrs = export_model_attrs(model)
-    shared_entries = collect_shared_host_entries(tensors, manifest, source_storages)
-    backend = VmmIPCBackend()
-    try:
-        for idx in shared_entries:
-            source_storages[idx] = torch.UntypedStorage(0)
-        records = backend.materialize(source_storages)
-        for idx, entry in shared_entries.items():
-            records[idx] = StorageRecord(owner=entry, storage=torch.UntypedStorage(0))
-    except BaseException:
-        for entry in shared_entries.values():
-            entry.fd.close()
-        raise
-
-    buffers = [
-        None if idx in shared_entries else record_bytes(rec, storage["nbytes"])
-        for idx, (rec, storage) in enumerate(
-            zip(records, manifest["storages"], strict=True)
-        )
-    ]
-    with torch.no_grad():
-        for name, view in manifest["tensors"].items():
-            buf = buffers[view["storage"]]
-            if buf is None:
-                continue
-            dtype = manifest_dtype(view["dtype"])
-            offset = view["offset"] + buf.storage_offset() // dtype.itemsize
-            tensors[name].set_(
-                buf.untyped_storage(), offset, view["shape"], view["stride"]
-            )
-
-    return VaultEntry(
-        cache_key=cache_key,
-        backend="vmm_ipc",
-        manifest=manifest,
-        storages=[backend.export_storage(rec) for rec in records],
-        aliases=aliases,
-        attrs=attrs,
-        memory_bytes=exported_weight_bytes(records),
-    )
-
-
 class IpcWeightCacheLoader(BaseModelLoader):
-    """L1 read-through GPU weight cache backed by a local `WeightVault`.
+    """Map post-processed VMM/memfd weights zero-copy from a local `WeightVault`.
 
-    Wraps an inner `BaseModelLoader`:
-    - **Hit**: maps post-processed VMM/memfd weights zero-copy from the vault.
-    - **Miss**: loads via `inner_loader`, materializes weights into VMM/memfd
-      storages in place, and deposits the FDs into the vault for restarts.
+    On a vault miss (when `fallback=True`), falls back to `ModelShareLoader`
+    (if `model_share_config.peers` is configured) or `DefaultModelLoader` and
+    hands the vault target to the publisher path so the loaded weights are
+    retained for subsequent restarts.
     """
 
-    @staticmethod
-    def strip_vault_extra_config(load_config: LoadConfig) -> LoadConfig:
-        """Return a copy of `load_config` with vault-only extra keys removed."""
-        extra = load_config.model_loader_extra_config
-        cleaned = (
-            {k: v for k, v in extra.items() if k not in VAULT_EXTRA_CONFIG_KEYS}
-            if isinstance(extra, dict)
-            else extra
-        )
-        return dataclasses.replace(
-            load_config,
-            enable_weight_vault=False,
-            model_loader_extra_config=cleaned,
-        )
-
-    def __init__(
-        self,
-        load_config: LoadConfig,
-        inner_loader: BaseModelLoader | None = None,
-    ):
+    def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
         extra = copy(load_config.model_loader_extra_config or {})
         socket_path: str | None = extra.pop("socket_path", None)
@@ -151,7 +69,7 @@ class IpcWeightCacheLoader(BaseModelLoader):
             extra.pop("connect_timeout_s", _CONNECT_TIMEOUT_S)
         )
         self.state_timeout_s = float(extra.pop("state_timeout_s", _STATE_TIMEOUT_S))
-        if inner_loader is None and extra:
+        if extra:
             raise ValueError(
                 f"Unexpected extra config keys for load format "
                 f"{load_config.load_format}: {sorted(extra)}"
@@ -160,12 +78,9 @@ class IpcWeightCacheLoader(BaseModelLoader):
         self.socket_path = socket_path or get_vault_socket_path(socket_dir)
         self.role = format_daemon_role(self.is_draft)
         self.charge_key = f"{self.socket_path}#{self.role}"
-        self.inner_loader: BaseModelLoader = inner_loader or DefaultModelLoader(
+        self._disk_loader = DefaultModelLoader(
             dataclasses.replace(
-                load_config,
-                load_format="auto",
-                enable_weight_vault=False,
-                model_loader_extra_config={},
+                load_config, load_format="auto", model_loader_extra_config={}
             )
         )
 
@@ -176,23 +91,46 @@ class IpcWeightCacheLoader(BaseModelLoader):
             and get_pp_group().is_last_rank
         ):
             draft_config = get_draft_load_config(vllm_config)
-            if draft_config is not None and (
-                draft_config.load_format == "ipc_cache"
-                or (
-                    draft_config.enable_weight_vault
-                    and draft_config.load_format != "dummy"
-                )
-            ):
+            if draft_config is not None and draft_config.load_format == "ipc_cache":
                 draft_loader = IpcWeightCacheLoader(draft_config)
                 if draft_loader.is_draft:
                     total += draft_loader._query_memory()
         return total
 
     def download_model(self, model_config: ModelConfig) -> None:
-        self.inner_loader.download_model(model_config)
+        self._disk_loader.download_model(model_config)
 
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
-        self.inner_loader.load_weights(model, model_config)
+        self._disk_loader.load_weights(model, model_config)
+
+    def _fallback_load(
+        self,
+        vllm_config: VllmConfig,
+        model_config: ModelConfig,
+        prefix: str,
+        *,
+        vault_target: VaultTarget | None = None,
+    ) -> nn.Module:
+        use_model_share = (
+            not self.is_draft
+            and vllm_config.model_share_config is not None
+            and bool(vllm_config.model_share_config.peers)
+        )
+        if use_model_share:
+            share_config = dataclasses.replace(
+                self.load_config,
+                load_format="model_share",
+                model_loader_extra_config={},
+            )
+            return ModelShareLoader(share_config).load_model(
+                vllm_config, model_config, prefix, vault_target=vault_target
+            )
+        model = self._disk_loader.load_model(
+            vllm_config=vllm_config, model_config=model_config, prefix=prefix
+        )
+        if vault_target is not None:
+            schedule_vault_deposit(model, vault_target)
+        return model
 
     @instrument(span_name="Load model")
     def load_model(
@@ -204,35 +142,43 @@ class IpcWeightCacheLoader(BaseModelLoader):
         cache_key = build_weight_cache_key(
             vllm_config, model_config, is_draft=self.is_draft
         )
+        slot = self._slot()
         try:
-            state = self._get_state(cache_key)
+            state = self._get_state(slot, cache_key)
         except (WeightCacheUnavailableError, CacheConfigMismatchError) as e:
             if not self.fallback:
                 raise
-            logger.warning(
-                "Weight vault unusable (%s); falling back to inner loader", e
-            )
-            model = self.inner_loader.load_model(
-                vllm_config=vllm_config, model_config=model_config, prefix=prefix
-            )
+            logger.warning("Weight vault unusable (%s); falling back", e)
+            model = self._fallback_load(vllm_config, model_config, prefix)
             record_external_weight_fallback(self.charge_key)
             return model
 
         if state is None:
-            model = self.inner_loader.load_model(
-                vllm_config=vllm_config, model_config=model_config, prefix=prefix
-            )
-            try:
-                self._put_model(model, cache_key)
-            except Exception as e:
-                logger.warning(
-                    "Loaded via inner loader but could not deposit into weight "
-                    "vault (%s); continuing without caching",
-                    e,
+            if not self.fallback:
+                raise WeightCacheUnavailableError(
+                    f"Weight vault has no cached weights for {slot}"
                 )
-            return model
+            target = VaultTarget(
+                socket_path=self.socket_path,
+                slot=slot,
+                cache_key=cache_key,
+                strict_perms=self._strict_perms,
+                timeout_s=self.state_timeout_s,
+            )
+            return self._fallback_load(
+                vllm_config, model_config, prefix, vault_target=target
+            )
 
-        model = self._build_model(vllm_config, model_config, prefix, state)
+        model = build_model_from_processed_weights(
+            vllm_config,
+            model_config,
+            prefix,
+            self._rebuild_storages(state),
+            state.manifest,
+            aliases=state.aliases,
+            attrs=state.attrs,
+            load_config=self.load_config,
+        )
         logger.info(
             "Mapped %d tensors from the weight vault via zero-copy sharing",
             len(state.manifest["tensors"]),
@@ -244,9 +190,11 @@ class IpcWeightCacheLoader(BaseModelLoader):
 
     def _query_memory(self) -> int:
         try:
-            resp = self._rpc(
+            resp = vault_rpc(
+                self.socket_path,
                 VaultRequest("memory", self._slot()),
                 timeout=self.connect_timeout_s,
+                strict_perms=self._strict_perms,
             )
         except WeightCacheUnavailableError as e:
             if not self.fallback:
@@ -259,10 +207,14 @@ class IpcWeightCacheLoader(BaseModelLoader):
         record_external_weight_charge(self.charge_key, resp)
         return resp
 
-    def _get_state(self, cache_key: WeightCacheKey) -> WeightCacheState | None:
-        resp = self._rpc(
-            VaultRequest("get", self._slot(), cache_key=cache_key),
+    def _get_state(
+        self, slot: VaultSlot, cache_key: WeightCacheKey
+    ) -> WeightCacheState | None:
+        resp = vault_rpc(
+            self.socket_path,
+            VaultRequest("get", slot, cache_key=cache_key),
             timeout=self.state_timeout_s,
+            strict_perms=self._strict_perms,
         )
         if resp is None:
             return None
@@ -285,26 +237,6 @@ class IpcWeightCacheLoader(BaseModelLoader):
             attrs=resp.attrs,
         )
 
-    def _put_model(self, model: nn.Module, cache_key: WeightCacheKey) -> None:
-        entry = _materialize_for_vault(model, cache_key)
-        try:
-            self._rpc(
-                VaultRequest("put", self._slot(), entry=entry),
-                timeout=self.state_timeout_s,
-            )
-        finally:
-            entry.close()
-        memory_bytes = entry.memory_bytes
-        num_tensors = len(entry.manifest["tensors"])
-        del entry
-        gc.collect()
-        torch.accelerator.empty_cache()
-        record_external_weight_charge(self.charge_key, memory_bytes)
-        logger.info(
-            "Deposited %d tensors into the weight vault via VMM read-through",
-            num_tensors,
-        )
-
     def _rebuild_storages(self, state: WeightCacheState) -> dict[str, torch.Tensor]:
         buffers = [
             record_bytes(rec, storage["nbytes"])
@@ -313,39 +245,3 @@ class IpcWeightCacheLoader(BaseModelLoader):
             )
         ]
         return rebuild_tensors(state.manifest, buffers)
-
-    def _build_model(
-        self,
-        vllm_config: VllmConfig,
-        model_config: ModelConfig,
-        prefix: str,
-        state: WeightCacheState,
-    ) -> nn.Module:
-        return build_model_from_processed_weights(
-            vllm_config,
-            model_config,
-            prefix,
-            self._rebuild_storages(state),
-            state.manifest,
-            aliases=state.aliases,
-            attrs=state.attrs,
-            load_config=self.load_config,
-        )
-
-    def _rpc(self, req: VaultRequest, *, timeout: float) -> VaultResponse:
-        try:
-            verify_socket_owner(self.socket_path, strict_perms=self._strict_perms)
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-                conn.settimeout(timeout)
-                conn.connect(self.socket_path)
-                send_msg(conn, req)
-                resp = recv_msg(conn)
-        except OSError as e:
-            raise WeightCacheUnavailableError(
-                f"Weight vault RPC {req.op!r} failed on {self.socket_path}: {e}"
-            ) from e
-        if isinstance(resp, Exception):
-            raise WeightCacheUnavailableError(
-                f"Weight vault rejected {req.op!r}: {resp}"
-            )
-        return resp

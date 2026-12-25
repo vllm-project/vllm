@@ -3,7 +3,7 @@
 """The `preload` subcommand for the vLLM CLI.
 
 Starts a lightweight zero-CUDA `WeightVault` process that holds VMM/memfd file
-descriptors across engine restarts so engines using `--enable-weight-vault`
+descriptors across engine restarts so engines using `--load-format ipc_cache`
 map post-processed weights zero-copy without reloading from disk.
 """
 

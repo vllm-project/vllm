@@ -850,7 +850,6 @@ class EngineArgs:
 
     use_tqdm_on_load: bool = LoadConfig.use_tqdm_on_load
     release_weight_page_cache: bool = LoadConfig.release_weight_page_cache
-    enable_weight_vault: bool = LoadConfig.enable_weight_vault
     pt_load_map_location: str | dict[str, str] = LoadConfig.pt_load_map_location
     shuffle_safetensors_files: bool = LoadConfig.shuffle_safetensors_files
 
@@ -1137,10 +1136,6 @@ class EngineArgs:
         load_group.add_argument(
             "--release-weight-page-cache",
             **load_kwargs["release_weight_page_cache"],
-        )
-        load_group.add_argument(
-            "--enable-weight-vault",
-            **load_kwargs["enable_weight_vault"],
         )
         load_group.add_argument(
             "--pt-load-map-location", **load_kwargs["pt_load_map_location"]
@@ -2227,7 +2222,6 @@ class EngineArgs:
             ignore_patterns=self.ignore_patterns,
             use_tqdm_on_load=self.use_tqdm_on_load,
             release_weight_page_cache=self.release_weight_page_cache,
-            enable_weight_vault=self.enable_weight_vault,
             pt_load_map_location=self.pt_load_map_location,
             shuffle_safetensors_files=self.shuffle_safetensors_files,
         )

@@ -85,6 +85,7 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
+from vllm.preload.daemon import flush_vault_deposits
 from vllm.preload.model_share import (
     ModelShareEngine,
     abort_async_model_load,
@@ -730,6 +731,7 @@ class Worker(WorkerBase):
                     tag="runtime"
                 ),
             )
+        flush_vault_deposits()
 
         if (
             self.vllm_config.load_config.release_weight_page_cache

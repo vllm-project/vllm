@@ -1536,7 +1536,7 @@ def test_weight_cache_key_distinguishes_nvfp4_activation_override(
     ) == ["quant_config_hash"]
 
 
-def test_weight_vault_restart_e2e(vllm_runner, tmp_path, monkeypatch, capfd):
+def test_weight_vault_restart_e2e(vllm_runner, tmp_path, monkeypatch):
     """Cold start deposits VMM weights into `vllm preload`; warm restart maps them."""
     from transformers import LlamaConfig, LlamaForCausalLM
 
@@ -1562,7 +1562,7 @@ def test_weight_vault_restart_e2e(vllm_runner, tmp_path, monkeypatch, capfd):
     sampling = SamplingParams(
         temperature=0, max_tokens=4, ignore_eos=True, detokenize=False, logprobs=4
     )
-    kwargs = dict(
+    base_kwargs = dict(
         skip_tokenizer_init=True,
         dtype="float16",
         enforce_eager=True,
@@ -1572,8 +1572,7 @@ def test_weight_vault_restart_e2e(vllm_runner, tmp_path, monkeypatch, capfd):
         gpu_memory_utilization=0.1,
         attention_config={"backend": "TRITON_ATTN"},
         compilation_config={"mode": 0},
-        enable_weight_vault=True,
-        model_loader_extra_config={"socket_dir": socket_dir, "fallback": False},
+        load_format="ipc_cache",
     )
 
     proc = subprocess.Popen(
@@ -1594,15 +1593,20 @@ def test_weight_vault_restart_e2e(vllm_runner, tmp_path, monkeypatch, capfd):
             assert time.monotonic() < deadline, "Timed out waiting for WeightVault"
             time.sleep(0.1)
 
-        with vllm_runner(str(model_dir), **kwargs) as runner:
+        with vllm_runner(
+            str(model_dir),
+            model_loader_extra_config={"socket_dir": socket_dir, "fallback": True},
+            **base_kwargs,
+        ) as runner:
             cold = runner.generate([[1, 2, 3]], sampling, return_logprobs=True)
 
-        capfd.readouterr()
-        with vllm_runner(str(model_dir), **kwargs) as runner:
+        with vllm_runner(
+            str(model_dir),
+            model_loader_extra_config={"socket_dir": socket_dir, "fallback": False},
+            **base_kwargs,
+        ) as runner:
             warm = runner.generate([[1, 2, 3]], sampling, return_logprobs=True)
 
-        captured = capfd.readouterr()
-        assert "Mapped " in captured.out + captured.err
         assert warm == cold
     finally:
         proc.terminate()

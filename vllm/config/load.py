@@ -133,12 +133,6 @@ class LoadConfig:
     load different files in a randomized order.
     Set to True to enable shuffling. Default is False.
     """
-    enable_weight_vault: bool = False
-    """Use a local `vllm preload` WeightVault as an L1 zero-copy GPU weight
-    cache around the configured `load_format` (e.g. `model_share`,
-    `fastsafetensors`, `runai_streamer`, `auto`). On a hit, weights map
-    zero-copy from the local vault; on a miss, the configured loader loads
-    weights and deposits VMM handles into the vault for subsequent restarts."""
 
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.
