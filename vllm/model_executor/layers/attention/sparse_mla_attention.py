@@ -40,7 +40,11 @@ from vllm.utils.torch_utils import (
     async_tensor_h2d,
     np_to_pinned_tensor,
 )
-from vllm.v1.attention.backend import AttentionLayer, AttentionMetadataBuilder
+from vllm.v1.attention.backend import (
+    AttentionLayer,
+    AttentionMetadataBuilder,
+    get_max_num_local_attn_rows,
+)
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
 from vllm.v1.attention.backends.mla.index_group import (
     HiSparseMLAIndexGroup,
@@ -363,13 +367,9 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         parallel_config = vllm_config.parallel_config
         self.pcp_world_size = parallel_config.prefill_context_parallel_size
         self.use_pcp = self.pcp_world_size > 1
-        # Zigzag PCP splits each prefill request into up to 2 chunks per rank
-        # (matching PCPManager's max_num_local_reqs = 2 * max_num_reqs).
-        max_num_reqs = vllm_config.scheduler_config.max_num_seqs
-        if self.use_pcp:
-            max_num_reqs *= 2
+        max_num_seqs = vllm_config.scheduler_config.max_num_seqs
         self._context_lens_cpu = torch.empty(
-            max_num_reqs,
+            get_max_num_local_attn_rows(max_num_seqs, self.pcp_world_size),
             dtype=torch.int32,
             device="cpu",
             pin_memory=PIN_MEMORY,

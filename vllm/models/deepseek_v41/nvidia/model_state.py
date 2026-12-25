@@ -21,6 +21,7 @@ from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
 )
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.backend import get_max_num_local_attn_rows
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.sched.output import NewRequestData
@@ -254,7 +255,7 @@ class DeepseekV41ModelState(DefaultModelState):
     ):
         super().__init__(vllm_config, model, encoder_cache, device)
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-        max_local_reqs = self.max_num_reqs * (2 if self.pcp_size > 1 else 1)
+        max_local_reqs = get_max_num_local_attn_rows(self.max_num_reqs, self.pcp_size)
         depth = model.token_lookback_depth
         self.lookback_token_ids: torch.Tensor | None = None
         if depth > 0:

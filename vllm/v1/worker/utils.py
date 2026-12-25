@@ -26,6 +26,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
+    get_max_num_local_attn_rows,
 )
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_interface import (
@@ -317,12 +318,10 @@ class AttentionGroup:
                 builder_kwargs["block_table_width"] = width
         if self.kernel_block_size is not None:
             pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-            max_num_reqs = vllm_config.scheduler_config.max_num_seqs * (
-                2 if pcp_size > 1 else 1
-            )
+            max_num_seqs = vllm_config.scheduler_config.max_num_seqs
             self.kernel_block_table = torch.zeros(
                 num_metadata_builders,
-                max_num_reqs,
+                get_max_num_local_attn_rows(max_num_seqs, pcp_size),
                 width,
                 dtype=torch.int32,
                 device=device,

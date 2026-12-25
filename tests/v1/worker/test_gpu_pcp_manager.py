@@ -142,17 +142,20 @@ def test_sharded_decode_piecewise_graph_padding(monkeypatch):
     )
 
 
-def test_input_buffers_are_exposed_for_cudagraph_capture():
+@pytest.mark.parametrize("pcp_size,max_reqs,rows", [(2, 3, 6), (4, 5, 10), (8, 7, 14)])
+def test_input_buffers_are_exposed_for_cudagraph_capture(pcp_size, max_reqs, rows):
     manager = PCPManager(
-        pcp_world_size=2,
+        pcp_world_size=pcp_size,
         pcp_rank=0,
         device=torch.device("cpu"),
         shard_decode_requests=False,
-        max_num_reqs=4,
+        max_num_reqs=max_reqs,
         max_num_tokens=8,
     )
 
     assert manager.input_buffers is manager._input_buffers
+    assert manager.input_buffers.seq_lens.shape == (rows,)
+    assert manager.input_buffers.query_start_loc.shape == (rows + 1,)
     assert manager.input_buffers.input_ids.shape == (8,)
     assert manager.input_buffers.positions.shape == (8,)
     assert manager.input_buffers.is_padding.shape == (8,)

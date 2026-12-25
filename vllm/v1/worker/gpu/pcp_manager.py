@@ -12,6 +12,7 @@ from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backend import get_max_num_local_attn_rows
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import (
@@ -107,7 +108,11 @@ class PCPManager:
             else None
         )
 
-        max_num_local_reqs = 2 * max_num_reqs if max_num_reqs is not None else None
+        max_num_local_reqs = (
+            get_max_num_local_attn_rows(max_num_reqs, pcp_world_size)
+            if max_num_reqs is not None
+            else None
+        )
         self._input_buffers = (
             InputBuffers(max_num_local_reqs, max_num_tokens, device)
             if max_num_local_reqs is not None and max_num_tokens is not None

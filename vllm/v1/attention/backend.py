@@ -568,6 +568,11 @@ class AttentionCGSupport(Enum):
     """NO cudagraph support"""
 
 
+def get_max_num_local_attn_rows(max_num_seqs: int, pcp_size: int) -> int:
+    """DualChunkSwap splits each prefill into at most two rows per PCP rank."""
+    return 2 * max_num_seqs if pcp_size > 1 else max_num_seqs
+
+
 def max_decode_query_len(vllm_config: "VllmConfig") -> int:
     """Widest request a spec-as-decode builder treats as a decode.
 

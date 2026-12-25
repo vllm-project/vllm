@@ -65,10 +65,6 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         super().__init__(*args, **kwargs)
         self.pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
         self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
-        if self.pcp_size > 1:
-            self.no_replay_start = self.no_replay_start.new_zeros(
-                2 * self.vllm_config.scheduler_config.max_num_seqs + 1
-            )
         compress_ratios = getattr(
             self.vllm_config.model_config.hf_config, "compress_ratios", None
         ) or [0]
