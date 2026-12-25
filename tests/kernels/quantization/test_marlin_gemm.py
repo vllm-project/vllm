@@ -490,3 +490,45 @@ def test_marlin_gemm_with_bias(size_m):
     max_diff = compute_max_diff(output, output_ref)
 
     assert max_diff < 0.04
+
+
+@pytest.mark.skipif(
+    not is_quant_method_supported("gptq_marlin"),
+    reason="Marlin is not supported on this GPU type.",
+)
+@pytest.mark.parametrize("use_fp32_reduce", [True, False], ids=["fp32", "fp16"])
+@pytest.mark.parametrize("with_bias", [False, True], ids=["no_bias", "bias"])
+def test_marlin_bias_fp16_reduction(use_fp32_reduce, with_bias):
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    m, n, k = 64, 256 * (sm_count // 4 + 1), 256
+    a = torch.zeros((m, k), device=device, dtype=torch.float16)
+    a[32, 128] = 7
+    weight = torch.full((k, n), 7.0, device=device, dtype=a.dtype)
+    weight[128] = 1
+    quant_type = scalar_types.uint4b8
+    w_ref, packed, scales = marlin_quantize(weight, quant_type, group_size=32)
+    bias = (
+        (16 + torch.arange(n, device=device) % 32).half() if with_bias else None
+    )
+    output = ops.marlin_gemm(
+        a=a,
+        c=None,
+        b_q_weight=packed,
+        b_bias=marlin_permute_bias(bias) if bias is not None else None,
+        b_scales=scales,
+        global_scale=None,
+        b_zeros=marlin_make_empty(device),
+        workspace=marlin_make_workspace_new(device),
+        b_q_type=quant_type,
+        size_m=m,
+        size_n=n,
+        size_k=k,
+        use_atomic_add=False,
+        use_fp32_reduce=use_fp32_reduce,
+        is_zp_float=False,
+    )
+    expected = a @ w_ref
+    if bias is not None:
+        expected = expected + bias
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
