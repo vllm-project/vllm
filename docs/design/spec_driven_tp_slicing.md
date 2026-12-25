@@ -1,113 +1,183 @@
-# Spec-Driven TP Slicing for KV Cache Transfer
+# Spec-Driven TP Slicing
 
-In [disaggregated prefilling](../features/disagg_prefill.md), the prefill
-(P) and decode (D) engines can use different tensor parallel (TP) sizes.
-Which bytes should a decode rank read from each prefill rank?
+In [disaggregated prefilling](../features/disagg_prefill.md), prefill (P)
+and decode (D) can use different tensor parallel (TP) sizes. How does a
+connector know which bytes of the KV cache to transfer between ranks?
 
-Consider a grouped-query attention (GQA) layer with eight KV heads. With
-TP2 on P and TP4 on D, each prefill rank supplies two decode ranks. The
-highlighted transfer sends heads 2 and 3 from prefill rank 0 (P0) to
-decode rank 1 (D1).
+Each cache format describes its sharding once. NIXL and Mooncake use the
+same algorithm to turn that description into byte ranges.
 
-```mermaid
-flowchart LR
-    subgraph P["Prefill · TP2"]
-        P0["P0 · heads 0–3"]
-        P1["P1 · heads 4–7"]
-    end
-    subgraph D["Decode · TP4"]
-        D0["D0 · heads 0, 1"]
-        D1["D1 · heads 2, 3"]
-        D2["D2 · heads 4, 5"]
-        D3["D3 · heads 6, 7"]
-    end
-    P0 --> D0
-    P0 ==> D1
-    P1 --> D2
-    P1 --> D3
-```
+## How 448 bytes become two 272-byte pages
 
-Taking the second half of P0's page works if each head occupies a contiguous
-range and the page has no padding. It fails if the page interleaves heads
-by token or packs several components that each split independently.
-
-vLLM separates three decisions. The cache spec identifies the sharded
-dimension of each component. `pair_shards` matches the components across
-ranks. `contiguous_byte_ranges` translates those matches into copies using
-the strides on **both** sides. The connector can reuse this result across
-requests that use the same layouts.
-
-## How a spec describes a page
-
-For one layer, the logical cache view has shape `[B, H, N, C]`. In a byte
-view, `B` counts blocks, `H` counts heads, `N` counts stored states per
-block, and `C` counts bytes per state per head. For ordinary attention,
-each token contributes one state. A recurrent state can occupy a single
-slot for an entire block.
-
-[`KVCacheSpec.slice_for_tp_transfer(cache)`](../../vllm/v1/kv_cache_interface.py)
-returns a dictionary of views **local to one rank**. The key names a
-component, with `""` for a single unnamed component. Dimension 1 of every
-returned view is the axis TP partitions. A component can expose channels
-on this axis even when the original page has a single head.
-
-The connector uses `byte_view` to represent a layer as a meta tensor.
-The tensor carries shape, strides and storage offset in bytes without
-allocating space for KV data.
-The peers exchange these properties for each component, so each side can
-reconstruct the other's views even when the physical layouts differ.
-
-## How ranks pair their shards
-
-For each component, [`pair_shards`](../../vllm/distributed/kv_transfer/kv_connector/utils.py)
-splits both local views along dimension 1. The width of a shard is the
-greatest common divisor of the two local widths. In the example, P0 holds
-four heads and D1 holds two, so a shard spans two heads.
-
-Number the shards in rank order, then in order within each rank. P0 holds
-shards 0 and 1, P1 holds shards 2 and 3, and D1 holds shard 1. Matching
-shard 1 pairs P0's local heads `[2:4]` with D1's local heads `[0:2]`.
-
-### Replicated heads
-
-When TP exceeds the number of KV heads, consecutive ranks can hold copies
-of the same head. Each receiver needs one copy. If P and D have `S` and
-`R` shards in total for a component, counting replicas, receiver shard
-`i` takes sender shard `(i * S) // R` (zero-based). With two KV heads,
-TP8 on P and TP4 on D, this selects every other prefill rank.
-
-| KV head | Prefill replicas | Decode replicas | Selected transfers |
-| --- | --- | --- | --- |
-| 0 | P0, P1, P2, P3 | D0, D1 | P0 → D0, P2 → D1 |
-| 1 | P4, P5, P6, P7 | D2, D3 | P4 → D2, P6 → D3 |
-
-In the reverse direction, one sender supplies several receivers. The same
-rule applies to a replicated MLA latent. A rank with no matching shard
-for a component contributes no bytes for that component.
-
-## From head pairs to byte ranges
-
-Return to P0 and D1. Give each head two token positions and four bytes
-per position. Each cell below occupies four bytes. `h2t1` means global
-head 2 at token position 1.
+Consider a [Mamba2 layer with one state group](../../tests/v1/kv_connector/unit/test_tp_slicing.py).
+Prefill runs at TP1 and decode at TP2. Each decode rank needs half of the
+convolution input `x` and half of the temporal state `T`, but a full
+copy of both `B` and `C`.
 
 ```text
-Byte offset     0      4      8     12     16     20     24     28
-P0  LBHNC    | h0t0 | h0t1 | h1t0 | h1t1 | h2t0 | h2t1 | h3t0 | h3t1 |
-                                          ^----- wanted by D1 -------^
-D1  LBHNC    | h2t0 | h2t1 | h3t0 | h3t1 |
-D1  LBNHC    | h2t0 | h3t0 | h2t1 | h3t1 |
+                       Convolution               Temporal
+             +--------+--------+-----+-----+--------+--------+
+P0   TP1     |   x0   |   x1   |  B  |  C  |   T0   |   T1   |
+             +--------+--------+-----+-----+--------+--------+
+
+D0   TP2     |   x0   |        |  B  |  C  |   T0   |
+D1   TP2              |   x1   |  B  |  C  |        |   T1   |
+             +--------+--------+-----+-----+--------+--------+
+                    split        replicate        split
 ```
 
-The layout names include a layer axis (`L`) and a block axis (`B`).
-Within a block, storing heads before tokens on both sides (`LBHNC`)
-allows one 16-byte copy. Storing tokens before heads on D (`LBNHC`)
-swaps the middle two cells.
-The logical views keep the same shape, but a copy can extend only while
-the next bytes are adjacent in both views.
+The rows align by source position. Gaps show which parts a rank skips.
+Here `x`, `B` and `C` have 16, 8 and 8 channels, each holding three FP16
+values. The temporal state has eight heads of eight FP32 values each.
 
-This example uses a single FP16 value for K and another for V. Transposing
-D's two equal-sized axes changes the strides while preserving the shape.
+```text
+                x       B       C        T
+P0             96 B  + 48 B  + 48 B  + 256 B  = 448 B
+D0 or D1       48 B  + 48 B  + 48 B  + 128 B  = 272 B
+```
+
+The extra 96 bytes across the two destinations are the second copies of
+`B` and `C`. A layer-wide `replicated` flag has no way to express this.
+The unit of sharding is a **component**.
+
+## Where the layout decisions belong
+
+When a connector computes offsets from the TP ratio and page size, it has
+to recover information the layer already had when it packed the page.
+For example, the old [Mooncake sender](https://github.com/vllm-project/vllm/blob/18abe905f660f5048ea4ef16b8345fd4c532ca64/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py#L342-L394)
+branched on the TP ratio and whether each side replicated KV heads.
+The old [NIXL worker](https://github.com/vllm-project/vllm/blob/a6e87997b5ae45214ec82fc8809ea1ed859579a3/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L2312-L2364)
+computed convolution offsets and temporal state sizes separately.
+Each connector needed its own rules for the layouts it supported.
+
+The shared interface separates three decisions.
+**The spec describes what a rank holds. A shared algorithm
+decides which ranks exchange which bytes.** The connector chooses how to
+move those bytes.
+
+```text
+  Attention           Gated DeltaNet             Mamba2
+  KV heads            Q, K, V, temporal          x, B, C, temporal
+      |                       |                        |
+      +-----------------------+------------------------+
+                              |
+                   slice_for_tp_transfer
+                              |
+                 named views on each rank
+                              |
+                        pair_shards          Who owns each slice?
+                              |
+                  contiguous_byte_ranges     Where are its bytes?
+                              |
+                  +-----------+-----------+
+                  |                       |
+           NIXL descriptors        Mooncake copies
+```
+
+For a new packing that fits this interface, only the spec needs to know
+how to unpack it. Neither connector needs another branch in its TP planner.
+
+## One rule for sharding and replication
+
+### Describe the local page
+
+[`KVCacheSpec.slice_for_tp_transfer(cache)`](../../vllm/v1/kv_cache_interface.py)
+returns a dictionary of rank-local views.
+**Dimension 1 of every view is the axis that TP partitions.** Each rank
+holds a contiguous interval along that axis or a replica. The bytes of
+that interval can be scattered in physical memory.
+
+For ordinary attention, the default `{"": cache}` exposes the heads in a
+`[blocks, heads, states, bytes]` view. For packed state, `MultiComponentSpec`
+recursively splits the page. [Mamba2](../../vllm/model_executor/layers/mamba/mamba_mixer2.py)
+describes the convolution parts as `x`, `B` and `C`.
+[Gated DeltaNet](../../vllm/model_executor/layers/mamba/gdn/base.py) supplies
+`q`, `k` and `v` to the [same helper](../../vllm/model_executor/layers/mamba/mamba_utils.py).
+In both cases, dimension 1 indexes channels in each convolution view
+and heads in the temporal view. The pairing code never inspects the
+component names beyond matching them across peers.
+
+The connector uses `byte_view` to represent a layer as a meta tensor.
+Exchanging the names, shapes, byte strides and storage offsets lets peers
+reconstruct these views without allocating or moving any KV data.
+
+### Pair each component independently
+
+[`pair_shards`](../../vllm/distributed/kv_transfer/kv_connector/utils.py)
+matches views by name. For each pair, it splits dimension 1 into shards
+whose width is the greatest common divisor of the two local widths.
+In the Mamba2 example, widths count channels for the first three rows
+and heads for the last.
+
+| Component | P0 width | Width per D rank | Shard width | D0 takes | D1 takes |
+| --- | ---: | ---: | ---: | --- | --- |
+| `conv/x` | 16 | 8 | 8 | x0 | x1 |
+| `conv/B` | 8 | 8 | 8 | B | B |
+| `conv/C` | 8 | 8 | 8 | C | C |
+| `temporal` | 8 | 4 | 4 | T0 | T1 |
+
+Number the shards on each side in rank order, then in order within a
+rank. Let `S` and `R` be the total sender and receiver shard counts for
+one component, including replicas. Receiver shard `i` takes sender shard
+`(i * S) // R`, starting at zero.
+
+- For `conv/x`, `S = R = 2`. The two receivers select shards 0 and 1.
+- For `conv/B`, `S = 1` and `R = 2`. Both receivers select shard 0.
+
+The same rule selects one source when the sender has more replicas.
+With two KV heads, TP8 on P and TP4 on D, consecutive ranks hold copies
+of the same head. Each receiver reads from just one of them.
+
+```text
+KV head           0                   1
+Prefill    P0  P1  P2  P3      P4  P5  P6  P7
+            |       |           |       |
+Decode     D0      D1          D2      D3
+```
+
+## Same shard, different byte ranges
+
+Consider grouped-query attention with eight KV heads. With TP2 on P
+and TP4 on D, each shard spans two heads. Follow shard 1 from P0 to D1.
+
+```text
+Global head     0    1    2    3    4    5    6    7
+             +-------------------+-------------------+
+Prefill      |        P0         |        P1         |
+             +---------+---------+---------+---------+
+Decode       |   D0    |   D1    |   D2    |   D3    |
+             +---------+---------+---------+---------+
+                       ^---------^
+                 P0[2:4]  ->  D1[0:2]     (local heads)
+```
+
+Give each head two token positions. Each cell holds one FP16 key and
+one FP16 value, four bytes total. `h2t1` means head 2 at token position 1.
+The selected cells occupy bytes `[16, 32)` on P0.
+
+```text
+                  P0 source                   D1 destination
+Offset         16    20    24    28          0     4     8    12
+             +-----+-----+-----+-----+    +-----+-----+-----+-----+
+Head first   |h2t0 |h2t1 |h3t0 |h3t1 | -> |h2t0 |h2t1 |h3t0 |h3t1 |
+             +-----+-----+-----+-----+    +-----+-----+-----+-----+
+                         1 range of 16 bytes
+
+             +-----+-----+-----+-----+    +-----+-----+-----+-----+
+Token first  |h2t0 |h2t1 |h3t0 |h3t1 | -> |h2t0 |h3t0 |h2t1 |h3t1 |
+on D only    +-----+-----+-----+-----+    +-----+-----+-----+-----+
+                         4 ranges of 4 bytes
+```
+
+Swapping the two middle cells on D changes only the strides.
+`contiguous_byte_ranges` can extend a copy only while consecutive bytes
+stay adjacent **on both sides**. The shard pairing stays the same.
+
+### Reproduce the two plans
+
+Each tuple gives the local offset, peer offset and length in bytes.
+Here P0 is local, so the first offset is the source. Calling `pair_shards`
+from D1 with `receiving=True` puts the destination first.
 
 ```python
 import torch
@@ -122,7 +192,10 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 
 def views(cache):
     spec = AttentionSpec(
-        block_size=2, num_kv_heads=cache.shape[1], head_size=1, dtype=cache.dtype
+        block_size=2,
+        num_kv_heads=cache.shape[1],
+        head_size=1,
+        dtype=cache.dtype,
     )
     return spec.slice_for_tp_transfer(byte_view(cache))
 
@@ -143,44 +216,6 @@ assert ranges_for_d1(d.transpose(1, 2)) == [
 ]
 ```
 
-Each tuple gives the local byte offset, peer byte offset and length.
-Here P0 is local, so the first offset is the source. Calling
-`pair_shards` from D1 with `receiving=True` puts the destination first.
-The two calls must agree after swapping the offsets.
-
-## When a page has several components
-
-A [Gated DeltaNet (GDN) layer](../../vllm/model_executor/layers/mamba/gdn/base.py)
-stores convolution state for Q, K and V alongside a temporal state.
-For TP1 → TP2, each decode rank needs its share of **all four** components.
-The diagram shows a channel-first convolution state. Subscripts identify
-the destination rank. Component widths can differ.
-
-```mermaid
-flowchart TB
-    subgraph P["P0 · one state page"]
-        Q["conv/q · Q₀ Q₁"]
-        K["conv/k · K₀ K₁"]
-        V["conv/v · V₀ V₁"]
-        S["temporal · S₀ S₁"]
-    end
-    Q --> D0["D0 · Q₀ K₀ V₀ S₀"]
-    K --> D0
-    V --> D0
-    S --> D0
-    Q --> D1["D1 · Q₁ K₁ V₁ S₁"]
-    K --> D1
-    V --> D1
-    S --> D1
-```
-
-[`MultiComponentSpec`](../../vllm/v1/kv_cache_interface.py) splits the page
-recursively. The [convolution spec](../../vllm/model_executor/layers/mamba/mamba_utils.py)
-exposes channels on dimension 1 for each of `conv/q`, `conv/k` and `conv/v`.
-The temporal component exposes value heads on that dimension. Pairing
-each component separately also handles a Mamba2 layer where the convolution
-groups B and C are replicated while the temporal state is sharded.
-
 ## How connectors use the ranges
 
 The ranges describe one block. The request supplies the block IDs.
@@ -199,7 +234,12 @@ make the stride larger than the bytes a layer contributes.
   writes. Request mode can merge adjacent copies across layers. Layerwise
   mode keeps the layer identity so a copy waits for its own layer's writes.
 
-The example above illustrates what the shared helpers can express.
+The connectors still decide when a whole-page copy is safe. For example,
+Mooncake can copy identical contiguous pages, including padding, **after**
+selecting the right replica. NIXL excludes sharded Mamba state from its
+whole-page shortcut. These decisions affect how a connector executes a
+transfer. They do not change how it pairs shards.
+
 Supported combinations of TP, block size and cache layout depend on the
 [NIXL](../features/nixl_connector_compatibility.md) or
 [Mooncake](../features/mooncake_connector_usage.md) transfer mode.
@@ -219,6 +259,6 @@ Supported combinations of TP, block size and cache layout depend on the
    payload byte for byte with the expected D shard. Exercise both TP
    directions, replication and different physical layouts.
 
-The [KV layout RFC](https://github.com/vllm-project/vllm/issues/42082)
-describes the original design. The implementation separates the local
-spec's view construction from the rank pairing shared by connectors.
+See the [KV layout RFC](https://github.com/vllm-project/vllm/issues/42082)
+and the [NIXL](https://github.com/vllm-project/vllm/pull/67559) and
+[Mooncake](https://github.com/vllm-project/vllm/pull/76118) implementations.
