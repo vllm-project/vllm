@@ -147,11 +147,23 @@ def _job_metadata(
     chunk_ids: list[int] | None = None,
     kv_params: dict | None = None,
     req_id: str = "test",
+    is_promotion: bool = False,
 ) -> TransferJob:
     if keys is None:
         keys = [OffloadKey(b"key1")]
     if chunk_ids is None:
         chunk_ids = list(range(len(keys)))
+    if is_promotion:
+        return TieringTransferJob(
+            job_id=job_id,
+            keys=keys,
+            kind=JobKind.PROMOTION,
+            alloc_fn=lambda requested_keys, _positions, _ctx: (
+                list(requested_keys),
+                np.array(chunk_ids),
+            ),
+            req_context=_req_context(kv_params, req_id=req_id),
+        )
     return TieringTransferJob(
         job_id=job_id,
         keys=keys,
@@ -192,6 +204,7 @@ def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager
     mgr._fetching = {}
     mgr._load_job_to_req_id = {}
     mgr._load_sentinels = {}
+    mgr._destination_validation_failures = {}
     mgr._sessions = {}
     mgr._reaped_sessions = []
     mgr._reconnect_backoff = {}
@@ -748,7 +761,10 @@ class TestSubmitLoad:
         assert mgr._finished_jobs == []
         assert "req-42" not in mgr._failed_req_ids
 
-    def test_untouched_destinations_fail_sentinel_validation(self, monkeypatch):
+    @pytest.mark.parametrize("request_finished", [False, True])
+    def test_untouched_destinations_fail_sentinel_validation(
+        self, monkeypatch, request_finished
+    ):
         mgr, view, session = _make_real_load_manager(monkeypatch)
         _fill_chunks(view, 16, [0], b"S")
         _fill_chunks(view, 16, [1], b"T")
@@ -756,13 +772,36 @@ class TestSubmitLoad:
             job_id=101,
             keys=[OffloadKey(b"k1"), OffloadKey(b"k2")],
             chunk_ids=[0, 1],
-            kv_params=_remote_prefiller_kv_params(),
+            kv_params=_remote_prefiller_kv_params(kv_request_id="sentinel-req"),
+            req_id="sentinel-req",
+            is_promotion=True,
         )
+        errors: list[str] = []
+        monkeypatch.setattr(
+            manager_module.logger,
+            "error",
+            lambda fmt, *args: errors.append(fmt % args),
+        )
+        mgr.on_new_request(job.req_context)
 
         mgr.submit_load(job)
-        session._loads = [LoadResult(101, "req-1", True)]
+        session._loads = [
+            LoadResult(
+                101,
+                "sentinel-req",
+                True,
+                request_finished=request_finished,
+            )
+        ]
 
         assert list(mgr.get_finished_jobs()) == [JobResult(101, False)]
+        assert ("sentinel-req" in mgr._failed_req_ids) is not request_finished
+        assert errors
+        assert "peer=10.0.0.1:8000" in errors[0]
+        assert "kv_request_id=sentinel-req" in errors[0]
+        assert mgr._destination_validation_failures["10.0.0.1:8000"] == 1
+        assert mgr._load_sentinels == {}
+        assert mgr._load_job_to_req_id == {}
 
     def test_partially_overwritten_destinations_fail_sentinel_validation(
         self, monkeypatch
@@ -775,6 +814,7 @@ class TestSubmitLoad:
             keys=[OffloadKey(b"k1"), OffloadKey(b"k2")],
             chunk_ids=[0, 1],
             kv_params=_remote_prefiller_kv_params(),
+            is_promotion=True,
         )
 
         mgr.submit_load(job)
@@ -783,7 +823,15 @@ class TestSubmitLoad:
         _fill_chunks(view, 16, [1], b"R")
         session._loads = [LoadResult(102, "req-1", True)]
 
-        assert list(mgr.get_finished_jobs()) == [JobResult(102, False)]
+        assert list(mgr.get_finished_jobs()) == [
+            JobResult(
+                102,
+                False,
+                successful_keys=(OffloadKey(b"k2"),),
+            )
+        ]
+        assert mgr._load_sentinels == {}
+        assert mgr._load_job_to_req_id == {}
 
     def test_fully_overwritten_destinations_pass_sentinel_validation(self, monkeypatch):
         mgr, view, session = _make_real_load_manager(monkeypatch)
@@ -800,6 +848,127 @@ class TestSubmitLoad:
         session._loads = [LoadResult(103, "req-1", True)]
 
         assert list(mgr.get_finished_jobs()) == [JobResult(103, True)]
+        assert mgr._load_sentinels == {}
+        assert mgr._load_job_to_req_id == {}
+
+    def test_sentinel_guards_reject_invalid_and_overlapping_blocks(self, monkeypatch):
+        mgr, _, session = _make_real_load_manager(monkeypatch)
+        params = _remote_prefiller_kv_params()
+
+        duplicate = _job_metadata(
+            job_id=201,
+            keys=[OffloadKey(b"k1"), OffloadKey(b"k2")],
+            chunk_ids=[0, 0],
+            kv_params=params,
+            is_promotion=True,
+        )
+        with pytest.raises(ValueError, match="duplicate destination block ids"):
+            mgr.submit_load(duplicate)
+
+        out_of_range = _job_metadata(
+            job_id=202,
+            keys=[OffloadKey(b"k1")],
+            chunk_ids=[999],
+            kv_params=params,
+            is_promotion=True,
+        )
+        with pytest.raises(ValueError, match="out-of-range destination blocks"):
+            mgr.submit_load(out_of_range)
+        assert mgr._load_sentinels == {}
+        assert mgr._load_job_to_req_id == {}
+        assert session.requests == []
+
+        first = _job_metadata(
+            job_id=203,
+            keys=[OffloadKey(b"k1")],
+            chunk_ids=[0],
+            kv_params=params,
+            is_promotion=True,
+        )
+        mgr.submit_load(first)
+        sentinel = mgr._load_sentinels[203]
+
+        overlapping = _job_metadata(
+            job_id=204,
+            keys=[OffloadKey(b"k2")],
+            chunk_ids=[0],
+            kv_params=params,
+            is_promotion=True,
+        )
+        with pytest.raises(RuntimeError, match="already guarded by load job 203"):
+            mgr.submit_load(overlapping)
+
+        assert mgr._load_sentinels == {203: sentinel}
+        assert mgr._load_job_to_req_id == {203: "test"}
+        assert session.requests == [(203, "req-1")]
+
+    def test_sentinel_state_clears_when_request_blocks_raises(self, monkeypatch):
+        mgr, _, session = _make_real_load_manager(monkeypatch)
+        job = _job_metadata(
+            job_id=211,
+            chunk_ids=[0],
+            kv_params=_remote_prefiller_kv_params(),
+            is_promotion=True,
+        )
+
+        def request_blocks_raises(*args):
+            raise RuntimeError("send failed")
+
+        monkeypatch.setattr(session, "request_blocks", request_blocks_raises)
+        with pytest.raises(RuntimeError, match="send failed"):
+            mgr.submit_load(job)
+
+        assert mgr._load_sentinels == {}
+        assert mgr._load_job_to_req_id == {}
+
+    def test_sentinel_state_clears_when_session_is_reaped(self, monkeypatch):
+        mgr, _, session = _make_real_load_manager(monkeypatch)
+        job = _job_metadata(
+            job_id=221,
+            chunk_ids=[0],
+            kv_params=_remote_prefiller_kv_params(),
+            is_promotion=True,
+        )
+        mgr.submit_load(job)
+        session.alive = False
+        session._close_jobs = [221]
+        mgr._data = SimpleNamespace(remove_remote_peer=lambda _pid: None)
+
+        assert list(mgr.get_finished_jobs()) == [JobResult(221, False)]
+        assert mgr._load_sentinels == {}
+        assert mgr._load_job_to_req_id == {}
+
+    def test_sentinel_failure_does_not_poison_later_loads_on_session(self, monkeypatch):
+        mgr, view, session = _make_real_load_manager(monkeypatch)
+        first = _job_metadata(
+            job_id=231,
+            keys=[OffloadKey(b"k1")],
+            chunk_ids=[0],
+            kv_params=_remote_prefiller_kv_params(kv_request_id="first"),
+            req_id="first",
+            is_promotion=True,
+        )
+        mgr.submit_load(first)
+        session._loads = [LoadResult(231, "first", True)]
+
+        assert list(mgr.get_finished_jobs()) == [JobResult(231, False)]
+        assert mgr._load_sentinels == {}
+
+        second = _job_metadata(
+            job_id=232,
+            keys=[OffloadKey(b"k2")],
+            chunk_ids=[0],
+            kv_params=_remote_prefiller_kv_params(kv_request_id="second"),
+            req_id="second",
+            is_promotion=True,
+        )
+        mgr.submit_load(second)
+        view.cast("B")[:16] = b"R" * 16
+        session._loads = [LoadResult(232, "second", True)]
+
+        assert list(mgr.get_finished_jobs()) == [JobResult(232, True)]
+        assert mgr._load_sentinels == {}
+        assert mgr._load_job_to_req_id == {}
 
     def test_failed_load_does_not_publish_stale_destination_as_a_hit(
         self, monkeypatch, manager_lock
@@ -822,10 +991,10 @@ class TestSubmitLoad:
         job = TieringTransferJob(
             job_id=104,
             keys=[key],
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             req_context=ctx,
-            alloc_fn=lambda keys, req_ctx: tiering._promotion_allocation(
-                0, keys, req_ctx
+            alloc_fn=lambda keys, positions, req_ctx: tiering._promotion_allocation(
+                0, keys, positions, req_ctx
             ),
         )
         tiering._register_job(job, tier_idx=0)
