@@ -2047,6 +2047,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "itertools"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
+dependencies = [
+ "either",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5281,7 +5290,7 @@ dependencies = [
  "half",
  "image",
  "indexmap 2.15.0",
- "itertools 0.14.0",
+ "itertools 0.16.0",
  "llm-multimodal",
  "memchr",
  "minijinja",
@@ -5325,7 +5334,7 @@ dependencies = [
  "clap",
  "educe",
  "expect-test",
- "itertools 0.14.0",
+ "itertools 0.16.0",
  "libc",
  "mimalloc",
  "native-tls",
@@ -5372,7 +5381,7 @@ dependencies = [
  "futures",
  "half",
  "hex",
- "itertools 0.14.0",
+ "itertools 0.16.0",
  "libc",
  "openssl",
  "openssl-sys",
@@ -5445,7 +5454,7 @@ name = "vllm-metrics"
 version = "0.1.0"
 dependencies = [
  "expect-test",
- "itertools 0.14.0",
+ "itertools 0.16.0",
  "prometheus-client",
  "rmp-serde",
  "rmpv",
@@ -5570,7 +5579,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "indexmap 2.15.0",
- "itertools 0.14.0",
+ "itertools 0.16.0",
  "libc",
  "llm-multimodal",
  "mime",
@@ -5646,7 +5655,7 @@ dependencies = [
  "fs-err",
  "futures",
  "hf-hub",
- "itertools 0.14.0",
+ "itertools 0.16.0",
  "parking_lot",
  "reqwest 0.12.28",
  "serde",
