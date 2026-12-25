@@ -854,7 +854,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         from vllm.model_executor.layers.quantization.utils.fp8_utils import (
             _upcast_e8m0_to_fp32,
         )
-        from vllm.model_executor.utils import replace_parameter
+        from vllm.model_executor.utils import refill_derived, replace_parameter
 
         def _prep(linear) -> torch.Tensor | None:
             w = getattr(linear, "weight", None)
@@ -876,8 +876,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             )
             return ws
 
-        self._wqa_wkv_scale = _prep(self.fused_wqa_wkv)
-        self._wo_b_scale = _prep(self.wo_b)
+        refill_derived(self, "_wqa_wkv_scale", _prep(self.fused_wqa_wkv))
+        refill_derived(self, "_wo_b_scale", _prep(self.wo_b))
 
     def prepare_compressor_gemm_fusion(self) -> bool:
         # V4.1 derives index keys from the source compressor's emitted latent

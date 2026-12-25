@@ -11,6 +11,7 @@ serves only decode-sized steps, up to `MAX_ROWS` rows (the captured CUDA graph
 sizes it was measured at). `amd_kernels` imports are lazy.
 """
 
+import dataclasses
 from typing import Any
 
 import torch
@@ -85,6 +86,49 @@ def prepared(route: str, handle: Any) -> Any:
         logger.info_once("amd_kernels %s: stock path (%s)", route, handle)
         return None
     return handle
+
+
+def _tensor_fields(obj: Any) -> dict[str, torch.Tensor]:
+    if dataclasses.is_dataclass(obj):
+        return {
+            f.name: v
+            for f in dataclasses.fields(obj)
+            if isinstance(v := getattr(obj, f.name, None), torch.Tensor)
+        }
+    if hasattr(obj, "__dict__"):
+        return {k: v for k, v in vars(obj).items() if isinstance(v, torch.Tensor)}
+    return {}
+
+
+def refill_handle(owner: object, attr: str, new_handle: Any) -> Any:
+    """Bind or refill a Prepared handle in place so CUDA graphs keep addresses."""
+    old = getattr(owner, attr, None)
+    if old is None or new_handle is None or type(old) is not type(new_handle):
+        setattr(owner, attr, new_handle)
+        return new_handle
+    old_tensors = _tensor_fields(old)
+    new_tensors = _tensor_fields(new_handle)
+    if old_tensors.keys() != new_tensors.keys():
+        setattr(owner, attr, new_handle)
+        return new_handle
+    for name, old_t in old_tensors.items():
+        new_t = new_tensors[name]
+        if (old_t.shape, old_t.stride(), old_t.dtype, old_t.device) != (
+            new_t.shape,
+            new_t.stride(),
+            new_t.dtype,
+            new_t.device,
+        ):
+            setattr(owner, attr, new_handle)
+            return new_handle
+    for name, old_t in old_tensors.items():
+        new_t = new_tensors[name]
+        if old_t.data_ptr() != new_t.data_ptr():
+            if old_t.element_size() == 1 and old_t.is_contiguous():
+                old_t.view(torch.uint8).copy_(new_t.view(torch.uint8))
+            else:
+                old_t.copy_(new_t)
+    return old
 
 
 def stock_mxfp8(linear) -> tuple[torch.Tensor, torch.Tensor, Any] | None:

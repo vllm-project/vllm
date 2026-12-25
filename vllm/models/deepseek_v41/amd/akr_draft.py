@@ -18,6 +18,7 @@ from vllm.models.deepseek_v41.amd.akr_routes import (
     linear_call,
     mxfp8_linear,
     prepared,
+    refill_handle,
 )
 
 
@@ -56,15 +57,27 @@ def post_load(model, draft: bool) -> None:
     if draft:
         if ROUTES.on("main_proj"):
             inner = model.model
-            inner.akr_main_proj = prepared("main_proj", mxfp8_linear(inner.main_proj))
+            refill_handle(
+                inner,
+                "akr_main_proj",
+                prepared("main_proj", mxfp8_linear(inner.main_proj)),
+            )
             if inner.akr_main_proj is None:
                 ROUTES.fail("main_proj", "main_proj is not an MXFP8 linear")
         return
     head = getattr(model, "lm_head", None)
     if not ROUTES.on("lm_head") or head is None:
         return
-    w = head.weight
+    w = getattr(head, "base_layer", head).weight
+    is_reload = getattr(model, "_akr_post_load_done", False)
     if w.dtype == torch.bfloat16 and w.is_cuda and head.tp_size == 1:
-        head.akr_lm_head = prepared("lm_head", prepare_bf16_gemm(w.data, shuffle=False))
+        refill_handle(
+            head,
+            "akr_lm_head",
+            prepared(
+                "lm_head",
+                prepare_bf16_gemm(w.data, shuffle=False, warm_up=not is_reload),
+            ),
+        )
     if getattr(head, "akr_lm_head", None) is None:
         ROUTES.fail("lm_head", "lm_head is not one rank's bf16 weight")

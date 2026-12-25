@@ -40,17 +40,18 @@ def run_post_load(model: torch.nn.Module) -> None:
     if not ROUTES.routes():
         return
     loaded = True
+    is_reload = getattr(model, "_akr_post_load_done", False)
     draft = is_draft(model)
     # (load function, the routes it binds), in dependency order
     steps = (
         (akr_moe.post_load, ("router", "draft_router", "shared_expert")),
         (akr_attn.post_load, akr_attn.INPUT_ROUTES),
-        (akr_indexer.post_load, ("indexer",)),
+        *([] if is_reload else [(akr_indexer.post_load, ("indexer",))]),
         (akr_mla.post_load, ("sparse_mla", "wo_a", "wo_b")),
         (akr_experts.post_load, ("fused_ep8",)),
         (akr_mhc.post_load, akr_mhc.MHC_ROUTES),
         (akr_draft.post_load, ("lm_head", "main_proj")),
-        (akr_sample.post_load, ("markov",)),
+        *([] if is_reload else [(akr_sample.post_load, ("markov",))]),
     )
     # allocate fp32 unless a kernel asks for another dtype explicitly
     prev = torch.get_default_dtype()
@@ -65,5 +66,6 @@ def run_post_load(model: torch.nn.Module) -> None:
                 logger.exception("amd_kernels post_load of %s failed", routes)
                 for r in routes:
                     ROUTES.fail(r, f"post_load: {type(e).__name__}: {e}")
+        model._akr_post_load_done = True
     finally:
         torch.set_default_dtype(prev)

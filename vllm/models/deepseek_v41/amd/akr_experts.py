@@ -21,7 +21,12 @@ import torch
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import dp_max_tokens
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-from vllm.models.deepseek_v41.amd.akr_routes import MAX_ROWS, ROUTES, decode_rows
+from vllm.models.deepseek_v41.amd.akr_routes import (
+    MAX_ROWS,
+    ROUTES,
+    decode_rows,
+    refill_handle,
+)
 
 logger = init_logger(__name__)
 
@@ -121,6 +126,7 @@ def post_load(model, draft: bool) -> None:
         if not draft:
             ROUTES.fail("fused_ep8", ctx)
         return
+    is_reload = getattr(model, "_akr_post_load_done", False)
     u8 = torch.uint8
     for experts in layers:
         # views of the MegaMoE tensors AITER already shuffled (no copy)
@@ -135,6 +141,10 @@ def post_load(model, draft: bool) -> None:
             inter=experts.intermediate_size,
             shuffled=True,
         )
-        experts.akr = FusedEp8(ctx, weights)
-    ctx.warm_up(first.akr.weights)
+        if experts.akr is None:
+            experts.akr = FusedEp8(ctx, weights)
+        else:
+            refill_handle(experts.akr, "weights", weights)
+    if not is_reload:
+        ctx.warm_up(first.akr.weights)
     logger.info("amd_kernels fused_ep8 on %d layers", len(layers))
