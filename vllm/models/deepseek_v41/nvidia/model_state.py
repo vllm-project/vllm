@@ -752,11 +752,24 @@ class DeepseekV41ModelState(DefaultModelState):
 
         if self.decoder_replay_layers is not None and self._replay_attn_groups is None:
             self._init_replay_attn_groups(attn_groups, kv_cache_config)
-        if self.replay_cudagraphs is not None:
-            rows = self._tuning_replay_rows() if for_tuning else None
-            self.replay_cudagraphs.capture_replay_graphs(
-                prepare, stream, row_counts=rows
+        if self.replay_cudagraphs is None:
+            return
+
+        # Tuning can lower the default replay bound after the manager copied it.
+        config = self.vllm_config.compilation_config
+        old_max = self.replay_cudagraphs.compilation_config.max_cudagraph_capture_size
+        if (
+            not config.decoder_replay_cudagraph_capture_sizes
+            and config.max_cudagraph_capture_size < old_max
+        ):
+            layers = self.replay_cudagraphs.layers
+            self.replay_cudagraphs = None  # Free the old static inputs first.
+            self.replay_cudagraphs = DecoderReplayCudaGraphManager(
+                self.vllm_config, self.device, layers
             )
+
+        rows = self._tuning_replay_rows() if for_tuning else None
+        self.replay_cudagraphs.capture_replay_graphs(prepare, stream, row_counts=rows)
 
     def _kept_input_batch(
         self,
