@@ -5880,6 +5880,190 @@ def test_positive_retention_rejects_full_attention():
 
 
 @pytest.mark.parametrize(
+    "sliding_window, extra_retained, full_bs, swa_bs, interval, expected_min",
+    [
+        # ret < sliding_window: reach=63, need=4 >= per_segment=2 -> min 80.
+        (64, 0, 16, 16, 32, 80),
+        # ret == sliding_window: reach=63, need=4 >= per_segment=4 -> min 80.
+        (64, 0, 16, 16, 64, 80),
+        # extra_retained_tokens pushes need from 4 to 5 (reach=71), so ret=80
+        # (per_segment=5) still degrades to dense -> min 96.
+        (64, 8, 16, 16, 80, 96),
+        # min_effective rounds up to scheduler_block_size (= lcm(32, 16) = 32):
+        # reach=63, need=4 -> (4+1)*16=80 -> aligned up to 96.
+        (64, 0, 32, 16, 64, 96),
+    ],
+    ids=[
+        "below-window",
+        "equal-window",
+        "extra-retained-tokens",
+        "scheduler-block-aligned",
+    ],
+)
+def test_positive_retention_warns_when_degrading_to_dense(
+    caplog_vllm,
+    sliding_window,
+    extra_retained,
+    full_bs,
+    swa_bs,
+    interval,
+    expected_min,
+):
+    """A positive prefix_cache_retention_interval that makes need >= per_segment
+    silently falls back to dense SWA caching; construction must warn and report
+    the minimum sparse-effective interval."""
+    swa_spec = sliding_window_layer(
+        AttentionSpec(
+            block_size=swa_bs,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+        ),
+        sliding_window=sliding_window,
+        extra_retained_tokens=extra_retained,
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=200,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["layer0"],
+                AttentionSpec(
+                    block_size=full_bs,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float16,
+                ),
+            ),
+            new_kv_cache_group(["layer1"], swa_spec),
+        ],
+    )
+    scheduler_block_size = max(full_bs, swa_bs)
+
+    caplog_vllm.clear()
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=swa_bs,
+        retention_interval=interval,
+    )
+    assert "fall back to dense caching" in caplog_vllm.text
+    assert f">= {expected_min}" in caplog_vllm.text
+    # Confirm SlidingWindowManager actually degraded to dense (mask is None).
+    swa_group = manager.coordinator.kv_cache_config.kv_cache_groups[1]
+    assert (
+        swa_group.manager_cls.reachable_block_mask(
+            0,
+            16,
+            alignment_tokens=scheduler_block_size,
+            block_size=swa_bs,
+            manager_config=swa_group.manager_config,
+            retention_interval=interval,
+        )
+        is None
+    )
+
+    # Using the recommended minimum interval produces no warning and a sparse mask.
+    caplog_vllm.clear()
+    manager_sparse = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=swa_bs,
+        retention_interval=expected_min,
+    )
+    assert "fall back to dense caching" not in caplog_vllm.text
+    swa_group_sparse = manager_sparse.coordinator.kv_cache_config.kv_cache_groups[1]
+    mask = swa_group_sparse.manager_cls.reachable_block_mask(
+        0,
+        16,
+        alignment_tokens=scheduler_block_size,
+        block_size=swa_bs,
+        manager_config=swa_group_sparse.manager_config,
+        retention_interval=expected_min,
+    )
+    assert mask is not None and not all(mask)
+
+
+def test_positive_retention_no_warning_when_caching_disabled_or_bounded_replay(
+    caplog_vllm,
+):
+    """No dense-fallback warning when prefix caching is disabled or for SWA
+    groups that opt out of prefix caching via bounded_replay."""
+    kv_cache_config = KVCacheConfig(
+        num_blocks=200,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["layer0"],
+                AttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float16
+                ),
+            ),
+            new_kv_cache_group(
+                ["layer1"],
+                _swa_layer(
+                    sliding_window=64,
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+        ],
+    )
+    caplog_vllm.clear()
+    make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=False,
+        hash_block_size=16,
+        retention_interval=32,
+    )
+    assert "fall back to dense caching" not in caplog_vllm.text
+
+    replay_cfg = KVCacheConfig(
+        num_blocks=200,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["layer0"],
+                _swa_layer(
+                    sliding_window=16,
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["layer1"],
+                sliding_window_layer(
+                    AttentionSpec(
+                        block_size=16,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float32,
+                    ),
+                    sliding_window=128,
+                    bounded_replay=True,
+                ),
+            ),
+        ],
+    )
+    caplog_vllm.clear()
+    make_kv_cache_manager(
+        kv_cache_config=replay_cfg,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=16,
+        retention_interval=32,
+    )
+    assert "fall back to dense caching" not in caplog_vllm.text
+
+
+@pytest.mark.parametrize(
     "group_types",
     [
         ["mamba"],
