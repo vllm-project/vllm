@@ -2751,12 +2751,14 @@ def build(key: Build):
         pre = fin_pre_v(pre, cos_sin, bid, tid, lane)
         gpu.barrier()
         SO = S // 8  # tokens an owner (t = k8 + 8 j)
+        # qx [group][owner][src][n][row][j]: what an owner polls of one source is contiguous, and
+        # so is what a producer's consecutive threads write
         for it_ in range_constexpr((NQT * 8 * S + THREADS - 1) // THREADS):
             e = tid + THREADS * it_
             if e < NQT * 8 * S:
-                n = e // (8 * S)
-                rp = (e // S) % 8
-                tt = e % S
+                tt = e // (NQT * 8)
+                n = (e // 8) % NQT
+                rp = e % 8
                 v = []
                 for h2 in range_constexpr(2):
                     rr = 2 * rp + h2
@@ -2777,7 +2779,13 @@ def build(key: Build):
                         mb_put(
                             tag,
                             scratch + fx.Int64(lay["qx"][0]),
-                            (((gq * 8 + k8) * NQT + n) * 16 + 2 * rp + h2) * S + tt,
+                            (
+                                (((gq * 8 + tt % 8) * 8 + k8) * NQT + n) * 16
+                                + 2 * rp
+                                + h2
+                            )
+                            * SO
+                            + tt // 8,
                             v[h2],
                         )
         gpu.barrier()
@@ -2796,7 +2804,9 @@ def build(key: Build):
                     specs.append(
                         (
                             scratch + fx.Int64(lay["qx"][0]),
-                            (((gq * 8 + src) * NQT + n) * 16 + 2 * rp + h2) * S + tt,
+                            ((((gq * 8 + k8) * 8 + src) * NQT + n) * 16 + 2 * rp + h2)
+                            * SO
+                            + j,
                             1,
                         )
                     )

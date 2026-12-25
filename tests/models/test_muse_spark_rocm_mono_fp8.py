@@ -363,6 +363,13 @@ def test_fp8_dense_launch_matches_bf16_on_dequantized_weights(S, next_rope) -> N
     for name in OUTPUTS[kind]:
         assert ref[name].float().norm() > 0, name
         assert _rel(fp8[name], ref[name]) < 1e-3, name
+    if kind == "k3":
+        # The QKV projection against a plain matmul: the o-gate rows on the next layer's
+        # input. The launch projects two bf16 parts of that input and adds them.
+        w = r.dense["qkvg"][2][-QROWS:].float()
+        size = w.norm(dim=1)
+        want = ref["xn"].float() @ w.T
+        assert _rel(ref["g"].float() / size, want / size) < 1e-2
     assert _rel(r.pushes(fp8, own), r.pushes(ref, own)) < 1e-3
     if r.sumsq.any():
         assert _rel(r.pushes32(fp8, own), r.pushes32(ref, own)) < 1e-3
