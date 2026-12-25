@@ -8,7 +8,7 @@ import subprocess
 import sys
 import textwrap
 from contextlib import nullcontext
-from dataclasses import MISSING, Field, asdict, dataclass, field
+from dataclasses import MISSING, Field, asdict, dataclass, field, fields
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -3098,6 +3098,44 @@ def test_dbo_thresholds_cover_a_request_per_microbatch(threshold, expected):
     VllmConfig._raise_dbo_thresholds_for_spec_decode(config)
     assert parallel_config.dbo_decode_token_threshold == expected
     assert parallel_config.dbo_prefill_token_threshold == expected
+
+
+@pytest.mark.parametrize(
+    "built_as,change",
+    [
+        ({"tensor_parallel_size": 2}, {"tensor_parallel_size": 1}),
+        ({}, {"tensor_parallel_size": 2}),
+        ({"pipeline_parallel_size": 2}, {"pipeline_parallel_size": 1}),
+        (
+            {"tensor_parallel_size": 2, "enable_expert_parallel": True},
+            {"enable_expert_parallel": False},
+        ),
+    ],
+)
+def test_replace_derives_parallel_config_again(built_as, change):
+    """Draft models get their config by `replace()` on the target's. A value the
+    target derived must not stay behind for the draft's own parallel sizes."""
+    copied = replace(ParallelConfig(**built_as), **change)
+    fresh = ParallelConfig(**built_as | change)
+    # A draft runs in the target's workers; ports are picked at random.
+    kept = {"distributed_executor_backend", "data_parallel_master_port"}
+    names = {f.name for f in fields(ParallelConfig)} - kept
+    assert {n: getattr(copied, n) for n in names} == {
+        n: getattr(fresh, n) for n in names
+    }
+
+
+def test_replace_keeps_explicit_dbo_schedule():
+    explicit = ParallelConfig(tensor_parallel_size=2, dbo_schedule="all-reduce-overlap")
+    with pytest.raises(ValidationError, match="all-reduce-overlap needs"):
+        replace(explicit, tensor_parallel_size=1)
+
+    derived = ParallelConfig(tensor_parallel_size=2)
+    overridden = replace(derived, dbo_schedule="dispatch-combine-overlap")
+    assert overridden.dbo_schedule == "dispatch-combine-overlap"
+    assert replace(overridden, tensor_parallel_size=4).dbo_schedule == (
+        "dispatch-combine-overlap"
+    )
 
 
 def test_engram_explicit_config_requires_supported_model():
