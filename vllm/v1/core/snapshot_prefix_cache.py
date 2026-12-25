@@ -36,7 +36,7 @@ from vllm.v1.core.kv_cache_utils import (
     trim_null_head,
 )
 from vllm.v1.core.prefix_cache_eviction import SnapshotLRU
-from vllm.v1.core.snapshot import Snapshot, SnapshotLayout
+from vllm.v1.core.snapshot import Snapshot, SnapshotLayout, required_blocks
 from vllm.v1.request import Request
 
 # `match` compares a prompt with each of them, which takes about 10 us.
@@ -289,9 +289,7 @@ class SnapshotCache:
         windows = {}
         for gid, group in self.layout.tail_groups.items():
             pool = self.pools[gid]
-            start, end = group.get_required_context_block_range(
-                position, num_request_tokens
-            )
+            start, end = required_blocks(group, position, num_request_tokens)
             window = windows[gid] = [pool.null_block] * start
             for i in range(start, end):
                 boundary = (i + 1) * group.block_size

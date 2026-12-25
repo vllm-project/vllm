@@ -8,6 +8,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, Final
 
 from vllm.utils.gc_utils import gc_untrack, untracked_list
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 from vllm.v1.kv_cache_interface import PrefixLookupGroup
 
@@ -86,6 +87,19 @@ class Snapshot:
             node = node.parent
 
 
+def required_blocks(
+    group: PrefixLookupGroup, hit_length: int, num_request_tokens: int
+) -> tuple[int, int]:
+    """Block indices [start, end) needed to resume this request at the hit."""
+    context = group.manager_cls.get_num_required_context_tokens(
+        group.manager_config, hit_length, num_request_tokens
+    )
+    end = cdiv(hit_length, group.block_size)
+    if not context:
+        return end, end
+    return max(0, hit_length - context) // group.block_size, end
+
+
 class SnapshotLayout:
     """Block sizes and the history each group needs to resume a prefix."""
 
@@ -130,7 +144,7 @@ class SnapshotLayout:
         group = self.state_groups.get(gid)
         if group is None:
             return 0
-        return group.get_required_context_block_range(position, position)[0]
+        return required_blocks(group, position, position)[0]
 
     def key(self, block_hashes: Sequence[BlockHash], position: int) -> BlockHash:
         return block_hashes[position // self.hash_block_size - 1]

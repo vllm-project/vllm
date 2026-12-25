@@ -930,18 +930,6 @@ class PrefixLookupGroup(NamedTuple):
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:
         return self.manager_config.manager_cls
 
-    def get_required_context_block_range(
-        self, hit_length: int, num_request_tokens: int
-    ) -> tuple[int, int]:
-        """Block indices [start, end) needed to resume this request at the hit."""
-        context = self.manager_cls.get_num_required_context_tokens(
-            self.manager_config, hit_length, num_request_tokens
-        )
-        end = cdiv(hit_length, self.block_size)
-        if not context:
-            return end, end
-        return max(0, hit_length - context) // self.block_size, end
-
 
 def prefix_lookup_groups(
     groups: Sequence[KVCacheGroup],
