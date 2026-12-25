@@ -2317,6 +2317,21 @@ def test_indexer_inherits_model_dcp(model_dcp, indexer_dcp):
             assert layers[name].spec.dcp_sharded == (model_dcp > 1)
 
 
+def test_unsupported_indexer_dcp_keeps_shardq():
+    config = VllmConfig(
+        model_config=ModelConfig(
+            hf_overrides={
+                "architectures": ["DeepseekV41ForCausalLM"],
+                "index_topk": 2048,
+            }
+        ),
+        parallel_config=_group_config(dcp={"indexer": 4}),
+    )
+    parallel = config.parallel_config
+    assert parallel.max_dcp_size == 1
+    assert parallel.prefill_context_parallel_group_sizes == {"attention": 4}
+
+
 @pytest.mark.parametrize(
     "enabled, mode, groups, expected",
     [

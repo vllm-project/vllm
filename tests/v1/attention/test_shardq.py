@@ -99,23 +99,23 @@ def _single_request(tokens: int, input_tokens: int, device: torch.device):
     return common
 
 
-def _run_round_trip(tmp_path, worker, *args):
+def _run_round_trip(tmp_path, worker, *args, world=2):
     from transformers import DeepseekV2Config
 
-    if torch.accelerator.device_count() < 2:
-        pytest.skip("needs 2 GPUs")
+    if torch.accelerator.device_count() < world:
+        pytest.skip(f"needs {world} GPUs")
     DeepseekV2Config(
         architectures=["DeepseekV2ForCausalLM"], index_topk=128
     ).save_pretrained(tmp_path)
-    mp.spawn(worker, args=(2, uuid4().hex, str(tmp_path), *args), nprocs=2)
+    mp.spawn(worker, args=(world, uuid4().hex, str(tmp_path), *args), nprocs=world)
 
 
-def _round_trip_config(model_path, world):
+def _round_trip_config(model_path, attention_pcp):
     config = VllmConfig(model_config=ModelConfig(model=model_path))
     config.attention_config.sparse_mla_shard_q_min_tokens = 1
     config.parallel_config.prefill_context_parallel_group_sizes[
         ParallelGroup.ATTENTION
-    ] = world
+    ] = attention_pcp
     return config
 
 
@@ -384,11 +384,18 @@ def test_attention_pcp_batch_token_ids(monkeypatch, rank, sequence_parallel, tok
 
 
 def _round_trip(
-    rank, world, rendezvous, model_path, use_sm, q_dtype, num_decode_tokens
+    rank,
+    world,
+    rendezvous,
+    model_path,
+    use_sm,
+    q_dtype,
+    num_decode_tokens,
+    attention_pcp,
 ):
     torch.accelerator.set_device_index(rank)
     device = torch.device(current_platform.device_type, rank)
-    vllm_config = _round_trip_config(model_path, world)
+    vllm_config = _round_trip_config(model_path, attention_pcp)
     with set_current_vllm_config(vllm_config):
         init_test_distributed_environment(world, 1, rank, rendezvous, local_rank=rank)
         q_proj, attention = ParallelGroup.Q_PROJ, ParallelGroup.ATTENTION
@@ -416,19 +423,23 @@ def _round_trip(
         assert batch is not None
         assert batch.num_decode_tokens == num_decode_tokens
         local_heads = full[:, rank * heads : (rank + 1) * heads].contiguous()
+        # Only the ranks of the attention PCP group exchange their heads.
+        group_start = rank // attention_pcp * attention_pcp * heads
+        group_heads = slice(group_start, group_start + attention_pcp * heads)
         for _ in range(2):  # The second pass reuses the symmetric buffers.
             sharded = remap_parallelism(
                 local_heads[num_decode_tokens:], q_proj, attention, batch
             )
             # Bitwise, as the exchanges only move bytes (and fp8 lacks
             # torch.equal).
-            expected = full[batch.local_token_ids + num_decode_tokens]
+            expected = full[batch.local_token_ids + num_decode_tokens, group_heads]
             assert torch.equal(sharded.view(torch.uint8), expected.view(torch.uint8))
             # Attention outputs are a head-padded slice; unshard reads its
             # strides.
-            padded = torch.zeros(sharded.shape[0], all_heads + 8, 512, device=device)
-            padded[:, :all_heads] = sharded[..., :512].float()
-            out = padded.bfloat16()[:, :all_heads]
+            num_heads = sharded.shape[1]
+            padded = torch.zeros(sharded.shape[0], num_heads + 8, 512, device=device)
+            padded[:, :num_heads] = sharded[..., :512].float()
+            out = padded.bfloat16()[:, :num_heads]
             restored = remap_parallelism(out, attention, None, batch)
             assert torch.equal(
                 restored[num_decode_tokens:],
@@ -441,10 +452,12 @@ def _round_trip(
 @pytest.mark.parametrize("q_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("use_sm", [False, True])
 @pytest.mark.parametrize("num_decode_tokens", [0, 33])
-def test_shard_q_round_trip(tmp_path, use_sm, q_dtype, num_decode_tokens):
+@pytest.mark.parametrize("world", [2, 4], ids=["tp2", "tp4"])
+def test_shard_q_round_trip(tmp_path, use_sm, q_dtype, num_decode_tokens, world):
     """The remaps move each rank's tokens to it with all heads and back,
     through symmetric memory or NCCL, after the decode tokens."""
-    _run_round_trip(tmp_path, _round_trip, use_sm, q_dtype, num_decode_tokens)
+    args = (use_sm, q_dtype, num_decode_tokens, 2)
+    _run_round_trip(tmp_path, _round_trip, *args, world=world)
 
 
 def _indexer_builder(monkeypatch, sequence_parallel=False, rank=0):

@@ -532,11 +532,14 @@ steps:
   - vllm/v1/worker/gpu/pp_utils.py
   - tests/distributed/test_symm_mem_allreduce.py
   - tests/distributed/test_eplb_execute.py
+  - vllm/v1/attention/ops/shardq.py
+  - tests/v1/attention/test_shardq.py
   commands:
   - export NCCL_CUMEM_HOST_ENABLE=0
   - pytest -v -s tests/distributed/test_pp_transport.py
   - pytest -v -s tests/distributed/test_symm_mem_allreduce.py
   - pytest -v -s tests/distributed/test_eplb_execute.py -k symm_mem
+  - pytest -v -s tests/v1/attention/test_shardq.py -k tp4
   mirror:
     amd:
       automatic_shard: true
