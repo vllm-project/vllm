@@ -1248,6 +1248,40 @@ def safetensors_weights_iterator(
                     yield name, param
 
 
+def _iter_bounded_futures(
+    executor: concurrent.futures.ThreadPoolExecutor,
+    load_fn: Callable[[str], dict[str, torch.Tensor]],
+    files: Iterable[str],
+    max_in_flight: int,
+) -> Generator[concurrent.futures.Future[dict[str, torch.Tensor]], None, None]:
+    """Submit files lazily so at most `max_in_flight` shards stay in flight."""
+    file_iter = iter(files)
+    pending: set[concurrent.futures.Future[dict[str, torch.Tensor]]] = set()
+
+    def _submit_one() -> None:
+        try:
+            next_file = next(file_iter)
+        except StopIteration:
+            return
+        pending.add(executor.submit(load_fn, next_file))
+
+    for _ in range(max_in_flight):
+        _submit_one()
+    try:
+        while pending:
+            done, pending = concurrent.futures.wait(
+                pending, return_when=concurrent.futures.FIRST_COMPLETED
+            )
+            while done:
+                future = done.pop()
+                yield future
+                del future
+                _submit_one()
+    finally:
+        for future in pending:
+            future.cancel()
+
+
 def multi_thread_safetensors_weights_iterator(
     hf_weights_files: list[str],
     use_tqdm_on_load: bool,
@@ -1264,11 +1298,10 @@ def multi_thread_safetensors_weights_iterator(
         hf_weights_files = _shuffle_files(hf_weights_files)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        # Note to use generator here so we do not store all the loaded files in memory
-        # at the same time, which can cause OOM for large models.
-        futures = (executor.submit(_load_file, st_file) for st_file in hf_weights_files)
+        # Submit lazily with a bounded in-flight window so completed shards
+        # cannot pile up in host RAM when loading outpaces consumption.
         futures_iter = tqdm(
-            concurrent.futures.as_completed(futures),
+            _iter_bounded_futures(executor, _load_file, hf_weights_files, max_workers),
             total=len(hf_weights_files),
             desc="Multi-thread loading shards",
             disable=not enable_tqdm(use_tqdm_on_load),
@@ -1566,11 +1599,8 @@ def multi_thread_pt_weights_iterator(
         )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [
-            executor.submit(_load_file, bin_file) for bin_file in hf_weights_files
-        ]
         futures_iter = tqdm(
-            concurrent.futures.as_completed(futures),
+            _iter_bounded_futures(executor, _load_file, hf_weights_files, max_workers),
             total=len(hf_weights_files),
             desc="Multi-thread loading pt checkpoint shards",
             disable=not enable_tqdm(use_tqdm_on_load),
@@ -1579,8 +1609,9 @@ def multi_thread_pt_weights_iterator(
 
         for future in futures_iter:
             state = future.result()
-            yield from state.items()
-            del state
+            del future
+            for key in list(state):
+                yield key, state.pop(key)
 
 
 def finalize_model_weights(
