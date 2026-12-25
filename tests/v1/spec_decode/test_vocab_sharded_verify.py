@@ -383,6 +383,24 @@ def test_masked_tokens_and_nan_counts(tp_size):
     )
 
 
+# The whole row, one logit, and all columns of the first rank.
+@pytest.mark.parametrize("nan_columns", [slice(None), slice(5, 6), slice(6000)])
+def test_nan_draft_logits(nan_columns):
+    """A draft row with NaN logits is rejected and its token drawn from the
+    target, as the gathered path does."""
+    gen = torch.Generator(device=DEVICE)
+    agree, trials = 0, 20
+    for trial in range(trials):
+        gen.manual_seed(200 + trial)
+        c = _case(gen, VOCAB, [1.0, 0.7, 1.0, 1.3], [64, 20, 1, 128], 0.3, False)
+        c["cache"].values[:, 2, nan_columns] = float("nan")
+        sampled_g, num_g = _gathered(c)
+        sampled_s, num_s = _sharded(c, 4, 128)
+        assert (num_s <= 3).all()
+        agree += _same(sampled_g, num_g, sampled_s, num_s)
+    assert agree >= trials - 1, agree
+
+
 @pytest.mark.parametrize("fill", [float("nan"), float("-inf")])
 @pytest.mark.parametrize("temperature", [0.0, 1.0])
 def test_rows_without_finite_logits(fill, temperature):

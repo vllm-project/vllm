@@ -323,6 +323,9 @@ def _shard_record_kernel(
             dsum = tl.where(
                 dmax > float("-inf"), tl.sum(sums * tl.exp(maxes - dmax), axis=0), 0.0
             )
+            # The max may drop a NaN block, whose sum is NaN.
+            has_nan = tl.sum((sums != sums).to(tl.int32), axis=0) > 0
+            dsum = tl.where(has_nan, float("nan"), dsum)
             x = tl.load(draft_sampled_ptr + r + 1)
             if x >= vocab_start and x < vocab_start + vocab_local:
                 draft_at_token = tl.load(base + x).to(tl.float32)
@@ -459,6 +462,8 @@ def _verify_rows_kernel(
                 target_log_probs + tldevice.log1p(-ratio),
                 float("-inf"),
             ).to(tl.float32)
+            # As the rejection sampler: NaN draft logits leave the target.
+            residual = tl.where(draft_lse == draft_lse, residual, values)
         else:
             # One-hot draft: the target without the rejected token.
             residual = tl.where(tokens != x, values, float("-inf"))
