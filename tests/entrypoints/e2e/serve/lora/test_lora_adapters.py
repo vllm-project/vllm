@@ -58,6 +58,7 @@ def server_with_lora_modules_json(request, qwen3_lora_files):
         "2",
         "--max-num-seqs",
         "64",
+        "--enable-prompt-tokens-details",
     ]
 
     envs = {
@@ -153,6 +154,48 @@ async def test_load_lora_adapter_with_same_name_replaces_inplace(
         max_tokens=10,
     )
     assert "Woof Woof Woof" in completion.choices[0].message.content
+
+
+@pytest.mark.asyncio
+async def test_lora_version_isolates_prefix_cache(
+    client: openai.AsyncOpenAI,
+    qwen3_meowing_lora_files,
+    qwen3_woofing_lora_files,
+    tmp_path,
+):
+    """Weights replaced at the same path must not reuse the old version's KV."""
+    adapter_name = "versioned-adapter"
+    adapter_path = tmp_path / "adapter"
+    messages = [
+        {"content": "Follow the instructions to make animal noises", "role": "system"},
+        {"content": "Make your favorite animal noise. " * 32, "role": "user"},
+    ]
+
+    for version, files, expected in (
+        ("step-1", qwen3_meowing_lora_files, "Meow Meow Meow"),
+        ("step-2", qwen3_woofing_lora_files, "Woof Woof Woof"),
+    ):
+        shutil.rmtree(adapter_path, ignore_errors=True)
+        shutil.copytree(files, adapter_path)
+        await client.post(
+            "load_lora_adapter",
+            cast_to=str,
+            body={
+                "lora_name": adapter_name,
+                "lora_path": str(adapter_path),
+                "load_inplace": True,
+                "lora_version": version,
+            },
+        )
+        cached_tokens = []
+        for _ in range(2):
+            completion = await client.chat.completions.create(
+                model=adapter_name, messages=messages, max_tokens=10, temperature=0
+            )
+            assert expected in completion.choices[0].message.content
+            cached_tokens.append(completion.usage.prompt_tokens_details.cached_tokens)
+        assert cached_tokens[0] == 0
+        assert cached_tokens[1] > 0
 
 
 @pytest.mark.asyncio
