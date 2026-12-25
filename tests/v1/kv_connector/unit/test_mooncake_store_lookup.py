@@ -296,43 +296,38 @@ def test_expired_async_lookup_does_not_cache_miss(
     assert not errors
 
 
-def test_timed_out_async_lookup_does_not_pin_miss_after_recovery(
+@pytest.mark.parametrize("lookup_service", [3], indirect=True)
+def test_failed_async_lookup_caches_miss_and_does_not_open_breaker(
     lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
 ) -> None:
     client, peer = lookup_service
-    release_reply = threading.Event()
-    errors: list[Exception] = []
+    stop = threading.Event()
+    rpc_count = 0
 
     def serve() -> None:
-        try:
-            peer.recv_multipart()
-            assert release_reply.wait(10)
-            peer.send(encode_lookup_response(MooncakeLookupResult(32)))
-            peer.recv_multipart()
-            peer.send(encode_lookup_response(MooncakeLookupResult(16)))
-        except Exception as exc:
-            errors.append(exc)
+        nonlocal rpc_count
+        while not stop.is_set():
+            if peer.poll(20):
+                peer.recv_multipart()
+                rpc_count += 1
+                peer.send(worker.RESP_ERR)
 
     server = threading.Thread(target=serve)
     server.start()
-    with ThreadPoolExecutor(max_workers=1) as requests:
-        try:
-            result = requests.submit(_resolve_lookup, client, "slow", "async").result(5)
-            assert result.hit_length == 0
-            assert client.circuit_breaker.is_open
+    try:
+        first = _resolve_lookup(client, "waiting", "async")
+        assert first.hit_length == 0
+        assert not client.circuit_breaker.is_open
 
-            # After the abandoned reply drains and the breaker cooldown elapses,
-            # retrying the same request must hit the recovered store.
-            release_reply.set()
-            deadline = time.monotonic() + 5
-            while client.circuit_breaker.is_open:
-                assert time.monotonic() < deadline
-                threading.Event().wait(0.001)
-            result = requests.submit(_resolve_lookup, client, "slow", "async").result(5)
-            assert result.hit_length == 16
+        # Subsequent polls within lookup_prefetch_ttl_s reuse the cached miss
+        # so one waiting request cannot trip the 3-failure breaker on its own.
+        for _ in range(10):
+            result = client.lookup("waiting", 128, [], non_block=True)
+            assert result is not None
+            assert result.hit_length == 0
             assert not client.circuit_breaker.is_open
-        finally:
-            release_reply.set()
-            server.join(10)
+    finally:
+        stop.set()
+        server.join(10)
     assert not server.is_alive()
-    assert not errors
+    assert rpc_count == 1
