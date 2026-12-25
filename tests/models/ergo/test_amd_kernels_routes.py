@@ -9,7 +9,9 @@ import json
 import pytest
 import torch
 
+from tests.models.ergo.amd import mono_reference as M
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from tests.utils import multi_gpu_only
 from vllm.config import ModelConfig
 from vllm.models.ergo.amd import akr_attention
 from vllm.models.ergo.amd.ops import moe as ops_moe
@@ -83,6 +85,11 @@ def _dense_weight(linear) -> torch.Tensor:
     return dequant_mxfp8_to_bf16(row_major_weight(linear), scale)
 
 
+def _shared_reference(x, w1, w2):
+    act = (x.double() @ w1.t()).bfloat16().float().relu().square().bfloat16()
+    return (act.double() @ w2.t()).bfloat16().float()
+
+
 @pytest.mark.skipif(not _relu2_mlp_ready(), reason="needs gfx950 and amd_kernels")
 @pytest.mark.parametrize(
     "targets, fmt",
@@ -108,8 +115,7 @@ def test_shared_ffn_follows_the_linears_quantization(default_vllm_config, target
     w1, w2 = _dense_weight(up).double(), _dense_weight(down).double()
     for rows in (1, 16, 72):
         x = torch.randn(rows, 8192, device="cuda", dtype=torch.bfloat16)
-        act = (x.double() @ w1.t()).bfloat16().float().relu().square().bfloat16()
-        ref = (act.double() @ w2.t()).bfloat16().float()
+        ref = _shared_reference(x, w1, w2)
         out = mlp(x).float()
         assert (out - ref).norm() <= 1e-3 * ref.norm(), rows
 
@@ -183,62 +189,96 @@ def _relu2_norm_experts_ready() -> bool:
     return on_gfx950()
 
 
-@pytest.mark.skipif(
-    not _relu2_norm_experts_ready(), reason="needs gfx950, aiter, amd_kernels"
-)
-@pytest.mark.parametrize("activation", ["unset", "null"])
-@override_parallel_groups(SingleRankGroup())
-def test_routed_experts_follow_the_moe_activation(
-    default_vllm_config, monkeypatch, tmp_path, activation
-):
-    """One rank's 32 MXFP4 routed experts at the checkpoint's shapes, against
-    float64 on the same BF16 inputs: an unset `moe.activation` runs the
-    declared MXFP8 default, an explicit `null` BF16 activations, whose error
-    against float64 is an order of magnitude smaller."""
-    from tests.models.common.specialized_decode.reference import dequant_mxfp4
-    from tests.models.ergo.amd import mono_reference as M
-    from tests.quantization.utils import quant_config_args
+@pytest.fixture
+def aiter_moe():
     from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.forward_context import set_forward_context
-    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
-    from vllm.model_executor.model_loader.utils import process_weights_after_loading
-    from vllm.models.ergo.amd.moe import ErgoMoE
-    from vllm.utils.torch_utils import set_default_torch_dtype
-    from vllm.v1.worker.workspace import init_workspace_manager
 
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    with pytest.MonkeyPatch.context() as m:
+        m.setenv("VLLM_ROCM_USE_AITER", "1")
+        m.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+        rocm_aiter_ops.refresh_env_variables()
+        yield
     rocm_aiter_ops.refresh_env_variables()
-    device = torch.device("cuda")
-    init_workspace_manager(device)
-    # the experts of one rank at EP8
+
+
+@pytest.fixture
+@override_parallel_groups(SingleRankGroup())
+def moe_config(default_vllm_config, aiter_moe, tmp_path, workspace_init):
+    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
+
     (tmp_path / "config.json").write_text(json.dumps(M.CONFIG | {"num_experts": 32}))
     vc = default_vllm_config
     vc.model_config = ModelConfig(
         str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
     )
+    vc.quant_config = Mxfp4Config()
+    vc.kernel_config.moe_backend = "aiter"
+    ops_moe.ROUTES.reset()
+    yield vc
+    ops_moe.ROUTES.reset()
+
+
+def _load_moe(vc, device, rank):
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.models.ergo.amd.moe import ErgoMoE
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    with set_default_torch_dtype(torch.bfloat16), device:
+        moe = ErgoMoE(
+            vc, vc.model_config.hf_config, prefix="model.layers.1.feed_forward"
+        )
+    for name, p in moe.named_parameters():
+        M._fill(name, p.data, rank)
+    layer = moe.experts.routed_experts
+    experts = tuple(
+        getattr(layer, n).data.view(torch.uint8).clone()
+        for n in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
+    )
+    process_weights_after_loading(moe, vc.model_config, device)
+    return moe, experts
+
+
+@pytest.mark.skipif(not M.on_gfx950(), reason="gfx950 ROCm only")
+def test_mxfp8_requires_available_experts(moe_config):
+    from tests.quantization.utils import quant_config_args
+
+    moe_config.model_config.quantization_config = quant_config_args(
+        moe={"activation": "mxfp8"}
+    )
+    moe_config.kernel_config.amd_kernels.enabled = False
+    with pytest.raises(ValueError, match="Ergo MXFP8 requires"):
+        _load_moe(moe_config, torch.device("cuda"), 0)
+
+
+@pytest.mark.skipif(
+    not _relu2_norm_experts_ready(), reason="needs gfx950, aiter, amd_kernels"
+)
+@pytest.mark.parametrize("activation", ["unset", "null"])
+def test_routed_experts_follow_the_moe_activation(moe_config, activation):
+    """One rank's 32 MXFP4 routed experts at the checkpoint's shapes, against
+    float64 on the same BF16 inputs: an unset `moe.activation` runs the
+    declared MXFP8 default, an explicit `null` BF16 activations, whose error
+    against float64 is an order of magnitude smaller."""
+    from tests.models.common.specialized_decode.reference import dequant_mxfp4
+    from tests.quantization.utils import quant_config_args
+    from vllm.forward_context import set_forward_context
+
+    device = torch.device("cuda")
+    vc = moe_config
     if activation == "null":
         vc.model_config.quantization_config = quant_config_args(
             moe={"activation": None}
         )
-    vc.quant_config = Mxfp4Config()
-    vc.kernel_config.moe_backend = "aiter"
     config = vc.model_config.hf_config
-    with set_default_torch_dtype(torch.bfloat16), device:
-        moe = ErgoMoE(vc, config, prefix="model.layers.1.feed_forward")
-    for name, p in moe.named_parameters():
-        M._fill(name, p.data, 0)
+    moe, (w13, w13s, w2, w2s) = _load_moe(vc, device, 0)
     routed_experts = moe.experts.routed_experts
-    w13, w13s, w2, w2s = (
-        getattr(routed_experts, n).data.view(torch.uint8).clone()
-        for n in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
-    )
-    process_weights_after_loading(moe, vc.model_config, device)
     norm_scale = routed_experts.expert_output_norm_scale.double()
     gen = torch.Generator().manual_seed(0)
-    # a decode step and a prefill-sized one
-    for rows in (16, 600):
+    # Small decode, sorted decode, and prefill.
+    for rows in (16, 405, 600):
         x = torch.randn(rows, config.hidden_size, generator=gen).bfloat16().cuda()
+        uses_amd_kernels = moe.akr_experts is not None and moe.akr_experts.serves(x)
+        assert uses_amd_kernels == (activation == "unset")
         with set_forward_context(None, vc):
             out, _ = moe(x)
         ids, weights, clear = M.route(x, moe)
@@ -256,3 +296,135 @@ def test_routed_experts_follow_the_moe_activation(
             rows,
             err,
         )
+
+
+@pytest.mark.parametrize(
+    ("rows", "graph_mode", "expected"),
+    [
+        (1, "FULL", 1),
+        (1024, "FULL", 1024),
+        (0, "FULL", None),
+        (1025, "FULL", None),
+        (8, "NONE", None),
+        (8, "PIECEWISE", None),
+    ],
+)
+def test_ergo_fused_ep_serves_full_decode_graphs(rows, graph_mode, expected):
+    from vllm.config import CUDAGraphMode
+    from vllm.models.ergo.amd.fused_ep import fused_ep_rows_hint
+
+    assert fused_ep_rows_hint(rows, CUDAGraphMode[graph_mode]) == expected
+
+
+@pytest.mark.skipif(not M.on_gfx950(), reason="amd-kernels requires gfx950")
+def test_ergo_fused_ep_kernel_support():
+    from amd_kernels.moe import (
+        prepare_relu2_norm_expert_weights,
+        relu2_norm_expert_parallel_blocker,
+    )
+
+    from vllm.models.ergo.amd.fused_ep import MAX_ROWS
+
+    with torch.device("meta"):
+        weights = prepare_relu2_norm_expert_weights(
+            torch.empty(32, 4096, 4096, dtype=torch.uint8),
+            torch.empty(32 * 4096, 256, dtype=torch.uint8),
+            torch.empty(32, 8192, 2048, dtype=torch.uint8),
+            torch.empty(32 * 8192, 128, dtype=torch.uint8),
+            top_k=8,
+            shuffled=True,
+        )
+    assert not isinstance(weights, str), weights
+    assert (
+        relu2_norm_expert_parallel_blocker(
+            0,
+            8,
+            None,
+            torch.device("cuda"),
+            hidden=8192,
+            inter=4096,
+            top_k=8,
+            experts_per_rank=32,
+            max_tokens=MAX_ROWS,
+        )
+        is None
+    )
+
+
+@torch.inference_mode()
+def _check_fused_ep(info, vc, cpu_group, activation):
+    from vllm.config import CUDAGraphMode, LoggingConfig
+    from vllm.distributed import get_ep_group
+    from vllm.forward_context import set_forward_context
+    from vllm.logger import configure_logging
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    configure_logging(LoggingConfig())
+    init_workspace_manager(info.device)
+    moe, experts = _load_moe(vc, info.device, info.rank)
+    # Each rank sees a different slice. The reference routes all rows to the
+    # owning ranks, then sums their weighted expert outputs in float64.
+    rows = 4
+    gen = torch.Generator(device=info.device).manual_seed(42)
+    inputs = torch.randn(info.world_size * rows, M.CONFIG["hidden_size"], generator=gen)
+    inputs = inputs.bfloat16()
+    x = inputs.chunk(info.world_size)[info.rank]
+    counts = torch.full((info.world_size,), rows, dtype=torch.int32, device="cpu")
+    graph = torch.cuda.CUDAGraph()
+    with set_forward_context(
+        None,
+        vc,
+        num_tokens=rows,
+        num_tokens_across_dp=counts,
+        cudagraph_runtime_mode=CUDAGraphMode.FULL,
+    ):
+        moe(x)
+        with torch.cuda.graph(graph):
+            routed, shared = moe(x)
+        routed.zero_()
+        shared.zero_()
+        graph.replay()
+
+    view = {"x": inputs}
+    if activation == "mxfp8":
+        view["xq"], view["xqs"] = M.mxfp8(inputs.float())
+    ref = M.routed_reference(view, moe, experts, get_ep_group(), moe.eps)
+    expected = ref.chunk(info.world_size)[info.rank]
+    shared_ref = _shared_reference(
+        x, moe.shared_up_proj.weight.double(), moe.shared_down_proj.weight.double()
+    )
+    routed_error = M.rel(routed, expected)
+    shared_error = M.rel(shared, shared_ref)
+    # A BF16 fallback under the MXFP8 opt-in would miss the rounded reference.
+    assert routed_error < 1e-2, routed_error
+    assert shared_error < 1e-3, shared_error
+
+
+@pytest.mark.skipif(not M.on_gfx950(), reason="gfx950 ROCm only")
+@multi_gpu_only(num_gpus=8)
+@pytest.mark.parametrize("activation", [None, "mxfp8"])
+def test_fused_ep_forward_matches_torch(
+    tmp_path, aiter_moe, caplog_mp_spawn, activation
+):
+    """Replay DP8/EP8 decode and check both MoE outputs against float64."""
+    from tests.kernels.moe.modular_kernel_tools.parallel_utils import (
+        parallel_launch_with_config,
+    )
+    from vllm.engine.arg_utils import EngineArgs
+
+    (tmp_path / "config.json").write_text(json.dumps(M.CONFIG))
+    vc = EngineArgs(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        moe_backend="aiter",
+        data_parallel_size=8,
+        enable_expert_parallel=True,
+        all2all_backend="allgather_reducescatter",
+        quantization_config={"moe": {"activation": activation}} if activation else None,
+        compilation_config={"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"},
+    ).create_engine_config()
+    with caplog_mp_spawn("INFO") as logs:
+        parallel_launch_with_config(8, _check_fused_ep, vc, None, activation)
+    assert ("Ergo's flat router for fused EP decode" in logs.text) == (
+        activation == "mxfp8"
+    )

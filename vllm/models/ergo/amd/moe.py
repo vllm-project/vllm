@@ -10,13 +10,15 @@ import torch
 from torch import nn
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.config import VllmConfig
+from vllm.config import CompilationMode, CUDAGraphMode, VllmConfig
 from vllm.config.quantization import user_activation_override
+from vllm.distributed import get_dp_group, get_ep_group, get_node_count
 from vllm.distributed.communication_op import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import ReLUSquaredActivation
 from vllm.model_executor.layers.fused_moe import (
@@ -49,6 +51,9 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
 )
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+from vllm.model_executor.layers.fused_moe.router.rocm_sigmoid_bias_flat_topk import (
+    sigmoid_bias_flat_topk,
+)
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
@@ -60,11 +65,14 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
+from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
+from .fused_ep import FusedEP, fused_ep_rows_hint, prepare_fused_ep
 from .norm import ErgoNormScale
 from .ops.moe import (
     ROUTES,
@@ -79,6 +87,9 @@ from .ops.moe import (
 from .ops.sequence_parallel import sp_reduce_scatter_fp32
 
 logger = init_logger(__name__)
+
+# Largest padded decode batch measured faster with the flat router on gfx950.
+FLAT_ROUTER_MAX_ROWS = 384
 
 
 def fused_ep_prefill_enabled(vllm_config: VllmConfig) -> bool:
@@ -172,6 +183,11 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
     """AITER MXFP4 experts handing one unweighted GEMM2 row per route to the
     post-GEMM2 hook."""
 
+    # Maximum rows per amd-kernels relu2_norm_experts launch.
+    _MAX_RANK_LOCAL_ROWS = 32768
+    rank_local: AkrExperts | None = None
+    eps: float
+
     def apply(
         self,
         output: torch.Tensor,
@@ -191,6 +207,27 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
         apply_router_weight_on_input: bool,
     ):
         num_tokens, top_k = topk_ids.shape
+        akr = self.rank_local
+        if akr is not None and num_tokens:
+            if apply_router_weight_on_input or not self._splits_routes(
+                hidden_states, a1q_scale, expert_tokens_meta
+            ):
+                raise ValueError("Ergo MXFP8 requires unpadded BF16 expert inputs.")
+            if num_tokens <= self._MAX_RANK_LOCAL_ROWS:
+                akr(hidden_states, None, topk_weights, topk_ids, self.eps, out=output)
+                return
+            # DP gathers can exceed one launch. Balance chunks so a short
+            # tail never switches to the decode reduction tree.
+            parts = cdiv(num_tokens, self._MAX_RANK_LOCAL_ROWS)
+            for x, weights, ids, out in zip(
+                hidden_states.chunk(parts),
+                topk_weights.chunk(parts),
+                topk_ids.chunk(parts),
+                output.chunk(parts),
+                strict=True,
+            ):
+                akr(x, None, weights, ids, self.eps, out=out)
+            return
         if not self._uses_post_gemm2_hook(num_tokens):
             return super().apply(
                 output,
@@ -326,16 +363,26 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         # The stock gfx9 experts run BF16 activations, the higher-precision
         # fallback of MXFP8 (`oracle.mxfp4`); the gfx1250 experts, the amd_kernels
         # routes and the monokernel run MXFP8.
-        if user_activation_override("moe", vllm_config)[0] not in (
-            None,
-            kMxfp8Dynamic,
-        ):
+        activation, _ = user_activation_override("moe", vllm_config)
+        if activation not in (None, kMxfp8Dynamic):
             raise NotImplementedError(
                 "Ergo's ROCm experts run on BF16 or MXFP8 activations; "
                 "quantization_config.moe.activation must be null or mxfp8."
             )
+        quant_config = vllm_config.quant_config
+        self.require_mxfp8 = (
+            activation == kMxfp8Dynamic
+            and isinstance(quant_config, Mxfp4Config)
+            and not vllm_config.kernel_config.monokernel
+        )
+        if self.require_mxfp8 and (
+            not parallel_config.enable_expert_parallel or get_ep_group().world_size == 1
+        ):
+            raise ValueError(
+                "Ergo MXFP8 requires expert parallelism across multiple ranks."
+            )
         is_prequant_experts = isinstance(
-            vllm_config.quant_config, (Mxfp4Config, ModelOptMxFp8Config)
+            quant_config, (Mxfp4Config, ModelOptMxFp8Config)
         )
 
         self.gate = GateLinear(
@@ -354,7 +401,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             hidden_size=hidden_size,
             intermediate_size=config.moe_intermediate_size,
             renormalize=True,
-            quant_config=vllm_config.quant_config,
+            quant_config=quant_config,
             prefix=f"{prefix}.experts",
             scoring_func="sigmoid",
             e_score_correction_bias=self.router_bias,
@@ -384,6 +431,15 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if getattr(quant_method, "experts_cls", None) is AiterMxfp4Experts:
             quant_method.experts_cls = ErgoAiterMxfp4Experts
         moe_parallel = routed_experts.moe_config.moe_parallel_config
+        if self.require_mxfp8 and (
+            routed_experts.expert_placement_strategy != "linear"
+            or enable_eplb
+            or not isinstance(get_offloader(), NoopOffloader)
+        ):
+            raise ValueError(
+                "Ergo MXFP8 requires linear expert placement, no EPLB "
+                "and no weight offloading."
+            )
         # Without EP the experts are TP-sharded and their rows partial: the
         # hook all-reduces them with the shared expert's before the norm.
         self.tp_experts = moe_parallel.tp_size > 1
@@ -459,6 +515,52 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         )
         self.use_fused_ep_shared_mxfp8 = fused_ep_shared_mxfp8_enabled(vllm_config)
         self.overlap_shared = False
+        # Explicit MXFP8 on DP: fused EP serves eligible decode graphs and the
+        # rank-local experts every other call, so no step falls back to BF16.
+        self._use_fused_ep = (
+            self.require_mxfp8
+            and moe_parallel.dp_size > 1
+            and self._fused_ep_supported(vllm_config, config)
+        )
+        self._use_flat_router = (
+            self._use_fused_ep
+            and ROUTES.on("ergo_flat_router")
+            and vllm_config.lora_config is None
+        )
+        self._fused_ep: FusedEP | None = None
+
+    def _fused_ep_supported(self, vllm_config: VllmConfig, config: ErgoConfig) -> bool:
+        compilation = vllm_config.compilation_config
+        if (
+            compilation.mode == CompilationMode.STOCK_TORCH_COMPILE
+            or not compilation.cudagraph_mode.separate_routine()
+            or compilation.cudagraph_mode.decode_mode() != CUDAGraphMode.FULL
+            or vllm_config.model_config.enforce_eager
+            or not isinstance(vllm_config.quant_config, Mxfp4Config)
+            or vllm_config.model_config.dtype != torch.bfloat16
+            or (config.hidden_size, config.moe_intermediate_size, self.top_k)
+            != (8192, 4096, 8)
+            or self.n_local_physical_experts != 32
+        ):
+            return False
+
+        parallel = vllm_config.parallel_config
+        moe_parallel = self.experts.routed_experts.moe_config.moe_parallel_config
+        return (
+            moe_parallel.use_ep
+            and moe_parallel.ep_size == moe_parallel.dp_size == 8
+            and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and parallel.decode_context_parallel_size == 1
+            and not self.is_sequence_parallel
+            and not parallel.enable_eplb
+            and not parallel.use_ubatching
+            and not parallel.enable_fault_tolerance
+            and parallel.expert_placement_strategy == "linear"
+            and parallel.all2all_backend == "allgather_reducescatter"
+            and get_node_count() == 1
+            and get_ep_group().ranks == get_dp_group().ranks
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
@@ -477,13 +579,15 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
     def validate_weight_reload(self) -> None:
         # The routes' weight copies are made once, and captured graphs hold them.
         if (
-            self.akr_experts is not None
+            self.require_mxfp8
+            or self.akr_experts is not None
             or self.akr_shared is not None
             or self.akr_fused_ep is not None
         ):
             raise RuntimeError(
-                "Weight reload is unsupported with the Ergo amd_kernels MoE routes; "
-                'disable them with {"amd_kernels": {"enabled": false}}'
+                "Weight reload is unsupported with the Ergo amd_kernels MoE routes. "
+                "Remove any explicit moe.activation=mxfp8 override and disable "
+                'the routes with {"amd_kernels": {"enabled": false}}.'
             )
 
     def process_weights_after_loading(self) -> None:
@@ -513,6 +617,17 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 )
         experts.post_gemm2_hook = self._finalize_routes
         self._prepare_amd_kernels(experts)
+        if self.require_mxfp8 and (
+            not isinstance(experts, ErgoAiterMxfp4Experts) or experts.rank_local is None
+        ):
+            raise ValueError(
+                "Ergo MXFP8 requires AITER MXFP4 and the moe_experts route."
+            )
+        if self._use_fused_ep and self._fused_ep is None:
+            logger.warning_once(
+                "Ergo ergo_fused_ep8 is disabled; MXFP8 decode uses the "
+                "rank-local experts after dispatch."
+            )
 
     def _prepare_amd_kernels(self, experts) -> None:
         if self.tp_experts or self.is_sequence_parallel:
@@ -521,6 +636,20 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             self.akr_shared = AkrRelu2Mlp.prepare(
                 "shared_ffn", self.shared_up_proj, self.shared_down_proj
             )
+        if self._use_fused_ep and ROUTES.on("ergo_fused_ep8"):
+            quant = (
+                experts.quant_config
+                if isinstance(experts, ErgoAiterMxfp4Experts)
+                else None
+            )
+            self._fused_ep = prepare_fused_ep(
+                self.experts.routed_experts, quant, self._fused_ep
+            )
+            if self._use_flat_router:
+                # Compile both padding variants before graph capture.
+                logits = self.router_bias.new_zeros((1, self.router_bias.numel()))
+                for padding in (None, logits.new_zeros(1, dtype=torch.bool)):
+                    self._flat_routes(logits, padding)
         run_experts = ROUTES.on("moe_experts")
         run_fused_ep = self.use_fused_ep_prefill and ROUTES.on("moe_fused_ep")
         if not (run_experts or run_fused_ep):
@@ -530,7 +659,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             reason = f"{type(experts).__name__} experts, not AITER MXFP4"
         elif not self.mxfp8_activations:
             reason = "the routed activations resolve to BF16, not MXFP8"
-        elif moe_parallel.use_all2all_kernels:
+        elif moe_parallel.use_all2all_kernels and not self.require_mxfp8:
             # the route takes the rank's own tokens only: no dispatch / combine
             reason = "data or context parallel experts (all-to-all dispatch)"
         elif self.enable_eplb:
@@ -540,10 +669,14 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         else:
             reason = None
         if run_experts:
-            self.akr_experts = AkrExperts.prepare(self, experts, reason)
-            self.overlap_shared = self.akr_experts is not None and ROUTES.on(
-                "shared_overlap"
-            )
+            akr = AkrExperts.prepare(self, experts, reason)
+            if self.require_mxfp8 and akr is not None:
+                experts.rank_local = akr
+                experts.eps = self.eps
+            # The layer route cannot bypass all-to-all dispatch.
+            if not (self.require_mxfp8 and moe_parallel.use_all2all_kernels):
+                self.akr_experts = akr
+                self.overlap_shared = akr is not None and ROUTES.on("shared_overlap")
         if (
             run_fused_ep
             and reason is None
@@ -611,26 +744,62 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         down = self.shared_down_proj
         return down.quant_method.apply(down, self.shared_act_fn(up))
 
+    def _flat_routes(
+        self, router_logits: torch.Tensor, padding: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        rows = router_logits.shape[0]
+        weights = router_logits.new_empty((rows, self.top_k), dtype=torch.float32)
+        ids = router_logits.new_empty((rows, self.top_k), dtype=torch.int32)
+        sigmoid_bias_flat_topk(
+            router_logits,
+            self.router_bias,
+            weights,
+            ids,
+            need_renorm=True,
+            routed_scaling_factor=self.routed_scaling_factor,
+            padding_mask=padding,
+        )
+        return weights, ids
+
     def _routing(
-        self, x: torch.Tensor, router_logits: torch.Tensor | None = None
+        self,
+        x: torch.Tensor,
+        router_logits: torch.Tensor | None = None,
+        *,
+        rows_hint: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
         """(rows, MXFP8 scales or None for bf16 rows, top-k weights, top-k
-        global expert ids) for the `moe_experts` route."""
-        akr = self.akr_experts
-        assert akr is not None
+        global expert ids) for the amd_kernels expert routes."""
+        if not x.shape[0]:
+            # Idle EP ranks still serve tokens dispatched by their peers.
+            weights = x.new_empty((0, self.top_k), dtype=torch.float32)
+            ids = x.new_empty((0, self.top_k), dtype=torch.int32)
+            return x, None, weights, ids
         if router_logits is None:
-            r = akr.route(x)
+            akr = self.akr_experts
+            r = akr.route(x) if akr is not None else None
             if r is not None:
                 # amd_kernels route `moe_router` (moe.expert_routing)
                 return r.codes, r.scales, r.topk_weights, r.topk_ids
             router_logits, _ = self.gate(x)
         router = self.experts.router
+        is_padding = get_moe_padding_mask(x.shape[0])
+        if (
+            rows_hint is not None
+            and rows_hint <= FLAT_ROUTER_MAX_ROWS
+            and self._use_flat_router
+            and router_logits.dtype == torch.float32
+            and router_logits.is_contiguous()
+            and getattr(router, "capture_fn", None) is None
+        ):
+            logger.info_once("Using Ergo's flat router for fused EP decode graphs.")
+            weights, ids = self._flat_routes(router_logits, is_padding)
+            return x, None, weights, ids
         topk_weights, topk_ids = router.select_experts(
             hidden_states=x,
             router_logits=router_logits,
             topk_indices_dtype=torch.int32,
         )
-        is_padding = get_moe_padding_mask(x.shape[0])
         if is_padding is not None and not router.masks_padding:
             topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
         return x, None, topk_weights, topk_ids
@@ -724,6 +893,27 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if self.akr_experts is not None and self.akr_experts.serves(x):
             return self._forward_amd_kernels(x)
         shared = self._shared_expert(x)
+        if self._fused_ep is not None and is_forward_context_available():
+            rows_hint = fused_ep_rows_hint(
+                x.shape[0], get_forward_context().cudagraph_runtime_mode
+            )
+            if rows_hint is not None:
+                logger.info_once(
+                    "Using amd-kernels fused expert parallelism for Ergo decode."
+                )
+                rows, scales, weights, ids = self._routing(x, rows_hint=rows_hint)
+                ep = self._fused_ep
+                routed = ep.workspace(
+                    rows.contiguous(),
+                    scales,
+                    ep.weights,
+                    weights,
+                    ids,
+                    ep.norm_scale,
+                    self.eps,
+                    rows_hint=rows_hint,
+                )
+                return routed, shared
         # The hook swaps the partial shared row for the reduced one.
         self._tp_shared = shared if self.tp_experts else None
         num_tokens = x.shape[0]
