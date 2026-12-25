@@ -272,11 +272,13 @@ class TestAsyncLookupManager:
         ctx_b = _ctx("req_b")
         probe_started = threading.Event()
         release_probe = threading.Event()
+        probed_requests: list[str] = []
 
         class PausedLookup(InMemoryLookupManager):
             def batch_lookup(
                 self, keys: list[OffloadKey], req_context: ReqContext
             ) -> list[bool]:
+                probed_requests.append(req_context.req_id)
                 hits = list(super().batch_lookup(keys, req_context))
                 probe_started.set()
                 if not release_probe.wait(timeout=5):
@@ -286,12 +288,17 @@ class TestAsyncLookupManager:
         mgr = PausedLookup(existing)
         try:
             assert mgr.lookup(key, _ctx("req_a")) is None
+            # Same batch as the paused probe, so reset must skip it.
+            assert mgr.lookup(_key(3), _ctx("req_c")) is None
             mgr.flush()
             assert probe_started.wait(timeout=5)
             assert mgr._lookup_state[key].phase is LookupPhase.IN_FLIGHT
             mgr.cleanup("req_a")
             existing.clear()
             if reset:
+                # Reset must drop this queued batch before the worker probes it.
+                assert mgr.lookup(_key(2), ctx_b) is None
+                mgr.flush()
                 mgr.reset()
             assert mgr.lookup(key, ctx_b) is None
             mgr.flush()
@@ -308,7 +315,7 @@ class TestAsyncLookupManager:
             release_probe.set()
             mgr.shutdown()
 
-        assert mgr.batch_lookup_calls == (2 if reset else 1)
+        assert probed_requests == ["req_a", "req_b" if reset else "req_c"]
 
     @pytest.mark.parametrize(
         "reclaim_at_shutdown", [False, True], ids=["flush", "shutdown"]
