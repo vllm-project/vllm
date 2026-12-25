@@ -2207,6 +2207,79 @@ def test_failed_step_does_not_cost_later_requests_their_cache(layout: str, mode:
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
+@pytest.mark.parametrize("layout", ["fa", "swa", "mamba"])
+@pytest.mark.parametrize("is_loading", [True, False])
+def test_failed_step_restarts_queued_requests(layout: str, mode: str, is_loading: bool):
+    """A queued request that shares blocks with the failed step must not go on from
+    them, whether its own load is still running or over."""
+    offers = {}
+    scheduler = _connector_scheduler(
+        layout, lambda r, _: offers.get(r.request_id, (0, False)), mode=mode
+    )
+    scheduler.add_request(_request(range(65)))
+    scheduler.schedule()
+    waiting = _request([*range(64), *range(500, 629)])
+    offers[waiting.request_id] = (64, True)
+    scheduler.add_request(waiting)
+    scheduler.schedule()
+    assert waiting.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    if not is_loading:
+        scheduler.finished_recving_kv_req_ids.add(waiting.request_id)
+        assert scheduler._handle_blocked_waiting_request(waiting)
+    _fail_step(scheduler)
+    if is_loading:
+        offers.clear()
+        _step(scheduler, finished_recving={waiting.request_id})
+        # The other request can have computed the first 64 tokens again.
+        num_scheduled = scheduler.schedule().num_scheduled_tokens
+        assert num_scheduled[waiting.request_id] >= 128
+        return
+    assert not any(scheduler.kv_cache_manager.get_block_ids(waiting.request_id))
+    reserved = scheduler._parked_reservations[waiting]
+    assert reserved == scheduler._request_remaining_blocks(waiting)
+    # Its load did not fail, so it can load again.
+    scheduler.schedule()
+    assert waiting.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+def test_failed_step_keeps_paused_sessions(mode: str):
+    """A session that waits for input keeps what earlier steps computed, even if
+    the failed step was the one to cache its last block."""
+    scheduler = _scheduler("fa", mode=mode)
+    session = _request(range(28), max_tokens=9, stop_token_ids=[8])
+    session.resumable = True
+    scheduler.add_request(session)
+    in_flight = []
+    while session.status != RequestStatus.WAITING_FOR_STREAMING_REQ:
+        in_flight.append(scheduler.schedule())
+        if len(in_flight) == 2:
+            output = in_flight.pop(0)
+            token = 8 if session.num_output_tokens == 4 else 7
+            result = ModelRunnerOutput([session.request_id], [[token]])
+            scheduler.update_from_output(output, result)
+    num_computed = session.num_computed_tokens
+    held = scheduler.kv_cache_manager.get_block_ids(session.request_id)[0]
+    assert set(held) & set().union(*scheduler.new_block_ids)
+    _fail_step(scheduler)
+    assert session.num_computed_tokens == num_computed > 0
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+def test_failed_step_keeps_blocks_that_are_being_sent(mode: str):
+    """The connector still reads the blocks of a finished request."""
+    scheduler = _connector_scheduler(mode=mode)
+    scheduler.connector.request_finished_all_groups = lambda *_: (True, None)
+    request = _request(range(65))
+    scheduler.add_request(request)
+    scheduler.schedule()
+    _fail_step(scheduler, "fail")
+    assert any(scheduler.kv_cache_manager.get_block_ids(request.request_id))
+    _step(scheduler, finished_sending={request.request_id})
+    assert not scheduler.requests
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
 @pytest.mark.parametrize("layout", ["fa2", "mamba"])
 def test_failed_load_that_fails_the_step_leaves_no_key(layout: str, mode: str):
     """With several groups, block IDs do not tell which request a load failed for.

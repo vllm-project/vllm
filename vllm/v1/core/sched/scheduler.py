@@ -4412,6 +4412,23 @@ class Scheduler(SchedulerInterface):
                     request.has_failed_kv_load = True
         return set() if self.recompute_kv_load_failures else affected_req_ids
 
+    def restart_queued_requests(self, bad_block_ids: set[int]) -> None:
+        """Recompute from scratch the requests that hold one of these blocks while
+        they wait for a load, or to be scheduled after it."""
+        # HiSparse tracks its loads among the prefills.
+        for request in [*self._parked_reservations, *self._inflight_prefills]:
+            tables = self.kv_cache_manager.get_block_ids(request.request_id)
+            if all(bad_block_ids.isdisjoint(block_ids) for block_ids in tables):
+                continue
+            request.num_computed_tokens = 0
+            self._refresh_queued_workload(request)
+            if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                # Its blocks are freed once the transfer is over.
+                self.failed_recving_kv_req_ids.add(request.request_id)
+            else:
+                self.kv_cache_manager.free(request)
+                self._reserve_parked(request)
+
     def _handle_failed_sync_recving(self, failed_req_ids: set[str]) -> set[str]:
         """Recover requests whose synchronous KV load failed.
 

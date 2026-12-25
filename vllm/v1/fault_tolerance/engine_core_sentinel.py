@@ -249,6 +249,7 @@ class EngineCoreSentinel:
         scheduler = cast(Scheduler, self.engine.scheduler)
         if block_ids := set().union(*scheduler.new_block_ids):
             scheduler.kv_cache_manager.evict_blocks(block_ids)
+            scheduler.restart_queued_requests(block_ids)
         scheduler.new_block_ids.clear()
         # No step output confirms these loads any more.
         for request_id in scheduler._sync_kv_load_blocks:
