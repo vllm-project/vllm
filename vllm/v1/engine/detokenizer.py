@@ -68,6 +68,35 @@ def get_decode_stream_seed(
     return prompt_token_ids
 
 
+def count_seed_prompt_chars(
+    tokenizer: Tokenizer, seed: list[int] | None, skip_special_tokens: bool
+) -> int:
+    """Return how many characters of prompt text the first delta starts with.
+
+    `DecodeStream` treats a seed whose text ends in U+FFFD as not emitted yet:
+    once the output completes the partial character, the delta holds the text of
+    the seed before it. Only the completed character belongs to the output.
+    """
+    if not seed:
+        return 0
+    text = tokenizer.decode(seed, skip_special_tokens=skip_special_tokens)
+    if not text.endswith("\ufffd"):
+        return 0
+    num_chars = len(text.rstrip("\ufffd"))
+    # Byte fallback decodes a whole run of byte tokens to U+FFFD, including
+    # complete characters before the partial one. Step back to a clean boundary.
+    end = len(seed)
+    for _ in range(_MAX_UTF8_SEED_EXTENSION):
+        while end > 0:
+            end -= 1
+            if tokenizer.decode([seed[end]], skip_special_tokens=skip_special_tokens):
+                break
+        text = tokenizer.decode(seed[:end], skip_special_tokens=skip_special_tokens)
+        if not text.endswith("\ufffd"):
+            return max(num_chars, len(text))
+    return num_chars
+
+
 def uses_fast_detokenizer(tokenizer: TokenizerLike) -> bool:
     """Whether the engine detokenizes with `FastIncrementalDetokenizer`."""
     return isinstance(tokenizer, TokenizersBackend)
@@ -238,11 +267,16 @@ class FastIncrementalDetokenizer(BaseIncrementalDetokenizer):
         # Look up DecodeStream on the module so backend patches (e.g. the
         # fastokens shim that replaces ``tokenizers.decoders.DecodeStream``)
         # are honored regardless of import order.
+        seed = get_decode_stream_seed(
+            self.tokenizer, request.prompt_token_ids, self.skip_special_tokens
+        )
         self.stream = tokenizers.decoders.DecodeStream(
-            ids=get_decode_stream_seed(
-                self.tokenizer, request.prompt_token_ids, self.skip_special_tokens
-            ),
+            ids=seed,
             skip_special_tokens=self.skip_special_tokens,
+        )
+        # Characters of prompt text to drop from the first delta.
+        self.num_seed_prompt_chars = count_seed_prompt_chars(
+            self.tokenizer, seed, self.skip_special_tokens
         )
 
         self.spaces_between_special_tokens = (
@@ -269,6 +303,9 @@ class FastIncrementalDetokenizer(BaseIncrementalDetokenizer):
 
     def decode_next(self, next_token_id: int) -> str:
         token = self._protected_step(next_token_id)
+        if token and self.num_seed_prompt_chars:
+            token = token[self.num_seed_prompt_chars :]
+            self.num_seed_prompt_chars = 0
 
         if not self.spaces_between_special_tokens:
             special_token = self.added_token_ids.get(next_token_id)
@@ -303,6 +340,7 @@ class FastIncrementalDetokenizer(BaseIncrementalDetokenizer):
             self.stream = tokenizers.decoders.DecodeStream(
                 skip_special_tokens=self.skip_special_tokens
             )
+            self.num_seed_prompt_chars = 0
             token = self.stream.step(self.tokenizer, next_token_id)
         return token
 

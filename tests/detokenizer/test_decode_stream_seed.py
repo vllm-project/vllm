@@ -257,6 +257,24 @@ def test_random_token_ids_stream_same_text_as_full_prompt(monkeypatch, hf_tokeni
     assert compared >= 200
 
 
+def test_prompt_ending_mid_character_streams_only_the_output(hf_tokenizer):
+    """The output of a prompt that ends inside a character starts with that
+    character. No prompt text comes before it
+    (https://github.com/vllm-project/vllm/issues/48853)."""
+    text = "Hi 我很 🙂🌶️ 𠜎 ok"
+    encoding = hf_tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    ids, offsets = encoding["input_ids"], encoding["offset_mapping"]
+    special = hf_tokenizer.all_special_ids[0]
+    for cut in range(1, len(ids)):
+        if not hf_tokenizer.decode(ids[:cut]).endswith("\ufffd"):
+            continue
+        for num_specials in SPECIAL_RUNS:
+            prompt = ids[:cut] + [special] * num_specials
+            detok = FastIncrementalDetokenizer(hf_tokenizer, _request(prompt, True))
+            output = "".join(detok.decode_next(t) for t in ids[cut:])
+            assert output == text[offsets[cut][0] :], (cut, num_specials)
+
+
 @pytest.mark.parametrize("skip_special_tokens", [True, False])
 def test_seed_length_is_independent_of_prompt_length(hf_tokenizer, skip_special_tokens):
     """The first output token must not decode the whole prompt."""

@@ -433,6 +433,30 @@ async def test_prompt_logprobs_completion(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_prompt_ending_mid_character_is_not_repeated(
+    client: openai.AsyncOpenAI, stream: bool
+):
+    """A token-id prompt can end inside a character, e.g. when a client resumes
+    a generation that `max_tokens` cut there. The output is the character that
+    the generated token completes, without the prompt text before it."""
+    *prompt, last = get_tokenizer(MODEL_NAME).encode("Hello 𠜎")
+    response = await client.completions.create(
+        model=MODEL_NAME,
+        prompt=prompt,
+        max_tokens=1,
+        temperature=0.0,
+        logit_bias={str(last): 100},
+        stream=stream,
+    )
+    if stream:
+        text = "".join([chunk.choices[0].text async for chunk in response])
+    else:
+        text = response.choices[0].text
+    assert text == "𠜎"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_name",
     [MODEL_NAME],
