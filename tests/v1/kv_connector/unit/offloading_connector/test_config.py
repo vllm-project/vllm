@@ -1966,6 +1966,8 @@ def test_block_outer_replicated_groups_roundtrip(
             )
             connector = OffloadingConnectorWorker(spec, config, kv_config)
             connector.register_kv_caches(cache)
+            # Each group's pages sit back to back, so a block is one copy.
+            assert [len(r) for r in connector._kv_caches.group_data_refs] == [1, 1]
             workers[rank] = spec.get_worker(connector._kv_caches)
             connectors[rank] = connector
             caches[rank] = cache
