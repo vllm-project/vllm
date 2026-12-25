@@ -26,7 +26,7 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
     uses_target_hidden_states = True
     parallel_drafting = True
     supports_watermarking = True
-    supports_dice = True
+    supports_shared_gumbel_noise = True
     # Its context K/V is projected from the target's hidden states.
     projects_context_kv = True
     # Whether a bfloat16 draft next to a float16 target runs in bfloat16 (see

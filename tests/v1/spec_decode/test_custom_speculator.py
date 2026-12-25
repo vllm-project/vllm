@@ -102,12 +102,12 @@ def test_custom_speculator(register, lazy: bool):
     assert config.num_lookahead_tokens == 0
 
 
-def test_custom_speculator_can_opt_into_dice(register):
-    class DiceSpeculatorConfig(DummySpeculatorConfig):
-        supports_dice = True
+def test_custom_speculator_can_opt_into_shared_gumbel_noise(register):
+    class SharedGumbelNoiseSpeculatorConfig(DummySpeculatorConfig):
+        supports_shared_gumbel_noise = True
 
-    register("dummy", DiceSpeculatorConfig)
-    spec = _custom_spec_config(draft_sample_method="dice")
+    register("dummy", SharedGumbelNoiseSpeculatorConfig)
+    spec = _custom_spec_config(draft_sample_method="use_shared_gumbel_noise")
     assert spec.use_shared_gumbel_noise
 
 

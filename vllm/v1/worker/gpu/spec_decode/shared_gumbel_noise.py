@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Draw-informed candidate selection for chains (arXiv:2611.27891, App. L.2)."""
+"""Shared Gumbel noise for draft and target sampling (arXiv:2611.27891, App. L.2)."""
 
 import torch
 
@@ -8,7 +8,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 
 
-def sample_dice_draft(
+def sample_draft(
     logits: torch.Tensor,
     idx_mapping: torch.Tensor,
     draft_temperature: torch.Tensor,
@@ -41,7 +41,7 @@ def sample_dice_draft(
 
 
 @triton.jit
-def _match_dice_kernel(
+def _match_prefix_kernel(
     target_ptr,
     draft_ptr,
     cu_num_logits_ptr,
@@ -64,7 +64,7 @@ def _match_dice_kernel(
     )
 
 
-def verify_dice(
+def verify(
     target_logits: torch.Tensor,
     draft_sampled: torch.Tensor,
     cu_num_logits: torch.Tensor,
@@ -90,7 +90,7 @@ def verify_dice(
     width = num_speculative_steps + 1
     sampled = target.new_empty(num_reqs, width)
     num_sampled = target.new_empty(num_reqs, dtype=torch.int32)
-    _match_dice_kernel[(num_reqs,)](
+    _match_prefix_kernel[(num_reqs,)](
         target,
         draft_sampled.contiguous(),
         cu_num_logits,

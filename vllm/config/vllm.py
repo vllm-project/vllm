@@ -1638,7 +1638,9 @@ class VllmConfig:
         if self.speculative_config is not None:
             speculative_config = self.speculative_config
             if speculative_config.use_shared_gumbel_noise:
-                raise ValueError("DICE does not support watermarking.")
+                raise ValueError(
+                    "use_shared_gumbel_noise does not support watermarking."
+                )
             probabilistic_drafts = (
                 speculative_config.draft_sample_method == "probabilistic"
             )

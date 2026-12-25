@@ -22,13 +22,13 @@ from .utils import compute_acceptance_rate
     ],
 )
 @single_gpu_only
-def test_dice_sampling_distribution(method, draft_model, vllm_runner):
+def test_shared_gumbel_noise_sampling_distribution(method, draft_model, vllm_runner):
     _check_distribution(
         {
             "method": method,
             "model": draft_model,
             "num_speculative_tokens": 7 if method == "dspark" else 3,
-            "draft_sample_method": "dice",
+            "draft_sample_method": "use_shared_gumbel_noise",
             "draft_temperature_scale": 0.5,
         },
         True,

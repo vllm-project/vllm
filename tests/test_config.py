@@ -3340,11 +3340,14 @@ def _dflash2_speculative_config(tmp_path: Path, **kwargs) -> SpeculativeConfig:
     )
 
 
-def test_dice_rejects_dflash2(tmp_path: Path):
+def test_shared_gumbel_noise_rejects_dflash2(tmp_path: Path):
     with pytest.raises(
-        ValueError, match="DFlash2SpeculatorConfig does not support DICE"
+        ValueError,
+        match="DFlash2SpeculatorConfig does not support use_shared_gumbel_noise",
     ):
-        _dflash2_speculative_config(tmp_path, draft_sample_method="dice")
+        _dflash2_speculative_config(
+            tmp_path, draft_sample_method="use_shared_gumbel_noise"
+        )
 
 
 def test_dflash_allows_async_scheduling(tmp_path: Path):
@@ -6052,10 +6055,15 @@ def test_gemma4_assistant_needs_no_hash_lookahead(model_type):
     assert speculative_config.speculator_config.num_hash_lookahead_tokens == 0
 
 
-def test_dice_rejects_non_model_drafts():
-    with pytest.raises(ValueError, match="NgramSpeculatorConfig does not support DICE"):
+def test_shared_gumbel_noise_rejects_non_model_drafts():
+    with pytest.raises(
+        ValueError,
+        match="NgramSpeculatorConfig does not support use_shared_gumbel_noise",
+    ):
         SpeculativeConfig(
-            method="ngram", num_speculative_tokens=3, draft_sample_method="dice"
+            method="ngram",
+            num_speculative_tokens=3,
+            draft_sample_method="use_shared_gumbel_noise",
         )
 
 

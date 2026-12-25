@@ -41,10 +41,10 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.batch_shard import batch_sharded_sampling_enabled
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+from vllm.v1.worker.gpu.spec_decode import shared_gumbel_noise
 from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
-from vllm.v1.worker.gpu.spec_decode.dice import sample_dice_draft
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.utils import (
     AttentionGroup,
@@ -665,7 +665,7 @@ class DraftModelSpeculator(BaseSpeculator):
                 logits_cache_row_mapping=draft_logits.row_mapping,
             )
         elif self.use_shared_gumbel_noise:
-            sampled = sample_dice_draft(
+            sampled = shared_gumbel_noise.sample_draft(
                 logits,
                 idx_mapping,
                 temperature,

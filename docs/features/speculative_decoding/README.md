@@ -82,9 +82,9 @@ request). Checkpoints whose `dflash_config` (or speculators config) sets
 `sample_from_anchor: true` use the anchor-first layout instead: the anchor
 query predicts the first draft token, so `K` drafts take `K` queries. vLLM
 reads the layout from the checkpoint; no extra flag is needed.
-Draft sampling defaults to `greedy`; set `draft_sample_method` to
-`probabilistic` for probabilistic proposals or `dice` for
-[draw-informed sampling](#draw-informed-sampling-dice) with DFlash.
+Draft sampling defaults to `greedy`. Set `draft_sample_method` to
+`probabilistic` for probabilistic proposals or `use_shared_gumbel_noise`
+for [shared Gumbel noise](#shared-gumbel-noise) with DFlash.
 Set `enable_adaptive_verification` to `true` in the speculative config to
 enable [adaptive verification](adaptive_verification.md).
 
@@ -199,8 +199,8 @@ only apply to model-based methods such as `draft_model`, `mtp`, `eagle3`, and
 | `max_model_len` | `integer >= 1` | `None` | Maximum context length for the draft model. A draft limit below the target's may also lower the engine's `max_model_len`. |
 | `parallel_drafting` | `boolean` | `null` | Deprecated and has no effect. `dflash` and `dspark` always draft in parallel, and no other method supports it. |
 | `rejection_sample_method` | `string` | `standard` | `standard`, `synthetic`, `block`, or the lossy `fly` verifier. |
-| `draft_sample_method` | `string` | `greedy` | `greedy` uses target-only acceptance for random requests; `probabilistic` retains the full draft distribution for probability-ratio acceptance. `dice` uses shared target draws and prefix matching for DFlash and DSpark. |
-| `draft_temperature_scale` | `float >= 0` | `None` | Scale each request's target temperature for model-based draft proposals: `T_draft = scale * T_target`, with a minimum of `0.01` for positive draft temperatures. Positive scales require `draft_sample_method="probabilistic"` or `"dice"`. Zero selects greedy drafting. Unset preserves existing behavior. |
+| `draft_sample_method` | `string` | `greedy` | `greedy` uses target-only acceptance for random requests; `probabilistic` retains the full draft distribution for probability-ratio acceptance. `use_shared_gumbel_noise` shares target draws and matches token prefixes for DFlash and DSpark. |
+| `draft_temperature_scale` | `float >= 0` | `None` | Scale each request's target temperature for model-based draft proposals: `T_draft = scale * T_target`, with a minimum of `0.01` for positive draft temperatures. Positive scales require `draft_sample_method="probabilistic"` or `"use_shared_gumbel_noise"`. Zero selects greedy drafting. Unset preserves existing behavior. |
 | `synthetic_acceptance_rates` | `list[float]` | `None` | Per-position unconditional acceptance rates for `synthetic` rejection sampling. Each entry in `[0, 1]`; length must equal `num_speculative_tokens`; must be non-increasing. |
 | `synthetic_acceptance_length` | `float` | `None` | Target mean acceptance length for `synthetic`; in `[1, num_speculative_tokens + 1]`. Mutually exclusive with `synthetic_acceptance_rates`. |
 | `fly_window_size` | `integer >= 1` | `min(6, num_speculative_tokens - 1)` | Number of subsequent native acceptance decisions checked by FLy. FLy requires at least two speculative tokens, and the window must be smaller than `num_speculative_tokens`. With `synthetic`, runs FLy's entropy computation without deferring rejections (see [FLy](fly.md#measuring-fly-cost-with-synthetic-acceptance)). |
@@ -267,11 +267,12 @@ vllm serve <target-model> \
   }'
 ```
 
-### Draw-informed sampling (DICE)
+### Shared Gumbel noise
 
 For DFlash and DSpark on GPU Model Runner V2, set `draft_sample_method` to
-`"dice"` to use [Draw-Informed Candidate Selection](https://arxiv.org/abs/2611.27891)
-on a single chain. Each proposal uses the target's Gumbel noise for the same
+`"use_shared_gumbel_noise"` to apply
+[Draw-Informed Candidate Selection](https://arxiv.org/abs/2611.27891) to a
+single chain. Each proposal uses the target's Gumbel noise for the same
 request, position and target vocabulary ID. The target samples from its own
 processed logits. It emits the matching prefix and the first mismatch, or
 a bonus token when all proposals match. No draft-logits cache is needed.
@@ -281,7 +282,7 @@ vllm serve Qwen/Qwen3-4B --speculative-config '{
   "method": "dspark",
   "model": "deepseek-ai/dspark_qwen3_4b_block7",
   "num_speculative_tokens": 7,
-  "draft_sample_method": "dice",
+  "draft_sample_method": "use_shared_gumbel_noise",
   "draft_temperature_scale": 0.5
 }'
 ```
@@ -293,10 +294,11 @@ up to the minimum draft temperature. The default scale is 1. The example
 uses 0.5 for illustration. Greedy requests still use argmax. Only the target
 applies request filters such as top-p.
 
-Use the default `rejection_sample_method="standard"`. DICE does not support
-watermarking, local argmax reduction or specialized drafters such as DFlash2
-and LiLiCorr. DSpark uses its generic Markov sampler. Measure acceptance and
-throughput on your workload because verification samples every target row.
+Keep the default `rejection_sample_method="standard"`. Shared Gumbel noise
+is incompatible with watermarking, local argmax reduction and specialized
+drafters such as DFlash2 and LiLiCorr. DSpark uses its generic Markov sampler.
+Measure acceptance and throughput on your workload because verification
+samples every target row.
 
 ### Notes
 
@@ -324,11 +326,11 @@ selects greedy drafting.
 The target continues to use each request's sampling parameters. With lossless
 verification, changing the draft temperature affects acceptance and performance
 while preserving the target output distribution. Probability-ratio verification
-uses the same draft temperature as proposal sampling. DICE verification uses
-only the target temperature.
+uses the same draft temperature as proposal sampling. With shared Gumbel
+noise, verification uses only the target temperature.
 
-An unset scale preserves existing behavior: greedy drafting uses argmax, and
-probabilistic and DICE drafting inherit the target temperature. A scale of `1`
+When the scale is unset, `greedy` uses argmax. Both `probabilistic` and
+`use_shared_gumbel_noise` inherit the target temperature. A scale of `1`
 also inherits the target temperature. A scale of `0` selects greedy drafting
 without allocating a draft-logits cache. Scaling is
 supported by model-based speculators except XPress. Lookup methods such as n-gram

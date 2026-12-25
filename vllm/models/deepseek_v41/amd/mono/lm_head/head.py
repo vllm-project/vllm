@@ -129,7 +129,7 @@ class MonoLmHead:
         self.synthetic = (
             rejection.synthetic_conditional_rates if rejection is not None else None
         )
-        # Temperature rows need the generic verifier for DICE's shared draws,
+        # Temperature rows need the generic verifier for shared Gumbel noise,
         # probability-ratio sampling with a draft distribution, or block verification.
         self.sample_ok = (
             spec is None

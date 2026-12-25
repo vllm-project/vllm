@@ -9,7 +9,7 @@ from vllm.v1.worker.gpu.sample.gumbel import (
     tl_rand32,
 )
 from vllm.v1.worker.gpu.sample.watermark import philox_gumbel_block_argmax
-from vllm.v1.worker.gpu.spec_decode.dice import verify_dice
+from vllm.v1.worker.gpu.spec_decode import shared_gumbel_noise
 from vllm.v1.worker.gpu.spec_decode.draft_logits import (
     DraftLogitsCache,
     draft_logits_row,
@@ -1190,7 +1190,7 @@ def rejection_sample(
         assert draft_logits_cache is None and synthetic_conditional_rates is None
         assert not use_block_verification and not fly_window_size
         assert watermark_key is None
-        return verify_dice(
+        return shared_gumbel_noise.verify(
             target_logits,
             draft_sampled,
             cu_num_logits,

@@ -45,8 +45,8 @@ from vllm.v1.worker.gpu.sample.batch_shard import (
 )
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+from vllm.v1.worker.gpu.spec_decode import shared_gumbel_noise
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
-from vllm.v1.worker.gpu.spec_decode.dice import sample_dice_draft
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
 
 logger = init_logger(__name__)
@@ -152,8 +152,7 @@ class DSparkSpeculator(DFlashSpeculator):
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
         model = load_dspark_model(target_model, self.vllm_config)
-        # DICE needs the same target IDs as the verifier but never needs
-        # the dense scatter buffer used for probability-ratio verification.
+        # Shared Gumbel noise needs target IDs but no dense scatter buffer.
         if self.use_draft_logits or self.use_shared_gumbel_noise:
             d2t = model.draft_id_to_target_id
             if d2t is not None:
@@ -205,7 +204,7 @@ class DSparkSpeculator(DFlashSpeculator):
         """Sample target token IDs from draft logits with optional Markov bias."""
         self._maybe_predict_acceptance(logits, idx_map, self._step_cols[step])
         if self.use_shared_gumbel_noise:
-            return sample_dice_draft(
+            return shared_gumbel_noise.sample_draft(
                 logits,
                 idx_map,
                 self.temperature,

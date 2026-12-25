@@ -9,4 +9,4 @@ class LiLiCorrSpeculatorConfig(DFlashSpeculatorConfig):
     )
     # Draft-side watermarking isn't validated for LiLiCorr drafting yet.
     supports_watermarking = False
-    supports_dice = False
+    supports_shared_gumbel_noise = False

@@ -8,4 +8,4 @@ class DFlash2SpeculatorConfig(DFlashSpeculatorConfig):
         "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator"
     )
     supports_watermarking = True
-    supports_dice = False
+    supports_shared_gumbel_noise = False

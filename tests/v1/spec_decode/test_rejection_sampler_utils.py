@@ -1154,7 +1154,7 @@ def test_skip_masked_vocab_blocks_is_bitwise_identical(
 
 @pytest.mark.parametrize("reduced", [False, True])
 @pytest.mark.parametrize("use_fp64", [False, True])
-def test_dice_dspark_draws_match_dense_target(reduced: bool, use_fp64: bool):
+def test_dspark_shared_gumbel_noise_matches_dense_target(reduced: bool, use_fp64: bool):
     """The sampler returns target IDs directly, including for a partial last block."""
     torch.manual_seed(7)
     device = DEVICE
@@ -1193,7 +1193,7 @@ def test_dice_dspark_draws_match_dense_target(reduced: bool, use_fp64: bool):
 
 
 @pytest.mark.parametrize("use_fp64", [False, True])
-def test_dice_verifies_ragged_chains_against_target_draws(use_fp64: bool):
+def test_shared_gumbel_noise_verifies_ragged_chains(use_fp64: bool):
     """Cover full acceptance, a mismatch, a placeholder and a target-only row."""
     torch.manual_seed(0)
     k = 4
