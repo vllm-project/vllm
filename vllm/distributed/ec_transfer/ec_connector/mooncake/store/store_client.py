@@ -18,9 +18,7 @@ from typing import Any
 
 import torch
 
-from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import (
-    TensorSpec,
-)
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import TensorSpec
 from vllm.distributed.mooncake_store import MooncakeStoreConfig, setup_mooncake_store
 from vllm.logger import init_logger
 from vllm.utils.network_utils import get_ip

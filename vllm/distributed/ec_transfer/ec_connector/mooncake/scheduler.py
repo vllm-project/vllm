@@ -42,9 +42,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.state import (
     SchedulerTransferState,
     SchedulerTransferTable,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import (
-    TensorSpec,
-)
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import TensorSpec
 from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
     ensure_mooncake_available,
 )

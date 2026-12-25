@@ -29,9 +29,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
 from vllm.distributed.ec_transfer.ec_connector.mooncake.store import (
     backend as store_backend,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake.store import (
-    store_client,
-)
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store import store_client
 from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import (
     TensorSpec,
     build_embedding_namespace,

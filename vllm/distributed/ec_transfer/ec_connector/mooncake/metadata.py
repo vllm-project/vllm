@@ -10,9 +10,7 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorMetadata,
     ECConnectorWorkerMetadata,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import (
-    TensorSpec,
-)
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import TensorSpec
 
 
 @dataclass(slots=True)
