@@ -11,10 +11,10 @@ ranks and translates them into byte ranges.
 
 ## Why cutting a page in half fails
 
-Consider a [Gated DeltaNet (GDN) layer][vllm.model_executor.layers.mamba.gdn.base.GatedDeltaNetAttention]
-with TP1 on prefill and TP2 on decode. Assume an unpadded page with a
-channel-first convolution layout. Each decode rank needs exactly half
-the bytes in the prefill page. **Which half?**
+Consider a Gated DeltaNet (GDN) layer with TP1 on prefill and TP2 on
+decode. Assume an unpadded page with a channel-first convolution layout.
+Each decode rank needs exactly half the bytes in the prefill page.
+**Which half?**
 
 A GDN page stores the convolution state followed by the recurrent state.
 The convolution state holds input history for three sets of channels,
