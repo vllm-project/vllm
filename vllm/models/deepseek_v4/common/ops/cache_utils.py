@@ -268,9 +268,9 @@ class DequantizeAndGatherKCacheKernel(
         n_quant_blocks: tl.constexpr,  # 7 real blocks
         use_fnuz: tl.constexpr = False,
     ):
-        batch_idx = tl.program_id(0)
-        worker_id = tl.program_id(1)
-        num_workers = tl.num_programs(1)
+        worker_id = tl.program_id(0)
+        batch_idx = tl.program_id(1)
+        num_workers = tl.num_programs(0)
 
         seq_len = tl.load(seq_lens_ptr + batch_idx)
         if gather_lens_ptr is not None:  # noqa: SIM108
@@ -478,7 +478,9 @@ class DequantizeAndGatherKCacheKernel(
         use_fnuz: bool = False,
     ) -> LaunchSpec:
         num_reqs = seq_lens.shape[0]
-        return (num_reqs, self.NUM_WORKERS), dict(
+        # Workers first: an Instinct GPU deals consecutive programs to its 8 dies in
+        # turn. Requests first, each of 8 requests would be copied by one die alone.
+        return (self.NUM_WORKERS, num_reqs), dict(
             out_stride0=out.stride(0),
             out_stride1=out.stride(1),
             max_blocks_per_seq=block_table.shape[-1],
