@@ -83,12 +83,12 @@ def _snapshot_hidden_states(
 
 def _resolve_topk_head(model: torch.nn.Module, k: int) -> tuple[Any, Any]:
     """Locate and validate `(logits_processor, lm_head)` for vocab-parallel top-k."""
-    target: Any = model
     from vllm.model_executor.models.utils import (
         resolve_language_model,
         resolve_lm_head,
     )
 
+    target: Any = model
     if getattr(target, "logits_processor", None) is None:
         target = resolve_language_model(target)
     logits_processor = getattr(target, "logits_processor", None)
