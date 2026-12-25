@@ -244,22 +244,8 @@ def prepare_fp8_moe_layer_for_marlin(
 
     # WEIGHT
     # Repack weights to marlin format
-    def repack_weight(name: str, weight: torch.Tensor) -> torch.Tensor:
-        tensor_list = []
-        size_n, size_k = weight.size(1), weight.size(2)
-        for i in range(e):
-            qweight = pack_fp8_to_int32(weight[i], size_k_first=False)
-            qweight = qweight.T.contiguous()
-
-            marlin_qweight = ops.gptq_marlin_repack(
-                b_q_weight=qweight, size_k=size_k, size_n=size_n, num_bits=8
-            )
-            tensor_list.append(marlin_qweight)
-
-        return torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
-
-    w13_weight = repack_weight("w13", w13_weight)
-    w2_weight = repack_weight("w2", w2_weight)
+    w13_weight = repack_fp8_moe_weight_for_marlin(w13_weight)
+    w2_weight = repack_fp8_moe_weight_for_marlin(w2_weight)
 
     # WEIGHT SCALES
     # Permute scales (convert at the original size, then pad to the tile).
@@ -328,6 +314,30 @@ def prepare_fp8_moe_layer_for_marlin(
     w2_weight_scale = permute_scales(w2_weight_scale, "w2")
 
     return w13_weight, w2_weight, w13_weight_scale, w2_weight_scale
+
+
+def repack_fp8_moe_weight_for_marlin(weight: torch.Tensor) -> torch.Tensor:
+    """Repack `(E, N, K)` FP8 expert weights to Marlin format.
+
+    The Marlin layout of an 8-bit `(N, K)` matrix, `(K // 16, N * 4)` int32, has
+    the same size, so a contiguous `weight` is repacked in place, one expert at
+    a time into its own slot after that expert has been read. Loading then needs
+    no second copy of the layer, which large MoE checkpoints may not have room
+    for. The input is overwritten: use only the returned tensor.
+    """
+    e, size_n, size_k = weight.shape
+    out_shape = (e, size_k // 16, size_n * 4)
+    if weight.is_contiguous():
+        out = weight.view(torch.int32).view(out_shape)
+    else:
+        out = torch.empty(out_shape, dtype=torch.int32, device=weight.device)
+    for i in range(e):
+        qweight = pack_fp8_to_int32(weight[i], size_k_first=False)
+        qweight = qweight.T.contiguous()
+        out[i] = ops.gptq_marlin_repack(
+            b_q_weight=qweight, size_k=size_k, size_n=size_n, num_bits=8
+        )
+    return out
 
 
 def pack_fp8_to_int32(
@@ -500,19 +510,7 @@ def prepare_mxfp8_moe_layer_for_marlin(
             size_n, size_k = k, n
 
         assert weight.shape == (e, size_n, size_k)
-
-        tensor_list = []
-        for i in range(e):
-            qweight = pack_fp8_to_int32(weight[i], size_k_first=False)
-            qweight = qweight.T.contiguous()
-            marlin_qweight = ops.gptq_marlin_repack(
-                b_q_weight=qweight,
-                size_k=size_k,
-                size_n=size_n,
-                num_bits=8,
-            )
-            tensor_list.append(marlin_qweight)
-        return torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
+        return repack_fp8_moe_weight_for_marlin(weight)
 
     w13 = repack_weight(w13, "w13")
     w2 = repack_weight(w2, "w2")

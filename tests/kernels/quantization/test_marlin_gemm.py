@@ -6,6 +6,7 @@ Run `pytest tests/kernels/quantization/test_marlin_gemm.py`.
 """
 
 import itertools
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -26,6 +27,8 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
 )
 from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
     marlin_quant_fp8_torch,
+    pack_fp8_to_int32,
+    prepare_fp8_moe_layer_for_marlin,
 )
 from vllm.model_executor.layers.quantization.utils.marlin_utils_test import (
     awq_marlin_quantize,
@@ -198,6 +201,83 @@ def test_awq_marlin_repack(k_chunk, n_chunk, quant_type, nk_factors):
     torch.accelerator.synchronize()
 
     torch.testing.assert_close(marlin_q_w_1, marlin_q_w_2)
+
+
+def _fp8_moe_layer(e, n, k, block):
+    """FP8 MoE weights for `prepare_fp8_moe_layer_for_marlin`: a layer with the
+    attributes it reads, and w13, w2 and their scales."""
+    layer = SimpleNamespace(
+        num_experts=e,
+        hidden_size=k,
+        intermediate_size_per_partition=n,
+        weight_block_size=block,
+        orig_dtype=torch.bfloat16,
+    )
+    w13 = (rand_data((e, 2 * n, k)) / 10).to(torch.float8_e4m3fn)
+    w2 = (rand_data((e, k, n)) / 10).to(torch.float8_e4m3fn)
+    if block is None:
+        scale_shapes = [(e, 2 * n), (e, k)]
+    else:
+        scale_shapes = [(e, 2 * n // 128, k // 128), (e, k // 128, n // 128)]
+    s13, s2 = (torch.rand(shape, device="cuda") + 0.5 for shape in scale_shapes)
+    return layer, w13, w2, s13, s2
+
+
+def _per_expert_fp8_marlin_repack(weight):
+    """The repack `prepare_fp8_moe_layer_for_marlin` replaced: each expert into
+    a new tensor, then concatenated."""
+    size_n, size_k = weight.shape[1:]
+    return torch.stack(
+        [
+            ops.gptq_marlin_repack(
+                pack_fp8_to_int32(w, size_k_first=False).T.contiguous(),
+                size_k,
+                size_n,
+                8,
+            )
+            for w in weight
+        ]
+    )
+
+
+@pytest.mark.skipif(
+    not is_quant_method_supported("gptq_marlin"),
+    reason="Marlin is not supported on this GPU type.",
+)
+@pytest.mark.parametrize("block", [None, [128, 128]])
+@pytest.mark.parametrize("contiguous", [True, False])
+def test_fp8_moe_marlin_repack_matches_per_expert_repack(block, contiguous):
+    layer, w13, w2, s13, s2 = _fp8_moe_layer(4, 256, 512, block)
+    if not contiguous:
+        w13 = w13.transpose(1, 2).contiguous().transpose(1, 2)
+    ref13, ref2 = _per_expert_fp8_marlin_repack(w13), _per_expert_fp8_marlin_repack(w2)
+
+    pw13, pw2, _, _ = prepare_fp8_moe_layer_for_marlin(layer, w13, w2, s13, s2)
+
+    assert torch.equal(pw13, ref13)
+    assert torch.equal(pw2, ref2)
+
+
+@pytest.mark.skipif(
+    not is_quant_method_supported("gptq_marlin"),
+    reason="Marlin is not supported on this GPU type.",
+)
+def test_fp8_moe_marlin_repack_needs_no_second_weight_copy():
+    """Large FP8 MoE checkpoints can fill the GPU, so the load-time repack must
+    not hold a second copy of the layer's weights."""
+    layer, w13, w2, s13, s2 = _fp8_moe_layer(32, 1024, 2048, [128, 128])
+    weight_bytes = w13.numel() + w2.numel()
+    torch.accelerator.synchronize()
+    torch.accelerator.reset_peak_memory_stats()
+    base = torch.accelerator.memory_allocated()
+
+    pw13, pw2, _, _ = prepare_fp8_moe_layer_for_marlin(layer, w13, w2, s13, s2)
+
+    torch.accelerator.synchronize()
+    assert torch.accelerator.max_memory_allocated() - base < weight_bytes // 8
+    # The weights are repacked in their own storage.
+    assert pw13.data_ptr() == w13.data_ptr()
+    assert pw2.data_ptr() == w2.data_ptr()
 
 
 def marlin_generate_valid_test_cases():
