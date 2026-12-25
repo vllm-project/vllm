@@ -51,3 +51,12 @@ def test_hadacore_odd_row_counts(
     y = ops.hadacore_transform(x.clone(), inplace=True)
     y_true = (x.to(hadamard.dtype) @ hadamard.T).to(y.dtype)
     torch.testing.assert_close(y, y_true, atol=0.05, rtol=0.02)
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+def test_hadacore_width_one(inplace):
+    x = torch.arange(17, device="cuda", dtype=torch.bfloat16).view(-1, 1)
+    expected = x.clone()
+    y = ops.hadacore_transform(x, inplace=inplace)
+    assert torch.equal(y, expected)
+    assert (y.data_ptr() == x.data_ptr()) == inplace

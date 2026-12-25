@@ -301,6 +301,12 @@ class InputProcessor:
             raise VLLMValidationError(
                 f"Got lora_request {lora_request} but LoRA is not enabled!"
             )
+        if lora_request.load_inplace:
+            raise VLLMValidationError(
+                "load_inplace is not supported on generation requests. Reload "
+                "the adapter with add_lora(load_inplace=True) first, then send "
+                "requests without it."
+            )
 
         if self.tokenizer is not None:
             logger.warning_once(

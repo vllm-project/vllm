@@ -11,6 +11,8 @@
 //! The default item limits hold vLLM's own per-model serving defaults, which
 //! stay here whichever crate provides the spec.
 
+use llm_multimodal::PreProcessorConfig;
+
 use super::{MmModality, MultimodalRegistry};
 
 mod hy_v4_vl;
@@ -33,10 +35,14 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         // Kimi K3.1 ships K3's vision tower and preprocessing unchanged.
         .alias_model_type("kimi_k31", "kimi_k3")
         // Qwen4 MoE ships Qwen4Exp's vision tower and preprocessing unchanged.
-        .alias_model_type("qwen4_moe", "qwen4_exp");
+        .alias_model_type("qwen4_moe", "qwen4_exp")
+        // Qwen2.5-VL ships Qwen2-VL's preprocessing unchanged; the vision
+        // differences are model-side.
+        .alias_model_type("qwen2_5_vl", "qwen2_vl");
 
     // The video limit of Python's `Qwen3VLProcessingInfo`, for the model types
-    // it serves.
+    // it serves. Their HF processor gives every frame its own markers and, from
+    // Transformers 5.25, drops the pair the chat template writes around the video.
     for model_type in [
         "qwen3_vl",
         "qwen3_vl_moe",
@@ -45,7 +51,52 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         "qwen4_exp",
         "qwen4_moe",
     ] {
-        registry.set_default_item_limit(model_type, MmModality::Video, 32);
+        registry
+            .set_default_item_limit(model_type, MmModality::Video, 32)
+            .replace_video_wrapper(model_type, "vision_start_token_id", "vision_end_token_id");
+    }
+
+    // The seconds each temporal grid of the clip spans, which scale Qwen2.5-VL's
+    // temporal M-RoPE positions. Qwen2-VL, EXAONE 4.5 and Qwen-Omni read the key
+    // too but keep their default: Python sends them none, or that value.
+    registry.rename_video_metadata("qwen2_5_vl", "video_second_per_grid", "second_per_grid_ts");
+
+    // A Pixtral tower counts an image's tokens from the size of its tensor. LLaVA
+    // has one in some checkpoints; the others resize every image to one size.
+    registry
+        .preprocess_images_separately("mistral3")
+        .preprocess_images_separately("llava");
+}
+
+/// OpenAI CLIP normalization stats, the default of HF image processors.
+pub(crate) const CLIP_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
+pub(crate) const CLIP_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
+
+/// Processor config values with the defaults `llm-multimodal` reads them
+/// with for its own processors.
+#[easy_ext::ext(PreProcessorConfigExt)]
+impl PreProcessorConfig {
+    fn get_patch_size(&self, default: usize) -> usize {
+        self.patch_size.as_ref().and_then(|p| p.height).map_or(default, |h| h as usize)
+    }
+
+    fn get_image_mean(&self) -> [f64; 3] {
+        rgb_stats(&self.image_mean).unwrap_or(CLIP_MEAN)
+    }
+
+    fn get_image_std(&self) -> [f64; 3] {
+        rgb_stats(&self.image_std).unwrap_or(CLIP_STD)
+    }
+
+    fn get_rescale_factor(&self) -> f64 {
+        self.rescale_factor.unwrap_or(1.0 / 255.0)
+    }
+}
+
+fn rgb_stats(values: &Option<Vec<f64>>) -> Option<[f64; 3]> {
+    match values.as_deref()? {
+        [r, g, b, ..] => Some([*r, *g, *b]),
+        _ => None,
     }
 }
 

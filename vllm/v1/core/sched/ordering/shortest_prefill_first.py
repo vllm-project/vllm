@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import heapq
 import time
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -11,19 +12,24 @@ from vllm.v1.request import Request
 
 # Requests at the head of each queue re-sorted per step for a changed prefix hit.
 REFRESH_TOP_K = 64
+# Heap entries a refresh visits to find them, removed requests' included.
+REFRESH_MAX_VISITS = 4 * REFRESH_TOP_K
 
 
 class _Queue(KeyedRequestQueue):
     """A keyed queue whose `refresh` re-sorts the requests whose key moved
     with no `rekey`: those that have now waited `max_wait` seconds, and any of
-    the first `REFRESH_TOP_K` whose key differs from the one they hold."""
+    the first `REFRESH_TOP_K` whose key differs from the one they hold. The
+    entries of removed requests still in the heap count toward
+    `REFRESH_MAX_VISITS`, so a refresh may reach fewer."""
 
     def __init__(self, key: Callable[[Request], Any], max_wait: float) -> None:
         super().__init__(key)
         self._max_wait = max_wait
         # Heap of (arrival time, seq, request) of the requests arrived after
-        # `_refreshed_to`, live while the request's entry has that seq.
-        self._by_arrival: list[tuple[float, int, Request]] = []
+        # `_refreshed_to`, live while the request's entry has that seq. It is
+        # trimmed only as requests are added, so it must not keep them alive.
+        self._by_arrival: list[tuple[float, int, weakref.ref[Request]]] = []
         self._refreshed_to = float("-inf")
 
     def add_request(self, request: Request) -> None:
@@ -34,31 +40,37 @@ class _Queue(KeyedRequestQueue):
         if len(self._by_arrival) > 2 * len(entries) + 16:
             # Drop the requests no longer queued; a sorted list is a heap.
             self._by_arrival = sorted(
-                (r.arrival_time, seq, r)
+                (r.arrival_time, seq, weakref.ref(r))
                 for _, seq, r in entries.values()
                 if r.arrival_time > self._refreshed_to
             )
         elif request.arrival_time > self._refreshed_to:
             heapq.heappush(
-                self._by_arrival, (request.arrival_time, entries[request][1], request)
+                self._by_arrival,
+                (request.arrival_time, entries[request][1], weakref.ref(request)),
             )
 
     def refresh(self) -> None:
-        stale = []
+        # Requests to re-sort, each once.
+        stale: dict[Request, None] = {}
         entries = self._entries
         if self._max_wait:
             self._refreshed_to = time.time() - self._max_wait
             by_arrival = self._by_arrival
             while by_arrival and by_arrival[0][0] <= self._refreshed_to:
-                _, seq, request = heapq.heappop(by_arrival)
-                entry = entries.get(request)
-                if entry is not None and entry[1] == seq:
-                    stale.append(request)
+                _, seq, ref = heapq.heappop(by_arrival)
+                request = ref()
+                if request is not None:
+                    entry = entries.get(request)
+                    if entry is not None and entry[1] == seq:
+                        stale[request] = None
         heap = self._heap
         k = REFRESH_TOP_K
+        visits = REFRESH_MAX_VISITS
         # Walk the heap from its root, smallest entry first.
         frontier = [(heap[0], 0)] if heap else []
-        while frontier and k > 0:
+        while frontier and k > 0 and visits > 0:
+            visits -= 1
             entry, i = heapq.heappop(frontier)
             for child in range(2 * i + 1, min(2 * i + 3, len(heap))):
                 heapq.heappush(frontier, (heap[child], child))
@@ -66,7 +78,7 @@ class _Queue(KeyedRequestQueue):
             if entries.get(request) is entry:
                 k -= 1
                 if self._key(request) != entry[0]:
-                    stale.append(request)
+                    stale[request] = None
         for request in stale:
             self.rekey(request)
 
@@ -91,7 +103,6 @@ class ShortestPrefillFirstOrdering(Ordering):  # unref: ignore[unused-class]
     """
 
     refreshes_queues = True
-    orders_running_prefills = True
     connector_lookahead = REFRESH_TOP_K
 
     def __init__(self, context: OrderingContext) -> None:
