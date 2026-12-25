@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 import time
 from types import SimpleNamespace
 
@@ -375,7 +376,8 @@ def indexed_scheduler(tmp_path, request, full_filesystem):
         ],
     }
     digest = ECTieringScheduler._build_namespace(config).digest()
-    for identifier in ("A",) if full_filesystem else ("A", "B"):
+    identifiers = ("A",) if full_filesystem else ("A", "B")
+    for mtime, identifier in enumerate(identifiers, start=1):
         key = build_ec_cache_key(digest, identifier, "image", 2, file_size)
         path = get_ec_entry_path(tmp_path, digest, key)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -385,6 +387,8 @@ def indexed_scheduler(tmp_path, request, full_filesystem):
             [memoryview(bytes(file_size))],
             file_size,
         )
+        # Index recovery orders entries by mtime, so make A older than B.
+        os.utime(path, (mtime, mtime))
     scheduler = ECTieringScheduler(config)
     try:
         yield scheduler
