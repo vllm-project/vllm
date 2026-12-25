@@ -37,8 +37,9 @@ from vllm.models.muse_spark.amd import fp8_dense
 from vllm.models.muse_spark.amd.model import norm_residual_then_norm
 from vllm.models.muse_spark.amd.mono import ring1_option
 from vllm.models.muse_spark.amd.mono.decoder import (
-    FIRST_LAYER,
+    ALL_LAYERS,
     LAST_LAYER,
+    MONO_LAYERS,
     HealthWords,
     MonoDims,
     MonoKernels,
@@ -52,6 +53,7 @@ from vllm.models.muse_spark.amd.mono.decoder import (
     kv_cache_refusal,
     layer_refusals,
 )
+from vllm.models.muse_spark.common.layers import norm_then_gated_residual
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.muse_spark import MuseSparkTextConfig
 
@@ -489,6 +491,27 @@ def test_layer_guards_follow_the_weight_finalize(tiny_model) -> None:
     ):
         assert reason in before
     assert layer_refusals(tiny_model.model, tiny_model.dims) == []
+    assert layer_refusals(tiny_model.model, tiny_model.dims, ALL_LAYERS) == []
+
+
+@requires_gfx950
+def test_bf16_experts_in_another_layout_keep_only_their_layers_stock(
+    tiny_model,
+) -> None:
+    """K3 reads dense rows, padded or not; other strides refuse the chain over
+    all layers, not the one over layers 1-60."""
+    w2 = tiny_model.layers[0].feed_forward.experts.routed_experts.w2_weight
+    row = w2.stride(1)
+    assert row > w2.shape[2]  # vLLM pads the rows (VLLM_ROCM_MOE_PADDING)
+    data = w2.data
+    check = lambda ids: layer_refusals(tiny_model.model, tiny_model.dims, ids)  # noqa: E731
+    try:
+        w2.data = data.contiguous()  # unlike w13's rows
+        (reason,) = check(ALL_LAYERS)
+        assert reason.startswith("layer 0: w2_weight")
+        assert check(MONO_LAYERS) == []
+    finally:
+        w2.data = data
 
 
 @requires_gfx950
@@ -542,6 +565,17 @@ def test_weight_views_alias_the_rank_slices(tiny_model) -> None:
         (w.w_in, nxt.self_attn.pre_qkv_proj_norm),
     ):
         assert torch.equal(copy, (norm.weight.float() + norm.gain_center).bfloat16())
+    # bf16 experts have no scales; the last layer has no next QKV.
+    edge = tiny_model.layers[NUM_LAYERS - 1].feed_forward.experts.routed_experts
+    last = collect_layer_weights(tiny_model.layers, NUM_LAYERS - 1, 0, dims)
+    assert last.hm[:4] == (
+        edge.w13_weight.data_ptr(),
+        0,
+        edge.w2_weight.data_ptr(),
+        0,
+    )
+    assert last.bf16_row == edge.w13_weight.stride(1) and w.bf16_row == 0
+    assert last.last and not w.last
     # Layer 2 is a sliding-window layer (RoPE), layer 5 a full one (none).
     assert w.next_rope
     assert not collect_layer_weights(tiny_model.layers, 4, 0, dims).next_rope
@@ -581,8 +615,8 @@ def test_fp8_dense_weights_are_read_in_place_with_their_row_scales(
 def test_fused_attention_layers_follow_the_window(tiny_model) -> None:
     layers = tiny_model.layers
     fused = fused_attention_layers(layers, 4096, 1 << 20)
-    assert sorted(fused) == list(range(FIRST_LAYER + 1, LAST_LAYER + 1))
-    assert [i for i, t in fused.items() if t == "full"] == list(range(5, 61, 4))
+    assert sorted(fused) == list(range(NUM_LAYERS))
+    assert [i for i, t in fused.items() if t == "full"] == list(range(1, 62, 4))
     assert fused_attention_layers(layers, (1 << 20) + 1, 1 << 20) == {}
 
 
@@ -695,14 +729,21 @@ class StockLaunches:
 
     def run_layer(self, rows: int, a: dict, b: dict) -> None:
         """Layer i from its attention output (launch `a`) to layer i+1's q,
-        o-gate and stream (launch `b`)."""
+        o-gate and stream (launch `b`); the last layer to its output stream."""
         i, nreq = a["layer"], rows // ROWS_PER_REQUEST
-        d, layer, nxt = self.dims, self.model.layers[i], self.model.layers[i + 1]
+        d, layer = self.dims, self.model.layers[i]
         o = self._attention(i, a["attn_o"], rows, nreq, a["fused"])
         g = _device_view(
             a["attn_g"], (rows, d.q_rows), torch.bfloat16, (a["g_stride"], 1)
         )
         stream = _device_view(a["stream"], (rows, d.hidden_size), torch.float32)
+        y = layer.after_attention(stream, layer.self_attn.back(o, g))
+        if i + 1 == NUM_LAYERS:
+            out = _device_view(b["stream_out"], stream.shape, torch.float32)
+            out.copy_(norm_then_gated_residual(y))
+            return
+
+        nxt = self.model.layers[i + 1]
         positions = _device_view(b["pos"], (rows,), torch.int64)
         _, attn, kv_cache, slots = _attention_context(nxt)
         assert b["k_cache"] == kv_cache.data_ptr()
@@ -714,7 +755,6 @@ class StockLaunches:
         if rope is not None:
             assert b["cos_sin"] == rope.cos_sin_cache.data_ptr()
 
-        y = layer.after_attention(stream, layer.self_attn.back(o, g))
         qkv_proj = nxt.self_attn.qkv_proj
         if fp8_dense.takes_fp8_input(qkv_proj):
             xq, xs, stream_next = nxt._pre_attention_fp8(y)
@@ -740,6 +780,8 @@ class _Key:
     bnd: int = 0
     kv_fp8: bool = False
     ring1: int = 0
+    bf16_row: int = 0
+    last: bool = False
 
 
 class _Kernel:
@@ -759,10 +801,19 @@ class _Kernel:
         return {}, 4096
 
     def build_vllm(
-        self, S, W, next_rope=True, attn="", fp8=False, kv_fp8=False, ring1=0
+        self,
+        S,
+        W,
+        next_rope=True,
+        attn="",
+        fp8=False,
+        kv_fp8=False,
+        ring1=0,
+        bf16_row=0,
+        last=False,
     ):
         bnd = self.owner.bnd if self.name == "k5" else 0
-        return _Key(S, W, next_rope, attn, bnd, kv_fp8, ring1)
+        return _Key(S, W, next_rope, attn, bnd, kv_fp8, ring1, bf16_row, last)
 
     def build(self, key: _Key):
         o, w = self.owner, key.W
@@ -832,6 +883,11 @@ class _AttnFrag:
 
 
 def _run_k3(o: StockLaunches, key: _Key, a: dict) -> None:
+    # The build must match the layer it runs.
+    experts = o.model.layers[a["layer"]].feed_forward.experts.routed_experts
+    bf16 = experts.w13_weight.dtype == torch.bfloat16
+    assert key.bf16_row == (experts.w13_weight.stride(1) if bf16 else 0)
+    assert key.last == (a["layer"] == NUM_LAYERS - 1)
     o.run_layer(key.S, a | {"stream": a["stream_pre"], "fused": bool(key.attn)}, a)
 
 
@@ -934,6 +990,7 @@ def _run_mono(
     mode=CUDAGraphMode.NONE,
     ring1_group=None,
     inspect_mono=None,
+    k3_layers=ALL_LAYERS,
 ):
     """The step with the monokernel attached, on the stock launches;
     `inspect_mono(mono, launches)` runs before it is detached."""
@@ -952,6 +1009,7 @@ def _run_mono(
             tiny.layers, 4096, _AttnFrag.VLLM_MAX_KEYS
         ),
         ring1_group=ring1_group,
+        k3_layers=k3_layers,
     )
     try:
         out = step.run(tiny, mode)
@@ -963,9 +1021,14 @@ def _run_mono(
         tiny.model.mono = None
 
 
-def _assert_same_step(stock, mono) -> None:
+def _assert_same_step(stock, mono, last_in_k3: bool = False) -> None:
+    """Equal steps. `last_in_k3`: K3 ran the last layer, so the final norm reads the
+    blended stream where the stock loop fuses the two (fp32 rounding, then at most
+    one bf16 step)."""
     (hidden_s, aux_s, kv_s), (hidden_m, aux_m, kv_m) = stock, mono
-    torch.testing.assert_close(hidden_m, hidden_s, rtol=0, atol=0)
+    rtol, atol = (2**-7, 1e-6) if last_in_k3 else (0, 0)
+    torch.testing.assert_close(hidden_m, hidden_s, rtol=rtol, atol=atol)
+    assert (hidden_m != hidden_s).float().mean() < 1e-3
     for name in kv_s:
         torch.testing.assert_close(kv_m[name], kv_s[name], rtol=0, atol=0)
     assert len(aux_m) == len(aux_s)
@@ -985,35 +1048,46 @@ def _assert_same_step(stock, mono) -> None:
     ids=["dspark", "dflash2", "seams"],
 )
 @pytest.mark.parametrize(
-    ("num_reqs", "bnd"),
-    [(1, 0), (2, 0), (3, 0), (3, 3), (4, 3), (5, 0), (7, 0)],
+    ("num_reqs", "bnd", "k3_layers"),
+    [
+        (1, 0, ALL_LAYERS),
+        (2, 0, ALL_LAYERS),
+        (1, 0, MONO_LAYERS),
+        (3, 0, ALL_LAYERS),
+        (3, 3, ALL_LAYERS),
+        (4, 3, ALL_LAYERS),
+        (5, 0, ALL_LAYERS),
+        (7, 0, ALL_LAYERS),
+    ],
 )
 def test_mono_step_matches_the_stock_loop(
-    tiny_model, aux_layers, num_reqs, bnd
+    tiny_model, aux_layers, num_reqs, bnd, k3_layers
 ) -> None:
-    """8 / 16 rows: K3 with fused attention; 24-32 rows: HA + HM + HB on the
+    """8 / 16 rows: K3 with fused attention, over all layers or over 1-60 where
+    layers 0 and 61 stay stock; 24-32 rows: HA + HM + HB on the
     32-row build (fused attention, replicated (bnd 3) or token-owner (bnd 0)
     stream); 40-56 rows: the 64-row build with vLLM's attention op between
     the launches. Same hidden states, aux states and KV caches as stock."""
     tiny_model.lm.set_aux_hidden_state_layers(aux_layers)
     step = Step(tiny_model, [ROWS_PER_REQUEST] * num_reqs, seed=num_reqs)
     stock = step.run(tiny_model)
-    launches, mono = _run_mono(tiny_model, step, bnd, [8, 16, 32, 64])
+    buckets = [8, 16, 32, 64]
+    launches, mono = _run_mono(tiny_model, step, bnd, buckets, k3_layers=k3_layers)
 
     kernels = {name for name, _ in launches.calls}
     assert kernels == ({"k3"} if num_reqs <= 2 else {"ha", "hm", "hb"})
     assert [a["layer"] for name, a in launches.calls if name in ("k3", "hb")] == list(
-        range(FIRST_LAYER, LAST_LAYER + 1)
+        k3_layers if num_reqs <= 2 else MONO_LAYERS
     )
-    _assert_same_step(stock, mono)
+    _assert_same_step(stock, mono, num_reqs <= 2 and k3_layers == ALL_LAYERS)
 
 
 @requires_gfx950
 @pytest.mark.parametrize("tiny_model", [True], indirect=True)
 @pytest.mark.parametrize("num_reqs", [2, 4, 5])
 def test_fp8_dense_mono_step_matches_the_stock_loop(tiny_model, num_reqs) -> None:
-    """With FP8 dense linears, 8-32 rows run the launches (layer 1 takes the
-    stock FP8 input) and 40+ rows the stock FP8 layers."""
+    """With FP8 dense linears, 8-32 rows run the launches (the first one's layer
+    takes the stock FP8 input) and 40+ rows the stock FP8 layers."""
     tiny_model.lm.set_aux_hidden_state_layers((14, 30, 46, 58, 62))
     step = Step(tiny_model, [ROWS_PER_REQUEST] * num_reqs, seed=num_reqs)
     stock = step.run(tiny_model)
@@ -1024,7 +1098,7 @@ def test_fp8_dense_mono_step_matches_the_stock_loop(tiny_model, num_reqs) -> Non
     assert kernels == (
         {"k3"} if num_reqs <= 2 else {"ha", "hm", "hb"} if num_reqs <= 4 else set()
     )
-    _assert_same_step(stock, mono)
+    _assert_same_step(stock, mono, num_reqs <= 2)
 
 
 @requires_gfx950
@@ -1208,6 +1282,12 @@ def test_ep_ring1_k3_step_matches_stock(tiny_model) -> None:
     k3_layers = []
 
     def check(mono, launches) -> None:
+        for lw in mono.weights.values():  # padded bf16 rows and shuffled MXFP4
+            for own, copy in zip((lw.w13, lw.w13s, lw.w2, lw.w2s), lw.ring1):
+                assert (own is None) == (copy is None)
+                if own is not None:
+                    assert copy.data_ptr() != own.data_ptr()
+                    assert copy.stride() == own.stride() and torch.equal(copy, own)
         for name, a in launches.calls:
             assert name == "k3"
             k3_layers.append(a["layer"])
@@ -1220,5 +1300,5 @@ def test_ep_ring1_k3_step_matches_stock(tiny_model) -> None:
         ring1_group=get_tp_group(),
         inspect_mono=check,
     )
-    assert k3_layers == list(range(FIRST_LAYER, LAST_LAYER + 1))
-    _assert_same_step(stock, mono)
+    assert k3_layers == list(ALL_LAYERS)
+    _assert_same_step(stock, mono, True)
