@@ -14,6 +14,7 @@ from vllm.config import (
     AttentionConfig,
     CacheConfig,
     CompilationConfig,
+    LoggingConfig,
     ModelConfig,
     config,
 )
@@ -494,6 +495,14 @@ def test_mode_parser(args, expected):
     assert parsed_args.compilation_config.mode == expected
 
 
+def test_logging_config_dict():
+    """`EngineArgs(logging_config={...})` builds a `LoggingConfig`, like the
+    other config dicts, instead of failing later when logging is configured."""
+    args = EngineArgs(model="test", logging_config={"log_level": "DEBUG"})
+    assert args.logging_config == LoggingConfig(log_level="DEBUG")
+    assert args.create_logging_config().log_level == "DEBUG"
+
+
 def test_compilation_config():
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
 
@@ -529,6 +538,31 @@ def test_compilation_config():
         and args.compilation_config.cudagraph_capture_sizes == [1, 2, 4, 8]
         and args.compilation_config.backend == "inductor"
     )
+
+
+def test_enable_triton_autotune():
+    from vllm.config.kernel import KernelConfig
+
+    assert is_runtime_default(KernelConfig().enable_triton_autotune)
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+
+    # Dotted form
+    args = parser.parse_args(["--kernel-config.enable_triton_autotune", "true"])
+    engine_args = EngineArgs.from_cli_args(args)
+    assert engine_args.kernel_config.enable_triton_autotune is True
+
+    # Shorthand form
+    args = parser.parse_args(["--enable-triton-autotune"])
+    engine_args = EngineArgs.from_cli_args(args)
+    assert engine_args.enable_triton_autotune is True
+    assert engine_args.create_engine_config().kernel_config.enable_triton_autotune
+
+    # Setting both the shorthand and the config field is an error.
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        EngineArgs(
+            enable_triton_autotune=True,
+            kernel_config=KernelConfig(enable_triton_autotune=True),
+        ).create_engine_config()
 
 
 def test_trust_request_mm_kwargs_cli():
