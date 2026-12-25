@@ -139,12 +139,12 @@ def test_garbage_indices_stay_in_row():
 def test_sparse_indexer_topk_is_canonical(
     monkeypatch: pytest.MonkeyPatch, workspace_init, backend, dtype
 ):
-    """With VLLM_DETERMINISTIC_SPARSE_TOPK every decode top-k backend returns the
+    """With the canonical top-k on, every decode top-k backend returns the
     canonical result, whatever its own tie choice and order."""
-    import vllm.envs as envs
+    from vllm.model_executor.layers import canonical_topk
     from vllm.model_executor.layers.indexer_topk import get_indexer_topk
 
-    monkeypatch.setattr(envs, "VLLM_DETERMINISTIC_SPARSE_TOPK", True, raising=False)
+    monkeypatch.setattr(canonical_topk, "_required_by", {"test"})
     get_indexer_topk.cache_clear()
     gen = torch.Generator().manual_seed(7)
     rows, cols, k = 4, 8192, 2048
@@ -175,10 +175,11 @@ def test_determinism_disables_fused_mqa_topk(monkeypatch: pytest.MonkeyPatch):
     eligibility rule (planner and every indexer) turns it off under the flag."""
     import vllm.envs as envs
     from vllm.model_executor.kernels.attention.dsa import fused_mqa_topk as fused
+    from vllm.model_executor.layers import canonical_topk
 
     monkeypatch.setattr(envs, "VLLM_USE_FUSED_MQA_TOPK", True, raising=False)
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False, raising=False)
-    monkeypatch.setattr(envs, "VLLM_DETERMINISTIC_SPARSE_TOPK", False, raising=False)
+    monkeypatch.setattr(canonical_topk, "_required_by", set())
     monkeypatch.setattr(fused, "fused_mqa_topk_available", lambda: True)
     eligible = dict(
         query_shape=(fused.FUSED_MQA_TOPK_HEADS, fused.FUSED_MQA_TOPK_HEAD_DIM),
@@ -187,18 +188,17 @@ def test_determinism_disables_fused_mqa_topk(monkeypatch: pytest.MonkeyPatch):
         full_context=True,
     )
     assert fused.use_fused_mqa_topk(**eligible)
-    monkeypatch.setattr(envs, "VLLM_DETERMINISTIC_SPARSE_TOPK", True, raising=False)
+    monkeypatch.setattr(canonical_topk, "_required_by", {"test"})
     assert not fused.use_fused_mqa_topk(**eligible)
 
 
 def test_require_turns_the_canonical_topk_on(monkeypatch: pytest.MonkeyPatch):
     """A feature that needs ranks to agree (a TP replication switch) turns the
-    canonical top-k on without the env var, and every reader sees it."""
+    canonical top-k on, and every reader sees it."""
     import vllm.envs as envs
     from vllm.model_executor.kernels.attention.dsa import fused_mqa_topk as fused
     from vllm.model_executor.layers import canonical_topk
 
-    monkeypatch.setattr(envs, "VLLM_DETERMINISTIC_SPARSE_TOPK", False, raising=False)
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False, raising=False)
     monkeypatch.setattr(envs, "VLLM_USE_FUSED_MQA_TOPK", True, raising=False)
     monkeypatch.setattr(fused, "fused_mqa_topk_available", lambda: True)

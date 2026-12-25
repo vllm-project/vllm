@@ -684,10 +684,10 @@ def sparse_attn_indexer(
             topk_backend = "auto"
         if dcp_world_size != 1:
             logger.warning_once(
-                "VLLM_DETERMINISTIC_SPARSE_TOPK does not cover the decode context "
+                "The canonical sparse-indexer top-k does not cover the decode context "
                 "parallel top-k merge; its result keeps the merge's order."
             )
-    # Off under VLLM_DETERMINISTIC_SPARSE_TOPK (see use_fused_mqa_topk).
+    # Off under the canonical top-k (see use_fused_mqa_topk).
     fused_mqa_topk = use_fused_mqa_topk(
         query_shape=q_quant.shape[1:],
         topk=topk_tokens,

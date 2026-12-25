@@ -17,6 +17,9 @@ here, can leave a row's set undefined (the writes stay in bounds).
 Three kernels, no host synchronization: the k-th key per row, then per-block counts
 of candidates above / tied with it, then each block writes its kept candidates at
 their ascending positions.
+
+It runs under batch-invariant mode (VLLM_BATCH_INVARIANT), or once a feature that
+needs every rank to pick the same tokens calls `require_deterministic_sparse_topk`.
 """
 
 import torch
@@ -27,8 +30,8 @@ from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
 
-# Features (e.g. a TP replication switch) that need a canonical top-k on top of
-# VLLM_DETERMINISTIC_SPARSE_TOPK / VLLM_BATCH_INVARIANT.
+# Features (e.g. a TP replication switch) that need a canonical top-k; batch-
+# invariant mode (VLLM_BATCH_INVARIANT) turns it on as well.
 _required_by: set[str] = set()
 
 
@@ -45,11 +48,7 @@ def require_deterministic_sparse_topk(reason: str) -> None:
 
 def deterministic_sparse_topk() -> bool:
     """Whether the sparse indexer top-k must be canonical (see module docstring)."""
-    return (
-        envs.VLLM_DETERMINISTIC_SPARSE_TOPK
-        or envs.VLLM_BATCH_INVARIANT
-        or bool(_required_by)
-    )
+    return envs.VLLM_BATCH_INVARIANT or bool(_required_by)
 
 
 _BLOCK = 2048
