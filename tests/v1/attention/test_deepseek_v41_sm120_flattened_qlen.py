@@ -115,10 +115,13 @@ def test_sm120_indexer_backend_rejects_without_deep_gemm(
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("num_spec_tokens", [1, 2, 3])
+@pytest.mark.parametrize(
+    "num_spec_tokens,fixed_flattens", [(1, False), (2, True), (3, False)]
+)
 def test_sm120_adaptive_verification_selects_flattening(
     monkeypatch: pytest.MonkeyPatch,
     num_spec_tokens: int,
+    fixed_flattens: bool,
 ) -> None:
     """With the allowlist widened, the adaptive branch of `_use_flattening`
     has to hold on SM120 — that is what the gate was blocking."""
@@ -141,12 +144,12 @@ def test_sm120_adaptive_verification_selects_flattening(
         )
         == AttentionCGSupport.ALWAYS
     )
-    # SM120 supports native multi-token decode for fixed MTP (next_n >= 1),
-    # matching SM120 next_n in (1, 2) and SM90 UNIFORM_BATCH CUDA-graph support.
-    assert not indexer._use_flattening(fixed)
-    assert (
-        DeepseekV32IndexerMetadataBuilder.get_cudagraph_support(
-            cast(Any, fixed), cast(Any, None)
-        )
-        == AttentionCGSupport.UNIFORM_BATCH
+    # A fixed MTP decodes natively unless next_n is 3.
+    assert indexer._use_flattening(fixed) == fixed_flattens
+    assert DeepseekV32IndexerMetadataBuilder.get_cudagraph_support(
+        cast(Any, fixed), cast(Any, None)
+    ) == (
+        AttentionCGSupport.ALWAYS
+        if fixed_flattens
+        else AttentionCGSupport.UNIFORM_BATCH
     )

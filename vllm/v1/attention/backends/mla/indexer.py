@@ -982,10 +982,12 @@ def _supports_native_decode(next_n: int) -> bool:
         return next_n in (1, 2)
     if current_platform.is_device_capability_family(100):
         return True
-    if current_platform.is_device_capability_family(90) or (
-        current_platform.is_device_capability_family(120)
-    ):
+    if current_platform.is_device_capability_family(90):
         return native_next_n_supported(next_n)
+    if current_platform.is_device_capability_family(120):
+        # The kernel scores two rows per pass, so three rows cost as much as four
+        # and lose to flattened rows on contexts up to about 16k tokens.
+        return next_n != 3 and native_next_n_supported(next_n)
     return next_n in (1, 2)
 
 

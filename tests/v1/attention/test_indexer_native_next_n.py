@@ -41,8 +41,8 @@ def _set_arch(
         (9, {1, 2, 4}),
         # SM100 schedules any next_n with multi-atom tiles.
         (10, {1, 2, 3, 4, 5, 8}),
-        # SM120 schedules any next_n via multi-atom tiles, validated on SM120 hardware.
-        (12, {1, 2, 3, 4, 5, 8}),
+        # SM120 also schedules any next_n, but three rows are often faster flattened.
+        (12, {1, 2, 4, 5, 8}),
     ],
 )
 def test_native_decode_gate_per_architecture(monkeypatch, family, expected_native):
