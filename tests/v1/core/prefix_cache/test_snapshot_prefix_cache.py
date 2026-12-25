@@ -984,6 +984,7 @@ class _CountingLRU(SnapshotLRU):
     """Counts the snapshots looked at to find victims."""
 
     visits = 0
+    num_queued = 0
 
     def __init__(self) -> None:
         super().__init__()
@@ -998,6 +999,7 @@ class _CountingLRU(SnapshotLRU):
         self.leaves = Leaves()
 
     def restore_order(self, node: Snapshot) -> None:
+        self.num_queued += 1
         visits = self.visits
         super().restore_order(node)
         self.visits = visits
@@ -1056,6 +1058,35 @@ def test_window_pressure_keeps_the_snapshot_at_a_fork(num_forks: int):
     for num_blocks, stays in ((20, num_forks > 0), (15, False)):
         tokens = [*prompt[: num_blocks * BS], *[3000] * BS]
         assert _hit(scheduler, tokens) == (num_blocks * BS if stays else 0)
+    _check(scheduler, quiescent=True)
+
+
+@pytest.mark.parametrize("num_shared", [4, 8])
+def test_snapshots_that_lose_the_same_block_go_in_one_pass(num_shared, monkeypatch):
+    """Thousands can need a shared window block. Queueing their parents, or going
+    through all children of the fork for each, stalled the scheduler."""
+    scheduler = _scheduler([FA, _swa(8 * BS)], 2000, retention_interval=None)
+    cache = _cache(scheduler)
+    policy = cache.eviction = _CountingLRU()
+    system = list(range(num_shared * BS))
+    for i in range(20):
+        _run(scheduler, _request(system + [1000 + i] * (7 * BS + 1)))
+    num_snapshots = len(cache.nodes)
+    fork = next(node for node in cache.nodes.values() if len(node.children) > 1)
+    num_read = 0
+    needed_below = cache._needed_below
+
+    def count(node: Snapshot) -> Sequence[int]:
+        nonlocal num_read
+        num_read += len(node.children)
+        return needed_below(node)
+
+    monkeypatch.setattr(cache, "_needed_below", count)
+    policy.num_queued = 0
+    scheduler.kv_cache_manager.evict_blocks({fork.blocks[1][0].block_id})
+    assert num_snapshots - len(cache.nodes) > 50
+    assert policy.num_queued <= 20
+    assert num_read <= num_snapshots
     _check(scheduler, quiescent=True)
 
 

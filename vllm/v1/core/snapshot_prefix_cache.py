@@ -20,7 +20,7 @@ import itertools
 import sys
 from bisect import bisect_left, bisect_right, insort
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
+from collections.abc import Container, Iterable, Iterator, Mapping, Sequence, Set
 from functools import partial
 
 from vllm.utils.gc_utils import gc_untrack, untracked_list
@@ -1076,7 +1076,12 @@ class SnapshotCache:
                 return users[1:] + users[:1]
         return []
 
-    def _drop(self, node: Snapshot, keep_keys: bool = False) -> None:
+    def _drop(
+        self,
+        node: Snapshot,
+        keep_keys: bool = False,
+        dropped_next: Container[Snapshot] = (),
+    ) -> None:
         """Stop resuming at `node`. Its only child takes over what it still
         needs. Without a child nothing needs it, unless a request extends it."""
         state_groups = self.layout.state_groups
@@ -1119,6 +1124,10 @@ class SnapshotCache:
                     del self.roots[root.key]
             groups = self.layout.cacheable_group_ids
             self._release({g: spare[g] for g in groups if spare[g]}, keep_keys)
+            if parent in dropped_next:
+                # Until then, do not search its place in the LRU order or go
+                # through its other children for each one that goes.
+                return
             if parent.resumable:
                 if state_groups or not parent.children:
                     self.eviction.restore_order(parent)
@@ -1182,12 +1191,16 @@ class SnapshotCache:
         # Lost their attention KV, as did all below them.
         dead: set[Snapshot] = set()
         gids = self.pool_gids[pool]
+        num_left = sum(pool.blocks[block_id].cache_ref_cnt for block_id in lost)
         for node in self.nodes.values():
+            if not num_left:
+                break
             for gid in gids:
                 blocks = node.blocks[gid]
                 found = [i for i, b in enumerate(blocks) if b.block_id in lost]
                 if not found:
                     continue
+                num_left -= len(found)
                 if gid in layout.tail_groups:
                     self._release({gid: [blocks.pop(i) for i in reversed(found)]})
                     continue
@@ -1215,7 +1228,7 @@ class SnapshotCache:
                 broken.update(dict.fromkeys(users))
         for node in sorted(broken, key=lambda n: n.position, reverse=True):
             if node.alive:
-                self._drop(node, keep_keys)
+                self._drop(node, keep_keys, dropped_next=broken)
 
     def clear(self) -> None:
         for node in self.nodes.values():
