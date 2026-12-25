@@ -527,6 +527,54 @@ def test_incompatible_output_is_a_miss(backend, mismatch):
     assert len(backend.store_client.store.registered) == 2
 
 
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("failure", ["exception", "malformed"])
+def test_lookup_failure_releases_publication_without_poisoning(
+    backend, shared, failure
+):
+    """A failed lookup submits no payload I/O and permits later Store operations."""
+    native = backend.store_client.store
+    lookup = native.batch_is_exist
+    put = native.batch_put_from_multi_buffers
+    lookup_failed = False
+    puts = []
+    settled = threading.Event()
+    releases = []
+
+    def failing_lookup(keys):
+        nonlocal lookup_failed
+        if not lookup_failed:
+            lookup_failed = True
+            if failure == "exception":
+                raise RuntimeError("lookup unavailable")
+            return []
+        return lookup(keys)
+
+    def record_put(*args):
+        puts.append(args[0])
+        return put(*args)
+
+    def release(safe):
+        releases.append(safe)
+        settled.set()
+
+    native.batch_is_exist = failing_lookup
+    native.batch_put_from_multi_buffers = record_put
+    value = torch.ones(2, 2)
+    backend.prepare_saves({"a": SPEC})
+    backend.save_output("a", value)
+    if shared:
+        backend.store_client.register_put_pool(value)
+    backend.submit_deferred(["a"], [value] if shared else None, release=release)
+    assert settled.wait(5)
+    assert not puts
+    assert releases == [True]
+    backend.reap()
+    backend.store_client.put_tensor("retry", value.clone())
+    loaded = backend.store_client.load_tensors({"retry": SPEC}, "cpu")
+    assert torch.equal(loaded["retry"], value)
+
+
 def test_partial_registration_rejection_releases_publication(backend):
     """A rejected header registration must not prevent a later publication."""
     native = backend.store_client.store
@@ -1064,6 +1112,8 @@ def test_demand_read_preserves_reservations_until_completion(
         (512, "poisoned"),
         (256, "unsafe-put"),
         (256, "reservation-race"),
+        (256, "fanout-error"),
+        (256, "warm-fanout-error"),
     ],
 )
 def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
@@ -1083,6 +1133,8 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
     observed = []
     registered = set()
     allow_failure = threading.Event()
+    abandoned = threading.Event()
+    fanout_error = outcome.endswith("fanout-error")
 
     class Engine:
         def get_rpc_port(self):
@@ -1105,6 +1157,8 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
 
         def batch_transfer_sync_write(self, session, sources, destinations, lengths):
             observed.extend(sources)
+            if fanout_error:
+                return -1
             for source, target, n in zip(sources, destinations, lengths, strict=True):
                 ctypes.memmove(target, source, n)
             return 0
@@ -1133,10 +1187,17 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
             if data["op"] == "complete_batch":
                 completed.set()
                 return {"items": [{"completed": True} for _ in data["items"]]}
+            if data["op"] == "cancel" and fanout_error:
+                abandoned.set()
+                return {"cancelled": True}
             raise AssertionError(data)
 
     class Native(MemoryStore):
         def batch_put_from_multi_buffers(self, keys, pointers, sizes, config):
+            if outcome == "warm-fanout-error":
+                return super().batch_put_from_multi_buffers(
+                    keys, pointers, sizes, config
+                )
             entered.set()
             assert finish.wait(5)
             assert pointers[0][1] == (
@@ -1162,6 +1223,9 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
     instance = worker.ECMooncakeWorker(config)
     instance.start_services()
     value = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    key = make_embedding_key(instance._output_store.namespace, "a")
+    if outcome == "warm-fanout-error":
+        client.put_tensor(key, value)
     poisoned = outcome.startswith("poisoned")
     quarantined = None
     if poisoned:
@@ -1170,7 +1234,7 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
         instance._producer_memory.poison(quarantined)
     metadata = ECMooncakeConnectorMetadata(
         pushes=[ECMooncakePushSpec("a", 16, (2, 2), "float32", "tcp://pd", "T", "R")],
-        store_candidates={"a": SPEC},
+        store_candidates={} if outcome == "warm-fanout-error" else {"a": SPEC},
     )
     try:
         instance.start_save_caches(metadata, {})
@@ -1195,10 +1259,26 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
         finally:
             sys.settrace(previous_trace)
         instance.build_connector_worker_meta()
-        assert entered.wait(5)
-        if outcome == "reservation-race":
+        if fanout_error:
+            assert abandoned.wait(5)
+            assert not completed.is_set()
+            # P2P failure must leave Store usable, including when PUT owns no lease.
+            assert client.batch_exists([key]) == [outcome == "warm-fanout-error"]
+            instance.get_finished(set())
+            if outcome == "warm-fanout-error":
+                assert not entered.is_set()
+                reusable = instance._producer_memory.stage([value])
+                assert reusable is not None
+                instance._producer_memory.release(reusable)
+                assert torch.equal(client.load_tensors({key: SPEC}, "cpu")[key], value)
+            else:
+                assert entered.wait(5)
+                assert instance._producer_memory.stage([value]) is None
+        elif outcome == "reservation-race":
+            assert entered.wait(5)
             assert not observed and not instance._output_store._deferred
         else:
+            assert entered.wait(5)
             assert completed.wait(5)  # PD is notified even while PUT is blocked.
             if outcome in {"pool", "unsafe-put"}:
                 assert instance._producer_memory.stage([value]) is None
@@ -1233,6 +1313,171 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
         assert instance._producer_memory.stage([value]) is None
     else:
         assert not registered
+
+
+@pytest.fixture
+def mooncake_source_transport(monkeypatch):
+    from vllm.distributed.ec_transfer.ec_connector.mooncake import transfer
+
+    class Engine:
+        def __init__(self):
+            self.registered = set()
+            self.reject_registration = False
+            self.reject_unregistration = False
+
+        def initialize(self, *args):
+            return 0
+
+        def get_rpc_port(self):
+            return 12345
+
+        def batch_register_memory(self, addresses, sizes):
+            if self.reject_registration:
+                return -1
+            self.registered.update(addresses)
+            return 0
+
+        def batch_unregister_memory(self, addresses):
+            if self.reject_unregistration:
+                return -1
+            self.registered.difference_update(addresses)
+            return 0
+
+    engine = Engine()
+    monkeypatch.setattr(transfer, "TransferEngine", lambda: engine)
+    transport = transfer.MooncakeTransfer("127.0.0.1", "tcp")
+    try:
+        yield transport, engine
+    finally:
+        transport.close()
+
+
+@pytest.mark.parametrize("mode", ["new", "shared", "same-batch", "same-batch-reverse"])
+def test_source_size_conflict_preserves_registration_ownership(
+    mooncake_source_transport, mode
+):
+    """A rejected batch must neither invent registrations nor leak shared refs."""
+    transport, engine = mooncake_source_transport
+    original, other = torch.ones(4), torch.ones(4)
+    if mode.startswith("same-batch"):
+        initial = []
+        conflicting = [other[:1], other]
+        if mode == "same-batch-reverse":
+            conflicting.reverse()
+    else:
+        initial = transport.acquire_sources(
+            [original, other] if mode == "shared" else [original]
+        )
+        conflicting = [other, original[:1]]
+    with pytest.raises(RuntimeError, match="changed size"):
+        transport.acquire_sources(conflicting)
+    if mode != "shared":
+        acquired = transport.acquire_sources([other, other])
+        assert other.data_ptr() in engine.registered
+        assert transport.release_sources(acquired)
+    assert transport.release_sources(initial)
+    assert not engine.registered
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_registration_failure_keeps_existing_owners(
+    mooncake_source_transport, retained
+):
+    """New registration failure preserves active and failed-unregister owners."""
+    transport, engine = mooncake_source_transport
+    original = torch.ones(4)
+    owner = weakref.ref(original)
+    initial = transport.acquire_sources([original])
+    if retained:
+        engine.reject_unregistration = True
+        assert not transport.release_sources(initial)
+        engine.reject_unregistration = False
+    engine.reject_registration = True
+    with pytest.raises(RuntimeError, match="source registration failed"):
+        transport.acquire_sources([original, torch.ones(4)])
+    del original
+    gc.collect()
+    assert owner() is not None
+    transport.close()
+    gc.collect()
+    assert owner() is None
+    assert not engine.registered
+
+
+@pytest.fixture
+def thread_start_failure(monkeypatch):
+    def reject_next(prefix):
+        start = threading.Thread.start
+        rejected = False
+
+        def start_or_reject(thread, *args, **kwargs):
+            nonlocal rejected
+            if thread.name.startswith(prefix) and not rejected:
+                rejected = True
+                raise RuntimeError("can't start new thread")
+            return start(thread, *args, **kwargs)
+
+        monkeypatch.setattr(threading.Thread, "start", start_or_reject)
+
+    return reject_next
+
+
+@pytest.mark.parametrize("failure", ["start", "tracking"])
+def test_fanout_rejects_unaccepted_tasks(monkeypatch, thread_start_failure, failure):
+    """A failed submission cannot run later or outlive its fanout."""
+    from vllm.distributed.ec_transfer.ec_connector.mooncake import worker
+
+    monkeypatch.setattr(worker, "ensure_mooncake_available", lambda: None)
+    instance = worker.ECMooncakeWorker(create_ec_vllm_config(ec_role="ec_producer"))
+    calls = []
+
+    def reject_tracking(index, future):
+        raise RuntimeError("tracking failed")
+
+    if failure == "start":
+        thread_start_failure("ec-mooncake-shard")
+    try:
+        with pytest.raises(worker._FanoutError):
+            instance._run_fanout(
+                [lambda: None, lambda: calls.append("old-write")],
+                reject_tracking if failure == "tracking" else None,
+            )
+        instance._run_fanout([lambda: None, lambda: None])
+    finally:
+        instance.close()
+    assert not calls
+
+
+def test_producer_submission_failure_retries_once(thread_start_failure):
+    """Retrying batch submission must not execute it twice."""
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.producer import (
+        ProducerPushManager,
+    )
+
+    manager = ProducerPushManager()
+    record, _ = manager.reserve(
+        ECMooncakePushSpec("a", 16, (2, 2), "float32", "tcp://pd", "T", "R"), Future
+    )
+    record.reservation_future.set_result([])
+    assert manager.bind_source("a", torch.ones(2, 2), None)
+    calls = []
+
+    def run_batch(records):
+        calls.append(records[0].spec.transfer_id)
+        manager.begin_writing(records[0])
+        manager.begin_notifying(records)
+        manager.complete(records)
+
+    thread_start_failure("review-producer")
+    with ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="review-producer"
+    ) as pool:
+        with pytest.raises(RuntimeError, match="can't start"):
+            manager.submit_batches(pool, run_batch)
+        manager.submit_batches(pool, run_batch)
+    assert calls == ["T"]
+    assert not manager.poll()
+    assert not manager.pending
 
 
 def test_producer_pool_orders_each_copy_stream_after_initial_allocation(monkeypatch):
