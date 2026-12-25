@@ -67,7 +67,7 @@ Upper stages may call the owner's check early to short-circuit before expensive 
 
 - A renderer keeps template text and client text apart and chooses how each is encoded per call (design principle 5), so a control-token spelling in user content stays text. Which added tokens client text may still match is a fact of the vocabulary: none at all when control tokens are not flagged special, only the non-special ones when those are ordinary text pieces. Segment boundaries follow the reference encoder.
 - Content the model produced and the client replays, such as malformed tool-call `arguments` in assistant history, is rendered best-effort rather than rejected, even when the model's reference encoder raises on it; a 400 here breaks every later turn of the conversation. Design principle 7 covers unimplemented request options, not replayed content.
-- JSON in prompts uses the template's separators and the workspace's standard serializer; do not emulate Python's float or repr spelling.
+- JSON in prompts uses the template's separators and the workspace's standard serializer; do not emulate Python's float or repr spelling. The HF renderer is the exception: it spells floats as Python does, so that tool-call arguments replayed in history keep the prefix cache.
 - Stop tokens come from the shared EOS resolution over the checkpoint's generation and tokenizer configs; a renderer adds no stop-token enforcement of its own.
 
 ## Parsers
@@ -108,6 +108,7 @@ Upper stages may call the owner's check early to short-circuit before expensive 
     - Identify the failed operation and the offending value or resource (socket endpoint, file path, flag or environment variable) where safe to disclose. Add context at the layer that still knows it. When callers repeat the same context, put it in the shared operation so all callers get it by default.
     - Preserve the typed source when adding context. For repeated conversions with extra context, consider `thiserror_ext::ContextInto`. In application code already returning `anyhow::Result`, use `anyhow::Context`. Give context separate fields only when a caller needs to inspect them.
     - When turning an error with a possible source chain into a client message, log or trace field, use `as_report()` or `to_report_string()` from `thiserror_ext::AsReport`. A leaf error may use `Display`.
+    - Errors keep their full chain through every layer, the gRPC hop to a remote worker included; do not redact or replace the text on the way. Only the HTTP boundary decides what a client sees: `ApiError::to_error_response` runs the message through `sanitize_message`, as Python does, and logs use `to_unsanitized_error_response`.
     - HTTP handlers return `Result<Response, ApiError>` and propagate failures with `?`. Express "unsupported" with an existing typed error variant mapped at the boundary, not an `Option` stacked on a `Result`.
     - For `Error` variants that are primarily free-form text, prefer a struct variant with a `message: String` field. `thiserror_ext::Macro` will auto-derive `foo!(...)` and `bail_foo!(...)` helper macros from that shape.
         - Use `foo!(...)` when you need to construct an error value inside an expression, such as `Err(foo!(...))`, `.ok_or_else(|| foo!(...))`, or `Err::<(), _>(foo!(...))?`.

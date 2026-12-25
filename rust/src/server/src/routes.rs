@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-mod abort_requests;
 mod anthropic;
 mod cache;
 mod checkpoint;
@@ -16,16 +15,13 @@ mod lora;
 mod metrics;
 pub(crate) mod openai;
 mod output_log;
-mod pause;
 mod profile;
 pub(super) mod render;
+mod rl;
 mod server_info;
 mod sleep;
 mod tokenize;
 mod version;
-mod weight_checker;
-mod weight_transfer;
-mod world_size;
 
 use std::sync::Arc;
 
@@ -41,6 +37,7 @@ use vllm_llm::{EngineTask, PoolingTask};
 
 use crate::middleware;
 use crate::routes::openai::utils::types::{ErrorDetail, ErrorResponse};
+use crate::routes::rl::{abort_requests, pause, weight_checker, weight_transfer, world_size};
 use crate::state::AppState;
 use crate::utils::Json;
 
@@ -278,6 +275,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
                 "/shutdown_weight_transfer_engine",
                 post(weight_transfer::shutdown_weight_transfer_engine),
             )
+            .route("/stage_weights", post(weight_transfer::stage_weights))
             .route(
                 "/start_weight_update",
                 post(weight_transfer::start_weight_update),
