@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import contextlib
+import ctypes
 import itertools
 import json
 import logging
@@ -7352,6 +7353,7 @@ def test_shared_mla_keys_isolate_incompatible_layouts(
         != other.token_dbs[g].store_layout.key_for(0, h)
     } == changed_groups
 
+
 def test_block_checksum_moves_with_its_kv_through_the_store(monkeypatch):
     """With KV checksums, a store value carries its block's checksum, so
     loading the value into another block brings the checksum to that block's
@@ -7419,6 +7421,7 @@ def test_remove_blocks_removes_the_stored_keys_by_force(monkeypatch):
     """With KV checksums, blocks are removed under the keys they are stored
     under (namespaced apart from values without checksums), even while
     leased; a key a rank never stored is not a failure."""
+
 
 def checksum_store(monkeypatch):
     store = MagicMock()

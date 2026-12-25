@@ -292,7 +292,6 @@ vLLM also drops the affected chunks from every tier and asks the P2P peer that s
 - **Supported layouts:** full-attention groups whose block size equals the hash block size, without `canonical_layout`, the replicated layout, or HiSparse. Other setups log a warning and load KV unverified.
 - **Sync loads:** `sync_load_budget_bytes` is ignored, since only asynchronous loads are verified.
 
-
 ## CPU cache occupancy metrics
 
 The CPU tier publishes five gauges, and they answer different questions. The `usage` family counts chunks that an unfinished transfer pins, so it drops back to 0.0 once the tier is full of KV that nobody is reading. The resident family counts what the pool holds at all. The retained gauge counts the part of it that a `cpu.retain` lease keeps out of eviction.

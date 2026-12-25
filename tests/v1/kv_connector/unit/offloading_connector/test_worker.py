@@ -1399,6 +1399,7 @@ def test_register_mamba_cache_block_stride_exceeds_page():
     assert (cache[3] != 0).all()
     assert not cache[:3].any() and not cache[4:].any()
 
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
 def test_kv_checksums_are_offloaded_with_the_kv():
     """With KV checksums, every group offloads the per-block checksum buffer

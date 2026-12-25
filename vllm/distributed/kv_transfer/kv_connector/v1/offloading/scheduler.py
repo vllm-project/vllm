@@ -2433,6 +2433,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 continue
             stride = group.hashes_per_chunk
             for position in positions:
+                if not (0 <= position < len(hashes)):
+                    continue
                 # A chunk's key is the hash of its last block. An offloaded
                 # partial-tail chunk is keyed by its final (partial) block's
                 # hash.

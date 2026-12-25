@@ -483,8 +483,8 @@ class KVChecksumScheduler:
     def _verify(self, req_id: str, pending: _Pending) -> bool:
         """Verify a finished load and notify its store of mismatched blocks.
 
-        ``False`` adds the request to ``failed_recving``, so
-        ``Scheduler._handle_failed_recving`` fails the request rather than
+        `False` adds the request to `failed_recving`, so
+        `Scheduler._handle_failed_recving` fails the request rather than
         let it run on KV that does not match the checksums.
         """
         mismatches, unverified = self._compare(pending)

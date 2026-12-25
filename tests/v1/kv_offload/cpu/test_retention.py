@@ -1252,7 +1252,8 @@ def test_discard_drops_retained_and_defers_in_use_chunks(
     _store(mgr, [k1, k2], retain="L1")
     _store(mgr, [k3])
     loader = _ctx()
-    mgr.prepare_load([k2], loader)
+    mgr.on_new_request(loader)
+    mgr.prepare_load([k2], positions_for([k2]), loader)
     list(mgr.take_events())
 
     mgr.discard([k1, k2, _key(9)])
@@ -1265,6 +1266,7 @@ def test_discard_drops_retained_and_defers_in_use_chunks(
     assert len(mgr._free_list) == 1
 
     mgr.complete_load([k2], loader)
+    mgr.on_request_finished(loader)
     assert [e.keys for e in mgr.take_events() if e.removed] == [[k2]]
     assert _retained(mgr) == 0
     assert len(mgr._free_list) == 2
