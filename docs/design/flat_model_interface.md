@@ -1,99 +1,103 @@
 # Flat Model Interface
 
-In DeepSeek V3.2, the first decoder layer normalizes token embeddings before passing them to attention. The NVIDIA implementation can do that normalization inside the embedding lookup, before the first layer even runs. How can a hardware backend move work across a layer boundary?
+## Motivation
 
-**The unit of hardware specialization in Flat Model is the whole model.** Implementations share an interface with the model runner. Each backend can define its own internal layer interfaces and express fusion, communication and kernel selection directly in the forward pass.
+When most models are variations of the same dense Transformer, sharing a forward pass is a good way to move fast. An optimization in a common layer or a compiler pass can benefit dozens of models at once.
 
-## Why the boundary matters
+Two things have changed.
 
-Consider a single token. The first decoder layer needs the embedding twice. Attention takes the normalized vector, while the residual connection carries the original vector around attention.
+**Model architectures have become more complex.** A decoder can mix dense and sparse attention, carry several residual streams between layers, and route tokens to experts on different GPUs. An optimization that works well on one GPU may require moving work across layer boundaries on another. It gets harder to agree on a single way to divide the model into operations.
 
-```text
-token ID
-   |
-   v
-embedding lookup
-   |
-   +--------------------------+
-   |                          |
-   v                          |
-RMSNorm                       | residual
-   |                          |
-   v                          |
-attention                     |
-   |                          |
-   +------------> add <-------+
-```
+**Writing specialized code has become cheaper.** AI coding agents can quickly adapt a forward pass or generate a new kernel. Extending a shared abstraction still requires understanding its other callers and checking for regressions across models and hardware backends.
 
-The usual interface passes a single tensor from the embedding lookup to the decoder layer. Fusing the two operations requires information to flow in both directions. The lookup needs the first layer's normalization weights, and the layer needs a way to accept both vectors.
+We want to try several implementations, measure them on the target hardware, and discard the ones that don't work. If every experiment has to fit a shared abstraction, we pay much of the cost of generalizing an optimization before we know whether it works.
 
-The NVIDIA implementation changes both sides of this interface. When the GPU holds the full, unquantized embedding table, the model passes the first layer's RMSNorm weights to [`fused_embed_norm`][vllm.model_executor.layers.fused_embed_norm.fused_embed_norm]. One kernel reads the embedding and produces both vectors.
+**Flat Model gives developers the freedom to iterate on one model and one hardware backend at a time.** Implementations share an interface with the model runner. Each backend controls the forward pass behind that interface.
 
 ```text
-      token ID         first layer's RMSNorm weights
-          |                         |
-          v                         v
-     +-----------------------------------+
-     |         fused_embed_norm          |
-     +-----------------------------------+
-          |                         |
-  original embedding       normalized embedding
-   (hidden_states)              (attn_in)
-          |                         |
-          v                         v
-       residual                 attention
+Specialize each operation             Specialize the model
+
+Model runner                          Model runner
+  |                                     |
+  +-- Shared forward                    +-- NVIDIA forward
+        |                               |     +-- NVIDIA kernels
+        +-- NVIDIA kernels              +-- AMD forward
+        +-- AMD kernels                 |     +-- AMD kernels
+        +-- Intel XPU kernels           +-- Intel XPU forward
+                                              +-- Intel XPU kernels
 ```
 
-The first layer uses `attn_in` directly, saving a kernel launch and a second read of the embedding. Subsequent layers receive no `attn_in` and apply their own normalization.
+## Where should a fused kernel begin and end?
 
-When tensor parallelism splits the vocabulary across GPUs, a GPU may not hold the requested token's embedding. The model first combines the lookup results across GPUs, then the first layer applies RMSNorm. The AMD implementation also keeps lookup and normalization separate. Its decoder layer has no `attn_in` argument.
+Consider DeepSeek V4. The [model registry](../contributing/model/registration.md) maps the architecture to the `vllm.models.deepseek_v4` package. When vLLM asks for `DeepseekV4ForCausalLM`, the package selects a class for the current platform. To see why the choice belongs at the model level, follow three fusion decisions in the decoder.
 
-The fusion is explicit in the model code. It works without a full-graph `torch.compile` pass, and vLLM can capture the fused kernel in a [CUDA graph](cuda_graphs.md).
+### Preparing queries and updating the KV cache
 
-## How vLLM selects an implementation
+Before computing attention scores, the model normalizes each query head and applies rotary position embeddings (RoPE). It also applies RoPE to part of the current token's KV vector, quantizes the remaining elements and writes the result to the sliding-window cache.
 
-The [model registry](../contributing/model/registration.md) maps an architecture name to a module and a class name. For DeepSeek V3.2, the module is a package that exports a different class depending on the current platform.
+For the `fp8_ds_mla` cache format, the NVIDIA and Intel XPU implementations divide this work differently. Each box below represents one kernel launch.
 
 ```text
-                   DeepseekV32ForCausalLM
-                             |
-                       model registry
-                             |
-                             v
-                  vllm.models.deepseek_v32
-                             |
-            +----------------+----------------+
-            |                |                |
-           CUDA             ROCm            other
-            |                |                |
-            v                v                v
-       nvidia/model.py   amd/model.py   generic DeepSeek V3
+NVIDIA CUDA
++------------------------------------------------------+
+| Q   RMSNorm -> RoPE                                  |
+| KV  RoPE -> FP8 quantization -> cache write          |
++------------------------------------------------------+
+
+Intel XPU
++---------------------+      +-------------------------+
+| Q   RMSNorm -> RoPE |      |                         |
+| KV  RoPE            | ---> | FP8 quantize -> write   |
++---------------------+      +-------------------------+
+                   temporary KV buffer
 ```
 
-The package chooses the implementation at import time. The NVIDIA model checks the embedding table layout at initialization. At each forward pass, it can also receive embeddings directly, in which case it skips the lookup entirely.
+The CUDA kernel writes directly to the cache. On XPU, the first kernel stores the rotated KV vector in a temporary buffer. This lets the XPU implementation reuse an existing Triton kernel for quantization and cache insertion.
 
-The platform check stays in the package entry point. The NVIDIA and AMD implementations can evolve their decoder layers independently while sharing the same language model wrapper and its implementation of `compute_logits`.
+Both implementations fit behind the same function. The caller gets the prepared queries and can read the updated cache. It never sees the temporary buffer.
 
-## What the runner sees
+### Fusing across decoder layers
 
-Flat Model uses vLLM's existing model protocols. [`VllmModel`][vllm.model_executor.models.interfaces_base.VllmModel] defines how to construct a model, request embeddings with `embed_input_ids` and run `forward`. [`VllmModelForTextGeneration`][vllm.model_executor.models.interfaces_base.VllmModelForTextGeneration] adds `compute_logits`.
+DeepSeek V4 uses manifold-constrained hyper-connections (mHC). Each decoder layer carries several residual streams. At the end of a layer, an mHC **post** operation mixes the feed-forward output back into those streams. At the start of the next layer, an mHC **pre** operation combines the streams into the input for attention.
 
-Why separate `forward` from `compute_logits`? Consider a batch with one decode token for request A and a three-token prompt for request B. The model returns four rows of hidden states. For ordinary next-token sampling, the runner needs logits only for the last token of each request.
+The post operation of one layer feeds directly into the pre operation of the next. They belong to different calls to `layer.forward`. To fuse them, the model can defer the post operation to the next layer.
 
 ```text
-Model runner                                  Model
-
-input_ids, positions  --------------------->  forward
-[A0, B0, B1, B2]      <---------------------  hidden states
-        |
-select rows 0 and 3
-        |
-        v
-[A0, B2]              --------------------->  compute_logits
-                      <---------------------  logits for A and B
-sample one token per request
+                  Layer i           |         Layer i + 1
+                                    |
+Separate     feed-forward -> post   |   pre -> RMSNorm -> attention
+                                    |
+Deferred     feed-forward           |   post + pre -> RMSNorm -> attention
+                                    |
 ```
 
-In [Model Runner V2](model_runner_v2.md), `ModelState` handles model-specific input preparation and row selection. Its default sampling path selects `hidden_states[input_batch.logits_indices]` and passes those rows to `compute_logits`. Here, `logits_indices` is `[0, 3]`, so vLLM skips the vocabulary projection for B0 and B1.
+Now layer `i` must return enough information to finish its own computation. It passes the feed-forward output, residual streams and mixing coefficients to layer `i + 1`. The model also has to finish the last post operation itself because there is no next layer.
 
-The runner can select A0 and B2 because it knows where each request ends. The model can fuse the embedding lookup with RMSNorm because it knows how the weights are distributed and how the first layer consumes them. Changing that fusion leaves the runner's batching and sampling logic untouched.
+Should the fusion also include the RMSNorm that prepares the attention input? The NVIDIA decoder passes the RMSNorm weights to its TileLang mHC implementation. Intel XPU calls RMSNorm separately. On AMD, the decoder can fold RMSNorm into mHC when the selected kernels support the model's hidden size, or run it separately.
+
+Flat Model lets the author change the kernel, the values returned by each layer and the loop over layers together.
+
+### Fusing most of a decoder layer
+
+DeepSeek V4 Pro has an optional AMD decode path that goes further. For eligible decode batches on CDNA 4 GPUs with eight-way tensor parallelism, the `--monokernel` path uses two persistent kernels for most of the layer's work. Each kernel performs several stages of computation in a single launch.
+
+```text
+First kernel       Mix residuals, prepare queries and update the KV cache
+      |
+      v
+vLLM               Run the compressor and, where needed, the indexer
+      |
+      v
+Second kernel      Compute attention, combine results across GPUs,
+                   run the mixture of experts and combine its results
+```
+
+The second kernel spans attention, communication and expert computation. A shared forward pass that always called attention and the experts separately would have to make an exception for this path. Here the AMD decoder can select it for eligible steps and keep its regular implementation for other batches. The NVIDIA and XPU decoders need no changes.
+
+## What stays common?
+
+For text generation, the [model runner](model_runner_v2.md) calls [`forward`][vllm.model_executor.models.interfaces_base.VllmModel] to obtain hidden states, selects the rows needed for sampling and passes them to [`compute_logits`][vllm.model_executor.models.interfaces_base.VllmModelForTextGeneration]. The runner can use the same batching and sampling logic across all three platforms.
+
+The model author can express fusions directly in the forward pass. This makes it possible to test them in eager execution and use [breakable CUDA graphs](cuda_graphs.md) without relying on a full-graph `torch.compile` pass to discover those fusions.
+
+Separate implementations have a maintenance cost. A correctness fix in one decoder may need to be applied to another. The NVIDIA and XPU implementations share the surrounding attention code because they agree on what the query and cache update must return. When an experiment changes what passes between layers, developers can first try it in one model and use the results to decide what to generalize.
