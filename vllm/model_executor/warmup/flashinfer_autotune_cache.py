@@ -4,13 +4,13 @@
 
 import os
 import tempfile
+from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import vllm.envs as envs
 from vllm.config import (
-    CacheConfig,
     EPLBConfig,
     MultiModalConfig,
     ParallelConfig,
@@ -21,25 +21,12 @@ from vllm.config.utils import hash_config, hash_factors, normalize_value
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
+    import torch
+
     from vllm.distributed.parallel_state import GroupCoordinator
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = init_logger(__name__)
-
-
-def _normalize_cache_config_for_hash(cache_config: CacheConfig) -> CacheConfig:
-    """Normalize cache config for hashing"""
-    if cache_config.mamba_block_size is None and cache_config.kv_cache_layout is None:
-        return cache_config
-    normalized = replace(cache_config, mamba_block_size=None)
-    # replace() drops init=False fields; this one selects different kernels.
-    object.__setattr__(
-        normalized,
-        "sliding_window_cache_dtype",
-        cache_config.sliding_window_cache_dtype,
-    )
-    assert normalized.kv_cache_layout is None
-    return normalized
 
 
 def _normalize_parallel_config_for_hash(
@@ -63,6 +50,62 @@ def _normalize_parallel_config_for_hash(
     if eplb_config == norm_eplb_config:
         return parallel_config
     return replace(parallel_config, eplb_config=norm_eplb_config)
+
+
+def _flashinfer_identity() -> object:
+    try:
+        from flashinfer.autotuner.autotuner import _collect_metadata
+    except ImportError:
+        try:
+            from flashinfer import __version__ as flashinfer_version
+        except ImportError:
+            flashinfer_version = ""
+        from vllm.platforms import current_platform
+
+        return flashinfer_version, current_platform.get_device_capability()
+    return _collect_metadata()
+
+
+def linear_kernels(
+    model: "torch.nn.Module",
+) -> Iterator[tuple["torch.nn.Module", object]]:
+    """Yield each layer with the linear kernel of its quant method or scheme."""
+    for module in model.modules():
+        for holder_name in ("quant_method", "scheme"):
+            kernel = getattr(getattr(module, holder_name, None), "kernel", None)
+            if kernel is not None:
+                yield module, kernel
+
+
+def _flashinfer_autotune_skip_ops(
+    vllm_config: VllmConfig, model: "torch.nn.Module"
+) -> set[str] | None:
+    if envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS is not None:
+        return set(envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS) or None
+
+    from vllm.model_executor.kernels.linear import FlashInferCuteDslNvFp4LinearKernel
+
+    skip_ops: set[str] = set()
+    model_config = vllm_config.model_config
+    if (
+        vllm_config.cache_config.enable_extensible_kv_cache
+        and model_config is not None
+        and model_config.use_mla
+    ):
+        # The trtllm-gen MLA decode sweep reads arbitrary block ids, which
+        # an extensible KV cache has not committed yet.
+        skip_ops.add("trtllm_batch_decode_mla")
+    for _, kernel in linear_kernels(model):
+        # CuTe-DSL mm_fp4 tuning JIT-compiles every tactic and its
+        # fallback is already the heuristic; all mm_fp4 backends share
+        # the "fp4_gemm" op name, so skip only when cute-dsl is selected.
+        if isinstance(kernel, FlashInferCuteDslNvFp4LinearKernel):
+            skip_ops.add("fp4_gemm")
+    return skip_ops or None
+
+
+def flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
+    return _flashinfer_autotune_skip_ops(runner.vllm_config, runner.get_model())
 
 
 def _flashinfer_mm_encoder_autotune_hash(
@@ -97,20 +140,34 @@ def get_flashinfer_mm_encoder_autotune_config(
     return mm_config
 
 
-def flashinfer_autotune_cache_hash(runner: "GPUModelRunner") -> str:
+def _normalize_config_factors_for_hash(
+    vllm_config: VllmConfig, factors: dict[str, object]
+) -> None:
+    cache_factors = cast(dict[str, object], factors["cache"])
+    cache_factors["mamba_block_size"] = None
+    cache_factors["kv_cache_layout"] = None
+    if vllm_config.model_config is not None:
+        model_factors = cast(dict[str, object], factors["model"])
+        for name in (
+            "enable_sleep_mode",
+            "enable_cumem_allocator",
+            "language_model_only",
+            "mm_limit_per_prompt",
+            "mm_enable_mm_embeds",
+        ):
+            model_factors.pop(name, None)
+
+
+def flashinfer_autotune_config_hash(
+    vllm_config: VllmConfig, model: "torch.nn.Module"
+) -> str:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
-    vllm_config: VllmConfig = runner.vllm_config
-    cache_config = _normalize_cache_config_for_hash(vllm_config.cache_config)
     parallel_config = _normalize_parallel_config_for_hash(vllm_config.parallel_config)
-    updates: dict[str, object] = {}
-    if cache_config is not vllm_config.cache_config:
-        updates["cache_config"] = cache_config
     if parallel_config is not vllm_config.parallel_config:
-        updates["parallel_config"] = parallel_config
-    if updates:
-        vllm_config = replace(vllm_config, **updates)
+        vllm_config = replace(vllm_config, parallel_config=parallel_config)
     factors = vllm_config.compile_factors(include_version=False)
+    _normalize_config_factors_for_hash(vllm_config, factors)
     mm_config = get_flashinfer_mm_encoder_autotune_config(vllm_config)
     if mm_config is not None:
         factors["flashinfer_mm_encoder_autotune"] = (
@@ -128,11 +185,20 @@ def flashinfer_autotune_cache_hash(runner: "GPUModelRunner") -> str:
         and not envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY
         and any(
             isinstance(m, RoutedExperts) and m.supports_precomputed_routing
-            for m in runner.get_model().modules()
+            for m in model.modules()
         )
     ):
         factors = {**factors, "moe_routed": True}
+    factors = {
+        **factors,
+        "flashinfer": _flashinfer_identity(),
+        "skip_ops": sorted(_flashinfer_autotune_skip_ops(vllm_config, model) or ()),
+    }
     return hash_factors(factors)
+
+
+def flashinfer_autotune_cache_hash(runner: "GPUModelRunner") -> str:
+    return flashinfer_autotune_config_hash(runner.vllm_config, runner.get_model())
 
 
 def flashinfer_autotune_root() -> Path:
@@ -173,17 +239,28 @@ def resolve_rank_flashinfer_autotune_file(runner: "GPUModelRunner") -> Path:
     )
 
 
-def use_flashinfer_autotune_v2(runner: "GPUModelRunner") -> bool:
+def is_flashinfer_autotune_enabled(vllm_config: VllmConfig) -> bool:
+    from vllm.platforms import current_platform
+    from vllm.utils.flashinfer import has_flashinfer
+
+    return (
+        vllm_config.kernel_config.enable_flashinfer_autotune
+        and has_flashinfer()
+        and current_platform.has_device_capability(90)
+    )
+
+
+def is_flashinfer_autotune_v2_enabled(vllm_config: VllmConfig) -> bool:
     from vllm.distributed.parallel_state import get_node_count, get_world_group
     from vllm.utils.flashinfer import has_flashinfer_autotune_v2
 
     # Elastic EP transfers tuning state to joining workers with v1
     # save_configs/load_configs, which do not export managed-store winners.
-    if runner.vllm_config.parallel_config.enable_elastic_ep:
+    if vllm_config.parallel_config.enable_elastic_ep:
         return False
     # PP stages profile independently. Keep their group-scoped v1 files until
     # managed-cache reads and publishes can be isolated across tuning groups.
-    if runner.vllm_config.parallel_config.pipeline_parallel_size > 1:
+    if vllm_config.parallel_config.pipeline_parallel_size > 1:
         return False
     if not has_flashinfer_autotune_v2():
         return False
@@ -206,6 +283,10 @@ def use_flashinfer_autotune_v2(runner: "GPUModelRunner") -> bool:
         )
         return False
     return True
+
+
+def use_flashinfer_autotune_v2(runner: "GPUModelRunner") -> bool:
+    return is_flashinfer_autotune_v2_enabled(runner.vllm_config)
 
 
 def resolve_flashinfer_autotune_v2_root() -> Path | None:

@@ -81,6 +81,19 @@ Caveats to keep in mind when interpreting them:
 
 --8<-- "gen:metrics-simple-kv-offload"
 
+## Offloading Connector Metrics
+
+The `OffloadingConnector` metrics (`vllm:kv_offload_*`) are described in the KV
+offloading guide:
+
+- [transfers and lookups](../features/kv_offloading_usage.md#transfer-and-lookup-metrics)
+- [CPU tier occupancy](../features/kv_offloading_usage.md#cpu-cache-occupancy-metrics)
+- [CPU chunk evictions](../features/kv_offloading_usage.md#cpu-chunk-eviction-metrics)
+- [KV hint actions](../features/kv_offloading_usage.md#kv-hint-action-metrics) and [keys](../features/kv_offloading_usage.md#kv-hint-key-metrics)
+- [tiering](../features/kv_offloading_usage.md#tiering-metrics)
+- [readiness](../features/kv_offloading_usage.md#readiness-metrics)
+- [configuration](../features/kv_offloading_usage.md#info-metric-labels)
+
 ## Model Flops Utilization (MFU) Performance Metrics
 
 These metrics are available via `--enable-mfu-metrics`:
@@ -109,7 +122,7 @@ Each family key overrides a group of related histograms:
 | `request_latency` | `vllm:e2e_request_latency_seconds`, `vllm:request_queue_time_seconds`, `vllm:request_inference_time_seconds`, `vllm:request_prefill_time_seconds`, `vllm:request_decode_time_seconds` |
 | `time_to_first_token` | `vllm:time_to_first_token_seconds` |
 | `inter_token_latency` | `vllm:inter_token_latency_seconds`, `vllm:request_time_per_output_token_seconds` |
-| `iteration_tokens` | `vllm:iteration_tokens_total` |
+| `iteration_tokens` | `vllm:iteration_tokens_total`, `vllm:cudagraph_step_tokens` |
 | `request_params_n` | `vllm:request_params_n` |
 | `request_num_preemptions` | `vllm:request_num_preemptions` |
 | `request_tokens` | `vllm:request_prompt_tokens`, `vllm:request_generation_tokens`, `vllm:request_max_num_generation_tokens`, `vllm:request_params_max_tokens`, `vllm:request_prefill_kv_computed_tokens` |

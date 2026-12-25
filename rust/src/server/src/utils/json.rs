@@ -73,16 +73,20 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
     type Rejection = ApiError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        if !json_content_type(req.headers()) {
-            return Err(JsonRejection::from(MissingJsonContentType::default()).into());
-        }
-        let bytes = Bytes::from_request(req, state).await.map_err(JsonRejection::from)?;
-        Self::from_bytes(&bytes)
+        Self::from_bytes(&read_json_body(req, state).await?)
     }
 }
 
-/// Like `Option<axum::Json<T>>`: no body when the request has no
-/// `Content-Type`.
+/// The body of a request declared as JSON.
+async fn read_json_body<S: Send + Sync>(req: Request, state: &S) -> Result<Bytes, ApiError> {
+    if !json_content_type(req.headers()) {
+        return Err(JsonRejection::from(MissingJsonContentType::default()).into());
+    }
+    Ok(Bytes::from_request(req, state).await.map_err(JsonRejection::from)?)
+}
+
+/// Like FastAPI's optional body: no body when the request has no
+/// `Content-Type`, an empty body or a JSON `null`.
 impl<T: DeserializeOwned, S: Send + Sync> OptionalFromRequest<S> for Json<T> {
     type Rejection = ApiError;
 
@@ -90,7 +94,12 @@ impl<T: DeserializeOwned, S: Send + Sync> OptionalFromRequest<S> for Json<T> {
         if req.headers().get(header::CONTENT_TYPE).is_none() {
             return Ok(None);
         }
-        <Self as FromRequest<S>>::from_request(req, state).await.map(Some)
+        let bytes = read_json_body(req, state).await?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let Json(body) = Json::<Option<T>>::from_bytes(&bytes)?;
+        Ok(body.map(Json))
     }
 }
 
