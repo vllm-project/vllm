@@ -256,6 +256,10 @@ change media loading and preprocessing. See [the security guide](../../usage/sec
 
 ### Cache options
 
+Sequence pooling with `MEAN` or `CLS` recomputes the full prompt because it
+needs hidden states from the prefix. These requests skip both local and
+offloaded KV cache reads.
+
 The offline `LLM.encode`, `LLM.embed`, `LLM.classify`, and `LLM.score` methods
 and the supported online pooling requests accept `cache_salt` to separate
 prefix-cache entries between callers. Use an unpredictable value when callers
