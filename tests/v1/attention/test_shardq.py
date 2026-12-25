@@ -586,6 +586,9 @@ def _check_builder_shardq_route(rank, world, port, hisparse=False):
         from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
             ROCMAiterMLASparseBackend as backend,
         )
+        from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+            ROCMAiterMLASparseMetadata,
+        )
 
         # ROCm turns ShardQ off from AITER's 16-head tile up.
         num_heads = 8 * world
@@ -690,16 +693,18 @@ def _check_builder_shardq_route(rank, world, port, hisparse=False):
                 if rocm and enabled:
                     # The ROCm builder narrows the paged KV fields to this
                     # rank's ShardQ tokens.
+                    assert isinstance(metadata, ROCMAiterMLASparseMetadata)
                     split = metadata.shardq
                     rows = split.local_token_ids + split.num_decode_tokens
                     local = split.attn_metadata
+                    assert isinstance(local, ROCMAiterMLASparseMetadata)
                     assert 0 < local.num_actual_tokens == rows.numel()
-                    assert int(local.paged_kv_indptr[0]) == 0
+                    local_indptr = local.paged_kv_indptr
+                    full_indptr = metadata.paged_kv_indptr
+                    assert local_indptr is not None and full_indptr is not None
+                    assert int(local_indptr[0]) == 0
                     torch.testing.assert_close(
-                        local.paged_kv_indptr.diff(),
-                        metadata.paged_kv_indptr.diff()[rows],
-                        atol=0,
-                        rtol=0,
+                        local_indptr.diff(), full_indptr.diff()[rows], atol=0, rtol=0
                     )
 
             if hisparse:
