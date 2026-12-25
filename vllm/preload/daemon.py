@@ -10,6 +10,7 @@ import socket
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -28,16 +29,22 @@ from vllm.preload.protocol import (
     WeightCacheUnavailableError,
     check_ipc_quant_support,
     ensure_private_socket_dir,
+    get_current_device_uuid,
     get_vault_socket_path,
     verify_peer_is_owner,
     verify_socket_owner,
 )
 from vllm.preload.utils import (
+    build_weight_cache_key,
     collect_tensors,
     export_model_attrs,
     exported_weight_bytes,
+    format_daemon_role,
 )
 from vllm.preload.weight_seed.utils import build_manifest, manifest_dtype
+
+if TYPE_CHECKING:
+    from vllm.config import ModelConfig, VllmConfig
 
 logger = init_logger(__name__)
 _CLIENT_TIMEOUT_S = 10.0
@@ -265,26 +272,42 @@ def _materialize_for_vault(model: nn.Module, cache_key: WeightCacheKey) -> Vault
     )
 
 
-_PENDING_VAULT_DEPOSITS: list[tuple[nn.Module, VaultTarget]] = []
+def vault_target_from_config(
+    vllm_config: "VllmConfig",
+    model_config: "ModelConfig",
+    *,
+    is_draft: bool = False,
+) -> VaultTarget | None:
+    """Return a `VaultTarget` if `ipc_cache` is configured and a local vault exists."""
+    from vllm.model_executor.model_loader.utils import get_draft_load_config
+
+    load_config = (
+        get_draft_load_config(vllm_config) if is_draft else vllm_config.load_config
+    )
+    if load_config is None or load_config.load_format != "ipc_cache":
+        return None
+    extra = load_config.model_loader_extra_config or {}
+    socket_path: str | None = extra.get("socket_path")
+    socket_dir: str | None = extra.get("socket_dir")
+    path = socket_path or get_vault_socket_path(socket_dir)
+    if not os.path.exists(path):
+        return None
+    return VaultTarget(
+        socket_path=path,
+        slot=(get_current_device_uuid(), format_daemon_role(is_draft)),
+        cache_key=build_weight_cache_key(vllm_config, model_config, is_draft=is_draft),
+        strict_perms=socket_path is None and socket_dir is None,
+        timeout_s=float(extra.get("state_timeout_s", 300.0)),
+    )
 
 
-def schedule_vault_deposit(model: nn.Module, target: VaultTarget) -> None:
-    """Queue a synchronously loaded model to be materialized into `WeightVault`."""
-    _PENDING_VAULT_DEPOSITS.append((model, target))
-
-
-def flush_vault_deposits() -> None:
-    """Materialize and deposit any queued models into `WeightVault` before profiling."""
-    if not _PENDING_VAULT_DEPOSITS:
-        return
-    pending = list(_PENDING_VAULT_DEPOSITS)
-    _PENDING_VAULT_DEPOSITS.clear()
-    for model, target in pending:
-        try:
-            entry = _materialize_for_vault(model, target.cache_key)
-            put_vault_entry(target, entry)
-            del entry
-            gc.collect()
-            torch.accelerator.empty_cache()
-        except Exception as e:
-            logger.warning("Could not deposit model into weight vault (%s)", e)
+def deposit_model_to_vault(model: nn.Module, target: VaultTarget) -> None:
+    """Materialize a disk-loaded model into VMM/memfd and deposit it into Vault."""
+    try:
+        entry = _materialize_for_vault(model, target.cache_key)
+        put_vault_entry(target, entry)
+        del entry
+        gc.collect()
+        torch.accelerator.empty_cache()
+    except Exception as e:
+        logger.warning("Could not deposit model into weight vault (%s)", e)

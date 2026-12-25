@@ -16,7 +16,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.preload.daemon import VaultTarget, put_vault_entry
+from vllm.preload.daemon import put_vault_entry, vault_target_from_config
 from vllm.preload.ipc_backends.base import IPCBackendBase, StorageRecord
 from vllm.preload.ipc_backends.vmm_ipc import VmmIPCBackend
 from vllm.preload.protocol import (
@@ -165,12 +165,7 @@ class ModelShareEngine:
             cache.push()
 
     @instrument(span_name="Load model")
-    def load_model(
-        self,
-        prefix: str = "",
-        *,
-        vault_target: VaultTarget | None = None,
-    ) -> torch.nn.Module:
+    def load_model(self, prefix: str = "") -> torch.nn.Module:
         """Fetch this rank's post-processed weights from the configured peer."""
         from vllm.model_executor.model_loader.utils import (
             build_model_from_processed_weights,
@@ -189,6 +184,9 @@ class ModelShareEngine:
         can_overlap = (
             self.vllm_config.speculative_config is None
             and not self.model_config.word_embeddings_untied_by_checkpoint
+        )
+        vault_target = vault_target_from_config(
+            self.vllm_config, self.model_config, is_draft=self.is_draft
         )
         buffers: list[torch.Tensor] | None = None
         deposit_cb: Callable[[], None] | None = None
