@@ -19,6 +19,7 @@ from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType, scalar_types
 
 if TYPE_CHECKING:
+    from vllm.distributed.parallel_state import GroupCoordinator
     from vllm.model_executor.layers.linear import LinearBase
 
 logger = init_logger(__name__)
@@ -50,7 +51,11 @@ def weight_amax(
     return torch.maximum(lo.abs(), hi.abs())
 
 
-def amax_for_tp_weight_quant(amax: torch.Tensor, is_sharded: bool) -> torch.Tensor:
+def amax_for_tp_weight_quant(
+    amax: torch.Tensor,
+    is_sharded: bool,
+    group: "GroupCoordinator | None" = None,
+) -> torch.Tensor:
     """Reduce a weight `amax` over the TP group when the weight is sharded
     along a dim the `amax` reduces over, so each shard derives the same scale
     it would as part of the whole weight.
@@ -59,7 +64,7 @@ def amax_for_tp_weight_quant(amax: torch.Tensor, is_sharded: bool) -> torch.Tens
         torch.distributed.all_reduce(
             amax,
             op=torch.distributed.ReduceOp.MAX,
-            group=get_tp_group().device_group,
+            group=(group or get_tp_group()).device_group,
         )
     return amax
 

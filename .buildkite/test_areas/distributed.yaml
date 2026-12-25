@@ -418,6 +418,21 @@ steps:
   - tests/v1/engine/test_engine_core_client.py
   - tests/distributed/test_utils
   - tests/distributed/test_engram_dp_shard.py
+  - tests/distributed/test_vocab_parallel_groups.py
+  - tests/distributed/test_vocab_parallel_exchange.py
+  - vllm/config/parallel.py
+  - vllm/v1/worker/gpu/vocab_parallel.py
+  - vllm/v1/worker/gpu/dp_utils.py
+  - vllm/forward_context.py
+  - vllm/model_executor/layers/vocab_parallel_embedding.py
+  - vllm/model_executor/layers/vocab_parallel_exchange.py
+  - vllm/model_executor/layers/logits_processor.py
+  - vllm/model_executor/layers/quantization/online/lm_head.py
+  - vllm/model_executor/layers/quantization/online/fp8.py
+  - vllm/model_executor/layers/quantization/online/nvfp4.py
+  - vllm/model_executor/layers/quantization/utils/quant_utils.py
+  - vllm/v1/worker/gpu/spec_decode/eagle/utils.py
+  - vllm/model_executor/models/qwen3_dspine.py
   - vllm/config/engram.py
   - vllm/models/deepseek_v41/
   commands:
@@ -432,6 +447,8 @@ steps:
   - pytest -v -s tests/v1/engine/test_engine_core_client.py::test_kv_cache_events_dp
   - pytest -v -s tests/distributed/test_utils.py
   - pytest -v -s tests/distributed/test_engram_dp_shard.py
+  - pytest -v -s tests/distributed/test_vocab_parallel_groups.py
+  - pytest -v -s tests/distributed/test_vocab_parallel_exchange.py
   mirror:
     amd:
       # Run on PRs even when the L4 step is optional (nightly only).
@@ -450,6 +467,21 @@ steps:
       - tests/v1/engine/test_engine_core_client.py
       - tests/distributed/test_utils
       - tests/distributed/test_engram_dp_shard.py
+      - tests/distributed/test_vocab_parallel_groups.py
+      - tests/distributed/test_vocab_parallel_exchange.py
+      - vllm/config/parallel.py
+      - vllm/v1/worker/gpu/vocab_parallel.py
+      - vllm/v1/worker/gpu/dp_utils.py
+      - vllm/forward_context.py
+      - vllm/model_executor/layers/vocab_parallel_embedding.py
+      - vllm/model_executor/layers/vocab_parallel_exchange.py
+      - vllm/model_executor/layers/logits_processor.py
+      - vllm/model_executor/layers/quantization/online/lm_head.py
+      - vllm/model_executor/layers/quantization/online/fp8.py
+      - vllm/model_executor/layers/quantization/online/nvfp4.py
+      - vllm/model_executor/layers/quantization/utils/quant_utils.py
+      - vllm/v1/worker/gpu/spec_decode/eagle/utils.py
+      - vllm/model_executor/models/qwen3_dspine.py
       - vllm/config/engram.py
       - vllm/models/deepseek_v41/
       - vllm/platforms/rocm.py
@@ -464,6 +496,8 @@ steps:
       - pytest -v -s tests/v1/engine/test_engine_core_client.py::test_kv_cache_events_dp
       - pytest -v -s tests/distributed/test_utils.py
       - pytest -v -s tests/distributed/test_engram_dp_shard.py
+      - pytest -v -s tests/distributed/test_vocab_parallel_groups.py
+      - pytest -v -s tests/distributed/test_vocab_parallel_exchange.py
 
 - label: ":nvidia: (L4) [Nightly] Distributed Compile + Comm"
   key: distributed-compile-comm-4-gpus

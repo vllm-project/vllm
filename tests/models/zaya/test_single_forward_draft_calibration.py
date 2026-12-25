@@ -8,7 +8,7 @@ the speculative configs `{"method": "single_forward"}` and
 import pytest
 from transformers import ZayaConfig
 
-from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
+from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
 from vllm.v1.worker.gpu.spec_decode.single_forward.config import (
     DEFAULT_DRAFT_TEMPERATURE_SCALE,
     DoubleForwardSpeculatorConfig,
@@ -111,6 +111,7 @@ def target(tmp_path_factory) -> ModelConfig:
     """A tiny ZAYA1.5 diffusion checkpoint's config (no weights)."""
     path = tmp_path_factory.mktemp("zaya_single_forward")
     config = ZayaConfig(
+        architectures=["ZayaForCausalLM"],
         hidden_size=128,
         num_hidden_layers=2,
         num_attention_heads=4,
@@ -134,6 +135,22 @@ def _speculative_config(
         target_parallel_config=ParallelConfig(),
         **kwargs,
     )
+
+
+@pytest.mark.parametrize("method", ["single_forward", "double_forward"])
+def test_canvas_rejects_cross_dp_embedding(target, method):
+    pc = ParallelConfig(
+        data_parallel_size=2,
+        distributed_executor_backend="mp",
+        tensor_parallel_group_sizes={"embed_tokens": 2, "lm_head": 2},
+    )
+    config = VllmConfig(parallel_config=pc)
+    config.model_config = target
+    config.speculative_config = SpeculativeConfig(
+        method=method, target_model_config=target, target_parallel_config=pc
+    )
+    with pytest.raises(ValueError, match="tp.embed_tokens.*across DP"):
+        config.validate_fine_grained_tp()
 
 
 @pytest.mark.parametrize(

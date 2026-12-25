@@ -9,13 +9,16 @@ import torch.nn.functional as F
 from torch import nn
 
 from vllm.config import VllmConfig
-from vllm.distributed import tensor_model_parallel_all_reduce
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.distributed import get_tp_group
+from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
+from vllm.model_executor.layers.logits_processor import get_lmhead_step_capacity
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
+    UnquantizedEmbeddingMethod,
     get_masked_input_and_mask,
 )
+from vllm.model_executor.layers.vocab_parallel_exchange import reduce_embedding
 from vllm.v1.worker.gpu.spec_decode.dspine.config import DSpineSpeculatorConfig
 
 from .qwen3_dflash import DFlashQwen3ForCausalLM, DFlashQwen3Model
@@ -149,6 +152,70 @@ class AdjacentCausalInjection(nn.Module):
         )
 
 
+def _local_successors(
+    lm_head: ParallelLMHead, ids: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    shard = lm_head.shard_indices
+    local_ids, mask = get_masked_input_and_mask(
+        ids.long(),
+        shard.org_vocab_start_index,
+        shard.org_vocab_end_index,
+        shard.num_org_vocab_padding,
+        shard.added_vocab_start_index,
+        shard.added_vocab_end_index,
+    )
+    return lm_head.weight[local_ids], mask
+
+
+def _score_dp_successors(
+    lm_head: ParallelLMHead,
+    candidate_ids: torch.Tensor,
+    normalized: torch.Tensor,
+) -> torch.Tensor:
+    """Return selected vocabulary rows before scoring DP-local transitions."""
+    dp = lm_head.dp_group
+    group = lm_head.parallel_group
+    assert dp is not None and group is not None
+    ids = candidate_ids.flatten(0, 1)
+    rows, k = ids.shape
+    capacity = get_lmhead_step_capacity()
+    capacity = lm_head.lmhead_max_rows if capacity is None else max(1, capacity)
+    if rows > capacity:
+        raise ValueError(f"DSpine has {rows} rows but DP capacity is {capacity}.")
+    if rows < capacity:
+        ids = F.pad(ids, (0, 0, 0, capacity - rows))
+    ids = dp.all_gather(ids.contiguous(), dim=0).view(dp.world_size, capacity, k)
+
+    # Bound the lookup temporary to 64 MiB. Every rank processes the same
+    # padded blocks, including replicas with no local candidates.
+    hidden = lm_head.weight.shape[1]
+    row_bytes = dp.world_size * k * hidden * lm_head.weight.element_size()
+    block = max(1, (64 << 20) // row_bytes)
+    normalized = normalized.flatten(0, 1)
+    scores = []
+    for start in range(0, capacity, block):
+        n = max(0, min(rows - start, block))
+        weights, mask = _local_successors(
+            lm_head, ids[:, start : start + block].flatten()
+        )
+        weights.masked_fill_(mask.unsqueeze(-1), 0)
+        local = reduce_embedding(
+            weights, n * k, dp, group, lm_head.pcp_tp_group or get_tp_group()
+        )
+        del weights
+        if n:
+            successors = local.view(n, k, hidden).float()
+            scores.append(
+                torch.bmm(normalized[start : start + n], successors.transpose(1, 2))
+            )
+            del successors
+        del local
+    shape = (*candidate_ids.shape, k)
+    if not scores:
+        return normalized.new_empty(shape)
+    return (scores[0] if len(scores) == 1 else torch.cat(scores)).view(shape)
+
+
 def _score_transitions(
     injection: AdjacentCausalInjection,
     norm: nn.Module,
@@ -160,6 +227,23 @@ def _score_transitions(
     final_layer_idx: int,
 ) -> torch.Tensor:
     top_k = candidate_ids.shape[-1]
+    dp = getattr(lm_head, "dp_group", None)
+    cross_dp = dp is not None and dp.world_size > 1
+    if getattr(lm_head, "use_vocab_group", False) and not isinstance(
+        lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
+    ):
+        raise ValueError("DSpine requires an unquantized target LM head.")
+    if candidate_ids.numel() == 0:
+        # ReplicatedLinear cannot infer a flattened dimension for an empty
+        # batch. Idle DP ranks must still provide weights to their peers.
+        if cross_dp:
+            empty = final_pre_injection.new_empty(
+                (*candidate_ids.shape, lm_head.weight.shape[1]), dtype=torch.float32
+            )
+            return _score_dp_successors(lm_head, candidate_ids, empty)
+        return candidate_ids.new_empty(
+            (*candidate_ids.shape, top_k), dtype=torch.float32
+        )
     predecessor_ids = torch.cat(
         (
             anchor_token_ids[:, None, None].expand(-1, 1, top_k),
@@ -169,18 +253,6 @@ def _score_transitions(
     )
     receiver_features = injection.project(final_layer_idx, final_pre_injection)
     receiver_states = final_pre_injection[:, :, None, :]
-    local_ids = candidate_ids.long()
-    if lm_head.tp_size > 1:
-        shard = lm_head.shard_indices
-        local_ids, nonlocal_mask = get_masked_input_and_mask(
-            local_ids,
-            shard.org_vocab_start_index,
-            shard.org_vocab_end_index,
-            shard.num_org_vocab_padding,
-            shard.added_vocab_start_index,
-            shard.added_vocab_end_index,
-        )
-    successor_weights = lm_head.weight[local_ids].float()
     exact_features = transfer_codebook[predecessor_ids].float() * math.sqrt(
         injection.transfer_dim
     )
@@ -196,11 +268,17 @@ def _score_transitions(
         / (refined.square().mean(-1, keepdim=True) + norm.variance_epsilon).sqrt()
         * norm.weight.float()
     )
-    scores = torch.einsum("bnkh,bnjh->bnkj", normalized, successor_weights)
-    if lm_head.tp_size > 1:
-        scores.masked_fill_(nonlocal_mask.unsqueeze(-2), 0)
-        scores = tensor_model_parallel_all_reduce(scores)
-    return scores
+    if lm_head.tp_size == 1:
+        weights = lm_head.weight[candidate_ids.long()].float()
+        return torch.einsum("bnkh,bnjh->bnkj", normalized, weights)
+    if cross_dp:
+        return _score_dp_successors(lm_head, candidate_ids, normalized)
+    # Within a DP replica, all ranks score identical candidates.
+    weights, mask = _local_successors(lm_head, candidate_ids)
+    scores = torch.einsum("bnkh,bnjh->bnkj", normalized, weights.float())
+    scores.masked_fill_(mask.unsqueeze(-2), 0)
+    group = getattr(lm_head, "parallel_group", None) or get_tp_group()
+    return group.all_reduce(scores)
 
 
 class DSpineQwen3Model(DFlashQwen3Model):

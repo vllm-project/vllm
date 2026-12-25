@@ -22,6 +22,7 @@ from huggingface_hub import ResolvedRevision, constants
 from pydantic import ValidationError
 
 import vllm.config.vllm as vllm_config_module
+from tests.config_utils import create_test_model_config
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm import LLM
 from vllm.compilation.backends import VllmBackend
@@ -2250,6 +2251,116 @@ def _parallel_config(**kwargs) -> ParallelConfig:
     not reach the platform probe that picks one for us."""
     kwargs.setdefault("distributed_executor_backend", "mp")
     return ParallelConfig(**kwargs)
+
+
+def test_parallel_group_sizes_override_model_wide_sizes():
+    from vllm.config import ParallelGroup
+
+    config = _parallel_config(
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=2,
+        data_parallel_size=4,
+        tensor_parallel_group_sizes={"embed_tokens": 16, "lm_head": 8},
+    )
+    assert config.for_group(ParallelGroup.EMBED_TOKENS).tensor_parallel_size == 16
+    assert config.for_group(ParallelGroup.LM_HEAD).tensor_parallel_size == 8
+    assert config.for_group(None).tensor_parallel_size == 2
+    assert config.tensor_parallel_size == 2
+    assert config.lm_head_dp_size == 2
+    assert config.embedding_dp_size == 4
+    assert config.has_cross_dp_tp
+    assert not config.supports_prompt_logprobs
+
+    pcp_only = _parallel_config(
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=2,
+        data_parallel_size=4,
+        tensor_parallel_group_sizes={"embed_tokens": 16, "lm_head": 4},
+    )
+    assert pcp_only.lm_head_dp_size == 1
+    assert pcp_only.supports_prompt_logprobs
+
+
+def test_async_pipeline_with_cross_dp_lm_head():
+    cfg = VllmConfig(
+        parallel_config=_parallel_config(
+            pipeline_parallel_size=2,
+            data_parallel_size=2,
+            tensor_parallel_group_sizes={"lm_head": 2},
+        ),
+    )
+    # The CPU platform disables async scheduling during config initialization.
+    cfg.scheduler_config.async_scheduling = True
+    cfg.validate_fine_grained_tp()
+    assert cfg.parallel_config.lm_head_dp_size == 2
+    assert cfg.max_concurrent_batches == 3
+
+
+def test_parallel_group_sizes_pcp_only():
+    assert not _parallel_config(
+        prefill_context_parallel_size=2,
+        tensor_parallel_group_sizes={"embed_tokens": 2, "lm_head": 2},
+    ).has_cross_dp_tp
+
+
+@pytest.mark.parametrize("load_format", ["sharded_state", "runai_streamer_sharded"])
+def test_parallel_group_sizes_reject_pre_sharded_weights(load_format):
+    # Both DP ranks have TP rank zero, but hold different vocabulary shards.
+    pc = _parallel_config(
+        data_parallel_size=2, tensor_parallel_group_sizes={"lm_head": 2}
+    )
+    with pytest.raises(ValueError, match="per-layer TP"):
+        VllmConfig(parallel_config=pc, load_config=LoadConfig(load_format=load_format))
+
+
+def test_parallel_group_sizes_validate_platform_overrides():
+    # Platform hooks can add per-layer overrides after ParallelConfig init.
+    pc = _parallel_config(data_parallel_size=4)
+    model = create_test_model_config(
+        hf_overrides={"num_local_experts": 4, "tie_word_embeddings": True}
+    )
+    cfg = VllmConfig(model_config=model, parallel_config=pc)
+    pc.tensor_parallel_group_sizes = {"lm_head": 3}
+    with pytest.raises(ValueError, match="tp.lm_head=3"):
+        cfg.validate_fine_grained_tp()
+    pc.tensor_parallel_group_sizes = {"lm_head": 2}
+    with pytest.raises(ValueError, match="Tied word embeddings"):
+        cfg.validate_fine_grained_tp()
+    pc.tensor_parallel_group_sizes["embed_tokens"] = 2
+    cfg.validate_fine_grained_tp()
+    cfg.model_config = create_test_model_config()
+    with pytest.raises(ValueError, match="MoE model"):
+        cfg.validate_fine_grained_tp()
+    cfg.model_config = model
+    cfg.speculative_config = SpeculativeConfig(
+        method="ngram",
+        num_speculative_tokens=2,
+        target_model_config=model,
+        target_parallel_config=pc,
+    )
+    cfg.validate_fine_grained_tp()
+    cfg.speculative_config.draft_tensor_parallel_size = 2
+    with pytest.raises(ValueError, match="matching draft TP"):
+        cfg.validate_fine_grained_tp()
+
+
+@pytest.mark.parametrize(
+    ("sizes", "error"),
+    [
+        ({"tensor_parallel_group_sizes": {"unknown": 2}}, "unknown"),
+        ({"tensor_parallel_group_sizes": {"embed_tokens": 6}}, r"tp.embed_tokens=6"),
+        ({"tensor_parallel_group_sizes": {"lm_head": 12}}, r"tp.lm_head=12"),
+        ({"tensor_parallel_group_sizes": {"embed_tokens": 1}}, r"tp.embed_tokens=1"),
+    ],
+)
+def test_parallel_group_sizes_validation(sizes, error):
+    with pytest.raises(ValueError, match=error):
+        _parallel_config(
+            tensor_parallel_size=2,
+            prefill_context_parallel_size=2,
+            data_parallel_size=4,
+            **sizes,
+        )
 
 
 @pytest.fixture

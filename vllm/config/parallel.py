@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
+import enum
 import os
 import socket
 from collections.abc import Callable, Sequence
@@ -10,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
 import regex as re
 import torch
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, PositiveInt, field_validator, model_validator
 from torch.distributed import ProcessGroup, ReduceOp, Store
 
 import vllm.envs as envs
@@ -41,6 +43,14 @@ def get_min_num_redundant_experts(num_logical_experts: int, ep_size: int) -> int
     return (-num_logical_experts) % ep_size
 
 
+class ParallelGroup(enum.StrEnum):
+    """Vocabulary layers with independently configurable TP sizes."""
+
+    EMBED_TOKENS = "embed_tokens"
+    LM_HEAD = "lm_head"
+
+
+ParallelGroupSizes = dict[ParallelGroup, PositiveInt]
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
@@ -275,6 +285,9 @@ class ParallelConfig:
     """Number of pipeline stages per model replica. Set to 1 to disable PP."""
     tensor_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks in each tensor parallel group."""
+    tensor_parallel_group_sizes: ParallelGroupSizes = Field(default_factory=dict)
+    """Override TP for token embeddings (-tp.embed_tokens) or the output head
+    (-tp.lm_head). Each size can span PCP and then a divisor of DP."""
     prefill_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that split prefill sequence computation. PCP expands
     the process world size but does not increase the KV-cache shard count."""
@@ -854,6 +867,60 @@ class ParallelConfig:
 
         return self
 
+    def for_group(self, group: ParallelGroup | str | None) -> Self:
+        """Return the TP configuration for a vocabulary layer."""
+        if group is None:
+            return self
+        config = copy.copy(self)
+        config.tensor_parallel_size = self.tensor_parallel_group_sizes.get(
+            ParallelGroup(group), self.tensor_parallel_size
+        )
+        return config
+
+    @property
+    def embedding_dp_size(self) -> int:
+        """Number of DP ranks exchanging token IDs for an embedding."""
+        size = self.tensor_parallel_group_sizes.get(ParallelGroup.EMBED_TOKENS, 1)
+        return max(
+            1, size // (self.tensor_parallel_size * self.prefill_context_parallel_size)
+        )
+
+    @property
+    def lm_head_dp_size(self) -> int:
+        """Number of DP ranks sharing each LM head vocabulary shard block."""
+        lm_head_tp = self.tensor_parallel_group_sizes.get(ParallelGroup.LM_HEAD, 1)
+        pcp_tp = self.tensor_parallel_size * self.prefill_context_parallel_size
+        return max(1, lm_head_tp // pcp_tp)
+
+    @property
+    def has_cross_dp_tp(self) -> bool:
+        """Whether the forward or sampling step needs cross-DP coordination."""
+        pcp_tp = self.tensor_parallel_size * self.prefill_context_parallel_size
+        return any(size > pcp_tp for size in self.tensor_parallel_group_sizes.values())
+
+    def validate_tp_group_sizes(self) -> None:
+        """Validate physical groups, including overrides from platform hooks."""
+        tp, pcp, dp = (
+            self.tensor_parallel_size,
+            self.prefill_context_parallel_size,
+            self.data_parallel_size,
+        )
+        for name, size in self.tensor_parallel_group_sizes.items():
+            group = ParallelGroup(name)
+            if size == tp:
+                continue
+            width, remainder = divmod(size, tp * pcp)
+            if remainder or width < 1 or dp % width:
+                raise ValueError(
+                    f"tp.{group}={size} must equal TP ({tp}) or "
+                    f"TP × PCP ({tp * pcp}) times a divisor of DP ({dp})."
+                )
+
+    @property
+    def supports_prompt_logprobs(self) -> bool:
+        """Whether the parallel layout permits per-request prompt logprob scoring."""
+        return self.lm_head_dp_size == 1
+
     def compute_eplb_num_redundant_experts(self, num_logical_experts: int) -> None:
         """Compute and set num_redundant_experts if not explicitly specified.
 
@@ -1381,6 +1448,8 @@ class ParallelConfig:
             )
 
         self.data_parallel_index = self.data_parallel_rank
+
+        self.validate_tp_group_sizes()
 
         if self.distributed_executor_backend == "external_launcher":
             os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"

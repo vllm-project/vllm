@@ -289,6 +289,12 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> Parallel
     # Online methods take their output dtype from the default dtype, which is
     # only the model dtype while the model itself is being built.
     dtype = lm_head.weight.dtype
+    # A tied model may use the embedding itself as its head. Resolve the copy
+    # as the output projection even when the source prefix is "embed_tokens".
+    sharded = getattr(lm_head, "use_vocab_group", False)
+    prefix = lm_head.prefix
+    if sharded and not isinstance(lm_head, ParallelLMHead):
+        prefix = "lm_head"
     with set_default_torch_dtype(dtype):
         head = ParallelLMHead(
             lm_head.num_embeddings,
@@ -296,9 +302,15 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> Parallel
             params_dtype=dtype,
             org_num_embeddings=lm_head.org_vocab_size,
             padding_size=lm_head.padding_size,
-            prefix=lm_head.prefix,
+            prefix=prefix,
             disable_tp=lm_head.disable_tp,
             quant_config=lm_head_quant_config(quantization),
+        )
+    if sharded and (
+        not head.use_vocab_group or head.shard_indices != lm_head.shard_indices
+    ):
+        raise ValueError(
+            "A quantized draft head must use the target vocabulary shards."
         )
     # Never loaded: the weight reads the source storage, never a copy of it.
     head.weight = ModelWeightParameter(
