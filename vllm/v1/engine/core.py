@@ -279,6 +279,23 @@ class EngineCore:
         )
         scheduler_config = vllm_config.scheduler_config
         self.async_scheduling = scheduler_config.async_scheduling
+        self.sync_draft_batch_size = None
+        if (
+            self.async_scheduling
+            and vllm_config.parallel_config.data_parallel_size > 1
+            and vllm_config.model_config.is_moe
+            and vllm_config.speculative_config is not None
+            and vllm_config.speculative_config.uses_dynamic_speculative_decoding()
+        ):
+            from vllm.distributed.parallel_state import get_dp_group
+            from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+
+            assert isinstance(self.scheduler, AsyncScheduler)
+            group = getattr(self, "dp_group", None)
+            if group is None:  # In-process external launcher
+                group = get_dp_group().cpu_group
+            self.scheduler.draft_dp_group = group
+            self.sync_draft_batch_size = self.scheduler.sync_draft_batch_size
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
         # Steps that scheduled tokens; empty schedule() calls don't count.
         self.num_executed_steps = 0
@@ -1244,8 +1261,17 @@ class EngineCore:
             self.collective_rpc("has_incomplete_weight_update")
         )
 
+    def _execute_dummy_batch(self) -> list[SchedulerIterationDetails] | None:
+        if (
+            self.sync_draft_batch_size is not None
+            and self.sync_draft_batch_size(0) == 0
+        ):
+            # Every rank is draining its queue. No forward needs a peer.
+            return None
+        return self.model_executor.execute_dummy_batch()
+
     def execute_dummy_batch(self):
-        self.model_executor.execute_dummy_batch()
+        self._execute_dummy_batch()
 
     def compute_weight_checksums(self, model: str = "target") -> list[dict[str, str]]:
         return self.collective_rpc("compute_weight_checksums", args=(model,))
@@ -1969,7 +1995,7 @@ class EngineCoreProc(EngineCore):
             self.output_queue.put_nowait((0, EngineCoreOutputs(scheduler_stats=stats)))
 
     def execute_dummy_batch(self) -> None:
-        records = self.model_executor.execute_dummy_batch()
+        records = self._execute_dummy_batch()
         # No request output carries the iteration records a dummy batch returns.
         if records and (stats := self.scheduler.make_stats()) is not None:
             stats.iteration_records = records

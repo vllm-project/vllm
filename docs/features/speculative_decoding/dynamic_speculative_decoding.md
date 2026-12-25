@@ -72,4 +72,5 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 ## Limitations
 
 * Tested with Eagle, Eagle-3, and DFlash. Other SD methods may or may not work out of the box
-* For MoE models with data parallelism, synchronous MTP, EAGLE, EAGLE-3 and DSpark on CUDA and ROCm use the largest scheduled request count on any rank before graph padding. Other MoE DP configurations, including pipeline parallelism and asynchronous scheduling, fall back to a static draft length. Dense DP engines continue to select their own tiers independently.
+* With data parallelism, dense engines select their own tiers independently. MoE models using MTP, EAGLE, EAGLE-3 or DSpark on CUDA or ROCm with pipeline parallel size 1 use the largest scheduled request count across ranks before graph padding.
+* Synchronous scheduling reuses the existing worker synchronization. Asynchronous scheduling adds a CPU all-reduce per step so every rank reserves the same draft width before the next step. Asynchronous scheduling with a custom scheduler, elastic expert parallelism or fault tolerance falls back to a static draft length. Other unsupported MoE data-parallel configurations also use a static draft length.

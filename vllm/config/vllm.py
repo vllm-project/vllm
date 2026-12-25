@@ -1293,13 +1293,18 @@ class VllmConfig:
         ):
             return
 
-        # Async scheduling reserves draft slots before the GPU runner can
-        # agree on a common width across ranks.
         if (
             self.model_config is not None
             and current_platform.is_cuda_alike()
             and self.parallel_config.pipeline_parallel_size == 1
-            and self.scheduler_config.async_scheduling is False
+            and (
+                self.scheduler_config.async_scheduling is False
+                or (
+                    self.scheduler_config.scheduler_cls is None
+                    and not self.parallel_config.enable_elastic_ep
+                    and not self.parallel_config.enable_fault_tolerance
+                )
+            )
             and speculative_config.method in ("mtp", "eagle", "eagle3", "dspark")
         ):
             return
