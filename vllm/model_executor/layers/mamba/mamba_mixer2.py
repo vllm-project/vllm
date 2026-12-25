@@ -99,7 +99,7 @@ _DEFAULT_TIME_STEP_LIMIT: tuple[float, float] = (0.0, float("inf"))
 def _normalize_time_step_limit(
     time_step_limit: Sequence[float | None] | None,
 ) -> tuple[float, float]:
-    """Normalize a model config's ``time_step_limit`` into ``(dt_min, dt_max)``."""
+    """Normalize a model config's `time_step_limit` into `(dt_min, dt_max)`."""
     if time_step_limit is None:
         return _DEFAULT_TIME_STEP_LIMIT
     if len(time_step_limit) != 2:
