@@ -1242,6 +1242,20 @@ impl KVCacheCoordinator {
             .collect()
     }
 
+    pub fn get_num_skipped_tokens(
+        &self,
+        group_id: usize,
+        num_computed_tokens: usize,
+    ) -> Result<i64> {
+        let Some(mgr) = self.managers.get(group_id) else {
+            bail_invalid_argument!(
+                "group_id {group_id} out of range for {} groups",
+                self.managers.len()
+            );
+        };
+        Ok(mgr.num_skipped_tokens(num_computed_tokens))
+    }
+
     pub fn finalize_partial_tail_offloads(
         &mut self,
         request_id: &str,

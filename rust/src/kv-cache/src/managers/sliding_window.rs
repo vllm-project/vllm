@@ -198,6 +198,10 @@ impl SingleTypeManager for SlidingWindowManager {
         self.max_admission_blocks
     }
 
+    fn num_skipped_tokens(&self, num_computed_tokens: usize) -> i64 {
+        self.skipped_tokens(num_computed_tokens) as i64
+    }
+
     fn defers_hit(&self, computed: &BlockTable) -> bool {
         if self.cached_block_ids_this_step.is_empty() || computed.is_empty() {
             return false;
@@ -681,6 +685,10 @@ impl SingleTypeManager for DFlashSlidingWindowManager {
         self.tb.inner.max_admission_blocks
     }
 
+    fn num_skipped_tokens(&self, num_computed_tokens: usize) -> i64 {
+        self.tb.inner.skipped_tokens(num_computed_tokens) as i64
+    }
+
     fn defers_hit(&self, computed: &BlockTable) -> bool {
         self.tb.inner.defers_hit(computed)
     }
@@ -1037,6 +1045,10 @@ impl SingleTypeManager for SparseSlidingWindowManager {
 
     fn max_admission_blocks(&self) -> usize {
         self.tb.inner.max_admission_blocks
+    }
+
+    fn num_skipped_tokens(&self, num_computed_tokens: usize) -> i64 {
+        self.tb.inner.skipped_tokens(num_computed_tokens) as i64
     }
 
     fn defers_hit(&self, computed: &BlockTable) -> bool {

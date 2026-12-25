@@ -1142,6 +1142,10 @@ impl KVCacheManagerCore {
         self.coordinator.pool.take_triggered_reuse_ids()
     }
 
+    fn get_num_skipped_tokens(&self, group_id: usize, num_computed_tokens: usize) -> Result<i64> {
+        Ok(self.coordinator.get_num_skipped_tokens(group_id, num_computed_tokens)?)
+    }
+
     fn record_blocks_for_zeroing(&mut self, request_id: &str, start_token: usize) -> Result<()> {
         Ok(self.coordinator.record_blocks_for_zeroing(
             &mut self.outputs,

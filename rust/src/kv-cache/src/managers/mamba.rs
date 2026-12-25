@@ -323,6 +323,10 @@ impl SingleTypeManager for MambaManager {
         self.max_admission_blocks
     }
 
+    fn num_skipped_tokens(&self, num_computed_tokens: usize) -> i64 {
+        num_computed_tokens as i64 - 1
+    }
+
     fn get_num_blocks_to_allocate(
         &self,
         pool: &BlockPool,

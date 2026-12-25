@@ -6,10 +6,11 @@ Isolates legacy `BlockPool`, `KVCacheCoordinator`, and `KVCacheBlock` object
 views needed by unmodified tests and legacy pool-only KV connectors so the core
 `rust_kv_cache_manager.py` module stays focused on the top-level contract.
 
-TODO: Migrate remaining external/legacy `BlockPool` connectors (e.g.
-`LMCacheMPConnector`'s `bind_block_pool(kv_cache_manager.block_pool)` and
-legacy `bind_gpu_block_pool` callers) and internal-access tests onto top-level
-`KVCacheManager` APIs so this compatibility module can be removed.
+TODO: Migrate remaining external/legacy `BlockPool` and `coordinator` callers
+(e.g. `LMCacheMPConnector`'s `bind_block_pool(kv_cache_manager.block_pool)`,
+legacy `bind_gpu_block_pool` callers, `ForwardAnchoredSends.arm`'s
+`coordinator.single_type_managers` access, and internal-access tests) onto
+top-level `KVCacheManager` APIs so this compatibility module can be removed.
 """
 
 from __future__ import annotations
@@ -264,6 +265,7 @@ class _GroupDescriptor:
         cache_hit_alignment_tokens: int,
         prefix_caching: bool = False,
     ) -> None:
+        self._manager = manager
         self.manager_config = group.manager_config
         self.block_size = effective_block_size
         self.dcp_world_size = group_dcp_world_size
@@ -277,6 +279,11 @@ class _GroupDescriptor:
         self.num_cached_block = _NumCachedBlockProxy(manager, group_id)
         if group.manager_cls is MambaManager:
             self.prefix_caching = prefix_caching
+
+    def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
+        return self._manager._core.get_num_skipped_tokens(
+            self.kv_cache_group_id, num_computed_tokens
+        )
 
 
 class _NativeKVCacheBlock(KVCacheBlock):

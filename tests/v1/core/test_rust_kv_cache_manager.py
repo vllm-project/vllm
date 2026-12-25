@@ -5666,3 +5666,105 @@ def test_rust_admission_cap_recyclable_and_decode_step_parity():
     py_gates = run_admission_gates(KVCacheManager)
     rs_gates = run_admission_gates(RustKVCacheManager)
     assert rs_gates == py_gates == (False, False, True)
+
+
+@pytest.mark.cpu_test
+def test_rust_forward_anchored_sends_and_skipped_tokens_parity():
+    """Verify #69857 / #77720 ForwardAnchoredSends.arm() and per-group
+    get_num_skipped_tokens() match Python across Full, SWA, ChunkedLocal, and Mamba."""
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.utils import ForwardAnchoredSends
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    bs = 16
+    cfg = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=bs,
+                    num_kv_heads=1,
+                    head_size=16,
+                    dtype=torch.float16,
+                ),
+            ),
+            new_kv_cache_group(
+                ["swa"],
+                SlidingWindowManager.layer_config(
+                    AttentionSpec(
+                        block_size=bs,
+                        num_kv_heads=1,
+                        head_size=16,
+                        dtype=torch.float16,
+                    ),
+                    sliding_window=32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["chunked"],
+                ChunkedLocalAttentionManager.layer_config(
+                    AttentionSpec(
+                        block_size=bs,
+                        num_kv_heads=1,
+                        head_size=16,
+                        dtype=torch.float16,
+                    ),
+                    attention_chunk_size=32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaManager.layer_config(
+                    MambaSpec(
+                        shapes=((2, 4),),
+                        dtypes=(torch.float16,),
+                        block_size=bs,
+                    ),
+                    enable_prefix_caching=True,
+                ),
+            ),
+        ],
+    )
+
+    def run(mgr_cls):
+        mgr = mgr_cls(
+            kv_cache_config=cfg,
+            max_model_len=256,
+            scheduler_block_size=bs,
+            hash_block_size=bs,
+            enable_caching=True,
+        )
+        skipped_matrix = [
+            [stm.get_num_skipped_tokens(n) for n in (0, 1, 15, 16, 31, 32, 33, 64, 80)]
+            for stm in mgr.coordinator.single_type_managers
+        ]
+        req = make_request("r_fas", list(range(80)), bs, sha256)
+        req.max_tokens = 1
+        assert mgr.allocate_slots(req, 80) is not None
+
+        fas = ForwardAnchoredSends(cfg, enabled=True)
+        fas.track(req)
+        sched_out = SimpleNamespace(
+            has_sync_kv_loads=False,
+            kv_connector_block_state=None,
+            kv_checksum_scheduled=None,
+            num_scheduled_tokens={"r_fas": 80},
+        )
+        armed = fas.arm(sched_out, mgr)
+        assert len(armed) == 1
+        armed_req, prompt_blocks = armed[0]
+        assert armed_req.request_id == "r_fas"
+        return skipped_matrix, prompt_blocks
+
+    py_skipped, py_blocks = run(KVCacheManager)
+    rs_skipped, rs_blocks = run(RustKVCacheManager)
+    assert rs_skipped == py_skipped
+    assert rs_blocks == py_blocks
+    # Confirm non-trivial null-prefix masking happened for SWA, ChunkedLocal, and Mamba.
+    assert py_blocks[0][0] != 0
+    assert py_blocks[1][:3] == [0, 0, 0] and py_blocks[1][3] != 0
+    assert py_blocks[2][:4] == [0, 0, 0, 0] and py_blocks[2][4] != 0
+    assert py_blocks[3][:4] == [0, 0, 0, 0] and py_blocks[3][4] != 0

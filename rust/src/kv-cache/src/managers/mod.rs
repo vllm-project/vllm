@@ -639,6 +639,10 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         0
     }
 
+    fn num_skipped_tokens(&self, _num_computed_tokens: usize) -> i64 {
+        0
+    }
+
     fn is_cross_attention(&self) -> bool {
         false
     }
