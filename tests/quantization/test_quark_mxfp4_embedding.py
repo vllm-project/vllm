@@ -135,6 +135,21 @@ def test_unquantized_vocab_layers(default_vllm_config):
     assert layer.weight.dtype == torch.bfloat16
 
 
+@pytest.mark.parametrize("cls", [VocabParallelEmbedding, ParallelLMHead])
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_vocab_layers_without_prefix_stay_unquantized(default_vllm_config, cls):
+    # Some models build these layers without a prefix, which must not pick up the
+    # config of an unrelated layer.
+    config = _config(embedding=None)
+    act = {**_MXFP4_WEIGHT, "is_dynamic": True}
+    config.quant_config["layer_quant_config"] = {
+        "model.layers.0.mlp.down_proj": {**_WEIGHT_ONLY, "input_tensors": act}
+    }
+    layer = cls(37, 64, params_dtype=torch.bfloat16, quant_config=config)
+    assert layer.weight.dtype == torch.bfloat16
+
+
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_mxfp4_embedding_rejects_quantized_input(default_vllm_config):

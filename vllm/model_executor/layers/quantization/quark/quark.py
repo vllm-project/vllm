@@ -342,7 +342,8 @@ class QuarkConfig(QuantizationConfig):
         """MXFP4 token embedding or LM head, or None to keep it unquantized."""
         from .embedding import MXFP4_EMBEDDING_TIED, QuarkMxfp4EmbeddingMethod
 
-        if should_ignore_layer(
+        # Some models do not pass a prefix, and an empty one matches any layer name.
+        if not prefix or should_ignore_layer(
             prefix,
             ignore=cast(list[str], self.quant_config.get("exclude")),
             fused_mapping=self.packed_modules_mapping,
