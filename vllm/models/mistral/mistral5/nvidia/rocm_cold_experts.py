@@ -16,6 +16,14 @@ with per-layer routing hit counts keyed by layer name: the experts with the
 most hits are hot, the rest cold. Without a counts file the lowest expert ids
 are hot and the highest are cold.
 
+If hot_counts names a file that does not exist, decode steps count routed
+expert hits in a small GPU buffer and write the JSON counts file there every
+50 layer calls when the server runs with --enforce-eager. Start the
+calibration server with that setting and --enforce-eager, run
+tools/calibrate_mistral5_cold_counts.py against it, then restart with the same
+setting to use the counts. CUDA graph capture cannot copy the count buffers to
+CPU, so count dumps are skipped while a stream is capturing.
+
 The GPU MoE math is vllm#75880's fused MXFP4 W4A16 GEMV/GEMM kernels extended
 with an optional separate cold weight pointer. For decode (M <= 16), the
 routed cold experts are always copied into a persistent GPU scratch buffer
@@ -37,6 +45,9 @@ logger = init_logger(__name__)
 
 _HUGE_PAGE = 2 * 2**20
 _STAGE_CACHE: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
+_COUNT_BUFFERS: dict[str, torch.Tensor] = {}
+_COUNT_PATH = ""
+_COUNT_STEPS = 0
 
 
 class Mistral5ColdExpertPlan:
@@ -53,6 +64,7 @@ class Mistral5ColdExpertPlan:
     w2_scale_hot: torch.Tensor
     w1_hot: torch.Tensor
     w2_hot: torch.Tensor
+    count_buf: torch.Tensor | None
     _host_tensors: list[torch.Tensor]
 
 
@@ -108,6 +120,71 @@ def _read_layer_counts(
     return None
 
 
+def _dist_rank() -> int:
+    try:
+        if torch.distributed.is_initialized():
+            return int(torch.distributed.get_rank())
+    except Exception:
+        pass
+    return 0
+
+
+def _is_capturing() -> bool:
+    try:
+        return bool(torch.cuda.is_current_stream_capturing())
+    except Exception:
+        return False
+
+
+def _count_payload(steps: int, buffers: dict[str, torch.Tensor]) -> dict[str, Any]:
+    """Build the counts JSON payload from the per-layer GPU buffers."""
+    return {
+        "steps": steps,
+        "layers": [
+            {
+                "name": name,
+                "hits": buf.detach().to("cpu", torch.int64).tolist(),
+            }
+            for name, buf in buffers.items()
+        ],
+    }
+
+
+def _maybe_dump_counts(force: bool = False) -> None:
+    global _COUNT_STEPS
+    if not _COUNT_PATH or not _COUNT_BUFFERS:
+        return
+    _COUNT_STEPS += 1
+    if not force and _COUNT_STEPS % 50 != 0:
+        return
+    if _dist_rank() != 0:
+        return
+    payload = _count_payload(_COUNT_STEPS, _COUNT_BUFFERS)
+    tmp = f"{_COUNT_PATH}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        os.replace(tmp, _COUNT_PATH)
+    except OSError as exc:
+        logger.warning_once(
+            "Mistral5 cold expert count write failed for %s: %s",
+            _COUNT_PATH,
+            exc,
+        )
+
+
+def _start_count_collection(
+    path: str, name: str, experts: int, device: torch.device
+) -> torch.Tensor | None:
+    global _COUNT_PATH
+    if _dist_rank() != 0:
+        return None
+    _COUNT_PATH = path
+    buf = torch.zeros(experts, dtype=torch.int32, device=device)
+    _COUNT_BUFFERS[name] = buf
+    return buf
+
+
 def _exact_pinned(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
     from vllm.utils.host_memory import pin_tensor
 
@@ -161,6 +238,16 @@ def _stage_for(
             total_mb,
         )
     return stage
+
+
+@triton.jit
+def _ml5_count_experts_kernel(ids_ptr, buf_ptr, n_ids, n_experts, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    present = offsets < n_ids
+    expert = tl.load(ids_ptr + offsets, mask=present, other=0).to(tl.int32)
+    valid = present & (expert >= 0) & (expert < n_experts)
+    expert = tl.where(valid, expert, 0)
+    tl.atomic_add(buf_ptr + expert, 1, mask=valid)
 
 
 @triton.jit
@@ -281,7 +368,8 @@ def split_layer_experts(
     if src_w1 is None:
         return None
     experts = int(src_w1.shape[0])
-    counts = _read_layer_counts(hot_counts_path.strip(), layer, experts)
+    path = hot_counts_path.strip()
+    counts = _read_layer_counts(path, layer, experts)
     selected = _select_hot_cold(experts, n_cold, counts)
     if selected is None:
         return None
@@ -292,6 +380,14 @@ def split_layer_experts(
     plan = Mistral5ColdExpertPlan()
     plan.n_cold = n_cold
     plan.total_experts = experts
+    plan.count_buf = None
+    if path and not os.path.exists(path):
+        name = (
+            getattr(layer, "prefix", "")
+            or getattr(layer, "layer_name", "")
+            or f"layer_{id(layer)}"
+        )
+        plan.count_buf = _start_count_collection(path, name, experts, device)
     plan._host_tensors = []
     plan.combined_map = torch.tensor(
         _build_combined_map(experts, cold_ids, hot_ids),
@@ -462,6 +558,21 @@ def apply_cold_moe(
             n_cold=plan.n_cold,
         )
     experts._finalize_expert_output(c3, output, topk_ids, None)
+    if plan.count_buf is not None and num_tokens <= 16:
+        flat_ids = topk_ids.reshape(-1).contiguous()
+        _ml5_count_experts_kernel[(triton.cdiv(flat_ids.numel(), 1024),)](
+            flat_ids,
+            plan.count_buf,
+            flat_ids.numel(),
+            plan.count_buf.numel(),
+            BLOCK=1024,
+        )
+        if not _is_capturing():
+            _maybe_dump_counts()
+        else:
+            logger.warning_once(
+                "Mistral5 cold expert counts are only written with --enforce-eager."
+            )
 
 
 def _make_cold_method(cold_experts: Any):

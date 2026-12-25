@@ -81,6 +81,22 @@ def test_quant_config_cold_experts_setting():
         )
 
 
+def test_maybe_dump_counts_writes_readable_payload(tmp_path, monkeypatch):
+    path = tmp_path / "counts.json"
+    buf = torch.tensor([1, 0, 2, 5], dtype=torch.int32)
+    monkeypatch.setattr(cold, "_COUNT_PATH", str(path))
+    monkeypatch.setattr(cold, "_COUNT_BUFFERS", {"model.layers.7.mlp.experts": buf})
+    monkeypatch.setattr(cold, "_COUNT_STEPS", 0)
+    cold._maybe_dump_counts(force=True)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload == {
+        "steps": 1,
+        "layers": [{"name": "model.layers.7.mlp.experts", "hits": [1, 0, 2, 5]}],
+    }
+    layer = SimpleNamespace(prefix="model.layers.7.mlp.experts", layer_name="")
+    assert cold._read_layer_counts(str(path), layer, 4) == [1, 0, 2, 5]
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA/ROCm GPU is not available"
 )
