@@ -147,6 +147,24 @@ def test_constant_substitution_computes_novices_and_transforms_routes():
     )
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="requires a CUDA-like platform"
+)
+def test_constant_substitution_adds_selected_novices():
+    substitution = _substitution(4).cuda()
+    substitution.weight_loader(substitution.novices, torch.randn(2, 4))
+    logits = torch.randn(6, 5, device="cuda")
+    topk_ids = logits.topk(2, dim=-1).indices.to(torch.int16)
+    output = torch.randn(6, 6, device="cuda")
+    weights = logits.gather(1, topk_ids.long()).softmax(-1)
+    expected = output.clone()
+    expected[:, :4] += substitution.compute_output(
+        torch.zeros(6, 4, device="cuda"), weights, topk_ids
+    )
+    substitution.add_selected_output(output, logits, topk_ids)
+    torch.testing.assert_close(output, expected)
+
+
 def _semantic_config(
     model_dir: Path, backend: MoEBackend, tp_size: int = 1
 ) -> VllmConfig:
