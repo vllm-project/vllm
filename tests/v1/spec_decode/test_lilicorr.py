@@ -22,6 +22,7 @@ from vllm.model_executor.layers import logits_processor
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.models.lilicorr import LiLiCorrHead
 from vllm.transformers_utils.configs.eagle import EAGLEConfig
+from vllm.transformers_utils.configs.speculators.base import SpeculatorsConfig
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import CandidateSampler
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
@@ -369,6 +370,7 @@ def test_candidate_generation_routes_scores_and_adaptive_inputs(monkeypatch, lil
     spec.seeds = torch.arange(3)
     spec.draft_tokens = torch.empty(3, 2, dtype=torch.long)
     spec.draft_logits = None
+    spec.draft_watermarker = None
     spec.use_fp64_gumbel = False
     spec.enable_adaptive_verification = True
     spec.input_buffers = SimpleNamespace(input_ids=torch.arange(9))
@@ -438,6 +440,43 @@ def test_lilicorr_config_preserves_architecture():
     config = Qwen3Config(architectures=["LiLiCorrDraftModel"])
     wrapped = EAGLEConfig(config, method="dflash")
     assert wrapped.architectures == ["LiLiCorrDraftModel"]
+
+
+@pytest.mark.skip_global_cleanup
+def test_lilicorr_speculators_config():
+    config_dict = {
+        "speculators_model_type": "lilicorr",
+        "block_size": 2,
+        "mask_token_id": 127,
+        "aux_hidden_state_layer_ids": [1],
+        "transformer_layer_config": {},
+        "lilicorr_hidden_size": None,
+        "lilicorr_future_option": "future value",
+        "speculators_config": {
+            "algorithm": "lilicorr",
+            "default_proposal_method": "greedy",
+            "proposal_methods": [
+                {
+                    "speculative_tokens": 1,
+                    "proposal_type": "greedy",
+                    "verifier_accept_k": 1,
+                    "accept_tolerance": 0.0,
+                }
+            ],
+            "verifier": {"name_or_path": "fake-org/verifier", "architectures": []},
+        },
+    }
+    spec = SpeculatorsConfig.extract_vllm_speculative_config(config_dict)
+    config = SpeculatorsConfig.extract_transformers_pre_trained_config(config_dict)
+
+    assert spec["method"] == "dflash"
+    assert spec["num_speculative_tokens"] == 1
+    assert config["architectures"] == ["LiLiCorrDraftModel"]
+    dflash_config = config["dflash_config"]
+    assert dflash_config["lilicorr_enabled"] is True
+    for key, value in config_dict.items():
+        if key.startswith("lilicorr_"):
+            assert dflash_config[key] == value
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -634,7 +673,10 @@ def test_checkpoint_rejects_wrong_heads_and_allows_partial_buckets(
             projection.register_parameter(
                 name, nn.Parameter(value, requires_grad=False)
             )
-    weights = dict(wrapper.model.state_dict())
+    weights = {
+        name: torch.ones_like(value)
+        for name, value in wrapper.model.state_dict().items()
+    }
     if quantized:
         del weights["lilicorr.pass_hidden_proj.input_scale"]
     if mismatch == "missing_head":
@@ -666,7 +708,19 @@ def test_checkpoint_rejects_wrong_heads_and_allows_partial_buckets(
             wrapper.load_weights(supplied)
     else:
         wrapper.load_weights(supplied)
-        assert wrapper.model.lilicorr._attn_bias is not None
+        wrapper.process_weights_after_loading()
+        head = wrapper.model.lilicorr
+        fused = head._fused_edge_weight
+        assert fused is not None
+        # A weight update reruns only the post-load hook: it must refresh the
+        # buffers in place (captured CUDA graphs keep their addresses).
+        with torch.no_grad():
+            head.out_head.weight.add_(1.0)
+        wrapper.process_weights_after_loading()
+        torch.testing.assert_close(
+            fused[: head.out_head.weight.shape[0]], head.out_head.weight
+        )
+        assert head._fused_edge_weight is fused
 
 
 @pytest.fixture
@@ -712,7 +766,9 @@ def owned_head_model(monkeypatch):
         )
         vllm_config = SimpleNamespace(
             speculative_config=SimpleNamespace(
-                draft_model_config=SimpleNamespace(hf_config=config),
+                draft_model_config=SimpleNamespace(
+                    hf_config=config, dtype=torch.float32
+                ),
                 draft_load_config=None,
                 attention_backend=None,
                 kv_cache_dtype=None,
@@ -721,6 +777,8 @@ def owned_head_model(monkeypatch):
             model_config=SimpleNamespace(
                 get_total_num_hidden_layers=lambda: 0,
                 get_vocab_size=lambda: 64,
+                dtype=torch.float32,
+                head_dtype=torch.float32,
             ),
             attention_config=SimpleNamespace(),
             cache_config=SimpleNamespace(),

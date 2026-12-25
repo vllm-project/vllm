@@ -410,18 +410,6 @@ def _st_b8(addr, w, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _red_release_add1(addr, *, loc=None, ip=None):
-    _asm(
-        None,
-        [I64(addr)],
-        "red.release.gpu.global.add.u64 [$0], 1;",
-        "l,~{memory}",
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
 def _sts_f32_if(addr, x, pred, *, loc=None, ip=None):
     _asm(None, [I32(addr), F32(x), I32(pred)],
          "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $2, 0;\n\t@p st.shared.f32 [$0], $1;\n\t}", "r,f,r", loc=loc, ip=ip)  # fmt: skip

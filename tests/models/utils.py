@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -332,31 +333,62 @@ def _logprob_shift(
     topk_1: Mapping[Any, float | Logprob],
     num_logprobs: int,
 ) -> float:
-    """Mean `|logprob_0 - logprob_1|` over the union of both top-k token sets.
+    """Probability-weighted mean `|logprob_0 - logprob_1|` over the top-k union.
 
-    A token in only one side's top-k is scored as its distance above the
-    other side's lowest top-k logprob, a lower bound of its true shift.
+    Each token in `top_0 | top_1` is weighted by its symmetric average
+    probability `0.5 * (p_0 + p_1)`, with `p = 0` when absent from a side's
+    top-k. A token in only one side's top-k is scored as its distance above
+    the other side's lowest top-k logprob, a lower bound of its true shift.
+    Both `topk_0` and `topk_1` must be non-empty mappings of finite or `-inf`
+    logprobs (`num_logprobs >= 1`); `NaN` and `+inf` raise `ValueError`.
+
+    Note:
+        On high-confidence positions (e.g. `p_top1 ~ 0.999999` on deterministic
+        subword continuations), ranks 2-5 sit at `logprob ~ -14..-20`
+        (`p ~ 1e-7..1e-9`), where 2-4 ULP BF16 logit rounding shifts those
+        negligible tail logprobs by `~0.9-1.25` even when `p_top1` changes by
+        `< 1e-6`. Weighting each token by its symmetric probability mass
+        preserves sensitivity to real probability-mass shifts and rank swaps
+        while preventing `1e-7..1e-9` tail rounding noise from dominating.
+
     """
-    top_0, top_1 = (
-        dict(
-            sorted(
-                ((tok, _logprob_value(lp)) for tok, lp in topk.items()),
-                key=lambda tok_lp: tok_lp[1],
-                reverse=True,
-            )[:num_logprobs]
-        )
-        for topk in (topk_0, topk_1)
-    )
+    if num_logprobs <= 0:
+        raise ValueError(f"num_logprobs must be positive, got {num_logprobs}")
+    tops: list[dict[Any, float]] = []
+    for topk in (topk_0, topk_1):
+        if not topk:
+            raise ValueError("topk logprobs mapping must be non-empty")
+        raw = [(tok, float(_logprob_value(lp))) for tok, lp in topk.items()]
+        for tok, val in raw:
+            if math.isnan(val) or val == math.inf:
+                raise ValueError(
+                    f"Invalid logprob {val!r} for token {tok!r}; "
+                    "expected finite float or -inf"
+                )
+        raw.sort(key=lambda tok_lp: tok_lp[1], reverse=True)
+        tops.append(dict(raw[:num_logprobs]))
+    top_0, top_1 = tops
     floor_0, floor_1 = min(top_0.values()), min(top_1.values())
-    shifts = [
-        abs(top_0[tok] - top_1[tok])
-        if tok in top_0 and tok in top_1
-        else max(0.0, top_0[tok] - floor_1)
-        if tok in top_0
-        else max(0.0, top_1[tok] - floor_0)
-        for tok in top_0.keys() | top_1.keys()
-    ]
-    return sum(shifts) / len(shifts)
+    pairs: list[tuple[float, float]] = []
+    for tok in top_0.keys() | top_1.keys():
+        in_0, in_1 = tok in top_0, tok in top_1
+        if in_0 and in_1:
+            lp_0, lp_1 = top_0[tok], top_1[tok]
+            shift = 0.0 if lp_0 == lp_1 else abs(lp_0 - lp_1)
+        elif in_0:
+            shift = max(0.0, top_0[tok] - floor_1)
+        else:
+            shift = max(0.0, top_1[tok] - floor_0)
+        weight = 0.5 * (
+            (math.exp(top_0[tok]) if in_0 else 0.0)
+            + (math.exp(top_1[tok]) if in_1 else 0.0)
+        )
+        pairs.append((weight, shift))
+    pairs.sort()
+    total_weight = sum(w for w, _ in pairs)
+    if total_weight > 0.0:
+        return sum(w * s for w, s in pairs if w > 0.0) / total_weight
+    return sum(s for _, s in pairs) / len(pairs)
 
 
 def check_logprobs_shift(
@@ -580,11 +612,15 @@ class RerankModelInfo(ModelInfo):
 class GenerateModelInfo(ModelInfo):
     hf_dtype: str = "auto"
     hf_ppl: float | None = None
+    # Processor arguments for the Transformers run that computes hf_ppl.
+    hf_processor_kwargs: dict[str, Any] | None = None
     pixel_factor: int = 0
     extra_kwargs: dict | None = None
     image_token_id: int | None = None
     # Prompt tokens left out of the PPL besides the image token.
     ignore_token_ids: list[int] | None = None
+    # Build the prompt with the tokenizer, using this image placeholder.
+    image_placeholder: str | None = None
 
 
 def get_vllm_extra_kwargs(model_info: ModelInfo, vllm_extra_kwargs):

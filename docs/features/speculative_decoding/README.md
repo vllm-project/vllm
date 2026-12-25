@@ -13,6 +13,7 @@ vLLM supports a variety of methods of speculative decoding. Model-based methods 
 - [DSpine](#dspine)
 - [Multi-Token Prediction (MTP)](mtp.md)
 - [DFly](dfly.md)
+- [Single- and Double-Forward Drafting](single_forward.md)
 - [Hierarchical LM Head (Experimental)](hierarchical_lm_head.md)
 - [Draft Model](draft_model.md)
 - [N-Gram](n_gram.md)
@@ -42,6 +43,18 @@ depend on your model family, traffic pattern, hardware, and sampling settings.
 For reproducible measurements in your environment, use
 [`examples/features/speculative_decoding/spec_decode_offline.py`](../../../examples/features/speculative_decoding/spec_decode_offline.py)
 or the [benchmark CLI guide](../../benchmarking/cli.md).
+
+## Prefill-only instances
+
+For a hybrid Mamba model, add `"prefill_skip_draft_verification": true` to the
+prefill instance's `--speculative-config`. For example, keep
+`"method": "mtp", "num_speculative_tokens": 3` on both instances. The prefill
+instance maintains the drafter KV needed by decode, schedules a single
+remaining prompt token without draft padding, and reserves zero Mamba draft
+state blocks per request.
+
+The connector must support different numbers of Mamba state blocks on P and D.
+DFlash's `prefill_context_kv_only` can be enabled separately to save drafter memory.
 
 ## DSpine
 
@@ -305,7 +318,7 @@ a tuned recommendation for every model.
 
 ## Speculative Decoding with Pipeline Parallelism
 
-With pipeline parallelism (`pipeline_parallel_size > 1`), the draft model runs as a whole model on the last pipeline stage, as it would at `pipeline_parallel_size=1`. A custom `VLLM_PP_LAYER_PARTITION` applies only to the target model.
+With pipeline parallelism (`pipeline_parallel_size > 1`), the draft model runs as a whole model on the last pipeline stage, as it would at `pipeline_parallel_size=1`. A custom `VLLM_PP_LAYER_PARTITION` applies only to the target model. The last stage also holds the target's input embedding for draft models that share it, so a draft checkpoint without an input embedding of its own works as it does at `pipeline_parallel_size=1`.
 
 ## Lossless guarantees of Speculative Decoding
 

@@ -263,6 +263,250 @@ def test_ptrs_to_int64(ptr, expected):
     assert t.item() & (2**64 - 1) == ptr
 
 
+@pytest.mark.parametrize(
+    ("dtype", "transposed", "block_ids"),
+    [
+        (torch.float16, False, []),
+        (torch.bfloat16, True, [1]),
+        (torch.uint8, False, [1, 1]),
+        (torch.float16, True, [8, 1]),
+        (torch.bfloat16, False, [9, 1, 8, 4]),
+        (torch.uint8, True, list(range(96))),
+    ],
+)
+def test_batched_scatter_matches_original(dtype, transposed, block_ids):
+    """Batched restore preserves strides, block order, and token bounds."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.utils import (
+        gather_scatter_helper as helper,
+    )
+
+    torch.manual_seed(42)
+    layers, blocks, heads, block_size, content = 2, 10, 3, 16, 32
+    total_tokens = 8 * block_size + 5
+    if len(block_ids) > blocks:
+        blocks = 128
+        total_tokens = blocks * block_size
+
+    def make_layer():
+        shape = (
+            (blocks, block_size, heads, content)
+            if transposed
+            else (blocks, heads, block_size, content)
+        )
+        x = torch.full(shape, 17, device="cuda", dtype=dtype)
+        return x.transpose(1, 2) if transposed else x
+
+    reference = [make_layer() for _ in range(layers)]
+    actual = [make_layer() for _ in range(layers)]
+    buffers = [
+        torch.randint(0, 128, (layers, heads, block_size, content), device="cuda").to(
+            dtype
+        )
+        for _ in block_ids
+    ]
+    reference_ptrs = torch.tensor(
+        [x.data_ptr() for x in reference], device="cuda", dtype=torch.int64
+    )
+    actual_ptrs = torch.tensor(
+        [x.data_ptr() for x in actual], device="cuda", dtype=torch.int64
+    )
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for block_id, buffer in zip(block_ids, buffers, strict=True):
+            helper.scatter_kv_caches(
+                reference_ptrs,
+                total_tokens,
+                buffer,
+                list(range(block_id * block_size, (block_id + 1) * block_size)),
+                block_size,
+                heads,
+                content,
+                reference[0].stride(),
+            )
+        helper.scatter_kv_caches_batch(
+            actual_ptrs,
+            buffers,
+            block_ids,
+            total_tokens,
+            block_size,
+            heads,
+            content,
+            actual[0].stride(),
+        )
+    stream.synchronize()
+    for expected, result in zip(reference, actual, strict=True):
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "transposed", "block_ids"),
+    [
+        (torch.float16, False, [1, 4, 7]),
+        (torch.bfloat16, True, [6, 2, 0]),
+        (torch.uint8, False, [3, 3, 1]),
+    ],
+)
+def test_batched_gather_matches_original(dtype, transposed, block_ids):
+    """Batched gather preserves layouts and duplicate block ordering."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.utils import (
+        gather_scatter_helper as helper,
+    )
+
+    layers, blocks, heads, block_size, content = 2, 8, 3, 16, 32
+    total_tokens = blocks * block_size
+    shape = (
+        (blocks, block_size, heads, content)
+        if transposed
+        else (blocks, heads, block_size, content)
+    )
+    cache = torch.randint(0, 128, shape, device="cuda").to(dtype)
+    cache = cache.transpose(1, 2) if transposed else cache
+    cache_layers = [cache.clone() for _ in range(layers)]
+    reference = [
+        torch.zeros((layers, heads, block_size, content), device="cuda", dtype=dtype)
+        for _ in block_ids
+    ]
+    actual = [torch.zeros_like(x) for x in reference]
+    ptrs = torch.tensor(
+        [layer.data_ptr() for layer in cache_layers], device="cuda", dtype=torch.int64
+    )
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for block_id, dst in zip(block_ids, reference, strict=True):
+            helper.gather_kv_caches(
+                ptrs,
+                total_tokens,
+                dst,
+                list(range(block_id * block_size, (block_id + 1) * block_size)),
+                block_size,
+                heads,
+                content,
+                cache_layers[0].stride(),
+            )
+        helper.gather_kv_caches_batch(
+            ptrs,
+            actual,
+            block_ids,
+            total_tokens,
+            block_size,
+            heads,
+            content,
+            cache_layers[0].stride(),
+        )
+    stream.synchronize()
+    for expected, result in zip(reference, actual, strict=True):
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+def test_batched_scatter_keeps_descriptors_alive_on_stream():
+    """Queued batches remain correct when descriptor allocations are reused."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.utils import (
+        gather_scatter_helper as helper,
+    )
+
+    layers, blocks, heads, block_size, content = 2, 8, 2, 16, 32
+    expected = [
+        torch.zeros(blocks, heads, block_size, content, device="cuda")
+        for _ in range(layers)
+    ]
+    actual = [torch.zeros_like(x) for x in expected]
+    expected_ptrs = torch.tensor(
+        [x.data_ptr() for x in expected], device="cuda", dtype=torch.int64
+    )
+    actual_ptrs = torch.tensor(
+        [x.data_ptr() for x in actual], device="cuda", dtype=torch.int64
+    )
+    buffers = [
+        torch.full((layers, heads, block_size, content), float(i), device="cuda")
+        for i in range(8)
+    ]
+    expected_gather = [torch.zeros_like(x) for x in buffers]
+    actual_gather = [torch.zeros_like(x) for x in buffers]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(32):
+            helper.scatter_kv_caches_batch(
+                actual_ptrs,
+                buffers,
+                list(range(blocks)),
+                blocks * block_size,
+                block_size,
+                heads,
+                content,
+                actual[0].stride(),
+            )
+            for block_id, buffer in enumerate(buffers):
+                helper.scatter_kv_caches(
+                    expected_ptrs,
+                    blocks * block_size,
+                    buffer,
+                    list(range(block_id * block_size, (block_id + 1) * block_size)),
+                    block_size,
+                    heads,
+                    content,
+                    expected[0].stride(),
+                )
+            helper.gather_kv_caches_batch(
+                actual_ptrs,
+                actual_gather,
+                list(range(blocks)),
+                blocks * block_size,
+                block_size,
+                heads,
+                buffers[0].shape[-1],
+                actual[0].stride(),
+            )
+            for block_id, buffer in enumerate(expected_gather):
+                helper.gather_kv_caches(
+                    expected_ptrs,
+                    blocks * block_size,
+                    buffer,
+                    list(range(block_id * block_size, (block_id + 1) * block_size)),
+                    block_size,
+                    heads,
+                    buffers[0].shape[-1],
+                    expected[0].stride(),
+                )
+            torch.empty(8, dtype=torch.int64, device="cuda").fill_(0)
+    stream.synchronize()
+    for target, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(target, reference, rtol=0, atol=0)
+    for target, reference in zip(actual_gather, expected_gather, strict=True):
+        torch.testing.assert_close(target, reference, rtol=0, atol=0)
+
+
+def test_batched_scatter_large_cache_offset():
+    """A destination beyond 2**31 elements uses a 64-bit offset."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.utils import (
+        gather_scatter_helper as helper,
+    )
+
+    blocks, heads, block_size, content = 131073, 8, 16, 128
+    layer = torch.empty(
+        (blocks, heads, block_size, content), device="cuda", dtype=torch.uint8
+    )
+    layer[-1].zero_()
+    source = torch.arange(
+        heads * block_size * content, device="cuda", dtype=torch.int32
+    )
+    source = (source % 251 + 1).to(torch.uint8).reshape(1, heads, block_size, content)
+    ptrs = torch.tensor([layer.data_ptr()], device="cuda", dtype=torch.int64)
+    helper.scatter_kv_caches_batch(
+        ptrs,
+        [source],
+        [blocks - 1],
+        blocks * block_size,
+        block_size,
+        heads,
+        content,
+        layer.stride(),
+    )
+    assert torch.equal(layer[-1], source[0])
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 @torch.inference_mode()
 def test_gather_scatter_block_past_int32_elements():

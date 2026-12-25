@@ -27,7 +27,6 @@ model:
   context_length: 262144
   base_args: []
   base_env: {}
-  rust_frontend: unsupported
 
 features:
   tool_calling:
@@ -135,8 +134,6 @@ guide: |
 
   ## Troubleshooting
 
-  - Rust frontend: not supported for this recipe. It rejects `--exclude-tools-when-tool-choice-none`,
-    and for NVFP4 also `--hf-config-path` / `--tokenizer`; keep the default Python frontend.
   - Reasoning parser: the reference runtime's `deepseek-v3` name maps to vLLM's `deepseek_v3`
     parser, which only extracts reasoning when the request enables `thinking`; with Flint the
     reasoning then stays in `content`. Use `glm47`.

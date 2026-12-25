@@ -21,7 +21,7 @@ from vllm.lora.layers import (
     LoRAMappingType,
     TokenClassificationHeadWithLoRA,
 )
-from vllm.lora.lora_model import LoRAModel, MoEEPLoadSpec
+from vllm.lora.lora_model import LoRAModel
 from vllm.lora.lora_weights import (
     LoRAFullModuleWeights,
     LoRALayerWeights,
@@ -187,7 +187,7 @@ class LoRAModelManager:
                         classification_head.get_output_num_labels
                     )
 
-        self.moe_ep_load_spec: MoEEPLoadSpec | None = self._build_moe_ep_load_spec()
+        self.moe_ep_load_spec: range | None = self._build_moe_ep_load_spec()
 
         self.model.lora_manager = self
 
@@ -522,10 +522,26 @@ class LoRAModelManager:
             existing_wrapper = wrapped_by_id.get(id(module))
             if existing_wrapper is not None and "lm_head" not in module_name:
                 parent = self.model.get_submodule(_parent_module(module_name))
+                # The alias's holder may be wrapped itself, e.g. a MoERunner.
+                if isinstance(parent, BaseLayerWithLoRA):
+                    parent = parent.base_layer
                 setattr(parent, module_name.rpartition(".")[-1], existing_wrapper)
                 continue
 
-            if self.lora_config.target_modules is None:
+            if isinstance(module, MoERunner):
+                if not module.moe_config.is_lora_enabled:
+                    if (
+                        self.lora_config.target_modules is not None
+                        and self._match_target_modules(module_name)
+                    ):
+                        raise ValueError(
+                            f"LoRA targets {self.lora_config.target_modules} matched "
+                            f"{module_name!r} during wrapping. To target the whole "
+                            f"fused MoE layer, use {module.layer_name!r} or its "
+                            "module suffix in --lora-target-modules."
+                        )
+                    continue
+            elif self.lora_config.target_modules is None:
                 if not is_supported_lora_module(
                     module_name,
                     module,
@@ -677,16 +693,14 @@ class LoRAModelManager:
     ) -> LoRAModel:
         """Create zero-initialized LoRAModel for warmup."""
         model = LoRAModel(lora_id, rank, {})
-        for module_name, module in self.model.named_modules():
-            if (
-                not is_supported_lora_module(
-                    module_name,
-                    module,
-                    self.supported_lora_modules,
-                )
-                or not self._match_target_modules(module_name)
-                or not isinstance(module, BaseLayerWithLoRA)
-                or self._get_punica_wrapper(module_name) is None
+        # Not named_modules(): the lm_head wrapper is registered as `lm_head`
+        # but mounted at `logits_processor`.
+        for module_name, module in self.modules.items():
+            if not is_supported_lora_module(
+                module_name, module, self.supported_lora_modules
+            ) or (
+                not isinstance(module, FusedMoEWithLoRA)
+                and not self._match_target_modules(module_name)
             ):
                 continue
             parts = module_name.split(".")
@@ -1028,7 +1042,6 @@ class LoRAModelManager:
             assert gate_up_proj_lora is not None
             assert down_proj_lora is not None
             if self._is_3d_moe_model:
-                local_num_experts = module.w13_lora_a_stacked[0].shape[1]
                 # The checkpoint holds weights for all global experts, but
                 # each EP rank owns only local_num_experts. Reshape against
                 # the adapter's actual expert count, then slice this rank's
@@ -1036,9 +1049,8 @@ class LoRAModelManager:
                 # stacked buffer. For non-EP (local == global) this is a
                 # no-op slice.
                 global_num_experts = module.global_num_experts
-                ep_rank = module.ep_rank
-                expert_start = ep_rank * local_num_experts
-                expert_end = expert_start + local_num_experts
+                expert_start = module.local_expert_range.start
+                expert_end = module.local_expert_range.stop
 
                 # (num_experts,rank,input_size)
                 gate_up_proj_lora.lora_a = gate_up_proj_lora.lora_a.reshape(
@@ -1141,11 +1153,9 @@ class LoRAModelManager:
             # untouched so set_lora can raise a clear error if needed.
             return
 
-        local_num_experts = module.local_num_experts
         global_num_experts = module.global_num_experts
-        ep_rank = module.ep_rank
-        expert_start = ep_rank * local_num_experts
-        expert_end = expert_start + local_num_experts
+        expert_start = module.local_expert_range.start
+        expert_end = module.local_expert_range.stop
 
         # Reshape and EP-slice into per-expert 3D tensors. This mirrors
         # `_stack_moe_lora_weights`; for non-EP runs the slice is a no-op.
@@ -1216,11 +1226,9 @@ class LoRAModelManager:
         if module_lora is None or not isinstance(module_lora.lora_a, list):
             return
 
-        local_num_experts = module.local_num_experts
         global_num_experts = module.global_num_experts
-        ep_rank = module.ep_rank
-        expert_start = ep_rank * local_num_experts
-        expert_end = expert_start + local_num_experts
+        expert_start = module.local_expert_range.start
+        expert_end = module.local_expert_range.stop
 
         def _slice_local(t: torch.Tensor | None) -> torch.Tensor | None:
             if t is not None and t.shape[0] == global_num_experts:
@@ -1256,16 +1264,14 @@ class LoRAModelManager:
         if not getattr(module, "use_ep", False):
             return new_module_names
         global_num_experts = module.global_num_experts
-        local_num_experts = module.local_num_experts
-        ep_rank = module.ep_rank
         if global_num_experts <= 0 or len(new_module_names) % global_num_experts != 0:
             return new_module_names
         per_expert = len(new_module_names) // global_num_experts
-        start = ep_rank * local_num_experts * per_expert
-        end = start + local_num_experts * per_expert
+        start = module.local_expert_range.start * per_expert
+        end = module.local_expert_range.stop * per_expert
         return new_module_names[start:end]
 
-    def _build_moe_ep_load_spec(self) -> MoEEPLoadSpec | None:
+    def _build_moe_ep_load_spec(self) -> range | None:
         """Per-rank slicing metadata for 2D RoutedEXperts LoRA modules."""
         if not self._use_ep or not self._is_moe:
             return None
@@ -1280,11 +1286,7 @@ class LoRAModelManager:
         )
         if module is None:
             return None
-        return MoEEPLoadSpec(
-            ep_rank=module.ep_rank,
-            local_num_experts=module.local_num_experts,
-            global_num_experts=module.global_num_experts,
-        )
+        return module.local_expert_range
 
     def _get_lora_layer_weights(
         self, lora_model: LoRAModel, module_name: str
@@ -1487,6 +1489,10 @@ class LoRAModelManager:
             return False
         self._registered_adapters.pop(adapter_id, None)
         return True
+
+    def has_adapter(self, adapter_id: int) -> bool:
+        """Check registration without changing LRU order."""
+        return adapter_id in self._registered_adapters
 
     def list_adapters(self) -> dict[int, LoRAModel]:
         return dict(self._registered_adapters.cache)

@@ -28,6 +28,7 @@ from .common import (
 from .models import (
     FLASHINFER_ATTN,
     FLASHINFER_MLA_ATTN,
+    ROCM_AITER_MLA_ATTN,
     ROCM_AITER_UNIFIED_ATTN,
     ROCM_ATTN,
     TRITON_ATTN,
@@ -72,6 +73,7 @@ from .models import (
         ROCM_AITER_UNIFIED_ATTN,
         FLASHINFER_MLA_ATTN,
         TRITON_MLA_ATTN,
+        ROCM_AITER_MLA_ATTN,
     ],
 )
 @pytest.mark.parametrize("n_layers", [6])
@@ -125,7 +127,13 @@ def test_tp1_fp8_fusions(
         ),
     )
 
-    use_aiter = current_platform.is_rocm() and ("qwen" in model_name.lower())
+    is_aiter_mla = attn_backend.backend.name == "ROCM_AITER_MLA"
+    if is_aiter_mla and "DeepSeek-V3" not in model_name:
+        pytest.skip("ROCM_AITER_MLA only tested with DeepSeek-V3")
+
+    use_aiter = current_platform.is_rocm() and (
+        "qwen" in model_name.lower() or is_aiter_mla
+    )
 
     matches_check = [
         "rms_quant_fusion",

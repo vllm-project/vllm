@@ -61,6 +61,7 @@ impl HfChatBackend {
                 tokenizer.clone(),
                 options.limit_mm_per_prompt.clone(),
                 &options.mm_processor_kwargs,
+                &options.media_access,
                 &registry.multimodal,
             )?
         };
@@ -350,6 +351,7 @@ mod tests {
                 default_chat_template_kwargs: HashMap::new(),
                 limit_mm_per_prompt: HashMap::new(),
                 mm_processor_kwargs: HashMap::new(),
+                media_access: Default::default(),
                 skip_tokenizer_init: false,
                 hf_token: None,
             },
@@ -547,6 +549,66 @@ mod tests {
         );
     }
 
+    /// A request's `none` becomes the renderer's fallback when the model cannot
+    /// turn reasoning off with it, unless `--reasoning-effort-map` maps `none`
+    /// to an effort; `auto` means the same as no entry.
+    #[tokio::test]
+    async fn none_effort_falls_back_when_the_model_cannot_turn_reasoning_off() {
+        const HONORS_NONE: &str = "Reasoning: {{ 'on' if enable_thinking else 'off' }}";
+        const REJECTS_NONE: &str = "{% if reasoning_effort == 'none' %}\
+            {{ raise_exception('reasoning_effort=none is not supported') }}{% endif %}\
+            Reasoning: {{ reasoning_effort }}";
+        // Like GLM-5.3, any effort but low and high renders as max.
+        const NONE_AS_MAX: &str =
+            "Reasoning: {{ reasoning_effort if reasoning_effort in ['low', 'high'] else 'max' }}";
+        let hf = |template| (r#"{"model_type":"llama"}"#, Some(template));
+        let harmony = (r#"{"model_type":"gpt_oss"}"#, None);
+
+        let mut actual = String::new();
+        // The last column is the `none` entry of `--reasoning-effort-map`.
+        for (name, (config, chat_template), mapped_none) in [
+            ("honors none", hf(HONORS_NONE), None),
+            ("rejects none", hf(REJECTS_NONE), None),
+            ("none as max", hf(NONE_AS_MAX), None),
+            ("harmony", harmony, None),
+            ("harmony", harmony, Some("auto")),
+            ("harmony", harmony, Some("none")),
+            ("none as max", hf(NONE_AS_MAX), Some("high")),
+        ] {
+            let backend =
+                load_backend(RendererSelection::Auto, config, "{}", chat_template).unwrap();
+            let processor = crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
+                .with_reasoning_effort_map(
+                    (mapped_none.into_iter())
+                        .map(|effort| ("none".to_string(), effort.to_string()))
+                        .collect(),
+                );
+            let mut request = request_with_user_text("hello");
+            request.chat_options.reasoning_effort = Some(EffortValue::from("none"));
+            let rendered = match processor.prepare_for_tokenization(request).await {
+                Ok(prepared) => {
+                    let prompt = match prepared.prompt {
+                        Prompt::Text(text) => text,
+                        Prompt::TokenIds(ids) => test_tokenizer().decode(&ids, false).unwrap(),
+                    };
+                    prompt.lines().find(|line| line.starts_with("Reasoning:")).unwrap().to_string()
+                }
+                Err(error) => format!("error: {}", error.as_report()),
+            };
+            let mapped_none = mapped_none.unwrap_or("-");
+            actual.push_str(&format!("{name}, none -> {mapped_none}: {rendered}\n"));
+        }
+        expect_test::expect![[r#"
+            honors none, none -> -: Reasoning: off
+            rejects none, none -> -: Reasoning: low
+            none as max, none -> -: Reasoning: low
+            harmony, none -> -: Reasoning: low
+            harmony, none -> auto: Reasoning: low
+            harmony, none -> none: error: reasoning_effort="none" is not supported by Harmony. Supported values are: low, medium, high.
+            none as max, none -> high: Reasoning: high
+        "#]].assert_eq(&actual);
+    }
+
     #[tokio::test]
     async fn unset_template_kwargs_leave_defaults_in_place() {
         // `null` leaves a key unset, like Python's `merge_kwargs`; `"auto"` is
@@ -663,6 +725,8 @@ mod tests {
         const TEMPLATE: &str = "{{ messages[0].content }}!";
 
         load_backend(Auto, HF_CONFIG, TOKENIZER_CONFIG, Some(TEMPLATE)).unwrap();
+        let hy_v4 = "hy_v4".parse().unwrap();
+        load_backend(hy_v4, HF_CONFIG, TOKENIZER_CONFIG, Some(TEMPLATE)).unwrap();
         let Err(error) = load_backend(Auto, NATIVE_CONFIG, TOKENIZER_CONFIG, Some(TEMPLATE)) else {
             panic!("native renderers should reject --chat-template");
         };
@@ -971,7 +1035,10 @@ mod tests {
         )
         .err()
         .expect("invalid preprocessor config should fail without language_model_only");
-        assert!(error.to_string().contains("failed to parse preprocessor_config.json"));
+        assert!(error.to_string().contains(&format!(
+            "failed to parse {}",
+            preprocessor_config_path.display()
+        )));
     }
 
     #[test]

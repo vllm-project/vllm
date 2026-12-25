@@ -111,6 +111,10 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     """Triton-based fused MoE expert implementation."""
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
+
+    @staticmethod
     def is_supported_config(
         cls: type[mk.FusedMoEExperts],
         moe_config: FusedMoEConfig,
@@ -167,10 +171,11 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
 
     @property
     def expects_unquantized_inputs(self) -> bool:
+        par = self.moe_config.moe_parallel_config
         lora_needs_gathered_input = (
             self._lora_context is not None
             and self.quant_dtype is not None
-            and self.moe_config.moe_parallel_config.use_all2all_kernels
+            and (par.use_all2all_kernels or par.dp_size > 1)
         )
         return lora_needs_gathered_input or self.activation_key == kInt8StaticTensorSym
 
@@ -418,8 +423,8 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         # time instead of launching `off_experts == -1` GEMM blocks that only
         # write zeros; the pad-aware `moe_sum` below skips the same slots.
         # Their rows in the workspace caches are then never written, so every
-        # consumer of those caches must be row-local: LoRA aligns the full
-        # `topk_ids` itself, and a dynamic per-tensor scale is masked to the
+        # consumer of those caches must be row-local: LoRA aligns with the same
+        # `expert_map`, and a dynamic per-tensor scale is masked to the
         # routed rows below. Keeping every slot in the alignment is what makes
         # the `off_experts == -1` blocks zero-fill the cache rows they own.
         a2_scale_is_global = (
@@ -428,11 +433,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             and self.block_shape is None
             and (not self.per_act_token_quant or self.quantization_emulation)
         )
-        skip_invalid = (
-            expert_map is not None
-            and self._lora_context is None
-            and not a2_scale_is_global
-        )
+        skip_invalid = expert_map is not None and not a2_scale_is_global
 
         # Include fused shared-expert rows while preserving EP remapping.
         num_align_experts = w1.shape[0] if expert_map is None else global_num_experts
@@ -519,6 +520,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         num_tokens_post_padded_lora = None
         token_lora_mapping = None
         lora_context = self._lora_context
+        aux_stream = lora_context and lora_context.aux_stream_for(num_tokens)
         if lora_unquantized_hidden_states is not None:
             lora_x = lora_unquantized_hidden_states
         elif (
@@ -573,7 +575,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 C_is_sorted=use_sorted_a,
             )
 
-        if lora_context is not None and lora_context.aux_stream is not None:
+        if lora_context is not None and aux_stream is not None:
             # add_inputs=False: kernel overwrites lora_delta_w13. zeros (not
             # empty) so untouched rows -- e.g. blocks where every program
             # early-exits because lora_id<0 -- stay at zero and the trailing
@@ -588,8 +590,6 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     topk_ids=topk_ids,
                     topk_weights=topk_weights,
                     expert_map=expert_map,
-                    w1=w1,
-                    w2=w2,
                     num_tokens=num_tokens,
                     top_k_num=top_k_num,
                     add_inputs=False,
@@ -601,7 +601,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 _lora_w13_fn,
                 lora_context.events[0],
                 lora_context.events[1],
-                lora_context.aux_stream,
+                aux_stream,
             )
             (
                 sorted_token_ids_lora,
@@ -625,8 +625,6 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     topk_ids=topk_ids,
                     topk_weights=topk_weights,
                     expert_map=expert_map,
-                    w1=w1,
-                    w2=w2,
                     num_tokens=num_tokens,
                     top_k_num=top_k_num,
                 )
@@ -761,7 +759,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 A_is_sorted=use_sorted_a,
             )
 
-        if lora_context is not None and lora_context.aux_stream is not None:
+        if lora_context is not None and aux_stream is not None:
             lora_delta_w2 = torch.zeros_like(intermediate_cache3)
 
             def _lora_w2_fn():
@@ -775,8 +773,6 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     num_tokens_post_padded_lora=num_tokens_post_padded_lora,
                     token_lora_mapping=token_lora_mapping,
                     num_tokens=num_tokens,
-                    w1=w1,
-                    w2=w2,
                     top_k_num=top_k_num,
                     add_inputs=False,
                 )
@@ -787,7 +783,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 _lora_w2_fn,
                 lora_context.events[2],
                 lora_context.events[3],
-                lora_context.aux_stream,
+                aux_stream,
             )
             intermediate_cache3.add_(lora_delta_w2)
         else:
@@ -803,8 +799,6 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     num_tokens_post_padded_lora=num_tokens_post_padded_lora,
                     token_lora_mapping=token_lora_mapping,
                     num_tokens=num_tokens,
-                    w1=w1,
-                    w2=w2,
                     top_k_num=top_k_num,
                 )
 
@@ -837,6 +831,10 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
 
 
 class TritonWNA16Experts(TritonExperts):
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        return False
+
     @staticmethod
     def _supports_current_device() -> bool:
         return current_platform.is_cuda_alike() or current_platform.is_xpu()
@@ -992,6 +990,19 @@ class TritonWNA16Experts(TritonExperts):
             block_shape=self.block_shape,
         )
 
+        lora_context = self._lora_context
+        if lora_context is not None:
+            lora_meta = self.apply_w13_lora(
+                lora_context,
+                y=intermediate_cache1,
+                x=hidden_states,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                expert_map=expert_map,
+                num_tokens=num_tokens,
+                top_k_num=top_k_num,
+            )
+
         self.activation(
             activation, intermediate_cache2, intermediate_cache1.view(-1, N)
         )
@@ -1026,5 +1037,18 @@ class TritonWNA16Experts(TritonExperts):
             num_input_tokens=num_tokens,
         )
 
-        # separate function is required for MoE + LoRA
+        if lora_context is not None:
+            self.apply_w2_lora(
+                lora_context,
+                y=intermediate_cache3,
+                x=intermediate_cache2,
+                topk_weights=topk_weights,
+                sorted_token_ids_lora=lora_meta[0],
+                expert_ids_lora=lora_meta[1],
+                num_tokens_post_padded_lora=lora_meta[2],
+                token_lora_mapping=lora_meta[3],
+                num_tokens=num_tokens,
+                top_k_num=top_k_num,
+            )
+
         self.moe_sum(intermediate_cache3, output)
