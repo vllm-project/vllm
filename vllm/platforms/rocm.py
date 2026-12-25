@@ -1430,7 +1430,28 @@ class RocmPlatform(Platform):
 
     @classmethod
     def num_compute_units(cls, device_id: int = 0) -> int:
+        """Return ``multi_processor_count`` from HIP device properties.
+
+        Note: on RDNA architectures (gfx11/gfx12 excluding gfx1250), HIP
+        reports Workgroup Processors (WGPs, 2 physical CUs each) rather than
+        individual CUs. Call sites that size grids, CTA counts, or split-K
+        shards in physical CU units should use ``num_physical_compute_units()``.
+        """
         return torch.cuda.get_device_properties(device_id).multi_processor_count
+
+    @classmethod
+    def num_physical_compute_units(cls, device_id: int = 0) -> int:
+        """Return the physical Compute Unit (CU) count for CTA/grid sizing.
+
+        On RDNA (gfx11/gfx12 excluding CDNA-classified gfx1250), each WGP
+        reported by ``multi_processor_count`` contains 2 physical CUs, so this
+        returns ``2 * num_compute_units(device_id)``. On CDNA (gfx9/gfx1250),
+        ``multi_processor_count`` already equals the physical CU count.
+        """
+        count = cls.num_compute_units(device_id)
+        if on_rdna():
+            return count * 2
+        return count
 
     @classmethod
     def use_custom_op_collectives(cls) -> bool:

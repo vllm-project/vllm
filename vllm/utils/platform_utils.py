@@ -75,6 +75,14 @@ def num_compute_units(device_id: int = 0) -> int:
 
 
 @cache
+def num_physical_compute_units(device_id: int = 0) -> int:
+    """Get the number of physical compute units (CUs/SMs) of the current device."""
+    from vllm.platforms import current_platform
+
+    return current_platform.num_physical_compute_units(device_id)
+
+
+@cache
 def get_device_name_as_file_name(device_id: int = 0) -> str:
     from vllm.platforms import current_platform
 

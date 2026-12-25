@@ -37,7 +37,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.utils.platform_utils import num_compute_units
+from vllm.utils.platform_utils import num_physical_compute_units
 
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
 from .rocm_block32_gemm import (
@@ -352,7 +352,7 @@ _M31_TILES = {
 
 def _wide_prefill_tile_pays(M, N):
     """Whether the 256x256x128 large-prefill tile beats the 128x128 one."""
-    cus = num_compute_units()
+    cus = num_physical_compute_units()
     waves_128 = triton.cdiv(triton.cdiv(M, 128) * triton.cdiv(N, 128), cus)
     waves_256 = triton.cdiv(triton.cdiv(M, 256) * triton.cdiv(N, 256), cus)
     return 3 * waves_128 >= 10 * waves_256

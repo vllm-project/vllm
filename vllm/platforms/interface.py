@@ -1704,11 +1704,23 @@ class Platform:
     @classmethod
     def num_compute_units(cls, device_id: int = 0) -> int:
         """Get the number of compute units for the current platform.
-        (NVIDIA SM / AMD CU / Intel EU)
+        (NVIDIA SM / AMD CU or RDNA WGP / Intel EU)
         """
         raise NotImplementedError(
             "num_compute_units is not implemented for the current platform."
         )
+
+    @classmethod
+    def num_physical_compute_units(cls, device_id: int = 0) -> int:
+        """Get the number of physical compute units (CUs/SMs) for grid/CTA sizing.
+
+        Defaults to ``num_compute_units()``. Platforms where
+        ``multi_processor_count`` reports Workgroup Processors (WGPs) instead
+        of individual CUs (e.g. AMD RDNA) override this to return the physical
+        CU count without changing ``num_compute_units()`` for WGP-relative
+        callers.
+        """
+        return cls.num_compute_units(device_id)
 
     @classmethod
     def get_default_ir_op_priority(
