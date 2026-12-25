@@ -17,6 +17,8 @@ INVALIDATE_ACTION_TYPE = "cpu.invalidate"
 DEFAULT_RETENTION_TTL_S = 300.0
 MAX_RETENTION_TTL_S = 3600.0
 MAX_LEASE_ID_LEN = 256
+# Each lease of a request is granted over all of its chunks, on the scheduler thread.
+MAX_LEASES_PER_REQUEST = 4
 
 # Outcomes of `vllm:kv_offload_hint_actions`.
 OUTCOME_APPLIED = "applied"
@@ -65,7 +67,8 @@ def parse_cpu_actions(
     back to `session_id`, and is skipped when neither names a lease. A
     `cpu.retain` without `ttl_s` gets `default_ttl_s`. An invalidate still
     needs an explicit `lease_id` or `scope`. A release or invalidate drops
-    earlier retains of its lease.
+    earlier retains of its lease. Retains beyond `MAX_LEASES_PER_REQUEST` leases
+    are rejected.
     """
     actions = CPUActions()
     if envelope.protocol_version != KV_HINTS_PROTOCOL_VERSION:
@@ -126,6 +129,13 @@ def parse_cpu_actions(
             or not 0 < ttl_s < math.inf
         ):
             logger.debug("Rejecting %s with an invalid ttl_s", action_type)
+            actions.record(action_type, OUTCOME_REJECTED)
+            continue
+        if (
+            lease_id not in actions.retains
+            and len(actions.retains) >= MAX_LEASES_PER_REQUEST
+        ):
+            logger.debug("Rejecting %s: too many leases in one envelope", action_type)
             actions.record(action_type, OUTCOME_REJECTED)
             continue
         ttl_s = float(min(ttl_s, MAX_RETENTION_TTL_S))

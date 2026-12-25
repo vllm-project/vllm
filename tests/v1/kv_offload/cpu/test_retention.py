@@ -361,6 +361,27 @@ def test_parse_records_action_outcomes() -> None:
     assert all(action_type != "cpu.other" for action_type, _ in actions.outcomes)
 
 
+def test_parse_rejects_retains_beyond_the_lease_cap() -> None:
+    assert hints_module.MAX_LEASES_PER_REQUEST == 4
+    envelope = _env(
+        [
+            *(_act("cpu.retain", lease_id=f"L{i}") for i in range(5)),
+            # A lease that is in already, and one that replaces a released lease.
+            _act("cpu.retain", lease_id="L0", ttl_s=600),
+            _act("cpu.release", lease_id="L1"),
+            _act("cpu.retain", lease_id="L5", ttl_s=60),
+        ]
+    )
+    actions = parse_cpu_actions(envelope, None, default_ttl_s=30.0)
+
+    assert actions.retains == {"L0": 600.0, "L2": 30.0, "L3": 30.0, "L5": 60.0}
+    assert actions.outcomes == {
+        ("cpu.retain", "applied"): 6,
+        ("cpu.retain", "rejected"): 1,
+        ("cpu.release", "applied"): 1,
+    }
+
+
 def test_parse_counts_every_action_of_an_unsupported_protocol_version() -> None:
     envelope = _env(
         [_act("cpu.retain", lease_id="L1"), _act("other.retain", lease_id="L2")],
