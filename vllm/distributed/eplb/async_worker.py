@@ -4,6 +4,7 @@
 
 import threading
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import torch
@@ -16,7 +17,7 @@ from .eplb_utils import CpuGpuEvent, device_stream
 from .migration_scheduler import schedule_migration_batches_for_layers
 from .policy import PhasedEplbStats
 from .policy_process import EplbPolicyProcess, EplbPolicyProcessError
-from .rebalance_execute import AsyncEplbLayerResult, transfer_layer
+from .rebalance_execute import AsyncEplbLayerResult, TransferMetadata, transfer_layer
 
 if TYPE_CHECKING:
     from .eplb_state import EplbModelState, EplbState
@@ -158,8 +159,11 @@ def _transfer_cycle(
         t_start = time.perf_counter()
         physical_to_logical_map_cpu = None
         resident = model_state.resident
+        stage: Callable[..., TransferMetadata | None] = transfer_layer
+        context = resident
+        packed = None
         active = None
-        policy_error = None
+        policy_error: Exception | None = None
         new_physical_to_logical_map = None
         if state.ft_reset_epoch == reset_epoch and not state.async_worker_stop.is_set():
             # Snapshot the physical_to_logical_map (synchronized with
@@ -175,10 +179,20 @@ def _transfer_cycle(
                     model_state, state, physical_to_logical_map_cpu, stream
                 )
                 if resident is not None:
-                    new_physical_to_logical_map, mask = (
-                        new_physical_to_logical_map.chunk(2, dim=1)
-                    )
-                    active = mask.bool()
+                    try:
+                        new_physical_to_logical_map, active, packed = (
+                            resident.unpack_rebalance(
+                                model_state,
+                                physical_to_logical_map_cpu,
+                                new_physical_to_logical_map,
+                                is_profile=is_profile,
+                            )
+                        )
+                        if packed is not None:
+                            stage = packed.stage
+                            context = packed
+                    except ValueError as exc:
+                        policy_error = exc
             except EplbPolicyProcessError as exc:
                 policy_error = exc
 
@@ -204,8 +218,8 @@ def _transfer_cycle(
                     new_physical_to_logical_map.numpy(),
                 )
 
-        # Execute one EPLB layer transfer per model forward pass. Each iteration
-        # of this loop will copy the new set of expert weights into
+        # Execute one EPLB layer or packed range per model forward pass. Each
+        # iteration of this loop will copy the new set of expert weights into
         # model_state.expert_buffer, which will be consumed by the main thread in
         # move_to_workspace.
         # We sync the rebalanced flag across ranks before each iteration so
@@ -258,9 +272,10 @@ def _transfer_cycle(
 
             assert physical_to_logical_map_cpu is not None
             assert new_physical_to_logical_map is not None
-            transfer_metadata = transfer_layer(
+            physical = new_physical_to_logical_map[layer_idx]
+            transfer_metadata = stage(
                 old_layer_indices=physical_to_logical_map_cpu[layer_idx],
-                new_layer_indices=new_physical_to_logical_map[layer_idx],
+                new_layer_indices=physical,
                 expert_weights=model_state.model.expert_weights[layer_idx],
                 expert_weights_buffer=model_state.expert_buffer,
                 communicator=communicator,
@@ -294,20 +309,26 @@ def _transfer_cycle(
                 # subsequent iterations of this loop until the main thread has consumed
                 # it. Record is called by the main thread after move_from_buffer().
                 consumed_event = CpuGpuEvent()
-                physical = new_physical_to_logical_map[layer_idx]
-                publish = None
-                if resident is not None:
+                if context is not None:
                     assert active is not None
-                    publish = resident.prepare(
-                        model_state, layer_idx, physical, active[layer_idx]
+                    result = context.prepare(
+                        model_state,
+                        layer_idx,
+                        physical,
+                        active[layer_idx],
+                        transfer_metadata,
+                        consumed_event,
                     )
-                model_state.pending_result = AsyncEplbLayerResult(
-                    layer_idx=layer_idx,
-                    new_physical_to_logical_map=physical,
-                    transfer_metadata=transfer_metadata,
-                    consumed_event=consumed_event,
-                    publish=publish,
-                )
+                else:
+                    assert transfer_metadata is not None
+                    result = AsyncEplbLayerResult(
+                        layer_idx=layer_idx,
+                        new_physical_to_logical_map=physical,
+                        transfer_metadata=transfer_metadata,
+                        consumed_event=consumed_event,
+                    )
+                layer_idx = result.layer_idx
+                model_state.pending_result = result
                 model_state.worker_progress = 2 * layer_idx + 1
                 if state.ft_reset_epoch != reset_epoch:
                     model_state.pending_result = None
@@ -320,6 +341,8 @@ def _transfer_cycle(
                     if stream is not None:
                         stream.synchronize()
                     assert model_state.pending_result is None
+            elif packed is not None:
+                layer_idx = packed.last_layer
             layer_idx += 1
         if (
             ep_rank == 0

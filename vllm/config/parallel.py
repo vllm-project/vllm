@@ -1450,33 +1450,10 @@ class ParallelConfig:
             )
 
         if self.enable_eplb:
-            eplb = self.eplb_config
-            if eplb.policy == "resident":
-                if eplb.communicator is None:
-                    eplb.communicator = "torch_gloo"
-                if (
-                    not (
-                        eplb.use_async and eplb.rebalance and eplb.num_redundant_experts
-                    )
-                    or eplb.communicator not in ("symm_mem", "torch_gloo")
-                    or eplb.initial_placement is not None
-                    or eplb.enable_migration_batching
-                    or self.enable_elastic_ep
-                    or self.enable_fault_tolerance
-                    or self.use_ubatching
-                    or self.nnodes != 1
-                    or self.pipeline_parallel_size != 1
-                    or self.tensor_parallel_size != 1
-                    or self.prefill_context_parallel_size != 1
-                    or not 2 <= self.data_parallel_size <= 8
-                    or self.expert_placement_strategy != "linear"
-                ):
-                    raise ValueError(
-                        "Resident EPLB requires async rebalancing with redundant "
-                        "experts, linear placement, single-node DP-only EP (2-8 "
-                        "ranks) and symm_mem or torch_gloo. Disable elastic EP, "
-                        "fault tolerance, microbatching and migration batching."
-                    )
+            if self.eplb_config.policy == "resident":
+                from vllm.distributed.eplb.resident_state import configure_resident
+
+                configure_resident(self)
             current_platform.check_and_update_eplb_config(self)
 
     @property

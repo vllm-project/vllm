@@ -1892,14 +1892,9 @@ class DeepseekV41LLMForCausalLM(
         self.set_moe_parameters()
         pc = vllm_config.parallel_config
         if pc.enable_eplb and pc.eplb_config.policy == "resident":
-            if (
-                not self.model.use_native_mega_moe
-                or vllm_config.speculative_config is not None
-            ):
-                raise ValueError("Resident EPLB needs native MegaMoE without a draft")
-            replay_start = self.model.decoder_replay_start
-            for layer in self.moe_layers:
-                layer.eplb_protect_tail = layer.layer_id >= replay_start
+            from vllm.distributed.eplb.resident_state import init_resident_weights
+
+            self.resident_initial = init_resident_weights(self, vllm_config)
 
     def set_moe_parameters(self) -> None:
         self.num_expert_groups = getattr(self.config, "n_group", 1)

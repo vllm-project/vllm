@@ -55,8 +55,9 @@ class AsyncEplbLayerResult:
     New physical→logical mapping for layers_idx, on CPU.
     Shape: (num_physical_experts)
     """
-    transfer_metadata: TransferMetadata
-    """Metadata describing what was received during transfer_layer."""
+    transfer_metadata: TransferMetadata | None
+    """Metadata describing what was received during transfer_layer, or None when
+    `publish` owns copying packed rows from the buffer."""
     consumed_event: CpuGpuEvent
     """
     Event used to synchronize access to the intermediate buffer. The async worker calls

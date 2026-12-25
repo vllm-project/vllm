@@ -267,7 +267,6 @@ class EplbModelState:
     """
     The communicator for expert weight transfers; None without rebalancing.
     """
-    resident: ResidentState | None = None
     pending_result: AsyncEplbLayerResult | None = None
     """
     Set by the async worker after all writes to expert_buffer are done. Consumed
@@ -295,6 +294,7 @@ class EplbModelState:
     pointers remain stable across CUDA-graph replays.  The router kernel
     indexes this list with `dbo_current_ubatch_id()`.
     """
+    resident: ResidentState | None = None
 
     def _commit_eplb_maps_for_layer(
         self,
@@ -376,17 +376,17 @@ class EplbModelState:
     ) -> None:
         result = self.pending_result
         assert result is not None
-        move_from_buffer(
-            expert_weights=self.model.expert_weights[result.layer_idx],
-            expert_weights_buffers=self.expert_buffer,
-            transfer_metadata=result.transfer_metadata,
-            new_indices=result.new_physical_to_logical_map.numpy(),
-            ep_rank=ep_rank,
-        )
-
         if result.publish is not None:
             result.publish()
         else:
+            assert result.transfer_metadata is not None
+            move_from_buffer(
+                expert_weights=self.model.expert_weights[result.layer_idx],
+                expert_weights_buffers=self.expert_buffer,
+                transfer_metadata=result.transfer_metadata,
+                new_indices=result.new_physical_to_logical_map.numpy(),
+                ep_rank=ep_rank,
+            )
             self._commit_eplb_maps_for_layer(
                 result.new_physical_to_logical_map,
                 result.layer_idx,
@@ -639,11 +639,7 @@ class EplbState:
         if eplb_config.policy == "resident":
             group = get_ep_group()
             resident = ResidentState(
-                model,
-                physical_to_logical_map_list,
-                group.world_size,
-                group.rank_in_group,
-                model_config,
+                model, group.world_size, group.rank_in_group, model_config
             )
             inverse, counts = resident.maps(
                 resident.host_map, resident.active_slot_mask
@@ -753,6 +749,8 @@ class EplbState:
                 model=model,
                 expert_buffer=expert_buffer,
             )
+            if resident is not None:
+                resident.enable_packed_transfers(communicator)
             expert_buffer = communicator.owned_expert_buffer or expert_buffer
             # Compile the copy-back kernels now rather than mid-serving.
             copy_rows(model.expert_weights[0], [0], model.expert_weights[0], [0])
@@ -849,13 +847,15 @@ class EplbState:
 
         """
         ep_group = get_ep_group().device_group
-        if is_dummy or (is_profile and self.split_load is not None):
+        if is_dummy:
             # Do not record load metrics for dummy steps
             for eplb_model_state in self.model_states.values():
                 eplb_model_state.expert_load_pass.zero_()
 
         rebalance = self.parallel_config.eplb_config.rebalance
         if is_profile:
+            if not is_dummy and self.split_load is not None:
+                self.split_load.zero_()
             if rebalance:
                 self.rearrange(is_profile=True)
             return

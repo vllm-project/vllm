@@ -45,18 +45,6 @@ from vllm.utils.math_utils import cdiv, round_up
 logger = init_logger(__name__)
 
 
-def get_split_route_packer() -> Callable | None:
-    from vllm.utils.deep_gemm import _import_deep_gemm
-
-    deep_gemm = _import_deep_gemm()
-    pack = getattr(deep_gemm, "pack_split_route_cfg", None)
-    if pack is None or not envs.VLLM_MOE_SKIP_PADDING:
-        return None
-    if current_platform.is_device_capability(100) and deep_gemm.get_num_sms() == 148:
-        return pack
-    return None
-
-
 @dataclass(frozen=True, slots=True)
 class MegaMoEActivation:
     """Activation fused into the MegaMoE L1 epilogue.
@@ -554,18 +542,6 @@ class DeepGemmMegaMoEExperts(nn.Module):
         # Scaled shared inputs are laid out by the runtime BLOCK_M.
         return required <= api and (
             spec.scale_group_k is None or hasattr(deep_gemm, block_m_api)
-        )
-
-    def supports_split_route(self) -> bool:
-        return (
-            self.weight_format == MEGA_MOE_MXFP4
-            and self.activation.name == "swiglu"
-            and self.shared_spec == _MXFP8_WEIGHT
-            and self.num_shared_experts == 1
-            and self.post_expert_norm_eps is None
-            and self._block_m_from_mean_tokens
-            and (self.num_experts, self.top_k, self.max_num_tokens) == (400, 6, 8192)
-            and (self.hidden_size, self.intermediate_size) == (5120, 2304)
         )
 
     def _kernel_takes_block_m_hint(self) -> bool:
@@ -1117,22 +1093,16 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 deep_gemm.destroy_localizer()
         return symm_buffer
 
-    def get_block_m(self, num_tokens: int, *, for_planning: bool = False) -> int:
+    def get_block_m(self, num_tokens: int) -> int:
         """BLOCK_M the MegaMoE kernel picks for `num_tokens`: this rank's tokens,
         or the `num_tokens_for_block_m` passed to it."""
         from vllm.utils.deep_gemm import _import_deep_gemm
 
         deep_gemm = _import_deep_gemm()
-        if for_planning:
-            # EPLB registration precedes symmetric buffer allocation.
-            alignment = deep_gemm._C.get_token_alignment_for_mega_moe()
-            capacity = round_up(self.max_num_tokens, alignment)
-        else:
-            capacity = self.get_symm_buffer().num_max_tokens_per_rank
         args = (
             get_ep_group().world_size,
             self.num_experts,
-            capacity,
+            self.get_symm_buffer().num_max_tokens_per_rank,
             num_tokens,
             self.top_k,
         )
