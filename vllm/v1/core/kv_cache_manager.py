@@ -1175,21 +1175,35 @@ class KVCacheManager:
                 blocks = mgr.req_to_blocks[request_id]
                 mgr.new_block_ids.extend(blk.block_id for blk in blocks[start_idx:])
 
+    def take_kv_cache_block_copies_by_group(
+        self,
+    ) -> tuple[dict[int, list[KVCacheBlockCopy]], list[KVCacheBlock]]:
+        """Drain pending CoW copies grouped by KV cache group and return their
+        retained endpoints."""
+        copies_by_group: dict[int, list[KVCacheBlockCopy]] = {}
+        retained_blocks: list[KVCacheBlock] = []
+        for group_id, mgr in enumerate(self.coordinator.single_type_managers):
+            pending = mgr.take_pending_cow_copies()
+            if not pending:
+                continue
+            copies_by_group[group_id] = [
+                KVCacheBlockCopy(
+                    src_block_id=source_block.block_id,
+                    dst_block_id=cow_block.block_id,
+                )
+                for source_block, cow_block in pending
+            ]
+            retained_blocks.extend(block for pair in pending for block in pair)
+        return copies_by_group, retained_blocks
+
     def take_kv_cache_block_copies(
         self,
     ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
         """Drain pending copies and return their retained endpoints."""
-        pending_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
-        for mgr in self.coordinator.single_type_managers:
-            pending_copies.extend(mgr.take_pending_cow_copies())
+        copies_by_group, retained_blocks = self.take_kv_cache_block_copies_by_group()
         copies = [
-            KVCacheBlockCopy(
-                src_block_id=source_block.block_id,
-                dst_block_id=cow_block.block_id,
-            )
-            for source_block, cow_block in pending_copies
+            copy for group_copies in copies_by_group.values() for copy in group_copies
         ]
-        retained_blocks = [block for pair in pending_copies for block in pair]
         return copies, retained_blocks
 
     def get_state_checkpoint_tokens(self, num_tokens: int) -> int:
