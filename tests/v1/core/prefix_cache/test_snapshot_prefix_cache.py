@@ -2191,6 +2191,22 @@ def test_failed_step_keeps_a_load_that_finished(is_async: bool, mode: str):
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
+@pytest.mark.parametrize("layout", ["fa", "mamba"])
+def test_failed_step_does_not_cost_later_requests_their_cache(layout: str, mode: str):
+    """A synchronous load runs in the failed step and is never confirmed. Later
+    requests that get the same blocks must still be cached."""
+    scheduler = _connector_scheduler(layout, lambda *_: (64, False), mode=mode)
+    scheduler.add_request(_request(range(97)))
+    scheduler.schedule()
+    _fail_step(scheduler, "fail")
+    scheduler.connector.get_num_new_matched_tokens = lambda *_: (0, False)
+    for start in range(1000, 6000, 1000):
+        tokens = range(start, start + 97)
+        _run(scheduler, _request(tokens))
+        assert _hit(scheduler, tokens) == 96
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
 @pytest.mark.parametrize("layout", ["fa2", "mamba"])
 def test_failed_load_that_fails_the_step_leaves_no_key(layout: str, mode: str):
     """With several groups, block IDs do not tell which request a load failed for.

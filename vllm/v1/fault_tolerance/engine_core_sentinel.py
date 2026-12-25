@@ -250,6 +250,10 @@ class EngineCoreSentinel:
         if block_ids := set().union(*scheduler.new_block_ids):
             scheduler.kv_cache_manager.evict_blocks(block_ids)
         scheduler.new_block_ids.clear()
+        # No step output confirms these loads any more.
+        for request_id in scheduler._sync_kv_load_blocks:
+            scheduler.kv_cache_manager.finish_sync_load(request_id)
+        scheduler._sync_kv_load_blocks.clear()
 
     def _install_executor_failure_callback(self) -> None:
         """Report executor failure to the sentinel as well.
