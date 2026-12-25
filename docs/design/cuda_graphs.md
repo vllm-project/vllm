@@ -138,7 +138,7 @@ With seven decode requests at `q = 3`, the largest full graph is too small. The 
 
 In `FULL` and `PIECEWISE` modes, all batches use the prefill capture sizes, including uniform decode batches.
 
-The default [optimization level](optimization_levels.md) `-O2` requests `FULL_AND_PIECEWISE`. Model and backend constraints can change the effective mode.
+The default mode of vLLM is `FULL_AND_PIECEWISE`. Model and backend constraints can change the effective mode.
 
 The model architecture and platform determine the default capture path. For example, Qwen3.5 on NVIDIA GPUs uses breakable CUDA graphs by default. Vision encoders have [a separate capture path](cuda_graphs_multimodal.md).
 
