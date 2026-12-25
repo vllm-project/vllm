@@ -11,6 +11,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any, TypeVar
 from urllib.request import url2pathname
 
@@ -351,8 +352,10 @@ class MediaConnector:
             if not _MEDIA_CACHE_ENTRY.fullmatch(f.name):
                 continue
             try:
-                stat = f.stat()
+                stat = f.lstat()
             except OSError:
+                continue
+            if not S_ISREG(stat.st_mode):
                 continue
             age = now - stat.st_mtime
             if age > self._media_cache_ttl_secs:

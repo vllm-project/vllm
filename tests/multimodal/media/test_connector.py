@@ -739,6 +739,9 @@ def test_cache_eviction_skips_files_it_did_not_write(tmp_path):
     other_file.write_text("user data")
     other_dir = tmp_path / "torch_compile_cache"
     other_dir.mkdir()
+    # A directory whose name looks like a cache entry.
+    hash_named_dir = tmp_path / "0123456789abcdefabcd"
+    hash_named_dir.mkdir()
     # Left behind by a process that died between writing and renaming.
     leftover_tmp = tmp_path / "vllm-media-tmp-leftover"
     leftover_tmp.write_bytes(b"partial")
@@ -746,7 +749,7 @@ def test_cache_eviction_skips_files_it_did_not_write(tmp_path):
     connector._put_cached_bytes(url_old, b"stale")
     expired_time = time.time() - (2 * 3600)
     old_entry = connector._media_cache_path(url_old)
-    for path in (other_file, other_dir, leftover_tmp, old_entry):
+    for path in (other_file, other_dir, hash_named_dir, leftover_tmp, old_entry):
         os.utime(path, (expired_time, expired_time))
 
     url_new = "https://example.com/fresh.png"
@@ -754,6 +757,7 @@ def test_cache_eviction_skips_files_it_did_not_write(tmp_path):
 
     assert other_file.read_text() == "user data"
     assert other_dir.is_dir()
+    assert hash_named_dir.is_dir()
     assert not leftover_tmp.exists()
     assert not old_entry.exists()
     assert connector._get_cached_bytes(url_new) == b"fresh"
