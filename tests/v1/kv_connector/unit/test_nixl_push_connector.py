@@ -2426,3 +2426,83 @@ class TestFarPush:
             rep._replicated_pcp_done_sending == {"req", "req2"}
             and not rep._armed_pushes
         )
+
+    @pytest.mark.parametrize("num_spec_blocks", [0, 2])
+    def test_hybrid_mamba_arm_clips_ssm_and_settles(self, num_spec_blocks: int):
+        import torch
+
+        from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+        from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+
+        from .utils import make_kv_cache_group
+
+        cfg = create_vllm_config(
+            kv_connector="NixlPushConnector", kv_role="kv_producer"
+        )
+        cfg.scheduler_config.async_scheduling = True
+        cfg.scheduler_config.disable_hybrid_kv_cache_manager = False
+        bs = cfg.cache_config.block_size
+        attn = AttentionSpec(
+            block_size=bs, num_kv_heads=2, head_size=64, dtype=torch.float16
+        )
+        mamba = MambaSpec(
+            shapes=((4, 3), (2, 8, 8)),
+            dtypes=(torch.float16, torch.float32),
+            block_size=bs,
+        )
+        mamba_cfg = MambaManager.config(
+            enable_prefix_caching=True, num_speculative_blocks=num_spec_blocks
+        )
+        kv_cfg = KVCacheConfig(
+            num_blocks=10000,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(["attn.0"], attn),
+                make_kv_cache_group(["mamba.0"], mamba, manager_config=mamba_cfg),
+            ],
+            hash_block_size=bs,
+        )
+        cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True))
+        with patch.object(push_scheduler, "current_platform", cuda):
+            sched = create_scheduler(
+                cfg, num_blocks=10000, kv_cache_config=kv_cfg, hash_block_size=bs
+            )
+        req = create_request(request_id=1, num_tokens=150, do_remote_decode=True)
+        assert req.kv_transfer_params is not None
+        req.kv_transfer_params["transfer_id"] = "xfer-1"
+        sched.add_request(req)
+        assert req.num_prompt_tokens == 149
+
+        outs = []
+        for _ in range(10):
+            out = sched.schedule()
+            outs.append(out)
+            if req.num_computed_tokens >= req.num_prompt_tokens:
+                break
+            assert isinstance(out.kv_connector_metadata, NixlConnectorMetadata)
+            assert out.kv_connector_metadata.push_armed_blocks == {}
+        else:
+            pytest.fail("Request did not finish prefill within bounded steps")
+
+        assert len(outs) >= 3
+        final_meta = outs[-1].kv_connector_metadata
+        assert isinstance(final_meta, NixlConnectorMetadata)
+        armed_blocks, armed_xfer = final_meta.push_armed_blocks[req.request_id]
+        assert armed_xfer == "xfer-1" and len(armed_blocks[0]) == 10
+
+        for pending in outs[:-1]:
+            mro = create_model_runner_output([req])
+            mro.sampled_token_ids = [[]]
+            sched.update_from_output(pending, mro)
+        sched.update_from_output(outs[-1], create_model_runner_output([req]))
+        raw_post = sched.kv_cache_manager.get_block_ids_for_computed_tokens(
+            req.request_id, req.num_prompt_tokens
+        )
+        running_state_id = raw_post[1][-1 - num_spec_blocks]
+        assert running_state_id != 0
+        assert armed_blocks == (raw_post[0], [running_state_id])
+
+        meta = sched.schedule().kv_connector_metadata
+        assert isinstance(meta, NixlConnectorMetadata)
+        assert set(meta.reqs_to_send) == {req.request_id}
+        assert not meta.push_finished_blocks and not meta.push_armed_blocks
