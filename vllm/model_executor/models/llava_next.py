@@ -772,14 +772,12 @@ model_executor.models.llava_next.LlavaNextProcessingInfo.get_num_image_tokens].
             self.config.image_grid_pinpoints,
             vision_config.image_size,
         )
-        unpadded_features, newline_features = (
-            LlavaNextProcessingInfo._get_num_unpadded_features(
-                original_height=orig_height,
-                original_width=orig_width,
-                npatches=npatches,
-                num_patch_height=num_patch_height,
-                num_patch_width=num_patch_width,
-            )
+        unpadded_features, newline_features = get_num_unpadded_features(
+            original_height=orig_height,
+            original_width=orig_width,
+            npatches=npatches,
+            num_patch_height=num_patch_height,
+            num_patch_width=num_patch_width,
         )
         return base_tokens + unpadded_features + newline_features
 
