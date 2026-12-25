@@ -13,6 +13,7 @@ import torch
 
 import vllm.distributed.aux_output_connector.worker as aux_output_worker
 import vllm.v1.worker.gpu.model_runner as model_runner_module
+from tests.distributed.aux_output_connector.utils import DictObjectStore
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import (
     AttentionConfig,
@@ -28,7 +29,9 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.aux_output_connector.object_store import read_aux_tensors
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -831,3 +834,57 @@ def test_speculator_request_hooks(gpu_model_runner_for_requests):
     runner.finish_requests(scheduler_output)
 
     assert events == [("add", "a"), ("add", "b"), ("finished", "a")]
+
+
+def test_aux_hidden_export_preserves_generation_and_cached_rows(
+    vllm_runner, monkeypatch
+):
+    """Layer export keeps generation unchanged and reuses complete cached objects."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    prompt = {"prompt_token_ids": [1] * 40, "cache_salt": "trajectory"}
+    sampling = SamplingParams(max_tokens=8, ignore_eos=True, temperature=0)
+    for layers in (None, [1, 2]):
+        with vllm_runner(
+            "Qwen/Qwen3-0.6B",
+            max_model_len=128,
+            max_num_batched_tokens=16,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=True,
+            async_scheduling=True,
+            enforce_eager=True,
+            aux_output_config=AuxOutputConfig(
+                enable_return_hidden_states=True,
+                aux_hidden_state_layer_ids=layers,
+                object_key_prefix="aux-e2e",
+                object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
+            ),
+        ) as runner:
+            output = runner.llm.generate(prompt, sampling)[0].outputs[0]
+            runner.llm.llm_engine.step()
+            store = DictObjectStore.created[-1]
+            assert output.aux_objects
+            hidden, _, positions = read_aux_tensors(
+                store, output.aux_objects, "hidden_states"
+            )
+            assert positions.tolist() == list(range(47))
+            if layers is None:
+                baseline_tokens, baseline_hidden = output.token_ids, hidden
+                continue
+            assert output.token_ids == baseline_tokens
+            assert torch.equal(hidden, baseline_hidden)
+            aux, _, aux_positions = read_aux_tensors(
+                store, output.aux_objects, "aux_hidden_states"
+            )
+            assert aux.shape == (47, len(layers), hidden.shape[-1])
+            assert aux.dtype == hidden.dtype
+            assert aux_positions.tolist() == positions.tolist()
+            repeated = runner.llm.generate(prompt, sampling)[0]
+            runner.llm.llm_engine.step()
+            assert repeated.num_cached_tokens > 0
+            assert repeated.outputs[0].token_ids == output.token_ids
+            cached, _, cached_positions = read_aux_tensors(
+                store, repeated.outputs[0].aux_objects, "aux_hidden_states"
+            )
+            assert cached_positions.tolist() == positions.tolist()
+            assert torch.equal(cached, aux)

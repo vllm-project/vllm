@@ -58,6 +58,24 @@ def test_aux_output_config_defaults():
     assert config.max_bytes is None
 
 
+@pytest.mark.parametrize("layers", [[], [-1], [2, 1], [1, 1]])
+def test_aux_hidden_layers_reject_invalid_order_or_indices(layers):
+    with pytest.raises(ValueError):
+        AuxOutputConfig(aux_hidden_state_layer_ids=layers, object_key_prefix="aux")
+
+
+def test_aux_hidden_layers_require_objects_and_change_compilation_hash():
+    with pytest.raises(ValueError, match="require object_key_prefix"):
+        AuxOutputConfig(aux_hidden_state_layer_ids=[1, 2])
+    config = AuxOutputConfig(aux_hidden_state_layer_ids=[1, 2], object_key_prefix="aux")
+    assert config.enabled
+    assert config.aux_fields == frozenset({"aux_hidden_states"})
+    assert hash_config(config) != hash_config(AuxOutputConfig())
+    assert hash_config(config) != hash_config(
+        AuxOutputConfig(aux_hidden_state_layer_ids=[1], object_key_prefix="aux")
+    )
+
+
 def test_aux_output_capture_changes_compilation_hash():
     disabled = AuxOutputConfig()
     enabled = AuxOutputConfig(enable_return_routed_experts=True)

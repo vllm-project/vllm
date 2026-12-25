@@ -132,12 +132,58 @@ On Mooncake: `"mode": "standalone-store"` and `"global_segment_size": 0` in the 
 
 | `AuxOutputConfig` field | Meaning |
 | --- | --- |
-| `enable_return_routed_experts` | Capture routed experts. Without it nothing is delivered. |
+| `enable_return_routed_experts` | Capture routed experts. |
+| `aux_hidden_state_layer_ids` | Export ordered intermediate layers as `aux_hidden_states`; requires `object_key_prefix`. See [intermediate hidden states](#intermediate-hidden-states). |
 | `object_key_prefix` | Delivers every request's rows as objects instead of inline, scoped by `cache_salt`. Non-empty, without `/`; the first segment of every key. |
 | `object_store` | `"mooncake"` (default), or the qualified name of a class implementing `AuxObjectStore`, `create` included ([the store](#the-store)). |
 | `object_store_extra_config` | Keyword arguments of the store's `create`. Mooncake: `"config_path"`, its configuration file (default `MOONCAKE_CONFIG_PATH`); `"hard_pin"`, pin objects in memory (default `false`). |
 
 With `object_key_prefix` and `enable_return_routed_experts` set, the engine refuses to start without prefix caching, and when a KV cache group uses prefix replay (DeepSeek-V4.1 sliding-window bounded replay recomputes the window instead of hitting it; pass `--no-swa-bounded-replay`). Every other KV cache layout is accepted: sliding window, Mamba and linear attention, sink and R-SWA full attention, HiSparse, partial hash hits and hash look-ahead. The checks of routed experts themselves apply as before.
+
+## Intermediate hidden states
+
+Set `AuxOutputConfig.aux_hidden_state_layer_ids` to export selected model layers
+as the `aux_hidden_states` field. The default `None` leaves layer export disabled.
+This field can be enabled independently of final hidden states and routed experts.
+
+```python
+from vllm import LLM, SamplingParams
+from vllm.config import AuxOutputConfig
+from vllm.distributed.aux_output_connector.object_store import (
+    create_aux_object_store,
+    read_aux_tensors,
+)
+
+llm = LLM(
+    model="Qwen/Qwen3-0.6B",
+    aux_output_config=AuxOutputConfig(
+        object_key_prefix="layer-export-job",  # Fresh on each engine start.
+        aux_hidden_state_layer_ids=[1, 2],
+    ),
+)
+output = llm.generate("Hello", SamplingParams(max_tokens=8))[0].outputs[0]
+store = create_aux_object_store("mooncake", {})
+layers, token_ids, positions = read_aux_tensors(
+    store, output.aux_objects, "aux_hidden_states"
+)
+```
+
+Configure Mooncake as described in [the store](#the-store). `layers` has shape
+`[rows, layers, hidden_size]`, with the layer axis in the configured order and
+the model tap's dtype restored by the reader. Objects also record the JSON
+`aux_hidden_state_layer_ids` metadata. The existing object listings, prefix
+sharing and reader position selection apply to this field.
+
+Layer IDs must be nonnegative, unique and ascending, and use the model's EAGLE
+layer-boundary convention. For Qwen3, boundary `0` is the embedding input and
+boundary `i` is the residual stream after `i` decoder layers, before final
+normalization. `hidden_states` is the separate final LM-head input.
+
+Layer export requires object-store delivery, Model Runner V2, a model implementing
+`SupportsEagle3` with an EAGLE decoder, and pipeline parallel size 1. An EAGLE3
+drafter is not required. When a drafter consumes auxiliary hidden states, the
+exported layer IDs must match its configured taps. Capturing additional layers
+adds GPU snapshots, GPU-to-CPU transfers and storage payload.
 
 ## Supported models
 
