@@ -1010,6 +1010,10 @@ def get_kv_cache_coordinator(
         else:
             logger.info_once("Using snapshot prefix caching.")
             coordinator_cls = SnapshotKVCacheCoordinator
+            if any(group.host_resident for group in groups):
+                from vllm.v1.hisparse.snapshot import HiSparseSnapshotCoordinator
+
+                coordinator_cls = HiSparseSnapshotCoordinator
     if not enable_caching:
         return KVCacheCoordinatorNoPrefixCache(
             kv_cache_config,

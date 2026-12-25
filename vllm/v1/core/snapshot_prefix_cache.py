@@ -511,10 +511,14 @@ class SnapshotCache:
             node.start, node.need = tuple(start), tuple(need)
             node.resumable = not kv_only
             assert parent is not None
-            for group in blocks:
+            for gid, group in enumerate(blocks):
                 if group:
+                    pool = self.pools[gid]
+                    idle = [b for b in group if not (b.ref_cnt or b.cache_ref_cnt)]
+                    pool.touch(idle)
                     for block in gc_untrack(group):
                         block.cache_ref_cnt += 1
+                    pool.free_blocks(idle)
             for gid, group in enumerate(old):
                 if gid in layout.tail_groups:
                     node.blocks[gid] = group
@@ -756,8 +760,14 @@ class SnapshotCache:
                         key = make_block_hash_with_group_id(
                             layout.key(request.block_hashes, end), gid
                         )
-                        held = pool.cached_block_hash_to_block.get_held_block(key)
-                        if held is not None and held.cache_ref_cnt > found:
+                        copies = pool.cached_block_hash_to_block
+                        held = copies.get_held_block(key)
+                        if held is None and not found and gid in layout.kv_group_ids:
+                            # With HiSparse, another request can publish it first.
+                            held = copies.get_one_block(key)
+                            if held is not None:
+                                found, block = True, held
+                        elif held is not None and held.cache_ref_cnt > found:
                             found, block = True, held
                 if not found:
                     # Later windows start after the missing block.

@@ -3238,6 +3238,7 @@ class HiSparseHostManager(FullAttentionManager):
     """
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
+    snapshot_storage = "prefix"
 
     coordinator: "HiSparseCoordinator | None" = None
     # The host tier keeps prefixes the device groups have already lost.

@@ -35,8 +35,7 @@ vllm serve DSA_MODEL --attention-config.hisparse_config.auto_total_host_mem_gib 
 
 vLLM then configures the KV connectors: `HiSparseConnector`, and with prefix
 caching an `OffloadingConnector` for the indexer cache, splitting the budget
-between them (see [Indexer KV offloading](#indexer-kv-offloading)). Models with
-recurrent layers get no such tier, and the host pool the whole budget. The split
+between them (see [Indexer KV offloading](#indexer-kv-offloading)). The split
 depends on the model's page sizes and is reported at startup. For example, a
 GLM-5.3 deployment logs 60.22 GiB for the HiSparse host pool and 3.77 GiB for
 the indexer tier, so the flag above is roughly equivalent to:
@@ -72,8 +71,7 @@ A `--kv-transfer-config` that already contains `HiSparseConnector` or a KV
 offloading connector is used as written, without
 `hisparse_config.auto_total_host_mem_gib`: set `host_pool_gib` on
 `HiSparseConnector`, and add an `OffloadingConnector` with its own
-`cpu_bytes_to_use` to keep prefix caching effective, except on models with
-recurrent layers.
+`cpu_bytes_to_use` to keep prefix caching effective.
 
 `host_pool_gib` is the usable host-cache capacity per data-parallel replica,
 not a node-wide memory budget.
@@ -277,9 +275,10 @@ the GPU pool, long before the host pool fills. With
 caching and splits the budget between the HiSparse host pool and the indexer
 tier so that both hold the same tokens.
 
-On models with recurrent layers there is no such tier. It would not store the
-recurrent states, and without the state at its end a prefix cannot be resumed. A
-hit then needs the prefix's indexer KV and states in the GPU pool.
+On models with recurrent layers there is no such tier, and the host pool gets the
+whole budget. The tier would not store the recurrent states, and without the state
+at its end a prefix cannot be resumed. A hit then needs the prefix's indexer KV and
+states in the GPU pool, and an explicit `OffloadingConnector` loads nothing.
 
 An explicit `--kv-transfer-config` is used as written, and `host_pool_gib` on
 `HiSparseConnector` then sizes only the HiSparse host pool. vLLM warns when it
@@ -291,6 +290,25 @@ prefix extends beyond the device indexer prefix, the scheduler asks
 `OffloadingConnector` to restore only the missing indexer suffix, capped at the
 host prefix boundary. If that suffix is unavailable, all groups fall back to
 the shorter prefix they share.
+
+## Snapshot prefix caching
+
+On models with recurrent layers, HiSparse uses
+[snapshot mode](../features/automatic_prefix_caching.md#snapshot-mode) by
+default, within the
+[limits of KV connectors](../features/automatic_prefix_caching.md#supported-setups).
+A snapshot then spans both pools: main KV in the host pool, indexer KV and recurrent
+states in the GPU pool:
+
+- A snapshot appears when every host page up to its position is published, by any
+  request: a new state need not wait if others computed the same prefix. Until
+  then its state is leased, and after the request is freed its indexer KV too.
+- Blocks of an evicted snapshot stay cached until their pool reuses them. A state
+  whose host KV was evicted serves again once that KV is recomputed and published.
+- The pools are reset together or not at all.
+
+Without recurrent layers, or with sliding-window or drafter groups, HiSparse uses
+block mode.
 
 ## Write-back transaction
 
@@ -403,6 +421,7 @@ leaves `supports_shared_host_pool` off until HIP orders copies behind them.
 | `HiSparseConnector` | `KVConnectorBase_V1`, `SupportsHMA` | scheduler/worker metadata and lifecycle boundary |
 | `HiSparseHostManager` | `FullAttentionManager` | host-group allocation from the private host pool and prefix publication once host-synced |
 | `HiSparseDeviceManager` | `SingleTypeKVCacheManager` | normal block-pool bookkeeping with host-backed holes |
+| `HiSparseSnapshotCoordinator` | `SnapshotKVCacheCoordinator` | commits a snapshot once its host pages are published |
 | `HiSparseHotManager` | `SingleTypeKVCacheManager` | allocates a request's hot buffer once it must read from host |
 | `PagedCacheView` | immutable data object | shared device/hot HMA tensor binding |
 | `HiSparseConnectorWorker` | connector-owned worker component | worker-wide transfer scheduling |

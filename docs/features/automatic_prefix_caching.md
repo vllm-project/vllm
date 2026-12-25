@@ -155,7 +155,8 @@ Without memory pressure, hits usually match block mode. On hybrid and sliding-wi
 | Prefill context parallelism | yes |
 | Decode context parallelism | yes. Neither mode supports it for a target with sliding-window or chunked local attention |
 | KV connectors | yes; with speculative decoding, only `SimpleCPUOffloadConnector` without a DFlash or DSpark drafter |
-| Other group types (e.g. HiSparse, R-SWA) | no |
+| HiSparse on models with recurrent layers | yes, except with sliding-window or drafter groups |
+| Other group types (e.g. HiSparse without recurrent layers, R-SWA) | no |
 
 ## Example workloads
 

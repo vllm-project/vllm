@@ -6,6 +6,7 @@ import gc
 import random
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
 from functools import partial
 from threading import Event, Lock
 from types import SimpleNamespace
@@ -43,6 +44,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
     FullAttentionManager,
     HiSparseHostManager,
+    SinkFullAttentionManager,
     SlidingWindowManager,
     SparseSlidingWindowManager,
 )
@@ -81,6 +83,7 @@ def _swa(window: int, **params) -> KVCacheGroup:
 
 
 FA, SWA, MAMBA = _group(FullAttentionManager), _swa(40), _mamba()
+HOST = replace(_group(HiSparseHostManager), host_resident=True)
 # A drafter whose window only the end of a request backs.
 DFLASH = _group(DFlashSlidingWindowManager, sliding_window=40, num_speculative_tokens=3)
 SPARSE = _group(SparseSlidingWindowManager, sliding_window=4, same_step_hits=False)
@@ -1772,7 +1775,9 @@ def test_remote_state_cannot_replace_missing_window():
         ([_swa(40, bounded_replay=True)], "without full-attention"),
         # A snapshot between two chunks holds no block, so nothing evicts it.
         (LAYOUTS["chunked"][1:], "without full-attention"),
-        ([_group(HiSparseHostManager)], "HiSparseHostManager"),
+        ([_group(SinkFullAttentionManager, sink_len=BS)], "SinkFullAttentionManager"),
+        ([FA, HOST], "HiSparse on models without recurrent layers"),
+        ([FA, MAMBA, DFLASH, HOST], "HiSparse with sliding-window or drafter groups"),
     ],
 )
 def test_layout_selects_the_mode(layout, problem):
