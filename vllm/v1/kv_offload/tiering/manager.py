@@ -98,6 +98,8 @@ _TIER_POLL_JOIN_TIMEOUT_S = 5.0
 # A hint only warms the cache; a tier that never settles must not keep the
 # hint's job (and its request state) open forever.
 _PREFETCH_RETRY_TIMEOUT_S = 10.0
+# Minimum time between re-probes of the same hint's RETRY keys.
+_PREFETCH_RETRY_INTERVAL_S = 1.0
 # How many hint jobs may be open at once.
 _MAX_OPEN_PREFETCH_JOBS = 32
 
@@ -144,6 +146,8 @@ class PrefetchJob:
     committed: bool = False
     # Keys still answering RETRY; only these are probed again.
     retry_keys: tuple[OffloadKey, ...] = ()
+    # Do not re-probe retry_keys before this monotonic time.
+    next_retry_time: float = 0.0
 
 
 PrimaryAllocFn = Callable[
@@ -1217,17 +1221,26 @@ class TieringOffloadingManager(OffloadingManager):
                 self._release_plan(req_id)
                 return None
 
-        if (
-            to_promote or adds_keys_among_pending_promotions
-        ) and not self._admit_promotions(
-            state,
-            [key for _, key in to_promote],
-            self._count_pending_evictable_residents(
-                wanted, exclude_prefetch=req_id not in self._prefetch_jobs
-            ),
-        ):
-            self._release_plan(req_id)
-            return None
+        if to_promote or adds_keys_among_pending_promotions:
+            promotion_keys = [key for _, key in to_promote]
+            num_pending_residents = self._count_pending_evictable_residents(wanted)
+            prefetch_promotion_keys = self._prefetch_promotion_keys()
+            admitted = self._admit_promotions(
+                state, promotion_keys, num_pending_residents
+            )
+            if not admitted:
+                admitted = (
+                    self._reclaim_prefetch_for_live_request(
+                        state,
+                        promotion_keys,
+                        prefetch_promotion_keys,
+                        residents=wanted,
+                    )
+                    is not None
+                )
+            if not admitted:
+                self._release_plan(req_id)
+                return None
         for tier_idx, key in to_promote:
             self._queue_promotion(tier_idx, key, position_of[key], req_context)
             state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
@@ -1290,6 +1303,11 @@ class TieringOffloadingManager(OffloadingManager):
         )
         self._metrics.on_prefetch_hint_accepted()
 
+    @override
+    def prefetch_ignored(self) -> None:
+        """Record a valid hint the connector declined during planning."""
+        self._metrics.on_prefetch_hint_ignored()
+
     def _advance_prefetch_jobs(self) -> None:
         """Converge, commit, promote, and close every open hint's job."""
         for req_id, job in list(self._prefetch_jobs.items()):
@@ -1304,11 +1322,17 @@ class TieringOffloadingManager(OffloadingManager):
         The hint names the key set one load to its end reads, load windows
         included, so that set is what the job promotes: a shorter prefix
         could need window chunks the hint never named. Each key is probed
-        once; a key answering RETRY is probed again until the retry deadline.
-        A key that is gone closes it.
+        once; a key answering RETRY is probed again at a bounded pace until
+        the retry deadline. A key that is gone closes it.
         """
         ctx = job.req_context
+        now = time.monotonic()
         if job.retry_keys:
+            if now >= job.retry_deadline:
+                self._close_prefetch_job(req_id)
+                return
+            if now < job.next_retry_time:
+                return
             results = [(key, self.lookup(key, ctx)) for key in job.retry_keys]
         else:
             results = [(key, self.lookup(key, ctx)) for key in job.keys]
@@ -1320,9 +1344,11 @@ class TieringOffloadingManager(OffloadingManager):
         )
         job.retry_keys = retry_keys
         if retry_keys:
-            if time.monotonic() < job.retry_deadline:
+            now = time.monotonic()
+            if now >= job.retry_deadline:
+                self._close_prefetch_job(req_id)
                 return
-            self._close_prefetch_job(req_id)
+            job.next_retry_time = now + _PREFETCH_RETRY_INTERVAL_S
             return
         committed = self.commit_hits(job.keys, job.positions, ctx)
         if committed is None or committed.readable:
@@ -1496,8 +1522,17 @@ class TieringOffloadingManager(OffloadingManager):
         """
         return self.primary_tier.is_invalidated(key)
 
+    def _close_prefetch_jobs(self) -> None:
+        for req_id in list(self._prefetch_jobs):
+            self._close_prefetch_job(req_id)
+
+    def _has_committed_prefetch_jobs(self) -> bool:
+        return any(job.committed for job in self._prefetch_jobs.values())
+
     def _prefetch_promotion_keys(self) -> set[OffloadKey]:
         """Promotion keys reserved by open prefetch hints."""
+        if not self._prefetch_jobs:
+            return set()
         prefetch_ids = self._prefetch_jobs.keys()
         keys: set[OffloadKey] = set()
         for pending_by_ctx in self._pending_load_submissions.values():
@@ -1548,25 +1583,60 @@ class TieringOffloadingManager(OffloadingManager):
         state: RequestState,
         keys: Collection[OffloadKey],
         num_pending_residents: int,
+        *,
+        exclude_prefetch: bool = False,
+        prefetch_promotion_keys: Collection[OffloadKey] = (),
     ) -> bool:
         """Whether the request may promote every one of `keys` and the primary
         tier fits them besides the promotions yet to claim a slot.
         `num_pending_residents` counts the evictable residents of this request
         and other plans with unmaterialized promotions, since each claim pins
-        its plan's residents before allocating. Hint promotions do not consume
-        a live request's admission budget. An earlier failed promotion refuses
-        the request only if `keys` is non-empty."""
+        its plan's residents before allocating. Hint promotions count in the
+        budget; `exclude_prefetch` asks whether the request would fit if all
+        hint jobs were closed, subtracting their reserved keys. An earlier
+        failed promotion refuses the request only if `keys` is non-empty."""
         if keys and state.req_context.req_id in self._promotion_failed_requests:
             return False
         if any(self._promotion_cannot_hit(key) for key in keys):
             return False
         unallocated = len(self._unallocated_promotion_keys)
-        if state.req_context.req_id not in self._prefetch_jobs:
-            unallocated -= len(self._prefetch_promotion_keys())
+        if exclude_prefetch:
+            unallocated -= len(prefetch_promotion_keys)
         return (
             len(keys) + num_pending_residents + unallocated
             <= self.primary_tier.get_num_available_chunks()
         )
+
+    def _reclaim_prefetch_for_live_request(
+        self,
+        state: RequestState,
+        keys: Collection[OffloadKey],
+        prefetch_promotion_keys: Collection[OffloadKey],
+        residents: Collection[OffloadKey] = (),
+    ) -> int | None:
+        """Close all hint jobs if that is what lets this live admission fit.
+
+        Returns the refreshed pending-resident count when hints were closed,
+        otherwise None. Hint jobs never reclaim slots from each other.
+        """
+        if state.req_context.req_id in self._prefetch_jobs or not self._prefetch_jobs:
+            return None
+        without_hints = self._count_pending_evictable_residents(
+            residents, exclude_prefetch=True
+        )
+        if not self._admit_promotions(
+            state,
+            keys,
+            without_hints,
+            exclude_prefetch=True,
+            prefetch_promotion_keys=prefetch_promotion_keys,
+        ):
+            return None
+        self._close_prefetch_jobs()
+        num_pending_residents = self._count_pending_evictable_residents(residents)
+        if not self._admit_promotions(state, keys, num_pending_residents):
+            return None
+        return num_pending_residents
 
     def _queue_promotion(
         self,
@@ -2192,10 +2262,13 @@ class TieringOffloadingManager(OffloadingManager):
             self._register_job(job, tier_idx)
 
         rejected: list[OffloadKey] = []
-        # A key the primary tier cannot fit is rejected.
-        num_pending_residents = (
-            self._count_pending_evictable_residents() if to_promote else 0
-        )
+        # A key the primary tier cannot fit is rejected. Count pending
+        # residents and hint reservations once for the whole claim.
+        num_pending_residents = 0
+        prefetch_promotion_keys: set[OffloadKey] = set()
+        if to_promote:
+            num_pending_residents = self._count_pending_evictable_residents()
+            prefetch_promotion_keys = self._prefetch_promotion_keys()
         for source_tier, key in to_promote:
             if self._initiate_promotion(
                 source_tier,
@@ -2205,8 +2278,25 @@ class TieringOffloadingManager(OffloadingManager):
                 num_pending_residents=num_pending_residents,
             ):
                 pending.append(key)
-            else:
-                rejected.append(key)
+                continue
+            refreshed = self._reclaim_prefetch_for_live_request(
+                self._req_state[req_context.req_id],
+                [key],
+                prefetch_promotion_keys,
+            )
+            if refreshed is not None:
+                num_pending_residents = refreshed
+                prefetch_promotion_keys = set()
+                if self._initiate_promotion(
+                    source_tier,
+                    key,
+                    positions.get(key),
+                    req_context,
+                    num_pending_residents=num_pending_residents,
+                ):
+                    pending.append(key)
+                    continue
+            rejected.append(key)
         return ClaimResult(job, pending, missing, rejected)
 
     @override
@@ -2438,12 +2528,12 @@ class TieringOffloadingManager(OffloadingManager):
                 return True
             # Promotions emit stored events; see StepResult.pending.
             return (
-                bool(self._prefetch_jobs)
+                self._has_committed_prefetch_jobs()
                 or any(state.pending_cascade_keys for state in self._req_state.values())
                 or any(job.transfer_job.is_promotion for job in self._jobs.values())
             )
         return (
-            bool(self._prefetch_jobs)
+            self._has_committed_prefetch_jobs()
             or bool(self._jobs)
             or bool(self._deferred_releases)
             or any(state.pending_cascade_keys for state in self._req_state.values())

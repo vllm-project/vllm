@@ -341,7 +341,7 @@ class SchedulerOffloadConfig(NamedTuple):
         )
 
 
-class _ChunkKeys(Sequence[OffloadKey]):
+class ChunkKeys(Sequence[OffloadKey]):
     def __init__(
         self,
         hashes: Sequence[bytes],
@@ -380,12 +380,12 @@ class _ChunkKeys(Sequence[OffloadKey]):
     @overload
     def __getitem__(self, idx: int) -> OffloadKey: ...
     @overload
-    def __getitem__(self, idx: slice) -> "_ChunkKeys": ...
+    def __getitem__(self, idx: slice) -> "ChunkKeys": ...
 
-    def __getitem__(self, idx: int | slice) -> "OffloadKey | _ChunkKeys":
+    def __getitem__(self, idx: int | slice) -> "OffloadKey | ChunkKeys":
         index = self._range()[idx]
         if isinstance(index, range):
-            return _ChunkKeys(
+            return ChunkKeys(
                 self.hashes, self.group_idx, self.stride, index, self.built
             )
         return self._key(index)
@@ -548,7 +548,7 @@ class RequestOffloadState:
         hashes = self.req.block_hashes
         self.group_states = tuple(
             RequestGroupState(
-                _ChunkKeys(hashes, group.group_idx, group.hashes_per_chunk)
+                ChunkKeys(hashes, group.group_idx, group.hashes_per_chunk)
             )
             for group in self.config.kv_group_configs
         )

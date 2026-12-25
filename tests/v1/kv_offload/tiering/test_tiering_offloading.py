@@ -3118,6 +3118,26 @@ class TestTieringOffloadingManager:
         assert claim.rejected_keys == [second]
         assert count_residents.call_count == 1
 
+    def test_claim_reclaims_hint_reservations_for_live_request(self, manager_setup):
+        hint_keys = to_keys([1, 2, 3, 4])
+        live_keys = to_keys([5, 6])
+        for key in hint_keys + live_keys:
+            self.secondary_tier2.chunks[key] = True
+        carrier = ReqContext("carrier")
+        live = ReqContext("live")
+        self._start_request(carrier)
+        self._start_request(live)
+
+        self.manager.prefetch(hint_keys, positions_for(hint_keys), carrier)
+        self.manager._advance_prefetch_jobs()
+        assert self.manager._prefetch_jobs
+
+        claim = self.manager._claim(live_keys, {}, live, 0, kind=JobKind.SERVE)
+
+        assert claim.pending_keys == live_keys
+        assert not claim.rejected_keys
+        assert self.manager._prefetch_jobs == {}
+
     def test_claim_with_promote_false_reports_missing(self, manager_setup, monkeypatch):
         chunk = to_keys([43])[0]
         self.secondary_tier1.chunks[chunk] = True
@@ -5026,7 +5046,11 @@ def _promoted_keys(jobs):
     return {key for job in jobs for key in job.keys}
 
 
-def test_prefetch_waits_out_a_retry_then_promotes_and_closes():
+def test_prefetch_waits_out_a_retry_then_promotes_and_closes(monkeypatch):
+    from vllm.v1.kv_offload.tiering import manager as manager_module
+
+    now = [100.0]
+    monkeypatch.setattr(manager_module.time, "monotonic", lambda: now[0])
     mgr, sec = _make_hint_tiering(2)
     keys = to_keys([1, 2])
     sec.lookup_result = LookupResult.RETRY
@@ -5038,8 +5062,9 @@ def test_prefetch_waits_out_a_retry_then_promotes_and_closes():
     assert sec.submitted_loads == []
     (hint_id,) = mgr._prefetch_jobs
     assert hint_id.startswith("kv-prefetch-")
-    assert mgr.has_pending_work()
+    assert not mgr.has_pending_work()
 
+    now[0] += manager_module._PREFETCH_RETRY_INTERVAL_S
     sec.lookup_result = LookupResult.HIT
     mgr.on_schedule_end(_PREFETCH_STEP)
     jobs = _finish_promotions(sec)
@@ -5191,7 +5216,24 @@ def test_prefetch_keeps_the_carrier_tier_filter_and_drops_its_hints():
     assert mgr._prefetch_jobs == {}
 
 
-def test_prefetch_does_not_consume_live_admission_budget():
+def test_live_commit_reclaims_hint_slots_only_when_needed():
+    mgr, sec = _make_hint_tiering(4)
+    sec.lookup_result = LookupResult.HIT
+    mgr.prefetch(to_keys([1, 2]), [16, 32], _prefetch_ctx())
+    mgr.on_schedule_end(_PREFETCH_STEP)
+
+    live = ReqContext("live")
+    mgr.on_new_request(live)
+    assert mgr.commit_hits(to_keys([3]), [16], live) is not None
+    assert len(mgr._prefetch_jobs) == 1
+
+    other = ReqContext("other")
+    mgr.on_new_request(other)
+    assert mgr.commit_hits(to_keys([4, 5]), [16, 32], other) is not None
+    assert mgr._prefetch_jobs == {}
+
+
+def test_live_commit_keeps_hints_when_reclaiming_does_not_make_it_fit():
     mgr, sec = _make_hint_tiering(2)
     sec.lookup_result = LookupResult.HIT
     mgr.prefetch(to_keys([1, 2]), [16, 32], _prefetch_ctx())
@@ -5199,10 +5241,15 @@ def test_prefetch_does_not_consume_live_admission_budget():
 
     live = ReqContext("live")
     mgr.on_new_request(live)
-    assert mgr.commit_hits(to_keys([3, 4]), [16, 32], live) is not None
+    assert mgr.commit_hits(to_keys([3, 4, 5]), [16, 32, 48], live) is None
+    assert len(mgr._prefetch_jobs) == 1
 
 
-def test_prefetch_probes_each_key_once_and_reprobes_only_retry_keys():
+def test_prefetch_probes_each_key_once_and_reprobes_only_retry_keys(monkeypatch):
+    from vllm.v1.kv_offload.tiering import manager as manager_module
+
+    now = [100.0]
+    monkeypatch.setattr(manager_module.time, "monotonic", lambda: now[0])
     mgr, sec = _make_hint_tiering(4)
     keys = to_keys([1, 2, 3, 4])
     retry_keys = (keys[1], keys[3])
@@ -5223,6 +5270,10 @@ def test_prefetch_probes_each_key_once_and_reprobes_only_retry_keys():
     assert calls == [(key, True) for key in keys]
     calls.clear()
 
+    mgr.on_schedule_end(_PREFETCH_STEP)
+    assert calls == []
+
+    now[0] += manager_module._PREFETCH_RETRY_INTERVAL_S
     mgr.on_schedule_end(_PREFETCH_STEP)
 
     # The settled keys are not looked up again; retries are sync progress too.

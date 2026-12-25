@@ -525,6 +525,15 @@ class OffloadingManager(ABC):
         """
         return
 
+    def prefetch_ignored(self) -> None:
+        """Record a valid prefetch hint the connector declined during planning.
+
+        The connector calls this instead of prefetch() when a hint names no
+        whole chunk it can hand over. Managers with hint telemetry account for
+        it; the default does nothing.
+        """
+        return
+
     @abstractmethod
     def prepare_load(
         self,

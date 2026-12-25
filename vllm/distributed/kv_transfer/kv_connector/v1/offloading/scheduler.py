@@ -37,6 +37,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     _TransferMetricName,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+    ChunkKeys,
     CommittedLoadPlan,
     GroupOffloadConfig,
     KeyBatch,
@@ -44,7 +45,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     RequestGroupState,
     RequestOffloadState,
     SchedulerOffloadConfig,
-    _ChunkKeys,
     parse_load_tier_filter,
     resolve_mamba_align_size,
 )
@@ -1542,10 +1542,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         prefetches = parse_cpu_actions(request.kv_hints, request.session_id).prefetches
         for hashes in prefetches:
             batch = self._plan_prefetch(hashes)
-            if batch is None:
-                continue
             try:
-                self.manager.prefetch(batch.keys, batch.positions, req_context)
+                if batch is None:
+                    self.manager.prefetch_ignored()
+                else:
+                    self.manager.prefetch(batch.keys, batch.positions, req_context)
             except AssertionError:
                 raise
             except Exception:
@@ -1949,6 +1950,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         num_tokens: int,
         num_cached_tokens: int,
         num_locally_computed_tokens: int,
+        *,
+        group_configs: Sequence[GroupOffloadConfig] | None = None,
     ) -> Iterator[tuple[GroupOffloadConfig, RequestGroupState, int]]:
         """Yield each group with the first chunk a load to `num_cached_tokens`
         reads.
@@ -1959,11 +1962,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 taken from it.
             num_cached_tokens: The load's boundary.
             num_locally_computed_tokens: Tokens the request holds on device.
+            group_configs: Configs paired with `group_states`; defaults to all
+                KV cache groups.
 
         """
-        for group_config, group_state in zip(
-            self.config.kv_group_configs, group_states
-        ):
+        if group_configs is None:
+            group_configs = self.config.kv_group_configs
+        for group_config, group_state in zip(group_configs, group_states):
             start_chunk_idx = (
                 num_locally_computed_tokens // group_config.tokens_per_chunk
             )
@@ -2896,22 +2901,22 @@ class OffloadingConnectorScheduler(OffloadingParent):
             for config in self.config.kv_group_configs
             if config.cache_hit_first_chunk(0) is None
         ]
-        if not prefetch_group_configs or tokens_per_hash <= 0:
+        assert tokens_per_hash > 0
+        if not prefetch_group_configs:
             return None
         boundary_hashes = math.lcm(
             *(config.hashes_per_chunk for config in prefetch_group_configs)
         )
-        if boundary_hashes <= 0:
-            return None
+        assert boundary_hashes > 0
         num_hashes = len(hashes) // boundary_hashes * boundary_hashes
         if num_hashes == 0:
             return None
         num_cached_tokens = num_hashes * tokens_per_hash
         group_states = tuple(
             RequestGroupState(
-                _ChunkKeys(hashes, config.group_idx, config.hashes_per_chunk)
+                ChunkKeys(hashes, config.group_idx, config.hashes_per_chunk)
             )
-            for config in self.config.kv_group_configs
+            for config in prefetch_group_configs
         )
         keys: list[OffloadKey] = []
         positions: list[int] = []
@@ -2920,9 +2925,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             len(hashes) * tokens_per_hash,
             num_cached_tokens,
             0,
+            group_configs=prefetch_group_configs,
         ):
-            if group_config.cache_hit_first_chunk(0) is not None:
-                continue
             batch = self._chunk_keys(
                 group_config,
                 group_state.offload_keys,

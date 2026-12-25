@@ -98,10 +98,11 @@ RETRY past a bounded wait. Nothing is loaded into GPU memory and no GPU block is
 reserved: the request later loads the chunks through the ordinary load path.
 
 The manager probes each hinted key once and re-probes only keys still answering
-RETRY, then commits the whole key set after a bounded wait; a key that is gone
-declines the hint. A hint that arrives while the offloading workers are not
-ready yet is dropped. Valid hints dropped by a bound are counted as `ignored`.
-The `applied` outcome is counted where a tiering manager accepts the hand-over.
+RETRY at a bounded pace, then commits the whole key set after a bounded wait; a
+key that is gone declines the hint. A hint that arrives while the offloading
+workers are not ready yet is dropped. Valid hints dropped by a bound or declined
+during planning are counted as `ignored`. The `applied` outcome is counted where
+a tiering manager accepts the hand-over.
 
 !!! warning
     Prefetch hints are experimental and subject to change.
