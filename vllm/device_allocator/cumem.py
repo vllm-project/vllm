@@ -338,9 +338,6 @@ class CuMemAllocator:
                 if offload != (data.cpu_backup_tensor is not None):
                     has_policy_conflict = True
                 continue
-            if data.needs_restore and offload and data.cpu_backup_tensor is None:
-                has_policy_conflict = True
-                offload = False
             total_bytes += data.handle[1]
             if offload:
                 backup_bytes += data.handle[1]
@@ -367,15 +364,15 @@ class CuMemAllocator:
     def _put_to_sleep(self, ptr: int, data: AllocationData, offload: bool) -> None:
         if data.needs_restore:
             torch.accelerator.synchronize(data.handle[0])
-        if not offload:
-            if data.cpu_backup_tensor is not None:
-                self._release_cpu_backup(data.cpu_backup_tensor)
-                data.cpu_backup_tensor = None
-        elif not data.needs_restore:
-            if data.cpu_backup_tensor is None:
-                data.cpu_backup_tensor = self._create_cpu_backup(data.handle[1])
-            cpu_ptr = data.cpu_backup_tensor.data_ptr()
-            self._copy(ptr, cpu_ptr, data.handle[1])
+        if offload:
+            if not data.needs_restore:
+                if data.cpu_backup_tensor is None:
+                    data.cpu_backup_tensor = self._create_cpu_backup(data.handle[1])
+                cpu_ptr = data.cpu_backup_tensor.data_ptr()
+                self._copy(ptr, cpu_ptr, data.handle[1])
+        elif data.cpu_backup_tensor is not None:
+            self._release_cpu_backup(data.cpu_backup_tensor)
+            data.cpu_backup_tensor = None
         try:
             self._unmap_and_release(data.handle)
         finally:
@@ -426,9 +423,8 @@ class CuMemAllocator:
         gc.collect()
         torch.accelerator.empty_cache()
 
-        is_rocm = current_platform.is_rocm()
         for ptr, data in list(self.pointer_to_data.items()):
-            if self.pointer_to_data.get(ptr) is not data:
+            if ptr not in self.pointer_to_data:
                 continue
             if not (data.is_asleep or data.needs_restore):
                 continue
@@ -436,19 +432,17 @@ class CuMemAllocator:
                 handle = data.handle
                 if data.is_asleep:
                     self._create_and_map(handle)
-                    data.needs_restore = data.cpu_backup_tensor is not None or is_rocm
                     data.is_asleep = False
+                    data.needs_restore = True
                 else:
                     torch.accelerator.synchronize(handle[0])
-                if self.pointer_to_data.get(ptr) is not data:
-                    continue
-                backup = data.cpu_backup_tensor
-                if backup is not None:
-                    self._copy(backup.data_ptr(), ptr, handle[1])
-                elif is_rocm:
+                if data.cpu_backup_tensor is not None:
+                    cpu_ptr = data.cpu_backup_tensor.data_ptr()
+                    self._copy(cpu_ptr, ptr, handle[1])
+                elif current_platform.is_rocm():
                     # amdgpu <6.14 may return stale VRAM (#44972); drop with its support
                     libcudart.cudaMemset(ptr, 0, handle[1])
-                    torch.accelerator.synchronize(handle[0])
+                    torch.accelerator.synchronize()
                 data.needs_restore = False
 
     @contextmanager

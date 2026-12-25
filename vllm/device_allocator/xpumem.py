@@ -221,20 +221,21 @@ class XpuMemAllocator:
 
     def _put_to_sleep(self, ptr: int, data: AllocationData, offload: bool) -> None:
         device, size_in_bytes, _, _ = data.handle
-        if data.needs_restore:
-            torch.accelerator.synchronize(device)
-        if not offload:
-            data.cpu_backup_tensor = None
-        elif not data.needs_restore:
-            if data.cpu_backup_tensor is None:
-                data.cpu_backup_tensor = torch.empty(
-                    size_in_bytes,
-                    dtype=torch.uint8,
-                    device="cpu",
-                    pin_memory=PIN_MEMORY,
+        if offload:
+            if not data.needs_restore:
+                if data.cpu_backup_tensor is None:
+                    data.cpu_backup_tensor = torch.empty(
+                        size_in_bytes,
+                        dtype=torch.uint8,
+                        device="cpu",
+                        pin_memory=PIN_MEMORY,
+                    )
+                cpu_ptr = data.cpu_backup_tensor.data_ptr()
+                _xpu_memcpy_sync(
+                    cpu_ptr, ptr, size_in_bytes, MEMCPY_DEVICE_TO_HOST, device
                 )
-            cpu_ptr = data.cpu_backup_tensor.data_ptr()
-            _xpu_memcpy_sync(cpu_ptr, ptr, size_in_bytes, MEMCPY_DEVICE_TO_HOST, device)
+        else:
+            data.cpu_backup_tensor = None
         unmap_and_release(data.handle)
         data.is_asleep = True
         data.needs_restore = False
@@ -271,7 +272,7 @@ class XpuMemAllocator:
 
     def wake_up(self, tags: list[str] | None = None) -> None:
         for ptr, data in list(self.pointer_to_data.items()):
-            if self.pointer_to_data.get(ptr) is not data:
+            if ptr not in self.pointer_to_data:
                 continue
             if not (data.is_asleep or data.needs_restore):
                 continue
@@ -283,25 +284,17 @@ class XpuMemAllocator:
                 continue
             if data.is_asleep:
                 create_and_allocate(data.handle)
-                data.needs_restore = data.cpu_backup_tensor is not None
                 data.is_asleep = False
-            else:
-                torch.accelerator.synchronize(data.handle[0])
-            if self.pointer_to_data.get(ptr) is not data:
-                continue
-
-            cpu_backup_tensor = data.cpu_backup_tensor
-            if cpu_backup_tensor is None:
-                continue
-
-            device, size_in_bytes, _, _ = data.handle
-            _xpu_memcpy_sync(
-                ptr,
-                cpu_backup_tensor.data_ptr(),
-                size_in_bytes,
-                MEMCPY_HOST_TO_DEVICE,
-                device,
-            )
+                data.needs_restore = True
+            if data.cpu_backup_tensor is not None:
+                device, size_in_bytes, _, _ = data.handle
+                _xpu_memcpy_sync(
+                    ptr,
+                    data.cpu_backup_tensor.data_ptr(),
+                    size_in_bytes,
+                    MEMCPY_HOST_TO_DEVICE,
+                    device,
+                )
             data.needs_restore = False
 
     def release_pools(self) -> None:
