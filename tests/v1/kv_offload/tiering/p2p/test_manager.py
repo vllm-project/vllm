@@ -2740,7 +2740,7 @@ class TestPollOnce:
                     job_id=100 + i,
                     keys=[key],
                     chunk_ids=np.array([0], dtype=np.int64),
-                    is_promotion=False,
+                    kind=JobKind.STORE,
                     req_context=ctx,
                 )
             )
@@ -2780,7 +2780,7 @@ class TestPollOnce:
                 job_id=200,
                 keys=[key],
                 chunk_ids=np.array([0], dtype=np.int64),
-                is_promotion=False,
+                kind=JobKind.STORE,
                 req_context=ctx,
             )
         )
@@ -2800,14 +2800,20 @@ class TestPollOnce:
         assert mgr._kv_to_session == {}
 
     def test_symmetric_p2p_fetch_never_leaks_kv_to_session(self, manager_lock):
-        mgr, session, conn, transport = self._make_bound_session(manager_lock)
+        from tests.v1.kv_offload.tiering.p2p.test_sessions import (
+            FakeParent,
+            _send_lookup,
+        )
+
+        mgr, _, conn, transport = self._make_bound_session(manager_lock)
 
         for i in range(10):
             kid = f"sym-{i}"
             key = OffloadKey(f"sk-{i}".encode())
-            session._server.add_stored_blocks(
-                kid, [key], [0], job_id=300 + i, from_lookup=True
-            )
+            parent = FakeParent(stored={key: 0})
+            _send_lookup(conn, kid, [bytes(key)])
+            mgr.get_finished_jobs()
+            mgr.serve_external_requests(parent)
             conn.enqueue(
                 {
                     TYPE_KEY: FetchMsg.TYPE,
@@ -2819,6 +2825,8 @@ class TestPollOnce:
             )
             mgr.get_finished_jobs()
             assert mgr._kv_to_session == {}
+            mgr.serve_external_requests(parent)
+            assert len(transport._transfers) == 1
             transport._poll_done.extend(list(transport._transfers))
             transport._transfers.clear()
             mgr.get_finished_jobs()
@@ -2853,7 +2861,7 @@ class TestPollOnce:
                 job_id=400,
                 keys=[key],
                 chunk_ids=np.array([0], dtype=np.int64),
-                is_promotion=False,
+                kind=JobKind.STORE,
                 req_context=ctx,
             )
         )

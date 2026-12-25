@@ -945,7 +945,7 @@ class ServerRole:
         """True while *kv_request_id* has an open non-lookup outbound round."""
         st = self._requests.get(kv_request_id)
         return st is not None and any(
-            not rnd.lookup_supplied for rnd in st.outbound.values()
+            rnd.lookup_hits is None for rnd in st.outbound.values()
         )
 
     def drain_finished_outbound_ids(self) -> frozenset[str]:
@@ -1096,8 +1096,8 @@ class ServerRole:
         if fetch is not None and fetch.ctx is not None:
             self._finished_lookup_ctxs.append(fetch.ctx)
         del st.outbound[round_key]
-        if not req.lookup_supplied and not any(
-            not rnd.lookup_supplied for rnd in st.outbound.values()
+        if req.lookup_hits is None and not any(
+            rnd.lookup_hits is None for rnd in st.outbound.values()
         ):
             self._finished_outbound_ids.append(kv_request_id)
         if req.cancelled:
