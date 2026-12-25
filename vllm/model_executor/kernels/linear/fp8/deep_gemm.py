@@ -15,6 +15,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import (
+    DeepGemmQuantScaleFMT,
     fp8_gemm_nt,
     is_deep_gemm_e8m0_used,
     is_deep_gemm_fp8_linear_requested,
@@ -97,11 +98,15 @@ class DeepGemmFp8BlockLinearKernel(Fp8BlockLinearKernel):
         is_bmm = getattr(layer, "is_bmm", False)
 
         if self.is_deep_gemm_supported:
+            use_e8m0 = (
+                self.use_deep_gemm_e8m0
+                and DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0
+            )
             dg_weight, dg_weight_scale = deepgemm_post_process_fp8_weight_block(
                 wq=params.weight,
                 ws=params.block_scale,
                 quant_block_shape=tuple(layer.weight_block_size),
-                use_e8m0=self.use_deep_gemm_e8m0,
+                use_e8m0=use_e8m0,
                 is_bmm=is_bmm,
                 bmm_batch_size=getattr(layer, "bmm_batch_size", 0),
             )

@@ -31,6 +31,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import (
+    DeepGemmQuantScaleFMT,
     get_tma_aligned_size,
     is_deep_gemm_e8m0_used,
     transform_sf_into_required_layout,
@@ -1300,17 +1301,21 @@ def prepare_fp8_moe_layer_for_deepgemm(
     w2_scale: torch.Tensor,
     block_shape: tuple[int],
 ):
+    use_e8m0 = (
+        is_deep_gemm_e8m0_used()
+        and DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0
+    )
     w13, w13_scale = deepgemm_post_process_fp8_weight_block(
         wq=w13,
         ws=w13_scale,
         quant_block_shape=block_shape,
-        use_e8m0=is_deep_gemm_e8m0_used(),
+        use_e8m0=use_e8m0,
     )
     w2, w2_scale = deepgemm_post_process_fp8_weight_block(
         wq=w2,
         ws=w2_scale,
         quant_block_shape=block_shape,
-        use_e8m0=is_deep_gemm_e8m0_used(),
+        use_e8m0=use_e8m0,
     )
 
     return w13, w2, w13_scale, w2_scale
