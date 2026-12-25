@@ -1640,6 +1640,17 @@ def dequant_block_fp8(
     n, k = weight.shape[-2:]
     bn, bk = block_size
     scale = scale_inv.to(torch.float32)
+    if (
+        scale.shape[:-2] == weight.shape[:-2]
+        and scale.shape[-2] * bn == n
+        and scale.shape[-1] * bk == k
+    ):
+        # Broadcast over full tiles without materializing a weight-sized scale.
+        out = weight.to(torch.float32, copy=True)
+        tiles = out.unflatten(-2, (n // bn, bn)).unflatten(-1, (k // bk, bk))
+        tiles.mul_(scale[..., :, None, :, None])
+        return out.to(out_dtype)
+
     scale = scale.repeat_interleave(bn, dim=-2)[..., :n, :]
     scale = scale.repeat_interleave(bk, dim=-1)[..., :k]
     return (weight.to(torch.float32) * scale).to(out_dtype)
