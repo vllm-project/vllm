@@ -663,7 +663,9 @@ class EncoderCudaGraphManager:
             return []
         # One replay per path: the smallest budget that holds the whole batch.
         # A batch beyond the captured range runs eagerly in one forward.
-        fits = num_items <= self.max_batch_size
+        fits = num_items <= self.max_batch_size and all(
+            spec.cudagraph_compatible for spec in item_specs
+        )
         path_budgets = {
             path: self._path_fitting_budget(path, sum(tokens)) if fits else None
             for path, tokens in per_item_path_tokens.items()
