@@ -48,7 +48,6 @@ from vllm.snapshot.attachments import (
 from vllm.snapshot.device_map import (
     CRIU_PLUGIN_OPTION,
     DeviceMap,
-    normalize_device_environment_value,
     normalize_gpu_uuid,
 )
 from vllm.snapshot.manifest import (
@@ -550,6 +549,8 @@ class LocalSnapshotTools:
         command = [
             *self._privileged(),
             "env",
+            "-u",
+            "CUDA_VISIBLE_DEVICES",
             f"PATH={env['PATH']}",
             f"VLLM_SNAPSHOT_IGNORED_FD_MAP={env['VLLM_SNAPSHOT_IGNORED_FD_MAP']}",
             f"RIG_CRIU_IGNORED_FD_MAP={env['RIG_CRIU_IGNORED_FD_MAP']}",
@@ -900,41 +901,20 @@ class LocalSnapshotTools:
     def _artifact_bytes(self, workdir: Path) -> int:
         return sum(path.stat().st_size for path in workdir.rglob("*") if path.is_file())
 
-    def _environment_identity(
-        self, device_map: DeviceMap | None = None
-    ) -> tuple[tuple[str, str], ...]:
+    def _environment_identity(self) -> tuple[tuple[str, str], ...]:
         prefixes = ("VLLM_", "CUDA_", "NCCL_", "TORCH_", "TRITON_")
         environment = os.environ.copy()
         environment.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
         environment.setdefault("NCCL_IB_DISABLE", "1")
-        items: list[tuple[str, str]] = []
-        for key, value in sorted(environment.items()):
-            if not key.startswith(prefixes) or key in {
-                "VLLM_API_KEY",
-                "VLLM_SNAPSHOT_TIMEOUT_S",
-            }:
-                continue
-            # Only CUDA_VISIBLE_DEVICES enters the selected prefixes (NVIDIA_*
-            # is not hashed into snapshot identity). Canonicalize GPU UUID case
-            # on both capture and restore so uppercase/lowercase spellings stay
-            # symmetric across no-map and device-map restores.
-            if key == "CUDA_VISIBLE_DEVICES":
-                normalized = (
-                    device_map.as_captured(value)
-                    if device_map is not None
-                    else normalize_device_environment_value(value)
-                )
-                if normalized is None:
-                    # POSIX env values cannot contain NUL, so a double-NUL
-                    # domain separator guarantees an identity mismatch when the
-                    # restore shell still names a remapped-away source GPU.
-                    payload = key.encode() + b"\0\0" + value.encode()
-                else:
-                    payload = key.encode() + b"\0" + normalized.encode()
-            else:
-                payload = key.encode() + b"\0" + value.encode()
-            items.append((key, hashlib.sha256(payload).hexdigest()))
-        return tuple(items) + self._plugin_identity()
+        selected = tuple(
+            sorted(
+                (key, hashlib.sha256(key.encode() + b"\0" + value.encode()).hexdigest())
+                for key, value in environment.items()
+                if key.startswith(prefixes)
+                and key not in {"VLLM_API_KEY", "VLLM_SNAPSHOT_TIMEOUT_S"}
+            )
+        )
+        return selected + self._plugin_identity()
 
     def make_manifest(
         self,
@@ -1011,9 +991,7 @@ class LocalSnapshotTools:
         write_manifest_atomic(artifact, manifest)
         _fsync_directory(artifact.parent)
 
-    def current_identity(
-        self, gpu_uuid: str, *, device_map: DeviceMap | None = None
-    ) -> SnapshotRuntimeIdentity:
+    def current_identity(self, gpu_uuid: str) -> SnapshotRuntimeIdentity:
         gpu_name, gpu_uuid, driver_version = self._gpu_identity(gpu_uuid)
         torch_version, cuda_runtime = self._torch_identity()
         host_id = Path("/etc/machine-id").read_text().strip()
@@ -1029,7 +1007,7 @@ class LocalSnapshotTools:
             host_id=host_id,
             gpu_name=gpu_name,
             gpu_uuid=gpu_uuid,
-            environment=self._environment_identity(device_map),
+            environment=self._environment_identity(),
         )
 
     def _read_restored_pid(self, pidfile: Path) -> int:
@@ -1381,7 +1359,7 @@ class LocalSnapshotTools:
         host: str | None,
         port: int,
         *,
-        device_map: DeviceMap | None = None,
+        target_gpu_uuid: str | None = None,
     ) -> None:
         if not 1 <= port <= 65535:
             raise SnapshotRestoreError(f"snapshot restore port is invalid: {port}")
@@ -1397,8 +1375,8 @@ class LocalSnapshotTools:
                 ) from error
 
         marker: dict[str, object] = {"release": True, "host": host, "port": port}
-        if device_map is not None:
-            marker["device_map"] = device_map.option
+        if target_gpu_uuid is not None:
+            marker["target_gpu_uuid"] = target_gpu_uuid
         _write_json_atomic(work_dir / "release.json", marker, overwrite=True)
 
     def _connect_host(self, host: str | None) -> str:

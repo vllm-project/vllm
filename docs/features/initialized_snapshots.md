@@ -10,8 +10,8 @@ before returning.
 
 This path is intended for repeatedly activating the same model and engine
 configuration on the same machine. It is not a portable model artifact. A
-restore can land on another GPU of the same model with `--device-map auto` or
-`--device-map OLD_UUID=NEW_UUID`.
+restore can land on another GPU of the same model with `--device-map auto`,
+`--device-map GPU-<target>`, or `--device-map OLD_UUID=NEW_UUID[,...]`.
 
 A snapshot is in-place by default: the artifact stays where it was created, the
 host keeps the generated caches the engine depends on, and restore refuses to
@@ -166,24 +166,30 @@ prints that identity and canary without executing the saved process.
 
 ## Restoring onto another GPU
 
-Pass `--device-map auto` or explicit `OLD_UUID=NEW_UUID` pairs to restore onto
-another GPU of the same model. `vllm snapshot inspect` prints the captured
-`gpu_uuid` and `gpu_inventory`; `nvidia-smi -L` lists local UUIDs:
+Pass `--device-map GPU-<target>`, `--device-map auto`, or explicit
+`OLD_UUID=NEW_UUID` pairs to restore onto another GPU of the same model.
+`vllm snapshot inspect` prints the captured `gpu_uuid` and `gpu_inventory`;
+`nvidia-smi -L` lists local UUIDs:
 
 ```bash
 vllm snapshot restore /snapshots/qwen3-0.6b \
-  --device-map auto \
+  --device-map GPU-<target> \
   --host 0.0.0.0 --port 8000
 ```
 
-- `--device-map auto` builds a full bijection from `gpu_inventory` and the
-  restore host's visible GPUs in PCI bus order. When `CUDA_VISIBLE_DEVICES`
-  names a single GPU UUID, the captured GPU maps to it; otherwise GPUs pair by
-  PCI bus slot. If the captured GPU and visible GPU set are unchanged, `auto`
-  skips remapping and does not require CRIU 4.3.
-- Explicit `--device-map OLD_UUID=NEW_UUID[,...]` must cover every GPU visible
-  to the CUDA checkpoint helper (one pair in a single-GPU container, or a full
-  bijection on a multi-GPU host):
+- `--device-map GPU-<target>` moves the captured GPU to `GPU-<target>` and
+  automatically completes the full bijection over the remaining visible GPUs
+  (swapping on the same host, or pairing remaining GPUs by PCI bus order on
+  another host).
+- `--device-map auto` maps the captured GPU by PCI bus slot using
+  `gpu_inventory` and the restore host's visible GPUs, and completes the
+  bijection over the remaining visible GPUs. If `auto` or `GPU-<target>`
+  resolves to the captured GPU with an unchanged visible GPU set, restore skips
+  remapping and does not require CRIU 4.3.
+- Explicit `--device-map OLD_UUID=NEW_UUID[,...]` must cover every GPU in
+  `gpu_inventory` (when present in the manifest) and every GPU visible on the
+  restore host (one pair in a single-GPU container, or a full bijection on a
+  multi-GPU host). Incomplete or mistyped maps are rejected before CRIU runs:
 
   ```bash
   vllm snapshot restore /snapshots/qwen3-0.6b \
@@ -191,19 +197,21 @@ vllm snapshot restore /snapshots/qwen3-0.6b \
     --host 0.0.0.0 --port 8000
   ```
 
-- Remapping requires CRIU 4.3+ (current official images ship CRIU 4.2.1). After
-  restore, the server and workers update GPU UUID entries in
-  `CUDA_VISIBLE_DEVICES` and `NVIDIA_VISIBLE_DEVICES`.
-- Set `CUDA_VISIBLE_DEVICES` on the restore host the same way as create (with
-  the target UUID in place of the captured one, or unset if create left it
-  unset). On multi-GPU hosts, prefer UUID entries if later child processes may
-  open new CUDA contexts. All other identity checks (machine-id, kernel,
-  driver, GPU model, versions, environment) remain enforced.
+- Remapping requires CRIU 4.3+ (current official images ship CRIU 4.2.1).
+- When `--device-map` is given, target selection is taken from the CLI and
+  `CUDA_VISIBLE_DEVICES` is excluded from the restore environment comparison
+  (whether it was unset, an index, or a UUID at capture or restore). After
+  restore, workers remap their logical-to-physical GPU assignment
+  (`assigned_physical_gpu_ids`) to the target GPU so NVML queries resolve to
+  the new GPU without rewriting `CUDA_VISIBLE_DEVICES`. All other identity
+  checks (machine-id, kernel, driver, GPU model, versions, other environment
+  variables) remain enforced.
 
 ## Restore behavior
 
 Restore fails before CRIU runs if the saved identity does not match the current
-host (with `--device-map`, only the captured GPU UUID is replaced). It does not
+host (with `--device-map`, the captured GPU UUID is replaced and
+`CUDA_VISIBLE_DEVICES` is excluded from the environment check). It does not
 silently fall back to ordinary startup. Before CRIU runs, the paths the
 artifact carries are reproduced from it: a missing file is written back, a file
 that exists with the captured content is left alone, and a file whose content

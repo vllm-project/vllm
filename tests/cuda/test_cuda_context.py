@@ -328,5 +328,47 @@ def test_devices_sharing_a_physical_id_stay_distinct(monkeypatch):
     assert platform.logical_device_id_to_visible_device_id(1) == 0
 
 
+def test_remap_assigned_physical_gpu_ids_updates_nvml_queries(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Runtime GPU remapping updates NVML queries and visible-ordinal lookups
+    without mutating CUDA_VISIBLE_DEVICES, and is cleared on fresh assignment."""
+    import vllm.platforms.interface as platform_interface
+    from vllm.platforms.cuda import NvmlCudaPlatform, pynvml
+
+    uuids_by_index = {
+        0: "GPU-1111aaaa-1111-1111-1111-11111111aaaa",
+        2: "GPU-2222bbbb-2222-2222-2222-22222222bbbb",
+    }
+    platform = NvmlCudaPlatform()
+    monkeypatch.setattr(platform_interface, "_assigned_physical_gpu_ids", None)
+    monkeypatch.setattr(platform_interface, "_assigned_visible_device_ids", None)
+    monkeypatch.setattr(
+        platform_interface, "_remapped_visible_to_physical_gpu_ids", None
+    )
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setattr(pynvml, "nvmlInit", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlShutdown", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetHandleByIndex", lambda idx: idx)
+    monkeypatch.setattr(
+        pynvml, "nvmlDeviceGetUUID", lambda handle: uuids_by_index[handle]
+    )
+
+    platform_interface.set_assigned_physical_gpu_ids([0], [1])
+    platform_interface.remap_assigned_physical_gpu_ids([2], [1])
+
+    assert platform.device_id_to_physical_device_id(0) == 2
+    assert platform.logical_device_id_to_visible_device_id(0) == 1
+    assert platform.visible_device_id_to_physical_device_id(1) == 2
+    assert platform.get_device_uuid(0) == uuids_by_index[2]
+
+    # A fresh set_assigned_physical_gpu_ids after reset must not inherit
+    # stale remap entries in visible_device_id_to_physical_device_id.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    monkeypatch.setattr(platform_interface, "_assigned_physical_gpu_ids", None)
+    platform_interface.set_assigned_physical_gpu_ids([0, 1])
+    assert platform.visible_device_id_to_physical_device_id(1) == 1
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

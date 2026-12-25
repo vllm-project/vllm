@@ -37,6 +37,7 @@ logger = init_logger(__name__)
 
 _assigned_physical_gpu_ids: list[int] | None = None
 _assigned_visible_device_ids: list[int] | None = None
+_remapped_visible_to_physical_gpu_ids: dict[int, int] | None = None
 
 
 def set_assigned_physical_gpu_ids(
@@ -53,6 +54,7 @@ def set_assigned_physical_gpu_ids(
 
     This is expected to run during single-threaded worker initialization."""
     global _assigned_physical_gpu_ids, _assigned_visible_device_ids
+    global _remapped_visible_to_physical_gpu_ids
     if _assigned_physical_gpu_ids is not None:
         if _assigned_physical_gpu_ids != ids:
             raise RuntimeError(
@@ -62,10 +64,30 @@ def set_assigned_physical_gpu_ids(
         return
     _assigned_physical_gpu_ids = ids
     _assigned_visible_device_ids = visible_ids
+    _remapped_visible_to_physical_gpu_ids = None
 
 
 def get_assigned_physical_gpu_ids() -> list[int] | None:
     return _assigned_physical_gpu_ids
+
+
+def remap_assigned_physical_gpu_ids(ids: list[int], visible_ids: list[int]) -> None:
+    """Replace the physical GPU IDs assigned to this process after a
+    checkpoint restore onto different GPUs."""
+    global _assigned_physical_gpu_ids, _assigned_visible_device_ids
+    global _remapped_visible_to_physical_gpu_ids
+    if not ids:
+        raise ValueError("ids must not be empty")
+    if len(visible_ids) != len(ids):
+        raise ValueError(
+            f"visible_ids length ({len(visible_ids)}) must match "
+            f"ids length ({len(ids)})"
+        )
+    if len(set(visible_ids)) != len(visible_ids):
+        raise ValueError(f"visible_ids must not contain duplicates: {visible_ids}")
+    _assigned_physical_gpu_ids = list(ids)
+    _assigned_visible_device_ids = list(visible_ids)
+    _remapped_visible_to_physical_gpu_ids = dict(zip(visible_ids, ids, strict=True))
 
 
 @functools.cache
@@ -377,7 +399,15 @@ class Platform:
         This is the inverse of the env-var translation performed by
         logical_device_id_to_visible_device_id() and is independent of any
         logical-to-physical mapping set via set_assigned_physical_gpu_ids().
+        When `remap_assigned_physical_gpu_ids` has remapped a visible ordinal
+        at runtime, the remapped physical ID takes precedence over the env var.
         """
+        if (
+            _assigned_physical_gpu_ids is not None
+            and _remapped_visible_to_physical_gpu_ids is not None
+            and device_id in _remapped_visible_to_physical_gpu_ids
+        ):
+            return _remapped_visible_to_physical_gpu_ids[device_id]
         device_control_env = os.environ.get(cls.device_control_env_var, "")
         if not device_control_env:
             return device_id

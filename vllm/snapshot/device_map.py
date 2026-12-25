@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""CUDA device-map parsing, automatic bijection resolution, and env rewriting."""
+"""CUDA device-map parsing, automatic bijection resolution, and validation."""
 
-import os
-import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -17,14 +15,15 @@ _GPU_UUID = re.compile(
     r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z",
     re.IGNORECASE | re.ASCII,
 )
-_DEVICE_ENVIRONMENT = ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES")
+_SPEC_FORMAT = "--device-map must be 'auto', a GPU UUID, or OLD_UUID=NEW_UUID[,...]"
 
 
 class SnapshotDeviceMapError(RuntimeError):
     """The requested GPU mapping cannot be used for this snapshot."""
 
 
-def _canonical_gpu_uuid(value: str) -> str | None:
+def canonical_gpu_uuid(value: str) -> str | None:
+    """Return a canonical lowercase-hex GPU UUID, or `None` if invalid."""
     stripped = value.strip()
     if _GPU_UUID.match(stripped) is None:
         return None
@@ -34,42 +33,12 @@ def _canonical_gpu_uuid(value: str) -> str | None:
 
 def normalize_gpu_uuid(value: str) -> str:
     """Canonicalize a GPU UUID to lowercase hex, leaving non-UUIDs stripped."""
-    return _canonical_gpu_uuid(value) or value.strip()
-
-
-def _rewrite_device_list(
-    value: str,
-    mapping: dict[str, str] | None = None,
-    *,
-    canonicalize_unmapped: bool = False,
-) -> str:
-    entries = []
-    for entry in value.split(","):
-        stripped = entry.strip()
-        canonical = _canonical_gpu_uuid(stripped)
-        if mapping is None:
-            replacement = canonical
-        elif canonical is not None:
-            replacement = mapping.get(
-                canonical, canonical if canonicalize_unmapped else None
-            )
-        else:
-            replacement = None
-        if replacement is None or replacement == stripped:
-            entries.append(entry)
-        else:
-            entries.append(entry.replace(stripped, replacement, 1))
-    return ",".join(entries)
-
-
-def normalize_device_environment_value(value: str) -> str:
-    """Canonicalize GPU UUID entries in a comma-separated device list."""
-    return _rewrite_device_list(value)
+    return canonical_gpu_uuid(value) or value.strip()
 
 
 @dataclass(frozen=True, slots=True)
 class DeviceMap:
-    """Validated GPU UUID bijection passed to CRIU and applied to environments."""
+    """Validated GPU UUID bijection passed to CRIU on snapshot restore."""
 
     pairs: tuple[tuple[str, str], ...]
 
@@ -81,24 +50,6 @@ class DeviceMap:
         """Return the mapped target UUID for `gpu_uuid`, or `None` if absent."""
         return dict(self.pairs).get(normalize_gpu_uuid(gpu_uuid))
 
-    def as_captured(self, value: str) -> str | None:
-        """Rewrite restore-host device names back to captured names.
-
-        Returns `None` if `value` names a source GPU that was mapped away with
-        no incoming pair.
-        """
-        reverse = {target: source for source, target in self.pairs}
-        unmapped_sources = {source for source, _ in self.pairs} - set(reverse)
-        if any(
-            normalize_gpu_uuid(entry) in unmapped_sources for entry in value.split(",")
-        ):
-            return None
-        return _rewrite_device_list(value, reverse, canonicalize_unmapped=True)
-
-    def as_restored(self, value: str) -> str:
-        """Rewrite captured device names to restore-host names."""
-        return _rewrite_device_list(value, dict(self.pairs))
-
 
 def _parse_pair(entry: str) -> tuple[str, str]:
     source_raw, separator, target_raw = entry.partition("=")
@@ -106,7 +57,7 @@ def _parse_pair(entry: str) -> tuple[str, str]:
         raise SnapshotDeviceMapError("--device-map must be OLD_UUID=NEW_UUID")
     parsed: list[str] = []
     for name, raw in (("source", source_raw), ("target", target_raw)):
-        uuid = _canonical_gpu_uuid(raw)
+        uuid = canonical_gpu_uuid(raw)
         if uuid is None:
             raise SnapshotDeviceMapError(
                 f"--device-map {name} is not a GPU UUID: {raw.strip()}"
@@ -134,41 +85,18 @@ def _normalize_gpu_list(gpus: Sequence[str], *, label: str) -> tuple[str, ...]:
     normalized: list[str] = []
     seen: set[str] = set()
     for raw in gpus:
-        uuid = _canonical_gpu_uuid(raw)
+        uuid = canonical_gpu_uuid(raw)
         if uuid is None:
             raise SnapshotDeviceMapError(
-                f"--device-map auto found invalid {label} GPU UUID: {raw.strip()}"
+                f"--device-map found invalid {label} GPU UUID: {raw.strip()}"
             )
         if uuid in seen:
             raise SnapshotDeviceMapError(
-                f"--device-map auto found duplicate {label} GPU UUID: {uuid}"
+                f"--device-map found duplicate {label} GPU UUID: {uuid}"
             )
         seen.add(uuid)
         normalized.append(uuid)
     return tuple(normalized)
-
-
-def _target_uuid_from_cuda_visible_devices(value: str | None) -> str | None:
-    if value is None or not value.strip():
-        return None
-    entries = [entry.strip() for entry in value.split(",")]
-    uuids: list[str] = []
-    for entry in entries:
-        canonical = _canonical_gpu_uuid(entry)
-        if canonical is not None:
-            uuids.append(canonical)
-        elif entry.upper().startswith(("GPU-", "MIG-")):
-            raise SnapshotDeviceMapError(
-                f"CUDA_VISIBLE_DEVICES contains an invalid GPU UUID: {entry}"
-            )
-    if not uuids:
-        return None
-    if len(entries) != 1:
-        raise SnapshotDeviceMapError(
-            "--device-map auto requires a single GPU UUID in "
-            "CUDA_VISIBLE_DEVICES, or an explicit --device-map"
-        )
-    return uuids[0]
 
 
 def build_auto_device_map(
@@ -176,10 +104,13 @@ def build_auto_device_map(
     source_gpus: Sequence[str],
     target_gpus: Sequence[str],
     *,
-    cuda_visible_devices: str | None = None,
+    target_uuid: str | None = None,
 ) -> DeviceMap | None:
-    """Build a full GPU bijection for `--device-map auto`, or `None` if unchanged."""
-    captured = _canonical_gpu_uuid(captured_uuid)
+    """Build a full GPU bijection for `auto` or a target GPU UUID.
+
+    Returns `None` when the target GPU and visible GPU set are unchanged.
+    """
+    captured = canonical_gpu_uuid(captured_uuid)
     if captured is None:
         raise SnapshotDeviceMapError(
             f"captured GPU is not a GPU UUID: {captured_uuid.strip()}"
@@ -187,38 +118,42 @@ def build_auto_device_map(
     targets = _normalize_gpu_list(target_gpus, label="target")
     if not targets:
         raise SnapshotDeviceMapError(
-            "--device-map auto could not find any visible GPU on this host"
+            "--device-map could not find any visible GPU on this host"
         )
     if source_gpus:
         sources = _normalize_gpu_list(source_gpus, label="source")
         if captured not in sources:
             raise SnapshotDeviceMapError(
-                "--device-map auto cannot map snapshot: captured GPU "
+                "--device-map cannot map snapshot: captured GPU "
                 f"{captured} is not in the manifest's gpu_inventory"
             )
     elif len(targets) == 1:
         sources = (captured,)
     else:
         raise SnapshotDeviceMapError(
-            "--device-map auto on a multi-GPU host requires a manifest with "
+            "--device-map on a multi-GPU host requires a manifest with "
             "gpu_inventory; recreate the snapshot or pass an explicit "
-            "--device-map"
+            "OLD_UUID=NEW_UUID[,...] map"
         )
     if len(sources) != len(targets):
         raise SnapshotDeviceMapError(
-            "--device-map auto requires the same number of visible GPUs as "
+            "--device-map requires the same number of visible GPUs as "
             f"capture (captured {len(sources)}, found {len(targets)}); "
-            "pass an explicit --device-map or match visible GPU count"
+            "match the visible GPU count"
         )
 
-    target_hint = _target_uuid_from_cuda_visible_devices(cuda_visible_devices)
-    if target_hint is not None:
-        if target_hint not in targets:
+    if target_uuid is not None:
+        canonical_target = canonical_gpu_uuid(target_uuid)
+        if canonical_target is None:
             raise SnapshotDeviceMapError(
-                f"CUDA_VISIBLE_DEVICES names {target_hint}, which is not "
-                "among the visible GPUs on this host"
+                f"--device-map target is not a GPU UUID: {target_uuid.strip()}"
             )
-        target = target_hint
+        if canonical_target not in targets:
+            raise SnapshotDeviceMapError(
+                f"--device-map target {canonical_target} is not among the "
+                "visible GPUs on this host"
+            )
+        target = canonical_target
     else:
         target = targets[sources.index(captured)]
 
@@ -241,36 +176,81 @@ def build_auto_device_map(
     return DeviceMap(pairs=pairs)
 
 
-def resolve_device_map(spec: str | None, captured_uuid: str) -> DeviceMap | None:
-    """Parse an explicit mapping and check it covers `captured_uuid`."""
+def _validate_explicit_device_map(
+    device_map: DeviceMap,
+    source_gpus: Sequence[str],
+    target_gpus: Sequence[str],
+) -> None:
+    targets = _normalize_gpu_list(target_gpus, label="target")
+    if not targets:
+        raise SnapshotDeviceMapError(
+            "--device-map could not find any visible GPU on this host"
+        )
+    if source_gpus:
+        sources = _normalize_gpu_list(source_gpus, label="source")
+        source_set = set(sources)
+        extra_sources = [
+            source for source, _ in device_map.pairs if source not in source_set
+        ]
+        if extra_sources:
+            raise SnapshotDeviceMapError(
+                "--device-map names source GPU(s) not in the manifest's "
+                f"gpu_inventory: {', '.join(extra_sources)}"
+            )
+        mapped_sources = {source for source, _ in device_map.pairs}
+        missing_sources = [gpu for gpu in sources if gpu not in mapped_sources]
+        if missing_sources:
+            raise SnapshotDeviceMapError(
+                "--device-map must cover every GPU in the manifest's "
+                f"gpu_inventory; missing source GPU(s): {', '.join(missing_sources)}"
+            )
+    target_set = set(targets)
+    extra_targets = [
+        target for _, target in device_map.pairs if target not in target_set
+    ]
+    if extra_targets:
+        raise SnapshotDeviceMapError(
+            "--device-map names target GPU(s) not visible on this host: "
+            f"{', '.join(extra_targets)}"
+        )
+    mapped_targets = {target for _, target in device_map.pairs}
+    missing_targets = [gpu for gpu in targets if gpu not in mapped_targets]
+    if missing_targets:
+        raise SnapshotDeviceMapError(
+            "--device-map must cover every visible GPU on this host; "
+            f"missing target GPU(s): {', '.join(missing_targets)}"
+        )
+
+
+def resolve_device_map(
+    spec: str | None,
+    captured_uuid: str,
+    source_gpus: Sequence[str],
+    target_gpus: Sequence[str],
+) -> DeviceMap | None:
+    """Resolve `auto`, a single target GPU UUID, or an explicit bijection."""
     if spec is None:
         return None
-    device_map = parse_device_map(spec)
+    stripped = spec.strip()
+    if not stripped:
+        raise SnapshotDeviceMapError(_SPEC_FORMAT)
+    if stripped.lower() == "auto":
+        return build_auto_device_map(captured_uuid, source_gpus, target_gpus)
+    if "=" not in stripped:
+        target_uuid = canonical_gpu_uuid(stripped)
+        if target_uuid is None:
+            raise SnapshotDeviceMapError(f"{_SPEC_FORMAT}; got: {stripped}")
+        return build_auto_device_map(
+            captured_uuid,
+            source_gpus,
+            target_gpus,
+            target_uuid=target_uuid,
+        )
+    device_map = parse_device_map(stripped)
     if device_map.target_for(captured_uuid) is None:
         raise SnapshotDeviceMapError(
             "--device-map does not map the GPU the snapshot was captured on: "
             f"{normalize_gpu_uuid(captured_uuid)}"
         )
+    _validate_explicit_device_map(device_map, source_gpus, target_gpus)
     return device_map
-
-
-def apply_device_map_environment(device_map: DeviceMap | str) -> None:
-    """Rewrite GPU UUIDs in this process's device env and refresh `vllm.envs`."""
-    resolved = (
-        parse_device_map(device_map) if isinstance(device_map, str) else device_map
-    )
-    rewritten = False
-    for name in _DEVICE_ENVIRONMENT:
-        value = os.environ.get(name)
-        if value is None:
-            continue
-        restored = resolved.as_restored(value)
-        if restored != value:
-            os.environ[name] = restored
-            rewritten = True
-    if rewritten and "vllm.envs" in sys.modules:
-        import vllm.envs as envs_module
-
-        if envs_module._is_envs_cache_enabled():
-            envs_module.disable_envs_cache()
-            envs_module.enable_envs_cache()

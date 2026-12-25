@@ -14,7 +14,6 @@ from typing import Any
 from pydantic import ValidationError
 
 from vllm.logger import init_logger
-from vllm.snapshot.device_map import apply_device_map_environment
 from vllm.snapshot.engine import SnapshotSession
 from vllm.snapshot.manifest import ReleaseMarker, _validation_path, _write_json_atomic
 from vllm.snapshot.process import detach_snapshot_streams
@@ -31,7 +30,7 @@ class SnapshotBarrierError(RuntimeError):
 class ListenerConfig:
     host: str | None
     port: int
-    device_map: str | None = None
+    target_gpu_uuid: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,7 +67,7 @@ def read_release_marker(path: Path) -> ListenerConfig:
             f"release marker is invalid: {_validation_path(error)}"
         ) from error
     return ListenerConfig(
-        host=marker.host, port=marker.port, device_map=marker.device_map
+        host=marker.host, port=marker.port, target_gpu_uuid=marker.target_gpu_uuid
     )
 
 
@@ -163,14 +162,13 @@ async def run_vllm_snapshot_child(control: ControlArgs, args: Any) -> None:
             args.host = listener.host
             args.port = listener.port
             error_file.unlink(missing_ok=True)
-            if listener.device_map is not None:
+            if listener.target_gpu_uuid is not None:
                 phase = "recovery: device map"
-                apply_device_map_environment(listener.device_map)
                 await asyncio.wait_for(
                     engine.collective_rpc(
                         "apply_snapshot_device_map",
                         timeout=control.release_timeout_s,
-                        args=(listener.device_map,),
+                        args=(listener.target_gpu_uuid,),
                     ),
                     timeout=control.release_timeout_s,
                 )

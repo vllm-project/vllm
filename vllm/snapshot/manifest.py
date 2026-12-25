@@ -22,9 +22,8 @@ from pydantic import (
 
 from vllm.snapshot.device_map import (
     DeviceMap,
-    SnapshotDeviceMapError,
+    canonical_gpu_uuid,
     normalize_gpu_uuid,
-    parse_device_map,
 )
 
 
@@ -162,7 +161,7 @@ class ReleaseMarker(BaseModel):
     release: Literal[True]
     host: StrictStr | None = None
     port: Annotated[StrictInt, Field(ge=1, le=65535)]
-    device_map: StrictStr | None = None
+    target_gpu_uuid: StrictStr | None = None
 
     @field_validator("release", mode="before")
     @classmethod
@@ -172,15 +171,15 @@ class ReleaseMarker(BaseModel):
             raise ValueError("release must be JSON true")
         return value
 
-    @field_validator("device_map")
+    @field_validator("target_gpu_uuid")
     @classmethod
-    def _validate_device_map(cls, value: str | None) -> str | None:
+    def _validate_target_gpu_uuid(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        try:
-            return parse_device_map(value).option
-        except SnapshotDeviceMapError as error:
-            raise ValueError(str(error)) from error
+        normalized = canonical_gpu_uuid(value)
+        if normalized is None:
+            raise ValueError(f"target_gpu_uuid is not a GPU UUID: {value.strip()}")
+        return normalized
 
 
 class ReadyMarker(BaseModel):
@@ -191,30 +190,50 @@ class ReadyMarker(BaseModel):
     sampled_token_logprob: StrictFloat | StrictInt
 
 
+def _environment_without_cuda_visible_devices(
+    environment: tuple[tuple[str, str], ...],
+) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (key, value) for key, value in environment if key != "CUDA_VISIBLE_DEVICES"
+    )
+
+
 def validate_identity(
     expected: SnapshotRuntimeIdentity,
     actual: SnapshotRuntimeIdentity,
     *,
     device_map: DeviceMap | None = None,
+    ignore_cuda_visible_devices: bool = False,
 ) -> None:
     """Require an exact match for every field that can affect compatibility.
 
-    With a device map, `expected.gpu_uuid` must match the mapped source GPU
-    and `actual.gpu_uuid` must match the mapped target GPU; every other field
-    still requires an exact match.
+    With a device map, `expected.gpu_uuid` must match the mapped source GPU,
+    `actual.gpu_uuid` must match the mapped target GPU, and
+    `CUDA_VISIBLE_DEVICES` is excluded from the environment comparison; every
+    other field still requires an exact match.
     """
     # `expected` may be a manifest, so compare the identity fields only.
     fields = set(SnapshotRuntimeIdentity.model_fields)
     expected_values = expected.model_dump(include=fields)
     actual_values = actual.model_dump(include=fields)
+    skip_cvd = ignore_cuda_visible_devices or device_map is not None
     differing: list[str] = []
     for name in SnapshotRuntimeIdentity.model_fields:
-        if name == "gpu_uuid" and device_map is not None:
-            expected_target = device_map.target_for(expected_values[name])
+        if name == "gpu_uuid":
+            expected_uuid = (
+                device_map.target_for(expected_values[name])
+                if device_map is not None
+                else normalize_gpu_uuid(expected_values[name])
+            )
             if (
-                expected_target is None
-                or normalize_gpu_uuid(actual_values[name]) != expected_target
+                expected_uuid is None
+                or normalize_gpu_uuid(actual_values[name]) != expected_uuid
             ):
+                differing.append(name)
+        elif name == "environment" and skip_cvd:
+            if _environment_without_cuda_visible_devices(
+                expected_values[name]
+            ) != _environment_without_cuda_visible_devices(actual_values[name]):
                 differing.append(name)
         elif expected_values[name] != actual_values[name]:
             differing.append(name)
