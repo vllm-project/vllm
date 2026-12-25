@@ -70,6 +70,13 @@ def _all_workers_barrier() -> None:
     group.barrier()
 
 
+def _engine_barrier() -> None:
+    """Wait for this engine's workers. Replicated KV means they form one TP group."""
+    from vllm.distributed.parallel_state import get_tp_group
+
+    get_tp_group().barrier()
+
+
 @contextlib.contextmanager
 def _run_on(cpus: frozenset[int], num_bytes: int) -> Generator[None]:
     """Run this thread on some of `cpus`, so the `num_bytes` it and its peers
@@ -88,6 +95,7 @@ class CPUOffloadingSpec(OffloadingSpec):
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
     _shared_region_barrier = staticmethod(_all_workers_barrier)
+    _engine_barrier = staticmethod(_engine_barrier)
     STORE_TRIGGERS_ALLOWED = (
         StoreTrigger.ON_COMPUTE,
         StoreTrigger.ON_PREEMPTION,
@@ -255,7 +263,8 @@ class CPUOffloadingSpec(OffloadingSpec):
         num_engines = max(parallel.data_parallel_size, parallel.node_data_parallel_size)
         num_workers = num_engines * parallel.local_world_size
         shm_free = shutil.disk_usage(SHM_PATH).free
-        fit_bytes = shm_free // num_engines
+        # Leave each engine room for its message queues, which fill /dev/shm later.
+        fit_bytes = max(shm_free // num_engines - GiB_bytes, 0)
         # Every worker registers the whole copy it uses.
         budget = runtime.host_registration_budget(num_workers)
         if budget is not None:
@@ -478,6 +487,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             engine_id = self.config.engine_id
             row_bytes = self.kv_bytes_per_chunk
             prefault_shard = self._replicated_prefault_shard
+            barrier = self._shared_region_barrier if self.replicated_layout else None
             placement: contextlib.AbstractContextManager[None] = (
                 contextlib.nullcontext()
             )
@@ -499,6 +509,8 @@ class CPUOffloadingSpec(OffloadingSpec):
             elif self.config.shared_host_kv_groups is not None:
                 copy = self.config.shared_host_kv_groups[self.worker_rank]
                 engine_id += f"_copy{copy}"
+                # The world group can span DP engines that kept private buffers.
+                barrier = self._engine_barrier
                 if socket_cpus := runtime.device_socket_cpus():
                     device = self.config.parallel.first_device_index + self.worker_rank
                     # Other DP engines may fill copies on this socket as well.
@@ -517,9 +529,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                     rank=0,
                     kv_bytes_per_chunk=row_bytes,
                     cpu_page_size=self.cpu_page_size_per_worker,
-                    barrier=self._shared_region_barrier
-                    if self.replicated_layout
-                    else None,
+                    barrier=barrier,
                     num_segments=REGION_SEGMENTS,
                     private=not self.replicated_layout,
                     unlink_owner=prefault_shard is None or prefault_shard[0] == 0,

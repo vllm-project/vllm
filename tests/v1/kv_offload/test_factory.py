@@ -789,8 +789,9 @@ def _plan(
     [
         # Each worker registers its copy, after 10 GiB of headroom apiece.
         pytest.param(False, 1 << 50, {}, (_KFD_LIMIT_1TIB - 80 * _GiB) // 8, id="kfd"),
-        pytest.param(True, 100 * _GiB, {}, 100 * _GiB, id="shm"),
-        pytest.param(False, 100 * _GiB, {}, 100 * _GiB, id="shm-below-kfd"),
+        # Each engine leaves 1 GiB of /dev/shm to its message queues.
+        pytest.param(True, 100 * _GiB, {}, 99 * _GiB, id="shm"),
+        pytest.param(False, 100 * _GiB, {}, 99 * _GiB, id="shm-below-kfd"),
         # Two engines on the node split both limits. Dense-model engines run
         # with DP 1.
         pytest.param(
@@ -808,7 +809,7 @@ def _plan(
             id="kfd-dense-dp2",
         ),
         pytest.param(
-            True, 100 * _GiB, {"node_data_parallel_size": 2}, 50 * _GiB, id="shm-dp2"
+            True, 100 * _GiB, {"node_data_parallel_size": 2}, 49 * _GiB, id="shm-dp2"
         ),
     ],
 )
@@ -871,6 +872,22 @@ def test_rocm_keeps_a_copy_per_socket(monkeypatch, tmp_path, sockets, first, pla
     assert _plan(cpu_bytes_to_use=fit + 1, first_device_index=first) is None
 
 
+def test_rocm_dp_engines_can_decide_differently(monkeypatch, tmp_path):
+    # Two TP4 engines on six devices of one socket and two of the other. The
+    # second one's workers register half as much each, so only it fits.
+    _install_rocm(
+        monkeypatch, tmp_path, mem_total=1 << 40, shm_free=1 << 50, sockets="00000011"
+    )
+    cpu_bytes = (_KFD_LIMIT_1TIB - 80 * _GiB) // 8 + 1
+    config: dict[str, Any] = {
+        "world_size": 4,
+        "data_parallel_size": 2,
+        "cpu_bytes_to_use": cpu_bytes,
+    }
+    assert _plan(first_device_index=0, **config) is None
+    assert _plan(first_device_index=4, **config) == (0, 0, 1, 1)
+
+
 def test_platforms_with_shared_region_are_not_asked_to_fit(monkeypatch):
     runtime = _install_runtime(monkeypatch, shared_region=True)
     assert _plan() is None
@@ -910,10 +927,16 @@ def test_rocm_workers_share_a_region_per_copy(monkeypatch, tmp_path):
     # registration fails keeps using them pageable, so the layout does not depend on it.
     import vllm.v1.kv_offload.cpu.endpoints.local as local_endpoint
     import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+    from vllm.distributed import parallel_state
 
     _install_rocm(
         monkeypatch, tmp_path, mem_total=1 << 40, shm_free=60 * _GiB, sockets="010"
     )
+    # The other DP engine may keep private buffers and never reach a barrier, so
+    # only this engine's workers wait for each other.
+    tp_group = MagicMock()
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp_group)
+    other_engines = MagicMock()
     block = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     regions: dict[int, SharedOffloadRegion] = {}
     shards: dict[int, tuple[int, int]] = {}
@@ -968,10 +991,12 @@ def test_rocm_workers_share_a_region_per_copy(monkeypatch, tmp_path):
             shared_host_kv_groups=(0, 1, 0),
         )
         assert isinstance(spec, CPUOffloadingSpec)
-        monkeypatch.setattr(spec, "_shared_region_barrier", lambda: None)
+        monkeypatch.setattr(spec, "_shared_region_barrier", other_engines)
         spec.create_worker(CanonicalKVCaches(tensors=[], group_data_refs=[]))
 
     try:
+        assert tp_group.barrier.call_count == 2 * 3
+        other_engines.assert_not_called()
         assert affinity[-1] == affinity[0]
         assert registered == [block * 8] * 3
         assert shards == {0: (0, 2), 1: (0, 1), 2: (1, 2)}

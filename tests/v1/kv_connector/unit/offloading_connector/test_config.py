@@ -1697,7 +1697,8 @@ def test_connector_roles_follow_the_engine_host_kv_decision(monkeypatch, fits):
     sockets = [frozenset({s}) for s in (0, 0, 1, 1)]
     monkeypatch.setattr(runtime, "device_socket_cpus", lambda: sockets)
     monkeypatch.setattr(cpu_spec, "get_device_runtime", lambda: runtime)
-    usage = MagicMock(free=cpu_bytes if fits else cpu_bytes - 1)
+    # 1 GiB of /dev/shm is left for the message queues.
+    usage = MagicMock(free=(1 << 30) + (cpu_bytes if fits else cpu_bytes - 1))
     monkeypatch.setattr(cpu_spec.shutil, "disk_usage", lambda path: usage)
 
     vllm_config.parallel_config.assigned_physical_gpu_ids = [2, 3, 4, 5]
