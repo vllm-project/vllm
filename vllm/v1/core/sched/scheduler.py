@@ -810,6 +810,7 @@ class Scheduler(SchedulerInterface):
         num_new_tokens: int,
         long_prefill_token_threshold: int = 0,
         *,
+        available_step_budget: int | None = None,
         encoder_capped: bool = False,
         full_encoder_budget: bool = False,
     ) -> int:
@@ -850,19 +851,31 @@ class Scheduler(SchedulerInterface):
             return aligned_end - num_computed_tokens
 
         # Cannot reach an aligned boundary in this step. Defer only if a future
-        # step with a full budget can make aligned progress (or finish prefill
-        # in one chunk); otherwise allow unaligned progress to avoid livelock.
+        # step with the budget remaining after running decode requests (and
+        # respecting long_prefill_token_threshold) can make aligned progress or
+        # finish prefill in one chunk; otherwise allow unaligned progress to
+        # prevent livelock and decode-induced starvation.
         if encoder_capped and full_encoder_budget:
             return num_new_tokens
 
-        max_prefill_tokens = self.max_num_scheduled_tokens
+        max_prefill_tokens = (
+            self.max_num_scheduled_tokens
+            if available_step_budget is None
+            else max(available_step_budget, 0)
+        )
         if long_prefill_token_threshold > 0:
             max_prefill_tokens = min(max_prefill_tokens, long_prefill_token_threshold)
 
         next_aligned = (num_computed_tokens // step + 1) * step
-        if next_aligned < prefill_end and not (
-            self.prefill_chunk_alignment > 1 and next_aligned == request.num_tokens - 1
-        ):
+        next_aligned_valid = (
+            next_aligned < prefill_end
+            and not (0 < request.num_tokens - next_aligned < self.num_prefill_lookahead)
+            and not (
+                self.prefill_chunk_alignment > 1
+                and next_aligned == request.num_tokens - 1
+            )
+        )
+        if next_aligned_valid:
             min_progress = next_aligned - num_computed_tokens
         else:
             min_progress = prefill_end - num_computed_tokens
@@ -901,6 +914,8 @@ class Scheduler(SchedulerInterface):
         spec = self.vllm_config.speculative_config
         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
         input_budget = self.scheduler_config.max_num_batched_tokens
+        running_decode_tokens = 0
+        running_decode_input_tokens = 0
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
             token_budget = 0
@@ -1042,11 +1057,18 @@ class Scheduler(SchedulerInterface):
                 request, request.num_computed_tokens, num_new_tokens
             )
             if self.need_bi_block_aligned_split:
+                available_step_budget = min(
+                    self.max_num_scheduled_tokens - running_decode_tokens,
+                    self.scheduler_config.max_num_batched_tokens
+                    - running_decode_input_tokens
+                    - draft_slots,
+                )
                 num_new_tokens = self._bi_block_aligned_split(
                     request,
                     request.num_computed_tokens,
                     num_new_tokens,
                     long_prefill_token_threshold,
+                    available_step_budget=available_step_budget,
                     encoder_capped=(
                         request.has_encoder_inputs
                         and num_new_tokens < pre_encoder_tokens
@@ -1141,6 +1163,9 @@ class Scheduler(SchedulerInterface):
                             restored = num_scheduled_tokens.pop(preempted_req_id)
                             token_budget += restored
                             input_budget += restored + draft_slots
+                            if not preempted_req.is_prefill_chunk:
+                                running_decode_tokens -= restored
+                                running_decode_input_tokens -= restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
                             self.kv_cache_manager.evict_uncomputed_blocks(
@@ -1197,6 +1222,9 @@ class Scheduler(SchedulerInterface):
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens + draft_slots
+            if not request.is_prefill_chunk:
+                running_decode_tokens += num_new_tokens
+                running_decode_input_tokens += num_new_tokens + draft_slots
             req_index += 1
             drafts_needed = drafts_needed or not self._drafts_unused(
                 request, request.num_computed_tokens, num_new_tokens
@@ -1693,11 +1721,18 @@ class Scheduler(SchedulerInterface):
                         request, num_computed_tokens, num_new_tokens
                     )
                     if self.need_bi_block_aligned_split:
+                        available_step_budget = min(
+                            self.max_num_scheduled_tokens - running_decode_tokens,
+                            self.scheduler_config.max_num_batched_tokens
+                            - running_decode_input_tokens
+                            - draft_slots,
+                        )
                         num_new_tokens = self._bi_block_aligned_split(
                             request,
                             num_computed_tokens,
                             num_new_tokens,
                             long_prefill_token_threshold,
+                            available_step_budget=available_step_budget,
                             encoder_capped=(
                                 request.has_encoder_inputs
                                 and num_new_tokens < pre_encoder_tokens

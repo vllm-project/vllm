@@ -11801,28 +11801,30 @@ def test_bi_chunked_prefill_no_livelock_when_budget_smaller_than_block_size(
 
 
 def test_bi_chunked_prefill_defers_until_budget_allows_aligned_chunk(monkeypatch):
-    """When remaining budget < block_size (e.g. consumed by decodes), a waiting
-    long prefill defers rather than scheduling a misaligned chunk, then advances
-    on block boundaries once budget frees up."""
+    """When another prefill transiently leaves remaining budget < block_size,
+    a waiting long prefill defers for that step rather than scheduling a
+    misaligned chunk, then advances on block boundaries once the transient
+    prefill finishes and running decodes leave enough budget."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     block_size = 128
     scheduler = create_scheduler(
         block_size=block_size,
-        max_num_batched_tokens=128,
+        max_num_batched_tokens=256,
         max_model_len=1024,
         max_num_seqs=4,
         enable_chunked_prefill=True,
     )
-    (dec,) = create_requests(
+    # Step 1: `first` consumes 180 prefill tokens, transiently leaving 76 < 128
+    # for `long_req`. Once `first` enters decode on step 2 (1 token/step), 255
+    # tokens remain per step, so `long_req` advances strictly on block_size=128
+    # boundaries instead of splitting at 76.
+    (first,) = create_requests(
         num_requests=1,
-        num_tokens=32,
-        max_tokens=3,
+        num_tokens=180,
+        max_tokens=4,
         block_size=block_size,
-        req_ids=["dec"],
+        req_ids=["first"],
     )
-    _run_prefill_to_first_token(scheduler, [dec])
-
-    # While dec is running, remaining budget is 127 < block_size (128).
     (long_req,) = create_requests(
         num_requests=1,
         num_tokens=300,
@@ -11830,8 +11832,158 @@ def test_bi_chunked_prefill_defers_until_budget_allows_aligned_chunk(monkeypatch
         block_size=block_size,
         req_ids=["long"],
     )
-    chunks = _run_prefill_to_first_token(scheduler, [long_req])["long"]
-    assert chunks == [(0, 128), (128, 256), (256, 300)]
+    chunks = _run_prefill_to_first_token(scheduler, [first, long_req])["long"]
+    # Step 1 defers `long` instead of taking a misaligned 76-token cut; step 2
+    # takes aligned (0, 128) under 255 remaining budget; step 3 finishes the
+    # remaining 172 tokens in one final chunk (128, 300).
+    assert chunks == [(0, 128), (128, 300)]
+
+
+def test_bi_chunked_prefill_no_starvation_with_running_decode(monkeypatch):
+    """Prefills must not starve behind a long-running decode when the budget
+    remaining after running decodes cannot reach the next aligned boundary or
+    prefill_end (regression test for #77479 review feedback)."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+
+    def _run_with_running_decode(
+        *,
+        block_size: int,
+        budget: int,
+        probe_len: int,
+        pca: int,
+        enable_pc: bool,
+        dec_max_tokens: int = 200,
+    ) -> tuple[int, int]:
+        mamba_layer_config = None
+        if pca > 1:
+            mamba_spec = MambaSpec(
+                block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)
+            )
+            mamba_layer_config = MambaManager.layer_config(
+                mamba_spec,
+                enable_prefix_caching=enable_pc,
+                num_prefill_checkpoint_blocks=1 if enable_pc else 0,
+                prefill_checkpoint_alignment=pca,
+                prefill_chunk_alignment=pca,
+            )
+        sched = create_scheduler(
+            block_size=block_size,
+            max_num_batched_tokens=budget,
+            max_model_len=max(4096, probe_len + 256),
+            max_num_seqs=4,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=enable_pc,
+            mamba_layer_config=mamba_layer_config,
+        )
+        (dec,) = create_requests(
+            num_requests=1,
+            num_tokens=32,
+            max_tokens=dec_max_tokens,
+            block_size=block_size,
+            req_ids=["dec"],
+        )
+        sched.add_request(dec)
+        out = sched.schedule()
+        sched.update_from_output(
+            out,
+            ModelRunnerOutput(
+                req_ids=list(out.num_scheduled_tokens), sampled_token_ids=[[0]]
+            ),
+        )
+
+        (probe,) = create_requests(
+            num_requests=1,
+            num_tokens=probe_len,
+            max_tokens=2,
+            block_size=block_size,
+            req_ids=["probe"],
+        )
+        sched.add_request(probe)
+        stalled_steps = 0
+        for step in range(2, dec_max_tokens + 20):
+            out = sched.schedule()
+            if "probe" not in out.num_scheduled_tokens and probe.num_output_tokens == 0:
+                stalled_steps += 1
+            req_ids = list(out.num_scheduled_tokens)
+            sampled = [
+                [0]
+                if sched.requests[rid].num_computed_tokens
+                >= sched.requests[rid].num_tokens
+                else []
+                for rid in req_ids
+            ]
+            sched.update_from_output(
+                out, ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=sampled)
+            )
+            if probe.num_output_tokens > 0:
+                return step, stalled_steps
+        raise AssertionError("Probe prefill did not complete")
+
+    # Hybrid GDN-like geometry (block_size=576, prefill_chunk_alignment=64) at
+    # budget=512 with a 200-token decode: 512-token prompt must not wait until
+    # step 201 for the decode to finish.
+    first_step, stalled = _run_with_running_decode(
+        block_size=576, budget=512, probe_len=512, pca=64, enable_pc=True
+    )
+    assert stalled == 0 and first_step <= 5
+
+    # Large-block hybrid with prefix caching off: covers waiting-phase (512, 0)
+    # and running-phase (960, 448), (1408, 896), (1856, 1344), (2304, 1792).
+    for probe_len in (512, 960, 1408, 1856, 2304):
+        first_step, stalled = _run_with_running_decode(
+            block_size=4096, budget=512, probe_len=probe_len, pca=64, enable_pc=False
+        )
+        assert stalled == 0 and first_step <= 10, (probe_len, first_step, stalled)
+
+    # Dense Transformer with budget == block_size and a running decode.
+    first_step, stalled = _run_with_running_decode(
+        block_size=128,
+        budget=128,
+        probe_len=300,
+        pca=1,
+        enable_pc=False,
+        dec_max_tokens=50,
+    )
+    assert stalled == 0 and first_step <= 5
+
+
+def test_bi_chunked_prefill_budget_length_sweep_no_decode_starvation():
+    """Parameter sweep of (budget, length) with an active decode confirms zero
+    stalls and preserved block alignment whenever post-decode budget allows."""
+    for block_size, pca, lookahead, budgets, lengths in (
+        (576, 64, 1, range(129, 700, 7), range(65, 1300, 11)),
+        (4096, 64, 1, range(129, 700, 11), range(65, 2400, 17)),
+        (128, 1, 1, range(16, 400, 5), range(1, 700, 7)),
+        (576, 64, 3, range(132, 700, 13), range(65, 1300, 19)),
+    ):
+        dummy = object.__new__(Scheduler)
+        dummy.block_size = block_size
+        dummy.prefill_chunk_alignment = pca
+        dummy.num_prefill_lookahead = lookahead
+        dummy.scheduler_config = SimpleNamespace(disable_chunked_mm_input=False)
+        for budget in budgets:
+            dummy.max_num_scheduled_tokens = budget
+            avail = budget - 1  # 1 running decode
+            for length in lengths:
+                req = SimpleNamespace(
+                    num_prompt_tokens=length,
+                    num_tokens=length,
+                    has_encoder_inputs=False,
+                )
+                computed = 0
+                while computed < length:
+                    n = min(length - computed, avail)
+                    n = dummy._clip_prefill_chunk_end(req, computed, n)
+                    if n == 0:
+                        break
+                    n = dummy._bi_block_aligned_split(
+                        req, computed, n, available_step_budget=avail
+                    )
+                    assert n > 0, (block_size, pca, lookahead, budget, length, computed)
+                    if computed + n < length and avail >= block_size and pca == 1:
+                        assert (computed + n) % block_size == 0
+                    computed += n
 
 
 def test_bi_chunked_prefill_with_spec_decode_and_pp_microbatch(monkeypatch):
