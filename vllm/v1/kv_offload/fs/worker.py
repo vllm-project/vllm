@@ -73,9 +73,17 @@ class FSOffloadingWorker(OffloadingWorker):
         self._blocks_per_file = blocks_per_file
         self._transfers: dict[int, _Transfer] = {}
 
+    def _completions(self, job_ids: set[int]) -> Generator[IOCompletion]:
+        for job_id in job_ids:
+            transfer = self._transfers.get(job_id)
+            if transfer is not None:
+                yield from transfer.completions
+
     def make_compute_wait(self, job_ids: set[int]) -> None:
         """The I/O runs on host threads, so the host waits out the copies."""
-        self.wait(job_ids)
+        for completion in self._completions(job_ids):
+            with contextlib.suppress(Exception):
+                completion.result()  # get_finished() reports the failure.
 
     @abstractmethod
     def submit_io(
@@ -166,11 +174,8 @@ class FSOffloadingWorker(OffloadingWorker):
         return results
 
     def wait(self, job_ids: set[int]) -> None:
-        for job_id in job_ids:
-            t = self._transfers.get(job_id)
-            if t is not None:
-                for c in t.completions:
-                    c.result()
+        for completion in self._completions(job_ids):
+            completion.result()
 
     def shutdown(self) -> None:
         try:
@@ -206,14 +211,13 @@ class FSOffloadingWorker(OffloadingWorker):
                 n_blks = min(capacity, g.group_size - dev_blk)
 
                 ops: list[FileOp] = []
+                ref_offset = 0
                 for d in range(g.n_data_refs):
                     base = g.dev_ptr_offset + d * g.group_size + dev_blk
                     blk_size = int(device_ptrs.sizes[base])
                     for b in range(n_blks):
                         idx = base + b
-                        file_offset = (
-                            d * self._blocks_per_file + file_blk_start + b
-                        ) * blk_size
+                        file_offset = ref_offset + (file_blk_start + b) * blk_size
                         ops.append(
                             FileOp(
                                 device_ptr=int(device_ptrs.ptrs[idx]),
@@ -222,6 +226,7 @@ class FSOffloadingWorker(OffloadingWorker):
                             )
                         )
                         total_bytes += int(device_ptrs.sizes[idx])
+                    ref_offset += self._blocks_per_file * blk_size
 
                 file_path = self._file_mapper.get_file_name(key)
                 file_ops.append((file_path, ops))

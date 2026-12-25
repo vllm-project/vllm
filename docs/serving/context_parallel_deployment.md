@@ -2,10 +2,10 @@
 
 vLLM supports context parallelism for long-context serving by distributing sequence work across GPUs. Because long-context prefill is compute-bound while long-context decode is memory- and bandwidth-bound, vLLM exposes them as two separate parallel dimensions:
 
-- **Prefill context parallelism (PCP)** splits long prompts across GPUs during prefill to reduce time to first token (TTFT).
-- **Decode context parallelism (DCP)** shards the KV cache across existing GPUs during decode to free KV cache memory for higher concurrency and spread KV cache memory reads across multiple GPUs, reducing decode memory bandwidth pressure and time per output token (TPOT) on long sequences.
+- **Prefill context parallelism (PCP)** splits long prompts across GPUs during prefill, with its clearest gains on indexer-based sparse-attention models such as DeepSeek Sparse Attention (DSA) and sparse MLA architectures: compared to DP it lowers time to first token (TTFT), and compared to TP it delivers both lower TTFT and higher throughput.
+- **Decode context parallelism (DCP)** shards the KV cache across existing GPUs. During prefill, it primarily increases KV cache capacity; during decode, it also increases KV capacity while introducing a sequence-length tradeoff for time per output token (TPOT)—short sequences can experience TPOT degradation from extra cross-GPU communication overhead, whereas long sequences achieve lower TPOT by spreading KV cache memory reads across GPUs.
 
-This guide covers mode selection, GPU sizing, `vllm serve` examples, CLI options, compatibility, and troubleshooting.
+This guide covers mode selection, GPU sizing, `vllm serve` examples, CLI options, compatibility, and troubleshooting. For architecture details and algorithm design, see [Context Parallelism Architecture](../design/context_parallel.md).
 
 ## Parallelism modes
 
@@ -13,9 +13,9 @@ PCP and DCP can be enabled independently, or combined on supported sparse MLA mo
 
 | Mode | Primary goal | How it works | Extra GPUs | Supported models |
 | --- | --- | --- | --- | --- |
-| **PCP** | Lower TTFT on long prompts | Splits prompt processing across `PCP` GPUs; each PCP GPU still stores a complete copy of the KV cache. | Yes (`× PCP`) | MLA models (for example, DeepSeek-V4.1, GLM-5.2) and Mistral Large 4 (text) |
-| **DCP** | Higher decode concurrency and lower TPOT on long contexts | Shards cached tokens across existing TP GPUs that would otherwise hold duplicate copies of the same KV heads, spreading both KV storage and KV memory reads across GPUs. | None (reuses TP GPUs) | MLA models and GQA/MQA models with duplicated KV heads |
-| **Combined PCP + DCP** | Lower TTFT, larger KV capacity, and lower decode TPOT | Splits prompt processing across PCP GPUs and shards the KV cache across existing GPUs. | Yes (`× PCP`) | Compatible sparse MLA models (for example, DeepSeek-V3.2, GLM-5.2) and Mistral Large 4 (text) |
+| **PCP** | Lower TTFT vs. DP; lower TTFT and higher throughput vs. TP (strongest on indexer-based sparse attention) | Splits prompt processing across `PCP` GPUs; each PCP GPU still stores a complete copy of the KV cache. | Yes (`× PCP`) | MLA models (for example, DeepSeek-V4.1, GLM-5.2) and Mistral Large 4 (text) |
+| **DCP** | Larger KV capacity in prefill and decode; lower decode TPOT on long contexts | Shards cached tokens across existing TP GPUs that would otherwise hold duplicate copies of the same KV heads, increasing KV capacity across both phases and spreading decode KV reads across GPUs (extra communication can degrade TPOT on short sequences). | None (reuses TP GPUs) | MLA models and GQA/MQA models with duplicated KV heads |
+| **Combined PCP + DCP** | Lower TTFT, larger KV capacity, and lower decode TPOT on long contexts | Splits prompt processing across PCP GPUs and shards the KV cache across existing GPUs. | Yes (`× PCP`) | Compatible sparse MLA models (for example, DeepSeek-V3.2, GLM-5.2) and Mistral Large 4 (text) |
 
 Start by picking a `--tensor-parallel-size` (`-tp`) that fits the model weights and meets your baseline latency target. Enable DCP or PCP afterward and benchmark on your real prompt lengths and concurrency: larger context-parallel groups add inter-GPU communication, which can hurt latency on short requests.
 
@@ -50,9 +50,9 @@ With **combined PCP + DCP (`PCP > 1` and `DCP > 1`)**, vLLM supports two values:
 | Model | Target | `TP` | `PCP` | `DCP` | Total GPUs | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
 | DeepSeek-V4.1-Flash (Sparse MLA) | Lower TTFT on long prompts | 2 | 2 | 1 | 4 | Splits long prefills across 2 PCP ranks (`2 × 2 = 4` GPUs) with EP across all 4 GPUs. |
-| DeepSeek-R1 (Dense MLA, 1 KV head) | Remove 8× KV duplication and lower decode TPOT | 8 | 1 | 8 | 8 | Each GPU stores and reads 1/8 of the KV cache instead of a full copy. |
+| DeepSeek-R1 (Dense MLA, 1 KV head) | Remove 8× KV duplication and lower long-context decode TPOT | 8 | 1 | 8 | 8 | Each GPU stores and reads 1/8 of the KV cache instead of a full copy. |
 | Qwen3-235B-A22B (GQA, 4 KV heads) | Remove 2× KV duplication on 1 node | 8 | 1 | 2 | 8 | `TP = 8` duplicates each of the 4 KV heads twice; `DCP = 2` shards across those replicas. |
-| GLM-5.2-FP8 (Sparse MLA) | Lower TTFT, larger KV capacity, and lower decode TPOT | 4 | 2 | 2 | 8 | Shards KV across the 2 PCP groups (`DCP = PCP`) with `TP = 4` per group and EP across all 8 GPUs. |
+| GLM-5.2-FP8 (Sparse MLA) | Lower TTFT, larger KV capacity, and lower long-context decode TPOT | 4 | 2 | 2 | 8 | Shards KV across the 2 PCP groups (`DCP = PCP`) with `TP = 4` per group and EP across all 8 GPUs. |
 
 ## Deployment examples
 
@@ -60,7 +60,7 @@ The examples below target single-node deployments (4 to 8 GPUs) and assume enoug
 
 ### Prefill context parallelism (PCP)
 
-Use PCP when long input prompts dominate TTFT. Start with `--enforce-eager` to validate outputs before enabling CUDA graphs.
+Use PCP when long input prompts dominate TTFT—its advantages are most pronounced on sparse-attention MLA models with an indexer, such as DSA-based architectures. Compared to scaling with DP, PCP lowers TTFT; compared to scaling with TP, it lowers TTFT while increasing throughput. Start with `--enforce-eager` to validate outputs before enabling CUDA graphs.
 
 !!! note
     Without DCP, every PCP GPU still stores a full copy of the KV cache. Use standalone PCP to accelerate prefill; enable DCP or combined mode when KV cache capacity or long-context decode memory bandwidth (TPOT) is the bottleneck.
@@ -79,7 +79,7 @@ For DeepSeek-V4.1, PCP requires `DCP = 1` and cannot be combined with microbatch
 
 ### Decode context parallelism (DCP)
 
-Use DCP when KV cache capacity limits concurrency or when reading long KV caches during decode bottlenecks time per output token (TPOT). By spreading KV cache storage and memory reads across existing GPUs, DCP works for both MLA and compatible GQA/MQA models without adding GPUs.
+Use DCP when KV cache capacity limits concurrency or when reading long KV caches during decode bottlenecks time per output token (TPOT). Without adding GPUs, DCP works for both MLA and compatible GQA/MQA models with distinct effects by phase: during prefill it primarily increases KV cache capacity, while during decode it likewise expands KV capacity and introduces a sequence-length latency tradeoff—extra cross-GPU communication overhead can degrade TPOT on short sequences, whereas spreading KV cache reads across GPUs lowers TPOT on long sequences. Benchmark DCP at your target sequence lengths before enabling it in production.
 
 === "MLA (`DeepSeek-R1`, 8 GPUs)"
 
@@ -228,6 +228,7 @@ Before benchmarking throughput or latency, validate the deployment against a `PC
 
 For general multi-GPU and multi-node debugging, see [Troubleshooting Distributed Deployments](distributed_troubleshooting.md).
 
-## Technical discussions
+## Related resources
 
-Join `#sig-context-parallel` on [vLLM Slack](https://slack.vllm.ai/) to discuss context-parallel deployments and backend support.
+- **Architecture design**: [Context Parallelism Architecture](../design/context_parallel.md)
+- **Community discussions**: `#sig-context-parallel` on [vLLM Slack](https://slack.vllm.ai/)

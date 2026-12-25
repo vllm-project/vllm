@@ -1207,11 +1207,14 @@ def get_mixture_of_experts_model(model: object) -> MixtureOfExperts | None:
         return model
 
     if isinstance(model, SupportsMultiModal):
+        from .utils import StageMissingLayer
+
         try:
             mm_language_model = model.get_language_model()
-            return (
-                mm_language_model if is_mixture_of_experts(mm_language_model) else None
-            )
+            if not isinstance(mm_language_model, StageMissingLayer) and (
+                is_mixture_of_experts(mm_language_model)
+            ):
+                return mm_language_model
         except NotImplementedError:
             logger.info_once("Cannot fetch language_model from MultiModal model")
             return None

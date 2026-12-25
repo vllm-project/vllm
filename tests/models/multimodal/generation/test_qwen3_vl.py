@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import logging
 import math
 
 import pytest
+import regex as re
 import torch
 from PIL import Image
 
@@ -173,6 +175,141 @@ def test_qwen3_vl_pruned_video_prefix_cache_hit(
         f"logprob gap {gap:.3f} between cache miss and cache hit\n"
         f"cache_miss:\t{miss.text!r}\ncache_hit:\t{hit.text!r}"
     )
+
+
+def _image_runner(vllm_runner, *, enforce_eager=False, **kwargs):
+    return vllm_runner(
+        MODEL,
+        dtype="bfloat16",
+        max_model_len=4096,
+        limit_mm_per_prompt={"image": 1, "video": 0},
+        enable_prefix_caching=False,
+        enforce_eager=enforce_eager,
+        disable_log_stats=False,
+        cudagraph_metrics=not enforce_eager,
+        **kwargs,
+    )
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Decode graphs require CUDA or ROCm"
+)
+def test_qwen3_vl_full_decode_graph_matches_eager(
+    vllm_runner, image_assets, monkeypatch, caplog_vllm
+):
+    """FULL decode must not reuse image features from a captured mixed prefill."""
+    # Admit both requests before scheduling the mixed prefill.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "1")
+    # Shorter prefills come first. Row 1 holds the first image patch.
+    image_prompt = "<|vision_start|><|image_pad|><|vision_end|>Describe this image."
+    image = image_assets[0].pil_image.resize((224, 224))
+    text_prompt = (
+        "The quick brown fox jumps over the lazy dog.\n" * 10
+        + "The quick brown fox jumps over the lazy"
+    )
+    params = SamplingParams(temperature=0.0, min_tokens=4, max_tokens=12, logprobs=5)
+
+    with _image_runner(vllm_runner, enforce_eager=True, max_num_seqs=2) as model:
+        config = model.llm.llm_engine.vllm_config.compilation_config
+        assert not config.cudagraph_mode.has_full_cudagraphs()
+        # Run text first so the reference never sees image features.
+        eager_text = model.llm.generate(text_prompt, params)[0].outputs[0]
+        image_inputs = model.get_inputs([image_prompt], images=[image])
+        eager_image = model.llm.generate(image_inputs, params)[0].outputs[0]
+
+    prefill_size = 256
+    caplog_vllm.set_level(logging.INFO, logger="vllm.v1.metrics.loggers")
+    with _image_runner(
+        vllm_runner,
+        max_num_seqs=2,
+        compilation_config={
+            "cudagraph_mode": "FULL_AND_PIECEWISE",
+            "prefill_cudagraph_capture_token_sizes": [prefill_size],
+            "decode_cudagraph_capture_request_sizes": [1, 2],
+        },
+    ) as model:
+        engine = model.llm.llm_engine
+        config = engine.vllm_config.compilation_config
+        assert config.use_breakable_cudagraph
+        assert config.cudagraph_mode.has_full_cudagraphs()
+        caplog_vllm.set_level(logging.DEBUG, logger="vllm.compilation.cuda_graph")
+        caplog_vllm.clear()
+        inputs = model.get_inputs([image_prompt, text_prompt], images=[image, None])
+        image_result, text_result = model.llm.generate(inputs, params)
+        engine.do_log_stats()
+        image_ids = image_result.prompt_token_ids
+        text_ids = text_result.prompt_token_ids
+        assert image_ids is not None and text_ids is not None
+        assert len(image_ids) < len(text_ids)
+        assert len(image_ids) + len(text_ids) <= prefill_size
+        assert image_ids[1] == model.llm.get_tokenizer().convert_tokens_to_ids(
+            "<|image_pad|>"
+        )
+        assert re.search(
+            r"(?m)^\|\s+PIECEWISE\s+\|\s+prefill\s+\|\s+1\s+\|", caplog_vllm.text
+        ), "Expected one mixed prefill in a breakable graph"
+        assert re.search(
+            r"(?m)^\|\s+2\s+\|\s+2\s+\|\s+0\s+\|\s+FULL\s+\|\s+decode\s+\|",
+            caplog_vllm.text,
+        ), "Expected a full decode graph replay with both requests"
+
+    # The first token comes from prefill. Match it so we compare decode on row 1.
+    replay_text = text_result.outputs[0]
+    assert eager_text.token_ids[0] == replay_text.token_ids[0]
+    for output in (eager_text, replay_text):
+        assert output.logprobs is not None and len(output.logprobs) >= 2
+    assert max_logprob_gap(eager_text, replay_text) < MAX_LOGPROB_GAP
+    assert max_logprob_gap(eager_image, image_result.outputs[0]) < MAX_LOGPROB_GAP
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Breakable graphs require CUDA or ROCm"
+)
+def test_qwen3_vl_image_step_in_breakable_cudagraph_does_not_leak(
+    vllm_runner, image_assets, monkeypatch, caplog_vllm
+) -> None:
+    """Image replay must match eager generation and preserve the next text request."""
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "1")
+    text_prompt = qwen3_vl_chat_template("Name the three primary colors.")
+    image_prompt = qwen3_vl_chat_template(
+        "<|vision_start|><|image_pad|><|vision_end|>", "What is in the image?"
+    )
+    # Keep the image prefill within the 128-token graph.
+    image = image_assets[0].pil_image.resize((224, 224))
+    params = SamplingParams(temperature=0.0, max_tokens=16, logprobs=5)
+
+    with _image_runner(vllm_runner, enforce_eager=True) as model:
+        image_inputs = model.get_inputs([image_prompt], images=[image])
+        eager_image = model.llm.generate(image_inputs, params)[0].outputs[0]
+
+    caplog_vllm.set_level(logging.INFO, logger="vllm.v1.metrics.loggers")
+    with _image_runner(
+        vllm_runner,
+        compilation_config={
+            "cudagraph_mode": "FULL_AND_PIECEWISE",
+            "prefill_cudagraph_capture_token_sizes": [128],
+            "decode_cudagraph_capture_request_sizes": [4],
+        },
+    ) as model:
+        engine = model.llm.llm_engine
+        assert engine.vllm_config.compilation_config.use_breakable_cudagraph
+        before = model.llm.generate(text_prompt, params)[0].outputs[0]
+        engine.do_log_stats()
+        caplog_vllm.clear()
+        image_inputs = model.get_inputs([image_prompt], images=[image])
+        replay_image = model.llm.generate(image_inputs, params)[0].outputs[0]
+        engine.do_log_stats()
+        assert re.search(
+            r"(?m)^\|\s+PIECEWISE\s+\|\s+prefill\s+\|", caplog_vllm.text
+        ), "Expected the image prefill to replay a breakable graph"
+        after = model.llm.generate(text_prompt, params)[0].outputs[0]
+
+    assert max_logprob_gap(eager_image, replay_image) < MAX_LOGPROB_GAP
+    assert before.token_ids == after.token_ids
+    assert max_logprob_gap(before, after) < MAX_LOGPROB_GAP
 
 
 @torch.inference_mode()
