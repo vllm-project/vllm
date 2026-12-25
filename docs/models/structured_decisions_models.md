@@ -10,7 +10,6 @@ used for classification and routing.
 
 | Architecture              | ReadStrategy               | Task             | Head              | Example HF Models                          |
 |---------------------------|----------------------------|------------------|-------------------|--------------------------------------------|
-| `ClefFlashForJointSchema` | `ClefFlashStrategy`        | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-flash`                    |
 | `Gemma4ForCausalLM`       | `NextTokenStrategy`        | `generate`       | N/A               | `google/gemma-4-E2B-it`                    |
 | `Gemma4ForSlotDecision`   | `SlotLMStrategy`           | `generate`       | LM head (fp32)    | `baselabs/bison-1`, `baselabs/groundhog-1` |
 | `NemotronForDecision`     | `NemotronDecisionStrategy` | `generate`       | LM head           |                                            |
@@ -24,10 +23,13 @@ used for classification and routing.
 
 | Architecture                            | Inputs                                | ReadStrategy                   | Task             | Head              | Example HF Models                        |
 |-----------------------------------------|---------------------------------------|--------------------------------|------------------|-------------------|------------------------------------------|
+| `Clef2ForJointSchema`                   | T + I + V                             | `ClefFlashStrategy`            | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-2`                      |
+| `ClefFlashForJointSchema`               | T + I + V                             | `ClefFlashStrategy`            | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-flash`                  |
 | `ClefOmniForJointSchema`                | T + I + V                             | `JointSchemaStrategy`          | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-omni`                   |
 | `D3ForSequenceClassification`           | T + I + V                             | `D3Strategy`                   | `classify`       | Linear (`score`)  | `vllm-sr/d3`, `vllm-sr/d3-mini`, etc.    |
 | `Gemma4ForConditionalGeneration`        | T + I<sup>+</sup> + V + A<sup>*</sup> | `NextTokenStrategy`            | `generate`       | N/A               | `google/gemma-4-E2B-it`, etc.            |
 | `Gemma4UnifiedForConditionalGeneration` | T + I<sup>+</sup> + V + A             | `NextTokenStrategy`            | `generate`       | N/A               | `google/gemma-4-12B-it`, etc.            |
+| `JevForAudioDecision`                   | A<sup>+</sup>                         | `JevAudioStrategy`             | `classify`       | Linear (`score`)  | `FunAudioLLM/Qwen-Audio-3.1-Jev`, etc.   |
 | `KananaVDecideModel`                    | T + I<sup>+</sup>                     | `KananaVDecideStrategy`        | `embed`          | N/A               | `kakaocorp/kanana-2-v-decide-3b-2611`    |
 | `Lfm2VlForConditionalGeneration`        | T + I<sup>+</sup>                     | `LiquidStrategy`               | `generate`       | N/A               | `LiquidAI/d1-3B`                         |
 | `Qwen3_5ForConditionalGeneration`       | T + I<sup>E+</sup> + V<sup>E+</sup>   | `NextTokenStrategy`            | `generate`       | N/A               | `Qwen/Qwen3.5-0.8B`, etc.                |
@@ -165,8 +167,17 @@ the request lists them, a `noul` labels its options `yes` and `no`, and a
 | limit | value |
 | --- | --- |
 | questions per request | 64 |
-| options per `choice` | 26 |
-| levels per `score` | 10 |
+| options per `choice` | 26 by default (model limits below) |
+| levels per `score` | 10 by default |
+
+| model | maximum choices on `/v1/systemone` |
+| --- | --- |
+| [Liquid d1-3B](#liquid-d1) | 100 |
+| [Decision 3.0](#decision-30), [Mammoth-1 and Elephant-1](#mammoth-1-and-elephant-1), [Bison-1 and Groundhog-1](#bison-1-and-groundhog-1) | 255 |
+| [NemotronForDecision](#nemotronfordecision) | 256 |
+| [Kanana-2-v-decide](#kanana-2-v-decide) | 1024 by default, configurable via `decision_max_options` |
+
+`/v1/decisions` also enforces its schema limit of 255 choices.
 
 #### Joint reads
 
@@ -203,7 +214,7 @@ The response adds a `joint` object, `null` when each question was read on its ow
 | `cache_salt` | optional [prefix-cache salt](../usage/security.md#cache-salting) applied to every question |
 | `joint` | optional boolean, default `false`; see [Joint reads](#joint-reads). DiffusionGemma only, other models return 400 |
 | `read_kwargs` | optional options of the model's read strategy, also on `/v1/decisions`. [NemotronForDecision](#attention-layout) only, other models return 400 |
-| `images`, `audio`, `videos` | optional media URLs or data URLs, for models that take them ([Clef-Flash](#clef-flash), images/video; [Clef-Omni](#clef-omni); [Decision 3.0](#decision-30), images/video; DiffusionGemma, images only, with or without `joint`; [Kanana-2-v-decide](#kanana-2-v-decide), images only; [Liquid d1](#liquid-d1), images only; multimodal `NextTokenStrategy` models such as Qwen3.5, images only) |
+| `images`, `audio`, `videos` | optional media URLs or data URLs, for models that take them ([Clef-2](#clef-2), images/video; [Clef-Flash](#clef-flash), images/video; [Clef-Omni](#clef-omni); [Decision 3.0](#decision-30), images/video; DiffusionGemma, images only, with or without `joint`; [Kanana-2-v-decide](#kanana-2-v-decide), images only; [Liquid d1](#liquid-d1), images only; multimodal `NextTokenStrategy` models such as Qwen3.5, images only) |
 
 By default, `/v1/systemone` rejects `chat_template_kwargs.chat_template` with
 HTTP 400. Start the server with `--trust-request-chat-template` to allow
@@ -320,6 +331,21 @@ examples above. `choice`, `noul` and `score` questions are supported.
 - Each request performs one pooling read. `usage.input_tokens` counts the
   prompt once, `output_tokens` is 0, and `label_mass` is 1.
 
+### Clef-2
+
+[Clef-2](https://huggingface.co/Cloudflare/clef-2) puts the same joint schema
+head on a Qwen4-35B-A3B backbone. vLLM detects the head and serves the
+checkpoint as a pooling model; requests are read as for
+[Clef-Flash](#clef-flash), including `images` and `videos`.
+
+```bash
+vllm serve Cloudflare/clef-2 --trust-remote-code --max-model-len 16384 \
+    --engram-config '{"disk_offload": true}'
+```
+
+`disk_offload` keeps the n-gram table in the checkpoint files instead of
+memory; see [Engram](../features/engram.md#disk-offload-qwen4exp).
+
 ### Clef-Omni
 
 [Clef-Omni](https://huggingface.co/Cloudflare/clef-omni) is a decision model:
@@ -385,7 +411,8 @@ vllm serve vllm-sr/d3
 ### Kanana-2-v-decide
 
 [`kakaocorp/kanana-2-v-decide-3b-2611`](https://huggingface.co/kakaocorp/kanana-2-v-decide-3b-2611)
-is a Qwen3-VL embedding model with a gated vision attention. It answers a
+is a multimodal decision model built on Kanana-2-v-3b, which pairs the
+Kanana-2-3b language model with the Kanana vision encoder. It answers a
 question by comparing an embedding of the state and the question with an
 embedding of each option. vLLM serves it as an embedding model, with
 `--trust-remote-code` for the checkpoint's config class.
@@ -451,10 +478,90 @@ vllm serve LiquidAI/d1-3B
   or the question alone, as the prompt.
 - `images` are placed before the state and shrunk to at most 1024 x 1024
   pixels, as the reference does.
-- A `choice` whose option names are all single letters is labeled with those
-  letters.
+- On d1-3B, a `choice` takes up to 100 options. On `/v1/systemone`, if all
+  option names are single letters, those letters are their own codes.
+  Otherwise, d1-3B uses `A`–`Z` for up to 26 options and `00`–`99` for
+  27–100 options.
 - When each request carries one question over a state that changes from
   request to request, `--disable-prefix-caching` lowers latency.
+
+### KnowLine
+
+KnowLine checkpoints share the Qwen3.5 architecture and opt in to the trained
+decision prompt with a `knowline_config` object in the model config. To serve a
+checkpoint that omits the marker, pass it on the command line.
+
+```bash
+vllm serve PelaAI/KnowLine-35B-A3B-Gen1.5 \
+    --hf-overrides '{"knowline_config": {}}'
+```
+
+The model reads chat states as turns and other JSON states as indented text.
+Each question supplies its own instructions. Missing or null instructions use
+the checkpoint's default question. Explicit empty values (`""`, `[]`, or
+`{}`) leave the question heading empty. The model accepts text inputs only and
+rejects top-level instructions and requests that enable thinking.
+
+At startup the server finds 255 labels that each add one token after
+`Answer:`. A tokenizer with fewer valid labels disables the decisions
+endpoints and the server logs the reason.
+
+Gen1.5 reads the state and question twice when the single-pass request fits
+`twice_max_tokens` (default 3000), including a request exactly at the bound.
+The cutoff counts the shared state once. Usage counts both copies in each
+doubled prompt. To use one pass for every request, set
+`--hf-overrides '{"knowline_config": {"twice_max_tokens": 0}}'`. Include any
+other checkpoint marker fields you need because the override replaces the
+whole object.
+
+The reference server uses FP8 weights with an FP32 LM head. To match those
+settings, pass `--quantization fp8_per_tensor` and include
+`"head_dtype": "float32"` alongside the marker in `--hf-overrides`.
+Lower precision can tie closely scored options.
+
+- `/v1/systemone` supports up to 255 choices or score levels. A `noul`
+  returns the probability of true. Choices and scores report one minus the
+  normalized entropy as confidence. A score echoes the criteria in its legend.
+- `/v1/decisions` keeps the OpenAI-style response shapes and confidence,
+  with up to 26 choices, 10 score levels, and a probability for predicates.
+
+### Qwen-Audio-Jev
+
+[`FunAudioLLM/Qwen-Audio-3.1-Jev`](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev)
+and [`FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny`](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny)
+answer questions about one or two audios. They need `vllm[audio]`.
+
+```bash
+vllm serve FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny
+```
+
+```bash
+curl http://localhost:8000/v1/systemone \
+  -H "Content-Type: application/json" \
+  -d '{
+    "state": null,
+    "audio": ["https://example.com/clip.wav"],
+    "questions": {
+      "emotion": {
+        "type": "choice",
+        "instructions": "Which emotion does the speaker express?",
+        "criteria": {"anger": null, "joy": null, "neutral": null}
+      }
+    }
+  }'
+```
+
+- Each question is one prompt holding the audios and that question. The
+  model's own `choice`, `noul` and `score` heads answer it, so `label_mass`
+  is 1.
+- `state` is `null`, or names each attached audio in order as
+  `{"audio": [{"id": "audio_0", "role": "input"}]}`. A role is `input`,
+  `reference` or `comparison`.
+- An audio is at most 600 seconds long. A choice has 2 to 64 options and a
+  score 2 to 10 levels. Every question needs text `instructions`.
+- Request-level `instructions` returns 400, since the prompt is fixed.
+  `chat_template_kwargs` has no effect.
+- The streaming decisions of the Tiny reference are not supported.
 
 ### Mammoth-1 and Elephant-1
 

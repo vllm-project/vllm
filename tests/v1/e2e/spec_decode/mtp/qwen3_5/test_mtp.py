@@ -133,6 +133,49 @@ def test_mtp_draft_steps_use_their_own_module(
     assert step_2 < 0.05, f"module 1 acceptance {step_2:.3f}: module 0 was reused"
 
 
+def _drop_mtp_weights(model_name: str, path: Path) -> Path:
+    """Copy of `model_name` without its `mtp.*` tensors."""
+    src = Path(download_weights_from_hf(model_name, None, allow_patterns=["*"]))
+    index = json.loads((src / "model.safetensors.index.json").read_text())
+    shards = set(index["weight_map"].values())
+    for file in src.iterdir():
+        if file.name not in shards | {"model.safetensors.index.json"}:
+            (path / file.name).symlink_to(file)
+    index["weight_map"] = {
+        n: s for n, s in index["weight_map"].items() if not n.startswith("mtp.")
+    }
+    for shard in shards:
+        with safe_open(src / shard, framework="pt") as f:
+            kept = {
+                n: f.get_tensor(n) for n, s in index["weight_map"].items() if s == shard
+            }
+        save_file(kept, path / shard, metadata={"format": "pt"})
+    (path / "model.safetensors.index.json").write_text(json.dumps(index))
+    return path
+
+
+@single_gpu_only
+def test_mtp_without_mtp_weights_fails_to_load(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, vllm_runner
+):
+    """Quantized models skip the strict unloaded-weights check, so a checkpoint
+    whose `mtp.*` tensors were dropped must still fail instead of drafting with
+    uninitialized MTP weights."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    model = _drop_mtp_weights("Qwen/Qwen3.5-0.8B-Base", tmp_path)
+    with (
+        pytest.raises(ValueError, match=r"needs the checkpoint's `mtp\.\*` weights"),
+        vllm_runner(
+            str(model),
+            quantization="fp8",
+            max_model_len=2048,
+            limit_mm_per_prompt={"image": 0, "video": 0},
+            speculative_config={"method": "mtp", "num_speculative_tokens": 1},
+        ),
+    ):
+        pass
+
+
 @single_gpu_only
 def test_multi_module_mtp_reused_slot_has_only_current_request_inputs(
     tmp_path: Path,
@@ -263,7 +306,17 @@ def test_mtp_draft_temperature_scale_preserves_greedy_target(vllm_runner):
 
 
 @pytest.mark.parametrize(
-    "connector", ["OffloadingConnector", "SimpleCPUOffloadConnector"]
+    "connector",
+    [
+        "OffloadingConnector",
+        pytest.param(
+            "SimpleCPUOffloadConnector",
+            marks=pytest.mark.skipif(
+                current_platform.is_xpu(),
+                reason="SimpleCPUOffloadConnector isn't supported on XPU.",
+            ),
+        ),
+    ],
 )
 @single_gpu_only
 def test_qwen3_5_mtp_prefix_cache_reuses_last_safe_block(
@@ -458,8 +511,9 @@ def test_mtp_draft_lm_head_quantization(
     greedy outputs match stock MTP and acceptance stays within 10%."""
     prompts = get_test_prompts(mm_enabled=False)
     results = {}
-    # NVFP4 needs a CUDA W4A16 kernel.
-    quants = (None, "fp8", "nvfp4") if current_platform.is_cuda() else (None, "fp8")
+    quants = [None, "fp8_per_channel"]
+    if current_platform.is_cuda():  # NVFP4 needs a CUDA W4A16 kernel.
+        quants.append("nvfp4_weight_only")
     for quant in quants:
         with vllm_runner(
             "Qwen/Qwen3.5-0.8B-Base",
@@ -467,11 +521,8 @@ def test_mtp_draft_lm_head_quantization(
             enable_chunked_prefill=None,
             max_model_len=2048,
             limit_mm_per_prompt={"image": 0, "video": 0},
-            speculative_config={
-                "method": "mtp",
-                "num_speculative_tokens": 3,
-                "draft_lm_head_quantization": quant,
-            },
+            speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+            quantization_config={"draft_lm_head": quant} if quant else None,
             disable_log_stats=False,
         ) as runner:
             outputs = runner.llm.chat(prompts, sampling_config)
@@ -485,7 +536,7 @@ def test_mtp_draft_lm_head_quantization(
             # Not bit-exact: a different acceptance length changes the target's
             # verify batch shapes, which can flip a near-tied greedy token.
             required_matches=int(0.8 * len(ref_outputs)) + 1,
-            context=f"draft_lm_head_quantization={quant}",
+            context=f"draft_lm_head={quant}",
         )
         assert al >= 0.9 * ref_al, (
             f"{quant}: acceptance length {al:.3f} vs {ref_al:.3f}"

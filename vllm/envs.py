@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     CUDA_VISIBLE_DEVICES: str | None = None
     VLLM_ENGINE_READY_TIMEOUT_S: int = 600
     VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT: float = 30.0
+    VLLM_POOLING_PREPROCESSING_TIMEOUT_S: float = 0.0
     VLLM_CHAT_TEMPLATE_FUEL: int = 500000
     VLLM_API_KEY: str | None = None
     VLLM_DEBUG_LOG_API_SERVER_RESPONSE: bool = False
@@ -137,7 +138,7 @@ if TYPE_CHECKING:
     VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
     VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
     VLLM_SKIP_P2P_CHECK: bool = True
-    VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine"] = "auto"
+    VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine", "mori_io"] = "auto"
     VLLM_DISABLED_KERNELS: list[str] = []
     VLLM_USE_HW_AGNOSTIC: bool = False
     VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE: bool = True
@@ -167,6 +168,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: bool = False
     VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA: bool = False
     VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS: int = 160
+    VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: int = 32 * 1024
     VLLM_ROCM_USE_AITER_TRITON_ROPE: bool = False
     VLLM_ROCM_USE_AITER_FP8BMM: bool = False
     VLLM_ROCM_USE_AITER_FP4BMM: bool = False
@@ -184,7 +186,7 @@ if TYPE_CHECKING:
     VLLM_DISABLE_COMPILE_CACHE: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
-    VLLM_USE_RUST_FRONTEND: bool | None = False
+    VLLM_USE_RUST_FRONTEND: bool | None = None
     VLLM_USE_RUST_BENCH: bool = False
     VLLM_RUST_FRONTEND_PATH: str | None = "auto"
     VLLM_SERVER_DEV_MODE: bool = False
@@ -241,6 +243,8 @@ if TYPE_CHECKING:
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
+    VLLM_TRITON_AUTOTUNE_CACHE_DIR: str | None = None
+    VLLM_TRITON_AUTOTUNE_FORCE: bool = False
     VLLM_USE_LOCALITY_DOMAINS: bool = False
     VLLM_MOE_LOCALIZE_BACKFILL: bool = False
     VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_MEMSET_OVERLAP: bool = True
@@ -305,9 +309,10 @@ if TYPE_CHECKING:
     VLLM_ROCM_FP8_MFMA_PAGE_ATTN: bool = False
     VLLM_ALLREDUCE_USE_SYMM_MEM: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
-    VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
+    VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = True
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
+    VLLM_STARTUP_TIMING_DIR: str | None = None
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
     VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT: bool = False
     VLLM_GPT_OSS_HARMONY_SYSTEM_INSTRUCTIONS: bool = False
@@ -349,7 +354,6 @@ if TYPE_CHECKING:
     VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS: int = 0
     VLLM_WSL2_ENABLE_PIN_MEMORY: bool = False
     VLLM_DISABLE_LOG_LOGO: bool = False
-    VLLM_LORA_DISABLE_PDL: bool = False
     VLLM_ENABLE_CUDA_COMPATIBILITY: bool = False
     VLLM_CUDA_COMPATIBILITY_PATH: str | None = None
     VLLM_SKIP_MODEL_NAME_VALIDATION: bool = False
@@ -362,7 +366,6 @@ if TYPE_CHECKING:
     VLLM_XPU_SUPPORT_FP8_QUERY: bool | None = None
     VLLM_XPU_USE_SAMPLER_KERNEL: bool = True
     VLLM_XPU_INC_WNA16_BACKEND: Literal["auto", "ark", "w4a16", "w4a8"] = "auto"
-    VLLM_LORA_ENABLE_DUAL_STREAM: bool = False
     VLLM_GPU_NIC_PCIE_MAPPING: str = ""
     VLLM_NIC_SELECTION_VARS: str = ""
     VLLM_ENABLE_HPC_OPS: bool = False
@@ -595,7 +598,7 @@ logger = logging.getLogger(__name__)
 
 def _use_rust_frontend() -> bool | None:
     """VLLM_USE_RUST_FRONTEND: True or False when forced, None for "auto"."""
-    value = os.getenv("VLLM_USE_RUST_FRONTEND", "0")
+    value = os.getenv("VLLM_USE_RUST_FRONTEND", "auto")
     if value.strip().lower() == "auto":
         return None
     return bool(int(value))
@@ -844,7 +847,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # used to control the visible devices in the distributed setting
     "CUDA_VISIBLE_DEVICES": lambda: os.environ.get("CUDA_VISIBLE_DEVICES", None),
     # Timeout in seconds for waiting for engine cores to become ready
-    # during startup. Default is 600 seconds (10 minutes).
+    # during startup. When unset, engine startup has no deadline, and the
+    # other waits that read it use 600 seconds.
     "VLLM_ENGINE_READY_TIMEOUT_S": lambda: int(
         os.environ.get("VLLM_ENGINE_READY_TIMEOUT_S", "600")
     ),
@@ -852,6 +856,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Set to 0 to disable the timeout.
     "VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT": lambda: float(
         os.environ.get("VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT", "30")
+    ),
+    # Maximum wall-clock seconds for Python pooling API preprocessing, including
+    # time waiting for preprocessing workers. An expired request receives HTTP
+    # 500 before model execution. A running worker can finish after the deadline.
+    # Synchronous IOProcessor plugin hooks finish before the deadline is checked.
+    # Non-positive values disable the timeout (default: 0).
+    "VLLM_POOLING_PREPROCESSING_TIMEOUT_S": lambda: float(
+        os.environ.get("VLLM_POOLING_PREPROCESSING_TIMEOUT_S", "0")
     ),
     # Maximum template instructions (MiniJinja fuel) for rendering a
     # request-supplied chat template (--trust-request-chat-template) in the
@@ -939,7 +951,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         if "VLLM_USE_FLASHINFER_SAMPLER" in os.environ
         else True
     ),
-    # Pipeline stage partition strategy
+    # Comma-separated layer counts in pipeline order, one per stage.
+    # For example, "5,6,7,4" splits 22 layers across four stages.
+    # Counts must be nonnegative and sum to the model's layer count.
+    # Ignored when the pipeline parallel size is 1.
     "VLLM_PP_LAYER_PARTITION": lambda: os.getenv("VLLM_PP_LAYER_PARTITION", None),
     # (CPU backend only) CPU key-value cache space.
     # default is None and will be set as 4 GB
@@ -1171,6 +1186,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN": lambda: int(
         os.getenv("VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN", "8192")
     ),
+    # Deprecated: use --keep-alive-on-engine-death instead.
+    # This environment variable will be removed in v0.36.0.
     # If set, the OpenAI API server will stay alive even after the underlying
     # AsyncLLMEngine errors and stops serving requests
     "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH": lambda: bool(
@@ -1189,12 +1206,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Queue size for fastsafetensors ParallelLoader pipelined weight
     # loading. Peak load-time VRAM is roughly
-    # model_weights + (1 + queue_size) * shard_size.
+    # model_weights + (2 + queue_size) * chunk_size, where a chunk is a
+    # shard, or part of one for shards over 5 GiB.
     # Default 0 preserves the non-pipelined memory footprint so this
     # change does not shrink the loadable-model envelope. Set to 1
     # (or higher) to overlap producing the next shard's device buffer
     # with the consumer copying the current shard into model params,
-    # at the cost of `queue_size` extra shard-sized buffers resident
+    # at the cost of `queue_size` extra chunk-sized buffers resident
     # at peak during loading.
     "VLLM_FASTSAFETENSORS_QUEUE_SIZE": lambda: int(
         os.getenv("VLLM_FASTSAFETENSORS_QUEUE_SIZE", "0")
@@ -1299,10 +1317,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # over NVLink, or SDMA engines over xGMI on ROCm gfx950. It needs each PP
     # chain's GPUs directly connected: on one node, or with CUDA across nodes in
     # one multi-node NVLink domain with an IMEX channel. It fails startup
-    # without. "auto" uses copy engines when every rank can, and NCCL otherwise;
-    # on ROCm it keeps NCCL.
+    # without. "mori_io" (ROCm, needs MoRI) writes them into receive slots
+    # pre-registered on the next stage with MoRI-IO: over xGMI on one node, over
+    # RDMA across nodes, for any PP size. "auto" uses copy engines when every
+    # rank can, and NCCL otherwise; on ROCm it keeps NCCL.
     "VLLM_PP_TRANSPORT": env_with_choices(
-        "VLLM_PP_TRANSPORT", "auto", ["auto", "nccl", "copy_engine"]
+        "VLLM_PP_TRANSPORT", "auto", ["auto", "nccl", "copy_engine", "mori_io"]
     ),
     # List of quantization kernels that should be disabled, used for testing
     # and performance comparisons. Currently only affects MPLinearKernel
@@ -1490,6 +1510,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS", "160")
     ),
+    # Context-token workspace budget per iteration in ROCM_AITER_FA chunked
+    # extend attention (`extend_forward`). Raising this (e.g. 262144 on
+    # 288 GiB MI355X, ~112 MiB workspace) collapses multi-pass 32K KV-gather
+    # + merge_attn_states loops on long prefix-cached extends into 1-2 passes.
+    # The workspace is allocated when the attention metadata builder is created,
+    # after KV cache sizing, so leave room for it in --gpu-memory-utilization.
+    "VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER": lambda: int(
+        os.getenv("VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER", str(32 * 1024))
+    ),
     # Whether to use aiter rope.
     # By default is disabled.
     "VLLM_ROCM_USE_AITER_TRITON_ROPE": lambda: (
@@ -1624,9 +1653,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # parameters in custom ops.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),
     # Which frontend `vllm serve` runs: "1" the Rust frontend binary, "0" the
-    # Python API server process(es), and "auto" the Rust frontend when it can
-    # serve the configuration and the Python frontend otherwise, with the choice
-    # and its reason logged.
+    # Python API server process(es), and "auto" (the default) the Rust frontend
+    # when it can serve the configuration and the Python frontend otherwise,
+    # with the choice and its reason logged.
     "VLLM_USE_RUST_FRONTEND": _use_rust_frontend,
     # If set, use the packaged Rust client for `vllm bench serve`.
     "VLLM_USE_RUST_BENCH": lambda: bool(int(os.getenv("VLLM_USE_RUST_BENCH", "0"))),
@@ -2018,6 +2047,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOONCAKE_REQUESTER_LOCAL_HOSTNAME": lambda: os.getenv(
         "MOONCAKE_REQUESTER_LOCAL_HOSTNAME"
     ),
+    # Root directory for Triton launch configs tuned during kernel warmup.
+    # Defaults to $VLLM_CACHE_ROOT/triton_autotune.
+    "VLLM_TRITON_AUTOTUNE_CACHE_DIR": lambda: os.getenv(
+        "VLLM_TRITON_AUTOTUNE_CACHE_DIR", None
+    ),
+    # If set, retune even when a tuned, user, or bundled config already exists.
+    "VLLM_TRITON_AUTOTUNE_FORCE": lambda: bool(
+        int(os.getenv("VLLM_TRITON_AUTOTUNE_FORCE", "0"))
+    ),
     # Override the directory for the FlashInfer autotune config cache.
     "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR": lambda: os.getenv(
         "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", None
@@ -2186,11 +2224,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ALLREDUCE_USE_FLASHINFER": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER", "1"))
     ),
-    # Whether to use FlashInfer's single-node PCIe CUDA-IPC all-reduce.
-    # This backend has a strict single-stream contract and is opt-in while its
-    # integration is being qualified.
+    # Whether to use FlashInfer's single-node PCIe CUDA-IPC all-reduce for small
+    # messages. On by default where auto-detected as supported (single-node PCIe
+    # P2P GPUs of compute capability 12.0); otherwise falls back to another
+    # backend. Set to 0 to disable.
     "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": lambda: bool(
-        int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "0"))
+        int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "1"))
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(
@@ -2213,6 +2252,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ENABLE_STARTUP_PLAN": lambda: bool(
         int(os.getenv("VLLM_ENABLE_STARTUP_PLAN", "0"))
     ),
+    # If set, each worker writes its startup timing (phase durations and the
+    # kernel compile/autotune time inside them) as JSON to this directory.
+    "VLLM_STARTUP_TIMING_DIR": lambda: os.getenv("VLLM_STARTUP_TIMING_DIR", None),
     # Valid values are container,code_interpreter,web_search_preview
     # ex VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS=container,code_interpreter
     # If the server_label of your mcp tool is not in this list it will
@@ -2351,7 +2393,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # cache those extra passes are HBM round trips. 0 (the default)
     # derives the cap from that cache size once at first use (256 MiB on
     # MI355X, 128 MiB on MI300X-class parts), with a 256 MiB fallback
-    # where the size cannot be read — see the guard for how it's read.
+    # where the size cannot be read. Hardware without a memory-side cache
+    # has no automatic cap — see the guard for how it's read.
     # The portable device-properties API cannot be used: it exposes only
     # the far smaller L2 (4 MiB on gfx950), which would disable the
     # fastpath on every real lm_head shard. Set a value explicitly to
@@ -2434,9 +2477,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Disable logging of vLLM logo at server startup time.
     "VLLM_DISABLE_LOG_LOGO": lambda: bool(int(os.getenv("VLLM_DISABLE_LOG_LOGO", "0"))),
-    # Disable PDL for LoRA, as enabling PDL with LoRA on SM100 causes
-    # Triton compilation to fail.
-    "VLLM_LORA_DISABLE_PDL": lambda: bool(int(os.getenv("VLLM_LORA_DISABLE_PDL", "0"))),
     # Enable CUDA compatibility mode for datacenter GPUs with older
     # driver versions than the CUDA toolkit major version of vLLM.
     "VLLM_ENABLE_CUDA_COMPATIBILITY": lambda: (
@@ -2447,6 +2487,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_CUDA_COMPATIBILITY_PATH": lambda: os.environ.get(
         "VLLM_CUDA_COMPATIBILITY_PATH", None
     ),
+    # Deprecated: use --skip-model-name-validation instead.
+    # This environment variable will be removed in v0.36.0.
     # Skip model name validation in OpenAI API requests.
     # When set to 1, any model name will be accepted in the 'model' field
     # of API requests. This is useful for proxy/gateway scenarios where
@@ -2507,12 +2549,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_USE_DIRECT_DCP_KV_GATHER": lambda: maybe_convert_bool(
         os.getenv("VLLM_USE_DIRECT_DCP_KV_GATHER")
     ),
-    # Whether to enable dual cuda streams for LoRA computation
-    # (used by both BaseLinearLayerWithLoRA and FusedMoEWithLoRA to
-    # overlap the base layer compute with the LoRA fast path).
-    "VLLM_LORA_ENABLE_DUAL_STREAM": lambda: bool(
-        int(os.getenv("VLLM_LORA_ENABLE_DUAL_STREAM", "0"))
-    ),
     # If set to 1, use Python spinloop extension to poll in a more efficient
     # way when using the mp backend.
     "VLLM_USE_SPINLOOP_EXT": lambda: bool(int(os.getenv("VLLM_USE_SPINLOOP_EXT", "0"))),
@@ -2523,14 +2559,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Each entry is VAR_NAME or VAR_NAME:<suffix> (suffix appended to
     # RDMA device name). Must be set together with VLLM_GPU_NIC_PCIE_MAPPING.
     "VLLM_NIC_SELECTION_VARS": lambda: os.getenv("VLLM_NIC_SELECTION_VARS", ""),
-    # If set to 1, enable the HPC fused kernels (requires the hpc package
-    # (.so) and an sm100/sm103 device). Covers:
-    #   * the HY V4 iHC ops -- each of the eager HYV4HCPreLayer /
-    #     HYV4HCPostLayer / HYV4HCHeadLayer bodies becomes one kernel launch;
-    #   * the gated-MLA output gating (attn_out * sigmoid(gate projection)),
-    #     fused into gated_mla_gemm; elementwise gating only.
-    # Each op additionally checks its own shape / dtype constraints and falls
-    # back to the eager path when they do not hold.
+    # If set to 1, fuse the HY V4 gated-MLA output gating
+    # (attn_out * sigmoid(gate projection)) into HPC's gated_mla_gemm. Requires
+    # the hpc package and an sm100/sm103 device; elementwise gating only. Falls
+    # back to the eager path when its shape / dtype constraints do not hold.
     "VLLM_ENABLE_HPC_OPS": lambda: bool(int(os.getenv("VLLM_ENABLE_HPC_OPS", "0"))),
     # Whether to skip version suffix when building package
     "VLLM_SKIP_VERSION_SUFFIX": lambda: bool(
@@ -2626,6 +2658,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_DSV41_EXPERT_COUNTS",
         "VLLM_PORT",
         "VLLM_CACHE_ROOT",
+        "VLLM_STARTUP_TIMING_DIR",
         # Runtime memory-plan persistence; does not affect compiled graphs.
         "VLLM_ENABLE_STARTUP_PLAN",
         # Location-only derived paths: where a cache/config directory lives
@@ -2672,9 +2705,12 @@ def compile_factors() -> dict[str, object]:
         "VLLM_TUNED_CONFIG_FOLDER",
         "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR",
         "VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS",
+        "VLLM_TRITON_AUTOTUNE_CACHE_DIR",
+        "VLLM_TRITON_AUTOTUNE_FORCE",
         "VLLM_HTTP_TIMEOUT_KEEP_ALIVE",
         "VLLM_HTTP_MAX_REQUEST_BODY_SIZE",
         "VLLM_MAX_TOKENIZE_TOKENS",
+        "VLLM_POOLING_PREPROCESSING_TIMEOUT_S",
         "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS",
         "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
         "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",

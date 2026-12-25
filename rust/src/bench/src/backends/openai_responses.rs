@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::borrow::Cow;
 use std::time::Instant;
 
 use futures::{Stream, StreamExt};
 
-use super::streaming::StreamedResponseHandler;
+use super::streaming::{StreamedResponseHandler, sse_data};
 use super::{RequestFuncInput, RequestFuncOutput, build_headers};
 use crate::error::Result;
 
@@ -157,21 +156,9 @@ impl ResponsesStream {
     }
 
     fn handle_message(&mut self, message: &str, timestamp: Instant) {
-        let mut data_lines = message
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:"))
-            .map(|data| data.strip_prefix(' ').unwrap_or(data));
         // SSE comments (keep-alives) have no data line.
-        let Some(first) = data_lines.next() else {
+        let Some(data) = sse_data(message) else {
             return;
-        };
-        // Per the SSE spec, a payload spread over several `data:` lines is
-        // joined with newlines.
-        let data: Cow<'_, str> = match data_lines.next() {
-            None => Cow::Borrowed(first),
-            Some(second) => Cow::Owned(
-                [first, second].into_iter().chain(data_lines).collect::<Vec<_>>().join("\n"),
-            ),
         };
         let Ok(event) = serde_json::from_str::<ResponsesEvent>(&data) else {
             return;

@@ -1,0 +1,171 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+meta:
+  title: "Ling-3.3-flash"
+  slug: "ling-3-3-flash"
+  provider: "inclusionAI"
+  description: "Ling-3.3-flash vision-language MoE with compressed sparse attention, block-FP8 weights, and optional DSpark speculative decoding"
+  date_added: 2026-12-25
+  date_updated: 2026-12-25
+  tasks:
+    - text
+    - multimodal
+  performance_headline: "Compressed sparse attention with block-FP8 weights, image/video input, and optional DSpark decoding"
+  related_recipes:
+    - inclusionAI/Ling-3.1-flash
+    - inclusionAI/Ling-3.0-flash-VL
+  default_hardware: h200
+  hardware:
+    h200: verified
+    b300: verified
+
+model:
+  model_id: "inclusionAI/Ling-3.3-flash"
+  docker_image: "vllm/vllm-openai:nightly"
+  nightly_required: true
+  architecture: moe
+  parameter_count: "~560B"
+  active_parameters: "~25B"
+  context_length: 1048576
+  base_args:
+    - "--trust-remote-code"
+    - "--dtype"
+    - "bfloat16"
+    - "--enable-expert-parallel"
+    - "--enable-chunked-prefill"
+    - "--compilation-config"
+    - '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'
+    - "--enable-prefix-caching"
+    - "--disable-custom-all-reduce"
+    - "--max-num-batched-tokens"
+    - "16384"
+    - "--moe-backend"
+    - "deep_gemm"
+    - "--linear-backend"
+    - "deep_gemm"
+
+features:
+  tool_calling:
+    description: "Enable Ling 3 automatic tool calling"
+    args:
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "ling3"
+  reasoning:
+    description: "Split Ling 3 thinking traces into reasoning"
+    args:
+      - "--reasoning-parser"
+      - "ling3"
+  spec_decoding:
+    label: "DSpark"
+    description: "DSpark speculative decoding with the separate Ling MLA draft checkpoint and five draft tokens"
+    args:
+      - "--speculative-config"
+      - '{"method":"dspark","model":"inclusionAI/Ling-3.3-flash-dspark","num_speculative_tokens":5,"attention_backend":"TRITON_MLA","moe_backend":"triton"}'
+
+opt_in_features:
+  - spec_decoding
+
+variants:
+  default:
+    precision: fp8
+    # ceil(566.7 GB serialized weights x 1.2)
+    vram_minimum_gb: 680
+    tp:
+      default: 8
+      b300: 4
+    description: "Block-FP8 E4M3 weights with 128x128 block scaling and BF16 compute; vision modules and excluded layers stay BF16. Runs TP4 on 4x B300 and TP8 on 8-GPU nodes."
+
+compatible_strategies:
+  - single_node_tep
+  - single_node_tp
+
+default_strategy: single_node_tep
+
+hardware_overrides: {}
+
+guide: |
+  ## Overview
+
+  `inclusionAI/Ling-3.3-flash` uses the
+  `BailingMoeV3VLForConditionalGeneration` architecture, combining a
+  vision-language MoE backbone with compressed sparse attention. The text
+  backbone has 72 layers (63 KDA linear-attention layers and 9 sparse MLA
+  layers), 512 routed experts with 8 active per token, one shared expert,
+  and a 27-block Qwen3-MoE vision encoder. It accepts text, image, and video
+  prompts; the multimodal processor handles video frame timestamps.
+
+  The 9 sparse MLA layers use Ling compressed sparse attention (CSA) with
+  32 indexer heads, a compression ratio of 4, and top-2048 token selection.
+  Language weights use block-FP8 E4M3 with 128x128 scaling and dynamic
+  activation quantization; the vision encoder, projector, embeddings, gates,
+  indexer, and `kv_b_proj` remain BF16.
+
+  ## Prerequisites
+
+  - **vLLM:** nightly build with Ling CSA sparse attention and Ling MLA
+    DSpark support.
+  - **Deployment:** one node with 4 GPUs (B300, TP4 + EP4) or 8 GPUs
+    (H200-class, TP8 + EP8).
+  - **Precision:** serialized block-FP8 E4M3 weights with BF16 compute.
+  - **Context length:** 1,048,576 tokens (1M).
+  - **Memory:** approximately 680 GB aggregate VRAM as a loading estimate;
+    allow additional capacity for KV cache and multimodal inputs.
+
+  ## Speculative Decoding (DSpark)
+
+  The opt-in `spec_decoding` feature uses the separate
+  [`inclusionAI/Ling-3.3-flash-dspark`](https://huggingface.co/inclusionAI/Ling-3.3-flash-dspark)
+  draft checkpoint with `method="dspark"` and five draft tokens. The Ling MLA
+  draft requires `attention_backend="TRITON_MLA"` and static verification;
+  the draft also uses `moe_backend="triton"` in this configuration. The recipe
+  also serves the target model without speculative decoding when the feature
+  is off.
+
+  On 4x B300 with DSpark K=5, measured draft-token acceptance was 54.7% and
+  acceptance length was approximately 3.74 tokens per verification step.
+
+  ## Client Usage
+
+  Use the served checkpoint ID as the model name.
+
+  ```python
+  import base64
+  from pathlib import Path
+  from openai import OpenAI
+
+  client = OpenAI(base_url="http://localhost:8000/v1", api_key="EMPTY")
+  image_b64 = base64.b64encode(Path("image.png").read_bytes()).decode("ascii")
+  response = client.chat.completions.create(
+      model="inclusionAI/Ling-3.3-flash",
+      messages=[{
+          "role": "user",
+          "content": [
+              {"type": "image_url", "image_url": {
+                  "url": f"data:image/png;base64,{image_b64}"
+              }},
+              {"type": "text", "text": "Describe this image."},
+          ],
+      }],
+      temperature=0.0,
+      max_tokens=1024,
+      extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+  )
+  print(response.choices[0].message.content)
+  ```
+
+  ## Thinking Mode
+
+  Thinking is selected per request through the chat template. Set
+  `chat_template_kwargs.enable_thinking` to `True` to enable it; with
+  `--reasoning-parser ling3`, the parsed trace is in
+  `response.choices[0].message.reasoning` and the final answer is in
+  `response.choices[0].message.content`. Increase `max_tokens` for reasoning
+  workloads while keeping the request within the context limit.
+
+  ## References
+
+  - [Ling-3.3-flash on Hugging Face](https://huggingface.co/inclusionAI/Ling-3.3-flash)
+  - [Ling-3.3-flash-dspark draft](https://huggingface.co/inclusionAI/Ling-3.3-flash-dspark)
+  - [vLLM support PR #77379](https://github.com/vllm-project/vllm/pull/77379)
+  - [Ling-3.1-flash recipe](https://recipes.vllm.ai/inclusionAI/Ling-3.1-flash)
+  - [vLLM nightly installation](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/#install-the-latest-code)

@@ -282,3 +282,51 @@ def test_pooled_rows_keep_valid_prefix():
     width = TOPK_TOKENS + KPOOL - 1
     expected = [tokens + [-1] * (width - len(tokens)) for _, _, tokens in rows]
     assert out.tolist() == expected
+
+
+def fwht128_quant_reference(q, fp8_dtype, fp8_max):
+    """Torch reference of the indexer's query quantizer: Hadamard-128 in fp32,
+    rounded to bf16, absmax-quantized at a power-of-two scale into `fp8_dtype`."""
+    x = q.float()
+    for stride in (1, 2, 4, 8, 16, 32, 64):
+        a, b = x.view(-1, 64 // stride, 2, stride).unbind(2)
+        x = torch.stack((a + b, a - b), 2).reshape(-1, 128)
+    x = (x * 0.08838834764831845).to(torch.bfloat16).float()  # 1 / sqrt(128)
+    absmax = x.abs().amax(1, keepdim=True).clamp(min=1e-4)
+    scale = torch.exp2(torch.ceil(torch.log2(absmax * (1.0 / fp8_max))))
+    return (x / scale).clamp(-fp8_max, fp8_max).to(fp8_dtype), scale
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm query quantizer")
+def test_rocm_indexer_query_is_stored_in_the_platform_fp8():
+    """The ROCm query quantizer stores the platform's FP8, which its scoring
+    kernels read: the bytes and scales of a torch reference in that format.
+    E4M3FNUZ (gfx942) has half the range of E4M3FN and no -0, 0x80 is its NaN:
+    a component that rounds to -0 is stored as +0."""
+    from vllm.models.glm5next.common.attention import fwht128_quant_fp8
+
+    fnuz = current_platform.is_fp8_fnuz()
+    fp8_dtype, fp8_max = current_platform.fp8_dtype(), 224.0 if fnuz else 448.0
+    # The rotation turns a quarter of the first two rows' components into
+    # -d / sqrt(128). d = 1e-6 is far below half of the row's smallest FP8 step
+    # and rounds to -0; d = 1e-5 is above it and stays the smallest negative
+    # value (0x81). The third row's components are all 238 of its FN scale: a
+    # limit of 240 instead of 224 would keep that scale and change its bytes.
+    q = torch.zeros(3, 128, dtype=torch.bfloat16)
+    q[:2, :2] = torch.tensor([1.0, -1.0])
+    q[:2, 2] = torch.tensor([1e-6, 1e-5])
+    q[2, 0] = 2.625
+    expected, expected_scale = fwht128_quant_reference(q, fp8_dtype, fp8_max)
+    stored, scale = fwht128_quant_fp8(q.cuda())
+    assert stored.dtype == fp8_dtype
+    expected, stored = expected.view(torch.uint8), stored.cpu().view(torch.uint8)
+
+    fn, _ = fwht128_quant_reference(q, torch.float8_e4m3fn, 448.0)
+    assert (fn.view(torch.uint8)[0] == 0x80).sum() == 32  # E4M3FN's -0
+    assert (expected[1] == 0x81).sum() == 32
+    assert (expected[2] == 0x77).all()
+    assert expected_scale[2] == (2.0**-9 if fnuz else 2.0**-10)
+    if fnuz:
+        assert not (stored == 0x80).any()
+    torch.testing.assert_close(stored, expected, rtol=0, atol=0)
+    torch.testing.assert_close(scale.cpu(), expected_scale, rtol=0, atol=0)
