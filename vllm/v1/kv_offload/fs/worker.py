@@ -243,15 +243,29 @@ class FSOffloadingWorker(OffloadingWorker):
         return results
 
     def wait(self, job_ids: set[int]) -> None:
+        first_error: Exception | None = None
         for transfer in self._job_transfers(job_ids):
             for completion in transfer.completions:
-                completion.result()
+                try:
+                    completion.result()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+        if first_error is not None:
+            raise first_error
 
     def shutdown(self) -> None:
         try:
             for t in self._transfers.values():
                 for c in t.completions:
-                    c.result()
+                    try:
+                        c.result()
+                    except Exception:
+                        logger.warning(
+                            "In-flight I/O failed during shutdown for job %d",
+                            t.job_id,
+                            exc_info=True,
+                        )
         finally:
             self._transfers.clear()
             try:
