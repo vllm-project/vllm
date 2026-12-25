@@ -25,6 +25,7 @@ from vllm.v1.kv_offload.base import (
     OffloadPolicy,
     ReqContext,
     ScheduleEndContext,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -343,6 +344,14 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             tier_type,
             access_mode=access_mode,
         )
+        if self.access_mode.can_write and any(
+            t is not StoreTrigger.ON_COMPUTE for t in offloading_spec.store_triggers
+        ):
+            raise ValueError(
+                "A writable P2P secondary tier only supports "
+                "store_trigger='on_compute'; set 'access_mode': 'read' on the "
+                "p2p tier or use store_trigger='on_compute'."
+            )
         try:
             timeout_s = float(unbound_store_timeout_s)
         except (TypeError, ValueError):
@@ -468,12 +477,16 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
     # ------------------------------------------------------------------
 
     @override
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[LookupResult]:
         if not self._request_is_ready(req_context):
-            return LookupResult.MISS
+            return [LookupResult.MISS] * len(keys)
         request = self._fetching.get(req_context.req_id)
         if request is None or req_context.req_id in self._failed_req_ids:
-            return LookupResult.MISS
+            return [LookupResult.MISS] * len(keys)
         source = request.source
 
         # Symmetric-P2P consumer (``remote_kv_source`` sub-dict): probe the
@@ -486,19 +499,23 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         if source.do_probe:
             session = self._sessions.get(source.peer_id)
             if session is None or session is not request.session or not session.ready:
-                return LookupResult.MISS
-            result = session.register_lookup(source.kv_request_id, key)
-            if result is True:
-                return LookupResult.HIT
-            if result is False:
-                return LookupResult.MISS
-            return LookupResult.RETRY
+                return [LookupResult.MISS] * len(keys)
+            results: list[LookupResult] = []
+            for key in keys:
+                result = session.register_lookup(source.kv_request_id, key)
+                if result is True:
+                    results.append(LookupResult.HIT)
+                elif result is False:
+                    results.append(LookupResult.MISS)
+                else:
+                    results.append(LookupResult.RETRY)
+            return results
 
         # PD stores bind to round 0. A later fetch after preemption or partial
         # promotion cannot be supplied and would wait out the PD load timeout.
         if request.pd_fetch_submitted or request.session is None:
-            return LookupResult.MISS
-        return LookupResult.HIT
+            return [LookupResult.MISS] * len(keys)
+        return [LookupResult.HIT] * len(keys)
 
     @override
     def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
@@ -1329,8 +1346,6 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 [c.peer_id for c in new_connections],
             )
 
-        self._accept_new_peers(new_connections)
-
         for session in self._sessions.values():
             result = session.poll()
             for lr in result.loads:
@@ -1397,6 +1412,9 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     )
 
         self._reap_dead_sessions()
+        # After the reap: a reconnecting peer's new connection replaces the
+        # session its old one fed, which the transport has just marked dead.
+        self._accept_new_peers(new_connections)
         self._reap_unbound_stores()
         self._reap_idle_sessions()
         self._poll_retained()

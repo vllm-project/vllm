@@ -36,6 +36,14 @@ def _configure_ling_fp8_quant_config(
         return
 
     quant_config.ignored_layers_match_mode = "suffix"
+    ignored_layers = list(quant_config.ignored_layers or [])
+    for layer in list(ignored_layers):
+        if layer.endswith(("self_attn.indexer", "attention.indexer")):
+            for child in ("wq_b", "wk"):
+                child_layer = f"{layer}.{child}"
+                if child_layer not in ignored_layers:
+                    ignored_layers.append(child_layer)
+    quant_config.ignored_layers = ignored_layers
     hf_quant_config = getattr(config, "quantization_config", None)
     if hf_quant_config is None:
         vllm_config = get_current_vllm_config_or_none()
