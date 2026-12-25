@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import grp
 import json
 import math
 import os
-import pwd
 import stat
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
@@ -203,51 +201,21 @@ def _is_trusted_sticky_directory(path_stat: os.stat_result) -> bool:
     )
 
 
-def _is_user_private_group(uid: int, gid: int) -> bool:
-    """Whether gid matches uid's primary user-private group entry (local NSS)."""
-    if uid == 0 or uid != os.geteuid() or gid != os.getegid():
-        return False
-    try:
-        user = pwd.getpwuid(uid)
-        group = grp.getgrgid(gid)
-    except KeyError:
-        return False
-    return (
-        user.pw_gid == gid
-        and group.gr_name == user.pw_name
-        and all(member == user.pw_name for member in group.gr_mem)
-        and all(entry.pw_uid == uid for entry in pwd.getpwall() if entry.pw_gid == gid)
-    )
-
-
-def _require_trusted_path_chain(
-    path: Path,
-    *,
-    what: str,
-    allow_user_private_group: bool = False,
-    private_group_cache: dict[tuple[int, int], bool] | None = None,
-) -> None:
+def _require_trusted_path_chain(path: Path, *, what: str) -> None:
     """Reject paths whose components can be replaced by untrusted users."""
     effective_uid = os.geteuid()
-    cache = private_group_cache if private_group_cache is not None else {}
     for component in _existing_path_chain(path):
         component_stat = component.lstat()
         if stat.S_ISLNK(component_stat.st_mode):
             raise SnapshotSecurityError(f"{what} contains a symlink: {component}")
         if component_stat.st_uid not in (0, effective_uid):
             raise SnapshotSecurityError(f"{what} has an untrusted owner: {component}")
-        writable = component_stat.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-        if not writable or _is_trusted_sticky_directory(component_stat):
-            continue
-        if allow_user_private_group and writable == stat.S_IWGRP:
-            key = (component_stat.st_uid, component_stat.st_gid)
-            if key not in cache:
-                cache[key] = _is_user_private_group(*key)
-            if cache[key]:
-                continue
-        raise SnapshotSecurityError(
-            f"{what} has a group- or world-writable ancestor: {component}"
-        )
+        if component_stat.st_mode & (
+            stat.S_IWGRP | stat.S_IWOTH
+        ) and not _is_trusted_sticky_directory(component_stat):
+            raise SnapshotSecurityError(
+                f"{what} has a group- or world-writable ancestor: {component}"
+            )
 
 
 def validate_artifact_root(path: Path, *, creating: bool) -> None:

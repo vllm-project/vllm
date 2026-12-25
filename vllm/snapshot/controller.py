@@ -73,7 +73,10 @@ def create_snapshot(
         raise SnapshotCreateError("--isolate-pid-namespace requires --portable")
     target = Path(args.snapshot_dir).absolute()
     toolset = tools or LocalSnapshotTools()
-    toolset.preflight("create", target)
+    if external_pid_namespace:
+        toolset.preflight("create", target, external_pid_namespace=True)
+    else:
+        toolset.preflight("create", target)
     if target.exists() or target.is_symlink():
         raise SnapshotCreateError(f"snapshot target already exists: {target}")
     validate_artifact_root(target, creating=True)

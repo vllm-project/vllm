@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -22,8 +23,7 @@ import pytest
 
 import vllm.snapshot.attachments as snapshot_attachments
 import vllm.snapshot.engine as snapshot_engine
-import vllm.snapshot.manifest as snapshot_manifest
-import vllm.snapshot.pidns_session as snapshot_pidns_session
+import vllm.snapshot.pidns as snapshot_pidns
 import vllm.snapshot.runtime as snapshot_runtime
 import vllm.snapshot.server as snapshot_server
 from vllm.entrypoints.cli import snapshot as snapshot_cli
@@ -60,15 +60,6 @@ from vllm.snapshot.manifest import (
     validate_identity,
     write_manifest_atomic,
 )
-from vllm.snapshot.pidns import (
-    HELPER_PATH,
-    exec_with_nsfd_command,
-    init_command,
-    map_namespace_processes,
-    parse_ns_pids,
-    read_namespace_inode,
-)
-from vllm.snapshot.pidns_session import PortablePidns, validate_pidns_paths
 from vllm.snapshot.runtime import (
     ProcessInventory,
     _decode_endpoint,
@@ -659,34 +650,6 @@ def _runtime_identity(**changes: object) -> Any:
     fields = SnapshotRuntimeIdentity.model_fields.keys()
     payload = _manifest().model_dump(mode="python", include=fields)
     return SnapshotRuntimeIdentity.model_validate({**payload, **changes}, strict=True)
-
-
-class _FakeArmConn:
-    def __init__(self) -> None:
-        self.sent: list[bytes] = []
-        self.closed = False
-
-    def send(self, data: bytes, _flags: int = 0) -> int:
-        self.sent.append(data)
-        return len(data)
-
-    def close(self) -> None:
-        self.closed = True
-
-
-def _restore_pidns(
-    *_args: object,
-    paths: tuple[str, Path] = ("/usr/bin/python3", Path("/opt/vllm/pidns.py")),
-    **_kwargs: object,
-) -> PortablePidns:
-    return PortablePidns(
-        stub_pid=490,
-        stub_pidfd=90,
-        pid_ns_inode=4026534001,
-        mnt_ns_inode=4026534002,
-        _paths=paths,
-        _arm_conn=_FakeArmConn(),  # type: ignore[arg-type]
-    )
 
 
 def _fake_snapshot_tools() -> Any:
@@ -3076,248 +3039,22 @@ def test_snapshot_runtime_installer_logs_the_failing_exit_code():
     assert "(exit 7)" in result.stdout
 
 
-def _fake_pidns_paths(tmp_path: Path) -> tuple[Path, Path]:
-    safe_dir = tmp_path / "safe"
-    safe_dir.mkdir(mode=0o700, exist_ok=True)
-    helper = safe_dir / "pidns.py"
-    helper.write_text("# helper\n")
-    helper.chmod(0o600)
-    python_bin = safe_dir / "python3"
-    python_bin.write_text("#!/bin/sh\n")
-    python_bin.chmod(0o700)
-    return python_bin, helper
-
-
-def _portable_restore_fixture(tmp_path: Path) -> tuple[Path, Path, SnapshotManifest]:
-    artifact = tmp_path / "snapshot"
-    artifact.mkdir(mode=0o700)
-    (artifact / "child.log.snapshot-size").write_text("5\n")
-    work_dir = tmp_path / "work"
-    work_dir.mkdir(mode=0o700)
-    (work_dir / "child.log").write_bytes(b"x" * 5)
-    manifest = _manifest(
-        portable=True,
-        external_pid_namespace=True,
-        work_dir=str(work_dir),
-        process_tree=(2, 3),
-        cuda_holders=(3,),
-    )
-    return artifact, work_dir, manifest
-
-
-def test_snapshot_pidns_proc_helpers(tmp_path: Path):
-    proc_root = tmp_path / "proc"
-    ns_dir = proc_root / "42" / "ns"
-    ns_dir.mkdir(parents=True)
-    os.symlink("pid:[4026531836]", ns_dir / "pid")
-    os.symlink("bogus", ns_dir / "mnt")
-
-    assert read_namespace_inode(42, "pid", proc_root=proc_root) == 4026531836
-    with pytest.raises(ValueError, match="invalid mnt namespace"):
-        read_namespace_inode(42, "mnt", proc_root=proc_root)
-
-    assert parse_ns_pids("Name:\tpython\nNSpid:\t500\t100\n") == (500, 100)
-    with pytest.raises(ValueError, match="missing NSpid"):
-        parse_ns_pids("Name:\tpython\n")
-    with pytest.raises(ValueError, match="invalid NSpid"):
-        parse_ns_pids("NSpid:\t500\t0\n")
-
-    def add_proc(pid: int, inode: int, status_text: str) -> None:
-        (proc_root / str(pid) / "ns").mkdir(parents=True)
-        os.symlink(f"pid:[{inode}]", proc_root / str(pid) / "ns" / "pid")
-        (proc_root / str(pid) / "status").write_text(status_text)
-
-    add_proc(490, 4026534001, "NSpid:\t490\t1\n")
-    add_proc(123, 4026531836, "NSpid:\t123\n")
-    add_proc(500, 4026534001, "NSpid:\t500\t100\n")
-    add_proc(501, 4026534001, "NSpid:\t501\t101\n")
-
-    assert map_namespace_processes(490, 4026534001, proc_root=proc_root) == {
-        100: 500,
-        101: 501,
-    }
-
-    for bad_status, match in (
-        ("Name:\tpython\n", "missing NSpid"),
-        ("NSpid:\t501\t101\t9\n", "namespace depth"),
-        ("NSpid:\t501\t100\n", "duplicate inner PID"),
-    ):
-        (proc_root / "501" / "status").write_text(bad_status)
-        with pytest.raises(ValueError, match=match):
-            map_namespace_processes(490, 4026534001, proc_root=proc_root)
-
-
-def test_snapshot_pidns_isolated_subprocess_cli():
-    helper = HELPER_PATH
-    for command in (
-        init_command(sys.executable, helper, -1, 1000, "/tmp/arm.sock"),
-        init_command(sys.executable, helper, 0, 0, "relative.sock"),
-        exec_with_nsfd_command(
-            sys.executable, helper, 490, 4026534001, 4026534002, "", ["/bin/true"]
-        ),
-        exec_with_nsfd_command(
-            sys.executable,
-            helper,
-            490,
-            4026534001,
-            4026534002,
-            "vllm_pidns",
-            ["relative-cmd"],
-        ),
-    ):
-        assert subprocess.run(command, capture_output=True, text=True).returncode == 2
-
-    if Path(f"/proc/{os.getpid()}/ns/pid").exists():
-        pid_ino = read_namespace_inode(os.getpid(), "pid")
-        mnt_ino = read_namespace_inode(os.getpid(), "mnt")
-        result = subprocess.run(
-            exec_with_nsfd_command(
-                sys.executable, helper, os.getpid(), 1, 2, "vllm_pidns", ["/bin/true"]
-            ),
-            capture_output=True,
-            text=True,
-        )
-        assert result.returncode == 1
-        assert "inode changed" in result.stderr
-
-        # Verify real fd inheritance (>= 3 even with closed stdin), injected
-        # --inherit-fd / --join-ns args, and default signal dispositions.
-        shell = shutil.which("sh") or "/bin/sh"
-        exec_result = subprocess.run(
-            exec_with_nsfd_command(
-                sys.executable,
-                helper,
-                os.getpid(),
-                pid_ino,
-                mnt_ino,
-                "vllm_pidns",
-                [
-                    shell,
-                    "-c",
-                    (
-                        'echo "$1|$2|$3|$4" && fd=${2#fd[}; fd=${fd%%]*}; '
-                        'echo "$fd" && readlink "/proc/self/fd/$fd" '
-                        '&& grep "^SigIgn:" /proc/self/status'
-                    ),
-                    "_",
-                ],
-            ),
-            capture_output=True,
-            text=True,
-            check=True,
-            preexec_fn=lambda: os.close(0),
-        )
-        lines = exec_result.stdout.strip().splitlines()
-        fd_num = int(lines[1])
-        assert fd_num >= 3
-        assert lines[0] == (
-            f"--inherit-fd|fd[{fd_num}]:vllm_pidns|"
-            f"--join-ns|mnt:/proc/{os.getpid()}/ns/mnt"
-        )
-        assert lines[2] == f"pid:[{pid_ino}]"
-        assert lines[3].split() == ["SigIgn:", "0000000000000000"]
-
-
-def test_snapshot_pidns_path_validation(
+def test_snapshot_isolate_pid_namespace_cli_and_dump(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    fake_python, fake_helper = _fake_pidns_paths(tmp_path)
-    monkeypatch.setattr(snapshot_pidns_session, "HELPER_PATH", fake_helper)
-    monkeypatch.setattr(snapshot_pidns_session.sys, "executable", str(fake_python))
-    monkeypatch.setattr(
-        snapshot_pidns_session.os, "__file__", str(fake_helper.with_name("os.py"))
-    )
-    assert validate_pidns_paths(privileged=True) == (
-        str(fake_python.resolve()),
-        fake_helper,
-    )
-
-    public_dir = tmp_path / "public"
-    public_dir.mkdir()
-    public_dir.chmod(0o777)
-    unsafe_python = public_dir / "python3"
-    unsafe_python.write_text("#!/bin/sh\n")
-    monkeypatch.setattr(snapshot_pidns_session.sys, "executable", str(unsafe_python))
-    with pytest.raises(SnapshotRestoreError, match="world-writable ancestor"):
-        validate_pidns_paths(privileged=True)
-
-    # Reject a group-writable ancestor when another user shares the primary gid,
-    # and cache the lookup across repeated group-writable ancestors in one check.
-    real_geteuid = os.geteuid
-    real_getegid = os.getegid
-    monkeypatch.setattr(snapshot_manifest.os, "geteuid", lambda: 1000)
-    monkeypatch.setattr(snapshot_manifest.os, "getegid", lambda: 1000)
-    monkeypatch.setattr(
-        snapshot_manifest.pwd,
-        "getpwuid",
-        lambda _u: SimpleNamespace(pw_name="alice", pw_uid=1000, pw_gid=1000),
-    )
-    monkeypatch.setattr(
-        snapshot_manifest.grp,
-        "getgrgid",
-        lambda _g: SimpleNamespace(gr_name="alice", gr_mem=[]),
-    )
-    monkeypatch.setattr(
-        snapshot_manifest.pwd,
-        "getpwall",
-        lambda: [
-            SimpleNamespace(pw_uid=1000, pw_gid=1000),
-            SimpleNamespace(pw_uid=1001, pw_gid=1000),
-        ],
-    )
-    assert snapshot_manifest._is_user_private_group(1000, 1000) is False
-
-    nested_a = tmp_path / "upg_a"
-    nested_b = nested_a / "upg_b"
-    nested_b.mkdir(parents=True)
-    nested_a.chmod(0o775)
-    nested_b.chmod(0o775)
-    leaf = nested_b / "helper.py"
-    leaf.write_text("# helper\n")
-    leaf.chmod(0o644)
-    private_group_calls = 0
-
-    def counting_upg(uid: int, gid: int) -> bool:
-        nonlocal private_group_calls
-        private_group_calls += 1
-        return uid == real_geteuid() and gid == real_getegid()
-
-    monkeypatch.setattr(snapshot_manifest.os, "geteuid", real_geteuid)
-    monkeypatch.setattr(snapshot_manifest.os, "getegid", real_getegid)
-    monkeypatch.setattr(snapshot_manifest, "_is_user_private_group", counting_upg)
-    cache: dict[tuple[int, int], bool] = {}
-    snapshot_manifest._require_trusted_path_chain(
-        leaf,
-        what="helper",
-        allow_user_private_group=True,
-        private_group_cache=cache,
-    )
-    snapshot_manifest._require_trusted_path_chain(
-        leaf,
-        what="helper",
-        allow_user_private_group=True,
-        private_group_cache=cache,
-    )
-    assert private_group_calls == 1
-
-
-def test_snapshot_portable_dump_and_restore_external_pidns(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    # --isolate-pid-namespace requires --portable, rejects abbreviations, and is
-    # stripped from child engine argv.
-    bare_iso = parse_snapshot(
+    base_argv = [
         "create",
         "Qwen/Qwen3-0.6B",
         "--revision",
         _MODEL_REVISION,
         "--snapshot-dir",
         "/tmp/snapshot",
-        "--isolate-pid-namespace",
-    )
+    ]
     with pytest.raises(ValueError, match="--isolate-pid-namespace requires --portable"):
-        snapshot_cli.validate_create_args(bare_iso)
-    bare_target = tmp_path / "bare-iso-snap"
+        snapshot_cli.validate_create_args(
+            parse_snapshot(*base_argv, "--isolate-pid-namespace")
+        )
+    bare_target = tmp_path / "bare-iso"
     with pytest.raises(
         SnapshotCreateError, match="--isolate-pid-namespace requires --portable"
     ):
@@ -3331,39 +3068,11 @@ def test_snapshot_portable_dump_and_restore_external_pidns(
             tools=_fake_snapshot_tools(),
         )
     assert not bare_target.exists()
-    iso_target = tmp_path / "iso-snap"
-    iso_tools = _fake_snapshot_tools()
-    create_snapshot(
-        argparse.Namespace(
-            snapshot_dir=str(iso_target),
-            model_tag="Qwen/Qwen3-0.6B",
-            portable=True,
-            isolate_pid_namespace=True,
-        ),
-        tools=iso_tools,
-    )
-    assert iso_tools.dump.call_args.kwargs == {
-        "portable": True,
-        "external_pid_namespace": True,
-    }
     with pytest.raises(SystemExit):
-        parse_snapshot(
-            "create",
-            "Qwen/Qwen3-0.6B",
-            "--revision",
-            _MODEL_REVISION,
-            "--snapshot-dir",
-            "/tmp/snapshot",
-            "--portable",
-            "--isolate-pid-name",
-        )
+        parse_snapshot(*base_argv, "--portable", "--isolate-pid-name")
+
     iso_argv = [
-        "create",
-        "Qwen/Qwen3-0.6B",
-        "--revision",
-        _MODEL_REVISION,
-        "--snapshot-dir",
-        "/tmp/snapshot",
+        *base_argv,
         "--portable",
         "--isolate-pid-namespace",
         "--dtype",
@@ -3376,475 +3085,332 @@ def test_snapshot_portable_dump_and_restore_external_pidns(
     assert "--portable" not in child_argv
     assert "--dtype" in child_argv
 
-    # Opt-in external PID ns dump validates process_tree (non-empty, no PID 1,
-    # single PID namespace); plain --portable omits --external.
-    tools = LocalSnapshotTools()
-    dump_artifact = tmp_path / "dump-artifact"
-    dump_artifact.mkdir(mode=0o700)
-    with pytest.raises(SnapshotCreateError, match="requires --portable"):
-        tools.dump(
-            dump_artifact,
-            tmp_path / "work-dump",
-            ProcessInventory(100, (100,), (100,), "GPU-abc"),
-            portable=False,
-            external_pid_namespace=True,
-        )
-    with pytest.raises(SnapshotCreateError, match="cannot be empty"):
-        snapshot_pidns_session.portable_dump_args(())
-    with pytest.raises(SnapshotCreateError, match="PID 1"):
-        tools.dump(
-            dump_artifact,
-            tmp_path / "work-dump",
-            ProcessInventory(1, (1, 2), (2,), "GPU-abc"),
+    iso_tools = _fake_snapshot_tools()
+    create_snapshot(
+        argparse.Namespace(
+            snapshot_dir=str(tmp_path / "iso-snap"),
+            model_tag="Qwen/Qwen3-0.6B",
             portable=True,
-            external_pid_namespace=True,
-        )
+            isolate_pid_namespace=True,
+        ),
+        tools=iso_tools,
+    )
+    assert iso_tools.preflight.call_args.kwargs == {"external_pid_namespace": True}
+    assert iso_tools.dump.call_args.kwargs == {
+        "portable": True,
+        "external_pid_namespace": True,
+    }
 
-    dump_work = tmp_path / "dump-work"
-    dump_work.mkdir(mode=0o700)
-    (dump_work / "child.log").write_bytes(b"log")
+    tools = LocalSnapshotTools()
+    work_dir = tmp_path / "work"
+    work_dir.mkdir(mode=0o700)
+    (work_dir / "child.log").write_bytes(b"log")
     dump_calls: list[list[str]] = []
-    seen_inode_pids: list[int] = []
     monkeypatch.setattr(
         tools, "_criu", lambda _a, _art, args, _w: dump_calls.append(list(args))
     )
     monkeypatch.setattr(tools, "_link_remap_names", lambda: set())
     monkeypatch.setattr(tools, "_capture_link_remaps", lambda *_a: None)
     monkeypatch.setattr(
-        snapshot_pidns_session,
+        snapshot_pidns,
         "read_namespace_inode",
-        lambda pid, _kind: (
-            seen_inode_pids.append(pid) or (4026531836 + int(pid == 102))
-        ),
+        lambda pid, _kind: 4026531836 + int(pid == 102),
     )
-    with pytest.raises(SnapshotCreateError, match="multiple PID namespaces"):
-        snapshot_pidns_session.portable_dump_args((100, 102))
 
-    seen_inode_pids.clear()
-    plain_artifact = tmp_path / "plain-portable"
-    plain_artifact.mkdir(mode=0o700)
-    tools.dump(
-        plain_artifact,
-        dump_work,
-        ProcessInventory(100, (100, 101), (101,), "GPU-abc"),
-        portable=True,
-    )
+    for pids, match in (((1, 2), "PID 1"), ((100, 102), "multiple PID namespaces")):
+        with pytest.raises(SnapshotCreateError, match=match):
+            tools.dump(
+                tmp_path / f"bad-{pids[0]}",
+                work_dir,
+                ProcessInventory(pids[0], pids, (pids[-1],), "GPU-abc"),
+                portable=True,
+                external_pid_namespace=True,
+            )
+
+    plain_art, iso_art = tmp_path / "plain-portable", tmp_path / "iso-portable"
+    plain_art.mkdir(mode=0o700)
+    iso_art.mkdir(mode=0o700)
+    inv = ProcessInventory(100, (100, 101), (101,), "GPU-abc")
+    tools.dump(plain_art, work_dir, inv, portable=True)
     assert "--external" not in dump_calls[-1]
-    assert seen_inode_pids == []
-
-    tools.dump(
-        dump_artifact,
-        dump_work,
-        ProcessInventory(100, (100, 101), (101,), "GPU-abc"),
-        portable=True,
-        external_pid_namespace=True,
-    )
-    assert seen_inode_pids == [100, 101]
+    tools.dump(iso_art, work_dir, inv, portable=True, external_pid_namespace=True)
     ext_idx = dump_calls[-1].index("--external")
     assert dump_calls[-1][ext_idx + 1] == "pid[4026531836]:vllm_pidns"
 
-    # make_manifest records external_pid_namespace only when opted in.
-    monkeypatch.setattr(tools, "current_identity", lambda _g: _runtime_identity())
-    plain_args = argparse.Namespace(
-        model_tag="Qwen/Qwen3-0.6B",
-        revision=_MODEL_REVISION,
-        served_model_name=None,
-        tokenizer_revision=None,
-        portable=True,
-        isolate_pid_namespace=False,
-    )
-    assert (
-        tools.make_manifest(
-            plain_args,
-            ("Qwen/Qwen3-0.6B",),
-            ProcessInventory(100, (100,), (100,), "GPU-abc"),
-            _oracle(),
-            plain_artifact,
-            work_dir=dump_work,
-        ).external_pid_namespace
-        is False
-    )
-    plain_args.isolate_pid_namespace = True
-    assert (
-        tools.make_manifest(
-            plain_args,
-            ("Qwen/Qwen3-0.6B",),
-            ProcessInventory(100, (100,), (100,), "GPU-abc"),
-            _oracle(),
-            dump_artifact,
-            work_dir=dump_work,
-        ).external_pid_namespace
-        is True
-    )
-
     # Legacy portable manifest without external_pid_namespace defaults to False.
-    legacy_artifact = tmp_path / "legacy-portable"
-    legacy_artifact.mkdir(mode=0o700)
-    legacy_payload = _manifest(portable=True, work_dir=str(dump_work)).model_dump(
-        mode="json"
-    )
-    del legacy_payload["external_pid_namespace"]
-    (legacy_artifact / "manifest.json").write_text(json.dumps(legacy_payload))
-    assert read_manifest(legacy_artifact).external_pid_namespace is False
+    legacy = tmp_path / "legacy-portable"
+    legacy.mkdir(mode=0o700)
+    payload = _manifest(portable=True, work_dir=str(work_dir)).model_dump(mode="json")
+    del payload["external_pid_namespace"]
+    (legacy / "manifest.json").write_text(json.dumps(payload))
+    assert read_manifest(legacy).external_pid_namespace is False
 
-    # Portable restore with external_pid_namespace=True skips host PID collision
-    # probing, wraps outer CRIU with exec-with-nsfd, runs real _pin_restored_tree,
-    # and tracks _restored_namespaces.
-    fake_python, fake_helper = _fake_pidns_paths(tmp_path)
-    artifact, work_dir, manifest = _portable_restore_fixture(tmp_path)
-    tools = LocalSnapshotTools()
-    pidns = _restore_pidns(paths=(str(fake_python.resolve()), fake_helper))
-    fake_proc = tmp_path / "restore-proc"
-    for outer, inner in ((490, 1), (500, 2), (501, 3)):
-        ns_dir = fake_proc / str(outer) / "ns"
-        ns_dir.mkdir(parents=True)
-        os.symlink("pid:[4026534001]", ns_dir / "pid")
-        os.symlink("mnt:[4026534002]", ns_dir / "mnt")
-        (fake_proc / str(outer) / "status").write_text(f"NSpid:\t{outer}\t{inner}\n")
-
-    monkeypatch.setattr(snapshot_runtime.os, "kill", lambda *_a: None)
-    monkeypatch.setattr(tools, "_privileged", lambda: [])
-    monkeypatch.setattr(snapshot_pidns_session, "pidfd_exited", lambda _fd: False)
-    monkeypatch.setattr(snapshot_runtime, "pidfd_exited", lambda _fd: False)
-    monkeypatch.setattr(snapshot_runtime, "pidfd_open", lambda pid: 1000 + pid)
-    monkeypatch.setattr(
-        snapshot_runtime,
-        "read_process_command",
-        lambda _pid: (
-            "python3",
-            "-m",
-            "vllm.snapshot.server",
-            "--release-file",
-            str(work_dir / "release.json"),
-        ),
-    )
-    monkeypatch.setattr(
-        tools,
-        "_process_state",
-        lambda pid: (1 if pid == 500 else 500, 500, 500, 12345),
-    )
-    monkeypatch.setattr(
-        snapshot_pidns_session,
-        "map_namespace_processes",
-        lambda stub, ino, *, proc_root=Path("/proc"): map_namespace_processes(
-            stub, ino, proc_root=fake_proc
-        ),
-    )
-    monkeypatch.setattr(
-        snapshot_pidns_session,
-        "read_namespace_inode",
-        lambda pid, kind, *, proc_root=Path("/proc"): read_namespace_inode(
-            pid, kind, proc_root=fake_proc
-        ),
-    )
-    monkeypatch.setattr(tools, "_start_pid_namespace", lambda: pidns)
-
-    ran_commands: list[list[str]] = []
-
-    def fake_run(command: list[str], **_kw: object):
-        ran_commands.append(list(command))
-        if "cat" in command:
-            return subprocess.CompletedProcess(
-                command, 0, (work_dir / "restored.pid").read_text(), ""
+    # Preflight #3310 probe fails fast when post-restore runs in child PID ns
+    # and succeeds when post-restore runs in the outer PID ns.
+    ctrl_s, peer_s = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        fake_pidns = snapshot_pidns.PortablePidns(
+            490, 990, 4026534001, 4026534002, ctrl_s
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(snapshot_pidns, "read_namespace_inode", lambda _p, _k: 111)
+            mp.setattr(
+                snapshot_pidns.PortablePidns,
+                "start",
+                classmethod(lambda _c, *_a: fake_pidns),
             )
-        (work_dir / "restored.pid").write_text("500\n")
-        return subprocess.CompletedProcess(command, 0, "", "")
+            mp.setattr(snapshot_pidns.PortablePidns, "open_pid_ns_fd", lambda _s: 777)
+            mp.setattr(snapshot_pidns.PortablePidns, "terminate", lambda _s, _t: None)
+            mp.setattr(snapshot_pidns, "_close_fd", lambda _fd: None)
 
-    monkeypatch.setattr(tools, "_run", fake_run)
-    tools.criu = "/usr/local/bin/criu"
-    tools.plugin_dir = tmp_path / "plugins"
+            class _FakeDummy:
+                pid = 12345
 
-    assert tools.restore(artifact, manifest) == 500
-    assert tools._restored_namespaces[500] is pidns
-    assert tools._restored_processes[500] == ((500, 1500), (501, 1501))
-    assert (work_dir / "restored.pid").read_text() == "500\n"
-    cmd = ran_commands[0]
-    exec_idx = cmd.index("exec-with-nsfd")
-    assert cmd[exec_idx - 4 : exec_idx] == [
-        str(fake_python.resolve()),
-        "-I",
-        "-S",
-        str(fake_helper),
-    ]
-    assert cmd[exec_idx : exec_idx + 7] == [
-        "exec-with-nsfd",
-        "490",
-        "4026534001",
-        "4026534002",
-        "vllm_pidns",
-        "--",
-        "/usr/local/bin/criu",
-    ]
+                def wait(self, timeout: float = 5) -> int:
+                    return 0
+
+                def kill(self) -> None:
+                    pass
+
+            mp.setattr(
+                snapshot_pidns.subprocess, "Popen", lambda *_a, **_kw: _FakeDummy()
+            )
+
+            def run_lacking_3310(cmd: list[str], **_kw: Any):
+                if "restore" in cmd:
+                    wd = Path(cmd[cmd.index("--work-dir") + 1])
+                    (wd / "post_restore_ns").write_text("pid:[4026534001]\n")
+                    raise subprocess.CalledProcessError(1, cmd, "", "script failed")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with pytest.raises(snapshot_pidns.PidnsError, match="criu#3310"):
+                snapshot_pidns.verify_criu_external_pidns(
+                    run_lacking_3310, "/usr/local/sbin/criu", [], 30.0
+                )
+
+            def run_with_3310(cmd: list[str], **_kw: Any):
+                if "restore" in cmd:
+                    wd = Path(cmd[cmd.index("--work-dir") + 1])
+                    (wd / "post_restore_ns").write_text("pid:[111]\n")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            snapshot_pidns.verify_criu_external_pidns(
+                run_with_3310, "/usr/local/sbin/criu", [], 30.0
+            )
+    finally:
+        ctrl_s.close()
+        peer_s.close()
 
 
-def test_snapshot_portable_pidns_session_verification(
+def test_snapshot_isolate_pid_namespace_restore_and_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    proc_root = tmp_path / "proc"
-    work_dir = tmp_path / "work"
-    work_dir.mkdir(mode=0o700)
-    pidns = _restore_pidns()
-    monkeypatch.setattr(snapshot_pidns_session, "pidfd_exited", lambda _fd: False)
-
-    def add_proc(
-        outer: int,
-        inner: int,
-        pid_ino: int,
-        mnt_ino: int,
-        *,
-        state: str = "S",
-        ppid: int = 1,
-        num_threads: int = 1,
-        starttime: int = 12345,
-    ) -> None:
-        ns_dir = proc_root / str(outer) / "ns"
-        ns_dir.mkdir(parents=True, exist_ok=True)
-        for kind, ino in (("pid", pid_ino), ("mnt", mnt_ino)):
-            link = ns_dir / kind
-            link.unlink(missing_ok=True)
-            os.symlink(f"{kind}:[{ino}]", link)
-        (proc_root / str(outer) / "status").write_text(f"NSpid:\t{outer}\t{inner}\n")
-        stat_fields = [
-            state,
-            str(ppid),
-            *("0",) * 15,
-            str(num_threads),
-            "0",
-            str(starttime),
-        ]
-        (proc_root / str(outer) / "stat").write_text(
-            f"{outer} (python) {' '.join(stat_fields)}\n"
+    def make_fixture(name: str) -> tuple[Path, Path, SnapshotManifest]:
+        art = tmp_path / f"snap-{name}"
+        art.mkdir(mode=0o700)
+        (art / "child.log.snapshot-size").write_text("5\n")
+        work = tmp_path / f"work-{name}"
+        work.mkdir(mode=0o700)
+        (work / "child.log").write_bytes(b"x" * 5)
+        manifest = _manifest(
+            portable=True,
+            external_pid_namespace=True,
+            work_dir=str(work),
+            process_tree=(2, 3),
+            cuda_holders=(3,),
         )
+        return art, work, manifest
 
-    add_proc(490, 1, 4026534001, 4026534002)
-    add_proc(500, 2, 4026534001, 4026534002)
-    add_proc(501, 3, 4026534001, 4026534002, ppid=500)
-
-    outer_tree, outer_cuda, mapped = pidns.resolve_tree(
-        work_dir, (2, 3), (3,), proc_root=proc_root
-    )
-    assert (outer_tree, outer_cuda, mapped) == ((500, 501), (501,), {2: 500, 3: 501})
-    pidns.verify_mount_ns(outer_tree, proc_root=proc_root)
-    pidns.verify_stable(mapped, proc_root=proc_root)
-
-    # Mount namespace mismatch and tree mutation fail closed.
-    add_proc(501, 3, 4026534001, 4026539999, ppid=500)
-    with pytest.raises(SnapshotRestoreError, match="restore mount namespace"):
-        pidns.verify_mount_ns(outer_tree, proc_root=proc_root)
-    add_proc(502, 4, 4026534001, 4026534002, ppid=500)
-    with pytest.raises(SnapshotRestoreError, match="tree changed"):
-        pidns.verify_stable(mapped, proc_root=proc_root)
-
-    # An unreadable restored.pid must not be misdiagnosed as a cross-UID mismatch,
-    # while a privileged reader still surfaces PermissionError on /proc/<pid>/ns/pid.
-    pidfile = work_dir / "restored.pid"
-    pidfile.write_text("700\n")
-    orig_read_text = Path.read_text
-
-    def deny_pidfile(self: Path, *args: Any, **kwargs: Any) -> str:
-        if self == pidfile:
-            raise PermissionError("root-only restored.pid")
-        return orig_read_text(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", deny_pidfile)
-    with pytest.raises(SnapshotRestoreError, match="does not match the captured"):
-        pidns.resolve_tree(work_dir, (2, 99), (99,), proc_root=proc_root)
-
-    orig_read = snapshot_pidns_session.read_namespace_inode
-
-    def fake_read(pid: int, kind: str, *, proc_root: Path = Path("/proc")) -> int:
-        if pid == 700:
-            raise PermissionError("EACCES")
-        return orig_read(pid, kind, proc_root=proc_root)
-
-    monkeypatch.setattr(snapshot_pidns_session, "read_namespace_inode", fake_read)
-    with pytest.raises(SnapshotRestoreError, match="UID does not match"):
-        pidns.resolve_tree(
-            work_dir,
-            (2, 99),
-            (99,),
-            read_restored_pid=lambda _p: 700,
-            proc_root=proc_root,
+    # Root restore passes the namespace fd directly via pass_fds, maps inner
+    # PIDs to outer PIDs, and arms the init stub on complete_restore().
+    art, work, manifest = make_fixture("root")
+    ctrl_sock, peer_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        pidns = snapshot_pidns.PortablePidns(
+            490, 990, 4026534001, 4026534002, ctrl_sock
         )
-    monkeypatch.setattr(Path, "read_text", orig_read_text)
-    monkeypatch.setattr(snapshot_pidns_session, "read_namespace_inode", orig_read)
+        tools = LocalSnapshotTools()
+        tools.criu = "/usr/local/bin/criu"
+        tools.plugin_dir = tmp_path / "plugins"
+        ran: list[tuple[list[str], tuple[int, ...]]] = []
 
-    # AF_UNIX sun_path byte-length limit (78 bytes max for TMPDIR), relative/
-    # trailing-slash normalization, and privileged /tmp preference.
-    tmp_78 = "/" + "a" * 77
-    tmp_79 = "/" + "a" * 78
-    tmp_utf8_79 = "/" + "a" * 75 + "éé"  # 78 chars, 80 UTF-8 bytes
+        def fake_run(command: list[str], *, pass_fds: tuple[int, ...] = (), **_kw: Any):
+            ran.append((list(command), pass_fds))
+            if "cat" in command:
+                return subprocess.CompletedProcess(
+                    command, 0, (work / "restored.pid").read_text(), ""
+                )
+            (work / "restored.pid").write_text("500\n")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(tools, "_privileged", lambda: [])
+            mp.setattr(tools, "_start_pid_namespace", lambda: pidns)
+            mp.setattr(tools, "_run", fake_run)
+            mp.setattr(tools, "_pidfd_open", lambda pid: 1000 + pid)
+            mp.setattr(tools, "_pidfd_exited", lambda _fd: False)
+            mp.setattr(
+                tools,
+                "_process_state",
+                lambda pid: (1 if pid == 500 else 500, 500, 500, 12345),
+            )
+            mp.setattr(
+                tools,
+                "_process_command",
+                lambda _pid: (
+                    "python3",
+                    "-m",
+                    "vllm.snapshot.server",
+                    "--release-file",
+                    str(work / "release.json"),
+                ),
+            )
+            mp.setattr(snapshot_pidns, "_poll_pidfd", lambda _fd, _t: False)
+            mp.setattr(
+                snapshot_pidns,
+                "map_namespace_processes",
+                lambda *_a, **_kw: {2: 500, 3: 501},
+            )
+            mp.setattr(
+                snapshot_pidns, "read_namespace_inode", lambda *_a, **_kw: 4026534002
+            )
+            mp.setattr(
+                snapshot_pidns.PortablePidns, "open_pid_ns_fd", lambda _self: 777
+            )
+            real_close = os.close
+            fake_fds = {777, 990, 1500, 1501}
+            closed_fds: list[int] = []
+            mp.setattr(
+                os,
+                "close",
+                lambda fd: closed_fds.append(fd) if fd in fake_fds else real_close(fd),
+            )
+
+            assert tools.restore(art, manifest) == 500
+            cmd, fds = ran[0]
+            assert fds == (777,)
+            assert "--inherit-fd" in cmd and "fd[777]:vllm_pidns" in cmd
+            assert "--join-ns" in cmd and "mnt:/proc/490/ns/mnt" in cmd
+            assert 777 in closed_fds
+
+            # Sudo path wraps CRIU with /bin/sh to open fd 3 after sudo closes fds >= 3.
+            ran.clear()
+            mp.setattr(tools, "_privileged", lambda: ["sudo", "-n"])
+            tools._criu("restore", art, ["--restore-detached"], work, pidns=pidns)
+            sudo_cmd, sudo_fds = ran[0]
+            assert sudo_fds == ()
+            assert sudo_cmd[:2] == ["sudo", "-n"]
+            sh_idx = sudo_cmd.index("/bin/sh")
+            assert sudo_cmd[sh_idx + 1] == "-c"
+            assert "/proc/490/ns/pid" in sudo_cmd and "pid:[4026534001]" in sudo_cmd
+            assert "fd[3]:vllm_pidns" in sudo_cmd
+
+            # Verification rejects mount-ns mismatch and cross-UID PermissionError.
+            mp.setattr(
+                snapshot_pidns,
+                "read_namespace_inode",
+                lambda pid, kind: (
+                    (_ for _ in ()).throw(PermissionError("EACCES"))
+                    if kind == "pid" and pid == 700
+                    else 4026539999
+                ),
+            )
+            with pytest.raises(snapshot_pidns.PidnsError, match="mount namespace"):
+                pidns.verify_mount_ns((500, 501))
+            with pytest.raises(snapshot_pidns.PidnsError, match="UID does not match"):
+                pidns.resolve_tree(
+                    work, (2, 99), (99,), read_restored_pid=lambda _p: 700
+                )
+
+            tools.complete_restore(500)
+            assert peer_sock.recv(1) == b"A"
+            assert 500 not in tools._restored_namespaces
+            assert {990, 1500, 1501}.issubset(closed_fds)
+    finally:
+        ctrl_sock.close()
+        peer_sock.close()
+
+    # Pre-CRIU namespace failure writes no abort marker; CRIU failure writes
+    # the abort marker, terminates the namespace, and clears restored.pid.
+    art2, work2, manifest2 = make_fixture("abort")
+    tools2 = LocalSnapshotTools()
+    monkeypatch.setattr(tools2, "_privileged", lambda: [])
     monkeypatch.setattr(
-        snapshot_pidns_session.tempfile, "gettempdir", lambda: tmp_78 + "///"
-    )
-    assert snapshot_pidns_session._arm_socket_parent(privileged=False) == tmp_78
-    monkeypatch.setattr(snapshot_pidns_session.tempfile, "gettempdir", lambda: ".")
-    assert os.path.isabs(snapshot_pidns_session._arm_socket_parent(privileged=False))
-    monkeypatch.setattr(snapshot_pidns_session.tempfile, "gettempdir", lambda: tmp_79)
-    assert snapshot_pidns_session._arm_socket_parent(privileged=False) == "/tmp"
-    monkeypatch.setattr(
-        snapshot_pidns_session.tempfile, "gettempdir", lambda: tmp_utf8_79
-    )
-    assert snapshot_pidns_session._arm_socket_parent(privileged=False) == "/tmp"
-    monkeypatch.setattr(snapshot_pidns_session.tempfile, "gettempdir", lambda: tmp_78)
-    monkeypatch.setattr(snapshot_pidns_session.os, "access", lambda *_a: True)
-    assert snapshot_pidns_session._arm_socket_parent(privileged=True) == "/tmp"
-
-    # PortablePidns.start() cleans up sock_dir if socket() fails.
-    sock_base = tmp_path / "sock-base"
-    sock_base.mkdir()
-    monkeypatch.setattr(
-        snapshot_pidns_session,
-        "validate_pidns_paths",
-        lambda **_kw: ("/bin/py", Path("h")),
-    )
-    monkeypatch.setattr(
-        snapshot_pidns_session, "_arm_socket_parent", lambda **_kw: str(sock_base)
-    )
-    monkeypatch.setattr(
-        snapshot_pidns_session.socket,
-        "socket",
-        lambda *_a: (_ for _ in ()).throw(OSError("EMFILE")),
-    )
-    with pytest.raises(SnapshotRestoreError, match="EMFILE"):
-        PortablePidns.start(
-            lambda *_a, **_kw: subprocess.CompletedProcess([], 0, "", ""), [], 10.0
-        )
-    assert list(sock_base.iterdir()) == []
-
-    # Unreaped outer-parented zombie detection fails fast instead of waiting
-    # timeout_s, while ignoring multithreaded leaders still tearing down.
-    assert pidns.unreaped_outer_zombies(proc_root=proc_root) == ()
-    shutil.rmtree(proc_root / "501")
-    shutil.rmtree(proc_root / "502")
-    add_proc(500, 2, 4026534001, 4026534002, state="Z", ppid=490)
-    assert pidns.unreaped_outer_zombies(proc_root=proc_root) == ()
-    add_proc(500, 2, 4026534001, 4026534002, state="Z", ppid=1, num_threads=2)
-    assert pidns.unreaped_outer_zombies(proc_root=proc_root) == ()
-    add_proc(500, 2, 4026534001, 4026534002, state="Z", ppid=1, starttime=9999)
-    assert pidns.unreaped_outer_zombies(proc_root=proc_root) == ((500, 9999),)
-
-    class _IdlePoller:
-        def register(self, _fd: int, _mask: int) -> None:
-            pass
-
-        def unregister(self, _fd: int) -> None:
-            pass
-
-        def poll(self, _timeout_ms: int) -> list[tuple[int, int]]:
-            return []
-
-    monkeypatch.setattr(snapshot_pidns_session.select, "poll", _IdlePoller)
-    monkeypatch.setattr(snapshot_pidns_session, "_UNREAPED_ZOMBIE_GRACE_S", 0.0)
-    with pytest.raises(SnapshotRestoreError, match="unreaped zombie.*--init"):
-        snapshot_pidns_session.wait_pidfds_exit(
-            (pidns.stub_handle,), 30.0, pidns=pidns, proc_root=proc_root
-        )
-
-
-def test_snapshot_portable_restore_aborts_cleanly(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    artifact, work_dir, manifest = _portable_restore_fixture(tmp_path)
-
-    # Namespace setup failure before CRIU writes no abort marker.
-    tools = LocalSnapshotTools()
-    monkeypatch.setattr(tools, "_privileged", lambda: [])
-    monkeypatch.setattr(
-        tools,
+        tools2,
         "_start_pid_namespace",
         lambda: (_ for _ in ()).throw(SnapshotRestoreError("unshare denied")),
     )
     with pytest.raises(SnapshotRestoreError, match="unshare denied"):
-        tools.restore(artifact, manifest)
-    assert not (work_dir / "release.json").exists()
+        tools2.restore(art2, manifest2)
+    assert not (work2 / "release.json").exists()
 
-    # CRIU failure writes abort marker and terminates the isolated namespace.
-    tools = LocalSnapshotTools()
-    pidns = _restore_pidns()
-    terminated: list[bool] = []
-    monkeypatch.setattr(tools, "_privileged", lambda: [])
-    monkeypatch.setattr(tools, "_start_pid_namespace", lambda: pidns)
-    monkeypatch.setattr(
-        PortablePidns, "terminate", lambda _self, *_a: terminated.append(True)
-    )
-    monkeypatch.setattr(
-        tools,
-        "_criu",
-        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("criu restore failed")),
-    )
-    with pytest.raises(RuntimeError, match="criu restore failed"):
-        tools.restore(artifact, manifest)
-    assert terminated == [True]
-    assert json.loads((work_dir / "release.json").read_text())["release"] is False
-    assert not (work_dir / "restored.pid").exists()
+    ctrl2, peer2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        pidns2 = snapshot_pidns.PortablePidns(491, 91, 4026534001, 4026534002, ctrl2)
+        terminated: list[bool] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(tools2, "_start_pid_namespace", lambda: pidns2)
+            mp.setattr(
+                snapshot_pidns.PortablePidns,
+                "terminate",
+                lambda self, _t: (self.close_arm_channel(), terminated.append(True)),
+            )
+            mp.setattr(
+                tools2,
+                "_criu",
+                lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("criu failed")),
+            )
+            with pytest.raises(RuntimeError, match="criu failed"):
+                tools2.restore(art2, manifest2)
+        assert terminated == [True]
+        assert peer2.recv(1) == b""
+        assert json.loads((work2 / "release.json").read_text())["release"] is False
+        assert not (work2 / "restored.pid").exists()
+    finally:
+        ctrl2.close()
+        peer2.close()
 
-    # complete_restore() sends arm byte over private socket; cleanup() kills + closes.
-    tools = LocalSnapshotTools()
-    pidns = _restore_pidns()
-    arm_conn = pidns._arm_conn
-    assert isinstance(arm_conn, _FakeArmConn)
-    closed: list[int] = []
-    monkeypatch.setattr(snapshot_pidns_session, "pidfd_exited", lambda _fd: False)
-    monkeypatch.setattr(
-        snapshot_runtime.os, "close", lambda fd: closed.append(fd), raising=False
-    )
-    tools._restored_processes[500] = ((500, 11),)
-    tools._restored_namespaces[500] = pidns
-    stub_fd = pidns.stub_pidfd
-    tools.complete_restore(500)
-    assert arm_conn.sent == [b"A"]
-    assert arm_conn.closed is True
-    assert 500 not in tools._restored_processes
-    assert 500 not in tools._restored_namespaces
-    assert set(closed) == {11, stub_fd}
-    assert pidns.stub_pidfd == -1
-    pidns.close()
-    assert len(closed) == 2
+    # cleanup() signals restored processes + stub, waits via real poll, and
+    # surfaces an actionable hint if the stub blocks on unreaped zombies.
+    ctrl3, peer3 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    r_proc, w_proc = os.pipe()
+    r_stub, w_stub = os.pipe()
+    try:
+        os.close(w_proc)
+        pidns3 = snapshot_pidns.PortablePidns(
+            492, r_stub, 4026534001, 4026534002, ctrl3
+        )
+        tools3 = LocalSnapshotTools()
+        tools3.timeout_s = 0.02
+        tools3._restored_processes[500] = ((500, r_proc),)
+        tools3._restored_namespaces[500] = pidns3
+        sent: list[tuple[int, int]] = []
+        monkeypatch.setattr(
+            snapshot_runtime.signal,
+            "pidfd_send_signal",
+            lambda fd, sig, *_a: sent.append((fd, int(sig))),
+            raising=False,
+        )
+        monkeypatch.setattr(snapshot_runtime.time, "sleep", lambda _s: None)
+        with pytest.raises(SnapshotRestoreError, match="--init or --pid=host"):
+            tools3.cleanup(500)
+        assert (r_proc, int(signal.SIGTERM)) in sent
+        assert (r_proc, int(signal.SIGKILL)) in sent
+        assert (r_stub, int(signal.SIGKILL)) in sent
+        assert peer3.recv(1) == b""
 
-    sent: list[tuple[int, int]] = []
-    closed.clear()
-    pidns2 = _restore_pidns()
-    arm_conn2 = pidns2._arm_conn
-    assert isinstance(arm_conn2, _FakeArmConn)
-    stub_fd2 = pidns2.stub_pidfd
-    tools._restored_processes[501] = ((501, 12),)
-    tools._restored_namespaces[501] = pidns2
-    monkeypatch.setattr(
-        snapshot_pidns_session,
-        "pidfd_send_signal",
-        lambda fd, sig: sent.append((fd, int(sig))),
-    )
-    monkeypatch.setattr(
-        snapshot_runtime,
-        "pidfd_send_signal",
-        lambda fd, sig: sent.append((fd, int(sig))),
-    )
-    monkeypatch.setattr(snapshot_runtime, "wait_pidfds_exit", lambda *_a, **_kw: None)
-    monkeypatch.setattr(snapshot_runtime.time, "sleep", lambda _s: None)
-    tools.cleanup(501)
-    assert (12, int(signal.SIGTERM)) in sent
-    assert (12, int(signal.SIGKILL)) in sent
-    assert (stub_fd2, int(signal.SIGKILL)) in sent
-    assert arm_conn2.closed is True
-    assert 501 not in tools._restored_processes
-    assert 501 not in tools._restored_namespaces
-    assert set(closed) == {12, stub_fd2}
-    assert pidns2.stub_pidfd == -1
-
-    # Even if cleanup() times out waiting for exit, the arm channel is closed.
-    pidns3 = _restore_pidns()
-    arm_conn3 = pidns3._arm_conn
-    assert isinstance(arm_conn3, _FakeArmConn)
-    tools._restored_processes[502] = ((502, 13),)
-    tools._restored_namespaces[502] = pidns3
-    monkeypatch.setattr(
-        snapshot_runtime,
-        "wait_pidfds_exit",
-        lambda *_a, **_kw: (_ for _ in ()).throw(
-            SnapshotRestoreError("restored process cleanup is incomplete")
-        ),
-    )
-    with pytest.raises(SnapshotRestoreError, match="cleanup is incomplete"):
-        tools.cleanup(502)
-    assert arm_conn3.closed is True
+        # Once the stub exits, cleanup completes and drops tracked handles.
+        os.close(w_stub)
+        w_stub = -1
+        tools3.cleanup(500)
+        assert 500 not in tools3._restored_processes
+        assert 500 not in tools3._restored_namespaces
+    finally:
+        if w_stub >= 0:
+            os.close(w_stub)
+        if 500 in tools3._restored_processes:
+            os.close(r_proc)
+        if pidns3.stub_pidfd >= 0:
+            os.close(r_stub)
+        ctrl3.close()
+        peer3.close()

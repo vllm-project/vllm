@@ -5,19 +5,6 @@ import math
 from dataclasses import dataclass
 
 
-class SnapshotCreateError(RuntimeError):
-    """Snapshot creation did not produce a complete artifact."""
-
-
-class SnapshotRestoreError(RuntimeError):
-    """Snapshot restore failed."""
-
-
-def _error_detail(error: BaseException) -> str:
-    message = str(error)
-    return f"{type(error).__name__}: {message}" if message else type(error).__name__
-
-
 @dataclass(frozen=True, slots=True)
 class Oracle:
     token_ids: tuple[int, ...]

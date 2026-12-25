@@ -53,11 +53,13 @@ The `vllm snapshot create/restore` CLI currently requires:
   --isolate-pid-namespace`) additionally requires a CRIU build including
   [checkpoint-restore/criu#3310](https://github.com/checkpoint-restore/criu/pull/3310)
   so CRIU resets its `pid_for_children` namespace after forking into an
-  external PID namespace. Plain `--portable` snapshots do not require `#3310`.
+  external PID namespace (verified during `create` preflight so incompatible
+  CRIU builds fail fast before engine startup). Plain `--portable` snapshots
+  do not require `#3310`.
 - Root or root-equivalent passwordless `sudo` for CRIU (and isolated portable
   restore's PID namespace launcher; under `sudo`, the Python interpreter,
   standard library, and helper paths must be owned by root or the invoking user
-  and not writable by other users).
+  and not group- or world-writable).
 - `io_uring` disabled before launch because CRIU cannot dump it. Use
   `kernel.io_uring_disabled=1` for an unprivileged process. A process running
   as root, including the `docker exec` flow below, bypasses `=1`, so use `=2`
@@ -113,11 +115,11 @@ The `vllm snapshot create/restore` CLI currently requires:
   capabilities before connecting to the controller's private arming socket.
 
 The official CUDA 13 `vllm/vllm-openai` Linux x86-64 images include the
-snapshot runtime (currently CRIU `4.2.1`, which supports in-place and plain
-`--portable` snapshots but not `--isolate-pid-namespace` until CRIU includes
-`#3310`). CUDA 12.x and Arm64 images omit it. A compatible host driver,
-kernel, and privileges are still required. Source installs must set
-`CRIU_CUDA_PLUGIN_DIR` to the directory containing `cuda_plugin.so`.
+snapshot runtime (in-place and plain `--portable` snapshots are supported;
+`--isolate-pid-namespace` requires a CRIU build with `#3310`). CUDA 12.x and
+Arm64 images omit it. A compatible host driver, kernel, and privileges are
+still required. Source installs must set `CRIU_CUDA_PLUGIN_DIR` to the
+directory containing `cuda_plugin.so`.
 
 Run snapshot commands with `docker exec` inside a long-lived container. Restore
 hands the API server off as a detached process, so a one-shot container would
