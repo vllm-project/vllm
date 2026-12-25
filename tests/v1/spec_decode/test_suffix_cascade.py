@@ -64,6 +64,7 @@ class _StubNeuralSpeculator(DraftModelSpeculator):
             else None
         )
         self._sparse_logits = sparse_logits
+        self.custom_sparse_candidates: dict[int, list[int]] | None = None
         self.draft_logits: DraftLogitsCache | None = None
         self.candidate_sampler = None
         if with_logits:
@@ -121,15 +122,26 @@ class _StubNeuralSpeculator(DraftModelSpeculator):
         if self.acceptance_estimator is not None:
             self.acceptance_estimator.valid[input_batch.idx_mapping] = True
         if self.draft_logits is not None:
+            row_mapping = self.draft_logits.row_mapping
             for b in range(n):
-                row = int(input_batch.idx_mapping[b].item())
+                req = int(input_batch.idx_mapping[b].item())
+                row = int(row_mapping[req].item()) if row_mapping is not None else req
+                if row < 0:
+                    continue
                 for s in range(self.num_speculative_steps):
                     tok = int(self.draft_tokens[b, s].item())
                     if self.candidate_sampler is not None:
                         old = self.candidate_sampler.cached_candidate_ids[row, s]
                         self.draft_logits.values[row, s, old] = -float("inf")
+                        if (
+                            self.custom_sparse_candidates is not None
+                            and s in self.custom_sparse_candidates
+                        ):
+                            cand_list = self.custom_sparse_candidates[s]
+                        else:
+                            cand_list = [tok, tok + 1, tok + 2, tok + 3]
                         cands = torch.tensor(
-                            [tok, tok + 1, tok + 2, tok + 3],
+                            cand_list,
                             dtype=torch.int64,
                             device=DEVICE,
                         )
@@ -319,6 +331,113 @@ def test_probabilistic_draft_logits_one_hot_and_clean_switch(sparse_logits: bool
     # overwritten by dense neural logits (-10.0).
     assert vals[0, 0, 16].item() == (-float("inf") if sparse_logits else -10.0)
     assert vals[0, 0, 500].item() == (2.0 if sparse_logits else 3.0)
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_sparse_draft_logits_reused_row_preserves_overlapping_topk(sharded: bool):
+    """When a physical draft_logits row is reused (same slot or a simulated
+    TP2 sharded row swap) and an old suffix token lands inside DFlash2's new
+    top-k candidates, the sparse kernel must preserve DFlash2's new score
+    while still clearing non-overlapping stale suffix tokens to -inf."""
+    w, k_neural, max_reqs = 16, 6, 4
+    cascade, req_states, neural = _make_cascade(
+        w=w,
+        k_neural=k_neural,
+        min_match=4,
+        min_valid=4,
+        max_reqs=max_reqs,
+        with_logits=True,
+        sparse_logits=True,
+    )
+    if sharded:
+        # Simulate TP=2 batch-sharded cache with 2 local physical rows.
+        local_rows = max_reqs // 2
+        cache = SimpleNamespace(
+            values=torch.full(
+                (local_rows, w, neural.vocab_size),
+                -float("inf"),
+                dtype=torch.float32,
+                device=DEVICE,
+            ),
+            row_mapping=torch.tensor([0, -1, 1, -1], dtype=torch.int32, device=DEVICE),
+        )
+        neural.draft_logits = cache
+        cascade.draft_logits = cache
+        cascade._prev_suffix_tok = torch.full(
+            (local_rows, w), -1, dtype=torch.int64, device=DEVICE
+        )
+        neural.candidate_sampler.cached_candidate_ids = torch.zeros(
+            (local_rows, k_neural, 4), dtype=torch.int64, device=DEVICE
+        )
+
+    # Step 1: req 0 hits a suffix match (tokens [16..32)) on physical row 0.
+    pattern = list(range(10, 40))
+    _set_hist(req_states, 0, pattern + list(range(10, 16)))
+    _set_hist(req_states, 1, list(range(200, 220)))
+    drafts1 = _run_propose(cascade, req_states, [0, 1])
+    assert cascade.used_suffix[0].item() == 1
+    assert drafts1[0].cpu().tolist() == list(range(16, 32))
+    assert cascade._prev_suffix_tok[0].cpu().tolist() == list(range(16, 32))
+
+    # Step 2: reuse physical row 0 for a neural-owned request (either req 0
+    # directly when unsharded, or req 1 after a simulated TP2 row swap where
+    # batch [1, 0] assigns req 1 -> local row 0 and req 0 -> remote shard -1).
+    # Place old suffix tokens [16, 17, 18] at different positions in DFlash2's
+    # new top-k, while leaving steps 3..5's old suffix tokens outside top-k.
+    neural.custom_sparse_candidates = {
+        0: [16, 600, 601, 602],  # overlap at top-k rank 0 (score 2.0)
+        1: [610, 17, 611, 612],  # overlap at top-k rank 1 (score 1.0)
+        2: [620, 621, 622, 18],  # overlap at top-k rank 3 (score 0.1)
+        3: [630, 631, 632, 633],  # no overlap -> old suffix token 19 cleared
+    }
+    expected_filler = 219
+    if sharded:
+        # Real TP=2 assign for batch [1, 0]: req 1 takes local row 0, req 0 is -1.
+        cascade.draft_logits.row_mapping.copy_(
+            torch.tensor([-1, 0, -1, 1], dtype=torch.int32, device=DEVICE)
+        )
+        slots_step2 = [1, 0]
+    else:
+        _set_hist(req_states, 0, list(range(200, 220)))
+        slots_step2 = [0]
+
+    _run_propose(cascade, req_states, slots_step2)
+    assert cascade.used_suffix[0].item() == 0
+
+    vals = cascade.draft_logits.values
+    expected_scores = [2.0, 1.0, 0.5, 0.1]
+    # Overlapping steps 0, 1, 2: every top-k candidate (including old suffix
+    # tokens 16, 17, 18) keeps DFlash2's exact score and nothing else is finite.
+    for step, cands in (
+        (0, [16, 600, 601, 602]),
+        (1, [610, 17, 611, 612]),
+        (2, [620, 621, 622, 18]),
+    ):
+        row_logits = vals[0, step]
+        for tok, score in zip(cands, expected_scores):
+            assert row_logits[tok].item() == pytest.approx(score), (
+                f"sharded={sharded} step={step} tok={tok}: expected {score}, "
+                f"got {row_logits[tok].item()}"
+            )
+        finite = sorted(torch.isfinite(row_logits).nonzero().flatten().tolist())
+        assert finite == sorted(cands)
+
+    # Non-overlapping steps 3..5: stale suffix tokens 19..21 must be cleared
+    # to -inf while DFlash2's 4 candidates stay intact.
+    assert vals[0, 3, 19].item() == -float("inf")
+    finite3 = sorted(torch.isfinite(vals[0, 3]).nonzero().flatten().tolist())
+    assert finite3 == [630, 631, 632, 633]
+    for step in (4, 5):
+        assert vals[0, step, 16 + step].item() == -float("inf")
+
+    # Leading neural slots cleared tracker to -1; trailing slots swapped from
+    # old suffix token (16 + s) to exact one-hot on the new request's filler.
+    assert (cascade._prev_suffix_tok[0, :k_neural] == -1).all()
+    for step in range(k_neural, w):
+        assert vals[0, step, 16 + step].item() == -float("inf")
+        assert vals[0, step, expected_filler].item() == 0.0
+        finite_t = torch.isfinite(vals[0, step]).nonzero().flatten().tolist()
+        assert finite_t == [expected_filler]
 
 
 def test_dense_draft_logits_o1_fast_path_and_transitions():
