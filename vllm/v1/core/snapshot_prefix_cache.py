@@ -83,8 +83,11 @@ class SnapshotCache:
             node, end = self._find(block_hashes, limit)
             none: list[list[KVCacheBlock]] = [[] for _ in layout.block_sizes]
             return tuple(self.restore(node, end) if node else none), node, end, 0
-        # No snapshot is past the cached attention prefix.
-        end = round_down(self._attention_end(block_hashes, limit), layout.alignment)
+        end = round_down(self._shared_end(block_hashes, limit), layout.alignment)
+        shared = end
+        if not layout.kv_group_ids:
+            # Only cached attention bounds the positions of snapshots.
+            end = round_down(limit, layout.alignment)
         positions: list[int] = []
         if end and (root := self.roots.get(layout.key(block_hashes, layout.alignment))):
             positions = root.positions
@@ -103,8 +106,8 @@ class SnapshotCache:
             blocks = self.restore(node)
             for gid, window in drafts.items():
                 blocks[gid] = window
-            return tuple(blocks), node, position, end - position
-        return tuple([] for _ in layout.block_sizes), None, 0, end
+            return tuple(blocks), node, position, max(shared - position, 0)
+        return tuple([] for _ in layout.block_sizes), None, 0, shared
 
     def _find(
         self, hashes: Sequence[BlockHash], limit: int, node: Snapshot | None = None
@@ -226,10 +229,11 @@ class SnapshotCache:
                 block.cache_ref_cnt += 1
             node.blocks[gid] += blocks
 
-    def _attention_end(self, hashes: Sequence[BlockHash], limit: int) -> int:
-        """How much of the prefix one full-attention group has cached."""
+    def _shared_end(self, hashes: Sequence[BlockHash], limit: int) -> int:
+        """How much of the prefix one full-attention group has cached. Without
+        any, at least how much the first other group has."""
         layout = self.layout
-        gid = layout.kv_group_ids[0]
+        gid = layout.prefix_group_ids[0]
         size = layout.block_sizes[gid]
         pool = self.pools[gid]
 
@@ -315,6 +319,7 @@ class SnapshotCache:
             node = self._split(node, end) if node else None
         if (
             remote_state
+            and layout.kv_group_ids
             and len(layout.pending_group_ids) == len(layout.state_groups)
             and not layout.tail_groups
         ):
@@ -503,6 +508,8 @@ class SnapshotCache:
     def _inherit(self, node: Snapshot, parent: Snapshot) -> None:
         """Move the children of `parent` that continue the path of `node` below it.
         It holds their copies of its blocks, as its own are not computed yet."""
+        if not self.layout.kv_group_ids:
+            return
         gid = self.layout.kv_group_ids[0]
         last = cdiv(node.position, self.layout.block_sizes[gid]) - 1
         name = make_block_hash_with_group_id(node.key, gid)

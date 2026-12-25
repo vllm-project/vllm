@@ -10,7 +10,10 @@ from vllm.utils.math_utils import round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, trim_null_head
-from vllm.v1.core.single_type_kv_cache_manager import SnapshotStorage
+from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
+    SnapshotStorage,
+)
 from vllm.v1.core.snapshot import SnapshotLayout
 from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
 from vllm.v1.kv_cache_interface import KVCacheGroup, PrefixLookupGroup
@@ -25,23 +28,26 @@ def snapshot_storage(group: KVCacheGroup) -> SnapshotStorage | None:
 
 def snapshot_layout_error(groups: Sequence[KVCacheGroup]) -> str | None:
     """Check compatibility before constructing a pool or any group manager."""
-    has_prefix = False
+    can_resume = False
     for group in groups:
         if not group.prefix_cacheable:
             continue
         storage = snapshot_storage(group)
         if storage is None:
             return f"{group.manager_cls.__name__} groups"
-        has_prefix |= storage == "prefix"
-    if not has_prefix:
-        return "models without full-attention layers"
+        # A position between two chunks needs no blocks, so its snapshot would
+        # hold none and never be evicted.
+        can_resume |= storage != "tail" and not issubclass(
+            group.manager_cls, ChunkedLocalAttentionManager
+        )
+    if not can_resume:
+        return "models without full-attention, sliding-window or Mamba layers"
     return None
 
 
 class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
     """Prefix caching by snapshot: one cache over every prefix-cacheable
-    group, classified by `snapshot_storage`. Needs a full-attention
-    group."""
+    group, classified by `snapshot_storage`."""
 
     def verify_and_split_kv_cache_groups(self) -> None:
         super().verify_and_split_kv_cache_groups()
@@ -105,11 +111,12 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             self._checkpoints[request_id][position][gid] = block
 
     def _num_cached_tokens(self, request_id: str) -> int:
-        """The attention prefix the request has cached so far."""
+        """The prefix that the request has cached so far: its attention, or its
+        windows without any."""
         return min(
             self.single_type_managers[gid].num_cached_block.get(request_id, 0)
             * self.group_block_sizes[gid]
-            for gid in self.layout.kv_group_ids
+            for gid in self.layout.kv_group_ids or self.layout.state_groups
         )
 
     def _commit_snapshots(self, request: Request, start: int | None = None) -> None:
@@ -141,8 +148,8 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             self.snapshot_cache.hold_own_blocks(rid, request.num_processed_tokens)
         start = 0
         if not self.layout.pending_group_ids:
-            # In most steps, no block has filled. All attention groups cache alike.
-            gid = self.layout.kv_group_ids[0]
+            # In most steps, no block has filled. All these groups cache alike.
+            gid = self.layout.prefix_group_ids[0]
             num_cached = self.single_type_managers[gid].num_cached_block.get(rid, 0)
             num_cacheable = self.get_num_cacheable_tokens(num_computed_tokens)
             if num_cached * self.group_block_sizes[gid] >= num_cacheable:

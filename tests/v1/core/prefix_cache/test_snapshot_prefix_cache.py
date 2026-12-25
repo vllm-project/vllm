@@ -99,6 +99,11 @@ LAYOUTS = {
     "dflash": [FA, DFLASH],
     "swa+dflash": [FA, SWA, DFLASH],
     "mamba+dflash": [FA, MAMBA, DFLASH],
+    "mamba-only": [MAMBA],
+    "swa-only": [SWA],
+    "conv-only": [SWA, _swa(4, same_step_hits=False)],
+    "swa+mamba-only": [SWA, MAMBA],
+    "swa+dflash-only": [SWA, DFLASH],
 }
 OTHER_LAYOUTS = {
     "fa+fa64": [FA, _group(FullAttentionManager, 64)],
@@ -990,7 +995,13 @@ def test_match_equals_block_mode_finder(layout, dcp, match_unit, seed):
         for probe in rng.sample(prompts, 8):
             hashes, limit = request([*probe, 1]).block_hashes, len(probe)
             expected = finder.find_longest_cache_hit(hashes, limit, limit + 1)[1:]
-            assert _cache(scheduler).match(hashes, limit, limit + 1)[2:] == expected
+            hit, junction = _cache(scheduler).match(hashes, limit, limit + 1)[2:]
+            if layout.endswith("-only"):
+                # Block mode can combine windows of two requests. Snapshot mode
+                # reports them as shared, so that the next snapshot ends there.
+                assert hit <= expected[0] and hit + junction >= sum(expected)
+            else:
+                assert (hit, junction) == expected
 
 
 def test_lookup_does_not_combine_windows_of_two_requests():
@@ -1200,19 +1211,26 @@ def test_pd_decode_extends_only_kv():
 
 
 @pytest.mark.parametrize(
-    ("role", "remote_state", "length", "external", "expected"),
+    ("layout", "role", "remote_state", "length", "external", "expected"),
     [
-        ("kv_consumer", True, 100, 0, 112),
-        ("kv_consumer", False, 100, 99, 112),
-        ("kv_both", True, 100, 99, 112),
-        ("kv_consumer", True, 100, 99, 112),
-        ("kv_consumer", True, 97, 96, 112),
+        ("mamba", "kv_consumer", True, 100, 0, 112),
+        ("mamba", "kv_consumer", False, 100, 99, 112),
+        ("mamba", "kv_both", True, 100, 99, 112),
+        ("mamba", "kv_consumer", True, 100, 99, 112),
+        ("mamba", "kv_consumer", True, 97, 96, 112),
+        # There is no KV to keep instead of the state.
+        ("mamba-only", "kv_consumer", True, 100, 99, 112),
     ],
 )
-def test_pd_decode_keeps_local_fallback(role, remote_state, length, external, expected):
+def test_pd_decode_keeps_local_fallback(
+    layout, role, remote_state, length, external, expected
+):
     is_async = external == 96
     scheduler = _connector_scheduler(
-        load=lambda *_: (external, is_async), role=role, remote_state=remote_state
+        layout,
+        lambda *_: (external, is_async),
+        role=role,
+        remote_state=remote_state,
     )
     request = _start(scheduler, _request(range(length), 20, **REMOTE))
     if is_async:
@@ -1389,10 +1407,14 @@ def test_remote_state_cannot_replace_missing_window():
     ("layout", "problem"),
     [
         *((layout, None) for layout in ("mamba", "swa", "dflash", "sparse-swa")),
+        *((layout, None) for layout in ("mamba-only", "swa-only", "swa+mamba-only")),
         # Snapshots would work, but bring nothing.
         ("fa2", ""),
         ("fa+replay", ""),
-        ([MAMBA], "without full-attention"),
+        ([DFLASH], "without full-attention"),
+        ([_swa(40, bounded_replay=True)], "without full-attention"),
+        # A snapshot between two chunks holds no block, so nothing evicts it.
+        (LAYOUTS["chunked"][1:], "without full-attention"),
         ([_group(HiSparseHostManager)], "HiSparseHostManager"),
     ],
 )
@@ -1438,9 +1460,10 @@ def test_eager_cpu_store_completes_after_its_snapshot_is_gone():
     assert offload.cpu_block_pool.cached_block_hash_to_block.get_one_block(key)
 
 
-def test_decoding_does_not_retry_old_positions():
+@pytest.mark.parametrize("layout", ["swa", "swa-only"])
+def test_decoding_does_not_retry_old_positions(layout: str):
     """No snapshot can end in the answer, which lacks windows."""
-    scheduler = _scheduler("swa")
+    scheduler = _scheduler(layout)
     cache = _cache(scheduler)
     with patch.object(cache, "commit", wraps=cache.commit) as commit:
         _run(scheduler, _request(range(40), 800))
