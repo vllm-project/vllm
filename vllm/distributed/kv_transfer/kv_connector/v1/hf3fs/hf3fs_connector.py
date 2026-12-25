@@ -1110,7 +1110,8 @@ class HF3FSKVConnector(KVConnectorBase_V1):
     ) -> str:
         """Compute prefix hash for token block."""
         combined_string = f"{previous_hash}_{token_ids}"
-        return hashlib.md5(combined_string.encode()).hexdigest()
+        # Not used to authenticate; FIPS hosts reject md5 without this flag.
+        return hashlib.md5(combined_string.encode(), usedforsecurity=False).hexdigest()
 
     def _align_to_block_size(self, num_tokens: int) -> int:
         """Align token count to block size."""
