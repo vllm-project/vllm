@@ -35,7 +35,7 @@ def _make_packed_kv_caches(
 ):
     """K and V as views of one [.., head_size + v_head_size] buffer.
 
-    The asymmetric kernel needs both sides to share a head stride, which is what
+    Asymmetric head sizes need both sides to share a head stride, which is what
     a packed K|V buffer gives (and what backends such as ROCm AITER unified
     attention produce).
     """
@@ -116,7 +116,7 @@ def run_benchmark(
 
     if asymmetric:
         # K and V are views of one buffer, so both sides share the head stride;
-        # that is the only layout the asymmetric path accepts (see
+        # that is the only layout asymmetric head sizes accept (see
         # reshape_and_cache_flash).
         key_cache, value_cache = _make_packed_kv_caches(
             num_blocks,
@@ -249,7 +249,7 @@ if __name__ == "__main__":
         type=int,
         default=None,
         help="V head dim; defaults to --head-size. Setting it differently "
-        "benchmarks the asymmetric K/V path (cuda implementation only).",
+        "benchmarks asymmetric K/V widths (cuda implementation only).",
     )
     parser.add_argument("--block-size", type=int, choices=[16, 32], default=16)
     parser.add_argument("--num-blocks", type=int, default=128 * 512)
