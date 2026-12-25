@@ -11,7 +11,10 @@ from tests.tool_parsers.common_tests import (
     ToolParserTestConfig,
     ToolParserTests,
 )
-from tests.tool_parsers.utils import run_tool_extraction
+from tests.tool_parsers.utils import (
+    run_tool_extraction,
+    run_tool_extraction_streaming,
+)
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionToolsParam
 from vllm.tokenizers import TokenizerLike, get_tokenizer
 from vllm.tool_parsers.step3_tool_parser import Step3ToolParser
@@ -137,6 +140,107 @@ class TestStep3ToolParser(ToolParserTests):
         assert json.loads(tool_calls[0].function.arguments) == {
             "sql": "SELECT * FROM t WHERE a < 5",
             "html": "<b>hi</b>",
+        }
+
+    @pytest.mark.parametrize(
+        "marker",
+        [
+            Step3ToolParser.TOOL_CALLS_BEGIN,
+            Step3ToolParser.TOOL_CALLS_END,
+            Step3ToolParser.TOOL_CALL_BEGIN,
+            Step3ToolParser.TOOL_CALL_END,
+            Step3ToolParser.TOOL_SEP,
+        ],
+    )
+    def test_parameter_value_with_step3_markers(
+        self, tool_parser: Any, streaming: bool, marker: str
+    ):
+        text = f"The call ends with {marker} and then stops."
+        model_output = (
+            "<｜tool_calls_begin｜>\n<｜tool_call_begin｜>\n"
+            'function<｜tool_sep｜><steptml:invoke name="write_file">'
+            '<steptml:parameter name="path">notes.txt</steptml:parameter>'
+            f'<steptml:parameter name="text">{text}</steptml:parameter>'
+            "</steptml:invoke><｜tool_call_end｜>\n<｜tool_calls_end｜>"
+        )
+        content, tool_calls = run_tool_extraction(
+            tool_parser, model_output, streaming=streaming
+        )
+
+        assert content is None
+        assert len(tool_calls) == 1
+        assert tool_calls[0].function.name == "write_file"
+        assert json.loads(tool_calls[0].function.arguments) == {
+            "path": "notes.txt",
+            "text": text,
+        }
+
+    @pytest.mark.parametrize(
+        "marker",
+        [
+            Step3ToolParser.TOOL_CALLS_END,
+            Step3ToolParser.TOOL_CALL_BEGIN,
+            Step3ToolParser.TOOL_CALL_END,
+        ],
+    )
+    def test_parameter_value_with_split_step3_markers_char_streaming(
+        self, tokenizer: TokenizerLike, marker: str
+    ):
+        text = f"The call ends with {marker} and then stops."
+        model_output = (
+            "<｜tool_calls_begin｜>\n<｜tool_call_begin｜>\n"
+            'function<｜tool_sep｜><steptml:invoke name="write_file">'
+            '<steptml:parameter name="path">notes.txt</steptml:parameter>'
+            f'<steptml:parameter name="text">{text}</steptml:parameter>'
+            "</steptml:invoke><｜tool_call_end｜>\n<｜tool_calls_end｜>"
+        )
+        parser = Step3ToolParser(tokenizer)
+        reconstructor = run_tool_extraction_streaming(parser, list(model_output))
+
+        assert reconstructor.other_content == ""
+        assert len(reconstructor.tool_calls) == 1
+        assert reconstructor.tool_calls[0].function.name == "write_file"
+        assert json.loads(reconstructor.tool_calls[0].function.arguments) == {
+            "path": "notes.txt",
+            "text": text,
+        }
+
+    def test_parallel_calls_with_step3_markers_in_parameter(
+        self, tool_parser: Any, streaming: bool
+    ):
+        model_output = (
+            "Checking files.\n"
+            "<｜tool_calls_begin｜>\n"
+            "<｜tool_call_begin｜>\n"
+            'function<｜tool_sep｜><steptml:invoke name="write_file">'
+            '<steptml:parameter name="path">a.txt</steptml:parameter>'
+            '<steptml:parameter name="text">'
+            "has <｜tool_call_begin｜> and <｜tool_call_end｜> and <｜tool_calls_end｜>"
+            "</steptml:parameter>"
+            "</steptml:invoke><｜tool_call_end｜>\n"
+            "<｜tool_call_begin｜>\n"
+            'function<｜tool_sep｜><steptml:invoke name="write_file">'
+            '<steptml:parameter name="path">b.txt</steptml:parameter>'
+            '<steptml:parameter name="text">second</steptml:parameter>'
+            "</steptml:invoke><｜tool_call_end｜>\n"
+            "<｜tool_calls_end｜>"
+        )
+        content, tool_calls = run_tool_extraction(
+            tool_parser, model_output, streaming=streaming
+        )
+
+        assert content is not None and "Checking files." in content
+        assert len(tool_calls) == 2
+        assert json.loads(tool_calls[0].function.arguments) == {
+            "path": "a.txt",
+            "text": (
+                "has <｜tool_call_begin｜> and "
+                "<｜tool_call_end｜> and <｜tool_calls_end｜>"
+            ),
+        }
+        assert json.loads(tool_calls[1].function.arguments) == {
+            "path": "b.txt",
+            "text": "second",
         }
 
 
