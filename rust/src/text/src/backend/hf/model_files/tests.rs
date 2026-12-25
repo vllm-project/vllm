@@ -17,7 +17,7 @@ use thiserror_ext::AsReport as _;
 use vllm_tokenizer::{TiktokenOptions, TiktokenTokenizer, Tokenizer};
 
 use super::{HfToken, ModelFileSources, ModelSource, ResolvedModelFiles, TokenizerSource};
-use crate::backend::hf::load_model_config;
+use crate::backend::hf::{load_model_config, load_tokenizer};
 
 fn source(id: impl AsRef<std::ffi::OsStr>, revision: Option<&str>) -> ModelSource {
     ModelSource {
@@ -911,6 +911,7 @@ async fn tiktoken_real_kimi_k25_tokenizer_files_load_and_handle_special_tokens()
         vocab_size: Some(model_config.vocab_size().unwrap()),
     };
     for backend in [
+        TiktokenTokenizer::new_fastokens(&tokenizer_path, options).expect("load fastokens backend"),
         TiktokenTokenizer::new_riptoken(&tokenizer_path, options).expect("load riptoken backend"),
         TiktokenTokenizer::new_tiktoken_rs(&tokenizer_path, options)
             .expect("load tiktoken-rs backend"),
@@ -954,4 +955,21 @@ async fn tiktoken_real_kimi_k25_tokenizer_files_load_and_handle_special_tokens()
         assert_eq!(backend.token_to_id("◁think▷"), None);
         assert_eq!(backend.token_to_id("<|definitely_not_registered|>"), None);
     }
+}
+
+/// Long single pieces encode as Python tiktoken does with the tokenizer the
+/// server loads.
+#[tokio::test]
+async fn tiktoken_real_kimi_k3_long_pieces_match_tiktoken() {
+    let files = ResolvedModelFiles::new("moonshotai/Kimi-K3", None).await.unwrap();
+    let model_config = load_model_config(files.config_path.as_deref()).unwrap();
+    let tokenizer = load_tokenizer(files.tokenizer.as_ref().unwrap(), &model_config).unwrap();
+    assert_eq!(
+        tokenizer.encode(&"=".repeat(600), false).unwrap(),
+        [vec![14873; 9], vec![99879]].concat()
+    );
+    assert_eq!(
+        tokenizer.encode(&("-".repeat(500) + "x"), false).unwrap(),
+        [vec![6965; 7], vec![17746, 484, 87]].concat()
+    );
 }

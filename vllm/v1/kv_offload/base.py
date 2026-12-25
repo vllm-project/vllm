@@ -11,6 +11,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     ClassVar,
+    Generic,
     NamedTuple,
     NewType,
     Protocol,
@@ -19,6 +20,7 @@ from typing import (
 
 import numpy as np
 import torch
+from typing_extensions import TypeVar
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
@@ -26,7 +28,11 @@ if TYPE_CHECKING:
     )
 
 from vllm.v1.kv_hints import KvHintsEnvelope
-from vllm.v1.kv_offload.config import OffloadAccessMode, OffloadingConfig
+from vllm.v1.kv_offload.config import (
+    OffloadAccessMode,
+    OffloadingConfig,
+    get_bool_option,
+)
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 # `OffloadKey` identifies an offloaded block. It combines a block hash with
@@ -122,24 +128,6 @@ class ReqContext:
     num_prompt_tokens: int | None = None
     # Number of prompt and output tokens, excluding speculative tokens.
     num_tokens: int | None = None
-    # End-token position for each key in this request, for managers that need
-    # the request's whole prefix rather than the keys of one call.
-    _offload_key_positions: dict[OffloadKey, int] = field(
-        default_factory=dict, repr=False, compare=False, kw_only=True
-    )
-
-    def get_offload_key_position(self, key: OffloadKey) -> int | None:
-        return self._offload_key_positions.get(key)
-
-    def get_prefix_keys(self, end_token: int | None) -> Sequence[OffloadKey]:
-        """Return the request's chunk keys ending at or before end_token, in order."""
-        positions = self._offload_key_positions
-        keys = (
-            key
-            for key, position in positions.items()
-            if end_token is None or position <= end_token
-        )
-        return sorted(keys, key=positions.__getitem__)
 
 
 class LookupResult(Enum):
@@ -225,6 +213,9 @@ class LoadStoreSpec:
     """
 
 
+_LoadStoreSpecT = TypeVar("_LoadStoreSpecT", bound=LoadStoreSpec, default=LoadStoreSpec)
+
+
 @runtime_checkable
 class SupportsChunkSelection(Protocol):
     """Select destination chunks by index in PrepareStoreOutput.keys_to_store."""
@@ -233,11 +224,11 @@ class SupportsChunkSelection(Protocol):
 
 
 @dataclass(slots=True)
-class PrepareStoreOutput:
+class PrepareStoreOutput(Generic[_LoadStoreSpecT]):
     # Accepted keys in offered order. When store_spec implements
     # SupportsChunkSelection, keys are unique with one destination chunk per key.
     keys_to_store: list[OffloadKey]
-    store_spec: LoadStoreSpec
+    store_spec: _LoadStoreSpecT
     evicted_keys: list[OffloadKey]
     # Offered keys to offer again because the manager had no room. Within a
     # group (get_offload_group_idx), they are the offered keys from the first
@@ -573,6 +564,31 @@ class OffloadingManager(ABC):
 
         """
         pass
+
+    def on_request_keys(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> None:
+        """Called with the keys a request gained since the previous report.
+        One report may take several calls.
+
+        This covers all complete chunks of the request, including those it never
+        loads or stores, such as a prefix that is already on the GPU, and any
+        other key it selects for a load or a store. It runs before the
+        commit_hits() or prepare_store() that first passes the keys, and before
+        on_request_finished(). A key is reported again only after the request's
+        tokens change. The sequences are valid only during the call, so copy
+        what must outlive it.
+
+        Args:
+            keys: The new keys.
+            positions: Each key's end-token position.
+            req_context: Per-request context.
+
+        """
+        return
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         """Called when a request has finished.
@@ -968,8 +984,8 @@ class OffloadingSpec(ABC):
         self.async_init: bool = False
         self.kv_events_config = OffloadingKVEventsConfig(
             enable_kv_cache_events=config.enable_kv_cache_events,
-            self_describing_kv_events=bool(
-                self.extra_config.get("self_describing_kv_events", False)
+            self_describing_kv_events=get_bool_option(
+                self.extra_config, "self_describing_kv_events", False
             ),
         )
 
@@ -1004,7 +1020,7 @@ class OffloadingSpec(ABC):
         self.offload_prompt_only: bool = (
             False
             if StoreTrigger.ON_PREEMPTION in self.store_triggers
-            else bool(self.extra_config.get("offload_prompt_only", True))
+            else get_bool_option(self.extra_config, "offload_prompt_only", True)
         )
 
         # Direction(s) in which this connector's managers may transfer data.

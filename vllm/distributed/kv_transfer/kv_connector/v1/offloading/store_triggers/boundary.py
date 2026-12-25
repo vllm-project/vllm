@@ -133,7 +133,7 @@ def build_aligned_boundary_store_jobs(
             ):
                 continue
 
-            key = req_status.register_boundary_key(group_idx, boundary)
+            key = req_status.boundary_key(group_idx, boundary)
             store_output = sink.prepare_store(
                 [key], [boundary], req_status.make_req_context()
             )
