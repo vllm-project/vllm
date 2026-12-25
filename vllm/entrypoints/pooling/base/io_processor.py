@@ -283,11 +283,7 @@ class PoolingIOProcessor:
 
     @property
     def chat_template_config(self) -> ChatTemplateConfig:
-        return (
-            self._chat_template_config_override
-            or self.renderer.chat_template_config
-            or ChatTemplateConfig()
-        )
+        return self._chat_template_config_override or self.renderer.chat_template_config
 
     @property
     def has_chat_template(self) -> bool:
