@@ -3,6 +3,7 @@
 """Attention layer with FlashInfer."""
 
 import inspect
+from collections.abc import Sequence
 from dataclasses import dataclass, fields
 from enum import Enum
 from functools import partial
@@ -161,6 +162,33 @@ def _native_mm_prefix(vllm_config: VllmConfig | None) -> bool:
 
 trtllm_workspace_buffer = None
 
+# Relative cost per (CTA wave x KV token) of the trtllm-gen generation kernel when the
+# KV of each CTA's query tile is split across `s` CTAs (index s), normalized to the
+# unsplit kernel (which costs the same as the context kernel). The split kernels use the
+# static scheduler and a separate reduction kernel. Measured on SM107 for FP8 Q/KV,
+# head_dim 256, 8 q heads per kv head, KV 40k-200k tokens.
+_TRTLLM_GEN_PREFILL_SPLIT_COST = (
+    0.0,
+    1.0,
+    1.123,
+    1.151,
+    1.184,
+    1.235,
+    1.273,
+    1.315,
+    1.355,
+)
+# Each split must keep at least this many KV tokens, or its fixed cost dominates.
+_TRTLLM_GEN_PREFILL_MIN_KV_PER_SPLIT = 8192
+# The generation kernel's CTA tile is 128 query rows (tokens x heads per kv head).
+_TRTLLM_GEN_PREFILL_ROWS_PER_CTA = 128
+# Largest number of prefill requests per launch the cost model was validated on.
+_TRTLLM_GEN_PREFILL_MAX_REQS = 64
+
+_TRTLLM_DECODE_TAKES_SM_COUNT = (
+    "sm_count" in inspect.signature(trtllm_batch_decode_with_kv_cache).parameters
+)
+
 
 def _nvfp4_kv_on_fa2() -> bool:
     return any(current_platform.is_device_capability_family(f) for f in (80, 90, 120))
@@ -245,6 +273,76 @@ def _get_multi_ctas_kv_counter_buffer(
             min_bytes, dtype=torch.uint8, device=device
         )
     return _fi_multi_ctas_kv_counter
+
+
+def trtllm_gen_prefill_sm_count(
+    query_lens: Sequence[int],
+    seq_lens: Sequence[int],
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    num_sms: int,
+    workspace_bytes: int,
+) -> int | None:
+    """Choose the kernel for a causal chunked-prefill launch on trtllm-gen.
+
+    Returns the `sm_count` to launch the generation (spec-decode) kernel with, or
+    None to keep the context kernel. Both kernels stream a request's whole KV once
+    per CTA of 128 query rows, so their time is (CTA waves) x (KV per CTA). A context
+    CTA covers 128 tokens of one head; a generation CTA covers 128 // group tokens of
+    the `group` heads that share a KV head, so its waves are quantized ~8x finer for
+    GQA 8. The generation kernel also splits each CTA's KV into
+    `sm_count // grid_ctas` parts (gmem partials + reduction), which fills the
+    last wave at a per-split cost (_TRTLLM_GEN_PREFILL_SPLIT_COST).
+
+    Several requests share one varlen launch. Its generation grid is padded to the
+    longest chunk (`grid_ctas` per split, the count FlashInfer divides the SM
+    count by); tiles past a request's own chunk exit at once, so waves are counted
+    over the real tiles at the mean KV of those tiles. A kernel also takes at least
+    as long as its longest CTA (the longest sequence's KV, divided by the split), so
+    each cost is the larger of the two. Splits need >= 8192 KV tokens of the
+    longest sequence each.
+
+    A single request must be prefix-dominated (cached prefix >= 8x the chunk): on
+    causal-heavy single chunks the generation kernel loses.
+    """
+    if not query_lens or num_kv_heads <= 0 or num_sms <= 0:
+        return None
+    if len(query_lens) == 1 and seq_lens[0] - query_lens[0] < 8 * query_lens[0]:
+        return None
+    group = num_qo_heads // num_kv_heads
+    tokens_per_cta = _TRTLLM_GEN_PREFILL_ROWS_PER_CTA // group
+    if tokens_per_cta <= 0:
+        return None
+    gen_tiles = [cdiv(q, tokens_per_cta) for q in query_lens]
+    gen_ctas = sum(gen_tiles) * num_kv_heads
+    gen_kv = sum(t * seq for t, seq in zip(gen_tiles, seq_lens)) / sum(gen_tiles)
+    grid_ctas = max(gen_tiles) * num_kv_heads * len(query_lens)
+    ctx_tiles = [cdiv(q, _TRTLLM_GEN_PREFILL_ROWS_PER_CTA) for q in query_lens]
+    ctx_kv = sum(t * seq for t, seq in zip(ctx_tiles, seq_lens)) / sum(ctx_tiles)
+    max_kv = max(seq_lens)
+    if max_kv <= 0:
+        return None
+    # Partial O (bf16) + softmax stats (float2) per row, sm_count x 128 rows; leave
+    # half of the shared workspace for the rest.
+    bytes_per_cta = _TRTLLM_GEN_PREFILL_ROWS_PER_CTA * (2 * head_dim + 8)
+    max_ctas = workspace_bytes // 2 // bytes_per_cta
+    max_splits = min(
+        len(_TRTLLM_GEN_PREFILL_SPLIT_COST) - 1,
+        max(1, max_kv // _TRTLLM_GEN_PREFILL_MIN_KV_PER_SPLIT),
+        max_ctas // grid_ctas,
+    )
+    best_cost = max(
+        cdiv(sum(ctx_tiles) * num_qo_heads, num_sms) * ctx_kv, float(max_kv)
+    )
+    best_splits = 0
+    for splits in range(1, max_splits + 1):
+        cost = _TRTLLM_GEN_PREFILL_SPLIT_COST[splits] * max(
+            cdiv(splits * gen_ctas, num_sms) * gen_kv / splits, max_kv / splits
+        )
+        if cost < best_cost:
+            best_cost, best_splits = cost, splits
+    return best_splits * grid_ctas if best_splits else None
 
 
 def _pack_draft_block_bool_mask(
@@ -994,6 +1092,11 @@ class TRTLLMPrefill:
     token_causal: torch.Tensor | None = None
     """Per-token causal flags (mixed-causal only)."""
 
+    gen_sm_count: int | None = None
+    """If set, run the prefill on the trtllm-gen generation kernel with this
+    `sm_count` (see `trtllm_gen_prefill_sm_count`) instead of the context
+    kernel."""
+
 
 @dataclass(slots=True)
 class FlashInferTrtllmAPIDecode:
@@ -1205,6 +1308,32 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # so both values must be tracked independently.
         self.q_data_type_prefill = self.get_q_data_type(is_prefill=True)
         self.q_data_type_decode = self.get_q_data_type(is_prefill=False)
+
+        # Chunked prefills over a long cached prefix may run on the trtllm-gen
+        # generation kernel (trtllm_gen_prefill_sm_count). Its cost model was
+        # measured on SM107 for FP8 Q/KV, head_dim 256 and 8 q heads per kv head.
+        if (
+            self.attention_config.trtllm_gen_split_kv_prefill
+            and not _TRTLLM_DECODE_TAKES_SM_COUNT
+        ):
+            logger.warning_once(
+                "AttentionConfig.trtllm_gen_split_kv_prefill requires a "
+                "FlashInfer build whose trtllm_batch_decode_with_kv_cache "
+                "accepts sm_count; keeping the trtllm-gen context kernel."
+            )
+        self.trtllm_gen_prefill_num_sms = (
+            torch.cuda.get_device_properties(device).multi_processor_count
+            if self.attention_config.trtllm_gen_split_kv_prefill
+            and _TRTLLM_DECODE_TAKES_SM_COUNT
+            and self.attention_config.flashinfer_paged_backend == "trtllm-gen"
+            and current_platform.is_device_capability(107)
+            and self.q_data_type_prefill == FP8_DTYPE
+            and self.kv_cache_dtype == FP8_DTYPE
+            and self.head_dim == 256
+            and self.num_qo_heads == 8 * self.num_kv_heads
+            and not self.use_dcp
+            else 0
+        )
 
         # Prefer TRTLLM/XQA for decoding whenever supported. The decode kernel
         # must be selected statically for FULL cudagraph capture.
@@ -2222,6 +2351,29 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                         variable_window_bounds,
                         token_causal,
                     )
+                gen_sm_count = None
+                if (
+                    self.trtllm_gen_prefill_num_sms
+                    and attn_metadata.causal is True
+                    and variable_window_bounds is None
+                    and token_causal is None
+                    and num_prefills <= _TRTLLM_GEN_PREFILL_MAX_REQS
+                ):
+                    # Precise for prefill rows (CommonAttentionMetadata docs).
+                    seq_lens_ub = common_attn_metadata.seq_lens_cpu_upper_bound
+                    gen_sm_count = trtllm_gen_prefill_sm_count(
+                        query_lens=query_lens_prefill_cpu.tolist(),
+                        seq_lens=(
+                            seq_lens_ub[prefill_start:num_reqs].tolist()
+                            if seq_lens_ub is not None
+                            else [max_seq_len] * num_prefills
+                        ),
+                        num_qo_heads=self.num_qo_heads,
+                        num_kv_heads=self.num_kv_heads,
+                        head_dim=self.head_dim,
+                        num_sms=self.trtllm_gen_prefill_num_sms,
+                        workspace_bytes=envs.VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE,
+                    )
                 attn_metadata.prefill = TRTLLMPrefill(
                     block_tables=prefill_block_tables,
                     seq_lens=prefill_seq_lens,
@@ -2231,6 +2383,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     max_seq_len=max_seq_len,
                     variable_window_bounds=variable_window_bounds,
                     token_causal=token_causal,
+                    gen_sm_count=gen_sm_count,
                 )
             else:
                 prefill_wrapper = self._get_prefill_wrapper(causal=attn_metadata.causal)
@@ -3125,49 +3278,93 @@ class FlashInferImpl(AttentionImpl):
                         "not support quantized attention output yet."
                     )
 
-                run_context = partial(
-                    trtllm_batch_context_with_kv_cache,
-                    query=prefill_query,
-                    kv_cache=mock_kv_cache,
-                    workspace_buffer=workspace_buffer,
-                    block_tables=mock_block_table,
-                    seq_lens=seq_lens_prefill,
-                    max_q_len=attn_metadata.prefill.max_q_len,
-                    max_kv_len=attn_metadata.prefill.max_seq_len,
-                    bmm1_scale=prefill_bmm1_scale,
-                    bmm2_scale=prefill_bmm2_scale,
-                    batch_size=attn_metadata.num_prefills,
-                    cum_seq_lens_q=attn_metadata.prefill.cum_seq_lens_q,
-                    cum_seq_lens_kv=attn_metadata.prefill.cum_seq_lens_kv,
-                    window_left=trtllm_window_left,
-                    sinks=self.sinks,
-                    o_sf_scale=self.o_sf_scale,
-                    kv_cache_sf=prefill_kv_block_scales,
-                    multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
-                    backend=self._paged_backend,
-                )
-                run_context(
-                    variable_window_token_starts=variable_window_starts,
-                    variable_window_token_ends=variable_window_ends,
-                    causal=attn_metadata.causal is not False,
-                    # A non-causal sliding window is symmetric.
-                    window_right=(
-                        trtllm_window_left if attn_metadata.causal is False else -1
-                    ),
-                    out=out,
-                )
-                if token_causal is not None:
-                    assert isinstance(out, torch.Tensor)
-                    dense_out = torch.empty_like(out)
-                    run_context(causal=False, out=dense_out)
-                    causal_rows = token_causal.view(-1, *([1] * (out.dim() - 1)))
-                    out[:num_prefill_tokens].copy_(
-                        torch.where(
-                            causal_rows,
-                            out[:num_prefill_tokens],
-                            dense_out[:num_prefill_tokens],
-                        )
+                gen_sm_count = attn_metadata.prefill.gen_sm_count
+                if (
+                    gen_sm_count is not None
+                    and self._paged_backend == "trtllm-gen"
+                    and attn_metadata.causal is True
+                    and variable_window_bounds is None
+                    and token_causal is None
+                    and self.o_sf_scale is None
+                    and not needs_fp8_out
+                    and isinstance(out, torch.Tensor)
+                    and out.dtype == torch.bfloat16
+                ):
+                    # Generation kernel with a causal varlen query; gen_sm_count
+                    # sets its KV split.
+                    trtllm_batch_decode_with_kv_cache(
+                        query=prefill_query,
+                        kv_cache=mock_kv_cache,
+                        workspace_buffer=workspace_buffer,
+                        block_tables=mock_block_table,
+                        seq_lens=seq_lens_prefill,
+                        max_seq_len=attn_metadata.prefill.max_seq_len,
+                        bmm1_scale=prefill_bmm1_scale,
+                        bmm2_scale=prefill_bmm2_scale,
+                        window_left=self.window_left,
+                        sinks=self.sinks,
+                        out=out,
+                        kv_layout="HND",
+                        backend="trtllm-gen",
+                        q_len_per_req=None,
+                        max_q_len=attn_metadata.prefill.max_q_len,
+                        cum_seq_lens_q=attn_metadata.prefill.cum_seq_lens_q,
+                        multi_ctas_kv_counter_buffer=(
+                            _get_multi_ctas_kv_counter_buffer(
+                                get_trtllm_gen_multi_ctas_kv_counter_bytes(
+                                    attn_metadata.num_prefills,
+                                    self.num_heads,
+                                    gen_sm_count,
+                                ),
+                                prefill_query.device,
+                            )
+                        ),
+                        sm_count=gen_sm_count,
                     )
+                else:
+                    run_context = partial(
+                        trtllm_batch_context_with_kv_cache,
+                        query=prefill_query,
+                        kv_cache=mock_kv_cache,
+                        workspace_buffer=workspace_buffer,
+                        block_tables=mock_block_table,
+                        seq_lens=seq_lens_prefill,
+                        max_q_len=attn_metadata.prefill.max_q_len,
+                        max_kv_len=attn_metadata.prefill.max_seq_len,
+                        bmm1_scale=prefill_bmm1_scale,
+                        bmm2_scale=prefill_bmm2_scale,
+                        batch_size=attn_metadata.num_prefills,
+                        cum_seq_lens_q=attn_metadata.prefill.cum_seq_lens_q,
+                        cum_seq_lens_kv=attn_metadata.prefill.cum_seq_lens_kv,
+                        window_left=trtllm_window_left,
+                        sinks=self.sinks,
+                        o_sf_scale=self.o_sf_scale,
+                        kv_cache_sf=prefill_kv_block_scales,
+                        multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+                        backend=self._paged_backend,
+                    )
+                    run_context(
+                        variable_window_token_starts=variable_window_starts,
+                        variable_window_token_ends=variable_window_ends,
+                        causal=attn_metadata.causal is not False,
+                        # A non-causal sliding window is symmetric.
+                        window_right=(
+                            trtllm_window_left if attn_metadata.causal is False else -1
+                        ),
+                        out=out,
+                    )
+                    if token_causal is not None:
+                        assert isinstance(out, torch.Tensor)
+                        dense_out = torch.empty_like(out)
+                        run_context(causal=False, out=dense_out)
+                        causal_rows = token_causal.view(-1, *([1] * (out.dim() - 1)))
+                        out[:num_prefill_tokens].copy_(
+                            torch.where(
+                                causal_rows,
+                                out[:num_prefill_tokens],
+                                dense_out[:num_prefill_tokens],
+                            )
+                        )
 
                 if needs_fp8_out:
                     output[
