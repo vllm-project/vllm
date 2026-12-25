@@ -76,6 +76,12 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         self.layout = SnapshotLayout(
             self.hash_block_size, alignment, self.group_block_sizes, groups
         )
+        # Attention groups with blocks larger than the hash block can cache the
+        # partial block at the end of a prompt at any step.
+        self._prompts_end_in_blocks = any(
+            self.group_block_sizes[gid] > self.hash_block_size
+            for gid in self.layout.kv_group_ids
+        )
         self.snapshot_cache = SnapshotCache(self.layout)
         self.connect_pools()
 
@@ -162,6 +168,19 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
                 return
             # The windows up to here have been tried.
             start = self._num_cached_tokens(rid)
+        elif (
+            not self._prompts_end_in_blocks
+            and request.num_computed_tokens >= request.num_prompt_tokens
+            and rid not in self._checkpoints
+        ):
+            # In most decode steps, no block has filled.
+            managers = self.single_type_managers
+            if all(
+                managers[gid].num_cached_block.get(rid, 0)
+                >= num_computed_tokens // managers[gid].block_size
+                for gid in self.layout.cacheable_group_ids
+            ):
+                return
         fork = 0
         if 0 < len(self.layout.pending_group_ids) < len(self.layout.state_groups):
             fork = request.shared_prefix_boundary
