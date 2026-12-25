@@ -375,9 +375,9 @@ def test_deployment_guard_accepts_only_tep8_with_dspark(checkpoints) -> None:
 @pytest.mark.parametrize(
     ("connector", "expected_reason"),
     [
-        ("NixlConnector", None),
-        ("OffloadingConnector", None),
-        ("SimpleCPUOffloadConnector", None),
+        ("NixlConnector", "KV connector with noncanonical KV"),
+        ("OffloadingConnector", "KV connector with noncanonical KV"),
+        ("SimpleCPUOffloadConnector", "KV connector with noncanonical KV"),
         ("UMBPStoreConnector", None),
         (
             ExampleConnector.__name__,

@@ -294,6 +294,42 @@ def test_config_refusal_names_the_unmet_condition(cfg, model, why):
 
 
 @pytest.mark.parametrize(
+    "connector, expected_reason",
+    [
+        (
+            "ExampleConnector",
+            "KV connector ExampleConnector requires wait_for_layer_load",
+        ),
+        ("OffloadingConnector", None),
+    ],
+)
+def test_drafter_config_refusal_checks_kv_connector_hooks(
+    monkeypatch, connector, expected_reason
+):
+    from vllm.models.minimax_m3.amd.mono.drafter import dispatch as drafter_dispatch
+
+    monkeypatch.setattr(drafter_dispatch, "on_gfx950", lambda: True)
+    monkeypatch.setattr(drafter_dispatch, "_flydsl_available", lambda: True)
+    cfg = _vllm_config(
+        **{
+            "parallel_config.tensor_parallel_size": 4,
+            "speculative_config": SimpleNamespace(
+                method="dspark",
+                num_speculative_tokens=drafter_dispatch.layout.QPR,
+            ),
+            "kv_transfer_config": KVTransferConfig(
+                kv_connector=connector, kv_role="kv_both"
+            ),
+        }
+    )
+    reason = drafter_dispatch.config_refusal(cfg)
+    if expected_reason is None:
+        assert reason is None
+    else:
+        assert reason is not None and expected_reason in reason
+
+
+@pytest.mark.parametrize(
     "mono_why, ffn_why, drafter_why, want",
     [
         (None, "why-ffn", "why-drafter", "mono"),

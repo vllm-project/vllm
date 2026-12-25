@@ -16,11 +16,14 @@ cover run vLLM's stock path.
   (shuffled weights and scales), the fused QK-norm / RoPE / KV insert,
   `ROCM_AITER_FA` with a bf16 or fp8 (`--kv-cache-dtype fp8` / `fp8_e4m3`)
   KV cache in the LBHNC layout (block size 16), DSpark with 7 draft tokens,
-  no LoRA, sleep mode or weight transfer. KV connectors must transfer around
-  the forward without per-layer hooks: NIXL, `OffloadingConnector`,
-  `SimpleCPUOffloadConnector`, `UMBPStoreConnector`, and MoRIIO/Mooncake
-  consumers are admitted; a `MultiConnector` must be nonempty and all its
-  children must qualify.
+  no LoRA, sleep mode or weight transfer. KV connectors must both transfer
+  around the forward without per-layer hooks and restore canonical KV
+  (`only_restores_canonical_kv`). `UMBPStoreConnector` supports these contracts
+  with its default `key_namespace="auto"`. `SimpleCPUOffloadConnector` and
+  Mooncake consumers require `canonical_kv: true`; `OffloadingConnector`,
+  NIXL, and MoRIIO remain refused because they may restore noncanonical KV. A
+  `MultiConnector` must be nonempty, and every child must meet both
+  requirements.
 - Steps (checked every forward; anything else runs stock): uniform decode
   verify batches of 1-16 requests x 8 tokens, FULL CUDA graph or eager.
   8 / 16 rows run K3 (S = 8 / 16); 24-128 rows run HA + HM + HB with the rows

@@ -6,7 +6,8 @@ from typing import Any
 
 import torch
 
-from vllm.config import KVTransferConfig, VllmConfig
+from vllm.config import VllmConfig
+from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
     KVConnectorBase_V1,
@@ -44,10 +45,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 )
 from vllm.forward_context import ForwardContext
 from vllm.v1.attention.backend import AttentionMetadata
-from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -123,7 +124,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_scheduler is not None:
             self.connector_scheduler.shutdown()
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: KVCacheViews):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
 
@@ -167,6 +168,11 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         results.failed_recving = self.connector_worker.take_failed_recving()
         return results
 
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        if self.connector_worker is None:
+            return set()
+        return self.connector_worker.get_block_ids_with_load_errors()
+
     def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
         if self.connector_worker is not None:
             return self.connector_worker.build_connector_worker_meta()
@@ -184,7 +190,15 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             request,
             num_computed_tokens,
             max_num_new_tokens=self._max_loadable_tokens(request, num_computed_tokens),
+            num_free_gpu_blocks=self._num_free_gpu_blocks(),
         )
+
+    def _num_free_gpu_blocks(self) -> int | None:
+        """Free GPU blocks, or None if an allocation may reclaim more."""
+        manager = self._kv_cache_manager
+        if manager is None or manager.reclaim_blocks is not None:
+            return None
+        return manager.get_num_free_blocks()
 
     def _max_loadable_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -197,11 +211,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         if not self._bounding_group_ids:
             return None
         assert self._kv_cache_manager is not None
-        coordinator = self._kv_cache_manager.coordinator
-        assert isinstance(coordinator, HybridKVCacheCoordinator)
-        _, per_group_hits = coordinator.find_longest_cache_hit_per_group(
-            request.block_hashes, request.num_tokens - 1
-        )
+        per_group_hits = self._kv_cache_manager.get_num_cached_tokens_per_group(request)
         bound = min(per_group_hits[group_id] for group_id in self._bounding_group_ids)
         return max(0, bound - num_computed_tokens)
 
@@ -258,6 +268,12 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector_scheduler.take_events()
 
     @classmethod
+    def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
+        extra_config = kv_transfer_config.kv_connector_extra_config
+        spec_cls = OffloadingSpecFactory.get_spec_cls(extra_config)
+        return KVCacheAccess[spec_cls.kv_cache_access(extra_config).name]
+
+    @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
         if vllm_config.attention_config.hisparse_config is not None:
             # Match HiSparseConnector. Offload copies whole blocks, which works
@@ -266,9 +282,28 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return "LBHNC"
 
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
-        super().bind_kv_cache_manager(kv_cache_manager)
+        self._kv_cache_manager = kv_cache_manager
         if self.connector_scheduler is not None:
             self.connector_scheduler.bind_core_block_ids(kv_cache_manager.get_block_ids)
+
+            def cached_block_ids(
+                block_hash: BlockHash, group_ids: list[int]
+            ) -> list[int] | None:
+                if not group_ids:
+                    return None
+                block_ids: list[int] = []
+                for group_id in group_ids:
+                    block_id = kv_cache_manager.get_cached_block_id(
+                        block_hash, group_id
+                    )
+                    if block_id is None or kv_cache_manager.is_block_unmaterialized(
+                        block_id
+                    ):
+                        return None
+                    block_ids.append(block_id)
+                return block_ids
+
+            self.connector_scheduler.bind_cached_block_ids(cached_block_ids)
 
     def reset_cache(self) -> bool | None:
         assert self.connector_scheduler is not None

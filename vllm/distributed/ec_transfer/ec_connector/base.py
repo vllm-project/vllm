@@ -26,6 +26,7 @@ The class provides the following primitives:
 import enum
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -236,6 +237,10 @@ class ECConnectorBase(ABC):
         """
         return None
 
+    def time_encoder_forward(self) -> AbstractContextManager[None]:
+        """Optionally measure a scheduled multimodal encoder batch."""
+        return nullcontext()
+
     def get_ec_connector_stats(self) -> "ECConnectorStats | None":
         """Get the EC connector stats collected during the last interval.
 
@@ -259,6 +264,10 @@ class ECConnectorBase(ABC):
     # ==============================
     # Scheduler-side methods
     # ==============================
+
+    def set_collect_stats(self, collect_stats: bool) -> None:
+        """Notify the scheduler-side connector whether core collects stats."""
+        return None
 
     def on_new_request(self, request: "Request") -> None:
         """Notify the connector after a new request is queued."""
@@ -349,6 +358,10 @@ class ECConnectorBase(ABC):
         The Scheduler fails these; re-issuing the request re-runs the encode.
         """
         return set()
+
+    def take_evictable_items(self) -> Iterable[str]:
+        """Cached items to evict in this step unless a request references them."""
+        return ()
 
     def update_state_after_free(self, request: "Request", index: int):
         """Notify the connector that an encoder cache entry was released."""

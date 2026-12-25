@@ -13,7 +13,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.models.deepseek_v4.amd import mono_decode as md
 from vllm.models.deepseek_v4.amd.mono.dims import HIDDEN, MAX_TOKENS, WINDOW
@@ -298,6 +298,7 @@ def _config(monokernel=True, max_model_len=8192):
         ),
         parallel_config=SimpleNamespace(**parallel),
         kernel_config=SimpleNamespace(monokernel=monokernel),
+        kv_transfer_config=None,
     )
 
 
@@ -361,6 +362,18 @@ def test_opt_in_outside_the_kernels_raises(monkeypatch, case, match):
         monkeypatch.setenv("VLLM_ROCM_FP8_PADDING", padding)
     with pytest.raises(ValueError, match=match):
         md.MonoDecodeLayer.create(_decoder_layer(), _config())
+
+
+def test_refuses_connector_that_needs_layerwise_kv_hooks(monkeypatch):
+    _deployment(monkeypatch)
+    config = _config()
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="ExampleConnector", kv_role="kv_both"
+    )
+    with pytest.raises(
+        ValueError, match="KV connector ExampleConnector requires wait_for_layer_load"
+    ):
+        md.MonoDecodeLayer.create(_decoder_layer(), config)
 
 
 def test_hca_key_table_is_vllms_c128a_width(monkeypatch):

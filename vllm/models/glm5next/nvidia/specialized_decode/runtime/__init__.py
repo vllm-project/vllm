@@ -90,7 +90,6 @@ def _unsupported_deployment(vllm_config) -> list[str]:
     from vllm.distributed.kv_transfer.kv_connector.utils import (
         unsupported_kv_connector_for_fused_decode,
     )
-    from vllm.platforms import current_platform
     from vllm.utils.import_utils import has_cutedsl
 
     parallel, spec = vllm_config.parallel_config, vllm_config.speculative_config
@@ -104,7 +103,7 @@ def _unsupported_deployment(vllm_config) -> list[str]:
     ]
     compilation = vllm_config.compilation_config
     graphs = compilation.cudagraph_mode
-    tp_sizes = (4, 8) if current_platform.is_device_capability_family(90) else (4,)
+    tp_sizes = (4, 8)
     checks = (
         (not has_cutedsl(), "missing CuTe DSL"),
         (model.dtype != torch.bfloat16, "activation dtypes other than BF16"),

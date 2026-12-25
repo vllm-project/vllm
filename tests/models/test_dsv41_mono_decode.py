@@ -9,7 +9,7 @@ unreduced output."""
 
 import sys
 from collections import defaultdict
-from types import ModuleType, SimpleNamespace
+from types import MethodType, ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -228,8 +228,11 @@ def test_index_source_compressor_writes_its_main_cache_rows():
         _produce_k=lambda latent, positions, rope: calls.append(
             ("produce_k", latent, rope)
         ),
-        weights_proj=lambda normed: ("weights", None),
-        forward_q=lambda qr, qr_scale, weights, positions, rope: ("q", None, weights),
+        forward_q=lambda qr, qr_scale, weights, positions, rope, normed: (
+            "q",
+            None,
+            "weights",
+        ),
         indexer_op=lambda *args: calls.append(("indexer_op",)),
     )
     attn = SimpleNamespace(
@@ -270,10 +273,9 @@ class _Fork:
 def _index_layer(calls, *, source):
     """An index layer's attention for `select`; `calls` records its launches."""
     indexer = SimpleNamespace(
-        weights_proj=lambda x: (calls.append("weights_proj"), ("weights", None))[1],
-        forward_q=lambda qr, scale, w, pos, rope: (
+        forward_q=lambda qr, scale, w, pos, rope, hidden: (
             calls.append("forward_q"),
-            ("q", "q_scale", w),
+            ("q", "q_scale", "weights"),
         )[1],
         _produce_k=lambda latent, pos, rope: calls.append(("produce_k", rope)),
         indexer_op=lambda *args: calls.append(("indexer_op", args[1])),
@@ -327,7 +329,6 @@ def test_index_source_runs_its_chains_in_order_without_side_streams(select):
     assert calls == [
         ("compress", "rope", {}),
         ("produce_k", "indexer_rope"),
-        "weights_proj",
         "forward_q",
         ("indexer_op", ("q", "q_scale")),
     ]
@@ -344,7 +345,7 @@ def test_index_source_forks_its_query_chain(select):
 def test_index_consumer_has_one_chain(select):
     calls: list = []
     assert select(_index_layer(calls, source=False), True) == []
-    assert calls == ["weights_proj", "forward_q", ("indexer_op", ("q", "q_scale"))]
+    assert calls == ["forward_q", ("indexer_op", ("q", "q_scale"))]
 
 
 @pytest.mark.parametrize("tp", [4, 8])
@@ -353,8 +354,10 @@ def test_index_consumer_has_one_chain(select):
 def test_index_qx_bytes_sit_last_in_the_scratch(tp, tuned, rows):
     """K1's QX8B region (an index source's E8M0 qr scale bytes) sits after
     every other region."""
-    from vllm.models.deepseek_v41.amd.mono.layer import scratch_layout
+    from vllm.models.deepseek_v41.amd.mono.layer import GFX942, scratch_layout
 
+    if GFX942:
+        pytest.skip("QX8B is gfx950-only")
     layout = scratch_layout(rows, tp, tuned=tuned, front=tuned)
     off, nbytes = layout["qx8b"]
     assert nbytes == rows * 1280 // 32
@@ -374,13 +377,12 @@ def test_index_select_gives_the_indexer_k1s_mxfp8_qr(takes):
 
     seen: list = []
 
-    def forward_q(qr, scale, w, pos, rope):
+    def forward_q(qr, scale, w, pos, rope, hidden):
         seen.append(qr)
-        return ("q", "q_scale", w)
+        return ("q", "q_scale", "weights")
 
     indexer = SimpleNamespace(
         _mono_takes_mxfp8_qr=takes,  # as `_takes_mxfp8_qr` caches it
-        weights_proj=lambda x: ("weights", None),
         forward_q=forward_q,
         indexer_op=lambda *args: None,
     )
@@ -868,6 +870,7 @@ def _config(monokernel=True, cache_dtype="auto", **parallel):
         parallel_config=SimpleNamespace(**parallel),
         kernel_config=SimpleNamespace(monokernel=monokernel),
         cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+        kv_transfer_config=None,
     )
 
 
@@ -1189,6 +1192,70 @@ def test_gfx942_reload_writes_the_copies_in_place(monkeypatch):
     assert all(bool((t == 2).all()) for t in (*first[0], *first[1]))
 
 
+def _plain_experts(seed: int):
+    """Random MXFP4 routed experts of the TP8 width as vLLM loads them, for
+    `weights942.moe_copies`, and each w13 row half's fold base [E, row, K
+    half]: the half's smallest code, with the others at most FOLD_RANGE above
+    it and a nonzero value in every block."""
+    from vllm.models.deepseek_v41.amd.mono.weights942 import FOLD_HALVES, FOLD_RANGE
+
+    g = torch.Generator().manual_seed(seed)
+
+    def ri(lo, hi, *shape):
+        return torch.randint(lo, hi, shape, generator=g, dtype=torch.uint8)
+
+    e, inter, k = 3, 288, 512
+    base = ri(100, 140, e, 2 * inter, FOLD_HALVES, 1)
+    spread = ri(0, FOLD_RANGE + 1, e, 2 * inter, FOLD_HALVES, k // 64)
+    spread[..., 0] = 0
+    w13 = ri(0x10, 0x80, e, 2 * inter, k // 2)
+    w2, w2_s = ri(0, 256, e, 16, inter // 2), ri(119, 125, e, 16, inter // 32)
+    return (w13, (base + spread).flatten(2), w2, w2_s, inter), base[..., 0]
+
+
+def test_gfx942_folded_w13_has_codes_by_expert_and_bases_past_them():
+    """The folded copy of w13 (`weights942.moe_copies` with `fold`) has a
+    row's codes where the plain copy has them, so `w13_s[e]` is expert e's
+    for a reader that slices by expert. Its fold bases are a fifth tensor:
+    bases[e, t, h, r] is the base of K half h of row 16 t + r of expert e.
+    They start at the codes' end, where the ug reads them by the codes'
+    address, and `check_fold_bases` refuses any others."""
+    from vllm.models.deepseek_v41.amd.mono.weights942 import (
+        check_fold_bases,
+        moe_copies,
+    )
+
+    plain, want = _plain_experts(seed=0)
+    inter = plain[-1]
+    _, w13_s, _, _, bases = moe_copies(*plain, fold=True)
+    _, plain_s, _, _ = moe_copies(*plain)
+    assert torch.equal(w13_s, plain_s)
+    # the copy's row 2 i is the loaded gate row i, its row 2 i + 1 up row i
+    row = torch.arange(2 * inter).view(-1, 1, 16)
+    half = torch.arange(2).view(1, 2, 1)
+    assert torch.equal(bases, want[:, row // 2 + row % 2 * inter, half])
+    assert bases.dtype == torch.uint8 and bases.is_contiguous()
+    assert bases.data_ptr() == w13_s.data_ptr() + w13_s.numel()
+    with pytest.raises(ValueError, match="fold bases"):
+        check_fold_bases(w13_s, bases.clone())
+
+
+def test_gfx942_reload_keeps_the_fold_bases_past_the_codes():
+    """A folded copy's codes and fold bases are two views of one buffer. A
+    reload writes it in place like the other copies: the first copy holds
+    the reload's bytes, and its bases still start at its codes' end."""
+    from vllm.models.deepseek_v41.amd.mono.weights942 import moe_copies
+
+    first, second = (moe_copies(*_plain_experts(seed)[0], fold=True) for seed in (1, 2))
+    experts = SimpleNamespace()
+    md._keep_copies(experts, first)
+    md._keep_copies(experts, second)
+    assert experts.mono942 is first
+    assert all(torch.equal(old, new) for old, new in zip(first, second, strict=True))
+    w13_s, bases = first[1], first[4]
+    assert bases.data_ptr() == w13_s.data_ptr() + w13_s.numel()
+
+
 # With --monokernel on gfx942 the indexer layer and the DSpark draft sampling
 # run gfx942 launches from the model folder. vLLM's ROCm indexer op and its
 # DSpark speculator loop stay as they are, and they run every step that the
@@ -1468,6 +1535,7 @@ def test_dspark_draft_model_samples_with_fused_markov(
 ):
     """The DSv4.1 draft model answers the speculator with fused_markov, which
     returns False for a step that the fused launches do not take."""
+    import vllm.distributed as dist
     import vllm.platforms.rocm as rocm_platform
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         UnquantizedEmbeddingMethod,
@@ -1478,6 +1546,9 @@ def test_dspark_draft_model_samples_with_fused_markov(
 
     monkeypatch.setattr(ops, "current_platform", SimpleNamespace(is_rocm=lambda: True))
     monkeypatch.setattr(rocm_platform, "get_cdna_version", lambda: cdna)
+    # TP 1: the vocab-sharded probabilistic head (TP8 only) leaves the step
+    # to fused_markov
+    monkeypatch.setattr(dist, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(ops, "_monokernel", ops._monokernel)
     ops.record_monokernel(_config(monokernel=monokernel))
     launches = []
@@ -1529,6 +1600,170 @@ def test_dspark_draft_model_samples_with_fused_markov(
         ops.record_monokernel(_config(monokernel=False))
     assert got is taken
     assert launches == ([fused_markov.NUM_WARPS] * n_spec + [None] if taken else [])
+
+
+def _sampled_spec(rows=4, n_spec=5, vocab=512, tp=8, **change):
+    """A DSpark speculator with probabilistic drafts, as the sharded head sees it."""
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
+    from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+
+    bf16 = lambda *shape: torch.zeros(shape, dtype=torch.bfloat16)  # noqa: E731
+    # the LogitsProcessor fields the gate reads
+    processor = SimpleNamespace(
+        soft_cap=None,
+        scale=1.0,
+        logits_as_input=False,
+        head_dtype=None,
+        org_vocab_size=vocab,
+    )
+    head = SimpleNamespace(
+        markov_w1=SimpleNamespace(weight=bf16(vocab, 64)),
+        markov_w2=SimpleNamespace(
+            weight=bf16(vocab, 64), quant_method=UnquantizedEmbeddingMethod()
+        ),
+    )
+    lm_head = SimpleNamespace(
+        quant_method=UnquantizedEmbeddingMethod(), tp_size=tp, weight=bf16(8, 8)
+    )
+    spec = SimpleNamespace(
+        num_speculative_steps=n_spec,
+        model=SimpleNamespace(
+            model=SimpleNamespace(markov_head=head),
+            lm_head=lm_head,
+            logits_processor=processor,
+        ),
+        draft_logits=DraftLogitsCache(
+            16, n_spec, vocab, dtype=torch.bfloat16, fill=0.0, device="cpu"
+        ),
+        use_fp64_gumbel=False,
+        draft_watermarker=None,
+        _d2t_scatter_index=None,
+        use_confidence_head=False,
+        acceptance_estimator=None,
+    )
+    for key, value in change.items():
+        setattr(spec, key, value)
+    return spec
+
+
+@pytest.mark.parametrize(
+    "cdna, monokernel, tp, rows, change, reason",
+    [
+        (4, True, 8, 4, {}, None),
+        (4, True, 8, 8, {}, None),
+        (3, True, 8, 4, {}, "gfx950"),
+        (4, False, 8, 4, {}, "gfx950"),
+        (4, True, 1, 4, {}, "TP 1"),
+        (4, True, 4, 4, {}, "TP 4"),
+        (4, True, 8, 9, {}, "9 requests"),
+        (4, True, 8, 4, {"draft_logits": None}, "greedy drafts"),
+        (4, True, 8, 4, {"use_fp64_gumbel": True}, "fp64"),
+        (4, True, 8, 4, {"num_speculative_steps": 2}, "2 draft steps"),
+        (4, True, 8, 4, {"draft_watermarker": object()}, "watermarker"),
+        (4, True, 8, 4, {"use_confidence_head": True}, "confidence"),
+    ],
+)
+def test_sampled_markov_head_gate(
+    monkeypatch, cdna, monokernel, tp, rows, change, reason
+):
+    """The sharded probabilistic head takes only gfx950 + --monokernel + TP8
+    steps it computes exactly."""
+    import vllm.distributed as dist
+    import vllm.platforms.rocm as rocm_platform
+    from vllm.models.deepseek_v41.amd import ops
+    from vllm.models.deepseek_v41.amd.mono import draft_head_sampled as dhs
+
+    monkeypatch.setattr(ops, "current_platform", SimpleNamespace(is_rocm=lambda: True))
+    monkeypatch.setattr(rocm_platform, "get_cdna_version", lambda: cdna)
+    monkeypatch.setattr(dist, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setattr(ops, "_monokernel", ops._monokernel)
+    ops.record_monokernel(_config(monokernel=monokernel))
+    try:
+        spec = _sampled_spec(tp=tp, **change)
+        why = dhs._why_not(spec, rows)
+    finally:
+        ops.record_monokernel(_config(monokernel=False))
+    if reason is None:
+        assert why is None
+    else:
+        assert why is not None and reason in why, why
+
+
+def test_sampled_markov_head_gate_batch_sharded_cache(monkeypatch):
+    """A batch-sharded draft logits cache is the batch-sharded sampler's."""
+    import vllm.distributed as dist
+    import vllm.platforms.rocm as rocm_platform
+    from vllm.models.deepseek_v41.amd import ops
+    from vllm.models.deepseek_v41.amd.mono import draft_head_sampled as dhs
+
+    monkeypatch.setattr(ops, "current_platform", SimpleNamespace(is_rocm=lambda: True))
+    monkeypatch.setattr(rocm_platform, "get_cdna_version", lambda: 4)
+    monkeypatch.setattr(dist, "get_tensor_model_parallel_world_size", lambda: 8)
+    monkeypatch.setattr(ops, "_monokernel", ops._monokernel)
+    ops.record_monokernel(_config())
+    try:
+        spec = _sampled_spec()
+        spec.draft_logits.row_mapping = torch.zeros(16, dtype=torch.int32)
+        why = dhs._why_not(spec, 4)
+        assert why is not None and "batch-sharded" in why
+    finally:
+        ops.record_monokernel(_config(monokernel=False))
+
+
+@pytest.mark.parametrize(
+    "greedy, sampled, order",
+    [
+        (True, True, ["greedy"]),
+        (False, True, ["greedy", "sampled"]),
+        (False, False, ["greedy", "sampled", "fused_markov"]),
+    ],
+)
+def test_dspark_sample_sequential_order(monkeypatch, greedy, sampled, order):
+    """The draft model asks the greedy sharded head, then the probabilistic
+    sharded head, then fused_markov; the first that serves the step wins."""
+    import vllm.platforms.rocm as rocm_platform
+    from vllm.models.deepseek_v41.amd import dspark
+    from vllm.models.deepseek_v41.amd.mono import draft_head, draft_head_sampled
+    from vllm.models.deepseek_v41.amd.ops import fused_markov
+
+    calls = []
+
+    def hook(name, result):
+        def f(*args, **kwargs):
+            calls.append(name)
+            return result
+
+        return f
+
+    monkeypatch.setattr(rocm_platform, "get_cdna_version", lambda: 4)
+    monkeypatch.setattr(draft_head, "sample_sequential", hook("greedy", greedy))
+    monkeypatch.setattr(
+        draft_head_sampled, "sample_sequential", hook("sampled", sampled)
+    )
+    monkeypatch.setattr(draft_head, "sampled_rows", lambda *a: None)
+    monkeypatch.setattr(fused_markov, "sample_sequential", hook("fused_markov", True))
+    got = dspark.DSparkDeepseekV4ForCausalLM.sample_sequential(
+        None, SimpleNamespace(), 2, torch.zeros(10, 8)
+    )
+    assert got is True and calls == order
+
+
+def test_sampled_markov_geometry():
+    """CTAs a rank are a power of two with TP x CTAs <= 512, and they cover
+    the shard in whole tiles."""
+    from vllm.models.deepseek_v41.amd.mono import draft_head_sampled as dhs
+
+    for tp in (2, 4, 8):
+        cols = 129280 // tp
+        ctas, sub = dhs.geometry(tp, cols)
+        assert ctas & (ctas - 1) == 0 and tp * ctas <= 512
+        assert ctas * sub * dhs.BLOCK >= cols
+        assert (ctas * (sub - 1)) * dhs.BLOCK < cols
+    assert dhs.geometry(8, 16160) == (64, 1)
+    assert dhs.geometry(4, 32320) == (128, 1)
+    assert dhs.geometry(2, 64640) == (128, 2)
 
 
 _TRACE = "trace replay, sampling masks or fp64 Gumbel noise"
@@ -1625,3 +1860,111 @@ def test_deferred_aux_means_keep_the_means_an_akr_seam_emitted():
         else:
             assert torch.equal(o, s.mean(dim=1))
     assert glue.mean_hc([streams[1]])[0] is streams[1]
+
+
+@pytest.mark.parametrize("gate, lora", [(False, False), (True, False), (True, True)])
+def test_select_skips_weights_proj_when_the_quant_projects(monkeypatch, gate, lora):
+    from vllm.lora.layers.base import BaseLayerWithLoRA
+    from vllm.models.deepseek_v41.amd import rocm
+
+    rows, n_head, head_dim = 7, 32, 128
+    normed, qr = torch.randn(rows, 64), torch.randn(rows, 16)
+    weights = torch.randn(rows, n_head)
+    q = torch.randn(rows, n_head * head_dim)
+    out = ((q, torch.zeros(rows, n_head, dtype=torch.int32)), torch.randn(rows, n_head))
+    calls: list[tuple] = []
+
+    def forward(self, hidden):
+        calls.append(("weights_proj", hidden))
+        return weights, None
+
+    base = BaseLayerWithLoRA if lora else torch.nn.Module
+    weights_proj = type("WeightsProj", (base,), {"forward": forward})()
+    weights_proj.weight = torch.randn(n_head, 64)
+
+    def projects(hidden, weight):
+        assert hidden is normed and weight is weights_proj.weight
+        return gate
+
+    def quant(*args, **kwargs):
+        calls.append(("quant", args, kwargs))
+        return out
+
+    monkeypatch.setattr(rocm, "rocm_mxfp4_indexer_q_projects_weights", projects)
+    monkeypatch.setattr(rocm, "rocm_mxfp4_indexer_q_quant", quant)
+    indexer = SimpleNamespace(
+        n_head=n_head,
+        head_dim=head_dim,
+        softmax_scale=head_dim**-0.5,
+        use_fp4_kv=True,
+        indexer_weights_dtype=torch.float32,
+        weights_proj=weights_proj,
+        akr_dense_gemm=None,
+        _wq_b_proj=lambda qr_, qr_scale: q,
+        indexer_op=lambda *args: calls.append(("indexer_op", *args)),
+    )
+    cls = rocm.DeepseekV41RocmMxfp4Indexer
+    indexer.projects_weights = MethodType(cls.projects_weights, indexer)
+    indexer.forward_q = MethodType(cls.forward_q, indexer)
+    attn = SimpleNamespace(
+        compressor=None,
+        indexer=indexer,
+        indexer_rotary_emb=SimpleNamespace(cos_sin_cache=torch.randn(32, 64)),
+    )
+    md._select(SimpleNamespace(attn=attn), torch.arange(rows), normed, qr)
+
+    projected = gate and not lora
+    assert [c[0] for c in calls] == [
+        *([] if projected else ["weights_proj"]),
+        "quant",
+        "indexer_op",
+    ]
+    _, args, kwargs = calls[-2]
+    assert args[3] is (None if projected else weights)
+    assert kwargs["hidden_states"] is normed
+    assert kwargs["weights_proj"] is weights_proj.weight
+    assert calls[-1][4] is out[1]
+
+
+def test_q_quant_gate_and_given_weights(monkeypatch):
+    from vllm.v1.attention.ops import rocm_paged_mxfp4_indexer as ops
+
+    hidden = torch.empty(7, 5120, dtype=torch.bfloat16)
+    weight = torch.empty(32, 5120, dtype=torch.bfloat16)
+    gate = ops.rocm_mxfp4_indexer_q_projects_weights
+    assert gate(hidden, weight)
+    assert not gate(hidden.new_empty(129, 5120), weight)
+    assert not gate(hidden.float(), weight.float())
+    assert not gate(hidden[:, :5000], weight[:, :5000])
+    assert not gate(hidden, weight.T.contiguous().T)
+    monkeypatch.setattr(ops.envs, "VLLM_BATCH_INVARIANT", True, raising=False)
+    assert not gate(hidden, weight)
+
+    calls: list[str] = []
+    weights = torch.ones(7, 32)
+    scale = torch.zeros(7, 32, 4, dtype=torch.uint8)
+
+    def aiter_quant(q, positions, cos_sin_cache, given, weights_scale):
+        calls.append("aiter")
+        return q, scale, given
+
+    def project(q, positions, cos_sin_cache, hidden_states, weights_proj, scale_):
+        calls.append("project")
+        assert hidden_states is hidden and weights_proj is weight
+        return q, scale, weights
+
+    monkeypatch.setattr(ops, "_aiter_indexer_cache_ops", lambda: (None, aiter_quant))
+    monkeypatch.setattr(ops, "q_rope_mxfp4_quant_project", project)
+    for given in (weights, None):
+        (_, q_scale), w = ops.rocm_mxfp4_indexer_q_quant(
+            torch.arange(7),
+            torch.zeros(7, 32, 128),
+            torch.zeros(8, 64),
+            given,
+            1.0,
+            1.0,
+            hidden_states=hidden,
+            weights_proj=weight,
+        )
+        assert w is weights and q_scale.shape == (7, 32)
+    assert calls == ["aiter", "project"]

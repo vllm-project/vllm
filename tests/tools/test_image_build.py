@@ -15,15 +15,32 @@ ECR = "936637512419.dkr.ecr.us-east-1.amazonaws.com"
 FAKE_DOCKER = """#!/bin/bash
 [[ $1 == --debug ]] && shift
 case "$1 $2" in
-  "manifest inspect") exit 1 ;;
+  "manifest inspect") exit "${MANIFEST_STATUS:-1}" ;;
   "buildx inspect") [[ $3 == --bootstrap ]] || exit 1 ;;
   "buildx bake")
     [[ " $* " == *" --print "* ]] && exit 0
+    for arg in "$@"; do
+      # Older buildx clients have no `bake --allow`.
+      [[ $arg == --allow || $arg == --allow=* ]] && exit 1
+      if [[ $arg == kernel-symbol-map.output=* ]]; then
+        [[ $arg == kernel-symbol-map.output=type=local,dest=* ]] || exit 1
+        out=${arg##*dest=}
+        # Newer buildx prompts for a local dest that does not exist yet.
+        [[ -d $out ]] || exit 1
+        [[ $EMPTY_MAP == 1 ]] || echo map > "$out/kernel_symbol_map.json.gz"
+      fi
+    done
     echo "bake $* | $CACHE_TO $CACHE_FROM $CACHE_FROM_BASE_BRANCH $CACHE_FROM_MAIN" \
       >> "$CALLS" ;;
   "buildx build") echo "build $*" >> "$CALLS" ;;
 esac
 exit 0
+"""
+FAKE_AGENT = """#!/bin/bash
+if [[ "$1 $2 $3" == "artifact upload kernel_symbol_map.json.gz" ]]; then
+    [[ -s $3 ]] || echo missing >> "$CALLS"
+    echo "upload $3" >> "$CALLS"
+fi
 """
 # Writes the file asked for with -o (ci.hcl); fails anything else (IMDS).
 FAKE_CURL = """#!/bin/bash
@@ -41,7 +58,7 @@ def run_image_build(tmp_path: Path, tag: str, **env: str) -> tuple[int, list[str
         ("docker", FAKE_DOCKER),
         ("curl", FAKE_CURL),
         ("aws", "#!/bin/bash\n"),
-        ("buildkite-agent", "#!/bin/bash\n"),
+        ("buildkite-agent", FAKE_AGENT),
     ]:
         (fake / name).write_text(script)
         (fake / name).chmod(0o755)
@@ -107,3 +124,36 @@ def test_unknown_tag_suffix_fails_before_building(tmp_path):
     status, calls = run_image_build(tmp_path, "R/repo:c1-aarch64")
     assert status == 1
     assert calls == []
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_kernel_map_bakes_once_and_uploads_only_if_present(tmp_path, cached, empty):
+    status, calls = run_image_build(
+        tmp_path,
+        "R/repo:c1",
+        MANIFEST_STATUS="0" if cached else "1",
+        VLLM_KERNEL_SYMBOL_MAP="1",
+        EMPTY_MAP="1" if empty else "0",
+    )
+    assert status == 0
+    bake, *uploads = calls
+    assert ("test-ci" in bake.split()) is not cached
+    assert uploads == ([] if empty else ["upload kernel_symbol_map.json.gz"])
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_kernel_map_skipped_for_arm64_image(tmp_path, cached):
+    status, calls = run_image_build(
+        tmp_path,
+        "R/repo:c1-arm64",
+        MANIFEST_STATUS="0" if cached else "1",
+        VLLM_KERNEL_SYMBOL_MAP="1",
+    )
+    assert status == 0
+    bakes = [call for call in calls if call.startswith("bake")]
+    # Uncached: one image bake and no map target. Cached: nothing to bake.
+    assert len(bakes) == (0 if cached else 1)
+    assert all("test-ci-arm64" in bake.split() for bake in bakes)
+    assert not any("kernel-symbol-map" in call for call in calls)
+    assert not any(call.startswith("upload") for call in calls)

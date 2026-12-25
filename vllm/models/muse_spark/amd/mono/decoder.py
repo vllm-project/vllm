@@ -18,6 +18,7 @@ from torch import nn
 
 from vllm.config import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.utils import (
+    kv_connector_may_load_foreign_kv,
     unsupported_kv_connector_for_fused_decode,
 )
 from vllm.forward_context import get_forward_context
@@ -363,6 +364,8 @@ def deployment_refusals(
         reasons.append("weight transfer on")
     if reason := unsupported_kv_connector_for_fused_decode(vllm_config):
         reasons.append(reason)
+    elif kv_connector_may_load_foreign_kv(vllm_config):
+        reasons.append("KV connector with noncanonical KV")
     cache = vllm_config.cache_config
     if cache.cache_dtype not in BF16_KV_DTYPES + FP8_KV_DTYPES:
         reasons.append(f"kv_cache_dtype={cache.cache_dtype} (kernel: bf16, fp8_e4m3)")
