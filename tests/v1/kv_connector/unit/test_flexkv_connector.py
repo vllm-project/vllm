@@ -51,37 +51,21 @@ def _make_kv_cache_config() -> KVCacheConfig:
     return MagicMock(spec=KVCacheConfig)
 
 
-def _make_flexkv_module(
-    impl_mock: MagicMock,
-) -> tuple[types.ModuleType, types.ModuleType]:
-    """Build a fake `flexkv` package hierarchy that returns *impl_mock*
-    when `FlexKVConnectorV1Impl` is instantiated."""
-    flexkv_mod = types.ModuleType("flexkv")
-    integration_mod = types.ModuleType("flexkv.integration")
-    vllm_mod = types.ModuleType("flexkv.integration.vllm")
-    adapter_mod = types.ModuleType("flexkv.integration.vllm.vllm_v1_adapter")
-
-    # Make FlexKVConnectorV1Impl() return our mock instance.
-    FlexKVConnectorV1ImplCls = MagicMock(return_value=impl_mock)
-    adapter_mod.FlexKVConnectorV1Impl = FlexKVConnectorV1ImplCls  # type: ignore[attr-defined]
-
-    flexkv_mod.integration = integration_mod  # type: ignore[attr-defined]
-    integration_mod.vllm = vllm_mod  # type: ignore[attr-defined]
-    vllm_mod.vllm_v1_adapter = adapter_mod  # type: ignore[attr-defined]
-
-    return flexkv_mod, adapter_mod
+def _make_module(name: str, **attrs: object) -> types.ModuleType:
+    module = types.ModuleType(name)
+    module.__dict__.update(attrs)
+    return module
 
 
 def _install_flexkv_mock(impl_mock: MagicMock):
-    """Insert fake flexkv modules into sys.modules and return a context that
-    cleans them up afterwards."""
-    flexkv_mod, adapter_mod = _make_flexkv_module(impl_mock)
-    mods = {
-        "flexkv": flexkv_mod,
-        "flexkv.integration": flexkv_mod.integration,
-        "flexkv.integration.vllm": flexkv_mod.integration.vllm,
-        "flexkv.integration.vllm.vllm_v1_adapter": adapter_mod,
-    }
+    """Install a fake FlexKV package for the duration of the patch."""
+    adapter = _make_module(
+        _FLEXKV_ADAPTER, FlexKVConnectorV1Impl=MagicMock(return_value=impl_mock)
+    )
+    vllm = _make_module("flexkv.integration.vllm", vllm_v1_adapter=adapter)
+    integration = _make_module("flexkv.integration", vllm=vllm)
+    flexkv = _make_module("flexkv", integration=integration)
+    mods = {mod.__name__: mod for mod in (flexkv, integration, vllm, adapter)}
     return patch.dict(sys.modules, mods)
 
 

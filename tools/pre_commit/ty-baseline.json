@@ -2317,32 +2317,6 @@
         "lineCount": 1
       }
     ],
-    "tests/v1/kv_connector/unit/test_flexkv_connector.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 37,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 26,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 24,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 28,
-        "lineCount": 1
-      }
-    ],
     "tests/v1/kv_connector/unit/test_mooncake_store_hma_e2e.py": [
       {
         "rule": "missing-attribute",
