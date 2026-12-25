@@ -93,7 +93,7 @@ class CPUOffloadingSpec(OffloadingSpec):
         definitions: dict[str, OffloadingMetricMetadata] = {
             CPUOffloadingMetrics.HINT_ACTIONS: OffloadingCounterMetadata(
                 documentation=(
-                    "KV hint actions the CPU offloading tier acted on, labeled "
+                    "KV hint actions offloading managers acted on, labeled "
                     "by action type and outcome (applied, ignored, rejected)."
                 ),
                 labelnames=("action_type", "outcome"),
