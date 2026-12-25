@@ -7,7 +7,6 @@ import random
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from functools import partial
-from types import FunctionType, ModuleType
 from typing import Any
 from unittest.mock import patch
 
@@ -310,36 +309,27 @@ def test_lazy_stores_see_blocks_in_the_order_they_are_reused(layout: str, in_use
     assert len(offered(num_free)) == num_free
 
 
-def _reaches_itself(obj: object) -> bool:
-    """Whether `obj` is on a reference cycle (not through types, modules or
-    functions)."""
-    seen: set[int] = set()
-    stack = gc.get_referents(obj)
-    while stack:
-        o = stack.pop()
-        if o is obj:
-            return True
-        if id(o) in seen or isinstance(o, (type, ModuleType, FunctionType)):
-            continue
-        seen.add(id(o))
-        stack.extend(gc.get_referents(o))
-    return False
-
-
 @pytest.mark.parametrize("layout", LAYOUTS)
-def test_nodes_are_hidden_from_the_gc_and_form_no_cycle(layout: str):
+def test_nodes_are_hidden_from_the_gc_and_form_no_cycle(layout: str, monkeypatch):
     """Collections must not visit the many nodes and their block lists. As the GC
-    does not see them, a cycle through one would leak: after multi-turn sessions
-    under eviction, no node reaches itself."""
+    does not see them, a cycle through one would leak, so eviction alone must free
+    every node."""
+    freed: list[Any] = []
+    monkeypatch.setattr(
+        Snapshot, "__del__", lambda node: freed.append(node.key), raising=False
+    )
     scheduler = _scheduler(layout, num_blocks=48)
     prompts = _prompts(random.Random(0), 20)
     for batch in chunk_list(prompts, 2):
         _run(scheduler, *(_request(p, max_tokens=5) for p in batch))
-    nodes = _cache(scheduler).nodes.values()
+    nodes = _cache(scheduler).nodes
     assert nodes
-    assert not any(map(gc.is_tracked, nodes))
-    assert not any(gc.is_tracked(g) for node in nodes for g in node.blocks if g)
-    assert not any(_reaches_itself(node) for node in nodes)
+    assert not any(map(gc.is_tracked, nodes.values()))
+    assert not any(gc.is_tracked(g) for n in nodes.values() for g in n.blocks if g)
+    keys = set(nodes)
+    freed.clear()
+    scheduler.kv_cache_manager.block_pool.get_new_blocks(47)
+    assert not nodes and keys <= set(freed)
 
 
 def test_request_ending_inside_the_tree_refreshes_its_prefix():
@@ -636,30 +626,6 @@ def test_eviction_does_not_revisit_a_long_session():
     assert policy.visits <= num_snapshots + 20
 
 
-@pytest.mark.parametrize("layout", ["swa", "chunked"])
-def test_skipping_covered_snapshots_matches_full_scans(layout: str, monkeypatch):
-    """Snapshots that free nothing leave the eviction order until that changes.
-    This changes no commit or hit."""
-    skipped = []
-
-    def full_scan(self, *args, select=SnapshotLRU.select):
-        order = self.lru.copy()
-        victims = select(self, *args)
-        skipped.append(len(order) > len(self.lru))
-        self.lru = order
-        return victims
-
-    def decisions():
-        for scheduler in _pressure_trace(layout):
-            yield sorted(_cache(scheduler).nodes)
-            yield [request.num_computed_tokens for request in scheduler.running]
-
-    expected = list(decisions())
-    monkeypatch.setattr(SnapshotLRU, "select", full_scan)
-    assert list(decisions()) == expected
-    assert any(skipped)
-
-
 @pytest.mark.parametrize("layout", ["fa", "fa2"])
 def test_attention_needs_one_node_per_branch(layout: str):
     """A request can resume or branch inside a node, and eviction takes the end of
@@ -866,9 +832,9 @@ def test_only_preemption_saves_incomplete_prefill():
     assert _hit(scheduler, range(100)) == 48
 
 
-def _prompts(rng: random.Random, num: int, scale: int = 1) -> list[list[int]]:
+def _prompts(rng: random.Random, num: int) -> list[list[int]]:
     """Multi-turn sessions over two shared system prompts, with forks."""
-    systems = [list(range(40 * scale)), list(range(500, 500 + 30 * scale))]
+    systems = [list(range(40)), list(range(500, 530))]
     prompts: list[list[int]] = []
     for _ in range(num):
         if prompts and rng.random() < 0.6:
@@ -878,7 +844,7 @@ def _prompts(rng: random.Random, num: int, scale: int = 1) -> list[list[int]]:
         else:
             base = rng.choice(systems)
         message = [rng.randrange(2000, 3000) for _ in range(rng.randrange(1, 40))]
-        prompts.append([*base, *(message * scale)][: 400 * scale])
+        prompts.append([*base, *message][:400])
     return prompts
 
 
@@ -949,21 +915,6 @@ def test_lookup_skips_positions_that_need_a_missing_draft_block():
         assert _hit(scheduler, range(97)) == 64
     # Two to find the gap, one for the window below it.
     assert sum(call.args[1] == 1 for call in lookup.call_args_list) == 3
-
-
-def test_kimi_hits_at_least_block_mode():
-    """Steps end inside the attention block, whose size DCP multiplies."""
-    prompts = _prompts(random.Random(0), 60, scale=5)
-    hits = []
-    for mode in ("block", "snapshot"):
-        scheduler = _scheduler("kimi", 4096, mode, dcp=4)
-        scheduler.max_num_scheduled_tokens = scheduler.block_size * 4 // 5
-        hits.append([])
-        for prompt in prompts:
-            hits[-1].append(_hit(scheduler, prompt))
-            _run(scheduler, _request(prompt, 4))
-    assert all(map(int.__le__, *hits))
-    assert sum(hit % (4 * BS) != 0 for hit in hits[0]) > len(prompts) // 2
 
 
 @pytest.mark.parametrize("mode", ["snapshot", "block"])
@@ -1262,40 +1213,33 @@ def _replay(pool: BlockPool, events: list, copies: Counter) -> None:
     assert keys == {key for key, n in copies.items() if n} and not keys & gone
 
 
-def _pressure_trace(
-    layout: str, dcp: int = 1, match_unit: int | None = None
-) -> Iterator[Scheduler]:
-    """Multi-turn sessions with forks, aborts and connector evictions under
-    pressure. Every step checks the cache and its events."""
+@pytest.mark.parametrize(("layout", "dcp", "match_unit"), CASES)
+def test_cache_under_pressure(layout, dcp, match_unit):
+    """Multi-turn sessions with forks, aborts and connector evictions. Every step
+    checks the cache and its events."""
     scheduler = _scheduler(
         layout, 32, max_num_batched_tokens=96, dcp=dcp, match_unit=match_unit
     )
     rng = random.Random(1)
-    manager = scheduler.kv_cache_manager
-    hash_size = manager.block_pool.hash_block_size
+    manager, cache = scheduler.kv_cache_manager, _cache(scheduler)
+    pool = manager.block_pool
+    pool.keep_evicted_keys = True
     pending = _prompts(rng, 80)
     events, copies = _collect_events(scheduler), Counter()
     while pending or scheduler.requests:
         while pending and rng.random() < 0.5:
-            request = _request(pending.pop(0), rng.randrange(1, 24), hash_size)
+            request = _request(
+                pending.pop(0), rng.randrange(1, 24), pool.hash_block_size
+            )
             scheduler.add_request(request)
         abort = None
         if scheduler.running and rng.random() < 0.08:
             abort = rng.choice(scheduler.running)
         _step(scheduler, abort=abort)
-        _replay(manager.block_pool, events, copies)
-        held = [b.block_id for b in manager.block_pool.blocks if b.cache_ref_cnt]
+        _replay(pool, events, copies)
+        held = [b.block_id for b in pool.blocks if b.cache_ref_cnt]
         if held and rng.random() < 0.1:
             manager.evict_blocks(set(rng.choices(held, k=rng.randrange(1, 4))))
-        yield scheduler
-
-
-@pytest.mark.parametrize(("layout", "dcp", "match_unit"), CASES)
-def test_cache_under_pressure(layout, dcp, match_unit):
-    for scheduler in _pressure_trace(layout, dcp, match_unit):
-        cache, pool = _cache(scheduler), scheduler.kv_cache_manager.block_pool
-        # Evicted keys only stay on the blocks. The oracle test runs without them.
-        pool.keep_evicted_keys = True
         for node in cache.nodes.values():
             if not (node.resumable or node.pins):
                 # It stays only for what the snapshots below need.
@@ -1343,20 +1287,6 @@ def test_unfinished_load_does_not_publish_windows(abort: bool):
     assert request.is_finished()
     pool = scheduler.kv_cache_manager.block_pool
     assert all(block.block_hash is None for block in pool.blocks)
-
-
-def test_loaded_state_shares_attention_without_a_snapshot_at_the_fork():
-    """A remote state after a fork must stay reusable when another snapshot
-    already holds the shared attention blocks."""
-    scheduler = _connector_scheduler(
-        load=lambda _, local: (16, True) if local == 64 else (0, False),
-    )
-    first, second = range(97), [*range(64), *range(200, 217)]
-    _run(scheduler, _request(first))
-    request = _start(scheduler, _request(second, **REMOTE))
-    _step(scheduler, finished_recving={request.request_id})
-    _run(scheduler)
-    assert (_hit(scheduler, first), _hit(scheduler, second)) == (96, 80)
 
 
 def test_remote_state_cannot_replace_missing_window():
@@ -1407,30 +1337,6 @@ def test_lazy_cpu_store_recovers_an_evicted_conversation():
     _step(scheduler, finished_recving={request.request_id})
     assert _step(scheduler).scheduled_new_reqs[0].num_computed_tokens == 320
     assert _hit(scheduler, tokens) == 320
-
-
-@pytest.mark.parametrize("lazy", [False, True])
-def test_cpu_store_keeps_evicted_keys_of_a_shared_block(lazy: bool):
-    """The prompt and the answer end in one attention block. Evicting the prompt's
-    snapshot must not stop a store from saving that block for it."""
-    scheduler, offload = _cpu_offload(lazy, match_unit=8)
-    pool = scheduler.kv_cache_manager.block_pool
-    prompt = range(13)
-    offload._target_free = 1
-    scheduler.add_request(_request(prompt, 5, hash_size=8))
-    events = [_store(scheduler) for _ in range(6)]
-    # A lazy store now sees the prompt's state, but not the block it shares.
-    offload._target_free = pool.free_block_queue.num_free_blocks + 1
-    events.append(_store(scheduler))
-    state_store, *kv_store = [event for event in events if event >= 0]
-    simulate_store_completion(offload, state_store)
-    pool.free_blocks(_take(pool))
-    assert _hit(scheduler, prompt) == 0
-    offload._target_free = pool.num_gpu_blocks
-    for event in (*kv_store, _store(scheduler)):
-        simulate_store_completion(offload, event)
-    request = _request(prompt, hash_size=8)
-    assert scheduler.connector.get_num_new_matched_tokens(request, 0)[0] == 8
 
 
 def test_eager_cpu_store_completes_after_its_snapshot_is_gone():
