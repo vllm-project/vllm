@@ -291,6 +291,7 @@ def _dcp_prefill_worker(rank, init_method, interleave, context_lens, workspace_s
             )
             layer = MockMLAAttentionLayer(
                 impl=impl,
+                kv_cache_dtype=config.cache_config.cache_dtype,
                 num_heads=num_heads,
                 device=device,
                 kv_b_proj=projection,

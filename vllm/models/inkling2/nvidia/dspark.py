@@ -89,10 +89,11 @@ def all_reduce_add_rmsnorm(
         get_fi_ar_workspace,
     )
 
+    max_num_tokens = fi_ar.max_num_tokens(x.shape[1], x.dtype)
     workspace = get_fi_ar_workspace(
         fi_ar.world_size,
         fi_ar.rank,
-        fi_ar.max_num_tokens,
+        max_num_tokens,
         x.shape[1],
         x.dtype,
         fi_ar.group,
@@ -109,7 +110,7 @@ def all_reduce_add_rmsnorm(
         world_size=fi_ar.world_size,
         launch_with_pdl=True,
         fp32_acc=True,
-        max_token_num=fi_ar.max_num_tokens,
+        max_token_num=max_num_tokens,
         pattern_code=flashinfer_comm.AllReduceFusionPattern.kARResidualRMSNorm,
     )
     return x

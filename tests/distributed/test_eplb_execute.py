@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import random
+import time
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -13,22 +15,66 @@ import vllm.distributed.eplb.rebalance_execute as rebalance_exec
 import vllm.utils.gpu_sync_debug as gsd
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.eplb.eplb_communicator import (
+    NixlEplbCommunicator,
     create_eplb_communicator,
     has_nixl,
 )
 from vllm.distributed.eplb.rebalance_execute import (
+    copy_rows,
     move_from_buffer,
     rearrange_expert_weights_inplace,
     transfer_layer,
 )
 from vllm.distributed.parallel_state import (
     ensure_model_parallel_initialized,
+    get_pp_group,
     get_tp_group,
 )
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.platforms import current_platform
 
 from .eplb_utils import distributed_run, set_env_vars_and_device
+
+
+def _test_nixl_disconnect_releases_peer_metadata(env, world_size):
+    set_env_vars_and_device(env)
+    with set_current_vllm_config(VllmConfig()):
+        ensure_model_parallel_initialized(
+            tensor_model_parallel_size=world_size, pipeline_model_parallel_size=1
+        )
+    group = get_tp_group()
+    rank = group.rank_in_group
+    weights = [[torch.full((2, 16), float(rank), device="cuda")]]
+    buffer = [torch.empty_like(weights[0][0])]
+    communicator = create_eplb_communicator(group, "nixl", weights, buffer)
+    assert isinstance(communicator, NixlEplbCommunicator)
+    old = torch.arange(world_size * 2).reshape(1, -1)
+    target = old.roll(2, dims=1)
+    rearrange_expert_weights_inplace(
+        old, target, weights, buffer, group.device_group, communicator
+    )
+    torch.testing.assert_close(
+        weights[0][0], torch.full_like(weights[0][0], float((rank - 1) % world_size))
+    )
+    peer = (rank - 1) % world_size
+    agent = communicator._remote_agents[peer]
+    assert communicator._nixl_wrapper.check_remote_metadata(agent)
+    communicator.disconnect_ranks([peer])
+    assert not communicator._nixl_wrapper.check_remote_metadata(agent)
+    assert peer not in communicator._remote_agents
+    assert peer not in communicator._remote_send_meta
+    communicator.disconnect_ranks([peer])
+    for remaining in communicator._remote_agents.values():
+        assert communicator._nixl_wrapper.check_remote_metadata(remaining)
+
+
+@pytest.mark.skipif(not has_nixl(), reason="Requires NIXL")
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_nixl_disconnect_releases_peer_metadata_after_reshuffle(world_size):
+    """Disconnect invalidates a mapped peer without dropping surviving peers."""
+    if torch.accelerator.device_count() < world_size:
+        pytest.skip(f"Need at least {world_size} CUDA GPUs")
+    distributed_run(_test_nixl_disconnect_releases_peer_metadata, world_size)
 
 
 def test_async_eplb_worker_stops_before_model_teardown(
@@ -636,6 +682,22 @@ def _test_async_transfer_layer_without_mtp_worker(
     )
 
 
+def _queue_gpu_work(weights: list[torch.Tensor], buffer: list[torch.Tensor]) -> None:
+    """Leave about one second of work queued on the current stream, so copies
+    out of the expert buffer are still pending when the next layer's transfer
+    starts, as when the GPU lags behind the host."""
+    # Run the copy kernel once so its one-time setup does not hide the race.
+    copy_rows(buffer, [0], weights, [0])
+    busy = torch.randn(4096, 4096, device=weights[0].device)
+    torch.mm(busy, busy)
+    torch.accelerator.current_stream().synchronize()
+    start = time.perf_counter()
+    torch.mm(busy, busy)
+    torch.accelerator.current_stream().synchronize()
+    for _ in range(int(1.0 / (time.perf_counter() - start)) + 1):
+        torch.mm(busy, busy)
+
+
 def _test_rearrange_expert_weights_with_redundancy(
     env,
     world_size,
@@ -643,6 +705,7 @@ def _test_rearrange_expert_weights_with_redundancy(
     num_local_experts,
     num_logical_experts,
     eplb_communicator: str,
+    busy_gpu: bool = False,
 ) -> None:
     # Initialize model parallel (using tensor parallel as an entrypoint
     # to expert parallel)
@@ -703,6 +766,9 @@ def _test_rearrange_expert_weights_with_redundancy(
             expert_buffer=expert_buffer,
         )
         expert_buffer = communicator.owned_expert_buffer or expert_buffer
+
+        if busy_gpu:
+            _queue_gpu_work(expert_weights[0], expert_buffer)
 
         # Execute weight rearrangement
         rearrange_expert_weights_inplace(
@@ -796,6 +862,28 @@ def test_rearrange_expert_weights_with_redundancy(
         num_local_experts,
         num_logical_experts,
         eplb_communicator,
+    )
+
+
+def test_rearrange_expert_weights_nixl_with_busy_gpu():
+    """NIXL READs are issued from the host, so they must not land in the expert
+    buffer while copies out of it are still queued on the stream."""
+    world_size = 2
+    if not has_nixl():
+        pytest.skip("NIXL is not available")
+    if not current_platform.is_cuda():
+        pytest.skip("requires CUDA")
+    if torch.accelerator.device_count() < world_size:
+        pytest.skip(f"Need at least {world_size} GPUs to run the test")
+    # 2 layers, 3 experts per GPU, 4 logical experts
+    distributed_run(
+        _test_rearrange_expert_weights_with_redundancy,
+        world_size,
+        2,
+        3,
+        4,
+        "nixl",
+        True,
     )
 
 
@@ -1037,6 +1125,60 @@ def test_rearrange_expert_weights_profile_mode(world_size):
         _test_rearrange_expert_weights_profile_mode,
         world_size,
     )
+
+
+def _test_profile_rearrange_uneven_models_per_pp_stage(env, world_size) -> None:
+    # A short timeout turns a cross-stage hang into a watchdog failure.
+    set_env_vars_and_device(env, timeout=timedelta(seconds=60))
+    config = VllmConfig()
+    config.parallel_config.tensor_parallel_size = 2
+    config.parallel_config.pipeline_parallel_size = world_size // 2
+
+    with set_current_vllm_config(config):
+        ensure_model_parallel_initialized(
+            tensor_model_parallel_size=2,
+            pipeline_model_parallel_size=world_size // 2,
+        )
+        ep_group = get_tp_group()
+        device = torch.device("cuda", torch.accelerator.current_device_index())
+        num_layers, num_local_experts = 2, 2
+        num_physical = 2 * num_local_experts
+        indices = create_expert_indices_with_redundancy(
+            num_layers,
+            num_physical // 2,
+            num_physical,
+            create_redundancy_config(num_physical // 2, num_physical),
+        )
+        weights = create_expert_weights(
+            num_layers, num_local_experts, [32], ep_group.rank_in_group, device, indices
+        )
+        buffer = [torch.empty_like(w) for w in weights[0]]
+        communicator = create_eplb_communicator_or_raise(
+            group_coordinator=ep_group,
+            backend="torch_nccl",
+            expert_weights=weights,
+            expert_buffer=buffer,
+        )
+        # The last PP stage also holds an EPLB-managed MTP drafter.
+        pp_group = get_pp_group()
+        for _ in range(2 if pp_group.is_last_rank else 1):
+            rearrange_expert_weights_inplace(
+                indices,
+                indices,
+                weights,
+                buffer,
+                ep_group.device_group,
+                communicator,
+                is_profile=True,
+            )
+        torch.accelerator.synchronize()
+
+
+def test_profile_rearrange_uneven_models_per_pp_stage():
+    """PP stages with different EPLB model counts finish profiling (#71119)."""
+    if torch.accelerator.device_count() < 4:
+        pytest.skip("Need at least 4 GPUs to run the test")
+    distributed_run(_test_profile_rearrange_uneven_models_per_pp_stage, 4)
 
 
 def _test_eplb_communicator_pipeline_parallel(env, world_size, backend):
