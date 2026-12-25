@@ -249,12 +249,16 @@ class MooncakeEmbeddingStoreBackend:
                     return
                 safe = False
                 failure = None
+                failures: dict[str, BaseException] = {}
                 try:
                     if staged is None:
                         for identifier, (_, save), _ in selected:
-                            self._save(
-                                make_embedding_key(self.namespace, identifier), save
-                            )
+                            try:
+                                self._save(
+                                    make_embedding_key(self.namespace, identifier), save
+                                )
+                            except (EmbeddingStoreOperationError, OSError) as error:
+                                failures[identifier] = error
                     else:
                         keys = [
                             make_embedding_key(self.namespace, x[0]) for x in selected
@@ -281,12 +285,13 @@ class MooncakeEmbeddingStoreBackend:
                     # Keep the lease and its accounting until process exit.
                     self.store_client._poison([staged, release])
                 finally:
-                    for _, (future, save), _ in selected:
+                    for identifier, (future, save), _ in selected:
                         save.release()
-                        if failure is None:
+                        error = failures.get(identifier, failure)
+                        if error is None:
                             future.set_result(None)
                         else:
-                            future.set_exception(failure)
+                            future.set_exception(error)
                     if release is not None:
                         release(safe)
                     if safe and pool_charge:
