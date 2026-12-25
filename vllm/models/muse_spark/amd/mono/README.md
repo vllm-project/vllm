@@ -16,7 +16,7 @@ cover run vLLM's stock path.
   (shuffled weights and scales), the fused QK-norm / RoPE / KV insert,
   `ROCM_AITER_FA` with a bf16 or fp8 (`--kv-cache-dtype fp8` / `fp8_e4m3`)
   KV cache in the LBHNC layout (block size 16),
-  DSpark with 7 draft tokens, no LoRA, sleep mode or weight transfer, no KV
+  DSpark or DFlash2 with 7 draft tokens, no LoRA, sleep mode or weight transfer, no KV
   connector or offloading.
 - Steps (checked every forward; anything else runs stock): uniform decode
   verify batches of 1-16 requests x 8 tokens, FULL CUDA graph or eager.
@@ -47,6 +47,13 @@ layer's attention impl, and for sliding-window layers vLLM's window (2047, 0)
 (only blocks inside the window are read). The builds stage block ids for up
 to 1M keys a request; with a larger `max_model_len` every layer runs vLLM's
 op. 40-128 rows keep vLLM's op.
+
+DFlash2 draft layers: a draft step of 1 or 2 requests (8 query rows each) runs the
+5 draft layers and the final norm as one launch (`kernels/dflash2.py`, host side
+`dflash2.py`); other draft steps, and drafts of another shape, run vLLM's layers.
+A rank computes an eighth of the replicated convolution coefficients and owns an
+eighth of the residual columns, so all ranks hold the same bits. The context K / V
+is written by vLLM on every path.
 
 ## Contract with vLLM
 
