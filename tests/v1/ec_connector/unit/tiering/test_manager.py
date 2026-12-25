@@ -315,7 +315,12 @@ def test_shutdown_drains_prefetch_and_releases_ready_reservations():
 
 
 @pytest.fixture
-def indexed_scheduler(tmp_path, request):
+def full_filesystem():
+    return False
+
+
+@pytest.fixture
+def indexed_scheduler(tmp_path, request, full_filesystem):
     """Real local config, mmap, index, executor and scheduler."""
     from transformers import LlamaConfig
 
@@ -356,21 +361,21 @@ def indexed_scheduler(tmp_path, request):
     ec_config.mm_encoder_output_widths = getattr(request, "param", None) or {
         "image": 32
     }
+    file_size = 2 * ec_config.mm_encoder_output_widths["image"] * 2
     ec_config.ec_connector_extra_config = {
         "ec_cpu_bytes": 1 << 20,
         "secondary_tiers": [
             {
                 "type": "fs",
                 "root_dir": str(tmp_path),
-                "capacity_bytes": 2 << 20,
+                "capacity_bytes": file_size if full_filesystem else 2 << 20,
                 "n_read_threads": 1,
                 "n_write_threads": 1,
             }
         ],
     }
     digest = ECTieringScheduler._build_namespace(config).digest()
-    file_size = 2 * ec_config.mm_encoder_output_widths["image"] * 2
-    for identifier in ("A", "B"):
+    for identifier in ("A",) if full_filesystem else ("A", "B"):
         key = build_ec_cache_key(digest, identifier, "image", 2, file_size)
         path = get_ec_entry_path(tmp_path, digest, key)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1154,3 +1159,37 @@ def test_default_connector_hooks_preserve_cpu_cache(indexed_scheduler):
         assert entry.ready and entry.evictable
     finally:
         connector.shutdown()
+
+
+@pytest.mark.parametrize("full_filesystem", [False, True], ids=["room", "full"])
+def test_gpu_republish_writes_through_to_filesystem(
+    indexed_scheduler, tmp_path, full_filesystem
+):
+    from vllm.distributed.ec_transfer.ec_connector.cpu.common import ECCPUWorkerMetadata
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.outputs import ECConnectorOutput
+
+    scheduler = indexed_scheduler
+    request = image_request("hot")
+    scheduler.bind_encoder_cache_query(lambda req, i: req.get_num_encoder_embeds(i))
+    scheduler.on_new_request(request)
+    assert scheduler.ensure_cache_available(request, 0, {"hot"})
+    step = SchedulerOutput.make_empty()
+    step.num_scheduled_tokens[request.request_id] = 2
+    meta = scheduler.build_connector_meta(step)
+    assert set(meta.saves) == {"hot"}
+    before = set(tmp_path.rglob("*.ec"))
+    worker = ECCPUWorkerMetadata(completed_saves=["hot"])
+    scheduler.update_connector_output(
+        ECConnectorOutput(ec_connector_worker_meta=worker)
+    )
+    filesystem = scheduler._filesystem
+    assert filesystem is not None
+    filesystem.drain()
+    scheduler._tiering_manager.poll()
+    assert scheduler.has_cache_item("hot")
+    after = set(tmp_path.rglob("*.ec"))
+    assert len(after - before) == 1
+    assert len(before - after) == int(full_filesystem)
+    scheduler.request_finished(request)
+    assert scheduler._cache.get("hot").evictable
