@@ -44,6 +44,9 @@ Implementor contracts
 - Messages may arrive from unknown peers (new inbound connections).
   The transport creates a ControlConnection and returns it from poll()
   with the first message(s) already in its recv() buffer.
+- A peer that reconnects arrives as a new inbound connection. poll() marks
+  the connection it replaces dead before returning it, and nothing the peer
+  sent on the old connection reaches the new one.
 """
 
 from __future__ import annotations

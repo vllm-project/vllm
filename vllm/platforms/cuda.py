@@ -6,7 +6,6 @@ pynvml. However, it should not initialize cuda context.
 
 from __future__ import annotations
 
-import contextlib
 import os
 import platform
 from collections.abc import Callable
@@ -20,7 +19,7 @@ from torch.distributed.distributed_c10d import is_nccl_available
 from typing_extensions import ParamSpec
 
 # import custom ops, trigger op registration
-import vllm._C_stable_libtorch  # noqa
+import vllm._C  # noqa
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.utils.import_utils import import_pynvml
@@ -278,18 +277,6 @@ class CudaPlatformBase(Platform):
     @classmethod
     def is_confidential_compute(cls) -> bool:
         return _detect_confidential_compute()
-
-    @classmethod
-    def import_kernels(cls) -> None:
-        """Import CUDA kernel extensions (_C_stable_libtorch)."""
-        try:
-            import vllm._C_stable_libtorch  # noqa: F401
-        except ImportError as e:
-            logger.warning_once(
-                "Failed to import from vllm._C_stable_libtorch: %s", repr(e)
-            )
-        with contextlib.suppress(ImportError):
-            import vllm._moe_C_stable_libtorch  # noqa: F401
 
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
@@ -805,6 +792,12 @@ class CudaPlatformBase(Platform):
     def is_arch_support_pdl(cls) -> bool:
         return cls.has_device_capability(90)
 
+    @classmethod
+    def get_accelerator_view_from_cpu_tensor(
+        cls, cpu_tensor: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.ops._C.get_cuda_view_from_cpu_tensor(cpu_tensor)
+
 
 # NVML utils
 # Note that NVML is not affected by `CUDA_VISIBLE_DEVICES`,
@@ -821,12 +814,52 @@ class NvmlCudaPlatform(CudaPlatformBase):
             return pynvml.nvmlDeviceGetIndex(handle)
 
     @classmethod
+    def _get_mig_handle(cls, device_id: int, *, visible: bool = False):
+        """Return the handle of a MIG device, or None for a full GPU."""
+        control_ids = os.environ.get(cls.device_control_env_var, "").split(",")
+        if not any(i.startswith("MIG-") for i in control_ids):
+            return None
+        if not visible:
+            device_id = cls.logical_device_id_to_visible_device_id(device_id)
+        control_id = control_ids[device_id]
+        if not control_id.startswith("MIG-"):
+            return None
+        return pynvml.nvmlDeviceGetHandleByUUID(control_id)
+
+    @classmethod
+    def _get_gpu_handle(cls, device_id: int, *, visible: bool = False):
+        """Return the handle of a GPU, which for a MIG device is its parent.
+
+        The physical ID of a MIG device is its slot within the parent, so it
+        cannot be used to look up the parent by index.
+        """
+        mig_handle = cls._get_mig_handle(device_id, visible=visible)
+        if mig_handle is not None:
+            return pynvml.nvmlDeviceGetDeviceHandleFromMigDeviceHandle(mig_handle)
+        if visible:
+            physical_device_id = cls.visible_device_id_to_physical_device_id(device_id)
+        else:
+            physical_device_id = cls.device_id_to_physical_device_id(device_id)
+        if physical_device_id > 0 and pynvml.nvmlDeviceGetCount() == 1:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+            if cls._is_mig_enabled(handle):
+                return handle  # An unnamed MIG device of the only GPU.
+        return pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
+
+    @classmethod
+    def _is_mig_enabled(cls, handle) -> bool:
+        try:
+            current_mode, _ = pynvml.nvmlDeviceGetMigMode(handle)
+        except pynvml.NVMLError:
+            return False  # The GPU does not support MIG.
+        return current_mode == pynvml.NVML_DEVICE_MIG_ENABLE
+
+    @classmethod
     @cache
     @with_nvml_context
     def get_device_capability(cls, device_id: int = 0) -> DeviceCapability | None:
         try:
-            physical_device_id = cls.visible_device_id_to_physical_device_id(device_id)
-            handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
+            handle = cls._get_gpu_handle(device_id, visible=True)
             major, minor = pynvml.nvmlDeviceGetCudaComputeCapability(handle)
             return DeviceCapability(major=major, minor=minor)
         except RuntimeError:
@@ -851,21 +884,24 @@ class NvmlCudaPlatform(CudaPlatformBase):
     @classmethod
     @with_nvml_context
     def get_device_name(cls, device_id: int = 0) -> str:
-        physical_device_id = cls.device_id_to_physical_device_id(device_id)
-        return cls._get_physical_device_name(physical_device_id)
+        return pynvml.nvmlDeviceGetName(cls._get_gpu_handle(device_id))
 
     @classmethod
     @with_nvml_context
     def get_device_uuid(cls, device_id: int = 0) -> str:
-        physical_device_id = cls.device_id_to_physical_device_id(device_id)
-        handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
+        handle = cls._get_gpu_handle(device_id)
         return pynvml.nvmlDeviceGetUUID(handle)
 
     @classmethod
     @with_nvml_context
     def get_device_total_memory(cls, device_id: int = 0) -> int:
-        physical_device_id = cls.device_id_to_physical_device_id(device_id)
-        handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
+        handle = cls._get_mig_handle(device_id)
+        if handle is None:
+            handle = cls._get_gpu_handle(device_id)
+            if cls._is_mig_enabled(handle):
+                # CUDA picked a MIG device that the env var does not name.
+                visible_id = cls.logical_device_id_to_visible_device_id(device_id)
+                return int(cuda_get_device_properties(visible_id, ("total_memory",))[0])
         try:
             return int(pynvml.nvmlDeviceGetMemoryInfo(handle).total)
         except pynvml.NVMLError:
@@ -908,8 +944,7 @@ class NvmlCudaPlatform(CudaPlatformBase):
     @with_nvml_context
     def get_device_numa_node(cls, device_id: int = 0) -> int | None:
         """Get the NUMA node ID for a GPU device."""
-        physical_device_id = cls.device_id_to_physical_device_id(device_id)
-        handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
+        handle = cls._get_gpu_handle(device_id)
 
         try:
             numa_node = pynvml.nvmlDeviceGetNumaNodeId(handle)

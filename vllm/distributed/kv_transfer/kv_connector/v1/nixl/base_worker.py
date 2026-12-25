@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
@@ -59,6 +59,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     ReqMeta,
     TransferHandle,
     compute_nixl_compatibility_hash,
+    get_nixl_compatibility_factors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
     NixlKVConnectorStats,
@@ -106,6 +107,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
     KVCacheSpec,
+    KVCacheViews,
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
@@ -197,8 +199,40 @@ class _RemoteStage:
     local_descs: _LocalDescs | None = None
 
 
+class DeferredBlockRelease:
+    """Report requests only after the GPU work queued when they were handed in
+    has completed: an event recorded on the current stream, polled with
+    Event.query() so nothing blocks.
+
+    With a host-pinned KV cache, a receive that queues post-processing kernels
+    (block-size or heterogeneous-attention conversion) is reported done only once
+    they finish: the report can free an aborted request's blocks, and a zero-copy
+    pull could otherwise land in them while the kernels still run. Blocks of
+    finished requests need no guard here: the scheduler frees them only after the
+    output of their last step (see KVConnectorBase_V1.has_unordered_loads)."""
+
+    def __init__(self) -> None:
+        self._pending: list[tuple[ReqId, torch.cuda.Event]] = []
+
+    def on_step(self, finished: Collection[ReqId]) -> None:
+        if not finished:
+            return
+        event = torch.cuda.Event()
+        event.record()
+        self._pending.extend((req_id, event) for req_id in finished)
+
+    def ready(self) -> set[ReqId]:
+        done = {req_id for req_id, event in self._pending if event.query()}
+        if done:
+            self._pending = [p for p in self._pending if p[0] not in done]
+        return done
+
+
 class NixlBaseConnectorWorker:
     """Base implementation of Worker side methods shared by pull and push."""
+
+    # Created in __init__ with a host-pinned KV cache (see DeferredBlockRelease).
+    deferred_recv_report: DeferredBlockRelease | None = None
 
     # Transfer mode included in the NIXL compatibility hash so that a push
     # (WRITE) connector and a pull (READ) connector never handshake together.
@@ -451,25 +485,27 @@ class NixlBaseConnectorWorker:
     def _compat_backend_name(self) -> str:
         """Attention backend name folded into the compatibility hash.
 
-        Backends of indexer caches do not count: a model may build indexers on
-        some layers only, so a PP stage may start on, or hold only, layers
-        without one.
+        Only backends of attention KV caches count: every PP stage holds some,
+        while other caches (Mamba/SSM states, indexer keys) may sit on some
+        layers only, so a stage may start on, or hold none of, their layers.
         """
-        indexer_layers = [
+        other_layers = [
             name
             for group in self.kv_cache_config.kv_cache_groups
             for name, spec in group.kv_cache_specs.items()
-            if isinstance(spec, AttentionSpec)
-            and spec.cache_role is SparseCacheRole.INDEXER
+            if not isinstance(spec, AttentionSpec)
+            or spec.cache_role is SparseCacheRole.INDEXER
         ]
         layer_type = cast(type[Any], AttentionLayerBase)
-        indexer_backends = {
+        other_backends = {
             layer.get_attn_backend()
             for layer in get_layers_from_vllm_config(
-                self.vllm_config, layer_type, indexer_layers
+                self.vllm_config, layer_type, other_layers
             ).values()
         }
-        backends = [b for b in self.attn_backends if b not in indexer_backends]
+        backends = [
+            b for b in self.attn_backends if b not in other_backends
+        ] or self.attn_backends
         if self._supports_pp_hma and self._has_packed_cache:
             # PP can reorder the same backends across stages of a packed model.
             return ",".join(sorted({backend.get_name() for backend in backends}))
@@ -614,9 +650,15 @@ class NixlBaseConnectorWorker:
         )
 
         self.kv_cache_config = kv_cache_config
+        # The whole model's groups, so a group with no layer on this stage still
+        # has a spec type.
+        global_transfer_groups = [
+            kv_cache_config.global_kv_cache_groups[group_id]
+            for group_id in kv_cache_config.transfer_group_ids
+        ]
         transfer_block_sizes = [
             group.block_size
-            for group in kv_cache_config.transfer_groups
+            for group in global_transfer_groups
             if not _is_ssm_spec(get_representative_spec_type(group))
             and not issubclass(group.manager_cls, CircularBufferManager)
         ]
@@ -809,7 +851,22 @@ class NixlBaseConnectorWorker:
                 f"{self.device_type} with {self.kv_buffer_device} kv_buffer "
                 "is not supported."
             )
+        if (
+            vllm_config.cache_config.kv_cache_host_pinned
+            and self.kv_buffer_device == "cuda"
+        ):
+            # CUDA tensors backed by host-pinned memory: register them as DRAM
+            # so UCX takes the plain ibv_reg_mr path, no GDR and no staging.
+            nixl_memory_type = "DRAM"
         self.nixl_memory_type = nixl_memory_type
+        # Receives that queue post-processing kernels are reported once those
+        # finish: the report can free an aborted request's blocks.
+        self.deferred_recv_report = (
+            DeferredBlockRelease()
+            if vllm_config.cache_config.kv_cache_host_pinned
+            and self.kv_buffer_device == "cuda"
+            else None
+        )
 
         # Note: host xfer buffer ops when use_host_buffer is True
         self.copy_blocks: CopyBlocksOp | None = None
@@ -843,14 +900,8 @@ class NixlBaseConnectorWorker:
             ):
                 raise NotImplementedError(
                     "NixlConnector (pull) supports pipeline_parallel_size > 1 with "
-                    "hybrid KV cache layouts (HMA) only for attention KV without "
-                    "MLA or CSA-linear caches; use NixlPushConnector for those."
-                )
-            if self._has_mamba and self._TRANSFER_MODE != "push":
-                raise NotImplementedError(
-                    "NixlConnector (pull) does not support pipeline_parallel_size "
-                    "> 1 with Mamba/SSM hybrid KV cache layouts; use "
-                    "NixlPushConnector for those."
+                    "hybrid KV cache layouts (HMA) only without MLA or CSA-linear "
+                    "caches; use NixlPushConnector for those."
                 )
             # A stage of SSM layers alone has no kernel blocks, so its block
             # geometry cannot match a decoder that also holds attention.
@@ -858,7 +909,7 @@ class NixlBaseConnectorWorker:
                 isinstance(spec, MambaSpec) for spec in self._layer_specs.values()
             ):
                 raise NotImplementedError(
-                    "NixlPushConnector requires every pipeline stage of a "
+                    "NIXL connectors require every pipeline stage of a "
                     "Mamba/SSM hybrid to hold an attention layer."
                 )
             # Decode-side PP is unsupported for push (completions counted per
@@ -977,13 +1028,12 @@ class NixlBaseConnectorWorker:
         self._logical_num_blocks = getattr(self, "_logical_num_blocks", self.num_blocks)
 
         self._group_spec_types = tuple(
-            get_representative_spec_type(g)
-            for g in self.kv_cache_config.transfer_groups
+            get_representative_spec_type(g) for g in global_transfer_groups
         )
         # MLA drafts running at DCP=1 under a DCP target: a DCP peer holds
         # them in full on every rank.
         self._dcp_replicated_groups = get_dcp_replicated_group_ids(
-            self.kv_cache_config.transfer_groups
+            global_transfer_groups
         )
         # Per region, the length of its blocks.
         self.block_len_per_layer = list[int]()
@@ -1145,14 +1195,17 @@ class NixlBaseConnectorWorker:
                     self.enforce_compat_hash
                     and handshake_payload.compatibility_hash != self.compat_hash
                 ):
+                    local_factors = get_nixl_compatibility_factors(
+                        self.vllm_config,
+                        self._compat_backend_name(),
+                        transfer_mode=self._TRANSFER_MODE,
+                    )
                     raise RuntimeError(
                         f"NIXL compatibility hash mismatch. "
                         f"Local: {self.compat_hash}, "
                         f"Remote: {handshake_payload.compatibility_hash}. "
-                        f"Prefill and decode instances have incompatible "
-                        f"configurations. This may be due to: different vLLM versions,"
-                        f" models, dtypes, KV cache layouts, attention backends, etc. "
-                        f"Both instances must use identical configurations."
+                        f"Local factors: {local_factors}. "
+                        f"Compare with the remote factors logged at DEBUG. "
                         f"Disable this check using "
                         f'--kv-transfer-config \'{{"kv_connector_extra_config": '
                         f'{{"enforce_handshake_compat": false}}}}\''
@@ -1458,30 +1511,17 @@ class NixlBaseConnectorWorker:
 
         fut.add_done_callback(request_ready)
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: KVCacheViews):
         """Register the KV Cache data in nixl."""
-        # The allocator views each layer's cache in the blocks its kernels
-        # use, which may split a logical block; read how many per cache group.
-        group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+        # Regions are arrays of the kernel blocks the attention kernels split a
+        # cache group's blocks into (hybrid MLA+SSM splits attention, not SSM).
         config = self.kv_cache_config
-        group_num_blocks = [
-            (config.hisparse_host_num_blocks if group.host_resident else 0)
-            or config.num_blocks
-            for group in config.transfer_groups
+        memory = kv_caches.memory
+        self._physical_blocks_per_group = [
+            config.kv_cache_groups[group_id].block_size
+            // kv_caches.kernel_block_sizes[group_id]
+            for group_id in config.transfer_group_ids
         ]
-        physical_blocks_per_group = [1] * len(group_num_blocks)
-        for name, cache in kv_caches.items():
-            group_id = group_by_layer.get(name)
-            if group_id is not None and name in self._layer_specs and cache.ndim > 1:
-                physical_blocks_per_group[group_id] = max(
-                    1, cache.shape[0] // group_num_blocks[group_id]
-                )
-        # Per-group ratios come from #65232 (needed for hybrid MLA+SSM where
-        # attention is kernel-split and SSM is not). Scalar block_size /
-        # num_blocks / _physical_blocks_per_logical_kv_block are already set
-        # by #61452's _sync_block_size_with_kernel in __init__ — do not
-        # re-divide here (that double-applies and collapses block_size).
-        self._physical_blocks_per_group = physical_blocks_per_group
         self.transfer_topo = TransferTopology(
             tp_rank=self.transfer_tp_rank,
             tp_size=self.transfer_tp_size,
@@ -1532,7 +1572,6 @@ class NixlBaseConnectorWorker:
             self.use_host_buffer,
         )
 
-        registration_ranges: dict[tuple[int, str], tuple[int, int, int]] = {}
         layout = KVCacheLayout[self.kv_cache_layout].layer_view_order
         region_mem_types: list[str] = []
         base_addrs: list[int] = []
@@ -1560,10 +1599,6 @@ class NixlBaseConnectorWorker:
         )
         for layer_name in layer_names:
             cache = xfer_buffers[layer_name]
-            # NOTE (NickLucche) Hybrid SSM mamba/FA physical page_size may differ when
-            # kernel requires a specific block size. This leads to SSM and FA layers
-            # having different num_blocks.
-            # `_physical_blocks_per_group` ratio is used to adjust for this.
             layer_spec = self._layer_specs.get(layer_name)
             if layer_spec is None:
                 logger.debug(
@@ -1573,84 +1608,46 @@ class NixlBaseConnectorWorker:
                 )
                 continue
             group_id = self.kv_cache_config.transfer_group_index_by_layer[layer_name]
-            group = self.kv_cache_config.transfer_groups[group_id]
             physical_blocks = self._physical_blocks_per_group[group_id]
-            block_len = layer_spec.page_size_bytes // physical_blocks
-            num_blocks = group_num_blocks[group_id] * physical_blocks
             logger.debug(
                 "Registering layer %s with cache shape: %s", layer_name, cache.shape
             )
-            storage = cache.untyped_storage()
+            if self.use_host_buffer:
+                # Our own staging copy of the layer: compact blocks.
+                base_addr = cache.data_ptr()
+                block_stride = block_len = cache.stride(0) * cache.element_size()
+                num_blocks = cache.shape[0]
+                contiguous = True
+            else:
+                # A page of several spans (heads apart) starts at its first.
+                page_spans = memory.layer_spans[layer_name]
+                pool = page_spans[0].pool
+                base_addr = memory.address(page_spans[0])
+                block_stride = page_spans[0].block_stride // physical_blocks
+                block_len = sum(s.length for s in page_spans) // physical_blocks
+                num_blocks = config.pool_num_blocks(pool) * physical_blocks
+                contiguous = len(page_spans) == 1
             if cache.device.type == "cpu":
                 mem_type = "DRAM"
-                region_device_id = 0
             else:
                 mem_type = self.nixl_memory_type
-                region_device_id = max(cache.get_device(), 0)
-                self.device_id = region_device_id
-            if group.host_resident:
-                registration_base = cache.data_ptr()
-                registration_len = cache.nbytes
-            else:
-                registration_base = storage.data_ptr()
-                registration_len = storage.nbytes()
-            registration_ranges.setdefault(
-                (registration_base, mem_type),
-                (
-                    registration_base,
-                    registration_base + registration_len,
-                    region_device_id,
-                ),
-            )
-
-            # When there's a mismatch between kbs<>bs, we rely on HMA to ensure
-            # caches are either [NB, PS] or [NB*r, PS/r] where r is bs/kbs.
-            if physical_blocks == 1 and cache.shape[0] < num_blocks:
-                raise AssertionError(
-                    "KV cache tensor has too few "
-                    f"blocks; layer={layer_name}, "
-                    f"expected_num_blocks={num_blocks}, "
-                    f"cache_shape={tuple(cache.shape)}, "
-                    f"cache_stride={tuple(cache.stride())}, "
-                    f"layer_spec={type(layer_spec).__name__}, "
-                    f"backend={self.backend_name}, "
-                    "all_backends="
-                    f"{[backend.get_name() for backend in self.attn_backends]}, "
-                    f"kv_cache_layout={self.kv_cache_layout}"
-                )
-
-            if cache.ndim == 1:
-                # Flat byte view: HMA tensors shared between layer types carry
-                # no block dimension, so stride(0) is 1 byte. Blocks abut.
-                block_stride = block_len
-            else:
-                block_stride = cache.stride(0) * cache.element_size()
-                if self.use_host_buffer:
-                    # Host staging allocates compact blocks, dropping page
-                    # padding, so a block holds its stride, not the padded page.
-                    block_len = block_stride
+                self.device_id = max(cache.get_device(), 0)
             if cache.ndim == 4 and layer_spec.has_layer_views:
                 block = byte_view(cache)
-                # A block is one run of bytes unless its heads are apart in
-                # memory (LHBNC or BHLNC with several heads): its last byte
-                # is then past its `numel`-th.
-                last_byte = block[0, -1, -1, -1].storage_offset()
-                contiguous = last_byte + 1 == block[0].numel()
             else:
                 block = self._transfer_block(layer_spec, group_id, block_len, layout)
-                contiguous = True
             self._layer_views[layer_name] = (
                 layer_spec.slice_for_tp_transfer(block),
                 contiguous,
             )
             # Layers that view the same blocks are one region.
-            region = (cache.data_ptr(), block_len, block_stride, group_id, mem_type)
+            region = (base_addr, block_len, block_stride, group_id, mem_type)
             if region in regions:
                 region_layers[regions.index(region)].append(layer_name)
                 continue
             regions.append(region)
             region_layers.append([layer_name])
-            base_addrs.append(cache.data_ptr())
+            base_addrs.append(base_addr)
             self.block_len_per_layer.append(block_len)
             self.block_stride_per_layer.append(block_stride)
             self.region_group_ids.append(group_id)
@@ -1671,17 +1668,24 @@ class NixlBaseConnectorWorker:
                 "Mixed-device KV registration is only supported for MLA "
                 "models without Mamba layers."
             )
+        # Each separately backed tensor once: our own staging copy of each
+        # layer, or the registration tensors of the layers' block pools.
+        if self.use_host_buffer:
+            backed = [xfer_buffers[name] for names in region_layers for name in names]
+        else:
+            pools = dict.fromkeys(
+                memory.layer_spans[names[0]][0].pool for names in region_layers
+            )
+            backed = [t for pool in pools for t in memory.registration_tensors[pool]]
+        registration_ranges: dict[str, list[tuple[int, int, int, str]]] = {}
+        for tensor in backed:
+            mem_type = "DRAM" if tensor.device.type == "cpu" else self.nixl_memory_type
+            registration_ranges.setdefault(mem_type, []).append(
+                (tensor.data_ptr(), tensor.nbytes, max(tensor.get_device(), 0), "")
+            )
         self._registration_ranges = {
-            mem_type: [
-                (start, end - start, device_id, "")
-                for (_, cache_mem_type), (
-                    start,
-                    end,
-                    device_id,
-                ) in registration_ranges.items()
-                if cache_mem_type == mem_type
-            ]
-            for mem_type in sorted(set(region_mem_types))
+            mem_type: ranges
+            for mem_type, ranges in sorted(registration_ranges.items())
             if not (mem_type == "DRAM" and self._skip_dram_xfer)
         }
 
@@ -2512,6 +2516,7 @@ class NixlBaseConnectorWorker:
         block_ids_for_blocksize_post_process = defaultdict(list)
         block_ids_for_heterogeneous_attn_post_process = list[list[int]]()
         direct_device_recving = set[str]()
+        post_processed = set[str]()
         for req_id in done_recving:
             # clean up metadata for completed requests
             meta = self._recving_metadata.pop(req_id, None)
@@ -2566,11 +2571,13 @@ class NixlBaseConnectorWorker:
                     block_ids_for_blocksize_post_process[block_size_ratio].append(
                         (g, local_group, covered_sub_blocks)
                     )
+                    post_processed.add(req_id)
             # post processing for heterogeneous attention
             if self.enable_heterogeneous_attn_post_process:
                 block_ids_for_heterogeneous_attn_post_process.append(
                     meta.local_physical_block_ids[0]
                 )
+                post_processed.add(req_id)
         for (
             block_size_ratio,
             block_ids_list,
@@ -2588,6 +2595,12 @@ class NixlBaseConnectorWorker:
             self.post_process_device_kv_on_receive_heterogeneous_attn(block_ids)
 
         self._sync_device_after_direct_recv(direct_device_recving)
+
+        if self.deferred_recv_report is not None:
+            self.deferred_recv_report.on_step(post_processed)
+            done_recving = (
+                done_recving - post_processed
+            ) | self.deferred_recv_report.ready()
 
         return KVConnectorTransferResults(
             finished_sending=done_sending,
@@ -2704,8 +2717,9 @@ class NixlBaseConnectorWorker:
                 try:
                     xfer_state = self.nixl_wrapper.check_xfer_state(handle)
                     if xfer_state == "DONE":
-                        res = self.nixl_wrapper.get_xfer_telemetry(handle)
-                        self.xfer_stats.record_transfer(res)
+                        self.xfer_stats.record_transfer(
+                            self._try_get_xfer_telemetry(handle)
+                        )
                         self.nixl_wrapper.release_xfer_handle(handle)
                     elif xfer_state == "PROC":
                         in_progress.append(handle)
@@ -2736,6 +2750,23 @@ class NixlBaseConnectorWorker:
             else:
                 transfers[req_id] = in_progress
         return done_req_ids, failed_req_ids
+
+    def _try_get_xfer_telemetry(self, handle: int):
+        """Return NIXL transfer telemetry, or None when it is unavailable.
+
+        A NIXL build without telemetry raises from `get_xfer_telemetry` even
+        when the agent was created with `capture_telemetry=True`. Missing
+        stats must not fail a transfer that NIXL reported as DONE.
+        """
+        try:
+            return self.nixl_wrapper.get_xfer_telemetry(handle)
+        except Exception as e:
+            logger.warning_once(
+                "NIXL transfer telemetry is unavailable (%s); KV transfer "
+                "stats will be omitted. Transfers are unaffected.",
+                type(e).__name__,
+            )
+            return None
 
     def _try_release_xfer_handle(self, req_id: str, handle: int) -> bool:
         """Release a handle, returning False if the caller must retain it."""

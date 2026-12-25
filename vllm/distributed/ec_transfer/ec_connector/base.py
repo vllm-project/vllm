@@ -26,6 +26,7 @@ The class provides the following primitives:
 import enum
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -236,6 +237,10 @@ class ECConnectorBase(ABC):
         """
         return None
 
+    def time_encoder_forward(self) -> AbstractContextManager[None]:
+        """Optionally measure a scheduled multimodal encoder batch."""
+        return nullcontext()
+
     def get_ec_connector_stats(self) -> "ECConnectorStats | None":
         """Get the EC connector stats collected during the last interval.
 
@@ -268,6 +273,14 @@ class ECConnectorBase(ABC):
         self, query: Callable[["Request", int], int | None]
     ) -> None:
         """Provide a read-only query for each input's cached embedding count."""
+        return
+
+    def set_waiting_lora_blocked(self, is_blocked: Callable[["Request"], bool]) -> None:
+        """Supply this step's LoRA eligibility query until metadata is built."""
+        return
+
+    def set_waiting_kv_lookup_blocked(self, request: "Request", blocked: bool) -> None:
+        """Report whether a waiting request's KV lookup is pending."""
         return
 
     @abstractmethod
@@ -420,6 +433,10 @@ class ECConnectorBase(ABC):
         leave this as False.
         """
         return False
+
+    def request_shutdown(self) -> None:
+        """Called once when engine shutdown starts; stop idle keep-alive."""
+        return
 
     @classmethod
     def build_ec_connector_stats(
