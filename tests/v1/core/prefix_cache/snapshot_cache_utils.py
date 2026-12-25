@@ -16,13 +16,27 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
     pins = Counter(cache.tips.values())
     holds: Counter[int] = Counter()
     positions = defaultdict(list)
+    in_ranges: Counter = Counter()
     for key, node in cache.nodes.items():
         parent = node.parent
         assert node.alive and node.key == key and node.pins == pins[node]
         assert parent.alive and key in parent.children
         assert parent.position < node.position and node.position % layout.alignment == 0
         assert all(cache.nodes[child].parent is node for child in node.children)
-        positions[node.root].append(node.position)
+        # Attention alone needs no saved positions: a node has all that it covers.
+        positions[node.root] += [] if layout.ranges else [node.position]
+        if layout.ranges:
+            first = parent.position + layout.alignment
+            assert key == cache._key_at(node, first)
+            for gid in layout.kv_group_ids:
+                size = layout.block_sizes[gid]
+                assert node.start[gid] == parent.position // size
+                assert len(node.blocks[gid]) == node.position // size - node.start[gid]
+                # Prompts can share smaller blocks without sharing a boundary.
+                step = layout.alignment // size
+                in_ranges.update(
+                    b.block_hash for b in node.blocks[gid][step - 1 :: step]
+                )
         for gid in layout.cacheable_group_ids:
             for block in node.blocks[gid]:
                 holds[id(block)] += 1
@@ -57,6 +71,7 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         elif not node.pins:
             assert not list(cache.spare(node, layout.prefix_group_ids))
     assert not candidates, "a candidate is not in the tree"
+    assert set(in_ranges.values()) <= {1}, "two nodes have the same prefix"
     assert set(positions) == set(cache.roots.values())
     for key, root in cache.roots.items():
         assert root.key == key and root.positions == sorted(positions[root])

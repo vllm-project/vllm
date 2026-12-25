@@ -114,6 +114,10 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         cache = self.snapshot_cache
         rid = request.request_id
         step = self.layout.alignment
+        if self.layout.ranges:
+            end = round_down(self._num_cached_tokens(rid), step)
+            cache.commit_range(request, end, self.get_blocks(rid), start > 0)
+            return
         checkpoints = self._checkpoints.pop(rid, {})
         start = max(cache.committed_length(rid), round_down(start, step))
         positions: Iterable[int] = sorted(checkpoints)

@@ -42,10 +42,12 @@ class Snapshot:
         parent: "Snapshot | None",
         position: int,
     ) -> None:
+        # The request's block hash at `position`. With `SnapshotLayout.ranges`, that at
+        # the first boundary after the parent, which stays when `position` moves.
         self.key = key
         # The node at position 0 above it.
         self.root: Snapshot | None = parent and (parent.root or parent)
-        # Of a root: the positions of the nodes below, in order.
+        # Of a root: the positions of the nodes below, in order. Not for ranges.
         self.positions: list[int] = _NO_POSITIONS if parent else untracked_list()
         self.parent = parent
         if parent is not None:
@@ -100,6 +102,9 @@ class SnapshotLayout:
         self.prefix_group_ids = (*self.kv_group_ids, *self.state_groups)
         self.cacheable_group_ids = (*self.prefix_group_ids, *self.tail_groups)
         self.sub_block = any(block_sizes[g] > alignment for g in self.prefix_group_ids)
+        # With attention alone, requests can also resume at any boundary inside a
+        # node. Only recurrent states bring boundaries inside a block.
+        self.ranges = not (self.state_groups or self.tail_groups)
         # What the snapshots below need if there are none.
         self.no_need = [
             sys.maxsize if gid in self.state_groups else 0

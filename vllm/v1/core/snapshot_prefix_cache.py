@@ -6,17 +6,23 @@ A snapshot at position `p` holds the blocks each group's manager needs to
 resume at `p`, keyed by the request's block hash at `p`. Each node holds one
 cache reference per block it adds; children inherit the parent's blocks.
 
+With attention alone (`SnapshotLayout.ranges`), every boundary is such a position.
+One node then serves all boundaries of the blocks it adds, and it is keyed by the
+hash at the first of them, so that it can grow, and be cut, at its end.
+
 Invariant: a live node implies that every block of its chain is cached. Every
-loss the cache did not choose reaches `invalidate`, which drops the nodes that
-need the block.
+loss the cache did not choose reaches `invalidate`, which drops what needs the
+block.
 """
 
+import heapq
 import itertools
 import sys
 from bisect import bisect_left, bisect_right, insort
 from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
+from functools import partial
 
-from vllm.utils.gc_utils import gc_untrack
+from vllm.utils.gc_utils import gc_untrack, untracked_list
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
@@ -71,6 +77,10 @@ class SnapshotCache:
         shared prefix, without pinning or refreshing any snapshot."""
         layout = self.layout
         limit = min(max_cache_hit_length, len(block_hashes) * layout.hash_block_size)
+        if layout.ranges:
+            node, end = self._find(block_hashes, limit)
+            none: list[list[KVCacheBlock]] = [[] for _ in layout.block_sizes]
+            return tuple(self.restore(node, end) if node else none), node, end, 0
         # No snapshot is past the cached attention prefix.
         end = round_down(self._attention_end(block_hashes, limit), layout.alignment)
         positions: list[int] = []
@@ -93,6 +103,122 @@ class SnapshotCache:
                 blocks[gid] = window
             return tuple(blocks), node, position, end - position
         return tuple([] for _ in layout.block_sizes), None, 0, end
+
+    def _find(
+        self, hashes: Sequence[BlockHash], limit: int, node: Snapshot | None = None
+    ) -> tuple[Snapshot | None, int]:
+        """Follow a prefix down, from `node` if it is still on it. Return the range
+        where its cached part ends, and that end."""
+        key, step = self.layout.key, self.layout.alignment
+
+        def differs(node: Snapshot, end: int) -> bool:
+            return self._key_at(node, end) != key(hashes, end)
+
+        limit = round_down(limit, step)
+        while (
+            node is not None
+            and node.position
+            and (node.position > limit or differs(node, node.position))
+        ):
+            # Other requests have extended or split it since.
+            node = node.parent
+        end = node.position if node else 0
+        while end < limit and (below := self.nodes.get(key(hashes, end + step))):
+            node, first, end = below, end + step, min(below.position, limit)
+            if differs(node, end):
+                # The first block matches, the last does not.
+                ends = range(first, end, step)
+                end = ends[bisect_left(ends, True, 1, key=partial(differs, node)) - 1]
+        return (node if end else None), end
+
+    def _key_at(self, node: Snapshot, position: int) -> BlockHash:
+        gid = self.layout.kv_group_ids[0]
+        i = position // self.layout.block_sizes[gid] - 1 - node.start[gid]
+        name = node.blocks[gid][i].block_hash
+        assert name is not None
+        return get_block_hash(name)
+
+    def _split(self, node: Snapshot, position: int) -> Snapshot:
+        """Return the range that ends at `position`. `node` keeps what follows."""
+        if position == node.position:
+            return node
+        layout = self.layout
+        upper = Snapshot(node.key, node.parent, position)
+        assert upper.parent is not None
+        # It takes the place of `node` there.
+        upper.parent.children.pop()
+        upper.start, upper.need, upper.last_use = node.start, node.need, node.last_use
+        upper.resumable = True
+        node.key = self._key_at(node, position + layout.alignment)
+        node.parent = upper
+        node.start = tuple(position // size for size in layout.block_sizes)
+        upper.blocks = gc_untrack([])
+        for blocks, first, start in zip(node.blocks, node.start, upper.start):
+            upper.blocks.append(gc_untrack(blocks[: first - start]))
+            del blocks[: first - start]
+        upper.children.append(node.key)
+        self.nodes[upper.key], self.nodes[node.key] = upper, node
+        return upper
+
+    def _trim(self, node: Snapshot, end: int, keep_keys: bool = False) -> None:
+        """Give up what a range holds after `end`."""
+        assert node.parent is not None
+        if end <= node.parent.position:
+            self._drop(node, keep_keys)
+            return
+        node.position = end
+        stale = {}
+        for gid in self.layout.kv_group_ids:
+            num_kept = end // self.layout.block_sizes[gid] - node.start[gid]
+            stale[gid] = node.blocks[gid][num_kept:]
+            del node.blocks[gid][num_kept:]
+        self._release(stale, keep_keys)
+
+    def commit_range(
+        self,
+        request: Request,
+        end: int,
+        tables: Sequence[list[KVCacheBlock]],
+        is_running: bool = False,
+    ) -> None:
+        """Pin the range that has this request's prefix up to `end`, and add what it
+        lacks."""
+        layout, sizes = self.layout, self.layout.block_sizes
+        tip = self.tips.get(request.request_id)
+        last = tip if tip is not None and tip.alive else None
+        node, start = self._find(request.block_hashes, end, last)
+        if node is not None:
+            if is_running and start == end < node.position:
+                # Another request is ahead on this path. Do not cut it at each block.
+                return
+            node = self._split(node, start)
+        if node is not tip:
+            self._move_pin(request.request_id, node)
+        new = {
+            gid: tables[gid][start // sizes[gid] : end // sizes[gid]]
+            for gid in layout.kv_group_ids
+        }
+        if start >= end:
+            return
+        for gid, blocks in new.items():
+            ends = range(start + sizes[gid], end + 1, sizes[gid])
+            # A block that lost its key can only have one for a boundary inside it.
+            if any(b.block_hash_num_tokens != e for b, e in zip(blocks, ends)):
+                return
+        if node is None or node.children:
+            key = layout.key(request.block_hashes, start + layout.alignment)
+            node = Snapshot(key, node or self._root(request), end)
+            node.blocks = gc_untrack([untracked_list() for _ in sizes])
+            node.start = tuple(start // size for size in sizes)
+            node.need = (0,) * len(sizes)
+            node.resumable = True
+            self.nodes[key] = node
+            self._move_pin(request.request_id, node)
+        node.position = end
+        for gid, blocks in new.items():
+            for block in blocks:
+                block.cache_ref_cnt += 1
+            node.blocks[gid] += blocks
 
     def _attention_end(self, hashes: Sequence[BlockHash], limit: int) -> int:
         """How much of the prefix one full-attention group has cached."""
@@ -136,18 +262,24 @@ class SnapshotCache:
                 window.append(block)
         return windows
 
-    def restore(self, node: Snapshot) -> list[list[KVCacheBlock]]:
-        """Collect what a request resuming at `node` needs, but for drafters."""
+    def restore(
+        self, node: Snapshot, position: int | None = None
+    ) -> list[list[KVCacheBlock]]:
+        """Collect what a request resuming at `node`, or at `position` inside it,
+        needs, but for drafters."""
         layout = self.layout
+        position = position or node.position
         blocks: list[list[KVCacheBlock]] = [[] for _ in layout.block_sizes]
         for gid in layout.prefix_group_ids:
-            first = layout.first_needed(gid, node.position)
-            end = cdiv(node.position, layout.block_sizes[gid])
+            first = layout.first_needed(gid, position)
+            end = cdiv(position, layout.block_sizes[gid])
             parts = []
             n: Snapshot | None = node
             if gid in layout.kv_group_ids and not layout.sub_block:
                 # Each holds what comes after its parent.
                 parts = [n.blocks[gid] for n in node.chain()]
+                if position < node.position:
+                    parts[0] = parts[0][: end - node.start[gid]]
                 n = None
             while end > first and n is not None:
                 start = n.start[gid]
@@ -172,6 +304,9 @@ class SnapshotCache:
     ) -> None:
         """Pin the hit that the scheduler accepted."""
         layout = self.layout
+        if layout.ranges and node is not None:
+            node, end = self._find(request.block_hashes, num_local_tokens)
+            node = self._split(node, end) if node else None
         if (
             remote_state
             and len(layout.pending_group_ids) == len(layout.state_groups)
@@ -577,8 +712,7 @@ class SnapshotCache:
                 if num_lost.get(node, 0) < len(node.children):
                     yield from self.spare(node, reversed(gids))
                     break
-                for gid in reversed(gids):
-                    yield from reversed(node.blocks[gid])
+                yield from self._from_end(node, gids)
                 parent = node.parent
                 if parent is None or parent.pins:
                     break
@@ -590,9 +724,20 @@ class SnapshotCache:
                     break
                 node = parent
 
+    def _from_end(self, node: Snapshot, gids: Sequence[int]) -> Iterator[KVCacheBlock]:
+        """The blocks of `node` in the order that eviction frees them."""
+        groups = [reversed(node.blocks[gid]) for gid in reversed(gids)]
+        if self.layout.ranges:
+            # It cuts all groups at the same position.
+            return heapq.merge(*groups, key=lambda b: -(b.block_hash_num_tokens or 0))
+        return itertools.chain.from_iterable(groups)
+
     def evict(self, pool: BlockPool, num_blocks: int) -> None:
         """Evict the next snapshot that frees blocks of `pool`."""
-        if victims := self.eviction.select(self, self.pool_gids[pool]):
+        if self.layout.ranges:
+            if self._evict_end(pool, num_blocks):
+                return
+        elif victims := self.eviction.select(self, self.pool_gids[pool]):
             enough = pool.free_block_queue.num_free_blocks + num_blocks
             for victim in victims:
                 if victim.alive:
@@ -605,6 +750,25 @@ class SnapshotCache:
         lost = {block.block_id for block in oldest}
         assert lost, "idle blocks out of sync with the cache's holds"
         self.invalidate(pool, lost)
+
+    def _evict_end(self, pool: BlockPool, num_blocks: int) -> bool:
+        """Free blocks from the end of the next range that has idle ones."""
+        layout, gids = self.layout, self.pool_gids[pool]
+        for node in self.eviction:
+            end = 0
+            for gid in gids:
+                # A store can still read the last blocks. Those before are idle.
+                idle = (b for b in reversed(node.blocks[gid]) if not b.ref_cnt)
+                if block := next(idle, None):
+                    end = max(end, block.block_hash_num_tokens or 0)
+            if end:
+                break
+        else:
+            return False
+        step = layout.alignment
+        num_per_step = sum(step // layout.block_sizes[gid] for gid in gids)
+        self._trim(node, step * (cdiv(end, step) - cdiv(num_blocks, num_per_step)))
+        return True
 
     def _release(
         self, blocks: dict[int, list[KVCacheBlock]], keep_keys: bool = False
@@ -689,12 +853,13 @@ class SnapshotCache:
                 del self.nodes[node.key]
                 root = node.root
                 assert root is not None
-                del root.positions[bisect_left(root.positions, node.position)]
-                if not root.positions:
-                    del self.roots[root.key]
+                if root.positions:
+                    del root.positions[bisect_left(root.positions, node.position)]
                 parent.children.remove(node.key)
                 for key in node.children:
                     self._absorb(self.nodes[key], node)
+                if not root.children:
+                    del self.roots[root.key]
             groups = self.layout.cacheable_group_ids
             self._release({g: spare[g] for g in groups if spare[g]}, keep_keys)
             if parent.resumable:
@@ -759,11 +924,18 @@ class SnapshotCache:
                 if gid in layout.tail_groups:
                     self._release({gid: [blocks.pop(i) for i in reversed(found)]})
                     continue
-                first = node.start[gid]
-                end = node.position // layout.block_sizes[gid]
+                first, size = node.start[gid], layout.block_sizes[gid]
+                end = node.position // size
                 # Snapshots below inherit complete blocks only.
                 last = max((first + i for i in found if first + i < end), default=-1)
                 users = [node]
+                if layout.ranges:
+                    kept = round_down((first + found[0]) * size, layout.alignment)
+                    assert node.parent is not None
+                    if kept > node.parent.position:
+                        # What comes before the first lost block stays.
+                        self._trim(node, kept, keep_keys)
+                        users = [self.nodes[key] for key in node.children]
                 for user in users:
                     if user in dead:
                         continue
