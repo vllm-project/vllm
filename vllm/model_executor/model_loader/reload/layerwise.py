@@ -310,7 +310,8 @@ def _check_requantization_source_fully_loaded(
 
     Serialized weights are created at their exact size, so unlike padded
     full-precision weights every element must be loaded. A missing checkpoint
-    tensor would otherwise be materialized as zeros and silently requantized.
+    tensor would otherwise be materialized as zeros (or its `reset_on_reload`
+    value) and silently requantized.
     """
     for attr in ("quant_method", "_quant_method"):
         method = getattr(layer, attr, None)

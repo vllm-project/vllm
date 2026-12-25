@@ -738,6 +738,19 @@ def test_reset_on_reload_marks_what_the_update_does_not_write(monkeypatch):
     _assert_same(_state(model), _state(_cold_start(updated)))
     assert _ptrs(_state(model)) == ptrs
 
+    # a tensor that level 2 sleep preserved and the update omits keeps its bytes
+    model.attn.kv_b.weight.reset_on_reload = float("nan")
+    config = SimpleNamespace(
+        **vars(_MODEL_CONFIG), sleep_preserve_parameter_names=["attn.kv_b.*"]
+    )
+    begin_direct_reload(model)  # an update that fails before its finish
+    begin_direct_reload(model)
+    assert model.attn.kv_b.weight.isnan().all()
+    model.load_weights([(n, w) for n, w in updated.items() if "kv_b" not in n])
+    finish_direct_reload(model, config, _DEVICE)
+    _assert_same(_state(model), _state(_cold_start(updated)))
+    del model.attn.kv_b.weight.reset_on_reload
+
     # a partial update that leaves the layers out keeps their weights
     kept = ("rows.weight", "online.weight")
     sent = {n: w for n, w in _checkpoint(1.02).items() if n not in kept}

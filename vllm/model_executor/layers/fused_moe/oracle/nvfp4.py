@@ -440,7 +440,7 @@ def _fill_uncalibrated_activation_scales(
         scale = a13_scale if a13_scale is not None else a2_scale
         assert scale is not None
         # Once per process: every weight update converts the scales again, and
-        # each EP rank names its own experts.
+        # an EP rank with rank-local scales names its own experts.
         logger.warning_once(
             "NVFP4 MoE layer '%s' has uncalibrated activation scales (NaN, zero "
             "or inf), likely experts that calibration never routed tokens to: %s. "
