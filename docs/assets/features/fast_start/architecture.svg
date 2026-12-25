@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 386" width="960" height="386" role="img" aria-label="vLLM Fast Start Architecture">
+  <defs>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#D97706"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-sky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#0284C7"/>
+    </marker>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#0D9488"/>
+    </marker>
+    <filter id="card-shadow" x="-5%" y="-5%" width="110%" height="115%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <style>
+    .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  </style>
+
+  <!-- Outer Canvas -->
+  <rect x="6" y="6" width="948" height="374" rx="16" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="38" class="font" font-size="16" font-weight="700" fill="#0F172A">vLLM Fast Start</text>
+  <rect x="652" y="19" width="122" height="24" rx="12" fill="#D1FAE5"/>
+  <text x="713" y="35" text-anchor="middle" class="font" font-size="11.5" font-weight="600" fill="#047857">↕ IPC Restart</text>
+  <rect x="784" y="19" width="150" height="24" rx="12" fill="#E0F2FE"/>
+  <text x="859" y="35" text-anchor="middle" class="font" font-size="11.5" font-weight="600" fill="#0369A1">↔ Engine Replication</text>
+
+  <!-- Disk (Cold Start) -->
+  <g filter="url(#card-shadow)">
+    <rect x="134" y="56" width="112" height="36" rx="10" fill="#FFFBEB" stroke="#F59E0B" stroke-width="2"/>
+  </g>
+  <text x="190" y="79" text-anchor="middle" class="font" font-size="13.5" font-weight="700" fill="#92400E">Disk</text>
+
+  <!-- ==================== NODE A ==================== -->
+  <rect x="28" y="120" width="286" height="240" rx="16" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.6" stroke-dasharray="6,4"/>
+  <text x="46" y="142" class="font" font-size="12.5" font-weight="700" fill="#475569">Node A</text>
+
+  <!-- Cold Start Arrow -->
+  <line x1="190" y1="92" x2="190" y2="148" stroke="#D97706" stroke-width="2.2" stroke-dasharray="5,4" marker-end="url(#arr-amber)"/>
+  <text x="200" y="112" class="font" font-size="11" font-weight="600" fill="#B45309">Cold start</text>
+
+  <!-- Node A: Engine -->
+  <g filter="url(#card-shadow)">
+    <rect x="50" y="154" width="242" height="66" rx="12" fill="#EFF6FF" stroke="#3B82F6" stroke-width="2.2"/>
+  </g>
+  <text x="171" y="184" text-anchor="middle" class="font" font-size="15.5" font-weight="700" fill="#1E3A8A">vLLM Engine</text>
+  <text x="171" y="204" text-anchor="middle" class="font" font-size="11.5" font-weight="600" fill="#3B82F6">Donor</text>
+
+  <!-- Node A: Cold Deposit (dashed, once) & Warm Restart (solid, repeatable) -->
+  <line x1="122" y1="220" x2="122" y2="278" stroke="#D97706" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arr-amber)"/>
+  <text x="112" y="255" text-anchor="end" class="font" font-size="11" font-weight="600" fill="#B45309">put (once)</text>
+
+  <line x1="176" y1="284" x2="176" y2="226" stroke="#059669" stroke-width="2.8" marker-end="url(#arr-green)"/>
+  <rect x="186" y="240" width="116" height="24" rx="12" fill="#D1FAE5"/>
+  <text x="244" y="256" text-anchor="middle" class="font" font-size="11" font-weight="700" fill="#047857">↻ get (restart)</text>
+
+  <!-- Node A: WeightVault -->
+  <g filter="url(#card-shadow)">
+    <rect x="50" y="284" width="242" height="60" rx="12" fill="#ECFDF5" stroke="#10B981" stroke-width="2.2"/>
+  </g>
+  <text x="171" y="311" text-anchor="middle" class="font" font-size="15" font-weight="700" fill="#064E3B">WeightVault</text>
+  <text x="171" y="330" text-anchor="middle" class="font" font-size="11.5" fill="#047857">Zero-CUDA · VMM FDs</text>
+
+  <!-- ==================== NODE B ==================== -->
+  <rect x="566" y="120" width="286" height="240" rx="16" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.6" stroke-dasharray="6,4"/>
+  <text x="584" y="142" class="font" font-size="12.5" font-weight="700" fill="#475569">Node B</text>
+
+  <!-- Node B: Engine (Receiver & Donor) -->
+  <g filter="url(#card-shadow)">
+    <rect x="588" y="154" width="242" height="66" rx="12" fill="#F5F3FF" stroke="#8B5CF6" stroke-width="2.2"/>
+  </g>
+  <text x="709" y="184" text-anchor="middle" class="font" font-size="15.5" font-weight="700" fill="#4C1D95">vLLM Engine</text>
+  <text x="709" y="204" text-anchor="middle" class="font" font-size="11.5" font-weight="600" fill="#7C3AED">Receiver → Donor</text>
+
+  <!-- Node B: Cold Deposit (dashed, once) & Warm Restart (solid, repeatable) -->
+  <line x1="660" y1="220" x2="660" y2="278" stroke="#D97706" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arr-amber)"/>
+  <text x="650" y="255" text-anchor="end" class="font" font-size="11" font-weight="600" fill="#B45309">put (once)</text>
+
+  <line x1="714" y1="284" x2="714" y2="226" stroke="#059669" stroke-width="2.8" marker-end="url(#arr-green)"/>
+  <rect x="724" y="240" width="116" height="24" rx="12" fill="#D1FAE5"/>
+  <text x="782" y="256" text-anchor="middle" class="font" font-size="11" font-weight="700" fill="#047857">↻ get (restart)</text>
+
+  <!-- Node B: WeightVault -->
+  <g filter="url(#card-shadow)">
+    <rect x="588" y="284" width="242" height="60" rx="12" fill="#ECFDF5" stroke="#10B981" stroke-width="2.2"/>
+  </g>
+  <text x="709" y="311" text-anchor="middle" class="font" font-size="15" font-weight="700" fill="#064E3B">WeightVault</text>
+  <text x="709" y="330" text-anchor="middle" class="font" font-size="11.5" fill="#047857">Zero-CUDA · VMM FDs</text>
+
+  <!-- Chained Scale-Out Continuation (Node B -> Node C ...) -->
+  <line x1="832" y1="187" x2="876" y2="187" stroke="#0284C7" stroke-width="2.6" stroke-dasharray="5,4" marker-end="url(#arr-sky)"/>
+  <rect x="884" y="164" width="54" height="46" rx="10" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.6" stroke-dasharray="4,3"/>
+  <text x="911" y="185" text-anchor="middle" class="font" font-size="11" font-weight="700" fill="#6D28D9">Node C</text>
+  <text x="911" y="201" text-anchor="middle" class="font" font-size="11" font-weight="600" fill="#8B5CF6">...</text>
+
+  <!-- ==================== CROSS-NODE BRIDGE ==================== -->
+  <rect x="328" y="156" width="224" height="24" rx="12" fill="#E0F2FE"/>
+  <text x="440" y="172" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#0369A1">Replicate · ModelShare (RDMA)</text>
+  <line x1="296" y1="194" x2="578" y2="194" stroke="#0284C7" stroke-width="3.6" marker-end="url(#arr-sky)"/>
+
+  <!-- Optional Warmup Cache -->
+  <g filter="url(#card-shadow)">
+    <rect x="352" y="286" width="176" height="56" rx="12" fill="#F0FDFA" stroke="#14B8A6" stroke-width="1.8" stroke-dasharray="6,4"/>
+  </g>
+  <text x="440" y="311" text-anchor="middle" class="font" font-size="13" font-weight="700" fill="#0F766E">Warmup Cache</text>
+  <text x="440" y="329" text-anchor="middle" class="font" font-size="11" fill="#0D9488">Optional · Mooncake</text>
+
+  <path d="M 294 208 C 334 226, 366 250, 388 282" fill="none" stroke="#0D9488" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#arr-teal)"/>
+  <text x="342" y="260" text-anchor="middle" class="font" font-size="11" font-weight="600" fill="#0F766E">push</text>
+
+  <path d="M 492 284 C 514 250, 546 226, 584 210" fill="none" stroke="#0D9488" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#arr-teal)"/>
+  <text x="538" y="260" text-anchor="middle" class="font" font-size="11" font-weight="600" fill="#0F766E">pull</text>
+</svg>
