@@ -52,13 +52,9 @@ async def listen_for_disconnect(request: Request) -> None:
     while True:
         message = await request.receive()
         if message["type"] == "http.disconnect":
-            # If load tracking is enabled *and* the counter exists, decrement
-            # it. Combines the previous nested checks into a single condition
-            # to satisfy the linter rule.
-            if getattr(
-                request.app.state, "enable_server_load_tracking", False
-            ) and hasattr(request.app.state, "server_load_metrics"):
-                request.app.state.server_load_metrics -= 1
+            # A cancelled handler may still return a response, which is then
+            # discarded along with its background task, so release here too.
+            decrement_server_load(request)
             break
 
 
@@ -177,7 +173,10 @@ def json_or_sse_responses(
 
 
 def decrement_server_load(request: Request):
-    request.app.state.server_load_metrics -= 1
+    """Release the request's load, if `load_aware_call` counted it, only once."""
+    if getattr(request.state, "server_load_counted", False):
+        request.state.server_load_counted = False
+        request.app.state.server_load_metrics -= 1
 
 
 def load_aware_call(func):
@@ -198,10 +197,11 @@ def load_aware_call(func):
             raw_request.app.state.server_load_metrics = 0
 
         raw_request.app.state.server_load_metrics += 1
+        raw_request.state.server_load_counted = True
         try:
             response = await func(*args, **kwargs)
-        except Exception:
-            raw_request.app.state.server_load_metrics -= 1
+        except BaseException:  # Includes asyncio.CancelledError
+            decrement_server_load(raw_request)
             raise
 
         if isinstance(response, Response):
@@ -221,7 +221,7 @@ def load_aware_call(func):
                 tasks.add_task(decrement_server_load, raw_request)
                 response.background = tasks
         else:
-            raw_request.app.state.server_load_metrics -= 1
+            decrement_server_load(raw_request)
 
         return response
 

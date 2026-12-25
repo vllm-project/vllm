@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import json
+import socket
 from http import HTTPStatus
 
 import openai
@@ -199,4 +201,31 @@ async def test_server_load(server: RemoteOpenAIServer):
     # Check server load after the completion request has finished.
     response = requests.get(server.url_for("load"))
     assert response.status_code == HTTPStatus.OK
+    assert response.json().get("server_load") == 0
+
+
+@pytest.mark.parametrize(
+    "server_args",
+    [pytest.param(["--enable-server-load-tracking"], id="enable-server-load-tracking")],
+    indirect=True,
+)
+def test_server_load_after_tokenize_disconnect(server: RemoteOpenAIServer):
+    """`/tokenize` does not count toward the load, so leaving it must not lower it."""
+    # Long enough that the client is gone before tokenization finishes
+    body = json.dumps({"model": MODEL_NAME, "prompt": "hello world " * 60_000}).encode()
+    head = (
+        "POST /tokenize HTTP/1.1\r\nHost: localhost\r\n"
+        f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+    )
+    for _ in range(5):
+        with socket.create_connection((server.host, server.port)) as conn:
+            conn.sendall(head.encode() + body)
+
+    # Finishes after the abandoned requests have been cancelled
+    response = requests.post(
+        server.url_for("tokenize"), json={"model": MODEL_NAME, "prompt": "hello"}
+    )
+    response.raise_for_status()
+
+    response = requests.get(server.url_for("load"))
     assert response.json().get("server_load") == 0
