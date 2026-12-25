@@ -1648,6 +1648,23 @@ class Platform:
         )
 
     @classmethod
+    def bind_kv_cache_to_layers(
+        cls,
+        kv_caches: dict[str, Any],
+        forward_context: dict[str, Any],
+    ) -> None:
+        """Bind each layer's allocated cache view to its attention layer.
+
+        `allocate_kv_cache` views the backing memory as one standardized tensor
+        per layer, and each layer's `bind_kv_cache` unpacks it into the views
+        the layer consumes (e.g. Mamba splits conv/ssm states). A platform that
+        allocates a different per-layer representation overrides this to bind
+        its own views.
+        """
+        for layer_name, kv_cache in kv_caches.items():
+            forward_context[layer_name].bind_kv_cache(kv_cache)
+
+    @classmethod
     def support_deep_gemm(cls) -> bool:
         """Returns if DeepGEMM is supported by the current platform."""
         return False

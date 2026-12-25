@@ -953,12 +953,7 @@ def bind_kv_cache_to_layers(
     forward_context: dict[str, Attention],
 ) -> None:
     """Bind layer cache views."""
-    # Bind kv_caches to forward context. Each layer's bind_kv_cache unpacks
-    # its raw allocation into the per-layer view(s) it needs (e.g. Mamba
-    # splits conv/ssm), so the kv_caches dict can hold a single tensor per
-    # layer for the KV connector to register.
-    for layer_name, kv_cache in kv_caches.items():
-        forward_context[layer_name].bind_kv_cache(kv_cache)
+    current_platform.bind_kv_cache_to_layers(kv_caches, forward_context)
 
 
 def clear_layer_kv_caches(layers: Iterable[Any]) -> None:

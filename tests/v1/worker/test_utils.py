@@ -1712,6 +1712,33 @@ def test_bind_kv_cache(default_vllm_config):
     assert runner_kv_caches[3] is kv_cache["layers.3.self_attn"]
 
 
+def test_bind_kv_cache_to_layers_uses_platform_hook(monkeypatch):
+    from vllm.platforms.interface import Platform
+    from vllm.v1.worker import utils as worker_utils
+
+    class _TupleViewsPlatform(Platform):
+        @classmethod
+        def bind_kv_cache_to_layers(cls, kv_caches, forward_context):
+            for layer_name, kv_cache in kv_caches.items():
+                forward_context[layer_name].kv_cache = kv_cache
+
+    class _TensorOnlyLayer:
+        def __init__(self):
+            self.kv_cache = torch.empty(0)
+
+        def bind_kv_cache(self, kv_cache):
+            raise AssertionError("layer hook cannot bind a platform's tuple views")
+
+    monkeypatch.setattr(worker_utils, "current_platform", _TupleViewsPlatform)
+    layer_name = "layers.0.self_attn"
+    layer = _TensorOnlyLayer()
+    views = (torch.zeros(1), torch.zeros(1))
+
+    bind_kv_cache_to_layers({layer_name: views}, {layer_name: layer})
+
+    assert layer.kv_cache is views
+
+
 def test_bind_kv_cache_non_attention(default_vllm_config):
     from vllm.model_executor.layers.attention import Attention
 
