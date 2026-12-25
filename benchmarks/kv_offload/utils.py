@@ -14,7 +14,7 @@ import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
 from prometheus_client.parser import text_string_to_metric_families
@@ -28,10 +28,101 @@ VLLM_FORCE_SHUTDOWN_TIMEOUT_S = 45.0
 VLLM_PORT_RELEASE_TIMEOUT_S = 15.0
 GUIDELLM_TIMEOUT_BUFFER_S = 240
 WHEEL_INDEX = "https://wheels.vllm.ai/{sha}"
+DEFAULT_PREFIX_COUNT = 256
+_MAX_LEN_KEYS = (
+    "max_position_embeddings",
+    "model_max_length",
+    "max_seq_len",
+    "n_positions",
+    "seq_length",
+)
 
 
 def venv_root(python: Path) -> Path:
     return python.parent.parent
+
+
+def resolve_local_model(model: str) -> str:
+    path = Path(model)
+    return str(path.resolve()) if path.exists() else model
+
+
+def scenario_prefix_count(prefix_count: int | None, concurrency: int | None) -> int:
+    if prefix_count is not None:
+        return prefix_count
+    if concurrency is not None:
+        return max(4 * concurrency, DEFAULT_PREFIX_COUNT)
+    return DEFAULT_PREFIX_COUNT
+
+
+def _config_max_len(config: dict) -> int | None:
+    for key in _MAX_LEN_KEYS:
+        value = config.get(key)
+        if isinstance(value, int) and value > 0:
+            return value
+    text = config.get("text_config")
+    if isinstance(text, dict):
+        return _config_max_len(text)
+    return None
+
+
+def _read_json(path: Path) -> dict | None:
+    try:
+        config = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    return config if isinstance(config, dict) else None
+
+
+def _hf_hub_cache() -> Path:
+    if cache := os.environ.get("HF_HUB_CACHE") or os.environ.get(
+        "HUGGINGFACE_HUB_CACHE"
+    ):
+        return Path(cache)
+    home = os.environ.get("HF_HOME")
+    root = Path(home) if home else Path.home() / ".cache" / "huggingface"
+    return root / "hub"
+
+
+def _cached_hub_config(model: str) -> dict | None:
+    repo = _hf_hub_cache() / ("models--" + model.replace("/", "--"))
+    snapshots = repo / "snapshots"
+    candidates: list[Path] = []
+    ref = repo / "refs" / "main"
+    if ref.is_file():
+        with contextlib.suppress(OSError):
+            candidates.append(snapshots / ref.read_text().strip() / "config.json")
+    if snapshots.is_dir():
+        candidates.extend(sorted(snapshots.glob("*/config.json")))
+    for path in candidates:
+        config = _read_json(path)
+        if config is not None:
+            return config
+    return None
+
+
+def _hub_model_config(model: str) -> dict | None:
+    if "/" not in model:
+        return None
+    config = _cached_hub_config(model)
+    if config is not None:
+        return config
+    try:
+        url = f"https://huggingface.co/{model}/resolve/main/config.json"
+        with urlopen(url, timeout=30) as response:
+            config = json.loads(response.read().decode())
+    except (HTTPError, URLError, TimeoutError, json.JSONDecodeError, OSError):
+        return None
+    return config if isinstance(config, dict) else None
+
+
+def model_max_len(model: str) -> int | None:
+    local = Path(model)
+    if local.is_dir() and (local / "config.json").is_file():
+        config = _read_json(local / "config.json")
+    else:
+        config = _hub_model_config(model)
+    return _config_max_len(config) if config is not None else None
 
 
 def installed_commit(python: Path) -> str | None:
@@ -424,10 +515,7 @@ class GuideLLM(BenchDriver):
         self.random_seed = random_seed
 
     def run(self, spec: Scenario, log_path: Path) -> tuple[str, dict, dict]:
-        prefix_count = spec.prefix_count
-        if prefix_count is None:
-            assert spec.concurrency is not None
-            prefix_count = max(4 * spec.concurrency, 256)
+        prefix_count = scenario_prefix_count(spec.prefix_count, spec.concurrency)
         data = {
             "kind": "synthetic_text",
             "prompt_tokens": spec.isl_tokens,

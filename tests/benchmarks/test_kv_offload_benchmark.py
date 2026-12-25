@@ -58,6 +58,53 @@ def test_default_bench_selects_reload_decode():
     }
 
 
+def test_run_request_rate_gets_default_prefix_count():
+    args = _parse(
+        [
+            "--model",
+            "dummy",
+            "--gpu-gib",
+            "1",
+            "--cpu-gib",
+            "2",
+            "--request-rate",
+            "1",
+            "--prefix-tokens",
+            "2048",
+            "run",
+        ]
+    )
+    spec = benchmark.select_scenarios(args)[0]
+    assert spec.profile == "constant"
+    assert spec.concurrency is None
+    assert spec.prefix_count == utils.DEFAULT_PREFIX_COUNT
+    assert utils.scenario_prefix_count(spec.prefix_count, spec.concurrency) == 256
+
+
+def test_request_rate_keeps_constant_profile_with_concurrency():
+    args = _parse(
+        [
+            "--model",
+            "dummy",
+            "--gpu-gib",
+            "1",
+            "--cpu-gib",
+            "2",
+            "--request-rate",
+            "4",
+            "--concurrency",
+            "8",
+            "bench",
+            "--scenario",
+            "fit-c16",
+        ]
+    )
+    spec = benchmark.select_scenarios(args)[0]
+    assert spec.profile == "constant"
+    assert spec.request_rate == 4
+    assert spec.concurrency == 8
+
+
 def test_scenario_selection_and_intensity_overrides():
     args = _parse(
         [
@@ -101,19 +148,25 @@ def test_full_bench_keeps_concurrent_suite():
 
 
 def test_cpu_mode_uses_default_cpu_offloading_spec():
-    config = benchmark.build_kv_transfer_config(
-        "cpu", benchmark.gib(2), benchmark.BLOCK_SIZE, "engine"
-    )
+    config = benchmark.build_kv_transfer_config("cpu", benchmark.gib(2), None, "engine")
     assert config is not None
     extra = config["kv_connector_extra_config"]
     assert "spec_name" not in extra
     assert extra["cpu_bytes_to_use"] == benchmark.gib(2)
-    assert extra["block_size"] == benchmark.BLOCK_SIZE
+    assert "block_size" not in extra
+
+
+def test_explicit_offload_block_size_is_written():
+    config = benchmark.build_kv_transfer_config(
+        "cpu", benchmark.gib(2), benchmark.BLOCK_SIZE, "engine"
+    )
+    assert config is not None
+    assert config["kv_connector_extra_config"]["block_size"] == benchmark.BLOCK_SIZE
 
 
 def test_tiering_and_fs_modes_set_tiering_spec(tmp_path: Path):
     tiering = benchmark.build_kv_transfer_config(
-        "tiering", benchmark.gib(2), benchmark.BLOCK_SIZE, "engine"
+        "tiering", benchmark.gib(2), None, "engine"
     )
     assert tiering is not None
     assert tiering["kv_connector_extra_config"]["spec_name"] == "TieringOffloadingSpec"
@@ -136,9 +189,7 @@ def test_gpu_mode_requires_only_gpu_gib():
         ["--model", "dummy", "--mode", "gpu", "--gpu-gib", "1", "bench"]
     )
     benchmark._require_runtime_args(parser, args)
-    config = benchmark.build_kv_transfer_config(
-        "gpu", 0, benchmark.BLOCK_SIZE, "engine"
-    )
+    config = benchmark.build_kv_transfer_config("gpu", 0, None, "engine")
     assert config is None
 
 
@@ -268,13 +319,33 @@ def test_compare_prints_reload_and_itl(
     assert "-20.00%" in output
 
 
-def test_git_common_dir_resolves_when_dot_git_is_a_file():
-    git_path = benchmark.REPO_ROOT / ".git"
-    common = benchmark.git_common_dir(benchmark.REPO_ROOT)
+def test_git_common_dir_resolves_when_dot_git_is_a_file(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.check_call(["git", "init"], cwd=repo)
+    subprocess.check_call(
+        [
+            "git",
+            "-c",
+            "user.email=bench@example.com",
+            "-c",
+            "user.name=bench",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+        cwd=repo,
+    )
+    worktree = tmp_path / "worktree"
+    subprocess.check_call(["git", "worktree", "add", str(worktree)], cwd=repo)
+    assert (worktree / ".git").is_file()
+    common = benchmark.git_common_dir(worktree)
+    assert common == benchmark.git_common_dir(repo)
     assert common.is_dir()
     assert (common / "HEAD").is_file() or (common / "objects").is_dir()
-    if git_path.is_file():
-        assert common != git_path
 
 
 def test_installed_commit_reads_wheel_version_suffix(
@@ -291,3 +362,49 @@ def test_installed_commit_reads_wheel_version_suffix(
     assert commit is not None
     assert version.endswith(commit)
     assert utils.WHEEL_INDEX.format(sha=commit) == (f"https://wheels.vllm.ai/{commit}")
+
+
+def test_local_model_and_fs_dir_are_resolved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    model_dir = tmp_path / "local-model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text('{"max_position_embeddings": 40960}')
+    fs_dir = tmp_path / "nvme"
+    fs_dir.mkdir()
+    monkeypatch.chdir(tmp_path)
+    parser = benchmark.build_parser()
+    args = parser.parse_args(
+        [
+            "--model",
+            "local-model",
+            "--mode",
+            "fs",
+            "--fs-dir",
+            "nvme",
+            "--gpu-gib",
+            "1",
+            "--cpu-gib",
+            "2",
+            "bench",
+        ]
+    )
+    fs_options = benchmark.parse_fs_options(parser, args)
+    assert fs_options is not None
+    assert fs_options.root_dir.is_absolute()
+    assert fs_options.root_dir == (fs_dir / "bench-scratch").resolve()
+    assert utils.resolve_local_model("local-model") == str(model_dir.resolve())
+    assert utils.resolve_local_model("Qwen/Qwen3-0.6B") == "Qwen/Qwen3-0.6B"
+    assert utils.model_max_len(str(model_dir)) == 40960
+
+
+def test_oversized_scenario_is_rejected_before_serve(tmp_path: Path):
+    model_dir = tmp_path / "local-model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text('{"max_position_embeddings": 40960}')
+    spec = next(
+        sc for sc in benchmark.CONCURRENT_SCENARIOS if sc.name == "large-ctx-c16"
+    )
+    with pytest.raises(RuntimeError, match="large-ctx-c16 needs max_model_len"):
+        benchmark.require_scenario_model_len(str(model_dir), [spec])
+    benchmark.require_scenario_model_len(str(model_dir), [benchmark.RELOAD_DECODE])

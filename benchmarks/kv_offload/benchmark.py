@@ -56,6 +56,9 @@ from utils import (
     VLLMServer,
     compare,
     installed_commit,
+    model_max_len,
+    resolve_local_model,
+    scenario_prefix_count,
 )
 
 FS_SCRATCH = "bench-scratch"
@@ -228,7 +231,7 @@ def apply_intensity_overrides(spec: Scenario, args: argparse.Namespace) -> Scena
         updates["profile"] = "constant"
     if getattr(args, "concurrency", None) is not None:
         updates["concurrency"] = args.concurrency
-        if spec.profile != "constant" or args.request_rate is None:
+        if args.request_rate is None:
             updates["profile"] = "concurrent"
     if getattr(args, "prefix_tokens", None) is not None:
         updates["prefix_tokens"] = args.prefix_tokens
@@ -262,13 +265,20 @@ def select_scenarios(args: argparse.Namespace) -> list[Scenario]:
         specs = [by_name[n] for n in args.scenario]
     else:
         specs = [by_name[DEFAULT_SCENARIO]]
-    return [apply_intensity_overrides(spec, args) for spec in specs]
+    specs = [apply_intensity_overrides(spec, args) for spec in specs]
+    return [
+        replace(
+            spec,
+            prefix_count=scenario_prefix_count(spec.prefix_count, spec.concurrency),
+        )
+        for spec in specs
+    ]
 
 
 def build_kv_transfer_config(
     mode: str,
     cpu_bytes: int,
-    offload_block_size: int,
+    offload_block_size: int | None,
     engine_id: str,
     fs_options: FsOptions | None = None,
 ) -> dict | None:
@@ -278,8 +288,9 @@ def build_kv_transfer_config(
     extra: dict[str, object] = {
         "cpu_bytes_to_use": cpu_bytes,
         "eviction_policy": "lru",
-        "block_size": offload_block_size,
     }
+    if offload_block_size is not None:
+        extra["block_size"] = offload_block_size
     if mode in {"tiering", "fs"}:
         extra["spec_name"] = "TieringOffloadingSpec"
     if mode == "fs":
@@ -308,7 +319,7 @@ class BenchmarkRun:
         python: Path,
         gpu_bytes: int,
         cpu_bytes: int | None,
-        offload_block_size: int,
+        offload_block_size: int | None,
         fs_options: FsOptions | None = None,
     ) -> None:
         self.fs_options = fs_options
@@ -420,7 +431,7 @@ class BenchmarkSession:
         python: Path,
         gpu_bytes: int,
         cpu_bytes: int | None,
-        offload_block_size: int,
+        offload_block_size: int | None,
         session_dir: Path,
         fs_options: FsOptions | None = None,
         run_config: dict | None = None,
@@ -703,9 +714,8 @@ def add_runtime_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--offload-block-size",
         type=int,
-        default=BLOCK_SIZE,
-        help="KV block_size (tokens) written to the offload tier "
-        "(default: %(default)s)",
+        help="KV block_size (tokens) written to the offload tier; "
+        "omit to use the engine GPU block size",
     )
     parser.add_argument(
         "--baseline",
@@ -723,7 +733,7 @@ def parse_fs_options(
         return None
     if args.fs_dir is None:
         parser.error("--mode fs requires --fs-dir")
-    args.fs_dir = args.fs_dir / FS_SCRATCH
+    args.fs_dir = (args.fs_dir / FS_SCRATCH).resolve()
     return FsOptions(args.fs_dir, args.fs_read_threads, args.fs_write_threads)
 
 
@@ -799,6 +809,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def require_scenario_model_len(model: str, specs: list[Scenario]) -> None:
+    limit = model_max_len(model)
+    if limit is None:
+        return
+    for spec in specs:
+        needed = spec.max_request_tokens()
+        if needed > limit:
+            raise RuntimeError(
+                f"{spec.name} needs max_model_len={needed}, "
+                f"but {model} supports {limit}"
+            )
+
+
 def _require_runtime_args(
     parser: argparse.ArgumentParser, args: argparse.Namespace
 ) -> None:
@@ -838,6 +861,8 @@ def _main() -> None:
         parser.error("use either --full or --scenario")
     specs = select_scenarios(args)
     _require_runtime_args(parser, args)
+    args.model = resolve_local_model(args.model)
+    require_scenario_model_len(args.model, specs)
     for spec in specs:
         spec.describe()
 
