@@ -1253,6 +1253,14 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         self.use_trtllm_gen_varlen_decode = self._uses_trtllm_gen_varlen_decode(
             vllm_config, self.flashinfer_trtllm_api_decode_kernel, self.use_dcp
         )
+        # Mixed query lengths known on the CPU; device-trimmed ones are covered above.
+        self.use_trtllm_gen_mixed_len_decode = (
+            vllm_config.attention_config.trtllm_varlen_decode
+            and vllm_config.speculative_config is not None
+            and self.flashinfer_trtllm_api_decode_kernel
+            == FlashInferDecodeKernel.TRTLLM_GEN
+            and not self.use_dcp
+        )
         # Fused draft steps advance seq_lens in place and keep block tables fixed,
         # so one trtllm-gen decode build serves every step (not DCP-local seq_lens).
         self.supports_draft_decode_metadata_update = (
@@ -1920,7 +1928,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     common_attn_metadata,
                     decode_threshold=self.reorder_batch_threshold,
                     require_uniform=not (
-                        self.use_xqa or self.use_trtllm_gen_varlen_decode
+                        self.use_xqa
+                        or self.use_trtllm_gen_varlen_decode
+                        or self.use_trtllm_gen_mixed_len_decode
                     ),
                     # A short tail inside a range must still see its future
                     # tokens, which the causal decode path cannot.
