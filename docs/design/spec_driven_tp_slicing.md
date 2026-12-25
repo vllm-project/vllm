@@ -5,9 +5,10 @@ and decode (D) can use different tensor parallel (TP) sizes. A decode
 rank needs the same cache contents it would have produced by running
 prefill locally. Which bytes should it get from each prefill rank?
 
-**Describe how a layer partitions its state once, in the cache spec.**
-NIXL and Mooncake can then share the logic that matches shards across
-ranks and translates them into byte ranges.
+Describe how a layer partitions its state once, in the cache spec.
+**The spec needs no information about the peer.** NIXL and Mooncake
+share the logic that matches the two ranks' views and translates the
+matching shards into byte ranges.
 
 ## How GDN partitions a cache page
 
@@ -54,9 +55,7 @@ Model layers           Attention                 GDN
                                       |
 Cache spec                  Named local views
                                       |
-                                      +<-- Peer views
-                                      |
-Shared TP logic           Match shards across ranks
+Shared TP logic                 Match shards <--- Peer views and TP size
                                       |
                           Find contiguous byte ranges
                                       |
@@ -72,8 +71,9 @@ In the GDN example, `k0` follows both `q0` and `q1` on P0, but only
 
 **The [cache spec][vllm.v1.kv_cache_interface.KVCacheSpec] describes what a rank holds.**
 [`slice_for_tp_transfer`][vllm.v1.kv_cache_interface.KVCacheSpec.slice_for_tp_transfer]
-exposes a named view for each component without moving data. P0's
-`conv/k` view spans `k0` and `k1`. D0's `conv/k` view spans only `k0`.
+takes only the local cache tensor and exposes a named view for each
+component without moving data. P0's `conv/k` view spans `k0` and `k1`
+whether decode uses TP1 or TP2.
 
 Dimension 1 of each view is the TP axis. Here it represents convolution
 channels. For attention or recurrent state it represents heads. Each rank
@@ -82,15 +82,16 @@ corresponding bytes need not be contiguous in memory.
 
 **The shared TP logic matches shards and locates their bytes.**
 [`pair_shards`][vllm.distributed.kv_transfer.kv_connector.utils.pair_shards]
-matches the two views by name and pairs the first half of P0's `conv/k`
-with all of D0's `conv/k`. Both cover the same channels. If several
+matches views by name and uses both TP sizes to pair slices covering
+the same channels. With TP1 decode, D0 receives P0's entire `conv/k`
+view. With TP2 decode, D0 receives `k0` and D1 receives `k1`. If several
 senders hold the same slice, each receiver needs just one copy.
 
 [`contiguous_byte_ranges`][vllm.distributed.kv_transfer.kv_connector.utils.contiguous_byte_ranges]
 uses the views' storage offsets and strides to find ranges contiguous on
-both sides. For `k0` it returns one range, `(64, 32, 32)`. The first two
-values are byte offsets within the source and destination pages. The
-third is the number of bytes to transfer.
+both sides. With TP2 decode, it returns one range for `k0`, `(64, 32, 32)`.
+The first two values are byte offsets within the source and destination
+pages. The third is the number of bytes to transfer.
 
 **The connectors move the bytes.** [NIXL](https://docs.vllm.ai/en/latest/features/nixl_connector_compatibility/)
 and [Mooncake](https://docs.vllm.ai/en/latest/features/mooncake_connector_usage/)
