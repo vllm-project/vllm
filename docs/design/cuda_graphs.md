@@ -2,6 +2,8 @@
 
 During decode, the CPU can spend as much time launching small GPU kernels as the GPU spends running them. A CUDA graph records a sequence of GPU operations once and lets the CPU launch the whole sequence with a single replay.
 
+In 2024, [vLLM V1](https://github.com/vllm-project/vllm/pull/10058) introduced [piecewise CUDA graphs](https://github.com/vllm-project/vllm/pull/9715) to reduce this CPU overhead even when attention runs eagerly. A single replay can launch all the kernels between two consecutive attention calls.
+
 ## Motivation
 
 A full CUDA graph captures the entire forward pass, including attention. Nearly all of vLLM's attention backends support full CUDA graphs for single-token decode. Some of these backends cannot capture attention for prefill or mixed batches.
