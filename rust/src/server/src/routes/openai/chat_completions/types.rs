@@ -241,8 +241,7 @@ pub struct ChatCompletionRequest {
     /// Include token IDs alongside generated text
     pub return_token_ids: Option<bool>,
 
-    /// Include the chat-templated prompt string in the response. Not supported
-    /// yet.
+    /// Include the chat-templated prompt string in the response.
     pub return_prompt_text: Option<bool>,
 
     /// Include the weight-version spans that sampled each choice's output

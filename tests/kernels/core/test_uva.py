@@ -475,3 +475,55 @@ def test_uva_buffer_hip_vmm_falls_back_to_pinned(monkeypatch, case):
         assert buf.cpu.is_pinned()
         buf.np[1, 5] = 9
         assert buf.uva()[1, 5].item() == 9
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only.")
+@pytest.mark.parametrize("device", DEVICES)
+def test_alloc_registered_host_tensor(device):
+    # KV cache backing for CacheConfig.kv_cache_host_pinned: zeroed, on the
+    # current device, and outside PyTorch's caching allocator.
+    from vllm.v1.worker.gpu.host_pinned_kv import alloc_registered_host_tensor
+
+    torch.accelerator.set_device_index(torch.device(device).index)
+    nbytes = (1 << 20) + 3
+    before = torch.accelerator.memory_allocated(device)
+    buf = alloc_registered_host_tensor(nbytes)
+    assert buf.device == torch.device(device)
+    assert buf.dtype == torch.int8 and buf.shape == (nbytes,)
+    assert torch.accelerator.memory_allocated(device) == before
+    assert int(buf.abs().sum()) == 0
+
+    buf.fill_(3)
+    torch.accelerator.synchronize(buf.device)
+    assert int(buf.sum(dtype=torch.int64)) == 3 * nbytes
+    del buf
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only.")
+def test_registered_host_tensor_is_unregistered_on_free(monkeypatch):
+    # A freed KV cache (e.g. the one used to profile CUDA graph memory) must not
+    # stay registered: a later mapping at the same address could not register.
+    import gc
+
+    from vllm.v1.worker.gpu.host_pinned_kv import alloc_registered_host_tensor
+
+    cudart = torch.cuda.cudart()
+    real_unregister = cudart.cudaHostUnregister
+    unregistered: list[tuple[int, int]] = []
+
+    def record_unregister(address):
+        err = real_unregister(address)
+        unregistered.append((address, err.value))
+        return err
+
+    monkeypatch.setattr(cudart, "cudaHostUnregister", record_unregister)
+    buf = alloc_registered_host_tensor(4 << 20)
+    view = buf[:16]
+    address = buf.data_ptr()
+    del buf
+    gc.collect()
+    assert int(view.sum()) == 0  # views keep the registered mapping alive
+    assert unregistered == []
+    del view
+    gc.collect()
+    assert unregistered == [(address, 0)]
