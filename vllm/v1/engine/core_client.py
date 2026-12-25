@@ -770,7 +770,7 @@ class MPClient(EngineCoreClient):
                     listener=output_listener,
                 )
 
-                self._setup_frontend_control(client_addresses, asyncio_mode)
+                self._setup_frontend_control(client_addresses)
 
                 # Engines are managed externally: this process does not fork
                 # them, so there is no fork race; start the MM warmup now.
@@ -893,6 +893,9 @@ class MPClient(EngineCoreClient):
         finally:
             if not success:
                 self._finalizer()
+
+    def _setup_frontend_control(self, client_addresses: dict[str, Any]) -> None:
+        """Adopt the frontend control bus. Only the async client has peers."""
 
     def shutdown(self, timeout: float | None = None) -> None:
         """Shutdown engine manager under timeout and clean up resources."""
@@ -1395,9 +1398,7 @@ class AsyncMPClient(MPClient):
             process_outputs_socket(), name="EngineCoreOutputQueueTask"
         )
 
-    def _setup_frontend_control(
-        self, client_addresses: dict[str, Any], asyncio_mode: bool
-    ) -> None:
+    def _setup_frontend_control(self, client_addresses: dict[str, Any]) -> None:
         """Adopt the control bus for multi-API-server deployments.
 
         The supervisor binds one PULL control listener per API server. Each
@@ -1407,9 +1408,6 @@ class AsyncMPClient(MPClient):
         """
         control_listener = client_addresses.get("control_listener")
         if control_listener is None:
-            return
-        if not asyncio_mode:
-            # The sync client is offline-only and never has peer frontends.
             return
 
         control_address = client_addresses["control_address"]
@@ -1430,10 +1428,11 @@ class AsyncMPClient(MPClient):
 
     async def _process_control_socket(self) -> None:
         """Apply control updates broadcast by peer API-server frontends."""
-        assert self.control_socket is not None
+        control_socket = self.control_socket
+        assert isinstance(control_socket, zmq.asyncio.Socket)
         while True:
             try:
-                payload = await self.control_socket.recv()
+                payload = await control_socket.recv()
                 applied = apply_log_level_broadcast(payload)
             except asyncio.CancelledError:
                 raise
@@ -1456,6 +1455,7 @@ class AsyncMPClient(MPClient):
         """Send a log-level change to every peer API-server frontend."""
         payload = encode_log_level_broadcast(level, logger_name)
         for peer_socket in self.control_peer_sockets:
+            assert isinstance(peer_socket, zmq.asyncio.Socket)
             await peer_socket.send(payload)
 
     async def get_output_async(self) -> EngineCoreOutputs:
