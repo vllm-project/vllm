@@ -11,8 +11,13 @@ class MultiModuleMTPSpeculatorConfig(MTPSpeculatorConfig):
     supports_pcp = False
     # Each draft step runs its own MTP module.
     one_token_draft_decodes = False
-    # Draft early exit loops over one captured draft step.
-    supported_options = MTPSpeculatorConfig.supported_options - {"draft_early_exit"}
+    # Draft early exit loops over one captured draft step; pruning draft prefill
+    # attention assumes a single-layer draft whose KV does not depend on earlier
+    # draft layers' attention outputs.
+    supported_options = MTPSpeculatorConfig.supported_options - {
+        "draft_early_exit",
+        "prune_draft_prefill_attention",
+    }
 
     @property
     def num_prefill_lookahead_tokens(self) -> int:
