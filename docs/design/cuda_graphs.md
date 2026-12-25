@@ -28,7 +28,7 @@ Input shape      [128, hidden size]              [128, hidden size]
 
 **Most operations in this layer treat rows independently.** RMSNorm computes a scale from the values in each row. The query, key and value projections and the dense feed-forward network (MLP) apply the same weights to every row. A graph captured for 128 rows can replay these operations for either batch.
 
-**Attention needs to know which rows belong together.** In the prompt, row 2 can attend to row 1. In the decode batch, those rows belong to different requests. Each new token attends to its own request's history in the KV cache.
+**Attention is much more complex than the MLP.** Not all attention backends support CUDA graph capture for prefill or mixed batches.
 
 With `cudagraph_mode=PIECEWISE`, both batches replay the same graphs A and B. Attention runs eagerly between them and uses the request boundaries for the current batch.
 
