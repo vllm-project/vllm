@@ -999,6 +999,38 @@ def test_async_load_reserves_blocks_for_inflight():
     assert req_b.request_id not in req_to_blocks
 
 
+@pytest.mark.parametrize(
+    "usable_blocks, expected_second_status",
+    [(9, RequestStatus.WAITING), (10, RequestStatus.WAITING_FOR_REMOTE_KVS)],
+)
+def test_async_load_requires_full_space_with_reserve_full_isl_disabled(
+    usable_blocks, expected_second_status
+):
+    """An async load cannot be preempted, so its full prompt must fit even
+    when ordinary requests can be admitted one chunk at a time."""
+    block_size = 16
+    config = create_vllm_config(
+        block_size=block_size,
+        kv_connector="MockKVConnector",
+        kv_connector_extra_config={"matched_tokens": 2 * block_size, "is_async": True},
+    )
+    config.scheduler_config.scheduler_reserve_full_isl = False
+    scheduler = create_scheduler(config, num_blocks=usable_blocks + 1)  # null block
+    reqs = [
+        create_request(request_id=i, block_size=block_size, num_tokens=5 * block_size)
+        for i in (1, 2)
+    ]
+    for req in reqs:
+        scheduler.add_request(req)
+
+    scheduler.schedule()
+
+    # The first load holds two blocks and reserves three. The second prefix
+    # fits in either pool, but its full prompt needs five more blocks.
+    assert reqs[0].status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert reqs[1].status == expected_second_status
+
+
 def test_async_loads_both_admitted_when_pool_fits():
     """Sanity: with a pool large enough, the reservation gate admits both async
     loads (it is not over-conservative)."""
