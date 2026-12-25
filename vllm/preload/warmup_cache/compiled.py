@@ -23,6 +23,7 @@ from vllm.preload.warmup_cache.common import (
     _bundle,
     _install,
 )
+from vllm.version import __version__ as VLLM_VERSION
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -34,35 +35,93 @@ _BUNDLE_KEY_RE = re.compile(
 )
 
 
+def _parse_cache_root(
+    variable: str, value: str, *, allow_pathsep: bool = False
+) -> Path | None:
+    """Resolve one cache root from an environment variable.
+
+    DeepGEMM (`DG_JIT_CACHE_DIR`) and TileLang (`TILELANG_CACHE_DIR`) accept
+    `os.pathsep`-delimited search paths whose first entry is the writable
+    cache directory; bundle and install target that writable root.
+    """
+    if allow_pathsep and os.pathsep in value:
+        parts = value.split(os.pathsep)
+        if any(not part for part in parts):
+            logger.warning(
+                "Ignoring malformed %s with empty path segment: %r",
+                variable,
+                value,
+            )
+            return None
+        value = parts[0]
+    return Path(value).expanduser()
+
+
 def _cache_roots() -> dict[str, Path]:
-    variables = [
-        ("flashinfer-cubins", "FLASHINFER_CUBIN_DIR"),
-        ("flashinfer-workspace", "FLASHINFER_WORKSPACE_BASE"),
+    variables: list[tuple[str, str, bool]] = [
+        ("flashinfer-cubins", "FLASHINFER_CUBIN_DIR", False),
+        ("flashinfer-workspace", "FLASHINFER_WORKSPACE_BASE", False),
+        ("triton-cache", "TRITON_CACHE_DIR", False),
     ]
-    if current_platform.is_rocm():
-        # AITER compiles its Triton kernels here.
-        variables.append(("triton-cache", "TRITON_CACHE_DIR"))
-    return {
-        name: Path(value).expanduser()
-        for name, variable in variables
-        if (value := os.environ.get(variable))
-    }
+    if current_platform.is_cuda():
+        variables.extend(
+            [
+                ("deepgemm-cache", "DG_JIT_CACHE_DIR", True),
+                ("tilelang-cache", "TILELANG_CACHE_DIR", True),
+            ]
+        )
+    roots: dict[str, Path] = {}
+    for name, variable, allow_pathsep in variables:
+        value = os.environ.get(variable)
+        if not value:
+            continue
+        root = _parse_cache_root(variable, value, allow_pathsep=allow_pathsep)
+        if root is not None:
+            roots[name] = root
+    return roots
+
+
+def _package_version(name: str) -> str:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
 
 
 def _toolchain_factors(roots: dict[str, Path]) -> list[str]:
-    """The toolchain versions that decide what the Triton root holds.
+    """The toolchain versions that decide what the bundled roots hold.
 
-    Only that root depends on them, so a bump does not move keys without it.
-    A source install carries no distribution metadata and stays on one key.
+    Only roots present in `roots` contribute, so a version bump does not move
+    keys when that cache root is unset. A source install carries no
+    distribution metadata and stays on one key.
     """
-    if "triton-cache" not in roots:
-        return []
-    versions = []
-    for name in ("triton", "amd_aiter"):
-        try:
-            versions.append(importlib.metadata.version(name))
-        except importlib.metadata.PackageNotFoundError:
-            versions.append("unknown")
+    versions: list[str] = []
+    if "triton-cache" in roots:
+        if current_platform.is_rocm():
+            # Preserve the exact ROCm factor list for existing store keys.
+            versions.extend([_package_version("triton"), _package_version("amd_aiter")])
+        else:
+            versions.extend(
+                [
+                    _package_version("triton"),
+                    f"cuda={torch.version.cuda or 'unknown'}",
+                ]
+            )
+    if "deepgemm-cache" in roots:
+        versions.extend(
+            [
+                f"vllm={VLLM_VERSION}",
+                f"deep_gemm={_package_version('deep_gemm')}",
+                f"cuda={torch.version.cuda or 'unknown'}",
+            ]
+        )
+    if "tilelang-cache" in roots:
+        versions.extend(
+            [
+                f"tilelang={_package_version('tilelang')}",
+                f"cuda={torch.version.cuda or 'unknown'}",
+            ]
+        )
     return versions
 
 

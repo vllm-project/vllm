@@ -29,6 +29,15 @@ def _relocate_group(data: bytes, directory: Path) -> bytes:
     return json.dumps(group).encode()
 
 
+def _is_transient_cache_path(root_name: str, relative_parts: tuple[str, ...]) -> bool:
+    """Return True for in-progress staging/temp directories inside a cache root."""
+    if root_name == "deepgemm-cache":
+        return bool(relative_parts) and relative_parts[0] == "tmp"
+    if root_name == "tilelang-cache":
+        return any(part in (".staging", "tmp") for part in relative_parts[:-1])
+    return False
+
+
 def _bundle(roots: dict[str, Path]) -> bytes | None:
     output = io.BytesIO()
     total = 0
@@ -51,6 +60,9 @@ def _bundle(roots: dict[str, Path]) -> bytes | None:
                     or any(other in path.parents for other in nested_roots)
                 ):
                     continue
+                relative_path = path.relative_to(root)
+                if _is_transient_cache_path(root_name, relative_path.parts):
+                    continue
                 stat = path.stat()
                 if total + stat.st_size > BUNDLE_LIMIT:
                     raise ValueError("compiled cache is too large")
@@ -58,7 +70,7 @@ def _bundle(roots: dict[str, Path]) -> bytes | None:
                 total += len(data)
                 if total > BUNDLE_LIMIT:
                     raise ValueError("compiled cache is too large")
-                relative = path.relative_to(root).as_posix()
+                relative = relative_path.as_posix()
                 info = tarfile.TarInfo(f"{root_name}/{relative}")
                 info.size, info.mode = len(data), 0o600
                 info.mtime = stat.st_mtime_ns / 1e9
