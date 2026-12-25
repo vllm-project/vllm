@@ -1884,16 +1884,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                             local_prefix_tokens, num_computed_tokens
                         )
                         hit_tokens = req_status.num_offload_hit_tokens
-                        adopted_tokens = max(
-                            num_computed_tokens - local_prefix_tokens, 0
-                        )
-                        # Core recomputes the final token of a full-prompt hit to
-                        # sample; keeping the hit avoids re-storing its last chunk.
-                        full_prompt_recompute = (
-                            adopted_tokens + 1 == hit_tokens
-                            and num_computed_tokens == req_status.req.num_tokens - 1
-                        )
-                        if adopted_tokens < hit_tokens and not full_prompt_recompute:
+                        adopted_tokens = num_computed_tokens - local_prefix_tokens
+                        if adopted_tokens < hit_tokens:
                             req_status.num_offload_hit_tokens = adopted_tokens
                             req_status.update_num_hit_chunks(num_computed_tokens)
                 for group_idx, group_blocks in enumerate(block_id_groups):
