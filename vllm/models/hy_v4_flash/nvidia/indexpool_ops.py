@@ -97,7 +97,7 @@ def _rotate_fwht_quantize(a0, a1, even, odd, frequency, BM: tl.constexpr):
         tl.maximum(tl.max(tl.abs(y0), 1), tl.max(tl.abs(y1), 1)),
         tl.maximum(tl.max(tl.abs(y2), 1), tl.max(tl.abs(y3), 1)),
     )
-    ratio = tldevice.div_rn(tl.maximum(amax, 1e-4), 448.0)
+    ratio = tl.div_rn(tl.maximum(amax, 1e-4), 448.0)
     scale = tldevice.exp2(tldevice.ceil(tldevice.log2(ratio)))
     inverse = (1.0 / scale)[:, None]
     q0 = tl.clamp(y0 * inverse, -448.0, 448.0).to(tl.float8e4nv)
@@ -279,22 +279,24 @@ def _pool_quantize_write_kernel(
 _inverse_frequencies: dict[tuple[float, torch.device], torch.Tensor] = {}
 
 
-def _rope_arguments(positions, parameters, device):
+def _rope_arguments(positions, parameters, device, inverse):
     if parameters.get("rope_type", "default") != "default":
         raise ValueError("Flash IndexPool currently requires default RoPE")
-    theta = float(parameters.get("rope_theta", 10000.0))
-    key = (theta, device)
-    if key not in _inverse_frequencies:
-        _inverse_frequencies[key] = theta ** (
-            -torch.arange(0, _ROPE_DIM, 2, device=device, dtype=torch.float32)
-            / _ROPE_DIM
-        )
+    if inverse is None:
+        theta = float(parameters.get("rope_theta", 10000.0))
+        key = (theta, device)
+        if key not in _inverse_frequencies:
+            _inverse_frequencies[key] = theta ** (
+                -torch.arange(0, _ROPE_DIM, 2, device=device, dtype=torch.float32)
+                / _ROPE_DIM
+            )
+        inverse = _inverse_frequencies[key]
     three = positions.ndim == 2
     section = parameters.get("mrope_section") if three else (0, 0, 0)
     if three and (positions.shape[0] != 3 or section is None or sum(section) != _HALF):
         raise ValueError("IndexPool requires valid three-axis MRoPE sections")
     return dict(
-        Inv=_inverse_frequencies[key],
+        Inv=inverse,
         POS_PLANE=positions.stride(0) if three else 0,
         POS_STRIDE=positions.stride(-1),
         THREE=three,
@@ -311,6 +313,7 @@ def quantize_query(
     positions: torch.Tensor,
     parameters: dict[str, Any],
     padded_heads: int,
+    inverse: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """RoPE, FWHT and FP8-quantize indexer queries, padding heads with zeros.
 
@@ -320,6 +323,8 @@ def quantize_query(
         positions: `[tokens]` or `[3, tokens]` positions.
         parameters: Layer RoPE parameters.
         padded_heads: Head count the MQA logits kernel expects.
+        inverse: `[32]` FP32 inverse rotary frequencies; derived from
+            `parameters` on the query's device when omitted.
 
     Returns:
         FP8 queries of shape `[tokens, padded_heads, 128]`.
@@ -353,7 +358,7 @@ def quantize_query(
             WEIGHT_SCALE=heads**-0.5 * INDEX_DIM**-0.5,
             BM=block,
             enable_fp_fusion=False,
-            **_rope_arguments(positions, parameters, query.device),
+            **_rope_arguments(positions, parameters, query.device, inverse),
         )
     return quant, weights
 
@@ -371,6 +376,7 @@ def pool_quantize_write(
     groups: torch.Tensor,
     active: torch.Tensor,
     mx_scales: bool,
+    inverse: torch.Tensor | None = None,
 ) -> None:
     """Gate-pool raw keys, RoPE, FWHT, FP8-quantize and write pool pages.
 
@@ -388,6 +394,8 @@ def pool_quantize_write(
         groups: `[slots]` pool group of each slot.
         active: `[slots]` whether each slot is written.
         mx_scales: Store scales as four UE8M0 bytes instead of FP32.
+        inverse: `[32]` FP32 inverse rotary frequencies; derived from
+            `parameters` on the projection's device when omitted.
 
     """
     slots, ratio, dim = projection.shape
@@ -418,7 +426,7 @@ def pool_quantize_write(
         MX=mx_scales,
         BM=block,
         enable_fp_fusion=False,
-        **_rope_arguments(positions, parameters, projection.device),
+        **_rope_arguments(positions, parameters, projection.device, inverse),
     )
 
 
