@@ -218,9 +218,6 @@ def sync_cudagraph_and_dp_padding(
             "cudagraph_manager should only be None during profile run, "
             "where synced_cg_mode must be NONE across all DP ranks"
         )
-        # Every rank needs the same token padding for EP.
-        # PIECEWISE descriptors still have no request padding.
-        # num_active_loras is per-rank and doesn't need cross-rank agreement.
         tree_disagreed = synced_tree_verify is None
         if (
             not tree_disagreed

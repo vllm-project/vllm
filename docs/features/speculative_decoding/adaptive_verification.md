@@ -4,7 +4,7 @@ Speculative decoding buys fewer decode steps with more compute. At batch size 1 
 
 That matters because per-position acceptance decays fast. While the GPU is memory-bound that slot is effectively free and worth the gamble; once it saturates the gamble has a real throughput cost. The crossover moves with load and with workload-dependent acceptance rates, so no static `num_speculative_tokens` is right across concurrencies.
 
-Adaptive verification decides per step how much of the draft to verify instead. Every (request, position) draft slot is scored by its *survival probability*, the running product of that request's per-position acceptance estimates, and the highest-scoring slots are admitted until a global budget is spent. Slots compete across requests: position 5 of a confident request can outrank position 1 of a doubtful one, so one request keeps its full block while another could be trimmed after a token or two.
+Adaptive verification decides per step how much of the draft to verify instead. For linear drafts, every `(request, position)` slot is scored by its *survival probability*, the running product of that request's per-position acceptance estimates; for [compact Markov trees](tree_speculation.md#adaptive-tree-verification), each tree node is scored by its calibrated root-to-node path-cumulative survival probability (`IS_CUMULATIVE` mode) so trimmed budgets stay ancestor-closed. The highest-scoring slots are admitted until a global budget is spent, competing across requests so confident requests keep deeper drafts while doubtful ones are trimmed.
 
 The budget itself comes from a 2D cost model profiled at startup and refined online during serving. Startup profiling separates active request count, active tokens within each captured CUDA graph (important for skip-padding MoE), and KV-cache context length (including sliding-window vs. full-attention splits and hybrid state-space models), then picks the token count that maximizes expected accepted tokens per second. Online non-blocking CUDA event timings track live drift between the startup profile and runtime serving.
 
@@ -14,9 +14,9 @@ The practical effect is that one configuration holds up across the whole load ra
 
 ## Support
 
-Adaptive verification is supported for model-based drafters (EAGLE, MTP, DFlash, DSpark, etc.) and for [suffix decoding](suffix.md#adaptive-verification). The per-position acceptance estimates come from one of three sources:
+Adaptive verification is supported for model-based drafters (EAGLE, MTP, DFlash, DSpark, etc.), [compact Markov tree speculation](tree_speculation.md#adaptive-tree-verification), and [suffix decoding](suffix.md#adaptive-verification). The per-position acceptance estimates come from one of three sources:
 
-- **Confidence head**: DSpark checkpoints that ship a trained confidence head use its predictions directly. Set `use_confidence_head: false` to use the online acceptance estimator instead.
+- **Confidence head**: Linear DSpark checkpoints that ship a trained confidence head use its predictions directly. Set `use_confidence_head: false` to use the online acceptance estimator instead. (Compact Markov tree mode uses a dedicated two-bank online tree acceptance estimator rather than the linear confidence head.)
 - **Online acceptance estimator**: every other model-based drafter predicts acceptance from its draft logits with a small logistic model, recalibrated during serving against the target's verification results.
 - **Suffix acceptance statistics**: suffix decoding has no draft logits, so it estimates acceptance from the observed acceptance rate of past drafts with the same source (own history or corpus), match length and position.
 
@@ -92,7 +92,7 @@ See [#63030](https://github.com/vllm-project/vllm/pull/63030) for the limitation
 - The attention backend must tolerate device-decided query lengths, since the CPU lengths only bound them from above. Backends that plan off the CPU lengths are excluded by the attention selector, and rejected at startup for models that hard-wire their backend.
 - Full cudagraphs are required: step costs are profiled from captured graphs, so `--enforce-eager` is rejected at startup.
 - Not supported with LoRA (the per-token LoRA mapping is built from CPU-side boundaries), pipeline parallelism (cost curves and confidences exist only on the last rank), prefill context parallelism (PCP), or dual-batch overlap (DBO).
-- Draft bypassing (`skip_drafts`) is only active when `data_parallel_size == 1` and the speculator opts in (`dflash`, `dspark`).
+- Cost-driven draft bypassing (`skip_drafts`) is only active when `data_parallel_size == 1` and the speculator opts in (`dflash`, `dspark`); scheduler-driven draft skips (for example, prefill-only steps or mixed batches with no draftable decodes) can still occur across `data_parallel_size > 1`.
 - Without a confidence head, `use_local_argmax_reduction` is rejected. The estimator needs the full draft logits, which local argmax reduction never materializes.
 
 ## Tuning the cost profile

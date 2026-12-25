@@ -871,6 +871,8 @@ class AttentionImplBase(ABC, Generic[T]):
         )
         return self
 
+    sliding_window: Any = None
+
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         pass
 
