@@ -54,6 +54,7 @@ def _make_fake_speculator(
     fake = SimpleNamespace(
         arange_np=np.arange(max_num_reqs + 1, dtype=np.int32),
         draft_is_prefilling=torch.zeros(max_num_reqs, dtype=torch.bool),
+        draft_seq_lens_cpu_exact=False,
         block_tables=fake_block_tables,
         dcp_size=1,
         input_buffers=fake_input_buffers,

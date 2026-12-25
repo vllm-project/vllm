@@ -110,6 +110,11 @@ class InputBatch:
     # [num_reqs] only populated for non-dummy pipeline-parallel batches.
     max_seq_len_np: np.ndarray | None = None
 
+    # Whether seq_lens_cpu_upper_bound equals seq_lens (see CommonAttentionMetadata).
+    # Set by make_dummy. Code that derives new seq_lens must clear it unless it
+    # changes both copies alike.
+    seq_lens_cpu_exact: bool = False
+
     # Longest query the batch may contain. Set when a cudagraph descriptor promises
     # a query length this batch's own split does not reach, so attention metadata
     # stays valid for every replay the graph serves.
@@ -261,6 +266,7 @@ class InputBatch:
             cu_num_logits_np=cu_num_logits_np,
             has_structured_output_reqs=False,
             prompt_lens=None,
+            seq_lens_cpu_exact=True,
             max_query_len=max_query_len,
         )
 
