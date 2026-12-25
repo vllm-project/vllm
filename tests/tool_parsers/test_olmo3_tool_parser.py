@@ -263,7 +263,7 @@ def test_regex_timeout_handling(streaming: bool, default_tokenizer: TokenizerLik
         mock_regex.match.assert_called_once()
 
 
-HYPHENATED_TEST_CASES = [
+SPECIAL_NAME_TEST_CASES = [
     pytest.param(
         "<function_calls>get-weather(city='Paris')</function_calls>",
         [FunctionCall(name="get-weather", arguments='{"city": "Paris"}')],
@@ -293,14 +293,14 @@ HYPHENATED_TEST_CASES = [
     pytest.param(
         "<function_calls>my-org-get-weather(city='New-York', "
         "query=\"foo-bar=1\", start-date='2026-01-01', "
-        "offset=-5, vllmhyphen0='vllmhyphen0')</function_calls>",
+        "offset=-5, vllmname0='vllmname0')</function_calls>",
         [
             FunctionCall(
                 name="my-org-get-weather",
                 arguments=(
                     '{"city": "New-York", "query": "foo-bar=1", '
                     '"start-date": "2026-01-01", "offset": -5, '
-                    '"vllmhyphen0": "vllmhyphen0"}'
+                    '"vllmname0": "vllmname0"}'
                 ),
             )
         ],
@@ -324,12 +324,32 @@ HYPHENATED_TEST_CASES = [
         ],
         id="hyphenated_parallel_comma_calls",
     ),
+    pytest.param(
+        "<function_calls>weather.forecast_api(q='example.com', days=5)\n"
+        "weather.forecast_api(q='Madrid', days=5)</function_calls>",
+        [
+            FunctionCall(
+                name="weather.forecast_api",
+                arguments='{"q": "example.com", "days": 5}',
+            ),
+            FunctionCall(
+                name="weather.forecast_api",
+                arguments='{"q": "Madrid", "days": 5}',
+            ),
+        ],
+        id="dotted_parallel_calls",
+    ),
+    pytest.param(
+        "<function_calls>my-server.get-forecast(max-days=5)</function_calls>",
+        [FunctionCall(name="my-server.get-forecast", arguments='{"max-days": 5}')],
+        id="dotted_and_hyphenated_name",
+    ),
 ]
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("model_output, expected_tool_calls", HYPHENATED_TEST_CASES)
-def test_hyphenated_tool_and_param_names(
+@pytest.mark.parametrize("model_output, expected_tool_calls", SPECIAL_NAME_TEST_CASES)
+def test_hyphenated_and_dotted_names(
     streaming: bool,
     model_output: str,
     expected_tool_calls: list[FunctionCall],
@@ -381,13 +401,13 @@ def test_hyphenated_streaming_split_chunks(
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-def test_untagged_hyphenated_expression_is_content(
-    streaming: bool, default_tokenizer: TokenizerLike
+@pytest.mark.parametrize("model_output", ["total-discount()", "df.head()"])
+def test_untagged_expression_is_content(
+    streaming: bool, model_output: str, default_tokenizer: TokenizerLike
 ):
     tool_parser: ToolParser = ToolParserManager.get_tool_parser("olmo3")(
         default_tokenizer
     )
-    model_output = "total-discount()"
 
     content, tool_calls = run_tool_extraction(
         tool_parser, model_output, streaming=streaming

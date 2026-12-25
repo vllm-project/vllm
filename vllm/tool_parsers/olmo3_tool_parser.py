@@ -32,22 +32,22 @@ from vllm.tool_parsers.utils import (
 logger = init_logger(__name__)
 
 
-def _rewrite_hyphenated_names(text: str) -> tuple[str, dict[str, str]]:
-    """Replace hyphenated tool and keyword-arg names with valid identifiers.
+def _rewrite_special_names(text: str) -> tuple[str, dict[str, str]]:
+    """Replace hyphenated or dotted tool and keyword-arg names with identifiers.
 
-    Scans outside string literals and only rewrites names containing `-` in
+    Scans outside string literals and only rewrites names containing `-` or `.` in
     top-level call position (followed by `(`) or keyword-argument position
-    (inside `(...)`, after `(` or `,`, followed by a single `=`), so hyphens
-    inside strings, negative numbers, and subtraction expressions are untouched.
+    (inside `(...)`, after `(` or `,`, followed by a single `=`), so strings,
+    numbers, and arithmetic expressions are untouched.
 
     Returns:
         A tuple of `(rewritten_text, placeholder_to_original_name)`.
 
     """
-    if "-" not in text:
+    if "-" not in text and "." not in text:
         return text, {}
 
-    prefix = "vllmhyphen"
+    prefix = "vllmname"
     while prefix in text:
         prefix += "x"
 
@@ -90,7 +90,9 @@ def _rewrite_hyphenated_names(text: str) -> tuple[str, dict[str, str]]:
             continue
         if char.isalnum() or char == "_":
             end = index
-            while end < length and (text[end].isalnum() or text[end] in {"_", "-"}):
+            while end < length and (
+                text[end].isalnum() or text[end] in {"_", "-", "."}
+            ):
                 end += 1
             name = text[index:end]
             look = end
@@ -107,7 +109,7 @@ def _rewrite_hyphenated_names(text: str) -> tuple[str, dict[str, str]]:
                 and stack[-1] == "("
                 and last_sig in {"(", ","}
             )
-            if "-" in name and (is_call_name or is_kwarg_name):
+            if ("-" in name or "." in name) and (is_call_name or is_kwarg_name):
                 placeholder = reverse_map.get(name)
                 if placeholder is None:
                     placeholder = f"{prefix}{len(name_map)}"
@@ -201,7 +203,7 @@ class Olmo3PythonicToolParser(ToolParser):
         )
         if match:
             # Untagged text may be a plain expression such as `a-b()`.
-            model_output, name_map = _rewrite_hyphenated_names(match.group(1).strip())
+            model_output, name_map = _rewrite_special_names(match.group(1).strip())
         # Make the newline separated function calls into a list.
         model_output = ", ".join(
             [line.strip() for line in model_output.splitlines() if line.strip()]
@@ -278,7 +280,7 @@ class Olmo3PythonicToolParser(ToolParser):
             if current_text.endswith("</function_calls>"):
                 current_text = current_text[: -len("</function_calls>")]
 
-            current_text, name_map = _rewrite_hyphenated_names(current_text)
+            current_text, name_map = _rewrite_special_names(current_text)
 
             valid_and_added_text = make_valid_python(current_text)
             if valid_and_added_text is None:
