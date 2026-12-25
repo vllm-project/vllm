@@ -9,7 +9,6 @@ from vllm.multimodal.utils import (
     copy_mm_embedding_modality,
     get_mm_embedding_ranges,
 )
-from vllm.utils.func_utils import supports_kw
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.rope import RopeState
@@ -33,11 +32,6 @@ class MultiModalPruner:
         inputs_embeds_size: int,
     ) -> None:
         self.model = model
-        self._accepts_ranges = supports_kw(
-            model.recompute_mrope_positions,
-            "multimodal_ranges",
-            allow_var_kwargs=False,
-        )
         self.rope_state = rope_state
         self.encoder_cache = encoder_cache
         # The cleaned embedding width: pruning models append their mrope-position
@@ -95,7 +89,7 @@ class MultiModalPruner:
                 multimodal_embeddings=req_embeds,
                 mrope_positions=mrope_positions,
                 num_computed_tokens=num_computed,
-                **({"multimodal_ranges": ranges} if self._accepts_ranges else {}),
+                multimodal_ranges=ranges,
             )
             self.rope_state.update_prefill_positions(req_idx, new_positions, delta)
             cleaned.extend(
