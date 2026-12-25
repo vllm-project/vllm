@@ -30,7 +30,7 @@ import pytest_asyncio
 
 from tests.utils import RemoteOpenAIServer
 
-pytestmark = pytest.mark.skip_rust_frontend("not triaged yet")
+pytestmark = pytest.mark.skip_rust_frontend("does not serve the Cohere API")
 
 # Tiny chat-tuned model so the fixture is cheap to boot on CPU-only
 # hosts (Mac, CI runners without GPUs). The Cohere v2 translation is

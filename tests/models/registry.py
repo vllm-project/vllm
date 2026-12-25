@@ -815,6 +815,11 @@ _SEQUENCE_CLASSIFICATION_EXAMPLE_MODELS = {
         trust_remote_code=True,
         hf_overrides={"architectures": ["GteNewForSequenceClassification"]},
     ),
+    "JevForAudioDecision": _HfExamplesInfo(
+        "FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny",
+        extras={"base": "FunAudioLLM/Qwen-Audio-3.1-Jev"},
+        max_model_len=4096,
+    ),
     "LlamaBidirectionalForSequenceClassification": _HfExamplesInfo(
         "nvidia/llama-nemotron-rerank-1b-v2", trust_remote_code=True
     ),
