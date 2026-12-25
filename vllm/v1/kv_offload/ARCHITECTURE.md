@@ -41,7 +41,7 @@ Native offload core
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
 | CPU primary tier manager | Chunk pool, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
-| `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
+| `RetentionLeases` | Lease lifetime and expiry, and the chunks an unfinished request holds until its lease is granted. | Bytes or I/O. |
 | `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
 | `ParentManager` / `SecondaryTierManager` | One tier's I/O and key translation; the only upward channel from a tier. | Direct GPU memory, holding a lock across a process boundary, heavy scheduler-thread work. |
 | `AsyncLookupManager` | Per-tier background existence probes. | Primary tier or scheduler state. |
