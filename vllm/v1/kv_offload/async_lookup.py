@@ -19,12 +19,16 @@ There is no explicit lock.  Thread safety is achieved by ownership:
   the manager lock, so the accesses stay serialized.
 
 * _lookup_queue is written by the scheduler (flush → put_nowait, one item
-  per step) and read by the background thread (get).  queue.Queue is
-  thread-safe.
+  per step) and read by the background thread (get).  reset() also empties
+  it under the manager lock.  queue.SimpleQueue is thread-safe.
 
 * _pending_results is written by the background thread (put) and read by
   the scheduler (get_nowait inside drain_results).  queue.SimpleQueue is
   thread-safe by design.
+
+* _first_live_generation is written by reset() under the manager lock and
+  read by the background thread without it.  A stale read only costs an
+  extra probe, whose results drain_results() discards.
 
 lookup() accumulates new keys in _lookup_batch without touching the queue.
 flush() is called once per step from the tier's on_schedule_end(), posting
@@ -100,6 +104,8 @@ class AsyncLookupManager(ABC):
         # Results from an older state must not be applied after cleanup removes
         # and recreates a key.
         self._next_generation = 0
+        # Probes with an older generation were queued before the last reset().
+        self._first_live_generation = 0
 
         # Accumulates (key, req_context, generation) triples during lookup().
         # Flushed as one queue item per step by flush().
@@ -259,8 +265,8 @@ class AsyncLookupManager(ABC):
             if not state.request_ids:
                 del self._lookup_state[key]
                 continue
-            # Generations are opaque identity tokens compared for equality
-            # only, so bumping one key cannot affect another key's results.
+            # Results match on the exact generation, so bumping one key
+            # cannot affect another key's results.
             state.generation = self._next_generation
             self._next_generation += 1
             state.result = True
@@ -284,6 +290,12 @@ class AsyncLookupManager(ABC):
         self._lookup_state.clear()
         self._req_keys.clear()
         self._lookup_batch.clear()
+        self._first_live_generation = self._next_generation
+        while True:
+            try:
+                self._lookup_queue.get_nowait()
+            except queue.Empty:
+                break
 
     def shutdown(self) -> None:
         """Stop the worker thread and drain completed lookups."""
@@ -313,6 +325,10 @@ class AsyncLookupManager(ABC):
                 continue
 
             for req_context, entries in batches.values():
+                # reset() clears _lookup_batch, so a batch never mixes generations
+                # from before and after a reset. One entry represents the group.
+                if entries[0][1] < self._first_live_generation:
+                    continue
                 keys = [key for key, _ in entries]
                 try:
                     hits = list(self.batch_lookup(keys, req_context))

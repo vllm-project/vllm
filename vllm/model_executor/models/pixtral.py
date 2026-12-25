@@ -23,14 +23,11 @@ from transformers.models.pixtral.modeling_pixtral import (
     apply_rotary_pos_emb,
 )
 
-from vllm.compilation.decorators import (
-    should_torch_compile_mm_encoder,
-    support_torch_compile,
-)
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalConfig, MultiModalDummyOptions
 from vllm.distributed import divide, get_tensor_model_parallel_world_size
 from vllm.inputs import MultiModalDataDict
+from vllm.kernels.triton.fused_vit_rope import fused_vit_complex_rope
 from vllm.model_executor.layers.activation import SiluAndMul, get_act_and_mul_fn
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv2dLayer
@@ -697,7 +694,7 @@ class PixtralForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "vision_encoder"),
             )
             self.pre_mm_projector_norm = (
-                RMSNorm(self.vision_args.hidden_size, eps=1e-5)
+                RMSNorm(self.vision_args.hidden_size, eps=1e-5, enforce_enable=True)
                 if self.vision_args.add_pre_mm_projector_layer_norm
                 else None
             )
@@ -1019,25 +1016,6 @@ def _apply_rotary_emb_vit_complex(
     return xq_out.type_as(xq), xk_out.type_as(xk)
 
 
-def _apply_rotary_emb_vit_real(
-    xq: torch.Tensor,
-    xk: torch.Tensor,
-    freqs_cis: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    cos = freqs_cis[None, :, None, :, 0]
-    sin = freqs_cis[None, :, None, :, 1]
-
-    def rotate(x: torch.Tensor) -> torch.Tensor:
-        x_ = x.float().reshape(*x.shape[:-1], -1, 2)
-        x_re, x_im = x_[..., 0], x_[..., 1]
-        rotated = torch.stack(
-            (x_re * cos - x_im * sin, x_re * sin + x_im * cos), dim=-1
-        )
-        return rotated.flatten(3).type_as(x)
-
-    return rotate(xq), rotate(xk)
-
-
 def apply_rotary_emb_vit(
     xq: torch.Tensor,
     xk: torch.Tensor,
@@ -1053,12 +1031,8 @@ def apply_rotary_emb_vit(
         freqs_cis.shape,
         xq.shape,
     )
-    if torch.compiler.is_compiling():
-        # Inductor does not generate code for complex operators and would
-        # fall back to eager around RoPE.
-        return _apply_rotary_emb_vit_real(xq, xk, freqs_cis)
-    # In eager mode the complex multiply is a single kernel per tensor, while
-    # the real formulation launches several elementwise kernels.
+    if xq.is_cuda:
+        return fused_vit_complex_rope(xq, xk, freqs_cis)
     return _apply_rotary_emb_vit_complex(xq, xk, freqs_cis)
 
 
@@ -1093,7 +1067,7 @@ class FeedForward(nn.Module):
             prefix=f"{prefix}.w2",
         )
 
-        self.act_fn = SiluAndMul()
+        self.act_fn = SiluAndMul(enforce_enable=True)
 
     def forward(self, x):
         x, _ = self.gate_up_proj(x)
@@ -1172,16 +1146,6 @@ class Attention(nn.Module):
         return out
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 1,
-        "freqs_cis": 0,
-        "cu_seqlens": 0,
-        "sequence_lengths": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class TransformerBlock(nn.Module):
     def __init__(
         self,
@@ -1204,8 +1168,8 @@ class TransformerBlock(nn.Module):
             prefix=f"{prefix}.feed_forward",
             disable_tp=disable_tp,
         )
-        self.attention_norm = RMSNorm(args.hidden_size, eps=1e-5)
-        self.ffn_norm = RMSNorm(args.hidden_size, eps=1e-5)
+        self.attention_norm = RMSNorm(args.hidden_size, eps=1e-5, enforce_enable=True)
+        self.ffn_norm = RMSNorm(args.hidden_size, eps=1e-5, enforce_enable=True)
 
     def forward(
         self,
@@ -1214,18 +1178,23 @@ class TransformerBlock(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: torch.Tensor,
         sequence_lengths: torch.Tensor | None,
-    ) -> torch.Tensor:
+        residual: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = x
+            normed = self.attention_norm(x)
+        else:
+            normed, residual = self.attention_norm(x, residual=residual)
         r = self.attention.forward(
-            self.attention_norm(x),
+            normed,
             freqs_cis=freqs_cis,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
             sequence_lengths=sequence_lengths,
         )
-        h = x + r
-        r = self.feed_forward.forward(self.ffn_norm(h))
-        out = h + r
-        return out
+        normed, residual = self.ffn_norm(r, residual=residual)
+        r = self.feed_forward.forward(normed)
+        return r, residual
 
 
 class Transformer(nn.Module):
@@ -1256,14 +1225,18 @@ class Transformer(nn.Module):
         max_seqlen: torch.Tensor,
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
+        residual: torch.Tensor | None = None
         for layer in self.layers:
-            x = layer(
+            x, residual = layer(
                 x,
                 freqs_cis=freqs_cis,
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
                 sequence_lengths=sequence_lengths,
+                residual=residual,
             )
+        if residual is not None:
+            x = x + residual
         return x
 
 
@@ -1284,7 +1257,7 @@ class VisionTransformer(nn.Module):
             stride=args.patch_size,
             bias=False,
         )
-        self.ln_pre = RMSNorm(args.hidden_size, eps=1e-5)
+        self.ln_pre = RMSNorm(args.hidden_size, eps=1e-5, enforce_enable=True)
         self.transformer = Transformer(
             args,
             quant_config=quant_config,
@@ -1728,17 +1701,6 @@ class PixtralHFAttention(nn.Module):
         return attn_output, None
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "hidden_states": 1,
-        "rotary_pos_emb_cos": 0,
-        "rotary_pos_emb_sin": 0,
-        "cu_seqlens": 0,
-        "sequence_lengths": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class PixtralHFTransformerBlock(nn.Module):
     def __init__(
         self,
@@ -1749,7 +1711,7 @@ class PixtralHFTransformerBlock(nn.Module):
     ) -> None:
         super().__init__()
 
-        self.attention_norm = RMSNorm(config.hidden_size, eps=1e-5)
+        self.attention_norm = RMSNorm(config.hidden_size, eps=1e-5, enforce_enable=True)
         self.attention = PixtralHFAttention(
             config,
             quant_config=quant_config,
@@ -1760,7 +1722,7 @@ class PixtralHFTransformerBlock(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.feed_forward",
         )
-        self.ffn_norm = RMSNorm(config.hidden_size, eps=1e-5)
+        self.ffn_norm = RMSNorm(config.hidden_size, eps=1e-5, enforce_enable=True)
 
     def forward(
         self,
@@ -1778,8 +1740,8 @@ class PixtralHFTransformerBlock(nn.Module):
             max_seqlen=max_seqlen,
             sequence_lengths=sequence_lengths,
         )
-        h = hidden_states + r
-        r = self.feed_forward.forward(self.ffn_norm(h))
+        normed, h = self.ffn_norm(r, residual=hidden_states)
+        r = self.feed_forward.forward(normed)
         out = h + r
         return out
 
@@ -1922,7 +1884,7 @@ class PixtralHFVisionModel(nn.Module):
             stride=config.patch_size,
             bias=False,
         )
-        self.ln_pre = RMSNorm(config.hidden_size, eps=1e-5)
+        self.ln_pre = RMSNorm(config.hidden_size, eps=1e-5, enforce_enable=True)
         self.transformer = PixtralHFTransformer(
             config,
             quant_config=quant_config,

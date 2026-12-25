@@ -40,6 +40,7 @@ steps:
   - tests/models/test_dsv41_mono_layers.py
   - tests/models/test_dsv41_mono_head_merged.py
   - tests/models/test_dsv41_mono_step_glue.py
+  - tests/models/test_dsv41_mono_k1_extras.py
   - tests/models/common/specialized_decode/reference.py
   - tests/models/common/specialized_decode/harness.py
   - tests/models/common/specialized_decode/inputs.py
@@ -54,6 +55,12 @@ steps:
     pytest -v -s
     tests/models/test_dsv41_mono_head_merged.py
     tests/models/test_dsv41_mono_step_glue.py
+  # K1's index projections against the layer without them (TP4 here, TP8 below),
+  # and each runner's once-a-step check of its sticky error word
+  - >-
+    pytest -v -s
+    "tests/models/test_dsv41_mono_k1_extras.py::test_k1_index_projections_match[4]"
+    "tests/models/test_dsv41_mono_k1_extras.py::test_each_runner_asserts_its_sticky_word[4]"
   # The gfx950 arm of the device helpers. The gfx942 arm is on the MI300 step.
   - pytest -v -s tests/models/deepseek_v41/amd/mono/test_primitives.py
 
@@ -73,6 +80,7 @@ steps:
   - docker/Dockerfile.rocm_base
   - vllm/models/deepseek_v41/amd/
   - vllm/models/deepseek_v41/nvidia/model_state.py
+  - tests/models/test_dsv41_mono_k1_extras.py
   - tests/models/test_dsv41_mono_numerics.py
   - tests/models/test_dsv41_mono_layers.py
   - csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu
@@ -99,12 +107,19 @@ steps:
     pytest -v -s
     "tests/models/test_dsv41_mono_numerics.py::test_mono_decode_layer_matches_vllm[8-fp8_ds_mla]"
     "tests/models/test_dsv41_mono_numerics.py::test_mono_decode_layer_matches_vllm[8-fp8_e4m3]"
+  # the vocab-sharded probabilistic Markov head against fused_markov at TP8
+  - pytest -v -s "tests/models/test_dsv41_mono_numerics.py::test_sampled_markov_head_matches_fused_markov[8]"
   - >-
     pytest -v -s
     "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[auto-8-8]"
     "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[auto-8-28]"
     "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[fp8_e4m3-8-8]"
     "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[fp8_e4m3-8-28]"
+  - >-
+    pytest -v -s
+    "tests/models/test_dsv41_mono_k1_extras.py::test_k1_index_projections_match[8]"
+    tests/models/test_dsv41_mono_k1_extras.py::test_tag_free_peer_words_tp8_match_generic
+    "tests/models/test_dsv41_mono_k1_extras.py::test_each_runner_asserts_its_sticky_word[8]"
 
 - label: ':amd: (MI300) DeepSeek-V4.1 gfx942 Mono Decode Layers'
   key: dsv41-mono-decode-layers-gfx942-amd
@@ -157,7 +172,9 @@ steps:
   - tests/kernels/models/amd/test_dsv41_largestep_moe.py
   - tests/kernels/models/amd/dsv41_largestep_reference.py
   - tests/models/common/specialized_decode/bounds.py
+  - tests/models/common/specialized_decode/numerics.py
   - tests/models/common/test_specialized_decode_layers.py
+  - tests/models/common/test_specialized_decode_numerics.py
   commands:
   - >-
     pytest -v -s
@@ -174,6 +191,8 @@ steps:
   # CPU-only and plain torch, so it rides the cheapest step that already
   # watches `specialized_decode/` rather than asking for a GPU of its own.
   - pytest -v -s tests/models/common/test_specialized_decode_layers.py
+  # The shared T2 harness that reads those definitions, same deal: no GPU, ~30s.
+  - pytest -v -s tests/models/common/test_specialized_decode_numerics.py
 
 # The Triton ops of the step above that also run on gfx950: swa_decode_meta
 # builds every DSv41 decode's SWA metadata there, and fused_markov has its own

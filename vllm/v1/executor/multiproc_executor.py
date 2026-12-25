@@ -1079,7 +1079,10 @@ class WorkerProc:
         if assigned_physical_gpu_ids is not None:
             from vllm.platforms.interface import set_assigned_physical_gpu_ids
 
-            set_assigned_physical_gpu_ids(assigned_physical_gpu_ids)
+            set_assigned_physical_gpu_ids(
+                assigned_physical_gpu_ids,
+                vllm_config.parallel_config.assigned_visible_device_ids,
+            )
 
         # Set net device env vars for the worker if VLLM_GPU_NIC_PCIE_MAPPING is set
         set_worker_net_device(kwargs.get("local_rank", 0), kwargs["vllm_config"])
