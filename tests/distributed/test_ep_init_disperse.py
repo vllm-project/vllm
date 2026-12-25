@@ -63,25 +63,6 @@ def test_dispersion_reduces_intra_rank_correlation(n_layers):
             assert np.bincount(slots // 8).max() <= 3
 
 
-def test_inkling_dispersion_matches_padded_ep_slots():
-    """Each group of identical experts fits once per rank on the padded layout."""
-    from vllm.model_executor.layers.fused_moe.expert_map_manager import (
-        determine_expert_map,
-    )
-
-    groups = np.repeat(np.arange(22), [12] * 14 + [11] * 8)
-    caps = linear_rank_capacities(256, 12, padded=True)
-    layout = ExpertLayout(torch.nn.Module(), [2], caps, ("model.layers.{}.mlp",))
-    order = _solve_layer(np.equal.outer(groups, groups), caps, 2)
-    plan = EpWeightPlan(torch.from_numpy(order[None]), layout, 12)
-    for rank in range(12):
-        _, expert_map, _ = determine_expert_map(12, rank, 264)
-        assert expert_map is not None
-        loaded = plan.new_to_old[2][expert_map[:256] >= 0]
-        assert plan.local_expert_ids(rank)["model.layers.2.mlp"] == set(loaded.tolist())
-        assert np.unique(groups[loaded.numpy()]).size == len(loaded)
-
-
 _KIMI_PREFIXES = (
     "language_model.model.layers.{}.block_sparse_moe",
     "language_model.layers.{}.block_sparse_moe",

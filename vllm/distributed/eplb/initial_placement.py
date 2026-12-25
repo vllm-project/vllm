@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     import torch
     from torch import nn
 
-    from vllm.config import VllmConfig
+    from vllm.config import ParallelConfig, VllmConfig
 
 logger = init_logger(__name__)
 
@@ -148,15 +148,10 @@ def load(path: str) -> InitialPlacement:
     return InitialPlacement(path)
 
 
-def linear_rank_capacities(
-    num_experts: int, ep_size: int, *, padded: bool = False
-) -> tuple[int, ...]:
+def linear_rank_capacities(num_experts: int, ep_size: int) -> tuple[int, ...]:
     """Count usable slots in each rank's contiguous expert shard."""
     base, extra = divmod(num_experts, ep_size)
-    if not padded or not extra:
-        return tuple(base + (r < extra) for r in range(ep_size))
-    width = base + 1
-    return tuple(min(width, max(num_experts - r * width, 0)) for r in range(ep_size))
+    return tuple(base + (r < extra) for r in range(ep_size))
 
 
 @dataclass
@@ -263,6 +258,34 @@ class EpWeightPlan:
                         weight = weight.clone()
                         weight[: len(order)] = routed
             yield name, weight
+
+
+def configure_placement(pc: ParallelConfig) -> None:
+    """Validate the requested initial placement before allocating expert slots."""
+    if pc.eplb_config.use_covariance_placement:
+        if not pc.enable_expert_parallel:
+            raise ValueError("Covariance requires enable_expert_parallel=True.")
+        if pc.enable_elastic_ep:
+            raise ValueError("Elastic EP does not support covariance placement.")
+        if pc.eplb_config.num_redundant_experts not in (None, 0):
+            raise ValueError("Covariance requires num_redundant_experts=0.")
+        pc.eplb_config.num_redundant_experts = 0
+    elif not pc.enable_eplb:
+        raise ValueError(
+            "EPLB initial_placement is set but EPLB is not enabled; "
+            "enable EPLB (with rebalance=False for a static placement)."
+        )
+    ep_size = (
+        pc.tensor_parallel_size
+        * pc.prefill_context_parallel_size
+        * pc.data_parallel_size
+    )
+    if ep_size > 1 and pc.expert_placement_strategy != "linear":
+        raise ValueError(
+            "EPLB initial_placement sets the expert placement; it "
+            "cannot be combined with expert_placement_strategy="
+            f"{pc.expert_placement_strategy!r}."
+        )
 
 
 def verify_covariance_config(config: VllmConfig) -> None:

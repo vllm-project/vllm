@@ -541,9 +541,7 @@ class InklingMoE(nn.Module):
         emap = manager.expert_map.tolist()
         return {g: slot for g, slot in enumerate(emap) if slot >= 0}
 
-    def load_expert_weight(
-        self, name: str, weight: torch.Tensor, new_to_old: torch.Tensor | None = None
-    ) -> list[str]:
+    def load_expert_weight(self, name: str, weight: torch.Tensor) -> list[str]:
         """Load one checkpoint expert tensor.
 
         `name` is relative to the mlp module: `experts.<t>` (routed
@@ -574,13 +572,6 @@ class InklingMoE(nn.Module):
 
         param = getattr(experts, key)
         slots = self._local_expert_slots()
-        if new_to_old is not None:
-            # Keep only routed rows. finalize_load zeros any EP padding slots.
-            slots = {
-                old: slots[new]
-                for new, old in enumerate(new_to_old.tolist())
-                if new in slots
-            }
         gids = sorted(slots)
         lids = [slots[g] for g in gids]
         tp_rank = experts.moe_config.moe_parallel_config.tp_rank
@@ -589,7 +580,7 @@ class InklingMoE(nn.Module):
             # Per-expert scalars, vectorized over the local experts. The
             # fused w13 params carry one slot per gate/up half. A single
             # checkpoint value is shared by both halves.
-            vals = weight[gids].float().reshape(len(gids), math.prod(weight.shape[1:]))
+            vals = weight[gids].float().reshape(len(gids), -1)
             target_width = math.prod(param.shape[1:])
             if vals.shape[1] == 1:
                 vals = vals.expand(-1, target_width)

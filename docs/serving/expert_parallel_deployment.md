@@ -242,8 +242,8 @@ When enabled, vLLM collects load statistics with every forward pass and periodic
 ### Covariance initial placement
 
 Use `--enable-expert-parallel --eplb-config '{"initial_placement":"covariance"}'`
-with the default safetensors loader for NVIDIA DeepSeek-V4.1 (including VL),
-Kimi K3 or Inkling. Router weights determine placement without traffic samples.
+with the default safetensors loader for NVIDIA DeepSeek-V4.1 (including VL)
+or Kimi K3. Router weights determine placement without traffic samples.
 The loader renumbers gate rows, biases and experts together. Drafts stay separate.
 
 Leave `--enable-eplb` off for static EP. On EPLB-capable models, enable it for
@@ -252,7 +252,7 @@ one expert group and zero redundant experts. Elastic EP,
 LoRA and `--enable-return-routed-experts` are incompatible.
 Kimi K3.1 Pro and DeepSeek-V4.1-Flash can skip remote weights with
 `--enable-ep-weight-filter --safetensors-load-strategy lazy`. Scales remain
-available. Inkling reads fused weights before slicing them.
+available.
 
 ### Multimodel EPLB with speculative decoding
 

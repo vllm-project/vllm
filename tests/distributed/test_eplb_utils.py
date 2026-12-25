@@ -677,7 +677,13 @@ class _PhaseRecordingPolicy(AbstractEplbPolicy):
         return old_global_expert_indices
 
 
-def _two_layer_rocm_state(monkeypatch, policy: AbstractEplbPolicy):
+def _two_layer_rocm_state(
+    monkeypatch,
+    policy: AbstractEplbPolicy,
+    *,
+    initial_placement: str | None = None,
+    rebalance: bool = True,
+):
     """A synchronous EPLB state on ROCm over two ranks with one two-layer,
     four-expert model; returns the state, its model state and the mocked
     weight rearrangement."""
@@ -690,7 +696,12 @@ def _two_layer_rocm_state(monkeypatch, policy: AbstractEplbPolicy):
         enable_expert_parallel=True,
         enable_eplb=True,
         eplb_config=EPLBConfig(
-            window_size=4, step_interval=8, use_async=False, communicator="torch_gloo"
+            window_size=4,
+            step_interval=8,
+            use_async=False,
+            communicator="torch_gloo",
+            initial_placement=initial_placement,
+            rebalance=rebalance,
         ),
     )
     monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
@@ -775,8 +786,8 @@ def test_rearrange_hands_prefill_load_apart(monkeypatch):
 class _PlannedEplbTestModel(_EplbTestModel):
     """Two MoE layers whose weights were loaded in a per-layer placement."""
 
-    def __init__(self, initial: torch.Tensor | None, num_redundant: int):
-        super().__init__(num_experts=4, num_redundant=num_redundant)
+    def __init__(self, initial: torch.Tensor | None):
+        super().__init__(num_experts=4, num_redundant=2)
         self.num_moe_layers = 2
         self.expert_weights = [
             [torch.zeros(self.num_local_physical_experts, 1)] for _ in range(2)
@@ -795,7 +806,6 @@ def _add_planned_model(
     initial: torch.Tensor | None,
     rebalance: bool = True,
     initial_placement: str | None = None,
-    num_redundant: int = 2,
 ) -> tuple[EplbState, EplbModelState]:
     monkeypatch.setattr(
         parallel_config_module.current_platform, "supports_eplb", lambda: True
@@ -828,7 +838,7 @@ def _add_planned_model(
     monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
     state = EplbState(parallel_config, torch.device("cpu"))
     model_config = _EplbTestModelConfig("planned")
-    state.add_model(_PlannedEplbTestModel(initial, num_redundant), model_config)
+    state.add_model(_PlannedEplbTestModel(initial), model_config)
     model_state = state.model_states[hash_config_cached(model_config)]
     assert (model_state.communicator is not None) == rebalance == bool(created)
     return state, model_state
@@ -881,12 +891,11 @@ def test_initial_placement_needs_eplb():
 
 @pytest.mark.parametrize("rebalance", [False, True])
 def test_covariance_starts_with_renumbered_experts(monkeypatch, rebalance):
-    _, model_state = _add_planned_model(
+    _, model_state, _ = _two_layer_rocm_state(
         monkeypatch,
-        None,
-        rebalance=rebalance,
+        _SwapMiddleExpertsPolicy(),
         initial_placement="covariance",
-        num_redundant=0,
+        rebalance=rebalance,
     )
     assert model_state.physical_to_logical_map.tolist() == [[0, 1, 2, 3]] * 2
 

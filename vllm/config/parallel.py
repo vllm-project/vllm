@@ -811,24 +811,10 @@ class ParallelConfig:
                     f"DP={self.data_parallel_size}."
                 )
 
-        tp = self.tensor_parallel_size
-        pcp = self.prefill_context_parallel_size
         if self.eplb_config.initial_placement is not None:
-            if self.eplb_config.use_covariance_placement:
-                if not self.enable_expert_parallel:
-                    raise ValueError("Covariance requires enable_expert_parallel=True.")
-                if self.eplb_config.num_redundant_experts not in (None, 0):
-                    raise ValueError("Covariance requires num_redundant_experts=0.")
-                self.eplb_config.num_redundant_experts = 0
-            if (
-                self.expert_placement_strategy != "linear"
-                and tp * pcp * self.data_parallel_size > 1
-            ):
-                raise ValueError(
-                    "EPLB initial_placement sets the expert placement; it "
-                    "cannot be combined with expert_placement_strategy="
-                    f"{self.expert_placement_strategy!r}."
-                )
+            from vllm.distributed.eplb.initial_placement import configure_placement
+
+            configure_placement(self)
 
         if not self.enable_eplb:
             if self.eplb_config.num_redundant_experts not in (None, 0):
@@ -838,14 +824,11 @@ class ParallelConfig:
                     "enabled. Either enable EPLB or unset "
                     "num_redundant_experts."
                 )
-            if self.eplb_config.initial_placement_path is not None:
-                raise ValueError(
-                    "EPLB initial_placement is set but EPLB is not enabled; "
-                    "enable EPLB (with rebalance=False for a static placement)."
-                )
             # Only EPLB needs the model's expert count to pick a default.
             self.eplb_config.num_redundant_experts = 0
 
+        tp = self.tensor_parallel_size
+        pcp = self.prefill_context_parallel_size
         dcp = self.decode_context_parallel_size
         if pcp == 1:
             # DCP reuses the TP ranks when PCP is disabled.
@@ -1321,8 +1304,6 @@ class ParallelConfig:
             self.world_size *= self.data_parallel_size
 
         if self.enable_elastic_ep:
-            if self.eplb_config.use_covariance_placement:
-                raise ValueError("Elastic EP does not support covariance placement.")
             if not self.enable_eplb:
                 raise ValueError("Elastic EP is only supported with enable_eplb=True.")
             if self.pipeline_parallel_size > 1:

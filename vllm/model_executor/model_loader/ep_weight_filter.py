@@ -8,11 +8,9 @@ majority of storage I/O for MoE models (experts typically account for
 ~85-90 % of total weight bytes).
 """
 
-from collections.abc import Callable
-
 import regex as re
 
-# A model with a different permutation per MoE layer keys by checkpoint prefix.
+# Per-layer permutations use checkpoint prefixes as keys.
 LocalExpertIds = set[int] | dict[str, set[int]]
 
 # Matches per-expert weight names like ".experts.42.gate_proj.weight".
@@ -108,7 +106,7 @@ def compute_eplb_local_expert_ids(
 
 def should_skip_weight(
     weight_name: str,
-    local_expert_ids: set[int] | None,
+    local_expert_ids: LocalExpertIds | None,
 ) -> bool:
     """Return `True` if *weight_name* is an expert weight that does not
     belong to the local rank and should be skipped during loading."""
@@ -123,15 +121,7 @@ def should_skip_weight(
     # (e.g. FlashInfer NVFP4 computes a global max of activation scales).
     if not weight_name.endswith((".weight", ".weight_packed")):
         return False
+    if isinstance(local_expert_ids, dict):
+        ids = local_expert_ids.get(weight_name.partition(".experts.")[0])
+        return ids is not None and eid not in ids
     return eid not in local_expert_ids
-
-
-def make_expert_filter(ids: LocalExpertIds | None) -> Callable[[str], bool] | None:
-    """Bind the checkpoint ID lookup once per iterator."""
-    if ids is None:
-        return None
-    if isinstance(ids, dict):
-        return lambda name: should_skip_weight(
-            name, ids.get(name.partition(".experts.")[0])
-        )
-    return lambda name: should_skip_weight(name, ids)

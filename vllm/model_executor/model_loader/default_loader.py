@@ -49,7 +49,7 @@ from vllm.tracing import instrument
 from vllm.transformers_utils.repo_utils import list_filtered_repo_files
 
 if TYPE_CHECKING:
-    from vllm.config import ParallelConfig
+    from vllm.config import ParallelConfig, VllmConfig
     from vllm.model_executor.models.utils import WeightsMapper
 
 logger = init_logger(__name__)
@@ -571,6 +571,18 @@ class DefaultModelLoader(BaseModelLoader):
                 len(self.local_expert_ids),
                 num_experts,
             )
+
+    # A draft may load inside its target's config context.
+    _loading_config: VllmConfig | None = None
+
+    def load_model(
+        self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
+    ) -> nn.Module:
+        self._loading_config = vllm_config
+        try:
+            return super().load_model(vllm_config, model_config, prefix)
+        finally:
+            self._loading_config = None
 
     @instrument(span_name="Load weights")
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
