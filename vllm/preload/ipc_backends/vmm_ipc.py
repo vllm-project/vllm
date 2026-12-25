@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from typing import cast
@@ -181,7 +182,11 @@ class VmmIPCBackend(IPCBackendBase):
             packs.append(offsets)
         return packs
 
-    def materialize(self, storages: list[torch.UntypedStorage]) -> list[StorageRecord]:
+    def materialize(
+        self,
+        storages: list[torch.UntypedStorage],
+        on_pack: Callable[[list[int], list[StorageRecord]], None] | None = None,
+    ) -> list[StorageRecord]:
         records = materialize_pinned_cpu_storages(storages)
         groups: dict[int, list[int]] = {}
         for index, record in enumerate(records):
@@ -192,10 +197,13 @@ class VmmIPCBackend(IPCBackendBase):
             groups.setdefault(storage.device.index, []).append(index)
 
         allocations: list[VmmAllocation] = []
+        committed = 0
         try:
             for device_index, indices in groups.items():
                 sizes = [records[index].storage.nbytes() for index in indices]
                 position = 0
+                with torch.accelerator.device_index(device_index):
+                    torch.accelerator.empty_cache()
                 for offsets in self._plan_packs(sizes, self.max_allocation_bytes):
                     pack_indices = indices[position : position + len(offsets)]
                     position += len(offsets)
@@ -217,10 +225,13 @@ class VmmIPCBackend(IPCBackendBase):
                                 byte_offset=offset,
                             )
                             storages[index] = records[index].storage
+                        if on_pack is not None:
+                            on_pack(pack_indices, records)
+                            committed = len(allocations)
                         del sources, source, buffer, allocation
                         torch.accelerator.empty_cache()
         except BaseException:
-            for allocation in allocations:
+            for allocation in allocations[committed:]:
                 with suppress(BaseException):
                     allocation.close()
             raise

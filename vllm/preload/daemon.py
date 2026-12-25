@@ -209,34 +209,32 @@ def _materialize_for_vault(model: nn.Module, target: VaultTarget) -> None:
     manifest, source_storages = build_manifest(tensors, kinds)
     attrs = export_model_attrs(model)
     shared_entries = collect_shared_host_entries(tensors, manifest, source_storages)
+    views_by_storage: dict[int, list[tuple[str, dict]]] = {}
+    for name, view in manifest["tensors"].items():
+        views_by_storage.setdefault(view["storage"], []).append((name, view))
+
+    def _rebind_pack(pack_indices: list[int], records: list[StorageRecord]) -> None:
+        with torch.no_grad():
+            for idx in pack_indices:
+                buf = record_bytes(records[idx], manifest["storages"][idx]["nbytes"])
+                for name, view in views_by_storage.get(idx, ()):
+                    dtype = manifest_dtype(view["dtype"])
+                    offset = view["offset"] + buf.storage_offset() // dtype.itemsize
+                    tensors[name].set_(
+                        buf.untyped_storage(), offset, view["shape"], view["stride"]
+                    )
+
     backend = VmmIPCBackend()
     try:
         for idx in shared_entries:
             source_storages[idx] = torch.UntypedStorage(0)
-        records = backend.materialize(source_storages)
+        records = backend.materialize(source_storages, on_pack=_rebind_pack)
         for idx, entry in shared_entries.items():
             records[idx] = StorageRecord(owner=entry, storage=torch.UntypedStorage(0))
     except BaseException:
         for entry in shared_entries.values():
             entry.fd.close()
         raise
-
-    buffers = [
-        None if idx in shared_entries else record_bytes(rec, storage["nbytes"])
-        for idx, (rec, storage) in enumerate(
-            zip(records, manifest["storages"], strict=True)
-        )
-    ]
-    with torch.no_grad():
-        for name, view in manifest["tensors"].items():
-            buf = buffers[view["storage"]]
-            if buf is None or not buf.is_cuda:
-                continue
-            dtype = manifest_dtype(view["dtype"])
-            offset = view["offset"] + buf.storage_offset() // dtype.itemsize
-            tensors[name].set_(
-                buf.untyped_storage(), offset, view["shape"], view["stride"]
-            )
 
     entry = VaultEntry(
         cache_key=target.cache_key,

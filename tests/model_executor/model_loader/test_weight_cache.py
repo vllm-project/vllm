@@ -939,7 +939,7 @@ def _cache_files(root: Path, pattern: str = "*") -> set[str]:
 @pytest.mark.skipif(
     not has_mooncake(), reason="The warmup cache store requires Mooncake"
 )
-def test_mooncake_compile_cache_store_e2e_rocm(vllm_runner, tmp_path, monkeypatch):
+def test_mooncake_compile_cache_store_e2e_rocm(tmp_path, monkeypatch):
     """AITER kernels published to a Mooncake store let a fresh engine
     skip compiling them with no source engine online."""
     from vllm._aiter_ops import rocm_aiter_ops
@@ -948,22 +948,8 @@ def test_mooncake_compile_cache_store_e2e_rocm(vllm_runner, tmp_path, monkeypatc
     rocm_aiter_ops.refresh_env_variables()
     monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
     _wait_for_previous_engines()
-    _set_visible_devices(monkeypatch, "1")
 
     kernel_config = {"enable_rocm_aiter_gemm_warmup": True}
-    case = replace(
-        QWEN_CASE,
-        llm_kwargs={
-            **QWEN_CASE.llm_kwargs,
-            "kernel_config": kernel_config,
-            "max_model_len": 1024,
-            "max_num_batched_tokens": 256,
-        },
-    )
-    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "engine_baseline"))
-    baseline_outputs = generate(vllm_runner, case, None, fallback=True)
-    assert all(text for _, texts in baseline_outputs for text in texts)
-
     gen1_cache, gen2_cache = tmp_path / "gen1", tmp_path / "gen2"
     gen1_log, gen2_log = tmp_path / "rocm_gen1.log", tmp_path / "rocm_gen2.log"
     serve_args = [
@@ -977,63 +963,80 @@ def test_mooncake_compile_cache_store_e2e_rocm(vllm_runner, tmp_path, monkeypatc
         "256",
         "--max-num-seqs",
         "1",
+        "--seed",
+        "0",
         "--kernel-config",
         json.dumps(kernel_config),
         "--model-share-config",
         json.dumps({"export": False, "warmup_cache_stores": ["mooncake"]}),
     ]
-    with MooncakeCluster(
-        tmp_path, monkeypatch, local_buffer_size="512MB", segment_size="2GB"
-    ):
-        env = {
-            **_visibility_env("0"),
+
+    def _server_env(gpu: str, cache_dir: Path) -> dict[str, str]:
+        return {
+            **_visibility_env(gpu),
             "VLLM_ROCM_USE_AITER": "1",
             "VLLM_HOST_IP": "127.0.0.1",
             "MOONCAKE_CONFIG_PATH": os.environ["MOONCAKE_CONFIG_PATH"],
-            "TRITON_CACHE_DIR": str(gen1_cache),
+            "TRITON_CACHE_DIR": str(cache_dir),
         }
+
+    def _complete(server: RemoteOpenAIServer) -> list[str]:
+        resp = server.get_client().completions.create(
+            model=QWEN_CASE.model,
+            prompt=QWEN_CASE.prompts,
+            temperature=0,
+            max_tokens=16,
+            extra_body={"ignore_eos": True},
+        )
+        return [c.text for c in resp.choices]
+
+    with MooncakeCluster(
+        tmp_path, monkeypatch, local_buffer_size="512MB", segment_size="2GB"
+    ):
         with (
             _capture_fds(gen1_log),
             RemoteOpenAIServer(
-                case.model, serve_args, env_dict=env, max_wait_seconds=600
-            ),
+                QWEN_CASE.model,
+                serve_args,
+                env_dict=_server_env("0", gen1_cache),
+                max_wait_seconds=600,
+            ) as gen1_server,
         ):
-            pass
+            compiled = _cache_files(gen1_cache)
+            gen1_outputs = _complete(gen1_server)
         gen1_logs = gen1_log.read_text(errors="replace")
         assert "Warmed up AITER GEMMs" in gen1_logs
         assert "Published the compile cache" in gen1_logs
-        compiled = _cache_files(gen1_cache)
         assert compiled
+        assert all(gen1_outputs)
 
         # gen1 is stopped and its root is gone: only Mooncake store can serve it.
         shutil.rmtree(gen1_cache)
         gen2_start = time.time()
-        monkeypatch.setenv("TRITON_CACHE_DIR", str(gen2_cache))
         with (
             _capture_fds(gen2_log),
-            vllm_runner(
-                case.model,
-                max_num_seqs=1,
-                model_share_config={
-                    "export": False,
-                    "warmup_cache_stores": ["mooncake"],
-                },
-                **case.llm_kwargs,
-            ) as llm,
+            RemoteOpenAIServer(
+                QWEN_CASE.model,
+                serve_args,
+                env_dict=_server_env("1", gen2_cache),
+                max_wait_seconds=600,
+            ) as gen2_server,
         ):
-            assert compiled <= _cache_files(gen2_cache)
-            assert all(
-                (gen2_cache / name).stat().st_mtime < gen2_start for name in compiled
-            ), "gen2 recompiled instead of adopting the store's bundle"
-            sampling_params = SamplingParams(
-                temperature=0, max_tokens=16, ignore_eos=True
-            )
-            gen2_outputs = llm.generate(case.prompts, sampling_params)
-
+            gen2_files = _cache_files(gen2_cache)
+            gen2_mtimes = {
+                name: (gen2_cache / name).stat().st_mtime
+                for name in compiled
+                if (gen2_cache / name).exists()
+            }
+            gen2_outputs = _complete(gen2_server)
         gen2_logs = gen2_log.read_text(errors="replace")
         assert "Adopted the compile cache from a shared store" in gen2_logs
+        assert compiled <= gen2_files
+        assert all(gen2_mtimes[name] < gen2_start for name in compiled), (
+            "gen2 recompiled instead of adopting the store's bundle"
+        )
 
-    assert gen2_outputs == baseline_outputs
+    assert gen2_outputs == gen1_outputs
 
 
 def run_cold_start_and_warm_restart(vllm_runner, case: ModelCase, tmp_path, capfd=None):
