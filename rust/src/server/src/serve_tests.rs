@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 //! End-to-end tests of a [`Server`] over a caller-built `Llm`
-//! ([`LlmSource::Provided`]), serving HTTP on a Unix socket.
+//! ([`LlmSource::Provided`]), serving HTTP on a Unix socket, and of the
+//! engine-core connection it makes itself.
 
 use std::collections::HashMap;
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -17,12 +18,19 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use vllm_chat::{ChatTemplateContentFormatOption, ParserSelection, RendererSelection};
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
-use vllm_llm::{BoxGenerateOutputStream, GenerateRequest, Llm, LlmFingerprint, LlmInfo};
+use vllm_engine_core_client::test_utils::{IpcNamespace, spawn_mock_engine_task};
+use vllm_engine_core_client::{EngineId, TransportMode};
+use vllm_llm::{
+    BoxGenerateOutputStream, GenerateRequest, GenerationTask, Llm, LlmFingerprint, LlmInfo,
+};
+use vllm_metrics::METRICS;
+use vllm_mm_cache::{MmCacheConfig, MmProcessorShmCache};
 
 use crate::config::{
-    AccessLogConfig, ApiServerOptions, CorsConfig, HttpListenerMode, ServerConfig,
+    AccessLogConfig, ApiServerOptions, CoordinatorMode, CorsConfig, EngineCoreConfig,
+    HttpListenerMode, ServerConfig,
 };
-use crate::{LlmSource, Server};
+use crate::{LlmSource, Server, connect_engine_core};
 
 /// An `Llm` that cannot take requests, fails for good when its generation
 /// readiness is checked, and records whether it was shut down.
@@ -54,6 +62,8 @@ impl TestLlm {
                     data_parallel_size: 1,
                     enable_expert_parallel: false,
                 }),
+                supported_tasks: vec![GenerationTask::Generate.into()],
+                pooling_task: None,
             },
             health: watch::channel(true).0,
             readiness: watch::channel(true).0,
@@ -97,8 +107,8 @@ impl Llm for TestLlm {
         })
     }
 
-    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<()> {
-        Ok(())
+    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<usize> {
+        Ok(0)
     }
 
     async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
@@ -251,4 +261,73 @@ async fn engine_death_answers_in_flight_requests_before_exit() {
     );
     let error = server.join().expect("join server").expect_err("engine death is fatal");
     assert_eq!(error.to_string(), "LLM became permanently unhealthy");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mm_cache_lookups_are_labeled_with_the_engine_sharing_the_cache() {
+    let cache = MmProcessorShmCache::create(MmCacheConfig {
+        shm_name: MmCacheConfig::unique_shm_name(),
+        data_buffer_size: 1 << 20,
+        max_object_size: 1 << 16,
+    })
+    .expect("create shm cache");
+    let cache = Arc::new(cache);
+
+    let ipc = IpcNamespace::new().expect("create ipc namespace");
+    let handshake_address = ipc.handshake_endpoint();
+    let (shutdown, engine) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        EngineId::from_engine_index(3),
+        |_dealer, _push| Box::pin(async {}),
+    );
+    let engine_core = EngineCoreConfig {
+        transport_mode: TransportMode::HandshakeOwner {
+            handshake_address,
+            advertised_host: "127.0.0.1".to_string(),
+            engine_start_index: 3,
+            engine_count: 1,
+            data_parallel_size: 4,
+            ready_timeout: Some(Duration::from_secs(10)),
+            local_input_address: Some(ipc.input_endpoint()),
+            local_output_address: Some(ipc.output_endpoint()),
+        },
+        coordinator_mode: CoordinatorMode::None,
+        lora_modules: Vec::new(),
+        default_mm_loras: Default::default(),
+        stream_interval: NonZeroU32::MIN,
+        admission_limits: Default::default(),
+        disable_log_stats: false,
+        log_stats_interval: None,
+        custom_histogram_buckets: Default::default(),
+        disable_request_id_randomization: false,
+        manages_engine: false,
+        profiler: None,
+    };
+    let config = server_config(Path::new("model"), Path::new("server.sock"));
+    let model_name = "with-mm-cache";
+    let (llm, _) = connect_engine_core(
+        &config,
+        &engine_core,
+        Some(&cache),
+        false,
+        model_name.to_string(),
+    )
+    .await
+    .expect("connect to the mock engine");
+
+    cache.pins().record_lookups(3, 1);
+    let rendered = METRICS.render().expect("render metrics");
+    let mut series: Vec<_> = rendered
+        .lines()
+        .filter(|line| line.starts_with("vllm:mm_cache_") && line.contains(model_name))
+        .collect();
+    series.sort_unstable();
+    expect_test::expect![[r#"
+        vllm:mm_cache_hits_total{model_name="with-mm-cache",engine="3"} 1
+        vllm:mm_cache_queries_total{model_name="with-mm-cache",engine="3"} 3"#]]
+    .assert_eq(&series.join("\n"));
+
+    let _ = shutdown.send(());
+    engine.await.expect("mock engine task");
+    Box::new(llm).shutdown().await.expect("shut down");
 }
