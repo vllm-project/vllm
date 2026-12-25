@@ -76,23 +76,38 @@ class FSOffloadingManager(OffloadingManager):
     @override
     def lookup(
         self,
-        key: OffloadKey,
+        keys: Sequence[OffloadKey],
         req_context: ReqContext,
         *,
         record_sync: bool = True,
-    ) -> LookupResult:
-        if key in self._index:
-            self._index.move_to_end(key)
-            return LookupResult.HIT
-        if key in self._storing:
-            return LookupResult.HIT_PENDING
-        found = self._fs_lookup.lookup(key, req_context)
-        if found is None:
-            return LookupResult.RETRY
-        if not found:
-            return LookupResult.MISS
-        self._remember(key)
-        return LookupResult.HIT
+    ) -> Sequence[LookupResult]:
+        results = [LookupResult.MISS] * len(keys)
+        unprobed: list[int] = []
+        for i, key in enumerate(keys):
+            if key in self._index:
+                results[i] = LookupResult.HIT
+            elif key in self._storing:
+                results[i] = LookupResult.HIT_PENDING
+            else:
+                unprobed.append(i)
+        if unprobed:
+            found = self._fs_lookup.lookup([keys[i] for i in unprobed], req_context)
+            assert len(found) == len(unprobed)
+            for i, hit in zip(unprobed, found):
+                if hit is None:
+                    results[i] = LookupResult.RETRY
+                elif hit:
+                    results[i] = LookupResult.HIT
+        # Touch indexed hits and insert disk hits in input order, so a mixed
+        # batch keeps its LRU order.
+        for key, result in zip(keys, results):
+            if result is not LookupResult.HIT:
+                continue
+            if key in self._index:
+                self._index.move_to_end(key)
+            else:
+                self._remember(key)
+        return results
 
     @override
     def commit_hits(

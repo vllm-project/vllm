@@ -15,7 +15,7 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Generator, Iterable
+from collections.abc import Generator, Iterable, Sequence
 from contextlib import contextmanager
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -191,11 +191,11 @@ def test_request_only_uses_tiers_ready_at_admission(
         assert tier.is_ready()
         with manager.lock:
             manager.complete_store(old_keys, [16], old, trigger=StoreTrigger.ON_COMPUTE)
-            assert tier.lookup(old_keys[0], old) is LookupResult.MISS
-            assert ready.lookup(old_keys[0], old) is LookupResult.HIT
+            assert tier.lookup([old_keys[0]], old)[0] is LookupResult.MISS
+            assert ready.lookup([old_keys[0]], old)[0] is LookupResult.HIT
             assert not agent._pending and not agent._stored_obj_keys
             manager.on_new_request(new)
-            assert tier.lookup(new_keys[0], new) is LookupResult.RETRY
+            assert tier.lookup([new_keys[0]], new)[0] is LookupResult.RETRY
             output = manager.prepare_store(
                 new_keys, [16], new, trigger=StoreTrigger.ON_COMPUTE
             )
@@ -207,7 +207,7 @@ def test_request_only_uses_tiers_ready_at_admission(
                         new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
                     )
                 )
-            assert tier.lookup(new_keys[0], new) is LookupResult.HIT
+            assert tier.lookup([new_keys[0]], new)[0] is LookupResult.HIT
             evicting_keys = to_keys([300, 400])
             output = manager.prepare_store(
                 evicting_keys, [16, 32], new, trigger=StoreTrigger.ON_COMPUTE
@@ -222,8 +222,8 @@ def test_request_only_uses_tiers_ready_at_admission(
                     new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
                 )
             )
-            assert manager.lookup(new_keys[0], old) is LookupResult.MISS
-            assert manager.lookup(new_keys[0], new) is LookupResult.HIT_PENDING
+            assert manager.lookup([new_keys[0]], old)[0] is LookupResult.MISS
+            assert manager.lookup([new_keys[0]], new)[0] is LookupResult.HIT_PENDING
             assert manager.commit_hits(new_keys[:1], [16], new) is not None
             for _ in range(2):
                 manager.on_schedule_end(
@@ -231,7 +231,7 @@ def test_request_only_uses_tiers_ready_at_admission(
                         new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
                     )
                 )
-            assert manager.lookup(new_keys[0], new) is LookupResult.HIT
+            assert manager.lookup([new_keys[0]], new)[0] is LookupResult.HIT
             manager.on_request_finished(old)
             manager.on_request_finished(new)
     finally:
@@ -264,7 +264,7 @@ def test_failed_deferred_tier_setup_preserves_cpu_stores(
         )
         assert output is not None and tuple(output.keys_to_store) == tuple(keys)
         manager.complete_store(keys, [16], _CTX, trigger=StoreTrigger.ON_COMPUTE)
-        assert manager.lookup(keys[0], _CTX) is LookupResult.HIT
+        assert manager.lookup([keys[0]], _CTX)[0] is LookupResult.HIT
         assert not tier.is_ready()
         manager.on_request_finished(_CTX)
 
@@ -295,7 +295,7 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
     tier._finish_background_init()
     with manager.lock:
         seed = ReqContext(req_id="seed-object")
-        assert tier.lookup(keys[0], seed) is LookupResult.RETRY
+        assert tier.lookup([keys[0]], seed)[0] is LookupResult.RETRY
         tier.submit_store(
             TieringTransferJob(
                 0,
@@ -311,10 +311,10 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
         assert _CTX.req_id not in manager._req_state
         new = ReqContext(req_id="after-reset")
         manager.on_new_request(new)
-        assert manager.lookup(keys[0], new) is LookupResult.MISS
-        assert primary.lookup(keys[0], new) is LookupResult.MISS
+        assert manager.lookup([keys[0]], new)[0] is LookupResult.MISS
+        assert primary.lookup([keys[0]], new)[0] is LookupResult.MISS
         manager.on_reset_flushed()
-        assert manager.lookup(keys[0], new) is LookupResult.HIT_PENDING
+        assert manager.lookup([keys[0]], new)[0] is LookupResult.HIT_PENDING
         assert manager.commit_hits(keys, positions_for(keys), new) is not None
         for _ in range(2):
             manager.on_schedule_end(
@@ -322,7 +322,7 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
                     new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
                 )
             )
-        assert manager.lookup(keys[0], new) is LookupResult.HIT
+        assert manager.lookup([keys[0]], new)[0] is LookupResult.HIT
         manager.on_request_finished(new)
         tier.on_request_finished(seed)
 
@@ -396,7 +396,7 @@ def count_hits(manager, keys: list[OffloadKey]) -> int | None:
     """
     count = 0
     for key in keys:
-        result = manager.lookup(key, _CTX)
+        result = manager.lookup([key], _CTX)[0]
         if result in (LookupResult.HIT_PENDING, LookupResult.RETRY):
             return None
         if result is not LookupResult.HIT:
@@ -446,8 +446,12 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
         self.submitted_loads: list[TransferJob] = []
         self.submitted_stores: list[TransferJob] = []
 
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        return self.lookup_result
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[LookupResult]:
+        return [self.lookup_result] * len(keys)
 
     def submit_store(self, job_metadata: TransferJob) -> None:
         self.submitted_stores.append(job_metadata)
@@ -472,6 +476,209 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
         stats = self.stats
         self.stats = None
         return stats
+
+
+@pytest.fixture
+def recording_tiers(manager_lock):
+    class RecordingPrimary(CPUPrimaryTierOffloadingManager):
+        def __init__(self):
+            super().__init__(num_chunks=3, mmap_region=None)
+            self.batches: list[list[OffloadKey]] = []
+            self.eviction_checks: list[OffloadKey] = []
+
+        def is_evictable(self, key):
+            self.eviction_checks.append(key)
+            return super().is_evictable(key)
+
+        def lookup(self, keys, req_context, **kwargs):
+            self.batches.append(list(keys))
+            return super().lookup(keys, req_context, **kwargs)
+
+    class RecordingTier(MetricsSecondaryTierManager):
+        def __init__(self, name):
+            super().__init__(spec, parent_ctx, name)
+            self.batches: list[list[OffloadKey]] = []
+            self.answers: dict[OffloadKey, LookupResult] = {}
+
+        def lookup(self, keys, req_context):
+            self.batches.append(list(keys))
+            return [self.answers.get(key, LookupResult.MISS) for key in keys]
+
+    class DiskTier(RecordingTier):
+        medium = Medium.STORAGE
+
+    primary = RecordingPrimary()
+    spec = TieringOffloadingSpec(make_offloading_config())
+    parent_ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
+    first, second, peer = (
+        RecordingTier("first"),
+        DiskTier("second"),
+        RecordingTier("peer"),
+    )
+    manager = TieringOffloadingManager(manager_lock, primary, [first, second, peer])
+    try:
+        yield manager, primary, first, second, peer
+    finally:
+        manager.shutdown()
+
+
+def test_commit_batches_unresolved_keys_by_tier(recording_tiers):
+    manager, primary, first, second, peer = recording_tiers
+    a, b = to_keys([1, 2])
+    first.answers = {a: LookupResult.RETRY, b: LookupResult.HIT}
+    second.answers = {a: LookupResult.HIT, b: LookupResult.HIT}
+    manager.on_new_request(_CTX)
+
+    plan = manager.commit_hits([a, b, a], [16, 32, 48], _CTX)
+
+    assert plan is not None and not plan.readable
+    assert plan.sources == {a: CacheHitSource.DISK, b: first.cache_hit_source}
+    assert primary.batches == [[a, b]]
+    assert first.batches == [[a, b]]
+    assert second.batches == [[a]]
+    assert not peer.batches
+
+
+def test_commit_batches_residents_once(recording_tiers):
+    manager, primary, first, _, _ = recording_tiers
+    keys = to_keys([1, 2])
+    manager.on_new_request(_CTX)
+    assert primary.prepare_write(keys, {}, _CTX) is not None
+    primary.complete_write(keys, {}, _CTX, success=True)
+
+    plan = manager.commit_hits(keys, positions_for(keys), _CTX)
+
+    assert plan is not None and plan.readable
+    assert primary.batches == [keys]
+    assert not first.batches
+
+
+def test_claim_batches_in_key_order_and_excludes_peer(recording_tiers):
+    """With one free slot the first key wins even when found on a later tier."""
+    manager, primary, first, second, peer = recording_tiers
+    resident, writing, a, b, retry, missing = to_keys(range(6))
+    first.answers = {b: LookupResult.HIT, retry: LookupResult.RETRY}
+    second.answers = {a: LookupResult.HIT}
+    parent = manager._tier_parents[peer]
+    parent.on_new_request(_CTX)
+    assert primary.prepare_write([resident], {}, _CTX) is not None
+    primary.complete_write([resident], {}, _CTX, success=True)
+    assert primary.prepare_write([writing], {}, _CTX) is not None
+
+    claim = parent.claim_hits([resident, a, b, retry, missing, writing, a], _CTX)
+
+    assert claim.job is not None and list(claim.job.keys) == [resident]
+    assert claim.pending_keys == [retry, writing, a]
+    assert claim.rejected_keys == [b]
+    assert claim.missing_keys == [missing]
+    assert primary.batches == [[resident, a, b, retry, missing, writing]]
+    assert first.batches == [[a, b, retry, missing]]
+    assert second.batches == [[a, retry, missing]]
+    assert not peer.batches
+
+
+def test_claim_with_promote_false_reports_missing(recording_tiers):
+    manager, primary, first, second, peer = recording_tiers
+    keys = to_keys([1, 2])
+    first.answers = dict.fromkeys(keys, LookupResult.HIT)
+    parent = manager._tier_parents[peer]
+    parent.on_new_request(_CTX)
+
+    claim = parent.claim_hits(keys, _CTX, promote=False)
+
+    assert claim.job is None and claim.missing_keys == keys
+    assert primary.batches == [keys]
+    assert not first.batches and not second.batches and not peer.batches
+
+
+def test_unscheduled_plan_stops_at_first_pending_key(recording_tiers):
+    manager, primary, first, _, _ = recording_tiers
+    resident, a, b = to_keys(range(3))
+    writer = ReqContext(req_id="writer")
+    manager.on_new_request(_CTX)
+    manager.on_new_request(writer)
+    assert primary.prepare_write([resident], {}, _CTX)
+    primary.complete_write([resident], {}, _CTX, success=True)
+    assert manager.prepare_store(
+        [a, b], [16, 32], writer, trigger=StoreTrigger.ON_COMPUTE
+    )
+    plan = manager.commit_hits([resident, a, b], [16, 32, 48], _CTX)
+    assert plan is not None and not plan.readable
+    primary.batches.clear()
+
+    manager.on_schedule_end(ScheduleEndContext((), (), ()))
+
+    assert primary.batches == [[a]]
+    assert primary.is_evictable(resident) is False
+    assert not first.batches
+
+
+@pytest.mark.parametrize("on_disk", [False, True])
+def test_recommit_stops_only_if_first_key_is_missing(recording_tiers, on_disk):
+    manager, primary, first, disk, _ = recording_tiers
+    keys = to_keys(range(3))
+    manager.on_new_request(_CTX)
+    assert primary.prepare_write(keys, {}, _CTX)
+    primary.complete_write(keys, {}, _CTX, success=True)
+    assert manager.commit_hits(keys, positions_for(keys), _CTX) is not None
+    manager.on_schedule_end(ScheduleEndContext((), (), ()))
+    extra = to_keys([3])
+    write = primary.prepare_write(extra, {}, _CTX)
+    assert write is not None and write.evicted_keys == keys[:1]
+    primary.complete_write(extra, {}, _CTX, success=True)
+    primary.batches.clear()
+
+    if on_disk:
+        disk.answers[keys[0]] = LookupResult.HIT
+    plan = manager.commit_hits(keys, positions_for(keys), _CTX)
+
+    assert first.batches == disk.batches == [keys[:1]]
+    if on_disk:
+        assert plan is not None and not plan.readable
+        assert plan.sources == {
+            keys[0]: CacheHitSource.DISK,
+            keys[1]: CacheHitSource.HOST,
+            keys[2]: CacheHitSource.HOST,
+        }
+        assert primary.batches == [keys[:1], keys[1:]]
+    else:
+        assert plan is None
+        assert primary.batches == [keys[:1]]
+
+
+def test_commit_checks_eviction_only_for_unpinned_hits(recording_tiers):
+    manager, primary, first, _, _ = recording_tiers
+    pinned, resident, remote = to_keys(range(3))
+    manager.on_new_request(_CTX)
+    assert primary.prepare_write([pinned, resident], {}, _CTX)
+    primary.complete_write([pinned, resident], {}, _CTX, success=True)
+    assert manager.commit_hits([pinned], [16], _CTX) is not None
+    first.answers[remote] = LookupResult.HIT
+
+    plan = manager.commit_hits([pinned, resident, remote], [16, 32, 48], _CTX)
+
+    assert plan is not None and not plan.readable
+    assert primary.eviction_checks == [resident]
+
+
+def test_discovery_and_rechecks_share_tier_order_without_double_counting(
+    recording_tiers,
+):
+    manager, _, first, second, peer = recording_tiers
+    a, b = to_keys([1, 2])
+    first.answers = {a: LookupResult.RETRY, b: LookupResult.HIT}
+    second.answers = {a: LookupResult.HIT}
+    manager.on_new_request(_CTX)
+
+    assert manager.lookup([a, b], _CTX) == [LookupResult.HIT_PENDING] * 2
+    assert manager.commit_hits([a, b], [16, 32], _CTX) is not None
+
+    assert first.batches == [[a, b], [a, b]]
+    assert second.batches == [[a], [a]]
+    assert not peer.batches
+    stats = manager.get_stats().reduce()
+    metric = TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED
+    assert sum(v for k, v in stats.items() if k.startswith(metric)) == 5
 
 
 def test_tier_requiring_pinned_memory_keeps_synchronous_setup():
@@ -686,18 +893,18 @@ class TestExampleSecondaryTierManager:
 
         # Initially empty
         chunks = to_keys(range(3))
-        assert tier.lookup(chunks[0], _CTX) is LookupResult.MISS
+        assert tier.lookup([chunks[0]], _CTX)[0] is LookupResult.MISS
 
         # Store chunks (simulate with direct insertion for testing)
         tier.chunks[chunks[0]] = True
         tier.chunks[chunks[1]] = True
 
         # Lookup should find first two chunks
-        assert tier.lookup(chunks[0], _CTX) is LookupResult.HIT
-        assert tier.lookup(chunks[1], _CTX) is LookupResult.HIT
+        assert tier.lookup([chunks[0]], _CTX)[0] is LookupResult.HIT
+        assert tier.lookup([chunks[1]], _CTX)[0] is LookupResult.HIT
 
         # Third chunk not present
-        assert tier.lookup(chunks[2], _CTX) is LookupResult.MISS
+        assert tier.lookup([chunks[2]], _CTX)[0] is LookupResult.MISS
 
     def test_config_info_keys_match_the_filled_values(self):
         """A name the declaration misses becomes a dropped label at runtime."""
@@ -809,7 +1016,9 @@ class TestTieringOffloadingManager:
         """Look up `keys` held only by a secondary tier and commit them, which
         queues their promotion."""
         for key in keys:
-            assert self.manager.lookup(key, req_context) is LookupResult.HIT_PENDING
+            assert (
+                self.manager.lookup([key], req_context)[0] is LookupResult.HIT_PENDING
+            )
         assert (
             self.manager.commit_hits(keys, positions_for(keys), req_context) is not None
         )
@@ -1051,10 +1260,12 @@ class TestTieringOffloadingManager:
 
         # Verify chunks are present
         assert all(
-            self.secondary_tier1.lookup(c, _CTX) is LookupResult.HIT for c in chunks
+            self.secondary_tier1.lookup([c], _CTX)[0] is LookupResult.HIT
+            for c in chunks
         )
         assert all(
-            self.secondary_tier2.lookup(c, _CTX) is LookupResult.HIT for c in chunks
+            self.secondary_tier2.lookup([c], _CTX)[0] is LookupResult.HIT
+            for c in chunks
         )
 
     def test_failed_secondary_store_releases_pin_and_finalizes_request(
@@ -1134,7 +1345,7 @@ class TestTieringOffloadingManager:
         monkeypatch.setattr(self.secondary_tier1, "lookup", tier1_lookup)
 
         self._start_request()
-        result = self.manager.lookup(chunk, _CTX)
+        result = self.manager.lookup([chunk], _CTX)[0]
 
         tier1_lookup.assert_not_called()
         assert result is LookupResult.MISS
@@ -1218,7 +1429,9 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
 
         for tier in (self.secondary_tier1, self.secondary_tier2):
-            assert all(tier.lookup(key, ctx) is LookupResult.HIT for key in chunks)
+            assert all(
+                result is LookupResult.HIT for result in tier.lookup(chunks, ctx)
+            )
 
     @pytest.mark.parametrize("cascade_state", ["read_only", "write_only", "skipped"])
     def test_drain_keeps_prefix_without_readwrite_secondary(
@@ -1259,7 +1472,8 @@ class TestTieringOffloadingManager:
         assert result.keys_to_retry == tail
         assert result.evicted_keys == []
         assert all(
-            self.primary_tier.lookup(key, ctx) is LookupResult.HIT for key in prefix
+            result is LookupResult.HIT
+            for result in self.primary_tier.lookup(prefix, ctx)
         )
 
     def test_lookup_from_primary(self, manager_setup):
@@ -1289,8 +1503,9 @@ class TestTieringOffloadingManager:
 
         self._start_request()
         for _ in range(2):
-            results = [self.manager.lookup(key, _CTX) for key in keys]
-            assert results == [LookupResult.HIT_PENDING] * len(keys)
+            assert list(self.manager.lookup(keys, _CTX)) == [
+                LookupResult.HIT_PENDING
+            ] * len(keys)
         # Lookup only discovers.
         assert not self.manager._pending_load_submissions
 
@@ -1307,6 +1522,62 @@ class TestTieringOffloadingManager:
 
         self._simulate_on_schedule_end()
         assert count_hits(self.manager, keys[:5]) == 5
+
+    def test_lookup_does_not_gate_on_the_promotion_budget(self, manager_setup):
+        """Lookup reports every secondary copy on each walk; the budget is
+        only metered in commit_hits."""
+        keys = to_keys(range(6))
+        for key in keys:
+            self.secondary_tier1.chunks[key] = True
+
+        self._start_request()
+        assert list(self.manager.lookup(keys, _CTX)) == [
+            LookupResult.HIT_PENDING
+        ] * len(keys)
+
+    def test_lookup_queries_each_tier_with_the_unresolved_keys(
+        self, manager_setup, monkeypatch
+    ):
+        """Each tier sees only the keys the earlier tiers did not answer."""
+        hit_primary, hit_first, hit_second, missing = to_keys([50, 51, 52, 53])
+        self._start_request()
+        trigger = StoreTrigger.ON_COMPUTE
+        self.manager.prepare_store([hit_primary], [16], _CTX, trigger=trigger)
+        self.manager.complete_store(
+            [hit_primary], [16], _CTX, trigger=trigger, success=True
+        )
+        self.secondary_tier1.chunks[hit_first] = True
+        self.secondary_tier2.chunks[hit_second] = True
+        first_lookup = MagicMock(wraps=self.secondary_tier1.lookup)
+        second_lookup = MagicMock(wraps=self.secondary_tier2.lookup)
+        monkeypatch.setattr(self.secondary_tier1, "lookup", first_lookup)
+        monkeypatch.setattr(self.secondary_tier2, "lookup", second_lookup)
+
+        results = list(
+            self.manager.lookup([hit_primary, hit_first, hit_second, missing], _CTX)
+        )
+
+        assert results == [
+            LookupResult.HIT,
+            LookupResult.HIT_PENDING,
+            LookupResult.HIT_PENDING,
+            LookupResult.MISS,
+        ]
+        assert first_lookup.call_args.args[0] == [hit_first, hit_second, missing]
+        assert second_lookup.call_args.args[0] == [hit_second, missing]
+
+    def test_retry_carries_to_a_later_tier(self, manager_setup, monkeypatch):
+        """A tier that has not converged does not hide a later tier's hit."""
+        key = to_keys([54])[0]
+        self.secondary_tier2.chunks[key] = True
+        self._start_request()
+        monkeypatch.setattr(
+            self.secondary_tier1,
+            "lookup",
+            lambda keys, ctx: [LookupResult.RETRY] * len(keys),
+        )
+
+        assert list(self.manager.lookup([key], _CTX)) == [LookupResult.HIT_PENDING]
 
     def test_each_tier_gets_a_key_report_once(self, manager_setup, monkeypatch):
         """The manager forwards a report, and storing or committing the keys
@@ -1429,7 +1700,7 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(first[:1], [16], other) is not None
         assert self.manager.commit_hits(combined, positions_for(combined), _CTX) is None
         self._simulate_on_schedule_end()
-        assert self.primary_tier.lookup(first[0], other) is not LookupResult.MISS
+        assert self.primary_tier.lookup([first[0]], other)[0] is not LookupResult.MISS
 
     def test_store_of_a_queued_promotion_holds_its_room(self, manager_setup):
         """A store that writes keys queued for promotion holds their slots,
@@ -1485,7 +1756,7 @@ class TestTieringOffloadingManager:
         assert all(self.primary_tier.is_evictable(key) for key in resident)
 
         walk = [*resident[:4], secondary, resident[4]]
-        results = [self.manager.lookup(key, _CTX) for key in walk]
+        results = list(self.manager.lookup(walk, _CTX))
         assert results[4] is LookupResult.HIT_PENDING
         # A sliding-window group loads only the tail of what it walked.
         assert (
@@ -1554,7 +1825,7 @@ class TestTieringOffloadingManager:
         later_context = ReqContext(req_id="later")
         self.manager.on_new_request(later_context)
         assert all(
-            self.manager.lookup(chunk, later_context) is LookupResult.HIT
+            self.manager.lookup([chunk], later_context)[0] is LookupResult.HIT
             for chunk in chunks
         )
         assert self.manager.commit_hits(
@@ -1648,9 +1919,7 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         self._simulate_on_schedule_end()
 
-        assert [
-            self.primary_tier.lookup(chunk, _CTX) for chunk in chunks
-        ] == expected_results
+        assert list(self.primary_tier.lookup(chunks, _CTX)) == expected_results
         expected_source_keys = (
             set()
             if successful_indices is None
@@ -1717,7 +1986,7 @@ class TestTieringOffloadingManager:
         events = self._promote_with_deferred_release(monkeypatch, chunks)
 
         assert len(events) == 1
-        assert [self.primary_tier.lookup(c, _CTX) for c in chunks] == [
+        assert list(self.primary_tier.lookup(chunks, _CTX)) == [
             LookupResult.MISS,
             LookupResult.MISS,
         ]
@@ -1761,7 +2030,7 @@ class TestTieringOffloadingManager:
         self.primary_tier.complete_write(chunk, {}, _CTX, True)
 
         self._release(events)
-        assert self.primary_tier.lookup(chunk[0], _CTX) is LookupResult.HIT
+        assert self.primary_tier.lookup([chunk[0]], _CTX)[0] is LookupResult.HIT
 
     def test_deferred_release_partial_failure_holds_only_failed_chunks(
         self, manager_setup, monkeypatch
@@ -1772,7 +2041,7 @@ class TestTieringOffloadingManager:
             monkeypatch, chunks, successful_indices=(0,)
         )
 
-        assert self.primary_tier.lookup(chunks[0], _CTX) is LookupResult.HIT
+        assert self.primary_tier.lookup([chunks[0]], _CTX)[0] is LookupResult.HIT
         assert self.primary_tier.num_deferred_release_chunks == 2
         self._release(events)
         assert self.primary_tier.num_deferred_release_chunks == 0
@@ -1858,7 +2127,7 @@ class TestTieringOffloadingManager:
 
         # No tier has these chunks: they resolve immediately as misses.
         for chunk in chunks:
-            assert self.manager.lookup(chunk, _CTX) is LookupResult.MISS
+            assert self.manager.lookup([chunk], _CTX)[0] is LookupResult.MISS
 
         stats = self.manager.get_stats()
         assert stats is not None
@@ -1899,7 +2168,7 @@ class TestTieringOffloadingManager:
 
         # First lookup finds the chunk in a secondary tier; the commit
         # promotes it.
-        assert self.manager.lookup(chunk, _CTX) is LookupResult.HIT_PENDING
+        assert self.manager.lookup([chunk], _CTX)[0] is LookupResult.HIT_PENDING
         assert self.manager.commit_hits([chunk], [16], _CTX) is not None
 
         # Promotion is not treated as unresolved secondary lookup time.
@@ -1931,7 +2200,7 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
 
         # Next lookup resolves via the now-promoted primary-tier chunk.
-        assert self.manager.lookup(chunk, _CTX) is LookupResult.HIT
+        assert self.manager.lookup([chunk], _CTX)[0] is LookupResult.HIT
 
         stats = self.manager.get_stats()
         if stats is not None:
@@ -1949,11 +2218,11 @@ class TestTieringOffloadingManager:
         monkeypatch.setattr(
             self.secondary_tier1,
             "lookup",
-            MagicMock(side_effect=[LookupResult.RETRY, LookupResult.HIT]),
+            MagicMock(side_effect=[[LookupResult.RETRY], [LookupResult.HIT]]),
         )
 
         # First lookup is deferred by the secondary tier.
-        assert self.manager.lookup(chunk, ctx) is LookupResult.RETRY
+        assert self.manager.lookup([chunk], ctx)[0] is LookupResult.RETRY
 
         stats = self.manager.get_stats()
         if stats is not None:
@@ -1961,7 +2230,7 @@ class TestTieringOffloadingManager:
                 stats.reduce(), TieringOffloadingMetrics.LOOKUP_ASYNC_DELAY
             )
 
-        assert self.manager.lookup(chunk, ctx) is LookupResult.HIT_PENDING
+        assert self.manager.lookup([chunk], ctx)[0] is LookupResult.HIT_PENDING
 
         stats = self.manager.get_stats()
         assert stats is not None
@@ -2191,8 +2460,8 @@ class TestTieringOffloadingManager:
 
         self.manager._promotions_held = True
 
-        assert self.manager.lookup(chunks[0], _CTX) is LookupResult.HIT
-        assert self.manager.lookup(chunks[1], _CTX) is LookupResult.MISS
+        assert self.manager.lookup([chunks[0]], _CTX)[0] is LookupResult.HIT
+        assert self.manager.lookup([chunks[1]], _CTX)[0] is LookupResult.MISS
 
     def test_reset_holds_promotions_until_flushed(self, manager_setup):
         chunk = to_keys(range(1))[0]
@@ -2200,10 +2469,10 @@ class TestTieringOffloadingManager:
         self.secondary_tier1.chunks[chunk] = True
 
         self.manager.reset_cache()
-        assert self.manager.lookup(chunk, _CTX) is LookupResult.MISS
+        assert self.manager.lookup([chunk], _CTX)[0] is LookupResult.MISS
 
         self.manager.on_reset_flushed()
-        assert self.manager.lookup(chunk, _CTX) is not LookupResult.MISS
+        assert self.manager.lookup([chunk], _CTX)[0] is not LookupResult.MISS
 
     def test_commit_batches_submit_load_per_request(self, manager_setup, monkeypatch):
         """commit_hits() defers submit_load until on_schedule_end(), one per request.
@@ -2261,15 +2530,15 @@ class TestTieringOffloadingManager:
         self._start_request(ctx_a)
         self._start_request(ctx_b)
 
-        result_a = self.manager.lookup(shared_chunk, ctx_a)
-        result_b = self.manager.lookup(shared_chunk, ctx_b)
+        result_a = self.manager.lookup([shared_chunk], ctx_a)[0]
+        result_b = self.manager.lookup([shared_chunk], ctx_b)[0]
 
         # Both lookups find the shared_chunk on the secondary tier.
         assert result_a is LookupResult.HIT_PENDING
         assert result_b is LookupResult.HIT_PENDING
         assert self.manager.commit_hits([shared_chunk], [16], ctx_a) is not None
         # The second request sees the promotion queued.
-        assert self.manager.lookup(shared_chunk, ctx_b) is LookupResult.HIT_PENDING
+        assert self.manager.lookup([shared_chunk], ctx_b)[0] is LookupResult.HIT_PENDING
         assert self.manager.commit_hits([shared_chunk], [16], ctx_b) is not None
 
         self._simulate_on_schedule_end()
@@ -2440,9 +2709,11 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
 
         assert self.manager._req_state[_CTX.req_id].commit_pins == set(residents)
-        for key in residents:
-            assert self.primary_tier.lookup(key, _CTX) is LookupResult.HIT
-        assert self.primary_tier.lookup(other, _CTX) is LookupResult.MISS
+        assert all(
+            result is LookupResult.HIT
+            for result in self.primary_tier.lookup(residents, _CTX)
+        )
+        assert self.primary_tier.lookup([other], _CTX)[0] is LookupResult.MISS
 
     def test_failed_promotion_claim_releases_resident_pins(self, manager_setup):
         """A request's residents and its promotion slots are held together: a
@@ -2546,7 +2817,7 @@ class TestTieringOffloadingManager:
         assert self.manager._req_state[ctx_a.req_id].commit_pins == set(residents_a)
         assert self.manager._req_state[ctx_b.req_id].commit_pins == set(residents_a)
         for key in residents_a:
-            assert self.primary_tier.lookup(key, ctx_a) is LookupResult.HIT
+            assert self.primary_tier.lookup([key], ctx_a)[0] is LookupResult.HIT
 
     def test_admit_ignores_unscheduled_host_plan_residents(self, manager_setup):
         """Guards against over-counting (passes without the fix): an
@@ -2581,7 +2852,7 @@ class TestTieringOffloadingManager:
         # Evict `shared` from primary so req_a promotes it; host_only stays in
         # primary (3 evictable chunks) alongside the 2 evictor chunks.
         self._write_primary(evictor, ctx_a)
-        assert self.primary_tier.lookup(shared, ctx_a) is LookupResult.MISS
+        assert self.primary_tier.lookup([shared], ctx_a)[0] is LookupResult.MISS
         assert self.manager.commit_hits([shared], [16], ctx_a) is not None
 
         # Primary has 5 available chunks; req_a needs 1 (shared) and req_b needs
@@ -2628,7 +2899,7 @@ class TestTieringOffloadingManager:
         self.secondary_tier1.chunks[secondary] = True
         # The walk finds the secondary copy; the commit promotes it and
         # reserves both.
-        assert self.manager.lookup(secondary, _CTX) is LookupResult.HIT_PENDING
+        assert self.manager.lookup([secondary], _CTX)[0] is LookupResult.HIT_PENDING
         assert (
             self.manager.commit_hits([resident, secondary], [16, 32], _CTX) is not None
         )
@@ -2646,7 +2917,7 @@ class TestTieringOffloadingManager:
         # pins go as usual.
         self._simulate_on_schedule_end()
         self._simulate_on_schedule_end()
-        assert self.primary_tier.lookup(secondary, _CTX) is LookupResult.HIT
+        assert self.primary_tier.lookup([secondary], _CTX)[0] is LookupResult.HIT
         self.manager.on_schedule_end(
             ScheduleEndContext(
                 new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
@@ -2708,7 +2979,7 @@ class TestTieringOffloadingManager:
             self.manager.prepare_store([in_flight], [32], writer, trigger=trigger)
             is not None
         )
-        assert self.manager.lookup(promoted, _CTX) is LookupResult.HIT_PENDING
+        assert self.manager.lookup([promoted], _CTX)[0] is LookupResult.HIT_PENDING
         assert self.manager.commit_hits([promoted, in_flight], [16, 32], _CTX)
         assert (
             self.manager.prepare_store([promoted], [16], other, trigger=trigger)
@@ -2721,7 +2992,7 @@ class TestTieringOffloadingManager:
         assert state.commit_pins == {promoted}
 
         # The next step's first lookup reaps the promotion.
-        assert self.manager.lookup(promoted, other) is LookupResult.HIT
+        assert self.manager.lookup([promoted], other)[0] is LookupResult.HIT
         assert state.commit_pins <= state.plan_sources.keys()
         self.manager.on_schedule_end(not_live)
         assert state.commit_pins == {promoted}
@@ -2750,7 +3021,7 @@ class TestTieringOffloadingManager:
             new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
         )
 
-        assert self.manager.lookup(promoted, _CTX) is LookupResult.HIT_PENDING
+        assert self.manager.lookup([promoted], _CTX)[0] is LookupResult.HIT_PENDING
         assert self.manager.commit_hits([promoted, resident], [16, 32], _CTX)
         assert (
             self.manager.prepare_store([promoted], [16], other, trigger=trigger)
@@ -2759,7 +3030,7 @@ class TestTieringOffloadingManager:
         # The step end submits the promotion, which finds the key's slot taken.
         self.manager.on_schedule_end(not_live)
         # The next step's first lookup reaps it, with the store still running.
-        assert self.manager.lookup(promoted, other) is LookupResult.HIT_PENDING
+        assert self.manager.lookup([promoted], other)[0] is LookupResult.HIT_PENDING
         state = self.manager._req_state[_CTX.req_id]
         self.manager.on_schedule_end(not_live)
         assert state.commit_pins == {resident}
@@ -2803,7 +3074,7 @@ class TestTieringOffloadingManager:
             (gone, LookupResult.MISS),
             (resident, LookupResult.HIT),
         ):
-            assert self.primary_tier.lookup(key, _CTX) is result
+            assert self.primary_tier.lookup([key], _CTX)[0] is result
 
         writer = ReqContext(req_id="writer")
         self._start_request(writer)
@@ -2811,7 +3082,7 @@ class TestTieringOffloadingManager:
         assert self.manager.prepare_store([relanded], [16], writer, trigger=trigger)
         self.manager.complete_store([relanded], [16], writer, trigger=trigger)
         assert state.commit_pins == {relanded}
-        assert self.primary_tier.lookup(resident, _CTX) is LookupResult.HIT
+        assert self.primary_tier.lookup([resident], _CTX)[0] is LookupResult.HIT
 
         self.manager.on_schedule_end(not_live)
         assert state.commit_pins == set()
@@ -2831,7 +3102,7 @@ class TestTieringOffloadingManager:
         self._start_request(r1)
         self._start_request(r2)
         for key in promoted:
-            assert self.manager.lookup(key, r1) is LookupResult.HIT_PENDING
+            assert self.manager.lookup([key], r1)[0] is LookupResult.HIT_PENDING
         assert not self.manager._pending_load_submissions
         assert not self.manager._inflight_promotion_keys
         self._simulate_on_schedule_end()
@@ -2871,8 +3142,8 @@ class TestTieringOffloadingManager:
         )
 
         self._start_request()
-        assert self.manager.lookup(k1, _CTX) is LookupResult.HIT_PENDING
-        assert self.manager.lookup(k2, _CTX) is LookupResult.HIT_PENDING
+        assert self.manager.lookup([k1], _CTX)[0] is LookupResult.HIT_PENDING
+        assert self.manager.lookup([k2], _CTX)[0] is LookupResult.HIT_PENDING
         assert not self.manager._inflight_promotion_keys
 
         sources = self.manager.commit_hits([k1, k2], [16, 32], _CTX).sources
@@ -2918,11 +3189,11 @@ class TestTieringOffloadingManager:
         self._start_request(other)
         for key in to_keys(range(89, 94)):
             self._store_ready([key], other)
-        assert self.primary_tier.lookup(chunk, _CTX) is LookupResult.MISS
+        assert self.primary_tier.lookup([chunk], _CTX)[0] is LookupResult.MISS
         self.secondary_tier1.chunks[chunk] = True
 
         # Re-commit promotes from tier1: source updates from HOST to DISK.
-        assert self.manager.lookup(chunk, _CTX) is LookupResult.HIT_PENDING
+        assert self.manager.lookup([chunk], _CTX)[0] is LookupResult.HIT_PENDING
         assert self.manager.commit_hits([chunk], [16], _CTX).sources == {
             chunk: CacheHitSource.DISK
         }
@@ -2939,7 +3210,7 @@ class TestTieringOffloadingManager:
         peer = ReqContext(req_id="peer-1")
 
         parent.on_new_request(peer)
-        assert parent.lookup(k1, peer) is LookupResult.HIT_PENDING
+        assert parent.lookup([k1], peer)[0] is LookupResult.HIT_PENDING
         # The serve's claim, not its lookup, promotes the tier1 copy.
         assert parent.claim_hits([k1], peer).pending_keys == [k1]
         self._simulate_on_schedule_end()  # submit promotion from tier1
@@ -3050,20 +3321,6 @@ class TestTieringOffloadingManager:
         assert claim.rejected_keys == [second]
         assert count_residents.call_count == 1
 
-    def test_claim_with_promote_false_reports_missing(self, manager_setup, monkeypatch):
-        chunk = to_keys([43])[0]
-        self.secondary_tier1.chunks[chunk] = True
-        prepare_write = MagicMock(wraps=self.primary_tier.prepare_write)
-        monkeypatch.setattr(self.primary_tier, "prepare_write", prepare_write)
-
-        claim = self.manager._claim(
-            [chunk], {}, _CTX, 0, kind=JobKind.SERVE, promote=False
-        )
-
-        assert claim.job is None
-        assert claim.missing_keys == [chunk]
-        prepare_write.assert_not_called()
-
     def test_claim_does_not_repromote_for_a_failed_request(
         self, manager_setup, monkeypatch
     ):
@@ -3085,7 +3342,7 @@ class TestTieringOffloadingManager:
         self._commit_promotion([chunk])
         self._simulate_on_schedule_end()
         self._simulate_on_schedule_end()
-        assert self.primary_tier.lookup(chunk, _CTX) is LookupResult.MISS
+        assert self.primary_tier.lookup([chunk], _CTX)[0] is LookupResult.MISS
 
         claim = self.manager._claim([chunk], {}, _CTX, 0, kind=JobKind.SERVE)
 
@@ -3117,7 +3374,7 @@ class TestTieringOffloadingManager:
         self._store_ready([resident])
         self.manager._promotion_failed_requests.add(_CTX.req_id)
 
-        assert self.manager.lookup(chunk, _CTX) is LookupResult.MISS
+        assert self.manager.lookup([chunk], _CTX)[0] is LookupResult.MISS
         assert self.manager.commit_hits([resident, chunk], [16, 32], _CTX) is None
         assert not self.manager._pending_load_submissions
         assert self.manager._req_state[_CTX.req_id].commit_pins == set()
@@ -3145,10 +3402,10 @@ class TestTieringOffloadingManager:
         self.manager.prepare_load(residents, positions, reader)
         self._simulate_on_schedule_end()
         self.manager.complete_load(residents, reader)
-        assert self.manager.lookup(key, _CTX) is LookupResult.MISS
+        assert self.manager.lookup([key], _CTX)[0] is LookupResult.MISS
 
         self._commit_promotion([key], other)
-        assert self.manager.lookup(key, _CTX) is LookupResult.HIT_PENDING
+        assert self.manager.lookup([key], _CTX)[0] is LookupResult.HIT_PENDING
         pending = self.manager.commit_hits([key], [16], _CTX)
         assert pending is not None and not pending.readable
         self._simulate_on_schedule_end()
@@ -3171,7 +3428,7 @@ class TestTieringOffloadingManager:
         self._start_request(other)
         assert self.primary_tier.prepare_write(to_keys([60]), {}, other) is not None
 
-        assert self.manager.lookup(resident, _CTX) is LookupResult.HIT
+        assert self.manager.lookup([resident], _CTX)[0] is LookupResult.HIT
         assert (
             self.manager.commit_hits([resident, *secondary], [16, 32, 48, 64, 80], _CTX)
             is None
@@ -3658,7 +3915,7 @@ class TestTieringOffloadingManager:
         monkeypatch.setattr(
             self.manager.primary_tier,
             "lookup",
-            lambda key, req_context: LookupResult.RETRY,
+            lambda keys, req_context: [LookupResult.RETRY] * len(keys),
         )
 
         with pytest.raises(AssertionError):
@@ -3724,7 +3981,7 @@ class TestTieringOffloadingManager:
         assert result is not None
         assert not result.keys_to_store
         if latest_call == "lookup":
-            assert self.manager.lookup(keys[0], later) is LookupResult.HIT_PENDING
+            assert self.manager.lookup([keys[0]], later)[0] is LookupResult.HIT_PENDING
         self.manager.complete_store(
             keys,
             [16, 32, 48],
@@ -3827,7 +4084,10 @@ class TestTieringOffloadingManager:
         self.secondary_tier1.chunks[promo_chunk] = True
         pending_ctx = ReqContext(req_id="pending")
         self.manager.on_new_request(pending_ctx)
-        assert self.manager.lookup(promo_chunk, pending_ctx) is LookupResult.HIT_PENDING
+        assert (
+            self.manager.lookup([promo_chunk], pending_ctx)[0]
+            is LookupResult.HIT_PENDING
+        )
         assert self.manager.commit_hits([promo_chunk], [16], pending_ctx) is not None
         assert self.manager._pending_load_submissions
 
@@ -3866,7 +4126,7 @@ class TestTieringOffloadingManager:
         # Primary tier reset to a fresh state.
         assert self.primary_tier._get_num_free_chunks() == self.primary_tier._num_chunks
         for chunk in chunks:
-            assert self.primary_tier.lookup(chunk, _CTX) is LookupResult.MISS
+            assert self.primary_tier.lookup([chunk], _CTX)[0] is LookupResult.MISS
 
         # Pending submission was dropped, not submitted.
         tier1_submit_load.assert_not_called()
@@ -3929,8 +4189,8 @@ class TestTieringOffloadingManager:
         monkeypatch.setattr(self.secondary_tier1, "lookup", tier1_lookup)
 
         ctx = ReqContext(req_id="r1", load_tier_filter=load_tier_filter)
-        assert self.manager.lookup(chunks[0], ctx) is LookupResult.HIT
-        assert self.manager.lookup(chunks[1], ctx) is LookupResult.MISS
+        assert self.manager.lookup([chunks[0]], ctx)[0] is LookupResult.HIT
+        assert self.manager.lookup([chunks[1]], ctx)[0] is LookupResult.MISS
         tier1_lookup.assert_not_called()
 
     @pytest.mark.parametrize(
@@ -3954,7 +4214,7 @@ class TestTieringOffloadingManager:
 
         ctx = ReqContext(req_id="r2", load_tier_filter=load_tier_filter)
         self.manager.on_new_request(ctx)
-        assert self.manager.lookup(chunks[0], ctx) is LookupResult.HIT_PENDING
+        assert self.manager.lookup([chunks[0]], ctx)[0] is LookupResult.HIT_PENDING
         tier1_lookup.assert_called()
 
     def test_commit_hits_reports_the_recorded_provenance(self, manager_setup):
@@ -3970,7 +4230,7 @@ class TestTieringOffloadingManager:
         self.secondary_tier1.chunks[secondary] = True
         # The walk finds the secondary copy; the commit promotes it and
         # records its origin.
-        assert self.manager.lookup(secondary, _CTX) is LookupResult.HIT_PENDING
+        assert self.manager.lookup([secondary], _CTX)[0] is LookupResult.HIT_PENDING
 
         sources = self.manager.commit_hits(
             [resident, secondary], [16, 32], _CTX
@@ -4051,7 +4311,7 @@ class TestTieringOffloadingManager:
         for key in to_keys(range(60, 65)):
             assert self.primary_tier.prepare_write([key], {}, _CTX) is not None
             self.primary_tier.complete_write([key], {}, _CTX, success=True)
-        assert self.primary_tier.lookup(chunk, _CTX) is LookupResult.MISS
+        assert self.primary_tier.lookup([chunk], _CTX)[0] is LookupResult.MISS
 
     def test_repeat_commit_repromotes_an_evicted_recorded_key(self, manager_setup):
         """A key the plan recorded but that was evicted while the request
@@ -4794,7 +5054,7 @@ def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch, manager
     # on_schedule_end forwards TTL expiry to primary.
     r5 = ReqContext("r5", kv_hints=env("m3", "cpu.retain", "L2", 10.0))
     manager.on_new_request(r5)
-    assert manager.lookup(k3, r5) is LookupResult.HIT
+    assert manager.lookup([k3], r5)[0] is LookupResult.HIT
     manager.prepare_load([k3], [16], r5)
     manager.complete_load([k3], r5)
     manager.on_request_finished(r5)
@@ -4873,7 +5133,7 @@ def test_tiering_promotion_restores_lease(monkeypatch, manager_lock):
     sec.lookup_result = LookupResult.HIT
     promo = ReqContext("promo")
     mgr.on_new_request(promo)
-    assert mgr.lookup(k1, promo) is LookupResult.HIT_PENDING
+    assert mgr.lookup([k1], promo)[0] is LookupResult.HIT_PENDING
     assert mgr.commit_hits([k1], [16], promo) is not None
     mgr.on_schedule_end(step)
     job = sec.submitted_loads.pop()
@@ -4949,8 +5209,8 @@ def test_promotion_preserves_prefix_under_pressure():
     sec.lookup_result = LookupResult.HIT
     ctx = ReqContext("promotion")
     mgr.on_new_request(ctx)
-    assert mgr.lookup(head, ctx) is LookupResult.HIT_PENDING
-    assert mgr.lookup(tail, ctx) is LookupResult.HIT_PENDING
+    assert mgr.lookup([head], ctx)[0] is LookupResult.HIT_PENDING
+    assert mgr.lookup([tail], ctx)[0] is LookupResult.HIT_PENDING
     assert mgr.commit_hits([head, tail], [16, 32], ctx) is not None
     mgr.on_schedule_end(step)
     job = sec.submitted_loads.pop()
@@ -4977,7 +5237,7 @@ def test_tiering_request_invalidate_keeps_promoted_keys():
     sec.lookup_result = LookupResult.HIT
     req = _invalidate_request_ctx("r1")
     mgr.on_new_request(req)
-    assert mgr.lookup(k1, req) is LookupResult.HIT_PENDING
+    assert mgr.lookup([k1], req)[0] is LookupResult.HIT_PENDING
     assert mgr.commit_hits([k1], [16], req) is not None
     mgr.on_schedule_end(step)
     job = sec.submitted_loads.pop()
@@ -4985,7 +5245,7 @@ def test_tiering_request_invalidate_keeps_promoted_keys():
     assert job.positions == {k1: 16}
     sec.finished_jobs.append(JobResult(job_id=job.job_id, success=True))
     mgr.on_schedule_end(step)
-    assert mgr.lookup(k1, req) is LookupResult.HIT
+    assert mgr.lookup([k1], req)[0] is LookupResult.HIT
     mgr.prepare_load([k1], [16], req)
     mgr.complete_load([k1], req)
     # The request also stores k2 from the GPU, which it drops on finish.
@@ -4996,8 +5256,8 @@ def test_tiering_request_invalidate_keeps_promoted_keys():
 
     other = ReqContext("r2")
     mgr.on_new_request(other)
-    assert mgr.lookup(k1, other) is LookupResult.HIT
-    assert mgr.primary_tier.lookup(k2, other) is LookupResult.MISS
+    assert mgr.lookup([k1], other)[0] is LookupResult.HIT
+    assert mgr.primary_tier.lookup([k2], other)[0] is LookupResult.MISS
 
 
 def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():
@@ -5017,7 +5277,7 @@ def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():
     sec.lookup_result = LookupResult.HIT
     other = ReqContext("r2")
     mgr.on_new_request(other)
-    assert mgr.lookup(k1, other) is LookupResult.MISS
+    assert mgr.lookup([k1], other)[0] is LookupResult.MISS
     assert mgr.commit_hits([k1], [16], other) is None
     mgr.on_schedule_end(step)
     assert sec.submitted_loads == []
@@ -5046,7 +5306,7 @@ def test_tiering_committed_load_reads_chunk_invalidated_after_commit():
 
     reader = ReqContext("r2")
     mgr.on_new_request(reader)
-    assert mgr.lookup(k1, reader) is LookupResult.HIT
+    assert mgr.lookup([k1], reader)[0] is LookupResult.HIT
     assert mgr.commit_hits([k1], [16], reader) is not None
     # Only the reader's commit pin holds k1 when the writer drops it.
     mgr.on_request_finished(writer)
@@ -5268,7 +5528,7 @@ class TestTieringOffloadingManagerWithFsTier:
         req_ctx = ReqContext(req_id="r1")
         manager.on_new_request(req_ctx)
         for k in keys:
-            r = manager.lookup(k, req_ctx)
+            r = manager.lookup([k], req_ctx)[0]
             assert r == LookupResult.RETRY, "Lookups are submit now"
 
         manager.on_schedule_end(
@@ -5279,14 +5539,14 @@ class TestTieringOffloadingManagerWithFsTier:
         self._wait_lookup_workers(fs_tier)
 
         for k in keys:
-            r = manager.lookup(k, req_ctx)
+            r = manager.lookup([k], req_ctx)[0]
             assert r == LookupResult.HIT_PENDING
         assert manager.commit_hits(keys, positions_for(keys), req_ctx) is not None
 
         self._wait_fs_tier(manager, fs_tier)
 
         for k in keys:
-            r = manager.lookup(k, req_ctx)
+            r = manager.lookup([k], req_ctx)[0]
             assert r == LookupResult.HIT, (
                 f"key {k!r} expected HIT after promotion, got {r!r}"
             )
@@ -5316,7 +5576,7 @@ class TestTieringOffloadingManagerWithFsTier:
         req_ctx = ReqContext(req_id="r2")
         manager.on_new_request(req_ctx)
         for k in keys:
-            assert manager.lookup(k, req_ctx) == LookupResult.RETRY, (
+            assert manager.lookup([k], req_ctx)[0] == LookupResult.RETRY, (
                 "Lookups submit now"
             )
 
@@ -5329,14 +5589,14 @@ class TestTieringOffloadingManagerWithFsTier:
         self._wait_lookup_workers(fs_tier1)
 
         for k in keys:
-            assert manager.lookup(k, req_ctx) == LookupResult.HIT_PENDING
+            assert manager.lookup([k], req_ctx)[0] == LookupResult.HIT_PENDING
         # Promotions initiate here.
         assert manager.commit_hits(keys, positions_for(keys), req_ctx) is not None
 
         self._wait_fs_tier(manager, fs_tier0, fs_tier1)
 
         for k in keys:
-            assert manager.lookup(k, req_ctx) == LookupResult.HIT
+            assert manager.lookup([k], req_ctx)[0] == LookupResult.HIT
 
         manager._metrics.assert_idle()
 
@@ -5355,8 +5615,8 @@ class TestTieringOffloadingManagerWithFsTier:
         manager.on_new_request(req1_ctx)
         req2_ctx = ReqContext(req_id="req2")
         manager.on_new_request(req2_ctx)
-        assert manager.lookup(req1_chunk, req1_ctx) is LookupResult.RETRY
-        assert manager.lookup(req2_chunk, req2_ctx) is LookupResult.RETRY
+        assert manager.lookup([req1_chunk], req1_ctx)[0] is LookupResult.RETRY
+        assert manager.lookup([req2_chunk], req2_ctx)[0] is LookupResult.RETRY
 
         manager.on_schedule_end(
             ScheduleEndContext(
@@ -5367,7 +5627,7 @@ class TestTieringOffloadingManagerWithFsTier:
 
         with self._gate_fs_load_materialization(fs_tier, monkeypatch):
             # req1's chunk is submitted for promotion below.
-            assert manager.lookup(req1_chunk, req1_ctx) is LookupResult.HIT_PENDING
+            assert manager.lookup([req1_chunk], req1_ctx)[0] is LookupResult.HIT_PENDING
             assert manager.commit_hits([req1_chunk], [16], req1_ctx) is not None
             manager.on_schedule_end(
                 ScheduleEndContext(
@@ -5375,7 +5635,7 @@ class TestTieringOffloadingManagerWithFsTier:
                 )
             )
             # req2's chunk enters pending_load_submissions
-            assert manager.lookup(req2_chunk, req2_ctx) is LookupResult.HIT_PENDING
+            assert manager.lookup([req2_chunk], req2_ctx)[0] is LookupResult.HIT_PENDING
             assert manager.commit_hits([req2_chunk], [16], req2_ctx) is not None
 
             # finalize both requests
@@ -5411,7 +5671,7 @@ class TestTieringOffloadingManagerWithFsTier:
         req_ctx = ReqContext(req_id="r1")
         manager.on_new_request(req_ctx)
         for k in keys:
-            assert manager.lookup(k, req_ctx) is LookupResult.RETRY
+            assert manager.lookup([k], req_ctx)[0] is LookupResult.RETRY
         manager.on_schedule_end(
             ScheduleEndContext(
                 new_req_ids=["r1"], preempted_req_ids=[], live_plan_req_ids=()
@@ -5427,7 +5687,7 @@ class TestTieringOffloadingManagerWithFsTier:
             ),
         ):
             for k in keys:
-                assert manager.lookup(k, req_ctx) is LookupResult.HIT_PENDING
+                assert manager.lookup([k], req_ctx)[0] is LookupResult.HIT_PENDING
             assert manager.commit_hits(keys, [16, 32], req_ctx) is not None
             # Flush the pending promotion into the fs tier's thread pool.
             manager.on_schedule_end(
@@ -5474,7 +5734,7 @@ class TestTieringOffloadingManagerWithFsTier:
         req_ctx = ReqContext(req_id="r1")
         manager.on_new_request(req_ctx)
         for k in keys:
-            assert manager.lookup(k, req_ctx) is LookupResult.RETRY
+            assert manager.lookup([k], req_ctx)[0] is LookupResult.RETRY
         manager.on_schedule_end(
             ScheduleEndContext(
                 new_req_ids=["r1"], preempted_req_ids=[], live_plan_req_ids=()
@@ -5490,7 +5750,7 @@ class TestTieringOffloadingManagerWithFsTier:
             ),
         ):
             for k in keys:
-                assert manager.lookup(k, req_ctx) is LookupResult.HIT_PENDING
+                assert manager.lookup([k], req_ctx)[0] is LookupResult.HIT_PENDING
             assert manager.commit_hits(keys, [16, 32], req_ctx) is not None
             # Flush the pending promotion into the fs tier's thread pool.
             manager.on_schedule_end(
