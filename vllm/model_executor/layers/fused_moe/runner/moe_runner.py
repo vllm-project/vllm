@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn.functional as F
@@ -301,6 +301,9 @@ class MoERunner(MoERunnerInterface):
                 mk_can_overlap_shared_experts=can_overlap,
             )
 
+        # Fused EP MoE of this layer (ROCm), set after loading.
+        self._fused_ep: Any = None
+
         # Needed for string -> MoERunner layer lookup in custom ops.
         self.layer_name = layer_name
 
@@ -360,6 +363,10 @@ class MoERunner(MoERunnerInterface):
         every load or reload, refilling the fused tensor in place so captured
         CUDA graphs see updated gates.
         """
+        fused_experts = getattr(self._quant_method.moe_kernel, "fused_experts", None)
+        self._fused_ep = getattr(fused_experts, "fused_ep", None)
+        if self._fused_ep is not None:
+            self._fused_ep.bind_runner(self)
         if not self._fse_fuse_gate:
             return
         assert self.gate is not None and self.shared_expert_gate is not None
@@ -627,6 +634,7 @@ class MoERunner(MoERunnerInterface):
         input_ids: torch.Tensor | None = None,
         shared_experts_overlapping: bool = False,
         hidden_states_scale: torch.Tensor | None = None,
+        shared_in_launch: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor | UnfinalizedMoEOutput]:
         """Run expert routing and the fused MoE kernel via the quant method.
 
@@ -639,11 +647,14 @@ class MoERunner(MoERunnerInterface):
         stream, so the results only have to be awaited here.
 
         `hidden_states_scale` is set when `hidden_states` were quantized before
-        the PCP all-gather.
+        the PCP all-gather. With `shared_in_launch`, the fused EP MoE adds the
+        shared expert to its output, and an empty tensor stands for the shared
+        output.
         """
-        self._maybe_apply_shared_experts(
-            shared_experts_input, SharedExpertsOrder.NO_OVERLAP
-        )
+        if not shared_in_launch:
+            self._maybe_apply_shared_experts(
+                shared_experts_input, SharedExpertsOrder.NO_OVERLAP
+            )
 
         if (
             self.routed_experts.quant_method.is_monolithic
@@ -696,6 +707,9 @@ class MoERunner(MoERunnerInterface):
         if shared_experts_overlapping:
             assert self._shared_experts is not None
             self._shared_experts.wait()
+
+        if shared_in_launch:
+            return hidden_states.new_empty(0), fused_out
 
         return (
             self._shared_experts.output if self._shared_experts is not None else None,
@@ -809,6 +823,12 @@ class MoERunner(MoERunnerInterface):
         # Extract outputs from result
         shared_output, fused_output = _unpack(result)
         fused_output = cast(torch.Tensor, fused_output)
+        if (
+            self._fused_ep is not None
+            and shared_output is not None
+            and shared_output.numel() == 0
+        ):
+            shared_output = None  # already in `fused_output`
 
         if og_hidden_dim_pre_xform is not None:
             fused_output = fused_output[..., :og_hidden_dim_pre_xform]
@@ -987,7 +1007,10 @@ class MoERunner(MoERunnerInterface):
         # If using multi-stream overlap for shared experts, we must launch it
         # before routed expert dispatch.
         shared_experts_overlapping = False
-        if self._shared_experts is not None:
+        shared_in_launch = (
+            self._fused_ep is not None and self._fused_ep.takes_shared_expert()
+        )
+        if self._shared_experts is not None and not shared_in_launch:
             shared_experts_overlapping = self._shared_experts.maybe_forward_async(
                 shared_experts_input
             )
@@ -1019,6 +1042,7 @@ class MoERunner(MoERunnerInterface):
                 input_ids=input_ids,
                 shared_experts_overlapping=shared_experts_overlapping,
                 hidden_states_scale=hidden_states_scale,
+                shared_in_launch=shared_in_launch,
             )
 
             return self._maybe_combine(
