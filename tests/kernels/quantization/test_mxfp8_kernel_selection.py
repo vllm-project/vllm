@@ -16,6 +16,8 @@ from vllm.config.kernel import KernelConfig
 from vllm.model_executor.kernels.linear import (
     AiterFlyDSLMxfp8LinearKernel,
     AiterTritonMxfp8LinearKernel,
+    B12xMxfp8BmmLinearKernel,
+    DeepGemmMxfp8BmmLinearKernel,
     EmulationMxfp8LinearKernel,
     FlashInferCutedslMxfp8LinearKernel,
     FlashInferCutlassMxfp8LinearKernel,
@@ -445,3 +447,33 @@ def test_mxfp8_weight_only_rejects_forced_w8a8_backend(backend, kernel_cls):
         pytest.raises(ValueError, match="quantization scheme"),
     ):
         init_mxfp8_linear_kernel(weight_shape=(128, 128), activation_quant_key=None)
+
+
+@pytest.mark.parametrize(
+    ("capability", "expected_kernel_cls"),
+    [
+        (80, EmulationMxfp8LinearKernel),
+        (90, EmulationMxfp8LinearKernel),
+        (100, DeepGemmMxfp8BmmLinearKernel),
+        (120, B12xMxfp8BmmLinearKernel),
+        (121, B12xMxfp8BmmLinearKernel),
+    ],
+)
+def test_mxfp8_grouped_bmm_selects_arch_native_kernel(capability, expected_kernel_cls):
+    """Grouped MXFP8 BMM (`wo_a`) selects DeepGEMM on SM100, b12x on SM12x,
+    and Emulation where neither native grouped kernel is supported."""
+    with (
+        _patch_cuda_platform(capability),
+        patch.object(
+            DeepGemmMxfp8BmmLinearKernel,
+            "is_supported",
+            return_value=(capability in (100, 103), None),
+        ),
+        patch.object(
+            B12xMxfp8BmmLinearKernel,
+            "is_supported",
+            return_value=(capability in (120, 121), None),
+        ),
+    ):
+        kernel = init_mxfp8_linear_kernel(weight_shape=(2048, 4096), bmm_batch_size=2)
+    assert isinstance(kernel, expected_kernel_cls)
