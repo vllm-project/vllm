@@ -1757,7 +1757,7 @@ def test_gdn_canonical_obj_reports_writer_tp():
     try:
         assert lookup_and_wait(reader, keys) == [LookupResult.HIT] * 2
         other = ReqContext(req_id="other-reader")
-        assert [reader.lookup(k, other) for k in keys] == [LookupResult.HIT] * 2
+        assert list(reader.lookup(keys, other)) == [LookupResult.HIT] * 2
         reader.on_request_finished(_CTX)
         reader.submit_load(make_job(2, keys, [1, 0], req_context=other))
         (result,) = drain(reader)
@@ -1793,3 +1793,23 @@ def test_gdn_canonical_obj_reports_writer_tp():
         assert result.source_tps is None
     finally:
         reader.shutdown()
+
+
+def test_gdn_canonical_obj_probes_only_local_misses(make_tier):
+    objects: dict[str, bytes] = {}
+    tier, agent = make_tier(
+        offloading_spec=make_gdn_offloading_spec(4), shared_objects=objects
+    )
+    fm = tier._file_mapper
+    keys = [key(1), key(2)]
+    local = [fm.get_file_name(k) for k in keys]
+    remote = [
+        fm.get_file_name(keys[1], source_tp=tp) for tp in fm.source_tp_candidates[1:]
+    ]
+    objects[local[0]] = objects[remote[0]] = b"data"
+    with patch.object(agent, "query_memory", wraps=agent.query_memory) as query:
+        assert lookup_and_wait(tier, keys) == [LookupResult.HIT] * 2
+        assert [[q[3] for q in call.args[0]] for call in query.call_args_list] == [
+            local,
+            remote,
+        ]
