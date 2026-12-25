@@ -3,52 +3,19 @@
 
 import pytest
 import torch
-from transformers import (
-    BatchFeature,
-    CLIPVisionConfig,
-    LlavaOnevisionConfig,
-    SiglipVisionConfig,
-)
+from transformers import LlavaOnevisionConfig, SiglipVisionConfig
 
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fusion.mm_input_norm import (
     FusedMMInputNorm,
     IdentityInputNorm,
 )
-from vllm.model_executor.models.llava import LlavaVideoPixelInputs
-from vllm.model_executor.models.llava_next import LlavaNextImagePixelInputs
 from vllm.model_executor.models.llava_onevision import (
     LlavaOnevisionForConditionalGeneration,
 )
-from vllm.transformers_utils.processors.patch_embedding import patchify_inputs
 from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 
 pytestmark = pytest.mark.core_model
-
-
-@pytest.mark.parametrize("config_cls", [CLIPVisionConfig, SiglipVisionConfig])
-@pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize("ragged", [False, True])
-def test_llava_onevision_pixel_layouts(config_cls, packed, ragged):
-    config = config_cls(image_size=8, patch_size=2)
-    shape = (16, 12) if packed else (3, 8, 8)
-    pixels = torch.empty(2, 3, *shape)
-    if ragged:
-        pixels = [pixels[0, :1], pixels[1]]
-
-    images = LlavaNextImagePixelInputs.from_tiles(pixels, None, config)
-    videos = LlavaVideoPixelInputs.from_frames(pixels, config)
-    assert images.pixel_values is pixels
-    assert videos.pixel_values_videos is pixels
-
-    invalid = torch.empty(2, 3, *shape[:-1], shape[-1] + 1)
-    if ragged:
-        invalid = [pixels[0], invalid[1]]
-    error = "inconsistent shapes" if ragged else "expected"
-    with pytest.raises(ValueError, match=error):
-        LlavaNextImagePixelInputs.from_tiles(invalid, None, config)
-    with pytest.raises(ValueError, match=error):
-        LlavaVideoPixelInputs.from_frames(invalid, config)
 
 
 def _model_stub():
@@ -147,17 +114,10 @@ def test_llava_onevision_capture_buffer_matches_replay_input(device_normalize):
     )
     patches = torch.nn.functional.unfold(frames.float(), 14, stride=14)
     patches = patches.transpose(1, 2).contiguous().to(frames.dtype)
-    inputs = patchify_inputs(
-        BatchFeature({"pixel_values_videos": [frames[:1], frames[1:]]}),
-        model.config.vision_config,
+    replay = model.prepare_encoder_cudagraph_replay_buffers(
+        {"pixel_values_videos": [frames[:1], frames[1:]]}, 8, 16
     )
-    for videos in ([frames[:1], frames[1:]], inputs["pixel_values_videos"]):
-        replay = model.prepare_encoder_cudagraph_replay_buffers(
-            {"pixel_values_videos": videos}, 8, 16
-        )
-        torch.testing.assert_close(
-            replay.values["pixel_values"], patches, rtol=0, atol=0
-        )
+    torch.testing.assert_close(replay.values["pixel_values"], patches, rtol=0, atol=0)
 
 
 def test_llava_onevision_image_postprocess_matches_eager_merge():

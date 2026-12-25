@@ -27,6 +27,7 @@ from vllm.multimodal.inputs import (
 from vllm.multimodal.parse import ImageSize, MultiModalDataItems
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
+    BaseMultiModalProcessor,
     BaseProcessingInfo,
     PromptIndexTargets,
     PromptReplacement,
@@ -44,7 +45,6 @@ from .interfaces_base import default_pooling_type
 from .modernbert import ModernBertEmbeddings, ModernBertLayer
 from .siglip import SiglipVisionModel
 from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
-from .vision import BasePatchMultiModalProcessor
 
 # ---------------------------------------------------------------------------
 # Connector: pixel shuffle + simple linear projection
@@ -155,7 +155,7 @@ class ColModernVBertDummyInputsBuilder(
 
 
 class ColModernVBertMultiModalProcessor(
-    BasePatchMultiModalProcessor[ColModernVBertProcessingInfo],
+    BaseMultiModalProcessor[ColModernVBertProcessingInfo],
 ):
     def _apply_hf_processor_main(
         self,
@@ -203,11 +203,10 @@ class ColModernVBertMultiModalProcessor(
             if device_normalize:
                 result["pixel_values"] = result["pixel_values"].to(torch.uint8)
 
-            pixels = result["pixel_values"]
-            if pixels.ndim == 5:
-                result["pixel_values"] = pixels.flatten(0, 1)
-
-        return self._finalize_hf_mm_data(mm_data, hf_kwargs, passthrough_data, result)
+        processed_data = result
+        return self._finalize_hf_mm_data(
+            mm_data, hf_kwargs, passthrough_data, processed_data
+        )
 
     def _get_mm_fields_config(
         self,
@@ -281,7 +280,7 @@ class ColModernVBertForRetrieval(
             config.vision_config,
             quant_config,
             prefix=maybe_prefix(prefix, "vision_model"),
-            input_norm=build_mm_input_norm(vllm_config.model_config),
+            input_norm=build_mm_input_norm(vllm_config.model_config, layout="bchw"),
         )
 
         # --- Connector (pixel shuffle + linear projection) ---
@@ -331,9 +330,11 @@ class ColModernVBertForRetrieval(
         self,
         pixel_values: torch.Tensor,
     ) -> torch.Tensor:
-        # Direct Idefics3 inputs can still have a separate tile axis.
-        if pixel_values.ndim == 5:
-            pixel_values = pixel_values.flatten(0, 1)
+        # Idefics3ImageProcessor may return (batch, tiles, C, H, W);
+        # flatten to (batch*tiles, C, H, W) for SiglipVisionModel.
+        if pixel_values.dim() == 5:
+            b, t, c, h, w = pixel_values.shape
+            pixel_values = pixel_values.reshape(b * t, c, h, w)
         return self.connector(self.vision_model(pixel_values))
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:

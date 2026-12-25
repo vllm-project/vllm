@@ -23,6 +23,7 @@ from vllm.multimodal.parse import (
 )
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
+    BaseMultiModalProcessor,
     BaseProcessingInfo,
     ProcessorInputs,
     PromptIndexTargets,
@@ -33,10 +34,6 @@ from vllm.multimodal.processing import (
 )
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.processors.patch_embedding import (
-    patch_shape,
-    patchify_pixels,
-)
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
@@ -53,7 +50,11 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-from .vision import BasePatchMultiModalProcessor, get_vision_encoder_info
+from .vision import (
+    get_vision_encoder_info,
+    patch_shape,
+    patchify_pixels,
+)
 
 
 class PaliGemmaImagePixelInputs(TensorSchema):
@@ -145,9 +146,7 @@ class PaliGemmaDummyInputsBuilder(BaseDummyInputsBuilder[PaliGemmaProcessingInfo
         }
 
 
-class PaliGemmaMultiModalProcessor(
-    BasePatchMultiModalProcessor[PaliGemmaProcessingInfo]
-):
+class PaliGemmaMultiModalProcessor(BaseMultiModalProcessor[PaliGemmaProcessingInfo]):
     def _get_mm_fields_config(
         self,
         hf_inputs: BatchFeature,

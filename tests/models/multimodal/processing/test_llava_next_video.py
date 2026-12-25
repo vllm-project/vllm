@@ -157,9 +157,6 @@ def test_video_placeholders_follow_sampled_frames(
     expected_tokens = expected_ids.count(video_token_id)
     expected_frames = num_frames if num_frames is not None else len(frames)
     assert reference["pixel_values_videos"].shape[1] == expected_frames
-    vision = ctx.model_config.hf_config.vision_config
-    patches_per_frame = (vision.image_size // vision.patch_size) ** 2
-    patch_dim = vision.num_channels * vision.patch_size**2
     if token_prompt:
         prompt = ctx.tokenizer.encode(prompt)
     cache = MultiModalProcessorOnlyCache(ctx.model_config)
@@ -172,7 +169,7 @@ def test_video_placeholders_follow_sampled_frames(
         )
         pixels = processed["mm_kwargs"].get_data()["pixel_values_videos"][0]
         assert isinstance(pixels, torch.Tensor)
-        assert pixels.shape == (expected_frames, patches_per_frame, patch_dim)
+        assert pixels.shape == reference["pixel_values_videos"].shape[1:]
         assert (
             processed["mm_placeholders"]["video"][0].get_num_embeds() == expected_tokens
         )

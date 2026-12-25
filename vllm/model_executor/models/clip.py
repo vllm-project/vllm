@@ -44,6 +44,7 @@ from vllm.multimodal.parse import (
 )
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
+    BaseMultiModalProcessor,
     BaseProcessingInfo,
     ProcessorInputs,
     PromptIndexTargets,
@@ -52,23 +53,20 @@ from vllm.multimodal.processing import (
     TimingContext,
 )
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.processors.patch_embedding import (
-    patch_shape,
-    patchify_pixels,
-)
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import MultiModalEmbeddings, SupportsMultiModal
 from .interfaces_base import default_pooling_type
 from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
 from .vision import (
-    BasePatchMultiModalProcessor,
     VisionEncoderInfo,
     VisionFeatureSelectStrategy,
     VisionFeatureSelectStrategyStr,
     get_num_selected_vision_tokens,
     is_vit_use_data_parallel,
     normalize_patch_pixels,
+    patch_shape,
+    patchify_pixels,
     resolve_visual_encoder_outputs,
 )
 
@@ -225,7 +223,7 @@ class CLIPDummyInputsBuilder(BaseDummyInputsBuilder[CLIPProcessingInfo]):
         }
 
 
-class CLIPMultiModalProcessor(BasePatchMultiModalProcessor[CLIPProcessingInfo]):
+class CLIPMultiModalProcessor(BaseMultiModalProcessor[CLIPProcessingInfo]):
     @cached_property
     def image_token_id(self) -> int:
         tokenizer = self.info.get_tokenizer()

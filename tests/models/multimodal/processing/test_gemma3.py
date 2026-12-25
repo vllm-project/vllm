@@ -190,13 +190,12 @@ def test_get_image_size_with_most_features(
         assert isinstance(num_patches_tensor, torch.Tensor)
         pixels = mm_kwargs_data["pixel_values"]
         config = processor.info.get_hf_config().vision_config
-        p = config.patch_size
         assert isinstance(pixels, torch.Tensor)
         assert pixels.shape == (
             num_patches_tensor.item(),
-            (config.image_size // p) ** 2,
-            config.num_channels * p**2,
+            config.num_channels,
+            config.image_size,
+            config.image_size,
         )
-        assert pixels.is_contiguous()
         tokens = int(num_patches_tensor.item()) * image_seq_length
         assert tokens <= max_tokens

@@ -45,10 +45,6 @@ from vllm.transformers_utils.configs.colultravbert import (
     UltraBertConfig,
 )
 from vllm.transformers_utils.processor import cached_get_image_processor
-from vllm.transformers_utils.processors.patch_embedding import (
-    patch_shape,
-    patchify_pixels,
-)
 from vllm.utils.tensor_schema import TensorShape
 
 from .idefics3 import (
@@ -65,7 +61,10 @@ from .interfaces import (
 from .interfaces_base import default_pooling_type
 from .siglip import SiglipVisionModel
 from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
-from .vision import BasePatchMultiModalProcessor
+from .vision import (
+    patch_shape,
+    patchify_pixels,
+)
 
 
 class UltraBertAttention(nn.Module):
@@ -408,9 +407,7 @@ class ColUltraVBertImagePixelInputs(Idefics3ImagePixelInputs):
     pixel_values: Annotated[torch.Tensor, TensorShape("bnp", "n", "d")]
 
 
-class ColUltraVBertMultiModalProcessor(
-    Idefics3MultiModalProcessor, BasePatchMultiModalProcessor[Idefics3ProcessingInfo]
-):
+class ColUltraVBertMultiModalProcessor(Idefics3MultiModalProcessor):
     info: ColUltraVBertProcessingInfo
 
     def _call_hf_processor(

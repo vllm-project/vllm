@@ -41,10 +41,6 @@ from vllm.multimodal.processing.context import (
     validate_video_preprocessing_budget,
 )
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.processors.patch_embedding import (
-    patch_shape,
-    patchify_pixels,
-)
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .clip import CLIPVisionModel
@@ -54,14 +50,9 @@ from .interfaces import (
     SupportsMultiModal,
     SupportsPP,
 )
-from .llava import (
-    LlavaDummyInputsBuilder,
-    LlavaVideoPixelInputs,
-    init_vision_tower_for_llava,
-)
+from .llava import LlavaDummyInputsBuilder, init_vision_tower_for_llava
 from .llava_next import (
     BaseLlavaNextMultiModalProcessor,
-    LlavaNextImagePixelInputs,
     LlavaNextLikeConfig,
     LlavaNextProcessingInfo,
 )
@@ -76,10 +67,55 @@ from .vision import (
     get_num_selected_vision_tokens,
     get_vision_encoder_info,
     normalize_patch_pixels,
+    patch_shape,
+    patchify_pixels,
 )
 
 # For profile run
 _MAX_FRAMES_PER_VIDEO = 16
+
+
+class LlavaOnevisionVideoPixelInputs(TensorSchema):
+    """Dimensions:
+    - bn: Batch size * number of videos
+    - f: Number of frames
+    - c: Number of channels (3)
+    - h: Height
+    - w: Width
+
+    Note that `f` may be different for each batch, and 'num_frames'
+    may be different for each video, in which case the data is passed as a
+    list instead of a batched tensor.
+    """
+
+    type: Literal["pixel_values_videos"] = "pixel_values_videos"
+
+    pixel_values_videos: Annotated[
+        torch.Tensor | list[torch.Tensor],
+        TensorShape("bn", "f", 3, "h", "w", dynamic_dims={"f"}),
+    ]
+
+
+class LlavaOnevisionImagePixelInputs(TensorSchema):
+    """Dimensions:
+    - bn: Batch size * number of images
+    - np: Number of patches (1 + num_patches)
+    - c: Number of channels (3)
+    - h: Height
+    - w: Width
+
+    Note that `num_patches` may be different per batch and image,
+    in which case the data is passed as a list instead of a batched tensor.
+    """
+
+    type: Literal["pixel_values"] = "pixel_values"
+
+    pixel_values: Annotated[
+        torch.Tensor | list[torch.Tensor],
+        TensorShape("bn", "np", 3, "h", "w", dynamic_dims={"np"}),
+    ]
+
+    image_sizes: Annotated[torch.Tensor | None, TensorShape("bn", 2)]
 
 
 class LlavaOnevisionImageEmbeddingInputs(TensorSchema):
@@ -98,7 +134,7 @@ class LlavaOnevisionImageEmbeddingInputs(TensorSchema):
 
 
 LlavaOnevisionImageInputs: TypeAlias = (
-    LlavaNextImagePixelInputs | LlavaOnevisionImageEmbeddingInputs
+    LlavaOnevisionImagePixelInputs | LlavaOnevisionImageEmbeddingInputs
 )
 
 
@@ -109,7 +145,7 @@ class LlavaOnevisionLikeConfig(LlavaNextLikeConfig, Protocol):
 
 class LlavaOnevisionInputsByModality(TypedDict, total=False):
     image: LlavaOnevisionImageInputs | None
-    video: LlavaVideoPixelInputs | None
+    video: LlavaOnevisionVideoPixelInputs | None
 
 
 class LlavaOnevisionProcessingInfo(LlavaNextProcessingInfo):
@@ -493,8 +529,8 @@ class LlavaOnevisionMultiModalProcessor(
                 ].data
                 assert isinstance(pixel_values, torch.Tensor)
                 num_video_tokens = self.info.get_num_video_tokens(
-                    image_width=hf_config.vision_config.image_size,
-                    image_height=hf_config.vision_config.image_size,
+                    image_width=pixel_values.shape[-1],
+                    image_height=pixel_values.shape[-2],
                     num_frames=pixel_values.shape[0],
                 )
 
@@ -914,8 +950,14 @@ class LlavaOnevisionForConditionalGeneration(
             return None
 
         if pixel_values is not None:
-            return LlavaNextImagePixelInputs.from_tiles(
-                pixel_values, image_sizes, self.config.vision_config
+            return LlavaOnevisionImagePixelInputs(
+                type="pixel_values",
+                pixel_values=pixel_values,
+                image_sizes=image_sizes,
+                resolve_bindings={
+                    "h": self.config.vision_config.image_size,
+                    "w": self.config.vision_config.image_size,
+                },
             )
 
         if image_embeds is not None:
@@ -928,14 +970,24 @@ class LlavaOnevisionForConditionalGeneration(
 
     def _parse_and_validate_video_input(
         self, **kwargs: object
-    ) -> LlavaVideoPixelInputs | None:
-        """Accept video frames as raw pixels or precomputed patches."""
+    ) -> LlavaOnevisionVideoPixelInputs | None:
+        """A legal video input should have the following dimensions:
+        {
+            "pixel_values_videos" :
+                list[b, Tensor(nb_frames, nb_channels, height, width)]
+        }
+        """
         pixel_values_videos = kwargs.pop("pixel_values_videos", None)
         if pixel_values_videos is None:
             return None
 
-        return LlavaVideoPixelInputs.from_frames(
-            pixel_values_videos, self.config.vision_config
+        return LlavaOnevisionVideoPixelInputs(
+            type="pixel_values_videos",
+            pixel_values_videos=pixel_values_videos,
+            resolve_bindings={
+                "h": self.config.vision_config.image_size,
+                "w": self.config.vision_config.image_size,
+            },
         )
 
     def _parse_and_validate_multimodal_inputs(
@@ -1085,13 +1137,13 @@ class LlavaOnevisionForConditionalGeneration(
 
     def _process_image_pixels(
         self,
-        inputs: LlavaNextImagePixelInputs,
+        inputs: LlavaOnevisionImagePixelInputs,
     ) -> torch.Tensor | list[torch.Tensor]:
         pixel_values = inputs["pixel_values"]
 
         if isinstance(pixel_values, torch.Tensor):
-            b, num_patches = pixel_values.shape[:2]
-            stacked_pixel_values = pixel_values.flatten(0, 1)
+            b, num_patches, c, h, w = pixel_values.shape
+            stacked_pixel_values = pixel_values.view(b * num_patches, c, h, w)
             stacked_image_features = self._image_pixels_to_features(
                 self.vision_tower, stacked_pixel_values
             )
@@ -1152,12 +1204,12 @@ class LlavaOnevisionForConditionalGeneration(
         features = self._image_pixels_to_features(vision_tower, pixel_values)
         return self.apply_pooling(self.multi_modal_projector(features))
 
-    def _process_video_pixels(self, inputs: LlavaVideoPixelInputs):
+    def _process_video_pixels(self, inputs: LlavaOnevisionVideoPixelInputs):
         video_pixels = inputs["pixel_values_videos"]
 
         if isinstance(video_pixels, torch.Tensor):
-            total_videos, frames = video_pixels.shape[:2]
-            video_pixels_flat = video_pixels.flatten(0, 1)
+            total_videos, frames, c, h, w = video_pixels.shape
+            video_pixels_flat = video_pixels.view(total_videos * frames, c, h, w)
 
             embeddings_flat = self._video_pixels_to_features(
                 self.vision_tower, video_pixels_flat

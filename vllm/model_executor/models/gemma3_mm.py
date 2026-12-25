@@ -25,6 +25,7 @@ from vllm.multimodal.inputs import (
 from vllm.multimodal.parse import ImageProcessorItems, ImageSize, MultiModalDataItems
 from vllm.multimodal.processing import BaseDummyInputsBuilder
 from vllm.multimodal.processing.processor import (
+    BaseMultiModalProcessor,
     BaseProcessingInfo,
     MultiModalPromptUpdates,
     MultiModalPromptUpdatesApplyResult,
@@ -36,10 +37,6 @@ from vllm.multimodal.processing.processor import (
     replace_token_matches,
 )
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.processors.patch_embedding import (
-    patch_shape,
-    patchify_pixels,
-)
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from ..layers.fusion.mm_input_norm import build_mm_input_norm
@@ -57,7 +54,10 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-from .vision import BasePatchMultiModalProcessor
+from .vision import (
+    patch_shape,
+    patchify_pixels,
+)
 
 logger = init_logger(__name__)
 
@@ -262,7 +262,7 @@ class Gemma3DummyInputsBuilder(BaseDummyInputsBuilder[Gemma3ProcessingInfo]):
         }
 
 
-class Gemma3MultiModalProcessor(BasePatchMultiModalProcessor[Gemma3ProcessingInfo]):
+class Gemma3MultiModalProcessor(BaseMultiModalProcessor[Gemma3ProcessingInfo]):
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
 

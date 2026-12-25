@@ -26,7 +26,7 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 from torch.nn.functional import gumbel_softmax, pad, softmax
-from transformers import BatchFeature, PreTrainedConfig, SiglipVisionConfig
+from transformers import BatchFeature, PreTrainedConfig
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
@@ -49,6 +49,7 @@ from vllm.multimodal.inputs import (
 from vllm.multimodal.parse import ImageSize, MultiModalDataItems
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
+    BaseMultiModalProcessor,
     BaseProcessingInfo,
     PromptReplacement,
     cached_encode,
@@ -56,7 +57,6 @@ from vllm.multimodal.processing import (
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.processors.ovis import OvisProcessor
-from vllm.transformers_utils.processors.patch_embedding import patch_shape
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
@@ -65,7 +65,6 @@ from .interfaces import (
     SupportsPP,
     supports_pp,
 )
-from .vision import BasePatchMultiModalProcessor
 
 # Cannot find the following number from hf config.
 IMAGE_TOKEN = "<image>"
@@ -238,10 +237,6 @@ class OvisImagePatchInputs(TensorSchema):
     # This is used to restore the first two dimensions of `flat_data`.
 
 
-class OvisSiglipPatchInputs(OvisImagePatchInputs):
-    flat_data: Annotated[torch.Tensor, TensorShape("bnp", "n", "d")]
-
-
 class VisualEmbedding(torch.nn.Embedding):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -331,7 +326,7 @@ class OvisDummyInputsBuilder(BaseDummyInputsBuilder[OvisProcessingInfo]):
         return mm_data
 
 
-class OvisMultiModalProcessor(BasePatchMultiModalProcessor[OvisProcessingInfo]):
+class OvisMultiModalProcessor(BaseMultiModalProcessor[OvisProcessingInfo]):
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
 
@@ -370,10 +365,6 @@ class OvisMultiModalProcessor(BasePatchMultiModalProcessor[OvisProcessingInfo]):
         processed_data["indicator_tokens"] = torch.tensor(indicator_tokens)
 
         return processed_data
-
-    def _get_patch_config(self) -> SiglipVisionConfig | None:
-        config = self.info.get_hf_config().visual_tokenizer_config.backbone_config
-        return config if config.model_type == "siglip_vision_model" else None
 
     def _get_mm_fields_config(
         self,
@@ -477,19 +468,9 @@ class Ovis(nn.Module, SupportsMultiModal, SupportsPP):
                     f"Got type: {type(pixel_values)}"
                 )
 
-            flat_data = flatten_bn(pixel_values, concat=True)
-            config = self.config.visual_tokenizer_config.backbone_config
-            if config.model_type == "siglip_vision_model" and flat_data.ndim == 3:
-                count, dim = patch_shape(config)
-                inputs = OvisSiglipPatchInputs
-                bindings = {"n": count, "d": dim}
-            else:
-                inputs = OvisImagePatchInputs
-                bindings = {"h": config.image_size, "w": config.image_size}
-            return inputs(
-                resolve_bindings=bindings,
+            return OvisImagePatchInputs(
                 type="image_patches",
-                flat_data=flat_data,
+                flat_data=flatten_bn(pixel_values, concat=True),
                 patches_per_image=[x.shape[0] for x in pixel_values],
                 indicator_tokens=flatten_bn(indicator_tokens, concat=True),
             )

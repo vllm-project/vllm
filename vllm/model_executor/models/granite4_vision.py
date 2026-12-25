@@ -57,14 +57,14 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     maybe_prefix,
 )
-from vllm.model_executor.models.vision import normalize_patch_pixels
-from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.inputs import MultiModalFieldConfig
-from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.processors.patch_embedding import (
+from vllm.model_executor.models.vision import (
+    normalize_patch_pixels,
     patch_shape,
     patchify_pixels,
 )
+from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.inputs import MultiModalFieldConfig
+from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphCaptureInputs,
     EncoderCudaGraphConfig,
@@ -662,7 +662,8 @@ class Granite4VisionForConditionalGeneration(
         if isinstance(pixel_values, torch.Tensor) and all(
             np_ == pixel_values.shape[1] for np_ in image_num_patches
         ):
-            return pixel_values.flatten(0, 1)
+            b, num_patches, c, h, w = pixel_values.shape
+            return pixel_values.reshape(b * num_patches, c, h, w)
         if len(image_num_patches) == 1:
             return pixel_values[0][: image_num_patches[0]]
         return torch.cat(
@@ -846,8 +847,12 @@ class Granite4VisionForConditionalGeneration(
             return None
 
         if pixel_values is not None:
-            return LlavaNextImagePixelInputs.from_tiles(
-                pixel_values, image_sizes, self.config.vision_config
+            expected_h = expected_w = self.config.vision_config.image_size
+            return LlavaNextImagePixelInputs(
+                type="pixel_values",
+                pixel_values=pixel_values,
+                image_sizes=image_sizes,
+                resolve_bindings={"h": expected_h, "w": expected_w},
             )
 
         if image_embeds is not None:
@@ -1098,7 +1103,7 @@ class Granite4VisionForConditionalGeneration(
         indices: list[int],
     ) -> dict[str, Any]:
         pixel_values = mm_kwargs["pixel_values"]
-        # Use per-image views to avoid fancy-indexing copies
+        # Use per-image 4D views so 5D tensors avoid fancy-indexing copies
         # (including padding tiles) and H2D index transfers.
         selected_pv: torch.Tensor | list[torch.Tensor] = (
             [pixel_values[i] for i in indices]

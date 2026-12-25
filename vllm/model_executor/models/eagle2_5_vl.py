@@ -23,10 +23,6 @@ from vllm.transformers_utils.processors.nemotron_vl import (
     LlamaNemotronVLEmbedImageProcessor,
     LlamaNemotronVLEmbedProcessor,
 )
-from vllm.transformers_utils.processors.patch_embedding import (
-    patch_shape,
-    patchify_pixels,
-)
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
@@ -47,7 +43,10 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-from .vision import BasePatchMultiModalProcessor
+from .vision import (
+    patch_shape,
+    patchify_pixels,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.worker.encoder_cudagraph_defs import (
@@ -131,10 +130,11 @@ class Eagle2_5_VLDummyInputsBuilder(
 
 
 class Eagle2_5_VLMultiModalProcessor(
-    BaseInternVLMultiModalProcessor[Eagle2_5_VLProcessingInfo],
-    BasePatchMultiModalProcessor[Eagle2_5_VLProcessingInfo],
+    BaseInternVLMultiModalProcessor[Eagle2_5_VLProcessingInfo]
 ):
     """Multi-modal processor for Eagle2.5-VL model."""
+
+    pass
 
 
 @MULTIMODAL_REGISTRY.register_processor(

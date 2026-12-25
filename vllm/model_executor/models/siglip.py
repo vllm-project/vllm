@@ -47,6 +47,7 @@ from vllm.multimodal.parse import (
 )
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
+    BaseMultiModalProcessor,
     BaseProcessingInfo,
     ProcessorInputs,
     PromptIndexTargets,
@@ -55,10 +56,6 @@ from vllm.multimodal.processing import (
     TimingContext,
 )
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.processors.patch_embedding import (
-    patch_shape,
-    patchify_pixels,
-)
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -69,13 +66,14 @@ from .interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsQuant
 from .interfaces_base import default_pooling_type
 from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
 from .vision import (
-    BasePatchMultiModalProcessor,
     VisionEncoderInfo,
     VisionFeatureSelectStrategy,
     VisionFeatureSelectStrategyStr,
     get_num_selected_vision_tokens,
     is_vit_use_data_parallel,
     normalize_patch_pixels,
+    patch_shape,
+    patchify_pixels,
     resolve_visual_encoder_outputs,
 )
 
@@ -179,7 +177,7 @@ class SiglipDummyInputsBuilder(BaseDummyInputsBuilder[SiglipProcessingInfo]):
         }
 
 
-class SiglipMultiModalProcessor(BasePatchMultiModalProcessor[SiglipProcessingInfo]):
+class SiglipMultiModalProcessor(BaseMultiModalProcessor[SiglipProcessingInfo]):
     @cached_property
     def image_token_id(self) -> int:
         tokenizer = self.info.get_tokenizer()
@@ -323,9 +321,7 @@ class SiglipVisionEmbeddings(nn.Module):
         self, pixel_values: torch.Tensor, interpolate_pos_encoding: bool = False
     ) -> torch.Tensor:
         patches = patchify_pixels(pixel_values, self.patch_size)
-        # Match CUDA Conv2d rounding before the bias addition in low precision.
-        embeddings = nn.functional.linear(patches, self.patch_embedding.weight)
-        embeddings += self.patch_embedding.bias
+        embeddings = self.patch_embedding(patches)
 
         # Packed patches use the configured grid and carry no image dimensions.
         if interpolate_pos_encoding and pixel_values.ndim == 4:

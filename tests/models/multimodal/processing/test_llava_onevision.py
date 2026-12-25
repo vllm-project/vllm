@@ -245,14 +245,6 @@ def test_mm_device_do_normalize(model_id):
     raw = run(True)
     input_norm = build_mm_input_norm(ctx.model_config).to(device)
 
-    # Direct model calls may still supply BCHW pixels.
-    bchw = build_mm_input_norm(ctx.model_config, layout="bchw").to(device)
-    images = torch.arange(96, dtype=torch.uint8).reshape(2, 3, 4, 4).to(device)
-    torch.testing.assert_close(
-        normalize_patch_pixels(input_norm, images, torch.float32),
-        bchw(images, torch.float32),
-    )
-
     for key in ("pixel_values", "pixel_values_videos"):
         assert raw[key].dtype == torch.uint8
         pixels = raw[key].flatten(0, 1).to(device)
@@ -291,7 +283,7 @@ def test_mixed_video_sizes_match_on_partial_cache_hit():
     assert actual["prompt_token_ids"] == expected["prompt_token_ids"]
     pixels = actual["mm_kwargs"].get_data()["pixel_values_videos"]
     assert pixels[0].shape == (2, 3, 32, 48)
-    assert pixels[1].shape == (2, 729, 3 * 14**2)
+    assert pixels[1].shape == (2, 3, 384, 384)
     torch.testing.assert_close(
         pixels, expected["mm_kwargs"].get_data()["pixel_values_videos"], rtol=0, atol=0
     )
@@ -317,10 +309,7 @@ def test_video_budget_rejects_frames_before_sampling(
         assert isinstance(pixels, torch.Tensor)
         return pixels
 
-    # The budget applies before patch extraction drops incomplete edge patches.
-    config = ctx.model_config.hf_config.vision_config
-    frame_elements = config.image_size**2 * config.num_channels
-    frame_bytes = frame_elements * process(12).element_size()
+    frame_bytes = process(12)[0].nbytes
     monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", 12 * frame_bytes)
     assert process(12).shape[0] == 12
 

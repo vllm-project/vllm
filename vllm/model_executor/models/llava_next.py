@@ -19,7 +19,6 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItem
 from vllm.multimodal.parse import ImageSize
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.processors.patch_embedding import PatchConfig, patch_shape
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .clip import CLIPVisionModel
@@ -36,7 +35,6 @@ from .llava import (
     LlavaLikeConfig,
     LlavaMultiModalProjector,
     init_vision_tower_for_llava,
-    is_patch_batch,
 )
 from .module_mapping import MultiModelKeys
 from .siglip import SiglipVisionModel
@@ -46,11 +44,7 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-from .vision import (
-    get_num_selected_vision_tokens,
-    get_vision_encoder_info,
-    normalize_patch_pixels,
-)
+from .vision import get_num_selected_vision_tokens, get_vision_encoder_info
 
 
 class LlavaNextImagePixelInputs(TensorSchema):
@@ -73,33 +67,6 @@ class LlavaNextImagePixelInputs(TensorSchema):
 
     image_sizes: Annotated[torch.Tensor | None, TensorShape("bn", 2)]
     # This should be in `(height, width)` format.
-
-    @staticmethod
-    def from_tiles(
-        tiles: torch.Tensor | list[torch.Tensor],
-        image_sizes: torch.Tensor | None,
-        vision_config: PatchConfig,
-    ) -> "LlavaNextImagePixelInputs":
-        if is_patch_batch(tiles):
-            count, dim = patch_shape(vision_config)
-            return LlavaNextImagePatchInputs(
-                pixel_values=tiles,
-                image_sizes=image_sizes,
-                resolve_bindings={"n": count, "d": dim},
-            )
-        size = vision_config.image_size
-        return LlavaNextImagePixelInputs(
-            pixel_values=tiles,
-            image_sizes=image_sizes,
-            resolve_bindings={"h": size, "w": size},
-        )
-
-
-class LlavaNextImagePatchInputs(LlavaNextImagePixelInputs):
-    pixel_values: Annotated[
-        torch.Tensor | list[torch.Tensor],
-        TensorShape("bn", "np", "n", "d", dynamic_dims={"np"}),
-    ]
 
 
 class LlavaNextImageEmbeddingInputs(TensorSchema):
@@ -324,7 +291,9 @@ class LlavaNextForConditionalGeneration(
         )
 
         with self._mark_tower_model(vllm_config, "image"):
-            self.input_norm = build_mm_input_norm(vllm_config.model_config)
+            self.input_norm = build_mm_input_norm(
+                vllm_config.model_config, layout="bchw"
+            )
             self.vision_tower = init_vision_tower_for_llava(
                 config,
                 quant_config=quant_config,
@@ -365,8 +334,15 @@ class LlavaNextForConditionalGeneration(
             return None
 
         if pixel_values is not None:
-            return LlavaNextImagePixelInputs.from_tiles(
-                pixel_values, image_sizes, self.config.vision_config
+            expected_h = expected_w = self.config.vision_config.image_size
+            return LlavaNextImagePixelInputs(
+                type="pixel_values",
+                pixel_values=pixel_values,
+                image_sizes=image_sizes,
+                resolve_bindings={
+                    "h": expected_h,
+                    "w": expected_w,
+                },
             )
 
         if image_embeds is not None:
@@ -385,7 +361,7 @@ class LlavaNextForConditionalGeneration(
         # NOTE: we skip the step to select the vision feature layer since
         # this is already done inside the vision tower
         return vision_tower(
-            normalize_patch_pixels(self.input_norm, pixel_values, vision_tower.dtype),
+            self.input_norm(pixel_values, vision_tower.dtype),
             select_layers=self.select_layers,
             feature_select_strategy=self.config.vision_feature_select_strategy,
         )
@@ -483,8 +459,8 @@ class LlavaNextForConditionalGeneration(
         pixel_values = inputs["pixel_values"]
 
         if isinstance(pixel_values, torch.Tensor):
-            b, num_patches = pixel_values.shape[:2]
-            stacked_pixel_values = pixel_values.flatten(0, 1)
+            b, num_patches, c, h, w = pixel_values.shape
+            stacked_pixel_values = pixel_values.view(b * num_patches, c, h, w)
             stacked_image_features = self._image_pixels_to_features(
                 self.vision_tower, stacked_pixel_values
             )

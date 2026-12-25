@@ -35,6 +35,7 @@ from vllm.multimodal.inputs import (
 from vllm.multimodal.parse import ImageProcessorItems, ImageSize, MultiModalDataItems
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
+    BaseMultiModalProcessor,
     BaseProcessingInfo,
     PromptReplacement,
     PromptUpdate,
@@ -42,10 +43,6 @@ from vllm.multimodal.processing import (
     cached_encode,
 )
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.processors.patch_embedding import (
-    patch_shape,
-    patchify_pixels,
-)
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
@@ -61,7 +58,10 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-from .vision import BasePatchMultiModalProcessor
+from .vision import (
+    patch_shape,
+    patchify_pixels,
+)
 
 
 class Cohere2VisionImagePixelInputs(TensorSchema):
@@ -217,7 +217,7 @@ class Cohere2VisionDummyInputsBuilder(
 
 
 class Cohere2VisionMultiModalProcessor(
-    BasePatchMultiModalProcessor[Cohere2VisionProcessingInfo]
+    BaseMultiModalProcessor[Cohere2VisionProcessingInfo]
 ):
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)

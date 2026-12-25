@@ -3,7 +3,7 @@
 
 import pytest
 import torch
-from transformers import BatchFeature, CLIPModel, CLIPVisionConfig, SiglipVisionConfig
+from transformers import CLIPModel, CLIPVisionConfig, SiglipVisionConfig
 
 from vllm.model_executor.models.clip import CLIPVisionEmbeddings
 from vllm.model_executor.models.siglip import (
@@ -11,8 +11,7 @@ from vllm.model_executor.models.siglip import (
     SiglipVisionTransformer,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader
-from vllm.transformers_utils.processors.patch_embedding import (
-    patchify_inputs,
+from vllm.model_executor.models.vision import (
     patchify_pixels,
 )
 
@@ -65,20 +64,6 @@ def test_patch_projection_matches_conv2d(config_cls, embeddings_cls, size, flat_
         torch.testing.assert_close(embeddings(inputs), expected, rtol=0, atol=0)
 
 
-def test_siglip_rounds_projection_before_bias():
-    config = SiglipVisionConfig(image_size=1, patch_size=1, hidden_size=1)
-    embeddings = SiglipVisionEmbeddings(config).bfloat16()
-    weights = {
-        "patch_embedding.weight": torch.ones(1, 3, 1, 1),
-        "patch_embedding.bias": torch.tensor([-1.0]),
-        "position_embedding.weight": torch.zeros(1, 1),
-    }
-    AutoWeightsLoader(embeddings).load_weights(weights.items())
-    # BF16 rounds 1 + 2**-9 to 1. A fused bias would leave 2**-9.
-    patches = torch.tensor([[[1.0, 2**-9, 0.0]]], dtype=torch.bfloat16)
-    assert embeddings(patches).item() == 0
-
-
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_siglip_casts_patch_inputs(default_vllm_config, dtype):
     config = SiglipVisionConfig(
@@ -96,19 +81,6 @@ def test_siglip_casts_patch_inputs(default_vllm_config, dtype):
     expected = patches.to(dtype) + tower.embeddings.position_embedding.weight
     for inputs in (pixels, patches):
         torch.testing.assert_close(tower(inputs), expected, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize(
-    "key", ["pixel_values", "pixel_values_flat", "pixel_values_videos"]
-)
-def test_patchify_inputs_respects_image_size_override(key):
-    config = SiglipVisionConfig(image_size=8, patch_size=2)
-    pixels = torch.arange(48, dtype=torch.float32).reshape(1, 3, 4, 4)
-    data = BatchFeature({key: pixels})
-    assert patchify_inputs(data, config)[key] is pixels
-    packed = patchify_inputs(data, config, image_size=4)
-    expected = torch.nn.functional.unfold(pixels, 2, stride=2).transpose(1, 2)
-    torch.testing.assert_close(packed[key], expected, rtol=0, atol=0)
 
 
 def test_patchify_pixels_rejects_wrong_model_input_size():

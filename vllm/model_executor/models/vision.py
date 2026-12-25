@@ -4,14 +4,13 @@
 import itertools
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import Generic, Literal, Protocol, TypeAlias, TypeVar
 
 import torch
 import torch.nn.functional as F
-from transformers import BatchFeature, PreTrainedConfig
+from transformers import CLIPVisionConfig, PreTrainedConfig, SiglipVisionConfig
 
-from vllm import envs
 from vllm.config import MultiModalConfig, get_current_vllm_config_or_none
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
@@ -20,12 +19,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
 )
 from vllm.logger import init_logger
-from vllm.multimodal.processing import BaseMultiModalProcessor, BaseProcessingInfo
 from vllm.platforms import current_platform
-from vllm.transformers_utils.processors.patch_embedding import (
-    PatchConfig,
-    patchify_inputs,
-)
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -92,32 +86,27 @@ def get_vision_encoder_info(hf_config: VisionLanguageConfig) -> VisionEncoderInf
     raise NotImplementedError(msg)
 
 
-_I = TypeVar("_I", bound=BaseProcessingInfo)
+def patchify_pixels(
+    pixels: torch.Tensor, patch_size: int, *, image_size: int | None = None
+) -> torch.Tensor:
+    """Pack images or tiles into channel-first patches, preserving batch axes."""
+    if pixels.ndim == 3:
+        return pixels
+    if image_size is not None and pixels.shape[-2:] != (image_size, image_size):
+        raise ValueError(f"Expected {image_size}x{image_size}, got {pixels.shape[-2:]}")
+    p = patch_size
+    # Like a stride-p Conv2d without padding, unfold drops partial edge patches.
+    patches = pixels.unfold(-2, p, p).unfold(-2, p, p)
+    # (..., C, grid_h, grid_w, p, p) -> (..., grid_h, grid_w, C, p, p)
+    return patches.movedim(-5, -3).contiguous().flatten(-3).flatten(-3, -2)
 
 
-class BasePatchMultiModalProcessor(BaseMultiModalProcessor[_I]):
-    """Pack image patches after model-specific preprocessing and before caching."""
-
-    def _get_patch_config(self) -> PatchConfig | None:
-        return self.info.get_hf_config().vision_config
-
-    def _finalize_hf_mm_data(
-        self,
-        hf_data: Mapping[str, object],
-        hf_kwargs: Mapping[str, object],
-        passthrough_data: Mapping[str, object],
-        processed_data: BatchFeature | None = None,
-    ) -> BatchFeature:
-        data = super()._finalize_hf_mm_data(
-            hf_data, hf_kwargs, passthrough_data, processed_data
-        )
-        if not data or not envs.VLLM_MM_PREPACK_PATCHES:
-            return data
-        config = self._get_patch_config()
-        if config is None:
-            return data
-        size = getattr(self.info.get_hf_config(), "force_image_size", None)
-        return patchify_inputs(data, config, image_size=size)
+def patch_shape(
+    config: CLIPVisionConfig | SiglipVisionConfig, image_size: int | None = None
+) -> tuple[int, int]:
+    size = image_size or config.image_size
+    p = config.patch_size
+    return (size // p) ** 2, config.num_channels * p**2
 
 
 def normalize_patch_pixels(

@@ -47,7 +47,6 @@ from vllm.multimodal.processing import (
     PromptUpdateDetails,
 )
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.processors.patch_embedding import PatchConfig, patch_shape
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .clip import CLIPVisionModel
@@ -69,12 +68,7 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-from .vision import (
-    BasePatchMultiModalProcessor,
-    get_num_selected_vision_tokens,
-    get_vision_encoder_info,
-    normalize_patch_pixels,
-)
+from .vision import get_num_selected_vision_tokens, get_vision_encoder_info
 
 
 class LlavaImagePixelInputs(TensorSchema):
@@ -90,45 +84,6 @@ class LlavaImagePixelInputs(TensorSchema):
 
     type: Literal["pixel_values"] = "pixel_values"
     pixel_values: Annotated[torch.Tensor, TensorShape("bn", 3, "h", "w")]
-
-
-class LlavaImagePatchInputs(LlavaImagePixelInputs):
-    pixel_values: Annotated[torch.Tensor, TensorShape("bn", "n", "d")]
-
-
-class LlavaVideoPixelInputs(TensorSchema):
-    type: Literal["pixel_values_videos"] = "pixel_values_videos"
-    pixel_values_videos: Annotated[
-        torch.Tensor | list[torch.Tensor],
-        TensorShape("bn", "f", 3, "h", "w", dynamic_dims={"f"}),
-    ]
-
-    @staticmethod
-    def from_frames(
-        frames: torch.Tensor | list[torch.Tensor], config: PatchConfig
-    ) -> "LlavaVideoPixelInputs":
-        if is_patch_batch(frames):
-            count, dim = patch_shape(config)
-            return LlavaVideoPatchInputs(
-                pixel_values_videos=frames, resolve_bindings={"n": count, "d": dim}
-            )
-        size = config.image_size
-        return LlavaVideoPixelInputs(
-            pixel_values_videos=frames, resolve_bindings={"h": size, "w": size}
-        )
-
-
-class LlavaVideoPatchInputs(LlavaVideoPixelInputs):
-    pixel_values_videos: Annotated[
-        torch.Tensor | list[torch.Tensor],
-        TensorShape("bn", "f", "n", "d", dynamic_dims={"f"}),
-    ]
-
-
-def is_patch_batch(pixels: torch.Tensor | list[torch.Tensor]) -> bool:
-    if isinstance(pixels, list):
-        return bool(pixels) and pixels[0].ndim == 3
-    return pixels.ndim == 4
 
 
 class PixtralHFImagePixelInputs(TensorSchema):
@@ -298,7 +253,7 @@ class LlavaProcessingInfo(BaseLlavaProcessingInfo):
         return hf_processor
 
 
-class BaseLlavaMultiModalProcessor(BasePatchMultiModalProcessor[_I]):
+class BaseLlavaMultiModalProcessor(BaseMultiModalProcessor[_I]):
     # Copied from BaseMultiModalProcessor
     @abstractmethod
     def _get_mm_fields_config(
@@ -613,7 +568,9 @@ class LlavaForConditionalGeneration(
 
         is_pixtral = config.vision_config.model_type == "pixtral"
         with self._mark_tower_model(vllm_config, "image"):
-            self.input_norm = build_mm_input_norm(vllm_config.model_config)
+            self.input_norm = build_mm_input_norm(
+                vllm_config.model_config, layout="pcl" if is_pixtral else "bchw"
+            )
             self.vision_tower = init_vision_tower_for_llava(
                 config,
                 quant_config=quant_config,
@@ -657,16 +614,11 @@ class LlavaForConditionalGeneration(
                     pixel_values=pixel_values,
                 )
 
-            assert isinstance(pixel_values, torch.Tensor)
-            config = self.config.vision_config
-            if pixel_values.ndim == 3:
-                count, dim = patch_shape(config)
-                return LlavaImagePatchInputs(
-                    pixel_values=pixel_values, resolve_bindings={"n": count, "d": dim}
-                )
-            size = config.image_size
+            expected_h = expected_w = self.config.vision_config.image_size
             return LlavaImagePixelInputs(
-                pixel_values=pixel_values, resolve_bindings={"h": size, "w": size}
+                type="pixel_values",
+                pixel_values=pixel_values,
+                resolve_bindings={"h": expected_h, "w": expected_w},
             )
 
         if image_embeds is not None:
@@ -698,9 +650,7 @@ class LlavaForConditionalGeneration(
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         pixel_values = inputs["pixel_values"]
         if inputs["type"] == "pixel_values":
-            pixel_values = normalize_patch_pixels(
-                self.input_norm, pixel_values, self.vision_tower.dtype
-            )
+            pixel_values = self.input_norm(pixel_values, self.vision_tower.dtype)
 
         return self._image_pixels_to_features(self.vision_tower, pixel_values)
 
