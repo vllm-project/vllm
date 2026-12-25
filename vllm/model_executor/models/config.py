@@ -33,6 +33,25 @@ class VerifyAndUpdateConfig:
         return
 
 
+class BailingModelConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        text = model_config.hf_text_config
+        if getattr(text, "layer_types", None) is None:
+            from vllm.transformers_utils.configs.bailing_moe_v3_vl import (
+                _build_layer_types,
+            )
+
+            text.layer_types = _build_layer_types(
+                text.num_hidden_layers, text.layer_group_size
+            )
+
+        ratio = getattr(text, "index_compress_ratio", None)
+        if getattr(text, "index_topk", None) is not None and ratio and ratio > 1:
+            # Sparse MLA uses the pool size to count the unfinished tail.
+            text.index_kpool = ratio
+
+
 class AliceAIForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -268,20 +287,6 @@ class MuseGlimmerAttentionConfig(VerifyAndUpdateConfig):
             and not attention_config.backend_per_kind
         ):
             attention_config.backend = AttentionBackendEnum.ROCM_AITER_FA
-
-        if rocm_aiter_ops.is_enabled() and (
-            attention_config.backend == AttentionBackendEnum.ROCM_AITER_FA
-            or AttentionBackendEnum.ROCM_AITER_FA
-            in attention_config.backend_per_kind.values()
-        ):
-            # Keep QK norm, RoPE and the KV write in one Inductor graph.
-            compilation_config = vllm_config.compilation_config
-            compilation_config.use_inductor_graph_partition = True
-            if (
-                "-rotary_embedding" not in compilation_config.custom_ops
-                and "+rotary_embedding" not in compilation_config.custom_ops
-            ):
-                compilation_config.custom_ops.append("+rotary_embedding")
 
 
 class UnlimitedOCRForCausalLMConfig(VerifyAndUpdateConfig):
@@ -1934,6 +1939,22 @@ class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
             pooler_config.use_activation = False
 
 
+class JevForAudioDecisionConfig(Qwen3_5ForCausalLMConfig):
+    """Qwen-Audio-Jev reads its decision heads as one classifier."""
+
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        hf_config = model_config.hf_config
+        # The choice, noul and score heads, stacked in that order.
+        hf_config.num_labels = hf_config.num_decision_logits
+        # A question's probabilities are taken over its own rows of the heads,
+        # so the classifier returns raw logits unless activation is requested.
+        pooler_config = model_config.pooler_config
+        assert pooler_config is not None
+        if pooler_config.use_activation is None:
+            pooler_config.use_activation = False
+
+
 def _verify_slot_overrides(
     model_config: "ModelConfig", key: str, causal_layer: str, trained_len: int
 ) -> None:
@@ -2328,6 +2349,8 @@ class ZayaForCausalLMConfig(VerifyAndUpdateConfig):
 
 MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "AliceAIForCausalLM": AliceAIForCausalLMConfig,
+    "BailingMoeV3ForCausalLM": BailingModelConfig,
+    "BailingMoeV3VLForConditionalGeneration": BailingModelConfig,
     "ClefFlashForJointSchema": Qwen3_5ForConditionalGenerationConfig,
     "ColBERTJinaRobertaModel": JinaRobertaModelConfig,
     "ColQwen3_5": ColQwen3_5Config,
@@ -2357,6 +2380,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "GteForSequenceClassification": GteNewModelConfig,
     "GteNewForSequenceClassification": GteNewModelConfig,
     "GteNewModel": GteNewModelConfig,
+    "JevForAudioDecision": JevForAudioDecisionConfig,
     "JinaForRanking": JinaForRankingConfig,
     "JinaVLForRanking": JinaVLForSequenceClassificationConfig,
     "KananaVDecideModel": KananaVDecideModelConfig,

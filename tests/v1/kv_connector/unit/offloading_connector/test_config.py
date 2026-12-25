@@ -515,6 +515,17 @@ def test_sync_load_budget_is_disabled_for_mamba_models(mamba: bool):
     assert scheduler_config.sync_load_budget_bytes == (0 if mamba else 1 << 30)
 
 
+def test_sync_load_budget_must_not_be_negative():
+    kv_cache_config = as_single_stage(_make_kv_cache_config())
+    config = _make_vllm_config(extra_config={"sync_load_budget_bytes": -1})
+    offloading_config = build_offloading_config(config, kv_cache_config)
+
+    with pytest.raises(ValueError, match=r"sync_load_budget_bytes \(-1\)"):
+        SchedulerOffloadConfig.from_spec(
+            MockOffloadingSpec(offloading_config), config, kv_cache_config
+        )
+
+
 def test_hisparse_offloads_only_indexer_group():
     host = make_kv_cache_group(
         ["source"],
@@ -1442,6 +1453,59 @@ def test_blocks_per_chunk_must_be_positive():
 
     with pytest.raises(ValueError, match="greater than 0"):
         build_offloading_config(config, _make_kv_cache_config())
+
+
+@pytest.mark.parametrize("block_size", [0, -16])
+def test_block_size_must_be_positive(block_size):
+    config = _make_vllm_config(extra_config={"block_size": block_size})
+
+    with pytest.raises(ValueError, match=f"'block_size'={block_size} in"):
+        build_offloading_config(config, _make_kv_cache_config())
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "async_init",
+        "canonical_layout",
+        "offload_prompt_only",
+        "self_describing_kv_events",
+    ],
+)
+def test_boolean_option_rejects_a_string(option):
+    with pytest.raises(ValueError, match=f"{option} must be a boolean, got 'false'"):
+        _create_connector_spec(cpu_bytes_to_use=1 << 20, **{option: "false"})
+
+
+def test_fs_spec_boolean_option_rejects_a_string(tmp_path):
+    with pytest.raises(ValueError, match="enable_kv_events must be a boolean"):
+        _create_connector_spec(
+            spec_name="FSOffloadingSpec",
+            root_dir=str(tmp_path),
+            enable_kv_events="false",
+        )
+
+
+def test_cpu_bytes_to_use_must_not_be_negative():
+    with pytest.raises(ValueError, match="cpu_bytes_to_use must be >= 0, got -1"):
+        _create_connector_spec(cpu_bytes_to_use=-1)
+
+
+def test_store_threshold_needs_a_tracker():
+    with pytest.raises(ValueError, match="max_tracker_size must be >= 1"):
+        _create_connector_spec(
+            cpu_bytes_to_use=1 << 20, store_threshold=2, max_tracker_size=0
+        )
+
+
+def test_tiering_rejects_store_threshold_first():
+    with pytest.raises(ValueError, match="store_threshold is not supported"):
+        _create_connector_spec(
+            spec_name="TieringOffloadingSpec",
+            cpu_bytes_to_use=1 << 20,
+            store_threshold=2,
+            max_tracker_size=0,
+        )
 
 
 @pytest.mark.parametrize(
