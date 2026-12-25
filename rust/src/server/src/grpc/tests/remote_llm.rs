@@ -1653,16 +1653,18 @@ async fn remote_llm_reports_a_text_only_worker_rejecting_images() {
     expect![[r#"
         400 Bad Request {
           "error": {
-            "message": "code: 'Client specified an invalid argument', message: \"multimodal input is not supported by this chat renderer\"",
+            "message": "multimodal input is not supported by this chat renderer",
             "type": "BadRequestError",
             "param": null,
             "code": 400
           }
-        }"#]].assert_eq(&format!("{status} {}", pretty(&response)));
+        }"#]]
+    .assert_eq(&format!("{status} {}", pretty(&response)));
 }
 
 /// A rendered request cannot carry encoded images, so rendering one is refused
-/// rather than answered without its images.
+/// rather than answered without its images, before they are fetched: this
+/// image's fetch would fail with its own error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_refuses_to_render_images() {
@@ -1674,7 +1676,9 @@ async fn remote_llm_refuses_to_render_images() {
     let (status, response) = post_json(
         app,
         "/v1/chat/completions/render",
-        &chat_with_content(json!([{"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}}])),
+        &chat_with_content(
+            json!([{"type": "image_url", "image_url": {"url": "http://127.0.0.1:1/image.png"}}]),
+        ),
     )
     .await;
     server_task.abort();
@@ -1689,4 +1693,25 @@ async fn remote_llm_refuses_to_render_images() {
           }
         }"#]]
     .assert_eq(&format!("{status} {}", pretty(&response)));
+}
+
+/// Tokenizing a chat counts its images' expanded tokens, as on a local
+/// frontend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_tokenizes_images_like_local() {
+    let (remote, server_task, _remote_engine) =
+        remote_llm_app(FakeMultimodalBackend::default(), |_, _| {
+            boxed_test_future(async {})
+        })
+        .await;
+    let (local, _local_engine) = local_app(|_, _| boxed_test_future(async {})).await;
+    let request =
+        chat_with_content(json!([{"type": "image_url", "image_url": {"url": WIDE_PNG_DATA_URI}}]));
+    let (status, remote) = post_json(remote, "/tokenize", &request).await;
+    let (_, local) = post_json(local, "/tokenize", &request).await;
+    server_task.abort();
+
+    assert_eq!(status, StatusCode::OK, "{remote}");
+    assert_eq!(remote["tokens"], local["tokens"]);
 }

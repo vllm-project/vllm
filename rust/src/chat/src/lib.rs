@@ -186,16 +186,22 @@ impl ChatRequestProcessor {
         (self.media_permits.acquire().await).expect("media permits are never closed")
     }
 
+    /// Without `allow_encoded_images`, media that would be left encoded for a
+    /// remote worker is rejected before it is fetched.
     async fn finalize_rendered_prompt(
         &self,
         request: &ChatRequest,
         rendered: RenderedPrompt,
         mm_cache: Option<&multimodal::MmCachePins>,
+        allow_encoded_images: bool,
     ) -> Result<(Prompt, Option<MmInputs>)> {
         let media_is_empty = match &rendered.media_order {
             Some(media_order) => media_order.is_empty(),
             None => !request.has_multimodal(),
         };
+        if self.model_dtype.is_none() && !allow_encoded_images && !media_is_empty {
+            return Err(Error::UnsupportedMultimodalRenderer);
+        }
         let _permit = if media_is_empty {
             None
         } else {
@@ -267,6 +273,7 @@ impl ChatRequestProcessor {
         mut request: ChatRequest,
         mm_cache: Option<&multimodal::MmCachePins>,
         prompt_text_tokenizer: Option<DynTokenizer>,
+        allow_encoded_images: bool,
     ) -> Result<(TextRequest, Option<String>)> {
         // Stamp before rendering so render and tokenize count toward TTFT/e2e.
         let arrival_time = vllm_llm::current_unix_timestamp_secs();
@@ -292,8 +299,9 @@ impl ChatRequestProcessor {
         .await
         .map_err(|e| Error::ChatTemplate(format!("render task join error: {e}")))??;
         let chat_template_kwargs = std::mem::take(&mut rendered.effective_template_kwargs);
-        let (prompt, mm_inputs) =
-            self.finalize_rendered_prompt(&request, rendered, mm_cache).await?;
+        let (prompt, mm_inputs) = self
+            .finalize_rendered_prompt(&request, rendered, mm_cache, allow_encoded_images)
+            .await?;
         let text_request = TextRequest {
             request_id: request.request_id,
             prompt,
@@ -340,7 +348,7 @@ impl ChatRequestProcessor {
         request.validate()?;
         self.map_reasoning_effort(&mut request);
         request.chat_options.normalize_template_kwargs()?;
-        let (text_request, _) = self.prepare_text_request(request, None, None).await?;
+        let (text_request, _) = self.prepare_text_request(request, None, None, true).await?;
         Ok(text_request)
     }
 
@@ -349,13 +357,15 @@ impl ChatRequestProcessor {
     ///
     /// It bypasses the shm multimodal processor cache, whose handles only the
     /// engine's workers can consume, so the media features carry their tensors.
+    /// Without a model dtype there are no tensors to carry, so media is
+    /// rejected without fetching it.
     pub async fn prepare_for_render(
         &self,
         request: ChatRequest,
         n: NonZeroU32,
         text_processor: &TextRequestProcessor,
     ) -> Result<PreparedChatRequest> {
-        self.prepare(request, n, text_processor, None).await
+        self.prepare_inner(request, n, text_processor, None, false).await
     }
 
     /// Prepare one chat request without submitting it to an engine.
@@ -371,10 +381,21 @@ impl ChatRequestProcessor {
     /// drop to the engine whose workers consume its shm handles.
     pub async fn prepare(
         &self,
+        request: ChatRequest,
+        n: NonZeroU32,
+        text_processor: &TextRequestProcessor,
+        mm_cache: Option<&multimodal::MmCachePins>,
+    ) -> Result<PreparedChatRequest> {
+        self.prepare_inner(request, n, text_processor, mm_cache, true).await
+    }
+
+    async fn prepare_inner(
+        &self,
         mut request: ChatRequest,
         n: NonZeroU32,
         text_processor: &TextRequestProcessor,
         mm_cache: Option<&multimodal::MmCachePins>,
+        allow_encoded_images: bool,
     ) -> Result<PreparedChatRequest> {
         request.validate()?;
         self.map_reasoning_effort(&mut request);
@@ -391,8 +412,14 @@ impl ChatRequestProcessor {
             })
             .collect::<Result<Vec<_>>>()?;
         let prompt_text_tokenizer = request.return_prompt_text.then(|| text_processor.tokenizer());
-        let (mut text_request, prompt_text) =
-            self.prepare_text_request(request, mm_cache, prompt_text_tokenizer).await?;
+        let (mut text_request, prompt_text) = self
+            .prepare_text_request(
+                request,
+                mm_cache,
+                prompt_text_tokenizer,
+                allow_encoded_images,
+            )
+            .await?;
 
         // Initialize the output processors from the final prompt token IDs and
         // apply the output grammar to the request, if any. The processors of

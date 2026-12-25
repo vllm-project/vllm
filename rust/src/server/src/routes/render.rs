@@ -135,7 +135,8 @@ fn lower_render_request(
             Some(MultiModalFeatures::from_prepared(features, mm_payload)?)
         }
         None | Some(MmInputs::Features(_)) => None,
-        // The rendered request has no field for them.
+        // `prepare_for_render` already rejects them, as the rendered request
+        // has no field for them.
         Some(MmInputs::Images(_)) => {
             return Err(chat_request_error(
                 "failed to prepare render request",
