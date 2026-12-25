@@ -22,6 +22,7 @@ from transformers import (
     AutoModel,
     AutoModelForCausalLM,
     AutoModelForMultimodalLM,
+    JetMoeConfig,
     PreTrainedConfig,
     core_model_loading,
 )
@@ -1016,6 +1017,40 @@ def test_unsupported_layer_type_is_rejected(layer_type: str, limit: int, caplog_
     with pytest.raises(ValueError, match=f"Layer 0 uses `{layer_type}`.*{hint}"):
         Base._create_attention_instances(model)
     assert f"`{layer_type}` layers as full attention" in caplog_vllm.text
+
+
+def test_kv_heads_other_than_the_config_are_rejected(
+    vllm_runner: type[VllmRunner], tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    """JetMoe repeats its KV heads per expert, which its config doesn't say.
+
+    `Attention` would view the extra heads as extra tokens and give wrong output.
+    """
+    # So that the engine's own error is raised here
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    JetMoeConfig(
+        architectures=["JetMoeForCausalLM"],
+        num_hidden_layers=1,
+        hidden_size=64,
+        intermediate_size=128,
+        num_key_value_heads=2,
+        kv_channels=32,
+        num_local_experts=4,
+        num_experts_per_tok=2,
+        vocab_size=VOCAB_SIZE,
+    ).save_pretrained(tmp_path)
+    with (
+        pytest.raises(ValueError, match="passes 4 KV heads of size 32"),
+        vllm_runner(
+            str(tmp_path),
+            load_format="dummy",
+            skip_tokenizer_init=True,
+            max_model_len=128,
+            enforce_eager=True,
+            gpu_memory_utilization=0.3,
+        ),
+    ):
+        pass
 
 
 @pytest.mark.parametrize("model_type", ATTENTION_MODEL_TYPES)
