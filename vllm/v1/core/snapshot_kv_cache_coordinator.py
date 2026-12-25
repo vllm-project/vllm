@@ -156,9 +156,59 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
                 return
             # The windows up to here have been tried.
             start = self._num_cached_tokens(rid)
+        fork = 0
+        if 0 < len(self.layout.pending_group_ids) < len(self.layout.state_groups):
+            fork = request.shared_prefix_boundary
+        is_before = fork and self._num_cached_tokens(rid) < fork
         super().cache_blocks(request, num_computed_tokens)
+        if is_before and self._num_cached_tokens(rid) >= fork:
+            self._commit_shared_prefix(request)
         if not self.layout.pending_group_ids or rid in self._checkpoints:
             self._commit_snapshots(request, start)
+
+    def _commit_shared_prefix(self, request: Request) -> None:
+        """The request has computed or loaded its prefix again up to where others
+        part from it. A state that they left there can lack only its window, which
+        is back now, so look for both among the blocks of all requests."""
+        cache = self.snapshot_cache
+        rid = request.request_id
+        length = round_down(request.shared_prefix_boundary, self.layout.alignment)
+        if length in self._checkpoints.get(rid, ()):
+            return
+        tables = list(self.get_blocks(rid))
+        groups = [
+            g
+            for g in self.attention_groups
+            if g.group_ids[0] in self.layout.state_groups
+        ]
+        end = None
+        while length != end:
+            end = length
+            for config, block_size, gids in groups:
+                manager = self.single_type_managers[gids[0]]
+                found, length = config.manager_cls.find_longest_cache_hit(
+                    block_hashes=request.block_hashes,
+                    max_length=length,
+                    kv_cache_group_ids=gids,
+                    block_pool=manager.block_pool,
+                    block_size=block_size,
+                    manager_config=config,
+                    alignment_tokens=self._cache_hit_alignment_tokens,
+                    dcp_world_size=manager.dcp_world_size,
+                    num_request_tokens=request.num_tokens,
+                )
+                for gid, blocks in zip(gids, found):
+                    tables[gid] = blocks
+        if length <= cache.committed_length(rid):
+            return
+        # Take them out of the free queue before the cache holds them.
+        held = [(cache.pools[g], tables[g]) for g in self.layout.state_groups]
+        for pool, blocks in held:
+            pool.touch(blocks)
+        states = {gid: tables[gid][-1] for gid in self.layout.pending_group_ids}
+        cache.commit(request, length, tables, states)
+        for pool, blocks in held:
+            pool.free_blocks(reversed(blocks))
 
     def _completed_turn(self, request: Request) -> bool:
         return bool(self.layout.pending_group_ids) and request.status in (

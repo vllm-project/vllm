@@ -1310,7 +1310,8 @@ REMOTE = {"extra_args": {"kv_transfer_params": {"do_remote_prefill": True}}}
     "case", ["alone", "third in same step", "third in next step", "state was lost"]
 )
 @pytest.mark.parametrize(
-    "layout", ["fa", "fa2", "mamba", "swa", "kimi", "mamba32", "swa+dflash"]
+    "layout",
+    ["fa", "fa2", "mamba", "swa", "kimi", "mamba32", "swa+dflash", "swa+mamba"],
 )
 def test_a_failed_load_does_not_cost_others_their_cache(layout: str, case: str):
     """A request loads a prefix that a cached conversation shares, and a third one
@@ -1396,6 +1397,26 @@ def test_load_that_ends_inside_a_dcp_block(layout: str):
             _run(scheduler, request)
             hits.append(_hit(scheduler, request.all_token_ids))
         assert hits[0] == hits[1]
+
+
+@pytest.mark.parametrize("is_remote", [False, True])
+def test_state_serves_again_once_its_window_is_back(is_remote: bool):
+    """The state at the end of an answer is kept without its window. A next turn
+    that is shorter than the window computes or loads it, so the state is good for
+    a hit again."""
+    layout = "swa+mamba" if is_remote else [FA, _swa(20 * BS), _mamba(4 * BS)]
+    hits = []
+    for mode in ("block", "snapshot"):
+        load = lambda r, n: ((r.num_prompt_tokens - 1 - n) * is_remote, False)  # noqa: E731
+        scheduler = _connector_scheduler(layout, load, mode=mode, num_blocks=256)
+        first = _request(range(100), 20 if is_remote else 80, **REMOTE)
+        _run(scheduler, first)
+        history = [*first.all_token_ids]
+        # Another conversation that loads in the same step does not matter.
+        scheduler.add_request(_request(range(9000, 9100), **REMOTE))
+        _run(scheduler, _request([*history, *[1000] * 30], **REMOTE))
+        hits.append(_hit(scheduler, [*history, *[2000] * 30]))
+    assert hits[0] == hits[1] > 100
 
 
 def test_pd_decode_evicts_the_previous_state_first():
