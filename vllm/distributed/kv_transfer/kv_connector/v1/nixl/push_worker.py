@@ -90,7 +90,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
     _supports_pp_hma = True
 
-    _writer_device_bound: bool = False
+    _push_writer_thread: threading.Thread | None = None
+    _writer_device_thread: threading.Thread | None = None
 
     def __init__(
         self,
@@ -299,6 +300,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         sleep_s = _PUSH_WRITER_POLL_INTERVAL_MS / 1000.0
 
         while not self._push_writer_stop.is_set():
+            self._push_writer_wake.clear()
+            loop_err = False
             try:
                 # 1. D registrations to send.
                 while not self._push_writer_stop.is_set():
@@ -308,13 +311,20 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                         break
                     self._send_registration_to_p(rid, rd)
 
-                # 2. Deferred P→D pushes whose handshake just completed; do xfer now
-                while not self._push_writer_stop.is_set():
-                    try:
-                        rid, blocks, rd = self._deferred_push_inbox.get_nowait()
-                    except queue.Empty:
+                # 2. Deferred P→D pushes (handshake or FAR CUDA event).
+                ev_state: dict[int, tuple[torch.cuda.Event, bool | None]] = {}
+                for _ in range(self._deferred_push_inbox.qsize()):
+                    if self._push_writer_stop.is_set():
                         break
-                    self._do_start_push_kv(rid, blocks, rd)
+                    rid, blocks, rd = self._deferred_push_inbox.get_nowait()
+                    try:
+                        if self._poll_kv_ready(rid, ev_state):
+                            self._do_start_push_kv(rid, blocks, rd)
+                        elif rid in self._kv_ready_events:
+                            self._deferred_push_inbox.put((rid, blocks, rd))
+                    except Exception:
+                        logger.exception("nixl-push-writer error; continuing")
+                ev_state.clear()
 
                 # 3. P-side finished blocks; match against pending regs.
                 while not self._push_writer_stop.is_set():
@@ -360,16 +370,55 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                     if self._push_writer_stop.is_set():
                         break
             except Exception:
+                loop_err = True
                 logger.exception("nixl-push-writer error; continuing")
 
-            # Self-poll only while there is no other wake source: P-side
-            # finished blocks waiting for a D PUSH_REG match. All other
-            # progress is event-driven (see module docstring).
-            if self._push_finished_blocks:
-                self._push_writer_stop.wait(timeout=sleep_s)
-            else:
-                self._push_writer_wake.wait()
-                self._push_writer_wake.clear()
+            if self._push_writer_stop.is_set():
+                break
+            # Self-poll while waiting on a D PUSH_REG match or an incomplete
+            # FAR CUDA event; waiting on _push_writer_wake still wakes
+            # immediately on local work or shutdown.
+            active = (
+                loop_err
+                or bool(self._push_finished_blocks)
+                or not self._deferred_push_inbox.empty()
+            )
+            self._push_writer_wake.wait(timeout=sleep_s if active else None)
+
+    def _bind_push_device(self) -> None:
+        thread = threading.current_thread()
+        if self._writer_device_thread is not thread:
+            current_platform.set_device(self.device_id)
+            self._writer_device_thread = thread
+
+    def _poll_kv_ready(
+        self,
+        rid: str,
+        ev_state: dict[int, tuple[torch.cuda.Event, bool | None]] | None = None,
+    ) -> bool:
+        if (event := self._kv_ready_events.get(rid)) is None or not hasattr(
+            event, "query"
+        ):
+            return True
+        eid = id(event)
+        if ev_state is not None and eid in ev_state:
+            ready = ev_state[eid][1]
+        else:
+            try:
+                self._bind_push_device()
+                ready = bool(event.query())
+            except Exception as e:
+                self._kv_ready_events.pop(rid, None)
+                self._log_failure(
+                    failure_type="push_event_wait_failed", req_id=rid, error=e
+                )
+                ready = None
+            if ev_state is not None:
+                ev_state[eid] = (event, ready)
+        if ready is False:
+            return False
+        self._kv_ready_events.pop(rid, None)
+        return ready is True
 
     def _handle_push_reg_notif(self, notif: bytes) -> None:
         try:
@@ -605,6 +654,22 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
             fut.add_done_callback(_on_handshake)
             return
+        if (event := self._kv_ready_events.get(request_id)) is not None:
+            if threading.current_thread() is self._push_writer_thread and hasattr(
+                event, "query"
+            ):
+                if not self._poll_kv_ready(request_id):
+                    if request_id in self._kv_ready_events:
+                        self._deferred_push_inbox.put(
+                            (request_id, local_block_ids, registration_data)
+                        )
+                    return
+            else:
+                self._kv_ready_events.pop(request_id, None)
+                self._bind_push_device()
+                event.synchronize()
+        if self._push_writer_stop.is_set():
+            return
         # Keep the engine alive while it is actively receiving pushes, mirroring
         # how pull-mode transfers touch _engine_last_active in start_load_kv.
         self._engine_last_active[decode_engine_id] = time.perf_counter()
@@ -627,14 +692,6 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 request_id=decode_request_id,
             ),
         )
-
-        if (event := self._kv_ready_events.pop(request_id, None)) is not None:
-            if not self._writer_device_bound:
-                current_platform.set_device(self.device_id)
-                self._writer_device_bound = True
-            event.synchronize()
-            if self._push_writer_stop.is_set():
-                return
 
         t0 = time.perf_counter()
         self._xfer_blocks_for_req(req_id=request_id, meta=push_meta)
