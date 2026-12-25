@@ -70,7 +70,7 @@ impl<S, Cfg> RawMediaInput<S, Cfg> {
 }
 
 /// Request-scoped fetched raw media, split per modality with tagged cache keys
-/// (`uuid:{uuid}` or `content:{hash}`) preserved in request order.
+/// preserved in request order.
 #[derive(Default)]
 pub(super) struct TrackedRawMedia {
     pub(super) images: Vec<(RawMediaInput<ImageSource, ImageFetchConfig>, String)>,
@@ -274,7 +274,13 @@ impl AsyncMultiModalTracker {
             };
             let plan = match uuid {
                 Some(uuid) => {
-                    let key = format!("uuid:{uuid}");
+                    let key = if let PartCfg::Image(image) = &cfg
+                        && let Some(limit) = image.max_long_side_pixel
+                    {
+                        format!("image-uuid:{limit}:{uuid}")
+                    } else {
+                        format!("uuid:{uuid}")
+                    };
                     if is_cached(modality, &key) {
                         FetchPlan::Deferred(has_content.then_some(source), modality_index, key)
                     } else if !has_content {

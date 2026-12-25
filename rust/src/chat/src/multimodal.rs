@@ -1379,10 +1379,8 @@ impl MultimodalModelInfo {
                     modality.as_str()
                 );
             }
-            // A uuid keys the item as `uuid:<uuid>`, so a warm cache would
-            // serve it without the bytes the hash claims to identify. Only a
-            // uuid-less item gets the `content:` key `mm_hash` is checked
-            // against.
+            // A warm UUID hit skips the bytes needed to verify `mm_hash`.
+            // Only a uuid-less item gets a `content:` key.
             let has_uuid = matches!(
                 &item.part,
                 MediaContentPart::ImageUrl { uuid: Some(_), .. }
@@ -2482,6 +2480,43 @@ mod tests {
             uuid: None,
             max_long_side_pixel: None,
         }
+    }
+
+    #[tokio::test]
+    async fn image_uuid_cache_distinguishes_long_side_limits() {
+        let info = qwen3_vl_info();
+        let cache = cache::test_shm_cache();
+        let MediaContentPart::ImageUrl { url, .. } = png_640x480() else {
+            unreachable!()
+        };
+        let prepare = async |url, max_long_side_pixel| {
+            let image = MediaContentPart::ImageUrl {
+                url,
+                detail: None,
+                uuid: Some("img".into()),
+                max_long_side_pixel,
+            };
+            let mut tokens = vec![QWEN3_IMAGE_PAD_ID];
+            info.prepare_multimodal(
+                vec![image],
+                &mut tokens,
+                ModelDtype::Float16,
+                None,
+                Some(&cache.pins()),
+            )
+            .await
+            .unwrap()
+            .remove(0)
+        };
+
+        let small = prepare(url.clone(), Some(280)).await;
+        let large = prepare(url.clone(), Some(420)).await;
+        let original = prepare(url, None).await;
+        assert!(small.mm_position.length < large.mm_position.length);
+        assert!(large.mm_position.length < original.mm_position.length);
+        assert_ne!(small.identifier, large.identifier);
+        assert_eq!(original.identifier, "uuid:img");
+        assert_eq!(prepare(Arc::default(), Some(280)).await, small);
     }
 
     #[tokio::test]
