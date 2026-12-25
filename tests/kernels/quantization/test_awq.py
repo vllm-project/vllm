@@ -35,9 +35,16 @@ def test_awq_dequantize_opcheck(monkeypatch: pytest.MonkeyPatch):
     not hasattr(torch.ops._C, "awq_dequantize"),
     reason="AWQ is not supported on this GPU type.",
 )
-@pytest.mark.parametrize("qweight_rows", [128, 3584])
-@pytest.mark.parametrize("qweight_cols", [16, 64, 448, 576])
-@pytest.mark.parametrize("group_size", [64, 128])
+@pytest.mark.parametrize(
+    "qweight_rows,qweight_cols,group_size",
+    [
+        (rows, cols, group)
+        for rows in (128, 3584)
+        for cols in (16, 64, 448, 576)
+        for group in (64, 128)
+    ]
+    + [(128, 5, 64), (128, 9, 64), (33, 16, 33), (33, 9, 33), (65537, 1, 65537)],
+)
 def test_awq_dequantize(qweight_rows, qweight_cols, group_size):
     """The CUDA dequant kernel must match the PyTorch reference element-wise."""
     set_random_seed(0)
