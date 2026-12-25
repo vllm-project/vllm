@@ -11,6 +11,7 @@ from vllm.model_executor.models.interfaces import SupportsTranscription
 from vllm.model_executor.models.moss_transcribe_diarize import (
     DEFAULT_MOSS_TRANSCRIBE_DIARIZE_PROMPT,
     MossTranscribeDiarizeForConditionalGeneration,
+    _get_required_token_id,
 )
 
 
@@ -307,3 +308,36 @@ def test_streaming_parser_preserves_complete_prefix_before_malformed_segment(coa
             segments.extend(parser.process_delta(delta, finished=False))
 
     assert [segment.text for segment in segments] == ["Complete"]
+
+
+def test_get_required_token_id_rejects_unk_fallback():
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast
+
+    backend = Tokenizer(WordLevel({"<unk>": 0, "known": 1}, unk_token="<unk>"))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="<unk>")
+
+    assert _get_required_token_id(tokenizer, "known") == 1
+    assert _get_required_token_id(tokenizer, "<unk>") == 0
+    with pytest.raises(
+        ValueError, match="Tokenizer is missing required token '<\\|audio_start\\|>'."
+    ):
+        _get_required_token_id(tokenizer, "<|audio_start|>")
+
+
+@pytest.mark.parametrize("missing_value", [None, -1])
+def test_get_required_token_id_rejects_none_or_negative(missing_value):
+    class _DummyTokenizer:
+        unk_token = None
+        unk_token_id = None
+
+        def convert_tokens_to_ids(self, token: str):
+            return 7 if token == "present" else missing_value
+
+    tokenizer = _DummyTokenizer()
+    assert _get_required_token_id(tokenizer, "present") == 7
+    with pytest.raises(
+        ValueError, match="Tokenizer is missing required token '<\\|audio_end\\|>'."
+    ):
+        _get_required_token_id(tokenizer, "<|audio_end|>")
