@@ -17,6 +17,8 @@ Default comparison against origin/main:
         --bench-seconds 420 --baseline origin/main bench
     The baseline ref must have an official wheel at
     https://wheels.vllm.ai/<commit>.
+    For a local PR branch with no official wheel, pass
+    `--baseline-python` pointing at that branch's interpreter.
     `--mode gpu` needs only `--gpu-gib`. Other modes also need `--cpu-gib`.
 
 Run selected scenarios:
@@ -526,15 +528,31 @@ class BenchmarkSession:
         self._write_table()
 
 
+_WSL_NVIDIA_SMI = Path("/usr/lib/wsl/lib/nvidia-smi")
+
+
+def nvidia_smi_bin() -> str | None:
+    """Return an nvidia-smi executable, including the WSL helper path."""
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    if _WSL_NVIDIA_SMI.is_file():
+        return str(_WSL_NVIDIA_SMI)
+    return None
+
+
 def visible_gpu_count() -> int | None:
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     if visible is not None:
         if not visible.strip():
             return 0
         return len([item for item in visible.split(",") if item.strip()])
+    smi = nvidia_smi_bin()
+    if smi is None:
+        return None
     try:
         output = subprocess.check_output(
-            ["nvidia-smi", "-L"], text=True, stderr=subprocess.DEVNULL
+            [smi, "-L"], text=True, stderr=subprocess.DEVNULL
         )
     except (OSError, subprocess.CalledProcessError):
         return None
@@ -725,6 +743,12 @@ def add_runtime_args(parser: argparse.ArgumentParser) -> None:
         "installs that commit's official wheel; pass none to run only "
         "the current tree",
     )
+    parser.add_argument(
+        "--baseline-python",
+        type=Path,
+        help="interpreter for the baseline arm; skips the official wheel "
+        "install so a local PR branch can be compared",
+    )
 
 
 def parse_fs_options(
@@ -875,6 +899,8 @@ def _main() -> None:
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     baseline = None if args.baseline in {None, "", "none"} else args.baseline
+    if args.baseline_python is not None and baseline is None:
+        parser.error("--baseline-python requires --baseline")
     if baseline is None:
         run_session(
             args,
@@ -886,7 +912,13 @@ def _main() -> None:
         )
         return
 
-    baseline_python, sha = prepare_baseline_python(REPO_ROOT, baseline)
+    if args.baseline_python is not None:
+        baseline_python = args.baseline_python
+        if not baseline_python.is_file():
+            raise RuntimeError(f"--baseline-python {baseline_python} is not a file")
+        sha = git_output(REPO_ROOT, "rev-parse", baseline)
+    else:
+        baseline_python, sha = prepare_baseline_python(REPO_ROOT, baseline)
     root = Path(f"benchmark_compare_{stamp}")
     baseline_dir = run_session(
         args,

@@ -425,6 +425,41 @@ def test_local_model_and_fs_dir_are_resolved(
     assert utils.model_max_len(str(model_dir)) == 40960
 
 
+def test_visible_gpu_count_uses_wsl_nvidia_smi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text("#!/bin/sh\necho 'GPU 0: NVIDIA'\necho 'GPU 1: NVIDIA'\n")
+    smi.chmod(0o755)
+    monkeypatch.setattr(benchmark.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(benchmark, "_WSL_NVIDIA_SMI", smi)
+    assert benchmark.nvidia_smi_bin() == str(smi)
+    assert benchmark.visible_gpu_count() == 2
+
+
+def test_baseline_python_skips_official_wheel(tmp_path: Path):
+    python = tmp_path / "python"
+    python.write_text("")
+    args = _parse(
+        [
+            "--model",
+            "dummy",
+            "--gpu-gib",
+            "1",
+            "--cpu-gib",
+            "2",
+            "--baseline",
+            "HEAD",
+            "--baseline-python",
+            str(python),
+            "bench",
+        ]
+    )
+    assert args.baseline == "HEAD"
+    assert args.baseline_python == python
+
+
 def test_oversized_scenario_is_rejected_before_serve(tmp_path: Path):
     model_dir = tmp_path / "local-model"
     model_dir.mkdir()
