@@ -50,6 +50,7 @@ class ECMooncakeConnectorMetadata(ECConnectorMetadata):
     # Loaded for requests that finished unscheduled; the worker drops them.
     dropped: list[str] = field(default_factory=list)
     store_candidates: dict[str, TensorSpec] = field(default_factory=dict)
+    collect_stats: bool = True
 
 
 @dataclass
