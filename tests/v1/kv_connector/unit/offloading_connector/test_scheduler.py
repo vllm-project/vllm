@@ -6700,7 +6700,7 @@ def test_swa_retry_keeps_internal_null_block_in_store_spec(request_runner):
     handler = runner.connector_scheduler._store_handlers[StoreTrigger.ON_COMPUTE]
     assert handler._next_idxs(req_status) == [0]
     state = req_status.group_states[0]
-    assert state.block_ids[6] == 0
+    assert state.block_ids[:9].count(0) == 1
     runner.manager.prepare_store.side_effect = lambda keys, positions, ctx, trigger: (
         generate_store_output(keys)
     )
