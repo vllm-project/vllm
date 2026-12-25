@@ -3,7 +3,7 @@
 
 import itertools
 import math
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from types import SimpleNamespace
 from typing import get_args
 from unittest.mock import patch
@@ -1500,6 +1500,152 @@ def test_prompt_token_id_scoring_keeps_dense_path_when_nearly_dense():
     expected = hidden[1:-1].masked_fill(torch.from_numpy(targets) < 0, -torch.inf)
     assert projected_rows == 100
     assert torch.equal(result["req"], expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.parametrize("logprobs_mode", ["raw_logprobs", "raw_logits"])
+def test_prompt_token_id_scoring_cuda_mixed_batch_matches_dense(
+    logprobs_mode: LogprobsMode,
+):
+    """Mixed sparse/dense/threshold CUDA batch matches the uncompacted path."""
+    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+    from vllm.v1.worker.gpu.sample.prompt_logprob import (
+        PromptLogprobsWorker,
+        _TokenIdScores,
+    )
+
+    device = torch.device("cuda")
+    vocab_size = 2500  # Spans multiple 1024-element blocks in the Triton kernel.
+    rng = np.random.default_rng(0)
+
+    def make_targets(num_rows: int, active_rows: list[int]) -> np.ndarray:
+        arr = np.full((num_rows, 3), -1, dtype=np.int32)
+        for rank, row in enumerate(active_rows):
+            width = 1 + (rank % 3)  # Exercise ragged -1 column padding.
+            arr[row, :width] = rng.integers(0, vocab_size, size=width, dtype=np.int32)
+        return arr
+
+    # Cover all four regimes in one batch: all-empty (0/24), sparse crossing
+    # CHUNK_SIZE=1024 active rows (1050/1200, 12.5% empty >= 5%), exact 5%
+    # threshold (19/20, 5.0% empty -> compacted), and below threshold (20/21,
+    # 4.76% empty -> contiguous dense slice).
+    specs: list[tuple[str, int, np.ndarray, bool]] = [
+        ("empty", 2, make_targets(24, []), True),
+        (
+            "sparse_multi_chunk",
+            3,
+            make_targets(1200, [*range(1049), 1199]),
+            True,
+        ),
+        (
+            "at_threshold",
+            1,
+            make_targets(20, [r for r in range(20) if r != 7]),
+            True,
+        ),
+        (
+            "below_threshold",
+            1,
+            make_targets(21, [r for r in range(21) if r != 7]),
+            False,
+        ),
+    ]
+
+    num_reqs = len(specs)
+    compacted_worker = PromptLogprobsWorker(
+        num_reqs, device, logprobs_mode=logprobs_mode
+    )
+    dense_worker = PromptLogprobsWorker(num_reqs, device, logprobs_mode=logprobs_mode)
+
+    prompt_lens = np.empty(num_reqs, dtype=np.int32)
+    req_slots: list[torch.Tensor] = []
+    next_slot = 0
+    for idx, (req_id, start, targets, expect_compacted) in enumerate(specs):
+        params = SamplingParams(
+            prompt_logprob_token_ids=targets, prompt_logprob_start=start
+        )
+        compacted_worker.add_request(req_id, idx, params)
+        assert (
+            compacted_worker.token_id_scores[req_id].rows is not None
+        ) is expect_compacted
+
+        dense_worker.add_request(req_id, idx, params)
+        ids_gpu = torch.as_tensor(targets, device=device, dtype=torch.int64)
+        dense_worker.token_id_scores[req_id] = _TokenIdScores(
+            ids_gpu.clamp_min(0), ids_gpu < 0
+        )
+
+        prompt_len = start + targets.shape[0] + 1
+        prompt_lens[idx] = prompt_len
+        slots = torch.arange(
+            next_slot, next_slot + prompt_len, device=device, dtype=torch.float32
+        ).unsqueeze(1)
+        req_slots.append(slots)
+        next_slot += prompt_len
+
+    gen = torch.Generator(device=device).manual_seed(42)
+    vocab_logits = torch.randn(
+        (next_slot, vocab_size), generator=gen, device=device, dtype=torch.bfloat16
+    )
+
+    def make_projector() -> tuple[list[int], Callable[[torch.Tensor], torch.Tensor]]:
+        counts = [0]
+
+        def project(rows: torch.Tensor) -> torch.Tensor:
+            counts[0] += rows.shape[0]
+            return vocab_logits.index_select(0, rows[:, 0].to(torch.int64))
+
+        return counts, project
+
+    compacted_counts, compacted_project = make_projector()
+    dense_counts, dense_project = make_projector()
+    buffers = InputBuffers(num_reqs, int(prompt_lens.sum()), device)
+
+    # Split every request across two prefill chunks [0, 8) and [8, prompt_len).
+    split = 8
+    compacted_out: dict[str, torch.Tensor] = {}
+    dense_out: dict[str, torch.Tensor] = {}
+    for step_starts, step_ends in [
+        (np.zeros(num_reqs, dtype=np.int32), np.full(num_reqs, split, dtype=np.int32)),
+        (np.full(num_reqs, split, dtype=np.int32), prompt_lens.copy()),
+    ]:
+        scheduled = step_ends - step_starts
+        total_step_tokens = int(scheduled.sum())
+        batch = InputBatch.make_dummy(
+            num_reqs, total_step_tokens, buffers, is_prefill=True
+        )
+        batch.req_ids[:] = [s[0] for s in specs]
+        batch.num_scheduled_tokens[:] = scheduled
+        batch.num_computed_prefill_tokens_np[:] = step_starts
+        batch.prefill_len_np[:] = prompt_lens
+        batch.query_start_loc_np[0] = 0
+        np.cumsum(scheduled, out=batch.query_start_loc_np[1 : num_reqs + 1])
+
+        hidden = torch.cat(
+            [
+                req_slots[i][int(step_starts[i]) : int(step_ends[i])]
+                for i in range(num_reqs)
+            ],
+            dim=0,
+        )
+        compacted_out = compacted_worker.compute_prompt_token_id_logprobs(
+            compacted_project, hidden, batch, prompt_lens
+        )
+        dense_out = dense_worker.compute_prompt_token_id_logprobs(
+            dense_project, hidden, batch, prompt_lens
+        )
+        if int(step_ends[0]) < int(prompt_lens[0]):
+            assert not compacted_out
+            assert not dense_out
+
+    assert compacted_counts[0] == 0 + 1050 + 19 + 21
+    assert dense_counts[0] == 24 + 1200 + 20 + 21
+    for req_id, _, targets, _ in specs:
+        assert torch.equal(compacted_out[req_id], dense_out[req_id])
+        assert torch.equal(
+            torch.isneginf(compacted_out[req_id]),
+            torch.as_tensor(targets < 0, device=device),
+        )
 
 
 def test_prompt_logprob_token_ids_with_chunking_and_preemption():
