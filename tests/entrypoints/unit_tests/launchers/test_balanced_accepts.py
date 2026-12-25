@@ -160,10 +160,9 @@ def test_busier_worker_still_serves():
     ]
 
 
-def test_accept_drains_queued_burst_when_peer_stalled(monkeypatch):
-    """When a less-loaded peer does not claim queued connections during
-    deferral, _accept drains the backlog instead of accepting one connection
-    per event-loop turn."""
+@pytest.mark.parametrize("peer_load", [0, 32])
+def test_accept_burst_respects_peer_load(monkeypatch, peer_load):
+    """Drain while behind, but give a temporarily busy peer another chance."""
     import vllm.entrypoints.launchers.launcher as launcher_mod
 
     readable_calls = 0
@@ -175,10 +174,10 @@ def test_accept_drains_queued_burst_when_peer_stalled(monkeypatch):
         return await orig_readable(loop, sock)
 
     monkeypatch.setattr(launcher_mod, "_readable", counting_readable)
-    loads = [0, 0]  # peer 1 never accepts
+    loads = [0, peer_load]  # peer 1 never accepts
 
     async def requests(port, server):
-        # Hold one connection so worker 0 is busier than peer 1.
+        # Hold one connection so worker 0 starts with a nonzero load.
         _, held_writer = await asyncio.open_connection("127.0.0.1", port)
         await _get(port)
         assert loads[0] >= 1
@@ -193,9 +192,12 @@ def test_accept_drains_queued_burst_when_peer_stalled(monkeypatch):
             while loads[0] < burst + 1:
                 assert asyncio.get_running_loop().time() < deadline
                 await asyncio.sleep(0.005)
-            # Draining the queue should take at most a couple of wake-ups,
-            # not one wake-up per connection.
-            assert readable_calls - readable_before <= 3
+            if peer_load == 0:
+                # Each accept after the deferral must yield to the lighter peer.
+                assert readable_calls - readable_before >= burst
+            else:
+                # All 20 connections fit below the other worker's load.
+                assert readable_calls - readable_before <= 3
         finally:
             for c in clients:
                 c.close()
@@ -224,11 +226,11 @@ def _worker(sock, loads, index, ready, stop):
 
 
 @pytest.mark.skipif((os.cpu_count() or 1) < 8, reason="needs idle cores per worker")
-@pytest.mark.parametrize("arrival_s", [0, 1])
-def test_connections_balanced_over_workers(arrival_s):
+@pytest.mark.parametrize("arrival_s,connections", [(0, 16), (0, 400), (1, 400)])
+def test_connections_balanced_over_workers(arrival_s, connections):
     """Both a burst and a steady stream of connections end up balanced; with
     the event loop's own server one worker takes most of either."""
-    workers, connections = 4, 400
+    workers = 4
     sock = _bound_socket()
     ctx = multiprocessing.get_context("spawn")
     ready, stop = ctx.Semaphore(0), ctx.Event()
@@ -254,7 +256,6 @@ def test_connections_balanced_over_workers(arrival_s):
 
         counts = uvloop.run(arrive())
         assert sum(counts.values()) == connections
-        # Fair share is 100.
         assert max(counts.values()) <= 5 * connections // (4 * workers), counts
     finally:
         stop.set()
