@@ -127,6 +127,35 @@ fn xgrammar_treats_unanchored_patterns_as_substring_matches() {
             pattern: "^a$|^b$",
             values: &[("a", true), ("b", true), ("ab", false), ("xa", false)],
         },
+        PatternSpec {
+            name: "escaped_class_first",
+            pattern: r"[\d]{4}",
+            values: &[("2026", true), ("INV-2026-A", true), ("INV-20-A", false)],
+        },
+        PatternSpec {
+            name: "grouped_non_capturing_anchors",
+            pattern: "(?:^foo|bar$)",
+            values: &[
+                ("foo", true),
+                ("fooy", true),
+                ("bar", true),
+                ("xbar", true),
+                ("xfooy", false),
+                ("xbarz", false),
+            ],
+        },
+        PatternSpec {
+            name: "grouped_capturing_anchors",
+            pattern: "(^foo|bar$)",
+            values: &[
+                ("foo", true),
+                ("fooy", true),
+                ("bar", true),
+                ("xbar", true),
+                ("xfooy", false),
+                ("xbarz", false),
+            ],
+        },
     ];
 
     let mut cases = Vec::new();

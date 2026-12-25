@@ -23,28 +23,27 @@ use xgrammar_structural_tag::format::Format;
 /// regex when any top-level alternation branch is unanchored.
 ///
 /// Returns `Cow::Borrowed(pattern)` untouched when `pattern` is already
-/// fully anchored as a single branch, contains unbalanced syntax, or starts a
-/// branch with inline flags (such as `(?i)`).
+/// fully anchored as a single branch, contains unbalanced syntax, starts a
+/// branch with inline flags (such as `(?i)`), or contains nested anchors that
+/// cannot be lifted to branch boundaries (such as `(?:^foo)+`).
 pub(crate) fn normalize_unanchored_pattern(pattern: &str) -> Cow<'_, str> {
     if pattern.is_empty() {
         return Cow::Owned(r"[\s\S]*".to_owned());
     }
-    let Some(branches) = split_top_level_alternation(pattern) else {
-        return Cow::Borrowed(pattern);
-    };
-    if branches.iter().any(|branch| starts_with_inline_flag(branch)) {
-        return Cow::Borrowed(pattern);
-    }
-
-    let parsed: Vec<_> = branches.iter().map(|branch| parse_branch_anchors(branch)).collect();
-
-    if parsed.len() == 1 && parsed[0].anchored_start && parsed[0].anchored_end {
+    let mut parsed = Vec::new();
+    let mut unwrapped = false;
+    if collect_anchored_branches(pattern, false, false, 0, &mut parsed, &mut unwrapped).is_none() {
         return Cow::Borrowed(pattern);
     }
 
-    if parsed
-        .iter()
-        .all(|branch| !branch.anchored_start && !branch.anchored_end && !branch.body.is_empty())
+    if !unwrapped && parsed.len() == 1 && parsed[0].anchored_start && parsed[0].anchored_end {
+        return Cow::Borrowed(pattern);
+    }
+
+    if !unwrapped
+        && parsed
+            .iter()
+            .all(|branch| !branch.anchored_start && !branch.anchored_end && !branch.body.is_empty())
     {
         return if parsed.len() == 1 {
             Cow::Owned(format!(r"[\s\S]*{}[\s\S]*", parsed[0].body))
@@ -213,6 +212,161 @@ fn starts_with_inline_flag(branch: &str) -> bool {
     )
 }
 
+const MAX_GROUP_UNWRAP_DEPTH: usize = 32;
+
+/// Position within a regex character class `[...]`, used to distinguish a
+/// literal leading `]` (`[]a]`, `[^]a]`) from a closing bracket while still
+/// closing classes whose first item is an escape (`[\d]`) or caret (`[^^]`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassState {
+    Start,
+    AfterNegation,
+    Body,
+}
+
+fn step_class(state: ClassState, ch: char) -> Option<ClassState> {
+    match (state, ch) {
+        (ClassState::Start, '^') => Some(ClassState::AfterNegation),
+        (ClassState::Body, ']') => None,
+        _ => Some(ClassState::Body),
+    }
+}
+
+fn collect_anchored_branches<'a>(
+    expr: &'a str,
+    outer_start: bool,
+    outer_end: bool,
+    unwrap_depth: usize,
+    out: &mut Vec<AnchoredBranch<'a>>,
+    unwrapped: &mut bool,
+) -> Option<()> {
+    let branches = split_top_level_alternation(expr)?;
+    if branches.iter().any(|branch| starts_with_inline_flag(branch)) {
+        return None;
+    }
+
+    for branch in branches {
+        let parsed = parse_branch_anchors(branch);
+        let anchored_start = outer_start || parsed.anchored_start;
+        let anchored_end = outer_end || parsed.anchored_end;
+
+        if has_unescaped_anchor(parsed.body) {
+            if unwrap_depth >= MAX_GROUP_UNWRAP_DEPTH {
+                return None;
+            }
+            let inner = strip_outer_group(parsed.body)?;
+            *unwrapped = true;
+            collect_anchored_branches(
+                inner,
+                anchored_start,
+                anchored_end,
+                unwrap_depth + 1,
+                out,
+                unwrapped,
+            )?;
+        } else {
+            out.push(AnchoredBranch {
+                anchored_start,
+                anchored_end,
+                body: parsed.body,
+            });
+        }
+    }
+
+    Some(())
+}
+
+/// If `s` is a single unquantified capturing, non-capturing, or named group
+/// spanning the entire slice, return its inner expression.
+fn strip_outer_group(s: &str) -> Option<&str> {
+    if !s.starts_with('(') || !s.ends_with(')') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut class_state = None;
+    let mut escaped = false;
+
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            if class_state.is_some() {
+                class_state = Some(ClassState::Body);
+            }
+            continue;
+        }
+        if let Some(state) = class_state {
+            class_state = step_class(state, ch);
+            continue;
+        }
+        match ch {
+            '[' => class_state = Some(ClassState::Start),
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 && idx != s.len() - 1 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if escaped || class_state.is_some() || depth != 0 {
+        return None;
+    }
+
+    let inner = &s[1..s.len() - 1];
+    if let Some(after_q) = inner.strip_prefix('?') {
+        if let Some(body) = after_q.strip_prefix(':') {
+            return Some(body);
+        }
+        if let Some(after_lt) = after_q.strip_prefix('<') {
+            if after_lt.starts_with('=') || after_lt.starts_with('!') {
+                return None;
+            }
+            let gt = after_lt.find('>')?;
+            if gt == 0 {
+                return None;
+            }
+            return Some(&after_lt[gt + 1..]);
+        }
+        return None;
+    }
+    Some(inner)
+}
+
+fn has_unescaped_anchor(s: &str) -> bool {
+    let mut class_state = None;
+    let mut escaped = false;
+
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            if class_state.is_some() {
+                class_state = Some(ClassState::Body);
+            }
+            continue;
+        }
+        if let Some(state) = class_state {
+            class_state = step_class(state, ch);
+            continue;
+        }
+        match ch {
+            '[' => class_state = Some(ClassState::Start),
+            '^' | '$' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Split `pattern` on unescaped top-level `|` characters outside character
 /// classes and parenthesized groups. Returns `None` on unbalanced escapes,
 /// character classes, or parentheses.
@@ -220,8 +374,7 @@ fn split_top_level_alternation(pattern: &str) -> Option<Vec<&str>> {
     let mut branches = Vec::new();
     let mut start = 0;
     let mut depth = 0usize;
-    let mut in_class = false;
-    let mut class_first = false;
+    let mut class_state = None;
     let mut escaped = false;
 
     for (idx, ch) in pattern.char_indices() {
@@ -231,24 +384,17 @@ fn split_top_level_alternation(pattern: &str) -> Option<Vec<&str>> {
         }
         if ch == '\\' {
             escaped = true;
+            if class_state.is_some() {
+                class_state = Some(ClassState::Body);
+            }
             continue;
         }
-        if in_class {
-            if ch == ']' && !class_first {
-                in_class = false;
-            } else if class_first && ch == '^' {
-                // `[^]a]` still treats the immediate `]` as literal.
-                continue;
-            } else {
-                class_first = false;
-            }
+        if let Some(state) = class_state {
+            class_state = step_class(state, ch);
             continue;
         }
         match ch {
-            '[' => {
-                in_class = true;
-                class_first = true;
-            }
+            '[' => class_state = Some(ClassState::Start),
             '(' => depth += 1,
             ')' => depth = depth.checked_sub(1)?,
             '|' if depth == 0 => {
@@ -259,7 +405,7 @@ fn split_top_level_alternation(pattern: &str) -> Option<Vec<&str>> {
         }
     }
 
-    if escaped || in_class || depth != 0 {
+    if escaped || class_state.is_some() || depth != 0 {
         return None;
     }
     branches.push(&pattern[start..]);
@@ -313,6 +459,18 @@ mod tests {
         );
         assert_eq!(normalize_unanchored_pattern(r"foo\\$"), r"[\s\S]*foo\\");
         assert_eq!(
+            normalize_unanchored_pattern(r"[\d]{4}"),
+            r"[\s\S]*[\d]{4}[\s\S]*"
+        );
+        assert_eq!(
+            normalize_unanchored_pattern(r"[\]]+"),
+            r"[\s\S]*[\]]+[\s\S]*"
+        );
+        assert_eq!(
+            normalize_unanchored_pattern("[^^]+"),
+            r"[\s\S]*[^^]+[\s\S]*"
+        );
+        assert_eq!(
             normalize_unanchored_pattern("[a|b^$]"),
             r"[\s\S]*[a|b^$][\s\S]*"
         );
@@ -321,13 +479,43 @@ mod tests {
             r"[\s\S]*[]a|b][\s\S]*"
         );
         assert_eq!(
+            normalize_unanchored_pattern("[^]a|b]"),
+            r"[\s\S]*[^]a|b][\s\S]*"
+        );
+        assert_eq!(
             normalize_unanchored_pattern("(a|b)"),
             r"[\s\S]*(a|b)[\s\S]*"
         );
     }
 
     #[test]
-    fn malformed_or_flag_bearing_patterns_stay_untouched() {
+    fn grouped_anchors_preserve_branch_boundaries() {
+        assert_eq!(
+            normalize_unanchored_pattern("(?:^foo|bar$)"),
+            r"foo[\s\S]*|[\s\S]*bar"
+        );
+        assert_eq!(
+            normalize_unanchored_pattern("(^foo|bar$)"),
+            r"foo[\s\S]*|[\s\S]*bar"
+        );
+        assert_eq!(
+            normalize_unanchored_pattern("((?:^foo)|(?:bar$))"),
+            r"foo[\s\S]*|[\s\S]*bar"
+        );
+        assert_eq!(
+            normalize_unanchored_pattern("(?<tok>^foo|bar$)"),
+            r"foo[\s\S]*|[\s\S]*bar"
+        );
+        assert_eq!(normalize_unanchored_pattern("(?:^foo$)"), "foo");
+        assert_eq!(
+            normalize_unanchored_pattern("^(?:foo|bar)$"),
+            "^(?:foo|bar)$"
+        );
+        assert_eq!(normalize_unanchored_pattern("^(?:^foo|bar)$"), "foo|bar");
+    }
+
+    #[test]
+    fn malformed_flag_or_nested_anchor_patterns_stay_untouched() {
         for pattern in [
             "[unclosed",
             "(unclosed",
@@ -335,6 +523,9 @@ mod tests {
             r"trailing\",
             "(?i)abc",
             "(?m)^a$",
+            "(?i:^foo|bar$)",
+            "(?:^foo|bar$)+",
+            "a(?:^foo|bar$)",
         ] {
             assert_eq!(normalize_unanchored_pattern(pattern), pattern);
         }
