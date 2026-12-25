@@ -34,12 +34,13 @@ from vllm.v1.kv_offload.base import (
     LoadStoreSpec,
     OffloadingSpec,
     OffloadingWorker,
+    StoreJob,
     StoreTrigger,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 
-class _StoreJob(NamedTuple):
+class _PendingStore(NamedTuple):
     job_id: int
     src_spec: GPULoadStoreSpec
     dst_spec: LoadStoreSpec
@@ -96,7 +97,7 @@ class OffloadingConnectorWorker:
         self._failed_recving: set[ReqId] = set()
         # Loads rejected at submit time, reported on the next get_finished().
         self._rejected_loads: set[ReqId] = set()
-        self._unsubmitted_store_jobs: list[_StoreJob] = []
+        self._unsubmitted_store_jobs: list[_PendingStore] = []
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
         self._report_ready = self.spec.async_init
@@ -214,7 +215,7 @@ class OffloadingConnectorWorker:
 
         # Pop the flushed jobs out of store_jobs so they run in this step
         # ahead of background stores, and prepare_store_kv must not defer them.
-        flushed: list[_StoreJob] = []
+        flushed: list[_PendingStore] = []
         for job_id in jobs_to_flush:
             entry = kv_connector_metadata.store_jobs.pop(job_id, None)
             if entry is None:
@@ -223,7 +224,7 @@ class OffloadingConnectorWorker:
                 self._connector_worker_meta.mark_completed(job_id)
                 continue
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
-            flushed.append(_StoreJob(job_id, entry.src_spec, entry.dst_spec))
+            flushed.append(_PendingStore(job_id, entry.src_spec, entry.dst_spec))
 
         if (
             kv_connector_metadata.store_jobs
@@ -236,41 +237,43 @@ class OffloadingConnectorWorker:
 
         deferred, self._unsubmitted_store_jobs = self._unsubmitted_store_jobs, []
         if jobs_to_flush:
-            unflushed_deferred: list[_StoreJob] = []
+            urgent: list[_PendingStore] = []
+            background: list[_PendingStore] = []
             for job in deferred:
-                if job.job_id in jobs_to_flush:
-                    self._submit_store(job)
-                else:
-                    unflushed_deferred.append(job)
+                queue = urgent if job.job_id in jobs_to_flush else background
+                queue.append(job)
+            if urgent:
+                self._submit_stores(urgent)
 
             # Loads may still be reading chunks that stores reuse after a reset.
             flushed_loads = jobs_to_flush & self._load_jobs.keys()
             if flushed_loads:
                 self.worker.make_compute_wait(flushed_loads)
-            for job in flushed:
-                self._submit_store(job)
+            if flushed:
+                self._submit_stores(flushed)
             if remaining := jobs_to_flush - flushed_loads:
                 self.worker.make_compute_wait(remaining)
+            deferred = background
 
-            for job in unflushed_deferred:
-                self._submit_store(job)
-        else:
-            for job in deferred:
-                self._submit_store(job)
+        if deferred:
+            self._submit_stores(deferred)
 
-    def _submit_store(self, job: _StoreJob) -> None:
+    def _submit_stores(self, jobs: list[_PendingStore]) -> None:
         assert self.worker is not None
-        device_ptrs = resolve_device_pointers(job.src_spec, self._kv_caches)
-        if not self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec):
-            self._connector_worker_meta.mark_completed(job.job_id, success=False)
+        stores = (
+            StoreJob(job_id, resolve_device_pointers(src, self._kv_caches), dst)
+            for job_id, src, dst in jobs
+        )
+        for job_id in self.worker.submit_stores(stores):
+            self._connector_worker_meta.mark_completed(job_id, success=False)
 
     def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
         if not metadata.offloading_enabled:
             assert not metadata.store_jobs and not metadata.load_jobs
-        for job in self._unsubmitted_store_jobs:
-            self._submit_store(job)
-        self._unsubmitted_store_jobs.clear()
+        if self._unsubmitted_store_jobs:
+            deferred, self._unsubmitted_store_jobs = self._unsubmitted_store_jobs, []
+            self._submit_stores(deferred)
 
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
@@ -305,7 +308,7 @@ class OffloadingConnectorWorker:
             # handle_preemptions() drain in the same step after compute waits.
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
             self._unsubmitted_store_jobs.append(
-                _StoreJob(job_id, entry.src_spec, entry.dst_spec)
+                _PendingStore(job_id, entry.src_spec, entry.dst_spec)
             )
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:

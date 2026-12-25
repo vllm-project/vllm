@@ -131,6 +131,9 @@ def _make_worker(
         kv_cache_config=kv_cache_config,
     )
     worker.worker = MagicMock()
+    worker.worker.submit_stores.side_effect = lambda jobs: (
+        OffloadingWorker.submit_stores(worker.worker, jobs)
+    )
 
     page_size = 128
     tensor = torch.zeros(NUM_BLOCKS, page_size, dtype=torch.int8, device=DEVICE_TYPE)
@@ -412,18 +415,18 @@ def test_failed_sync_load_raises():
         worker.get_finished(set())
 
 
-def test_store_submit_rejected_marks_it_failed():
-    """A direction that stopped taking work must not trip the connector's assert."""
+def test_store_fallback_only_completes_rejected_jobs():
     worker, _ = _make_worker(_kv_cache_config(1))
-    worker.prepare_store_kv(_store_metadata(14))
-    worker.worker.submit_store.return_value = False
+    for job_id in (13, 14, 15):
+        worker.prepare_store_kv(_store_metadata(job_id))
+    worker.worker.submit_store.side_effect = [False, True, False]
 
     worker.start_kv_transfers(_empty_metadata())
 
     meta = worker.build_connector_worker_meta()
     assert meta is not None
-    assert meta.completed_jobs == {14: 1}
-    assert meta.failed_jobs == {14}
+    assert meta.completed_jobs == {13: 1, 15: 1}
+    assert meta.failed_jobs == {13, 15}
 
 
 def test_async_load_submit_rejected_fails_its_request():
@@ -1067,6 +1070,47 @@ def test_the_flush_copy_goes_out_before_the_background_ones():
     assert submitted == [61, 60]
 
 
+def test_store_batches_respect_reset_and_reuse_fences():
+    from tests.v1.kv_offload.cpu.test_worker import FakeRuntime
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+
+    worker, _ = _make_worker(_kv_cache_config(1))
+    runtime = FakeRuntime()
+    worker.worker = _cpu_worker(worker, runtime)
+    try:
+        for job_id in (1, 2, 3, 4):
+            worker.prepare_store_kv(
+                _store_metadata(
+                    job_id, src_block_id=job_id, dst_spec=CPULoadStoreSpec([job_id])
+                )
+            )
+        worker.handle_preemptions(
+            _store_metadata(
+                5,
+                src_block_id=5,
+                dst_spec=CPULoadStoreSpec([2]),
+                jobs_to_flush={2, 4, 5},
+            )
+        )
+        streams = runtime.store_engine.streams
+        assert [s.compute_waited for s in streams] == [0, 1, 0]
+        streams[0].ready = streams[1].ready = True
+        worker.get_finished(set())
+        meta = worker.build_connector_worker_meta()
+        assert meta is not None and meta.completed_jobs == {2: 1, 4: 1, 5: 1}
+        assert meta.transfer_stats.store.time == 0.004
+
+        streams[2].ready = True
+        worker.get_finished(set())
+        meta = worker.build_connector_worker_meta()
+        assert meta is not None and meta.completed_jobs == {1: 1, 3: 1}
+        assert meta.transfer_stats.store.bytes == 256
+        assert meta.transfer_stats.store.sizes == [128, 128]
+        assert meta.transfer_stats.store.time == 0.002
+    finally:
+        worker.shutdown()
+
+
 def test_no_flush_submits_the_deferred_stores_without_a_wait():
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.prepare_store_kv(_store_metadata(70))
@@ -1215,17 +1259,18 @@ def test_preemption_store_runs_async_and_fences_on_later_reuse():
         kv_tensor = connector_worker._kv_caches.tensors[0].tensor
         kv_tensor[1].fill_(33)  # urgent reused block
         kv_tensor[2].fill_(44)  # background block reused on a later step
-        kv_tensor[3].zero_()
-        kv_tensor[4].zero_()
+        kv_tensor[3].fill_(55)
+        kv_tensor[4:7].zero_()
 
         metadata = _store_metadata(
             1, src_block_id=1, dst_spec=CPULoadStoreSpec([0]), jobs_to_flush={1}
         )
-        metadata.store_jobs.update(
-            _store_metadata(
-                2, src_block_id=2, dst_spec=CPULoadStoreSpec([1])
-            ).store_jobs
-        )
+        for job_id in (2, 3):
+            metadata.store_jobs.update(
+                _store_metadata(
+                    job_id, src_block_id=job_id, dst_spec=CPULoadStoreSpec([job_id - 1])
+                ).store_jobs
+            )
         connector_worker.handle_preemptions(metadata)
         assert metadata.store_jobs == {}
 
@@ -1238,18 +1283,22 @@ def test_preemption_store_runs_async_and_fences_on_later_reuse():
         connector_worker.handle_preemptions(later)
         kv_tensor[2].fill_(88)
         torch.accelerator.current_stream().synchronize()
-        worker.wait({1, 2})
+        worker.wait({2})
         finished = worker.get_finished()
-        assert {(r.job_id, r.success) for r in finished} == {(1, True), (2, True)}
+        assert [(r.job_id, r.success) for r in finished] == [
+            (1, True),
+            (2, True),
+            (3, True),
+        ]
 
         load_ptrs = resolve_device_pointers(
-            GPULoadStoreSpec([3, 4], group_sizes=(2,), block_indices=(0,)),
+            GPULoadStoreSpec([4, 5, 6], group_sizes=(3,), block_indices=(0,)),
             connector_worker._kv_caches,
         )
-        assert worker.submit_load(3, CPULoadStoreSpec([0, 1]), load_ptrs)
-        worker.wait({3})
-        assert torch.equal(kv_tensor[3], torch.full_like(kv_tensor[3], 33))
-        assert torch.equal(kv_tensor[4], torch.full_like(kv_tensor[4], 44))
+        assert worker.submit_load(4, CPULoadStoreSpec([0, 1, 2]), load_ptrs)
+        worker.wait({4})
+        for row, value in zip(kv_tensor[4:7], (33, 44, 55)):
+            assert torch.equal(row, torch.full_like(row, value))
     finally:
         worker.shutdown()
 

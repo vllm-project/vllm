@@ -85,6 +85,10 @@ Native offload core
    and admission policy live in the manager; per-tier policy is enforced by the
    tiering manager. Splitting one admitted store into independent jobs requires
    a selectable destination spec (`SupportsChunkSelection`).
+   The adapter passes independent stores to `OffloadingWorker.submit_stores`
+   in priority order, with separate calls across reuse fences and cache resets.
+   The worker may combine jobs within a call into bounded transfers. It returns
+   rejected IDs immediately and reports each accepted job through `get_finished`.
 5. **Failure.** A tier that is not ready returns MISS or skips the store.
    Expected tier and I/O failures become events at the connector; invariant
    violations still assert. See CODE_PRINCIPLES **Failure** for the boundary.

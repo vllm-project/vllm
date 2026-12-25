@@ -9,7 +9,7 @@ the endpoint's runtime, the endpoint owns pinned host allocation, and
 """
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -24,6 +24,7 @@ from vllm.v1.kv_offload.base import (
     DevicePointers,
     LoadStoreSpec,
     OffloadingWorker,
+    StoreJob,
     TransferResult,
 )
 from vllm.v1.kv_offload.cpu.engines.base import (
@@ -39,6 +40,9 @@ if TYPE_CHECKING:
     from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
 
 logger = init_logger(__name__)
+
+_MAX_STORE_OPS = 1024
+_MAX_STORE_BYTES = 64 << 20
 
 
 def compute_sub_block_ptrs(
@@ -141,11 +145,10 @@ def _canonical_page_ids(
     return flat[skip_count : skip_count + count]
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class Transfer:
-    job_id: int
+    job_bytes: dict[int, int]
     stream: CopyStream
-    num_bytes: int
     batch: CopyBatch
     failed: bool = False
 
@@ -191,6 +194,20 @@ class CopyPlanner:
             if canonical_layout
             else None
         )
+        if self._canonical_copy_plans is None:
+            self._ops_per_block = [len(refs) for refs in layer_refs_per_group]
+            self._bytes_per_block = [
+                sum(ref.page_size_bytes for ref in refs)
+                for refs in layer_refs_per_group
+            ]
+        else:
+            self._ops_per_block = [
+                sum(p.num_frags for p in plans) for plans in self._canonical_copy_plans
+            ]
+            self._bytes_per_block = [
+                sum(p.total_bytes for p in plans)
+                for plans in self._canonical_copy_plans
+            ]
         self._fill_group_ops = (
             self._fill_canonical_ops if canonical_layout else self._fill_direct_ops
         )
@@ -204,22 +221,12 @@ class CopyPlanner:
 
         Exact for the direct layout. The canonical path may fill fewer:
         writer rotation later drops the blocks this rank does not write."""
-        num_copy_ops = 0
-        for g_idx, (group_size, layer_refs) in enumerate(
-            zip(group_sizes, self.layer_refs_per_group)
-        ):
-            if self._canonical_copy_plans is None:
-                num_copy_ops += group_size * len(layer_refs)
-            else:
-                num_copy_ops += group_size * sum(
-                    plan.num_frags for plan in self._canonical_copy_plans[g_idx]
-                )
-        return num_copy_ops
+        return sum(n * ops for n, ops in zip(group_sizes, self._ops_per_block))
 
     def _fill_direct_ops(
         self,
         g_idx: int,
-        device_ptrs: DevicePointers,
+        device_ptrs: np.ndarray,
         dev_ptr_offset: int,
         cpu_block_ids: np.ndarray,
         group_size: int,
@@ -239,7 +246,7 @@ class CopyPlanner:
             end_idx = op_idx + group_size
 
             ptr_start = dev_ptr_offset + d * group_size
-            dev_ptrs = device_ptrs.ptrs[ptr_start : ptr_start + group_size]
+            dev_ptrs = device_ptrs[ptr_start : ptr_start + group_size]
             dev_out, cpu_out = (
                 (all_src, all_dst) if self.device_to_cpu else (all_dst, all_src)
             )
@@ -259,7 +266,7 @@ class CopyPlanner:
     def _fill_canonical_ops(
         self,
         g_idx: int,
-        device_ptrs: DevicePointers,
+        device_ptrs: np.ndarray,
         dev_ptr_offset: int,
         cpu_block_ids: np.ndarray,
         group_size: int,
@@ -291,7 +298,7 @@ class CopyPlanner:
 
             # 1. Base byte pointer of every block on each side
             ptr_start = dev_ptr_offset + d * group_size
-            dev_bases = device_ptrs.ptrs[ptr_start : ptr_start + group_size]
+            dev_bases = device_ptrs[ptr_start : ptr_start + group_size]
             cpu_bases = self._scratch_bases_cpu[:group_size]
             compute_sub_block_ptrs(
                 cpu_block_ids,
@@ -389,7 +396,7 @@ class CopyPlanner:
 
             op_idx, group_bytes = self._fill_group_ops(
                 g.group_idx,
-                device_ptrs=device_ptrs,
+                device_ptrs=device_ptrs.ptrs,
                 dev_ptr_offset=g.dev_ptr_offset,
                 cpu_block_ids=cpu_blocks[cpu_offset:cpu_end_offset],
                 group_size=g.group_size,
@@ -480,20 +487,97 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         if self._fatal is not None:
             return False
 
-        num_copy_ops = self._estimate_max_copy_ops(device_ptrs.group_block_counts)
-
-        # reuse a pooled batch, growing it if this transfer needs more room
-        batch = self._buffer_pool.pop() if self._buffer_pool else None
-        if batch is None or batch.capacity < num_copy_ops:
-            batch = self._engine.new_batch(num_copy_ops)
-
-        op_idx, num_transfer_bytes = self._fill_ops(
+        batch = self._get_batch(
+            self._estimate_max_copy_ops(device_ptrs.group_block_counts)
+        )
+        num_ops, num_bytes = self._fill_ops(
             device_ptrs, cpu_spec, batch.src_ptrs, batch.dst_ptrs, batch.sizes
         )
-        # Writer rotation may skip non-writer blocks, leaving op_idx below
-        # the sized upper bound
-        assert op_idx <= batch.capacity
+        self._submit_batch(batch, num_ops, {job_id: num_bytes})
+        return True
 
+    def _get_batch(self, capacity: int) -> CopyBatch:
+        if self._buffer_pool:
+            batch = self._buffer_pool.pop()
+            if batch.capacity >= capacity:
+                return batch
+        return self._engine.new_batch(capacity)
+
+    def submit_stores(self, jobs: Iterable[StoreJob]) -> list[int]:
+        """Submit bounded batches of independent stores without splitting jobs."""
+        rejected: list[int] = []
+        pending: list[StoreJob] = []
+        num_ops = num_bytes = 0
+        for job in jobs:
+            counts = job.device_ptrs.group_block_counts
+            ops = self._estimate_max_copy_ops(counts)
+            size = sum(n * b for n, b in zip(counts, self._bytes_per_block))
+            if pending and (
+                num_ops + ops > _MAX_STORE_OPS or num_bytes + size > _MAX_STORE_BYTES
+            ):
+                self._store_batch(pending, num_ops)
+                pending = []
+                num_ops = num_bytes = 0
+            if self._fatal is not None:
+                rejected.append(job.job_id)
+                continue
+            pending.append(job)
+            num_ops += ops
+            num_bytes += size
+        if pending:
+            self._store_batch(pending, num_ops)
+        return rejected
+
+    def _store_batch(self, jobs: list[StoreJob], capacity: int) -> None:
+        batch = self._get_batch(capacity)
+        job_bytes: dict[int, int] = {}
+        if (
+            len(jobs) > 1
+            and self._canonical_copy_plans is None
+            and self.blocks_per_chunk == 1
+            and len(self.layer_refs_per_group) == 1
+        ):
+            refs = len(self.layer_refs_per_group[0])
+            ptrs: list[np.ndarray] = []
+            chunks: list[np.ndarray] = []
+            for job_id, device, cpu in jobs:
+                assert isinstance(cpu, BlockIDsLoadStoreSpec)
+                (count,) = device.group_block_counts
+                assert len(cpu.block_ids) == count
+                ptrs.append(device.ptrs.reshape(refs, count))
+                chunks.append(cpu.block_ids)
+                job_bytes[job_id] = count * self._bytes_per_block[0]
+            blocks = np.concatenate(chunks)
+            num_ops, _ = self._fill_direct_ops(
+                0,
+                device_ptrs=np.concatenate(ptrs, axis=1).ravel(),
+                dev_ptr_offset=0,
+                cpu_block_ids=blocks,
+                group_size=len(blocks),
+                cpu_skip_count=0,
+                all_src=batch.src_ptrs,
+                all_dst=batch.dst_ptrs,
+                all_sizes=batch.sizes,
+                op_idx=0,
+            )
+        else:
+            num_ops = 0
+            for job_id, device, cpu in jobs:
+                assert isinstance(cpu, BlockIDsLoadStoreSpec)
+                count, job_bytes[job_id] = self._fill_ops(
+                    device,
+                    cpu,
+                    batch.src_ptrs[num_ops:],
+                    batch.dst_ptrs[num_ops:],
+                    batch.sizes[num_ops:],
+                )
+                num_ops += count
+        self._submit_batch(batch, num_ops, job_bytes)
+
+    def _submit_batch(
+        self, batch: CopyBatch, num_ops: int, job_bytes: dict[int, int]
+    ) -> None:
+        assert num_ops <= batch.capacity
         stream = (
             self._stream_pool.pop() if self._stream_pool else self._engine.new_stream()
         )
@@ -506,176 +590,141 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         # scheduling nothing else orders that zeroing against this copy.
         stream.wait_for_compute()
         if self._transfers:
-            last_transfer: Transfer = self._transfers[-1]
-            # assure job will start only after the previous one completes
-            stream.wait_for(last_transfer.stream)
+            stream.wait_for(self._transfers[-1].stream)
 
-        failed = False
+        transfer = Transfer(job_bytes, stream, batch)
+        for job_id in job_bytes:
+            self._job_transfers[job_id] = transfer
+        self._transfers.append(transfer)
         try:
-            stream.submit(batch, op_idx)
+            stream.submit(batch, num_ops)
         except RuntimeError:
             logger.exception(
-                "KV offload %s transfer failed for job %d",
+                "KV offload %s submit failed for jobs %s",
                 self._direction_name,
-                job_id,
+                list(job_bytes),
             )
-            stream.abort()
-            failed = True
+            transfer.failed = True
+            try:
+                stream.abort()
+            except Exception as e:
+                fatal = CopyShutdownError("copy stream could not be aborted")
+                fatal.__cause__ = e
+                self._mark_fatal(fatal)
+                raise
         except Exception as e:
             logger.exception(
-                "KV offload %s direction failed for job %d; disabling it",
+                "KV offload %s submit failed for jobs %s; disabling it",
                 self._direction_name,
-                job_id,
+                list(job_bytes),
             )
+            transfer.failed = True
             self._mark_fatal(e)
-            failed = True
-
-        transfer = Transfer(
-            job_id=job_id,
-            stream=stream,
-            num_bytes=0 if failed else num_transfer_bytes,
-            batch=batch,
-            failed=failed,
-        )
-        self._job_transfers[job_id] = transfer
-        self._transfers.append(transfer)
-
-        # success
-        return True
 
     def get_finished(self) -> list[TransferResult]:
-        # A fatal load may still write device blocks. Completing it would let
-        # the scheduler reuse them, so the direction is terminal instead.
         if self._fatal is not None and not self.device_to_cpu:
             raise self._fatal
         results: list[TransferResult] = []
         while self._transfers:
             transfer = self._transfers[0]
+            if self._fatal is None:
+                try:
+                    if not transfer.stream.done():
+                        break
+                except RuntimeError:
+                    logger.exception(
+                        "KV offload %s poll failed for jobs %s",
+                        self._direction_name,
+                        list(transfer.job_bytes),
+                    )
+                    transfer.failed = True
+                except Exception as e:
+                    logger.exception(
+                        "KV offload %s poll failed for jobs %s; disabling it",
+                        self._direction_name,
+                        list(transfer.job_bytes),
+                    )
+                    self._mark_fatal(e)
+
             if self._fatal is not None:
+                # A fatal load may still overwrite device blocks.
                 if not self.device_to_cpu:
                     raise self._fatal
-                # Report the job so the scheduler drains it, but hold its memory:
-                # the copy may still land after the mechanism gave up.
-                self._transfers.popleft()
-                self._job_transfers.pop(transfer.job_id, None)
                 self._quarantined.append(transfer)
-                results.append(
-                    TransferResult(job_id=transfer.job_id, success=False, fatal=True)
-                )
-                continue
-            try:
-                if not transfer.stream.done():
-                    break
-            except RuntimeError:
-                logger.exception(
-                    "KV offload %s transfer failed for job %d while polling "
-                    "for completion",
-                    self._direction_name,
-                    transfer.job_id,
-                )
-                self._transfers.popleft()
-                self._job_transfers.pop(transfer.job_id, None)
-                results.append(TransferResult(job_id=transfer.job_id, success=False))
-                continue
-            except Exception as e:
-                logger.exception(
-                    "KV offload %s transfer for job %d failed while polling; "
-                    "disabling it",
-                    self._direction_name,
-                    transfer.job_id,
-                )
-                self._mark_fatal(e)
-                continue
+                transfer.failed = True
 
             self._transfers.popleft()
-            self._job_transfers.pop(transfer.job_id, None)
-            if transfer.failed:
-                results.append(TransferResult(job_id=transfer.job_id, success=False))
-                continue
+            unreported_time = None
+            if not transfer.failed:
+                try:
+                    unreported_time = transfer.stream.elapsed_seconds()
+                except RuntimeError:
+                    logger.debug(
+                        "KV offload transfer timing unavailable", exc_info=True
+                    )
+                self._stream_pool.append(transfer.stream)
+                self._buffer_pool.append(transfer.batch)
 
-            # The transfer time only feeds metrics; never fail a transfer on it.
-            transfer_time = None
-            try:
-                transfer_time = transfer.stream.elapsed_seconds()
-            except RuntimeError:
-                logger.debug("KV offload transfer timing unavailable", exc_info=True)
-
-            results.append(
-                TransferResult(
-                    job_id=transfer.job_id,
-                    success=True,
-                    transfer_size=transfer.num_bytes,
-                    transfer_time=transfer_time,
+            for job_id, size in transfer.job_bytes.items():
+                del self._job_transfers[job_id]
+                results.append(
+                    TransferResult(
+                        job_id=job_id,
+                        success=not transfer.failed,
+                        fatal=self._fatal is not None,
+                        transfer_size=None if transfer.failed else size,
+                        transfer_time=unreported_time,
+                    )
                 )
-            )
-            self._stream_pool.append(transfer.stream)
-            self._buffer_pool.append(transfer.batch)
+                if unreported_time is not None:
+                    unreported_time = 0.0
         return results
 
-    def wait(self, job_ids: set[int]):
-        matched = False
+    def wait(self, job_ids: set[int]) -> None:
+        seen: set[Transfer] = set()
         for job_id in job_ids:
             transfer = self._job_transfers.get(job_id)
-            if transfer is None:
+            if transfer is None or transfer in seen:
                 continue
-            matched = True
+            seen.add(transfer)
             if self._fatal is not None:
                 transfer.failed = True
-                transfer.num_bytes = 0
                 continue
             try:
                 transfer.stream.synchronize()
             except RuntimeError:
                 logger.exception(
-                    "KV offload %s transfer for job %d failed while waiting "
-                    "for it to complete",
+                    "KV offload %s wait failed for jobs %s",
                     self._direction_name,
-                    job_id,
+                    list(transfer.job_bytes),
                 )
-                # Recorded here: the engine need not report it again from
-                # `done`, so the next poll must not report success.
+                # The engine need not report the failure again from done().
                 transfer.failed = True
-                transfer.num_bytes = 0
             except Exception as e:
                 logger.exception(
-                    "KV offload %s direction failed while waiting for job %d; "
-                    "disabling it",
+                    "KV offload %s wait failed for jobs %s; disabling it",
                     self._direction_name,
-                    job_id,
+                    list(transfer.job_bytes),
                 )
                 self._mark_fatal(e)
                 transfer.failed = True
-                transfer.num_bytes = 0
-        # A fatal load must fail its wait before the request runs on unloaded
-        # KV. A fatal store only loses cache data, so its jobs drain instead.
-        if matched and self._fatal is not None and not self.device_to_cpu:
+        if seen and self._fatal is not None and not self.device_to_cpu:
             raise self._fatal
 
     def make_compute_wait(self, job_ids: set[int]) -> None:
-        """Make the compute stream wait for this handler's newest job.
-
-        Every transfer waits for the previous one on the same stream (see
-        `transfer_async`), so the newest job in job_ids implies the end of
-        the rest. A backend that runs transfers out of submission order
-        cannot rely on this.
-        """
+        """Fence the newest matching transfer, which orders all earlier ones."""
         if self._fatal is not None:
-            for transfer in reversed(self._transfers):
-                if transfer.job_id in job_ids:
-                    transfer.failed = True
-                    transfer.num_bytes = 0
-                    return
             return
         for transfer in reversed(self._transfers):
-            if transfer.job_id in job_ids:
+            if not job_ids.isdisjoint(transfer.job_bytes):
                 try:
                     transfer.stream.make_compute_wait()
                 except Exception:
                     logger.exception(
-                        "KV offload %s compute wait failed for job %d; "
+                        "KV offload %s compute wait failed for jobs %s; "
                         "waiting on the host",
                         self._direction_name,
-                        transfer.job_id,
+                        list(transfer.job_bytes),
                     )
                     self.wait(job_ids)
                 return
@@ -757,6 +806,9 @@ class CPUOffloadingWorker(OffloadingWorker):
         """Async device -> CPU."""
         assert isinstance(dst_spec, BlockIDsLoadStoreSpec)
         return self._store_handler.transfer_async(job_id, device_ptrs, dst_spec)
+
+    def submit_stores(self, jobs: Iterable[StoreJob]) -> list[int]:
+        return self._store_handler.submit_stores(jobs)
 
     def submit_load(
         self,
