@@ -4362,7 +4362,11 @@ class Scheduler(SchedulerInterface):
                 if block_id not in invalid_block_ids:
                     continue
 
-                valid_prefix_tokens = idx * self.block_size
+                # A load of windows or states leaves out the blocks before them.
+                null_id = self.kv_cache_manager.block_pool.null_block.block_id
+                valid_prefix_tokens = (
+                    0 if null_id in req_block_ids[:idx] else idx * self.block_size
+                )
                 total_affected_tokens += req_num_computed_tokens - valid_prefix_tokens
                 affected_req_ids.add(req_id)
                 if evict_blocks:
@@ -4558,6 +4562,9 @@ class Scheduler(SchedulerInterface):
         # before failing or preempting so no request can hit stale KV.
         if sync_blocks_to_evict:
             self.kv_cache_manager.evict_blocks(sync_blocks_to_evict)
+        # Freeing the requests must not cache what the failed step computed.
+        for req_id in sync_failed_req_ids:
+            self.requests[req_id].num_computed_tokens = 0
 
         if should_fail:
             all_failed_req_ids = async_failed_req_ids | sync_failed_req_ids

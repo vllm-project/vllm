@@ -1393,6 +1393,37 @@ def test_unfinished_load_does_not_publish_windows(abort: bool):
     assert all(block.block_hash is None for block in pool.blocks)
 
 
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("layout", ["mamba-only", "swa-only"])
+def test_failed_load_restarts_from_the_beginning(layout, is_async, mode):
+    """A load brings no blocks before the window or state it is for. Without that,
+    the request cannot resume, and nobody may reuse what its step computed."""
+    offers = [(64, is_async), (0, False)]
+    scheduler = _connector_scheduler(
+        layout,
+        lambda *_: offers.pop(0),
+        mode=mode,
+        kv_load_failure_policy="recompute",
+        max_num_batched_tokens=100,
+    )
+    request = _request(range(230))
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    [blocks] = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    ids = list(output.num_scheduled_tokens)
+    result = ModelRunnerOutput(ids, [[]] * len(ids))
+    result.kv_connector_output = KVConnectorOutput(
+        finished_recving={request.request_id} if is_async else None,
+        invalid_block_ids=set(blocks[: 64 // BS]) - {0},
+    )
+    scheduler.update_from_output(output, result)
+    assert _hit(scheduler, range(230)) == 0
+    # Mamba stops at a block boundary.
+    assert _step(scheduler).num_scheduled_tokens[request.request_id] >= 96
+    assert request.num_computed_tokens <= 100
+
+
 def test_remote_state_cannot_replace_missing_window():
     scheduler = _scheduler("swa+mamba")
     manager = scheduler.kv_cache_manager
