@@ -147,7 +147,7 @@ only PCP rank 0 serves outgoing transfers. Layerwise mode requires the fixed
 - Set DCP to 1. PCP requires complete cache replicas.
 - Match P/D logical and kernel block sizes, dtype, cache layouts, and cache semantics. Recurrent/ring states also require equal TP sizes. Chunked-local attention is unsupported.
 
-For multimodal Encode-Prefill-Decode with encoder embeddings, see [ECMooncakeConnector Usage Guide](mooncake_ec_connector_usage.md).
+For multimodal Encode-Prefill-Decode with encoder embeddings, see [ECMooncakeConnector Usage Guide](disagg_encoder.md#ecmooncakeconnector).
 
 ### Pull mode
 

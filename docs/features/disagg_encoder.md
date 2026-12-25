@@ -9,6 +9,10 @@ For questions about encoder disaggregation and EC connectors, join
 [#feat-ec-connector](https://vllm-dev.slack.com/archives/C0CAPN6GGBV)
 on [vLLM Slack](https://slack.vllm.ai/).
 
+To configure an existing deployment, jump to [ECCPUConnector](#eccpuconnector),
+[ECMooncakeConnector](#ecmooncakeconnector) or
+[cross-encoder output reuse](#cross-encoder-output-reuse).
+
 ## Choose a topology
 
 | Topology | Where the work runs | When to use it |
@@ -85,8 +89,8 @@ Use the same connector on both sides.
 | Connector | How embeddings reach P or PD | Configuration |
 | --- | --- | --- |
 | `ECExampleConnector` | E writes files and the consumer reads them. | Use a shared directory visible to both processes. See the [example scripts](../../examples/disaggregated/disaggregated_encoder/README.md). |
-| [ECCPUConnector](ec_cpu_connector.md) | The consumer pulls from E's CPU cache into its own CPU cache. | Set `ec_enable_p2p` to `true` on both sides. Select `nixl` (default) or `moriio` (AMD MoRI-IO) with `ec_transport`. |
-| [ECMooncakeConnector](mooncake_ec_connector_usage.md) | E pushes embeddings to the selected consumer using Mooncake TransferEngine over TCP or RDMA. | For static E + PD routing, align `--ec-consumer-zmq-addrs` with `--decode-servers-urls`. For E + P + D, register `ec_zmq_addrs` on P through [dynamic registration](../../examples/disaggregated/disaggregated_encoder/README.md#dynamic-registration). |
+| [ECCPUConnector](#eccpuconnector) | The consumer pulls from E's CPU cache into its own CPU cache. | Set `ec_enable_p2p` to `true` on both sides. Select `nixl` (default) or `moriio` (AMD MoRI-IO) with `ec_transport`. |
+| [ECMooncakeConnector](#ecmooncakeconnector) | E pushes embeddings to the selected consumer using Mooncake TransferEngine over TCP or RDMA. | For static E + PD routing, align `--ec-consumer-zmq-addrs` with `--decode-servers-urls`. For E + P + D, register `ec_zmq_addrs` on P through [dynamic registration](../../examples/disaggregated/disaggregated_encoder/README.md#dynamic-registration). |
 
 ### How connectors reuse registered memory
 
@@ -109,7 +113,7 @@ The slots illustrate memory placement only. They do not determine prompt
 order. With `ECCPUConnector` and NIXL, both workers register CPU cache
 regions and the consumer initiates the read.
 
-For reuse between encoders, see [Cross-encoder output reuse](cross_encoder_cache.md).
+For reuse between encoders, see [Cross-encoder output reuse](#cross-encoder-output-reuse).
 
 ## Run E + PD with NIXL
 
@@ -211,9 +215,9 @@ On a cold cache, check both logs for the same request:
 A successful HTTP response alone cannot confirm a remote read. Repeating
 the same image can hit a local cache. Use a new image to check another transfer.
 
-For repeated requests, use the [consumer metrics](ec_cpu_connector.md#monitoring)
+For repeated requests, use the [consumer metrics](#monitoring)
 to distinguish remote reads from local cache hits and
-[diagnose failed reads](ec_cpu_connector.md#troubleshooting).
+[diagnose failed reads](#troubleshooting).
 
 ## Split prefill and decode
 
@@ -306,6 +310,489 @@ encoding. It attempts to cancel known Mooncake reservations for discarded fragme
 streaming starts, using fresh transfer handles. It applies to requests without
 externally prepared features or handles. `--no-rewrite` forwards raw media to
 P/PD for debugging.
+
+## ECCPUConnector
+
+`ECCPUConnector` extends the GPU-based encoder cache with a CPU tier: it offloads encoder outputs (`encoder_cache[mm_hash]`) to a shared `/dev/shm` mmap region so later steps and later requests reuse them instead of recomputing.
+GPU↔CPU copies run on pooled CUDA streams via `swap_blocks_batch`, asynchronously with model compute.
+
+Setting `ec_enable_p2p: true` in `ec_connector_extra_config` additionally enables peer-to-peer (P2P) transfer: a consumer instance pulls an encoding directly out of a producer instance's CPU tier over RDMA instead of recomputing it locally — for E/PD disaggregation or encoder/decoder-instance sharing.
+
+Two settings work together:
+
+- `ec_enable_p2p` is the **P2P on/off switch for every transport**. Its former name, `ec_enable_nixl`, is still accepted and used when `ec_enable_p2p` is absent.
+- `ec_transport` picks the **data plane** that moves the bytes: `"nixl"` (default) or `"moriio"` (AMD MoRI-IO). With `"moriio"` NIXL is neither needed nor loaded.
+
+### Prerequisites
+
+- Local CPU-tier offload (`ec_enable_p2p` unset or `false`) needs no extra packages — the gate-off code path (`cpu/connector.py`, `cpu/scheduler/`, `cpu/worker/`, `cpu/common.py`) imports neither `nixl` nor the P2P transport modules, enforced by a repo test (`tests/v1/ec_connector/unit/test_no_nixl_imports.py`).
+- P2P with `ec_transport: "nixl"` (the default) requires the `nixl` package: `uv pip install nixl` (see the version in [connector requirements](../../requirements/kv_connectors.txt), shared with `NixlConnector`). Refer to the [NIXL repository](https://github.com/ai-dynamo/nixl) for platform-specific installation. If `nixl` isn't importable, the connector raises `RuntimeError: ec_transport='nixl' (the default) requires NIXL; install the nixl package or set ec_transport to another transport.`
+- P2P with `ec_transport: "moriio"` requires the `amd-mori` package and RDMA devices in the container, and does not need `nixl`. If `mori` isn't importable, the connector raises `RuntimeError: ec_transport=moriio requires MoRI-IO; install amd-mori …`.
+
+### Local CPU offloading {#basic-usage}
+
+Use `ec_both` to offload and reload embeddings within a single instance.
+This mode does not require a separate encoder or a P2P transport.
+
+```bash
+vllm serve Qwen/Qwen2.5-VL-3B-Instruct --ec-transfer-config '{
+  "ec_connector": "ECCPUConnector",
+  "ec_role": "ec_both",
+  "ec_connector_extra_config": {"ec_cpu_bytes": 1073741824}
+}'
+```
+
+- `ec_role="ec_both"`: the same process offloads to and reloads from the CPU tier.
+- The tier is one mmap region (`/dev/shm/vllm_ec_{instance_id}_dp{dp_rank}.mmap`) shared by every TP/PCP worker of the instance; only TP rank 0 / PCP rank 0 writes on save, since all ranks hold identical encoder output.
+- Entries are keyed by `mm_hash`; `EmbeddingCache` evicts ready+unpinned entries FIFO when space is needed.
+- The runner cache and CPU tier can evict independently. When a scheduled chunk uses a runner-cached output that is missing from the CPU tier, the producer saves the existing tensor again without rerunning the encoder. The scheduler pins the step's CPU loads before reserving blocks for these saves. If no blocks are available, the existing missing-entry behavior still applies.
+- Each batched save/load runs on a pooled CUDA stream; completion is reported to the scheduler once the transfer's end event fires (`ECCPUWorker.build_connector_worker_meta` → `ECCPUScheduler.update_connector_output`), which marks saved entries ready and unpins loaded ones.
+- The region is unlinked from `/dev/shm` in `shutdown()`.
+
+### Usage With P2P NIXL
+
+For the complete producer, consumer and proxy commands, follow
+[Run E + PD with NIXL](disagg_encoder.md#run-e-pd-with-nixl).
+The same EC configuration applies to a dedicated prefill worker in
+[E + P + D](#split-prefill-and-decode).
+
+### Usage With P2P MoRI-IO
+
+On AMD GPUs, use the same producer and consumer roles as in the
+[deployment guide](disagg_encoder.md#run-e-pd-with-nixl). Select the AMD devices
+for each worker and set the following `ec_connector_extra_config` on both:
+
+```json
+{
+  "ec_enable_p2p": true,
+  "ec_transport": "moriio",
+  "ec_cpu_bytes": 1073741824
+}
+```
+
+MoRI-IO uses the same control protocol and fallback behavior as NIXL.
+Its engine and completion socket bind to `VLLM_EC_SIDE_CHANNEL_HOST` or the
+detected host IP on OS-assigned ports. Each peer must be able to reach the
+other's advertised address.
+
+### Orchestration flow
+
+1. A request finishes on the producer. `ECCPUConnector.request_finished()` returns, for each `mm_hash` still resident in its CPU tier:
+
+   ```python
+   {mm_hash: {"metadata": {...}, "peer_host": str, "peer_port": int, "size_bytes": int}}
+   ```
+
+   surfaced to the caller as `ec_transfer_params` (`RequestOutput.ec_transfer_params` / `EngineCoreOutput.ec_transfer_params`). `metadata` carries the placeholder fields the model declares for the modality, for an orchestrator that rewrites the media into a metadata-only reference; the remaining keys are the connector's own handle on the published encoding.
+
+   The two halves are published together or not at all. An `mm_hash` the producer cannot serve — never saved because the region was full, or evicted since — is reported with empty `metadata` and no address, so an orchestrator leaves the media on the request and the consumer encodes it locally.
+2. The orchestrator issues a follow-up request with the same `mm_hash` to a consumer instance, passing the producer's `ec_transfer_params` through `SamplingParams.extra_args["ec_transfer_params"]`.
+3. On the consumer, `ECCPUScheduler.ensure_cache_available()` checks `request.ec_transfer_params`. A ready CPU-tier entry or a runner encoder-cache entry with a matching embedding count avoids a remote transfer. For each announced `mm_hash` without either cache hit, it opens a ZMQ session to `(peer_host, peer_port)`, sends an `XferReq`, and on an `OK` `XferAck` issues a READ that pulls the blocks straight from the producer's mmap into its own. The request is deferred until the READ completes.
+4. A `NACK_NOT_READY` means the producer announced the encoding but its GPU→mmap save has not landed yet. The consumer releases the in-flight entry without recording a failure and re-requests the read on a later step, so a save that lands a few steps late costs latency rather than a recompute.
+5. On any other NACK (`NACK_MISSING`, `NACK_INCOMPAT`, `NACK_VERSION`, `NACK_INTERNAL`), ack timeout, read timeout, or peer disconnect, the consumer discards the in-flight entry and uses local input when available. A metadata-only request fails if the consumer has no usable local input.
+
+Before starting READs, the consumer reserves space for a request's remaining
+remote encodings, counting each shared encoding once. A request starts its
+remote transfer timeout after its first reservation. If it later needs to
+reacquire capacity, the consumer handles terminal READ failures and expired
+transfer budgets before trying to reserve again. Ready encodings in a reservation
+stay protected while the request needs them. If the required encodings exceed the
+entire CPU region, the consumer falls back when local input is available or fails
+the request when it only has placeholder metadata.
+
+Capacity waiters keep their FIFO positions. A waiting request can pass an earlier
+waiter when the scheduler's current LoRA slots prevent that waiter from running
+or its external KV lookup is pending. If capacity is insufficient, an eligible
+waiting request can reclaim reservations from non-running owners blocked for
+either reason. Reclaimed owners rejoin the capacity queue and may need to
+refetch an evicted encoding.
+
+A running request that loses a GPU encoder-cache hit can reclaim reservations from
+waiting requests. In-flight READs and H2D copies retain their blocks until their
+existing completion paths release them.
+
+#### Protocol
+
+- **Control plane**: ZMQ. By default, each producer binds a `ROUTER` socket on the local IP returned by vLLM's `get_ip()` with an OS-assigned port and advertises the bound port through `ec_transfer_params.peer_port`. Optional host and port overrides are listed below. Each consumer opens one `DEALER` connection per producer peer, with ZMQ heartbeating (2s interval, 4s timeout, 8s TTL) to detect a dead peer. `XferReq`/`XferAck` are `msgspec` msgpack structs, versioned by `EC_CONNECTOR_VERSION` (currently `1`) — a version mismatch is NACKed.
+- **Compatibility check**: every `XferReq` carries a SHA-256 hash over `(vllm_version, model, dtype, block_size_bytes)`; the producer NACKs (`NACK_INCOMPAT`) any peer whose hash differs.
+- **Ack statuses**: `OK`, `NACK_MISSING` (the producer no longer holds the encoding), `NACK_NOT_READY` (held, but its save has not landed), `NACK_INCOMPAT`, `NACK_VERSION`, `NACK_INTERNAL`. Only `NACK_NOT_READY` is retryable — `RETRYABLE_NACKS` in `cpu/protocol.py` is what both ends consult, so the classification lives with the wire vocabulary rather than at each call site.
+- **Data plane**: NIXL (`UCX` backend) or MoRI-IO (RDMA backend), chosen by `ec_transport`; consumer-initiated `READ` either way — the consumer pulls bytes directly out of the producer's registered mmap region; the producer never pushes. MoRI-IO has no per-transfer notification equivalent to NIXL's, so the MoRI-IO transport tells the producer a READ finished over a ZMQ `PUSH`→`PULL` pair; the producer's `PULL` endpoint travels in its agent metadata.
+- **Producer restart recovery**: the `XferAck` carries the producer's NIXL agent metadata, so a consumer can recover a READ against a restarted producer without a fresh handshake round-trip.
+- The consumer waits up to `consumer_ack_timeout_s` (default 30 seconds) for a grant. The NIXL read timeout is 20 seconds, bounded by the remaining 30-second pin lease.
+
+A dedicated encoder-only `ECCPUConnector` P2P producer can reuse a ready CPU entry
+when the same encoding has been evicted from its GPU cache. It publishes the
+existing entry without running the encoder or copying the embedding back to the
+GPU. The producer pins the entry through descriptor construction unless saving
+another embedding needs the space. This includes saves from the GPU encoder
+cache. If the entry is evicted, the producer leaves the original media available
+for the consumer. Its row count still applies to UUID validation for outstanding
+requests that reused the entry. A remote READ is protected by its own grant.
+
+An encoder-cache reset invalidates existing CPU entries and releases publication
+pins. In-flight transfers retain their blocks until completion. A fresh
+encoding can be reused after its CPU save completes.
+
+### Configuration
+
+EC transfer is configured via `--ec-transfer-config` (CLI) or the `ec_transfer_config` field of `VllmConfig` (`ECTransferConfig`, `vllm/config/ec_transfer.py`):
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `ec_connector` | `str \| None` | `None` | Connector class name. Use `"ECCPUConnector"`. |
+| `ec_role` | `"ec_producer" \| "ec_consumer" \| "ec_both" \| None` | `None` | Required whenever `ec_connector` is set. `ec_producer` offloads GPU→CPU only, `ec_consumer` reloads CPU→GPU only, `ec_both` does both in the same process. |
+| `ec_connector_extra_config` | `dict[str, Any]` | `{}` | Connector-specific settings, including `ec_enable_p2p` — see [`ec_connector_extra_config` Reference](#ec_connector_extra_config-reference). |
+| `engine_id` | `str \| None` | random UUID4 | Names this instance's P2P agent (the NIXL agent or the MoRI-IO engine) when `ec_enable_p2p=True`. |
+| `ec_connector_module_path` | `str \| None` | `None` | Python module path to load an out-of-tree connector from, when `ec_connector` isn't in the built-in registry (`ECExampleConnector`, `ECCPUConnector`). |
+
+#### `ec_connector_extra_config` Reference
+
+| Key | Type | Required | Description |
+| --- | --- | --- | --- |
+| `ec_enable_p2p` | `bool` | No (default `false`) | Enables P2P transfer in addition to local CPU offload, whichever `ec_transport` is used. `ec_enable_nixl` is accepted as its former name and used when `ec_enable_p2p` is absent. Omitted or `false` imports no NIXL/MoRI-IO/ZMQ. Extra config is not type coerced, so a string value is parsed: `"true"`, `"1"`, `"yes"` enable it, anything else does not. |
+| `ec_transport` | `"nixl" \| "moriio"` | No (default `"nixl"`) | P2P data plane, used only when `ec_enable_p2p` is true. `"nixl"` needs the `nixl` package; `"moriio"` needs the `mori` package (AMD MoRI-IO) and RDMA devices in the container, and does not use NIXL. Any other value raises `ValueError`. Use the same value on producer and consumer. |
+| `consumer_ack_timeout_s` | `float` | No (default `30.0`, the producer's pin lease) | How long a consumer waits for an `XferAck` before giving up on a read. The producer answers `XferReq`s from its own scheduler step, so its reply latency scales with the encoder's `--max-num-batched-tokens`: a loaded encoder whose steps run longer than this makes consumers abandon reads the producer is about to grant. Raise it for large encoder batches. |
+| `ec_cpu_bytes` | `int` | Yes | Total size, in bytes, of the shared CPU mmap region. `ECCPUConnector` raises `ValueError` if unset. Block count = `ec_cpu_bytes // block_size_bytes`, where each block holds one LLM input-embedding vector. Entries allocate enough blocks for their modality-specific output shape, including visual DeepStack features. |
+
+The control address uses vLLM's standard IP discovery. Set `VLLM_HOST_IP` to select a specific network interface when automatic discovery is unsuitable.
+
+| Environment variable | Default | Description |
+| --- | --- | --- |
+| `VLLM_EC_SIDE_CHANNEL_HOST` | Unset | Override the EC control host instead of using `get_ip()`. Must be reachable by consumers; wildcard addresses are rejected. |
+| `VLLM_EC_SIDE_CHANNEL_PORT` | `0` | `0` selects an OS-assigned port per producer. A nonzero value binds `base_port + data_parallel_index`; an occupied port fails startup. |
+
+For fixed ports, assign non-overlapping ranges to independent instances sharing a host. Consumers use the advertised address and do not need matching port configuration.
+
+### Monitoring
+
+Scrape `/metrics` on both the encoder and the consumer with stats logging enabled.
+The `vllm:ec_cpu_encoder_forward_seconds` histogram measures GPU time for each
+scheduled multimodal encoder batch on the save rank. Completed events are
+reported on a subsequent poll without synchronizing the GPU. The save and
+load byte counters measure copies between the GPU and the local CPU region.
+
+On the consumer, use the following PromQL query to calculate the fraction
+of terminal remote reads that succeeded over five minutes.
+
+```promql
+sum by (model_name) (rate(vllm:ec_cpu_remote_hits_total[5m]))
+/
+(
+  sum by (model_name) (rate(vllm:ec_cpu_remote_hits_total[5m]))
+  + sum by (model_name) (rate(vllm:ec_cpu_remote_failures_total[5m]))
+)
+```
+
+A shared read counts once regardless of how many requests await it.
+Connection and transfer startup failures count as terminal failures.
+Local cache hits bypass the remote read. Retryable responses increment
+`vllm:ec_cpu_remote_retries_total` separately. A window with no terminal
+reads has no defined hit rate.
+
+A failed read can still yield a successful response. Compare these counters
+to distinguish the outcomes.
+
+| Consumer metric | What increments it |
+| --- | --- |
+| `vllm:ec_cpu_local_fallbacks_total` | An unavailable remote item falls back to local input, including supplied embeddings. |
+| `vllm:ec_cpu_local_recomputes_total` | The scheduler commits a local encode after fallback, excluding passthrough embeddings. |
+| `vllm:ec_cpu_unavailable_requests_total` | A request has no usable local input after a remote item becomes unavailable. |
+
+### Troubleshooting
+
+Start with a new image and [verify the transfer](#send-a-request-and-verify-the-transfer).
+Check the [consumer metrics](#monitoring) before interpreting a successful HTTP response.
+
+| Symptom | What to check |
+| --- | --- |
+| No remote reads | Check for a local cache hit. Verify that both workers enable `ec_enable_p2p`, use the same `ec_transport` and receive the correct roles. |
+| Connection fails | Check that the consumer can reach the advertised `VLLM_EC_SIDE_CHANNEL_HOST` and port. Loopback works only within one network namespace. |
+| `NACK_INCOMPAT` | Compare the vLLM version, model, dtype and embedding block size on both workers. |
+| `NACK_NOT_READY` | E is still saving the embedding. The consumer retries on a later step. Check the retry counter before treating this as a failed read. |
+| `NACK_MISSING` | E no longer holds the embedding. Check the producer's CPU cache capacity and eviction rate. |
+| Local fallback or a failed request | If the embedding is unavailable, the consumer needs usable local input. Metadata alone cannot reconstruct the embedding. Try `--no-rewrite` to debug with raw media. |
+
+See the [protocol](#protocol) for timeout and retry behavior.
+
+### Limitations
+
+- A producer can evict an embedding before the consumer requests it. The consumer detects this through `NACK_MISSING`.
+- At the moment, Mmap cleanup on process shutdown is best-effort: if the creating process is `SIGKILL`ed before `ECSharedRegion.cleanup()` runs, the `/dev/shm/vllm_ec_*.mmap` file leaks and must be removed manually.
+- `NixlDataTransport` hardcodes the `UCX` backend.
+- A retried read releases its destination blocks and re-allocates them on the next step, so a producer whose save is slow to land makes the consumer evict ready entries to win the same blocks back, once per engine step.
+- If a remote encoding becomes unavailable after the orchestrator has replaced the media with metadata, the scheduler fails the affected request unless another local input is available.
+
+## ECMooncakeConnector
+
+`ECMooncakeConnector` pushes encoder embeddings to P or PD using
+[Mooncake Transfer Engine](https://github.com/kvcache-ai/Mooncake).
+For KV transfer between P and D, see [MooncakeConnector](mooncake_connector_usage.md).
+
+!!! important
+    Static proxy flags (`--ec-consumer-zmq-addrs`) support Mooncake EC only in
+    **E + PD** mode (`--prefill-servers-urls disable`). For E + P + D,
+    register `ec_zmq_addrs` on the **prefill** consumer through the proxy's
+    dynamic registration API instead of the static CLI flag. See
+    `examples/disaggregated/disaggregated_encoder/README.md`.
+
+### Mooncake prerequisites
+
+Install Mooncake Transfer Engine:
+
+```bash
+# CUDA 13 (vLLM default)
+uv pip install mooncake-transfer-engine-cuda13
+
+# CUDA 12
+uv pip install mooncake-transfer-engine
+```
+
+The two wheels are the same release built against different CUDA majors.
+Importing the wrong one fails with
+`libcudart.so.<major>: cannot open shared object file`.
+
+### 1E + 1PD
+
+One encoder producer and one combined prefill/decode consumer. The consumer
+listens on `ec_ip` + `ec_port` (ZMQ control). The proxy must advertise that
+address with `--ec-consumer-zmq-addrs`.
+
+#### Encoder (producer)
+
+The producer must run with `tensor_parallel_size=1`,
+`pipeline_parallel_size=1`, and `data_parallel_size=1`.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 vllm serve Qwen/Qwen2.5-VL-3B-Instruct \
+  --port 19534 \
+  --gpu-memory-utilization 0.35 \
+  --enable-request-id-headers \
+  --max-num-batched-tokens 16384 \
+  --allowed-local-media-path /path/to/media \
+  --ec-transfer-config '{
+    "ec_connector": "ECMooncakeConnector",
+    "ec_role": "ec_producer",
+    "ec_connector_extra_config": {
+      "mooncake_protocol": "rdma"
+    }
+  }'
+```
+
+#### Prefill+Decode (consumer)
+
+```bash
+CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen2.5-VL-3B-Instruct \
+  --port 19537 \
+  --enable-request-id-headers \
+  --allowed-local-media-path /path/to/media \
+  --ec-transfer-config '{
+    "ec_connector": "ECMooncakeConnector",
+    "ec_role": "ec_consumer",
+    "ec_ip": "127.0.0.1",
+    "ec_port": 19019,
+    "ec_connector_extra_config": {
+      "mooncake_protocol": "rdma"
+    }
+  }'
+```
+
+The EC consumer accepts metadata-only references from the proxy automatically.
+
+#### Proxy
+
+```bash
+python examples/disaggregated/disaggregated_encoder/disagg_epd_proxy.py \
+  --host 0.0.0.0 \
+  --port 10002 \
+  --encode-servers-urls http://127.0.0.1:19534 \
+  --prefill-servers-urls disable \
+  --decode-servers-urls http://127.0.0.1:19537 \
+  --ec-consumer-zmq-addrs tcp://127.0.0.1:19019
+```
+
+`--ec-consumer-zmq-addrs` must align with `--decode-servers-urls` (the
+combined PD instances). For data-parallel consumers, list each replica
+consecutively and set `--ec-consumer-dp-size`.
+
+For each consumer replica, give the proxy the address of PCP rank 0, TP rank 0
+on the first pipeline stage. This address uses
+`ec_port + dp_index * pcp_size * tp_size`. The connector discovers the other
+shards at the same host. The full range of ports assigned to the replica must
+fit within 1–65535.
+
+#### Correctness script
+
+```bash
+# TCP (no RDMA device required; CI default)
+MOONCAKE_EC_PROTOCOL=tcp \
+  bash tests/v1/ec_connector/integration/run_epd_mooncake_ec_full_pipeline.sh
+
+# RDMA
+MOONCAKE_EC_PROTOCOL=rdma \
+  bash tests/v1/ec_connector/integration/run_epd_mooncake_ec_full_pipeline.sh
+```
+
+The script compares disaggregated outputs against a single-GPU baseline.
+Use `GPU_E` and `GPU_PD` to select devices and `MODEL` to override the default
+`Qwen/Qwen2.5-VL-3B-Instruct` model. The TCP path sets `MC_FORCE_TCP=1` so Transfer Engine does not auto-select
+RDMA when an HCA is present.
+
+### Mooncake configuration
+
+Producer and consumer must use the same `mooncake_protocol`.
+
+| Setting | Where | Default | Notes |
+| --------- | ------- | --------- | ------- |
+| `mooncake_protocol` | `ec_connector_extra_config` | `rdma` | Set `tcp` when no verbs device is available. With TCP, also export `MC_FORCE_TCP=1`. |
+| `ec_ip` / `ec_port` | consumer `ECTransferConfig` | `127.0.0.1` / `14579` | ZMQ control host and base port. Each PCP/TP shard on the first pipeline stage listens on `ec_port + (dp_index * pcp_size + pcp_rank) * tp_size + tp_rank`. |
+| `ec_buffer_size` | `ECTransferConfig` | `1e9` | Registered receive arena on the consumer, in bytes. On an `ec_consumer`, proactive eviction makes slots reusable after the requests using them finish, subject to outstanding pushes needed by waiting requests. |
+| `control_timeout_s` | `ec_connector_extra_config` | `30` | Reservation RPC timeout. |
+| `push_wait_timeout_s` | `ec_connector_extra_config` | `60` | How long the consumer waits for a matching encoder push. Requests without `ec_transfer_params` do not wait and are encoded locally. |
+| `WITH_NVIDIA_PEERMEM` | process environment | `1` | Read by Mooncake. Set `0` on hosts without `nvidia-peermem` (DMA-BUF path). |
+| `--ec-consumer-zmq-addrs` | proxy | empty | `tcp://<ec_ip>:<ec_port>` for each PD replica. Required for Mooncake EC. |
+
+Caller-supplied `prompt_embeds` stay local. When sending `ec_items` without
+`mm_hash`, list only media in prompt order. For example, a prompt embedding
+followed by one image needs just one entry for the image. Token-level EPD
+still uses the full feature index for `transfer_id_prefix` (index 1 here).
+
+### 1E + 1P + 1D
+
+The filesystem example is `examples/disaggregated/disaggregated_encoder/disagg_1e1p1d_example.sh`
+(`ECExampleConnector` for encoder cache, `NixlConnector` for KV). P→D KV can
+use `MooncakeConnector` instead; see
+[MooncakeConnector Usage Guide](mooncake_connector_usage.md).
+
+Do **not** pass `--ec-consumer-zmq-addrs` together with independent prefill
+URLs: the static proxy flag is E+PD only. For Mooncake EC with a dedicated
+prefill, use dynamic registration and set `ec_zmq_addrs` on the prefill
+consumer as described in
+`examples/disaggregated/disaggregated_encoder/README.md`.
+
+### Troubleshoot Mooncake transfers
+
+| Symptom | Likely cause |
+| --------- | ---------------- |
+| `Install mooncake-transfer-engine` / `libcudart.so.*` | Wrong or missing Mooncake wheel for this CUDA major. |
+| `Failed to register memory ... Bad address [14]` | GPUDirect registration failed. Set `WITH_NVIDIA_PEERMEM=0`. |
+| Proxy startup error about E+PD only | `--ec-consumer-zmq-addrs` used with a real `--prefill-servers-urls`. |
+| Consumer waits then errors; encoder never finishes the push | `--ec-consumer-zmq-addrs` does not match consumer `ec_ip`/`ec_port`, or producer/consumer protocols differ. |
+| TCP transfers stall on a host that also has RDMA | Export `MC_FORCE_TCP=1`. |
+| Producer rejected at startup | Encoder used tensor, pipeline, or data parallelism. Keep the producer unsharded. |
+
+## Cross-Encoder Output Reuse
+
+If another request for image A reaches a different encoder, that worker can
+check a shared Mooncake Store on a local cache miss. Encoders publish newly
+computed image embeddings asynchronously. A hit skips vision model execution.
+
+![Encoder 0 publishes the embedding for image A to Mooncake Store. Encoder 1 reuses it on a later hit. Both send the embedding to prefill via Mooncake P2P.](../assets/features/disagg_encoder/encoder_reuse.svg)
+
+Both encoders still deliver embeddings to P or PD through the usual point-to-point path. A
+prefix-cache hit at P alone does not prevent the proxy from dispatching media
+to E.
+
+### Requirements
+
+- A working [ECMooncakeConnector deployment](#ecmooncakeconnector). See the [Mooncake integration example](../../tests/v1/ec_connector/integration/run_epd_mooncake_ec_full_pipeline.sh)
+  for the base E/PD configuration.
+- Encoder TP=1 and no dynamic LoRA.
+- `--mm-processor-cache-gb` greater than zero to preserve content identifiers.
+- Mooncake 0.3.12 or later with a running RAM Store. Disk offloading
+  (`enable_offload: true`) is not supported.
+
+Shared reuse supports images with contiguous 2D FP16, BF16 or FP32 encoder outputs.
+Other modalities use normal encoding; non-contiguous outputs are not published.
+
+### Usage
+
+On each Encoder, add `cross_encoder_cache: true` to the existing producer
+`--ec-transfer-config`, preserving its P2P settings:
+
+```json
+{
+  "ec_connector": "ECMooncakeConnector",
+  "ec_role": "ec_producer",
+  "ec_connector_extra_config": {
+    "cross_encoder_cache": true
+  }
+}
+```
+
+Prefill keeps its existing `ECMooncakeConnector` consumer configuration and does
+not need a Store client.
+
+Create a JSON file pointing to an existing Store. For an independently managed
+RAM pool, use `standalone-store` with `global_segment_size` set to zero:
+
+```json
+{
+  "metadata_server": "http://STORE_HOST:2379/metadata",
+  "master_server_address": "STORE_HOST:50051",
+  "protocol": "tcp",
+  "device_name": "",
+  "mode": "standalone-store",
+  "global_segment_size": 0,
+  "local_buffer_size": "4GB"
+}
+```
+
+Replace the addresses with your Store endpoints and set the path on each Encoder
+before starting vLLM:
+
+```bash
+export MOONCAKE_CONFIG_PATH=/path/to/mooncake_config.json
+```
+
+This connects to an existing Store; it does not start the storage services.
+For Store setup and tenant configuration, see the
+[Mooncake Store guide](mooncake_store_connector_usage.md#prerequisites).
+
+### Store configuration
+
+These options belong in the producer's `ec_connector_extra_config`:
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `cross_encoder_cache` | `false` | Enable shared output reuse. |
+| `embedding_cache_prefix` | `""` | Namespace prefix for shared embeddings. |
+| `embedding_model_identity` | Configured model path | Override the model field in Store keys. Matching multimodal identifiers are still required. |
+| `store_max_pending_items` | `32` | Maximum pending publications per Encoder. Must be positive. |
+| `store_max_pending_bytes` | `2147483648` (2 GiB) | Maximum retained tensor storage for pending publications per Encoder. Must be positive. |
+| `store_read_buffer_bytes` | `134217728` (128 MiB) | Maximum reusable CPU staging buffer per Encoder; pinned for CUDA outputs. Must be positive. |
+
+Encoders sharing outputs must use the same immutable weights, compatible
+preprocessing and matching multimodal identifiers. Use the same configured model
+path for automatic identifiers: `embedding_model_identity` alone does not enable
+reuse across different paths. Change `embedding_cache_prefix` when replacing
+weights in place or changing output-affecting settings. Caller-provided UUIDs
+must consistently identify the same input; see [cached inputs](multimodal_inputs.md#cached-inputs).
+
+### Store limitations
+
+- Store reads are synchronous. Reuse skips Encoder computation, but not
+  preprocessing, P2P delivery or the scheduler's Encoder budget reservation.
+- Hits are read in batches through one lazily allocated, registered CPU staging
+  buffer. Each chunk is copied to independent output tensors before the buffer
+  is reused. Reads are split by `store_read_buffer_bytes`; an individual object
+  larger than this capacity (including its 24-byte header) falls back to encoding.
+  Staging memory is additional to the Store's `local_buffer_size` and is released
+  on healthy shutdown. The first load includes allocation and registration costs.
+- Publication is best-effort. A request can finish before its outputs reach the
+  Store, so concurrent cold requests may still encode the same image.
+- Publication budgets count each retained backing storage once across pending
+  views. Its charge is released after the last view is safely reclaimed.
+  Exceeding a budget skips the write. Store client buffers and the P2P pool
+  consume additional memory.
+- Cache misses and recoverable read errors fall back to encoding. Recoverable
+  publication errors skip the write. Unexpected native errors or unconfirmed
+  I/O completion or buffer release can fail the worker.
+- Incompatible objects are rejected without replacement; they can trigger
+  repeated fallback until evicted.
+- An independent Store can retain embeddings across Encoder restarts. Capacity,
+  eviction and resilience to Store failures depend on the Store deployment.
+- The `protocol:v3` namespace isolates the compact embedding format from older
+  cache objects. Encoders using different format versions do not share hits.
 
 ## Encoder cache events
 

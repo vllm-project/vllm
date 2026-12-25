@@ -40,8 +40,8 @@ model. On Intel GPUs, set `DEVICE_PLATFORM=xpu` to select devices with
   `--enforce-eager`. Size `--max-num-batched-tokens` for the encoder workload.
 - Set `ec_role` to `ec_consumer` on P or PD. With `ECExampleConnector`,
   point `ec_connector_extra_config.shared_storage_path` at the same directory
-  on both sides. For network transfers, see [ECCPUConnector](../../../docs/features/ec_cpu_connector.md)
-  and [ECMooncakeConnector](../../../docs/features/mooncake_ec_connector_usage.md).
+  on both sides. For network transfers, see [ECCPUConnector](../../../docs/features/disagg_encoder.md#eccpuconnector)
+  and [ECMooncakeConnector](../../../docs/features/disagg_encoder.md#ecmooncakeconnector).
 - With separate P and D, configure `--kv-transfer-config` on both workers.
   See [disagg_1e1p1d_example.sh](disagg_1e1p1d_example.sh) for the producer
   and consumer settings.
