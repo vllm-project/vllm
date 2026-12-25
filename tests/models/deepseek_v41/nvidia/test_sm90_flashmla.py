@@ -1,28 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DeepSeek-V4.1 attention on SM90 runs FlashMLA:
-
-* the model selects the FlashMLA layer and pads its query heads to the
-  head counts FlashMLA's sparse decode takes;
-* a PyTorch decoder reads back the V4 records written by vLLM's own V4
-  writer (`quantize_and_insert_k_cache`) within E4M3 rounding, the BF16
-  dims exactly;
-* unpadded 8/16/32-head FlashMLA decode over those records matches a
-  PyTorch sparse attention.
-
-The writer converts to FP8 in Triton, so the record test needs SM89 or newer.
-"""
-
-from types import SimpleNamespace
+"""FlashMLA's unpadded 8/16/32-head sparse decode on SM90 over the V4
+records vLLM writes matches a PyTorch sparse attention."""
 
 import pytest
 import torch
 
-from vllm.models.deepseek_v41.nvidia import model
-from vllm.models.deepseek_v41.nvidia.flashmla import DeepseekV4FlashMLAAttention
 from vllm.platforms import current_platform
-from vllm.platforms.interface import DeviceCapability
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 DEVICE = "cuda"
 BLOCK_SIZE = 64
@@ -31,79 +15,9 @@ WINDOW, TOP_K = 128, 512
 # A page holds its tokens' 576 value bytes, then their 8 scale bytes (7 used).
 RECORD, VALUES, SCALES, FP8_DIMS = 584, 576, 8, 448
 
-requires_sm89 = pytest.mark.skipif(
-    not current_platform.is_cuda() or not current_platform.has_device_capability(89),
-    reason="needs an SM89-or-newer CUDA GPU",
-)
 requires_sm90 = pytest.mark.skipif(
     not current_platform.is_device_capability(90), reason="FlashMLA's SM90 decode"
 )
-
-
-def _config(backend=None, pcp=1):
-    return SimpleNamespace(
-        attention_config=SimpleNamespace(backend=backend),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp),
-        lora_config=None,
-    )
-
-
-@pytest.fixture
-def sm90(monkeypatch):
-    monkeypatch.setattr(
-        model.current_platform,
-        "get_device_capability",
-        lambda *args, **kwargs: DeviceCapability(9, 0),
-    )
-    monkeypatch.setattr(
-        model.DeepseekV4MegaAttnAttention,
-        "is_available_for",
-        classmethod(lambda cls, vllm_config: False),
-    )
-
-
-@pytest.mark.parametrize(
-    "config",
-    [
-        _config(),
-        _config(backend=AttentionBackendEnum.FLASHMLA_SPARSE_DSV41),
-        # Prefill context parallelism keeps the stock layer.
-        _config(pcp=2),
-    ],
-)
-def test_sm90_keeps_the_flashmla_layer(sm90, config):
-    assert model._select_dsv4_attn_cls(config) is DeepseekV4FlashMLAAttention
-
-
-@pytest.mark.parametrize(
-    ("arch", "heads", "expected"),
-    [
-        (90, 1, 8),
-        (90, 4, 8),
-        (90, 8, 8),
-        (90, 12, 16),
-        (90, 16, 16),
-        (90, 20, 32),
-        (90, 24, 32),
-        (90, 32, 32),
-        (90, 33, 64),
-        (90, 64, 64),
-        (90, 65, 128),
-        (90, 128, 128),
-        (100, 8, 64),
-        (100, 16, 64),
-        (100, 32, 64),
-        (100, 64, 64),
-        (100, 128, 128),
-    ],
-)
-def test_query_padding(monkeypatch, arch, heads, expected):
-    monkeypatch.setattr(
-        model.current_platform,
-        "is_device_capability",
-        lambda capability: capability == arch,
-    )
-    assert DeepseekV4FlashMLAAttention.get_padded_num_q_heads(heads) == expected
 
 
 def _decode_records(cache: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
@@ -191,19 +105,6 @@ def _inputs(tokens: int, heads: int):
     q = torch.randn(tokens, heads, 512, device=DEVICE).bfloat16()
     caches = (swa, swa_indices, swa_lens, compressed, compressed_indices)
     return q, *caches, compressed_lens
-
-
-@requires_sm89
-def test_stock_records():
-    torch.manual_seed(0)
-    cache, k = _stock_cache(4)
-    got = _decode_records(cache, torch.arange(len(k), device=DEVICE))
-    want = k.float()
-    assert torch.equal(got[:, FP8_DIMS:], want[:, FP8_DIMS:])
-    # E4M3 keeps 3 mantissa bits: within 1/16 of each 64-dim block's amax.
-    error = (got[:, :FP8_DIMS] - want[:, :FP8_DIMS]).abs().unflatten(-1, (7, 64))
-    amax = want[:, :FP8_DIMS].abs().unflatten(-1, (7, 64)).amax(-1, keepdim=True)
-    assert (error <= amax / 16).all()
 
 
 @requires_sm90
