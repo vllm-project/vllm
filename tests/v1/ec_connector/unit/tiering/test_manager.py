@@ -612,15 +612,27 @@ def test_collect_stats_false_skips_fs_sampling_and_metrics_keepalive(
     fs.drain()
 
     # 2. Transfer completion polling still works, with no extra metrics step.
+    # Eviction order between the two seeded entries depends on filesystem
+    # directory order / mtime granularity, so pick whichever entry survived.
+    assert scheduler._tiering_manager is not None
+    digest = scheduler._tiering_manager._namespace_digest
+    remaining = next(
+        ident
+        for ident in ("A", "B")
+        if fs.contains(build_ec_cache_key(digest, ident, "image", 2, 128))
+    )
     read_release = Event()
+    read_started = Event()
 
     def failed_read(*args, **kwargs):
+        read_started.set()
         assert read_release.wait(timeout=10)
         raise FileNotFoundError("read failed")
 
     monkeypatch.setattr(executor, "load_entry", failed_read)
-    scheduler.on_new_request(image_request("B"))
+    scheduler.on_new_request(image_request(remaining))
     try:
+        assert read_started.wait(timeout=10)
         assert scheduler.has_pending_push_work()
         assert scheduler.get_ec_connector_stats() is None
     finally:
