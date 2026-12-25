@@ -104,6 +104,9 @@ MEDIUM_SKINNY_LIMIT_ELEMENTS = int(LDS_CAPACITY_ELEMENTS * 1.2)
 # the Triton GEMM is compute bound. On gfx1151 that happens much earlier for
 # bf16, which dequantizes in scalar ALU (no packed bf16 FMA on RDNA3).
 MIN_DENSE_M = {torch.float16: 256, torch.bfloat16: 65}
+# Smallest N for the gfx1151 bf16 prefill kernel. Narrower layers can run slower
+# than on the generic kernel (down to 0.73x at N = 256).
+MIN_PREFILL_ZR_N = 1536
 
 
 # ---------------------------------------------------------------------------
@@ -464,6 +467,7 @@ def _use_gfx1151_bf16_prefill_zr(
         and group_size == 128
         and K % group_size == 0
         and M > 128
+        and N >= MIN_PREFILL_ZR_N
     )
 
 

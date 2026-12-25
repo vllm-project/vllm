@@ -389,6 +389,9 @@ def test_gfx1151_bf16_decode_tile_selection(M, K, N, G, expected):
         (512, 17408, 5120, 128, torch.bfloat16, False, True),
         (64, 5120, 5120, 128, torch.bfloat16, False, False),
         (128, 5120, 34816, 128, torch.bfloat16, False, False),
+        (129, 5120, 1536, 128, torch.bfloat16, False, True),
+        (129, 5120, 1528, 128, torch.bfloat16, False, False),
+        (2048, 17408, 1024, 128, torch.bfloat16, False, False),
         (256, 5120, 5120, 128, torch.float16, False, False),
         (256, 5120, 5120, 128, torch.bfloat16, True, False),
         (256, 5120, 5120, 64, torch.bfloat16, False, False),
@@ -396,7 +399,7 @@ def test_gfx1151_bf16_decode_tile_selection(M, K, N, G, expected):
     ],
 )
 def test_gfx1151_bf16_prefill_zr_selection(M, K, N, G, dtype, has_zp, expected):
-    """Symmetric bf16 g128 prefill (M > 128) selects prefill_zr on gfx1151."""
+    """Symmetric bf16 g128 prefill (M > 128, wide N) selects prefill_zr."""
     assert (
         hybrid_module._use_gfx1151_bf16_prefill_zr(M, N, K, G, dtype, has_zp)
         == expected
@@ -408,9 +411,9 @@ def test_gfx1151_bf16_prefill_zr_selection(M, K, N, G, dtype, has_zp, expected):
 @pytest.mark.parametrize(
     "M,K,N",
     [
-        (130, 5120, 1096),  # non-multiple M and N
+        (130, 5120, 1544),  # non-multiple M and N
         (256, 5120, 5120),
-        (512, 17408, 1024),
+        (512, 17408, 1536),
     ],
 )
 def test_gfx1151_bf16_prefill_zr_matches_reference(dtype, M, K, N):
