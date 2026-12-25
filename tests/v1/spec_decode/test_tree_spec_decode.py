@@ -677,9 +677,13 @@ def test_full_cudagraph_tree_verify_descriptor_and_dp_sync():
     class StubCGManager:
         cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
         enable_tree_verify = True
+        graphs_ready = True
 
         def __init__(self):
             self.last_tree_verify = None
+
+        def resolve_effective_loras(self, num_active_loras: int) -> int:
+            return num_active_loras
 
         def dispatch(
             self,
@@ -721,8 +725,8 @@ def test_full_cudagraph_tree_verify_descriptor_and_dp_sync():
     cg_mgr = StubCGManager()
     dp_group_idle = FakeDPGroup(
         [
-            [12, CUDAGraphMode.FULL.value, 12, 12, 0, 1, 0, 2],  # rank 0: tree
-            [12, CUDAGraphMode.FULL.value, 12, 12, 0, 1, 0, 0],  # rank 1: idle dummy
+            [12, 1, 12, 12, 0, 1, 0, 2],  # rank 0: tree
+            [12, 1, 12, 12, 0, 1, 0, 0],  # rank 1: idle dummy
         ]
     )
     with (
@@ -734,9 +738,6 @@ def test_full_cudagraph_tree_verify_descriptor_and_dp_sync():
     ):
         desc, sync = sync_cudagraph_and_dp_padding(
             cg_mgr,
-            BatchExecutionDescriptor(
-                cg_mode=CUDAGraphMode.FULL, num_tokens=12, num_reqs=1
-            ),
             num_tokens=12,
             num_reqs=1,
             uniform_token_count=12,
@@ -754,8 +755,8 @@ def test_full_cudagraph_tree_verify_descriptor_and_dp_sync():
     # Case 2: rank 0 active (tree=2), rank 1 active (ordinary=1) -> eager.
     dp_group_disagree = FakeDPGroup(
         [
-            [12, CUDAGraphMode.FULL.value, 12, 12, 0, 1, 0, 2],
-            [1, CUDAGraphMode.FULL.value, 1, 1, 0, 1, 0, 1],
+            [12, 1, 12, 12, 0, 1, 0, 2],
+            [1, 1, 1, 1, 0, 1, 0, 1],
         ]
     )
     with (
@@ -769,9 +770,6 @@ def test_full_cudagraph_tree_verify_descriptor_and_dp_sync():
     ):
         desc, sync = sync_cudagraph_and_dp_padding(
             cg_mgr,
-            BatchExecutionDescriptor(
-                cg_mode=CUDAGraphMode.FULL, num_tokens=1, num_reqs=1
-            ),
             num_tokens=1,
             num_reqs=1,
             uniform_token_count=1,
@@ -1388,6 +1386,10 @@ def test_dp_sync_mixed_tree_verify_falls_back_to_piecewise():
     class _FakeCGManager:
         cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
         enable_tree_verify = True
+        graphs_ready = True
+
+        def resolve_effective_loras(self, num_active_loras: int) -> int:
+            return num_active_loras
 
         def dispatch(
             self,
@@ -1413,7 +1415,7 @@ def test_dp_sync_mixed_tree_verify_falls_back_to_piecewise():
         def cpu_all_reduce_(self, tensor: torch.Tensor) -> None:
             # Rank 0 runs tree verify (vote=2), rank 1 runs ordinary decode (vote=1).
             tensor[0, 1] = 8
-            tensor[1, 1] = CUDAGraphMode.FULL.value
+            tensor[1, 1] = 1
             tensor[2, 1] = 1
             tensor[3, 1] = 1
             tensor[4, 1] = 0
@@ -1428,12 +1430,6 @@ def test_dp_sync_mixed_tree_verify_falls_back_to_piecewise():
         dp_mod.should_skip_dp_coordination = lambda: False
         desc, state = dp_mod.sync_cudagraph_and_dp_padding(
             cudagraph_manager=_FakeCGManager(),
-            desired_batch_desc=BatchExecutionDescriptor(
-                cg_mode=CUDAGraphMode.FULL,
-                num_tokens=16,
-                num_reqs=1,
-                tree_verify=True,
-            ),
             num_tokens=16,
             num_reqs=1,
             uniform_token_count=16,
@@ -1625,8 +1621,8 @@ def test_markov_tree_parent_cap_prevents_wide_beam_oom():
         DSparkSpeculatorConfig.resolve_tree_layout(spec)
 
 
-def test_validate_tree_runner_config_rejects_rswa_and_dcp():
-    """validate_tree_runner_config fails closed on R-SWA and DCP > 1."""
+def test_validate_spec_tree_verify_rejects_rswa():
+    """validate_tree_runner_config fails closed on R-SWA (and DCP > 1)."""
     from vllm.v1.attention.backend import AttentionType
     from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
     from vllm.v1.worker.gpu.spec_decode.tree_core import validate_tree_runner_config
@@ -2232,7 +2228,7 @@ def test_is_cumulative_tree_budget_commit_cost_and_live_timing(monkeypatch):
     assert (
         mgr.refill_draft_budget(
             ordinary_desc,
-            dp_sync_state=SimpleNamespace(max_unpadded_tokens=0),
+            dp_sync_state=SimpleNamespace(),
             num_tokens=2,
             decode_graph_eligible=True,
         )
@@ -2253,25 +2249,31 @@ def test_is_cumulative_tree_budget_commit_cost_and_live_timing(monkeypatch):
     mgr._kappa_verify = 1.0
     mgr._kappa_commit = 1.0
     mgr._kappa_draft = 1.0
-    slot = SimpleNamespace(
-        verify_start=FakeEvent(0.0),
-        verify_end=FakeEvent(20.0),
-        commit_start=FakeEvent(0.0),
-        commit_end=FakeEvent(2.0 * (0.2 + 0.02 * 2 + 0.01 * 10)),
-        draft_start=FakeEvent(0.0),
-        draft_end=FakeEvent(4.0),
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import _LiveTimingSlot
+    from vllm.v1.worker.gpu.spec_decode.verification_plan import (
+        ProposalMode,
+        VerifyLayout,
+    )
+
+    slot = _LiveTimingSlot(
+        verify_start=FakeEvent(0.0),  # type: ignore[arg-type]
+        verify_end=FakeEvent(20.0),  # type: ignore[arg-type]
+        commit_start=FakeEvent(0.0),  # type: ignore[arg-type]
+        commit_end=FakeEvent(2.0 * (0.2 + 0.02 * 2 + 0.01 * 10)),  # type: ignore[arg-type]
+        draft_start=FakeEvent(0.0),  # type: ignore[arg-type]
+        draft_end=FakeEvent(4.0),  # type: ignore[arg-type]
+        actual_commit_tokens_cpu=torch.tensor([10], dtype=torch.int32),
         pred_verify_ms=10.0,
         pred_verify_base_ms=10.0,
         pred_verify_ctx_ms=0.0,
         pred_draft_ms=2.0,
-        pred_draft_base_ms=2.0,
-        pred_draft_ctx_ms=0.0,
         commit_num_reqs=2,
-        actual_commit_tokens_cpu=torch.tensor([10], dtype=torch.int32),
         skipped_drafts=False,
         verify_recorded=True,
         commit_recorded=True,
         armed=True,
+        verify_layout=VerifyLayout.TREE,
+        proposal_mode=ProposalMode.TREE,
     )
     mgr._poll_live_timing_slot(slot)
     assert mgr._kappa_verify == pytest.approx(1.057, abs=2e-3)
@@ -2679,6 +2681,11 @@ def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
     )
 
     class _StubCgm:
+        graphs_ready = True
+
+        def resolve_effective_loras(self, num_active_loras: int) -> int:
+            return num_active_loras
+
         def dispatch(self, num_reqs, num_tokens, uniform_token_count, **kwargs):
             return BatchExecutionDescriptor(
                 cg_mode=CUDAGraphMode.FULL,
@@ -2701,9 +2708,6 @@ def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
         dp_utils.should_skip_dp_coordination = lambda: False
         desc_active, sync_active = dp_utils.sync_cudagraph_and_dp_padding(
             _StubCgm(),
-            BatchExecutionDescriptor(
-                cg_mode=CUDAGraphMode.FULL, num_tokens=12, num_reqs=1, tree_verify=True
-            ),
             num_reqs=1,
             num_tokens=12,
             uniform_token_count=12,
@@ -2716,6 +2720,11 @@ def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
         assert sync_active is not None and sync_active.tree_verify is True
 
         class _PiecewiseCgm:
+            graphs_ready = True
+
+            def resolve_effective_loras(self, num_active_loras: int) -> int:
+                return num_active_loras
+
             def dispatch(self, num_reqs, num_tokens, uniform_token_count, **kwargs):
                 return BatchExecutionDescriptor(
                     cg_mode=CUDAGraphMode.PIECEWISE,
@@ -2727,12 +2736,6 @@ def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
 
         desc_pw, sync_pw = dp_utils.sync_cudagraph_and_dp_padding(
             _PiecewiseCgm(),
-            BatchExecutionDescriptor(
-                cg_mode=CUDAGraphMode.PIECEWISE,
-                num_tokens=24,
-                num_reqs=2,
-                tree_verify=False,
-            ),
             num_reqs=2,
             num_tokens=24,
             uniform_token_count=None,
@@ -5214,8 +5217,8 @@ def test_warmup_kernels_runs_mixed_prefill_tree_decode_step(monkeypatch):
 
 
 def test_dspark_hash_factors_unchanged_without_tree_and_class_defaults():
-    """Non-tree DSpark hash_factors matches upstream (enable_av, draft_tp),
-    and DSparkSpeculator.__new__ exposes safe None class defaults."""
+    """Non-tree DSpark hash_factors must match upstream (enable_av, draft_tp),
+    and DSparkSpeculator.__new__ must expose safe None class defaults."""
     from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
@@ -5228,15 +5231,43 @@ def test_dspark_hash_factors_unchanged_without_tree_and_class_defaults():
         )
     )
     assert cfg_linear.hash_factors() == [True, 4]
+
+    cfg_tree = DSparkSpeculatorConfig(
+        SimpleNamespace(
+            enable_adaptive_verification=False,
+            draft_tensor_parallel_size=1,
+            dspark_tree_num_drafts=15,
+            dspark_tree_beam_widths=[5, 4, 3],
+        )
+    )
+    assert cfg_tree.hash_factors() == [False, 1, 15, [5, 4, 3]]
+
     bare = DSparkSpeculator.__new__(DSparkSpeculator)
     assert bare.tree_spec_config is None
     assert bare.tree_parents_out is None
     assert bare.tree_acceptance_estimator is None
+    assert bare.chain_acceptance_estimator is None
+    assert bare.supports_dual_chain_mode is False
+
+
+def test_clear_layer_kv_caches_invalidates_tree_kv_commit_ptr_cache():
+    """Clearing KV caches on sleep/reset drops cached device data_ptr tables."""
+    from vllm.v1.worker.gpu.spec_decode import tree_core as tc_mod
+
+    tc_mod._TREE_KV_COMMIT_PTR_CACHE[(0, 1, 2)] = (
+        torch.zeros(1, dtype=torch.int64),
+        torch.zeros(1, dtype=torch.int64),
+        torch.zeros(1, dtype=torch.int64),
+        torch.zeros(1, dtype=torch.int64),
+    )
+    assert tc_mod._TREE_KV_COMMIT_PTR_CACHE
+    clear_layer_kv_caches({})
+    assert not tc_mod._TREE_KV_COMMIT_PTR_CACHE
 
 
 def test_flash_attention_backend_explicit_tree_opt_in_and_fail_closed(monkeypatch):
-    """FlashAttentionBackend opts in via cls.__dict__ and fails closed on
-    bypass/DCP/FP8."""
+    """FlashAttentionBackend opts in via cls.__dict__, subclasses do not inherit,
+    and FlashAttentionImpl.validate_spec_tree_verify fails closed on bypass/DCP/FP8."""
     from vllm.platforms import current_platform
     from vllm.v1.attention.backend import AttentionType
     from vllm.v1.attention.backends.flash_attn import (
@@ -5281,14 +5312,16 @@ def test_flash_attention_backend_explicit_tree_opt_in_and_fail_closed(monkeypatc
 
 
 @requires_cuda
-def test_flash_attention_impl_hybrid_tree_forward_and_commit_parity():
+def test_flash_attention_impl_hybrid_tree_forward_and_batched_commit_parity():
     """FlashAttentionImpl dispatches tree-verify steps to Dual-Plane Triton on
-    its native KV cache layout and commits only the winning path."""
+    its native [num_blocks, num_kv_heads, block_size, 2*head_size] KV cache
+    and supports PR5's 1-launch batched commit via tree_kv_commit_tensors()."""
     from vllm.v1.attention.backend import AttentionType
     from vllm.v1.attention.backends.flash_attn import (
         FlashAttentionImpl,
         FlashAttentionMetadata,
     )
+    from vllm.v1.worker.gpu.spec_decode.tree_core import commit_accepted_tree_states
 
     device = torch.device("cuda")
     torch.manual_seed(17)
@@ -5377,19 +5410,73 @@ def test_flash_attention_impl_hybrid_tree_forward_and_commit_parity():
     )
     assert torch.equal(out_fa_hybrid, out_ref)
 
+    # Verify PR5's batched commit kernel commits cleanly across 2 FA layers.
+    kv_cache_2 = torch.randn_like(kv_cache)
+    k_2 = torch.randn_like(k)
+    v_2 = torch.randn_like(v)
+    impl_2 = FlashAttentionImpl.__new__(FlashAttentionImpl)
+    impl_2.num_heads = num_heads
+    impl_2.num_kv_heads = num_kv_heads
+    impl_2.head_size = head_size
+    impl_2.scale = scale
+    impl_2.logits_soft_cap = 0
+    impl_2.sliding_window = (-1, -1)
+    impl_2.attn_type = AttentionType.DECODER
+    impl_2.kv_cache_dtype = "auto"
+    impl_2.kv_sharing_target_layer_name = None
+    impl_2.sinks = None
+    impl_2.alibi_slopes = None
+    impl_2.dcp_world_size = 1
+    impl_2.vllm_flash_attn_version = 3
+    impl_2.allocate_tree_scratch(qlen, torch.bfloat16, device)
+    out_fa_2 = torch.empty_like(q)
+    impl_2.forward(
+        layer=torch.nn.Module(),
+        query=q,
+        key=k_2,
+        value=v_2,
+        kv_cache=kv_cache_2,
+        attn_metadata=meta,
+        output=out_fa_2,
+    )
+    assert impl.tree_kv_commit_tensors() is not None
+    assert impl_2.tree_kv_commit_tensors() is not None
     accepted_path = torch.tensor([[0, 2, 3, 0, 0]], dtype=torch.int32, device=device)
     accepted_path_len = torch.tensor([3], dtype=torch.int32, device=device)
-    impl.commit_accepted_tree_kv(
-        block_table=block_table,
+    fake_group = SimpleNamespace(map_to_kernel_block_table=lambda bt: bt)
+    fake_batch = SimpleNamespace(
+        num_reqs=1,
+        has_prefill=False,
+        positions=torch.arange(prefix_len, prefix_len + qlen, device=device),
         query_start_loc=qsl,
         seq_lens=seq_lens,
-        accepted_path=accepted_path,
-        accepted_path_len=accepted_path_len,
+        idx_mapping=torch.zeros(1, dtype=torch.int64, device=device),
+        spec_tree_path=accepted_path,
+        spec_tree_path_len=accepted_path_len,
     )
+    commit_len = commit_accepted_tree_states(
+        [
+            (0, "fa_layer_0", fake_group, impl),
+            (0, "fa_layer_1", fake_group, impl_2),
+        ],
+        fake_batch,  # type: ignore[arg-type]
+        attn_metadata=None,
+        block_tables=(block_table,),
+        prefill_len_gpu=torch.zeros(1, dtype=torch.int32, device=device),
+        draft_hidden_states=None,
+        spec_hidden_states=None,
+        aux_hidden_states=None,
+        drafter_consumes_only_aux=False,
+        mask_prefill=False,
+    )
+    assert commit_len.tolist() == [3]
     k_after, v_after = kv_cache.transpose(1, 2).split(head_size, dim=-1)
+    k2_after, v2_after = kv_cache_2.transpose(1, 2).split(head_size, dim=-1)
     for blk, off, src in ((2, 15, 0), (5, 0, 2), (5, 1, 3)):
         assert torch.equal(k_after[blk, off], k[src])
         assert torch.equal(v_after[blk, off], v[src])
+        assert torch.equal(k2_after[blk, off], k_2[src])
+        assert torch.equal(v2_after[blk, off], v_2[src])
 
 
 def test_flash_attention_builder_tree_verify_first_does_not_poison_aot_swa(
@@ -5480,36 +5567,138 @@ def test_flash_attention_builder_tree_verify_first_does_not_poison_aot_swa(
     assert swa_calls == [1]
 
 
-def test_tree_estimator_per_bank_warmup_independent():
-    """Bank 0 exhausting WARMUP_REFITS must not starve Bank 1 (T>0) warmup."""
-    from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
-        OnlineAcceptanceEstimator,
+@requires_cuda
+@pytest.mark.parametrize("attn_backend", ["TRITON_ATTN", "FLASH_ATTN"])
+def test_dspark_tree_av_e2e_matches_target_and_accepts_tokens(
+    vllm_runner,
+    tmp_path,
+    enable_pickle,
+    attn_backend: str,
+):
+    """End-to-end tiny dummy-weight Qwen3 + Qwen3DSpark tree+AV run matches
+    eager target greedy logprobs and records positive accepted token counts
+    under both TRITON_ATTN and hybrid FLASH_ATTN (FA3/FA4)."""
+    from transformers import Qwen3Config
+
+    from tests.models.utils import check_logprobs_close
+    from vllm.config import (
+        AttentionConfig,
+        CompilationConfig,
+        CompilationMode,
+        CUDAGraphMode,
     )
+    from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
+    from vllm.v1.metrics.reader import Counter
 
-    est = OnlineAcceptanceEstimator(
-        max_num_reqs=4,
-        num_speculative_steps=2,
-        device=torch.device("cpu"),
-        num_banks=2,
-        num_cells=4,
+    if attn_backend == "FLASH_ATTN" and get_flash_attn_version() not in (3, 4):
+        pytest.skip("Hybrid FLASH_ATTN adaptive tree verification requires FA3/FA4")
+
+    target_dir = tmp_path / "target"
+    draft_dir = tmp_path / "draft"
+    base_cfg = dict(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        max_position_embeddings=256,
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=2,
+        tie_word_embeddings=False,
     )
-    calls = 0
+    target_cfg = Qwen3Config(num_hidden_layers=2, **base_cfg)
+    target_cfg.architectures = ["Qwen3ForCausalLM"]
+    target_cfg.save_pretrained(target_dir)
 
-    def _fake_refit() -> None:
-        nonlocal calls
-        calls += 1
+    draft_cfg = Qwen3Config(num_hidden_layers=1, **base_cfg)
+    draft_cfg.architectures = ["Qwen3DSparkModel"]
+    draft_cfg.update(
+        dict(
+            block_size=4,
+            markov_rank=16,
+            mask_token_id=0,
+            dflash_config={"target_layer_ids": [0, 1], "mask_token_id": 0},
+        )
+    )
+    draft_cfg.save_pretrained(draft_dir)
 
-    est._refit = _fake_refit  # type: ignore[method-assign]
-    for _ in range(3):
-        assert est._maybe_refit(use_warmup=True, num_reqs=64, bank_obs_counts=(64, 0))
-        for _ in range(OnlineAcceptanceEstimator.WARMUP_REFIT_INTERVAL - 1):
-            est._maybe_refit(use_warmup=True, num_reqs=1, bank_obs_counts=(1, 0))
-    assert est._bank_refits[0] >= OnlineAcceptanceEstimator.WARMUP_REFITS
-    assert est._bank_refits[1] == 0
-    before = calls
-    assert est._maybe_refit(use_warmup=True, num_reqs=64, bank_obs_counts=(0, 64))
-    assert calls == before + 1
-    assert est._bank_refits[1] == 1
+    def _align_module(mod: torch.nn.Module) -> None:
+        for name, param in mod.named_parameters():
+            if name.endswith("norm.weight") or "embed_tokens.weight" in name:
+                param.data.fill_(1.0)
+            elif name.endswith("lm_head.weight"):
+                param.data.zero_()
+                for rank, tok in enumerate((7, 8, 9, 10, 11)):
+                    param.data[tok].fill_(4.0 - 0.75 * rank)
+            elif "o_proj" in name or "down_proj" in name or "markov_" in name:
+                param.data.zero_()
+
+    def _init_worker_target_and_draft(worker) -> None:
+        runner = worker.model_runner
+        _align_module(runner.model)
+        spec = getattr(runner, "speculator", None)
+        draft_model = getattr(spec, "model", None) if spec is not None else None
+        if draft_model is not None:
+            _align_module(draft_model)
+            inner = getattr(draft_model, "model", None)
+            rebuild = getattr(inner, "_build_fused_kv_buffers", None)
+            if callable(rebuild):
+                rebuild()
+
+    common_kwargs = dict(
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        max_model_len=256,
+        max_num_batched_tokens=256,
+        max_num_seqs=4,
+        block_size=16,
+        kv_cache_memory_bytes=64 * 1024 * 1024,
+        gpu_memory_utilization=0.05,
+        enable_prefix_caching=False,
+        disable_log_stats=False,
+        attention_config=AttentionConfig(backend=attn_backend),
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.NONE,
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            cudagraph_capture_sizes=[1, 4, 8, 16, 32],
+        ),
+    )
+    prompts = [[3, 4, 5], [9, 10, 11, 12]]
+    sampling = SamplingParams(temperature=0, max_tokens=12, ignore_eos=True, logprobs=5)
+
+    with vllm_runner(
+        str(target_dir),
+        speculative_config=dict(
+            method="dspark",
+            model=str(draft_dir),
+            num_speculative_tokens=7,
+            dspark_tree_num_drafts=7,
+            dspark_tree_beam_widths=[3, 2, 2],
+            enable_adaptive_verification=True,
+        ),
+        **common_kwargs,
+    ) as model:
+        model.collective_rpc(_init_worker_target_and_draft)
+        actual = model.generate_w_logprobs(prompts, sampling, use_tqdm=False)
+        metrics = {
+            m.name: m.value for m in model.llm.get_metrics() if isinstance(m, Counter)
+        }
+        assert metrics.get("vllm:spec_decode_num_verified_tokens", 0) > 0
+        assert metrics.get("vllm:spec_decode_num_accepted_tokens", 0) > 0
+
+    with vllm_runner(str(target_dir), enforce_eager=True, **common_kwargs) as ref_model:
+        ref_model.collective_rpc(_init_worker_target_and_draft)
+        expected = ref_model.generate_w_logprobs(prompts, sampling, use_tqdm=False)
+
+    check_logprobs_close(
+        outputs_0_lst=expected,
+        outputs_1_lst=actual,
+        name_0="target",
+        name_1=f"dspark-tree-av-{attn_backend.lower()}",
+    )
 
 
 def test_dspark_resolve_num_spec_tokens_preserves_inkling2_and_speculators():
@@ -5555,3 +5744,44 @@ def test_dspark_resolve_num_spec_tokens_preserves_inkling2_and_speculators():
     )
     DSparkSpeculatorConfig.resolve_num_speculative_tokens(spec_std)
     assert spec_std.num_speculative_tokens == 7
+
+
+def test_count_decode_temperature_banks_pigeonhole_tight_budget():
+    """Tight mixed-temperature AV budgets must not credit an unadmitted bank."""
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.sampler = SimpleNamespace(
+        sampling_states=SimpleNamespace(
+            temperature=SimpleNamespace(
+                np=np.array([0.0, 0.8, 0.0, 0.8], dtype=np.float32)
+            )
+        )
+    )
+
+    # Ambiguous tight budget: 1 greedy (cap 3) + 1 stoch (cap 3), G=1 -> None.
+    ib_tight = SimpleNamespace(
+        is_prefilling_np=np.array([False, False]),
+        num_draft_tokens_per_req=np.array([3, 3], dtype=np.int32),
+        idx_mapping_np=np.array([0, 1], dtype=np.int32),
+        num_draft_tokens=1,
+    )
+    assert runner._count_decode_temperature_banks(ib_tight, 1) is None
+
+    # Semi-tight: greedy cap=2, stoch cap=6, G=5 -> stoch guaranteed >=1, greedy=0.
+    ib_semi = SimpleNamespace(
+        is_prefilling_np=np.array([False, False]),
+        num_draft_tokens_per_req=np.array([2, 6], dtype=np.int32),
+        idx_mapping_np=np.array([0, 1], dtype=np.int32),
+        num_draft_tokens=5,
+    )
+    assert runner._count_decode_temperature_banks(ib_semi, 2) == (0, 1)
+
+    # Full budget: G=6 >= cap_greedy + cap_stoch -> exact (1, 1).
+    ib_full = SimpleNamespace(
+        is_prefilling_np=np.array([False, False]),
+        num_draft_tokens_per_req=np.array([3, 3], dtype=np.int32),
+        idx_mapping_np=np.array([0, 1], dtype=np.int32),
+        num_draft_tokens=6,
+    )
+    assert runner._count_decode_temperature_banks(ib_full, 2) == (1, 1)

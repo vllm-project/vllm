@@ -65,12 +65,7 @@ def test_prompt_tail_keeps_decode_graph_bound(monkeypatch, eligible, expected_bo
         spec_tree_inputs=None,
     )
     runner.gather_batch_req_state.return_value = (
-        SimpleNamespace(
-            num_tokens=8,
-            has_prefill=True,
-            decode_graph_eligible=eligible,
-            num_draft_tokens_np=None,
-        ),
+        SimpleNamespace(num_tokens=8, has_prefill=True, decode_graph_eligible=eligible),
         None,
     )
     scheduler_output = SchedulerOutput.make_empty()
@@ -99,7 +94,6 @@ def _build_dummy_batch(
         adaptive_verification=None,
         spec_tree_inputs=None,
         _dummy_opts=None,
-        _probe_mamba_plan=None,
         max_model_len=max_model_len,
         max_num_reqs=max_num_reqs,
         input_buffers=InputBuffers(

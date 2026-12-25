@@ -99,6 +99,7 @@ def _make_runner(
             else None
         ),
         adaptive_verification=None,
+        spec_tree_inputs=None,
         speculator=None,
         rejection_sampler=None,
         decode_query_len=num_spec_steps + 1,

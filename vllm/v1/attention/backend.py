@@ -871,13 +871,13 @@ class AttentionImplBase(ABC, Generic[T]):
         )
         return self
 
-    sliding_window: Any = None
-
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         pass
 
     def get_impl_variants(self) -> tuple["AttentionImplBase", ...]:
         return (self,)
+
+    sliding_window: Any = None
 
     def prepare_for_batch(self, attn_metadata: T | None) -> None:
         """Prepare implementation-specific state for the current batch."""
@@ -914,6 +914,12 @@ class AttentionImplBase(ABC, Generic[T]):
         raise NotImplementedError(
             f"{type(self).__name__} does not implement allocate_tree_scratch."
         )
+
+    def tree_kv_commit_tensors(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Return `(k_tree, v_tree, key_cache, value_cache)` if bound."""
+        return None
 
     def commit_accepted_tree_kv(
         self,

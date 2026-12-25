@@ -60,8 +60,7 @@ class SpeculatorConfig:
     supports_adaptive_verification: ClassVar[bool] = False
     # Whether `propose(..., num_speculative_tokens=0)` genuinely bypasses
     # drafting (or runs only lightweight context KV maintenance). Subclasses
-    # must opt in explicitly on their own class (`allow_skip_drafts`) so
-    # unvalidated drafter variants do not inherit draft bypass implicitly.
+    # must opt in explicitly on their own class (`allow_skip_drafts`).
     supports_skip_drafts: ClassVar[bool] = False
 
     @classmethod

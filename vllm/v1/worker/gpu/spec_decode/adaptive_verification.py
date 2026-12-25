@@ -12,7 +12,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import get_dp_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -21,20 +21,54 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.utils import CpuGpuBuffer
+from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.async_utils import StepTimingSample, new_d2h_stream, stream
 from vllm.v1.worker.gpu.attn_utils import (
     get_query_lens_mismatch_unsupported_backend,
     get_varlen_cudagraph_unsupported_backend,
 )
+from vllm.v1.worker.gpu.spec_decode.adaptive_mode_policy import (
+    AsyncChainConfidenceRing,
+    AVProbeBatch,
+    emit_chain_l0_probes,
+    emit_chain_l1_probes,
+    fill_undrafted,
+    fill_unobserved_survival,
+    max_probe_ctx_for_query,
+    max_probe_query_len,
+    resolve_long_profile_context,
+    sanitize_probabilities,
+    score_budget_curve,
+    select_l1_probe_buckets,
+)
 from vllm.v1.worker.gpu.spec_decode.cost_surface import (
     CostSurface2D,
     CtxWindows,
-    _update_kappa_ema,
-    _update_kappa_pair_ema,
     build_cost_surface_2d,
     build_cost_tables_from_curves,
     median_curve,
     select_ref_context_len,
+    update_kappa_ema,
+    update_kappa_pair_ema,
+)
+from vllm.v1.worker.gpu.spec_decode.verification_plan import (
+    BPS_DENOMINATOR,
+    DEFAULT_PROBE_INTERVAL_MAX,
+    DEFAULT_PROBE_INTERVAL_MIN,
+    DEFAULT_SWITCH_ENTER_STREAK,
+    DEFAULT_SWITCH_HYSTERESIS_BPS,
+    MODE_BIT_CHAIN,
+    MODE_BIT_SKIP,
+    MODE_BIT_TREE,
+    PROBE_REQUEST_DOMINATED,
+    DPModeForecast,
+    ModePolicyState,
+    ProposalMode,
+    ProposalSlotLedger,
+    StepVerificationPlan,
+    VerifyLayout,
+    parse_forced_proposal_mode,
+    resolve_dp_mode_consensus,
 )
 
 logger = init_logger(__name__)
@@ -42,13 +76,18 @@ _PROFILE_REPLAYS = 5
 _PROFILE_2D_REPLAYS = 3
 _LIVE_EMA_WARMUP_STEPS = 8
 _LIVE_TP_SYNC_INTERVAL = 64
-_SKIP_DRAFTS_HYSTERESIS = 1.02
-_SKIP_DRAFTS_ENTER_STREAK = 3
-_SKIP_DRAFTS_PROBE_INTERVAL = 32
-_SKIP_DRAFTS_PROBE_INTERVAL_MAX = 256
+_SKIP_DRAFTS_HYSTERESIS = 1.0 + DEFAULT_SWITCH_HYSTERESIS_BPS / float(BPS_DENOMINATOR)
+_SKIP_DRAFTS_ENTER_STREAK = DEFAULT_SWITCH_ENTER_STREAK
+_SKIP_DRAFTS_PROBE_INTERVAL = DEFAULT_PROBE_INTERVAL_MIN
+_SKIP_DRAFTS_PROBE_INTERVAL_MAX = DEFAULT_PROBE_INTERVAL_MAX
+_COLD_PRIOR_BASE = 0.8
+_SURVIVAL_EMA_HALF_SAMPLES = 64.0
+_B1_EMA_BLEND_WEIGHT = 0.5
+_RATE_EPS = 1e-6
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.parallel_state import GroupCoordinator
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -223,6 +262,9 @@ class _LiveTimingSlot:
     verify_recorded: bool = False
     commit_recorded: bool = False
     armed: bool = False
+    is_full_cudagraph: bool = True
+    verify_layout: VerifyLayout = VerifyLayout.TREE
+    proposal_mode: ProposalMode = ProposalMode.TREE
 
     @classmethod
     def create(cls, device: torch.device) -> "_LiveTimingSlot":
@@ -301,15 +343,6 @@ def _rescale_counts(sums: np.ndarray, counts: np.ndarray, limit: float) -> None:
     counts[over] *= scale
 
 
-def fill_undrafted(
-    confidences: np.ndarray, num_drafted: np.ndarray, estimates: np.ndarray
-) -> np.ndarray:
-    """`confidences` with each row's positions at or past its draft count replaced
-    by `estimates`."""
-    undrafted = np.arange(confidences.shape[1]) >= num_drafted[:, None]
-    return np.where(undrafted, estimates, confidences)
-
-
 class _BatchDraftBudget(NamedTuple):
     eligible_drafts: np.ndarray
     num_non_draft_tokens: np.ndarray
@@ -324,6 +357,29 @@ class _BatchDraftBudget(NamedTuple):
     num_decode_commit_reqs: int = 0
     is_mixed_prefill: bool = False
     mixed_hurdle_rate: float = 0.0
+    verify_layout: VerifyLayout = VerifyLayout.ORDINARY_ZERO
+    incoming_layout: VerifyLayout = VerifyLayout.ORDINARY_ZERO
+    is_dp_forced_tree_zero: bool = False
+    is_probe_verify: bool = False
+
+
+class _StepForecastContext(NamedTuple):
+    """Shared next-step verify geometry and SKIP baseline for mode forecasting."""
+
+    samp_slots: np.ndarray
+    num_reqs: int
+    num_sampling_reqs: int
+    num_spec_tokens_to_schedule: int
+    verify_num_reqs: int
+    verify_non_draft: int
+    verify_ctx_lens: np.ndarray
+    draft_ctx_lens: np.ndarray
+    verify_use_cg: bool
+    token_budget_cap: int
+    v_zero_ms: float
+    v_dec_zero_ms: float
+    y_skip: float
+    w_skip: float
 
 
 @dataclass(slots=True)
@@ -355,9 +411,19 @@ class AdaptiveVerificationManager:
         supports_skip_drafts: bool = False,
         is_tree_mode: bool = False,
         dp_size: int = 1,
+        supports_chain_mode: bool = False,
+        chain_num_drafts: int = 0,
+        supports_mixed_prefill_tree_verify: bool = True,
     ) -> None:
         """Initialize all host-side runtime/calibration fields cleanly."""
         self.is_tree_mode = bool(is_tree_mode)
+        self.supports_chain_mode = bool(
+            supports_chain_mode and self.is_tree_mode and int(chain_num_drafts) > 0
+        )
+        self.chain_num_drafts = int(chain_num_drafts) if self.supports_chain_mode else 0
+        self.supports_mixed_prefill_tree_verify = bool(
+            supports_mixed_prefill_tree_verify
+        )
         self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
         self._cost_surface: CostSurface2D | None = None
         self._cudagraph_limit = 0
@@ -366,11 +432,49 @@ class AdaptiveVerificationManager:
         self._dp_size = max(1, int(dp_size))
         self._is_tp_rank_0 = is_tp_rank_0
         self.supports_skip_drafts = supports_skip_drafts
+        self.uses_unified_mode_policy = bool(
+            self.supports_chain_mode or (supports_skip_drafts and self._dp_size > 1)
+        )
+        self._forced_proposal_mode: ProposalMode | None = parse_forced_proposal_mode(
+            envs.VLLM_SPEC_DECODE_MODE
+        )
+        if (
+            self._forced_proposal_mode is not None
+            and (self.engine_legal_mode_mask & self._forced_proposal_mode.bit) == 0
+        ):
+            raise ValueError(
+                f"VLLM_SPEC_DECODE_MODE={self._forced_proposal_mode.name} is not "
+                "supported by this model/speculator configuration "
+                f"(legal_mode_mask={self.engine_legal_mode_mask:#x})."
+            )
+        self._mode_policy_state = ModePolicyState(
+            incumbent=ProposalMode.TREE if self.is_tree_mode else ProposalMode.CHAIN
+        )
+        self._slot_ledger = ProposalSlotLedger(
+            0, strict_round_check=self.supports_chain_mode
+        )
         self._kappa_verify = 1.0
+        self._kappa_verify_eager = 1.0
+        self._kappa_verify_chain = 1.0
+        self._kappa_verify_chain_eager = 1.0
+        self._kappa_verify_zero = 1.0
         self._kappa_ctx = 1.0
+        self._kappa_ctx_eager = 1.0
+        self._kappa_ctx_chain = 1.0
+        self._kappa_ctx_chain_eager = 1.0
         self._kappa_draft = 1.0
+        self._kappa_draft_chain = 1.0
         self._kappa_draft_ctx = 1.0
+        self._kappa_draft_skip = 1.0
         self._kappa_commit = 1.0
+        self._tree_full_timed = False
+        self._tree_eager_timed = False
+        self._chain_full_timed = False
+        self._chain_eager_timed = False
+        self._zero_full_timed = False
+        self._tree_draft_timed = False
+        self._chain_draft_timed = False
+        self._skip_draft_timed = False
         self._live_step_count = 0
         self._live_sync_step = 0
         self._live_slots: list[_LiveTimingSlot] = []
@@ -383,20 +487,41 @@ class AdaptiveVerificationManager:
         self._skip_probe_interval = _SKIP_DRAFTS_PROBE_INTERVAL
         self._skip_probe_warmup_steps = 0
         self._verify_probe_pending = False
+        self._pending_probe_mode: ProposalMode | None = None
+        self._pending_probe_round: int = 0
+        self._tree_graded = False
+        self._chain_graded = False
+        self._last_completed_stale_seq = 0
+        self._last_completed_stale_conf: np.ndarray | None = None
+        self._last_completed_stale_obs: np.ndarray | None = None
+        self._last_completed_stale_num_drafted: np.ndarray | None = None
+        self._last_completed_stale_valid_steps: np.ndarray | None = None
         self._mean_survival_ema: np.ndarray | None = None
+        self._mean_survival_ema_count: np.ndarray | None = None
+        self._mean_survival_ema_seq = 0
+        self._chain_mean_survival_ema: np.ndarray | None = None
+        self._chain_mean_survival_ema_count: np.ndarray | None = None
+        self._chain_mean_survival_ema_seq = 0
         self._cold_prior: np.ndarray | None = None
         self._cold_prior_gpu: torch.Tensor | None = None
+        self._chain_cold_prior: np.ndarray | None = None
+        self._chain_cold_prior_gpu: torch.Tensor | None = None
+        self._chain_confidence_probs: torch.Tensor | None = None
+        self._chain_ring: AsyncChainConfidenceRing | None = None
         self._tie_step = 0
         self._available_draft_slots: np.ndarray = np.empty(0, dtype=np.int32)
         self._copy_events: list[torch.Event] | None = None
         self._pending_resets: list[list[int]] = []
         self._stale_synced: list[bool] = []
+        self._stale_write_seq: list[int] = []
+        self._stale_seq_counter = 0
         self._gpu_confidence_observed: np.ndarray = np.empty(0, dtype=np.bool_)
         self._stale_observed: list[np.ndarray] = []
         self._gpu_valid_steps: np.ndarray = np.empty(0, dtype=np.int32)
         self._stale_valid_steps: list[np.ndarray] = []
         self._early_exit: DraftEarlyExit | None = None
-        self._early_exit_params_set_this_step: bool = False
+        self._early_exit_params_set_this_step = False
+        self._deferred_early_exit_updated = False
         self._draft_stop_threshold = 0.0
         self._stale_num_drafted: list[CpuGpuBuffer] = []
         self._stale_slots: list[np.ndarray] = []
@@ -407,6 +532,105 @@ class AdaptiveVerificationManager:
         return (
             self._batch_budget.draft_budget if self._batch_budget is not None else None
         )
+
+    @property
+    def pending_verify_layout(self) -> VerifyLayout | None:
+        return (
+            self._batch_budget.verify_layout if self._batch_budget is not None else None
+        )
+
+    @property
+    def pending_dp_forced_tree_zero(self) -> bool:
+        return (
+            self._batch_budget.is_dp_forced_tree_zero
+            if self._batch_budget is not None
+            else False
+        )
+
+    @property
+    def pending_is_probe_verify(self) -> bool:
+        return (
+            self._batch_budget.is_probe_verify
+            if self._batch_budget is not None
+            else False
+        )
+
+    def record_mode_graded(self, verify_layout: VerifyLayout) -> None:
+        """Record that a real positive-draft step completed rejection grading."""
+        if verify_layout == VerifyLayout.TREE:
+            self._tree_graded = True
+        elif verify_layout == VerifyLayout.ORDINARY_CHAIN:
+            self._chain_graded = True
+
+    @property
+    def mode_policy_state(self) -> ModePolicyState:
+        return self._mode_policy_state
+
+    @property
+    def forced_proposal_mode(self) -> ProposalMode | None:
+        return self._forced_proposal_mode
+
+    @property
+    def engine_legal_mode_mask(self) -> int:
+        mask = MODE_BIT_TREE if self.is_tree_mode else MODE_BIT_CHAIN
+        # Executable CHAIN legality is decoupled from probe completeness so
+        # cross-rank DP mask intersections with decode-only mixed-prefill ranks
+        # never collapse to zero; CostSurface2D falls back to shared base costs
+        # when dedicated chain probes are absent.
+        if self.supports_chain_mode:
+            mask |= MODE_BIT_CHAIN
+        if self.supports_skip_drafts:
+            mask |= MODE_BIT_SKIP
+        return mask
+
+    def sync_forced_proposal_mode(self, dp_size: int = 1) -> None:
+        """Ensure every TP and DP rank shares one authoritative forced mode."""
+        mode = get_tp_group().broadcast_object(self._forced_proposal_mode, src=0)
+        if dp_size > 1 and not should_skip_dp_coordination():
+            mode = get_dp_group().broadcast_object(mode, src=0)
+        if mode != self._forced_proposal_mode:
+            logger.warning(
+                "Unifying mismatched VLLM_SPEC_DECODE_MODE across ranks to %s.",
+                mode.name if mode is not None else "AUTO",
+            )
+        self._forced_proposal_mode = mode
+
+    def on_dp_reconfigured(self, new_dp_size: int) -> None:
+        """Reset distributed policy and ledger state at a drained DP resize."""
+        self._dp_size = max(1, int(new_dp_size))
+        self.uses_unified_mode_policy = bool(
+            self.supports_chain_mode
+            or (self.supports_skip_drafts and self._dp_size > 1)
+        )
+        self._batch_budget = None
+        self._slot_ledger.invalidate_all()
+        self._mode_policy_state = ModePolicyState(
+            incumbent=ProposalMode.TREE if self.is_tree_mode else ProposalMode.CHAIN
+        )
+        self._verify_probe_pending = False
+        self._pending_probe_mode = None
+        self._pending_probe_round = 0
+        self._tree_graded = False
+        self._chain_graded = False
+        self._deferred_early_exit_updated = False
+        self._consecutive_zero_verify_steps = 0
+        self._skip_probe_interval = _SKIP_DRAFTS_PROBE_INTERVAL
+
+    def clear_cost_surface(self) -> None:
+        """Drop calibrated cost tables/surface before a coordinated recapture."""
+        self.cost_tables = None
+        self._cost_surface = None
+
+    def broadcast_cost_surface(
+        self, dp_group: "GroupCoordinator", *, src: int = 0
+    ) -> None:
+        """Synchronize cost tables and 2D cost surface across DP ranks."""
+        cost_tables, cost_surface = dp_group.broadcast_object(
+            (self.cost_tables, self._cost_surface),
+            src=src,
+        )
+        self.cost_tables = cost_tables
+        self._cost_surface = cost_surface
 
     def __init__(
         self,
@@ -419,6 +643,9 @@ class AdaptiveVerificationManager:
         supports_skip_drafts: bool = False,
         is_tree_mode: bool = False,
         dp_size: int = 1,
+        supports_chain_mode: bool = False,
+        chain_num_drafts: int = 0,
+        supports_mixed_prefill_tree_verify: bool = True,
     ):
         self.req_states = req_states
         self.num_speculative_steps = req_states.num_speculative_steps
@@ -436,13 +663,24 @@ class AdaptiveVerificationManager:
             supports_skip_drafts=supports_skip_drafts,
             is_tree_mode=is_tree_mode,
             dp_size=dp_size,
+            supports_chain_mode=supports_chain_mode,
+            chain_num_drafts=chain_num_drafts,
+            supports_mixed_prefill_tree_verify=supports_mixed_prefill_tree_verify,
         )
         if self.is_tree_mode and self.num_speculative_steps > 0:
-            # Tree slots store cumulative arrival probabilities S(u), not all-1.
-            self._cold_prior = 0.8 ** np.arange(
-                self.num_speculative_steps, dtype=np.float32
+            # Tree slots store cumulative arrival probabilities S(u) for depth>=1
+            # draft nodes (symmetric with chain cold prior starting at 0.8^1).
+            self._cold_prior = _COLD_PRIOR_BASE ** np.arange(
+                1, self.num_speculative_steps + 1, dtype=np.float32
             )
             self._cold_prior_gpu = torch.from_numpy(self._cold_prior).to(device)
+        if self.supports_chain_mode:
+            self._chain_cold_prior = _COLD_PRIOR_BASE ** np.arange(
+                1, self.chain_num_drafts + 1, dtype=np.float32
+            )
+            self._chain_cold_prior_gpu = torch.from_numpy(self._chain_cold_prior).to(
+                device
+            )
         if self._is_tp_rank_0:
             self._live_slots = [
                 _LiveTimingSlot.create(device)
@@ -492,6 +730,8 @@ class AdaptiveVerificationManager:
         ]
         self._pending_resets = [[] for _ in range(num_slots)]
         self._stale_synced = [True] * num_slots
+        self._stale_write_seq = [0] * num_slots
+        self._stale_seq_counter = 0
         self._gpu_confidence_observed = np.zeros(max_num_reqs, dtype=np.bool_)
         self._stale_observed = [
             np.zeros(max_num_reqs, dtype=np.bool_) for _ in range(num_slots)
@@ -507,33 +747,80 @@ class AdaptiveVerificationManager:
         self._early_exit_params_set_this_step = False
         for slot in self._stale_confidences:
             slot.np[:] = self._cold_prior_val()
+        self._slot_ledger = ProposalSlotLedger(
+            max_num_reqs, strict_round_check=self.supports_chain_mode
+        )
+        if self.supports_chain_mode:
+            self._chain_confidence_probs = torch.empty(
+                (max_num_reqs, self.chain_num_drafts),
+                dtype=torch.float32,
+                device=device,
+            )
+            assert self._chain_cold_prior_gpu is not None
+            self._chain_confidence_probs.copy_(self._chain_cold_prior_gpu.unsqueeze(0))
+            self._chain_ring = AsyncChainConfidenceRing(
+                max_num_reqs,
+                self.chain_num_drafts,
+                num_slots,
+                device,
+                self._chain_cold_prior,
+            )
 
-    def _cold_prior_val(self) -> np.ndarray | float:
-        return self._cold_prior if self._cold_prior is not None else 1.0
+    def _cold_prior_val(self) -> np.ndarray:
+        if self._cold_prior is not None:
+            return self._cold_prior
+        return np.ones(self.num_speculative_steps, dtype=np.float32)
 
     def _reset_gpu_confidence_row(self, req_idx: int) -> None:
-        if (
-            self._cold_prior_gpu is not None
-            and self._confidence_probs.device == self._cold_prior_gpu.device
-        ):
+        if self._cold_prior_gpu is not None:
             self._confidence_probs[req_idx].copy_(self._cold_prior_gpu)
-        elif self._cold_prior is not None:
-            async_tensor_h2d(self._cold_prior, out=self._confidence_probs[req_idx])
         else:
             self._confidence_probs[req_idx].fill_(1.0)
+        if self._chain_confidence_probs is not None:
+            assert self._chain_cold_prior_gpu is not None
+            self._chain_confidence_probs[req_idx].copy_(self._chain_cold_prior_gpu)
+
+    def _assign_draft_token_budget(
+        self,
+        confidence_probs: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        capacities: torch.Tensor,
+        draft_budget: int,
+        *,
+        is_cumulative: bool,
+        tie_offset: int = 0,
+    ) -> None:
+        """Protected ranking seam used by both warmup and live serving."""
+        assign_draft_token_budget(
+            confidence_probs,
+            idx_mapping,
+            capacities,
+            draft_budget,
+            self._draft_survival,
+            is_cumulative=is_cumulative,
+            tie_offset=tie_offset,
+        )
 
     def warmup_budget_kernel(self) -> None:
         """JIT the draft-budget kernel so the first binding step doesn't compile."""
         capacities = self._batch_draft_capacity[:1].fill_(self.num_speculative_steps)
         idx_mapping = torch.zeros(1, dtype=torch.int64, device=capacities.device)
-        assign_draft_token_budget(
+        self._assign_draft_token_budget(
             self._confidence_probs,
             idx_mapping,
             capacities,
             1,
-            self._draft_survival,
             is_cumulative=self.is_tree_mode,
         )
+        if self._chain_confidence_probs is not None:
+            capacities.fill_(self.chain_num_drafts)
+            self._assign_draft_token_budget(
+                self._chain_confidence_probs,
+                idx_mapping,
+                capacities,
+                1,
+                is_cumulative=self.is_tree_mode,
+            )
 
     def enable_draft_early_exit(self, early_exit: "DraftEarlyExit") -> None:
         """Serve a drafter that stops early: each step, hand it its stopping
@@ -555,15 +842,8 @@ class AdaptiveVerificationManager:
         ]
         self._undrafted = UndraftedConfidence(max_num_reqs, self.num_speculative_steps)
 
-    def _ensure_stale_synced(self, slot_idx: int) -> None:
-        """Lazily wait for an in-flight D2H confidence copy right before read/reuse."""
-        if not self._copy_events or (
-            self._stale_synced and self._stale_synced[slot_idx]
-        ):
-            return
-        if not self._copy_events[slot_idx].query():
-            with gpu_sync_allowed():
-                self._copy_events[slot_idx].synchronize()
+    def _finalize_stale_slot(self, slot_idx: int) -> None:
+        """Apply deferred resets and publish a landed D2H confidence slot."""
         resets = self._pending_resets[slot_idx]
         if self._undrafted is not None:
             slots = self._stale_slots[slot_idx]
@@ -587,8 +867,146 @@ class AdaptiveVerificationManager:
             self._stale_valid_steps[slot_idx][resets] = self.num_speculative_steps
             resets.clear()
         self._stale_synced[slot_idx] = True
+        if (
+            slot_idx < len(self._stale_write_seq)
+            and self._stale_write_seq[slot_idx] > self._last_completed_stale_seq
+        ):
+            self._last_completed_stale_seq = self._stale_write_seq[slot_idx]
+            self._last_completed_stale_conf = self._stale_confidences[
+                slot_idx
+            ].np.copy()
+            self._last_completed_stale_obs = self._stale_observed[slot_idx].copy()
+            self._last_completed_stale_num_drafted = (
+                self._stale_num_drafted[slot_idx].np.copy()
+                if self._undrafted is not None
+                else None
+            )
+            self._last_completed_stale_valid_steps = self._stale_valid_steps[
+                slot_idx
+            ].copy()
+
+    def _drain_ready_stale_slots(self) -> None:
+        """Finalize every completed D2H ring slot without blocking the host."""
+        if not self._stale_synced:
+            return
+        for idx in range(len(self._stale_synced)):
+            if not self._stale_synced[idx] and (
+                not self._copy_events or self._copy_events[idx].query()
+            ):
+                self._finalize_stale_slot(idx)
+
+    def _ensure_stale_synced(self, slot_idx: int) -> None:
+        """Synchronize one specific ring slot on demand (non-hot-path helper)."""
+        if not self._copy_events or (
+            self._stale_synced and self._stale_synced[slot_idx]
+        ):
+            return
+        if not self._copy_events[slot_idx].query():
+            with gpu_sync_allowed():
+                self._copy_events[slot_idx].synchronize()
+        self._finalize_stale_slot(slot_idx)
+
+    def _latest_ready_stale_slot(self) -> int | None:
+        """Pick the most recently landed Tree stale snapshot without blocking."""
+        if (
+            not self._stale_write_seq
+            or not self._copy_events
+            or self._stale_seq_counter == 0
+        ):
+            return self._stale_idx
+        self._drain_ready_stale_slots()
+        best_idx = -1
+        best_seq = 0
+        for idx, seq in enumerate(self._stale_write_seq):
+            if seq > best_seq and self._stale_synced[idx]:
+                best_idx = idx
+                best_seq = seq
+        return best_idx if best_idx >= 0 else None
+
+    def _read_stale_tree_snapshot_with_seq(
+        self, slots: np.ndarray
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray | None,
+        np.ndarray | None,
+        int,
+    ]:
+        """Non-blocking read of `(conf, obs, num_drafted, valid_steps, seq)`."""
+        read_idx = self._latest_ready_stale_slot()
+        read_seq = (
+            self._stale_write_seq[read_idx]
+            if read_idx is not None and read_idx < len(self._stale_write_seq)
+            else 0
+        )
+        if (
+            self._last_completed_stale_conf is not None
+            and self._last_completed_stale_seq > read_seq
+        ):
+            assert self._last_completed_stale_obs is not None
+            conf = self._last_completed_stale_conf[slots]
+            obs = self._last_completed_stale_obs[slots]
+            nd = (
+                self._last_completed_stale_num_drafted[slots]
+                if self._last_completed_stale_num_drafted is not None
+                else None
+            )
+            vs = self._last_completed_stale_valid_steps
+            return conf, obs, nd, vs, self._last_completed_stale_seq
+        if read_idx is not None:
+            conf = self._stale_confidences[read_idx].np[slots]
+            obs = self._stale_observed[read_idx][slots]
+            nd = (
+                self._stale_num_drafted[read_idx].np[slots]
+                if self._undrafted is not None
+                else None
+            )
+            vs = self._stale_valid_steps[read_idx]
+            return conf, obs, nd, vs, read_seq
+        if self._last_completed_stale_conf is not None:
+            assert self._last_completed_stale_obs is not None
+            conf = self._last_completed_stale_conf[slots]
+            obs = self._last_completed_stale_obs[slots]
+            nd = (
+                self._last_completed_stale_num_drafted[slots]
+                if self._last_completed_stale_num_drafted is not None
+                else None
+            )
+            vs = self._last_completed_stale_valid_steps
+            return conf, obs, nd, vs, self._last_completed_stale_seq
+        # No completed async copy yet: return cold-prior snapshot with zero sync.
+        cold = self._cold_prior_val()
+        conf = np.broadcast_to(
+            cold[None, :], (len(slots), self.num_speculative_steps)
+        ).copy()
+        obs = np.zeros(len(slots), dtype=np.bool_)
+        nd = (
+            np.full(len(slots), self.num_speculative_steps, dtype=np.int32)
+            if self._undrafted is not None
+            else None
+        )
+        return conf, obs, nd, None, 0
+
+    def _read_stale_chain_snapshot_with_seq(
+        self, slots: np.ndarray, width: int
+    ) -> tuple[np.ndarray, np.ndarray, int]:
+        """Non-blocking read of `(chain_conf[B, width], chain_obs[B], seq)`."""
+        assert self._chain_ring is not None
+        return self._chain_ring.read_snapshot_with_seq(slots, width)
+
+    def _read_stale_chain_snapshot(
+        self, slots: np.ndarray, width: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Non-blocking read of `(chain_conf[B, width], chain_obs[B])`."""
+        conf, obs, _ = self._read_stale_chain_snapshot_with_seq(slots, width)
+        return conf, obs
+
+    def remove_request(self, req_idx: int) -> None:
+        """Invalidate per-slot proposal ownership on finish or preemption."""
+        self._slot_ledger.reset_slot(req_idx)
 
     def add_request(self, req_idx: int) -> None:
+        self._slot_ledger.reset_slot(req_idx)
         self._gpu_confidence_observed[req_idx] = False
         self._gpu_valid_steps[req_idx] = self.num_speculative_steps
         if self._undrafted is not None:
@@ -603,6 +1021,18 @@ class AdaptiveVerificationManager:
                 self._stale_valid_steps[i][req_idx] = self.num_speculative_steps
             else:
                 self._pending_resets[i].append(req_idx)
+        if self._last_completed_stale_conf is not None:
+            assert self._last_completed_stale_obs is not None
+            assert self._last_completed_stale_valid_steps is not None
+            self._last_completed_stale_conf[req_idx] = cold
+            self._last_completed_stale_obs[req_idx] = False
+            if self._last_completed_stale_num_drafted is not None:
+                self._last_completed_stale_num_drafted[req_idx] = (
+                    self.num_speculative_steps
+                )
+            self._last_completed_stale_valid_steps[req_idx] = self.num_speculative_steps
+        if self._chain_ring is not None:
+            self._chain_ring.reset_slot(req_idx)
         self._reset_gpu_confidence_row(req_idx)
         self._available_draft_slots[req_idx] = self.num_speculative_steps
 
@@ -616,6 +1046,7 @@ class AdaptiveVerificationManager:
         *,
         max_probe_reqs: int | None = None,
         enable_skip_probes: bool = True,
+        enable_chain_probes: bool | None = None,
         committed_kv_blocks: int = 0,
         kv_block_size: int = 16,
         kv_group_capacities: (
@@ -624,29 +1055,31 @@ class AdaptiveVerificationManager:
         max_model_len: int | None = None,
         max_swa_window: int = 0,
         has_full_attn: bool = True,
-    ) -> Iterator[dict[str, int | bool]]:
+    ) -> Iterator[AVProbeBatch]:
         """Dummy-run kwargs whose step timings seed the 2D live cost surface."""
         max_num_tokens = self.req_states.max_num_batched_tokens
         max_num_reqs = self.req_states.max_num_reqs
         if max_probe_reqs is not None:
             max_num_reqs = min(max_num_reqs, max(1, int(max_probe_reqs)))
         decode_width = self.num_speculative_steps + self.num_bonus_tokens
-        eff_max_model_len = int(
-            max_model_len
+        do_chain_probes = (
+            self.supports_chain_mode
+            if enable_chain_probes is None
+            else bool(enable_chain_probes and self.supports_chain_mode)
+        )
+        eff_max_model_len = (
+            int(max_model_len)
             if max_model_len is not None
             else self.req_states.max_model_len
         )
 
-        l1 = max(
-            0,
-            min(
-                envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN,
-                eff_max_model_len - decode_width - 1,
-            ),
-        )
+        l1 = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
+        if eff_max_model_len is not None:
+            l1 = max(0, min(l1, eff_max_model_len - decode_width - 1))
         page_size = max(1, int(kv_block_size))
+        l0_chain = min(64, l1)
         if not self.is_tree_mode:
-            l0 = min(64, l1)
+            l0 = l0_chain
         elif l1 > 2 * page_size:
             # Anchor L0 two tokens before a KV page boundary so startup tree
             # commit probes exercise cross-page writes without collapsing l1-l0.
@@ -670,20 +1103,22 @@ class AdaptiveVerificationManager:
             )
         )
 
-        def _max_query_len(num_reqs: int, ctx_len: int, *, cap_to_decode: bool) -> int:
-            if num_reqs <= 0:
-                return 0
-            q = decode_width if cap_to_decode else max_num_tokens
-            if eff_max_model_len > 0:
-                q = min(q, eff_max_model_len - ctx_len)
-            if caps:
-                for grp_blocks, grp_page_sz, grp_win in caps:
-                    blocks_per_req = grp_blocks // num_reqs
-                    if blocks_per_req < 1:
-                        return 0
-                    eff_len = min(ctx_len, grp_win) if grp_win > 0 else ctx_len
-                    q = min(q, blocks_per_req * grp_page_sz - eff_len)
-            return max(0, q)
+        def _max_query_len(
+            num_reqs: int,
+            ctx_len: int,
+            *,
+            cap_to_decode: bool,
+            width: int = decode_width,
+        ) -> int:
+            return max_probe_query_len(
+                num_reqs,
+                ctx_len,
+                cap_to_decode=cap_to_decode,
+                width=width,
+                max_num_tokens=max_num_tokens,
+                eff_max_model_len=eff_max_model_len,
+                caps=caps,
+            )
 
         def _legal_graph_intervals(
             ctx_len: int,
@@ -710,7 +1145,9 @@ class AdaptiveVerificationManager:
                 prev = cap
             return out
 
-        emitted: set[tuple[int, int, int, bool]] = set()
+        emitted: set[tuple[int, int, int, bool, bool | None, ProposalMode | None]] = (
+            set()
+        )
 
         def _emit_once(
             num_tokens: int,
@@ -719,8 +1156,17 @@ class AdaptiveVerificationManager:
             replays: int = _PROFILE_2D_REPLAYS,
             *,
             allow_skip_drafts: bool = False,
-        ) -> Iterator[dict[str, int | bool]]:
-            key = (num_tokens, num_reqs, ctx_len, allow_skip_drafts)
+            probe_tree_verify: bool | None = None,
+            probe_proposal_mode: ProposalMode | None = None,
+        ) -> Iterator[AVProbeBatch]:
+            key = (
+                num_tokens,
+                num_reqs,
+                ctx_len,
+                allow_skip_drafts,
+                probe_tree_verify,
+                probe_proposal_mode,
+            )
             if (
                 key in emitted
                 or num_reqs < 1
@@ -732,21 +1178,30 @@ class AdaptiveVerificationManager:
             if num_tokens > num_reqs * q_lim:
                 return
             emitted.add(key)
-            extra = {"allow_skip_drafts": True} if allow_skip_drafts else {}
+            batch: AVProbeBatch = {
+                "num_tokens": num_tokens,
+                "num_reqs": num_reqs,
+                "context_len": ctx_len,
+            }
+            if allow_skip_drafts:
+                batch["allow_skip_drafts"] = True
+            if probe_tree_verify is not None:
+                batch["probe_tree_verify"] = bool(probe_tree_verify)
+            if probe_proposal_mode is not None:
+                batch["probe_proposal_mode"] = probe_proposal_mode
+            elif do_chain_probes:
+                batch["probe_proposal_mode"] = (
+                    ProposalMode.SKIP if allow_skip_drafts else ProposalMode.TREE
+                )
             for _ in range(replays):
-                yield {
-                    "num_tokens": num_tokens,
-                    "num_reqs": num_reqs,
-                    "context_len": ctx_len,
-                    **extra,
-                }
+                yield batch.copy()
 
         self._capture_sizes = tuple(capture_sizes)
         cg_limit = self._cudagraph_limit = capture_sizes[-1] if capture_sizes else 0
         max_decode_tokens = min(max_num_tokens, max_num_reqs * decode_width)
         tail_limit = (
             min(max_num_tokens, max_num_reqs * eff_max_model_len)
-            if eff_max_model_len > 0
+            if eff_max_model_len is not None and eff_max_model_len > 0
             else max_num_tokens
         )
         tail_sizes: set[int] = set()
@@ -772,9 +1227,10 @@ class AdaptiveVerificationManager:
                 picked.add(min(rows, key=lambda r: abs(r[0] - b_mid)))
             replays = _PROFILE_2D_REPLAYS if len(picked) > 1 else _PROFILE_REPLAYS
             for b, lo, hi in sorted(picked):
-                yield from _emit_once(hi, b, l0, replays)
+                b_replays = _PROFILE_REPLAYS if b == 1 else replays
+                yield from _emit_once(hi, b, l0, b_replays)
                 if lo < hi and b == widest[0]:
-                    yield from _emit_once(lo, b, l0, replays)
+                    yield from _emit_once(lo, b, l0, b_replays)
 
         # 2. Deliberate Eager anchors at L0: inside-CG over-width + geometric tail.
         if cg_limit > 0:
@@ -807,7 +1263,8 @@ class AdaptiveVerificationManager:
             for b in tail_reqs:
                 yield from _emit_once(num_tokens, b, l0)
 
-        # 3. Bypass draft cost (allow_skip_drafts=True) on log-spaced captured sizes.
+        # 3. Bypass draft cost (allow_skip_drafts=True) on log-spaced sizes.
+        l0_skip = l0_chain if do_chain_probes else l0
         if enable_skip_probes and capture_sizes:
             skip_tokens = sorted(
                 {
@@ -815,122 +1272,141 @@ class AdaptiveVerificationManager:
                     for t in capture_sizes
                     if t <= max_num_reqs
                     and (t == max_num_reqs or (t & (t - 1)) == 0)
-                    and _max_query_len(t, l0, cap_to_decode=True) >= 1
+                    and _max_query_len(t, l0_skip, cap_to_decode=True) >= 1
                 }
+                | (
+                    {max_num_reqs}
+                    if max_num_reqs <= max_num_tokens
+                    and _max_query_len(max_num_reqs, l0_skip, cap_to_decode=True) >= 1
+                    else set()
+                )
                 or {capture_sizes[0]}
             )
             for num_tokens in skip_tokens:
                 b_skip = min(num_tokens, max_num_reqs)
                 while b_skip >= 1 and num_tokens > b_skip * _max_query_len(
-                    b_skip, l0, cap_to_decode=True
+                    b_skip, l0_skip, cap_to_decode=True
                 ):
                     b_skip -= 1
                 if b_skip >= 1:
                     yield from _emit_once(
-                        num_tokens, b_skip, l0, allow_skip_drafts=True
+                        num_tokens,
+                        b_skip,
+                        l0_skip,
+                        allow_skip_drafts=True,
+                        probe_tree_verify=False if do_chain_probes else None,
+                        probe_proposal_mode=(
+                            ProposalMode.SKIP if do_chain_probes else None
+                        ),
                     )
 
+        # 3b. Factorized ordinary-chain verify + chain draft probes for dual
+        # `{Tree, Chain, Skip}` speculators.
+        chain_width = self.chain_num_drafts + self.num_bonus_tokens
+        if do_chain_probes:
+            yield from emit_chain_l0_probes(
+                max_num_reqs=max_num_reqs,
+                max_num_tokens=max_num_tokens,
+                chain_width=chain_width,
+                l0=l0_chain,
+                cg_limit=cg_limit,
+                capture_sizes=capture_sizes,
+                replays=_PROFILE_2D_REPLAYS,
+                max_query_len_fn=lambda b, c: _max_query_len(
+                    b, c, cap_to_decode=True, width=chain_width
+                ),
+                emit_once=_emit_once,
+            )
+
         # 4. Matched long-context anchors (optional L_mid for mixed SWA+Full, plus L1).
-        if l1 <= l0 or not capture_sizes:
+        if not capture_sizes:
             return
 
-        def _max_reqs_for_ctx(ctx_len: int) -> int:
-            cap = max_num_reqs
-            for grp_blocks, grp_page_sz, grp_win in caps:
-                eff_len = min(ctx_len, grp_win) if grp_win > 0 else ctx_len
-                blocks_per_req = max(1, cdiv(eff_len + decode_width, grp_page_sz))
-                cap = min(cap, grp_blocks // blocks_per_req)
-            return cap
-
-        max_l1_reqs = _max_reqs_for_ctx(l1)
-        if max_l1_reqs < 1 and caps:
-            full_caps = [(gb, ps) for gb, ps, gw in caps if gw == 0] or [
-                (gb, ps) for gb, ps, _ in caps
-            ]
-            stepped_l1 = (
-                min(min(gb * ps for gb, ps in full_caps), eff_max_model_len)
-                - decode_width
-                - 1
+        if (
+            l1 > l0
+            and (
+                tree_ctx := resolve_long_profile_context(
+                    width=decode_width,
+                    base_l1=l1,
+                    anchor_l0=l0,
+                    max_num_reqs=max_num_reqs,
+                    max_num_tokens=max_num_tokens,
+                    eff_max_model_len=eff_max_model_len,
+                    caps=caps,
+                    max_swa_window=max_swa_window,
+                    has_full_attn=has_full_attn,
+                    require_full_width=True,
+                )
             )
-            if stepped_l1 >= max(4 * l0, 512):
-                l1 = stepped_l1
-                max_l1_reqs = _max_reqs_for_ctx(l1)
-        if max_l1_reqs < 1:
-            return
+            is not None
+        ):
+            t_l1, t_l_mid, t_l1_serial = tree_ctx
+            l1_graphs = _legal_graph_intervals(t_l1)
+            if l1_graphs:
+                l1_serial_by_cap = (
+                    {
+                        c: rows[0]
+                        for c, rows in _legal_graph_intervals(t_l1_serial)
+                        if rows[0][0] == 1
+                    }
+                    if t_l1_serial > t_l1
+                    else {}
+                )
+                selected_caps = select_l1_probe_buckets(l1_graphs, decode_width)
+                for cap, rows in l1_graphs:
+                    if cap not in selected_caps:
+                        continue
+                    for b, _lo, hi in sorted({rows[0], rows[-1]}):
+                        if b == 1 and cap in l1_serial_by_cap:
+                            tok_hi = l1_serial_by_cap[cap][2]
+                            ctx_hi = t_l1_serial
+                        else:
+                            tok_hi = hi
+                            ctx_hi = t_l1
+                        yield from _emit_once(tok_hi, b, l0)
+                        if t_l_mid > l0:
+                            yield from _emit_once(tok_hi, b, t_l_mid)
+                        yield from _emit_once(tok_hi, b, ctx_hi)
 
-        min_post_span = max(256, (max_swa_window - l0) // 2)
-        if has_full_attn and max_swa_window > l0 and l1 < 2 * max_swa_window:
-            stretched_l1 = min(2 * max_swa_window, eff_max_model_len - decode_width - 1)
-            if (
-                stretched_l1 > l1
-                and stretched_l1 - max_swa_window >= min_post_span
-                and _max_reqs_for_ctx(stretched_l1) >= 2
-            ):
-                l1 = stretched_l1
-                max_l1_reqs = _max_reqs_for_ctx(l1)
-        l_mid = (
-            max_swa_window
-            if (
-                has_full_attn
-                and max_swa_window > l0
-                and l1 - max_swa_window >= min_post_span
-                and _max_reqs_for_ctx(max_swa_window) >= 1
+        if do_chain_probes:
+            raw_l1 = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
+            chain_ctx = resolve_long_profile_context(
+                width=chain_width,
+                base_l1=raw_l1,
+                anchor_l0=l0_chain,
+                max_num_reqs=max_num_reqs,
+                max_num_tokens=max_num_tokens,
+                eff_max_model_len=eff_max_model_len,
+                caps=caps,
+                max_swa_window=max_swa_window,
+                has_full_attn=has_full_attn,
+                require_full_width=False,
             )
-            else l0
-        )
-
-        l1_serial = l1
-        cand_serial = min(4 * l1, 32768, eff_max_model_len - decode_width - 1)
-        if cand_serial > l1 and _max_reqs_for_ctx(cand_serial) >= 1:
-            l1_serial = cand_serial
-
-        l1_graphs = _legal_graph_intervals(l1)
-        if not l1_graphs:
-            return
-        l1_serial_by_cap = (
-            {
-                c: rows[0]
-                for c, rows in _legal_graph_intervals(l1_serial)
-                if rows[0][0] == 1
-            }
-            if l1_serial > l1
-            else {}
-        )
-        if len(l1_graphs) <= 8:
-            selected_caps = {c for c, _ in l1_graphs}
-        else:
-            first_ge_d = next((c for c, _ in l1_graphs if c >= decode_width), 0)
-            selected_caps = {
-                c
-                for c, _ in l1_graphs
-                if c <= 4 or c == first_ge_d or (c & (c - 1)) == 0
-            }
-            above_caps = [c for c, _ in l1_graphs if c > max(4, first_ge_d)]
-            if above_caps:
-                selected_caps.add(above_caps[0])
-                selected_caps.add(above_caps[-1])
-                last = above_caps[0]
-                for c in above_caps[1:-1]:
-                    if c in selected_caps:
-                        last = c
-                    elif c >= (last * 3) // 2:
-                        selected_caps.add(c)
-                        last = c
-
-        for cap, rows in l1_graphs:
-            if cap not in selected_caps:
-                continue
-            for b, _lo, hi in sorted({rows[0], rows[-1]}):
-                if b == 1 and cap in l1_serial_by_cap:
-                    tok_hi = l1_serial_by_cap[cap][2]
-                    ctx_hi = l1_serial
-                else:
-                    tok_hi = hi
-                    ctx_hi = l1
-                yield from _emit_once(tok_hi, b, l0)
-                if l_mid > l0:
-                    yield from _emit_once(tok_hi, b, l_mid)
-                yield from _emit_once(tok_hi, b, ctx_hi)
+            if chain_ctx is not None:
+                c_l1, c_l_mid, c_l1_serial = chain_ctx
+                yield from emit_chain_l1_probes(
+                    max_num_reqs=max_num_reqs,
+                    max_num_tokens=max_num_tokens,
+                    chain_width=chain_width,
+                    l0=l0_chain,
+                    l_mid=c_l_mid,
+                    l1=c_l1,
+                    l1_serial=c_l1_serial,
+                    capture_sizes=capture_sizes,
+                    replays=_PROFILE_2D_REPLAYS,
+                    max_query_len_fn=lambda b, c: _max_query_len(
+                        b, c, cap_to_decode=True, width=chain_width
+                    ),
+                    emit_once=_emit_once,
+                    cg_limit=cg_limit,
+                    max_ctx_len_fn=lambda b, q: max_probe_ctx_for_query(
+                        b,
+                        q,
+                        c_l1,
+                        eff_max_model_len=eff_max_model_len,
+                        caps=caps,
+                    ),
+                )
 
     def set_initial_cost_curves(
         self,
@@ -942,11 +1418,19 @@ class AdaptiveVerificationManager:
         draft_curve: list[tuple[int, float]] = []
         verify_curve: list[tuple[int, float]] = []
         if self._is_tp_rank_0:
-            verify_samples = [s for s in samples if not s.skip_drafts] or samples
+            has_tree_samples = any(s.tree_verify and not s.skip_drafts for s in samples)
+            verify_samples = [
+                s
+                for s in samples
+                if not s.skip_drafts
+                and not (
+                    has_tree_samples and s.proposal_mode == int(ProposalMode.CHAIN)
+                )
+            ] or samples
             ref_ctx = select_ref_context_len(verify_samples)
             draft_curve = median_curve(
                 (s.num_reqs, s.drafter_ms)
-                for s in samples
+                for s in verify_samples
                 if s.full_cudagraph and s.context_len == ref_ctx and not s.skip_drafts
             )
             if not draft_curve:
@@ -957,7 +1441,7 @@ class AdaptiveVerificationManager:
                 )
             verify_curve = median_curve(
                 (s.num_target_tokens, s.forward_ms)
-                for s in samples
+                for s in verify_samples
                 if (
                     s.context_len == ref_ctx
                     or (not s.full_cudagraph and s.context_len <= ref_ctx)
@@ -980,6 +1464,11 @@ class AdaptiveVerificationManager:
                 else None
             )
             self._cost_surface = get_tp_group().broadcast_object(surface, src=0)
+        if self._dp_size > 1 and not should_skip_dp_coordination():
+            # Agree on one fitted cost surface and pad_cost_ratio across all
+            # DP ranks once at startup so DP refill/timing never diverge.
+            self.broadcast_cost_surface(get_dp_group(), src=0)
+        self.sync_forced_proposal_mode(dp_size=self._dp_size)
 
     def set_cost_curves(
         self,
@@ -1029,17 +1518,56 @@ class AdaptiveVerificationManager:
         self._live_step_count += 1
         if self._live_step_count <= _LIVE_EMA_WARMUP_STEPS:
             return
-        if slot.pred_verify_ctx_ms > 0.0:
-            self._kappa_verify, self._kappa_ctx = _update_kappa_pair_ema(
-                self._kappa_verify,
-                self._kappa_ctx,
-                actual_v,
-                slot.pred_verify_base_ms,
-                slot.pred_verify_ctx_ms,
+        slot_v_layout = slot.verify_layout
+        slot_p_mode = slot.proposal_mode
+        is_full_cg = slot.is_full_cudagraph
+        is_chain_verify = (
+            self.supports_chain_mode and slot_v_layout == VerifyLayout.ORDINARY_CHAIN
+        )
+        is_zero_verify = (
+            self.supports_chain_mode and slot_v_layout == VerifyLayout.ORDINARY_ZERO
+        )
+        if is_zero_verify or is_chain_verify:
+            if is_full_cg:
+                if is_zero_verify:
+                    self._zero_full_timed = True
+                    self._kappa_verify_zero, self._kappa_ctx_chain = (
+                        self._update_verify_kappa(
+                            self._kappa_verify_zero,
+                            self._kappa_ctx_chain,
+                            actual_v,
+                            slot,
+                        )
+                    )
+                else:
+                    self._chain_full_timed = True
+                    self._kappa_verify_chain, self._kappa_ctx_chain = (
+                        self._update_verify_kappa(
+                            self._kappa_verify_chain,
+                            self._kappa_ctx_chain,
+                            actual_v,
+                            slot,
+                        )
+                    )
+            else:
+                self._chain_eager_timed = True
+                self._kappa_verify_chain_eager, self._kappa_ctx_chain_eager = (
+                    self._update_verify_kappa(
+                        self._kappa_verify_chain_eager,
+                        self._kappa_ctx_chain_eager,
+                        actual_v,
+                        slot,
+                    )
+                )
+        elif is_full_cg:
+            self._tree_full_timed = True
+            self._kappa_verify, self._kappa_ctx = self._update_verify_kappa(
+                self._kappa_verify, self._kappa_ctx, actual_v, slot
             )
         else:
-            self._kappa_verify = _update_kappa_ema(
-                self._kappa_verify, actual_v, slot.pred_verify_ms
+            self._tree_eager_timed = True
+            self._kappa_verify_eager, self._kappa_ctx_eager = self._update_verify_kappa(
+                self._kappa_verify_eager, self._kappa_ctx_eager, actual_v, slot
             )
         if had_commit and self._cost_surface is not None:
             pred_c = float(
@@ -1049,20 +1577,278 @@ class AdaptiveVerificationManager:
                     kappa_commit=1.0,
                 )
             )
-            self._kappa_commit = _update_kappa_ema(self._kappa_commit, actual_c, pred_c)
-        if not slot.skipped_drafts:
-            if slot.pred_draft_ctx_ms > 0.0:
-                self._kappa_draft, self._kappa_draft_ctx = _update_kappa_pair_ema(
-                    self._kappa_draft,
-                    self._kappa_draft_ctx,
-                    actual_d,
-                    slot.pred_draft_base_ms,
-                    slot.pred_draft_ctx_ms,
+            self._kappa_commit = update_kappa_ema(self._kappa_commit, actual_c, pred_c)
+        if (
+            slot_p_mode == ProposalMode.SKIP
+            and self._cost_surface is not None
+            and self._cost_surface.has_skip_draft_probes
+            and slot.pred_draft_ms > 0.0
+        ):
+            self._skip_draft_timed = True
+            self._kappa_draft_skip = update_kappa_ema(
+                self._kappa_draft_skip, actual_d, slot.pred_draft_ms
+            )
+        elif (
+            self.supports_chain_mode
+            and slot_p_mode == ProposalMode.CHAIN
+            and not slot.skipped_drafts
+        ):
+            self._chain_draft_timed = True
+            self._kappa_draft_chain, self._kappa_draft_ctx = self._update_draft_kappa(
+                self._kappa_draft_chain, self._kappa_draft_ctx, actual_d, slot
+            )
+        elif not slot.skipped_drafts:
+            self._tree_draft_timed = True
+            self._kappa_draft, self._kappa_draft_ctx = self._update_draft_kappa(
+                self._kappa_draft, self._kappa_draft_ctx, actual_d, slot
+            )
+
+    @staticmethod
+    def _update_draft_kappa(
+        base_k: float,
+        ctx_k: float,
+        actual_d: float,
+        slot: _LiveTimingSlot,
+    ) -> tuple[float, float]:
+        """Update base/context draft kappa EMA pair from one timing slot."""
+        if slot.pred_draft_ctx_ms > 0.0:
+            return update_kappa_pair_ema(
+                base_k,
+                ctx_k,
+                actual_d,
+                slot.pred_draft_base_ms,
+                slot.pred_draft_ctx_ms,
+            )
+        return update_kappa_ema(base_k, actual_d, slot.pred_draft_ms), ctx_k
+
+    @staticmethod
+    def _update_verify_kappa(
+        base_k: float,
+        ctx_k: float,
+        actual_v: float,
+        slot: _LiveTimingSlot,
+    ) -> tuple[float, float]:
+        """Update base/context verify kappa EMA pair from one timing slot."""
+        if slot.pred_verify_ctx_ms > 0.0:
+            return update_kappa_pair_ema(
+                base_k,
+                ctx_k,
+                actual_v,
+                slot.pred_verify_base_ms,
+                slot.pred_verify_ctx_ms,
+            )
+        return update_kappa_ema(base_k, actual_v, slot.pred_verify_ms), ctx_k
+
+    def _resolve_verify_layout(
+        self,
+        verify_layout: VerifyLayout | None,
+        tree_verify: bool | None,
+    ) -> VerifyLayout:
+        if verify_layout is not None:
+            return verify_layout
+        if tree_verify is True:
+            return VerifyLayout.TREE
+        if tree_verify is False:
+            return VerifyLayout.ORDINARY_ZERO
+        return VerifyLayout.TREE if self.is_tree_mode else VerifyLayout.ORDINARY_CHAIN
+
+    def _resolve_proposal_mode(
+        self,
+        proposal_mode: ProposalMode | None,
+        skipped_drafts: bool,
+    ) -> ProposalMode:
+        if proposal_mode is not None:
+            return proposal_mode
+        if skipped_drafts:
+            return ProposalMode.SKIP
+        return ProposalMode.TREE if self.is_tree_mode else ProposalMode.CHAIN
+
+    def _resolve_kappas(
+        self,
+        eff_layout: VerifyLayout,
+        eff_prop: ProposalMode,
+        apply_kappa: bool,
+    ) -> tuple[float, float, float, float, float, float, float]:
+        if not apply_kappa:
+            return 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
+        # Unvisited sibling modes inherit observed live drift from the visited
+        # regime so an inactive mode never stays frozen at 1.0 while the active
+        # mode absorbs shared runtime overhead (sampler + memory contention).
+        chain_or_zero_timed = self._chain_full_timed or self._zero_full_timed
+        chain_v_full = (
+            self._kappa_verify_chain
+            if self._chain_full_timed
+            else (
+                self._kappa_verify_zero
+                if self._zero_full_timed
+                else (
+                    self._kappa_verify
+                    if self._tree_full_timed
+                    else self._kappa_verify_chain
                 )
-            else:
-                self._kappa_draft = _update_kappa_ema(
-                    self._kappa_draft, actual_d, slot.pred_draft_ms
+            )
+        )
+        chain_c_full = (
+            self._kappa_ctx_chain
+            if (chain_or_zero_timed or not self._tree_full_timed)
+            else self._kappa_ctx
+        )
+        chain_v_eager = (
+            self._kappa_verify_chain_eager
+            if (self._chain_eager_timed or not self._tree_eager_timed)
+            else self._kappa_verify_eager
+        )
+        chain_c_eager = (
+            self._kappa_ctx_chain_eager
+            if (self._chain_eager_timed or not self._tree_eager_timed)
+            else self._kappa_ctx_eager
+        )
+        tree_v_full = (
+            self._kappa_verify
+            if self._tree_full_timed
+            else (
+                self._kappa_verify_chain
+                if self._chain_full_timed
+                else (
+                    self._kappa_verify_zero
+                    if self._zero_full_timed
+                    else self._kappa_verify
                 )
+            )
+        )
+        tree_c_full = (
+            self._kappa_ctx
+            if (self._tree_full_timed or not chain_or_zero_timed)
+            else self._kappa_ctx_chain
+        )
+        tree_v_eager = (
+            self._kappa_verify_eager
+            if (self._tree_eager_timed or not self._chain_eager_timed)
+            else self._kappa_verify_chain_eager
+        )
+        tree_c_eager = (
+            self._kappa_ctx_eager
+            if (self._tree_eager_timed or not self._chain_eager_timed)
+            else self._kappa_ctx_chain_eager
+        )
+        zero_v_full = (
+            self._kappa_verify_zero
+            if self._zero_full_timed
+            else (
+                self._kappa_verify_chain
+                if self._chain_full_timed
+                else (
+                    self._kappa_verify
+                    if self._tree_full_timed
+                    else self._kappa_verify_zero
+                )
+            )
+        )
+        if self.supports_chain_mode and eff_layout == VerifyLayout.ORDINARY_ZERO:
+            kappa_v = zero_v_full
+            kappa_c = chain_c_full
+            kappa_v_eager = chain_v_eager
+            kappa_c_eager = chain_c_eager
+        elif self.supports_chain_mode and eff_layout == VerifyLayout.ORDINARY_CHAIN:
+            kappa_v = chain_v_full
+            kappa_c = chain_c_full
+            kappa_v_eager = chain_v_eager
+            kappa_c_eager = chain_c_eager
+        else:
+            kappa_v = tree_v_full
+            kappa_c = tree_c_full
+            kappa_v_eager = tree_v_eager
+            kappa_c_eager = tree_c_eager
+        if self.supports_chain_mode and eff_prop == ProposalMode.CHAIN:
+            kappa_d = (
+                self._kappa_draft_chain
+                if (self._chain_draft_timed or not self._tree_draft_timed)
+                else self._kappa_draft
+            )
+        else:
+            kappa_d = (
+                self._kappa_draft
+                if (self._tree_draft_timed or not self._chain_draft_timed)
+                else self._kappa_draft_chain
+            )
+        kappa_d_skip = (
+            self._kappa_draft_skip
+            if self._skip_draft_timed
+            else (
+                self._kappa_draft_chain
+                if self._chain_draft_timed
+                else (
+                    self._kappa_draft
+                    if self._tree_draft_timed
+                    else self._kappa_draft_skip
+                )
+            )
+        )
+        return (
+            kappa_v,
+            kappa_c,
+            kappa_v_eager,
+            kappa_c_eager,
+            kappa_d,
+            self._kappa_draft_ctx,
+            kappa_d_skip,
+        )
+
+    def _prepare_tree_survival_with_seq(
+        self,
+        slots: np.ndarray,
+        *,
+        max_steps: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, int]:
+        """Read and clean the tree survival snapshot for `slots` with its seq."""
+        raw_tree, obs_opt, nd_opt, vs_entry, snap_seq = (
+            self._read_stale_tree_snapshot_with_seq(slots)
+        )
+        eff_cap = (
+            self.num_speculative_steps
+            if max_steps is None
+            else min(int(max_steps), self.num_speculative_steps)
+        )
+        if vs_entry is None:
+            slot_valid = np.full(len(slots), eff_cap, dtype=np.int32)
+        else:
+            slot_valid = np.minimum(vs_entry[slots], eff_cap)
+        width = (
+            self.num_speculative_steps
+            if max_steps is None
+            else int(slot_valid.max(initial=0))
+        )
+        if width <= 0:
+            return (
+                np.zeros((len(slots), 0), dtype=np.float32),
+                obs_opt,
+                slot_valid,
+                nd_opt,
+                snap_seq,
+            )
+        clean = sanitize_probabilities(raw_tree[:, :width])
+        if self._undrafted is not None and nd_opt is not None:
+            clean = fill_undrafted(
+                clean, nd_opt, self._undrafted.mean(slots)[:, :width]
+            )
+        valid_cols = np.arange(width)[None, :] < slot_valid[:, None]
+        clean = np.where(valid_cols, clean, 0.0)
+        surv = (
+            clean if self.is_tree_mode else np.cumprod(clean, axis=1, dtype=np.float32)
+        )
+        return surv, obs_opt, slot_valid, nd_opt, snap_seq
+
+    def _prepare_tree_survival(
+        self,
+        slots: np.ndarray,
+        *,
+        max_steps: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+        """Read and clean the tree survival snapshot for `slots`."""
+        surv, obs_opt, slot_valid, nd_opt, _ = self._prepare_tree_survival_with_seq(
+            slots, max_steps=max_steps
+        )
+        return surv, obs_opt, slot_valid, nd_opt
 
     def abort_live_timing(self) -> None:
         """Clear any uncompleted live-timing slot on non-eligible steps."""
@@ -1076,7 +1862,12 @@ class AdaptiveVerificationManager:
         skipped_drafts: bool = False,
         *,
         context_lens: np.ndarray | None = None,
+        draft_context_lens: np.ndarray | None = None,
         tree_verify: bool | None = None,
+        verify_layout: VerifyLayout | None = None,
+        proposal_mode: ProposalMode | None = None,
+        is_full_cudagraph: bool = True,
+        defer_proposal_plan: bool = False,
     ) -> None:
         """Start non-blocking same-stream timing for a real target forward."""
         if self.cost_tables is None or num_reqs <= 0 or num_tokens <= 0:
@@ -1097,17 +1888,51 @@ class AdaptiveVerificationManager:
         if sync_step % _LIVE_TP_SYNC_INTERVAL == 0:
             (
                 self._kappa_verify,
+                self._kappa_verify_eager,
+                self._kappa_verify_chain,
+                self._kappa_verify_chain_eager,
+                self._kappa_verify_zero,
                 self._kappa_ctx,
+                self._kappa_ctx_eager,
+                self._kappa_ctx_chain,
+                self._kappa_ctx_chain_eager,
                 self._kappa_draft,
+                self._kappa_draft_chain,
                 self._kappa_draft_ctx,
+                self._kappa_draft_skip,
                 self._kappa_commit,
+                self._tree_full_timed,
+                self._tree_eager_timed,
+                self._chain_full_timed,
+                self._chain_eager_timed,
+                self._zero_full_timed,
+                self._tree_draft_timed,
+                self._chain_draft_timed,
+                self._skip_draft_timed,
             ) = get_tp_group().broadcast_object(
                 (
                     self._kappa_verify,
+                    self._kappa_verify_eager,
+                    self._kappa_verify_chain,
+                    self._kappa_verify_chain_eager,
+                    self._kappa_verify_zero,
                     self._kappa_ctx,
+                    self._kappa_ctx_eager,
+                    self._kappa_ctx_chain,
+                    self._kappa_ctx_chain_eager,
                     self._kappa_draft,
+                    self._kappa_draft_chain,
                     self._kappa_draft_ctx,
+                    self._kappa_draft_skip,
                     self._kappa_commit,
+                    self._tree_full_timed,
+                    self._tree_eager_timed,
+                    self._chain_full_timed,
+                    self._chain_eager_timed,
+                    self._zero_full_timed,
+                    self._tree_draft_timed,
+                    self._chain_draft_timed,
+                    self._skip_draft_timed,
                 ),
                 src=0,
             )
@@ -1115,29 +1940,38 @@ class AdaptiveVerificationManager:
             self._active_live_slot = None
             return
 
+        eff_layout = self._resolve_verify_layout(verify_layout, tree_verify)
+        eff_prop_mode = self._resolve_proposal_mode(proposal_mode, skipped_drafts)
         use_ord_zero = not tree_verify if tree_verify is not None else None
+        d_ctx = context_lens if draft_context_lens is None else draft_context_lens
         if (surface := self._cost_surface) is not None:
-            base_arr, ctx_arr = surface.estimate_verify_components(
+            base_arr, ctx_arr = surface.estimate_verify_components_for_layout(
                 num_reqs,
                 num_tokens,
                 0,
                 mean_context_len,
+                verify_layout=eff_layout,
                 context_lens=context_lens,
+                use_cudagraph=is_full_cudagraph,
                 use_ordinary_zero=use_ord_zero,
-            )
-            draft_base_ms, draft_ctx_ms, draft_skip_ms = (
-                surface.estimate_draft_components(
-                    num_reqs,
-                    mean_context_len,
-                    context_lens=context_lens,
-                )
             )
             slot.pred_verify_base_ms = float(base_arr[0])
             slot.pred_verify_ctx_ms = float(ctx_arr[0])
             slot.pred_verify_ms = slot.pred_verify_base_ms + slot.pred_verify_ctx_ms
-            slot.pred_draft_base_ms = draft_skip_ms if skipped_drafts else draft_base_ms
-            slot.pred_draft_ctx_ms = 0.0 if skipped_drafts else draft_ctx_ms
-            slot.pred_draft_ms = slot.pred_draft_base_ms + slot.pred_draft_ctx_ms
+            if defer_proposal_plan:
+                slot.pred_draft_base_ms = 0.0
+                slot.pred_draft_ctx_ms = 0.0
+                slot.pred_draft_ms = 0.0
+            else:
+                d_base, d_ctx_ms = surface.estimate_draft_components_for_mode(
+                    num_reqs,
+                    mean_context_len,
+                    proposal_mode=eff_prop_mode,
+                    context_lens=d_ctx,
+                )
+                slot.pred_draft_base_ms = d_base
+                slot.pred_draft_ctx_ms = d_ctx_ms
+                slot.pred_draft_ms = d_base + d_ctx_ms
         else:
             verify_ms, draft_active_ms, draft_skip_ms = self._estimate_step_costs(
                 num_reqs,
@@ -1145,17 +1979,26 @@ class AdaptiveVerificationManager:
                 0,
                 mean_context_len,
                 context_lens=context_lens,
+                draft_context_lens=d_ctx,
                 apply_kappa=False,
+                use_cudagraph=is_full_cudagraph,
                 use_ordinary_zero=use_ord_zero,
             )
             slot.pred_verify_ms = float(verify_ms[0])
             slot.pred_verify_base_ms = slot.pred_verify_ms
             slot.pred_verify_ctx_ms = 0.0
-            slot.pred_draft_ms = draft_skip_ms if skipped_drafts else draft_active_ms
+            slot.pred_draft_ms = (
+                0.0
+                if defer_proposal_plan
+                else (draft_skip_ms if skipped_drafts else draft_active_ms)
+            )
             slot.pred_draft_base_ms = slot.pred_draft_ms
             slot.pred_draft_ctx_ms = 0.0
         slot.commit_num_reqs = 0
         slot.skipped_drafts = skipped_drafts
+        slot.is_full_cudagraph = is_full_cudagraph
+        slot.verify_layout = eff_layout
+        slot.proposal_mode = eff_prop_mode
         slot.verify_recorded = False
         slot.commit_recorded = False
         slot.armed = False
@@ -1200,6 +2043,89 @@ class AdaptiveVerificationManager:
             slot.armed = True
             self._live_slot_idx = (self._live_slot_idx + 1) % len(self._live_slots)
 
+    def _refresh_early_exit_params(
+        self,
+        input_batch: "InputBatch",
+        *,
+        scheduler_skip_drafts: bool,
+        av_skip_drafts: bool,
+        num_spec_tokens_to_schedule: int,
+    ) -> None:
+        """Refresh persistent `DraftEarlyExit` device stop params when bypassed."""
+        assert self._early_exit is not None
+        eff_steps = (
+            0
+            if (scheduler_skip_drafts or av_skip_drafts)
+            else min(
+                self.num_speculative_steps,
+                max(0, int(num_spec_tokens_to_schedule)),
+            )
+        )
+        if eff_steps > 0 and input_batch.num_reqs > 0:
+            if input_batch.has_prefill:
+                sampling_mask = (
+                    input_batch.num_computed_tokens_np
+                    + input_batch.num_scheduled_tokens
+                    >= input_batch.prefill_len_np
+                )
+                num_sampling_reqs = int(np.count_nonzero(sampling_mask))
+            else:
+                num_sampling_reqs = input_batch.num_reqs
+            self._early_exit.set_stop_params(0.0, num_sampling_reqs * eff_steps)
+        else:
+            self._early_exit.set_stop_params(0.0, 0)
+
+    def bind_live_proposal_plan(
+        self,
+        verification_plan: StepVerificationPlan,
+        *,
+        input_batch: "InputBatch",
+        scheduler_skip_drafts: bool,
+        num_spec_tokens_to_schedule: int,
+    ) -> None:
+        """Bind a deferred DP=1 proposal plan to early-exit and live timing."""
+        early_exit_updated = self._deferred_early_exit_updated
+        self._deferred_early_exit_updated = False
+        av_skip_drafts = verification_plan.skip_drafts and not scheduler_skip_drafts
+        if self._early_exit is not None and not early_exit_updated:
+            self._refresh_early_exit_params(
+                input_batch,
+                scheduler_skip_drafts=scheduler_skip_drafts,
+                av_skip_drafts=av_skip_drafts,
+                num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
+            )
+
+        slot = self._active_live_slot
+        if slot is None:
+            return
+        eff_prop_mode = verification_plan.proposal_mode
+        slot.proposal_mode = eff_prop_mode
+        slot.skipped_drafts = verification_plan.skip_drafts
+        if (surface := self._cost_surface) is not None:
+            num_non_draft = (
+                input_batch.num_scheduled_tokens - input_batch.num_draft_tokens_per_req
+                if input_batch.num_draft_tokens_per_req is not None
+                else input_batch.num_scheduled_tokens
+            )
+            draft_ctx_lens = input_batch.num_computed_tokens_np + num_non_draft
+            d_base, d_ctx_ms = surface.estimate_draft_components_for_mode(
+                input_batch.num_reqs,
+                0.0,
+                proposal_mode=eff_prop_mode,
+                context_lens=draft_ctx_lens,
+            )
+            slot.pred_draft_base_ms = d_base
+            slot.pred_draft_ctx_ms = d_ctx_ms
+            slot.pred_draft_ms = d_base + d_ctx_ms
+        elif self.cost_tables is not None:
+            draft_cost_ms = self.cost_tables[0]
+            req_idx = min(input_batch.num_reqs, len(draft_cost_ms) - 1)
+            slot.pred_draft_ms = (
+                0.0 if verification_plan.skip_drafts else float(draft_cost_ms[req_idx])
+            )
+            slot.pred_draft_base_ms = slot.pred_draft_ms
+            slot.pred_draft_ctx_ms = 0.0
+
     def _estimate_step_costs(
         self,
         num_reqs: int,
@@ -1208,38 +2134,87 @@ class AdaptiveVerificationManager:
         mean_context_len: float = 0.0,
         *,
         context_lens: np.ndarray | None = None,
+        draft_num_reqs: int | None = None,
+        draft_context_lens: np.ndarray | None = None,
         apply_kappa: bool = True,
         use_cudagraph: bool = True,
         use_ordinary_zero: bool | None = None,
+        verify_layout: VerifyLayout | None = None,
+        proposal_mode: ProposalMode | None = None,
     ) -> tuple[np.ndarray, float, float]:
         """Return (verify_ms[0..max_draft_budget], draft_active_ms, draft_skip_ms)."""
-        kappa_v = self._kappa_verify if apply_kappa else 1.0
-        kappa_c = self._kappa_ctx if apply_kappa else 1.0
-        kappa_d = self._kappa_draft if apply_kappa else 1.0
-        kappa_dc = self._kappa_draft_ctx if apply_kappa else 1.0
+        eff_layout = self._resolve_verify_layout(verify_layout, None)
+        eff_prop = self._resolve_proposal_mode(proposal_mode, False)
+        (
+            kappa_v,
+            kappa_c,
+            kappa_v_eager,
+            kappa_c_eager,
+            kappa_d,
+            kappa_dc,
+            kappa_skip,
+        ) = self._resolve_kappas(eff_layout, eff_prop, apply_kappa)
+        d_reqs = num_reqs if draft_num_reqs is None else draft_num_reqs
+        d_ctx = context_lens if draft_context_lens is None else draft_context_lens
         if (surface := self._cost_surface) is not None:
-            verify_ms = surface.estimate_verify_ms(
+            verify_ms = surface.estimate_verify_ms_for_layout(
                 num_reqs,
                 num_non_draft_tokens,
                 max_draft_budget,
                 mean_context_len,
+                verify_layout=eff_layout,
                 kappa_verify=kappa_v,
                 kappa_ctx=kappa_c,
+                kappa_verify_eager=kappa_v_eager,
+                kappa_ctx_eager=kappa_c_eager,
                 context_lens=context_lens,
                 use_cudagraph=use_cudagraph,
                 use_ordinary_zero=use_ordinary_zero,
             )
-            draft_active, draft_skip = surface.estimate_draft_ms(
-                num_reqs,
+            if (
+                self.supports_chain_mode
+                and use_ordinary_zero is not False
+                and eff_layout != VerifyLayout.ORDINARY_ZERO
+                and len(verify_ms) > 0
+            ):
+                k_z_v, k_z_c, k_z_ve, k_z_ce, _, _, _ = self._resolve_kappas(
+                    VerifyLayout.ORDINARY_ZERO, eff_prop, apply_kappa
+                )
+                v0 = surface.estimate_verify_ms_for_layout(
+                    num_reqs,
+                    num_non_draft_tokens,
+                    0,
+                    mean_context_len,
+                    verify_layout=VerifyLayout.ORDINARY_ZERO,
+                    kappa_verify=k_z_v,
+                    kappa_ctx=k_z_c,
+                    kappa_verify_eager=k_z_ve,
+                    kappa_ctx_eager=k_z_ce,
+                    context_lens=context_lens,
+                    use_cudagraph=use_cudagraph,
+                    use_ordinary_zero=True,
+                )
+                verify_ms = verify_ms.copy()
+                verify_ms[0] = float(v0[0])
+            draft_active = surface.estimate_draft_ms_for_mode(
+                d_reqs,
                 mean_context_len,
+                proposal_mode=eff_prop,
                 kappa_draft=kappa_d,
                 kappa_draft_ctx=kappa_dc,
-                context_lens=context_lens,
+                context_lens=d_ctx,
+            )
+            draft_skip = surface.estimate_draft_ms_for_mode(
+                d_reqs,
+                mean_context_len,
+                proposal_mode=ProposalMode.SKIP,
+                kappa_draft=kappa_skip,
+                context_lens=d_ctx,
             )
             return verify_ms, draft_active, draft_skip
         assert self.cost_tables is not None
         draft_cost_ms, verify_cost_ms = self.cost_tables
-        req_idx = min(num_reqs, len(draft_cost_ms) - 1)
+        req_idx = min(d_reqs, len(draft_cost_ms) - 1)
         verify_ms = (
             verify_cost_ms[
                 num_non_draft_tokens : num_non_draft_tokens + max_draft_budget + 1
@@ -1247,6 +2222,852 @@ class AdaptiveVerificationManager:
             * kappa_v
         )
         return verify_ms, float(draft_cost_ms[req_idx]) * kappa_d, 0.0
+
+    def _get_mode_survival_matrix(
+        self,
+        slots: np.ndarray,
+        mode: ProposalMode,
+        width: int,
+    ) -> tuple[np.ndarray, int]:
+        """Return read-only `(survival[B, width], num_observed_slots)` matching
+        admission's masking, unobserved imputation, and B=1 EMA blending."""
+        if width <= 0 or len(slots) == 0:
+            return np.zeros((len(slots), max(0, width)), dtype=np.float32), 0
+        if mode == ProposalMode.CHAIN and self.supports_chain_mode:
+            raw_src, obs_mask = self._read_stale_chain_snapshot(slots, width)
+            raw = sanitize_probabilities(raw_src)
+            c_cold = (
+                self._chain_cold_prior
+                if self._chain_cold_prior is not None
+                else _COLD_PRIOR_BASE ** np.arange(1, width + 1, dtype=np.float32)
+            )
+            surv, num_obs = fill_unobserved_survival(
+                raw, obs_mask, self._chain_mean_survival_ema, c_cold, monotone=True
+            )
+            if len(slots) == 1 and self._chain_mean_survival_ema is not None:
+                ema_mono = np.minimum.accumulate(self._chain_mean_survival_ema[:width])
+                surv = (
+                    _B1_EMA_BLEND_WEIGHT * surv
+                    + (1.0 - _B1_EMA_BLEND_WEIGHT) * ema_mono[None, :]
+                ).astype(np.float32)
+            return surv, num_obs
+
+        surv, obs_opt, slot_valid, _ = self._prepare_tree_survival(
+            slots, max_steps=width
+        )
+        eff_w = surv.shape[1]
+        if eff_w == 0:
+            return np.zeros((len(slots), width), dtype=np.float32), int(
+                np.count_nonzero(obs_opt)
+            )
+        valid_cols = np.arange(eff_w)[None, :] < slot_valid[:, None]
+        surv, num_obs = fill_unobserved_survival(
+            surv,
+            obs_opt,
+            self._mean_survival_ema,
+            self._cold_prior_val(),
+            valid_cols=valid_cols,
+            monotone=True,
+        )
+        surv = np.where(valid_cols, surv, 0.0)
+        if len(slots) == 1 and self._mean_survival_ema is not None:
+            ema_mono = np.minimum.accumulate(self._mean_survival_ema[:eff_w])
+            surv = np.where(
+                valid_cols,
+                _B1_EMA_BLEND_WEIGHT * surv
+                + (1.0 - _B1_EMA_BLEND_WEIGHT) * ema_mono[None, :],
+                0.0,
+            ).astype(np.float32)
+        if eff_w < width:
+            padded = np.zeros((len(slots), width), dtype=np.float32)
+            padded[:, :eff_w] = surv
+            surv = padded
+        return surv, num_obs
+
+    def on_dp_idle_round_completed(
+        self,
+        agreed_mode: ProposalMode,
+        serving_round: int,
+    ) -> None:
+        """Advance slot-ledger round on an idle dummy DP rank without stamping slots."""
+        self._slot_ledger.publish(
+            np.empty(0, dtype=np.intp),
+            int(serving_round),
+            agreed_mode,
+            np.empty(0, dtype=np.int32),
+        )
+
+    def make_idle_dp_forecast(self) -> DPModeForecast:
+        """Neutral forecast packet emitted by an idle dummy DP rank."""
+        return DPModeForecast.neutral(legal_mode_mask=self.engine_legal_mode_mask)
+
+    def resolve_verify_layout_and_query_cap(
+        self,
+        max_query_len: int | None,
+        *,
+        num_bonus: int,
+        chain_num_drafts: int,
+    ) -> tuple[bool, int | None] | None:
+        """Resolve `(use_tree_verify, capped_max_query_len)` from pending layout."""
+        pending_layout = self.pending_verify_layout
+        if pending_layout is None:
+            return None
+        use_tree_verify = pending_layout == VerifyLayout.TREE
+        if max_query_len is not None:
+            if pending_layout == VerifyLayout.ORDINARY_ZERO:
+                max_query_len = min(max_query_len, num_bonus)
+            elif pending_layout == VerifyLayout.ORDINARY_CHAIN and chain_num_drafts > 0:
+                max_query_len = min(max_query_len, num_bonus + chain_num_drafts)
+        return use_tree_verify, max_query_len
+
+    def _resolve_forecast_legal_mask(
+        self,
+        num_reqs: int,
+        num_non_draft_tokens: np.ndarray,
+        ctx_lens_np: np.ndarray,
+        prefill_lens_np: np.ndarray,
+    ) -> tuple[int, np.ndarray, np.ndarray, int]:
+        """Compute `(legal_mask, draft_ctx_lens, sampling_mask, num_sampling_reqs)`."""
+        legal_mask = self.engine_legal_mode_mask
+        draft_ctx_lens = (
+            ctx_lens_np + num_non_draft_tokens
+            if num_reqs > 0
+            else np.empty(0, dtype=np.int64)
+        )
+        sampling_mask = (
+            draft_ctx_lens >= prefill_lens_np
+            if num_reqs > 0
+            else np.empty(0, dtype=bool)
+        )
+        # Disallow TREE proposals when the next step cannot execute tree
+        # verification on decode-only tree backends with continuing chunked
+        # prefills. Apply BEFORE early neutral returns so DP mask intersection
+        # stays non-empty across heterogeneous ranks.
+        tree_disallowed = (
+            num_reqs > 0
+            and not self.supports_mixed_prefill_tree_verify
+            and bool(np.any(~sampling_mask))
+        )
+        if tree_disallowed:
+            legal_mask &= ~MODE_BIT_TREE
+            if self.supports_chain_mode:
+                legal_mask |= MODE_BIT_CHAIN
+            elif legal_mask == 0 and self.supports_skip_drafts:
+                legal_mask |= MODE_BIT_SKIP
+        return (
+            legal_mask,
+            draft_ctx_lens,
+            sampling_mask,
+            int(np.count_nonzero(sampling_mask)),
+        )
+
+    def _make_prefill_only_forecast(
+        self,
+        num_reqs: int,
+        draft_ctx_lens: np.ndarray,
+        legal_mask: int,
+    ) -> tuple[int, ...]:
+        """Forecast packet for a continuing prefill-only rank (`Y=0`, real draft W)."""
+        if (surface := self._cost_surface) is not None:
+            _, _, _, _, k_d_tree, k_dc, k_skip = self._resolve_kappas(
+                VerifyLayout.TREE, ProposalMode.TREE, True
+            )
+            _, _, _, _, k_d_chain, _, _ = self._resolve_kappas(
+                VerifyLayout.ORDINARY_CHAIN, ProposalMode.CHAIN, True
+            )
+            d_tree = surface.estimate_draft_ms_for_mode(
+                num_reqs,
+                0.0,
+                proposal_mode=ProposalMode.TREE,
+                kappa_draft=k_d_tree,
+                kappa_draft_ctx=k_dc,
+                context_lens=draft_ctx_lens,
+            )
+            d_skip = surface.estimate_draft_ms_for_mode(
+                num_reqs,
+                0.0,
+                proposal_mode=ProposalMode.SKIP,
+                kappa_draft=k_skip,
+                context_lens=draft_ctx_lens,
+            )
+            d_chain = (
+                surface.estimate_draft_ms_for_mode(
+                    num_reqs,
+                    0.0,
+                    proposal_mode=ProposalMode.CHAIN,
+                    kappa_draft=k_d_chain,
+                    kappa_draft_ctx=k_dc,
+                    context_lens=draft_ctx_lens,
+                )
+                if (legal_mask & MODE_BIT_CHAIN)
+                else d_skip
+            )
+        else:
+            _, d_tree, d_skip = self._estimate_step_costs(
+                num_reqs,
+                num_reqs,
+                0,
+                context_lens=draft_ctx_lens,
+                draft_num_reqs=num_reqs,
+                draft_context_lens=draft_ctx_lens,
+                verify_layout=VerifyLayout.ORDINARY_ZERO,
+                proposal_mode=ProposalMode.TREE,
+            )
+            if legal_mask & MODE_BIT_CHAIN:
+                _, d_chain, _ = self._estimate_step_costs(
+                    num_reqs,
+                    num_reqs,
+                    0,
+                    context_lens=draft_ctx_lens,
+                    draft_num_reqs=num_reqs,
+                    draft_context_lens=draft_ctx_lens,
+                    verify_layout=VerifyLayout.ORDINARY_CHAIN,
+                    proposal_mode=ProposalMode.CHAIN,
+                )
+            else:
+                d_chain = d_skip
+        return DPModeForecast.neutral(
+            legal_mode_mask=legal_mask,
+            w_skip_ms=max(d_skip, _RATE_EPS),
+            w_chain_ms=max(d_chain, _RATE_EPS),
+            w_tree_ms=max(d_tree, _RATE_EPS),
+        ).to_int32_tuple()
+
+    def _build_forecast_context(
+        self,
+        *,
+        num_reqs: int,
+        slots: np.ndarray,
+        num_non_draft_tokens: np.ndarray,
+        ctx_lens_np: np.ndarray,
+        prefill_lens_np: np.ndarray,
+        draft_ctx_lens: np.ndarray,
+        sampling_mask: np.ndarray,
+        num_sampling_reqs: int,
+        num_spec_tokens_to_schedule: int,
+    ) -> _StepForecastContext:
+        """Build next-step verify geometry and SKIP baseline latency."""
+        samp_slots = slots[sampling_mask]
+        next_ctx_lens = ctx_lens_np[sampling_mask] + np.maximum(
+            0, num_non_draft_tokens[sampling_mask] - 1
+        )
+        rem_prefill = np.maximum(0, prefill_lens_np - draft_ctx_lens)
+        next_mixed_non_decode = bool(
+            np.any((rem_prefill > 1) | ((rem_prefill == 1) & (draft_ctx_lens == 0)))
+        )
+        max_batched = self.req_states.max_num_batched_tokens
+        if next_mixed_non_decode:
+            verify_num_reqs = num_reqs
+            base_sampling_toks = num_sampling_reqs * self.num_bonus_tokens
+            next_prefill_toks = min(
+                int(rem_prefill.sum()), max(0, max_batched - base_sampling_toks)
+            )
+            verify_non_draft = base_sampling_toks + next_prefill_toks
+            verify_ctx_lens = draft_ctx_lens
+            verify_use_cg = False
+        else:
+            verify_num_reqs = num_sampling_reqs
+            verify_non_draft = num_sampling_reqs * self.num_bonus_tokens
+            verify_ctx_lens = next_ctx_lens
+            verify_use_cg = True
+        token_budget_cap = max(0, max_batched - verify_non_draft)
+        v_zero_arr, _, d_skip_ms = self._estimate_step_costs(
+            verify_num_reqs,
+            verify_non_draft,
+            0,
+            context_lens=verify_ctx_lens,
+            draft_num_reqs=num_reqs,
+            draft_context_lens=draft_ctx_lens,
+            use_cudagraph=verify_use_cg,
+            use_ordinary_zero=True,
+            verify_layout=VerifyLayout.ORDINARY_ZERO,
+            proposal_mode=ProposalMode.SKIP,
+        )
+        v_zero_ms = float(v_zero_arr[0])
+        if verify_use_cg or self._dp_size > 1:
+            # Keep full rank latency on DP > 1 so group_w = max_r W_r still
+            # reflects a mixed-prefill straggler rank.
+            v_dec_zero_ms = v_zero_ms
+        else:
+            # On DP=1, strip sunk prefill latency from mode comparison so
+            # SKIP/CHAIN/TREE compare on pure-decode baseline + marginal verify.
+            v_dec_arr, _, _ = self._estimate_step_costs(
+                num_sampling_reqs,
+                num_sampling_reqs * self.num_bonus_tokens,
+                0,
+                context_lens=next_ctx_lens,
+                draft_num_reqs=num_reqs,
+                draft_context_lens=draft_ctx_lens,
+                use_cudagraph=True,
+                use_ordinary_zero=True,
+                verify_layout=VerifyLayout.ORDINARY_ZERO,
+                proposal_mode=ProposalMode.SKIP,
+            )
+            v_dec_zero_ms = float(v_dec_arr[0])
+        y_skip = float(num_sampling_reqs)
+        w_skip = max(v_dec_zero_ms + d_skip_ms, _RATE_EPS)
+        return _StepForecastContext(
+            samp_slots=samp_slots,
+            num_reqs=num_reqs,
+            num_sampling_reqs=num_sampling_reqs,
+            num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
+            verify_num_reqs=verify_num_reqs,
+            verify_non_draft=verify_non_draft,
+            verify_ctx_lens=verify_ctx_lens,
+            draft_ctx_lens=draft_ctx_lens,
+            verify_use_cg=verify_use_cg,
+            token_budget_cap=token_budget_cap,
+            v_zero_ms=v_zero_ms,
+            v_dec_zero_ms=v_dec_zero_ms,
+            y_skip=y_skip,
+            w_skip=w_skip,
+        )
+
+    @staticmethod
+    def _transfer_dispersion_mean_preserving(
+        obs_surv: np.ndarray,
+        unobs_surv: np.ndarray,
+    ) -> np.ndarray:
+        """Transfer observed per-request difficulty ranking onto an unobserved
+        sibling's column means without altering column sums or handicapping
+        the observed mode against SKIP."""
+        if obs_surv.shape[0] <= 1 or obs_surv.shape[1] == 0 or unobs_surv.shape[1] == 0:
+            return unobs_surv
+        row_mean = obs_surv.mean(axis=1)
+        z = row_mean - float(row_mean.mean())
+        max_pos = float(np.max(z))
+        max_neg = float(np.max(-z))
+        if max_pos <= 1e-7 or max_neg <= 1e-7:
+            return unobs_surv
+        col_means = unobs_surv.mean(axis=0)
+        alpha = np.minimum(
+            1.0,
+            np.minimum((1.0 - col_means) / max_pos, col_means / max_neg),
+        )
+        alpha = np.maximum(0.0, alpha)
+        return np.clip(
+            col_means[None, :] + z[:, None] * alpha[None, :], 0.0, 1.0
+        ).astype(np.float32)
+
+    def _score_forecast_mode(
+        self,
+        proposal_mode: ProposalMode,
+        ctx: _StepForecastContext,
+        *,
+        compute_rate_ub: bool,
+        surv_override: tuple[np.ndarray, int] | None = None,
+    ) -> tuple[float, float, float, int, int]:
+        """Score one active mode (`CHAIN` or `TREE`) for `prepare_mode_forecast`."""
+        is_chain = proposal_mode == ProposalMode.CHAIN
+        k_max = (
+            (
+                self.chain_num_drafts
+                if self.supports_chain_mode
+                else self.num_speculative_steps
+            )
+            if is_chain
+            else self.num_speculative_steps
+        )
+        k_eff = min(k_max, int(ctx.num_spec_tokens_to_schedule))
+        if surv_override is not None:
+            surv, obs = surv_override
+        else:
+            surv, obs = self._get_mode_survival_matrix(
+                ctx.samp_slots, proposal_mode, k_eff
+            )
+        max_g = min(
+            self._max_draft_budget(ctx.verify_num_reqs, ctx.num_sampling_reqs * k_eff),
+            ctx.token_budget_cap,
+        )
+        surface = self._cost_surface
+        if max_g > 0:
+            force_tree_zero = self._should_force_tree_zero(
+                is_tree_verify=not is_chain,
+                max_draft_budget=max_g,
+                decode_graph_eligible=ctx.verify_use_cg,
+                num_non_draft_tokens=ctx.verify_non_draft,
+                num_reqs=ctx.verify_num_reqs,
+            )
+            v_ms, d_ms, _ = self._estimate_step_costs(
+                ctx.verify_num_reqs,
+                ctx.verify_non_draft,
+                max_g,
+                context_lens=ctx.verify_ctx_lens,
+                draft_num_reqs=ctx.num_reqs,
+                draft_context_lens=ctx.draft_ctx_lens,
+                use_cudagraph=ctx.verify_use_cg,
+                use_ordinary_zero=(True if is_chain else not force_tree_zero),
+                verify_layout=(
+                    VerifyLayout.ORDINARY_CHAIN if is_chain else VerifyLayout.TREE
+                ),
+                proposal_mode=proposal_mode,
+            )
+            if ctx.verify_use_cg or self._dp_size > 1:
+                v_score_ms = v_ms.copy() if force_tree_zero else v_ms
+                if force_tree_zero and surface is not None:
+                    v_score_ms[0] += float(
+                        surface.estimate_commit_ms(
+                            ctx.num_sampling_reqs,
+                            float(ctx.num_sampling_reqs),
+                            kappa_commit=self._kappa_commit,
+                        )
+                    )
+            else:
+                sunk_prefill_ms = max(0.0, ctx.v_zero_ms - ctx.v_dec_zero_ms)
+                v_floor = ctx.v_dec_zero_ms + np.maximum(0.0, v_ms - v_ms[0])
+                v_score_ms = np.maximum(v_ms - sunk_prefill_ms, v_floor)
+                v_score_ms[0] = ctx.v_dec_zero_ms
+            commit_fn = (
+                (
+                    lambda exp_y, _s=surface: _s.estimate_commit_ms(
+                        ctx.num_sampling_reqs,
+                        exp_y,
+                        kappa_commit=self._kappa_commit,
+                    )
+                )
+                if (not is_chain and surface is not None)
+                else None
+            )
+            y_mode, w_mode, rate_ub = score_budget_curve(
+                surv,
+                ctx.num_sampling_reqs,
+                max_g,
+                v_score_ms,
+                d_ms,
+                commit_fn=commit_fn,
+                compute_rate_ub=self._dp_size == 1 and compute_rate_ub,
+            )
+            return y_mode, w_mode, rate_ub, obs, max_g
+
+        # Zero verify budget still yields bonus tokens and pays this mode's
+        # draft latency if peers select it.
+        if surface is not None:
+            _, _, _, _, k_d_mode, k_dc_mode, _ = self._resolve_kappas(
+                VerifyLayout.ORDINARY_CHAIN if is_chain else VerifyLayout.TREE,
+                proposal_mode,
+                True,
+            )
+            d_ms = surface.estimate_draft_ms_for_mode(
+                ctx.num_reqs,
+                0.0,
+                proposal_mode=proposal_mode,
+                kappa_draft=k_d_mode,
+                kappa_draft_ctx=k_dc_mode,
+                context_lens=ctx.draft_ctx_lens,
+            )
+        else:
+            _, d_ms, _ = self._estimate_step_costs(
+                ctx.verify_num_reqs,
+                ctx.verify_non_draft,
+                0,
+                context_lens=ctx.verify_ctx_lens,
+                draft_num_reqs=ctx.num_reqs,
+                draft_context_lens=ctx.draft_ctx_lens,
+                use_cudagraph=ctx.verify_use_cg,
+                use_ordinary_zero=True,
+                verify_layout=VerifyLayout.ORDINARY_ZERO,
+                proposal_mode=proposal_mode,
+            )
+        return ctx.y_skip, max(ctx.v_dec_zero_ms + d_ms, _RATE_EPS), 0.0, obs, 0
+
+    def _select_cold_start_probe_mode(
+        self,
+        *,
+        legal_mask: int,
+        need_cold_chain_probe: bool,
+        need_cold_tree_probe: bool,
+        max_chain_g: int,
+        max_tree_g: int,
+        y_chain: float,
+        w_chain: float,
+        y_tree: float,
+        w_tree: float,
+        max_chain_rate_ub: float,
+        max_tree_rate_ub: float,
+    ) -> int:
+        """Select a bounded cold-start calibration probe mode, or `-1`."""
+        hyst_mult = _SKIP_DRAFTS_HYSTERESIS
+        if (
+            need_cold_chain_probe
+            and (legal_mask & MODE_BIT_CHAIN)
+            and max_chain_g > 0
+            and w_tree > 0.0
+            and y_tree > 0.0
+            and (
+                self._dp_size > 1
+                or (
+                    max_chain_rate_ub > 0.0
+                    and max_chain_rate_ub > hyst_mult * (y_tree / w_tree)
+                )
+            )
+        ):
+            return int(ProposalMode.CHAIN)
+        if (
+            need_cold_tree_probe
+            and (legal_mask & MODE_BIT_TREE)
+            and max_tree_g > 0
+            and w_chain > 0.0
+            and y_chain > 0.0
+            and (
+                self._dp_size > 1
+                or (
+                    max_tree_rate_ub > 0.0
+                    and max_tree_rate_ub > hyst_mult * (y_chain / w_chain)
+                )
+            )
+        ):
+            return int(ProposalMode.TREE)
+        return -1
+
+    def prepare_mode_forecast(
+        self,
+        num_reqs: int,
+        slots: np.ndarray,
+        num_non_draft_tokens: np.ndarray,
+        ctx_lens_np: np.ndarray,
+        prefill_lens_np: np.ndarray,
+        *,
+        scheduler_skip_drafts: bool,
+        num_spec_tokens_to_schedule: int,
+    ) -> DPModeForecast:
+        """Compute rank-local integer `(Y, W)` forecast for `{SKIP, CHAIN, TREE}`."""
+        legal_mask, draft_ctx_lens, sampling_mask, num_sampling_reqs = (
+            self._resolve_forecast_legal_mask(
+                num_reqs,
+                num_non_draft_tokens,
+                ctx_lens_np,
+                prefill_lens_np,
+            )
+        )
+        if (
+            (self._cost_surface is None and self.cost_tables is None)
+            or num_reqs <= 0
+            or (
+                num_sampling_reqs > 0
+                and (scheduler_skip_drafts or num_spec_tokens_to_schedule <= 0)
+            )
+        ):
+            return DPModeForecast.neutral(legal_mode_mask=legal_mask)
+
+        # Avoid redundant host computation on TP > 1: TP rank 0 solves and
+        # broadcasts one compact 9-int tuple to sibling TP ranks.
+        tp_group = get_tp_group()
+        tp_world_size = tp_group.world_size
+        if tp_world_size > 1 and tp_group.rank_in_group != 0:
+            return DPModeForecast(*tp_group.broadcast_object(None, src=0))
+
+        def _finish(pkt: tuple[int, ...]) -> DPModeForecast:
+            if tp_world_size > 1:
+                pkt = tp_group.broadcast_object(pkt, src=0)
+            return DPModeForecast(*pkt)
+
+        if num_sampling_reqs <= 0:
+            return _finish(
+                self._make_prefill_only_forecast(num_reqs, draft_ctx_lens, legal_mask)
+            )
+
+        # Bypass counterfactual scoring for a legal forced DP=1 mode while
+        # preserving legality checks and policy-ledger round advancement.
+        if (
+            self._dp_size == 1
+            and self._forced_proposal_mode is not None
+            and (legal_mask & self._forced_proposal_mode.bit)
+        ):
+            w_one = DPModeForecast.encode_w(1.0)
+            return _finish((1, legal_mask, 0, 0, 0, w_one, w_one, w_one, -1))
+
+        # Never choose automatic SKIP when skip draft costs were not profiled,
+        # unless SKIP is the sole remaining executable mode.
+        surface = self._cost_surface
+        if (
+            self._forced_proposal_mode != ProposalMode.SKIP
+            and (surface is None or not surface.has_skip_draft_probes)
+            and (legal_mask & ~MODE_BIT_SKIP) != 0
+        ):
+            legal_mask &= ~MODE_BIT_SKIP
+
+        # 1) SKIP baseline + shared next-step verify geometry
+        ctx = self._build_forecast_context(
+            num_reqs=num_reqs,
+            slots=slots,
+            num_non_draft_tokens=num_non_draft_tokens,
+            ctx_lens_np=ctx_lens_np,
+            prefill_lens_np=prefill_lens_np,
+            draft_ctx_lens=draft_ctx_lens,
+            sampling_mask=sampling_mask,
+            num_sampling_reqs=num_sampling_reqs,
+            num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
+        )
+
+        # 2) CHAIN and 3) TREE — read survival snapshots first so mismatched
+        # observation coverage (varlen request churn) compares both modes on a
+        # matched mean-profile information basis without Jensen selection bias.
+        inc_mode = self._mode_policy_state.incumbent
+        need_cold_chain_probe = (
+            self.supports_chain_mode
+            and inc_mode == ProposalMode.TREE
+            and not self._chain_graded
+        )
+        need_cold_tree_probe = (
+            self.supports_chain_mode
+            and inc_mode == ProposalMode.CHAIN
+            and not self._tree_graded
+        )
+        chain_legal = bool(legal_mask & MODE_BIT_CHAIN)
+        tree_legal = bool(legal_mask & MODE_BIT_TREE)
+        k_chain_eff = min(
+            self.chain_num_drafts
+            if self.supports_chain_mode
+            else self.num_speculative_steps,
+            int(ctx.num_spec_tokens_to_schedule),
+        )
+        k_tree_eff = min(
+            self.num_speculative_steps, int(ctx.num_spec_tokens_to_schedule)
+        )
+        chain_surv_obs = (
+            self._get_mode_survival_matrix(
+                ctx.samp_slots, ProposalMode.CHAIN, k_chain_eff
+            )
+            if chain_legal
+            else None
+        )
+        tree_surv_obs = (
+            self._get_mode_survival_matrix(
+                ctx.samp_slots, ProposalMode.TREE, k_tree_eff
+            )
+            if tree_legal
+            else None
+        )
+        if (
+            chain_surv_obs is not None
+            and tree_surv_obs is not None
+            and num_sampling_reqs > 1
+        ):
+            chain_well_obs = chain_surv_obs[1] * 2 >= num_sampling_reqs
+            tree_well_obs = tree_surv_obs[1] * 2 >= num_sampling_reqs
+            if tree_well_obs and not chain_well_obs:
+                chain_surv_obs = (
+                    self._transfer_dispersion_mean_preserving(
+                        tree_surv_obs[0], chain_surv_obs[0]
+                    ),
+                    chain_surv_obs[1],
+                )
+            elif chain_well_obs and not tree_well_obs:
+                tree_surv_obs = (
+                    self._transfer_dispersion_mean_preserving(
+                        chain_surv_obs[0], tree_surv_obs[0]
+                    ),
+                    tree_surv_obs[1],
+                )
+
+        y_chain, w_chain, max_chain_rate_ub, chain_obs, max_chain_g = (
+            self._score_forecast_mode(
+                ProposalMode.CHAIN,
+                ctx,
+                compute_rate_ub=(inc_mode != ProposalMode.CHAIN),
+                surv_override=chain_surv_obs,
+            )
+            if chain_legal
+            else (0.0, ctx.w_skip, 0.0, 0, 0)
+        )
+        y_tree, w_tree, max_tree_rate_ub, tree_obs, max_tree_g = (
+            self._score_forecast_mode(
+                ProposalMode.TREE,
+                ctx,
+                compute_rate_ub=(inc_mode != ProposalMode.TREE),
+                surv_override=tree_surv_obs,
+            )
+            if tree_legal
+            else (0.0, ctx.w_skip, 0.0, 0, 0)
+        )
+
+        # Do not skip cold prompts before at least one active mode has observed
+        # acceptance data (unless explicitly forced via VLLM_SPEC_DECODE_MODE
+        # or SKIP is the sole remaining executable mode).
+        if (
+            self._forced_proposal_mode != ProposalMode.SKIP
+            and max(tree_obs, chain_obs) * 2 < num_sampling_reqs
+            and (legal_mask & ~MODE_BIT_SKIP) != 0
+        ):
+            legal_mask &= ~MODE_BIT_SKIP
+
+        probe_req = self._select_cold_start_probe_mode(
+            legal_mask=legal_mask,
+            need_cold_chain_probe=need_cold_chain_probe,
+            need_cold_tree_probe=need_cold_tree_probe,
+            max_chain_g=max_chain_g,
+            max_tree_g=max_tree_g,
+            y_chain=y_chain,
+            w_chain=w_chain,
+            y_tree=y_tree,
+            w_tree=w_tree,
+            max_chain_rate_ub=max_chain_rate_ub,
+            max_tree_rate_ub=max_tree_rate_ub,
+        )
+        # Gate futile steady-state periodic probes: if every legal non-SKIP
+        # alternative's 100%-acceptance rate_ub cannot clear hysteresis against
+        # the incumbent, emit PROBE_REQUEST_DOMINATED to skip wasted probe steps.
+        if probe_req == -1 and self._dp_size == 1:
+            inc_rate = (
+                (y_tree / w_tree)
+                if inc_mode == ProposalMode.TREE and w_tree > 0.0
+                else (
+                    (y_chain / w_chain)
+                    if inc_mode == ProposalMode.CHAIN and w_chain > 0.0
+                    else (ctx.y_skip / ctx.w_skip if ctx.w_skip > 0.0 else 0.0)
+                )
+            )
+            alt_ubs: list[float] = []
+            if chain_legal and inc_mode != ProposalMode.CHAIN:
+                alt_ubs.append(max_chain_rate_ub)
+            if tree_legal and inc_mode != ProposalMode.TREE:
+                alt_ubs.append(max_tree_rate_ub)
+            if (
+                alt_ubs
+                and inc_rate > 0.0
+                and max(alt_ubs) <= _SKIP_DRAFTS_HYSTERESIS * inc_rate
+            ):
+                probe_req = PROBE_REQUEST_DOMINATED
+        return _finish(
+            (
+                1,
+                legal_mask,
+                DPModeForecast.encode_y(ctx.y_skip),
+                DPModeForecast.encode_y(y_chain),
+                DPModeForecast.encode_y(y_tree),
+                DPModeForecast.encode_w(ctx.w_skip),
+                DPModeForecast.encode_w(w_chain),
+                DPModeForecast.encode_w(w_tree),
+                probe_req,
+            )
+        )
+
+    def resolve_and_build_step_plan(
+        self,
+        *,
+        local_forecast: DPModeForecast | None,
+        dp_sync_state: "DPSyncState | None",
+        scheduler_skip_drafts: bool,
+        num_spec_tokens_to_schedule: int,
+        verify_layout: VerifyLayout | None = None,
+        is_dp_forced_tree_zero: bool | None = None,
+        is_probe_verify: bool | None = None,
+    ) -> StepVerificationPlan:
+        """Resolve DP or local mode consensus and build the step plan."""
+        if dp_sync_state is not None and dp_sync_state.agreed_proposal_mode is not None:
+            agreed_mode = dp_sync_state.agreed_proposal_mode
+            probe_mode = dp_sync_state.agreed_probe_mode
+            serving_round = dp_sync_state.serving_round
+        else:
+            assert local_forecast is not None
+            agreed_mode, probe_mode, serving_round = self.resolve_local_mode(
+                local_forecast,
+                scheduler_skip_drafts=scheduler_skip_drafts,
+            )
+        return self.build_step_verification_plan(
+            agreed_mode=agreed_mode,
+            probe_mode=probe_mode,
+            serving_round=serving_round,
+            local_skip_drafts=scheduler_skip_drafts,
+            num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
+            verify_layout=verify_layout,
+            is_dp_forced_tree_zero=is_dp_forced_tree_zero,
+            is_probe_verify=is_probe_verify,
+        )
+
+    def resolve_local_mode(
+        self,
+        forecast: DPModeForecast,
+        *,
+        scheduler_skip_drafts: bool = False,
+    ) -> tuple[ProposalMode, ProposalMode | None, int]:
+        """Run the identical consensus policy locally for `DP=1`."""
+        agreed, probe = resolve_dp_mode_consensus(
+            [forecast],
+            self._mode_policy_state,
+            unanimous_scheduler_skip=scheduler_skip_drafts,
+            forced_mode=self._forced_proposal_mode,
+        )
+        return agreed, probe, self._mode_policy_state.serving_round
+
+    def build_step_verification_plan(
+        self,
+        *,
+        agreed_mode: ProposalMode,
+        probe_mode: ProposalMode | None,
+        serving_round: int,
+        local_skip_drafts: bool,
+        num_spec_tokens_to_schedule: int,
+        verify_layout: VerifyLayout | None = None,
+        is_dp_forced_tree_zero: bool | None = None,
+        is_probe_verify: bool | None = None,
+    ) -> StepVerificationPlan:
+        """Commit immutable `(V_t, P_t, proposal_width, publish_width)`.
+
+        `agreed_mode` is authoritative for executing the physical drafter
+        forward across DP ranks (so a locally skippable prefill rank never
+        abandons a collective-bearing draft forward), while `publish_width`
+        suppresses local draft publication when `local_skip_drafts` is True.
+        """
+        budget = self._batch_budget
+        resolved_layout = (
+            verify_layout
+            if verify_layout is not None
+            else (
+                budget.verify_layout
+                if budget is not None
+                else VerifyLayout.ORDINARY_ZERO
+            )
+        )
+        resolved_forced_tree_zero = (
+            bool(is_dp_forced_tree_zero)
+            if is_dp_forced_tree_zero is not None
+            else (budget.is_dp_forced_tree_zero if budget is not None else False)
+        )
+        resolved_probe_verify = (
+            bool(is_probe_verify)
+            if is_probe_verify is not None
+            else (budget.is_probe_verify if budget is not None else False)
+        )
+        req_sched_width = max(0, int(num_spec_tokens_to_schedule))
+        if agreed_mode == ProposalMode.SKIP:
+            eff_mode = ProposalMode.SKIP
+            proposal_width = 0
+            publish_width = 0
+        elif agreed_mode == ProposalMode.CHAIN and self.supports_chain_mode:
+            eff_mode = ProposalMode.CHAIN
+            proposal_width = (
+                min(self.chain_num_drafts, req_sched_width)
+                if req_sched_width > 0
+                else self.chain_num_drafts
+            )
+            publish_width = (
+                0 if (local_skip_drafts or req_sched_width == 0) else proposal_width
+            )
+        else:
+            eff_mode = agreed_mode
+            proposal_width = (
+                min(self.num_speculative_steps, req_sched_width)
+                if req_sched_width > 0
+                else self.num_speculative_steps
+            )
+            publish_width = (
+                0 if (local_skip_drafts or req_sched_width == 0) else proposal_width
+            )
+        if probe_mode is not None and publish_width > 0:
+            self._verify_probe_pending = True
+            self._pending_probe_mode = probe_mode
+            self._pending_probe_round = int(serving_round)
+        return StepVerificationPlan(
+            verify_layout=resolved_layout,
+            proposal_mode=eff_mode,
+            proposal_width=proposal_width,
+            publish_width=publish_width,
+            producer_round=int(serving_round),
+            is_dp_forced_tree_zero=resolved_forced_tree_zero,
+            probe_mode=probe_mode,
+            is_probe_verify=resolved_probe_verify,
+        )
 
     def _reset_skip_state(
         self,
@@ -1266,9 +3087,6 @@ class AdaptiveVerificationManager:
         if verify_probe:
             self._verify_probe_pending = True
 
-    def _slot_valid_steps(self, slots: np.ndarray) -> np.ndarray:
-        return self._stale_valid_steps[self._stale_idx][slots]
-
     def _max_draft_budget(self, num_reqs: int, total_drafts: int) -> int:
         return min(
             total_drafts,
@@ -1284,50 +3102,63 @@ class AdaptiveVerificationManager:
         scheduler_skip_drafts: bool,
         num_spec_tokens_to_schedule: int,
         tree_verify: bool | None = None,
+        verification_plan: StepVerificationPlan | None = None,
+        verify_layout: VerifyLayout | None = None,
+        defer_proposal_plan: bool = False,
     ) -> bool:
         """Decide DP=1 adaptive draft bypass and arm live verify timing."""
         early_exit_updated = self._early_exit_params_set_this_step
         self._early_exit_params_set_this_step = False
         av_skip_drafts = False
-        if (
+        if defer_proposal_plan:
+            self._deferred_early_exit_updated = early_exit_updated
+        elif verification_plan is not None:
+            av_skip_drafts = verification_plan.skip_drafts and not scheduler_skip_drafts
+        elif (
             dp_sync_state is None
             and self.supports_skip_drafts
             and not scheduler_skip_drafts
-            and not input_batch.has_prefill
         ):
-            av_skip_drafts = self.should_skip_next_drafts(
-                input_batch.num_reqs,
-                input_batch.idx_mapping_np,
-                input_batch.num_reqs,
-                max_steps_per_req=num_spec_tokens_to_schedule,
+            sampling_mask = (
+                input_batch.num_computed_tokens_np + input_batch.num_scheduled_tokens
+                >= input_batch.prefill_len_np
             )
+            num_sampling_reqs = int(np.count_nonzero(sampling_mask))
+            if num_sampling_reqs > 0:
+                if input_batch.has_prefill:
+                    slots = input_batch.idx_mapping_np[sampling_mask]
+                    skip_num_reqs = num_sampling_reqs
+                    skip_ctx_lens: np.ndarray | None = np.maximum(
+                        input_batch.num_computed_tokens_np,
+                        input_batch.prefill_len_np,
+                    )[sampling_mask]
+                else:
+                    slots = input_batch.idx_mapping_np
+                    skip_num_reqs = input_batch.num_reqs
+                    skip_ctx_lens = None
+                av_skip_drafts = self.should_skip_next_drafts(
+                    skip_num_reqs,
+                    slots,
+                    num_sampling_reqs,
+                    max_steps_per_req=num_spec_tokens_to_schedule,
+                    context_lens=skip_ctx_lens,
+                )
 
-        if self._early_exit is not None and not early_exit_updated:
+        if (
+            not defer_proposal_plan
+            and self._early_exit is not None
+            and not early_exit_updated
+        ):
             # No verification drafts were scheduled on this step, so
             # reallocate_drafts() was bypassed; refresh DraftEarlyExit's
             # persistent device params so a fresh prompt or post-skip wakeup
             # never inherits a stale (threshold, 0) budget from an earlier step.
-            eff_steps = (
-                0
-                if (scheduler_skip_drafts or av_skip_drafts)
-                else min(
-                    self.num_speculative_steps,
-                    max(0, int(num_spec_tokens_to_schedule)),
-                )
+            self._refresh_early_exit_params(
+                input_batch,
+                scheduler_skip_drafts=scheduler_skip_drafts,
+                av_skip_drafts=av_skip_drafts,
+                num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             )
-            if eff_steps > 0 and input_batch.num_reqs > 0:
-                if input_batch.has_prefill:
-                    sampling_mask = (
-                        input_batch.num_computed_tokens_np
-                        + input_batch.num_scheduled_tokens
-                        >= input_batch.prefill_len_np
-                    )
-                    num_sampling_reqs = int(np.count_nonzero(sampling_mask))
-                else:
-                    num_sampling_reqs = input_batch.num_reqs
-                self._early_exit.set_stop_params(0.0, num_sampling_reqs * eff_steps)
-            else:
-                self._early_exit.set_stop_params(0.0, 0)
 
         if input_batch.has_prefill:
             self.abort_live_timing()
@@ -1345,20 +3176,32 @@ class AdaptiveVerificationManager:
         # mixed prefill/PIECEWISE/eager) and suppress ambiguous underfilled
         # sub-unit-pad-ratio steps where a peer could refill past the pre-sync
         # max_unpadded_tokens without a second collective.
+        plan_layout = (
+            verification_plan.verify_layout
+            if verification_plan is not None
+            else verify_layout
+        )
+        eff_live_layout = self._resolve_verify_layout(plan_layout, tree_verify)
+        is_full_cg = batch_desc.cg_mode == CUDAGraphMode.FULL
         dp_ambiguous = dp_sync_state is not None and (
             dp_sync_state.eager
             or dp_sync_state.peer_skewed
-            or batch_desc.cg_mode != CUDAGraphMode.FULL
+            or not is_full_cg
+            or (self.is_tree_mode and dp_sync_state.tree_verify is None)
+            or (
+                eff_live_layout == VerifyLayout.ORDINARY_ZERO
+                and dp_sync_state.max_unpadded_tokens > input_batch.num_tokens
+            )
             or (
                 self._cost_surface is not None
                 and self._cost_surface.has_active_token_cost_in_graph(
-                    batch_desc.num_tokens
+                    batch_desc.num_tokens, verify_layout=eff_live_layout
                 )
                 and batch_desc.num_tokens > dp_sync_state.max_unpadded_tokens
             )
         )
         if not dp_ambiguous and (
-            batch_desc.cg_mode == CUDAGraphMode.FULL
+            is_full_cg
             or (
                 dp_sync_state is None
                 and self._cudagraph_limit > 0
@@ -1375,12 +3218,27 @@ class AdaptiveVerificationManager:
                 num_reqs=live_num_reqs,
                 num_tokens=live_num_tokens,
                 skipped_drafts=(
-                    dp_sync_state.skip_drafts
-                    if dp_sync_state is not None
-                    else (scheduler_skip_drafts or av_skip_drafts)
+                    verification_plan.skip_drafts
+                    if verification_plan is not None
+                    else (
+                        dp_sync_state.skip_drafts
+                        if dp_sync_state is not None
+                        else (scheduler_skip_drafts or av_skip_drafts)
+                    )
                 ),
                 context_lens=input_batch.num_computed_tokens_np,
+                draft_context_lens=(
+                    input_batch.num_computed_tokens_np + self.num_bonus_tokens
+                ),
                 tree_verify=tree_verify,
+                verify_layout=plan_layout,
+                proposal_mode=(
+                    verification_plan.proposal_mode
+                    if verification_plan is not None
+                    else None
+                ),
+                is_full_cudagraph=is_full_cg,
+                defer_proposal_plan=defer_proposal_plan,
             )
         else:
             self.abort_live_timing()
@@ -1388,15 +3246,52 @@ class AdaptiveVerificationManager:
 
     def on_drafts_proposed(
         self,
-        confidence_probs: torch.Tensor,
+        confidence_probs: torch.Tensor | None,
         input_batch: "InputBatch",
         num_spec_tokens: int,
+        *,
+        proposal_mode: ProposalMode | None = None,
+        producer_round: int | None = None,
     ) -> None:
-        """Record draft availability and stage confidence probs after propose()."""
-        self.set_draft_availability(input_batch.idx_mapping_np, num_spec_tokens)
-        if num_spec_tokens > 0:
+        """Record draft availability, slot ledger ownership, and confidence probs."""
+        eff_mode = (
+            proposal_mode
+            if proposal_mode is not None
+            else (
+                ProposalMode.SKIP
+                if num_spec_tokens <= 0
+                else (ProposalMode.TREE if self.is_tree_mode else ProposalMode.CHAIN)
+            )
+        )
+        eff_width = (
+            0
+            if eff_mode == ProposalMode.SKIP
+            else (
+                min(int(num_spec_tokens), self.chain_num_drafts)
+                if (eff_mode == ProposalMode.CHAIN and self.supports_chain_mode)
+                else max(0, int(num_spec_tokens))
+            )
+        )
+        slots_np = input_batch.idx_mapping_np
+        rnd = (
+            int(producer_round)
+            if producer_round is not None and producer_round > 0
+            else self._slot_ledger.last_completed_round + 1
+        )
+        self._slot_ledger.publish(
+            slots_np,
+            rnd,
+            eff_mode,
+            np.full(len(slots_np), eff_width, dtype=np.int32),
+        )
+        self.set_draft_availability(slots_np, eff_width)
+        if eff_width > 0:
+            assert confidence_probs is not None
             self.record_confidences(
-                confidence_probs, input_batch, num_written_steps=num_spec_tokens
+                confidence_probs,
+                input_batch,
+                num_written_steps=eff_width,
+                proposal_mode=eff_mode,
             )
 
     def should_skip_next_drafts(
@@ -1406,8 +3301,13 @@ class AdaptiveVerificationManager:
         num_sampling_requests: int,
         *,
         max_steps_per_req: int | None = None,
+        context_lens: np.ndarray | None = None,
     ) -> bool:
         """Exact two-branch R0 vs R1* decision for whether to bypass next drafting."""
+        if self._forced_proposal_mode == ProposalMode.SKIP:
+            return True
+        if self._forced_proposal_mode in (ProposalMode.CHAIN, ProposalMode.TREE):
+            return False
         eff_steps = (
             self.num_speculative_steps
             if max_steps_per_req is None
@@ -1416,6 +3316,7 @@ class AdaptiveVerificationManager:
         if (
             self.cost_tables is None
             or self._cost_surface is None
+            or not self._cost_surface.has_skip_draft_probes
             or num_reqs <= 0
             or num_sampling_requests <= 0
             or eff_steps <= 0
@@ -1441,7 +3342,12 @@ class AdaptiveVerificationManager:
         # around the collective broadcast.
         decision = (
             self._decide_skip_next_drafts_rank0(
-                num_reqs, slots, num_sampling_requests, eff_steps, skipping
+                num_reqs,
+                slots,
+                num_sampling_requests,
+                eff_steps,
+                skipping,
+                context_lens=context_lens,
             )
             if self._is_tp_rank_0
             else None
@@ -1480,41 +3386,29 @@ class AdaptiveVerificationManager:
         num_sampling_requests: int,
         eff_steps: int,
         skipping: bool,
+        *,
+        context_lens: np.ndarray | None = None,
     ) -> tuple[bool, int, int, bool, bool, bool]:
         """Rank-0 skip evaluation returning `(skip, streak, action, w, r, v)`.
 
         `action`: 0 = apply skip decision, 1 = no-op False, 2 = reset skip state.
         """
         assert self._cost_surface is not None
-        self._ensure_stale_synced(self._stale_idx)
-        slot_valid = np.minimum(self._slot_valid_steps(slots), eff_steps)
-        max_valid = int(slot_valid.max(initial=0))
+        survival, obs_mask, slot_valid, _ = self._prepare_tree_survival(
+            slots, max_steps=eff_steps
+        )
+        max_valid = survival.shape[1]
         if max_valid <= 0:
             return False, self._skip_enter_streak, 1, False, False, False
-        stale_confidences = np.nan_to_num(
-            self._stale_confidences[self._stale_idx].np[slots, :max_valid],
-            nan=0.0,
-            posinf=1.0,
-            neginf=0.0,
-        )
-        np.clip(stale_confidences, 0.0, 1.0, out=stale_confidences)
-        if self._undrafted is not None:
-            stale_confidences = fill_undrafted(
-                stale_confidences,
-                self._stale_num_drafted[self._stale_idx].np[slots],
-                self._undrafted.mean(slots)[:, :max_valid],
-            )
         valid_cols = np.arange(max_valid)[None, :] < slot_valid[:, None]
-        stale_confidences = np.where(valid_cols, stale_confidences, 0.0)
-        survival = (
-            stale_confidences
-            if self.is_tree_mode
-            else np.cumprod(stale_confidences, axis=1, dtype=np.float32)
-        )
         if len(slots) == 1 and self._mean_survival_ema is not None:
             ema = np.minimum.accumulate(self._mean_survival_ema[:max_valid])
-            survival = np.where(valid_cols, 0.5 * survival + 0.5 * ema[None, :], 0.0)
-        obs_mask = self._stale_observed[self._stale_idx][slots]
+            survival = np.where(
+                valid_cols,
+                _B1_EMA_BLEND_WEIGHT * survival
+                + (1.0 - _B1_EMA_BLEND_WEIGHT) * ema[None, :],
+                0.0,
+            )
         num_obs = int(np.count_nonzero(obs_mask))
         if num_obs * 2 < len(slots):
             return (
@@ -1530,47 +3424,47 @@ class AdaptiveVerificationManager:
             survival[~obs_mask] = survival[obs_mask].mean(axis=0)
             survival = np.where(valid_cols, survival, 0.0)
         max_drafts = self._max_draft_budget(num_reqs, int(slot_valid.sum()))
-        ctx_lens_np = self.req_states.num_computed_tokens_np[slots]
+        ctx_lens_np = (
+            context_lens
+            if context_lens is not None
+            else self.req_states.num_computed_tokens_np[slots]
+        )
         verify_ms, draft_active_ms, draft_skip_ms = self._estimate_step_costs(
             num_reqs, num_reqs, max_drafts, context_lens=ctx_lens_np
         )
         rate_bypass = float(num_sampling_requests) / max(
-            float(verify_ms[0]) + draft_skip_ms, 1e-6
-        )
-        # Include g=0 (active drafter, zero verified drafts) in the Bellman
-        # active curve so zero-cost drafters (draft_active == draft_skip) never
-        # pay skip hysteresis or probe blackout for zero latency savings.
-        rate_active = float(num_sampling_requests) / max(
-            float(verify_ms[0]) + draft_active_ms, 1e-6
+            float(verify_ms[0]) + draft_skip_ms, _RATE_EPS
         )
         if max_drafts > 0:
             if int(np.count_nonzero(slot_valid > 0)) == 1:
                 row_idx = int(np.flatnonzero(slot_valid > 0)[0])
-                scores = survival[row_idx, :max_drafts]
+                surv_view = survival[row_idx : row_idx + 1]
             else:
-                scores = np.sort(survival.ravel())[::-1][:max_drafts]
-            expected_active = float(num_sampling_requests) + np.cumsum(
-                scores, dtype=np.float64
-            )
-            commit_active = (
-                self._cost_surface.estimate_commit_ms(
-                    num_sampling_requests,
-                    expected_active,
-                    kappa_commit=self._kappa_commit,
+                surv_view = survival
+            surface = self._cost_surface
+            commit_fn = (
+                (
+                    lambda exp_y, _s=surface: _s.estimate_commit_ms(
+                        num_sampling_requests,
+                        exp_y,
+                        kappa_commit=self._kappa_commit,
+                    )
                 )
                 if self.is_tree_mode
-                else 0.0
+                else None
             )
-            rate_active = max(
-                rate_active,
-                float(
-                    np.max(
-                        expected_active
-                        / np.maximum(
-                            verify_ms[1:] + commit_active + draft_active_ms, 1e-6
-                        )
-                    )
-                ),
+            best_y, best_w, _ = score_budget_curve(
+                surv_view,
+                num_sampling_requests,
+                max_drafts,
+                verify_ms,
+                draft_active_ms,
+                commit_fn=commit_fn,
+            )
+            rate_active = best_y / best_w
+        else:
+            rate_active = float(num_sampling_requests) / max(
+                float(verify_ms[0]) + draft_active_ms, _RATE_EPS
             )
 
         enter_streak = self._skip_enter_streak
@@ -1590,34 +3484,65 @@ class AdaptiveVerificationManager:
         input_batch: "InputBatch",
         *,
         num_written_steps: int | None = None,
+        proposal_mode: ProposalMode | None = None,
     ) -> None:
         """Publish this step's raw confidences and kick off async D2H copy."""
         num_reqs = input_batch.num_reqs
-        write_idx = self._stale_idx
-        self._ensure_stale_synced(write_idx)
-        self._stale_idx = (write_idx + 1) % len(self._stale_confidences)
+        idx_np = input_batch.idx_mapping_np
+        obs_idx = idx_np[
+            input_batch.num_computed_tokens_np + input_batch.num_scheduled_tokens
+            >= input_batch.prefill_len_np
+        ]
+
+        if self.supports_chain_mode and proposal_mode == ProposalMode.CHAIN:
+            assert self._chain_ring is not None
+            assert self._chain_confidence_probs is not None
+            k_chain = self.chain_num_drafts
+            self._chain_confidence_probs[input_batch.idx_mapping] = confidence_probs[
+                :num_reqs, :k_chain
+            ]
+            self._chain_ring.record(
+                self._chain_confidence_probs,
+                obs_idx,
+                self._copy_stream,
+                self.req_states.device,
+            )
+            return
 
         self._confidence_probs[input_batch.idx_mapping] = confidence_probs[:num_reqs]
+        written = (
+            self.num_speculative_steps
+            if num_written_steps is None
+            else max(0, min(int(num_written_steps), self.num_speculative_steps))
+        )
+        self._gpu_valid_steps[idx_np] = written
+        self._gpu_confidence_observed[obs_idx] = True
+
+        n_slots = len(self._stale_confidences)
+        write_idx = -1
+        for off in range(n_slots):
+            cand = (self._stale_idx + off) % n_slots
+            if not self._stale_synced or self._stale_synced[cand]:
+                write_idx = cand
+                break
+            if not self._copy_events or self._copy_events[cand].query():
+                self._finalize_stale_slot(cand)
+                write_idx = cand
+                break
+        if write_idx < 0:
+            # All ring slots are still in flight on the copy stream; skip this
+            # advisory host copy instead of stalling the host on GPU work.
+            return
+        self._stale_idx = (write_idx + 1) % n_slots
+
         write_slot = self._stale_confidences[write_idx]
         write_slot.gpu.copy_(self._confidence_probs)
         if self._early_exit is not None:
             self._stale_num_drafted[write_idx].gpu.copy_(
                 self._early_exit.num_drafted_per_req
             )
-            self._stale_slots[write_idx] = input_batch.idx_mapping_np.copy()
-        written = (
-            self.num_speculative_steps
-            if num_written_steps is None
-            else max(0, min(int(num_written_steps), self.num_speculative_steps))
-        )
-        idx_np = input_batch.idx_mapping_np
-        self._gpu_valid_steps[idx_np] = written
+            self._stale_slots[write_idx] = idx_np.copy()
         self._stale_valid_steps[write_idx][:] = self._gpu_valid_steps
-        obs_idx = idx_np[
-            input_batch.num_computed_tokens_np + input_batch.num_scheduled_tokens
-            >= input_batch.prefill_len_np
-        ]
-        self._gpu_confidence_observed[obs_idx] = True
         self._stale_observed[write_idx][:] = self._gpu_confidence_observed
 
         current_stream = torch.accelerator.current_stream(self.req_states.device)
@@ -1630,6 +3555,423 @@ class AdaptiveVerificationManager:
                 self._copy_events[write_idx].record()
         if self._stale_synced:
             self._stale_synced[write_idx] = False
+        self._stale_seq_counter += 1
+        if write_idx < len(self._stale_write_seq):
+            self._stale_write_seq[write_idx] = self._stale_seq_counter
+
+    def _update_survival_ema_and_blend(
+        self,
+        survival: np.ndarray,
+        valid_obs: np.ndarray,
+        valid_cols: np.ndarray,
+        num_draft_reqs: int,
+        ema: np.ndarray | None,
+        ema_count: np.ndarray | None,
+        last_ema_seq: int,
+        snap_seq: int,
+        cold_prior: np.ndarray,
+        obs_mask: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, int]:
+        """Update sample-count-weighted survival EMA, fill unobserved, blend B=1."""
+        is_fresh = snap_seq == 0 or snap_seq > last_ema_seq
+        if is_fresh and survival.shape[0] > 0 and valid_obs.any():
+            col_counts = valid_obs.sum(axis=0).astype(np.float64)
+            col_sums = np.where(valid_obs, survival, 0.0).sum(axis=0, dtype=np.float64)
+            if ema is None or ema_count is None:
+                new_count = col_counts
+                new_ema = np.where(
+                    col_counts > 0.0,
+                    col_sums / np.maximum(col_counts, 1.0),
+                    cold_prior,
+                )
+            else:
+                # Sample-count exponential forgetting prevents a few draining B=1
+                # straggler steps from erasing a large-batch population average
+                # while still adapting immediately when a fresh large batch lands.
+                decay = np.exp(-col_counts / _SURVIVAL_EMA_HALF_SAMPLES)
+                decayed_n = ema_count * decay
+                new_count = decayed_n + col_counts
+                new_ema = np.where(
+                    col_counts > 0.0,
+                    (decayed_n * ema.astype(np.float64) + col_sums)
+                    / np.maximum(new_count, 1.0),
+                    ema.astype(np.float64),
+                )
+            ema = new_ema.astype(np.float32)
+            ema_count = new_count
+            if snap_seq > last_ema_seq:
+                last_ema_seq = snap_seq
+        # Replace unobserved rows whenever real observations, a calibrated EMA,
+        # or a recorded ring snapshot (`snap_seq > 0`) exist; skip when
+        # `snap_seq == 0` with no observations/EMA (fresh buffer already holds
+        # cold prior in serving, and preserves direct test buffers).
+        if (
+            obs_mask is not None
+            and survival.shape[0] > 0
+            and (obs_mask.any() or ema is not None or snap_seq > 0)
+        ):
+            survival, _ = fill_unobserved_survival(
+                survival,
+                obs_mask,
+                ema,
+                cold_prior,
+                valid_cols=valid_cols,
+                monotone=True,
+            )
+            survival = np.where(valid_cols, survival, 0.0)
+        if num_draft_reqs == 1 and ema is not None:
+            # Project only the blended single-row view so a short low-score
+            # batch does not permanently crush unobserved tail columns in the
+            # stored shared EMA.
+            ema_mono = np.minimum.accumulate(ema)
+            survival = np.where(
+                valid_cols,
+                _B1_EMA_BLEND_WEIGHT * survival
+                + (1.0 - _B1_EMA_BLEND_WEIGHT) * ema_mono[None, :],
+                0.0,
+            )
+        return survival, ema, ema_count, last_ema_seq
+
+    def _resolve_eligible_drafts_and_layout(
+        self,
+        slots: np.ndarray,
+        raw_scheduled_drafts: np.ndarray,
+        is_decode_req: np.ndarray,
+    ) -> tuple[np.ndarray, VerifyLayout]:
+        """Resolve per-request eligible draft counts and incoming verify layout."""
+        if self.supports_chain_mode:
+            scheduled_drafts, incoming_layout = self._slot_ledger.compute_eligible(
+                slots,
+                raw_scheduled_drafts,
+                ~is_decode_req,
+                default_kind=ProposalMode.TREE,
+            )
+        else:
+            scheduled_drafts = np.minimum(
+                raw_scheduled_drafts, self._available_draft_slots[slots]
+            )
+            scheduled_drafts = np.where(is_decode_req, scheduled_drafts, 0).astype(
+                np.int32, copy=False
+            )
+            if int(scheduled_drafts.sum()) > 0:
+                incoming_layout = (
+                    VerifyLayout.TREE
+                    if self.is_tree_mode
+                    else VerifyLayout.ORDINARY_CHAIN
+                )
+            else:
+                incoming_layout = VerifyLayout.ORDINARY_ZERO
+
+        if (
+            incoming_layout == VerifyLayout.TREE
+            and not self.supports_mixed_prefill_tree_verify
+            and bool(np.any(~is_decode_req))
+        ):
+            # Arrival-edge safety: cannot verify branching tree drafts alongside
+            # unsupported mixed prefills; strip safely to ORDINARY_ZERO while
+            # forecast routes subsequent steps to legal ORDINARY_CHAIN / SKIP.
+            scheduled_drafts = np.zeros_like(scheduled_drafts)
+            incoming_layout = VerifyLayout.ORDINARY_ZERO
+        return scheduled_drafts, incoming_layout
+
+    def _load_and_update_survival_matrix(
+        self,
+        slots: np.ndarray,
+        scheduled_drafts: np.ndarray,
+        *,
+        is_chain_step: bool,
+    ) -> tuple[np.ndarray, np.ndarray, int]:
+        """Read stale CHAIN/TREE survival scores, update mode EMA, return mask."""
+        num_reqs = scheduled_drafts.shape[0]
+        num_draft_reqs = int(np.count_nonzero(scheduled_drafts > 0))
+        if is_chain_step:
+            k_chain = self.chain_num_drafts
+            chain_raw, chain_obs, snap_seq = self._read_stale_chain_snapshot_with_seq(
+                slots, k_chain
+            )
+            stale_confidences = sanitize_probabilities(chain_raw)
+            col_idx = np.arange(k_chain)[None, :]
+            valid_cols = np.ones((num_reqs, k_chain), dtype=bool)
+            valid = col_idx < scheduled_drafts[:, None]
+            valid_obs = valid & valid_cols & chain_obs[:, None]
+            assert self._chain_cold_prior is not None
+            c_cold = self._chain_cold_prior
+            (
+                survival_probability,
+                self._chain_mean_survival_ema,
+                self._chain_mean_survival_ema_count,
+                self._chain_mean_survival_ema_seq,
+            ) = self._update_survival_ema_and_blend(
+                stale_confidences,
+                valid_obs,
+                valid_cols,
+                num_draft_reqs,
+                self._chain_mean_survival_ema,
+                self._chain_mean_survival_ema_count,
+                self._chain_mean_survival_ema_seq,
+                snap_seq,
+                c_cold,
+                obs_mask=chain_obs,
+            )
+            return survival_probability, valid, num_draft_reqs
+
+        survival_probability, tree_obs, slot_valid_1d, _, snap_seq = (
+            self._prepare_tree_survival_with_seq(slots)
+        )
+        col_idx = np.arange(self.num_speculative_steps)[None, :]
+        valid_cols = col_idx < slot_valid_1d[:, None]
+        valid = col_idx < scheduled_drafts[:, None]
+        valid_obs = valid & valid_cols & tree_obs[:, None]
+        (
+            survival_probability,
+            self._mean_survival_ema,
+            self._mean_survival_ema_count,
+            self._mean_survival_ema_seq,
+        ) = self._update_survival_ema_and_blend(
+            survival_probability,
+            valid_obs,
+            valid_cols,
+            num_draft_reqs,
+            self._mean_survival_ema,
+            self._mean_survival_ema_count,
+            self._mean_survival_ema_seq,
+            snap_seq,
+            self._cold_prior_val(),
+            obs_mask=tree_obs,
+        )
+        return survival_probability, valid, num_draft_reqs
+
+    def _should_force_tree_zero(
+        self,
+        *,
+        is_tree_verify: bool,
+        max_draft_budget: int,
+        decode_graph_eligible: bool,
+        num_non_draft_tokens: int,
+        num_reqs: int,
+    ) -> bool:
+        """Return whether a zero-draft TREE budget must stay on the TREE FULL
+        graph (with deferred root commit) to preserve DP collective lockstep."""
+        cg_limit = (
+            self._cost_surface.cudagraph_limit
+            if self._cost_surface is not None
+            else self._cudagraph_limit
+        )
+        return (
+            is_tree_verify
+            and self._dp_size > 1
+            and max_draft_budget > 0
+            and decode_graph_eligible
+            and num_non_draft_tokens == num_reqs
+            and cg_limit > 0
+            and num_non_draft_tokens <= cg_limit
+        )
+
+    def _compute_tree_commit_costs(
+        self,
+        size: int,
+        *,
+        num_decode_commit_reqs: int,
+        force_tree_zero: bool,
+        draft_cum_gain: np.ndarray,
+        cum_scores: np.ndarray,
+    ) -> np.ndarray:
+        """Estimate per-budget TREE KV commit latency array."""
+        assert self._cost_surface is not None
+        commit_start = 0 if force_tree_zero else 1
+        expected_commit = float(num_decode_commit_reqs) + (
+            draft_cum_gain if force_tree_zero else cum_scores
+        )
+        commit_arr = np.zeros(size, dtype=np.float64)
+        commit_arr[commit_start:] = self._cost_surface.estimate_commit_ms(
+            num_decode_commit_reqs,
+            expected_commit,
+            kappa_commit=self._kappa_commit,
+        )
+        return commit_arr
+
+    def _select_step_draft_budget(
+        self,
+        *,
+        has_prefill: bool,
+        max_draft_budget: int,
+        num_sampling_requests: int,
+        scheduled_drafts_sum: int,
+        sampling_mask: np.ndarray,
+        ctx_lens_np: np.ndarray,
+        num_non_draft_tokens: np.ndarray,
+        verify_ms: np.ndarray,
+        draft_active_ms: float,
+        expected_accepted: np.ndarray,
+        draft_cum_gain: np.ndarray,
+        cum_scores: np.ndarray,
+        is_tree_verify_step: bool,
+        force_tree_zero: bool,
+        num_decode_commit_reqs: int,
+        incoming_layout: VerifyLayout,
+        eff_prop_for_cost: ProposalMode,
+    ) -> tuple[int, int, float, float]:
+        """Optimize step draft budget for mixed-prefill or pure-decode batches."""
+        if has_prefill and max_draft_budget > 0 and num_sampling_requests > 0:
+            # Price mixed-batch drafts against the sampling cohort's own optimal
+            # pure-decode throughput R* (Dinkelbach opportunity cost), excluding
+            # sunk prefill work and non-sampling prefill KV from the hurdle rate
+            # and pricing finishing chunks at their post-chunk decode context.
+            dec_ctx_lens = ctx_lens_np[sampling_mask] + np.maximum(
+                0, num_non_draft_tokens[sampling_mask] - 1
+            )
+            dec_verify_ms, dec_draft_ms, _ = self._estimate_step_costs(
+                num_sampling_requests,
+                num_sampling_requests,
+                max_draft_budget,
+                context_lens=dec_ctx_lens,
+                use_cudagraph=True,
+                use_ordinary_zero=(False if force_tree_zero else None),
+                verify_layout=incoming_layout,
+                proposal_mode=eff_prop_for_cost,
+            )
+            dec_costs = dec_draft_ms + dec_verify_ms
+            marginal_ms = np.maximum(0.0, verify_ms - verify_ms[0])
+            if is_tree_verify_step and self._cost_surface is not None:
+                commit_arr = self._compute_tree_commit_costs(
+                    verify_ms.shape[0],
+                    num_decode_commit_reqs=num_decode_commit_reqs,
+                    force_tree_zero=force_tree_zero,
+                    draft_cum_gain=draft_cum_gain,
+                    cum_scores=cum_scores,
+                )
+                dec_costs = dec_costs + commit_arr
+                marginal_ms = marginal_ms + np.maximum(0.0, commit_arr - commit_arr[0])
+            dec_rates = expected_accepted / dec_costs
+            early_exit_budget = int(np.argmax(dec_rates))
+            step_rate = float(dec_rates[early_exit_budget])
+            draft_budget = int(np.argmax(draft_cum_gain - step_rate * marginal_ms))
+            draft_stop_threshold = float(
+                dec_draft_ms / self.num_speculative_steps * step_rate
+            )
+            return draft_budget, early_exit_budget, step_rate, draft_stop_threshold
+
+        costs = draft_active_ms + verify_ms
+        if (
+            is_tree_verify_step
+            and max_draft_budget > 0
+            and self._cost_surface is not None
+        ):
+            costs = costs + self._compute_tree_commit_costs(
+                verify_ms.shape[0],
+                num_decode_commit_reqs=num_decode_commit_reqs,
+                force_tree_zero=force_tree_zero,
+                draft_cum_gain=draft_cum_gain,
+                cum_scores=cum_scores,
+            )
+        tokens_per_ms = expected_accepted / costs
+        draft_budget = int(np.argmax(tokens_per_ms))
+        step_rate = float(tokens_per_ms[draft_budget])
+        if scheduled_drafts_sum == 0 and num_sampling_requests > 0:
+            # No eligible verification drafts existed (e.g. a finishing prefill
+            # row whose scheduler placeholders were stripped); do not starve
+            # the next decode step's draft proposal.
+            early_exit_budget = num_sampling_requests * self.num_speculative_steps
+            draft_stop_threshold = 0.0
+        else:
+            early_exit_budget = draft_budget
+            # For draft early exit: drafting one more position costs
+            # draft_active_ms / k (drafting time taken as linear in positions);
+            # it pays off if it adds at least that much time's worth of tokens
+            # at this step's expected rate.
+            draft_stop_threshold = float(
+                draft_active_ms / self.num_speculative_steps * step_rate
+            )
+        return draft_budget, early_exit_budget, step_rate, draft_stop_threshold
+
+    def _apply_verify_probe_and_update_backoff(
+        self,
+        *,
+        draft_budget: int,
+        early_exit_budget: int,
+        draft_stop_threshold: float,
+        max_draft_budget: int,
+        num_draft_reqs: int,
+        incoming_layout: VerifyLayout,
+    ) -> tuple[int, int, bool, bool]:
+        """Apply calibration/deadzone probes, TP-broadcast, and update backoff."""
+        uniform_probe_one = False
+        deadzone_probe = False
+        is_probe_verify = False
+        is_currently_skipping = (
+            self._mode_policy_state.incumbent == ProposalMode.SKIP
+            if self.uses_unified_mode_policy
+            else self._skipping_drafts
+        )
+        if self._verify_probe_pending and max_draft_budget > 0:
+            probe_matches = True
+            pending_mode = self._pending_probe_mode
+            if pending_mode is not None:
+                expected_layout = (
+                    VerifyLayout.TREE
+                    if pending_mode == ProposalMode.TREE
+                    else VerifyLayout.ORDINARY_CHAIN
+                )
+                probe_matches = (
+                    incoming_layout == expected_layout
+                    and self._slot_ledger.last_completed_round
+                    == self._pending_probe_round
+                )
+            self._verify_probe_pending = False
+            self._pending_probe_mode = None
+            self._pending_probe_round = 0
+            if probe_matches:
+                is_probe_verify = True
+            if probe_matches and draft_budget == 0 and num_draft_reqs > 0:
+                draft_budget = min(num_draft_reqs, max_draft_budget)
+                uniform_probe_one = True
+        if (
+            not is_probe_verify
+            and max_draft_budget > 0
+            and draft_budget == 0
+            and not is_currently_skipping
+            and self._consecutive_zero_verify_steps + 1 >= self._skip_probe_interval
+            and num_draft_reqs > 0
+        ):
+            # Break deadzone fixed points (G=0 while skip=False) with a sparse
+            # 1-draft/req probe so acceptance observations never stall forever.
+            draft_budget = min(num_draft_reqs, max_draft_budget)
+            uniform_probe_one = True
+            deadzone_probe = True
+        if uniform_probe_one:
+            early_exit_budget = max(early_exit_budget, draft_budget)
+        (
+            draft_budget,
+            early_exit_budget,
+            self._draft_stop_threshold,
+            uniform_probe_one,
+            deadzone_probe,
+            is_probe_verify,
+        ) = get_tp_group().broadcast_object(
+            (
+                draft_budget,
+                early_exit_budget,
+                draft_stop_threshold,
+                uniform_probe_one,
+                deadzone_probe,
+                is_probe_verify,
+            ),
+            src=0,
+        )
+        if deadzone_probe:
+            self._consecutive_zero_verify_steps = 0
+            self._skip_probe_interval = min(
+                self._skip_probe_interval * 2, _SKIP_DRAFTS_PROBE_INTERVAL_MAX
+            )
+        elif uniform_probe_one:
+            self._consecutive_zero_verify_steps = 0
+        elif max_draft_budget > 0 and draft_budget == 0:
+            self._consecutive_zero_verify_steps += 1
+        elif draft_budget > 0:
+            self._consecutive_zero_verify_steps = 0
+            if not is_currently_skipping:
+                self._skip_probe_interval = _SKIP_DRAFTS_PROBE_INTERVAL
+        return draft_budget, early_exit_budget, uniform_probe_one, is_probe_verify
 
     def get_num_tokens(
         self,
@@ -1651,64 +3993,22 @@ class AdaptiveVerificationManager:
         # prompts) are -1 placeholders that are always rejected and must not
         # compete for verification slots or split CPU/device recurrent groups.
         is_decode_req = ctx_lens_np >= prefill_lens_np
-        scheduled_drafts = np.minimum(
-            raw_scheduled_drafts, self._available_draft_slots[slots]
+        scheduled_drafts, incoming_layout = self._resolve_eligible_drafts_and_layout(
+            slots,
+            raw_scheduled_drafts,
+            is_decode_req,
         )
-        scheduled_drafts = np.where(is_decode_req, scheduled_drafts, 0).astype(
-            np.int32, copy=False
+        is_chain_step = (
+            self.supports_chain_mode and incoming_layout == VerifyLayout.ORDINARY_CHAIN
         )
-        self._ensure_stale_synced(self._stale_idx)
-        stale_confidences = np.nan_to_num(
-            self._stale_confidences[self._stale_idx].np[slots],
-            nan=0.0,
-            posinf=1.0,
-            neginf=0.0,
-        )
-        np.clip(stale_confidences, 0.0, 1.0, out=stale_confidences)
-        if self._undrafted is not None:
-            stale_confidences = fill_undrafted(
-                stale_confidences,
-                self._stale_num_drafted[self._stale_idx].np[slots],
-                self._undrafted.mean(slots),
+        survival_probability, valid, num_draft_reqs = (
+            self._load_and_update_survival_matrix(
+                slots, scheduled_drafts, is_chain_step=is_chain_step
             )
-        slot_valid = self._slot_valid_steps(slots)[:, None]
-        col_idx = np.arange(self.num_speculative_steps)[None, :]
-        valid_cols = col_idx < slot_valid
-        # Dynamic-K transition & cross-batch absence: never read unwritten tail
-        # columns from earlier requests into survival scores or the column EMA.
-        stale_confidences = np.where(valid_cols, stale_confidences, 0.0)
-        survival_probability = (
-            stale_confidences
-            if self.is_tree_mode
-            else np.cumprod(stale_confidences, axis=1, dtype=np.float32)
         )
-        valid = col_idx < scheduled_drafts[:, None]
-        valid_obs = valid & valid_cols
-        num_draft_reqs = int(np.count_nonzero(scheduled_drafts > 0))
-        if num_reqs > 0 and valid_obs.any():
-            col_counts = valid_obs.sum(axis=0)
-            col_means = np.where(valid_obs, survival_probability, 0.0).sum(
-                axis=0
-            ) / np.maximum(col_counts, 1)
-            ema = self._mean_survival_ema
-            ema = np.where(
-                col_counts > 0,
-                col_means if ema is None else 0.75 * ema + 0.25 * col_means,
-                self._cold_prior_val() if ema is None else ema,
-            ).astype(np.float32)
-            self._mean_survival_ema = ema
-            if num_draft_reqs == 1:
-                # Project only the blended single-row view so a short low-score
-                # batch does not permanently crush unobserved tail columns in
-                # the stored shared EMA.
-                ema_mono = np.minimum.accumulate(ema)
-                survival_probability = np.where(
-                    valid_cols,
-                    0.5 * survival_probability + 0.5 * ema_mono[None, :],
-                    0.0,
-                )
         num_non_draft_tokens_total = int(num_non_draft_tokens.sum())
-        max_draft_budget = self._max_draft_budget(num_reqs, int(scheduled_drafts.sum()))
+        scheduled_drafts_sum = int(scheduled_drafts.sum())
+        max_draft_budget = self._max_draft_budget(num_reqs, scheduled_drafts_sum)
         if num_draft_reqs == 1:
             # A single drafting request always verifies its contiguous prefix
             # 0..G-1; score that exact prefix order rather than sorting.
@@ -1728,163 +4028,76 @@ class AdaptiveVerificationManager:
         mixed_non_decode_graph = bool(
             np.any(~is_decode_req & ~((num_non_draft_tokens == 1) & (ctx_lens_np > 0)))
         )
-        # Under DP>1, decode-graph-eligible batches with drafts vote
-        # tree_verify=True to stay in synced FULL tree graphs even when G=0,
-        # but only while FULL graphs can cover the G=0 base batch; mixed
-        # prefill or larger batches run piecewise/eager ordinary decode at G=0
-        # with no tree KV commit.
         if decode_graph_eligible is None:
             decode_graph_eligible = not mixed_non_decode_graph
-        cg_limit = (
-            self._cost_surface.cudagraph_limit
-            if self._cost_surface is not None
-            else self._cudagraph_limit
+        is_tree_verify_step = incoming_layout == VerifyLayout.TREE
+        force_tree_zero = self._should_force_tree_zero(
+            is_tree_verify=is_tree_verify_step,
+            max_draft_budget=max_draft_budget,
+            decode_graph_eligible=decode_graph_eligible,
+            num_non_draft_tokens=num_non_draft_tokens_total,
+            num_reqs=num_reqs,
         )
-        force_tree_zero = (
-            self.is_tree_mode
-            and self._dp_size > 1
-            and max_draft_budget > 0
-            and decode_graph_eligible
-            and num_non_draft_tokens_total == num_reqs
-            and cg_limit > 0
-            and num_non_draft_tokens_total <= cg_limit
-        )
+        eff_prop_for_cost = ProposalMode.CHAIN if is_chain_step else ProposalMode.TREE
+        # For mixed-prefill ORDINARY_CHAIN batches, both G=0 and G>0 execute
+        # identical ordinary attention over the shared prefill work, so G=0 must
+        # share the ORDINARY_CHAIN scale to keep `verify_ms - verify_ms[0]`
+        # strictly marginal (free of common-work repricing).
+        suppress_ordinary_zero = force_tree_zero or (is_chain_step and has_prefill)
         verify_ms, draft_active_ms, _ = self._estimate_step_costs(
             num_reqs,
             num_non_draft_tokens_total,
             max_draft_budget,
             context_lens=ctx_lens_np,
             use_cudagraph=not mixed_non_decode_graph,
-            use_ordinary_zero=(False if force_tree_zero else None),
+            use_ordinary_zero=(False if suppress_ordinary_zero else None),
+            verify_layout=incoming_layout,
+            proposal_mode=eff_prop_for_cost,
         )
-        if has_prefill and max_draft_budget > 0 and num_sampling_requests > 0:
-            # Price mixed-batch drafts against the sampling cohort's own optimal
-            # pure-decode throughput R* (Dinkelbach opportunity cost), excluding
-            # sunk prefill work and non-sampling prefill KV from the hurdle rate
-            # and pricing finishing chunks at their post-chunk decode context.
-            dec_ctx_lens = ctx_lens_np[sampling_mask] + np.maximum(
-                0, num_non_draft_tokens[sampling_mask] - 1
+        num_decode_commit_reqs = int(np.count_nonzero(is_decode_req))
+        draft_budget, early_exit_budget, step_rate, draft_stop_threshold = (
+            self._select_step_draft_budget(
+                has_prefill=has_prefill,
+                max_draft_budget=max_draft_budget,
+                num_sampling_requests=num_sampling_requests,
+                scheduled_drafts_sum=scheduled_drafts_sum,
+                sampling_mask=sampling_mask,
+                ctx_lens_np=ctx_lens_np,
+                num_non_draft_tokens=num_non_draft_tokens,
+                verify_ms=verify_ms,
+                draft_active_ms=draft_active_ms,
+                expected_accepted=expected_accepted,
+                draft_cum_gain=draft_cum_gain,
+                cum_scores=cum_scores,
+                is_tree_verify_step=is_tree_verify_step,
+                force_tree_zero=force_tree_zero,
+                num_decode_commit_reqs=num_decode_commit_reqs,
+                incoming_layout=incoming_layout,
+                eff_prop_for_cost=eff_prop_for_cost,
             )
-            dec_verify_ms, dec_draft_ms, _ = self._estimate_step_costs(
-                num_sampling_requests,
-                num_sampling_requests,
-                max_draft_budget,
-                context_lens=dec_ctx_lens,
-                use_cudagraph=True,
-                use_ordinary_zero=(False if force_tree_zero else None),
+        )
+        draft_budget, early_exit_budget, uniform_probe_one, is_probe_verify = (
+            self._apply_verify_probe_and_update_backoff(
+                draft_budget=draft_budget,
+                early_exit_budget=early_exit_budget,
+                draft_stop_threshold=draft_stop_threshold,
+                max_draft_budget=max_draft_budget,
+                num_draft_reqs=num_draft_reqs,
+                incoming_layout=incoming_layout,
             )
-            dec_costs = dec_draft_ms + dec_verify_ms
-            marginal_ms = np.maximum(0.0, verify_ms - verify_ms[0])
-            if self.is_tree_mode and self._cost_surface is not None:
-                num_decode_commit_reqs = int(np.count_nonzero(is_decode_req))
-                commit_start = 0 if force_tree_zero else 1
-                expected_commit = float(num_decode_commit_reqs) + (
-                    draft_cum_gain if force_tree_zero else cum_scores
-                )
-                commit_arr = np.zeros_like(verify_ms)
-                commit_arr[commit_start:] = self._cost_surface.estimate_commit_ms(
-                    num_decode_commit_reqs,
-                    expected_commit,
-                    kappa_commit=self._kappa_commit,
-                )
-                dec_costs = dec_costs + commit_arr
-                marginal_ms = marginal_ms + np.maximum(0.0, commit_arr - commit_arr[0])
-            dec_rates = expected_accepted / dec_costs
-            early_exit_budget = int(np.argmax(dec_rates))
-            step_rate = float(dec_rates[early_exit_budget])
-            draft_budget = int(np.argmax(draft_cum_gain - step_rate * marginal_ms))
-            draft_stop_threshold = float(
-                dec_draft_ms / self.num_speculative_steps * step_rate
-            )
+        )
+        if draft_budget > 0:
+            resolved_verify_layout = incoming_layout
+            resolved_forced_tree_zero = False
+        elif force_tree_zero:
+            resolved_verify_layout = VerifyLayout.TREE
+            resolved_forced_tree_zero = True
         else:
-            costs = draft_active_ms + verify_ms
-            if (
-                self.is_tree_mode
-                and max_draft_budget > 0
-                and self._cost_surface is not None
-            ):
-                num_decode_commit_reqs = int(np.count_nonzero(is_decode_req))
-                commit_start = 0 if force_tree_zero else 1
-                expected_commit = float(num_decode_commit_reqs) + (
-                    draft_cum_gain if force_tree_zero else cum_scores
-                )
-                costs = costs.copy()
-                costs[commit_start:] += self._cost_surface.estimate_commit_ms(
-                    num_decode_commit_reqs,
-                    expected_commit,
-                    kappa_commit=self._kappa_commit,
-                )
-            tokens_per_ms = expected_accepted / costs
-            draft_budget = int(np.argmax(tokens_per_ms))
-            step_rate = float(tokens_per_ms[draft_budget])
-            if int(scheduled_drafts.sum()) == 0 and num_sampling_requests > 0:
-                # No eligible verification drafts existed (e.g. a finishing
-                # prefill row whose scheduler placeholders were stripped); do
-                # not starve the next decode step's draft proposal.
-                early_exit_budget = num_sampling_requests * self.num_speculative_steps
-                draft_stop_threshold = 0.0
-            else:
-                early_exit_budget = draft_budget
-                # For draft early exit: drafting one more position costs
-                # draft_active_ms / k (drafting time taken as linear in
-                # positions); it pays off if it adds at least that much time's
-                # worth of tokens at this step's expected rate.
-                draft_stop_threshold = float(
-                    draft_active_ms / self.num_speculative_steps * step_rate
-                )
-        uniform_probe_one = False
-        deadzone_probe = False
-        if self._verify_probe_pending and max_draft_budget > 0:
-            self._verify_probe_pending = False
-            if (
-                draft_budget == 0
-                and (num_draft_reqs := int(np.count_nonzero(scheduled_drafts > 0))) > 0
-            ):
-                draft_budget = min(num_draft_reqs, max_draft_budget)
-                uniform_probe_one = True
-        elif (
-            max_draft_budget > 0
-            and draft_budget == 0
-            and not self._skipping_drafts
-            and self._consecutive_zero_verify_steps + 1 >= self._skip_probe_interval
-            and (num_draft_reqs := int(np.count_nonzero(scheduled_drafts > 0))) > 0
-        ):
-            # Break deadzone fixed points (G=0 while skip=False) with a sparse
-            # 1-draft/req probe so acceptance observations never stall forever.
-            draft_budget = min(num_draft_reqs, max_draft_budget)
-            uniform_probe_one = True
-            deadzone_probe = True
-        if uniform_probe_one:
-            early_exit_budget = max(early_exit_budget, draft_budget)
-        (
-            draft_budget,
-            early_exit_budget,
-            self._draft_stop_threshold,
-            uniform_probe_one,
-            deadzone_probe,
-        ) = get_tp_group().broadcast_object(
-            (
-                draft_budget,
-                early_exit_budget,
-                draft_stop_threshold,
-                uniform_probe_one,
-                deadzone_probe,
-            ),
-            src=0,
+            resolved_verify_layout = VerifyLayout.ORDINARY_ZERO
+            resolved_forced_tree_zero = False
+        is_mixed_prefill = bool(
+            has_prefill and max_draft_budget > 0 and num_sampling_requests > 0
         )
-        if deadzone_probe:
-            self._consecutive_zero_verify_steps = 0
-            self._skip_probe_interval = min(
-                self._skip_probe_interval * 2, _SKIP_DRAFTS_PROBE_INTERVAL_MAX
-            )
-        elif uniform_probe_one:
-            self._consecutive_zero_verify_steps = 0
-        elif max_draft_budget > 0 and draft_budget == 0:
-            self._consecutive_zero_verify_steps += 1
-        elif draft_budget > 0:
-            self._consecutive_zero_verify_steps = 0
-            if not self._skipping_drafts:
-                self._skip_probe_interval = _SKIP_DRAFTS_PROBE_INTERVAL
         self._batch_budget = _BatchDraftBudget(
             eligible_drafts=scheduled_drafts,
             num_non_draft_tokens=num_non_draft_tokens,
@@ -1896,15 +4109,13 @@ class AdaptiveVerificationManager:
             num_sampling_requests=num_sampling_requests,
             ctx_lens_np=ctx_lens_np,
             draft_active_ms=draft_active_ms,
-            num_decode_commit_reqs=int(np.count_nonzero(is_decode_req)),
-            is_mixed_prefill=bool(
-                has_prefill and max_draft_budget > 0 and num_sampling_requests > 0
-            ),
-            mixed_hurdle_rate=(
-                step_rate
-                if (has_prefill and max_draft_budget > 0 and num_sampling_requests > 0)
-                else 0.0
-            ),
+            num_decode_commit_reqs=num_decode_commit_reqs,
+            is_mixed_prefill=is_mixed_prefill,
+            mixed_hurdle_rate=step_rate if is_mixed_prefill else 0.0,
+            verify_layout=resolved_verify_layout,
+            incoming_layout=incoming_layout,
+            is_dp_forced_tree_zero=resolved_forced_tree_zero,
+            is_probe_verify=is_probe_verify and draft_budget > 0,
         )
         return num_non_draft_tokens_total + draft_budget
 
@@ -1925,7 +4136,9 @@ class AdaptiveVerificationManager:
             or batch_desc.cg_mode != CUDAGraphMode.FULL
             or batch_desc.max_query_len is None
             or num_tokens >= batch_desc.num_tokens
-            or (self.is_tree_mode and not batch_desc.tree_verify)
+            or batch_budget.incoming_layout == VerifyLayout.ORDINARY_ZERO
+            or batch_desc.tree_verify
+            != (batch_budget.incoming_layout == VerifyLayout.TREE)
         ):
             return num_tokens
         drafts = batch_budget.eligible_drafts
@@ -1939,10 +4152,14 @@ class AdaptiveVerificationManager:
         )
         if max_graph_budget <= budget:
             return num_tokens
+        incoming = batch_budget.incoming_layout
+        is_tree_refill = incoming == VerifyLayout.TREE
         peer_active = dp_sync_state.max_unpadded_tokens
         has_active_verify = bool(
             self._cost_surface is not None
-            and self._cost_surface.has_active_token_cost_in_graph(batch_desc.num_tokens)
+            and self._cost_surface.has_active_token_cost_in_graph(
+                batch_desc.num_tokens, verify_layout=incoming
+            )
             and peer_active > 0
         )
         commit_reqs = (
@@ -1954,7 +4171,7 @@ class AdaptiveVerificationManager:
             not has_active_verify
             and not batch_budget.is_mixed_prefill
             and (
-                not self.is_tree_mode
+                not is_tree_refill
                 or self._cost_surface is None
                 or batch_budget.num_sampling_requests <= commit_reqs
                 or self._cost_surface.commit_per_tok_ms <= 0.0
@@ -1984,7 +4201,21 @@ class AdaptiveVerificationManager:
                 max_graph_budget,
                 context_lens=batch_budget.ctx_lens_np,
                 use_cudagraph=True,
-                use_ordinary_zero=(False if self.is_tree_mode else None),
+                use_ordinary_zero=(
+                    False
+                    if (
+                        is_tree_refill
+                        or (
+                            batch_budget.is_mixed_prefill
+                            and incoming == VerifyLayout.ORDINARY_CHAIN
+                        )
+                    )
+                    else None
+                ),
+                verify_layout=incoming,
+                proposal_mode=(
+                    ProposalMode.TREE if is_tree_refill else ProposalMode.CHAIN
+                ),
             )
             gain_slice = batch_budget.draft_cum_gain[budget : max_graph_budget + 1]
             if has_active_verify:
@@ -1998,18 +4229,18 @@ class AdaptiveVerificationManager:
                     float(verify_ms[max_graph_budget]),
                     dtype=np.float64,
                 )
-            commit_arr: np.ndarray | float = (
+            commit_arr: np.ndarray | None = (
                 self._cost_surface.estimate_commit_ms(
                     commit_reqs,
                     float(commit_reqs) + gain_slice,
                     kappa_commit=self._kappa_commit,
                 )
-                if self.is_tree_mode
-                else 0.0
+                if is_tree_refill
+                else None
             )
             if batch_budget.is_mixed_prefill and batch_budget.mixed_hurdle_rate > 0.0:
                 marginal_ms = np.maximum(0.0, eff_verify - eff_verify[0])
-                if isinstance(commit_arr, np.ndarray):
+                if commit_arr is not None:
                     marginal_ms = marginal_ms + np.maximum(
                         0.0, commit_arr - commit_arr[0]
                     )
@@ -2023,9 +4254,10 @@ class AdaptiveVerificationManager:
                     if batch_budget.draft_active_ms > 0.0
                     else draft_active_ms
                 )
-                rates = (batch_budget.num_sampling_requests + gain_slice) / (
-                    eff_draft + eff_verify + commit_arr
-                )
+                total_cost = eff_draft + eff_verify
+                if commit_arr is not None:
+                    total_cost = total_cost + commit_arr
+                rates = (batch_budget.num_sampling_requests + gain_slice) / total_cost
                 new_budget = budget + int(np.argmax(rates))
             new_budget = get_tp_group().broadcast_object(new_budget, src=0)
         if new_budget > budget:
@@ -2033,6 +4265,8 @@ class AdaptiveVerificationManager:
                 draft_budget=new_budget,
                 uniform_probe_one=False,
                 early_exit_budget=max(batch_budget.early_exit_budget, new_budget),
+                verify_layout=incoming,
+                is_dp_forced_tree_zero=False,
             )
             budget = new_budget
         return num_non_draft_tokens + budget
@@ -2173,12 +4407,23 @@ class AdaptiveVerificationManager:
             async_tensor_h2d(eligible_drafts, out=capacities)
             tie_step = self._tie_step
             self._tie_step = tie_step + 1
-            assign_draft_token_budget(
-                self._confidence_probs,
+            rank_confs = (
+                self._chain_confidence_probs
+                if (
+                    batch_budget.incoming_layout == VerifyLayout.ORDINARY_CHAIN
+                    and self._chain_confidence_probs is not None
+                )
+                else self._confidence_probs
+            )
+            # Dual-mode drafters pre-multiply CHAIN conditional confidences into
+            # cumulative survival (`_cumulative_product_last_dim`) to match
+            # TREE arrival probabilities, so `is_cumulative=self.is_tree_mode`
+            # applies identically to both buffers.
+            self._assign_draft_token_budget(
+                rank_confs,
                 idx_mapping,
                 capacities,
                 draft_budget,
-                self._draft_survival,
                 is_cumulative=self.is_tree_mode,
                 tie_offset=tie_step % max(1, num_reqs),
             )
@@ -2239,6 +4484,9 @@ def maybe_create_adaptive_verification_manager(
     copy_admitted_drafts_to_host: bool = False,
     is_tree_mode: bool = False,
     dp_size: int = 1,
+    supports_chain_mode: bool = False,
+    chain_num_drafts: int = 0,
+    supports_mixed_prefill_tree_verify: bool = True,
 ) -> AdaptiveVerificationManager | None:
     if not enable_adaptive_verification:
         return None
@@ -2282,10 +4530,9 @@ def maybe_create_adaptive_verification_manager(
             "speculative config, or use a backend that does."
         )
 
-    assert vllm_config.speculative_config is not None
-    supports_skip_drafts = type(
-        vllm_config.speculative_config.speculator_config
-    ).allow_skip_drafts()
+    spec_cfg = vllm_config.speculative_config
+    assert spec_cfg is not None
+    supports_skip_drafts = type(spec_cfg.speculator_config).allow_skip_drafts()
     return AdaptiveVerificationManager(
         req_states,
         query_start_loc,
@@ -2296,4 +4543,7 @@ def maybe_create_adaptive_verification_manager(
         supports_skip_drafts=supports_skip_drafts,
         is_tree_mode=is_tree_mode,
         dp_size=dp_size,
+        supports_chain_mode=supports_chain_mode,
+        chain_num_drafts=chain_num_drafts,
+        supports_mixed_prefill_tree_verify=supports_mixed_prefill_tree_verify,
     )

@@ -1097,6 +1097,8 @@ def test_adaptive_verification_sees_the_resolved_decode_sizes(
             prefill_context_parallel_size=1,
             use_ubatching=False,
         ),
+        uniform_decode_query_len=4,
+        get_varlen_decode_cudagraph_token_sizes=lambda q: [4, 8],
     )
     with pytest.raises(ValueError, match=error) if error else nullcontext():
         VllmConfig._validate_adaptive_verification(validated)

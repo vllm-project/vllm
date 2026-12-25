@@ -8,7 +8,7 @@ Adaptive verification decides per step how much of the draft to verify instead. 
 
 The budget itself comes from a 2D cost model profiled at startup and refined online during serving. Startup profiling separates active request count, active tokens within each captured CUDA graph (important for skip-padding MoE), and KV-cache context length (including sliding-window vs. full-attention splits and hybrid state-space models), then picks the token count that maximizes expected accepted tokens per second. Online non-blocking CUDA event timings track live drift between the startup profile and runtime serving.
 
-For drafters whose draft pass can be skipped cleanly (`dflash`, `dspark`) in single-DP deployments (`DP=1`), adaptive verification can also bypass drafting altogether when verification-only decoding beats any positive draft budget, and automatically wakes up as batch composition or acceptance improves.
+For drafters whose draft pass can be skipped cleanly (`dflash`, `dspark`), adaptive verification can also bypass drafting altogether (`SKIP`) when verification-only decoding beats any positive draft budget, and automatically wakes up as batch composition or acceptance improves. For compact Markov tree DSpark drafters, the same 2D cost surface jointly selects among `{TREE, CHAIN, SKIP}`—falling back to lightweight ordinary linear chain verification (`CHAIN`) or `SKIP` at high concurrency or steep tree-verification cost regimes while keeping the shared draft backbone and lightweight head subgraphs in `FULL` CUDA graphs. Across `data_parallel_size > 1`, ranks coordinate `{TREE, CHAIN, SKIP}` transitions and bounded calibration probes in the single existing CPU DP metadata all-reduce using global `sum(Y) / max(W)` throughput maximization with hysteresis. Set `VLLM_SPEC_DECODE_MODE` to `auto` (default), `tree`, `chain`, or `skip` to inspect or pin the proposal mode.
 
 The practical effect is that one configuration holds up across the whole load range, which removes most of the need to tune `num_speculative_tokens` per deployment.
 
@@ -16,7 +16,7 @@ The practical effect is that one configuration holds up across the whole load ra
 
 Adaptive verification is supported for model-based drafters (EAGLE, MTP, DFlash, DSpark, etc.), [compact Markov tree speculation](tree_speculation.md#adaptive-tree-verification), and [suffix decoding](suffix.md#adaptive-verification). The per-position acceptance estimates come from one of three sources:
 
-- **Confidence head**: Linear DSpark checkpoints that ship a trained confidence head use its predictions directly. Set `use_confidence_head: false` to use the online acceptance estimator instead. (Compact Markov tree mode uses a dedicated two-bank online tree acceptance estimator rather than the linear confidence head.)
+- **Confidence head**: Linear DSpark checkpoints that ship a trained confidence head use its predictions directly. Set `use_confidence_head: false` to use the online acceptance estimator instead. (In dual-mode compact Markov tree speculation, `CHAIN` proposals honor a trained confidence head when present and otherwise fall back to a two-bank online chain estimator, while `TREE` proposals always use the dedicated two-bank online tree acceptance estimator.)
 - **Online acceptance estimator**: every other model-based drafter predicts acceptance from its draft logits with a small logistic model, recalibrated during serving against the target's verification results.
 - **Suffix acceptance statistics**: suffix decoding has no draft logits, so it estimates acceptance from the observed acceptance rate of past drafts with the same source (own history or corpus), match length and position.
 
@@ -92,7 +92,7 @@ See [#63030](https://github.com/vllm-project/vllm/pull/63030) for the limitation
 - The attention backend must tolerate device-decided query lengths, since the CPU lengths only bound them from above. Backends that plan off the CPU lengths are excluded by the attention selector, and rejected at startup for models that hard-wire their backend.
 - Full cudagraphs are required: step costs are profiled from captured graphs, so `--enforce-eager` is rejected at startup.
 - Not supported with LoRA (the per-token LoRA mapping is built from CPU-side boundaries), pipeline parallelism (cost curves and confidences exist only on the last rank), prefill context parallelism (PCP), or dual-batch overlap (DBO).
-- Cost-driven draft bypassing (`skip_drafts`) is only active when `data_parallel_size == 1` and the speculator opts in (`dflash`, `dspark`); scheduler-driven draft skips (for example, prefill-only steps or mixed batches with no draftable decodes) can still occur across `data_parallel_size > 1`.
+- Cost-driven draft bypassing (`SKIP`) and `{TREE, CHAIN, SKIP}` mode selection are active across both `data_parallel_size == 1` and `data_parallel_size > 1` when the speculator opts in (`dflash`, `dspark`); under `data_parallel_size > 1`, ranks agree on a single proposal mode and optional bounded probe round inside the existing CPU DP metadata all-reduce so all ranks preserve uniform collective schedules.
 - Without a confidence head, `use_local_argmax_reduction` is rejected. The estimator needs the full draft logits, which local argmax reduction never materializes.
 
 ## Tuning the cost profile
@@ -104,3 +104,5 @@ At startup (after the extensible KV cache finishes committing blocks), vLLM prob
 ```bash
 export VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN=131072
 ```
+
+For dual-mode (`{TREE, CHAIN, SKIP}`) or `SKIP`-capable drafters, `VLLM_SPEC_DECODE_MODE` (`auto`, `tree`, `chain`, or `skip`) overrides automatic mode selection for benchmarking or ablation. Dual-mode startup profiling also probes matched short- and long-context `CHAIN` anchors so `CostSurface2D` fits an independent ordinary-chain context slope when available.

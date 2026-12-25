@@ -52,16 +52,23 @@ def _accumulate_kernel(
     pred_stride,
     valid_ptr,
     valid_stride,
+    cell_ids_ptr,
+    cell_ids_stride,
     counts_ptr,
     num_reqs,
+    NUM_SPECULATIVE_STEPS: tl.constexpr,
+    NUM_BANKS: tl.constexpr,
     BLOCK_R: tl.constexpr,
 ):
-    step = tl.program_id(0).to(tl.int64)
+    cell = tl.program_id(0).to(tl.int64)
+    step = cell % NUM_SPECULATIVE_STEPS if NUM_BANKS > 1 else cell
     req_block = tl.arange(0, BLOCK_R)
     req_mask = req_block < num_reqs
-    req_state_block = tl.load(idx_mapping_ptr + req_block, mask=req_mask, other=0).to(
+    req_state_block = tl.load(idx_mapping_ptr + req_block, mask=req_mask, other=-1).to(
         tl.int64
     )
+    req_mask = req_mask & (req_state_block >= 0)
+    safe_req_state = tl.maximum(req_state_block, 0)
 
     num_sampled = tl.load(num_sampled_ptr + req_block, mask=req_mask, other=0).to(
         tl.int64
@@ -74,17 +81,17 @@ def _accumulate_kernel(
     num_admitted = num_accepted + num_rejected
 
     feature = tl.load(
-        features_ptr + req_state_block * features_stride + step,
+        features_ptr + safe_req_state * features_stride + step,
         mask=req_mask,
         other=0.0,
     ).to(tl.float32)
     pred = tl.load(
-        pred_ptr + req_state_block * pred_stride + step,
+        pred_ptr + safe_req_state * pred_stride + step,
         mask=req_mask,
         other=0.0,
     ).to(tl.float32)
     valid = tl.load(
-        valid_ptr + req_state_block * valid_stride + step,
+        valid_ptr + safe_req_state * valid_stride + step,
         mask=req_mask,
         other=False,
     )
@@ -93,6 +100,13 @@ def _accumulate_kernel(
     # "observed" and given labels. Floor Fisher curvature at 1e-4 so FP32
     # sigmoid saturation (pred == 1.0f -> w == 0) cannot inject uncurbed steps.
     observed = req_mask & valid & (step <= num_accepted) & (step < num_admitted)
+    if NUM_BANKS > 1:
+        c_id = tl.load(
+            cell_ids_ptr + safe_req_state * cell_ids_stride + step,
+            mask=req_mask,
+            other=-1,
+        ).to(tl.int64)
+        observed = observed & (c_id == cell)
     w, resid = _irls_weight_resid(
         pred, tl.where(step < num_accepted, 1.0, 0.0), observed
     )
@@ -103,7 +117,7 @@ def _accumulate_kernel(
         info_ptr,
         grad_ptr,
         counts_ptr,
-        step,
+        cell,
         tl.sum(w * feature * feature, axis=0),
         tl.sum(w * feature, axis=0),
         tl.sum(w, axis=0),
@@ -127,6 +141,7 @@ def _refit_kernel(
     DAMPING: tl.constexpr,
     MAX_LOGIT_STEP: tl.constexpr,
     MAX_LOG_ODDS: tl.constexpr,
+    MAX_SLOPE_STEP: tl.constexpr,
     BLOCK: tl.constexpr,
     USE_TRUST_REGION: tl.constexpr = False,
 ):
@@ -166,18 +181,14 @@ def _refit_kernel(
     total_n = tl.sum(n, axis=0)
     step_w *= total_n / (total_n + DAMPING)
     # Mask out non-finite steps first, as the clamp below would turn ±inf into
-    # its bound.
+    # its bound. Bound the slope step once before the trust/plain split so
+    # dual linear CHAIN cannot overshoot extreme log-odds features (`|f| <= 40`).
     step_w = tl.where(tl.abs(step_w) < float("inf"), step_w, 0.0)
+    step_w = tl.clamp(step_w, -MAX_SLOPE_STEP, MAX_SLOPE_STEP)
     if USE_TRUST_REGION:
-        step_w = tl.minimum(tl.maximum(step_w, -0.5), 0.5)
         new_w = tl.minimum(tl.maximum(w + step_w, 0.05), 4.0)
         step_w = new_w - w
     else:
-        # Bound the step so no prediction's logit moves by more than MAX_LOGIT_STEP:
-        # the slope may spend half of it on the most extreme feature. Clamping before
-        # the sign check lets a large negative step still move the slope down.
-        max_step_w = MAX_LOGIT_STEP / 2.0 / MAX_LOG_ODDS
-        step_w = tl.clamp(step_w, -max_step_w, max_step_w)
         # Mask out steps that would drive the slope negative.
         step_w = tl.where(w + step_w >= 0.0, step_w, 0.0)
         new_w = w + step_w
@@ -193,8 +204,8 @@ def _refit_kernel(
         step_bias = tl.minimum(tl.maximum(step_bias, -1.0), 1.0)
         new_bias = tl.minimum(tl.maximum(bias + step_bias, -6.0), 4.0)
         # Gently relax censored tree cells (n == 0) toward 0.0 only on banks
-        # that received observations this round (total_n > 0), preserving idle
-        # temperature banks while preventing permanently frozen intercepts.
+        # that actually received observations in this refit round (total_n > 0),
+        # preventing an active T=0 bank from silently decaying idle T>0 cells.
         new_bias = tl.where((n == 0.0) & (total_n > 0.0), bias * 0.98, new_bias)
     else:
         # The intercepts get whatever the slope left of the logit budget.
@@ -320,6 +331,8 @@ def _predict_kernel(
     pred_stride,
     valid_ptr,
     valid_stride,
+    cell_ids_ptr,
+    cell_ids_stride,
     conf_ptr,
     conf_stride,
     slope_ptr,
@@ -330,11 +343,13 @@ def _predict_kernel(
     local_excl_sumexp_stride,
     idx_mapping_ptr,
     idx_mapping_stride,
+    temperature_ptr,
     step_ptr,
     num_tokens,
     vocab_num_blocks,
     per_token_step: tl.constexpr,
     NUM_SPECULATIVE_STEPS: tl.constexpr,
+    NUM_BANKS: tl.constexpr,
     MAX_LOG_ODDS: tl.constexpr,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
 ):
@@ -410,10 +425,96 @@ def _predict_kernel(
     tl.store(valid_ptr + req_state_idx * valid_stride + step, valid)
 
     # Predict the acceptance probability from the feature and current coefficients.
-    weight = tl.load(slope_ptr)
-    bias = tl.load(intercepts_ptr + step)
+    if NUM_BANKS > 1:
+        temp = tl.load(temperature_ptr + req_state_idx).to(tl.float32)
+        bank = tl.where(temp > 0.0, 1, 0).to(tl.int64)
+        cell = bank * NUM_SPECULATIVE_STEPS + step
+        weight = tl.load(slope_ptr + bank)
+        bias = tl.load(intercepts_ptr + cell)
+        tl.store(
+            cell_ids_ptr + req_state_idx * cell_ids_stride + step,
+            tl.where(valid, cell.to(tl.int32), -1),
+        )
+    else:
+        weight = tl.load(slope_ptr)
+        bias = tl.load(intercepts_ptr + step)
     prob = tl.sigmoid(weight * feature + bias)
     # Zero confidence ranks invalid drafts last.
+    prob = tl.where(valid, prob, 0.0)
+    tl.store(pred_ptr + req_state_idx * pred_stride + step, prob)
+    tl.store(conf_ptr + batch_idx * conf_stride + step, prob)
+
+
+@triton.jit(do_not_specialize=["num_reqs"])
+def _predict_from_probs_kernel(
+    features_ptr,
+    features_stride,
+    pred_ptr,
+    pred_stride,
+    valid_ptr,
+    valid_stride,
+    cell_ids_ptr,
+    cell_ids_stride,
+    conf_ptr,
+    conf_stride,
+    slope_ptr,
+    intercepts_ptr,
+    probs_ptr,
+    probs_stride,
+    idx_mapping_ptr,
+    idx_mapping_stride,
+    temperature_ptr,
+    num_reqs,
+    NUM_SPECULATIVE_STEPS: tl.constexpr,
+    NUM_BANKS: tl.constexpr,
+    MAX_LOG_ODDS: tl.constexpr,
+    HAS_TEMP: tl.constexpr,
+):
+    """Calibrate per-step conditional head probabilities via 2-bank log-odds IRLS.
+
+    With identity initialization (`slope=1, bias=0`), `sigmoid(logit(p)) == p`
+    on cold start; subsequent online refits remove systematic head bias across
+    both greedy (`T == 0`) and stochastic (`T > 0`) banks without a vocab scan.
+    """
+    pid = tl.program_id(0).to(tl.int64)
+    batch_idx = pid // NUM_SPECULATIVE_STEPS
+    step = pid % NUM_SPECULATIVE_STEPS
+    if batch_idx >= num_reqs:
+        return
+
+    req_state_idx = tl.load(idx_mapping_ptr + batch_idx * idx_mapping_stride).to(
+        tl.int64
+    )
+    if req_state_idx < 0:
+        return
+
+    raw_p = tl.load(probs_ptr + batch_idx * probs_stride + step).to(tl.float32)
+    valid = (raw_p == raw_p) & (raw_p >= 0.0) & (raw_p <= 1.0)
+    clamped = tl.minimum(tl.maximum(tl.where(valid, raw_p, 0.5), 1.0e-7), 1.0 - 1.0e-7)
+    feature = tl.log(clamped / (1.0 - clamped))
+    feature = tl.minimum(tl.maximum(feature, -MAX_LOG_ODDS), MAX_LOG_ODDS)
+
+    tl.store(features_ptr + req_state_idx * features_stride + step, feature)
+    tl.store(valid_ptr + req_state_idx * valid_stride + step, valid)
+
+    if NUM_BANKS > 1:
+        if HAS_TEMP:
+            temp = tl.load(temperature_ptr + req_state_idx).to(tl.float32)
+            bank = tl.where(temp > 0.0, 1, 0).to(tl.int64)
+        else:
+            bank = tl.full((), 0, tl.int64)
+        cell = bank * NUM_SPECULATIVE_STEPS + step
+        weight = tl.load(slope_ptr + bank)
+        bias = tl.load(intercepts_ptr + cell)
+        tl.store(
+            cell_ids_ptr + req_state_idx * cell_ids_stride + step,
+            tl.where(valid, cell.to(tl.int32), -1),
+        )
+    else:
+        weight = tl.load(slope_ptr)
+        bias = tl.load(intercepts_ptr + step)
+
+    prob = tl.sigmoid(weight * feature + bias)
     prob = tl.where(valid, prob, 0.0)
     tl.store(pred_ptr + req_state_idx * pred_stride + step, prob)
     tl.store(conf_ptr + batch_idx * conf_stride + step, prob)
@@ -622,11 +723,20 @@ class OnlineAcceptanceEstimator:
         num_banks: int = 1,
         max_path_len: int = 8,
         identity_init: bool | None = None,
+        is_tree: bool | None = None,
+        use_trust_region: bool | None = None,
     ):
         self.num_speculative_steps = self.max_drafts = num_speculative_steps
-        self.is_tree = num_cells is not None
-        self.num_cells = num_speculative_steps if num_cells is None else int(num_cells)
+        self.is_tree = (num_cells is not None) if is_tree is None else bool(is_tree)
+        self.use_trust_region = (
+            self.is_tree if use_trust_region is None else bool(use_trust_region)
+        )
         self.num_banks = int(num_banks)
+        self.num_cells = (
+            self.num_banks * num_speculative_steps
+            if num_cells is None
+            else int(num_cells)
+        )
         if self.is_tree and not (1 <= self.max_drafts <= MAX_TREE_DRAFTS):
             raise ValueError(
                 f"Tree estimator max_drafts ({self.max_drafts}) must be in "
@@ -641,6 +751,18 @@ class OnlineAcceptanceEstimator:
                 f"Invalid estimator shape: num_cells={self.num_cells}, "
                 f"num_banks={self.num_banks}"
             )
+        if not self.is_tree:
+            if self.num_banks not in (1, 2):
+                raise ValueError(
+                    f"Linear estimator requires num_banks in (1, 2), got "
+                    f"{self.num_banks}"
+                )
+            expected_cells = self.num_banks * self.num_speculative_steps
+            if self.num_cells != expected_cells:
+                raise ValueError(
+                    f"Linear estimator requires num_cells == num_banks * "
+                    f"num_speculative_steps ({expected_cells}), got {self.num_cells}"
+                )
         self.cells_per_bank = self.num_cells // self.num_banks
         if max_path_len < 2:
             raise ValueError(f"max_path_len must be >= 2, got {max_path_len}")
@@ -683,7 +805,7 @@ class OnlineAcceptanceEstimator:
                 dtype=torch.int32,
                 device=self.device,
             )
-            if self.is_tree
+            if (self.is_tree or self.num_banks > 1)
             else None
         )
         # Invalid draft distributions must not train the logistic model.
@@ -706,32 +828,155 @@ class OnlineAcceptanceEstimator:
         idx_mapping: torch.Tensor,
         num_sampled: torch.Tensor,
         num_rejected: torch.Tensor,
-    ) -> None:
+        *,
+        tp_group: "GroupCoordinator | None" = None,
+        use_warmup: bool = False,
+        num_eligible_reqs: int | None = None,
+        force_probe_refit: bool = False,
+        bank_obs_counts: tuple[int, ...] | None = None,
+    ) -> bool:
         # Accumulate the previous step's graded drafts into the IRLS statistics.
-        num_reqs = idx_mapping.shape[0]
-        _accumulate_kernel[(self.num_speculative_steps,)](
-            self.info,
-            self.grad,
-            idx_mapping,
-            num_sampled,
-            num_rejected,
-            self.features,
-            self.features.stride(0),
-            self.predictions,
-            self.predictions.stride(0),
-            self.valid,
-            self.valid.stride(0),
-            self.counts,
-            num_reqs,
-            BLOCK_R=self._accumulate_block_r,
-            num_warps=1 if self._accumulate_block_r <= 256 else 4,
+        is_rank_0 = tp_group is None or tp_group.rank_in_group == 0
+        num_reqs = int(idx_mapping.shape[0])
+        if is_rank_0 and num_reqs > 0:
+            cell_ids_arg = self.cell_ids if self.cell_ids is not None else self.valid
+            _accumulate_kernel[(self.num_cells,)](
+                self.info,
+                self.grad,
+                idx_mapping,
+                num_sampled,
+                num_rejected,
+                self.features,
+                self.features.stride(0),
+                self.predictions,
+                self.predictions.stride(0),
+                self.valid,
+                self.valid.stride(0),
+                cell_ids_arg,
+                cell_ids_arg.stride(0),
+                self.counts,
+                num_reqs,
+                NUM_SPECULATIVE_STEPS=self.num_speculative_steps,
+                NUM_BANKS=self.num_banks,
+                BLOCK_R=self._accumulate_block_r,
+                num_warps=1 if self._accumulate_block_r <= 256 else 4,
+            )
+        obs_reqs = num_reqs if num_eligible_reqs is None else num_eligible_reqs
+        return self._maybe_refit(
+            use_warmup=use_warmup,
+            tp_group=tp_group,
+            num_reqs=obs_reqs,
+            force_probe_refit=force_probe_refit,
+            bank_obs_counts=bank_obs_counts,
         )
 
-        self._maybe_refit()
-
     def warmup(self) -> None:
-        """Drop warmup statistics and compile the refit kernel. A refit on
-        zeroed statistics leaves the coefficients unchanged."""
+        """Drop warmup statistics and compile accumulation/refit kernels.
+
+        Running accumulation on an inert `-1` slot and refit on zeroed
+        statistics compiles every Triton specialization before strict JIT
+        monitoring activates while leaving coefficients unchanged.
+        """
+        if self.is_tree:
+            assert self.cell_ids is not None
+            inert_idx = torch.tensor([-1], dtype=torch.int64, device=self.device)
+            cu_logits = torch.tensor([0, 1], dtype=torch.int32, device=self.device)
+            parents = torch.full(
+                (1, self.max_drafts + 1), -1, dtype=torch.int32, device=self.device
+            )
+            path = torch.zeros(
+                (1, self.max_path_len), dtype=torch.int32, device=self.device
+            )
+            path_len = torch.zeros(1, dtype=torch.int32, device=self.device)
+            zeros = torch.zeros(1, dtype=torch.int32, device=self.device)
+            _accumulate_tree_kernel[(self.num_cells,)](
+                self.info,
+                self.grad,
+                inert_idx,
+                cu_logits,
+                parents,
+                parents.stride(0),
+                path,
+                path.stride(0),
+                path_len,
+                zeros,
+                zeros,
+                zeros,
+                self.features,
+                self.features.stride(0),
+                self.predictions,
+                self.predictions.stride(0),
+                self.cell_ids,
+                self.cell_ids.stride(0),
+                self.counts,
+                1,
+                MAX_DRAFTS=self.max_drafts,
+                MAX_PATH_LEN=self.max_path_len,
+                DEPTH_PAD=max(8, triton.next_power_of_2(self.max_path_len)),
+                BLOCK_R=self._TREE_ACCUM_BLOCK_R,
+                BLOCK_K=min(
+                    self._TREE_ACCUM_BLOCK_K,
+                    triton.next_power_of_2(self.max_drafts),
+                ),
+            )
+        elif not self.is_tree and self.num_banks > 1:
+            inert_idx = torch.tensor([-1], dtype=torch.int64, device=self.device)
+            zeros = torch.zeros(1, dtype=torch.int32, device=self.device)
+            dummy_probs = torch.full(
+                (1, self.num_speculative_steps),
+                0.5,
+                dtype=torch.float32,
+                device=self.device,
+            )
+            dummy_out = torch.empty_like(dummy_probs)
+            dummy_temp = torch.zeros(1, dtype=torch.float32, device=self.device)
+            assert self.cell_ids is not None
+            for has_temp in (True, False):
+                _predict_from_probs_kernel[(self.num_speculative_steps,)](
+                    self.features,
+                    self.features.stride(0),
+                    self.predictions,
+                    self.predictions.stride(0),
+                    self.valid,
+                    self.valid.stride(0),
+                    self.cell_ids,
+                    self.cell_ids.stride(0),
+                    dummy_out,
+                    dummy_out.stride(0),
+                    self.slope,
+                    self.intercepts,
+                    dummy_probs,
+                    dummy_probs.stride(0),
+                    inert_idx,
+                    inert_idx.stride(0),
+                    dummy_temp,
+                    1,
+                    NUM_SPECULATIVE_STEPS=self.num_speculative_steps,
+                    NUM_BANKS=self.num_banks,
+                    MAX_LOG_ODDS=_MAX_LOG_ODDS,
+                    HAS_TEMP=has_temp,
+                )
+            _accumulate_kernel[(self.num_cells,)](
+                self.info,
+                self.grad,
+                inert_idx,
+                zeros,
+                zeros,
+                self.features,
+                self.features.stride(0),
+                self.predictions,
+                self.predictions.stride(0),
+                self.valid,
+                self.valid.stride(0),
+                self.cell_ids,
+                self.cell_ids.stride(0),
+                self.counts,
+                1,
+                NUM_SPECULATIVE_STEPS=self.num_speculative_steps,
+                NUM_BANKS=self.num_banks,
+                BLOCK_R=self._accumulate_block_r,
+                num_warps=1 if self._accumulate_block_r <= 256 else 4,
+            )
         self.info.zero_()
         self.grad.zero_()
         self.counts.zero_()
@@ -775,6 +1020,7 @@ class OnlineAcceptanceEstimator:
         use_warmup: bool = False,
         tp_group: "GroupCoordinator | None" = None,
         num_reqs: int = 0,
+        force_probe_refit: bool = False,
         bank_obs_counts: tuple[int, ...] | None = None,
     ) -> bool:
         self._steps_since_refit += 1
@@ -812,7 +1058,8 @@ class OnlineAcceptanceEstimator:
                     and self._bank_obs_since_refit[b] >= obs_budget_b
                 )
                 if (
-                    first_bank_ready
+                    force_probe_refit
+                    or first_bank_ready
                     or self._bank_steps_since_refit[b] >= interval_b
                     or obs_ready_b
                 ):
@@ -846,7 +1093,17 @@ class OnlineAcceptanceEstimator:
             and self._steps_since_refit >= self.MIN_OBS_REFIT_STEPS
             and self._obs_since_refit >= obs_budget
         )
-        if self._steps_since_refit < interval and not obs_ready:
+        # Trigger one damped MAP refit immediately on an explicit calibration
+        # probe verification (both TREE and CHAIN symmetrically) or on the
+        # first positive batch of a 2-bank dual-mode linear CHAIN estimator.
+        if force_probe_refit and num_reqs > 0:
+            pass
+        elif (
+            in_warmup and not self.is_tree and self.num_banks == 2 and self._refits == 0
+        ):
+            if num_reqs <= 0:
+                return False
+        elif self._steps_since_refit < interval and not obs_ready:
             return False
         self._steps_since_refit = 0
         self._obs_since_refit = 0
@@ -858,7 +1115,12 @@ class OnlineAcceptanceEstimator:
         return True
 
     def _refit(self) -> None:
-        l2 = self.TREE_L2 if self.is_tree else self.L2
+        l2 = self.TREE_L2 if self.use_trust_region else self.L2
+        max_slope_step = (
+            0.5
+            if (self.use_trust_region and self.is_tree)
+            else self.MAX_LOGIT_STEP / (2.0 * _MAX_LOG_ODDS)
+        )
         _refit_kernel[(self.num_banks,)](
             self.slope,
             self.intercepts,
@@ -872,8 +1134,9 @@ class OnlineAcceptanceEstimator:
             DAMPING=self.DAMPING_OBSERVATIONS,
             MAX_LOGIT_STEP=self.MAX_LOGIT_STEP,
             MAX_LOG_ODDS=_MAX_LOG_ODDS,
+            MAX_SLOPE_STEP=max_slope_step,
             BLOCK=triton.next_power_of_2(self.cells_per_bank),
-            USE_TRUST_REGION=self.is_tree,
+            USE_TRUST_REGION=self.use_trust_region,
         )
 
     def step_tree(
@@ -889,6 +1152,7 @@ class OnlineAcceptanceEstimator:
         *,
         tp_group: "GroupCoordinator | None" = None,
         num_eligible_reqs: int | None = None,
+        force_probe_refit: bool = False,
         bank_obs_counts: tuple[int, ...] | None = None,
     ) -> bool:
         """Fold one verified tree step into IRLS stats and refit/broadcast on ticks.
@@ -937,6 +1201,7 @@ class OnlineAcceptanceEstimator:
             use_warmup=True,
             tp_group=tp_group,
             num_reqs=obs_reqs,
+            force_probe_refit=force_probe_refit,
             bank_obs_counts=bank_obs_counts,
         )
 
@@ -947,6 +1212,8 @@ class OnlineAcceptanceEstimator:
         draft_step: torch.Tensor,
         confidence_probs: torch.Tensor,
         temperature: torch.Tensor,
+        *,
+        apply_temperature: bool = True,
     ) -> None:
         num_tokens, vocab_size = logits.shape
         VOCAB_BLOCK_SIZE = 4096
@@ -969,8 +1236,9 @@ class OnlineAcceptanceEstimator:
             num_tokens,
             vocab_size,
             BLOCK_SIZE=VOCAB_BLOCK_SIZE,
-            HAS_TEMP=True,
+            HAS_TEMP=apply_temperature,
         )
+        cell_ids_arg = self.cell_ids if self.cell_ids is not None else self.valid
         _predict_kernel[(num_tokens,)](
             self.features,
             self.features.stride(0),
@@ -978,6 +1246,8 @@ class OnlineAcceptanceEstimator:
             self.predictions.stride(0),
             self.valid,
             self.valid.stride(0),
+            cell_ids_arg,
+            cell_ids_arg.stride(0),
             confidence_probs,
             confidence_probs.stride(0),
             self.slope,
@@ -988,11 +1258,52 @@ class OnlineAcceptanceEstimator:
             local_excl_sumexp.stride(0),
             idx_mapping,
             idx_mapping.stride(0),
+            temperature,
             draft_step,
             num_tokens,
             num_blocks,
             per_token_step=draft_step.dim() > 0,
             NUM_SPECULATIVE_STEPS=self.num_speculative_steps,
+            NUM_BANKS=self.num_banks,
             MAX_LOG_ODDS=_MAX_LOG_ODDS,
             PADDED_VOCAB_NUM_BLOCKS=triton.next_power_of_2(num_blocks),
+        )
+
+    def predict_from_probs(
+        self,
+        probs: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        confidence_probs: torch.Tensor,
+        temperature: torch.Tensor | None = None,
+    ) -> None:
+        """Calibrate `[num_reqs, num_speculative_steps]` head probabilities online."""
+        num_reqs = int(probs.shape[0])
+        if num_reqs <= 0 or self.num_speculative_steps <= 0:
+            return
+        cell_ids_arg = self.cell_ids if self.cell_ids is not None else self.valid
+        has_temp = temperature is not None
+        temp_arg = temperature if temperature is not None else confidence_probs
+        _predict_from_probs_kernel[(num_reqs * self.num_speculative_steps,)](
+            self.features,
+            self.features.stride(0),
+            self.predictions,
+            self.predictions.stride(0),
+            self.valid,
+            self.valid.stride(0),
+            cell_ids_arg,
+            cell_ids_arg.stride(0),
+            confidence_probs,
+            confidence_probs.stride(0),
+            self.slope,
+            self.intercepts,
+            probs,
+            probs.stride(0),
+            idx_mapping,
+            idx_mapping.stride(0),
+            temp_arg,
+            num_reqs,
+            NUM_SPECULATIVE_STEPS=self.num_speculative_steps,
+            NUM_BANKS=self.num_banks,
+            MAX_LOG_ODDS=_MAX_LOG_ODDS,
+            HAS_TEMP=has_temp,
         )

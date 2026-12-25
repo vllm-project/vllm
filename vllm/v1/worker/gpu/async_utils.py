@@ -4,7 +4,7 @@ import contextlib
 import time
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
@@ -20,6 +20,7 @@ from vllm.v1.outputs import (
     PoolerOutput,
 )
 from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
+from vllm.v1.worker.gpu.spec_decode.verification_plan import ProposalMode
 from vllm.v1.worker.utils import raise_if_nan_logits
 
 if TYPE_CHECKING:
@@ -40,6 +41,8 @@ class StepTimingSample:
     commit_ms: float = 0.0
     committed_tokens: int = 0
     tree_verify: bool = False
+    proposal_mode: ProposalMode | None = None
+    draft_full_cudagraph: bool = True
 
 
 def _timing_event() -> torch.Event:
@@ -60,6 +63,17 @@ class StepTimingEvents:
     committed_tokens: int = 0
 
 
+class _PendingStepBatch(NamedTuple):
+    full_cudagraph: bool = False
+    num_tokens: int = 0
+    num_reqs: int = 0
+    context_len: int = 0
+    skip_drafts: bool = False
+    tree_verify: bool = False
+    proposal_mode: ProposalMode | None = None
+    draft_full_cudagraph: bool = True
+
+
 class StepTimingCollector:
     """Times the steps run inside `collect`; record calls no-op outside it.
 
@@ -71,10 +85,8 @@ class StepTimingCollector:
         self._collecting = False
         self._step: StepTimingEvents | None = None
         self._wall_start = 0.0
-        self._batch = (False, 0, 0, 0, False, False)
-        self._timed: list[
-            tuple[StepTimingEvents, tuple[bool, int, int, int, bool, bool]]
-        ] = []
+        self._batch = _PendingStepBatch()
+        self._timed: list[tuple[StepTimingEvents, _PendingStepBatch]] = []
 
     @contextlib.contextmanager
     def collect(self) -> Generator[list[StepTimingSample]]:
@@ -94,34 +106,29 @@ class StepTimingCollector:
             return
         # Same stream, issue order: once the last step is done, so are the rest.
         timed[-1][0].drafter_end.synchronize()
-        for ev, (
-            full_cg,
-            num_toks,
-            num_reqs,
-            ctx_len,
-            skip_drafts,
-            tree_verify,
-        ) in timed:
+        for ev, batch in timed:
             fwd_ms = ev.forward_start.elapsed_time(ev.forward_end)
             samples.append(
                 StepTimingSample(
-                    fwd_ms if full_cg else max(fwd_ms, ev.forward_wall_ms),
+                    fwd_ms if batch.full_cudagraph else max(fwd_ms, ev.forward_wall_ms),
                     max(
                         ev.drafter_start.elapsed_time(ev.drafter_end),
                         ev.drafter_wall_ms,
                     ),
-                    num_toks,
-                    num_reqs,
-                    full_cg,
-                    context_len=ctx_len,
-                    skip_drafts=skip_drafts,
+                    batch.num_tokens,
+                    batch.num_reqs,
+                    batch.full_cudagraph,
+                    context_len=batch.context_len,
+                    skip_drafts=batch.skip_drafts,
                     commit_ms=(
                         ev.commit_start.elapsed_time(ev.commit_end)
                         if ev.commit_recorded
                         else 0.0
                     ),
                     committed_tokens=ev.committed_tokens,
-                    tree_verify=tree_verify,
+                    tree_verify=batch.tree_verify,
+                    proposal_mode=batch.proposal_mode,
+                    draft_full_cudagraph=batch.draft_full_cudagraph,
                 )
             )
 
@@ -137,16 +144,26 @@ class StepTimingCollector:
         context_len: int = 0,
         skip_drafts: bool = False,
         tree_verify: bool = False,
+        proposal_mode: ProposalMode | None = None,
+        draft_full_cudagraph: bool = True,
     ) -> None:
         """Costs from different execution modes must not share a cost curve."""
         if self._collecting:
-            self._batch = (
-                full_cudagraph,
-                input_batch.num_tokens,
-                input_batch.num_reqs,
-                context_len,
-                skip_drafts,
-                tree_verify,
+            self._batch = _PendingStepBatch(
+                full_cudagraph=full_cudagraph,
+                num_tokens=input_batch.num_tokens,
+                num_reqs=input_batch.num_reqs,
+                context_len=context_len,
+                skip_drafts=skip_drafts,
+                tree_verify=tree_verify,
+                proposal_mode=proposal_mode,
+                draft_full_cudagraph=draft_full_cudagraph,
+            )
+
+    def set_draft_full_cudagraph(self, draft_full_cudagraph: bool) -> None:
+        if self._collecting:
+            self._batch = self._batch._replace(
+                draft_full_cudagraph=bool(draft_full_cudagraph)
             )
 
     def forward_start(self) -> None:

@@ -79,7 +79,7 @@ def run_adaptive_verification_profiling(runner: GPUModelRunner) -> None:
     )
     kv_block_size = min(
         (c[1] for c in kv_group_capacities),
-        default=min(runner.block_tables.block_sizes, default=16),
+        default=min(runner.block_tables.block_sizes or (16,)),
     )
     max_swa_window = max(
         (w for _, w in ctx_windows if w is not None and w > 0),
@@ -146,8 +146,7 @@ def run_adaptive_verification_profiling(runner: GPUModelRunner) -> None:
                         runner.cudagraph_manager.captured_token_counts(),
                         max_probe_reqs=max_probe_reqs,
                         enable_skip_probes=(
-                            runner.dp_size == 1
-                            and runner.adaptive_verification.supports_skip_drafts
+                            runner.adaptive_verification.supports_skip_drafts
                         ),
                         committed_kv_blocks=committed_blocks,
                         kv_block_size=kv_block_size,
@@ -157,24 +156,35 @@ def run_adaptive_verification_profiling(runner: GPUModelRunner) -> None:
                         has_full_attn=has_full_attn,
                     )
                 ):
+                    batch = batch.copy()
+                    explicit_probe_tree = batch.pop("probe_tree_verify", None)
+                    probe_mode = batch.pop("probe_proposal_mode", None)
                     probe_reqs = max(
                         1,
-                        min(
-                            int(batch.get("num_reqs", batch["num_tokens"])),
-                            int(batch["num_tokens"]),
-                            max_probe_reqs,
-                        ),
+                        min(batch["num_reqs"], batch["num_tokens"], max_probe_reqs),
                     )
                     is_tree = spec_tree_inputs is not None
                     if is_tree and not runner._can_stage_dummy_writable_blocks(
                         probe_reqs,
-                        max(1, cdiv(int(batch["num_tokens"]), probe_reqs)),
-                        int(batch.get("context_len", 0)),
+                        max(1, cdiv(batch["num_tokens"], probe_reqs)),
+                        batch["context_len"],
                         extra_write_tokens=extra_write_tokens,
                         committed_blocks=committed_blocks,
                         max_model_len=probe_max_model_len,
                     ):
                         continue
+                    default_tree_verify = (
+                        is_tree
+                        and not bool(batch.get("allow_skip_drafts", False))
+                        and batch["num_tokens"] > probe_reqs
+                        and batch["num_tokens"]
+                        <= probe_reqs * spec_tree_inputs.num_rows
+                    )
+                    probe_tree_verify = (
+                        bool(explicit_probe_tree)
+                        if explicit_probe_tree is not None
+                        else default_tree_verify
+                    )
                     runner._dummy_run(
                         **batch,
                         skip_eplb=True,
@@ -182,18 +192,13 @@ def run_adaptive_verification_profiling(runner: GPUModelRunner) -> None:
                         randomize_inputs=True,
                         dummy_opts=_DummyRunOptions(
                             is_padding=False,
-                            tree_verify=(
-                                is_tree
-                                and not bool(batch.get("allow_skip_drafts", False))
-                                and int(batch["num_tokens"]) > probe_reqs
-                                and int(batch["num_tokens"])
-                                <= probe_reqs * spec_tree_inputs.num_rows
-                            ),
+                            tree_verify=probe_tree_verify,
                             tree_parents=dummy_tree_parents,
                             tree_max_depth=tree_max_depth,
                             tree_path_variant=probe_idx,
                             avoid_null_block=is_tree,
                             is_av_probe=True,
+                            proposal_mode=probe_mode,
                         ),
                     )
     finally:
@@ -228,13 +233,3 @@ def run_adaptive_verification_profiling(runner: GPUModelRunner) -> None:
     runner.adaptive_verification.set_initial_cost_curves(
         timings, ctx_windows=ctx_windows, draft_ctx_windows=draft_ctx_windows
     )
-    if runner.dp_size > 1 and not should_skip_dp_coordination():
-        cost_tables, cost_surface = get_dp_group().broadcast_object(
-            (
-                runner.adaptive_verification.cost_tables,
-                runner.adaptive_verification._cost_surface,
-            ),
-            src=0,
-        )
-        runner.adaptive_verification.cost_tables = cost_tables
-        runner.adaptive_verification._cost_surface = cost_surface

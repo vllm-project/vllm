@@ -15,15 +15,24 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import parallel_state
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 from vllm.v1.worker.gpu.async_utils import StepTimingSample
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification as adaptive_module
 from vllm.v1.worker.gpu.spec_decode import draft_early_exit as early_exit_module
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     AdaptiveVerificationManager,
     UndraftedConfidence,
+    _LiveTimingSlot,
     assign_draft_token_budget,
     fill_undrafted,
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
+)
+from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.verification_plan import (
+    ProposalMode,
+    ProposalSlotLedger,
+    VerifyLayout,
 )
 
 
@@ -34,9 +43,10 @@ def make_manager(
     manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
     manager._init_runtime_state()
     manager.num_speculative_steps = num_steps
+    manager._available_draft_slots = np.full(num_reqs, num_steps, dtype=np.int32)
+    manager._slot_ledger = ProposalSlotLedger(num_reqs, strict_round_check=False)
     manager._stale_confidences = [SimpleNamespace(np=confidences)]  # type: ignore[list-item]  # CPU-only confidence buffer.
     manager._stale_synced = [True]
-    manager._available_draft_slots = np.full(num_reqs, num_steps, dtype=np.int32)
     manager._gpu_confidence_observed = np.ones(num_reqs, dtype=np.bool_)
     manager._stale_observed = [np.ones(num_reqs, dtype=np.bool_)]
     manager._gpu_valid_steps = np.full(num_reqs, num_steps, dtype=np.int32)
@@ -47,7 +57,7 @@ def make_manager(
         prefill_len=SimpleNamespace(np=np.ones(num_reqs, dtype=np.int32)),
         max_num_batched_tokens=max(len(verify_cost_ms), num_reqs * (num_steps + 1)),
         max_num_reqs=num_reqs,
-        max_model_len=32768,
+        max_model_len=None,
     )
     manager.cost_tables = (np.zeros(num_reqs + 1), verify_cost_ms)
     manager._max_total_logits = 1 << 30
@@ -62,6 +72,7 @@ def single_rank_tp_group(monkeypatch):
     """In-process tests have no TP group: its broadcasts return their input."""
     group = SimpleNamespace(
         rank_in_group=0,
+        world_size=1,
         broadcast_object=lambda obj, src=0: obj,
         broadcast=lambda t, src=0: t,
     )
@@ -261,8 +272,6 @@ def test_manager_checks_target_varlen_cudagraph_bound(
         lambda *_args, **_kwargs: created,
     )
 
-    from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
-
     with pytest.raises(ValueError, match=error) if error else nullcontext():
         manager = maybe_create_adaptive_verification_manager(
             enable_adaptive_verification=True,
@@ -274,7 +283,7 @@ def test_manager_checks_target_varlen_cudagraph_bound(
             vllm_config=SimpleNamespace(
                 max_concurrent_batches=2,
                 speculative_config=SimpleNamespace(
-                    speculator_config=SpeculatorConfig.__new__(SpeculatorConfig)
+                    speculator_config=SpeculatorConfig(SimpleNamespace())
                 ),
             ),
             target_layer_names={"target"},
@@ -333,10 +342,10 @@ def test_budgets_read_confidences_of_oldest_in_flight_step() -> None:
     batch = SimpleNamespace(
         num_reqs=2,
         idx_mapping=torch.arange(2, device=device),
-        idx_mapping_np=np.arange(2, dtype=np.intp),
-        num_computed_tokens_np=np.ones(2, dtype=np.int32),
+        idx_mapping_np=np.arange(2, dtype=np.int32),
+        num_computed_tokens_np=np.zeros(2, dtype=np.int32),
         num_scheduled_tokens=np.ones(2, dtype=np.int32),
-        prefill_len_np=np.ones(2, dtype=np.int32),
+        prefill_len_np=np.zeros(2, dtype=np.int32),
     )
 
     def record_and_read(step: int) -> list[float]:
@@ -483,9 +492,9 @@ def test_undrafted_estimates_fold_the_oldest_step_drafted_positions() -> None:
         num_reqs=2,
         idx_mapping=torch.arange(2, device=device),
         idx_mapping_np=np.arange(2),
-        num_computed_tokens_np=np.ones(2, dtype=np.int32),
+        num_computed_tokens_np=np.zeros(2, dtype=np.int32),
         num_scheduled_tokens=np.ones(2, dtype=np.int32),
-        prefill_len_np=np.ones(2, dtype=np.int32),
+        prefill_len_np=np.zeros(2, dtype=np.int32),
     )
     probs = torch.tensor([[0.8, 0.0], [0.6, 0.4]], device=device)
     for _ in range(3):
@@ -501,7 +510,7 @@ def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
     manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
     manager._init_runtime_state()
     manager.req_states = SimpleNamespace(
-        max_num_batched_tokens=4096, max_num_reqs=64, max_model_len=32768
+        max_num_batched_tokens=4096, max_num_reqs=64, max_model_len=None
     )
     manager.num_speculative_steps = 7
     manager.num_bonus_tokens = 1
@@ -592,14 +601,25 @@ def test_refill_draft_budget_limits(graph_tokens, max_total_logits, expected_bud
     )
     assert num_tokens == 2
 
-    batch_desc = SimpleNamespace(
-        cg_mode=CUDAGraphMode.FULL, max_query_len=3, num_tokens=graph_tokens
+    batch_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=graph_tokens,
+        num_reqs=2,
+        max_query_len=3,
+        tree_verify=False,
+    )
+    dp_sync = DPSyncState(
+        num_tokens_across_dp=torch.tensor(
+            [graph_tokens, graph_tokens], dtype=torch.int32
+        ),
+        uniform_token_count=None,
+        max_query_len=3,
+        eager=False,
+        num_reqs=2,
+        max_unpadded_tokens=0,
     )
     num_tokens = manager.refill_draft_budget(
-        batch_desc,
-        SimpleNamespace(max_unpadded_tokens=0),
-        num_tokens,
-        decode_graph_eligible=True,
+        batch_desc, dp_sync, num_tokens, decode_graph_eligible=True
     )
     assert num_tokens == 2 + expected_budget
     assert manager._batch_budget is not None
@@ -849,21 +869,24 @@ def test_live_ema_nonblocking_query_and_outlier_filtering():
         def elapsed_time(self, other: "FakeEvent") -> float:
             return other._elapsed_ms
 
-    slot = SimpleNamespace(
-        verify_start=FakeEvent(True, 0.0),
-        verify_end=FakeEvent(False, 20.0),
-        draft_start=FakeEvent(True, 0.0),
-        draft_end=FakeEvent(False, 2.0),
+    slot = _LiveTimingSlot(
+        verify_start=FakeEvent(True, 0.0),  # type: ignore[arg-type]
+        verify_end=FakeEvent(False, 20.0),  # type: ignore[arg-type]
+        commit_start=FakeEvent(True, 0.0),  # type: ignore[arg-type]
+        commit_end=FakeEvent(True, 0.0),  # type: ignore[arg-type]
+        draft_start=FakeEvent(True, 0.0),  # type: ignore[arg-type]
+        draft_end=FakeEvent(False, 2.0),  # type: ignore[arg-type]
+        actual_commit_tokens_cpu=torch.zeros(1, dtype=torch.int32),
         pred_verify_ms=10.0,
         pred_verify_base_ms=10.0,
         pred_verify_ctx_ms=0.0,
         pred_draft_ms=2.0,
-        pred_draft_base_ms=2.0,
-        pred_draft_ctx_ms=0.0,
         skipped_drafts=False,
         verify_recorded=True,
         commit_recorded=False,
         armed=True,
+        verify_layout=VerifyLayout.TREE,
+        proposal_mode=ProposalMode.TREE,
     )
     # 1. Unready slot drops cleanly without incrementing step count or blocking.
     manager._poll_live_timing_slot(slot)
@@ -1072,21 +1095,24 @@ def _tp_live_ema_worker(rank: int, world_size: int, store: str) -> None:
     manager._active_live_slot = None
     manager._live_slots = (
         [
-            SimpleNamespace(
-                verify_start=FakeEvent(True, 0.0),
-                verify_end=FakeEvent(True, 2.0),
-                draft_start=FakeEvent(True, 0.0),
-                draft_end=FakeEvent(True, 1.0),
+            _LiveTimingSlot(
+                verify_start=FakeEvent(True, 0.0),  # type: ignore[arg-type]
+                verify_end=FakeEvent(True, 2.0),  # type: ignore[arg-type]
+                commit_start=FakeEvent(True, 0.0),  # type: ignore[arg-type]
+                commit_end=FakeEvent(True, 0.0),  # type: ignore[arg-type]
+                draft_start=FakeEvent(True, 0.0),  # type: ignore[arg-type]
+                draft_end=FakeEvent(True, 1.0),  # type: ignore[arg-type]
+                actual_commit_tokens_cpu=torch.zeros(1, dtype=torch.int32),
                 pred_verify_ms=1.0,
                 pred_verify_base_ms=1.0,
                 pred_verify_ctx_ms=0.0,
                 pred_draft_ms=1.0,
-                pred_draft_base_ms=1.0,
-                pred_draft_ctx_ms=0.0,
                 skipped_drafts=False,
                 verify_recorded=True,
                 commit_recorded=False,
                 armed=True,
+                verify_layout=VerifyLayout.TREE,
+                proposal_mode=ProposalMode.TREE,
             )
         ]
         if rank == 0
@@ -1288,7 +1314,6 @@ def test_make_dummy_is_padding_tail_and_set_dummy_context_hisparse_mamba():
     single_tables = SimpleNamespace(
         input_block_tables=[bt_single],
         block_sizes=[2],
-        _slot_mapping_enabled=[True],
     )
     single_batch = InputBatch.make_dummy(
         num_reqs=2, num_tokens=2, input_buffers=buffers, max_query_len=1
@@ -1630,10 +1655,10 @@ def test_lazy_stale_confidence_sync_and_add_request_race_safety(monkeypatch):
     class _FakeBatch:
         num_reqs = 1
         idx_mapping = torch.tensor([0], dtype=torch.int64)
-        idx_mapping_np = np.array([0], dtype=np.intp)
-        num_computed_tokens_np = np.array([1], dtype=np.int32)
-        num_scheduled_tokens = np.array([1], dtype=np.int32)
-        prefill_len_np = np.array([1], dtype=np.int32)
+        idx_mapping_np = np.array([0], dtype=np.int32)
+        num_computed_tokens_np = np.zeros(1, dtype=np.int32)
+        num_scheduled_tokens = np.ones(1, dtype=np.int32)
+        prefill_len_np = np.zeros(1, dtype=np.int32)
 
     probs = torch.full((1, 4), 0.5)
     manager.record_confidences(probs, _FakeBatch())  # type: ignore[arg-type]
@@ -2481,8 +2506,8 @@ def test_two_regime_serial_split_kv_cliff_and_swa_mid_anchor():
     from full-attention layers across heterogeneous head dimensions."""
     from vllm.v1.worker.gpu.async_utils import StepTimingSample
     from vllm.v1.worker.gpu.spec_decode.cost_surface import (
-        _update_kappa_pair_ema,
         build_cost_surface_2d,
+        update_kappa_pair_ema,
     )
 
     # Synthetic 50-SWA(1024) + 10-Full model with a 5.5x FA4 Split-KV cliff at T_cg>=8
@@ -2542,11 +2567,11 @@ def test_two_regime_serial_split_kv_cliff_and_swa_mid_anchor():
     assert v_64k_b2[6] > v_64k_b2[2] + 7.0
 
     # 2-factor EMA decouples token compute vs long-context KV cleanly.
-    kb, kc = _update_kappa_pair_ema(
+    kb, kc = update_kappa_pair_ema(
         1.0, 1.0, actual_ms=10.0, pred_base_ms=20.0, pred_ctx_ms=0.0
     )
     assert kb < 1.0 and kc == pytest.approx(1.0)
-    kb2, kc2 = _update_kappa_pair_ema(
+    kb2, kc2 = update_kappa_pair_ema(
         1.0, 1.0, actual_ms=120.0, pred_base_ms=10.0, pred_ctx_ms=50.0
     )
     assert kc2 > kb2 > 1.0
@@ -2995,7 +3020,13 @@ def test_dp_refill_respects_pad_cost_ratio_and_mixed_dinkelbach_hurdle():
         np.arange(4, dtype=np.int32),
     )
     assert t_chosen == 4  # AV trimmed all drafts (costly linear MoE tokens)
-    desc = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, max_query_len=4, num_tokens=16)
+    desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=16,
+        num_reqs=4,
+        max_query_len=4,
+        tree_verify=False,
+    )
     # Balanced DP (max_unpadded=4): must NOT undo AV trim!
     dp_bal = DPSyncState(
         num_tokens_across_dp=np.array([16, 16], dtype=np.int32),
@@ -3205,7 +3236,7 @@ def test_dp_refill_continuity_and_unscaled_ema_stability():
 
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.spec_decode.adaptive_verification import CostSurface2D
-    from vllm.v1.worker.gpu.spec_decode.cost_surface import _update_kappa_pair_ema
+    from vllm.v1.worker.gpu.spec_decode.cost_surface import update_kappa_pair_ema
 
     mgr_dp = make_manager(np.full((2, 3), 0.15, dtype=np.float32), np.ones(16))
     mgr_dp._cost_surface = CostSurface2D(
@@ -3227,7 +3258,13 @@ def test_dp_refill_continuity_and_unscaled_ema_stability():
         np.array([0, 1], dtype=np.int32),
     )
     assert t0 == 4
-    desc8 = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, max_query_len=4, num_tokens=8)
+    desc8 = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=8,
+        num_reqs=2,
+        max_query_len=4,
+        tree_verify=False,
+    )
     dp5 = DPSyncState(
         num_tokens_across_dp=np.array([8, 8], dtype=np.int32),
         uniform_token_count=None,
@@ -3242,12 +3279,12 @@ def test_dp_refill_continuity_and_unscaled_ema_stability():
 
     kb, kc = 1.0, 1.0
     for _ in range(100):
-        kb, kc = _update_kappa_pair_ema(kb, kc, 9.0, 8.0, 2.0)
-        kb, kc = _update_kappa_pair_ema(kb, kc, 11.0, 8.0, 2.0)
+        kb, kc = update_kappa_pair_ema(kb, kc, 9.0, 8.0, 2.0)
+        kb, kc = update_kappa_pair_ema(kb, kc, 11.0, 8.0, 2.0)
     kb_100, kc_100 = kb, kc
     for _ in range(9900):
-        kb, kc = _update_kappa_pair_ema(kb, kc, 9.0, 8.0, 2.0)
-        kb, kc = _update_kappa_pair_ema(kb, kc, 11.0, 8.0, 2.0)
+        kb, kc = update_kappa_pair_ema(kb, kc, 9.0, 8.0, 2.0)
+        kb, kc = update_kappa_pair_ema(kb, kc, 11.0, 8.0, 2.0)
     assert abs(math.log(kb) / 0.8 - math.log(kc) / 0.2) < 1e-10
     assert kb == pytest.approx(kb_100, abs=1e-5)
     assert kc == pytest.approx(kc_100, abs=1e-5)
@@ -3538,8 +3575,12 @@ def test_mode_separated_full_and_eager_base_pricing(b_cap: int, fee: float, mlen
                 np.array([1, 1, 1], dtype=np.int32),
                 np.array([0, 1, 2], dtype=np.int32),
             )
-            desc = SimpleNamespace(
-                cg_mode=CUDAGraphMode.FULL, num_tokens=8, max_query_len=2
+            desc = BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.FULL,
+                num_tokens=8,
+                num_reqs=3,
+                max_query_len=2,
+                tree_verify=False,
             )
             dp = DPSyncState(
                 num_tokens_across_dp=np.array([8, 8], dtype=np.int32),
@@ -3622,8 +3663,9 @@ def test_heterogeneous_ema_monotone_and_single_row_prefix_order():
 
     # 3. Same single-row prefix-order guarantee inside should_skip_next_drafts.
     # Row 2 has [0.2, 0.9], ema=[0.2, 0.9] -> blended prefix [0.2, 0.55].
-    # At cost V=[1.0, 1.35, 3.0]: bypass=1.0; prefix G=1 gives 1.2/1.35=0.889
-    # (<1.0, skips!), whereas sorted G=1 would give 1.55/1.35=1.148 (no skip!).
+    # At V=[1.0, 1.35, 3.0], draft_active=0.05, draft_skip=0.0: bypass=1.0;
+    # prefix G=1 gives 1.2/1.40=0.857 (<1.0, skips!), whereas sorted G=1
+    # would give 1.55/1.40=1.107 (no skip!).
     surf = CostSurface2D(
         req_grid=np.array([1.0, 2.0]),
         token_grid=np.array([1.0, 2.0, 3.0]),
@@ -3675,10 +3717,14 @@ def test_heterogeneous_ema_monotone_and_single_row_prefix_order():
 
 
 def test_zero_cost_drafter_never_enters_skip_blackout():
-    """Exact Bellman g=0 term prevents zero-cost drafters from skip blackout."""
+    """Exact Bellman g=0 term guarantees zero-cost drafters (draft_active==draft_skip)
+    stay active at g=0 rather than paying skip hysteresis/probe blackout."""
     from vllm.v1.worker.gpu.spec_decode.cost_surface import CostSurface2D
 
-    mgr = make_manager(np.full((4, 3), 0.01, dtype=np.float32), np.ones(16))
+    mgr = make_manager(
+        np.full((4, 3), 0.01, dtype=np.float32),
+        np.ones(16),
+    )
     mgr._cost_surface = CostSurface2D(
         req_grid=np.array([1.0, 4.0]),
         token_grid=np.array([1.0, 4.0, 16.0]),
@@ -3692,15 +3738,21 @@ def test_zero_cost_drafter_never_enters_skip_blackout():
     slots = np.arange(4, dtype=np.int32)
     for _ in range(10):
         assert mgr.should_skip_next_drafts(4, slots, 4) is False
+    assert mgr._skipping_drafts is False
 
 
 def test_full_graph_line_shrinkage_monotonicity_and_draft_ctx_work_span():
-    """Empirical-Bayes shrinkage tames noisy narrow-bucket slopes, enforces
-    cross-bucket monotonicity, and fits 2-regime work-span draft_by_ctx."""
+    """Empirical-Bayes shrinkage tames narrow-bucket noisy slopes while enforcing
+    a_C >= 0 and cross-bucket monotonicity; draft_by_ctx supports 2-regime
+    work-span scaling across all verify samples."""
     from vllm.v1.worker.gpu.async_utils import StepTimingSample
-    from vllm.v1.worker.gpu.spec_decode.cost_surface import build_cost_surface_2d
+    from vllm.v1.worker.gpu.spec_decode.cost_surface import (
+        build_cost_surface_2d,
+    )
+    from vllm.v1.worker.gpu.spec_decode.verification_plan import ProposalMode
 
     samples = [
+        # Wide bucket C=32 with clean positive slope ~0.1 ms/tok.
         StepTimingSample(
             num_target_tokens=8,
             forward_ms=2.0,
@@ -3717,6 +3769,9 @@ def test_full_graph_line_shrinkage_monotonicity_and_draft_ctx_work_span():
             full_cudagraph=True,
             context_len=64,
         ),
+        # Narrow bucket C=16 with noisy 2-token span suggesting bogus negative
+        # slope (-1.0 ms/tok); shrinkage + non-negative clamp keeps slope >= 0
+        # and V(B=4, T=17) >= V(B=4, T=16).
         StepTimingSample(
             num_target_tokens=14,
             forward_ms=3.0,
@@ -3733,6 +3788,8 @@ def test_full_graph_line_shrinkage_monotonicity_and_draft_ctx_work_span():
             full_cudagraph=True,
             context_len=64,
         ),
+        # Long-context draft probes (both FULL and eager) showing serial L scaling
+        # at B=1 and bandwidth scaling at B=4.
         StepTimingSample(
             num_target_tokens=4,
             forward_ms=2.0,
@@ -3778,12 +3835,25 @@ def test_full_graph_line_shrinkage_monotonicity_and_draft_ctx_work_span():
     v_cross = surf.estimate_verify_ms(4, 16, 1, 64.0)
     assert float(v_cross[1]) >= float(v_cross[0]) - 1e-6
 
-    d_base, d_ctx, _ = surf.estimate_draft_components(4, 10064.0)
-    assert d_base > 0.0 and d_ctx > 2.0
-    d_active, _ = surf.estimate_draft_ms(
-        4, 10064.0, kappa_draft=1.0, kappa_draft_ctx=2.0
+    d_short_b1 = surf.estimate_draft_ms_for_mode(
+        1, 64.0, proposal_mode=ProposalMode.TREE
     )
-    assert d_active == pytest.approx(d_base + 2.0 * d_ctx, rel=1e-5)
+    d_long_b1 = surf.estimate_draft_ms_for_mode(
+        1, 10064.0, proposal_mode=ProposalMode.TREE
+    )
+    assert d_long_b1 > d_short_b1 + 0.5
+    d_base, d_ctx = surf.estimate_draft_components_for_mode(
+        4, 10064.0, proposal_mode=ProposalMode.TREE
+    )
+    assert d_base > 0.0 and d_ctx > 2.0
+    d_scaled = surf.estimate_draft_ms_for_mode(
+        4,
+        10064.0,
+        proposal_mode=ProposalMode.TREE,
+        kappa_draft=1.0,
+        kappa_draft_ctx=2.0,
+    )
+    assert d_scaled == pytest.approx(d_base + 2.0 * d_ctx, rel=1e-5)
 
 
 def test_batches_to_profile_l1_geometric_bucket_coverage():
@@ -3822,6 +3892,34 @@ def test_batches_to_profile_l1_geometric_bucket_coverage():
         assert any(cap - 6 < t <= cap for t in l1_tokens), (cap, sorted(l1_tokens))
 
 
+def test_input_batch_make_dummy_clamps_num_active_reqs():
+    """num_active_reqs is raised to ceil(num_tokens / max_query_len) when too
+    small, and preserved when already above that floor."""
+    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+
+    bufs = InputBuffers(max_num_reqs=8, max_num_tokens=32, device=torch.device("cpu"))
+    batch_clamped = InputBatch.make_dummy(
+        num_reqs=8,
+        num_tokens=16,
+        input_buffers=bufs,
+        max_query_len=4,
+        num_active_reqs=2,
+    )
+    assert batch_clamped.num_reqs == 4
+    assert int(batch_clamped.num_scheduled_tokens.max()) <= 4
+    assert int(batch_clamped.num_scheduled_tokens.sum()) == 16
+
+    batch_wide = InputBatch.make_dummy(
+        num_reqs=8,
+        num_tokens=16,
+        input_buffers=bufs,
+        max_query_len=4,
+        num_active_reqs=7,
+    )
+    assert batch_wide.num_reqs == 7
+    assert int(batch_wide.num_scheduled_tokens.sum()) == 16
+
+
 def test_full_graph_lines_cross_bucket_monotone_at_interior_knots():
     """Cross-bucket monotonicity must hold at every interior B knot from
     previous buckets, not only at B values directly observed in the new bucket."""
@@ -3844,3 +3942,91 @@ def test_full_graph_lines_cross_bucket_monotone_at_interior_knots():
         v16 = float(np.interp(float(b), bs16, a16)) + d16 * 16.0
         v17 = float(np.interp(float(b), bs20, a20)) + d20 * 17.0
         assert v17 >= v16 - 1e-12, f"B={b}: V(B,17)={v17} < V(B,16)={v16}"
+
+
+def test_forecast_and_execution_share_tree_zero_layout_contract():
+    """DP=1 TREE forecast must price g=0 as ORDINARY_ZERO (matching execution),
+    while DP>1 force_tree_zero prices g=0 as TREE plus root commit."""
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+        _StepForecastContext,
+    )
+    from vllm.v1.worker.gpu.spec_decode.cost_surface import CostSurface2D
+
+    surf = CostSurface2D(
+        req_grid=np.array([1.0, 4.0]),
+        token_grid=np.array([1.0, 4.0, 16.0]),
+        base_grid_ms=np.array([[10.0, 10.0, 12.0], [10.0, 12.0, 16.0]]),
+        pad_cost_ratio=1.0,
+        ref_context_len=64.0,
+        ctx_slope_per_req_tok_ms=0.0,
+        draft_active_ms=np.full(5, 1.0),
+        draft_skip_ms=np.zeros(5),
+        cudagraph_limit=16,
+        ordinary_verify_ms=np.full(5, 2.0),
+        commit_base_ms=1.0,
+        commit_per_req_ms=0.0,
+        commit_per_tok_ms=0.5,
+    )
+    ctx = _StepForecastContext(
+        samp_slots=np.array([0], dtype=np.int32),
+        num_reqs=1,
+        num_sampling_reqs=1,
+        num_spec_tokens_to_schedule=3,
+        verify_num_reqs=1,
+        verify_non_draft=1,
+        verify_ctx_lens=np.array([64], dtype=np.int32),
+        draft_ctx_lens=np.array([65], dtype=np.int32),
+        verify_use_cg=True,
+        token_budget_cap=3,
+        v_zero_ms=2.0,
+        v_dec_zero_ms=2.0,
+        y_skip=1.0,
+        w_skip=2.0,
+    )
+    zero_surv = (np.zeros((1, 3), dtype=np.float32), 1)
+
+    mgr_dp1 = make_manager(np.zeros((4, 3), dtype=np.float32), np.ones(16))
+    mgr_dp1.is_tree_mode = True
+    mgr_dp1._cost_surface = surf
+    mgr_dp1._cudagraph_limit = 16
+    mgr_dp1.supports_chain_mode = True
+    mgr_dp1._dp_size = 1
+    assert not mgr_dp1._should_force_tree_zero(
+        is_tree_verify=True,
+        max_draft_budget=3,
+        decode_graph_eligible=True,
+        num_non_draft_tokens=1,
+        num_reqs=1,
+    )
+    y1, w1, _, _, _ = mgr_dp1._score_forecast_mode(
+        ProposalMode.TREE, ctx, compute_rate_ub=False, surv_override=zero_surv
+    )
+    assert y1 == pytest.approx(1.0)
+    # DP=1 g=0: ordinary_zero (2.0) + draft_active (1.0) = 3.0 (no tree/commit).
+    assert w1 == pytest.approx(3.0)
+
+    mgr_dp2 = make_manager(np.zeros((4, 3), dtype=np.float32), np.ones(16))
+    mgr_dp2.is_tree_mode = True
+    mgr_dp2._cost_surface = surf
+    mgr_dp2._cudagraph_limit = 16
+    mgr_dp2.supports_chain_mode = True
+    mgr_dp2._dp_size = 2
+    assert mgr_dp2._should_force_tree_zero(
+        is_tree_verify=True,
+        max_draft_budget=3,
+        decode_graph_eligible=True,
+        num_non_draft_tokens=1,
+        num_reqs=1,
+    )
+    y2, w2, _, _, _ = mgr_dp2._score_forecast_mode(
+        ProposalMode.TREE, ctx, compute_rate_ub=False, surv_override=zero_surv
+    )
+    assert y2 == pytest.approx(1.0)
+    # DP>1 force_tree_zero g=0: TREE verify (10.0) + root commit (1.5) + draft (1.0).
+    expected_v0 = float(
+        surf.estimate_verify_ms_for_layout(
+            1, 1, 0, 64.0, verify_layout=VerifyLayout.TREE, use_ordinary_zero=False
+        )[0]
+    )
+    expected_commit0 = float(surf.estimate_commit_ms(1, 1.0))
+    assert w2 == pytest.approx(expected_v0 + expected_commit0 + 1.0)

@@ -984,6 +984,11 @@ def clear_layer_kv_caches(layers: Iterable[Any]) -> None:
                 layer.impl._kv_view_cache = None
             if hasattr(layer.impl, "clear_tree_scratch"):
                 layer.impl.clear_tree_scratch()
+    from vllm.v1.worker.gpu.spec_decode.tree_core import (
+        clear_tree_kv_commit_ptr_cache,
+    )
+
+    clear_tree_kv_commit_ptr_cache()
 
 
 def _block_copy_runs(blocks: torch.Tensor, block_ids: np.ndarray) -> np.ndarray:

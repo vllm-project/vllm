@@ -254,7 +254,7 @@ def _sync_dp(
     uniform_token_counts = uniform_token_count_per_rank or [0] * dp_size
     reduced = torch.zeros(8, dp_size, dtype=torch.int32)
     reduced[0] = torch.tensor(num_tokens_per_rank, dtype=torch.int32)
-    reduced[1] = CUDAGraphMode.NONE.value
+    reduced[1] = int(cudagraph_manager is not None and cudagraph_manager.graphs_ready)
     reduced[2] = torch.tensor(uniform_token_counts, dtype=torch.int32)
     reduced[3] = -1  # max_query_len, -1 means None
     reduced[4] = int(allow_ubatching)
@@ -266,11 +266,6 @@ def _sync_dp(
     with patch.object(dp_utils, "get_dp_group", lambda: dp_group):
         return dp_utils.sync_cudagraph_and_dp_padding(
             cudagraph_manager=cudagraph_manager,
-            desired_batch_desc=BatchExecutionDescriptor(
-                cg_mode=CUDAGraphMode.NONE,
-                num_tokens=num_tokens_per_rank[0],
-                num_reqs=8,
-            ),
             num_tokens=num_tokens_per_rank[0],
             num_reqs=8,
             uniform_token_count=uniform_token_counts[0] or None,

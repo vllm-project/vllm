@@ -24,8 +24,8 @@ attention:
 
 Enable compact Markov tree speculation for a compatible DSpark draft checkpoint
 by setting `dspark_tree_num_drafts` in `--speculative-config`. On CUDA, the
-default `FLASH_ATTN` backend dispatches Prefill and non-tree decode steps to
-native FlashAttention (FA3/FA4) while dispatching tree-verification steps to
+default `FLASH_ATTN` backend dispatches Prefill, `CHAIN`, and `SKIP` steps to
+native FlashAttention (FA3/FA4) while dispatching `TREE` verification steps to
 Dual-Plane Triton on the same unified 4D KV cache (`TRITON_ATTN` is also
 supported):
 
@@ -69,7 +69,11 @@ automatically. Passing a conflicting `num_speculative_tokens` raises a
   (`DefaultModelState`; hybrid recurrent/Mamba models fail closed).
 - **Attention backend envelope (CUDA `FLASH_ATTN` / `TRITON_ATTN`)**: Causal
   decoder attention with unquantized FP16/BF16 KV cache; no attention sinks,
-  KV sharing, `kv_cache_update_bypass`, ALiBi, or R-SWA.
+  KV sharing, `kv_cache_update_bypass`, ALiBi, or R-SWA. Decode-only tree
+  backends that do not support mixed prefill+tree batches can declare
+  `supports_mixed_prefill_tree_verify = False` so adaptive verification
+  proactively routes continuing chunked prefills to ordinary `CHAIN`
+  verification instead of dropping decode drafts.
 - **Drafter, parallelism, and sampling constraints**: Requires a DSpark
   checkpoint with a trained `block_size` and non-recurrent Markov head
   (`draft_sample_method` must remain deterministic,
@@ -109,3 +113,18 @@ vllm serve Qwen/Qwen3-8B \
     "enable_adaptive_verification": true
   }'
 ```
+
+Combining adaptive tree verification with a dual-mode DSpark drafter enables
+unified `{TREE, CHAIN, SKIP}` proposal selection on the live 2D cost surface
+(including per-mode target verification, deferred KV commit, and head drafting
+costs). When concurrency or tree-verification slope rises to the point where
+ordinary linear chain drafting (`CHAIN`) or bypassing drafting (`SKIP`) delivers
+higher global useful tokens per millisecond, vLLM smoothly switches modes
+without dropping out of `FULL` CUDA graphs (using split backbone + lightweight
+head subgraphs and a widened drafter request grid). Under
+`data_parallel_size > 1`, all ranks coordinate `{TREE, CHAIN, SKIP}` mode
+selection and `tree_verify` graph compatibility in a single CPU metadata
+all-reduce (`sum(Y) / max(W)` with hysteresis), keeping synchronized `FULL`
+graphs and uniform MoE/EP collective schedules. Use `VLLM_SPEC_DECODE_MODE`
+(`auto`, `tree`, `chain`, or `skip`) to inspect or override the automatic mode
+policy.

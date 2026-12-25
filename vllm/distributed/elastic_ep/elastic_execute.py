@@ -55,7 +55,10 @@ from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.platforms import current_platform
 from vllm.utils import is_moe_layer
 from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
-from vllm.v1.worker.dp_utils import skip_dp_coordination
+from vllm.v1.worker.dp_utils import (
+    should_skip_dp_coordination,
+    skip_dp_coordination,
+)
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 from vllm.v1.worker.workspace import lock_workspace, unlock_workspace
 
@@ -629,6 +632,26 @@ class ElasticEPScalingExecutor:
                 "scheduled" if run_async else "completed",
             )
 
+    def _reset_av_for_dp_resize(self, new_dp_size: int) -> None:
+        """Reset AV/speculator DP policy state before resize recapture/serving."""
+        runner = self.worker.model_runner
+        if runner.adaptive_verification is not None:
+            runner.adaptive_verification.on_dp_reconfigured(new_dp_size)
+        if runner.speculator is not None:
+            runner.speculator.on_dp_reconfigured(
+                new_dp_size,
+                self.worker.vllm_config.parallel_config.data_parallel_rank,
+            )
+
+    def _sync_av_after_dp_resize(self, new_dp_size: int, *, reuse_kernel: bool) -> None:
+        """Unify forced mode and reused AV surfaces across all live DP ranks."""
+        av = self.worker.model_runner.adaptive_verification
+        if av is None:
+            return
+        av.sync_forced_proposal_mode(dp_size=new_dp_size)
+        if reuse_kernel and new_dp_size > 1 and not should_skip_dp_coordination():
+            av.broadcast_cost_surface(get_dp_group(), src=0)
+
     def commit_scale_up(self, is_existing_worker: bool) -> None:
         if is_existing_worker:
             self.broadcast_expert_mapping()
@@ -636,12 +659,16 @@ class ElasticEPScalingExecutor:
         else:
             mapping = self.receive_expert_mapping()
             self.worker.model_runner.setup_eplb_from_mapping(mapping)
-        if not self._can_reuse_fused_moe_kernel():
+        new_dp_size = self.worker.vllm_config.parallel_config.data_parallel_size
+        self._reset_av_for_dp_resize(new_dp_size)
+        reuse_kernel = self._can_reuse_fused_moe_kernel()
+        if not reuse_kernel:
             # warm_and_capture's dummy run warms the deferred dp/ep groups.
             self.warm_and_capture()
         elif current_platform.is_rocm():
             # Reuse path skips warm_and_capture; warm the deferred groups here.
             self._warm_target_groups(get_dp_group(), get_ep_group())
+        self._sync_av_after_dp_resize(new_dp_size, reuse_kernel=reuse_kernel)
         self._perform_eplb_reshuffle(async_op=True)
         if is_existing_worker:
             self._start_group_cleanup(retired_groups)
@@ -652,11 +679,14 @@ class ElasticEPScalingExecutor:
             self.switch_and_remove()
         else:
             retired_groups = self.switch_and_prepare()
-            if not self._can_reuse_fused_moe_kernel():
+            self._reset_av_for_dp_resize(new_dp_size)
+            reuse_kernel = self._can_reuse_fused_moe_kernel()
+            if not reuse_kernel:
                 self.warm_and_capture()
             elif current_platform.is_rocm():
                 # Reuse path skips warm_and_capture; warm the deferred groups here.
                 self._warm_target_groups(get_dp_group(), get_ep_group())
+            self._sync_av_after_dp_resize(new_dp_size, reuse_kernel=reuse_kernel)
             self._start_group_cleanup(retired_groups)
 
     def perform_scale_down_eplb_reshuffle(self, new_dp_size: int) -> None:
@@ -747,6 +777,11 @@ class ElasticEPScalingExecutor:
         runner = self.worker.model_runner
         all2all_manager = get_ep_all2all_manager()
         reuse_kernel = self._can_reuse_fused_moe_kernel()
+        # On non-reuse coordinated recapture, clear pre-existing AV cost tables
+        # on all ranks so compile-size dummy runs stay on the 8-row startup
+        # metadata contract until profile_adaptive_verification() re-calibrates.
+        if not reuse_kernel and runner.adaptive_verification is not None:
+            runner.adaptive_verification.clear_cost_surface()
         with (
             skip_dp_coordination() if reuse_kernel else nullcontext(),
             all2all_manager.mask_remote_ranks() if reuse_kernel else nullcontext(),

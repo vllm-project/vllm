@@ -1012,7 +1012,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             )
 
         # Hybrid tree verification: allocate 3D split-KV softmax scratch ONLY
-        # when speculative tree verification is enabled.
+        # when speculative tree verification is enabled on CUDA unquantized KV.
         self._tree_seq_threshold_3D: int = 0
         self._tree_num_par_softmax_segments: int = 0
         self._tree_max_seqs_64_segments: int = 0

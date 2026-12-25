@@ -437,7 +437,6 @@ class TritonAttentionImpl(DualPlaneTreeVerifyMixin, AttentionImpl):
     # Per-token-head quant: scale views carved from inline head padding.
     _k_scale_cache: torch.Tensor | None = None
     _v_scale_cache: torch.Tensor | None = None
-    _is_per_token_head_quant: bool = False
     chunk_lookback: int = -1
 
     def _ensure_scale_caches(self, kv_cache: torch.Tensor) -> None:
