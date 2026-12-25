@@ -1777,8 +1777,10 @@ def test_gdn_canonical_fs_reports_writer_tp(tmp_path, missing_after_lookup):
             assert result.source_tps == {keys[0]: 2}
             assert result.transfer_bytes == chunk_bytes
             assert torch.equal(reader_tensor[1], payload[0])
-            assert reader.lookup(keys[0], _CTX) == LookupResult.HIT
-            assert reader.lookup(keys[1], _CTX) == LookupResult.MISS
+            assert list(reader.lookup(keys, _CTX)) == [
+                LookupResult.HIT,
+                LookupResult.MISS,
+            ]
             return
         assert result.success
         assert result.source_tps == {k: 2 for k in keys}
@@ -2111,3 +2113,36 @@ class TestFSPromotion:
         # The claim still reflects the full originally-requested set
         assert set(job.keys) == set(all_keys)
         assert list(job.chunk_ids) == [0, 1, 2, 3]
+
+
+def test_gdn_canonical_fs_probes_only_local_misses(tmp_path, monkeypatch):
+    import vllm.v1.kv_offload.fs.lookup as lookup_mod
+
+    spec = make_gdn_offloading_spec(4)
+    tensor = _page_aligned_zero_tensor(2, spec.kv_bytes_per_chunk, torch.uint8)
+    tier = FileSystemTierManager(
+        offloading_spec=spec,
+        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+    )
+    try:
+        fm = tier.file_mapper
+        keys = [key(1), key(2)]
+        local = [fm.get_file_name(k) for k in keys]
+        remote = [
+            fm.get_file_name(keys[1], source_tp=tp)
+            for tp in fm.source_tp_candidates[1:]
+        ]
+        probes = []
+
+        def exists(paths):
+            probes.append(paths)
+            return [p in (local[0], remote[0]) for p in paths]
+
+        monkeypatch.setattr(lookup_mod, "_HAS_BATCH_LOOKUP_C", True)
+        monkeypatch.setattr(lookup_mod, "batch_lookup_C", exists, raising=False)
+        assert lookup_and_wait(tier, keys) == [LookupResult.HIT] * 2
+        assert probes == [local, remote]
+    finally:
+        tier.shutdown()
