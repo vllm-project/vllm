@@ -10,10 +10,10 @@ from typing import Any
 import torch
 
 from vllm.device_allocator import (
+    DEFERRABLE_TAGS,
     AllocationData,
     HandleType,
     discardable_allocations,
-    wake_up_allocations,
 )
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import PIN_MEMORY
@@ -154,11 +154,6 @@ class XpuMemAllocator:
         self._pending_allocators: list[Any] = []
         self.python_malloc_callback = self._python_malloc_callback
         self.python_free_callback = self._python_free_callback
-        self._unrecoverable_error: str | None = None
-
-    def _check_recoverable(self) -> None:
-        if self._unrecoverable_error is not None:
-            raise RuntimeError(self._unrecoverable_error)
 
     def _python_malloc_callback(self, allocation_handle: HandleType) -> None:
         ptr = allocation_handle[2]
@@ -181,7 +176,6 @@ class XpuMemAllocator:
         offload_tags: tuple[str, ...] | str | None = None,
         discardable: Collection[int] = (),
     ) -> None:
-        self._check_recoverable()
         if offload_tags is None:
             offload_tags = (XpuMemAllocator.default_tag,)
         elif isinstance(offload_tags, str):
@@ -227,7 +221,11 @@ class XpuMemAllocator:
 
     def _put_to_sleep(self, ptr: int, data: AllocationData, offload: bool) -> None:
         device, size_in_bytes, _, _ = data.handle
-        if offload:
+        if data.needs_restore:
+            torch.accelerator.synchronize(device)
+        if not offload:
+            data.cpu_backup_tensor = None
+        elif not data.needs_restore:
             if data.cpu_backup_tensor is None:
                 data.cpu_backup_tensor = torch.empty(
                     size_in_bytes,
@@ -237,14 +235,12 @@ class XpuMemAllocator:
                 )
             cpu_ptr = data.cpu_backup_tensor.data_ptr()
             _xpu_memcpy_sync(cpu_ptr, ptr, size_in_bytes, MEMCPY_DEVICE_TO_HOST, device)
-        else:
-            data.cpu_backup_tensor = None
         unmap_and_release(data.handle)
         data.is_asleep = True
+        data.needs_restore = False
 
     def discard(self, tags: tuple[str, ...] | str) -> None:
         """Discard mapped allocations with the given tags without CPU backup."""
-        self._check_recoverable()
         if isinstance(tags, str):
             tags = (tags,)
 
@@ -274,12 +270,30 @@ class XpuMemAllocator:
             )
 
     def wake_up(self, tags: list[str] | None = None) -> None:
-        self._check_recoverable()
+        for ptr, data in list(self.pointer_to_data.items()):
+            if self.pointer_to_data.get(ptr) is not data:
+                continue
+            if not (data.is_asleep or data.needs_restore):
+                continue
+            if (
+                tags is not None
+                and data.tag not in tags
+                and data.tag in DEFERRABLE_TAGS
+            ):
+                continue
+            if data.is_asleep:
+                create_and_allocate(data.handle)
+                data.needs_restore = data.cpu_backup_tensor is not None
+                data.is_asleep = False
+            else:
+                torch.accelerator.synchronize(data.handle[0])
+            if self.pointer_to_data.get(ptr) is not data:
+                continue
 
-        def _restore(ptr: int, data: AllocationData) -> None:
             cpu_backup_tensor = data.cpu_backup_tensor
             if cpu_backup_tensor is None:
-                return
+                continue
+
             device, size_in_bytes, _, _ = data.handle
             _xpu_memcpy_sync(
                 ptr,
@@ -288,18 +302,7 @@ class XpuMemAllocator:
                 MEMCPY_HOST_TO_DEVICE,
                 device,
             )
-
-        def _on_rollback_error(msg: str) -> None:
-            self._unrecoverable_error = msg
-
-        wake_up_allocations(
-            self.pointer_to_data,
-            tags,
-            create_and_map=create_and_allocate,
-            restore=_restore,
-            unmap_and_release=unmap_and_release,
-            on_rollback_error=_on_rollback_error,
-        )
+            data.needs_restore = False
 
     def release_pools(self) -> None:
         """Release pools, retaining allocators until their allocations are freed."""
@@ -333,7 +336,6 @@ class XpuMemAllocator:
 
     @contextmanager
     def use_memory_pool(self, tag: str | None = None):
-        self._check_recoverable()
         if tag is None:
             tag = XpuMemAllocator.default_tag
 
