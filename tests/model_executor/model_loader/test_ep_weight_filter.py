@@ -8,7 +8,14 @@ import tempfile
 import huggingface_hub.constants
 import pytest
 import torch
+from transformers import Qwen3MoeConfig
 
+from tests.config_utils import create_test_vllm_config
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm.config import EPLBConfig, LoadConfig, ParallelConfig, set_current_vllm_config
+from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.ep_weight_filter import (
     compute_eplb_local_expert_ids,
     compute_local_expert_ids,
@@ -18,6 +25,129 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
 from vllm.model_executor.model_loader.weight_utils import (
     safetensors_weights_iterator,
 )
+
+
+def _make_manager(
+    num_groups, *, dp_size=1, backend="allgather_reducescatter", num_redundant=0
+):
+    parallel = FusedMoEParallelConfig(
+        tp_size=1,
+        pcp_size=1,
+        dp_size=dp_size,
+        ep_size=2,
+        tp_rank=0,
+        pcp_rank=0,
+        dp_rank=0,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=True,
+        all2all_backend=backend,
+        enable_eplb=False,
+    )
+    return ExpertMapManager(
+        max_num_batched_tokens=64,
+        top_k=2,
+        global_num_experts=8 + num_redundant,
+        num_redundant_experts=num_redundant,
+        num_expert_group=num_groups,
+        moe_parallel_config=parallel,
+        placement_strategy="round_robin",
+        enable_eplb=False,
+    )
+
+
+def _run_init_ep_weight_filter(
+    *managers, dp_size=1, backend="allgather_reducescatter", strategy="round_robin"
+):
+    parallel = ParallelConfig(
+        enable_expert_parallel=True,
+        enable_ep_weight_filter=True,
+        tensor_parallel_size=2 if dp_size == 1 else 1,
+        data_parallel_size=dp_size,
+        eplb_config=EPLBConfig(),
+        expert_placement_strategy=strategy,
+        all2all_backend=backend,
+    )
+    hf_config = Qwen3MoeConfig(architectures=["Qwen3MoeForCausalLM"], num_experts=8)
+    vllm_config = create_test_vllm_config(hf_config, parallel_config=parallel)
+    model = torch.nn.Module()
+    for i, manager in enumerate(managers):
+        child = torch.nn.Module()
+        child.expert_map_manager = manager
+        model.add_module(f"routed_{i}", child)
+    loader = DefaultModelLoader(LoadConfig())
+    with (
+        override_parallel_groups(SingleRankGroup()),
+        set_current_vllm_config(vllm_config),
+    ):
+        loader._init_ep_weight_filter(model, vllm_config.model_config)
+    return loader
+
+
+class TestInitEpWeightFilterPlacement:
+    @pytest.mark.parametrize(
+        ("num_groups", "dp_size", "backend"),
+        [
+            (1, 1, "allgather_reducescatter"),
+            (None, 1, "allgather_reducescatter"),
+            (4, 2, "allgather_reducescatter"),
+        ],
+    )
+    def test_round_robin_fallback_uses_linear(self, num_groups, dp_size, backend):
+        manager = _make_manager(num_groups, dp_size=dp_size, backend=backend)
+        loader = _run_init_ep_weight_filter(manager, dp_size=dp_size, backend=backend)
+        assert manager.placement_strategy == "linear"
+        assert loader.local_expert_ids == {0, 1, 2, 3}
+        assert all(
+            not should_skip_weight(
+                f"model.layers.0.mlp.experts.{i}.gate_proj.weight",
+                loader.local_expert_ids,
+            )
+            for i in loader.local_expert_ids
+        )
+
+    @pytest.mark.parametrize(
+        ("dp_size", "backend"),
+        [(1, "allgather_reducescatter"), (2, "deepep_low_latency")],
+    )
+    def test_supported_round_robin_is_preserved(self, dp_size, backend):
+        loader = _run_init_ep_weight_filter(
+            _make_manager(4, dp_size=dp_size, backend=backend),
+            dp_size=dp_size,
+            backend=backend,
+        )
+        assert loader.local_expert_ids == {0, 2, 4, 6}
+
+    def test_mismatched_or_conflicting_managers_disable_filter(self):
+        assert (
+            _run_init_ep_weight_filter(
+                _make_manager(
+                    4, dp_size=2, backend="deepep_low_latency", num_redundant=2
+                ),
+                dp_size=2,
+                backend="deepep_low_latency",
+            ).local_expert_ids
+            is None
+        )
+        assert (
+            _run_init_ep_weight_filter(
+                _make_manager(1, dp_size=2, backend="deepep_low_latency"),
+                _make_manager(4, dp_size=2, backend="deepep_low_latency"),
+                dp_size=2,
+                backend="deepep_low_latency",
+            ).local_expert_ids
+            is None
+        )
+
+    def test_round_robin_without_manager_disables_filter(self):
+        assert _run_init_ep_weight_filter().local_expert_ids is None
+        assert _run_init_ep_weight_filter(strategy="linear").local_expert_ids == {
+            0,
+            1,
+            2,
+            3,
+        }
+
 
 # ---------------------------------------------------------------------------
 # Unit tests for parse_expert_id
@@ -235,9 +365,6 @@ class TestComputeEplbLocalExpertIds:
     def test_model_side_forces_linear_placement(self):
         # The filter always splits physical slots linearly under EPLB, which
         # relies on the model refusing round-robin placement there as well.
-        from vllm.model_executor.layers.fused_moe.config import (
-            FusedMoEParallelConfig,
-        )
         from vllm.model_executor.layers.fused_moe.expert_map_manager import (
             determine_expert_placement_strategy,
         )
