@@ -1848,9 +1848,6 @@ class SpeculativeConfig:
         """
         enable_ep = target_parallel_config.enable_expert_parallel
         if draft_model_config is not None:
-            # TODO: Support scaling the target and MoE draft together with Elastic EP.
-            if draft_model_config.is_moe and target_parallel_config.enable_elastic_ep:
-                raise ValueError("Elastic EP does not support MoE draft models.")
             enable_ep = enable_ep and draft_model_config.is_moe
 
         draft_parallel_config = ParallelConfig(
@@ -1878,8 +1875,25 @@ class SpeculativeConfig:
             if target_parallel_config is not None
             else None
         )
+        elastic_moe = (
+            target_parallel_config is not None
+            and target_parallel_config.enable_elastic_ep
+            and isinstance(self.speculator_config, DraftModelSpeculatorConfig)
+            and draft_model_config is not None
+            and draft_model_config.is_moe
+            and not self.prefill_context_kv_only
+        )
+        if elastic_moe and target_parallel_config.data_parallel_external_lb:
+            raise ValueError(
+                "Elastic EP with a MoE draft does not support external load balancing."
+            )
 
         if not self.draft_enable_eplb:
+            if elastic_moe:
+                raise ValueError(
+                    "Elastic EP with a MoE draft requires "
+                    "speculative_config.draft_enable_eplb=true."
+                )
             if requested_redundant_experts is not None:
                 raise ValueError(
                     "eplb_config.draft_num_redundant_experts requires "
@@ -1904,7 +1918,11 @@ class SpeculativeConfig:
             return
 
         config_cls = type(self.speculator_config)
-        if not config_cls.supports_draft_eplb(draft_model_config):
+        if not config_cls.supports_draft_eplb(draft_model_config) and not (
+            elastic_moe and config_cls.base_method == "draft_model"
+        ):
+            if elastic_moe:
+                raise ValueError(f"The {self.method!r} draft does not support EPLB.")
             if requested_redundant_experts is not None:
                 raise ValueError(
                     "eplb_config.draft_num_redundant_experts requires a MoE draft "
@@ -1997,6 +2015,11 @@ class SpeculativeConfig:
             )
         eplb_config = parallel_config.eplb_config
         num_redundant = self.resolved_draft_num_redundant_experts
+        if (
+            parallel_config.enable_elastic_ep
+            and eplb_config.draft_num_redundant_experts is not None
+        ):
+            num_redundant = eplb_config.draft_num_redundant_experts
         if num_redundant is None:
             num_redundant = eplb_config.num_redundant_experts
         return replace(

@@ -51,12 +51,6 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     @classmethod
     def verify_draft_eplb(cls, spec: "SpeculativeConfig") -> int | None:
         target_parallel_config = spec.target_parallel_config
-        if target_parallel_config.enable_elastic_ep:
-            raise ValueError(
-                "EPLB for a DSpark draft is not supported with Elastic EP. "
-                "Set speculative_config.draft_enable_eplb=false to disable "
-                "draft EPLB."
-            )
         assert spec.draft_parallel_config is not None
         if (
             spec.draft_parallel_config.tensor_parallel_size == 1

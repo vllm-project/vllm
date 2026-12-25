@@ -276,8 +276,16 @@ counts.
 For DSpark drafts, divisibility is checked against the target EP group. If EPLB
 is enabled and `draft_tensor_parallel_size` is `1`, prefill context parallelism
 or data parallelism must also be greater than `1`.
-Draft EPLB for DSpark is not supported with Elastic EP; set
-`speculative_config.draft_enable_eplb=false` to disable EPLB for the draft.
+
+With Elastic EP, new ranks receive the target and draft non-expert weights
+once, including shared embeddings and output heads. Dense drafts do not need
+EPLB. Elastic EP with a MoE draft (including standalone `draft_model`) requires
+the Ray DP backend with internal load balancing. The draft shares the target's
+EP group and must support expert redistribution with `draft_enable_eplb=true`
+(the default). Each model keeps its own number of physical experts per rank.
+Scale-down must leave enough slots for **both** models; use
+`draft_num_redundant_experts` to reserve extra draft slots.
+
 On ROCm, DeepSeek-V4.1 DSpark draft EPLB runs on the AITER MegaMoE experts
 (`--moe-backend aiter_mega_moe`); a draft moved to another MoE backend with
 `speculative_config.moe_backend` needs `draft_enable_eplb=false`.

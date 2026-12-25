@@ -64,7 +64,6 @@ def _get_dspark_parallel_config(
             pipeline_parallel_size=1,
             tensor_parallel_size=tensor_parallel_size,
             eplb_config=eplb_config,
-            enable_elastic_ep=False,
         )
 
     return replace(

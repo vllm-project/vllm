@@ -3940,24 +3940,32 @@ def test_eagle_draft_eplb_opt_out_disables_elastic_ep_on_draft(
 
 
 @pytest.mark.skip_global_cleanup
-@pytest.mark.parametrize("draft_enable_eplb", [True, False])
-def test_dspark_moe_draft_rejects_elastic_ep(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, draft_enable_eplb: bool
+def test_dspark_draft_requires_eplb_with_elastic_ep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     target_model_config = _write_deepseek_v41_config(tmp_path / "target")
     target_parallel_config = _eplb_parallel_config(4)
     target_parallel_config.enable_elastic_ep = True
+    target_parallel_config.eplb_config.use_async = False
 
-    with pytest.raises(ValueError, match="Elastic EP does not support MoE draft"):
+    with pytest.raises(ValueError, match="draft_enable_eplb=true"):
         SpeculativeConfig(
             method="dspark",
             num_speculative_tokens=1,
             target_model_config=target_model_config,
             target_parallel_config=target_parallel_config,
-            draft_enable_eplb=draft_enable_eplb,
+            draft_enable_eplb=False,
         )
+
+    speculative_config = SpeculativeConfig(
+        method="dspark",
+        num_speculative_tokens=1,
+        target_model_config=target_model_config,
+        target_parallel_config=target_parallel_config,
+    )
+    assert speculative_config.resolved_draft_num_redundant_experts == 0
 
 
 @pytest.mark.skip_global_cleanup
