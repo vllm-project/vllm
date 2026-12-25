@@ -21,6 +21,7 @@ from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     KVChecksumRecord,
     kv_checksum_platform_supported,
 )
+from vllm.distributed.kv_transfer.kv_checksum.kernels import DCPLayout
 from vllm.distributed.kv_transfer.kv_checksum.scheduler import (
     KV_TRANSFER_PARAMS_KEY,
     KVChecksumPayload,
@@ -42,6 +43,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     MambaSpec,
+    MLAAttentionSpec,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -53,6 +55,8 @@ from .utils import (
     create_scheduler,
     create_vllm_config,
     make_kv_cache_group,
+    mamba_layer_spec,
+    mamba_rank_pages,
 )
 
 # KV checksums are computed by a Triton kernel, on CUDA, ROCm or XPU.
@@ -71,7 +75,8 @@ CELL_BYTES = 32  # K + V of 8 bf16 values.
 LAYERS = ["model.layers.0.self_attn.attn", "model.layers.1.self_attn.attn"]
 # A second group, standing in for one a worker cannot checksum.
 EXTRA_LAYER = "model.layers.2.self_attn.attn"
-# A Mamba layer, standing in for hybrid models where Mamba groups are skipped.
+# A Mamba (GDN) layer: conv 4 x 8 bf16 and ssm 2 x 8 fp32 per TP rank, 128
+# bytes of transferred state in 160-byte padded pages.
 MAMBA_LAYER = "model.layers.3.linear_attn"
 MAMBA_SPEC = MambaSpec(
     block_size=BLOCK_SIZE,
@@ -79,6 +84,8 @@ MAMBA_SPEC = MambaSpec(
     dtypes=(torch.bfloat16, torch.float32),
     mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
 )
+MAMBA_STATE_BYTES, MAMBA_PAGE_BYTES = 128, 160
+MAMBA_SPEC_BLOCKS = 1
 
 
 def _kv_cache_config(
@@ -87,9 +94,16 @@ def _kv_cache_config(
     extra_group: bool = False,
     mamba_spec: MambaSpec | None = None,
     block_size: int = BLOCK_SIZE,
+    mla: bool = False,
+    dcp_size: int = 1,
 ) -> KVCacheConfig:
-    spec = AttentionSpec(
-        block_size=block_size, num_kv_heads=heads, head_size=8, dtype=torch.bfloat16
+    spec_cls = MLAAttentionSpec if mla else AttentionSpec
+    spec = spec_cls(
+        block_size=block_size,
+        num_kv_heads=heads,
+        head_size=16 if mla else 8,
+        dtype=torch.bfloat16,
+        max_tp_shards=1 if mla else None,
     )
     groups = [make_kv_cache_group(layers, spec)]
     if extra_group:
@@ -108,7 +122,7 @@ def _kv_cache_config(
         num_blocks=NUM_BLOCKS,
         kv_cache_tensors=[],
         kv_cache_groups=groups,
-        hash_block_size=block_size,
+        hash_block_size=block_size * dcp_size,
     )
 
 
@@ -125,14 +139,18 @@ class _Engine:
         pp_size: int = 1,
         policy: str = "fail",
         extra_group: str | None = None,
-        mamba: bool = False,
+        mamba: bool | str = False,
         block_size: int = BLOCK_SIZE,
         checksum: bool = True,
+        mla: bool = False,
+        pcp_size: int = 1,
+        dcp_size: int = 1,
     ):
         """`extra_group`: None, or whether the workers can checksum a second
         group ("covered"), skip it for lack of a cache ("skipped"), or leave
         it out as it holds a drafter layer ("draft").
-        `mamba`: add a Mamba group, as hybrid models have."""
+        `mamba`: add a Mamba group, as hybrid models have, of `MAMBA_SPEC` or
+        of the named one of `MAMBA_LAYERS`."""
         vllm_config = create_vllm_config(
             kv_connector=connector,
             kv_role=kv_role,
@@ -142,71 +160,102 @@ class _Engine:
         kv_transfer_config = vllm_config.kv_transfer_config
         assert kv_transfer_config is not None
         kv_transfer_config.enable_kv_checksum = checksum
-        vllm_config.parallel_config.tensor_parallel_size = tp_size
-        vllm_config.parallel_config.pipeline_parallel_size = pp_size
+        parallel = vllm_config.parallel_config
+        parallel.tensor_parallel_size = tp_size
+        parallel.pipeline_parallel_size = pp_size
+        parallel.prefill_context_parallel_size = pcp_size
+        parallel.decode_context_parallel_size = dcp_size
         if mamba:
             vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
         stages = [LAYERS[i::pp_size] for i in range(pp_size)]
         has_extra = extra_group is not None
+        self.mamba = mamba
         mamba_spec = MAMBA_SPEC if mamba else None
+        if isinstance(mamba, str):
+            mamba_spec = mamba_layer_spec(mamba, tp_size, "DS")
         self.tp_size = tp_size
-        # Like the engine's, the scheduler's config is the first worker's.
         self.connector = connector
-        scheduler_config = _kv_cache_config(
-            HEADS, stages[0], has_extra, mamba_spec, block_size
+        heads = 1 if mla else HEADS
+        replicas = max(1, tp_size // heads)
+        heads_per_rank = max(1, heads // tp_size)
+        scheduler_config, *worker_configs = [
+            _kv_cache_config(
+                heads_per_rank, layers, has_extra, mamba_spec, block_size, mla, dcp_size
+            )
+            for layers in [LAYERS, *stages]
+        ]
+        vllm_config.adjust_dcp_kv_cache_interleave_size(
+            scheduler_config.kv_cache_groups
         )
-        self.scheduler = create_scheduler(vllm_config, kv_cache_config=scheduler_config)
-        self.block_size = block_size
-        # Per layer, [blocks, heads, tokens, cell] bytes; ranks view their heads.
+        self.mamba_group = len(scheduler_config.kv_cache_groups) - 1 if mamba else None
+        self.block_size = block_size * dcp_size
+        self.scheduler = create_scheduler(
+            vllm_config,
+            kv_cache_config=scheduler_config,
+            scheduler_block_size=self.block_size,
+        )
+        # Logical [blocks, heads, tokens, cell] bytes shared by all ranks.
         self.kv = {
             layer: torch.zeros(
                 NUM_BLOCKS,
-                HEADS,
-                block_size,
+                heads,
+                self.block_size,
                 CELL_BYTES,
                 dtype=torch.uint8,
                 device=DEVICE,
             )
             for layer in LAYERS
         }
-        replicas = max(1, tp_size // HEADS)
-        heads_per_rank = max(1, HEADS // tp_size)
+        # Per TP rank, the Mamba layer's state pages (its own shard).
+        self.states = [
+            torch.zeros(
+                NUM_BLOCKS, 2 * MAMBA_PAGE_BYTES, dtype=torch.uint8, device=DEVICE
+            )
+            for _ in range(tp_size)
+        ]
         self.workers = []
         for pp_rank, layers in enumerate(stages):
-            for tp_rank in range(tp_size):
+            for rank in range(pcp_size * tp_size):
+                pcp_rank, tp_rank = divmod(rank, tp_size)
+                dcp_rank = rank % dcp_size
                 first = tp_rank // replicas * heads_per_rank
+                head_slice = slice(first, first + heads_per_rank)
+                # NIXL interleaves one physical block at a time.
+                tokens = slice(dcp_rank * block_size, (dcp_rank + 1) * block_size)
                 caches = {
-                    layer: self.kv[layer][:, first : first + heads_per_rank].view(
-                        torch.bfloat16
-                    )
+                    layer: self.kv[layer][:, head_slice, tokens].view(torch.bfloat16)
                     for layer in layers
                 }
                 if extra_group in ("covered", "draft"):
                     caches[EXTRA_LAYER] = torch.zeros_like(caches[layers[0]])
                 if mamba_spec is not None:
-                    caches[MAMBA_LAYER] = torch.zeros(
-                        NUM_BLOCKS,
-                        1,
-                        1,
-                        mamba_spec.state_content_size_bytes,
-                        dtype=torch.int8,
-                        device=DEVICE,
-                    )
+                    content = mamba_spec.state_content_size_bytes
+                    state = self.states[tp_rank][:, :content]
+                    caches[MAMBA_LAYER] = state.view(torch.int8)[:, None, None, :]
                 self.workers.append(
                     KVChecksumWorker(
-                        _kv_cache_config(
-                            heads_per_rank, layers, has_extra, mamba_spec, block_size
-                        ),
+                        worker_configs[pp_rank],
                         caches,
                         tp_rank=tp_rank,
                         tp_size=tp_size,
                         pp_rank=pp_rank,
-                        uniform_kv_heads=HEADS,
+                        uniform_kv_heads=heads,
+                        pcp_rank=pcp_rank,
+                        pcp_size=pcp_size,
+                        dcp=DCPLayout(
+                            dcp_rank, dcp_size, parallel.cp_kv_cache_interleave_size
+                        ),
                         draft_layer_names=frozenset(
                             [EXTRA_LAYER] if extra_group == "draft" else []
                         ),
                     )
                 )
+
+    def write_mamba_layer_state(self, block_id: int) -> None:
+        """Write each rank's part of one global state of `MAMBA_LAYERS`."""
+        for rank, state in enumerate(self.states):
+            _, [page] = mamba_rank_pages(self.mamba, self.tp_size, rank, 1)
+            state[block_id, : len(page)] = page.to(DEVICE)
 
     def schedule(self) -> SchedulerOutput:
         output = self.scheduler.schedule()
@@ -268,6 +317,24 @@ class _Transfer:
     sent: bytes | None
     # The producer's blocks, by position.
     block_ids: list[int]
+    # The producer's Mamba state block, if any.
+    state_block: int | None = None
+
+
+def _state_block(
+    engine: _Engine, output: SchedulerOutput, req_id: str, send: bool
+) -> int | None:
+    """The request's running-state block: its Mamba group's checksummed block
+    at position 0, skipping the trailing speculative scratch slot."""
+    if engine.mamba_group is None:
+        return None
+    row = engine.scheduler.kv_cache_manager.get_blocks(req_id).blocks
+    state_block = row[engine.mamba_group][-1 - MAMBA_SPEC_BLOCKS]
+    scheduled = output.kv_checksum_scheduled
+    assert scheduled is not None
+    blocks = (scheduled.reqs_to_send if send else scheduled.reqs_to_recv)[req_id]
+    assert blocks.groups[engine.mamba_group] == (0, [state_block.block_id])
+    return state_block.block_id
 
 
 def _prefill(producer: _Engine, request: Request) -> _Transfer:
@@ -287,11 +354,19 @@ def _prefill(producer: _Engine, request: Request) -> _Transfer:
     else:
         raise AssertionError("the prefill never finished")
     _, block_ids = _block_ids(output, request.request_id, send=True)
+    state_block = _state_block(producer, output, request.request_id, send=True)
     gen = torch.Generator().manual_seed(0)
     for kv in producer.kv.values():
         for block_id in block_ids:
             kv[block_id] = torch.randint(
                 0, 256, kv[block_id].shape, generator=gen, dtype=torch.uint8
+            )
+    if state_block is not None and isinstance(producer.mamba, str):
+        producer.write_mamba_layer_state(state_block)
+    elif state_block is not None:
+        for state in producer.states:
+            state[state_block, :MAMBA_STATE_BYTES] = torch.randint(
+                0, 256, (MAMBA_STATE_BYTES,), generator=gen, dtype=torch.uint8
             )
     [engine_output] = producer.finish_step(output)[0].outputs
     assert engine_output.finish_reason == FinishReason.LENGTH
@@ -322,7 +397,7 @@ def _prefill(producer: _Engine, request: Request) -> _Transfer:
                 **{k: v for k, v in params.items() if k != KV_TRANSFER_PARAMS_KEY},
                 "transfer_id": f"xfer-{request.request_id}",
             }
-    return _Transfer(params, sent, block_ids)
+    return _Transfer(params, sent, block_ids, state_block)
 
 
 def _copy_blocks(
@@ -366,20 +441,31 @@ def _load(
         start = 0
         rows = consumer.scheduler.kv_cache_manager.get_blocks(request.request_id).blocks
         block_ids = [block.block_id for block in rows[0]]
+        state_block = None
     else:
         start, block_ids = _block_ids(output, request.request_id, send=False)
+        state_block = _state_block(consumer, output, request.request_id, send=False)
     stale_block = (
         consumer.kv[LAYERS[1]][block_ids[-1]].clone()
         if corrupt == "stale-block"
         else None
     )
     _copy_blocks(producer, consumer, transfer, start, block_ids)
+    if state_block is not None and isinstance(consumer.mamba, str):
+        consumer.write_mamba_layer_state(state_block)
+    elif state_block is not None and transfer.state_block is not None:
+        for rank, state in enumerate(consumer.states):
+            src = producer.states[rank % len(producer.states)][transfer.state_block]
+            state[state_block, :MAMBA_STATE_BYTES] = src[:MAMBA_STATE_BYTES]
     if stale_block is not None:
         # Emulate NIXL reporting DONE while one descriptor is still queued:
         # this destination block still holds the previous request's KV.
         consumer.kv[LAYERS[1]][block_ids[-1]].copy_(stale_block)
     if corrupt == "kv":
         consumer.kv[LAYERS[1]][block_ids[-1], 0, 0, 0] ^= 1
+    elif corrupt == "mamba":
+        assert state_block is not None
+        consumer.states[0][state_block, 0] ^= 1
     received = {request.request_id: transfer.sent} if transfer.sent else None
     if early:
         consumer.finish_step(output, received=received)
@@ -407,7 +493,10 @@ def _cpu_scheduler(kv_cache_config: KVCacheConfig) -> KVChecksumScheduler:
     vllm_cfg = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(enable_kv_checksum=True),
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=1, pipeline_parallel_size=1
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
         ),
     )
     return KVChecksumScheduler(
@@ -439,8 +528,7 @@ def test_partial_producer_coverage_fails_closed_unit(sent_start, sent_values):
         values=np.array([[11], [22], [33]], dtype=np.uint64),
     )
     record = KVChecksumRecord(
-        tp_rank=0,
-        pp_rank=0,
+        rank=(0, 0, 0),
         fingerprints={0: 999},
         skipped_groups=frozenset(),
         checksums={"req": {0: group_checksum}},
@@ -453,7 +541,7 @@ def test_partial_producer_coverage_fails_closed_unit(sent_start, sent_values):
     pending = _Pending(
         blocks=KVChecksumBlocks(num_tokens=NUM_TOKENS, groups={0: (0, [1, 2, 3])}),
         expected=expected,
-        reports={(0, 0): ({0: group_checksum}, record)},
+        reports={record.rank: ({0: group_checksum}, record)},
     )
     with pytest.raises(
         _Unverified, match="producer checksums do not cover all loaded blocks"
@@ -462,9 +550,10 @@ def test_partial_producer_coverage_fails_closed_unit(sent_start, sent_values):
 
 
 @pytest.mark.cpu_test
-def test_mamba_group_skipped_and_mamba_only_unverified_unit():
-    """KVChecksumScheduler._blocks omits Mamba groups while keeping attention
-    groups, and a Mamba-only model fails closed as unverified."""
+def test_mamba_group_clips_speculative_scratch_slot_unit():
+    """KVChecksumScheduler._blocks selects the running-state Mamba slot at
+    position 0 (clipping speculative scratch blocks), and a load where every
+    group is skipped still fails closed as unverified."""
     hybrid_cfg = _kv_cache_config(HEADS, LAYERS, mamba_spec=MAMBA_SPEC)
     hybrid_sched = _cpu_scheduler(hybrid_cfg)
     blocks = KVCacheBlocks(
@@ -474,7 +563,7 @@ def test_mamba_group_skipped_and_mamba_only_unverified_unit():
         )
     )
     checksum_blocks = hybrid_sched._blocks(blocks, 0, 2 * BLOCK_SIZE)
-    assert checksum_blocks.groups == {0: (0, [1, 2])}
+    assert checksum_blocks.groups == {0: (0, [1, 2]), 1: (0, [3])}
 
     mamba_only_cfg = KVCacheConfig(
         num_blocks=NUM_BLOCKS,
@@ -485,11 +574,10 @@ def test_mamba_group_skipped_and_mamba_only_unverified_unit():
     mamba_blocks = mamba_only_sched._blocks(
         KVCacheBlocks(blocks=([KVCacheBlock(block_id=1)],)), 0, BLOCK_SIZE
     )
-    assert mamba_blocks.groups == {}
+    assert mamba_blocks.groups == {0: (0, [1])}
 
     record = KVChecksumRecord(
-        tp_rank=0,
-        pp_rank=0,
+        rank=(0, 0, 0),
         fingerprints={},
         skipped_groups=frozenset({0}),
         checksums={"req": {}},
@@ -497,7 +585,7 @@ def test_mamba_group_skipped_and_mamba_only_unverified_unit():
     pending = _Pending(
         blocks=mamba_blocks,
         expected=KVChecksumPayload(tp_size=1, num_tokens=BLOCK_SIZE, groups={}),
-        reports={(0, 0): ({}, record)},
+        reports={record.rank: ({}, record)},
     )
     mismatches, unverified = mamba_only_sched._compare(pending)
     assert not mismatches
@@ -565,41 +653,87 @@ def test_different_block_sizes_are_compared(
 
 
 @_NEEDS_TRITON
-def test_prefix_hit_verifies_only_loaded_blocks():
-    """With a local prefix hit the consumer loads, and checks, only the
-    blocks after it."""
-    producer = _Engine("kv_producer")
-    consumer = _Engine("kv_consumer")
-    prefix = BLOCK_SIZE
+@pytest.mark.parametrize(
+    "p_tp,pcp,p_dcp,c_dcp",
+    [(2, 1, 2, 1), (1, 2, 2, 2), (2, 2, 1, 1), (1, 1, 1, 2)],
+    ids=["dcp-to-plain", "pcp-dcp-to-dcp", "replicated-pcp-to-plain", "plain-to-dcp"],
+)
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_context_parallel_load(p_tp, pcp, p_dcp, c_dcp, corrupt):
+    """Replicated PCP and token-sharded DCP cover the same logical MLA blocks."""
+    producer = _Engine(
+        "kv_producer", mla=True, tp_size=p_tp, pcp_size=pcp, dcp_size=p_dcp
+    )
+    consumer = _Engine("kv_consumer", mla=True, tp_size=c_dcp, dcp_size=c_dcp)
     transfer = _prefill(
         producer,
-        create_request(1, NUM_TOKENS, prefix, do_remote_decode=True),
+        create_request(
+            1, NUM_TOKENS, block_size=producer.block_size, do_remote_decode=True
+        ),
     )
-
-    local = create_request(2, NUM_TOKENS, prefix, max_tokens=1)
-    consumer.scheduler.add_request(local)
-    consumer.finish_step(consumer.schedule())
-    request = create_request(1, NUM_TOKENS, prefix, do_remote_prefill=True)
-    request.kv_transfer_params = {**transfer.params, "do_remote_prefill": True}
-    consumer.scheduler.add_request(request)
-    output = consumer.schedule()
-    start, block_ids = _block_ids(output, request.request_id, send=False)
-    assert (start, len(block_ids)) == (1, 2)
-    _copy_blocks(producer, consumer, transfer, start, block_ids)
-    engine_outputs = consumer.finish_step(output, {request.request_id})
-    assert not _error_ids(engine_outputs)
+    if corrupt:
+        # The first token on rank 1 of a DCP-sharded cache.
+        block, token = divmod(BLOCK_SIZE, producer.block_size)
+        producer.kv[LAYERS[1]][transfer.block_ids[block], 0, token, 0] ^= 1
+    request = create_request(
+        1, NUM_TOKENS, block_size=consumer.block_size, do_remote_prefill=True
+    )
+    outputs = _load(producer, consumer, request, transfer)
+    assert _error_ids(outputs) == ({request.request_id} if corrupt else set())
 
 
 @_NEEDS_TRITON
-def test_load_starting_inside_a_producer_block_is_unverified():
-    """A consumer with smaller blocks whose local prefix hit ends inside a
-    producer block cannot compare its first loaded block, so the load is
-    unverified rather than verified without it."""
-    producer = _Engine("kv_producer", "NixlPushConnector", block_size=32)
-    consumer = _Engine("kv_consumer", "NixlPushConnector", block_size=16)
-    prefix = 16
+@pytest.mark.parametrize("fault", ["padding", "last-token", "missing-report"])
+def test_dcp_padding_rank(fault):
+    """A DCP rank holding only padding contributes zero but must still report."""
+    producer = _Engine("kv_producer", mla=True)
+    consumer = _Engine("kv_consumer", mla=True, tp_size=2, dcp_size=2)
+    n = BLOCK_SIZE - 1
+    transfer = _prefill(producer, create_request(1, n, do_remote_decode=True))
+    if fault == "padding":
+        consumer.kv[LAYERS[1]][:, 0, BLOCK_SIZE, 0] ^= 1
+    elif fault == "last-token":
+        producer.kv[LAYERS[1]][transfer.block_ids[0], 0, n - 1, 0] ^= 1
+    else:
+        consumer.workers.pop()
+    request = create_request(
+        1, n, block_size=consumer.block_size, do_remote_prefill=True
+    )
+    outputs = _load(producer, consumer, request, transfer)
+    assert _error_ids(outputs) == (
+        set() if fault == "padding" else {request.request_id}
+    )
+
+
+@_NEEDS_TRITON
+@pytest.mark.parametrize(
+    "connector,producer_block_size,producer_dcp,prefix,verified",
+    [
+        ("NixlConnector", 16, 1, 16, True),
+        ("NixlPushConnector", 32, 1, 16, False),
+        ("NixlConnector", 16, 2, 16, False),
+        ("NixlConnector", 16, 2, 32, True),
+    ],
+)
+def test_prefix_hit_verifies_only_loaded_blocks(
+    connector, producer_block_size, producer_dcp, prefix, verified
+):
+    """A local prefix hit must end on a producer block boundary, including
+    when DCP makes the producer's logical blocks larger."""
+    producer = _Engine(
+        "kv_producer",
+        connector,
+        block_size=producer_block_size,
+        tp_size=producer_dcp,
+        dcp_size=producer_dcp,
+        mla=producer_dcp > 1,
+    )
+    consumer = _Engine("kv_consumer", connector, mla=producer_dcp > 1)
     transfer = _prefill(
-        producer, create_request(1, NUM_TOKENS, prefix, do_remote_decode=True)
+        producer,
+        create_request(
+            1, NUM_TOKENS, prefix, block_size=producer.block_size, do_remote_decode=True
+        ),
     )
 
     local = create_request(2, NUM_TOKENS, prefix, max_tokens=1)
@@ -610,12 +744,12 @@ def test_load_starting_inside_a_producer_block_is_unverified():
     consumer.scheduler.add_request(request)
     output = consumer.schedule()
     start, block_ids = _block_ids(output, request.request_id, send=False)
-    assert start == 1 and transfer.sent is not None
+    assert start == prefix // BLOCK_SIZE
+    assert len(block_ids) == 3 - start
     _copy_blocks(producer, consumer, transfer, start, block_ids)
-    engine_outputs = consumer.finish_step(
-        output, {request.request_id}, {request.request_id: transfer.sent}
-    )
-    assert _error_ids(engine_outputs) == {request.request_id}
+    received = {request.request_id: transfer.sent} if transfer.sent else None
+    engine_outputs = consumer.finish_step(output, {request.request_id}, received)
+    assert _error_ids(engine_outputs) == (set() if verified else {request.request_id})
 
 
 @_NEEDS_TRITON
@@ -766,10 +900,10 @@ def test_drafter_groups_are_ignored(producer_group):
 
 @_NEEDS_TRITON
 @CONNECTORS
-@pytest.mark.parametrize("corrupt", [None, "kv"])
-def test_hybrid_model_skips_mamba_and_verifies_attention(connector, corrupt):
-    """In a hybrid model, Mamba groups are skipped while attention KV groups
-    are still verified: a correct load passes and corrupted KV fails."""
+@pytest.mark.parametrize("corrupt", [None, "kv", "mamba"])
+def test_hybrid_model_verifies_mamba_state(connector, corrupt):
+    """In a hybrid model, each request's running Mamba state slot is verified
+    alongside its attention KV: corrupting either one fails the load."""
     producer = _Engine("kv_producer", connector, mamba=True)
     consumer = _Engine("kv_consumer", connector, mamba=True)
     transfer = _prefill(producer, create_request(1, NUM_TOKENS, do_remote_decode=True))
@@ -779,24 +913,55 @@ def test_hybrid_model_skips_mamba_and_verifies_attention(connector, corrupt):
 
 
 @pytest.mark.cpu_test
-def test_loads_reported_failed_are_not_verified():
+@pytest.mark.parametrize("early_checksums", [False, True])
+def test_loads_reported_failed_are_not_verified(early_checksums):
     """A load the connector reports failed, by request or by its blocks, is
-    left to the scheduler's own handling, even if it finishes in a later step."""
+    not verified even if its checksums arrived before the failure."""
     sched = _cpu_scheduler(_kv_cache_config(HEADS, LAYERS))
     for req_id, block_ids in (
         ("invalid", [1, 2]),
-        ("unverified", [3, 4]),
+        ("control", [3, 4]),
         ("failed", [5, 6]),
     ):
         sched._recvs[req_id] = _Pending(
             KVChecksumBlocks(num_tokens=2 * BLOCK_SIZE, groups={0: (0, block_ids)})
         )
+    values = np.array([11, 22], dtype=np.uint64)
+    if early_checksums:
+        payload = KVChecksumPayload(
+            tp_size=1,
+            num_tokens=2 * BLOCK_SIZE,
+            groups={0: (999, BLOCK_SIZE, 0, values)},
+        ).to_bytes()
+        early = KVChecksumRecord(
+            rank=(0, 0, 0),
+            checksums={},
+            skipped_groups=frozenset(),
+            fingerprints={0: 999},
+            received=dict.fromkeys(("invalid", "control", "failed"), payload),
+        )
+        output = KVConnectorOutput(kv_checksums=[early])
+        sched.update_from_output(output)
+        assert not output.failed_recving
+
     output = KVConnectorOutput(invalid_block_ids={2}, failed_recving={"failed"})
     sched.update_from_output(output)
     assert output.failed_recving == {"failed"}
-    output = KVConnectorOutput(finished_recving={"invalid", "unverified", "failed"})
+    assert output.invalid_block_ids == {2}
+
+    # Only the control has a local checksum, so it needs the early report to
+    # verify. Verifying either failed load would add it to failed_recving.
+    local = KVChecksumRecord(
+        rank=(0, 0, 0),
+        checksums={"control": {0: KVChecksumGroup(0, [(1, 0)], values[:, None])}},
+        skipped_groups=frozenset(),
+        fingerprints={0: 999},
+    )
+    output = KVConnectorOutput(
+        finished_recving={"invalid", "control", "failed"}, kv_checksums=[local]
+    )
     sched.update_from_output(output)
-    assert output.failed_recving == {"unverified"}
+    assert output.failed_recving == (set() if early_checksums else {"control"})
 
 
 @_NEEDS_TRITON
@@ -824,6 +989,35 @@ def test_deferred_load_is_checksummed_once():
     assert output.kv_checksum_scheduled is None
     _copy_blocks(producer, consumer, transfer, start, block_ids)
     assert not _error_ids(consumer.finish_step(output, {request.request_id}))
+
+
+@_NEEDS_TRITON
+@pytest.mark.parametrize("producer_tp, consumer_tp", [(1, 2), (2, 1)])
+@pytest.mark.parametrize("corrupt", [None, "mamba"])
+def test_declared_mamba_state_compared_across_tp_sizes(
+    producer_tp, consumer_tp, corrupt
+):
+    """The state of a layer that declares its components, here Mamba2 with B and
+    C replicated, is verified across producer and consumer TP sizes."""
+    producer = _Engine("kv_producer", tp_size=producer_tp, mamba="mamba2-1-group")
+    consumer = _Engine("kv_consumer", tp_size=consumer_tp, mamba="mamba2-1-group")
+    transfer = _prefill(producer, create_request(1, NUM_TOKENS, do_remote_decode=True))
+    request = create_request(1, NUM_TOKENS, do_remote_prefill=True)
+    errors = _error_ids(_load(producer, consumer, request, transfer, corrupt))
+    assert errors == (set() if corrupt is None else {request.request_id})
+
+
+@_NEEDS_TRITON
+def test_undeclared_mamba_state_is_unverified_across_tp_sizes(caplog_vllm):
+    """Without component_specs, TP-sharded Mamba state differs across TP sizes
+    and fails closed as unverified."""
+    producer = _Engine("kv_producer", tp_size=1, mamba=True)
+    consumer = _Engine("kv_consumer", tp_size=2, mamba=True)
+    transfer = _prefill(producer, create_request(1, NUM_TOKENS, do_remote_decode=True))
+    request = create_request(1, NUM_TOKENS, do_remote_prefill=True)
+    errors = _error_ids(_load(producer, consumer, request, transfer))
+    assert errors == {request.request_id}
+    assert "a group holds other layers, dtypes or states" in caplog_vllm.text
 
 
 @_NEEDS_TRITON

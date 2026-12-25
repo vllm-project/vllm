@@ -248,7 +248,12 @@ def executable(
     kernel = core(specs, heads, gate_mode, has_bias, device, tokens, record, fused)
     with torch.accelerator.device_index(device):
         return cute.compile(
-            kernel, *args[:13], *scalars, *args[13:], make_fake_stream()
+            kernel,
+            *args[:13],
+            *scalars,
+            *args[13:],
+            make_fake_stream(),
+            cutlass.Int32(1),  # pdl
         )
 
 
@@ -353,6 +358,7 @@ class PreparedKda:
         batch = projected.shape[0]
         key, rows = batch, batch
         extra: tuple = ()
+        pdl = True
         if accepted is not None:
             rows = batch // q
             key, accepted = (rows, q), accepted[:rows]
@@ -361,9 +367,12 @@ class PreparedKda:
             if self.records and self.fused:
                 assert deferred is not None, "a deferred KDA core needs its metadata"
                 extra = (deferred.record_rows[:rows], deferred.pending)
-                if key in self.flushes:
-                    deferred.flush()  # this core verifies from committed checkpoints
+                # This core verifies from committed checkpoints. It may load them
+                # before its PDL wait, so right after the flush it launches without PDL.
+                if key in self.flushes and deferred.flush():
+                    pdl = False
         tensors = self._operands(caches, projected, slots[:rows], out, accepted, extra)
         views = tuple(to_cute(t, 16) for t in tensors)
-        self.kernels[key](*views[:13], *self.scalars, *views[13:], stream(self.device))
+        args = (*views[:13], *self.scalars, *views[13:], stream(self.device))
+        self.kernels[key](*args, cutlass.Int32(pdl))
         return out
