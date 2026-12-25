@@ -444,9 +444,10 @@ def _assert_misaligned(tensor: torch.Tensor, alignment: int) -> None:
 
 
 def _column_sliced_view(rows: int, cols: int, dtype: torch.dtype) -> torch.Tensor:
-    buf = torch.randn(rows, cols + 1, dtype=dtype)
+    buf = torch.randn(rows, cols + 4, dtype=dtype)
     view = buf[:, 1 : 1 + cols]
     assert view.stride(-1) == 1
+    assert view.stride(0) % 4 == 0
     assert not view.is_contiguous()
     _assert_misaligned(view, _vec_alignment(dtype))
     return view
@@ -457,6 +458,7 @@ def _contiguous_offset_view(rows: int, cols: int, dtype: torch.dtype) -> torch.T
     view = flat[1:].view(rows, cols)
     assert view.is_contiguous()
     assert view.stride(-1) == 1
+    assert view.stride(0) % 4 == 0
     _assert_misaligned(view, _vec_alignment(dtype))
     return view
 
@@ -626,6 +628,7 @@ def test_rms_norm_quant_misaligned_weight_residual_out(
         residual = _contiguous_offset_view(
             MISALIGNED_NUM_TOKENS, MISALIGNED_HIDDEN, dtype
         )
+        assert residual.stride(0) % 4 == 0
     else:
         out_alignment = _vec_alignment(quant_dtype)
         out_buf = torch.empty(
@@ -633,6 +636,7 @@ def test_rms_norm_quant_misaligned_weight_residual_out(
         )
         out = out_buf[1:].view(MISALIGNED_NUM_TOKENS, MISALIGNED_HIDDEN)
         assert out.is_contiguous()
+        assert out.stride(0) % 4 == 0
         _assert_misaligned(out, out_alignment)
 
     aligned_weight = weight.clone()
