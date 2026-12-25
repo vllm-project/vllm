@@ -13,10 +13,13 @@ comparison, or a residual max(p - q, 0) holds no more mass than rounding moves.
 
 import collections
 import math
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
+from vllm.config import VllmConfig
 from vllm.sampling_params import _MAX_TEMP
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
@@ -50,6 +53,9 @@ BATCHES = {
     "greedy": ([0.0] * 6, [64] * 6),
     "one_request": ([1.0], [64]),
 }
+# Logits rows per request where they differ: one row samples without a draft (a
+# prefill), the others verify fewer drafts than the full batch.
+ROW_COUNTS = {"mixed": [ROWS, ROWS, ROWS, 1, ROWS, 3, ROWS, 5]}
 # Draft logits cache: over the full vocabulary, over a prefix of it, or none
 # (one-hot drafts).
 DRAFTS = {"full": VOCAB, "short_vocab": VOCAB - 3000, "one_hot": None}
@@ -74,6 +80,7 @@ def _case(
     draft_scale: float = 1.0,
     top_ps: list[float] | None = None,
     min_ps: list[float] | None = None,
+    row_counts: list[int] | None = None,
 ) -> dict:
     num_reqs = len(temps)
     num_logits = num_reqs * ROWS
@@ -118,8 +125,11 @@ def _case(
         draft_sampled[2, 4] = -1
     idx = torch.arange(num_reqs, dtype=torch.int32, device=DEVICE)
     pos = torch.randint(10, 10**5, (num_reqs, 1), generator=gen, device=DEVICE)
+    counts = torch.tensor(row_counts or [ROWS] * num_reqs, device=DEVICE)
+    # The first counts[i] of each request's ROWS rows.
+    kept = (torch.arange(ROWS, device=DEVICE) < counts.unsqueeze(1)).view(-1)
     return dict(
-        target=target,
+        target=target[kept],
         cache=cache,
         temp=temp,
         draft_temp=draft_temp,
@@ -127,12 +137,14 @@ def _case(
         top_k=torch.tensor(top_ks, dtype=torch.int32, device=DEVICE),
         top_p=torch.tensor(top_ps or [1.0] * num_reqs, device=DEVICE),
         min_p=torch.tensor(min_ps or [0.0] * num_reqs, device=DEVICE),
-        draft_sampled=draft_sampled.view(-1),
-        cu=torch.arange(num_reqs + 1, dtype=torch.int32, device=DEVICE) * ROWS,
+        draft_sampled=draft_sampled.view(-1)[kept],
+        cu=torch.nn.functional.pad(counts.cumsum(0), (1, 0)).to(torch.int32),
         idx=idx,
-        exp_idx=idx.repeat_interleave(ROWS),
-        exp_pos=torch.arange(ROWS, dtype=torch.int32, device=DEVICE).repeat(num_reqs),
-        pos=(pos + torch.arange(ROWS, device=DEVICE)).view(-1),
+        exp_idx=idx.repeat_interleave(ROWS)[kept],
+        exp_pos=torch.arange(ROWS, dtype=torch.int32, device=DEVICE).repeat(num_reqs)[
+            kept
+        ],
+        pos=(pos + torch.arange(ROWS, device=DEVICE)).view(-1)[kept],
         block=rule == "block",
         rates=(
             torch.tensor([0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3], device=DEVICE)
@@ -250,10 +262,11 @@ def _same(sampled_g, num_g, sampled_s, num_s) -> bool:
 def _accepted_ratio(c, logits, req, num_accepted) -> float:
     """Block verification scales the target by the joint ratio of the accepted
     prefix; 1 for the other rules."""
+    start = int(c["cu"][req])
     log_ratio = 0.0
     for i in range(num_accepted if c["block"] else 0):
-        token = int(c["draft_sampled"][req * ROWS + i + 1])
-        x = torch.log_softmax(logits[req * ROWS + i].double(), dim=-1)
+        token = int(c["draft_sampled"][start + i + 1])
+        x = torch.log_softmax(logits[start + i].double(), dim=-1)
         d = c["cache"].values[req, i].double() / c["draft_temp"][req].item()
         d = torch.log_softmax(d, dim=-1)
         log_ratio = min(log_ratio + float(x[token] - d[token]), 0.0)
@@ -269,16 +282,17 @@ def _rounding_decides(c, logits, req, sampled_g, num_g, sampled_s, num_s) -> boo
     up to the row's largest magnitude and carries a few ulps of it, so p - q of
     a token is uncertain by err * (p + q)."""
     n = int(num_g[req])
+    start, end = c["cu"][req : req + 2].tolist()
     if (
         n != int(num_s[req])
-        or n > NUM_SPEC
+        or n == end - start  # the bonus token
         or c["cache"] is None
         or c["temp"][req] == 0.0
-        or int(c["draft_sampled"][req * ROWS + n]) < 0
+        or int(c["draft_sampled"][start + n]) < 0
         or not torch.equal(sampled_g[req, : n - 1], sampled_s[req, : n - 1])
     ):
         return False
-    x = logits[req * ROWS + n - 1].double()
+    x = logits[start + n - 1].double()
     d = c["cache"].values[req, n - 1].double() / c["draft_temp"][req].item()
     p = torch.softmax(x, dim=-1) * _accepted_ratio(c, logits, req, n - 1)
     q = torch.zeros_like(p)
@@ -319,6 +333,7 @@ def test_matches_gathered_verification(
             DRAFTS[draft],
             draft_scale,
             *top_ps_min_ps,
+            row_counts=ROW_COUNTS.get(batch),
         )
         logits = _target_logits(c)
         sampled_g, num_g = _gathered(c, logits)
@@ -437,3 +452,59 @@ def test_rows_without_finite_logits(fill, temperature):
     valid = torch.arange(ROWS, device=DEVICE) < num_s.unsqueeze(1)
     assert ((num_s >= 1) & (num_s <= ROWS)).all()
     assert ((sampled_s[valid] >= 0) & (sampled_s[valid] < VOCAB)).all()
+
+
+@pytest.mark.parametrize("pp_size", [1, 2])
+@pytest.mark.parametrize("depth", [2, 3])
+def test_min_tokens_with_rejected_drafts_in_flight(monkeypatch, pp_size, depth):
+    """A request keeps to the gathered path, which masks its stop tokens, while
+    it may be below min_tokens: the scheduler counts the drafts of every step in
+    flight as computed, and all of them may have been rejected."""
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pp_size),
+        scheduler_config=SimpleNamespace(
+            async_scheduling=True, async_scheduling_depth=depth
+        ),
+    )
+    config.max_concurrent_batches = VllmConfig.max_concurrent_batches.fget(config)
+    min_len = 120
+
+    def per_request(value):
+        return SimpleNamespace(np=np.array([value]))
+
+    sampler = SimpleNamespace(
+        sampling_states=SimpleNamespace(
+            temperature=per_request(1.0), top_k=per_request(64)
+        ),
+        get_logprobs_dims=lambda idx: None,
+        uses_logits_processors=np.array([False]),
+        logit_bias_state=SimpleNamespace(
+            num_allowed_token_ids=per_request(0),
+            num_logit_bias=per_request(0),
+            num_stop_token_ids=per_request(1),
+            min_lens=per_request(min_len),
+        ),
+    )
+    monkeypatch.setattr(vsv, "get_tp_group", lambda: SimpleNamespace(world_size=2))
+    verifier = vsv.VocabShardedVerifier(
+        SimpleNamespace(vllm_config=config),
+        sampler,
+        SimpleNamespace(num_speculative_steps=NUM_SPEC),
+        vocab_start=0,
+        vocab_local=VOCAB // 2,
+        vocab_size=VOCAB,
+    )
+
+    def reason(num_computed_tokens):
+        batch = SimpleNamespace(
+            num_draft_tokens=NUM_SPEC,
+            idx_mapping_np=np.array([0]),
+            num_computed_tokens_np=np.array([num_computed_tokens]),
+        )
+        return verifier.unsupported_reason(batch, None)
+
+    # The last position whose stop tokens are masked is min_len - 2. A request
+    # is scheduled every pp_size steps.
+    in_flight = (config.max_concurrent_batches - 1) // pp_size
+    assert reason(min_len - 2 + in_flight * NUM_SPEC) == "min_tokens"
+    assert reason(min_len + config.max_concurrent_batches * NUM_SPEC) is None

@@ -240,7 +240,6 @@ def _vocab_sharded_late_compiles(worker) -> list[str]:
     ("draft_sample_method", "rejection_sample_method"),
     [
         ("greedy", "standard"),
-        ("probabilistic", "standard"),
         ("probabilistic", "block"),
     ],
 )

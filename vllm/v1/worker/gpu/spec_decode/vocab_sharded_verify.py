@@ -337,7 +337,9 @@ def _shard_record_kernel(
             dsum = tl.where(has_nan, float("nan"), dsum)
             x = tl.load(draft_sampled_ptr + r + 1)
             if x >= vocab_start and x < vocab_start + vocab_local:
-                draft_at_token = tl.load(base + x).to(tl.float32)
+                draft_at_token = tl.load(
+                    base + x, mask=x < draft_vocab, other=float("-inf")
+                ).to(tl.float32)
                 owner = 1.0
     tl.store(rec + 3 * K, dmax)
     tl.store(rec + 3 * K + 1, dsum)
@@ -927,6 +929,10 @@ class VocabShardedVerifier:
         self.vocab_start = vocab_start
         self.vocab_local = vocab_local
         self.masked_columns = masked_columns
+        # Per request, in the steps before the current one.
+        self.max_in_flight_drafts = (
+            model_state.vllm_config.max_concurrent_batches - 1
+        ) * rejection_sampler.num_speculative_steps
         self.top_k_breaks_ties_by_id = top_k_breaks_ties_by_id(vocab_size)
 
     @classmethod
@@ -946,7 +952,7 @@ class VocabShardedVerifier:
         tp = get_tp_group()
         model = model_state.model
         reason = None
-        if not isinstance(rejection_sampler, RejectionSampler):
+        if type(rejection_sampler) is not RejectionSampler:
             reason = "the model uses a custom rejection sampler"
         elif not hasattr(model, "compute_logits_local"):
             reason = f"{type(model).__name__} does not implement compute_logits_local"
@@ -1062,11 +1068,8 @@ class VocabShardedVerifier:
             bias.num_stop_token_ids.np[idx] > 0, bias.min_lens.np[idx], 0
         )
         # Stop tokens stay masked at positions below min_len - 1. The
-        # scheduler may still count the previous step's drafts as computed.
-        first_pos = (
-            input_batch.num_computed_tokens_np
-            - self.rejection_sampler.num_speculative_steps
-        )
+        # scheduler counts the drafts of the steps still in flight as computed.
+        first_pos = input_batch.num_computed_tokens_np - self.max_in_flight_drafts
         if np.any(min_lens > first_pos + 1):
             return "min_tokens"
         sampled = states.temperature.np[idx] != 0.0
