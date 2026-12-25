@@ -4,7 +4,7 @@ During decode, the CPU can spend as much time launching small GPU kernels as the
 
 ## Motivation
 
-A full CUDA graph captures the entire forward pass, including attention. Nearly all of vLLM's attention backends support full CUDA graphs for single-token decode. For prefill or mixed batches, the same backend may need to choose an attention kernel at runtime, preventing full capture.
+A full CUDA graph captures the entire forward pass, including attention. Nearly all of vLLM's attention backends support full CUDA graphs for single-token decode. Some of these backends cannot capture attention for prefill or mixed batches.
 
 vLLM therefore selects a replay mode **for each batch**. With `FULL_AND_PIECEWISE`, the same model can replay a single graph for a decode batch (`FULL`) and run attention eagerly between captured segments for a mixed batch (`PIECEWISE`).
 
@@ -26,9 +26,9 @@ Input shape      [128, hidden size]              [128, hidden size]
 
 **Most operations in this layer treat rows independently.** RMSNorm computes a scale from the values in each row. The query, key and value projections and the dense feed-forward network (MLP) apply the same weights to every row. A graph captured for 128 rows can replay these operations for either batch.
 
-**Attention needs to know which rows belong together.** In the prompt, row 2 can attend to row 1. In the decode batch, those rows belong to different requests. Each new token attends to its own request's history in the KV cache. The attention backend may choose different kernels for these two patterns.
+**Attention needs to know which rows belong together.** In the prompt, row 2 can attend to row 1. In the decode batch, those rows belong to different requests. Each new token attends to its own request's history in the KV cache. Even in a full CUDA graph, attention can read the current batch's request boundaries from a buffer that vLLM updates before replay.
 
-With **piecewise CUDA graphs**, vLLM captures the work on either side of attention. Between the two graphs, vLLM runs attention eagerly using the current batch's metadata.
+When the backend cannot capture attention for a batch, vLLM can still replay the surrounding work. With **piecewise CUDA graphs**, vLLM runs attention eagerly between two captured segments.
 
 ```text
                     Decode                       Prefill
@@ -70,7 +70,7 @@ Start capturing graph B                [replay A, call attention]
 Finish the forward pass and end B      [replay A, call attention, replay B]
 ```
 
-On replay, vLLM walks the saved list. The attention call reads the current batch's metadata and can choose a different kernel each time. During full capture, the decorator leaves the graph intact.
+On replay, vLLM invokes the saved calls in order, including the Python call to attention. During full capture, the decorator leaves the graph intact.
 
 ### What stays fixed during replay?
 
