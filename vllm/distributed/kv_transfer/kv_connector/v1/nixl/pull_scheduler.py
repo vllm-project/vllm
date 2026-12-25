@@ -250,6 +250,8 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             ):
                 # A step in flight already moved the state past the final tokens
                 # and can't be rewound: offer nothing, so P prefills locally.
+                # Stop tracking it, as on abort, or it stays in the worker's set.
+                self._reqs_not_processed.add(request.request_id)
                 return False, None
             if request.num_last_step_tokens > 1:
                 # Verify keeps each position's state in its own slot and NIXL
@@ -259,6 +261,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                 if (hybrid_offer - 1) // bs != num_final_tokens // bs:
                     # The step reached a block boundary, where align mode moves
                     # the state to another slot: offer nothing.
+                    self._reqs_not_processed.add(request.request_id)
                     return False, None
 
         # TODO: check whether block_ids actually ever be 0. If not we could

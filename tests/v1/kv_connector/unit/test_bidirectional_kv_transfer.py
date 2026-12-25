@@ -771,6 +771,8 @@ def test_d_node_hybrid_offers_nothing_with_step_in_flight():
     assert not delay_free
     assert kv is None
     assert req.request_id not in conn._reqs_need_send
+    # Untracked, or the worker keeps it in _reqs_to_process for good.
+    assert req.request_id in conn._reqs_not_processed
 
 
 @pytest.mark.parametrize("crosses_block", [False, True])
@@ -811,6 +813,7 @@ def test_d_node_hybrid_offers_exported_ssm_state(crosses_block):
         assert not delay_free
         assert kv is None
         assert req.request_id not in conn._reqs_need_send
+        assert req.request_id in conn._reqs_not_processed
     else:
         assert delay_free
         assert kv is not None
