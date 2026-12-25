@@ -52,12 +52,13 @@ if TYPE_CHECKING:
 
 from vllm.config import (
     CacheConfig,
+    CUDAGraphMode,
     VllmConfig,
     get_current_vllm_config,
 )
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_pcp_group, get_tensor_model_parallel_world_size
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -586,6 +587,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 candidate_block_size=self.candidate_block_size,
                 candidate_write=is_candidate_source,
             )
+            if getattr(self.indexer, "_consistent_prefill_q", False):
+                self.fused_wqa_wkv.needs_consistent_prefill = True
 
         self.aux_stream_list = aux_stream_list
         # [0]: GEMM start / post-GEMM event0. [1..3]: GEMM done events;
@@ -1051,6 +1054,16 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         if self.shard_fused_wqa_wkv and num_tokens >= _SHARD_FUSED_WQA_WKV_MIN_TOKENS:
             qr_kv, _ = self.fused_wqa_wkv(sp_shard(hidden_states))
             return sp_all_gather(qr_kv)[:num_tokens]
+        # Short prefill tails still compute the input to the indexer on every rank.
+        if (
+            num_tokens < _SHARD_FUSED_WQA_WKV_MIN_TOKENS
+            and self.indexer is not None
+            and getattr(self.indexer, "_consistent_prefill_q", False)
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            project = getattr(self.fused_wqa_wkv, "consistent_prefill_forward", None)
+            if project is not None and self.indexer._has_eager_prefill():
+                return project(hidden_states, skip_bias_add=True)
         qr_kv, _ = self.fused_wqa_wkv(hidden_states)
         return qr_kv
 
@@ -1502,6 +1515,27 @@ class DeepseekV4Indexer(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.wq_b",
         )
+        parallel = vllm_config.parallel_config
+        opts = vllm_config.additional_config
+        self._consistent_prefill_q = (
+            isinstance(opts, dict)
+            and opts.get("ds41_consistent_index_q") is True
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(90)
+            and vllm_config.lora_config is None
+            and not parallel.use_ubatching
+            and parallel.tensor_parallel_size == 8
+            and parallel.pipeline_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and parallel.decode_context_parallel_size == 1
+            and not vllm_config.attention_config.sparse_mla_shard_q
+            and not envs.VLLM_BATCH_INVARIANT
+            and not self.use_fp4_kv
+            and compress_ratio == 2
+            and candidate_block_buffer is None
+        )
+        if self._consistent_prefill_q:
+            self.wq_b.needs_consistent_prefill = True
         self.weights_proj = ReplicatedLinear(
             hidden_size,
             self.n_head,
@@ -1729,6 +1763,25 @@ class DeepseekV4Indexer(nn.Module):
 
         return self.forward_q(qr, qr_scale, indexer_weights, positions, rotary_emb)
 
+    def _has_eager_prefill(self) -> bool:
+        if not is_forward_context_available():
+            return False
+        ctx = get_forward_context()
+        meta = ctx.attn_metadata
+        if ctx.cudagraph_runtime_mode != CUDAGraphMode.NONE or not isinstance(
+            meta, dict
+        ):
+            return False
+        entry = meta.get(self.k_cache.prefix)
+        prefill = getattr(entry, "prefill", None)
+        return (
+            prefill is not None
+            and bool(prefill.chunks)
+            # A long prompt can end in a short chunk. Exclude decode lanes.
+            and prefill.max_prefill_seq_len >= _SHARD_FUSED_WQA_WKV_MIN_TOKENS
+            and prefill.max_prefill_seq_len // self.compress_ratio > self.topk_tokens
+        )
+
     def _wq_b_proj(
         self,
         qr: torch.Tensor | QuantizedActivation,
@@ -1736,6 +1789,14 @@ class DeepseekV4Indexer(nn.Module):
     ) -> torch.Tensor:
         """Project normalized Q with the main attention's shared quantization."""
         assert qr_scale is None, "ROCm-only path"
+        if self._consistent_prefill_q and isinstance(qr, torch.Tensor):
+            project = getattr(self.wq_b, "consistent_prefill_forward", None)
+            if (
+                project is not None
+                and qr.dtype == torch.bfloat16
+                and self._has_eager_prefill()
+            ):
+                return project(qr, skip_bias_add=True)
         # ReplicatedLinear returns (output, bias); bias is None.
         q, _ = self.wq_b(qr)
         return q

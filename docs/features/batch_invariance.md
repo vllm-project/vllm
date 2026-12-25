@@ -175,6 +175,22 @@ the FlashAttention version selector uses FlashAttention 2 in this mode.
 !!! note
     Enabling batch invariance may impact performance compared to the default non-deterministic mode. This trade-off is intentional to guarantee reproducibility.
 
+## DeepSeek-V4.1 index projections on Hopper
+
+To reduce differences between tensor-parallel replicas during long prefill,
+pass `--additional-config '{"ds41_consistent_index_q": true}'`. This option
+is off by default. It applies to the Humming MXFP8 linear backend with BF16
+inputs on SM90 at TP8, with FP8 indexer cache and ShardQ disabled. It requires
+a single pipeline stage and no context parallelism, microbatching or LoRA.
+Leave `VLLM_BATCH_INVARIANT` unset when using this local option.
+
+The policy applies to eligible dense index-source layers during ungraphed
+steps with a prefill context of at least 2,048 tokens. A small final chunk
+of a long request still qualifies. All rows in a mixed projection share the
+same policy, including concurrent decode rows. Pure decode keeps its usual
+path. Short tails may cost more. Equal-score top-k choices can still differ,
+so this option does not guarantee deterministic generation.
+
 ## Future Improvements
 
 The batch invariance feature is under active development. Planned improvements include:

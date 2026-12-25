@@ -260,3 +260,39 @@ def test_gemv_linear_reload(monkeypatch):
     layer.weight, layer.weight_scale = stale.weight, stale.weight_scale
     with pytest.raises(RuntimeError, match="no longer fit"):
         kernel.process_weights_after_loading(layer)
+
+
+@needs_sm80
+@pytest.mark.usefixtures("dist_init")
+def test_replicated_humming_prefill_is_repeatable(monkeypatch):
+    """Replicas must agree on the same rows without forcing global determinism."""
+    import json
+
+    from vllm.model_executor.kernels.linear.mxfp8.humming import (
+        HummingMxfp8LinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.mxfp8.Mxfp8LinearKernel import (
+        Mxfp8LinearLayerConfig,
+    )
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    monkeypatch.setenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", '{"a_dtype":"bfloat16"}')
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    n, k = 4096, 1280
+    src = _mxfp8_layer(n, k, seed=17)
+    layer = ReplicatedLinear(
+        k, n, bias=False, params_dtype=torch.bfloat16, disable_tp=True
+    )
+    layer.weight, layer.weight_scale = src.weight, src.weight_scale
+    layer.needs_consistent_prefill = True
+    kernel = HummingMxfp8LinearKernel(Mxfp8LinearLayerConfig(weight_shape=(n, k)))
+    kernel.process_weights_after_loading(layer)
+    default = layer.humming_forward
+    project = getattr(layer, "consistent_prefill_forward", default)
+    rng = torch.Generator(device="cuda").manual_seed(17)
+    x = torch.randn(8192, k, dtype=torch.bfloat16, device="cuda", generator=rng)
+    y = project(x, skip_bias_add=True)
+    torch.testing.assert_close(y, project(x, skip_bias_add=True), rtol=0, atol=0)
+    assert not json.loads(default.compute_config)["use_batch_invariant"]
+    assert json.loads(project.compute_config)["use_batch_invariant"]
+    assert project.tensors is default.tensors
