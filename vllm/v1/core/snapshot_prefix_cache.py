@@ -918,6 +918,8 @@ class SnapshotCache:
                 self.hold_own_blocks(request, sys.maxsize)
             if pool.free_block_queue.num_free_blocks > num_free:
                 return
+        # With several pools, a snapshot frees more than `pool` needs.
+        keep_keys = len(self.pool_gids) > 1
         if self.layout.ranges:
             if self._evict_end(pool, num_blocks):
                 return
@@ -925,7 +927,7 @@ class SnapshotCache:
             enough = pool.free_block_queue.num_free_blocks + num_blocks
             for victim in victims:
                 if victim.alive:
-                    self._drop(victim)
+                    self._drop(victim, keep_keys)
                 if pool.num_missing_blocks(enough) <= 0:
                     break
             return
@@ -935,7 +937,7 @@ class SnapshotCache:
         oldest = itertools.islice(pool.iter_cached_idle_blocks(), num_blocks)
         lost = {block.block_id for block in oldest}
         assert lost, "idle blocks out of sync with the cache's holds"
-        self.invalidate(pool, lost)
+        self.invalidate(pool, lost, keep_keys)
 
     def _evict_end(self, pool: BlockPool, num_blocks: int) -> bool:
         """Free blocks from the end of the next range that has idle ones."""
@@ -985,7 +987,7 @@ class SnapshotCache:
         self, blocks: dict[int, list[KVCacheBlock]], keep_keys: bool = False
     ) -> None:
         """Return idle blocks of each group to its pool. Requests keep the active
-        ones."""
+        ones. With `keep_keys`, the blocks stay cached until reused."""
         idle: dict[BlockPool, list[KVCacheBlock]] = {}
         # States go first, and a prefix from its end, or what is left is no use.
         for gid in reversed(blocks):

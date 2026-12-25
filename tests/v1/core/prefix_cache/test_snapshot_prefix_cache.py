@@ -1871,10 +1871,23 @@ def test_growing_a_partial_block_keeps_its_evicted_keys():
     assert key in pool.block_keys(block)
 
 
+def test_evicted_blocks_stay_cached_until_their_pool_reuses_them():
+    """One pool needs a block, and that frees a whole conversation in two."""
+    scheduler, pool, state_pool = _split_pools()
+    kv, states = map(list, _turn(scheduler, range(4 * BS + 1)).blocks)
+    held = _take(pool)
+    assert not _cache(scheduler).nodes
+    assert all(state_pool.block_keys(state) for state in states)
+    assert sum(not pool.block_keys(block) for block in kv) == 1
+    pool.free_blocks(held + pool.get_new_blocks(pool.get_num_free_blocks()))
+    assert not any(pool.block_keys(block) for block in kv)
+
+
 def test_evicted_keys_do_not_outlive_their_contents():
     """One eviction frees a whole conversation. The blocks not reused yet keep their
     keys, so a lazy store can still copy them, but serve no hit."""
-    scheduler, pool, state_pool = _split_pools()
+    scheduler = _scheduler("mamba")
+    pool = scheduler.kv_cache_manager.block_pool
     pool.keep_evicted_keys = True
     tokens = range(161)
     for forget in (
@@ -1882,10 +1895,12 @@ def test_evicted_keys_do_not_outlive_their_contents():
         pool.evict_blocks,
         lambda _: pool.reset_prefix_cache(),
     ):
-        kv = list(_turn(scheduler, tokens).blocks[0])
-        keys = {block.block_id: block.block_hash for block in kv[:-1]}
+        kv, states = map(list, _turn(scheduler, tokens).blocks)
+        keys = {block.block_id: block.block_hash for block in kv + states}
         held = _take(pool)
-        assert not _cache(scheduler).nodes and not state_pool.evicted_keys
+        for block in held:
+            keys.pop(block.block_id, None)
+        assert keys and not _cache(scheduler).nodes
         assert {i: info[0] for i, info in pool.evicted_keys.items()} == keys
         assert _hit(scheduler, tokens) == 0
         pool.free_blocks(held)
