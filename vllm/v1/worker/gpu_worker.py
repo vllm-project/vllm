@@ -6,6 +6,7 @@ import copy
 import gc
 import os
 import time
+from collections import deque
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
@@ -280,6 +281,9 @@ class Worker(WorkerBase):
 
         # Resolved lazily on first sleep/wake; persists worker-process state.
         self._sleep_mode_backend: SleepModeBackend | None = None
+
+        # Recorded after each of the last two dummy batches (ROCm).
+        self._dummy_batch_events: deque[torch.Event] = deque()
 
         # Set on the worker that times engine iterations.
         self.iteration_timer = make_iteration_timer(vllm_config, rank)
@@ -1773,6 +1777,13 @@ class Worker(WorkerBase):
             num_active_loras=0,
             allow_skip_drafts=True,
         )
+        if current_platform.is_rocm():
+            # Nothing reads a dummy batch's result. While all DP ranks run them,
+            # keep the host at most two batches ahead of the device.
+            events = self._dummy_batch_events
+            events.append(torch.cuda.current_stream().record_event())
+            if len(events) > 2:
+                events.popleft().synchronize()
 
     def probe_forward(self) -> str | None:
         try:
