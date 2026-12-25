@@ -18,7 +18,7 @@ Heterogeneous configurations use different settings on P and D. The [transfer mo
 
 <sup>1</sup> P must provide any [draft context KV](#speculative-decoding) that D needs. For GDN, also match the [recurrent state](#recurrent-state).
 
-<sup>2</sup> One tensor parallel (TP) size must divide the other. To split or gather KV heads, the cache spec must expose the head dimension. MLA replicates KV across TP ranks. For GDN, use request or pull with [ReplaySSM disabled](#recurrent-state).
+<sup>2</sup> One tensor parallel (TP) size must divide the other. To split or gather KV heads, the cache spec must expose the head dimension. MLA replicates KV across TP ranks. For GDN, use [request or pull](#recurrent-state).
 
 <sup>3</sup> With different pipeline parallel (PP) sizes, each pair of stages transfers only the layers they share. Mooncake matches layers by name, including individually addressable layers in packed rows.
 
@@ -66,6 +66,8 @@ On Qwen3.5, match `num_speculative_tokens` because it changes the GDN convolutio
 
 ### Recurrent state
 
-For Qwen3.5 GDN without ReplaySSM, request and pull shard the Q, K and V convolution channels independently and the recurrent state by value head. Use equal TP sizes with ReplaySSM. Layerwise transfer requires equal TP sizes for all recurrent and ring states.
+For Qwen3.5 GDN, leave ReplaySSM disabled on both sides. vLLM rejects `--use-replayssm` with a KV connector for this model.
+
+Request and pull shard the GDN convolution's Q, K and V channels independently and the recurrent state by value head. Layerwise transfer requires equal TP sizes for all recurrent and ring states.
 
 Match the global shape and dtype of each state component. Allocate the same number of Mamba scratch blocks on both sides. Request and pull do not check the scratch block count.
