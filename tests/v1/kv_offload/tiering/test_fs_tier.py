@@ -1692,7 +1692,8 @@ def test_gdn_fs_incompatible_row_is_a_miss(tmp_path, writer_scale, reader_scale)
         reader.shutdown()
 
 
-def test_gdn_canonical_fs_reports_writer_tp(tmp_path):
+@pytest.mark.parametrize("missing_after_lookup", [False, True])
+def test_gdn_canonical_fs_reports_writer_tp(tmp_path, missing_after_lookup):
     """Rank-major GDN canonical pages are named by writer TP: a TP4 reader
     hits the TP2 page and learns its writer TP, then prefers its own TP once
     it has stored the block itself."""
@@ -1734,8 +1735,20 @@ def test_gdn_canonical_fs_reports_writer_tp(tmp_path):
     )
     try:
         assert lookup_and_wait(reader, keys) == [LookupResult.HIT] * 2
+        if missing_after_lookup:
+            Path(tp2_paths[1]).unlink()
         reader.submit_load(make_job(2, keys, [1, 0], is_promotion=True))
         (result,) = drain(reader)
+        if missing_after_lookup:
+            # Keep the loaded prefix and its writer TP, even on a partial hit.
+            assert not result.success
+            assert result.successful_keys == (keys[0],)
+            assert result.source_tps == {keys[0]: 2}
+            assert result.transfer_bytes == chunk_bytes
+            assert torch.equal(reader_tensor[1], payload[0])
+            assert reader.lookup(keys[0], _CTX) == LookupResult.HIT
+            assert reader.lookup(keys[1], _CTX) == LookupResult.MISS
+            return
         assert result.success
         assert result.source_tps == {k: 2 for k in keys}
         assert torch.equal(reader_tensor[[1, 0]], payload)

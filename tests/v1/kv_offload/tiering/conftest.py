@@ -17,12 +17,15 @@ from tests.v1.kv_connector.unit.offloading_connector.test_config import (
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.utils import as_single_stage, gdn_spec
 from tests.v1.kv_offload.conftest import positions_for
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
+    gdn_canonical_mapping,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
 from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,
@@ -96,6 +99,16 @@ _GDN_HF_CONFIG = SimpleNamespace(
 )
 
 
+def _gdn_cache_spec(tp_size: int) -> MambaSpec:
+    widths = (8 * 4 // tp_size, 8 * 4 // tp_size, 16 * 4 // tp_size)
+    return gdn_spec(
+        block_size=16,
+        shapes=((sum(widths), 4), (16 // tp_size, 4, 4)),
+        dtypes=(torch.float16, torch.float16),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+
+
 def make_gdn_offloading_spec(tp_size: int) -> TieringOffloadingSpec:
     """Build a TieringOffloadingSpec for one GDN layer at `tp_size`.
 
@@ -109,13 +122,7 @@ def make_gdn_offloading_spec(tp_size: int) -> TieringOffloadingSpec:
     )
     config.model_config.hf_text_config = _GDN_HF_CONFIG
     config.cache_config.kv_cache_layout = "LBNHC"
-    widths = (8 * 4 // tp_size, 8 * 4 // tp_size, 16 * 4 // tp_size)
-    cache_spec = gdn_spec(
-        block_size=16,
-        shapes=((sum(widths), 4), (16 // tp_size, 4, 4)),
-        dtypes=(torch.float16, torch.float16),
-        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-    )
+    cache_spec = _gdn_cache_spec(tp_size)
     kv_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
@@ -197,6 +204,8 @@ def run_gdn_cross_tp_promotion(
     engine must learn that TP from the tier to load the page through the
     matching cross-TP copy plan.
     """
+    from tests.v1.kv_offload.cpu.test_worker import load_canonical_pages
+
     writer_spec = make_gdn_offloading_spec(writer_tp)
     reader_spec = make_gdn_offloading_spec(reader_tp)
     chunk_bytes = writer_spec.kv_bytes_per_chunk
@@ -246,6 +255,24 @@ def run_gdn_cross_tp_promotion(
             assert load_spec.source_tps is not None
             assert load_spec.source_tps.tolist() == [writer_tp] * len(target_keys)
             assert torch.equal(tensor2[load_spec.block_ids], expected)
+
+        # Unpack the writer snapshot independently of the worker's copy runs.
+        # Each DS rank stores Q, K, V (four fp16 values per channel), then state.
+        widths = (32 * 4 * 2, 32 * 4 * 2, 64 * 4 * 2, 16 * 4 * 4 * 2)
+        snapshot = expected[:, : sum(widths)].view(len(target_keys), writer_tp, -1)
+        parts = snapshot.split([w // writer_tp for w in widths], dim=2)
+        cache_spec = _gdn_cache_spec(reader_tp)
+        for rank in range(reader_tp):
+            result = gdn_canonical_mapping(cache_spec, _GDN_HF_CONFIG, reader_tp, rank)
+            assert result is not None
+            mapping, _ = result
+            pages = load_canonical_pages(tensor2, load_spec, mapping)
+            actual = pages.split([w // reader_tp for w in widths], dim=1)
+            for name, part, loaded in zip(("Q", "K", "V", "recurrent"), parts, actual):
+                reference = part.flatten(1).chunk(reader_tp, dim=1)[rank]
+                assert torch.equal(loaded, reference), (rank, name)
+
+        with manager2.lock:
             manager2.complete_load(target_keys, ctx)
             manager2.on_request_finished(ctx)
     finally:
