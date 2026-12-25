@@ -19,6 +19,7 @@ from vllm.outputs import CompletionOutput
 from vllm.renderers import BaseRenderer
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers import get_tokenizer
 from vllm.utils.mistral import is_mistral_tokenizer
 
@@ -120,7 +121,8 @@ def _derender_hermes_chat(
 ):
     tokenizer = get_tokenizer(MODEL_NAME)
     renderer = MagicMock(
-        chat_template_config=None, is_mistral_tokenizer=is_mistral_tokenizer(tokenizer)
+        chat_template_config=ChatTemplateConfig(),
+        is_mistral_tokenizer=is_mistral_tokenizer(tokenizer),
     )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = tokenizer
@@ -239,7 +241,8 @@ def _make_derenderer(
     **kwargs,
 ):
     renderer = MagicMock(
-        chat_template_config=None, is_mistral_tokenizer=is_mistral_tokenizer(tokenizer)
+        chat_template_config=ChatTemplateConfig(),
+        is_mistral_tokenizer=is_mistral_tokenizer(tokenizer),
     )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = tokenizer

@@ -24,21 +24,17 @@ impl From<ApiError> for AnthropicError {
 
 impl IntoResponse for AnthropicError {
     fn into_response(self) -> Response {
-        let error_metadata = self.0.to_error_response();
-        let body = self.error_body(error_metadata.error.message.clone());
-        let mut response = (self.0.status_code(), Json(body)).into_response();
-        // For `--log-error-stack`.
-        response.extensions_mut().insert(error_metadata);
+        // For `--log-error-stack`, which logs the message unsanitized.
+        let unsanitized = self.0.to_unsanitized_error_response();
+        let mut response = (self.0.status_code(), Json(self.into_body())).into_response();
+        response.extensions_mut().insert(unsanitized);
         response
     }
 }
 
 impl AnthropicError {
     pub(super) fn into_body(self) -> ErrorResponse {
-        self.error_body(self.0.to_error_response().error.message)
-    }
-
-    fn error_body(&self, message: String) -> ErrorResponse {
+        let message = self.0.to_error_response().error.message;
         let kind = match &self.0 {
             ApiError::InvalidRequest { .. }
             | ApiError::JsonParseError { .. }
