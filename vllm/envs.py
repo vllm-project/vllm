@@ -363,6 +363,7 @@ if TYPE_CHECKING:
     VLLM_ELASTIC_EP_SCALE_UP_LAUNCH: bool = False
     VLLM_ELASTIC_EP_DRAIN_REQUESTS: bool = False
     VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: bool = True
+    VLLM_CUDA_GRAPH_ANNOTATIONS_ATTN_WORKAROUND: bool = True
     VLLM_XPU_SUPPORT_FP8_QUERY: bool | None = None
     VLLM_XPU_USE_SAMPLER_KERNEL: bool = True
     VLLM_XPU_INC_WNA16_BACKEND: Literal["auto", "ark", "w4a16", "w4a8"] = "auto"
@@ -2513,6 +2514,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS": lambda: bool(
         int(os.getenv("VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", "1"))
     ),
+    # TEMPORARY WORKAROUND, to be removed with annotate_layer() once PyTorch
+    # names these kernels itself. With --profiler-config
+    # cuda_graph_annotations_path set, name the attention and KV-cache update
+    # kernels explicitly: vLLM splits these ops out of the graph, so they run
+    # outside Inductor-compiled code, which PyTorch does not annotate yet. Set to
+    # 0 to see only what PyTorch annotates on its own.
+    "VLLM_CUDA_GRAPH_ANNOTATIONS_ATTN_WORKAROUND": lambda: bool(
+        int(os.getenv("VLLM_CUDA_GRAPH_ANNOTATIONS_ATTN_WORKAROUND", "1"))
+    ),
     # whether use xpu specific sample kernel
     # Whether XPU attention takes an FP8 query. If unset, enabled on Xe3p
     # (native FP8) and disabled otherwise.
@@ -2665,6 +2675,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_STARTUP_TIMING_DIR",
         # Runtime memory-plan persistence; does not affect compiled graphs.
         "VLLM_ENABLE_STARTUP_PLAN",
+        # Only changes code inside the attention custom ops, never compiled.
+        "VLLM_CUDA_GRAPH_ANNOTATIONS_ATTN_WORKAROUND",
         # Location-only derived paths: where a cache/config directory lives
         # cannot affect compiled artifacts, and hashing them means relocating
         # HOME or the XDG roots silently invalidates every compile cache

@@ -201,6 +201,10 @@ outputs = model.generate(
 )
 ```
 
+### Attributing kernels to modules
+
+`--profiler-config '{"cuda_graph_annotations_path": "/path/annotations.pkl"}'` records which `nn.Module` launched each kernel of the captured CUDA graphs and, after capture, saves a pickle mapping graph node ids (the `graphNodeId` of an `nsys` trace) to module FQNs, one file per rank. Attention and KV-cache update kernels run outside Inductor-compiled code, which PyTorch does not annotate yet, so vLLM names them itself; this temporary workaround is controlled by `VLLM_CUDA_GRAPH_ANNOTATIONS_ATTN_WORKAROUND` (on by default) and will be removed once PyTorch covers them. Requires a PyTorch with CUDA graph kernel annotations and a CUDA driver >= 13.1.
+
 ### Piecewise compilation and full graph custom passes (attention fusion)
 
 Unfortunately, some custom compile passes have to see the whole graph to be effective and hence aren't compatible with piecewise compilation. This includes `AttnQuantFusionPass`. As a short-term solution, we automatically disable piecewise compilation (by setting `splitting_ops=[]`) when attention fusion is enabled. We use CUDA Graph modes `FULL` or `FULL_DECODE_ONLY` (depending on backend support). However, this leads to another optimization incompatibility and confusing performance tradeoffs.

@@ -2438,6 +2438,12 @@ class VllmConfig:
         self._resolve_extensible_kv_cache()
 
         self._validate_profiler_config()
+        if self.profiler_config.cuda_graph_annotations_path:
+            # Inductor names the kernels it generates after their module. Set
+            # here so the flag is part of the compilation cache key.
+            self.compilation_config.inductor_compile_config[
+                "triton.cudagraph_kernel_annotations"
+            ] = True
         self._validate_batch_sharded_sampling()
         self._validate_adaptive_verification()
         self._validate_kv_checksum()

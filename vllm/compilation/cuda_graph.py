@@ -13,6 +13,7 @@ from unittest.mock import patch
 import torch
 
 from vllm.compilation.counter import compilation_counter
+from vllm.compilation.cuda_graph_annotations import capture_kwargs
 from vllm.compilation.cudagraph_pool import capture_pool
 from vllm.config import CompilationConfig, CUDAGraphMode, VllmConfig
 from vllm.forward_context import (
@@ -361,6 +362,7 @@ class CUDAGraphWrapper:
                     cudagraph,
                     pool=graph_pool,
                     stream=current_stream(),
+                    **capture_kwargs(self.vllm_config),
                 ):
                     # `output` is managed by pytorch's cudagraph pool
                     output = self.runnable(*args, **kwargs)

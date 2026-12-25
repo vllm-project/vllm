@@ -8,6 +8,7 @@ import torch.nn as nn
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.compilation.cuda_graph_annotations import annotate_layer
 from vllm.config import (
     CacheConfig,
     get_current_vllm_config,
@@ -375,6 +376,11 @@ class Attention(nn.Module, AttentionLayerBase):
         )
         self.quant_config = quant_config
         self.layer_name = prefix
+        # TEMPORARY WORKAROUND, see annotate_layer().
+        self.annotate_cuda_graph_kernels = bool(
+            vllm_config.profiler_config.cuda_graph_annotations_path
+            and envs.VLLM_CUDA_GRAPH_ANNOTATIONS_ATTN_WORKAROUND
+        )
 
         self.num_heads = num_heads
         self.head_size = head_size
@@ -858,13 +864,14 @@ def unified_kv_cache_update(
         assert hasattr(attn_layer.impl, "do_kv_cache_update"), (
             f"{attn_layer.impl.__class__.__name__} does not support kv cache update"
         )
-        attn_layer.impl.do_kv_cache_update(  # type: ignore[attr-defined]
-            attn_layer,
-            key,
-            value,
-            kv_cache,
-            layer_slot_mapping,
-        )
+        with annotate_layer(attn_layer):
+            attn_layer.impl.do_kv_cache_update(  # type: ignore[attr-defined]
+                attn_layer,
+                key,
+                value,
+                kv_cache,
+                layer_slot_mapping,
+            )
 
     return key.new_empty(0)
 
@@ -905,22 +912,23 @@ def unified_attention_with_output(
     layer_name = _resolve_layer_name(layer_name)
     attn_metadata, self, kv_cache, _ = get_attention_context(layer_name)
 
-    self.impl.forward(
-        self,
-        query,
-        key,
-        value,
-        kv_cache,
-        attn_metadata,
-        output=output,
-        output_scale=output_scale,
-        output_block_scale=output_block_scale,
-        **(
-            {"unquantized_query": unquantized_query}
-            if unquantized_query is not None
-            else {}
-        ),
-    )
+    with annotate_layer(self):
+        self.impl.forward(
+            self,
+            query,
+            key,
+            value,
+            kv_cache,
+            attn_metadata,
+            output=output,
+            output_scale=output_scale,
+            output_block_scale=output_block_scale,
+            **(
+                {"unquantized_query": unquantized_query}
+                if unquantized_query is not None
+                else {}
+            ),
+        )
 
 
 direct_register_custom_op(

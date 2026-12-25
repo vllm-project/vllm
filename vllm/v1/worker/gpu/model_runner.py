@@ -35,6 +35,7 @@ from vllm.compilation.breakable_cudagraph import (
 )
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
+from vllm.compilation.cuda_graph_annotations import annotate_eager_modules
 from vllm.compilation.wrapper import (
     compile_model_with_stock_torch,
     remove_bytecode_hooks,
@@ -1276,7 +1277,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             torch.accelerator.empty_cache()
             start_free_gpu_memory = torch.accelerator.get_memory_info()[0]
 
-            with self.maybe_setup_dummy_loras(self.lora_config):
+            with (
+                self.maybe_setup_dummy_loras(self.lora_config),
+                annotate_eager_modules(self.model, self.vllm_config),
+            ):
                 if capture_encoder:
                     self.model_state.encoder_runner.capture()
 
