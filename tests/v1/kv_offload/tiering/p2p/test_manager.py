@@ -18,7 +18,6 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import regex as re
 
 from tests.v1.kv_offload.conftest import (
     elapse_p2p_retention_window,
@@ -2926,7 +2925,11 @@ class TestBindHostPortDefaults:
 
     @staticmethod
     def _construct(
-        monkeypatch, dp_index=0, calls: dict | None = None, **kwargs
+        monkeypatch,
+        dp_index=0,
+        calls: dict | None = None,
+        async_init=False,
+        **kwargs,
     ) -> P2PSecondaryTierManager:
         """Build a manager with the transports/file-mapper stubbed out.
 
@@ -2963,7 +2966,7 @@ class TestBindHostPortDefaults:
             ),
         )
         spec = SimpleNamespace(
-            async_init=False,
+            async_init=async_init,
             blocks_per_chunk=1,
             config=SimpleNamespace(
                 parallel=SimpleNamespace(data_parallel_index=dp_index)
@@ -3007,13 +3010,29 @@ class TestBindHostPortDefaults:
     )
     def test_invalid_port_rejected(self, monkeypatch, port, dp_index):
         message = f"port must be an integer in 1-65535, got {port!r}"
-        with pytest.raises(ValueError, match=re.escape(message)):
+        with pytest.raises(ValueError) as exc_info:
             self._construct(monkeypatch, dp_index=dp_index, port=port)
+        assert str(exc_info.value) == message
 
     def test_port_with_dp_offset_out_of_range_rejected(self, monkeypatch):
         message = "port + data_parallel_index must be in 1-65535, got 65535 + 1"
-        with pytest.raises(ValueError, match=re.escape(message)):
+        with pytest.raises(ValueError) as exc_info:
             self._construct(monkeypatch, dp_index=1, port=65535)
+        assert str(exc_info.value) == message
+
+    @pytest.mark.parametrize("async_init", [False, True])
+    @pytest.mark.parametrize("num_threads", [0, -1, True, False, 2.5, "4", None])
+    def test_invalid_num_threads_rejected(self, monkeypatch, num_threads, async_init):
+        calls: dict = {}
+        with pytest.raises(ValueError) as exc_info:
+            self._construct(
+                monkeypatch, calls=calls, async_init=async_init, num_threads=num_threads
+            )
+        assert str(exc_info.value) == (
+            f"num_threads must be a positive integer, got {num_threads!r}"
+        )
+        # Rejected before the control socket opens.
+        assert "zmq_id" not in calls
 
     @pytest.mark.parametrize(("port", "dp_index"), [(65535, 0), (65534, 1)])
     def test_highest_port_accepted(self, monkeypatch, port, dp_index):

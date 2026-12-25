@@ -1529,7 +1529,7 @@ def test_tier_poll_interval_rejects_unwaitable_values(tier_poll_interval_s):
 
 @pytest.mark.parametrize(
     ("tier_poll_interval_s", "expected"),
-    [(-1, -1.0), (threading.TIMEOUT_MAX,) * 2],
+    [(-1, -1.0), (threading.TIMEOUT_MAX, threading.TIMEOUT_MAX)],
 )
 def test_tier_poll_interval_accepts_waitable_values(tier_poll_interval_s, expected):
     spec = _create_connector_spec(
@@ -1572,19 +1572,28 @@ def test_cpu_bytes_to_use_must_not_be_negative(value):
         _create_connector_spec(cpu_bytes_to_use=value)
 
 
-def test_cpu_bytes_to_use_must_fit_one_chunk():
+@pytest.mark.parametrize("too_small", [CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT - 1, 5.9])
+def test_cpu_bytes_to_use_must_fit_one_chunk(too_small):
     chunk_bytes = CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT
-    for too_small in (chunk_bytes - 1, 5.9):
-        with pytest.raises(
-            ValueError,
-            match=rf"at least one chunk \({chunk_bytes} bytes\), got {too_small!r}",
-        ):
-            _create_connector_spec(cpu_bytes_to_use=too_small)
-    # --kv-offloading-size is in GiB, so it can yield a fractional byte count.
-    for cpu_bytes_to_use in (chunk_bytes, chunk_bytes + 0.5):
-        spec = _create_connector_spec(cpu_bytes_to_use=cpu_bytes_to_use)
-        assert isinstance(spec, CPUOffloadingSpec)
-        assert spec.num_chunks == 1
+    with pytest.raises(
+        ValueError,
+        match=rf"at least one chunk \({chunk_bytes} bytes\), got {too_small!r}",
+    ):
+        _create_connector_spec(cpu_bytes_to_use=too_small)
+
+
+# --kv-offloading-size is in GiB, so it can yield a fractional byte count.
+@pytest.mark.parametrize(
+    "cpu_bytes_to_use",
+    [
+        CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT,
+        CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT + 0.5,
+    ],
+)
+def test_cpu_bytes_to_use_floors_fractional_bytes(cpu_bytes_to_use):
+    spec = _create_connector_spec(cpu_bytes_to_use=cpu_bytes_to_use)
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks == 1
 
 
 def test_store_threshold_needs_a_tracker():

@@ -321,8 +321,9 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
 
         Raises:
             ValueError: If `unbound_store_timeout_s` is not a positive
-                finite number, or if `port` is not an integer in 1-65535,
-                before or after the `data_parallel_index` offset.
+                finite number, if `port` is not an integer in 1-65535,
+                before or after the `data_parallel_index` offset, or if
+                `num_threads` is not a positive integer.
 
         """
         backpressure_detector = kwargs.pop("backpressure_detector", None)
@@ -382,6 +383,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 "port + data_parallel_index must be in 1-65535, got "
                 f"{port} + {dp_index}"
             )
+        if type(num_threads) is not int or num_threads <= 0:
+            raise ValueError(
+                f"num_threads must be a positive integer, got {num_threads!r}"
+            )
         port += dp_index
         # Two decoupled identities:
         #   _local_id (``host:port``): the ZMQ control identity that peers
@@ -411,7 +416,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     self._primary_kv_view,
                     config_fields=config_fields,
                     backends=backends,
-                    num_threads=int(num_threads),
+                    num_threads=num_threads,
                     ucx_backend_params=ucx_backend_params,
                 )
             except Exception:

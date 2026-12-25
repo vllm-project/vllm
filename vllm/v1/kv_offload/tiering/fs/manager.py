@@ -31,7 +31,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     ReqContext,
 )
-from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.config import OffloadAccessMode, check_path_option
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.lookup import FsAsyncLookupManager
 from vllm.v1.kv_offload.tiering.backpressure import BackpressureDetector
@@ -132,14 +132,7 @@ class FileSystemTierManager(SecondaryTierManager):
             enable_kv_events=enable_kv_events,
             locality=locality,
         )
-        if root_dir is None or root_dir == "":
-            raise ValueError("root_dir must be specified for the fs secondary tier")
-        if not isinstance(root_dir, (str, os.PathLike)):
-            raise ValueError(f"root_dir must be a path, got {root_dir!r}")
-        root_dir_str = os.fspath(root_dir)
-        if not isinstance(root_dir_str, str) or not root_dir_str:
-            raise ValueError(f"root_dir must be a path, got {root_dir!r}")
-        root_dir = root_dir_str
+        root_dir = check_path_option("root_dir", root_dir)
         thread_counts = (n_read_threads, n_write_threads)
         # bool is an int subclass, so compare the exact type.
         if any(type(n) is not int or n < 0 for n in thread_counts) or not any(

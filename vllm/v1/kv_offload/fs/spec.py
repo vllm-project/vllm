@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Spec for direct device <-> filesystem offloading."""
 
-import os
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
@@ -18,7 +17,11 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadingWorker,
 )
-from vllm.v1.kv_offload.config import OffloadingConfig, get_bool_option
+from vllm.v1.kv_offload.config import (
+    OffloadingConfig,
+    check_path_option,
+    get_bool_option,
+)
 from vllm.v1.kv_offload.factory import resolve_enable_kv_events
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.factory import FSWorkerFactory
@@ -60,15 +63,9 @@ class FSOffloadingSpec(OffloadingSpec):
         # misconfigured.
         worker_cls = FSWorkerFactory.get_worker_cls(self.extra_config)
         worker_cls.validate_extra_config(self.extra_config)
-        root_dir = self.extra_config.get("root_dir")
-        if root_dir is None or root_dir == "":
-            raise ValueError("root_dir must be specified in kv_connector_extra_config")
-        if not isinstance(root_dir, (str, os.PathLike)):
-            raise ValueError(f"root_dir must be a path, got {root_dir!r}")
-        root_dir_str = os.fspath(root_dir)
-        if not isinstance(root_dir_str, str) or not root_dir_str:
-            raise ValueError(f"root_dir must be a path, got {root_dir!r}")
-        self.root_dir: str = root_dir_str
+        self.root_dir: str = check_path_option(
+            "root_dir", self.extra_config.get("root_dir")
+        )
         index_size = self.extra_config.get("fs_index_size", DEFAULT_INDEX_SIZE)
         # bool is an int subclass, so compare the exact type.
         if type(index_size) is not int:

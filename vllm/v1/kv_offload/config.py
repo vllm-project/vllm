@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -20,6 +21,18 @@ def check_bool_option(key: str, value: Any) -> bool:
 def get_bool_option(extra_config: Mapping[str, Any], key: str, default: bool) -> bool:
     """Read a boolean option, rejecting any other type."""
     return check_bool_option(key, extra_config.get(key, default))
+
+
+def check_path_option(key: str, value: Any) -> str:
+    """Return a non-empty string path, rejecting None, empty, or non-path values."""
+    if value is None or value == "":
+        raise ValueError(f"{key} must be specified")
+    if not isinstance(value, (str, os.PathLike)):
+        raise ValueError(f"{key} must be a path, got {value!r}")
+    path = os.fspath(value)
+    if not isinstance(path, str) or not path:
+        raise ValueError(f"{key} must be a path, got {value!r}")
+    return path
 
 
 class OffloadAccessMode(Enum):
