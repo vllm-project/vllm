@@ -153,6 +153,16 @@ def _tool_call_payload(call: dict[str, Any]) -> str:
     )
 
 
+def _continues_assistant(
+    messages: list[ChatCompletionMessageParam], continue_final_message: bool
+) -> bool:
+    return (
+        continue_final_message
+        and bool(messages)
+        and messages[-1].get("role") == "assistant"
+    )
+
+
 def encode_ergo_messages(
     messages: list[ChatCompletionMessageParam],
     tokenizer: ErgoTokenizer,
@@ -171,7 +181,7 @@ def encode_ergo_messages(
     if not any(m.get("role") in ("system", "developer") for m in msgs):
         msgs.insert(0, {"role": "system", "content": DEFAULT_SYSTEM_PROMPT})
     msgs = _order_tool_results(msgs)
-    continuing = continue_final_message and msgs[-1].get("role") == "assistant"
+    continuing = _continues_assistant(messages, continue_final_message)
 
     tool_block = _tool_definitions_block(tools) if tools else None
     ids: list[int] = []
@@ -217,6 +227,13 @@ class ErgoRenderer(BaseRenderer[ErgoTokenizer]):
     def __init__(self, config: VllmConfig, tokenizer: ErgoTokenizer | None) -> None:
         super().__init__(config, tokenizer)
         self._render_async = make_async(self._render, executor=self._executor)
+
+    def continues_chat_message(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        params: ChatParams,
+    ) -> bool:
+        return _continues_assistant(messages, params.continue_final_message)
 
     def _render(
         self,

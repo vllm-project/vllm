@@ -91,6 +91,30 @@ async def test_chat_session_with_echo_and_continue_final_message(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_default_role_does_not_echo_user(
+    client: openai.AsyncOpenAI, stream: bool
+):
+    prompt = "Reply with just the number four."
+    result = await client.chat.completions.create(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=1,
+        temperature=0,
+        stream=stream,
+        extra_body={"echo": True},
+    )
+    if stream:
+        deltas = [chunk.choices[0].delta async for chunk in result if chunk.choices]
+        assert deltas[0].role == "assistant"
+        assert prompt not in "".join(delta.content or "" for delta in deltas)
+    else:
+        message = result.choices[0].message
+        assert message.role == "assistant"
+        assert prompt not in (message.content or "")
+
+
+@pytest.mark.asyncio
 async def test_prompt_logprobs(client: openai.AsyncOpenAI):
     messages = [
         {"role": "system", "content": "You are a helpful assistant."},

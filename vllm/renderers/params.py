@@ -164,10 +164,64 @@ class RawChatParams(_BaseChatParams):
     reasoning_effort: str | None = None
     """Raw request-level reasoning effort, resolved before rendering."""
 
+    # Entrypoint grouping:
+    # - Generation: OpenAI Chat Completions, chat render, chat tokenize,
+    #   Anthropic Messages
+    # - Pooling: embedding, scoring, pooling APIs
+    # - Responses: OpenAI Responses
+    #
+    # Flag rules:
+    # - Precedence (`request` > `template` > `fallback`) applies where configurable.
+    # - `add_generation_prompt` defaults to `True` for generation unless
+    #   continuing the final message, and `False` for pooling.
+    # - `continue_final_message` defaults to `False` for generation and pooling.
+    #   OpenAI Responses sets `continue_final_message` via
+    #   `should_continue_final_message` and sets `add_generation_prompt` to its inverse.
+    add_generation_prompt: bool | None = None
+    """Add a generation prompt to start a new assistant message."""
+
+    continue_final_message: bool | None = None
+    """Leave the final message open without an EOS token. Defaults to False."""
+
+    default_add_generation_prompt: bool = True
+    """Defaults to True for generation and False for pooling."""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.default_add_generation_prompt, bool):
+            raise TypeError("default_add_generation_prompt must be a boolean.")
+
+    def resolve(self, kwargs: dict[str, Any]) -> None:
+        """Apply request flags to the merged template kwargs in place."""
+        for name, override in (
+            ("add_generation_prompt", self.add_generation_prompt),
+            ("continue_final_message", self.continue_final_message),
+        ):
+            value = override if override is not None else kwargs.get(name)
+            if value is None or (isinstance(value, str) and value == "auto"):
+                kwargs.pop(name, None)
+            elif isinstance(value, bool):
+                kwargs[name] = value
+            else:
+                raise VLLMValidationError(
+                    f"{name} must be a boolean, null, or 'auto'.", parameter=name
+                )
+
+        if kwargs.setdefault("continue_final_message", False):
+            if kwargs.get("add_generation_prompt"):
+                raise VLLMValidationError(
+                    "Cannot set both `continue_final_message` and "
+                    "`add_generation_prompt` to True."
+                )
+            kwargs["add_generation_prompt"] = False
+        else:
+            kwargs.setdefault(
+                "add_generation_prompt", self.default_add_generation_prompt
+            )
+
 
 @dataclass(frozen=True, slots=True)
 class ChatParams(_BaseChatParams):
-    """Effective chat parameters without injecting defaults into template kwargs."""
+    """Effective chat parameters after applying renderer defaults."""
 
     chat_template_kwargs: dict[str, Any] = field(default_factory=dict)
     """The kwargs to pass to the chat template."""

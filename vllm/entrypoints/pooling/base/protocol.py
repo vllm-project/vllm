@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import replace
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import Field, model_validator
 
 from vllm import envs
 from vllm.config import ModelConfig
-from vllm.entrypoints.generate.base.protocol import validate_cache_salt
+from vllm.entrypoints.generate.base.protocol import (
+    ContinueFinalMessageParam,
+    validate_cache_salt,
+)
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import VLLMValidationError
-from vllm.renderers import RawChatParams, TokenizeParams, merge_kwargs
+from vllm.renderers import RawChatParams, TokenizeParams
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.tasks import check_removed_pooling_task
 from vllm.utils import random_uuid
@@ -269,26 +272,23 @@ class CompletionRequestMixin(OpenAIBaseModel):
         return data
 
 
+PoolingAddGenerationPromptParam: TypeAlias = Annotated[
+    bool | None,
+    Field(
+        description=(
+            "If true, add a generation prompt to start a new assistant message. "
+            "If omitted or null, inherit the template setting. "
+            "Defaults to false for pooling and true for generation unless "
+            "continuing the final message."
+        ),
+    ),
+]
+
+
 class ChatRequestOptionsMixin(OpenAIBaseModel):
     # --8<-- [start:chat-extra-params]
-    add_generation_prompt: bool = Field(
-        default=False,
-        description=(
-            "If true, the generation prompt will be added to the chat template. "
-            "This is a parameter used by chat template in tokenizer config of the "
-            "model."
-        ),
-    )
-    continue_final_message: bool = Field(
-        default=False,
-        description=(
-            "If this is set, the chat will be formatted so that the final "
-            "message in the chat is open-ended, without any EOS tokens. The "
-            "model will continue this message rather than starting a new one. "
-            'This allows you to "prefill" part of the model\'s response for it. '
-            "Cannot be used at the same time as `add_generation_prompt`."
-        ),
-    )
+    add_generation_prompt: PoolingAddGenerationPromptParam = None
+    continue_final_message: ContinueFinalMessageParam = None
     add_special_tokens: bool | None = Field(
         default=None,
         description=(
@@ -343,13 +343,10 @@ class ChatRequestOptionsMixin(OpenAIBaseModel):
     def build_chat_params(self) -> RawChatParams:
         return RawChatParams(
             chat_template=self.chat_template,
-            chat_template_kwargs=merge_kwargs(
-                self.chat_template_kwargs,
-                dict(
-                    add_generation_prompt=self.add_generation_prompt,
-                    continue_final_message=self.continue_final_message,
-                ),
-            ),
+            chat_template_kwargs=self.chat_template_kwargs,
+            add_generation_prompt=self.add_generation_prompt,
+            continue_final_message=self.continue_final_message,
+            default_add_generation_prompt=False,
         )
 
 

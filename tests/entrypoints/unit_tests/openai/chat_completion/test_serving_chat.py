@@ -2811,6 +2811,14 @@ def _build_harmony_online_renderer(
     return online_renderer
 
 
+def test_harmony_always_starts_assistant_turn():
+    online = _build_harmony_online_renderer(None)
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "hi"}], add_generation_prompt=False
+    )
+    assert online.get_chat_response_role(request, "bot") == "bot"
+
+
 @pytest.mark.parametrize(
     ("kv_connector", "enable_prompt_token_ids"),
     [("NixlConnector", False), (None, True)],

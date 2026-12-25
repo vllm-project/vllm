@@ -477,8 +477,9 @@ class EmbedIOProcessor(PoolingIOProcessor):
     ) -> Sequence[AnyRenderParam]:
         """Convert a `CohereEmbedRequest` into engine prompts.
 
-        If a model has a chat template the task instruction are rendered
-        as a system prompt. Otherwise they are just prepended to the input text.
+        If a model has a chat template, render task instructions as a system
+        prompt. Otherwise prepend them to the input text. Generation flags
+        apply only to inputs rendered through the chat template.
 
         Images and mixed inputs are always batch-rendered through the chat
         template in one `render_chat` call.
@@ -587,6 +588,8 @@ class EmbedIOProcessor(PoolingIOProcessor):
         proxy = EmbeddingBatchChatRequest(
             model=request.model,
             messages=all_messages,
+            add_generation_prompt=request.add_generation_prompt,
+            continue_final_message=request.continue_final_message,
             dimensions=request.output_dimension,
             encoding_format="float",
             truncate_prompt_tokens=truncate_prompt_tokens,

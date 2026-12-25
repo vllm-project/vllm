@@ -309,6 +309,66 @@ the detected format, which can be one of:
 If the result is not what you expect, you can set the `--chat-template-content-format` CLI argument
 to override which format to use.
 
+### Chat template config
+
+You can set default arguments for a chat template and override them for individual requests.
+
+- **Online serving:** `vllm serve` accepts a JSON object through `--default-chat-template-kwargs`.
+  For example, `--default-chat-template-kwargs '{"enable_thinking": false}'` disables thinking
+  by default for Qwen3. See [server configuration examples](../../features/reasoning_outputs.md#server-level-default-chat-template-kwargs).
+- **Offline inference:** Pass `default_chat_template_kwargs` to `ChatTemplateConfig` when
+  creating an `LLM`. See [Chat template defaults](../../models/generative_models.md#chat-template-defaults).
+
+For pooling defaults, see [Pooling models](../../models/pooling_models/README.md#chat-template-config).
+
+#### Argument precedence
+
+Chat template arguments are resolved in the following order, from highest to lowest priority:
+
+1. An explicit top-level request field or `LLM.chat` argument, if its value is not `None`.
+2. The same key in the request's `chat_template_kwargs`.
+3. A startup default from `--default-chat-template-kwargs` or `ChatTemplateConfig.default_chat_template_kwargs`.
+4. A default supplied by the model's configuration, if the renderer loads it.
+5. The vLLM fallback for the argument and task.
+
+For example, setting `add_generation_prompt=false` at the top level overrides
+`true` in `chat_template_kwargs`. Omitting the field or setting it to `null`
+keeps the value from `chat_template_kwargs`.
+
+#### `add_generation_prompt`
+
+`add_generation_prompt` adds a generation prompt to start a new assistant message.
+For example, a ChatML template can append `<|im_start|>assistant` followed by a newline.
+
+The default is `true` for generative models.
+When `continue_final_message=true`, the default changes to `false`.
+
+#### `continue_final_message`
+
+Setting `continue_final_message=true` leaves the final message open without an
+end-of-sequence (EOS) token, allowing the model to continue a prefilled response.
+The default is `false`.
+`add_generation_prompt` and `continue_final_message` cannot both be `true`.
+
+For example, to continue a partial answer, pass these fields in the request:
+
+```json
+{
+  "messages": [
+    {"role": "user", "content": "What is 2 + 2?"},
+    {"role": "assistant", "content": "The answer is "}
+  ],
+  "continue_final_message": true,
+  "add_generation_prompt": false
+}
+```
+
+Setting `add_generation_prompt` explicitly to `false` also overrides a server
+setting of `true`. Omitting it in that case would cause a conflict.
+
+The Responses API determines whether to continue the final message from the
+input and sets `add_generation_prompt` to the inverse of `continue_final_message`.
+
 ## Ray Serve LLM
 
 Ray Serve LLM enables scalable, production-grade serving of the vLLM engine. It integrates tightly with vLLM and extends it with features such as auto-scaling, load balancing, and back-pressure.

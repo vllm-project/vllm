@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 from collections.abc import Sequence
+from dataclasses import replace
 from functools import cached_property
 from typing import Any, TypeAlias, cast
 
@@ -120,6 +121,14 @@ class ScoringIOProcessor(PoolingIOProcessor):
 
     def create_pooling_params(self, request):
         return request.to_pooling_params(self.pooling_task)
+
+    def _resolve_instruction(self, kwargs: dict[str, Any] | None) -> str | None:
+        # Only None inherits the default. Empty strings and "auto" are literal.
+        instruction = (kwargs or {}).get("instruction")
+        if instruction is not None:
+            return instruction
+        defaults = self.chat_template_config.default_chat_template_kwargs or {}
+        return defaults.get("instruction")
 
     def _validate_text_length(self, num_chars: int, role: str) -> None:
         # Allow room for a query and document before token truncation.
@@ -814,23 +823,33 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         model_config = self.model_config
         tokenizer = self.tokenizer
 
-        chat_params = self.renderer.resolve_chat_params(
-            RawChatParams(
-                chat_template_content_format=chat_template_content_format or "auto",
-                chat_template_kwargs=chat_template_kwargs,
-            ),
-            template_config=self.chat_template_config,
-        )
-        chat_template_kwargs = chat_params.chat_template_kwargs
+        template_config = self.chat_template_config
         if chat_template is None and self.saved_chat_template is not None:
             chat_template = self.saved_chat_template
-            chat_template_kwargs = merge_kwargs(
-                self.saved_chat_template_kwargs, chat_template_kwargs
+            # Apply saved defaults before the renderer resolves the pooling flags.
+            template_config = replace(
+                template_config,
+                default_chat_template_kwargs=merge_kwargs(
+                    self.saved_chat_template_kwargs,
+                    template_config.default_chat_template_kwargs,
+                ),
             )
 
-        given_format = chat_params.chat_template_content_format
         content_format: ChatTemplateContentFormat = "string"
         if chat_template is not None:
+            chat_params = self.renderer.resolve_chat_params(
+                RawChatParams(
+                    chat_template_content_format=chat_template_content_format or "auto",
+                    chat_template_kwargs=chat_template_kwargs,
+                    default_add_generation_prompt=False,
+                ),
+                template_config=template_config,
+            )
+            instruction = self._resolve_instruction(chat_template_kwargs)
+            chat_template_kwargs = chat_params.chat_template_kwargs
+            if instruction is not None:
+                chat_template_kwargs["instruction"] = instruction
+            given_format = chat_params.chat_template_content_format
             content_format = (
                 resolve_chat_template_content_format(
                     chat_template,
@@ -1085,15 +1104,7 @@ class JinaRankingIOProcessor(LateInteractionIOProcessor, JinaRankingIOProcessorM
         queries = self.ensure_str(scoring_data.data_1)
         docs = self.ensure_str(scoring_data.data_2)
 
-        # `instruction` is free text, so a literal "auto" from the request must
-        # not fall back to the server default as `merge_kwargs` would do.
-        request_kwargs = request.chat_template_kwargs or {}
-        if "instruction" in request_kwargs:
-            instruction = request_kwargs["instruction"]
-        else:
-            instruction = self.renderer.resolve_chat_params(
-                RawChatParams(), template_config=self.chat_template_config
-            ).chat_template_kwargs.get("instruction")
+        instruction = self._resolve_instruction(request.chat_template_kwargs)
 
         if len(queries) == 1:
             prompts = [
@@ -1134,9 +1145,8 @@ class JinaRankingIOProcessor(LateInteractionIOProcessor, JinaRankingIOProcessorM
             )
 
         extra_kwargs = ctx.pooling_params.extra_kwargs or {}
-        chat_template_kwargs = extra_kwargs.get("chat_template_kwargs")
-        instruction = (
-            chat_template_kwargs.get("instruction") if chat_template_kwargs else None
+        instruction = self._resolve_instruction(
+            extra_kwargs.get("chat_template_kwargs")
         )
 
         queries = self.ensure_str(scoring_data.data_1)

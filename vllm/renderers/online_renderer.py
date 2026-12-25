@@ -255,6 +255,9 @@ class OnlineRenderer:
     def effective_chat_params(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> ChatParams:
+        if self.use_harmony:
+            # Harmony renders its own preamble without a chat template.
+            return ChatParams()
         return self.renderer.resolve_chat_params(request.build_chat_params())
 
     def get_chat_response_role(
@@ -263,14 +266,15 @@ class OnlineRenderer:
         response_role: str,
         chat_params: ChatParams | None = None,
     ) -> str:
-        """Use the last message's role when continuing an existing message."""
-        if request is None or not request.messages:
+        """Use the last message's role only when the renderer continues it."""
+        # Harmony always starts a new assistant turn without a chat template.
+        if request is None or not request.messages or self.use_harmony:
             return response_role
         if chat_params is None:
             chat_params = self.effective_chat_params(request)
-        if chat_params.add_generation_prompt:
-            return response_role
-        return request.messages[-1]["role"]
+        if self.renderer.continues_chat_message(request.messages, chat_params):
+            return request.messages[-1]["role"]
+        return response_role
 
     def parser_kwargs(self, chat_params: ChatParams | None) -> dict[str, Any]:
         """Harmony renders messages without applying a chat template."""

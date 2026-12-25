@@ -12,7 +12,7 @@ from vllm.renderers.chat_utils.item_tracker import _get_embeds_data
 from vllm.tokenizers.deepseek_v4 import DeepseekV4Tokenizer
 from vllm.utils.async_utils import make_async
 
-from .base import SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+from .base import SERVER_OWNED_CHAT_TEMPLATE_KWARGS, BaseRenderer
 from .hf import BaseHfRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
@@ -36,6 +36,14 @@ class DeepseekV4Renderer(BaseHfRenderer[DeepseekV4Tokenizer]):
         self._apply_chat_template_async = make_async(
             self._apply_chat_template, executor=self._executor
         )
+
+    def continues_chat_message(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        params: ChatParams,
+    ) -> bool:
+        # V4 always opens a new assistant turn.
+        return False
 
     def _apply_chat_template(self, *args, **kwargs):
         return self.get_tokenizer().apply_chat_template(*args, **kwargs), None
@@ -116,6 +124,9 @@ class DeepseekV4Renderer(BaseHfRenderer[DeepseekV4Tokenizer]):
 
 
 class DeepseekV41Renderer(DeepseekV4Renderer):
+    # V4.1 honors the generation prompt flag.
+    continues_chat_message = BaseRenderer.continues_chat_message
+
     def _apply_chat_template(self, *args, **kwargs):
         image_order: list[int] = []
         kwargs["image_order"] = image_order

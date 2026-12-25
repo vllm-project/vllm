@@ -33,7 +33,12 @@ from vllm.tokenizers import get_tokenizer
 from vllm.utils.serial_utils import EMBED_DTYPES, ENDIANNESS, binary2tensor
 
 MODEL_NAME = "vllm/multilingual-e5-small"
-DUMMY_CHAT_TEMPLATE = """{% for message in messages %}{{message['role'] + ': ' + message['content'] + '\\n'}}{% endfor %}"""  # noqa: E501
+DUMMY_CHAT_TEMPLATE = (
+    "{% for message in messages %}"
+    "{{ message['role'] + ': ' + message['content'] + '\\n' }}"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}assistant: {% endif %}"
+)
 DTYPE = "bfloat16"
 input_text = "The best thing about vLLM is that it supports many different models"
 input_tokens = [
@@ -157,6 +162,22 @@ async def client(server):
 def hf_model(hf_runner):
     with hf_runner(MODEL_NAME, dtype=DTYPE, is_sentence_transformer=True) as hf_model:
         yield hf_model
+
+
+def test_cohere_chat_generation_prompt(server: RemoteOpenAIServer):
+    def input_tokens(add_generation_prompt):
+        response = requests.post(
+            server.url_for("v2/embed"),
+            json={
+                "model": MODEL_NAME,
+                "inputs": [{"content": [{"type": "text", "text": "Hello"}]}],
+                "add_generation_prompt": add_generation_prompt,
+            },
+        )
+        response.raise_for_status()
+        return response.json()["meta"]["billed_units"]["input_tokens"]
+
+    assert input_tokens(None) == input_tokens(False) < input_tokens(True)
 
 
 @pytest.mark.asyncio
@@ -430,7 +451,7 @@ async def test_chat_request(
     prompt = tokenizer.apply_chat_template(
         messages,
         chat_template=DUMMY_CHAT_TEMPLATE,
-        add_generation_prompt=True,
+        add_generation_prompt=False,
         continue_final_message=False,
         tokenize=False,
     )
@@ -471,7 +492,14 @@ async def test_chat_request(
     assert output.object == "list"
     assert len(output.data) == 1
     assert output.model == MODEL_NAME
-    assert output.usage.prompt_tokens == 33
+    assert output.usage.prompt_tokens == len(
+        tokenizer.apply_chat_template(
+            messages,
+            chat_template=DUMMY_CHAT_TEMPLATE,
+            add_generation_prompt=True,
+            return_dict=False,
+        )
+    )
 
     # test continue_final_message
     response = requests.post(
