@@ -84,10 +84,12 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         assert hasattr(pool, "blocks") and isinstance(pool.blocks, list)
         blocks += pool.blocks
         # Held idle blocks may be linked in a queue of their own.
-        held = list(pool.iter_cached_idle_blocks())
-        for block in (*held, *pool.free_block_queue.get_all_free_blocks()):
+        idle_ids += map(id, pool.iter_cached_idle_blocks())
+        # A lazy store is offered every idle block of the pool once.
+        offered = list(pool.iter_idle_blocks(pool.get_num_free_blocks()))
+        assert len(set(map(id, offered))) == pool.get_num_free_blocks()
+        for block in offered:
             assert pool.blocks[block.block_id] is block, "block in another pool"
-        idle_ids += map(id, held)
     held_idle = set(idle_ids)
     idle = set()
     for block in blocks:
