@@ -80,15 +80,22 @@ def _engine_barrier() -> None:
 @contextlib.contextmanager
 def _run_on(cpus: frozenset[int], num_bytes: int) -> Generator[None]:
     """Run this thread on some of `cpus`, so the `num_bytes` it and its peers
-    touch first are local to them. No effect where none of them is allowed."""
-    allowed = os.sched_getaffinity(0)
-    if cpus & allowed:
-        os.sched_setaffinity(0, cpus & allowed)
+    touch first are local to them. Keeps the thread's affinity where none of
+    them is allowed or a container forbids the change."""
+    old_affinity = None
+    try:
+        allowed = os.sched_getaffinity(0)
+        if cpus & allowed:
+            os.sched_setaffinity(0, cpus & allowed)
+            old_affinity = allowed
+    except OSError as e:
+        logger.info("CPU KV offload memory may land on a remote socket: %s", e)
     try:
         with bind_memory_to_cpus(cpus, num_bytes):
             yield
     finally:
-        os.sched_setaffinity(0, allowed)
+        if old_affinity is not None:
+            os.sched_setaffinity(0, old_affinity)
 
 
 class CPUOffloadingSpec(OffloadingSpec):

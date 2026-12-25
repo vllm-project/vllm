@@ -888,6 +888,38 @@ def test_rocm_dp_engines_can_decide_differently(monkeypatch, tmp_path):
     assert _plan(first_device_index=4, **config) == (0, 0, 1, 1)
 
 
+def test_rocm_dp_engines_share_with_the_documented_shm_space(monkeypatch, tmp_path):
+    # Twice the combined tiers plus 1 GiB per engine is enough for the engine
+    # that decides after the other one allocated. Without the 1 GiB it is not.
+    config: dict[str, Any] = {"cpu_bytes_to_use": _GiB, "data_parallel_size": 2}
+    usage = _install_rocm(
+        monkeypatch, tmp_path, mem_total=1 << 40, shm_free=(2 * 2 + 2) * _GiB
+    )
+    assert _plan(**config) == (0,) * 8
+    usage.free -= _GiB
+    assert _plan(**config) == (0,) * 8
+
+    usage.free = 2 * 2 * _GiB
+    assert _plan(**config) == (0,) * 8
+    usage.free -= _GiB
+    assert _plan(**config) is None
+
+
+def test_worker_starts_where_affinity_changes_are_blocked(monkeypatch):
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    set_affinity = MagicMock(side_effect=PermissionError)
+    bind_memory = MagicMock()
+    monkeypatch.setattr(cpu_spec_module.os, "sched_getaffinity", lambda _: {0, 1, 2})
+    monkeypatch.setattr(cpu_spec_module.os, "sched_setaffinity", set_affinity)
+    monkeypatch.setattr(cpu_spec_module, "bind_memory_to_cpus", bind_memory)
+    with cpu_spec_module._run_on(_SOCKETS[0], _GiB):
+        # The memory policy can still place the pages.
+        bind_memory.assert_called_once_with(_SOCKETS[0], _GiB)
+    # Nothing was changed, so nothing is restored.
+    set_affinity.assert_called_once_with(0, {0, 1})
+
+
 def test_platforms_with_shared_region_are_not_asked_to_fit(monkeypatch):
     runtime = _install_runtime(monkeypatch, shared_region=True)
     assert _plan() is None
