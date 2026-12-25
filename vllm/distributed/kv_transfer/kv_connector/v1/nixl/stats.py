@@ -360,7 +360,7 @@ class NixlPromMetrics(KVConnectorPromMetrics):
         gauge_nixl_pinned_requests = self._gauge_cls(
             name="vllm:nixl_pinned_requests",
             documentation="Number of finished requests whose KV blocks are held for "
-            "a remote read.",
+            "a remote KV transfer.",
             multiprocess_mode="mostrecent",
             labelnames=labelnames,
         )
@@ -370,8 +370,8 @@ class NixlPromMetrics(KVConnectorPromMetrics):
 
         gauge_nixl_pinned_blocks = self._gauge_cls(
             name="vllm:nixl_pinned_blocks",
-            documentation="Number of GPU KV cache blocks held for remote reads. A "
-            "block shared by several finished requests counts once.",
+            documentation="Number of GPU KV cache blocks held for remote KV "
+            "transfers. A block shared by several finished requests counts once.",
             multiprocess_mode="mostrecent",
             labelnames=labelnames,
         )

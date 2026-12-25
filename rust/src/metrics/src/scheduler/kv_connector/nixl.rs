@@ -33,7 +33,8 @@ pub struct NixlStats {
     /// Declined expired-read counter increments collected since the previous update.
     #[serde(default)]
     pub num_declined_expired_reads: Vec<u64>,
-    /// Snapshots of the finished requests held for a remote read; the last one counts.
+    /// Snapshots of the finished requests held for a remote KV transfer; the last
+    /// one counts.
     #[serde(default)]
     pub pinned_requests: Vec<u64>,
     /// Snapshots of the blocks those requests hold; the last one counts.
@@ -182,15 +183,15 @@ impl NixlMetrics {
         let pinned_requests = Family::default();
         registry.register(
             "vllm:nixl_pinned_requests",
-            "Number of finished requests whose KV blocks are held for a remote read.",
+            "Number of finished requests whose KV blocks are held for a remote KV transfer.",
             pinned_requests.clone(),
         );
 
         let pinned_blocks = Family::default();
         registry.register(
             "vllm:nixl_pinned_blocks",
-            "Number of GPU KV cache blocks held for remote reads. A block shared by several \
-             finished requests counts once.",
+            "Number of GPU KV cache blocks held for remote KV transfers. A block shared by \
+             several finished requests counts once.",
             pinned_blocks.clone(),
         );
 
