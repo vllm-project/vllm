@@ -2848,3 +2848,191 @@ def test_deepseek_v41_gfx942_seam_keeps_pre_delayed(seam, monkeypatch):
     assert seen["pre_mix"] is t
     for name in ("sublayer_out", "post_layer_mix", "comb_res_mix", "fn_packed"):
         assert seen[name] is kwargs.get(name)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not current_platform.is_device_capability_family(120)
+    or not hasattr(torch.ops._C, "dsv41_mhc_shifted_post_pre_sm120"),
+    reason="SM12x dsv41_mhc_shifted_post_pre_sm120 kernel required",
+)
+@pytest.mark.parametrize("num_tokens", [0, 1, 2, 3, 4, 7, 17, 64, 128])
+@pytest.mark.parametrize("hidden_size", [128, 5120])
+def test_sm120_mhc_shifted_post_pre_correctness(num_tokens: int, hidden_size: int):
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.kernels.mhc.tilelang import (
+        mhc_fused_post_pre_delayed_tilelang,
+    )
+    from vllm.models.deepseek_v41.nvidia.ops import mhc
+
+    if not HAS_TILELANG_MHC:
+        pytest.skip("TileLang MHC reference required")
+
+    set_random_seed(17 + num_tokens)
+    hc_mult = 4
+    x_full = torch.randn(
+        num_tokens, hidden_size + 5, dtype=torch.bfloat16, device=DEVICE
+    )
+    # Misaligned column offset exercises non-8B-aligned strided x slices too.
+    x = (
+        x_full[:, 3 : 3 + hidden_size]
+        if (hidden_size == 128 and num_tokens > 0)
+        else x_full[:, :hidden_size].contiguous()
+    )
+    residual = torch.randn(
+        num_tokens, hc_mult, hidden_size, dtype=torch.bfloat16, device=DEVICE
+    )
+    post = torch.rand(num_tokens, hc_mult, 1, dtype=torch.float32, device=DEVICE)
+    comb = torch.rand(num_tokens, hc_mult, hc_mult, dtype=torch.float32, device=DEVICE)
+    comb = comb / comb.sum(dim=-1, keepdim=True)
+    fn = (
+        torch.randn(24, hc_mult * hidden_size, dtype=torch.float32, device=DEVICE)
+        * 0.01
+    )
+    scale = torch.randn(3, dtype=torch.float32, device=DEVICE) * 0.1
+    base = torch.randn(24, dtype=torch.float32, device=DEVICE) * 0.1
+    with_pre = not (hidden_size == 128 and num_tokens == 7)
+    with_norm = not (hidden_size == 128 and num_tokens == 3)
+    capture_aux = num_tokens in (0, 1, 7)
+    pre = (
+        torch.rand(num_tokens, hc_mult, dtype=torch.float32, device=DEVICE)
+        if with_pre
+        else None
+    )
+    norm_w = (
+        torch.empty(hidden_size, dtype=torch.bfloat16, device=DEVICE).uniform_(0.9, 1.1)
+        if with_norm
+        else None
+    )
+
+    expected = mhc_fused_post_pre_delayed_tilelang(
+        x.contiguous(),
+        residual,
+        post,
+        comb,
+        fn,
+        scale,
+        base,
+        2e-5,
+        3e-4,
+        2e-6,
+        1.25,
+        20,
+        pre_mix=pre,
+        norm_weight=norm_w,
+        norm_eps=7e-6,
+        capture_aux=capture_aux,
+    )
+    actual = mhc.mhc_shifted_post_pre(
+        x,
+        residual,
+        post,
+        comb,
+        fn,
+        scale,
+        base,
+        2e-5,
+        3e-4,
+        2e-6,
+        1.25,
+        20,
+        pre_mix=pre,
+        norm_weight=norm_w,
+        norm_eps=7e-6,
+        capture_aux=capture_aux,
+    )
+    for idx, (got, ref) in enumerate(zip(actual, expected, strict=True)):
+        assert got.shape == ref.shape and got.dtype == ref.dtype
+        atol, rtol = (1.6e-2, 1e-2) if idx in (0, 3, 5) else (1e-5, 1e-3)
+        torch.testing.assert_close(got, ref, atol=atol, rtol=rtol)
+
+    if hidden_size == 128 and num_tokens == 4:
+        x_contig = x.contiguous()
+        torch.library.opcheck(
+            torch.ops._C.dsv41_mhc_shifted_post_pre_sm120.default,
+            (
+                x_contig,
+                residual,
+                post,
+                comb,
+                fn,
+                scale,
+                base,
+                2e-5,
+                3e-4,
+                2e-6,
+                1.25,
+                20,
+                pre,
+                norm_w,
+                7e-6,
+                capture_aux,
+            ),
+        )
+        compiled = torch.compile(
+            ops.dsv41_mhc_shifted_post_pre_sm120, fullgraph=True, dynamic=True
+        )
+        compiled_out = compiled(
+            x_contig,
+            residual,
+            post,
+            comb,
+            fn,
+            scale,
+            base,
+            2e-5,
+            3e-4,
+            2e-6,
+            1.25,
+            20,
+            pre,
+            norm_w,
+            7e-6,
+            capture_aux,
+        )
+        for got, ref in zip(compiled_out, actual, strict=True):
+            torch.testing.assert_close(got, ref, atol=0, rtol=0)
+
+        graph = torch.cuda.CUDAGraph()
+        x_buf = x_contig.clone()
+        with torch.cuda.graph(graph):
+            captured = ops.dsv41_mhc_shifted_post_pre_sm120(
+                x_buf,
+                residual,
+                post,
+                comb,
+                fn,
+                scale,
+                base,
+                2e-5,
+                3e-4,
+                2e-6,
+                1.25,
+                20,
+                pre,
+                norm_w,
+                7e-6,
+                capture_aux,
+            )
+        x_buf.mul_(-0.5)
+        graph.replay()
+        eager = ops.dsv41_mhc_shifted_post_pre_sm120(
+            x_buf,
+            residual,
+            post,
+            comb,
+            fn,
+            scale,
+            base,
+            2e-5,
+            3e-4,
+            2e-6,
+            1.25,
+            20,
+            pre,
+            norm_w,
+            7e-6,
+            capture_aux,
+        )
+        for got, ref in zip(captured, eager, strict=True):
+            torch.testing.assert_close(got, ref, atol=0, rtol=0)
