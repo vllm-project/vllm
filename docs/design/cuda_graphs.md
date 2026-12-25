@@ -6,7 +6,7 @@ In 2024, [vLLM V1](https://github.com/vllm-project/vllm/pull/10058) introduced [
 
 ## Motivation
 
-For single-token decode, nearly all of vLLM's attention backends support full CUDA graphs, so one replay replaces the per-layer graph launches and eager attention calls. For prefill or mixed batches, some backends cannot capture attention, but piecewise graphs still let vLLM replay the surrounding work.
+Full CUDA graphs are widely supported for single-token decode, while support for prefill and mixed batches varies across attention backends. A full graph replaces per-layer graph launches and eager attention calls with one replay. When attention cannot be captured, piecewise graphs still let vLLM replay the surrounding work.
 
 With `FULL_AND_PIECEWISE`, vLLM captures both kinds of graphs and selects the replay mode **for each batch**.
 
@@ -88,8 +88,8 @@ The **query length** is the number of new tokens a request contributes to this f
 
 Suppose [Model Runner V2 (MRV2)](model_runner_v2.md) uses `FULL_AND_PIECEWISE` on a single GPU. The runner captures two sets of graphs.
 
-- **Dedicated decode graphs** use the decode capture sizes, measured in requests. At `q = 3`, a full graph for six requests holds 18 tokens.
-- **Shared graphs** use the prefill capture sizes, measured in tokens. In this configuration they are piecewise graphs. They can serve prefill, mixed batches and decode batches that do not fit a dedicated graph.
+- **Decode capture sizes** specify how many requests a graph holds at a given query length. At `q = 3`, a full graph for six requests holds 18 tokens.
+- **Prefill capture sizes** specify how many tokens a graph holds. In this configuration, vLLM uses these sizes for piecewise graphs that can serve prefill, mixed batches and decode batches that outgrow the full graphs.
 
 ```text
 FULL decode, q = 3        2 requests     4 requests     6 requests
@@ -120,21 +120,23 @@ For uniform decode, the runner first looks for a graph captured with the same `q
 
 The mixed batch includes an 11-token prompt chunk. The 18-token graph expects three positions per request, so it cannot handle that chunk. The 16-token piecewise graph works because attention runs eagerly with the actual request boundaries.
 
-With seven decode requests at `q = 3`, the largest dedicated graph is too small. The 21 tokens fit the shared 24-token graph, so the runner falls back to `PIECEWISE`. With nine requests, the 27 tokens exceed both limits and the runner executes the forward pass without graph replay.
+With seven decode requests at `q = 3`, the largest full graph is too small. The 21 tokens fit the piecewise graph captured at the 24-token prefill size. With nine requests, the 27 tokens exceed both limits and the runner executes the forward pass without graph replay.
 
 ## Configuration and runtime modes
 
 **Capture sizes** determine which batch shapes a graph can hold. The **runtime mode** describes how the runner executes a step. It replays the entire forward pass (`FULL`), replays segments around eager operations (`PIECEWISE`), or runs without replay (`NONE`).
 
-[`CUDAGraphMode`][vllm.config.compilation.CUDAGraphMode] determines which graphs vLLM prepares. For example, the same prefill size of 24 tokens gives a shared full graph under `FULL` and a shared piecewise graph under `FULL_AND_PIECEWISE`.
+[`CUDAGraphMode`][vllm.config.compilation.CUDAGraphMode] determines which graphs vLLM captures at each set of sizes. For example, a prefill size of 24 tokens gives a full graph under `FULL` and a piecewise graph under `FULL_AND_PIECEWISE`.
 
-| `cudagraph_mode` | Dedicated decode graphs | Graphs shared across batch types |
+| `cudagraph_mode` | Graphs captured at decode sizes | Graphs captured at prefill sizes |
 | --- | --- | --- |
 | `NONE` | None | None |
-| `PIECEWISE` | None | Piecewise, sized by tokens |
-| `FULL` | None | Full, sized by tokens |
-| `FULL_DECODE_ONLY` | Full | None |
-| `FULL_AND_PIECEWISE` | Full | Piecewise, sized by tokens |
+| `PIECEWISE` | None | `PIECEWISE` |
+| `FULL` | None | `FULL` |
+| `FULL_DECODE_ONLY` | `FULL` | None |
+| `FULL_AND_PIECEWISE` | `FULL` | `PIECEWISE` |
+
+In `FULL` and `PIECEWISE` modes, all batches use the prefill capture sizes, including uniform decode batches.
 
 The default [optimization level](optimization_levels.md) `-O2` requests `FULL_AND_PIECEWISE`. Model and backend constraints can change the effective mode.
 
@@ -153,7 +155,7 @@ A full graph must be valid for every attention layer it captures. For a model wi
 
 The same backend can report different levels. For example, FlashInfer can report `UNIFORM_BATCH` for causal attention with its native FlashAttention 2 decode path. With decode context parallelism across multiple ranks, it reports `UNIFORM_SINGLE_TOKEN_DECODE`.
 
-A backend limited to uniform decode cannot use a shared `FULL` graph for mixed batches. vLLM can select a dedicated decode mode instead. Some combinations fail at startup, such as requesting `FULL` with a backend that reports `NEVER`. See [`resolve_cudagraph_mode_and_sizes`][vllm.config.compilation.CompilationConfig.resolve_cudagraph_mode_and_sizes] for the resolution rules.
+If a backend supports full capture only for uniform decode, vLLM can resolve `FULL` to `FULL_AND_PIECEWISE` or `FULL_DECODE_ONLY`. Some combinations fail at startup, such as requesting `FULL` with a backend that reports `NEVER`. See [`resolve_cudagraph_mode_and_sizes`][vllm.config.compilation.CompilationConfig.resolve_cudagraph_mode_and_sizes] for the resolution rules.
 
 With adaptive verification, requests in one decode batch can have different query lengths. A backend can separately declare a [maximum query length for variable-length replay][vllm.v1.attention.backend.AttentionMetadataBuilder.get_varlen_cudagraph_max_query_len]. The target model then uses full decode graphs sized by total tokens and checks the per-request bound. A prompt chunk does not qualify just because it fits that bound.
 
@@ -185,8 +187,8 @@ Each step  scheduled requests -------------> dispatch
 
 MRV2 lets you configure prefill and decode capture sizes independently. If you set a size list or a cap for only one, the other keeps its defaults.
 
-- **Prefill sizes** set the token counts for shared graphs. Set `prefill_cudagraph_capture_token_sizes` for an explicit list or `max_prefill_cudagraph_capture_tokens` to cap the default sizes.
-- **Uniform decode sizes** set the request counts for dedicated graphs at a given query length. Set `decode_cudagraph_capture_request_sizes` for an explicit list or `max_decode_cudagraph_capture_requests` to cap the default sizes.
+- **Prefill capture sizes** are measured in tokens. Set `prefill_cudagraph_capture_token_sizes` for an explicit list or `max_prefill_cudagraph_capture_tokens` to cap the default sizes.
+- **Decode capture sizes** are measured in requests for uniform decode. Set `decode_cudagraph_capture_request_sizes` for an explicit list or `max_decode_cudagraph_capture_requests` to cap the default sizes.
 
 Pass a [`CompilationConfig`][vllm.config.compilation.CompilationConfig] to `LLM` or use `--compilation-config` with `vllm serve`. This example uses the two size lists from the walkthrough and enables multi-token prediction (MTP) with two draft tokens. The target model captures uniform decode graphs at `q = 3`. Without `--speculative-config`, ordinary decode uses `q = 1`.
 
@@ -201,9 +203,9 @@ vllm serve Qwen/Qwen3.5-0.8B \
     }'
 ```
 
-`max_decode_cudagraph_capture_tokens` also limits the token cost of each dedicated decode graph. For example, a budget of 15 tokens allows at most five requests at `q = 3`, even if the request limit is six.
+`max_decode_cudagraph_capture_tokens` also limits the token cost of each decode graph. For example, a budget of 15 tokens allows at most five requests at `q = 3`, even if the request limit is six.
 
-In a [disaggregated prefill](../features/disagg_prefill.md) deployment, a prefill-only instance can skip dedicated decode graphs. Passing the following value to `--compilation-config` keeps the default prefill sizes and avoids spending startup time and GPU memory on unused decode graphs.
+In a [disaggregated prefill](../features/disagg_prefill.md) deployment, a prefill-only instance can skip capturing decode graphs. Passing the following value to `--compilation-config` keeps the default prefill sizes and avoids spending startup time and GPU memory on unused decode graphs.
 
 ```json
 {"decode_cudagraph_capture_request_sizes": []}
@@ -239,7 +241,7 @@ CUDA graphs: 4 steps, 25.0% eager (configured FULL_AND_PIECEWISE, PIECEWISE pref
 
 - **Padding** is the fraction of padded capacity unused by real tokens. The first step uses 15 of 18 positions, so padding is `3 / 18 = 16.7%`. Average and maximum token counts exclude padding and include draft tokens.
 - **`PIECEWISE` decode** is a fallback for the seven-request batch. Extending `decode_cudagraph_capture_request_sizes` to `[2, 4, 6, 8]` lets it use the full graph for eight requests. Both graphs hold 24 tokens, so the padding stays the same.
-- **`NONE`** means no replay. The nine-request batch has 27 tokens. Extending `prefill_cudagraph_capture_token_sizes` to `[8, 16, 24, 32]` lets it use the shared 32-token piecewise graph. Steps within the limits can also run without replay, for example when an encoder-decoder model schedules new encoder inputs.
+- **`NONE`** means no replay. The nine-request batch has 27 tokens. Extending `prefill_cudagraph_capture_token_sizes` to `[8, 16, 24, 32]` lets it use the 32-token piecewise graph. Steps within the limits can also run without replay, for example when an encoder-decoder model schedules new encoder inputs.
 
 When you specify a list, raising its cap alone does not add capture sizes.
 
