@@ -20,7 +20,6 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
-from vllm.third_party.flash_linear_attention.ops.kda import rms_norm_gated
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
@@ -1584,6 +1583,11 @@ class AiterFlashAttentionImpl(AttentionImpl):
             start = attn_metadata.num_decode_tokens if gated else 0
             end = attn_metadata.num_actual_tokens
             if start < end:
+                # Its package queries the GPU on import.
+                from vllm.third_party.flash_linear_attention.ops.kda import (
+                    rms_norm_gated,
+                )
+
                 output[start:end] = rms_norm_gated(
                     output[start:end],
                     output_gate[start:end],
