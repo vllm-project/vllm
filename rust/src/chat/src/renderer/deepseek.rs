@@ -19,6 +19,7 @@ use vllm_text::tokenizer::DynTokenizer;
 
 use super::MediaPartSource;
 use super::prompt_writer::{PromptWriter, SpecialTokenizer, control};
+use super::python_json;
 use crate::EffortValue;
 use crate::error::{Error, Result};
 use crate::reasoning::ReasoningControl;
@@ -589,7 +590,7 @@ Otherwise, output directly after </think> with tool calls or final response.
         if index > 0 {
             out.control("\n");
         }
-        render_tool_schema(out, tool)?;
+        render_tool_schema(out, tool, dialect)?;
     }
 
     out.control(
@@ -599,13 +600,18 @@ Otherwise, output directly after </think> with tool calls or final response.
 }
 
 /// Serialize one typed tool schema into the JSON shape embedded in the prompt.
-fn render_tool_schema(out: &mut PromptWriter<'_>, tool: &ChatTool) -> Result<()> {
-    out.ordinary(&json_dumps(&RenderedToolSchema {
+fn render_tool_schema(
+    out: &mut PromptWriter<'_>,
+    tool: &ChatTool,
+    dialect: DsDialect,
+) -> Result<()> {
+    let schema = RenderedToolSchema {
         name: &tool.name,
         description: tool.description.as_deref(),
         parameters: &tool.parameters,
         strict: tool.strict,
-    })?);
+    };
+    out.ordinary(&json_dumps(&schema, dialect)?);
     Ok(())
 }
 
@@ -653,7 +659,7 @@ fn write_tool_schema_lines<'a>(
         if index > 0 {
             out.control("\n");
         }
-        render_tool_schema(out, tool)?;
+        render_tool_schema(out, tool, DsDialect::V41)?;
     }
     Ok(())
 }
@@ -908,7 +914,7 @@ fn encode_arguments_to_dsml(
 
         match value {
             Value::String(value) => write_text(out, value),
-            value => write_text(out, &json_dumps(value)?),
+            value => write_text(out, &json_dumps(value, dialect)?),
         }
 
         control!(out, "</{DSML_TOKEN}{parameter_tag}>");
@@ -992,8 +998,12 @@ fn write_assistant_text(out: &mut PromptWriter<'_>, content: &[AssistantContentB
     }
 }
 
-/// Compact JSON serialization used by this renderer for exact prompt text.
-fn json_dumps<T: Serialize>(value: &T) -> Result<String> {
+/// JSON as deepseek-recipe writes it in prompts: V4.1 spells floats as Python
+/// does, V4 keeps `serde_json`'s spelling.
+fn json_dumps<T: Serialize>(value: &T, dialect: DsDialect) -> Result<String> {
+    if dialect == DsDialect::V41 {
+        return Ok(python_json::dumps(value));
+    }
     JsonFormat::new()
         .comma(", ")
         .expect("literal comma separator is valid JSON")
