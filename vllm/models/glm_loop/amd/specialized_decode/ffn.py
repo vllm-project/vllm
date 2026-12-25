@@ -11,15 +11,13 @@ marks every rank failed."""
 
 from __future__ import annotations
 
-import os
-from contextlib import contextmanager
 from typing import Any
 
 import torch
 
 from vllm.logger import init_logger
 
-from .attention import HIDDEN, exact, mx_weight
+from .attention import HIDDEN, compile_only, exact, mx_weight
 from .spec import DecodeConfig
 from .tp import tp_agree, tp_barrier, tp_cpu_group, tp_rank_size
 
@@ -112,19 +110,6 @@ def slot_weights(package: Any, layer: Any) -> Any:
     return weights
 
 
-@contextmanager
-def _compile_only():
-    old = os.environ.get("COMPILE_ONLY")
-    os.environ["COMPILE_ONLY"] = "1"
-    try:
-        yield
-    finally:
-        if old is None:
-            del os.environ["COMPILE_ONLY"]
-        else:
-            os.environ["COMPILE_ONLY"] = old
-
-
 class FfnLaunch:
     """Collective over the TP ranks: every rank constructs it at the same point, and
     a failure on one raises on all."""
@@ -152,7 +137,7 @@ class FfnLaunch:
                 device, rank, tp=size, group=tp_cpu_group()
             )
         try:
-            with tp_agree("FFN kernel build"), _compile_only():
+            with tp_agree("FFN kernel build"), compile_only():
                 # Each rank compiles its share into FlyDSL's cache; all load the rest.
                 for rows in config.widths[rank::size]:
                     self._launch_padding(rows)

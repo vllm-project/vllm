@@ -87,6 +87,8 @@ class GlmLoopForConditionalGeneration(
             self.language_model.make_empty_intermediate_tensors
         )
         self.set_moe_parameters()
+        if hasattr(self.language_model, "get_model_state_cls"):
+            self.get_model_state_cls = self.language_model.get_model_state_cls
 
     def set_moe_parameters(self) -> None:
         for name in (
@@ -102,14 +104,6 @@ class GlmLoopForConditionalGeneration(
             "num_redundant_experts",
         ):
             setattr(self, name, getattr(self.language_model, name))
-
-    def get_model_state_cls(self):
-        get_cls = getattr(self.language_model, "get_model_state_cls", None)
-        if get_cls is not None:
-            return get_cls()
-        from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-
-        return DefaultModelState
 
     def make_sharded_verify(self, rejection_sampler):
         make = getattr(self.language_model, "make_sharded_verify", None)

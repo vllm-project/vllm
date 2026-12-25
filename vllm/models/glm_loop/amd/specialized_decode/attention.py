@@ -17,7 +17,10 @@ rank."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import inspect
+import os
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import accumulate, combinations_with_replacement
 from typing import Any, NamedTuple
@@ -37,7 +40,6 @@ logger = init_logger(__name__)
 HIDDEN, Q_LORA, KV_LORA, ROPE, NOPE, V_DIM = 6144, 2048, 512, 64, 192, 256
 HEADS, INDEX_HEADS, INDEX_DIM, TOPK = 64, 32, 128, 2048
 KV_ROW, PAGE = KV_LORA + ROPE, 64
-INDEX_PAGE_BYTES = PAGE * (INDEX_DIM + 4)
 INDEX_MAX_SEQ = 1 << 20
 # A wait inside a launch that passes this stops the launch, and with it the worker.
 DEADLINE_S = 10.0
@@ -463,7 +465,11 @@ class AttentionLaunch:
                 self.kernels = {b: self._kernel(b) for b in self.builds}
                 # Each rank compiles its share into FlyDSL's cache; all load the rest.
                 for b in self.builds[rank::size]:
-                    _compile_only(self.kernels[b])
+                    launch = self.kernels[b]
+                    params = inspect.signature(launch.func).parameters
+                    zeros = [0] * sum(name != "stream" for name in params)
+                    with compile_only():
+                        launch(*zeros, stream=torch.cuda.current_stream())
         except Exception as err:
             logger.exception("GLM-5.4 specialized decode: kernel build failed")
             reasons.append(f"{type(err).__name__}: {err}")
@@ -667,18 +673,15 @@ def _row(t: torch.Tensor, first: int) -> int:
     return t.data_ptr() + first * t.stride(0) * t.element_size()
 
 
-def _compile_only(launch: Any) -> None:
-    """Compile a launcher into FlyDSL's cache without running it."""
-    import inspect
-    import os
-
-    names = [n for n in inspect.signature(launch.func).parameters if n != "stream"]
+@contextmanager
+def compile_only() -> Generator[None]:
+    """FlyDSL's COMPILE_ONLY: launches compile into its cache and do not run."""
     old = os.environ.get("COMPILE_ONLY")
     os.environ["COMPILE_ONLY"] = "1"
     try:
-        launch(*([0] * len(names)), stream=torch.cuda.current_stream())
+        yield
     finally:
         if old is None:
-            os.environ.pop("COMPILE_ONLY", None)
+            del os.environ["COMPILE_ONLY"]
         else:
             os.environ["COMPILE_ONLY"] = old
