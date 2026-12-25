@@ -4,6 +4,7 @@
 
 import ast
 import contextlib
+import json
 import os
 import tempfile
 from collections import Counter
@@ -39,6 +40,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.engine.arg_utils import EngineArgs
 from vllm.lora.layers import MergedQKVParallelLinearWithLoRA
 from vllm.lora.request import LoRARequest
 from vllm.model_executor import model_loader
@@ -600,6 +602,7 @@ def test_transformers_default_pooling(model_type, expected):
         model_type=model_type, num_hidden_layers=1, default_tok_pooling_type="STEP"
     )
     model = create_test_model_config(hf, model_impl="transformers", runner="pooling")
+    assert not model.enforce_eager
     assert model.pooler_config.seq_pooling_type == expected
     assert model.pooler_config.tok_pooling_type == "ALL"
 
@@ -614,6 +617,13 @@ GLINER2_CONFIG = dict(
         architectures=["DebertaV2ForMaskedLM"], hidden_size=128, num_attention_heads=4
     ),
 )
+
+
+def _packed_engine_config(tmp_path, hf, **kwargs):
+    (tmp_path / "config.json").write_text(json.dumps(hf))
+    return EngineArgs(
+        model=str(tmp_path), skip_tokenizer_init=True, **kwargs
+    ).create_engine_config()
 
 
 @pytest.mark.parametrize("model_impl", ["auto", "transformers"])
@@ -633,15 +643,15 @@ GLINER2_CONFIG = dict(
         ),
     ],
 )
-def test_packed_encoder_backend(hf, backend, model_impl):
-    config = create_test_model_config(hf, model_impl=model_impl)
+def test_packed_encoder_backend(tmp_path, hf, backend, model_impl):
+    engine = _packed_engine_config(tmp_path, hf, model_impl=model_impl)
+    config = engine.model_config
     cls, arch = config.registry.resolve_model_cls(config.architectures, config)
     assert cls.__name__ == backend
     expected = backend if model_impl == "transformers" else config.architectures[0]
     assert arch == config.architecture == expected
     assert config.using_transformers_backend()
-    engine = VllmConfig(model_config=config)
-    assert not config.enforce_eager
+    assert config.enforce_eager
     assert engine.compilation_config.mode == CompilationMode.NONE
     assert engine.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
     assert not engine.cache_config.enable_prefix_caching
@@ -657,15 +667,23 @@ def test_packed_encoder_backend(hf, backend, model_impl):
         assert config.score_type == "cross-encoder"
 
 
-@pytest.mark.parametrize("tp,pp", [(2, 1), (1, 2)])
-def test_packed_encoder_rejects_parallelism(tp, pp):
-    parallel = ParallelConfig(
-        tensor_parallel_size=tp,
-        pipeline_parallel_size=pp,
-        distributed_executor_backend="mp",
+@pytest.mark.parametrize(
+    "options",
+    [
+        dict(tensor_parallel_size=2),
+        dict(pipeline_parallel_size=2),
+        dict(enable_chunked_prefill=True),
+        dict(enable_prefix_caching=True),
+    ],
+)
+def test_packed_encoder_rejects_unsupported_options(tmp_path, tp_init, options):
+    from vllm.model_executor.model_loader.utils import initialize_model
+
+    engine = _packed_engine_config(
+        tmp_path, GLINER2_CONFIG, distributed_executor_backend="mp", **options
     )
     with pytest.raises(NotImplementedError, match="Packed encoders require"):
-        create_test_vllm_config(GLINER2_CONFIG, parallel_config=parallel)
+        initialize_model(engine)
 
 
 @pytest.mark.parametrize("model_impl", ["auto", "transformers"])
@@ -723,7 +741,7 @@ DEBERTA_V2_BUCKETED = dict(
 )
 @torch.inference_mode()
 def test_deberta_packed_encoder_matches_hf(
-    tp_init, mocker, model_type, modes, options, lengths, dtype
+    tmp_path, tp_init, mocker, model_type, modes, options, lengths, dtype
 ):
     """One packed encoder pass must match running each prompt in isolation."""
     from tests.models.test_utils import raise_if_cuda_sync
@@ -752,11 +770,13 @@ def test_deberta_packed_encoder_matches_hf(
             layer.attention.self.q_bias.normal_(std=0.2)
             layer.attention.self.v_bias.normal_(std=0.2)
     hf.to(device=device, dtype=dtype)
-    model_config = create_test_model_config(config, dtype=dtype)
+    engine = _packed_engine_config(tmp_path, config.to_dict(), dtype=dtype)
     with set_default_torch_dtype(dtype), torch.device(device):
-        model = loader.initialize_model(VllmConfig(model_config=model_config)).eval()
+        model = loader.initialize_model(engine).eval()
     model.load_weights(hf.state_dict().items())
-    loader.process_weights_after_loading(model, model_config, torch.device(device))
+    loader.process_weights_after_loading(
+        model, engine.model_config, torch.device(device)
+    )
 
     n = sum(lengths)
     positions = torch.cat([torch.arange(k, device=device) for k in [*lengths, 2]])

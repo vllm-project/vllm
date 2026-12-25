@@ -817,12 +817,10 @@ class ModelConfig:
             and self.using_transformers_backend()
         ):
             from vllm.model_executor.models.transformers.pooling import (
-                get_default_pooling_types,
+                configure_pooling,
             )
 
-            seq, tok = get_default_pooling_types(
-                self, model_info.default_tok_pooling_type
-            )
+            seq, tok = configure_pooling(self, model_info.default_tok_pooling_type)
             self._model_info = replace(
                 model_info, default_seq_pooling_type=seq, default_tok_pooling_type=tok
             )

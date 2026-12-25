@@ -45,10 +45,12 @@ if TYPE_CHECKING:
     from vllm.config.pooler import SequencePoolingType, TokenPoolingType
 
 
-def get_default_pooling_types(
+def configure_pooling(
     model_config: "ModelConfig", default_tok: "TokenPoolingType"
 ) -> tuple["SequencePoolingType", "TokenPoolingType"]:
     if model_config.hf_text_config.model_type in PACKED_ENCODER_TYPES:
+        # Grouping depends on full prompt boundaries, not just the token count.
+        model_config.enforce_eager = True
         tok = getattr(model_config.hf_config, "default_tok_pooling_type", None)
         return "CLS", tok if tok in TOK_POOLING_TYPES else default_tok
     return get_default_seq_pooling_type(model_config), default_tok

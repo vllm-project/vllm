@@ -3312,12 +3312,6 @@ class VllmConfig:
         if cls is not None:
             cls.verify_and_update_config(self)
 
-        model = self.model_config
-        if model.pooler_config and model.using_transformers_backend():
-            from vllm.model_executor.models.transformers import packed_encoder
-
-            packed_encoder.configure_packed_encoder(self)
-
         if self.model_config.is_hybrid:
             HybridAttentionMambaModelConfig.verify_and_update_config(self)
 
