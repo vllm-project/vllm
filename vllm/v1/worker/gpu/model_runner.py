@@ -225,6 +225,8 @@ logger = init_logger(__name__)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+    cudagraph_manager: ModelCudaGraphManager | None = None
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -389,7 +391,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.batch_sharder: BatchSharder | None = None
         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
         self.structured_outputs_worker: StructuredOutputsWorker | None = None
-        self.cudagraph_manager: ModelCudaGraphManager | None = None
 
         # LoRA-related workers.
         self.lora_state = LoraState(max_num_reqs=self.max_num_reqs)
@@ -888,6 +889,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             lora_capture_cases=self.lora_capture_cases,
             varlen_decode=self.adaptive_verification is not None,
             ubatch_runner=self.ubatch_runner,
+            runtime_capture=True,
         )
         if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
             self.fast_prefill = FastPrefillHelper(
@@ -1281,24 +1283,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.model_state.encoder_runner.capture()
 
                 if capture_decoder:
-                    input_buffers = self.input_buffers
-                    if self.pcp_manager is not None:
-                        input_buffers = self.pcp_manager.input_buffers
-                    self.cudagraph_manager.capture(
-                        self.model,
-                        self.model_state,
-                        input_buffers,
-                        self.intermediate_tensors,
-                        self.block_tables,
-                        self.attn_groups,
-                        self.kv_cache_config,
-                        pcp_manager=self.pcp_manager,
-                        use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
-                        lora_capture_hook=create_lora_capture_hook(
-                            self.lora_config, self
-                        ),
-                        pp_handler=self.pp_handler,
-                    )
+                    input_buffers = self._capture_decoder_graphs()
                     self.model_state.capture_inner_cudagraphs(
                         input_buffers,
                         self.block_tables,
@@ -1316,8 +1301,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         torch.accelerator.empty_cache()
                     self.kv_connector.reset_capture_state()
 
-            # Warmup activations stay cached on the capture streams, which
-            # nothing allocates from after capture; release them.
+            # Warmup activations stay cached on the capture streams; release them.
             torch.accelerator.empty_cache()
             end_free_gpu_memory = torch.accelerator.get_memory_info()[0]
 
@@ -1959,6 +1943,34 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.ec_connector.no_forward(scheduler_output).ec_connector_output,
         )
 
+    def _capture_decoder_graphs(
+        self, runtime_descs: list[BatchExecutionDescriptor] | None = None
+    ) -> InputBuffers:
+        assert self.cudagraph_manager is not None
+        input_buffers = self.input_buffers
+        if self.pcp_manager is not None:
+            input_buffers = self.pcp_manager.input_buffers
+        self.cudagraph_manager.capture(
+            self.model,
+            self.model_state,
+            input_buffers,
+            self.intermediate_tensors,
+            self.block_tables,
+            self.attn_groups,
+            self.kv_cache_config,
+            pcp_manager=self.pcp_manager,
+            use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
+            lora_capture_hook=create_lora_capture_hook(
+                self.lora_config, self, use_gpu_slots=runtime_descs is not None
+            ),
+            pp_handler=self.pp_handler,
+            runtime_descs=runtime_descs,
+        )
+        return input_buffers
+
+    def _capture_runtime_graph(self, desc: BatchExecutionDescriptor) -> None:
+        self._capture_decoder_graphs(runtime_descs=[desc])
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -1974,6 +1986,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
         # Drain transfers that still read pages this step may reuse.
         self.kv_connector.handle_preemptions(scheduler_output)
+        if not dummy_run and self.cudagraph_manager is not None:
+            self.cudagraph_manager.apply_runtime_actions(self._capture_runtime_graph)
         if not dummy_run:
             self.draft_tokens_handler.begin_step(scheduler_output)
             # Update the request states.

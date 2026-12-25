@@ -201,6 +201,47 @@ outputs = model.generate(
 )
 ```
 
+### Runtime CUDA graph capture
+
+`runtime_cudagraph_config` lets vLLM capture extra FULL decode graphs while serving. It targets the decode batches that recur at shapes the startup grid pads. It is **off by default**.
+
+A deployment can start from a coarse capture grid, which is fast to capture and uses little memory, and still replay exact-size graphs for the batch sizes its traffic actually produces.
+
+```bash
+vllm serve Qwen/Qwen3.5-9B --max-num-seqs 1024 \
+  --compilation-config '{"cudagraph_capture_sizes": [1,2,4,8,16,32,64,128,256,512,1024],
+    "runtime_cudagraph_config": {"enabled": true}}'
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `False` | Enable runtime capture. |
+| `policy` | `"cap"` | Which graphs to capture and evict: `"cap"`, `"frequency"`, or the qualified name of a `RuntimeGraphPolicy` subclass. |
+| `max_graphs` | derived | Most runtime graphs alive at once: by default the decode batch sizes the startup grid skips up to `max_num_seqs`, at most 64 and no more than fit in 5% of device memory. Reserved out of the KV cache. |
+| `policy_kwargs` | `{}` | Passed to the policy, e.g. `{"min_misses": 4}` or `frequency`'s `decay_steps`, `admission_threshold` and `evict_interval`. |
+
+How it works:
+
+* Each step, the graph manager tells the policy which exact graph a padded decode batch would ideally replay.
+* Between steps, it applies the policy's capture and evict actions. Capture goes through the same path as startup capture. A graph is evicted only after its replacement is captured, and a shape that fails to capture is not retried.
+* Policies must be deterministic functions of what they observe. Every TP/PP rank sees the same batches, so ranks agree without coordination.
+* Policies that evict get a private memory pool per graph, so eviction never frees memory that other graphs replay.
+
+Choosing a policy:
+
+| policy | captures | evicts | use for |
+| --- | --- | --- | --- |
+| `cap` | recurring shapes, until `max_graphs` | never | the default; runtime graphs share the startup memory pool, so it uses the least memory and never churns |
+| `frequency` | recurring shapes | least frequently used, with decaying counts and at most one eviction per `evict_interval` (512) observations | traffic whose shapes shift over time; it needs its own memory pool per graph |
+
+Things to expect:
+
+* Capture is synchronous at a step boundary. Each new graph costs one device sync plus tens of milliseconds, on the step that triggers it.
+* Graphs are only ever narrower than the startup graph they replace. Batches wider than the startup sizing still run eager. Without a startup FULL decode graph of at least two requests (e.g. with `cudagraph_mode=PIECEWISE`), runtime capture turns itself off with a warning.
+* CUDA only. Not supported with data parallelism, elastic EP, EPLB, HiSparse, varlen decode (adaptive verification), sleep mode or explicitly enabled specialized decode (`--monokernel` or `decode_backend=latency_specialized`). Enabling it there is an error.
+* The probed per-graph cost includes state a backend keeps per batch size (e.g. FlashInfer decode wrappers). `frequency` does not free that state when it evicts a graph; `cap` tries at most `max_graphs` sizes (a size that fails to capture uses up a slot), so its reserve covers it.
+* Captures and evictions are logged at INFO (`Captured runtime CUDA graph ...`).
+
 ### Piecewise compilation and full graph custom passes (attention fusion)
 
 Unfortunately, some custom compile passes have to see the whole graph to be effective and hence aren't compatible with piecewise compilation. This includes `AttnQuantFusionPass`. As a short-term solution, we automatically disable piecewise compilation (by setting `splitting_ops=[]`) when attention fusion is enabled. We use CUDA Graph modes `FULL` or `FULL_DECODE_ONLY` (depending on backend support). However, this leads to another optimization incompatibility and confusing performance tradeoffs.

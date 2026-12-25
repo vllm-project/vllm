@@ -85,6 +85,10 @@ def compute_plan_fingerprint(
         # cache, and "auto" may pick either.
         "pp_transport": pp_transport,
     }
+    # Runtime CUDA graphs reserve KV cache memory but are not compile factors.
+    runtime = vllm_config.compilation_config.runtime_cudagraph_config
+    if runtime.enabled:
+        factors["runtime_cudagraph_config"] = repr(runtime)
     digest = hashlib.sha256(json.dumps(factors, sort_keys=True).encode()).hexdigest()
     return digest[:16]
 

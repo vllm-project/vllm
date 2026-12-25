@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 import torch.nn as nn
+from torch.distributed import ReduceOp
 from tqdm import tqdm
 
 from vllm.compilation.breakable_cudagraph import (
@@ -32,15 +33,18 @@ from vllm.config.compilation import (
 )
 from vllm.distributed.parallel_state import (
     get_pp_group,
+    get_world_group,
     graph_capture,
     is_global_first_rank,
 )
+from vllm.distributed.utils import all_reduce_int
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.offloader.base import get_offloader
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import current_stream
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -49,6 +53,13 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
+from vllm.v1.worker.gpu.cudagraph_policy import (
+    Action,
+    Capture,
+    Evict,
+    RuntimeGraphPolicy,
+    make_runtime_graph_policy,
+)
 from vllm.v1.worker.gpu.cudagraph_warmup import descs_to_warm
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -66,6 +77,8 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 
 logger = init_logger(__name__)
+
+_RUNTIME_GRAPH_MEMORY_FRACTION = 0.05
 
 
 class AttentionState(NamedTuple):
@@ -178,6 +191,8 @@ class CudaGraphManager:
     `prefill_cudagraph_capture_token_sizes`.
     """
 
+    runtime_policy: RuntimeGraphPolicy[BatchExecutionDescriptor] | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -188,6 +203,7 @@ class CudaGraphManager:
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
         decode_request_sizes: Sequence[int] | None = None,
+        runtime_capture: bool = False,
     ):
         self.vllm_config = vllm_config
         self.decode_request_sizes = decode_request_sizes
@@ -217,6 +233,21 @@ class CudaGraphManager:
 
         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
         self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
+        rt = self.compilation_config.runtime_cudagraph_config
+        # A derived `max_graphs` is also capped so its reserve fits this
+        # fraction of device memory at the probed per-graph cost.
+        self._budget_max_graphs = rt.max_graphs is None
+        if runtime_capture and rt.enabled:
+            max_graphs = rt.max_graphs
+            if max_graphs is None:
+                grid = self.compilation_config.decode_cudagraph_capture_request_sizes
+                captured = {n for n in grid or [] if n <= self.max_num_reqs}
+                max_graphs = max(1, min(self.max_num_reqs - len(captured), 64))
+            self.runtime_policy = make_runtime_graph_policy(
+                rt.policy, max_graphs, rt.policy_kwargs
+            )
+        self._runtime_descs: set[BatchExecutionDescriptor] = set()
+        self._uncapturable: set[BatchExecutionDescriptor] = set()
         # The stream of the last capture; graphs replayed inside these ones (in
         # their eager breaks) can capture on it to share the pool's free blocks.
         self.capture_stream: torch.cuda.Stream | None = None
@@ -228,6 +259,8 @@ class CudaGraphManager:
         # captured FULL graph's memory delta for extrapolation.
         self._max_full_descs_to_capture: int | None = None
         self._capture_mem_samples: list[int] | None = None
+        # Probed at startup capture; the KV cache keeps the reserve free.
+        self._runtime_graph_cost = 0
 
         # (num_tokens, num_active_loras) -> token-keyed descriptors to try.
         self._candidates: dict[tuple[int, int], list[BatchExecutionDescriptor]] = {}
@@ -235,6 +268,10 @@ class CudaGraphManager:
         # descriptors indexed by request count: entry n is the smallest graph
         # that takes n requests.
         self._decode_descs: dict[
+            tuple[int, int, int], list[BatchExecutionDescriptor]
+        ] = {}
+        # Every decode graph of each key, startup and runtime.
+        self._decode_groups: dict[
             tuple[int, int, int], list[BatchExecutionDescriptor]
         ] = {}
         self._capture_descs: dict[CUDAGraphMode, list[BatchExecutionDescriptor]] = {}
@@ -418,20 +455,10 @@ class CudaGraphManager:
 
         # A uniform decode batch looks up its request count among the graphs of
         # its own query length, so one query length never shadows another.
-        decode_groups: defaultdict[
-            tuple[int, int, int], list[BatchExecutionDescriptor]
-        ] = defaultdict(list)
         for desc in decode_descs:
-            assert desc.uniform_token_count is not None
-            decode_groups[
-                (desc.uniform_token_count, desc.num_active_loras, desc.num_ubatches)
-            ].append(desc)
-        for decode_key, decode_group in decode_groups.items():
-            table: list[BatchExecutionDescriptor] = []
-            for desc in sorted(decode_group, key=lambda d: d.num_tokens):
-                assert desc.num_reqs is not None
-                table.extend([desc] * (desc.num_reqs + 1 - len(table)))
-            self._decode_descs[decode_key] = table
+            self._decode_groups.setdefault(self._decode_key(desc), []).append(desc)
+        for decode_key in self._decode_groups:
+            self._rebuild_decode_table(decode_key)
 
         for mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
             mode_descs = sorted(
@@ -450,6 +477,183 @@ class CudaGraphManager:
                         self._candidates.setdefault(key, []).extend(matching)
                     current_range_start = num_tokens + 1
 
+    @staticmethod
+    def _decode_key(desc: BatchExecutionDescriptor) -> tuple[int, int, int]:
+        assert desc.uniform_token_count is not None
+        return (desc.uniform_token_count, desc.num_active_loras, desc.num_ubatches)
+
+    def _rebuild_decode_table(self, key: tuple[int, int, int]) -> None:
+        table: list[BatchExecutionDescriptor] = []
+        for desc in sorted(self._decode_groups[key], key=lambda d: d.num_tokens):
+            assert desc.num_reqs is not None
+            table.extend([desc] * (desc.num_reqs + 1 - len(table)))
+        self._decode_descs[key] = table
+
+    def _observe_runtime(
+        self, desc: BatchExecutionDescriptor, num_reqs: int, num_tokens: int
+    ) -> None:
+        """Report the exact decode graph this batch would ideally replay."""
+        assert self.runtime_policy is not None
+        q = desc.uniform_token_count
+        if q is None or desc.cg_mode != CUDAGraphMode.FULL or desc.num_ubatches != 1:
+            return
+        if num_tokens != num_reqs * q:
+            return
+        target = replace(desc, num_reqs=num_reqs, num_tokens=num_tokens)
+        if target in self._uncapturable:
+            return
+        if target != desc:
+            self.runtime_policy.observe(target, hit=False)
+        elif desc in self._runtime_descs:
+            self.runtime_policy.observe(target, hit=True)
+
+    def runtime_actions(self) -> list[Action[BatchExecutionDescriptor]]:
+        if self.runtime_policy is None:
+            return []
+        return self.runtime_policy.actions(frozenset(self._runtime_descs))
+
+    def _set_runtime_graph(self, desc: BatchExecutionDescriptor, live: bool) -> None:
+        key = self._decode_key(desc)
+        if live:
+            self._runtime_descs.add(desc)
+            self._decode_groups.setdefault(key, []).append(desc)
+        else:
+            self._runtime_descs.remove(desc)
+            self._decode_groups[key].remove(desc)
+        self._rebuild_decode_table(key)
+
+    def _size_runtime_graphs(self, cost: int, total_memory: int) -> None:
+        """Reserve `cost` per runtime graph, shrinking a derived `max_graphs` to
+        fit the memory budget. Without a probed cost nothing can be reserved, so
+        runtime capture is turned off."""
+        assert self.runtime_policy is not None
+        if cost <= 0:
+            logger.warning_once(
+                "No FULL decode CUDA graph of two or more requests to size "
+                "runtime CUDA graphs by; runtime capture is off."
+            )
+            self.runtime_policy = None
+            return
+        self._runtime_graph_cost = cost
+        if self._budget_max_graphs:
+            fit = int(_RUNTIME_GRAPH_MEMORY_FRACTION * total_memory)
+            fit = fit // cost - self.runtime_policy.may_evict
+            self.runtime_policy.max_graphs = max(
+                1, min(self.runtime_policy.max_graphs, fit)
+            )
+        logger.info(
+            "Reserving %.2f GiB for %d runtime CUDA graphs (%.0f MiB each)",
+            self.runtime_graph_reserve() / 2**30,
+            self.runtime_policy.max_graphs,
+            cost / 2**20,
+        )
+
+    def runtime_graph_reserve(self) -> int:
+        """`max_graphs` (plus one an evicting policy captures before evicting)
+        times the probed cost of one graph in a private pool, an upper bound."""
+        if (policy := self.runtime_policy) is None:
+            return 0
+        return (policy.max_graphs + policy.may_evict) * self._runtime_graph_cost
+
+    def _runtime_probe_desc(self) -> BatchExecutionDescriptor | None:
+        """The widest decode graph runtime capture can add: one request narrower
+        than a startup decode graph, taking the one with the most tokens. None
+        if no runtime graph can be captured."""
+        probes = [
+            replace(
+                d,
+                num_reqs=d.num_reqs - 1,
+                num_tokens=(d.num_reqs - 1) * d.uniform_token_count,
+            )
+            for d in self._capture_descs.get(CUDAGraphMode.FULL, [])
+            if d.uniform_token_count is not None
+            and d.num_ubatches == 1
+            and d.num_active_loras == 0
+            and d.num_reqs is not None
+            and d.num_reqs > 1
+        ]
+        # By the probe's own tokens: with dynamic speculative decoding, neither
+        # the startup graph with the most requests nor the one with the most
+        # tokens always leaves the widest probe.
+        return max(probes, key=lambda d: d.num_tokens, default=None)
+
+    def _probe_runtime_graph(self, create_forward_fn: CreateForwardFn) -> int:
+        """Capture the probe decode graph into a private pool, free it, and
+        return what it allocated plus what preparing its size keeps (e.g.
+        attention backend state per batch size); 0 if there is none to probe."""
+        probe = self._runtime_probe_desc()
+        if probe is None:
+            return 0
+        assert probe.num_reqs is not None and probe.uniform_token_count is not None
+        # Run the startup size first, so one-time state (e.g. the capture
+        # stream's cuBLAS workspace) is not counted.
+        n = probe.num_reqs + 1
+        wider = replace(probe, num_reqs=n, num_tokens=n * probe.uniform_token_count)
+        self._warmup_for_capture(create_forward_fn(wider))
+        allocated = torch.accelerator.memory_allocated()
+        forward_fn = create_forward_fn(probe)
+        self._warmup_for_capture(forward_fn)
+        forward_fn = create_forward_fn(probe)
+        kept = torch.accelerator.memory_allocated() - allocated
+        graph = torch.cuda.CUDAGraph()
+        # torch.cuda.graph empties the cache on entry; do it first so the delta
+        # is the pool's growth only.
+        torch.accelerator.empty_cache()
+        torch.accelerator.synchronize()
+        before = torch.accelerator.memory_reserved()
+        with (
+            capture_pool(
+                current_platform.graph_pool_handle(), self.vllm_config
+            ) as pool,
+            torch.cuda.graph(graph, pool, stream=self._capture_stream(probe)),
+        ):
+            forward_fn(CUDAGraphMode.FULL)
+            get_offloader().join_after_forward()
+        torch.accelerator.synchronize()
+        cost = torch.accelerator.memory_reserved() - before + kept
+        graph.reset()
+        del graph
+        return cost
+
+    def apply_runtime_actions(
+        self, capture: Callable[[BatchExecutionDescriptor], None]
+    ) -> None:
+        """Capture runtime graphs between steps, evicting only once every capture
+        succeeded. A descriptor that fails to capture is never tried again."""
+        actions = self.runtime_actions()
+        captures = [a.desc for a in actions if isinstance(a, Capture)]
+        if not actions or not self._uncapturable.isdisjoint(captures):
+            return
+        with gpu_sync_allowed():
+            # Capture rewrites persistent input buffers the last step may read.
+            torch.accelerator.synchronize()
+            for desc in captures:
+                # No gc during capture, which it can invalidate; keep the heap frozen.
+                gc_enabled = gc.isenabled()
+                gc.disable()
+                try:
+                    capture(desc)
+                finally:
+                    if gc_enabled:
+                        gc.enable()
+                if desc not in self._runtime_descs:
+                    logger.warning("Could not capture runtime CUDA graph %s", desc)
+                    self._uncapturable.add(desc)
+                    assert self.runtime_policy is not None
+                    self.runtime_policy.forget(desc)
+                    if not self.runtime_policy.may_evict:
+                        # Its per-size backend state stays; count it as a graph.
+                        self.runtime_policy.max_graphs -= 1
+                    return
+            for action in actions:
+                if isinstance(action, Evict):
+                    self.evict_runtime_graph(action.desc)
+
+    def evict_runtime_graph(self, desc: BatchExecutionDescriptor) -> None:
+        self._set_runtime_graph(desc, live=False)
+        self.graphs.pop(desc).reset()
+        logger.info("Evicted runtime CUDA graph for %d requests", desc.num_reqs)
+
     @property
     def dp_size(self) -> int:
         # Not cached: elastic EP rewrites parallel_config in place on scale.
@@ -463,6 +667,8 @@ class CudaGraphManager:
         kept, so `needs_capture()` still reports the work to redo.
         """
         self.graphs.clear()
+        for desc in list(self._runtime_descs):
+            self._set_runtime_graph(desc, live=False)
         self._graphs_captured = False
         if self.breakable_cg_runner is not None:
             BreakableCUDAGraphWrapper.clear_all_graphs()
@@ -487,6 +693,7 @@ class CudaGraphManager:
         create_forward_fn: CreateForwardFn,
         progress_bar_desc: str = "Capturing CUDA graphs",
         stream: torch.cuda.Stream | None = None,
+        runtime_descs: list[BatchExecutionDescriptor] | None = None,
     ) -> None:
         """Capture CUDA graphs.
 
@@ -497,13 +704,31 @@ class CudaGraphManager:
                 attention metadata for capture.
             progress_bar_desc: Description shown on the capture progress bar.
             stream: Capture on this stream instead of a new one.
+            runtime_descs: Capture only these FULL decode graphs, at runtime.
 
         """
+        if runtime_descs is not None:
+            # Startup warmup created this stream's cuBLAS workspace outside any
+            # graph pool, so no runtime graph puts one in a pool eviction frees.
+            stream = self.capture_stream
         with graph_capture(self.device, stream) as context, ExitStack() as stack:
             self.capture_stream = context.stream
             if self.ubatch_runner is not None:
                 # Join parked threads on failure to avoid blocking later captures.
                 stack.callback(self.ubatch_runner.abort_pending_run)
+            if (
+                runtime_descs is None
+                and self.runtime_policy is not None
+                and current_platform.is_cuda()
+            ):
+                # Ranks must agree on `max_graphs` to capture in lockstep.
+                group = get_world_group().cpu_group
+                cost = self._probe_runtime_graph(create_forward_fn)
+                memory = torch.cuda.get_device_properties(self.device).total_memory
+                self._size_runtime_graphs(
+                    all_reduce_int(group, cost, ReduceOp.MAX),
+                    all_reduce_int(group, memory),
+                )
             # Capture in order: PIECEWISE first, then FULL. FULL graphs no wider
             # than the widest PIECEWISE graph fit in its already allocated
             # buffers in the graph pool.
@@ -512,6 +737,8 @@ class CudaGraphManager:
                     continue
 
                 descs = self._capture_descs[mode]
+                if runtime_descs is not None:
+                    descs = runtime_descs if mode == CUDAGraphMode.FULL else []
                 if (
                     mode == CUDAGraphMode.FULL
                     and self._max_full_descs_to_capture is not None
@@ -523,16 +750,35 @@ class CudaGraphManager:
                 to_warm = descs_to_warm(
                     descs, self.compilation_config, self.max_num_reqs
                 )
-                if is_global_first_rank():
+                if is_global_first_rank() and runtime_descs is None:
                     descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
                 for desc in descs:
-                    # Prepare inputs and get forward function
-                    forward_fn = create_forward_fn(desc)
-                    if desc in to_warm:
-                        self._warmup_for_capture(forward_fn)
-                        if desc.cg_mode == CUDAGraphMode.FULL or self.use_breakable_cg:
-                            # The eager forward consumed the prepared state.
-                            forward_fn = create_forward_fn(desc)
+                    failed = False
+                    try:
+                        forward_fn = create_forward_fn(desc)
+                        if desc in to_warm:
+                            self._warmup_for_capture(forward_fn)
+                            if (
+                                desc.cg_mode == CUDAGraphMode.FULL
+                                or self.use_breakable_cg
+                            ):
+                                # The eager forward consumed the prepared state.
+                                forward_fn = create_forward_fn(desc)
+                    except Exception:
+                        if runtime_descs is None:
+                            raise
+                        logger.warning(
+                            "Preparing runtime CUDA graph %s failed",
+                            desc,
+                            exc_info=True,
+                        )
+                        failed = True
+                    # Not captured, so this size is never tried again. Ranks
+                    # capture in lockstep, so all skip it if any failed.
+                    if runtime_descs is not None and all_reduce_int(
+                        get_world_group().cpu_group, failed, ReduceOp.MAX
+                    ):
+                        continue
 
                     # Capture
                     logger.debug(
@@ -553,10 +799,23 @@ class CudaGraphManager:
                         if self._capture_mem_samples is not None:
                             torch.accelerator.synchronize()
                             free_before = torch.accelerator.get_memory_info()[0]
+                        # An evictable graph gets a private pool.
+                        private = (
+                            runtime_descs is not None
+                            and self.runtime_policy is not None
+                            and self.runtime_policy.may_evict
+                        )
+                        graph_pool = (
+                            current_platform.graph_pool_handle()
+                            if private
+                            else self.pool
+                        )
+                        # Serving threads (e.g. async output) keep running.
+                        error_mode = "thread_local" if runtime_descs else "global"
                         with (
-                            capture_pool(self.pool, self.vllm_config) as pool,
+                            capture_pool(graph_pool, self.vllm_config) as pool,
                             torch.cuda.graph(
-                                graph, pool, stream=self._capture_stream(desc)
+                                graph, pool, self._capture_stream(desc), error_mode
                             ),
                         ):
                             forward_fn(CUDAGraphMode.FULL)
@@ -571,6 +830,12 @@ class CudaGraphManager:
                             self._capture_mem_samples.append(free_before - free_after)
                         self.graphs[desc] = graph
                         compilation_counter.num_cudagraph_captured += 1
+                        if runtime_descs is not None:
+                            self._set_runtime_graph(desc, live=True)
+                            logger.info(
+                                "Captured runtime CUDA graph for %d requests",
+                                desc.num_reqs,
+                            )
 
         self._graphs_captured = True
 
@@ -617,6 +882,8 @@ class CudaGraphManager:
                     max_query_len,
                     num_ubatches,
                 ):
+                    if self.runtime_policy is not None:
+                        self._observe_runtime(desc, num_reqs, num_tokens)
                     return desc
         return BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.NONE,
@@ -672,6 +939,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
+        runtime_capture: bool = False,
     ):
         super().__init__(
             vllm_config,
@@ -681,6 +949,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             lora_capture_cases=lora_capture_cases,
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
+            runtime_capture=runtime_capture,
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
@@ -697,6 +966,12 @@ class ModelCudaGraphManager(CudaGraphManager):
             BatchExecutionDescriptor, dict[str, int]
         ] = {}
 
+    def evict_runtime_graph(self, desc: BatchExecutionDescriptor) -> None:
+        # Outputs a graph returns live in its pool and must be freed with it.
+        self.graph_outputs.pop(desc, None)
+        self.intermediate_tensor_rows.pop(desc, None)
+        super().evict_runtime_graph(desc)
+
     def capture(
         self,
         model: nn.Module,
@@ -711,6 +986,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
         pp_handler: "PPHandler | None" = None,
+        runtime_descs: list[BatchExecutionDescriptor] | None = None,
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
@@ -916,7 +1192,9 @@ class ModelCudaGraphManager(CudaGraphManager):
 
             return forward_fn
 
-        super().capture(create_forward_fn, progress_bar_desc)
+        super().capture(
+            create_forward_fn, progress_bar_desc, runtime_descs=runtime_descs
+        )
 
     def run_fullgraph(
         self, desc: BatchExecutionDescriptor
@@ -1155,6 +1433,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             # double-counted.
             num_full_graphs = len(manager._capture_descs.get(CUDAGraphMode.FULL, []))
             full_estimate = _extrapolate_full_graph_memory(mem_samples, num_full_graphs)
+            full_estimate += manager.runtime_graph_reserve()
             return max(measured - sum(mem_samples) + full_estimate, 0)
         finally:
             compilation_counter.num_cudagraph_captured = saved_num_cudagraph_captured

@@ -490,6 +490,31 @@ class DynamicShapesConfig:
 
 
 @config
+class RuntimeCUDAGraphConfig:
+    """Capture CUDA graphs at runtime for recurring decode batches the startup
+    grid pads. A pluggable policy decides what to capture and evict."""
+
+    enabled: bool = False
+    """Enable runtime CUDA graph capture. CUDA only; not supported with data
+    parallelism, elastic EP, EPLB, HiSparse, sleep mode, adaptive verification
+    or specialized decode (monokernel)."""
+
+    policy: str = "cap"
+    """Capture policy: `"cap"` (capture recurring shapes until `max_graphs`, in
+    the shared startup pool), `"frequency"` (also evicts, for shifting traffic),
+    or the qualified name of a `RuntimeGraphPolicy` subclass."""
+
+    max_graphs: int | None = Field(default=None, ge=1)
+    """Most runtime graphs alive at once; their memory is reserved out of the KV
+    cache. Default: the decode batch sizes the startup grid skips up to
+    `max_num_seqs`, at most 64, and no more than fit in 5% of device memory at
+    the probed per-graph cost."""
+
+    policy_kwargs: dict[str, Any] = field(default_factory=dict)
+    """Keyword arguments passed to the policy constructor."""
+
+
+@config
 class CompilationConfig:
     """Configuration for compilation.
 
@@ -899,6 +924,11 @@ class CompilationConfig:
     )
     """Configuration for dynamic shapes options"""
 
+    runtime_cudagraph_config: RuntimeCUDAGraphConfig = field(
+        default_factory=RuntimeCUDAGraphConfig
+    )
+    """Runtime CUDA graph capture; see `RuntimeCUDAGraphConfig`."""
+
     local_cache_dir: str = field(default=None, init=False)
     """local cache dir for each rank"""
 
@@ -997,6 +1027,7 @@ class CompilationConfig:
             "static_forward_context",
             "cudagraph_copy_inputs",
             "compile_mm_encoder",
+            "runtime_cudagraph_config",  # capture-time only
         }
 
         if self.mode == CompilationMode.NONE:

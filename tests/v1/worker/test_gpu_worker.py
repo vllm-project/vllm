@@ -12,6 +12,7 @@ import torch
 
 from tests.utils import create_new_process_for_each_test
 from vllm import LLM
+from vllm.config.compilation import RuntimeCUDAGraphConfig
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
@@ -503,10 +504,17 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
 # saved by Worker.determine_available_memory / compile_or_warm_up_model.
 
 
-def _plan_worker(config_hash="abc123", free_memory=78 * GiB_bytes, kv_bytes=None):
+def _plan_worker(
+    config_hash="abc123", free_memory=78 * GiB_bytes, kv_bytes=None, runtime=None
+):
     """The minimal Worker surface the startup-plan entry points touch."""
     return SimpleNamespace(
-        vllm_config=SimpleNamespace(compile_factors=lambda: {"id": config_hash}),
+        vllm_config=SimpleNamespace(
+            compile_factors=lambda: {"id": config_hash},
+            compilation_config=SimpleNamespace(
+                runtime_cudagraph_config=runtime or RuntimeCUDAGraphConfig()
+            ),
+        ),
         rank=0,
         parallel_config=SimpleNamespace(world_size=1),
         init_snapshot=SimpleNamespace(free_memory=free_memory),
@@ -545,6 +553,19 @@ def test_startup_plan_fingerprint_sensitivity(plan_env):
         assert base != fp(_plan_worker().vllm_config, 0, 1)
     with patch("vllm.__version__", "0.0.0+plan-test"):
         assert base != fp(_plan_worker().vllm_config, 0, 1)
+
+    # Runtime CUDA graphs reserve KV cache memory outside the compile factors;
+    # plans without them keep their keys.
+    def with_runtime(**kwargs):
+        runtime = RuntimeCUDAGraphConfig(**kwargs)
+        return fp(_plan_worker(runtime=runtime).vllm_config, 0, 1)
+
+    assert with_runtime(max_graphs=4) == base
+    on = with_runtime(enabled=True)
+    assert on != base
+    assert on != with_runtime(enabled=True, max_graphs=4)
+    assert on != with_runtime(enabled=True, policy="frequency")
+    assert on != with_runtime(enabled=True, policy_kwargs={"min_misses": 1})
 
 
 def test_startup_plan_apply_gate(plan_env):

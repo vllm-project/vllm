@@ -620,6 +620,7 @@ def measure_kv_cache_bytes(
     requested_memory: int,
     transient_peak_bytes: int = 0,
     torch_reserve_growth_bytes: int = 0,
+    persistent_reserve_bytes: int = 0,
     margin_floor_bytes: int = KV_CACHE_MARGIN_FLOOR_BYTES,
     margin_fraction: float = KV_CACHE_MARGIN_FRACTION,
 ) -> int:
@@ -630,14 +631,16 @@ def measure_kv_cache_bytes(
     memory plus the committed prefix) less a margin of
     `max(margin_floor_bytes, margin_fraction * transient_peak_bytes)`. The
     larger of transient_peak_bytes and torch_reserve_growth_bytes is then kept
-    free in full. The margin guards physical memory, so it never reduces an
-    explicit budget that already leaves that much free.
+    free in full, and persistent_reserve_bytes on top. The margin guards
+    physical memory, so it never reduces an explicit budget that already leaves
+    that much free.
     """
     non_kv_used = init_free_memory - free_memory - committed_bytes
     headroom = free_memory + committed_bytes
     margin = max(margin_floor_bytes, int(transient_peak_bytes * margin_fraction))
     available = min(requested_memory - non_kv_used, headroom - margin)
     available -= max(transient_peak_bytes, torch_reserve_growth_bytes)
+    available -= persistent_reserve_bytes
     return max(available, 0)
 
 
@@ -648,8 +651,12 @@ def measure_kv_cache_blocks(
     *,
     init_free_memory: int,
     requested_memory: int,
+    persistent_reserve_bytes: int = 0,
 ) -> int:
     """Size an extensible KV cache from the memory free after warmup.
+
+    persistent_reserve_bytes (runtime CUDA graphs, allocated after sizing and
+    kept) is also kept free.
 
     Keeps free the larger of reserved_headroom_bytes (the profiled or warmup
     allocated peak) and torch_reserve_growth_bytes. Torch's cache is emptied
@@ -668,6 +675,7 @@ def measure_kv_cache_blocks(
         committed_bytes=kv_cache.physical_bytes,
         transient_peak_bytes=transient_peak,
         torch_reserve_growth_bytes=kv_cache.torch_reserve_growth_bytes,
+        persistent_reserve_bytes=persistent_reserve_bytes,
     )
     available = measure_kv_cache_bytes(requested_memory=requested_memory, **measured)
     utilization = vllm_config.cache_config.gpu_memory_utilization
