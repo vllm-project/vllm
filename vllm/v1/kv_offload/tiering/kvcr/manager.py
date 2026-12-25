@@ -170,6 +170,7 @@ class _FrameworkPinAdapter:
         self._pin_jobs: dict[str, int] = {}
         self._pin_job_results: list[JobResult] = []
         self._failed = False
+        self._lock = threading.Lock()
 
     def request_pin(self, keys: Collection[BlockKey]) -> PinRequestId:
         # The parent callback is valid only from serve_external_requests().
@@ -228,7 +229,8 @@ class _FrameworkPinAdapter:
             for key, chunk_id in zip(job_keys, job.chunk_ids.tolist()):
                 descriptors[BlockKey(key)] = [make_descriptor(chunk_id)]
             pin_handle = f"kvcr-job-{job.job_id}"
-            self._pin_jobs[pin_handle] = job.job_id
+            with self._lock:
+                self._pin_jobs[pin_handle] = job.job_id
             # A pin request is the demand; the read itself happens remotely.
             parent.on_demand(job_keys, time.monotonic())
             return pin_handle, descriptors
@@ -242,27 +244,38 @@ class _FrameworkPinAdapter:
                 except Exception:
                     logger.warning("KVCR source request cleanup failed", exc_info=True)
             if job is not None and pin_handle is None:
-                self._pin_job_results.append(
-                    JobResult(job_id=job.job_id, success=False)
-                )
+                with self._lock:
+                    self._pin_job_results.append(
+                        JobResult(job_id=job.job_id, success=False)
+                    )
 
     def release_pin(self, pin_handle: str) -> bool:
-        job_id = self._pin_jobs.pop(pin_handle, None)
-        if job_id is not None:
-            self._pin_job_results.append(
-                JobResult(job_id=job_id, success=not self._failed)
-            )
+        with self._lock:
+            job_id = self._pin_jobs.pop(pin_handle, None)
+            if job_id is not None:
+                self._pin_job_results.append(
+                    JobResult(job_id=job_id, success=not self._failed)
+                )
         return True
 
     def has_active_pins(self) -> bool:
-        return bool(self._pin_jobs)
+        with self._lock:
+            return bool(self._pin_jobs)
 
     def mark_failed(self) -> None:
-        self._failed = True
+        with self._lock:
+            self._failed = True
+
+    def fail_remaining_pins(self) -> None:
+        with self._lock:
+            pin_handles = tuple(self._pin_jobs)
+        for pin_handle in pin_handles:
+            self.release_pin(pin_handle)
 
     def take_pin_job_results(self) -> list[JobResult]:
-        results = self._pin_job_results
-        self._pin_job_results = []
+        with self._lock:
+            results = self._pin_job_results
+            self._pin_job_results = []
         return results
 
 
@@ -526,6 +539,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         self._kvcr_failed = False
         self._kvcr_stopped = threading.Event()
         self._kvcr_close_timed_out = threading.Event()
+        self._kvcr_close_deadline = float("inf")
         self._kvcr_close_thread: threading.Thread | None = None
 
     @override
@@ -667,12 +681,15 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     @override
     def serve_external_requests(self, parent: ParentManager) -> None:
-        self._framework_pin_adapter.process_pending(parent)
+        if not self._kvcr_failed:
+            self._framework_pin_adapter.process_pending(parent)
 
     def _poll_finished_jobs(self) -> list[JobResult]:
         results: list[JobResult] = []
         completed_prefixes: list[tuple[dict[OffloadKey, int], int]] = []
         if self._kvcr_failed:
+            if self._kvcr_stopped.is_set():
+                self._framework_pin_adapter.fail_remaining_pins()
             results.extend(self._framework_pin_adapter.take_pin_job_results())
             return results
         try:
@@ -745,6 +762,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         if self._kvcr_failed:
             return []
         self._kvcr_failed = True
+        self._kvcr_close_deadline = time.monotonic() + _FAILED_CLOSE_TIMEOUT_S
         self._framework_pin_adapter.mark_failed()
         logger.warning("KVCR %s failed", operation, exc_info=True)
         results = self._fail_inflight_jobs()
@@ -758,7 +776,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     def _close_failed_kvcr(self) -> None:
         """Wait for native KVCR work to stop before releasing primary memory."""
-        deadline = time.monotonic() + _FAILED_CLOSE_TIMEOUT_S
+        deadline = self._kvcr_close_deadline
         while True:
             try:
                 self._kvcr.close()
@@ -838,6 +856,9 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._failed_load_req_ids.discard(req_context.req_id)
+        if self._kvcr_failed:
+            self._request_positions.pop(req_context.req_id, None)
+            return
         # The scheduler finalizes request recency instead of issuing touches.
         computed_tokens = req_context.num_computed_tokens
         in_flight = req_context.num_in_flight_tokens
@@ -873,7 +894,11 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             or self._framework_pin_adapter.has_active_pins()
             or (self._kvcr_failed and not self._kvcr_stopped.is_set())
         ):
-            if self._kvcr_close_timed_out.is_set():
+            if self._kvcr_close_timed_out.is_set() or (
+                self._kvcr_failed
+                and not self._kvcr_stopped.is_set()
+                and time.monotonic() >= self._kvcr_close_deadline
+            ):
                 raise RuntimeError(
                     "KVCR did not stop native operations after progress failure; "
                     "primary memory remains held"
