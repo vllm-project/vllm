@@ -80,25 +80,28 @@ to the offloading manager. A group that loads only its sliding window (hybrid
 models) is keyed over that window alone, so its first chunks are not asked for;
 a DFlash group is skipped because its anchor depends on the full request length,
 which a hint does not carry. Only the first four `cpu.prefetch` actions in a
-request are considered, an action naming more than 1024 block hashes is ignored,
-and at most 32 hint jobs stay open at once; further hints are dropped until
-earlier jobs settle. A connector that does not read offloaded KV ignores
+request are considered, an action naming more than 1024 block hashes is cut to
+its first 1024, and at most 32 hint jobs stay open at once; further hints are
+dropped until earlier jobs settle. A connector that does not read offloaded KV ignores
 prefetch hints, and only a tiering manager
 promotes: a CPU-only, filesystem-direct, or write-only connector has nothing to
 promote and does not count the hint as applied. The manager's `prefetch()` owns
 the job from then on, so it starts promoting the chunks from secondary tiers
 into the CPU primary tier ahead of the request. The job keeps the carrier's
 tier restriction and clears its hints, so its retains are not applied a second
-time. A hint that leaves no whole chunk opens no job. The job closes once its
+time. It also clears the carrier's p2p routing parameters, so hints only
+promote from hash-addressable tiers such as CPU memory or filesystems; a p2p
+tier's lookups miss without those parameters. A hint that leaves no whole chunk
+opens no job. The job closes once its
 promotions have settled, on cache reset, or when its lookups keep answering
 RETRY past a bounded wait. Nothing is loaded into GPU memory and no GPU block is
 reserved: the request later loads the chunks through the ordinary load path.
 
 The manager probes each hinted key once and re-probes only keys still answering
-RETRY, without counting those retries as synchronous progress, then commits the
-whole key set after a bounded wait; a key that is gone declines the hint. A hint
-that arrives while the offloading workers are not ready yet is dropped. The
-`applied` outcome is counted where a tiering manager accepts the hand-over.
+RETRY, then commits the whole key set after a bounded wait; a key that is gone
+declines the hint. A hint that arrives while the offloading workers are not
+ready yet is dropped. Valid hints dropped by a bound are counted as `ignored`.
+The `applied` outcome is counted where a tiering manager accepts the hand-over.
 
 !!! warning
     Prefetch hints are experimental and subject to change.
@@ -352,7 +355,7 @@ All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_
 | Outcome | Meaning |
 | --- | --- |
 | `applied` | The action parsed and was accepted: a retain's lease holds the key, an invalidate drops it now or once its transfers finish, or a tiering manager took the prefetch hint. A later release can still cancel a pending retain. |
-| `ignored` | Unknown action type, unsupported action or protocol version, or a duplicate `action_id`. |
+| `ignored` | Unknown action type, unsupported action or protocol version, a duplicate `action_id`, or a valid prefetch hint dropped by an action or job cap. |
 | `rejected` | Malformed payload: invalid lease id, scope, TTL, or `block_hashes`. |
 
 ## KV hint key metrics

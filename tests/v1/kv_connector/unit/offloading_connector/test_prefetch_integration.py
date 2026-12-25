@@ -9,6 +9,7 @@ manager's `prefetch()`, once per `cpu.prefetch` action, and the connector keeps
 no state of its own for it -- the manager owns the job's lifetime.
 """
 
+import pytest
 import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
@@ -17,16 +18,16 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     sliding_window_layer,
 )
 from tests.v1.kv_connector.unit.utils import EOS_TOKEN_ID
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
-    _MAX_PREFETCH_ACTIONS,
-    _MAX_PREFETCH_HASHES,
-)
 from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import make_offload_key
 from vllm.v1.kv_offload.config import OffloadAccessMode
-from vllm.v1.kv_offload.cpu.hints import PREFETCH_ACTION_TYPE
+from vllm.v1.kv_offload.cpu.hints import (
+    MAX_PREFETCH_ACTIONS,
+    MAX_PREFETCH_HASHES,
+    PREFETCH_ACTION_TYPE,
+)
 
 BLOCK_SIZE = 4
 NUM_BLOCKS = 24
@@ -42,6 +43,7 @@ def make_runner(
     blocks_per_chunk=1,
     enable_prefix_caching=True,
     kv_cache_groups=None,
+    extra_config_overrides=None,
 ):
     runner = request_runner(
         block_size=BLOCK_SIZE,
@@ -50,6 +52,7 @@ def make_runner(
         blocks_per_chunk=blocks_per_chunk,
         enable_prefix_caching=enable_prefix_caching,
         kv_cache_groups=kv_cache_groups,
+        extra_config_overrides=extra_config_overrides,
     )
     runner.manager.prepare_store.side_effect = (
         lambda keys, positions, req_context, trigger, **kwargs: generate_store_output(
@@ -59,9 +62,9 @@ def make_runner(
     return runner
 
 
-def attention_layer():
+def attention_layer(block_size=BLOCK_SIZE):
     return AttentionSpec(
-        block_size=BLOCK_SIZE,
+        block_size=block_size,
         num_kv_heads=1,
         head_size=1,
         dtype=torch.float32,
@@ -216,30 +219,39 @@ def test_a_hint_without_a_whole_chunk_is_declined(request_runner):
 
 def test_a_hint_stops_at_a_boundary_every_group_shares(request_runner):
     """A hint ends where the load's end is a whole chunk in every group."""
-    runner = make_runner(request_runner)
-    cs = runner.connector_scheduler
-    config = cs.config
-    assert config.tokens_per_hash == BLOCK_SIZE
-    group = config.kv_group_configs[0]
-    cs.config = config._replace(
-        kv_group_configs=(
-            group._replace(tokens_per_chunk=2 * BLOCK_SIZE, hashes_per_chunk=2),
-            group._replace(
-                group_idx=1, tokens_per_chunk=4 * BLOCK_SIZE, hashes_per_chunk=4
-            ),
-        )
+    runner = make_runner(
+        request_runner,
+        kv_cache_groups=[
+            make_kv_cache_group(["layer0"], attention_layer()),
+            make_kv_cache_group(["layer1"], attention_layer(2 * BLOCK_SIZE)),
+            make_kv_cache_group(["layer2"], attention_layer(4 * BLOCK_SIZE)),
+        ],
     )
 
-    # Six hashes: the longest prefix whole in both groups is four hashes,
-    # ending at token 16; the two groups key 2 and 1 chunks of it.
-    batch = cs._plan_prefetch(HINT_HASHES[:6])
-    group0_keys, group0_positions = chunk_plan(0, 2, blocks_per_chunk=2)
-    group1_keys, group1_positions = chunk_plan(0, 1, blocks_per_chunk=4, group_idx=1)
-    assert batch is not None
-    assert tuple(batch.keys) == group0_keys + group1_keys
-    assert tuple(batch.positions) == group0_positions + group1_positions
-    assert tuple(batch.positions) == (8, 16, 16)
-    assert cs._plan_prefetch(HINT_HASHES[:2]) is None
+    add_hint(runner, HINT_HASHES[:6])
+    add_hint(runner, HINT_HASHES[:2], req_id="too-short")
+
+    # Six hashes: the longest prefix whole in all groups is four hashes,
+    # ending at token 16; the three groups key 4, 2 and 1 chunks of it.
+    group0_keys, group0_positions = chunk_plan(0, 4)
+    group1_keys, group1_positions = chunk_plan(0, 2, blocks_per_chunk=2, group_idx=1)
+    group2_keys, group2_positions = chunk_plan(0, 1, blocks_per_chunk=4, group_idx=2)
+    assert handed_over(runner) == [
+        (
+            group0_keys + group1_keys + group2_keys,
+            group0_positions + group1_positions + group2_positions,
+            "carrier",
+        )
+    ]
+    assert group0_positions + group1_positions + group2_positions == (
+        4,
+        8,
+        12,
+        16,
+        8,
+        16,
+        16,
+    )
 
 
 def test_each_hint_is_handed_over_once(request_runner):
@@ -274,25 +286,32 @@ def test_only_the_first_prefetch_actions_are_handed_over(request_runner):
     runner = make_runner(request_runner)
     keys, positions = chunk_plan(0, 2)
 
-    add_hint(runner, *[HINT_HASHES[:2]] * (_MAX_PREFETCH_ACTIONS + 1))
+    add_hint(runner, *[HINT_HASHES[:2]] * (MAX_PREFETCH_ACTIONS + 1))
 
-    assert handed_over(runner) == [(keys, positions, "carrier")] * _MAX_PREFETCH_ACTIONS
+    assert handed_over(runner) == [(keys, positions, "carrier")] * MAX_PREFETCH_ACTIONS
 
 
-def test_an_oversized_prefetch_hint_is_declined(request_runner):
+def test_an_oversized_prefetch_hint_is_cut_to_the_cap(request_runner):
     runner = make_runner(request_runner)
     oversized = tuple(
-        bytes([0xB0, i % 256, i // 256]) * 4 for i in range(_MAX_PREFETCH_HASHES + 1)
+        bytes([0xB0, i % 256, i // 256]) * 4 for i in range(MAX_PREFETCH_HASHES + 1)
+    )
+    expected_hashes = oversized[:MAX_PREFETCH_HASHES]
+    expected_keys = tuple(make_offload_key(h, 0) for h in expected_hashes)
+    expected_positions = tuple(
+        (chunk + 1) * BLOCK_SIZE for chunk in range(MAX_PREFETCH_HASHES)
     )
 
     add_hint(runner, oversized)
 
-    assert handed_over(runner) == []
+    assert handed_over(runner) == [(expected_keys, expected_positions, "carrier")]
 
 
 def test_a_connector_that_does_not_read_ignores_hints(request_runner):
-    runner = make_runner(request_runner)
-    runner.connector_scheduler.access_mode = OffloadAccessMode.WRITE
+    runner = make_runner(
+        request_runner,
+        extra_config_overrides={"access_mode": OffloadAccessMode.WRITE},
+    )
 
     add_hint(runner, HINT_HASHES[:2])
 
@@ -308,11 +327,23 @@ def test_a_hint_the_manager_refuses_does_not_fail_its_carrier(request_runner):
     add_hint(runner, HINT_HASHES[:2], HINT_HASHES[2:4])
     run_carrier(runner)
 
-    # The refused hint is logged and the next one still handed over.
+    # The refused hint is logged at debug and the next one still handed over.
     assert handed_over(runner) == [
         (first_keys, first_positions, "carrier"),
         (second_keys, second_positions, "carrier"),
     ]
+    assert "carrier" not in runner.connector_scheduler._req_status
+
+
+def test_a_failed_hint_handover_finishes_the_manager_request(request_runner):
+    runner = make_runner(request_runner, blocks_per_chunk=2)
+    runner.manager.prefetch.side_effect = AssertionError("hint bug")
+
+    with pytest.raises(AssertionError, match="hint bug"):
+        add_hint(runner, HINT_HASHES[:2])
+
+    runner.manager.on_request_finished.assert_called_once()
+    assert runner.manager.on_request_finished.call_args.args[0].req_id == "carrier"
     assert "carrier" not in runner.connector_scheduler._req_status
 
 

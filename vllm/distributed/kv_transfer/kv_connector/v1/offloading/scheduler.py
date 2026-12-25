@@ -95,9 +95,6 @@ logger = init_logger(__name__)
 
 # A cache reset fence held this long is reported once.
 _RESET_FENCE_WARN_S = 60
-# Bounds on what one request's prefetch hints can queue.
-_MAX_PREFETCH_ACTIONS = 4
-_MAX_PREFETCH_HASHES = 1024
 # Admits no secondary tier, so a load reads only primary-tier chunks.
 _PRIMARY_ONLY = TierFilter(matchers=())
 
@@ -1507,13 +1504,22 @@ class OffloadingConnectorScheduler(OffloadingParent):
             offloading_context=RequestOffloadingContext(),
         )
         self._req_status[request.request_id] = req_status
+        req_context: ReqContext | None = None
+        registered = False
         try:
             with self._manager_locked():
                 req_context = req_status.make_req_context()
                 req_status.offloading_context = self.manager.on_new_request(req_context)
+                registered = True
                 self._hand_over_prefetch_hints(request, req_context)
-        except Exception:
-            del self._req_status[request.request_id]
+        except BaseException:
+            try:
+                if registered:
+                    assert req_context is not None
+                    with self._manager_locked():
+                        self.manager.on_request_finished(req_context)
+            finally:
+                self._req_status.pop(request.request_id, None)
             raise
         self._events_tracker.on_new_request(request, self.config.kv_group_configs)
 
@@ -1522,10 +1528,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
     ) -> None:
         """Hand the request's first `cpu.prefetch` actions to the manager.
 
-        At most `_MAX_PREFETCH_ACTIONS` actions are considered. A hint only
-        warms the cache for a load still to come, so one that cannot be
-        parsed, planned or submitted is dropped without failing the request
-        that carried it. A violated assertion is a bug and surfaces.
+        A hint only warms the cache for a load still to come. Parsing and
+        planning failures are bugs and surface; a manager refusal is advisory
+        and logged at debug. The parser bounds the number of prefetches and
+        hashes before decoding them.
         """
         if (
             request.kv_hints is None
@@ -1533,33 +1539,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
             or not self.access_mode.can_read
         ):
             return
-        try:
-            prefetches = parse_cpu_actions(
-                request.kv_hints, request.session_id
-            ).prefetches
-        except Exception:
-            logger.warning(
-                "Ignoring kv_hints of request %s", request.request_id, exc_info=True
-            )
-            return
-        if len(prefetches) > _MAX_PREFETCH_ACTIONS:
-            logger.debug(
-                "Request %s carries %d prefetch actions; considering the first %d",
-                request.request_id,
-                len(prefetches),
-                _MAX_PREFETCH_ACTIONS,
-            )
-            prefetches = prefetches[:_MAX_PREFETCH_ACTIONS]
+        prefetches = parse_cpu_actions(request.kv_hints, request.session_id).prefetches
         for hashes in prefetches:
+            batch = self._plan_prefetch(hashes)
+            if batch is None:
+                continue
             try:
-                batch = self._plan_prefetch(hashes)
-                if batch is not None:
-                    self.manager.prefetch(batch.keys, batch.positions, req_context)
+                self.manager.prefetch(batch.keys, batch.positions, req_context)
             except AssertionError:
                 raise
             except Exception:
-                logger.warning(
-                    "Ignoring a prefetch hint of request %s",
+                logger.debug(
+                    "Dropping a prefetch hint of request %s",
                     request.request_id,
                     exc_info=True,
                 )
@@ -2897,10 +2888,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         cache group shares within the prefix, and reads the range the load path
         reads for it. DFlash groups are skipped: their anchor needs the
         request's length, not the hinted prefix. None when the prefix holds no
-        such boundary, names too many hashes, or reads no key.
+        such boundary or reads no key.
         """
-        if len(hashes) > _MAX_PREFETCH_HASHES:
-            return None
         tokens_per_hash = self.config.tokens_per_hash
         prefetch_group_configs = [
             config

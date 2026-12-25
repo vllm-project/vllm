@@ -1222,7 +1222,9 @@ class TieringOffloadingManager(OffloadingManager):
         ) and not self._admit_promotions(
             state,
             [key for _, key in to_promote],
-            self._count_pending_evictable_residents(wanted),
+            self._count_pending_evictable_residents(
+                wanted, exclude_prefetch=req_id not in self._prefetch_jobs
+            ),
         ):
             self._release_plan(req_id)
             return None
@@ -1246,7 +1248,19 @@ class TieringOffloadingManager(OffloadingManager):
         positions: Sequence[int],
         req_context: ReqContext,
     ) -> None:
-        """Start a hint's job; on_schedule_end() advances it each step."""
+        """Warm the offloaded cache for a request that has not arrived yet.
+
+        The hint names the keys a future load will read, and may name a longer
+        prefix than the tiers can serve. A manager that cannot serve a hint
+        declines it. This manager converges lookups that answer RETRY for a
+        bounded wait, then commits the hint's whole key set or declines it; it
+        never commits a subset. A committed hint is promoted, and its job
+        closes once its keys are readable, once its promotion settles, when its
+        lookups stop settling, or on cache reset. The job keeps the carrier's
+        tier restriction but not its hints or p2p session fields, so a hint
+        only promotes from hash-addressable tiers. An open-job cap drops new
+        hints.
+        """
         if not keys or not self.secondary_tiers:
             return
         assert len(keys) == len(positions)
@@ -1255,6 +1269,7 @@ class TieringOffloadingManager(OffloadingManager):
                 "Dropping prefetch hint: %d hint jobs are already open",
                 len(self._prefetch_jobs),
             )
+            self._metrics.on_prefetch_hint_ignored()
             return
         # The id is unguessable so no client request can collide with a hint.
         # The job keeps the carrier's tier filter but not its hints or p2p
@@ -1289,15 +1304,12 @@ class TieringOffloadingManager(OffloadingManager):
         The hint names the key set one load to its end reads, load windows
         included, so that set is what the job promotes: a shorter prefix
         could need window chunks the hint never named. Each key is probed
-        once; a key answering RETRY is probed again on its own, without sync
-        accounting, until the retry deadline. A key that is gone closes it.
+        once; a key answering RETRY is probed again until the retry deadline.
+        A key that is gone closes it.
         """
         ctx = job.req_context
         if job.retry_keys:
-            results = [
-                (key, self.lookup(key, ctx, record_sync=False))
-                for key in job.retry_keys
-            ]
+            results = [(key, self.lookup(key, ctx)) for key in job.retry_keys]
         else:
             results = [(key, self.lookup(key, ctx)) for key in job.keys]
         if any(result is LookupResult.MISS for _, result in results):
@@ -1484,14 +1496,31 @@ class TieringOffloadingManager(OffloadingManager):
         """
         return self.primary_tier.is_invalidated(key)
 
+    def _prefetch_promotion_keys(self) -> set[OffloadKey]:
+        """Promotion keys reserved by open prefetch hints."""
+        prefetch_ids = self._prefetch_jobs.keys()
+        keys: set[OffloadKey] = set()
+        for pending_by_ctx in self._pending_load_submissions.values():
+            for req_id, entry in pending_by_ctx.items():
+                if req_id in prefetch_ids:
+                    keys.update(entry.keys)
+        for job_meta in self._jobs.values():
+            job = job_meta.transfer_job
+            if job.is_pending_alloc and job.req_context.req_id in prefetch_ids:
+                keys.update(job.requested_keys)
+        return keys & self._unallocated_promotion_keys
+
     def _count_pending_evictable_residents(
         self,
         residents: Collection[OffloadKey] = (),
+        *,
+        exclude_prefetch: bool = False,
     ) -> int:
         """Count evictable primary chunks that `residents` and plans with
         unmaterialized promotions will pin before allocating. Cancelled and
         allocation-failed promotion jobs are excluded via `is_pending_alloc`,
-        since they will never claim primary slots."""
+        since they will never claim primary slots. Hint promotions are
+        excluded when `exclude_prefetch` is true."""
         pending_residents = set(residents)
         pending_promotions = chain(
             (
@@ -1506,6 +1535,8 @@ class TieringOffloadingManager(OffloadingManager):
             ),
         )
         for req_id, offload_keys in pending_promotions:
+            if exclude_prefetch and req_id in self._prefetch_jobs:
+                continue
             if (state := self._promotion_req_state(req_id, offload_keys)) is not None:
                 pending_residents.update(state.plan_sources)
         return sum(
@@ -1522,16 +1553,20 @@ class TieringOffloadingManager(OffloadingManager):
         tier fits them besides the promotions yet to claim a slot.
         `num_pending_residents` counts the evictable residents of this request
         and other plans with unmaterialized promotions, since each claim pins
-        its plan's residents before allocating. An earlier failed promotion
-        refuses the request only if `keys` is non-empty."""
+        its plan's residents before allocating. Hint promotions do not consume
+        a live request's admission budget. An earlier failed promotion refuses
+        the request only if `keys` is non-empty."""
         if keys and state.req_context.req_id in self._promotion_failed_requests:
             return False
         if any(self._promotion_cannot_hit(key) for key in keys):
             return False
-        num_needed = (
-            len(keys) + num_pending_residents + len(self._unallocated_promotion_keys)
+        unallocated = len(self._unallocated_promotion_keys)
+        if state.req_context.req_id not in self._prefetch_jobs:
+            unallocated -= len(self._prefetch_promotion_keys())
+        return (
+            len(keys) + num_pending_residents + unallocated
+            <= self.primary_tier.get_num_available_chunks()
         )
-        return num_needed <= self.primary_tier.get_num_available_chunks()
 
     def _queue_promotion(
         self,

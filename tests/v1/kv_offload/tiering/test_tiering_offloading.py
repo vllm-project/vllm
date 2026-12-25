@@ -5191,6 +5191,17 @@ def test_prefetch_keeps_the_carrier_tier_filter_and_drops_its_hints():
     assert mgr._prefetch_jobs == {}
 
 
+def test_prefetch_does_not_consume_live_admission_budget():
+    mgr, sec = _make_hint_tiering(2)
+    sec.lookup_result = LookupResult.HIT
+    mgr.prefetch(to_keys([1, 2]), [16, 32], _prefetch_ctx())
+    mgr.on_schedule_end(_PREFETCH_STEP)
+
+    live = ReqContext("live")
+    mgr.on_new_request(live)
+    assert mgr.commit_hits(to_keys([3, 4]), [16, 32], live) is not None
+
+
 def test_prefetch_probes_each_key_once_and_reprobes_only_retry_keys():
     mgr, sec = _make_hint_tiering(4)
     keys = to_keys([1, 2, 3, 4])
@@ -5214,9 +5225,8 @@ def test_prefetch_probes_each_key_once_and_reprobes_only_retry_keys():
 
     mgr.on_schedule_end(_PREFETCH_STEP)
 
-    # The settled keys are not looked up again, and the retry does not count
-    # as synchronous progress toward a load.
-    assert calls == [(key, False) for key in retry_keys]
+    # The settled keys are not looked up again; retries are sync progress too.
+    assert calls == [(key, True) for key in retry_keys]
 
 
 def test_on_new_request_rolls_back_only_registered_tiers(monkeypatch):
@@ -5300,7 +5310,8 @@ def test_prefetch_caps_open_hint_jobs(monkeypatch):
     stats = mgr.get_stats()
     assert stats is not None
     assert stats.data["data"][CPUOffloadingMetrics.HINT_ACTIONS] == {
-        ("cpu.prefetch", "applied"): 1
+        ("cpu.prefetch", "applied"): 1,
+        ("cpu.prefetch", "ignored"): 1,
     }
 
 

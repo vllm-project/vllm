@@ -21,7 +21,12 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu import hints as hints_module
 from vllm.v1.kv_offload.cpu import retention as retention_module
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
-from vllm.v1.kv_offload.cpu.hints import CPUActions, parse_cpu_actions
+from vllm.v1.kv_offload.cpu.hints import (
+    MAX_PREFETCH_ACTIONS,
+    MAX_PREFETCH_HASHES,
+    CPUActions,
+    parse_cpu_actions,
+)
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
@@ -388,10 +393,53 @@ def test_parse_decodes_prefetch_and_validates_block_hashes() -> None:
     assert parse_cpu_actions(envelope, None) == CPUActions(
         prefetches=[(b"\xaa", b"\xbb"), (b"\xcc",)],
         outcomes={
-            ("cpu.prefetch", "rejected"): 5,
-            ("cpu.prefetch", "ignored"): 1,
+            ("cpu.prefetch", "rejected"): 2,
+            ("cpu.prefetch", "ignored"): 4,
         },
     )
+
+
+def test_parse_stops_prefetch_actions_at_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    decoded = []
+
+    def record(block_hashes):
+        decoded.append(block_hashes)
+        return tuple(bytes.fromhex(entry) for entry in block_hashes)
+
+    monkeypatch.setattr(hints_module, "_parse_prefetch_hashes", record)
+    envelope = _env(
+        [
+            _act("cpu.prefetch", action_id=f"p{i}", block_hashes=["aa"])
+            for i in range(MAX_PREFETCH_ACTIONS + 1)
+        ]
+    )
+
+    actions = parse_cpu_actions(envelope, None)
+
+    assert len(decoded) == MAX_PREFETCH_ACTIONS
+    assert actions.outcomes == {("cpu.prefetch", "ignored"): 1}
+
+
+def test_parse_truncates_prefetch_hashes_before_decoding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    decoded = []
+
+    def record(block_hashes):
+        decoded.append(block_hashes)
+        return tuple(bytes.fromhex(entry) for entry in block_hashes)
+
+    monkeypatch.setattr(hints_module, "_parse_prefetch_hashes", record)
+    block_hashes = ["aa"] * MAX_PREFETCH_HASHES + ["not-hex"]
+    envelope = _env([_act("cpu.prefetch", block_hashes=block_hashes)])
+
+    actions = parse_cpu_actions(envelope, None)
+
+    assert decoded == [block_hashes[:MAX_PREFETCH_HASHES]]
+    assert actions.prefetches == [(b"\xaa",) * MAX_PREFETCH_HASHES]
+    assert actions.outcomes == {}
 
 
 def test_action_outcomes_reach_the_manager_stats(clock: _FakeClock) -> None:
