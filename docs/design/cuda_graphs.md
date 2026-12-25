@@ -8,13 +8,6 @@ Initial piecewise compilation was built to allow piecewise cudagraph capture, ex
 
 The goal is to support both full and piecewise CUDA graphs independently of compilation and select the appropriate mode for each batch at runtime.
 
-This led us to a more fine-grained design with four goals.
-
-- Capture prefill and mixed batches separately from uniform decode batches.
-- Separate CUDA graph capture from compilation so the same compiled model can use both full and piecewise graphs, and models can also use CUDA graphs without compilation.
-- Dispatch between full and piecewise graphs at runtime depending on the composition of each batch.
-- Centralize capture and dispatch in [Model Runner V2 (MRV2)](model_runner_v2.md).
-
 ## Why use piecewise CUDA graphs?
 
 Consider two ways to process 128 new tokens in a dense Transformer decoder. During **decode**, 128 requests each contribute one token. During **prefill**, one request contributes a 128-token prompt. vLLM packs the new tokens into a matrix with one row per token.
@@ -57,22 +50,27 @@ When the backend can also capture attention, vLLM can replay the **full** forwar
 
 ## How piecewise replay works without compilation
 
-With piecewise compilation, the compiler splits the model around operations such as attention so vLLM can capture the compiled pieces separately.
+**CUDA graph replay and model compilation are separate decisions.** With breakable CUDA graphs, vLLM sets `CompilationConfig.mode` to `NONE` and can still use `cudagraph_mode=FULL_AND_PIECEWISE`.
 
-New models such as Qwen3.5 on NVIDIA GPUs use **breakable CUDA graphs** by default. The model author marks the operations that should run eagerly with [`@eager_break_during_capture`][vllm.compilation.breakable_cudagraph.eager_break_during_capture]. vLLM discovers the boundaries as it runs the model's forward pass, without invoking `torch.compile`.
+With piecewise compilation, the compiler splits the model around operations such as attention. With **breakable CUDA graphs**, the model author marks these operations with [`@eager_break_during_capture`][vllm.compilation.breakable_cudagraph.eager_break_during_capture]. vLLM discovers the boundaries as it runs the forward pass, without invoking `torch.compile`.
+
+During piecewise capture, vLLM builds an ordered list of calls to run on each replay. Here is how that list grows when the forward pass reaches a marked attention operation.
 
 ```text
-Full capture        [ projection ----- attention ----- projection ]
+During capture                         Saved calls, in replay order
 
-Piecewise capture   [  graph A  ]       eager call      [  graph B  ]
-                         |                  |                 |
-Piecewise replay     replay A  ---->  run attention  ---->  replay B
-                                            ^
-                                            |
-                                  current batch metadata
+Start capturing graph A                []
+          |
+Reach attention and end graph A        [replay A]
+          |
+Run attention eagerly                  [replay A, call attention]
+          |
+Start capturing graph B                [replay A, call attention]
+          |
+Finish the forward pass and end B      [replay A, call attention, replay B]
 ```
 
-During piecewise capture, vLLM ends graph A at the marked operation, runs the operation eagerly and starts graph B. It saves the two graphs and the Python call in execution order. The same decorator leaves a full capture intact.
+On replay, vLLM walks the saved list. The attention call reads the current batch's metadata and can choose a different kernel each time. During full capture, the decorator leaves the graph intact.
 
 ### What stays fixed during replay?
 
@@ -80,13 +78,11 @@ A captured kernel reads and writes the same memory addresses on every replay. Th
 
 Python code inside a captured region runs only during capture. Put work that must run on every piecewise replay inside the eager call. For example, when a layer also transfers KV cache, place `@eager_break_during_capture` outside `@maybe_transfer_kv_layer` so the wait and save hooks run on every replay.
 
-**CUDA graph replay and model compilation are separate decisions.** On the breakable path, vLLM sets `CompilationConfig.mode` to `NONE` and can still use `cudagraph_mode=FULL_AND_PIECEWISE`. The model architecture and platform determine the default capture path. Vision encoders have [a separate capture path](cuda_graphs_multimodal.md).
-
 ## How the runner chooses a graph
 
 The **query length** is the number of new tokens a request contributes to this forward pass. Ordinary decode usually contributes one token per request. In speculative decoding, the target model can process that token and two proposed tokens together. This gives each request a query length of `q = 1 + 2 = 3`.
 
-Suppose the runner uses `FULL_AND_PIECEWISE` on a single GPU. For uniform decode, attention expects a fixed number of positions per request. The runner captures full graphs for several **request counts** at that query length. The projections on either side of attention operate on individual tokens, so their graphs only need a **total token count**.
+Suppose [Model Runner V2 (MRV2)](model_runner_v2.md) uses `FULL_AND_PIECEWISE` on a single GPU. For uniform decode, attention expects a fixed number of positions per request. The runner captures full graphs for several **request counts** at that query length. The projections on either side of attention operate on individual tokens, so their graphs only need a **total token count**.
 
 ```text
 FULL decode, q = 3        2 requests     4 requests     6 requests
@@ -132,6 +128,8 @@ The mixed batch includes an 11-token prompt chunk. The 18-token graph expects th
 | `FULL_AND_PIECEWISE` | Full | Piecewise, sized by tokens |
 
 With `FULL`, even uniform decode uses the shared token sizes. With `FULL_DECODE_ONLY`, a decode batch that outgrows the dedicated graphs has no piecewise fallback. The default [optimization level](optimization_levels.md) `-O2` requests `FULL_AND_PIECEWISE`. Model and backend constraints can change the effective mode.
+
+The model architecture and platform determine the default capture path. For example, Qwen3.5 on NVIDIA GPUs uses breakable CUDA graphs by default. Vision encoders have [a separate capture path](cuda_graphs_multimodal.md).
 
 ### What the attention backend must support
 
@@ -181,10 +179,11 @@ MRV2 lets you configure prefill and decode capture sizes independently. If you s
 - **Prefill** uses total tokens. Set `prefill_cudagraph_capture_token_sizes` for an explicit list or `max_prefill_cudagraph_capture_tokens` to cap the default sizes.
 - **Uniform decode** uses requests at a given query length. Set `decode_cudagraph_capture_request_sizes` for an explicit list or `max_decode_cudagraph_capture_requests` to cap the default sizes.
 
-Pass a [`CompilationConfig`][vllm.config.compilation.CompilationConfig] to `LLM` or use `--compilation-config` with `vllm serve`. This example sets the two size lists from the walkthrough. The model and speculative decoding settings determine the query lengths.
+Pass a [`CompilationConfig`][vllm.config.compilation.CompilationConfig] to `LLM` or use `--compilation-config` with `vllm serve`. This example uses the two size lists from the walkthrough and enables multi-token prediction (MTP) with two draft tokens. The target model captures uniform decode graphs at `q = 3`. Without `--speculative-config`, ordinary decode uses `q = 1`.
 
 ```bash
 vllm serve Qwen/Qwen3.5-0.8B \
+    --speculative-config '{"method": "mtp", "num_speculative_tokens": 2}' \
     --cudagraph-metrics \
     --compilation-config '{
         "cudagraph_mode": "FULL_AND_PIECEWISE",
@@ -194,6 +193,12 @@ vllm serve Qwen/Qwen3.5-0.8B \
 ```
 
 `max_decode_cudagraph_capture_tokens` also limits the token cost of each dedicated decode graph. For example, a budget of 15 tokens allows at most five requests at `q = 3`, even if the request limit is six.
+
+In a [disaggregated prefill](../features/disagg_prefill.md) deployment, a prefill-only instance can skip dedicated decode graphs. Passing the following value to `--compilation-config` keeps the default prefill sizes and avoids spending startup time and GPU memory on unused decode graphs.
+
+```json
+{"decode_cudagraph_capture_request_sizes": []}
+```
 
 For an offline run, enable statistics explicitly. This example captures only full decode graphs. The mixed batch in the walkthrough would run without replay.
 
