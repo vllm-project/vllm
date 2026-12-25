@@ -131,7 +131,7 @@ class SnapshotCache:
             node = node.parent
             if node is None or not node.completed_prompt:
                 return
-        if len(node.children) <= 2:
+        if len(node.children) == 1:
             self._deprioritize(node.key)
 
     def _deprioritize(self, key: BlockHash) -> None:
@@ -151,7 +151,7 @@ class SnapshotCache:
                 # A block is freed if this snapshot holds the only reference to it.
                 frees_block = any(b.total_ref_cnt == 1 for b in blocks)
                 # Evict shared prefixes last.
-                if frees_block and len(node.children) <= 2:
+                if frees_block and len(node.children) <= 1:
                     break
             else:
                 # Overlapping snapshots may only free a block together.
