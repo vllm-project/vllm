@@ -10,7 +10,10 @@ import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
 from vllm.config.ec_events import ECEventsConfig
 from vllm.config.ec_transfer import ECRole
-from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
+from vllm.distributed.ec_transfer.ec_connector.base import (
+    ECConnectorRole,
+    ECLookupResult,
+)
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUWorkerMetadata,
 )
@@ -124,6 +127,7 @@ def test_offload_reuse_cycle(monkeypatch):
     req = _Request([_Feature("h1", length=2)])
 
     # Step A: first sight — allocate and save.
+    assert s.lookup_cache_item("h1") is ECLookupResult.MISS
     assert s.has_cache_item("h1") is False
     assert s.ensure_cache_available(req, 0) is True
     s.update_state_after_alloc(req, 0)
@@ -131,10 +135,12 @@ def test_offload_reuse_cycle(monkeypatch):
     assert "h1" in meta_a.saves
     assert meta_a.loads == {}
     # Not ready until the worker reports the save memcpy complete.
+    assert s.lookup_cache_item("h1") is ECLookupResult.HIT_PENDING
     assert s.has_cache_item("h1") is False
 
     # Worker reports the save copy finished → entry becomes ready.
     s.update_connector_output(_WorkerOutput(saves=["h1"]))
+    assert s.lookup_cache_item("h1") is ECLookupResult.HIT
     assert s.has_cache_item("h1") is True
 
     # Step C: reload now works — entry is ready at update_state_after_alloc time.

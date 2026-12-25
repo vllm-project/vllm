@@ -18,9 +18,11 @@ import torch
 from transformers import OPTConfig
 
 from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+    _full_attention_spec,
     _make_kv_cache_config,
     _make_mamba_hybrid_kv_cache_config,
     _make_vllm_config,
+    _swa_group,
 )
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     GPUBlock,
@@ -65,6 +67,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
     scheduler as scheduler_module,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
+    state as state_module,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
@@ -415,6 +420,238 @@ def test_swa_offload_window_covers_unaligned_hit(
     if needs_left:
         assert {left_key, swa[end - 1]} <= set(job.keys)
     manager.complete_load(job.keys, state.make_req_context())
+
+
+def _chunked_local_groups() -> list[KVCacheGroup]:
+    """Full attention plus Llama 4 style chunked local attention, with 16-token
+    blocks and 64-token attention chunks."""
+    attention = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    return [
+        make_kv_cache_group(["full"], attention),
+        make_kv_cache_group(
+            ["local"],
+            ChunkedLocalAttentionManager.layer_config(
+                attention, attention_chunk_size=64
+            ),
+        ),
+    ]
+
+
+def _chunked_local_tier(
+    blocks_per_chunk: int = 1, num_cpu_chunks: int = 64
+) -> tuple[CPUOffloadingManager, Callable[[], OffloadingConnectorScheduler]]:
+    """A CPU tier of num_cpu_chunks chunks for _chunked_local_groups(), and a
+    factory of schedulers that share it."""
+    config = create_vllm_config(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "blocks_per_chunk": blocks_per_chunk,
+            # A chunk of these one-head layers fits in one aligned page.
+            "cpu_bytes_to_use": num_cpu_chunks * CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT,
+        },
+    )
+    kv_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=64, kv_cache_tensors=[], kv_cache_groups=_chunked_local_groups()
+        )
+    )
+    spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
+    assert spec.num_chunks == num_cpu_chunks
+    manager = spec.get_manager(None)
+    assert isinstance(manager, CPUOffloadingManager)
+    return manager, lambda: OffloadingConnectorScheduler(spec, config, kv_config)
+
+
+def _chunked_local_request(
+    scheduler: OffloadingConnectorScheduler, num_tokens: int, blocks_per_chunk: int = 1
+) -> tuple[Request, list[OffloadKey], list[OffloadKey]]:
+    """Admit a prompt of num_tokens + 1 equal tokens, so a hit can reach
+    num_tokens and all such requests share a prefix. Also returns the keys of
+    its full and chunked-local chunks."""
+    request = create_request(
+        num_tokens=num_tokens + 1, common_prefix_len=num_tokens + 1, block_size=16
+    )
+    scheduler.on_new_request(request)
+    hashes = request.block_hashes[blocks_per_chunk - 1 :: blocks_per_chunk]
+    full, local = ([make_offload_key(h, group) for h in hashes] for group in (0, 1))
+    return request, full, local
+
+
+def _store_chunks(
+    manager: CPUOffloadingManager,
+    *runs: tuple[list[OffloadKey], int],
+    tokens_per_chunk: int = 16,
+) -> None:
+    """Store runs of one group's keys, each run starting at a chunk index."""
+    positions = {
+        key: (start + i + 1) * tokens_per_chunk
+        for keys, start in runs
+        for i, key in enumerate(keys)
+    }
+    keys = list(positions)
+    producer = ReqContext("producer")
+    store = manager.prepare_store(
+        keys,
+        [positions[key] for key in keys],
+        producer,
+        trigger=StoreTrigger.ON_COMPUTE,
+    )
+    assert store is not None and not store.evicted_keys
+    manager.complete_store(
+        store.keys_to_store,
+        [positions[key] for key in store.keys_to_store],
+        producer,
+        trigger=StoreTrigger.ON_COMPUTE,
+    )
+
+
+def _chunked_local_load_keys(
+    scheduler: OffloadingConnectorScheduler, request: Request, num_tokens: int
+) -> tuple[OffloadKey, ...]:
+    """Allocate the hit with the real block managers; return the load's keys."""
+    pool = BlockPool(64, enable_caching=True, hash_block_size=16)
+    managers = [
+        group.manager_cls(
+            group,
+            block_pool=pool,
+            enable_caching=True,
+            kv_cache_group_id=i,
+            scheduler_block_size=16,
+        )
+        for i, group in enumerate(_chunked_local_groups())
+    ]
+    for m in managers:
+        m.add_local_computed_blocks(request.request_id, [], 0, num_tokens)
+    for m in managers:
+        m.allocate_external_computed_blocks(request.request_id, 0, num_tokens)
+    blocks = KVCacheBlocks(tuple(m.req_to_blocks[request.request_id] for m in managers))
+    scheduler.update_state_after_alloc(request, blocks, num_tokens)
+    [job] = scheduler._job_statuses.values()
+    return job.keys
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("blocks_per_chunk", [1, 2])
+@pytest.mark.parametrize("num_tokens", [64, 96, 128, 160, 192])
+def test_chunked_local_commit_names_only_the_chunks_the_load_reads(
+    blocks_per_chunk, num_tokens
+):
+    """The allocator nulls the blocks before the attention chunk that holds the
+    next token, so the load never reads their chunks. The commit must not name
+    them either, or a manager that pins the commit holds them for nothing."""
+    manager, new_scheduler = _chunked_local_tier(blocks_per_chunk)
+    scheduler = new_scheduler()
+    request, full, local = _chunked_local_request(
+        scheduler, num_tokens, blocks_per_chunk
+    )
+    _store_chunks(
+        manager, (full, 0), (local, 0), tokens_per_chunk=16 * blocks_per_chunk
+    )
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (num_tokens, True)
+    attention_chunk = local[num_tokens // 64 * 64 // (16 * blocks_per_chunk) :]
+    committed = set(scheduler._req_status[request.request_id].load_sources)
+    assert committed == set(full + attention_chunk)
+    load_keys = _chunked_local_load_keys(scheduler, request, num_tokens)
+    assert set(load_keys) == committed
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("blocks_per_chunk", [1, 3])
+def test_chunked_local_load_window_starts_at_the_attention_chunk(blocks_per_chunk):
+    _, new_scheduler = _chunked_local_tier(blocks_per_chunk)
+    window = new_scheduler().config.kv_group_configs[1].load_window_size_in_chunks
+    if blocks_per_chunk == 1:
+        # 64-token attention chunks over 16-token offload chunks
+        assert [window(n) for n in (64, 65, 80, 96, 127, 128)] == [0, 1, 1, 2, 4, 0]
+    else:
+        # 48-token offload chunks: 64 and 128 fall inside a chunk
+        assert [window(n) for n in (64, 96, 128, 129, 144)] == [0, 1, 0, 1, 1]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("before", ["missing", "pending"])
+def test_chunked_local_lookup_skips_chunks_before_the_attention_chunk(before):
+    """Only the attention chunk being read decides a chunked-local hit."""
+    manager, new_scheduler = _chunked_local_tier()
+    scheduler = new_scheduler()
+    request, full, local = _chunked_local_request(scheduler, 96)
+    # A 96-token hit reads the attention chunk local[4:6].
+    _store_chunks(manager, (full, 0), (local[4:], 4))
+    if before == "pending":
+        store = manager.prepare_store(
+            local[:4],
+            [16, 32, 48, 64],
+            ReqContext("producer"),
+            trigger=StoreTrigger.ON_COMPUTE,
+        )
+        assert store is not None
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (96, True)
+    committed = scheduler._req_status[request.request_id].load_sources
+    assert set(committed) == set(full + local[4:])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("num_local_stored", [0, 4])
+def test_chunked_local_lookup_on_an_attention_chunk_boundary_needs_no_chunks(
+    num_local_stored,
+):
+    """A hit that ends on an attention chunk boundary reads no chunked-local
+    chunk, so its zero load window is a full hit whatever the tier holds."""
+    manager, new_scheduler = _chunked_local_tier()
+    scheduler = new_scheduler()
+    request, full, local = _chunked_local_request(scheduler, 128)
+    # Nothing of the local group, or only its first attention chunk local[:4].
+    _store_chunks(manager, (full, 0), (local[:num_local_stored], 0))
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (128, True)
+    committed = scheduler._req_status[request.request_id].load_sources
+    assert set(committed) == set(full)
+    load_keys = _chunked_local_load_keys(scheduler, request, 128)
+    assert set(load_keys) == set(full)
+
+
+@pytest.mark.cpu_test
+def test_chunked_local_hit_survives_eviction_of_unread_chunks():
+    """A load refreshes only the chunks it reads, so the CPU tier evicts the
+    chunks before the attention chunk first. The next lookup of the same
+    prefix must not need them."""
+    # Room for exactly the 12 chunks of a 96-token prefix.
+    manager, new_scheduler = _chunked_local_tier(num_cpu_chunks=12)
+    scheduler = new_scheduler()
+    request, full, local = _chunked_local_request(scheduler, 96)
+    _store_chunks(manager, (full, 0), (local, 0))
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (96, True)
+    load_keys = _chunked_local_load_keys(scheduler, request, 96)
+    assert set(load_keys) == set(full + local[4:])
+    context = scheduler._req_status[request.request_id].make_req_context()
+    manager.complete_load(load_keys, context)
+
+    other = ReqContext("other")
+    positions = {make_offload_key(f"x{i}".encode(), 0): 16 * (i + 1) for i in range(4)}
+    store = manager.prepare_store(
+        list(positions),
+        list(positions.values()),
+        other,
+        trigger=StoreTrigger.ON_COMPUTE,
+    )
+    assert store is not None and set(store.evicted_keys) == set(local[:4])
+    manager.complete_store(
+        store.keys_to_store,
+        [positions[key] for key in store.keys_to_store],
+        other,
+        trigger=StoreTrigger.ON_COMPUTE,
+    )
+
+    # A new scheduler: the first one still counts its load as in flight.
+    scheduler = new_scheduler()
+    request, _, _ = _chunked_local_request(scheduler, 96)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (96, True)
 
 
 def _make_partial_tail_scheduler(
@@ -3048,6 +3285,19 @@ def _record_key_reports(manager: OffloadingManager) -> list[Any]:
 
 
 @pytest.mark.cpu_test
+def test_key_report_builds_no_keys_for_the_default_hook():
+    """The build count is the only observable of a lazy report: the lookup walk
+    builds the same keys anyway."""
+    scheduler, _, status, _ = _make_connector_over(CPUOffloadingManager(num_chunks=4))
+    with patch.object(
+        state_module, "make_offload_key", wraps=make_offload_key
+    ) as build:
+        scheduler._report_request_keys(status)
+    assert status.num_reported_hashes == 3
+    build.assert_not_called()
+
+
+@pytest.mark.cpu_test
 def test_gpu_hit_keys_are_reported_once_before_a_waiting_load():
     """The manager gets the keys of the GPU prefix, which the load leaves out,
     and committing the waiting plan again does not repeat any key."""
@@ -3066,7 +3316,9 @@ def test_gpu_hit_keys_are_reported_once_before_a_waiting_load():
         assert scheduler.get_num_new_matched_tokens(request, 16) == (None, False)
 
     assert events == [
-        [(b"h3", 0, 16), (b"h3", 1, 16), (b"h6", 0, 28), (b"h6", 1, 28)],
+        [(b"h3", 0, 16)],
+        [(b"h3", 1, 16)],
+        [(b"h6", 0, 28), (b"h6", 1, 28)],
         "commit",
         "commit",
     ]
@@ -3083,13 +3335,9 @@ def test_tail_that_ends_a_chunk_of_one_group_is_reported_once():
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (48, True)
     assert events == [
-        [
-            (b"h7", 0, 32),
-            (b"h3", 1, 16),
-            (b"h7", 1, 32),
-            (b"h11", 1, 48),
-            (b"h11", 0, 48),
-        ]
+        [(b"h7", 0, 32)],
+        [(b"h3", 1, 16), (b"h7", 1, 32), (b"h11", 1, 48)],
+        [(b"h11", 0, 48)],
     ]
 
 
@@ -3108,14 +3356,19 @@ def test_streaming_turn_reports_new_and_rewritten_keys():
     request.block_hashes += [BlockHash(f"h{i}".encode()) for i in range(7, 11)]
     assert scheduler.get_num_new_matched_tokens(request, 0) == (44, True)
     assert events == [
-        [(b"h7", 0, 32), (b"h7", 1, 32), (b"h10", 0, 44), (b"h10", 1, 44)]
+        [(b"h7", 0, 32)],
+        [(b"h7", 1, 32)],
+        [(b"h10", 0, 44), (b"h10", 1, 44)],
     ]
     events.clear()
 
     request.block_hashes[3:] = [BlockHash(f"new{i}".encode()) for i in range(3, 11)]
     assert scheduler.get_num_new_matched_tokens(request, 0) == (44, True)
-    chunks = [(b"new3", 0, 16), (b"new7", 0, 32), (b"new3", 1, 16), (b"new7", 1, 32)]
-    assert events == [[*chunks, (b"new10", 0, 44), (b"new10", 1, 44)]]
+    assert events == [
+        [(b"new3", 0, 16), (b"new7", 0, 32)],
+        [(b"new3", 1, 16), (b"new7", 1, 32)],
+        [(b"new10", 0, 44), (b"new10", 1, 44)],
+    ]
     events.clear()
 
     # A rewrite can also leave fewer hashes than were reported.
@@ -3124,7 +3377,9 @@ def test_streaming_turn_reports_new_and_rewritten_keys():
     request.block_hashes[3:] = [BlockHash(f"cut{i}".encode()) for i in range(3, 7)]
     assert scheduler.get_num_new_matched_tokens(request, 0) == (28, True)
     assert events == [
-        [(b"cut3", 0, 16), (b"cut3", 1, 16), (b"cut6", 0, 28), (b"cut6", 1, 28)]
+        [(b"cut3", 0, 16)],
+        [(b"cut3", 1, 16)],
+        [(b"cut6", 0, 28), (b"cut6", 1, 28)],
     ]
 
 
@@ -4124,7 +4379,9 @@ def test_handoff_reports_the_partial_tail_before_storing_it():
     )
     assert len(_partial_tail_store_jobs(scheduler, output)) == 1
     assert events == [
-        [(b"h3", 0, 16), (b"h3", 1, 16), (b"h6", 0, 28), (b"h6", 1, 28)],
+        [(b"h3", 0, 16)],
+        [(b"h3", 1, 16)],
+        [(b"h6", 0, 28), (b"h6", 1, 28)],
         "store",
     ]
 
@@ -6153,6 +6410,40 @@ def test_sliding_window_chunk_with_null_block_is_not_stored(
         decoded_tokens=[EOS_TOKEN_ID],
         expected_stored=((0, 0), (0, 1), (1, 0), (1, 1)),
     )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("chunk,stored_blocks", [([0, 0, 7, 8], 0), ([0, 6, 7, 8], 4)])
+def test_swa_store_with_different_chunk_sizes(chunk: list[int], stored_blocks: int):
+    config = create_vllm_config(
+        block_size=4,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"blocks_per_chunk": 4, "cpu_bytes_to_use": 1 << 24},
+    )
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=32,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                _swa_group(["a"], _full_attention_spec(12), sliding_window=5),
+                _swa_group(["b"], _full_attention_spec(8), sliding_window=5),
+            ],
+        )
+    )
+    spec = CPUOffloadingSpec(build_offloading_config(config, kv_cache_config))
+    scheduler = OffloadingConnectorScheduler(spec, config, kv_cache_config)
+
+    # B's 32-token chunks can end a hit at 64, 16 tokens into A's chunk [48, 96).
+    # A needs [60, 64) in its second block, so only the first can be null.
+    request = _make_real_partial_tail_request(scheduler, "req", 96)
+    output = SchedulerOutput.make_empty()
+    _schedule_new_request(output, request, ([0] * 4 + chunk, list(range(9, 21))), 96)
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [job] = meta.store_jobs.values()
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.group_sizes[0] == stored_blocks
 
 
 def test_single_block_window_retries_last_store(request_runner):
