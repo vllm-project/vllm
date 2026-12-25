@@ -191,13 +191,12 @@ class ECTieringManager:
 
     def select_weight_version(self, weight_version: str) -> None:
         """Derive keys from the original configuration, independent of update order."""
-        if weight_version.strip():
-            self._namespace_digest = hash_factors(
-                {
-                    "namespace": self._base_namespace_digest,
-                    "weight_version": weight_version,
-                }
-            )
+        self._namespace_digest = hash_factors(
+            {
+                "namespace": self._base_namespace_digest,
+                "weight_version": weight_version,
+            }
+        )
 
     def reset(self) -> None:
         """Stop promoting encodings from before a weight update.

@@ -1279,6 +1279,14 @@ class EngineCore:
     def set_weight_version(self, weight_version: str) -> None:
         connector = self.scheduler.get_ec_connector()
         if connector is not None and connector.select_weight_version is not None:
+            if not isinstance(weight_version, str) or not weight_version.strip():
+                raise ValueError("weight_version must be a non-empty string")
+            # The unfinished-request count excludes requests retained by a pause.
+            if self.batch_queue or any(self.scheduler.get_request_counts()):
+                raise RuntimeError(
+                    "Changing the encoder cache weight version requires all requests "
+                    "to finish or be aborted first"
+                )
             self.reset_encoder_cache()
             connector.select_weight_version(weight_version)
         self._weight_version = weight_version

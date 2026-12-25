@@ -208,7 +208,9 @@ def test_filesystem_entry_survives_restart_and_is_promoted(
 
 
 @pytest.fixture
-def reset_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def reset_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+):
     if not current_platform.is_cuda() or current_platform.device_count() < 1:
         pytest.skip("Requires one CUDA GPU")
 
@@ -222,6 +224,10 @@ def reset_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "multi_modal_uuids": {"image": [_ITEM_UUID]},
     }
     params = SamplingParams(max_tokens=16, temperature=0, seed=0)
+    ec_config = json.loads(_ec_config(cache_root))
+    if initial_version := getattr(request, "param", None):
+        fs_config = ec_config["ec_connector_extra_config"]["secondary_tiers"][0]
+        fs_config["initial_weight_version"] = initial_version
     llm = LLM(
         model=MODEL,
         dtype="bfloat16",
@@ -230,11 +236,38 @@ def reset_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         gpu_memory_utilization=0.8,
         enforce_eager=True,
         enable_prefix_caching=False,
-        ec_transfer_config=ECTransferConfig(**json.loads(_ec_config(cache_root))),
+        ec_transfer_config=ECTransferConfig(**ec_config),
     )
     [first] = llm.generate(prompt, params, use_tqdm=False)
     _wait_for_entries(cache_root)
     return llm, prompt, params, first
+
+
+@pytest.mark.parametrize("reset_case", ["run-a/41"], indirect=True)
+def test_weight_version_requires_idle_encoder_cache(reset_case) -> None:
+    llm, prompt, _, _ = reset_case
+    engine = llm.llm_engine
+    client: Any = engine.engine_core
+    core = client.engine_core
+    llm.update_weight_version("run-a/41")
+    engine.add_request(
+        "kept-request", prompt, SamplingParams(min_tokens=4, max_tokens=4)
+    )
+    engine.step()
+    assert engine.has_unfinished_requests()
+    core.pause_scheduler(mode="keep", clear_cache=False)
+    with pytest.raises(RuntimeError, match="requires all requests"):
+        llm.update_weight_version("run-a/42")
+    assert llm.get_weight_version() == "run-a/41"
+
+    engine.abort_request(["kept-request"])
+    with pytest.raises(ValueError, match="weight_version must be a non-empty string"):
+        llm.update_weight_version(" ")
+    assert llm.get_weight_version() == "run-a/41"
+
+    llm.update_weight_version("run-a/42")
+    assert llm.get_weight_version() == "run-a/42"
+    core.resume_scheduler()
 
 
 def test_cache_reset_during_filesystem_read_keeps_request_running(reset_case) -> None:

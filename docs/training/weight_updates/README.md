@@ -237,10 +237,13 @@ sharing without changing the reported model version. Only enable this
 when each ID identifies immutable weights across all engines and restarts
 using the directory. A step number alone can collide across training runs.
 
-Pause generation before changing weights. After loading the next checkpoint,
+Before changing weights on a serving engine, pause with `mode="wait"` to drain
+requests or `mode="abort"` to abort them. After loading the next checkpoint,
 call `finish_weight_update(weight_version="run-a/42")` before resuming.
 With sharing enabled, both this call and `update_weight_version("run-a/42")`
-clear local encoder state and select files for that version. The latter
+clear local encoder state and select files for that version. Version IDs must
+contain a non-whitespace character. Cache selection requires an idle engine,
+including after `mode="keep"` if it retained requests. `update_weight_version()`
 does not load weights. Only select a version that matches the loaded weights.
 
 If you omit the version, `finish_weight_update()` leaves cache selection
