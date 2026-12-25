@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from vllm.exceptions import VLLMValidationError
+from vllm.renderers.params import validate_chat_template_type
 
 
 def has_request_chat_template(
@@ -21,10 +22,8 @@ def validate_chat_template(
     chat_template: Path | str | None, *, check_path: bool = True
 ) -> None:
     """Raises if the provided chat template appears invalid."""
-    if chat_template is None:
-        return
-
-    if not check_path and isinstance(chat_template, (Path, str)):
+    validate_chat_template_type(chat_template)
+    if not check_path or chat_template is None:
         return
 
     if isinstance(chat_template, Path) and not chat_template.exists():
@@ -49,12 +48,6 @@ def validate_chat_template(
                     f"Tried: {chat_template} and {builtin_template_path}",
                     parameter="chat_template",
                 )
-
-    else:
-        raise VLLMValidationError(
-            f"{type(chat_template)} is not a valid chat template type",
-            parameter="chat_template",
-        )
 
 
 def _load_chat_template(
