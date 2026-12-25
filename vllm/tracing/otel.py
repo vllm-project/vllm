@@ -205,6 +205,7 @@ def manual_instrument_otel(
         span.end(end_time=end_time)
     else:
         span.end()
+    return trace.set_span_in_context(span)  # ty: ignore[missing-union-attribute]
 
 
 def _get_smart_context() -> Context | None:

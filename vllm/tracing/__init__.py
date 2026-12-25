@@ -134,6 +134,10 @@ def instrument_manual(
         context: Optional trace context (e.g., from extract_trace_context).
         kind: Optional SpanKind (e.g., SpanKind.SERVER).
 
+    Returns:
+        A context to pass as `context` to parent further spans on this one,
+        or None if no tracing backend is available.
+
     """
     is_available, _, _, _, manual_instrument_fn = _REGISTERED_TRACING_BACKENDS["otel"]
     if is_available():

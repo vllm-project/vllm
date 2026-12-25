@@ -51,8 +51,10 @@
     In the search pane, select `vllm-server` service and hit `Find Traces`. You should get a list of traces, one for each request.
     ![Traces](https://i.imgur.com/GYHhFjo.png)
 
-1. Clicking on a trace will show its spans and their tags. In this demo, each trace has 2 spans. One from the dummy client containing the prompt text and one from vLLM containing metadata about the request.
+1. Clicking on a trace will show its spans and their tags. In this demo, each trace has a span from the dummy client containing the prompt text and an `llm_request` span from vLLM containing metadata about the request.
 ![Spans details](https://i.imgur.com/OPf6CBL.png)
+
+    The `llm_request` span has a child span for each phase the request went through, back to back: `vllm.queue`, `vllm.prefill` and `vllm.decode`. When the request is preempted, the interrupted phase is tagged `vllm.preempted` and followed by another `vllm.queue` and a `vllm.prefill` tagged `vllm.prefill.recompute`.
 
 ## Exporter Protocol
 

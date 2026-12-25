@@ -4,7 +4,13 @@ import pytest
 from prometheus_client import CollectorRegistry
 
 from vllm.config import SpeculativeConfig
-from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
+from vllm.v1.engine import (
+    EngineCoreEvent,
+    EngineCoreEventType,
+    EngineCoreOutput,
+    EngineCoreOutputs,
+    FinishReason,
+)
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.metrics.iteration_workload import (
     QueuedWorkload,
@@ -21,6 +27,7 @@ from vllm.v1.metrics.stats import (
     PrefillStats,
     PrefixCacheStats,
     PromptTokenStats,
+    RequestPhaseEvent,
     RequestStateStats,
     SchedulerIterationDetails,
     SchedulerStats,
@@ -503,3 +510,46 @@ def test_engine_core_watermarking_overrides_frontend_flag(frontend, reported):
         lora_name=None,
     )
     assert req_stats.is_watermarked == (frontend if reported is None else reported)
+
+
+@pytest.mark.parametrize("tracing", [True, False])
+def test_phase_events_recorded_only_when_tracing(tracing):
+    """Tracing gets every phase boundary, including the reprefill after a
+    preemption and the final output; without tracing nothing is recorded and
+    stats are unchanged."""
+    req_stats = RequestStateStats(phase_events=[] if tracing else None)
+    lora_states = LoRARequestStates()
+    E = EngineCoreEventType
+    steps = [
+        (2.0, [(E.QUEUED, 1.0), (E.SCHEDULED, 1.5)], True),
+        (2.5, None, False),
+        (4.5, [(E.PREEMPTED, 3.0), (E.SCHEDULED, 4.0)], False),
+        (5.0, None, False),
+    ]
+    for ts, events, is_prefilling in steps:
+        output = EngineCoreOutput(
+            request_id="r",
+            new_token_ids=[1],
+            finish_reason=FinishReason.LENGTH if ts == 5.0 else None,
+            events=events and [EngineCoreEvent.new_event(t, s) for t, s in events],
+        )
+        IterationStats().update_from_output(
+            output, ts, is_prefilling, req_stats, lora_states, None
+        )
+
+    P = RequestPhaseEvent
+    assert req_stats.phase_events == (
+        [
+            (P.QUEUED, 1.0),
+            (P.SCHEDULED, 1.5),
+            (P.FIRST_OUTPUT, 2.0),
+            (P.PREEMPTED, 3.0),
+            (P.SCHEDULED, 4.0),
+            (P.FIRST_OUTPUT, 4.5),
+            (P.FINISHED, 5.0),
+        ]
+        if tracing
+        else None
+    )
+    assert (req_stats.scheduled_ts, req_stats.first_token_ts) == (1.5, 2.0)
+    assert (req_stats.last_token_ts, req_stats.num_preemptions) == (5.0, 1)

@@ -198,7 +198,8 @@ The events are:
 
 - `QUEUED` - when the request was received by the engine core and
   added to the scheduler queue.
-- `SCHEDULED` - when the request was first scheduled for execution.
+- `SCHEDULED` - when the request was scheduled for execution, again
+  each time it is rescheduled after a preemption.
 - `PREEMPTED` - the request has been put back in the waiting queue
   in order to make room for other requests to complete. It will be
   re-scheduled in future and re-start its prefill phase.
@@ -209,12 +210,11 @@ The events are:
 
 And the calculated intervals are:
 
-- Queue interval - between `QUEUED` and most recent `SCHEDULED`.
-- Prefill interval - between most recent `SCHEDULED` and the subsequent
-  first `NEW_TOKENS`.
-- Decode interval - between first (after the most recent `SCHEDULED`) and
-  last `NEW_TOKENS`.
-- Inference interval - between most recent `SCHEDULED` and last `NEW_TOKENS`.
+- Queue interval - between `QUEUED` and the first `SCHEDULED`.
+- Prefill interval - between the first `SCHEDULED` and the first
+  `NEW_TOKENS`.
+- Decode interval - between the first and last `NEW_TOKENS`.
+- Inference interval - between the first `SCHEDULED` and last `NEW_TOKENS`.
 - Inter-token interval - between successive `NEW_TOKENS`.
 
 Put another way:
@@ -241,6 +241,19 @@ is possible), we consider the preemption as affecting the
 time-to-first-token and prefill intervals.
 
 ![Interval calculations - preempted prefill](../assets/design/metrics/intervals-3.png)
+
+Traces keep the breakdown that these intervals fold away: the
+`llm_request` span has a child span per phase the request went through
+(`vllm.queue`, `vllm.prefill`, `vllm.decode`), so a preemption shows up
+as the interrupted phase tagged `vllm.preempted`, followed by another
+queue span and a prefill span tagged `vllm.prefill.recompute`.
+With disaggregated prefill, a decode instance emits `SCHEDULED` only once
+the remote KV cache has arrived, so its queue span (and queue interval)
+includes the KV transfer and its prefill span covers just the first step.
+A streaming-input session has these spans for each input chunk, with the
+idle time between chunks left uncovered. Past `VLLM_TRACE_MAX_PHASE_SPANS`
+(128 by default) the rest of the request is one `vllm.remaining_phases`
+span; setting it to 0 turns phase spans off.
 
 ### Frontend Stats Collection
 
