@@ -462,6 +462,8 @@ def sparse_attn_indexer_kpool(
                     topk_indices_buffer[
                         chunk.token_start : chunk.token_end, : expanded.shape[-1]
                     ] = expanded
+            # Free this chunk's logits before the next chunk allocates its own.
+            del logits
 
     if has_decode:
         decode_metadata = attn_metadata_narrowed.decode
