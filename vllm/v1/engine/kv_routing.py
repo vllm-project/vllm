@@ -139,8 +139,7 @@ def get_kv_routing_capabilities(
 
     drafts = scheduler.num_spec_tokens
     spec = config.speculative_config
-    skip_verification = spec is not None and spec.prefill_skip_draft_verification
-    if skip_verification:
+    if spec is not None and spec.prefill_skip_draft_verification:
         # A P/D producer schedules zero drafts but may keep the decoder's
         # lookahead. Schema v1 requires a draft count for those hashes.
         transfer = config.kv_transfer_config
@@ -184,8 +183,6 @@ def get_kv_routing_capabilities(
         "declared_groups": len(groups),
         "groups": groups,
     }
-    if skip_verification:
-        report["prefill_skip_draft_verification"] = True
     # A custom connector can use a built-in name or change the prefill cutoff.
     connector = scheduler.get_kv_connector()
     if ready.kv_connectors == ["MooncakeStoreConnector"]:

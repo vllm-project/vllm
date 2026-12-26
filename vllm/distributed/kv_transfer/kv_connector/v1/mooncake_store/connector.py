@@ -271,12 +271,10 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
     ) -> None:
         owner = metadata.get((0, 0))
+        extra = self._kv_transfer_config.kv_connector_extra_config
         self.lookup_metadata = None
         if (
-            self._kv_transfer_config.kv_connector_extra_config.get(
-                "advertise_store_lookup_layout"
-            )
-            is True
+            extra.get("advertise_store_lookup_layout") is True
             and self.connector_scheduler is not None
             and self.connector_scheduler.enable_lookup
             and len(metadata) == 1
@@ -414,12 +412,8 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector_worker.get_mem_pool_context()
 
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
-        if (
-            self.connector_worker is not None
-            and self.connector_worker.store is not None
-        ):
-            return self.connector_worker.lookup_metadata
-        return None
+        worker = self.connector_worker
+        return worker.lookup_metadata if worker and worker.store is not None else None
 
     def register_kv_caches(self, kv_caches: KVCacheMapping):
         assert self.connector_worker is not None

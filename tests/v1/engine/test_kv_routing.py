@@ -143,7 +143,6 @@ def test_kv_routing_speculative_policy(routing_engine, lookahead, scheduled, bac
     assert report["speculative_tokens"] == (3 if lookahead else scheduled)
     assert report["hash_lookahead_tokens"] == lookahead
     assert scheduler.num_spec_tokens == scheduled
-    assert report.get("prefill_skip_draft_verification", False) == (scheduled == 0)
     if backoff is not None:
         assert report["prefill_backoff"] == {
             "min_tokens": backoff[0],
