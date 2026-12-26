@@ -1567,6 +1567,16 @@ class ToolArgCoercionTest(unittest.TestCase):
         self.assertEqual(_coerce("5", ("integer", "null")), 5)
         self.assertIsNone(_coerce("null", ("integer", "null")))
 
+    def test_coerce_string_before_scalar_types_keeps_raw_text(self):
+        self.assertEqual(_coerce("007", ("string", "integer")), "007")
+        self.assertEqual(_coerce("1.50", ("string", "number")), "1.50")
+        self.assertEqual(_coerce("true", ("string", "boolean")), "true")
+        self.assertIsNone(_coerce("null", ("string", "null")))
+        self.assertEqual(_coerce("wake up", ("string", "null")), "wake up")
+        # The coercing type still wins when it is declared before `string`.
+        self.assertEqual(_coerce("007", ("integer", "string")), 7)
+        self.assertEqual(_coerce("true", ("boolean", "string")), True)
+
     def test_coerce_booleans_match_bool_parser(self):
         # Accept the same literals as the `bool` content parser, case-insensitively.
         for raw, expected in [("true", True), ("True", True), ("1", True), ("false", False), ("0", False)]:
@@ -1602,8 +1612,22 @@ class ToolArgCoercionTest(unittest.TestCase):
         self.assertEqual(_schema_types({"anyOf": [{"type": "boolean"}, {"type": "string"}]}), ("boolean", "string"))
         self.assertEqual(_schema_types({"oneOf": [{"type": "number"}, {"type": "null"}]}), ("number", "null"))
         self.assertEqual(_schema_types({"type": "integer", "nullable": True}), ("integer", "null"))
+        self.assertEqual(_schema_types({"type": "string", "nullable": True}), ("string", "null"))
         # Undescribed parameters resolve to no candidate types, making coercion a no-op.
         self.assertEqual(_schema_types({"description": "no type"}), ())
+
+    def test_schema_types_preserves_string_first_union_order(self):
+        self.assertEqual(
+            _schema_types({"type": ["string", "integer"]}), ("string", "integer")
+        )
+        self.assertEqual(
+            _schema_types({"anyOf": [{"type": "string"}, {"type": "boolean"}]}),
+            ("string", "boolean"),
+        )
+        self.assertEqual(
+            _schema_types({"oneOf": [{"type": "string"}, {"type": "number"}]}),
+            ("string", "number"),
+        )
 
     def test_parse_response_tools_coerces_xml_inline_string_args(self):
         # Without a value_parser, xml-inline argument bodies stay strings; tools= casts them.
@@ -1616,6 +1640,34 @@ class ToolArgCoercionTest(unittest.TestCase):
         tools = _set_alarm_tools(hour={"oneOf": [{"type": "integer"}, {"type": "null"}]})
         parsed = parse_response(_SET_ALARM_CALL, _XML_STRING_ARGS_TEMPLATE, prefix="", tools=tools)
         self.assertEqual(_first_tool_args(parsed)["hour"], 7)
+
+    def test_parse_response_tools_keeps_string_first_union_args(self):
+        tools = _set_alarm_tools(
+            hour={"type": ["string", "integer"]},
+            enabled={"anyOf": [{"type": "string"}, {"type": "boolean"}]},
+        )
+        model_out = (
+            "<tool_call>\n<function=set_alarm>\n"
+            "<parameter=hour>\n007\n</parameter>\n"
+            "<parameter=enabled>\ntrue\n</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        parsed = parse_response(
+            model_out, _XML_STRING_ARGS_TEMPLATE, prefix="", tools=tools
+        )
+        self.assertEqual(_first_tool_args(parsed), {"hour": "007", "enabled": "true"})
+
+    def test_parse_response_tools_casts_nullable_string_null(self):
+        tools = _set_alarm_tools(label={"type": "string", "nullable": True})
+        model_out = (
+            "<tool_call>\n<function=set_alarm>\n"
+            "<parameter=label>\nnull\n</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        parsed = parse_response(
+            model_out, _XML_STRING_ARGS_TEMPLATE, prefix="", tools=tools
+        )
+        self.assertIsNone(_first_tool_args(parsed)["label"])
 
     def test_streaming_tools_coerces_on_region_close(self):
         # Coercion must land on the region_close event during feed(), not only after finalize().

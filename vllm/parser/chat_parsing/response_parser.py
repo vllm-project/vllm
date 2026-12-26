@@ -47,7 +47,14 @@ def _schema_types(schema: Any) -> tuple[str, ...]:
 
 
 def _coerce(raw: str, types: tuple[str, ...]) -> Any:
+    string_seen = False
     for type_name in types:
+        if type_name == "string":
+            string_seen = True
+            continue
+        if string_seen and type_name in ("integer", "number", "boolean"):
+            # `string` keeps text over scalar casts; null/object/array still apply.
+            continue
         try:
             if type_name == "integer":
                 try:
