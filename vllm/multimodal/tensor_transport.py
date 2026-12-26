@@ -8,7 +8,14 @@ import hashlib
 import weakref
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from concurrent.futures import Executor
 from typing import Any, Literal, Protocol, TypeVar
 from urllib.parse import urlsplit
@@ -326,16 +333,25 @@ async def run_in_read_slot(
     thread keeps running.
     """
     await semaphore.acquire()
+    return await asyncio.shield(_start(fn, reservation, executor, semaphore))
+
+
+def _start(
+    fn: Callable[[], _T],
+    reservation: MMTensorReservation | None,
+    executor: Executor | None,
+    taken_slot: asyncio.Semaphore,
+) -> asyncio.Future[_T]:
     try:
         future = asyncio.get_running_loop().run_in_executor(executor, fn)
     except BaseException:
-        semaphore.release()
+        taken_slot.release()
         raise
     if reservation is not None:
         reservation.hold()
 
     def release(done: asyncio.Future[_T]) -> None:
-        semaphore.release()
+        taken_slot.release()
         if reservation is not None:
             reservation.release()
         if not done.cancelled():
@@ -343,7 +359,61 @@ async def run_in_read_slot(
             done.exception()
 
     future.add_done_callback(release)
-    return await asyncio.shield(future)
+    return future
+
+
+class MMTensorReadSlots(asyncio.Semaphore):
+    """A semaphore whose next release can be awaited without queueing."""
+
+    def __init__(self, value: int) -> None:
+        super().__init__(value)
+        self._next_release: asyncio.Future[None] | None = None
+
+    def release(self) -> None:
+        super().release()
+        if self._next_release is not None:
+            self._next_release.set_result(None)
+            self._next_release = None
+
+    def next_release(self) -> asyncio.Future[None]:
+        if self._next_release is None:
+            self._next_release = asyncio.get_running_loop().create_future()
+        return self._next_release
+
+
+async def run_in_read_slots(
+    slots: MMTensorReadSlots,
+    fns: Sequence[Callable[[], _T]],
+    reservation: MMTensorReservation | None = None,
+    executor: Executor | None = None,
+) -> list[_T]:
+    """Run each of one request's `fns` like `run_in_read_slot`, returning
+    their results in order.
+
+    The first one waits for a slot like any other read, and so does a later
+    one while none of the request's reads is running. Otherwise a later one
+    starts only while a slot is free and no other read is waiting, so a
+    request with many objects never queues ahead of other requests. Once one
+    is seen to fail, no further ones start, and the first failure in order is
+    raised after the started ones finish.
+    """
+    reads: list[asyncio.Future[_T]] = []
+    for fn in fns:
+        while (running := [r for r in reads if not r.done()]) and slots.locked():
+            await asyncio.wait(
+                [*running, slots.next_release()], return_when=asyncio.FIRST_COMPLETED
+            )
+        if any(r.done() and r.exception() is not None for r in reads):
+            break
+        await slots.acquire()
+        reads.append(_start(fn, reservation, executor, slots))
+    results = await asyncio.gather(*map(asyncio.shield, reads), return_exceptions=True)
+    items: list[_T] = []
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+        items.append(result)
+    return items
 
 
 def verify_mm_tensor_digest(payload: bytes, expected_digest: str) -> bool:

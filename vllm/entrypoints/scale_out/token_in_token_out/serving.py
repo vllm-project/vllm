@@ -69,11 +69,13 @@ from vllm.multimodal.s3_transport import S3MMReader
 from vllm.multimodal.tensor_transport import (
     MMTensorMemoryBudget,
     MMTensorReader,
+    MMTensorReadSlots,
     MMTensorReservation,
     MMTensorTransportError,
     MultiStoreMMReader,
     ReleasingStream,
     run_in_read_slot,
+    run_in_read_slots,
     validate_mm_tensor_request_size,
 )
 from vllm.outputs import RequestOutput
@@ -157,7 +159,7 @@ class _MMTensorRefs:
         if config.azure_allowed_uri_prefix:
             readers["az"] = AzureBlobMMReader(config)
         self.reader: MMTensorReader = MultiStoreMMReader(readers)
-        self.read_slots = asyncio.Semaphore(config.max_concurrent_reads)
+        self.read_slots = MMTensorReadSlots(config.max_concurrent_reads)
         # Own threads, so slow reads don't hold the loop's default executor.
         self.read_executor = ThreadPoolExecutor(
             max_workers=config.max_concurrent_reads,
@@ -764,12 +766,31 @@ class ServingTokens(GenerateBaseServing):
 
                 reservations.append(reservation)
                 try:
+                    modality_refs = [
+                        (modality, ref)
+                        for modality, refs in (features.kwargs_refs or {}).items()
+                        for ref in refs
+                        if ref is not None
+                    ]
+                    items = await run_in_read_slots(
+                        tensor_refs.read_slots,
+                        [
+                            partial(self._load_external_mm_item, modality, ref)
+                            for modality, ref in modality_refs
+                        ],
+                        reservation,
+                        tensor_refs.read_executor,
+                    )
+                    loaded = {
+                        id(ref): item
+                        for (_, ref), item in zip(modality_refs, items, strict=True)
+                    }
                     mm_kwargs = await run_in_read_slot(
                         tensor_refs.read_slots,
                         partial(
                             mm_kwargs_from_features,
                             features,
-                            reference_loader=self._load_external_mm_item,
+                            reference_loader=lambda _, ref: loaded[id(ref)],
                         ),
                         reservation,
                         tensor_refs.read_executor,

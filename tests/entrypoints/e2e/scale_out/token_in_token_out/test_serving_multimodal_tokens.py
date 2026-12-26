@@ -786,14 +786,14 @@ async def test_content_parts_streaming(client, test_image):
 
 
 def _upload_processed_image(
-    s3_store, render_data: dict, key_dir: str = "", **extra_tensors
+    s3_store, render_data: dict, key_dir: str = "", index: int = 0, **extra_tensors
 ) -> dict:
     """Store the rendered item's tensors with their batch dimension.
 
     Returns its `kwargs_refs` entry.
     """
     _, objects = s3_store
-    item = decode_mm_kwargs_item(render_data["features"]["kwargs_data"]["image"][0])
+    item = decode_mm_kwargs_item(render_data["features"]["kwargs_data"]["image"][index])
     tensors = {}
     for name, elem in item.items():
         data = elem.data
@@ -975,6 +975,40 @@ async def test_kwargs_refs_are_read_concurrently(client, s3_store, test_image):
 
     for gen_resp in await asyncio.gather(generate(), generate()):
         gen_resp.raise_for_status()
+
+
+@pytest.mark.skip_rust_frontend(
+    "does not implement --mm-tensor-refs-config (S3 kwargs_refs)"
+)
+@pytest.mark.asyncio
+async def test_kwargs_refs_of_one_request_are_read_concurrently(
+    client, s3_store, test_image
+):
+    """One request's references must be able to download at the same time.
+
+    Each GET blocks until the other one arrives, so reading the request's
+    objects one after another times out.
+    """
+    data_url = encode_image_url(test_image, format="PNG")
+    render_data = await _render_image_prompt(client, data_url, data_url)
+    features = render_data["features"]
+    references = [
+        _upload_processed_image(s3_store, render_data, "concurrent/", index=i)
+        for i in range(2)
+    ]
+    gen_resp = await client.post(
+        GEN_ENDPOINT,
+        json={
+            "token_ids": render_data["token_ids"],
+            "features": {
+                "mm_hashes": {"image": [f"ref-{uuid.uuid4().hex}" for _ in range(2)]},
+                "mm_placeholders": features["mm_placeholders"],
+                "kwargs_refs": {"image": references},
+            },
+            "sampling_params": {"max_tokens": 1},
+        },
+    )
+    gen_resp.raise_for_status()
 
 
 @pytest.mark.skip_rust_frontend(
