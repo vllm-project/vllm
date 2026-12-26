@@ -1208,6 +1208,10 @@ class Scheduler(SchedulerInterface):
             max_async_kv_loads = (
                 self.scheduler_config.max_async_kv_loads_per_step or float("inf")
             )
+            # Connectors need the lookup even for a prefill that is deferred.
+            skip_deferred_lookups = (
+                defer_prefills and self.connector is None and self.ec_connector is None
+            )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
             while True:
@@ -1280,6 +1284,13 @@ class Scheduler(SchedulerInterface):
                         # hash. Recomputing KV must use the current token sequence.
                         request.block_hashes.clear()
                         request.update_block_hashes()
+                    if (
+                        skip_deferred_lookups
+                        and (request.num_tokens - 1) % self.hash_block_size
+                    ):
+                        # Hits end on hash block boundaries, so none leaves a
+                        # single token: the prefill is deferred below anyway.
+                        break
                     did_prefix_cache_lookup = True
                     max_cache_hit_length = (
                         self.aux_output_connector.max_cache_hit(request)

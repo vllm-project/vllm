@@ -1580,6 +1580,45 @@ def test_schedule_prefills_gating(has_running: bool):
     assert any(r.req_id == "new0" for r in output.scheduled_new_reqs)
 
 
+@pytest.mark.parametrize("num_tokens, one_token_left", [(97, True), (98, False)])
+def test_throttled_step_prefix_lookup(num_tokens: int, one_token_left: bool):
+    """A throttled step admits a prefix hit that leaves one token, and does not look
+    up a prompt whose length rules that out."""
+    scheduler = create_scheduler(enable_prefix_caching=True)
+    decoding, waiting = create_requests(
+        2, num_tokens=num_tokens, same_prompt=True, req_ids=["decoding", "waiting"]
+    )
+    scheduler.add_request(decoding)
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=["decoding"],
+            sampled_token_ids=[[0]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    scheduler.add_request(waiting)
+
+    manager = scheduler.kv_cache_manager
+    # Its max_cache_hit walks the cached prefix too.
+    connector = scheduler.aux_output_connector = _aux_output_connector(scheduler)
+    with (
+        patch.object(
+            manager, "get_computed_blocks", wraps=manager.get_computed_blocks
+        ) as lookup,
+        patch.object(
+            connector, "max_cache_hit", wraps=connector.max_cache_hit
+        ) as aux_lookup,
+    ):
+        output = scheduler.schedule(throttle_prefills=True)
+
+    assert ("waiting" in output.num_scheduled_tokens) == one_token_left
+    assert lookup.called == one_token_left
+    assert aux_lookup.called == one_token_left
+
+
 def _setup_cache_aware(num_tokens: int = 48, **kwargs):
     """A scheduler where `warm`'s prompt is already cached and `cold`'s is not.
 
