@@ -629,13 +629,14 @@ def _nixl_config_for_extensible_kv_cache(
 @pytest.mark.parametrize("driver", [None, "plugin.VmmDriver"])
 def test_extensible_kv_cache_platform_driver(monkeypatch, driver):
     from vllm.config import VllmConfig
-    from vllm.platforms.interface import Platform
+    from vllm.platforms.interface import Platform, PlatformEnum
 
     config = _nixl_config_for_extensible_kv_cache(
         monkeypatch, rocm=False, requested=None, imex_channel=True
     )
     config.kv_transfer_config = None
     platform = Platform()
+    platform._enum = PlatformEnum.OOT
     platform.device_type = "custom"
     monkeypatch.setattr(platform, "get_vmm_driver_cls", lambda: driver)
     monkeypatch.setattr("vllm.platforms.current_platform", platform)
