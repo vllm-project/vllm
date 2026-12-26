@@ -124,6 +124,7 @@ class MqaLogits:
         candidate_block: int = 0,
         group: int = 1,
         fp8: bool = False,
+        routed_group: int = 0,
     ):
         assert heads % 16 == 0 and heads <= MAX_HEADS
         assert group == 1 or (paged and group * heads <= THREADS)
@@ -139,6 +140,9 @@ class MqaLogits:
         self.candidate_block = candidate_block
         # FP8 keys and queries in place of MXFP4.
         self.fp8 = fp8
+        self.routed_group = routed_group
+        self.scatter = routed_group != 0 and candidate_block != 0
+        assert routed_group == 0 or (paged and not fp8)
 
     @cute.jit
     def __call__(
@@ -163,6 +167,7 @@ class MqaLogits:
         next_n: Int32,
         candidate_stride: Int32,
         candidate_count: Int32,
+        route_threshold: Int32,
         stream: cuda.CUstream,
     ):
         atom = cute.make_composed_layout(
@@ -212,6 +217,7 @@ class MqaLogits:
             next_n,
             candidate_stride,
             candidate_count,
+            route_threshold,
             q_layout,
             k_layout,
             store,
@@ -240,6 +246,7 @@ class MqaLogits:
         next_n: Int32,
         candidate_stride: Int32,
         candidate_count: Int32,
+        route_threshold: Int32,
         q_layout: cute.ComposedLayout,
         k_layout: cute.ComposedLayout,
         store: cute.TiledCopy,
@@ -272,13 +279,15 @@ class MqaLogits:
             # The listed blocks' keys.
             length = cutlass.min(candidate_count, (length + block - 1) // block) * block
             row_lengths[0] = length
-            if split == 0 and tid == 0:
+            if cutlass.const_expr(not self.scatter) and split == 0 and tid == 0:
                 store_u32(compact_lens + Int64(row) * 4, Uint32(length))
         tiles = (length + KEYS - 1) // KEYS
         per_cta = (tiles + splits - 1) // splits
         tile_begin = split * per_cta
         tile_end = cutlass.min(tile_begin + per_cta, tiles)
-        if tile_begin < tile_end:
+        if tile_begin < tile_end and self.should_score_group(
+            row_ends, row, route_threshold
+        ):
             smem = cutlass.utils.SmemAllocator()
             storage = smem.allocate(Storage)
             sQ = storage.q.get_tensor(q_layout)
@@ -334,9 +343,10 @@ class MqaLogits:
 
             tKsK = thr_store.partition_D(sK)
             rK = cute.make_rmem_tensor_like(tKsK, BFloat16)
+            output_width = out_stride if cutlass.const_expr(self.scatter) else length
             gOut = cute.make_tensor(
                 out + Int64(row) * Int64(out_stride),
-                cute.make_layout((group, length), stride=(out_stride, 1)),
+                cute.make_layout((group, output_width), stride=(out_stride, 1)),
             )
             request = row // next_n
             lane = tid % 32
@@ -445,8 +455,34 @@ class MqaLogits:
                                 total = total * scale
                                 if scale == Float32(0.0):
                                     total = Float32(float("-inf"))
-                            gOut[r, key] = total
+                            if cutlass.const_expr(self.scatter):
+                                if scale != Float32(0.0):
+                                    listed = load_s32(
+                                        candidates
+                                        + (Int64(row) * candidate_stride + key // block)
+                                        * 4
+                                    )
+                                    gOut[0, listed * block + key % block] = total
+                            else:
+                                gOut[r, key] = total
                 cute.arch.barrier()
+
+    @cute.jit
+    def should_score_group(self, row_ends: Int64, row: Int32, threshold: Int32) -> bool:
+        if cutlass.const_expr(self.routed_group == 0):
+            return True
+        else:
+            first = row // self.routed_group * self.routed_group
+            compact = True
+            for offset in cutlass.range_constexpr(self.routed_group):
+                compact = (
+                    compact
+                    and load_s32(row_ends + Int64(first + offset) * 4) >= threshold
+                )
+            if cutlass.const_expr(self.scatter):
+                return compact
+            else:
+                return not compact
 
 
 def _fake(dtype: type[cutlass.Numeric], align: int):
@@ -469,12 +505,13 @@ def _kernel(
     candidate_block: int = 0,
     group: int = 1,
     fp8: bool = False,
+    routed_group: int = 0,
 ):
     """`MqaLogits` compiled for a device, key source, head count, candidate
     block size (0: dense rows), row group and key format."""
     with torch.accelerator.device_index(device_index):
         return cute.compile(
-            MqaLogits(paged, heads, candidate_block, group, fp8),
+            MqaLogits(paged, heads, candidate_block, group, fp8, routed_group),
             Int64(0),
             Int64(0),
             _fake(Float32, 4),
@@ -482,7 +519,7 @@ def _kernel(
             *(Int64(0),) * 7,
             *(Int32(1),) * 5,
             Int64(1),
-            *(Int32(1),) * 3,
+            *(Int32(1),) * 4,
             make_fake_stream(),
         )
 
@@ -551,6 +588,7 @@ def mqa_logits(
         Int32(1),
         Int32(0),
         Int32(0),
+        Int32(0),
         current_cu_stream(),
     )
     return out
@@ -608,6 +646,7 @@ def paged_mqa_logits(
         Int32(k_cache.shape[1]),
         Int64(k_cache.stride(0)),
         Int32(next_n),
+        Int32(0),
         Int32(0),
         Int32(0),
         current_cu_stream(),
@@ -693,6 +732,80 @@ def candidate_mqa_logits(
         Int32(next_n),
         Int32(candidates.stride(0)),
         Int32(candidates.shape[1]),
+        Int32(0),
         current_cu_stream(),
     )
     return out, compact_lens
+
+
+def routed_paged_mqa_logits(
+    q_values: torch.Tensor,
+    q_scales: torch.Tensor,
+    k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    lens: torch.Tensor,
+    block_table: torch.Tensor,
+    next_n: int,
+    max_len: int,
+    candidates: torch.Tensor,
+    candidate_block_size: int,
+    group: int = 1,
+) -> torch.Tensor:
+    """Score candidate columns for long groups, and all columns for short groups.
+
+    Callers apply the usual candidate mask before a dense-layout Top-K.
+    Candidate rows in a group can list different blocks, so the sparse launch
+    scores one row per CTA. The dense launch can still share keys over a group.
+    Both launches check the same live row lengths inside the graph.
+    """
+    rows, heads = _check_query(q_values, q_scales, weights)
+    assert rows % group == 0 and group * heads <= THREADS
+    assert candidates.dtype == torch.int32 and candidates.stride(1) == 1
+    assert candidates.shape[0] >= rows and KEYS % candidate_block_size == 0
+    out = torch.empty(
+        (rows, (max_len + 3) // 4 * 4), dtype=torch.float32, device=q_values.device
+    )[:, :max_len]
+    if rows == 0 or max_len == 0:
+        return out
+    lens = lens.contiguous()
+    count = candidates.shape[1]
+    width = count * candidate_block_size
+    threshold = 3 * width
+    for use_candidates in (False, True):
+        rows_per_cta = 1 if use_candidates else group
+        groups = rows // rows_per_cta
+        tiles = ((width if use_candidates else max_len) + KEYS - 1) // KEYS
+        target = _decode_splits_target(q_values.device.index, rows_per_cta)
+        splits = min(tiles, max(1, (target + groups - 1) // groups))
+        _kernel(
+            q_values.device.index,
+            True,
+            heads,
+            candidate_block_size if use_candidates else 0,
+            rows_per_cta,
+            routed_group=group,
+        )(
+            Int64(q_values.data_ptr()),
+            Int64(q_scales.data_ptr()),
+            _pointer(Float32, weights, 4),
+            _pointer(Float32, out, 4),
+            Int64(k_cache.data_ptr()),
+            Int64(0),
+            Int64(0),
+            Int64(lens.data_ptr()),
+            Int64(block_table.data_ptr()),
+            Int64(candidates.data_ptr()),
+            Int64(0),
+            Int32(groups),
+            Int32(splits),
+            Int32(out.stride(0)),
+            Int32(block_table.stride(0)),
+            Int32(k_cache.shape[1]),
+            Int64(k_cache.stride(0)),
+            Int32(next_n),
+            Int32(candidates.stride(0)),
+            Int32(count),
+            Int32(threshold),
+            current_cu_stream(),
+        )
+    return out

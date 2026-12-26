@@ -486,17 +486,39 @@ def _decode_rows_topk(
         and group * q_values.shape[1] <= logits_kernels.THREADS
     ):
         group = 1
-    logits = logits_kernels.paged_mqa_logits(
-        q_values,
-        q_scales,
-        kv_cache,
-        weights.contiguous(),
-        row_lens,
-        block_table,
-        1,
-        max_model_len,
-        group=group,
-    )
+    if (
+        topk_backend == "per_row"
+        and not candidate_write
+        and candidates is not None
+        and candidates.shape[1] > 0
+        and candidate_block_size == 8
+        and max_model_len >= 3 * candidate_block_size * candidates.shape[1]
+    ):
+        logits = logits_kernels.routed_paged_mqa_logits(
+            q_values,
+            q_scales,
+            kv_cache,
+            weights.contiguous(),
+            row_lens,
+            block_table,
+            1,
+            max_model_len,
+            candidates,
+            candidate_block_size,
+            group=group,
+        )
+    else:
+        logits = logits_kernels.paged_mqa_logits(
+            q_values,
+            q_scales,
+            kv_cache,
+            weights.contiguous(),
+            row_lens,
+            block_table,
+            1,
+            max_model_len,
+            group=group,
+        )
     if not own:
         _select(
             logits,

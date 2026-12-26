@@ -987,6 +987,7 @@ steps:
   commands:
   - >-
     pytest -v -s
+    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_sm80_mqa_replay.py
     tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer.py
     tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_selection.py
     tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_sparse_mla.py
