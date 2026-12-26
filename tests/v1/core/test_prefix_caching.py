@@ -1469,6 +1469,29 @@ def test_hisparse_streaming_resume_under_pressure(tmp_path, resume_tokens):
     assert scheduler.schedule().num_scheduled_tokens["B"] == 1
 
 
+def test_hisparse_import_waits_for_all_restore_workers(tmp_path):
+    """A received prefix may still be copying while another request decodes."""
+    scheduler, manager = _make_hisparse_scheduler(tmp_path, 32, 2 * HISPARSE_BLOCK_SIZE)
+    coordinator = get_hisparse_coordinator(manager)
+    first = _add_hisparse_request(scheduler, "first", 3)
+    second = _add_hisparse_request(scheduler, "second", 3, offset=1000)
+    for request in (first, second):
+        coordinator.finish_host_import(request.request_id, failed=False)
+        scheduler.finished_recving_kv_req_ids.add(request.request_id)
+    transfers = _build_transfer_command(manager).page_transfers
+    assert len(transfers) == 4
+    enqueued = {t.transfer_id: 2 for t in transfers}
+    # The second worker has completed only the first request.
+    completed = {t.transfer_id: 2 if i < 2 else 1 for i, t in enumerate(transfers)}
+    coordinator.update_transfers(enqueued, completed)
+    output = scheduler.schedule()
+    assert set(output.num_scheduled_tokens) == {first.request_id}
+    assert second.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    coordinator.update_transfers({}, {t.transfer_id: 1 for t in transfers[2:]})
+    assert second.request_id in scheduler.schedule().num_scheduled_tokens
+
+
 def test_hisparse_async_admission_fits_beside_inflight_import(tmp_path):
     """The in-flight import's three prompt pages stay reserved, so the waiting
     request's four prompt pages fit in eight host blocks including the null

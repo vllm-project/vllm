@@ -4200,13 +4200,19 @@ class Scheduler(SchedulerInterface):
             request.num_computed_tokens = request.num_tokens - 1
         self.finished_recving_kv_req_ids.remove(request.request_id)
 
+    def _is_remote_kv_ready(self, request_id: str) -> bool:
+        if request_id not in self.finished_recving_kv_req_ids:
+            return False
+        is_ready = self.kv_cache_manager.is_load_ready
+        return is_ready is None or is_ready(request_id)
+
     def _can_start_waiting(self, request: Request) -> bool:
         """Whether `_handle_blocked_waiting_request` and the stale-output guard
         would let `request` proceed, without promoting it."""
         if request.num_stale_output_tokens and not request.drop_stale_output:
             return False
         if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-            return request.request_id in self.finished_recving_kv_req_ids
+            return self._is_remote_kv_ready(request.request_id)
         if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
             struct_output_req = request.structured_output_request
             grammar = struct_output_req.grammar if struct_output_req else None
@@ -4219,7 +4225,7 @@ class Scheduler(SchedulerInterface):
         if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
             # Check whether async loading requests are finished.
             request_id = request.request_id
-            if request_id not in self.finished_recving_kv_req_ids:
+            if not self._is_remote_kv_ready(request_id):
                 logger.debug("%s is still in WAITING_FOR_REMOTE_KVS state.", request_id)
                 return False
             # Promote request to waiting or preempted.
