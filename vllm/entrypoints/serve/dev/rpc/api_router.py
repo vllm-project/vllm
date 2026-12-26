@@ -5,10 +5,11 @@ import json
 from http import HTTPStatus
 from typing import Any
 
-from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 from vllm.engine.protocol import EngineClient
+from vllm.entrypoints.serve.utils.api_utils import validate_json_request
 
 router = APIRouter()
 
@@ -17,7 +18,7 @@ def engine_client(request: Request) -> EngineClient:
     return request.app.state.engine_client
 
 
-@router.post("/collective_rpc")
+@router.post("/collective_rpc", dependencies=[Depends(validate_json_request)])
 async def collective_rpc(raw_request: Request):
     try:
         body = await raw_request.json()

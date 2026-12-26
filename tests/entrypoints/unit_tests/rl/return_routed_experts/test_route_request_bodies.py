@@ -60,6 +60,16 @@ def test_non_object_body_is_rejected(client, path, body):
     assert client.app.state.engine_client.calls == []
 
 
+@pytest.mark.parametrize("path", ["/abort_requests", "/collective_rpc"])
+@pytest.mark.parametrize("content_type", ["text/plain", None])
+def test_non_json_content_type_is_rejected(client, path, content_type):
+    # A browser sends a text/plain POST cross-origin without a CORS preflight.
+    body = json.dumps({"request_ids": ["a"], "method": "m"})
+    headers = {"content-type": content_type} if content_type else {}
+    assert client.post(path, content=body, headers=headers).status_code == 400
+    assert client.app.state.engine_client.calls == []
+
+
 @pytest.mark.parametrize(
     "path,body",
     [
