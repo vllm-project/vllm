@@ -156,3 +156,22 @@ def test_zen_cpu_supported_dtypes_track_fp16_capability(fp16_supported):
     # bf16 stays first so `--dtype auto` resolves to it on every Zen part.
     assert dtypes[0] is torch.bfloat16
     assert (torch.float16 in dtypes) is fp16_supported
+
+
+def test_zen_host_with_zentorch_resolves_zen_platform():
+    """On a Zen host with zentorch, vLLM must not fall back to CpuPlatform."""
+    pytest.importorskip("zentorch")
+    if not hasattr(torch.ops.zentorch, "zentorch_is_fp16_supported"):
+        pytest.skip("zentorch is importable but registers no ops")
+    if not _is_amd_zen_cpu():
+        pytest.skip("not an AMD Zen CPU with AVX-512")
+    from vllm.platforms.zen_cpu import ZenCpuPlatform
+
+    assert (
+        resolve_current_platform_cls_qualname()
+        == "vllm.platforms.zen_cpu.ZenCpuPlatform"
+    )
+    dtypes = ZenCpuPlatform().supported_dtypes
+    assert dtypes[0] is torch.bfloat16
+    fp16_supported = bool(torch.ops.zentorch.zentorch_is_fp16_supported())
+    assert (torch.float16 in dtypes) is fp16_supported
