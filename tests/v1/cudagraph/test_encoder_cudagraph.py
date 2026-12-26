@@ -1188,6 +1188,7 @@ class _StubQwen2VLVisual:
         proj=SimpleNamespace(in_channels=3), patch_size=2, temporal_patch_size=1
     )
     input_norm = SimpleNamespace(input_dtype=None)
+    rotary_pos_emb = SimpleNamespace(max_position_embeddings=8192)
 
     def __init__(self):
         self.metadata_calls: list[tuple[list[list[int]], dict[str, Any]]] = []
@@ -1256,8 +1257,8 @@ class TestQwen2VLEncoderCudaGraphMixin:
             (10, 2, 6, [10, 10]),
             # 324 / 8 does not divide, so the remainder is spread over the rows.
             (324, 8, 0, [82] * 4 + [80] * 4),
-            # One row of 10240 patches would exceed the towers' rotary tables.
-            (5120, 1, 600, [2048] * 5),
+            # One row of 10240 patches would exceed the rotary table.
+            (5120, 1, 600, [5120] * 2),
         ],
     )
     def test_capture_buffers_match_budget(
