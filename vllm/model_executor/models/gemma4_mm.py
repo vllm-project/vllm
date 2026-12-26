@@ -94,6 +94,7 @@ from vllm.multimodal.processing.processor import (
     PromptUpdateDetails,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.transformers_utils.processor import cached_image_processor_from_config
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.mem_utils import device_memory_info
@@ -361,6 +362,11 @@ class Gemma4ProcessingInfo(BaseProcessingInfo):
         return tokens
 
     def get_default_image_soft_tokens(self) -> int:
+        processor = self.get_hf_processor()
+        image_processor = getattr(processor, "image_processor", None)
+        val = getattr(image_processor, "max_soft_tokens", None)
+        if isinstance(val, int) and val in _SUPPORTED_SOFT_TOKENS:
+            return val
         return self.get_hf_config().vision_config.default_output_length
 
     def get_max_image_soft_tokens(self) -> int:
@@ -452,7 +458,7 @@ class Gemma4ProcessingInfo(BaseProcessingInfo):
         pooling_kernel_size = vision_cfg.pooling_kernel_size
 
         if max_soft_tokens is None:
-            max_soft_tokens = vision_cfg.default_output_length
+            max_soft_tokens = self.get_default_image_soft_tokens()
 
         unit = patch_size * pooling_kernel_size
         if do_resize:
@@ -1046,13 +1052,41 @@ class Gemma4MultiModalProcessor(BaseMultiModalProcessor[Gemma4ProcessingInfo]):
                 do_resize = _get_do_resize(
                     merged_kwargs, hf_processor.image_processor.do_resize
                 )
-                return self.info.get_image_repl(
+                repl = self.info.get_image_repl(
                     image_width=image_size.width,
                     image_height=image_size.height,
                     processor=hf_processor,
                     max_soft_tokens=max_soft_tokens,
                     do_resize=do_resize,
                 )
+                if "image" in out_mm_kwargs and item_idx < len(out_mm_kwargs["image"]):
+                    pos_field = out_mm_kwargs["image"][item_idx].get(
+                        "pixel_position_ids"
+                    )
+                    if pos_field is not None and isinstance(
+                        pos_field.data, torch.Tensor
+                    ):
+                        pp = pos_field.data
+                        pooling_k2 = (
+                            self.info.get_hf_config().vision_config.pooling_kernel_size
+                            ** 2
+                        )
+                        valid_patches = int((~(pp == -1).all(dim=-1)).sum().item())
+                        if valid_patches % pooling_k2 != 0:
+                            raise ValueError(
+                                f"Gemma4 image {item_idx} valid patch count "
+                                f"{valid_patches} is not divisible by "
+                                f"pooling_kernel_size^2={pooling_k2}"
+                            )
+                        actual_soft = valid_patches // pooling_k2
+                        expected_soft = len(repl.full) - 2
+                        if actual_soft != expected_soft:
+                            raise ValueError(
+                                f"Gemma4 image {item_idx} processor produced "
+                                f"{actual_soft} soft tokens, but prompt placeholder "
+                                f"expected {expected_soft}"
+                            )
+                return repl
 
             prompt_updates.append(
                 PromptReplacement(
@@ -2003,6 +2037,16 @@ class Gemma4ForConditionalGeneration(
 
     def _get_max_soft_tokens(self) -> int:
         max_soft_tokens = int(self.config.vision_config.default_output_length)
+        if hasattr(self, "vllm_config"):
+            try:
+                image_processor = cached_image_processor_from_config(
+                    self.vllm_config.model_config
+                )
+            except (OSError, ValueError):
+                image_processor = None
+            val = getattr(image_processor, "max_soft_tokens", None)
+            if isinstance(val, int) and val in _SUPPORTED_SOFT_TOKENS:
+                max_soft_tokens = val
         mm_processor_kwargs = getattr(
             getattr(self, "multimodal_config", None),
             "mm_processor_kwargs",
