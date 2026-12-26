@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import contextlib
 import copy
 import json
 import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
 
 import torch
 from transformers import TokenizersBackend
@@ -34,6 +36,10 @@ else:
     llguidance_torch = LazyLoader("llguidance.torch", globals(), "llguidance.torch")
 
 logger = init_logger(__name__)
+
+_LL_TOKENIZER_CACHE: WeakKeyDictionary[
+    TokenizerLike, tuple[int, Any | None, str | None]
+] = WeakKeyDictionary()
 
 
 _SCHEMA_MAP_KEYWORDS = (
@@ -131,29 +137,18 @@ def process_for_additional_properties(
 @dataclass
 class GuidanceBackend(StructuredOutputBackend):
     @staticmethod
-    def is_tokenizer_supported(tokenizer: TokenizerLike) -> bool:
-        """Check if tokenizer is supported by guidance backend.
-
-        TODO(arpera):
-        guidance backend does NOT support some types of tokenizers
-        so, we MUST verify tokenizer before using guidance
-        The problem is that guidance API does not provide
-        a way to validate tokenizer before building LLTokenizer
-        So, we have to do it manually here in vLLM.
-        This is ofcourse very bad, we duplicate complex logic
-        that can change arbitrary in future.
-        Our check here is based on guidance source code
-        on function `from_tokenizer` implementation:
-        https://github.com/guidance-ai/llguidance/blob/main/python/llguidance/hf.py#L29-L47
-        If you want to contribute to vLLM, please, add to llguidance
-        API function to implement this check there.
-        In that case we will remove this check from vLLM.
-        That kind of work is really appreciated!
-        """
+    def is_tokenizer_supported(tokenizer: TokenizerLike, vocab_size: int) -> bool:
+        """Return whether guidance can construct its tokenizer for this model."""
         if is_mistral_tokenizer(tokenizer):
             return tokenizer.is_tekken
         # PreTrainedTokenizerFast is the same as TokenizersBackend
-        return isinstance(tokenizer, TokenizersBackend)
+        if not isinstance(tokenizer, TokenizersBackend):
+            return False
+        try:
+            GuidanceBackend._build_ll_tokenizer(tokenizer, vocab_size)
+        except VLLMValidationError:
+            return False
+        return True
 
     @staticmethod
     def _build_ll_tokenizer(tokenizer: TokenizerLike, vocab_size: int) -> Any:
@@ -167,7 +162,31 @@ class GuidanceBackend(StructuredOutputBackend):
                 )
             return ll_tokenizer
 
-        return llguidance_hf.from_tokenizer(tokenizer, vocab_size)
+        assert isinstance(tokenizer, TokenizersBackend)
+        try:
+            cached = _LL_TOKENIZER_CACHE.get(tokenizer)
+        except TypeError:
+            cached = None
+        if cached is not None and cached[0] == vocab_size:
+            ll_tokenizer, error = cached[1:]
+            if error is not None:
+                raise VLLMValidationError(error)
+            return ll_tokenizer
+
+        try:
+            ll_tokenizer = llguidance_hf.from_tokenizer(tokenizer, vocab_size)
+        except Exception as exc:
+            error = (
+                "Guidance backend cannot construct its tokenizer for "
+                f"{type(tokenizer).__name__}: {exc}"
+            )
+            with contextlib.suppress(TypeError):
+                _LL_TOKENIZER_CACHE[tokenizer] = (vocab_size, None, error)
+            raise VLLMValidationError(error) from exc
+
+        with contextlib.suppress(TypeError):
+            _LL_TOKENIZER_CACHE[tokenizer] = (vocab_size, ll_tokenizer, None)
+        return ll_tokenizer
 
     def __post_init__(self):
         self.disable_any_whitespace = (
@@ -177,11 +196,10 @@ class GuidanceBackend(StructuredOutputBackend):
             self.vllm_config.structured_outputs_config.disable_additional_properties
         )
 
-        if not self.is_tokenizer_supported(self.tokenizer):
-            raise ValueError(
-                "Only fast tokenizers are supported."
-                "This error should NOT happen,"
-                "if you see this, please report an issue."
+        if not self.is_tokenizer_supported(self.tokenizer, self.vocab_size):
+            raise VLLMValidationError(
+                "Guidance backend does not support the "
+                f"{type(self.tokenizer).__name__} tokenizer."
             )
         self.ll_tokenizer = self._build_ll_tokenizer(self.tokenizer, self.vocab_size)
 

@@ -59,6 +59,9 @@ def _validate(
 class _StubModelConfig:
     is_diffusion = False
 
+    def get_vocab_size(self) -> int:
+        return VOCAB_SIZE
+
 
 GRAMMARS = [
     pytest.param(LARK_GRAMMAR, id="lark"),

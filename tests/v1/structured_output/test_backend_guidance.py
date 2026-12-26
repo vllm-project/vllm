@@ -3,18 +3,20 @@
 import json
 import time
 from concurrent.futures import Future
+from types import SimpleNamespace
 
 import pytest
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, TokenizersBackend
 
-from vllm.config import StructuredOutputsConfig, VllmConfig
+from vllm.config import DeviceConfig, StructuredOutputsConfig, VllmConfig
 from vllm.config.model import ModelConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.config.speculative import SpeculativeConfig
+from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.tokenizers import get_tokenizer
 from vllm.v1.request import Request
-from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.structured_output import StructuredOutputManager, backend_guidance
 from vllm.v1.structured_output.backend_guidance import (
     GuidanceBackend,
     process_for_additional_properties,
@@ -22,6 +24,67 @@ from vllm.v1.structured_output.backend_guidance import (
 from vllm.v1.structured_output.backend_types import StructuredOutputOptions
 
 TOKENIZER = "openai-community/gpt2"
+
+
+def test_guidance_tokenizer_build_is_cached(monkeypatch):
+    tokenizer = object.__new__(TokenizersBackend)
+    ll_tokenizer = object()
+    build_calls = 0
+
+    def from_tokenizer(_tokenizer, vocab_size):
+        nonlocal build_calls
+        build_calls += 1
+        assert vocab_size == 50257
+        return ll_tokenizer
+
+    monkeypatch.setattr(
+        backend_guidance,
+        "llguidance_hf",
+        SimpleNamespace(from_tokenizer=from_tokenizer),
+    )
+
+    assert GuidanceBackend.is_tokenizer_supported(tokenizer, 50257)
+    backend = GuidanceBackend(
+        VllmConfig(
+            device_config=DeviceConfig(device="cpu"),
+            structured_outputs_config=StructuredOutputsConfig(backend="guidance"),
+        ),
+        tokenizer=tokenizer,
+        vocab_size=50257,
+    )
+
+    assert backend.ll_tokenizer is ll_tokenizer
+    assert build_calls == 1
+
+
+def test_guidance_tokenizer_build_failure_is_cached(monkeypatch):
+    tokenizer = object.__new__(TokenizersBackend)
+    build_calls = 0
+
+    def from_tokenizer(_tokenizer, _vocab_size):
+        nonlocal build_calls
+        build_calls += 1
+        raise ValueError("can't determine decoder type")
+
+    monkeypatch.setattr(
+        backend_guidance,
+        "llguidance_hf",
+        SimpleNamespace(from_tokenizer=from_tokenizer),
+    )
+
+    assert not GuidanceBackend.is_tokenizer_supported(tokenizer, 21128)
+    assert not GuidanceBackend.is_tokenizer_supported(tokenizer, 21128)
+    assert build_calls == 1
+
+    with pytest.raises(VLLMValidationError, match="does not support"):
+        GuidanceBackend(
+            VllmConfig(
+                device_config=DeviceConfig(device="cpu"),
+                structured_outputs_config=StructuredOutputsConfig(backend="guidance"),
+            ),
+            tokenizer=tokenizer,
+            vocab_size=21128,
+        )
 
 
 @pytest.fixture(scope="module")

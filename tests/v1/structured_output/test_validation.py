@@ -3,6 +3,7 @@
 """Request-time validation of structured output requests."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 from transformers import MistralCommonBackend, TokenizersBackend
@@ -44,8 +45,12 @@ GUIDANCE_JSON_SCHEMA = {
 
 
 class _StubModelConfig:
-    def __init__(self, is_diffusion: bool):
+    def __init__(self, is_diffusion: bool, vocab_size: int = 21128):
         self.is_diffusion = is_diffusion
+        self._vocab_size = vocab_size
+
+    def get_vocab_size(self) -> int:
+        return self._vocab_size
 
 
 def test_structured_outputs_rejected_for_diffusion_models():
@@ -332,8 +337,15 @@ def test_unhandled_spec_is_a_validation_error(validate):
         ),
     ],
 )
-def test_auto_backend_falls_back_on_unsupported_schema(schema, expected_backend):
+def test_auto_backend_falls_back_on_unsupported_schema(
+    monkeypatch, schema, expected_backend
+):
     """`auto` falls back on rejection, so it must catch what the validators raise."""
+    monkeypatch.setattr(
+        backend_guidance,
+        "llguidance_hf",
+        SimpleNamespace(from_tokenizer=lambda *_args: object()),
+    )
     params = SamplingParams(structured_outputs=StructuredOutputsParams(json=schema))
     # trick to create tokenizer that guidance backend accepts
     tokenizer = object.__new__(TokenizersBackend)
@@ -344,6 +356,38 @@ def test_auto_backend_falls_back_on_unsupported_schema(schema, expected_backend)
     )
     assert params.structured_outputs is not None
     assert params.structured_outputs._backend == expected_backend
+
+
+@pytest.mark.parametrize(
+    "backend, match",
+    [
+        ("auto", "No compatible structured output backend"),
+        ("guidance", "only supports fast Hugging Face tokenizers"),
+    ],
+)
+def test_unbuildable_guidance_tokenizer_is_validation_error(
+    monkeypatch, backend, match
+):
+    tokenizer = object.__new__(TokenizersBackend)
+
+    def from_tokenizer(_tokenizer, _vocab_size):
+        raise ValueError("can't determine decoder type")
+
+    monkeypatch.setattr(
+        backend_guidance,
+        "llguidance_hf",
+        SimpleNamespace(from_tokenizer=from_tokenizer),
+    )
+    params = SamplingParams(
+        structured_outputs=StructuredOutputsParams(json=GUIDANCE_JSON_SCHEMA)
+    )
+
+    with pytest.raises(VLLMValidationError, match=match):
+        params._validate_structured_outputs(
+            _StubModelConfig(is_diffusion=False),
+            StructuredOutputsConfig(backend=backend),
+            tokenizer=tokenizer,
+        )
 
 
 # ================================================
@@ -421,6 +465,11 @@ class TestValidateStructuredOutputs:
             ],
         )
         def test_supported_tokenizer(self, monkeypatch, tokenizer_id, patch_mistral):
+            monkeypatch.setattr(
+                backend_guidance,
+                "llguidance_hf",
+                SimpleNamespace(from_tokenizer=lambda *_args: object()),
+            )
             if patch_mistral:
                 monkeypatch.setattr(
                     mistral_tokenizers,

@@ -1363,7 +1363,9 @@ class SamplingParams(
                     "Mistral model, the ['xgrammar', 'outlines'] "
                     "backends or tokenizer_mode='hf' instead."
                 )
-            if not GuidanceBackend.is_tokenizer_supported(tokenizer):
+            if not GuidanceBackend.is_tokenizer_supported(
+                tokenizer, model_config.get_vocab_size()
+            ):
                 raise VLLMValidationError(
                     "The 'guidance' structured output backend only supports fast "
                     "Hugging Face tokenizers and Tekken-based Mistral tokenizers. "
@@ -1435,7 +1437,9 @@ class SamplingParams(
                     self.structured_outputs._backend = "outlines"
                 else:
                     # Fall back to guidance by default.
-                    if not GuidanceBackend.is_tokenizer_supported(tokenizer):
+                    if not GuidanceBackend.is_tokenizer_supported(
+                        tokenizer, model_config.get_vocab_size()
+                    ):
                         raise VLLMValidationError(
                             "No compatible structured output backend was found for "
                             "this request. XGrammar rejected the constraint, and "
