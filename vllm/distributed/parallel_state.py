@@ -1734,23 +1734,24 @@ def get_pcp_tp_group() -> GroupCoordinator | None:
     return _PCP_TP_GROUP
 
 
-def warn_unqueried_parallel_groups() -> None:
+def check_parallel_groups_used() -> None:
     """Check only the vocabulary layers expected on this pipeline stage."""
     if not _TP_BY_PARALLEL_GROUP:
         return
     from vllm.config.parallel import ParallelGroup
 
     pp = get_pp_group()
-    for group in _TP_BY_PARALLEL_GROUP.keys() - _QUERIED_GROUPS:
+    for group, coordinator in _TP_BY_PARALLEL_GROUP.items():
+        if group in _QUERIED_GROUPS:
+            continue
         if group is ParallelGroup.EMBED_TOKENS and not pp.is_first_rank:
             continue
         if group is ParallelGroup.LM_HEAD and not pp.is_last_rank:
             continue
-        logger.warning(
-            "No layer of the model uses the parallelism group %s; its size has "
-            "no effect.",
-            f"tp.{group}",
-        )
+        message = f"No layer uses -tp.{group} {coordinator.world_size}."
+        if pp.world_size == 1:
+            raise ValueError(message)
+        logger.warning(message)
 
 
 _ETP: GroupCoordinator | None = None

@@ -755,12 +755,13 @@ def test_multi_node_world_size_includes_pcp():
     assert vllm_config.parallel_config.world_size == 2
 
 
-def test_parallel_group_sizes_cli():
+@pytest.mark.parametrize("tp", ["2", "02", "+2"])
+def test_parallel_group_sizes_cli(tp):
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = parser.parse_args(
         [
             "-tp",
-            "2",
+            tp,
             "-pcp",
             "2",
             "-dp",

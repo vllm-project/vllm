@@ -20,6 +20,7 @@ from vllm.distributed import (
     init_distributed_environment,
     initialize_model_parallel,
 )
+from vllm.distributed.parallel_state import check_parallel_groups_used
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.logits_processor import (
     LogitsProcessor,
@@ -84,9 +85,15 @@ def _layer_worker(rank, dp, pcp, tp, embed_tp, lm_head_tp, port, dtype):
             padding_size=padding,
             prefix="model.embed_tokens",
         )
+        if lm_head_tp > tp:
+            with pytest.raises(
+                ValueError, match=rf"No layer uses -tp\.lm_head {lm_head_tp}"
+            ):
+                check_parallel_groups_used()
         head = ParallelLMHead(
             VOCAB, HIDDEN, params_dtype=dtype, padding_size=padding, prefix="lm_head"
         )
+        check_parallel_groups_used()
         replicated_head = ParallelLMHead(
             VOCAB, HIDDEN, params_dtype=dtype, prefix="aux_head", disable_tp=True
         )
