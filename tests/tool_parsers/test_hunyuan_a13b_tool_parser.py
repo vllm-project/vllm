@@ -82,6 +82,32 @@ def make_tool_call(name, arguments):
             ],
             None,
         ),
+        # String argument containing closing </tool_calls> tag (gh-77982)
+        (
+            '<tool_calls>[{"name": "write_file", "arguments": {"path": "notes.txt", "text": "The call ends with </tool_calls> and then stops."}}]</tool_calls>',  # noqa: E501
+            [
+                make_tool_call(
+                    "write_file",
+                    {
+                        "path": "notes.txt",
+                        "text": "The call ends with </tool_calls> and then stops.",
+                    },
+                )
+            ],
+            None,
+        ),
+        # Prefix text + nested tags inside string argument + trailing text
+        (
+            'Here is the file: <tool_calls>[{"name": "write_file", "arguments": {"text": "<tool_calls>nested</tool_calls>"}}]</tool_calls>\nDone.',  # noqa: E501
+            [make_tool_call("write_file", {"text": "<tool_calls>nested</tool_calls>"})],
+            "Here is the file: ",
+        ),
+        # Tool call inside <think> is ignored when valid call with </tool_calls> in string follows  # noqa: E501
+        (
+            '<think>Draft <tool_calls>[{"name": "ignored", "arguments": {}}]</tool_calls></think>\n<tool_calls>[{"name": "write_file", "arguments": {"text": "stop at </tool_calls>"}}]</tool_calls>',  # noqa: E501
+            [make_tool_call("write_file", {"text": "stop at </tool_calls>"})],
+            '<think>Draft <tool_calls>[{"name": "ignored", "arguments": {}}]</tool_calls></think>\n',  # noqa: E501
+        ),
     ],
 )
 def test_hunyuan_a13b_tool_parser_extract(

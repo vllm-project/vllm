@@ -46,11 +46,7 @@ class HunyuanA13BToolParser(ToolParser):
         # For backward compatibility with serving code
         self.prev_tool_call_arr = []
 
-        # Regex patterns for preprocessing
-        self.answer_tool_calls_pattern = re.compile(
-            r"<tool_calls>([\s\S]*?)</tool_calls>", re.DOTALL
-        )
-
+        # Regex patterns for tool extraction
         self.tool_name_reg = re.compile(r'"name"\s*:\s*"([^"]+)"')
 
         self.tool_empty_arg_reg = re.compile(
@@ -63,6 +59,7 @@ class HunyuanA13BToolParser(ToolParser):
         )
 
         self.bot_string = "<tool_calls>"
+        self.eot_string = "</tool_calls>"
 
         # Define streaming state type to be initialized later
         self.streaming_state: dict[str, Any] = {
@@ -74,27 +71,38 @@ class HunyuanA13BToolParser(ToolParser):
     def preprocess_model_output(
         self, model_output: str
     ) -> tuple[str | None, str | None]:
-        # find the location tool call
-        for match in self.answer_tool_calls_pattern.finditer(model_output):
-            start, end = match.span()
-            # check tool_calls whether in side of <think>
-            think_regions = [
-                (m.start(), m.end())
-                for m in re.finditer(
-                    r"<think>(.*?)</think>", model_output, flags=re.DOTALL
-                )
-            ]
+        think_regions = [
+            (m.start(), m.end())
+            for m in re.finditer(r"<think>(.*?)</think>", model_output, flags=re.DOTALL)
+        ]
+        decoder = json.JSONDecoder()
+        search_idx = 0
+
+        # Scan for <tool_calls> and decode its JSON payload so closing tags inside
+        # string arguments do not truncate extraction.
+        while (start := model_output.find(self.bot_string, search_idx)) != -1:
+            json_start = consume_space(start + len(self.bot_string), model_output)
+            try:
+                _, json_end = decoder.raw_decode(model_output, json_start)
+            except json.JSONDecodeError:
+                search_idx = start + len(self.bot_string)
+                continue
+
+            close_start = consume_space(json_end, model_output)
+            if not model_output.startswith(self.eot_string, close_start):
+                search_idx = start + len(self.bot_string)
+                continue
+
+            end = close_start + len(self.eot_string)
             in_think = any(
                 start > t_start and end < t_end for t_start, t_end in think_regions
             )
-            if not in_think:
-                content = model_output[:start]
-                tool_calls_content = match.group(1).strip()
-                try:
-                    json.loads(tool_calls_content)
-                    return content, tool_calls_content
-                except Exception:
-                    continue
+            if in_think:
+                search_idx = end
+                continue
+
+            return model_output[:start], model_output[json_start:json_end]
+
         return model_output, None
 
     def extract_tool_calls(
