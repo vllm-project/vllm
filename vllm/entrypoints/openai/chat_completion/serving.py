@@ -919,9 +919,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     )
 
         except GenerationError as e:
-            yield self.create_error_response(
-                str(e), err_type="InternalServerError", status_code=e.status_code
-            )
+            yield self.create_error_response(e)
         except Exception as e:
             logger.exception("Error in chat completion stream generator.")
             yield self.create_error_response(e)

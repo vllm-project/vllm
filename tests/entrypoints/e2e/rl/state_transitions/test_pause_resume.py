@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """End-to-end tests for the vLLM RL pause/resume lifecycle."""
 
+import json
 import threading
 from typing import Any
 
@@ -171,3 +172,27 @@ class TestPauseResume:
         cleared = completion_with_cache_details(server_url, prompt)
         assert golden_output(cleared) == golden_output(baseline)
         assert cached_tokens(cleared) == 0
+
+    def test_chat_stream_rejected_while_paused(self, server_url):
+        """The error event of a chat stream keeps the type of a retryable error."""
+        assert pause(server_url, mode="abort") == 200
+        response = requests.post(
+            f"{server_url}/v1/chat/completions",
+            json={
+                "model": "m",
+                "messages": [{"role": "user", "content": "Count to three."}],
+                "max_tokens": 4,
+                "stream": True,
+            },
+            timeout=30,
+        )
+        response.raise_for_status()
+        events = [
+            line.removeprefix("data: ")
+            for line in response.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        assert events[-1] == "[DONE]"
+        error = json.loads(events[-2])["error"]
+        assert error["code"] == 503
+        assert error["type"] == "ServiceUnavailableError"
