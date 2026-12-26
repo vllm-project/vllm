@@ -5,7 +5,7 @@ meta:
   provider: "Mistral AI"
   description: "Mistral 5 Flash Preview: a 422B-total / 24B-active multimodal reasoning MoE for agentic and coding work, with linear and sparse attention, a 1M-token context window and built-in MTP, in MXFP4."
   date_added: 2026-12-17
-  date_updated: 2026-12-17
+  date_updated: 2026-12-23
   tasks:
     - multimodal
   related_recipes:
@@ -15,6 +15,7 @@ meta:
   hardware:
     h200: verified
     b300: verified
+    rtx_pro_6000_4x: verified
 
 model:
   model_id: "mistralai/NemoChonk-Flash-422B-A24B-Preview"
@@ -70,10 +71,18 @@ variants:
       - arch:sm90
       - arch:sm100
       - arch:sm103
+      - arch:sm120
     description: "Official checkpoint: MXFP4 routed experts, with the other layers in BF16."
 
 compatible_strategies:
   - single_node_tp
+
+hardware_overrides:
+  # The default --max-num-seqs leaves no room for a 1M-token KV cache in 96 GB.
+  rtx_pro_6000_4x:
+    extra_args:
+      - "--max-num-seqs"
+      - "32"
 
 # The model card lists 2x B200 / B300, 4x H200 or 8x H100 as the minimum.
 strategy_overrides:
@@ -81,6 +90,14 @@ strategy_overrides:
     tp:
       default: 4
       h100: 8
+
+troubleshooting:
+  - title: "CUDA error: the provided PTX was compiled with an unsupported toolchain"
+    when: { hardware: [arch:sm120] }
+    body: |
+      vLLM's CUDA 13.2 wheels need an R595 or newer driver to load their MoE
+      kernels on RTX Blackwell GPUs. Update the NVIDIA driver (tested with
+      620.73.04).
 
 guide: |
   ## Overview
@@ -100,8 +117,9 @@ guide: |
 
   - vLLM with [PR #75326](https://github.com/vllm-project/vllm/pull/75326)
     (nightly until it is in a release).
-  - At least 2× B200 or B300, 4× H200 or 8× H100. The default command uses
-    TP4 on Blackwell; on two B300s, TP2 also holds the full 1M-token context.
+  - At least 2× B200 or B300, 4× H200, 4× RTX PRO 6000 or 8× H100. The default
+    command uses TP4 on Blackwell; on two B300s, TP2 also holds the full 1M-token
+    context.
 
   ## Tested configurations
 
@@ -112,6 +130,14 @@ guide: |
   questions, `high` effort) scored 97.4% on B300 TP4 and 97.3% on H200 TP4. With the
   default 1M-token context, the KV cache holds about 20.8M tokens on B300 TP4, 13.3M
   on B300 TP2 and 4.1M on H200 TP4.
+
+  On four RTX PRO 6000 Blackwell Max-Q (96 GB, no NVLink, driver 620.73.04), the
+  generated command was checked at commit `c389fd6fa`: text, images,
+  `low`/`high`/`max` reasoning, streaming, automatic and required tool calls,
+  JSON-schema output, and finding a fact in prompts of 70K, 282K and 877K tokens.
+  GSM8K scored 97.6%. The KV cache holds about 2.5M tokens. The command adds
+  `--max-num-seqs 32`: with the default, the server fails at startup because no
+  memory is left for the KV cache at the full 1M-token context.
 
   ## Client usage
 
