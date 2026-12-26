@@ -74,6 +74,7 @@ class KVQuantMode(IntEnum):
     # False). Registered handlers return this when they own kernel selection
     # rather than reusing an upstream kernel path. See KVCacheDTypeHandler.
     CUSTOM = 15
+    PACKED_Q4 = 16  # packed uint4 codes + fp16 per-group-32 scale/offset
 
     @property
     def is_per_token_head(self) -> bool:
@@ -113,6 +114,11 @@ class KVQuantMode(IntEnum):
         """True for the UltraQuant 4-bit KV-cache format."""
         return self == KVQuantMode.ULTRAQUANT_4BIT
 
+    @property
+    def is_packed_q4(self) -> bool:
+        """True for the native Triton Packed Q4 KV-cache format."""
+        return self == KVQuantMode.PACKED_Q4
+
 
 def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
     """Map a `kv_cache_dtype` string to a `KVQuantMode`."""
@@ -140,6 +146,8 @@ def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
         return KVQuantMode[kv_cache_dtype.upper()]
     if kv_cache_dtype == "ultraquant_4bit":
         return KVQuantMode.ULTRAQUANT_4BIT
+    if kv_cache_dtype == "packed_q4":
+        return KVQuantMode.PACKED_Q4
     if isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("fp8"):
         return KVQuantMode.FP8_PER_TENSOR
     return KVQuantMode.NONE

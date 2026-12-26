@@ -847,7 +847,15 @@ class Platform:
             cache_config.kv_cache_dtype_skip_layers
             or cache_config.sliding_window_cache_dtype is not None
         ):
-            cls._align_heterogeneous_kv_block_size(vllm_config, backend_classes[0])
+            primary_backend = next(
+                (
+                    b
+                    for b in backend_classes
+                    if b.supports_kv_cache_dtype(cache_config.cache_dtype)
+                ),
+                backend_classes[0],
+            )
+            cls._align_heterogeneous_kv_block_size(vllm_config, primary_backend)
         cls._check_aligned_block_size(vllm_config, backend_classes, pre_block_size)
 
     @classmethod
@@ -1071,9 +1079,10 @@ class Platform:
         elif (
             cache_config.cache_dtype.startswith("turboquant_")
             or cache_config.cache_dtype == "ultraquant_4bit"
+            or cache_config.cache_dtype == "packed_q4"
         ):
-            # TurboQuant and UltraQuant have packed K|V layouts; the standard
-            # AttentionSpec formula over-sizes them and trips
+            # TurboQuant, UltraQuant and PackedQ4 have packed K|V layouts; the
+            # standard AttentionSpec formula over-sizes them and trips
             # unify_kv_cache_spec_page_size when all attention layers are
             # packed. With mixed skip+packed the skip layers still use the
             # standard layout — take max so mamba padding covers the largest
@@ -1085,6 +1094,12 @@ class Platform:
                 )
 
                 _pack_backend = UltraQuantAttentionBackend
+            elif cache_config.cache_dtype == "packed_q4":
+                from vllm.v1.attention.backends.packed_q4_attn import (
+                    PackedQ4AttentionBackend,
+                )
+
+                _pack_backend = PackedQ4AttentionBackend
             else:
                 from vllm.v1.attention.backends.turboquant_attn import (
                     TurboQuantAttentionBackend,
