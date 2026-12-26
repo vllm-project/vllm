@@ -79,12 +79,14 @@ When `watermark_config` is set, the Prometheus counter
 - `watermarked`: watermarking was enabled for the request, including when
   enforcement overrides an opt-out.
 - `skipped`: the request asked for the watermark (omitted or `true`) but could
-  not use it, such as `temperature=0` and trace replay requests. A beam search
-  request that asks for the watermark runs without it and logs a warning. Its
-  beam steps count as `not_watermarked`, not `skipped`, when enforcement is off.
+  not use it, such as `temperature=0` Gumbel and trace replay requests. A
+  Gumbel engine's beam search request that asks for the watermark runs without
+  it and logs a warning. Its beam steps count as `not_watermarked`, not
+  `skipped`, when enforcement is off.
 - `not_watermarked`: all other finished requests. This includes explicit
-  opt-outs, pooling requests, and the internal requests of beam search (one
-  per beam step), generative scoring and language detection, unless enforced.
+  opt-outs, pooling requests, the internal requests of Gumbel beam search and
+  unwatermarked beam search (one per beam step), generative scoring and
+  language detection, unless enforced.
 
 Each finished request has exactly one status, so the sum over `status` equals
 `vllm:request_success_total` on the same instance. Requests that the client
@@ -122,8 +124,18 @@ generation.
   greedy decoding. Transcription and translation can use a nonzero temperature
   to apply the configured watermark.
 - `top_k=1` cannot embed a watermark, even with enforcement and nonzero temperature.
-- Beam search cannot apply a watermark. The first watermarked beam request emits
-  a server-side warning and runs without watermarking.
+- Beam search cannot apply a noise-based (Gumbel) watermark: the first such
+  beam request emits a server-side warning and runs without watermarking.
+  Logit-bias watermarking (`sbw`) can watermark beam search, but only when the
+  engine starts with `logprobs_mode="processed_logprobs"` (or
+  `"processed_logits"`), because beam expansion ranks candidates by the
+  returned logprobs. On the raw default the beam request emits a server-side
+  warning and runs without watermarking. Each beam step submits the original
+  prompt plus the beam-so-far as its prompt; the watermark sampler marks the
+  beam-so-far as generated history, so contexts slide over it exactly as in
+  ordinary inference and the winning beam detects with the standard detector
+  on its generated tokens. This support covers the Python frontend; the Rust
+  frontend does not yet apply the watermark to beam search (see Limitations).
 - Trace replay replaces the sampled token and therefore cannot apply a
   watermark. The first watermarked trace replay request emits a server-side
   warning and runs without watermarking.
@@ -251,6 +263,74 @@ vllm serve MODEL \
   --watermark-config '{"algorithm":"dual_key_gumbel","key":42,"alpha":0.1}'
 ```
 
+### SBW (Stateless Bernoulli Watermarking)
+
+SBW biases the logit of each candidate token by `+delta` if it belongs to a
+pseudorandomly chosen green list, then delegates token selection to the normal
+sampler. Green-list membership for token `v` at step `t` is determined by a
+single Philox 4x32-10 call: `CBRNG(v, seed_t) < gamma`, where `seed_t` is
+derived from the recent token context and `gamma` is the green-list fraction.
+
+Because SBW adds a logit bias rather than noise, greedy requests
+(`temperature=0`) are watermarked: the bias shifts the argmax toward green
+tokens.
+
+Reference: Ceppi & Sanchez, "Flip, Don't Shuffle: Watermarking LLMs at the
+Speed of Inference", EMNLP 2026. <https://aclanthology.org/2026.emnlp-main.2124/>
+
+Two seeding schemes are available via `sbw_scheme`:
+
+- `lefthash` (default): additive PRF. One seed per context row, independent
+  of the candidate token. It had a narrower range of false-positive rates
+  across the tested keys. Default `context_width` is 1, equivalent to SBW-1
+  from the paper.
+- `selfhash`: anchored minhash PRF. The seed depends on both the context
+  tokens and the candidate token, which makes watermarked text more robust
+  to substitution attacks - at the price of a per-key false-positive
+  lottery (see Limitations). Default `context_width` is 4.
+
+`sbw_gamma` sets the green-list fraction and defaults to 0.5. `sbw_delta`
+sets the logit bias for green tokens and defaults to 2.0.
+
+Example configuration:
+
+```bash
+vllm serve MODEL \
+  --watermark-config '{"algorithm":"sbw","key":42}'
+```
+
+SBW does not support speculative decoding; the combination is rejected at
+startup.
+
+#### Delta and quality
+
+`sbw_delta` trades detection strength against output quality: the bias
+pushes token selection away from the model distribution, and larger
+values push harder. The trade is task-dependent and not free even at the
+default. Measured on Qwen3-8B English-to-Hindi translation (FLORES
+devtest, last 756 sentences, greedy, thinking disabled, up to 512 new
+tokens, 8 keys per cell; sentence chrF averaged over keys, stock
+baseline 44.63):
+
+| Scheme | `sbw_delta` | Sentence chrF | Keys below stock |
+| --- | --- | --- | --- |
+| `lefthash` (default) | 1.0 | 44.73 | 2/8 |
+| `lefthash` (default) | 2.0 | 44.34 | 7/8 |
+| `selfhash` | 1.0 | 44.54 | 5/8 |
+| `selfhash` | 2.0 | 43.96 | 8/8 |
+
+Lower delta recovers quality in both schemes, and the default
+`lefthash` costs about a third of what `selfhash` costs at the same
+delta. Quality loss concentrates on positions where the model is
+uncertain - the same positions where the bias can flip the decision,
+and therefore where the watermark signal lives. On sharply-peaked,
+constrained decoding both effects are small: at delta 2.0 only 2-3% of
+the watermarked translations detect at p <= 0.01 (mean z ~ +0.4,
+against a 0.6% false-positive rate on stock text), while open-ended
+generation embeds the same setting strongly (92-97% detection; see the
+calibration notes in Limitations). Evaluate quality and detection on
+the served task before choosing a delta.
+
 ### SynthID-Text
 
 [SynthID-Text](https://www.nature.com/articles/s41586-024-08025-4) is planned but
@@ -289,6 +369,21 @@ result = GumbelWatermarkDetector(key=42, prf="philox").detect(token_ids)
 print(result.p_value, result.is_watermarked)
 ```
 
+For SBW, use `SBWWatermarkDetector` with the same key, scheme, gamma, and
+context width used at generation time:
+
+```python
+from vllm.v1.watermarking import SBWWatermarkDetector
+
+token_ids = tokenizer.encode(text, add_special_tokens=False)
+result = SBWWatermarkDetector(key=42).detect(token_ids)
+print(result.p_value, result.is_watermarked)
+```
+
+This example uses the same default scheme, gamma, and context width as the
+serve example above. These settings determine which tokens count as green,
+so a mismatch can change the green list itself.
+
 The detection configuration must match the generation configuration, including
 the tokenizer, PRF, watermarking algorithm, algorithm-specific watermarking
 configuration, and key. In practice, this information is often unavailable
@@ -300,7 +395,10 @@ correction to the resulting p-values.
 Gumbel-max detection scores repeated contexts once by default so identical PRF
 random vectors are not treated as independent evidence. Keep
 `deduplicate_contexts=True` unless the detector's calibration has been adjusted
-for correlated scores.
+for correlated scores. SBW detection additionally counts each
+`(seed, target)` PRF evaluation once: distinct contexts can produce the same
+seed (the selfhash minimum is a many-to-one map over the context), and one
+evaluation replayed is one draw, not independent evidence.
 
 The p-value calculation assumes that scored PRF inputs are independent.
 For `alpha` values other than `0`, `0.5`, or `1`, the dual-key Gumbel null
@@ -312,7 +410,12 @@ A deployment uses one fixed key, so repeated structures across documents reuse
 the same PRF values and can make the empirical false-positive rate key-dependent
 even when contexts are deduplicated within each document.
 Measure the false-positive rate on representative unwatermarked traffic with the
-deployed key before relying on `is_watermarked` for decisions.
+deployed key before relying on `is_watermarked` for decisions. For the `selfhash`
+scheme this calibration is mandatory rather than advisory: its anchor-minhash
+seeding concentrates fixed per-key verdicts on frequent tokens, so some keys
+over-flag unwatermarked text (see Limitations for the measured per-key spread).
+The highest observed `lefthash` false-positive rate was 2.34% at the nominal
+1% level across the 32 reference keys.
 
 A minimal HTTP detector is available in
 `examples/basic/online_serving/watermark_detection_server.py`:
@@ -336,6 +439,24 @@ watermarked output or to modify watermarked text so it is no longer detected.
 
 - With probabilistic drafts, not all watermarking algorithms have native
   speculative-decoding support. Greedy drafts work with every algorithm.
+- High `sbw_delta` values bias token selection away from the model distribution,
+  which can reduce output quality; the measured trade-off against detection is in
+  [Delta and quality](#delta-and-quality).
 - Models that replace the vLLM sampler with a custom sampler cannot use
   configured watermarking.
 - Global custom logits processors are not supported.
+- SBW `selfhash` carries a per-key false-positive lottery: wherever the
+  anchor term wins the minhash, a token's green/red verdict is one fixed
+  value per key, and a key whose frequent-token verdicts skew green
+  over-flags unwatermarked text (measured on Qwen3-8B CNN/DailyMail
+  continuations: mean false-positive rate 1.14% over 32 keys after
+  draw-level deduplication; highest observed rate 4.69% versus 2.34%
+  for `lefthash`). One `selfhash` key flagged 41% of stock documents before
+  draw-level deduplication and 2.5% after. Before deploying `selfhash`, assess
+  the key on held-out unwatermarked traffic. In the same corpus, `lefthash`
+  detected somewhat less at delta 2.0 (92.4% versus 97.1% across eight keys)
+  and is less robust to substitution attacks.
+- The Rust frontend does not yet apply the watermark to beam search: its
+  per-step requests force the watermark off, so a watermarked beam request
+  emits a server-side warning and runs without the watermark. The Python
+  frontend supports watermarked beam search.
