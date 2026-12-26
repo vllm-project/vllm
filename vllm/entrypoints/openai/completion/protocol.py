@@ -77,7 +77,7 @@ class CompletionRequest(OpenAIBaseModel):
 
     # --8<-- [start:completion-sampling-params]
     use_beam_search: bool = False
-    top_k: int | None = Field(None, le=_INT64_MAX)
+    top_k: int | None = Field(None, ge=-1, le=_INT64_MAX)
     min_p: float | None = None
     repetition_penalty: float | None = None
     watermarking: bool | None = None

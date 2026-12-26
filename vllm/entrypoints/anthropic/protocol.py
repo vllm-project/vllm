@@ -309,7 +309,7 @@ class AnthropicMessagesRequest(_AnthropicChatTemplateRequest):
     temperature: float | None = None
     tool_choice: AnthropicToolChoice | None = None
     tools: list[AnthropicTool] | None = None
-    top_k: int | None = Field(None, le=_INT64_MAX)
+    top_k: int | None = Field(None, ge=-1, le=_INT64_MAX)
     top_p: float | None = None
 
     # vLLM-specific fields that are not in Anthropic spec
