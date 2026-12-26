@@ -5,13 +5,18 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
+from vllm.tokenizers import TokenizerLike
 
 from tests.tool_parsers.common_tests import (
     ToolParserTestConfig,
     ToolParserTests,
 )
 from tests.tool_parsers.utils import run_tool_extraction_streaming
-from vllm.tokenizers import TokenizerLike
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionRequest,
+    ChatCompletionToolsParam,
+)
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.tool_parsers.internlm2_tool_parser import Internlm2ToolParser
 
 
@@ -197,3 +202,109 @@ def test_streaming_arguments_match_final_arguments(
     streamed = reconstructor.tool_calls[0].function.arguments
     streamed += parser.get_remaining_unstreamed_args()
     assert streamed == '{"location": "Beijing", "days": 3}'
+
+
+def test_extract_tool_calls_rejects_unregistered_tool(
+    default_tokenizer: TokenizerLike,
+) -> None:
+    """Unregistered tool names must be rejected when tools are provided."""
+    registered_tool = ChatCompletionToolsParam(
+        type="function",
+        function={
+            "name": "get_weather",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    )
+
+    valid_output = (
+        '<|action_start|><|plugin|>{"name": "get_weather", '
+        '"parameters": {"city": "Tokyo"}}<|action_end|>'
+    )
+    unknown_output = (
+        "Checking... "
+        '<|action_start|><|plugin|>{"name": "delete_database", '
+        '"parameters": {"force": true}}<|action_end|>'
+    )
+
+    # Tools passed to parser constructor
+    parser_with_tools = Internlm2ToolParser(default_tokenizer, tools=[registered_tool])
+    valid_res = parser_with_tools.extract_tool_calls(valid_output, request=None)
+    assert valid_res.tools_called is True
+    assert len(valid_res.tool_calls) == 1
+    assert valid_res.tool_calls[0].function.name == "get_weather"
+
+    rejected_res = parser_with_tools.extract_tool_calls(unknown_output, request=None)
+    assert rejected_res.tools_called is False
+    assert rejected_res.tool_calls == []
+    assert rejected_res.content == "Checking... "
+
+    # Tools passed via request.tools
+    parser_without_tools = Internlm2ToolParser(default_tokenizer)
+    request = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[registered_tool],
+    )
+    rejected_req_res = parser_without_tools.extract_tool_calls(
+        unknown_output, request=request
+    )
+    assert rejected_req_res.tools_called is False
+    assert rejected_req_res.tool_calls == []
+    assert rejected_req_res.content == "Checking... "
+
+    # No tools provided: preserves backward-compatible extraction
+    unfiltered_res = parser_without_tools.extract_tool_calls(valid_output, request=None)
+    assert unfiltered_res.tools_called is True
+    assert len(unfiltered_res.tool_calls) == 1
+    assert unfiltered_res.tool_calls[0].function.name == "get_weather"
+
+
+def test_extract_tool_calls_skips_non_function_request_tools(
+    default_tokenizer: TokenizerLike,
+) -> None:
+    """Custom-only Responses tools have no .function; filter them out."""
+    request = ResponsesRequest(
+        input="hi", tools=[{"type": "custom", "name": "emit_command"}]
+    )
+    parser = Internlm2ToolParser(default_tokenizer)
+    output = (
+        '<|action_start|><|plugin|>{"name": "emit_command", '
+        '"parameters": {"command": "ls"}}<|action_end|>'
+    )
+
+    result = parser.extract_tool_calls(output, request=request)
+
+    assert result.tools_called is True
+    assert result.tool_calls[0].function.name == "emit_command"
+
+
+def test_extract_tool_calls_checks_responses_function_tool_names(
+    default_tokenizer: TokenizerLike,
+) -> None:
+    """Flat Responses FunctionTool has no .function; the name check must use .name."""
+    request = ResponsesRequest(
+        input="hi",
+        tools=[
+            {
+                "type": "function",
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {}},
+            }
+        ],
+    )
+    parser = Internlm2ToolParser(default_tokenizer)
+
+    valid = (
+        '<|action_start|><|plugin|>{"name": "get_weather", '
+        '"parameters": {"city": "Tokyo"}}<|action_end|>'
+    )
+    result = parser.extract_tool_calls(valid, request=request)
+    assert result.tools_called is True
+
+    unknown = (
+        '<|action_start|><|plugin|>{"name": "delete_database", '
+        '"parameters": {}}<|action_end|>'
+    )
+    rejected = parser.extract_tool_calls(unknown, request=request)
+    assert rejected.tools_called is False
+    assert rejected.tool_calls == []

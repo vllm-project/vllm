@@ -5,6 +5,7 @@ import json
 from collections.abc import Sequence
 
 import partial_json_parser
+from openai.types.responses.function_tool import FunctionTool
 from partial_json_parser.core.options import Allow
 
 from vllm.entrypoints.generate.base.protocol import (
@@ -17,6 +18,7 @@ from vllm.entrypoints.generate.base.protocol import (
 )
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
+    ChatCompletionToolsParam,
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.logger import init_logger
@@ -215,7 +217,11 @@ class Internlm2ToolParser(ToolParser):
         request: ChatCompletionRequest,
     ) -> ExtractedToolCallInformation:
         text = model_output
-        tools = self.tools
+        tools = self.tools or [
+            tool
+            for tool in (request.tools if request else [])
+            if isinstance(tool, (ChatCompletionToolsParam, FunctionTool))
+        ]
         if "<|action_start|><|plugin|>" in text:
             text, action = text.split("<|action_start|><|plugin|>")
             action = action.split("<|action_end|>".strip())[0]
@@ -229,8 +235,12 @@ class Internlm2ToolParser(ToolParser):
                 ),
             )
 
-            if not tools or name not in [t.function.name for t in tools]:
-                ExtractedToolCallInformation(
+            tool_names = {
+                tool.name if isinstance(tool, FunctionTool) else tool.function.name
+                for tool in tools
+            }
+            if tool_names and name not in tool_names:
+                return ExtractedToolCallInformation(
                     tools_called=False, tool_calls=[], content=text
                 )
 
