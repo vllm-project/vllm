@@ -868,6 +868,43 @@ def test_fused_norm_rope_supports_large_token_count():
     assert_bf16(q_out[rows], rms_norm(q_c[rows], norm_w), "large-token q norm")
 
 
+def test_fused_norm_rope_compiles_once_across_token_counts():
+    """The token count must not pick a Triton specialization, or batch sizes
+    warmup did not run compile the kernel again while serving."""
+    kernel_cache = K._fused_norm_rope_kernel.device_caches[
+        torch.accelerator.current_device_index()
+    ][0]
+    kernel_cache.clear()
+    dev = "cuda"
+    dtype = torch.bfloat16
+    norm_w = torch.ones(1, device=dev, dtype=dtype)
+    cos_sin = torch.tensor([[1.0, 0.0]], device=dev, dtype=torch.float32)
+    mla_cache = torch.empty((1, 32, 3), device=dev, dtype=dtype)
+    # Triton's ==1, %16 and other integer classes.
+    for num_tokens in (1, 16, 17):
+        K.fused_norm_rope(
+            torch.zeros(num_tokens, device=dev, dtype=torch.int64),
+            torch.ones((num_tokens, 1), device=dev, dtype=dtype),
+            norm_w,
+            EPS,
+            torch.ones((num_tokens, 1), device=dev, dtype=dtype),
+            norm_w,
+            EPS,
+            torch.ones((num_tokens, 2), device=dev, dtype=dtype),
+            cos_sin,
+            None,
+            None,
+            None,
+            EPS,
+            None,
+            torch.empty((num_tokens, 1), device=dev, dtype=torch.int32),
+            slot_mapping=torch.arange(num_tokens, device=dev, dtype=torch.int64),
+            mla_kv_cache=mla_cache,
+            has_indexer=False,
+        )
+        assert len(kernel_cache) == 1, f"recompiled at {num_tokens=}"
+
+
 # ── fused_q ──────────────────────────────────────────────────────────────────
 
 
