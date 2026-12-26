@@ -371,13 +371,16 @@ class MiniCPM5XMLToolParser(ToolParser):
         content, calls, _ = self._scan(text, request, final=True)
         if _FUNCTION_START in text:
             content = content.strip()
+        stripped = _strip_thinking_content(content)
         return ExtractedToolCallInformation(
             tools_called=bool(calls),
             tool_calls=[
                 ToolCall(id=make_tool_call_id(), type="function", function=call)
                 for call in calls
             ],
-            content=None if calls else _strip_thinking_content(content),
+            # Keep the text around the calls: the streaming path emits it,
+            # and `_scan` puts rejected blocks back here.
+            content=(stripped or None) if calls else stripped,
         )
 
     def _make_delta(
