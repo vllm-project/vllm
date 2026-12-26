@@ -688,6 +688,17 @@ def _decode_grouped_att_m_fwd(
 
 
 @triton.jit
+def _page_split_bounds(
+    length, split, NUM_KV_SPLITS: tl.constexpr, PAGE_SIZE: tl.constexpr
+):
+    # Distribute whole pages evenly. The last page may contain fewer tokens.
+    pages = tl.cdiv(length, PAGE_SIZE)
+    start = (split * pages // NUM_KV_SPLITS) * PAGE_SIZE
+    end = ((split + 1) * pages // NUM_KV_SPLITS) * PAGE_SIZE
+    return start, tl.minimum(end, length)
+
+
+@triton.jit
 def _fwd_kernel_stage2(
     Mid_O,
     o,
@@ -704,6 +715,7 @@ def _fwd_kernel_stage2(
     Lv: tl.constexpr,
     OUTPUT_FP16: tl.constexpr = 0,
     SLIDING_WINDOW: tl.constexpr = 0,
+    SPLIT_PAGE_SIZE: tl.constexpr = 1,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -724,9 +736,16 @@ def _fwd_kernel_stage2(
     if SLIDING_WINDOW > 0:
         window_start = tl.maximum(cur_batch_seq_len - SLIDING_WINDOW, 0)
     for split_kv_id in range(0, NUM_KV_SPLITS):
-        kv_len_per_split = tl.cdiv(cur_batch_seq_len - window_start, NUM_KV_SPLITS)
-        split_kv_start = window_start + kv_len_per_split * split_kv_id
-        split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
+        if SPLIT_PAGE_SIZE > 1:
+            split_kv_start, split_kv_end = _page_split_bounds(
+                cur_batch_seq_len, split_kv_id, NUM_KV_SPLITS, SPLIT_PAGE_SIZE
+            )
+        else:
+            kv_len_per_split = tl.cdiv(cur_batch_seq_len - window_start, NUM_KV_SPLITS)
+            split_kv_start = window_start + kv_len_per_split * split_kv_id
+            split_kv_end = tl.minimum(
+                split_kv_start + kv_len_per_split, cur_batch_seq_len
+            )
 
         if split_kv_end > split_kv_start:
             tv = tl.load(

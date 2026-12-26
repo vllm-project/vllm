@@ -227,3 +227,30 @@ if __name__ == "__main__":
 ```
 
 For more detailed and up-to-date examples, see the [`llm-compressor` official examples](https://github.com/vllm-project/llm-compressor/tree/main/examples/quantization_kv_cache).
+
+## Experimental ROCm Page-Wise Mixed-Precision KV Cache
+
+The `ROCM_MIXED_KV` attention backend stores full-attention KV pages in the
+TurboQuant 4-bit format and keeps selected recent pages in a bounded BF16
+sidecar. The sidecar is shared by requests within a layer, so native retention
+is best-effort. The backend charges both representations and its attention
+workspace to the KV cache budget.
+
+Select this backend explicitly on a gfx1201 or gfx1151 GPU. Use BF16 model
+activations, TP1/PP1, a fixed local cache, and standard causal full attention.
+The backend requires one homogeneous full-attention cache group, 128-dimensional
+heads, and 16-token pages. Full graph replay is limited to single-token decode.
+Speculative decoding and KV transfer are incompatible with this configuration.
+
+```bash
+vllm serve Qwen/Qwen3-4B \
+    --dtype bfloat16 \
+    --attention-backend ROCM_MIXED_KV \
+    --kv-cache-dtype auto \
+    --block-size 16 \
+    --no-enable-extensible-kv-cache
+```
+
+The default sidecar holds up to 64 native pages per layer across all requests.
+Use `--attention-config '{"rocm_mixed_kv":{"native_slots":0}}'` to serve with
+the same packed format and zero native pages.
