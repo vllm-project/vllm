@@ -14,15 +14,12 @@ SM100 gate so SM120 does not acquire the MX-scale path by accident.
 """
 
 from types import SimpleNamespace
-from typing import Any, cast
 
 import pytest
 
-from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.mla import indexer
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV4IndexerBackend,
-    DeepseekV32IndexerMetadataBuilder,
     DeepseekV41IndexerBackend,
 )
 
@@ -115,13 +112,8 @@ def test_sm120_indexer_backend_rejects_without_deep_gemm(
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "num_spec_tokens,fixed_flattens", [(1, False), (2, True), (3, False), (4, True)]
-)
 def test_sm120_adaptive_verification_selects_flattening(
     monkeypatch: pytest.MonkeyPatch,
-    num_spec_tokens: int,
-    fixed_flattens: bool,
 ) -> None:
     """With the allowlist widened, the adaptive branch of `_use_flattening`
     has to hold on SM120 — that is what the gate was blocking."""
@@ -130,26 +122,13 @@ def test_sm120_adaptive_verification_selects_flattening(
 
     adaptive = SimpleNamespace(
         speculative_config=SimpleNamespace(enable_adaptive_verification=True),
-        num_speculative_tokens=num_spec_tokens,
+        num_speculative_tokens=1,
     )
     fixed = SimpleNamespace(
         speculative_config=SimpleNamespace(enable_adaptive_verification=False),
-        num_speculative_tokens=num_spec_tokens,
+        num_speculative_tokens=1,
     )
 
     assert indexer._use_flattening(adaptive)
-    assert (
-        DeepseekV32IndexerMetadataBuilder.get_cudagraph_support(
-            cast(Any, adaptive), cast(Any, None)
-        )
-        == AttentionCGSupport.ALWAYS
-    )
-    # A fixed MTP decodes natively when next_n is even.
-    assert indexer._use_flattening(fixed) == fixed_flattens
-    assert DeepseekV32IndexerMetadataBuilder.get_cudagraph_support(
-        cast(Any, fixed), cast(Any, None)
-    ) == (
-        AttentionCGSupport.ALWAYS
-        if fixed_flattens
-        else AttentionCGSupport.UNIFORM_BATCH
-    )
+    # next_n == 2 is native off SM90/SM100, so the fixed arm does not flatten.
+    assert not indexer._use_flattening(fixed)

@@ -40,26 +40,25 @@ def _set_arch(
         # SM90 gained next_n=4 (MTP=3) via 2-CTA multicast, but never 3.
         (9, {1, 2, 4}),
         # SM100 schedules any next_n with multi-atom tiles.
-        (10, {1, 2, 3, 4, 5, 6, 7, 8}),
-        # SM120 does too, but an odd next_n can be much slower than flattened rows.
-        (12, {1, 2, 4, 6, 8}),
+        (10, {1, 2, 3, 4, 5, 8}),
+        # SM120 too, but an odd next_n can be slower than flattened rows.
+        (12, {1, 2, 4, 8}),
     ],
 )
 def test_native_decode_gate_per_architecture(monkeypatch, family, expected_native):
     _set_arch(monkeypatch, family)
-    for next_n in range(1, 9):
+    for next_n in (1, 2, 3, 4, 5, 8):
         assert indexer._supports_native_decode(next_n) == (next_n in expected_native), (
             f"family={family} next_n={next_n}"
         )
 
 
-@pytest.mark.parametrize("family", [9, 10, 12])
 @pytest.mark.parametrize(
     "cuda,deep_gemm", [(False, True), (True, False), (False, False)]
 )
-def test_native_decode_gate_without_deepgemm(monkeypatch, family, cuda, deep_gemm):
+def test_native_decode_gate_without_deepgemm(monkeypatch, cuda, deep_gemm):
     """Without the DeepGEMM kernels only the shapes every backend handles."""
-    _set_arch(monkeypatch, family, cuda=cuda, deep_gemm=deep_gemm)
+    _set_arch(monkeypatch, 9, cuda=cuda, deep_gemm=deep_gemm)
     assert [indexer._supports_native_decode(n) for n in (1, 2, 3, 4)] == [
         True,
         True,

@@ -985,10 +985,9 @@ def _supports_native_decode(next_n: int) -> bool:
     if current_platform.is_device_capability_family(90):
         return native_next_n_supported(next_n)
     if current_platform.is_device_capability_family(120):
-        # Native rows are scheduled in pairs. With an odd next_n the pairs of one
-        # request miss the L2 reuse that flattened rows get when B * next_n is
-        # close to the number of SMs, and can be much slower.
-        return (next_n == 1 or next_n % 2 == 0) and native_next_n_supported(next_n)
+        # Native rows go in pairs. With an odd next_n they can miss the L2 reuse
+        # of flattened rows and take up to 1.8x as long.
+        return next_n == 1 or next_n % 2 == 0
     return next_n in (1, 2)
 
 
