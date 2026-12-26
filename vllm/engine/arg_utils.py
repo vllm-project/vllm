@@ -933,6 +933,8 @@ class EngineArgs:
             self.weight_transfer_config = WeightTransferConfig(
                 **self.weight_transfer_config
             )
+        if isinstance(self.reasoning_config, dict):
+            self.reasoning_config = ReasoningConfig(**self.reasoning_config)
         if isinstance(self.logging_config, dict):
             self.logging_config = LoggingConfig(**self.logging_config)
         if isinstance(self.model_share_config, dict):

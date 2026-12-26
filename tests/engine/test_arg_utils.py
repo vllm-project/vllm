@@ -495,6 +495,17 @@ def test_mode_parser(args, expected):
     assert parsed_args.compilation_config.mode == expected
 
 
+def test_reasoning_config_dict():
+    args = EngineArgs(
+        model="test",
+        reasoning_parser="qwen3",
+        reasoning_config={"reasoning_end_str": "Time is up. </think>"},
+    )
+    args._set_default_reasoning_config_args()
+    assert args.reasoning_config.reasoning_parser == "qwen3"
+    assert args.reasoning_config.reasoning_end_str == "Time is up. </think>"
+
+
 def test_logging_config_dict():
     """`EngineArgs(logging_config={...})` builds a `LoggingConfig`, like the
     other config dicts, instead of failing later when logging is configured."""
