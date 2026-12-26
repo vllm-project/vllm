@@ -141,6 +141,7 @@ steps:
 # 30B FP8 Hopper models fit on 1x H100 (80GB) instead of reserving 4x H100.
 - label: ":nvidia: (H100) [Nightly] LM Eval Medium Models"
   key: lm-eval-medium-models-1xh100
+  gpu_memory_gib: 39
   automatic_shard: true
   device: h100
   optional: true
@@ -1144,6 +1145,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] LM Eval Humming DeepEP"
   key: lm-eval-humming-h100-deepep
+  gpu_memory_gib: 26
   automatic_shard: true
   optional: true
   timeout_in_minutes: 60
@@ -1417,6 +1419,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] GPQA Eval (GPT-OSS)"
   key: gpqa-eval-gpt-oss-2xh100
+  gpu_memory_gib: 26
   automatic_shard: true
   timeout_in_minutes: 35
   device: h100

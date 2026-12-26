@@ -1167,6 +1167,7 @@ steps:
 # test_fused_allreduce_rms_norm_batch_invariant.py hardcodes nprocs=2.
 - label: ":nvidia: (H100) [Nightly] Batch Invariance (2-GPU AR+RMS)"
   key: batch-invariance-distributed-2xh100
+  gpu_memory_gib: 13
   automatic_shard: true
   timeout_in_minutes: 20
   device: h100
