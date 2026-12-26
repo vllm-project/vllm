@@ -17,7 +17,7 @@ class WaitingPrefillEstimator:
     def __init__(self, kv_cache_manager: "KVCacheManager", prefix_replay_tokens: int):
         self.kv_cache_manager = kv_cache_manager
         self.prefix_replay_tokens = prefix_replay_tokens
-        # (num_tokens, prefix-cache hit, probed cached prefix) of waiting requests.
+        # (num_tokens, prefix-cache hit, probe result) of waiting requests.
         self._cached_tokens = weakref.WeakKeyDictionary[Request, tuple[int, int, int]]()
 
     def num_prefill_tokens(self, request: Request) -> int:
@@ -30,16 +30,23 @@ class WaitingPrefillEstimator:
         )
         return max(0, request.num_tokens - done)
 
+    def _probe(self, request: Request, previous: int) -> int:
+        manager = self.kv_cache_manager
+        if manager.prefix_probe_group_ids:
+            return manager.extend_cached_prefix(request, previous)
+        # Without a full-attention group there is no prefix boundary to probe.
+        return manager.block_pool.cached_block_hash_to_block.revision
+
     def _num_cached_tokens(self, request: Request) -> int:
-        """`get_num_cached_tokens`, redone only when num_tokens changes
-        (preemption) or more of the request's prefix has been cached since."""
-        kv_cache_manager = self.kv_cache_manager
         cached = self._cached_tokens.get(request)
         if cached is not None and cached[0] == request.num_tokens:
-            _, num_cached, prefix = cached
-            if kv_cache_manager.extend_cached_prefix(request, prefix) == prefix:
+            _, num_cached, probe = cached
+            if self._probe(request, probe) == probe:
                 return num_cached
-        num_cached = kv_cache_manager.get_num_cached_tokens(request)
-        prefix = kv_cache_manager.extend_cached_prefix(request, num_cached)
-        self._cached_tokens[request] = (request.num_tokens, num_cached, prefix)
+        num_cached = self.kv_cache_manager.get_num_cached_tokens(request)
+        self._cached_tokens[request] = (
+            request.num_tokens,
+            num_cached,
+            self._probe(request, num_cached),
+        )
         return num_cached
