@@ -78,8 +78,12 @@ def _norm_rope_preloaded(x, cos, sin, weight, eps):
         tl.permute(tl.reshape(y, (ROWS, 2, HALF)), (0, 2, 1))
     )
     r0, r1 = tl.split(tl.permute(tl.reshape(rotated, (ROWS, 2, QUARTER)), (0, 2, 1)))
-    out0 = r0 * cos - r1 * sin
-    out1 = r1 * cos + r0 * sin
+    # Keep the rounded RMSNorm output, but avoid rounding either product
+    # before cancellation in a rotary pair.
+    r0, r1 = r0.to(tl.float32), r1.to(tl.float32)
+    cos, sin = cos.to(tl.float32), sin.to(tl.float32)
+    out0 = (r0 * cos - r1 * sin).to(y.dtype)
+    out1 = (r1 * cos + r0 * sin).to(y.dtype)
     rotated = tl.reshape(tl.permute(tl.join(out0, out1), (0, 2, 1)), (ROWS, HALF))
     result = tl.reshape(tl.permute(tl.join(rotated, passthrough), (0, 2, 1)), (ROWS, D))
     return tl.reshape(result, (TILE_T, TILE_H, D))
