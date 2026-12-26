@@ -186,15 +186,14 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             request,
             num_computed_tokens,
             max_num_new_tokens=self._max_loadable_tokens(request, num_computed_tokens),
-            num_free_gpu_blocks=self._num_free_gpu_blocks(),
+            commit_readable_hits=self._commit_readable_hits(),
         )
 
-    def _num_free_gpu_blocks(self) -> int | None:
-        """Free GPU blocks, or None if an allocation may reclaim more."""
+    def _commit_readable_hits(self) -> bool:
+        """Whether to commit a hit that is readable now. Without block
+        reclaim, `prepare_load` pins it when its GPU blocks are allocated."""
         manager = self._kv_cache_manager
-        if manager is None or manager.reclaim_blocks is not None:
-            return None
-        return manager.get_num_free_blocks()
+        return manager is None or manager.reclaim_blocks is not None
 
     def _max_loadable_tokens(
         self, request: "Request", num_computed_tokens: int

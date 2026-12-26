@@ -3767,9 +3767,14 @@ class RecordingLRUCachePolicy(LRUCachePolicy):
 @pytest.mark.parametrize(
     "secondary_tiers", [[], [{"type": "example"}]], ids=["cpu", "cpu_and_secondary"]
 )
-def test_waiting_cpu_hit_is_not_pinned(secondary_tiers, tmp_path, monkeypatch):
-    """A CPU hit the free GPU blocks cannot hold is not committed, so the
-    request waits without pinning its chunks; the load commits once it fits."""
+@pytest.mark.parametrize(
+    "num_blocks", [12, 14], ids=["hit_does_not_fit", "full_prompt_does_not_fit"]
+)
+def test_waiting_cpu_hit_is_not_pinned(
+    secondary_tiers, num_blocks, tmp_path, monkeypatch
+):
+    """A readable CPU hit is not committed, so a request that waits for GPU
+    blocks does not pin its chunks; the load pins them once it fits."""
     monkeypatch.setattr(
         "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
     )
@@ -3777,7 +3782,7 @@ def test_waiting_cpu_hit_is_not_pinned(secondary_tiers, tmp_path, monkeypatch):
     OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(model)
     scheduler, manager = _make_tiering_engine_scheduler(
         secondary_tiers,
-        num_blocks=12,
+        num_blocks=num_blocks,
         model=str(model),
         eviction_policy="RecordingLRUCachePolicy",
         cache_policy_module_path=__name__,
@@ -3828,7 +3833,7 @@ def test_waiting_cpu_hit_is_not_pinned(secondary_tiers, tmp_path, monkeypatch):
             scheduler.update_from_output(output, create_model_runner_output([blocker]))
         assert pins_and_unpins == [(0, 0), (0, 0), (0, 0)]
 
-        # Once the hit fits, the step that schedules its load commits it.
+        # Once the hit fits, the step that schedules its load pins it.
         scheduler.finish_requests(blocker.request_id, RequestStatus.FINISHED_ABORTED)
         output, counts = schedule()
         meta = output.kv_connector_metadata
@@ -3839,6 +3844,9 @@ def test_waiting_cpu_hit_is_not_pinned(secondary_tiers, tmp_path, monkeypatch):
         assert isinstance(stored.store_spec, CPULoadStoreSpec)
         assert job.src_spec.chunk_ids.tolist() == stored.store_spec.chunk_ids.tolist()
         assert counts == (4, 0)
+        assert scheduler.connector.get_external_cache_hit_sources(reader, 16) == {
+            CacheHitSource.HOST: 16
+        }
 
         _report_jobs(scheduler, output, {job_id})
         assert all(manager.primary_tier.is_evictable(key) for key in keys)
@@ -3905,7 +3913,7 @@ def test_waiting_secondary_hit_is_promoted_then_not_pinned(tmp_path, monkeypatch
 def test_waiting_remote_prefill_does_not_pin_cpu_hit(tmp_path, monkeypatch):
     """P/D decode with MultiConnector(NIXL, OffloadingConnector): NIXL supplies
     the KV. A request waiting for GPU blocks does not commit its CPU hit; once
-    it fits, the commit pins it and NIXL winning the load releases it."""
+    it fits, NIXL wins the load and the hit stays unpinned."""
     monkeypatch.setattr(
         "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
     )
@@ -3998,7 +4006,7 @@ def test_waiting_remote_prefill_does_not_pin_cpu_hit(tmp_path, monkeypatch):
         offload_meta = meta.metadata[1]
         assert isinstance(offload_meta, OffloadingConnectorMetadata)
         assert not offload_meta.load_jobs
-        assert counts == (4, 4)
+        assert counts == (0, 0)
         assert all(manager.primary_tier.is_evictable(key) for key in keys)
     finally:
         scheduler.shutdown()
