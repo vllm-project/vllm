@@ -814,7 +814,13 @@ def _k1_body(
     if not GFX942:
         flayout["qx8b"] = layout["qx8b"]
     c = mb_front.front_context(
-        fkey, front_view(), fargs, scratch, tag, flayout, err=wait_err,
+        fkey,
+        front_view(),
+        fargs,
+        scratch,
+        tag,
+        flayout,
+        err=wait_err,
         err_code=WAIT_ERR_K1_FRONT_MAILBOX,
     )
     if const_expr(split is not None):
@@ -1691,7 +1697,11 @@ def run_ffn(
     end = {"bid": bid - (BLOCKS - 1) if fuse else bid, "tid": tid, "ctas": key.ctas}
     wait_err = a["epoch"] + fx.Int64(4 * EPOCH_WORDS)
     mb_back.epoch_end(
-        end, a["epoch"], ep, reset, err=wait_err,
+        end,
+        a["epoch"],
+        ep,
+        reset,
+        err=wait_err,
         err_code=WAIT_ERR_K2_EPOCH_END,
     )
 
@@ -1757,8 +1767,14 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
         own = A["sym"] + par
     views = {"split": lds.split.peek(), "gemv": lds.gemv.peek()}
     c = mb_back.back_context(
-        bkey, views, bargs, scratch, None if ahead else tag, blayout,
-        err=wait_err, err_code=WAIT_ERR_K2_BACK_MAILBOX,
+        bkey,
+        views,
+        bargs,
+        scratch,
+        None if ahead else tag,
+        blayout,
+        err=wait_err,
+        err_code=WAIT_ERR_K2_BACK_MAILBOX,
     )
     if const_expr(ahead):
         n_split = mb_back.back_plan(bkey)[1]
@@ -1772,9 +1788,7 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
         par = fx.Int64(ep & 1) * fx.Int64(half)
         bases = [b + par for b in table]
         own = A["sym"] + par
-        c["mb"] = mb_back.Mailbox(
-            tag, err=wait_err, err_code=WAIT_ERR_K2_AHEAD_MAILBOX
-        )
+        c["mb"] = mb_back.Mailbox(tag, err=wait_err, err_code=WAIT_ERR_K2_AHEAD_MAILBOX)
     if const_expr(spre is not None):
         # ... and its key records once the key table word lands
         c["split_pre"] = spre
@@ -2297,7 +2311,8 @@ def build_mono_ffn(key: MonoBuild):
             epoch=epoch,
         )
         amb = Mailbox(
-            (ep << 1) + 2, err=epoch + fx.Int64(4 * EPOCH_WORDS),
+            (ep << 1) + 2,
+            err=epoch + fx.Int64(4 * EPOCH_WORDS),
             err_code=WAIT_ERR_FFN_MAILBOX,
         )
         run_ffn(
@@ -2621,7 +2636,8 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
         gpu.barrier()
         par = fx.Int64(ep & 1) * fx.Int64(peer_half_bytes(tp))
         k2mb = Mailbox(
-            (ep << 1) + 2, err=epoch + fx.Int64(4 * EPOCH_WORDS),
+            (ep << 1) + 2,
+            err=epoch + fx.Int64(4 * EPOCH_WORDS),
             err_code=WAIT_ERR_K2K1_MAILBOX,
         )
         fused = {

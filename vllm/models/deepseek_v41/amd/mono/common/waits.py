@@ -5,7 +5,7 @@
 The device kernels have one 32-bit sticky error word per rank (or per module
 tensor: DSpark draft head and LM head). A bounded wait that reaches its poll
 limit writes the wait's code there. The code names the wait through
-``WAIT_ERR_NAMES`` so an assert failure or log reader can tell which poll
+`WAIT_ERR_NAMES` so an assert failure or log reader can tell which poll
 timed out without guessing from a generic 1.
 
 The codes are small positive integers because they are written by traced
@@ -50,7 +50,7 @@ WAIT_ERR_NAMES = {
 
 
 def wait_error_name(code) -> str:
-    """The wait name for an error word value, or ``unknown(<code>)``."""
+    """The wait name for an error word value, or `unknown(<code>)`."""
     try:
         c = int(code)
     except Exception:

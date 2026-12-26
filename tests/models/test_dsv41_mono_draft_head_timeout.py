@@ -90,8 +90,9 @@ def test_draft_head_timeout_index_range(word: int) -> None:
         num_stages=1,
     )
     if torch.cuda.is_available():
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
     assert int(error.item()) == D.WAIT_ERR_DRAFT_HEAD_POLL
     assert int(tokens[0, 0].item()) == 0, (
-        f"timed-out row emitted token {int(tokens[0, 0].item())}, outside vocab 0..{vocab - 1}"
+        f"timed-out row emitted token {int(tokens[0, 0].item())}, "
+        f"outside vocab 0..{vocab - 1}"
     )

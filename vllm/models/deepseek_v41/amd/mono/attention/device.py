@@ -379,22 +379,23 @@ def _flag_error(err, code=WAIT_ERR_UNCLASSIFIED):
 
 
 @traced
-def _spin(load_all, pending, limit=WAIT_SPIN_LIMIT, err=None,
-          err_code=WAIT_ERR_UNCLASSIFIED):
+def _spin(
+    load_all, pending, limit=WAIT_SPIN_LIMIT, err=None, err_code=WAIT_ERR_UNCLASSIFIED
+):
     v = load_all()
     n = fx.Int32(0)
     while pending(v) & (n < limit):
         rocdl.s_sleep(1)
         v = load_all()
         n = n + fx.Int32(1)
-    if const_expr(err is not None):
-        if pending(v):
-            _flag_error(err, err_code)
+    if const_expr(err is not None) and pending(v):
+        _flag_error(err, err_code)
     return v
 
 
-def spin_until(load, pending, limit=WAIT_SPIN_LIMIT, err=None,
-               err_code=WAIT_ERR_UNCLASSIFIED):
+def spin_until(
+    load, pending, limit=WAIT_SPIN_LIMIT, err=None, err_code=WAIT_ERR_UNCLASSIFIED
+):
     """`load()` again (s_sleep between) while `pending(value)`, up to `limit`
     polls; a wait that times out sets the sticky error word `err` to `err_code`
     and returns."""

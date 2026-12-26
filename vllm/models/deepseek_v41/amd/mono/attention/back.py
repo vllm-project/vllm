@@ -1971,8 +1971,16 @@ def back_lds_members(s: int, d: Dims) -> dict:
     return {"split": SplitLds, "gemv": GemvLds}
 
 
-def back_context(key, lds, args: dict, scratch, tag, layout=None, err=None,
-                 err_code=WAIT_ERR_K2_BACK_MAILBOX) -> dict:
+def back_context(
+    key,
+    lds,
+    args: dict,
+    scratch,
+    tag,
+    layout=None,
+    err=None,
+    err_code=WAIT_ERR_K2_BACK_MAILBOX,
+) -> dict:
     """The attention back's context: LDS views (`lds`: an allocated
     `back_lds`, or a dict of the members' views), mailbox (tag `tag`),
     scratch regions, arguments by name."""
@@ -2024,8 +2032,7 @@ def epoch_begin(c, epoch, ep):
 
 
 @traced
-def epoch_end(c, epoch, ep, reset=None, err=None,
-              err_code=WAIT_ERR_K2_EPOCH_END):
+def epoch_end(c, epoch, ep, reset=None, err=None, err_code=WAIT_ERR_K2_EPOCH_END):
     """CTA 0, once every CTA marked this epoch (thread u checks CTA u's mark;
     `c["ctas"]`: the launch's CTAs, BLOCKS by default): `reset()` (state
     later pairs must find cleared), then the epoch moved on. The next pair's
@@ -2049,9 +2056,7 @@ def epoch_end(c, epoch, ep, reset=None, err=None,
                     )
                 )
 
-            _ = spin_until(
-                load_mark, lambda v: v != ep + 1, err=err, err_code=err_code
-            )
+            _ = spin_until(load_mark, lambda v: v != ep + 1, err=err, err_code=err_code)
         gpu.barrier()
         if tid == 0:
             if const_expr(reset is not None):

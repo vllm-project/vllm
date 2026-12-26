@@ -959,8 +959,16 @@ def front_lds(s: int, d: Dims, q_words: int = 0):
     return FrontLds
 
 
-def front_context(key, lds, args: dict, scratch, tag, layout=None, err=None,
-                  err_code=WAIT_ERR_K1_FRONT_MAILBOX) -> dict:
+def front_context(
+    key,
+    lds,
+    args: dict,
+    scratch,
+    tag,
+    layout=None,
+    err=None,
+    err_code=WAIT_ERR_K1_FRONT_MAILBOX,
+) -> dict:
     """The front stages' context: LDS views, mailbox (tag `tag`), scratch
     regions, arguments (`args`: the kernel's, by name)."""
     s, d = key.tokens, Dims(key.tp)

@@ -3498,9 +3498,8 @@ def ug_flags_settle(c, ucs, v):
         rocdl.s_sleep(1)
         v = ug_flags_peek(c, ucs, flags)
         n = n + fx.Int32(1)
-    if const_expr(err is not None):
-        if pending(v):
-            flag_error(err, WAIT_ERR_MOE_UG_FLAGS)
+    if const_expr(err is not None) and pending(v):
+        flag_error(err, WAIT_ERR_MOE_UG_FLAGS)
 
 
 @traced
@@ -4725,13 +4724,13 @@ def run_moe(c, key, bid, tls, tl0):
     down_task = launch_task(bid, DOWN0, ctas)
     if const_expr(c["rs"].down_y):
         rank, unit0 = take_down_rank_unit(c)
-        lives = [None] + [
+        lives = [
             rank < DOWN_TASKS - BLOCKS * k for k in range(1, -(-DOWN_TASKS // BLOCKS))
         ]
         cy = dict(c)
-        cy["task_live"] = lives
+        cy["task_live"] = [None] + lives
         tasks = [down_task] + [
-            lv.select(BLOCKS * k + rank, down_task) for k, lv in enumerate(lives) if k
+            lv.select(BLOCKS * k + rank, down_task) for k, lv in enumerate(lives, 1)
         ]
         run_down_y(cy, tasks, unit0)
     else:

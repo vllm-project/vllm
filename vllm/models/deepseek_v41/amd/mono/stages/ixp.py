@@ -30,7 +30,6 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
-from vllm.models.deepseek_v41.amd.mono.common.waits import WAIT_ERR_IXP_PART_WAIT
 from vllm.models.deepseek_v41.amd.mono.common.ops import (
     CM_DEV,
     CM_NT,
@@ -40,6 +39,7 @@ from vllm.models.deepseek_v41.amd.mono.common.ops import (
 )
 from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS, first_task
 from vllm.models.deepseek_v41.amd.mono.common.sync import sreg
+from vllm.models.deepseek_v41.amd.mono.common.waits import WAIT_ERR_IXP_PART_WAIT
 from vllm.models.deepseek_v41.amd.mono.stages.router import (
     PARTS,
     ROWS,

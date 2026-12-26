@@ -14,7 +14,6 @@ import torch
 from vllm.models.deepseek_v41.amd.mono.lm_head import merged as M
 
 
-
 @pytest.mark.parametrize(
     "word",
     [
@@ -102,10 +101,9 @@ def test_final_kernel_timeout_index_range(word: int) -> None:
         num_warps=1,
     )
     if torch.cuda.is_available():
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
     changed = [
-        vocab + i
-        for i in (bin_counts[vocab:] != sentinel).nonzero().flatten().tolist()
+        vocab + i for i in (bin_counts[vocab:] != sentinel).nonzero().flatten().tolist()
     ]
     assert int(err.item()) == M.WAIT_ERR_LM_HEAD_POLL, (
         "error word must carry WAIT_ERR_LM_HEAD_POLL on a poll timeout"

@@ -267,9 +267,12 @@ def _markov_head_kernel(
         win = tl.sum(
             tl.where(lane_p[:, None] == lane[None, :], win[:, None], 0), axis=0
         )
-        bad = tl.sum(
-            tl.where(lane_p[:, None] == lane[None, :], missing[:, None], 0), axis=0
-        ) > 0
+        bad = (
+            tl.sum(
+                tl.where(lane_p[:, None] == lane[None, :], missing[:, None], 0), axis=0
+            )
+            > 0
+        )
         prev = tl.where(live & ~bad, 0x1FFFF - (win & 0x1FFFF), 0)
         if t == 0:
             tl.store(tokens_ptr + lane * tokens_stride + j, prev, mask=live)

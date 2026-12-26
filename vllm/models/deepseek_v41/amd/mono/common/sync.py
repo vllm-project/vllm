@@ -49,8 +49,9 @@ def flag_error(err, code=WAIT_ERR_UNCLASSIFIED):
 
 
 @traced
-def _spin(load_all, pending, limit=WAIT_SPIN_LIMIT, err=None,
-          err_code=WAIT_ERR_UNCLASSIFIED):
+def _spin(
+    load_all, pending, limit=WAIT_SPIN_LIMIT, err=None, err_code=WAIT_ERR_UNCLASSIFIED
+):
     """Re-issue `load_all` until `pending` clears or `limit` polls pass; a
     side-effecting op in the loop keeps the loads from being hoisted. A wait
     that reaches the limit sets the sticky error word `err` to `err_code` and
@@ -61,15 +62,20 @@ def _spin(load_all, pending, limit=WAIT_SPIN_LIMIT, err=None,
         rocdl.s_sleep(1)
         v = load_all()
         n = n + fx.Int32(1)
-    if const_expr(err is not None):
-        if pending(v):
-            flag_error(err, err_code)
+    if const_expr(err is not None) and pending(v):
+        flag_error(err, err_code)
     return v
 
 
 @traced
-def _spin_first(load_all, pending, between, limit=WAIT_SPIN_LIMIT, err=None,
-                err_code=WAIT_ERR_UNCLASSIFIED):
+def _spin_first(
+    load_all,
+    pending,
+    between,
+    limit=WAIT_SPIN_LIMIT,
+    err=None,
+    err_code=WAIT_ERR_UNCLASSIFIED,
+):
     """`_spin` with `between()` issued after the first pass: vmcnt counts in
     issue order, so the first check waits for the first pass alone.
     -> (values, `between()`'s result)."""
@@ -317,7 +323,11 @@ class Mailbox:
 
         if const_expr(between is not None):
             v, extra = _spin_first(
-                load_all, pending, between, WAIT_SPIN_LIMIT, self.err,
+                load_all,
+                pending,
+                between,
+                WAIT_SPIN_LIMIT,
+                self.err,
                 self.err_code,
             )
         else:

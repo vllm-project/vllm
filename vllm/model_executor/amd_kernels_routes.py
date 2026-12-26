@@ -54,7 +54,7 @@ def _cu_count() -> int:
 
     try:
         if torch.cuda.is_available():
-            dev = torch.cuda.current_device()
+            dev = torch.accelerator.current_device_index()
             return int(torch.cuda.get_device_properties(dev).multi_processor_count)
     except Exception:  # noqa: BLE001
         pass
