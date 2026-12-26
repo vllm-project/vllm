@@ -61,6 +61,10 @@ impl CombinedParser {
 }
 
 impl UnifiedParser for CombinedParser {
+    fn reports_tool_call_end(&self) -> bool {
+        self.tool.as_ref().is_some_and(|tool| tool.reports_tool_call_end())
+    }
+
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         if let Some(reasoning) = self.reasoning.as_mut() {
             reasoning.initialize(prompt_token_ids)?;
@@ -576,6 +580,7 @@ mod tests {
                     name = name.or(call.name);
                     arguments.push_str(&call.arguments);
                 }
+                UnifiedParserEvent::ToolCallEnd { .. } => panic!("unexpected tool-call end"),
                 UnifiedParserEvent::Text { text, .. } => panic!("unexpected text {text:?}"),
             }
         }

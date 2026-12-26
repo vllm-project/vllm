@@ -167,7 +167,7 @@ async fn stream_events(
                 })
                 .await;
             }
-            ChatEvent::ToolCallEnd { .. } => {
+            ChatEvent::ToolCallEnd { .. } | ChatEvent::ToolCallAbort { .. } => {
                 y.yield_ok(MessageStreamEvent::ContentBlockStop { index: block_index }).await;
                 block_index += 1;
             }

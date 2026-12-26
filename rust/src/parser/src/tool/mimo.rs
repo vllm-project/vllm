@@ -38,6 +38,10 @@ impl MiMoToolParser {
 }
 
 impl ToolParser for MiMoToolParser {
+    fn reports_tool_call_end(&self) -> bool {
+        self.inner.reports_tool_call_end()
+    }
+
     fn build_call_format(
         &self,
         ctx: &OutputGrammarContext<'_>,

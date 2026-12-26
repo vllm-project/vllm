@@ -61,6 +61,10 @@ pub(crate) enum AssistantEvent {
     /// A delta for the arguments of the currently open tool call. Must follow a
     /// `ToolCallStart`.
     ToolCallArgumentsDelta { delta: String },
+    /// The parser accepted the call. `Some` replaces the accumulated arguments.
+    ToolCallEnd { arguments: Option<String> },
+    /// The open call ended before the parser could accept it.
+    ToolCallAbort,
     Done {
         usage: ChatTokenUsage,
         timestamps: RequestTimestamps,

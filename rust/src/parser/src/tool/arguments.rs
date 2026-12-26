@@ -123,15 +123,15 @@ enum ValueSyntax {
 /// generation order.
 ///
 /// It keeps what it wrote since the last [`take`](Self::take), so a parser
-/// writes the arguments of one event and then emits them as one delta. A later
-/// duplicate key is dropped whole: the first value may already be on the wire
-/// and cannot be retracted.
+/// writes the arguments of one event and then emits them as one delta. It drops
+/// duplicate keys by default because the first value may already be on the wire.
 #[derive(Debug)]
 pub(crate) struct ArgumentsWriter {
     /// Separators of the object and of whole values.
     style: JsonStyle,
     /// Keys written so far.
     keys: HashSet<String>,
+    allow_repeated_keys: bool,
     /// The argument being streamed, if any.
     open: Option<OpenArgument>,
     /// Text written since the last `take`. serde_json serializes into it
@@ -152,9 +152,15 @@ impl ArgumentsWriter {
         Self {
             style,
             keys: HashSet::new(),
+            allow_repeated_keys: false,
             open: None,
             pending: Vec::new(),
         }
+    }
+
+    /// Emit each occurrence for formats where the last value wins.
+    pub(crate) fn allow_repeated_keys(&mut self) {
+        self.allow_repeated_keys = true;
     }
 
     /// Start a streamed string argument, whose fragments are raw text escaped
@@ -260,10 +266,9 @@ impl ArgumentsWriter {
         String::from_utf8(std::mem::take(&mut self.pending)).expect("arguments text is UTF-8")
     }
 
-    /// Write `{` or a comma, the key, and a colon, unless `key` was already
-    /// written.
+    /// Write the next key and its separators if the format allows it.
     fn write_key(&mut self, key: &str) -> bool {
-        if self.keys.contains(key) {
+        if !self.allow_repeated_keys && self.keys.contains(key) {
             return false;
         }
         if self.keys.is_empty() {

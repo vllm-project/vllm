@@ -139,6 +139,7 @@ fn render(output: &UnifiedParserOutput) -> String {
         .map(|event| match event {
             UnifiedParserEvent::Reasoning(reasoning) => format!("reasoning {:?}\n", reasoning.text),
             UnifiedParserEvent::Text { text: piece, .. } => format!("text {:?}\n", piece.text),
+            UnifiedParserEvent::ToolCallEnd { tool_index, .. } => format!("end[{tool_index}]\n"),
             UnifiedParserEvent::ToolCall(call) => {
                 let mut line = format!("call[{}]", call.tool_index);
                 if let Some(name) = &call.name {

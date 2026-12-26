@@ -14382,6 +14382,280 @@ async fn tool_calls_are_mapped_to_tool_call_sse_chunks() {
     assert!(text.contains("\"finish_reason\":\"tool_calls\""), "{text}");
 }
 
+fn qwen_coder_test_backend(parser: &str) -> Arc<FakeChatBackend> {
+    let tokenizer = Arc::new(
+        fake_chat_tokenizer()
+            .with_special_token("<tool_call>", 0xF010)
+            .with_special_token("</tool_call>", 0xF011),
+    );
+    Arc::new(FakeChatBackend {
+        parsers: ResolvedParsers::new(
+            "test-model",
+            tokenizer.clone(),
+            &ParserSelection::Explicit(parser.to_string()),
+            &ParserSelection::Auto,
+            &crate::builtin_registry(),
+        )
+        .unwrap(),
+        tokenizer: Some(tokenizer),
+        ..FakeChatBackend::new()
+    })
+}
+
+fn qwen_coder_chat_request(stream: bool) -> serde_json::Value {
+    json!({
+        "model": "Qwen/Qwen1.5-0.5B-Chat",
+        "stream": stream,
+        "messages": [{"role": "user", "content": "Get the weather."}],
+        "tools": [{"type": "function", "function": {
+            "name": "get_weather",
+            "parameters": {"type": "object", "properties": {
+                "city": {"type": "string"}, "note": {"type": "string"}, "items": {"type": "array"}
+            }}
+        }}]
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn qwen_coder_streams_arguments_before_parameter_closes() {
+    use futures::StreamExt as _;
+
+    let backend = qwen_coder_test_backend("qwen4");
+    let tokenizer = backend.tokenizer.clone().unwrap();
+    let (release_close_tx, release_close_rx) = tokio::sync::oneshot::channel();
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+        default_ready_response(),
+        backend,
+        |state| state,
+        move |dealer, push| {
+            boxed_test_future(async move {
+                let request = decode_add_request(&recv_engine_message(dealer).await);
+                let prefix = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis";
+                send_outputs(
+                    push,
+                    engine_outputs_for_request(
+                        &request.request_id,
+                        vec![(tokenizer.encode(prefix, false).unwrap(), None)],
+                    ),
+                )
+                .await;
+                release_close_rx.await.expect("release closing tags");
+                let mut tokens =
+                    tokenizer.encode("\n</parameter>\n</function>\n</tool_call>", false).unwrap();
+                // The terminal stop token is removed before text decoding.
+                tokens.push(UNKNOWN_DECODE_TOKEN_ID);
+                send_outputs(
+                    push,
+                    engine_outputs_for_request(
+                        &request.request_id,
+                        vec![(tokens, Some(EngineCoreFinishReason::Stop))],
+                    ),
+                )
+                .await;
+            })
+        },
+    )
+    .await;
+    let mut app = build_router(state);
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(qwen_coder_chat_request(true).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut body = response.into_body().into_data_stream();
+    let mut text = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = body.next().await {
+            text.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+            let complete_len = text.rfind("\n\n").map_or(0, |end| end + 2);
+            let payloads = sse_json_payloads(&text[..complete_len]);
+            let arguments: String = payloads
+                .iter()
+                .flat_map(|payload| payload["choices"][0]["delta"]["tool_calls"].as_array())
+                .flatten()
+                .filter_map(|call| call["function"]["arguments"].as_str())
+                .collect();
+            if arguments.contains("Paris") {
+                return;
+            }
+        }
+        panic!("stream ended before argument content arrived");
+    })
+    .await
+    .expect("argument content must reach the client before the engine emits closing tags");
+
+    release_close_tx.send(()).unwrap();
+    while let Some(chunk) = body.next().await {
+        text.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+    }
+    engine_task.finish().await;
+
+    let payloads = sse_json_payloads(&text);
+    let calls: Vec<_> = payloads
+        .iter()
+        .flat_map(|payload| payload["choices"][0]["delta"]["tool_calls"].as_array())
+        .flatten()
+        .collect();
+    assert!(calls[0]["id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert_eq!(calls[0]["function"]["name"], "get_weather");
+    assert!(calls.iter().all(|call| call["index"] == 0));
+    assert!(
+        calls
+            .iter()
+            .skip(1)
+            .all(|call| { call.get("id").is_none() && call["function"].get("name").is_none() })
+    );
+    let arguments: String =
+        calls.iter().filter_map(|call| call["function"]["arguments"].as_str()).collect();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&arguments).unwrap(),
+        json!({"city": "Paris"})
+    );
+    assert_eq!(
+        payloads.last().unwrap()["choices"][0]["finish_reason"],
+        "tool_calls"
+    );
+    assert_eq!(sse_data_payloads(&text).last(), Some(&"[DONE]"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn qwen_coder_final_response_requires_complete_calls() {
+    let complete = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    // A second JSON parse of the whole object would exceed the depth limit.
+    let nested = format!("{}0{}", "[".repeat(127), "]".repeat(127));
+    let nested_call = format!(
+        "<tool_call><function=get_weather><parameter=items>{nested}</parameter></function></tool_call>"
+    );
+    let nested_arguments = format!(r#"{{"items": {nested}}}"#);
+    let truncated_second =
+        format!("{complete}\n<tool_call><function=get_weather><parameter=city>Lon");
+    for (name, text, finish, stop, expected_nonstream, expected_stream) in [
+        (
+            "truncated",
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=note>\nPar",
+            EngineCoreFinishReason::Length,
+            None,
+            json!({"finish": "length", "arguments": [], "content": null}),
+            json!({"finish": "length", "arguments": [r#"{"city": "Paris", "note": "Par"#], "content": ""}),
+        ),
+        (
+            "malformed",
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</function>\n</tool_call>",
+            EngineCoreFinishReason::Stop,
+            None,
+            json!({"finish": "stop", "arguments": [], "content": "\n</tool_call>"}),
+            json!({"finish": "stop", "arguments": [r#"{"city": "Paris\n</function>"#], "content": "\n</tool_call>"}),
+        ),
+        (
+            "repeated_parameter",
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=city>\nNYC\n</parameter>\n</function>\n</tool_call>",
+            EngineCoreFinishReason::Stop,
+            None,
+            json!({"finish": "tool_calls", "arguments": [r#"{"city": "NYC"}"#], "content": null}),
+            json!({"finish": "tool_calls", "arguments": [r#"{"city": "Paris", "city": "NYC"}"#], "content": ""}),
+        ),
+        (
+            "stop_strips_outer_marker",
+            complete,
+            EngineCoreFinishReason::Stop,
+            Some("</tool_call>"),
+            json!({"finish": "tool_calls", "arguments": [r#"{"city": "Paris"}"#], "content": null}),
+            json!({"finish": "tool_calls", "arguments": [r#"{"city": "Paris"}"#], "content": ""}),
+        ),
+        (
+            "deep_nested_argument",
+            &nested_call,
+            EngineCoreFinishReason::Stop,
+            None,
+            json!({"finish": "tool_calls", "arguments": [&nested_arguments], "content": null}),
+            json!({"finish": "tool_calls", "arguments": [&nested_arguments], "content": ""}),
+        ),
+        (
+            "truncated_second_call",
+            &truncated_second,
+            EngineCoreFinishReason::Length,
+            None,
+            json!({"finish": "length", "arguments": [r#"{"city": "Paris"}"#], "content": null}),
+            json!({"finish": "length", "arguments": [r#"{"city": "Paris"}"#, r#"{"city": "Lon"#], "content": ""}),
+        ),
+    ] {
+        for stream in [false, true] {
+            let backend = qwen_coder_test_backend("qwen3_coder");
+            let mut tokens = backend.tokenizer.as_ref().unwrap().encode(text, false).unwrap();
+            if finish == EngineCoreFinishReason::Stop {
+                tokens.push(UNKNOWN_DECODE_TOKEN_ID);
+            }
+            let (chat, engine_task) = test_models_with_engine_outputs_and_backend(
+                b"engine-qwen-call-completion",
+                vec![(tokens, Some(finish))],
+                backend,
+            )
+            .await;
+            let mut app = build_router(Arc::new(AppState::new(
+                vec!["Qwen/Qwen1.5-0.5B-Chat".to_owned()],
+                chat,
+            )));
+            let mut request = qwen_coder_chat_request(stream);
+            request["stop"] = json!(stop);
+            let (status, response) = post_json(&mut app, "/v1/chat/completions", request).await;
+            engine_task.finish().await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{name}, stream={stream}: {response}"
+            );
+            let actual = if stream {
+                let text = response["raw"].as_str().unwrap();
+                let chunks = sse_json_payloads(text);
+                let mut calls = std::collections::BTreeMap::<u64, String>::new();
+                for call in chunks
+                    .iter()
+                    .flat_map(|chunk| chunk["choices"][0]["delta"]["tool_calls"].as_array())
+                    .flatten()
+                {
+                    let index = call["index"].as_u64().unwrap();
+                    if let Some(delta) = call["function"]["arguments"].as_str() {
+                        calls.entry(index).or_default().push_str(delta);
+                    }
+                }
+                let content: String = chunks
+                    .iter()
+                    .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
+                    .collect();
+                assert_eq!(sse_data_payloads(text).last(), Some(&"[DONE]"));
+                json!({"finish": chunks.last().unwrap()["choices"][0]["finish_reason"],
+                    "arguments": calls.into_values().collect::<Vec<_>>(), "content": content})
+            } else {
+                let choice = &response["choices"][0];
+                let calls: Vec<_> = choice["message"]["tool_calls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|call| &call["function"]["arguments"])
+                    .collect();
+                json!({"finish": choice["finish_reason"], "arguments": calls,
+                    "content": choice["message"]["content"]})
+            };
+            let expected = if stream {
+                &expected_stream
+            } else {
+                &expected_nonstream
+            };
+            assert_eq!(&actual, expected, "{name}, stream={stream}: {response}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn named_tool_choice_uses_stop_finish_reason() {

@@ -300,6 +300,14 @@ impl OutputItemStreamer {
                 self.tool_call_delta(delta.clone()).into_iter().collect()
             }
             ChatEvent::ToolCallEnd { call, .. } => self.close_current(Some(call)),
+            ChatEvent::ToolCallAbort { call, .. } => {
+                let index = self.completed_items.len();
+                let events = self.close_current(Some(call));
+                if let Some(item) = self.completed_items.get_mut(index) {
+                    item.mark_incomplete();
+                }
+                events
+            }
         };
         if let Some(position) = events
             .iter()
@@ -773,10 +781,10 @@ mod tests {
         assert_eq!(payloads[1]["type"], "response.output_item.done");
     }
 
-    /// The item generation stopped in is `incomplete` when the token limit or
-    /// a stream failure cut it; items that finished before stay `completed`.
+    /// Only the item cut short by a parser abort, a token limit or a stream
+    /// failure should be incomplete.
     #[test]
-    fn item_cut_by_the_stream_end_is_incomplete() {
+    fn only_interrupted_items_are_incomplete() {
         let text_delta = |index, kind, delta: &str| ChatEvent::BlockDelta {
             index,
             kind,
@@ -803,7 +811,30 @@ mod tests {
                 phase: None,
             },
         });
+        let call = AssistantToolCall {
+            id: "call_1".into(),
+            name: "weather".into(),
+            arguments: r#"{"city":"Par"#.into(),
+        };
+        let aborted_call_then_text = vec![
+            ChatEvent::ToolCallStart {
+                index: 0,
+                id: call.id.clone(),
+                name: call.name.clone(),
+            },
+            ChatEvent::ToolCallArgumentsDelta {
+                index: 0,
+                delta: call.arguments.clone(),
+            },
+            ChatEvent::ToolCallAbort { index: 0, call },
+            text_delta(1, AssistantBlockKind::Text { phase: None }, "tail"),
+        ];
         let cases = [
+            (
+                "aborted call followed by text",
+                &aborted_call_then_text,
+                Some(FinishReason::stop_eos()),
+            ),
             ("stream failure, item open", &reasoning_then_open_text, None),
             (
                 "stream failure, items closed",
@@ -844,6 +875,7 @@ mod tests {
             lines.push(format!("{name}: done {done:?}, output {output:?}"));
         }
         expect_test::expect![[r#"
+            aborted call followed by text: done ["incomplete", "completed"], output ["incomplete", "completed"]
             stream failure, item open: done ["completed", "incomplete"], output ["completed", "incomplete"]
             stream failure, items closed: done ["completed", "completed"], output ["completed", "completed"]
             length: done ["completed", "incomplete"], output ["completed", "incomplete"]

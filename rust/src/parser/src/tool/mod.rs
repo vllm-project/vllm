@@ -87,6 +87,12 @@ pub enum ToolParserEvent {
     Text(DecodedText),
     /// A tool-call update extracted from assistant text.
     ToolCall(ToolCallDelta),
+    /// The parser saw the end of a complete call.
+    ToolCallEnd {
+        tool_index: usize,
+        /// Replace the accumulated arguments when a parameter occurred twice.
+        arguments: Option<String>,
+    },
 }
 
 /// Result of advancing tool parsing with one assistant-text input.
@@ -136,7 +142,7 @@ impl ToolParserOutput {
             .iter()
             .filter_map(|event| match event {
                 ToolParserEvent::Text(piece) => Some(piece.text.as_str()),
-                ToolParserEvent::ToolCall(_) => None,
+                ToolParserEvent::ToolCall(_) | ToolParserEvent::ToolCallEnd { .. } => None,
             })
             .collect()
     }
@@ -146,7 +152,7 @@ impl ToolParserOutput {
         self.events
             .iter()
             .filter_map(|event| match event {
-                ToolParserEvent::Text(_) => None,
+                ToolParserEvent::Text(_) | ToolParserEvent::ToolCallEnd { .. } => None,
                 ToolParserEvent::ToolCall(call) => Some(call),
             })
             .collect()
@@ -161,6 +167,7 @@ impl ToolParserOutput {
             match event {
                 ToolParserEvent::Text(text) => self.push_text(text),
                 ToolParserEvent::ToolCall(call) => self.push_call(call),
+                event @ ToolParserEvent::ToolCallEnd { .. } => self.events.push(event),
             }
         }
     }
@@ -187,6 +194,17 @@ impl ToolParserOutput {
                     continue;
                 }
                 ToolParserEvent::ToolCall(call) => call,
+                ToolParserEvent::ToolCallEnd {
+                    tool_index,
+                    arguments,
+                } => {
+                    if let Some(arguments) = arguments
+                        && let Some(call) = merged.get_mut(&tool_index)
+                    {
+                        call.arguments = arguments;
+                    }
+                    continue;
+                }
             };
             match merged.entry(call.tool_index) {
                 btree_map::Entry::Vacant(entry) => {
@@ -231,6 +249,11 @@ pub struct ToolParserContext<'a> {
 /// Incremental parser that extracts tool calls from assistant output.
 #[auto_impl(Box)]
 pub trait ToolParser: Send {
+    /// Whether each completed call emits a tool-call end event.
+    fn reports_tool_call_end(&self) -> bool {
+        false
+    }
+
     /// Return whether decoded output must preserve tokenizer special tokens.
     ///
     /// Some model families emit tool-call sentinels as special tokens. Those

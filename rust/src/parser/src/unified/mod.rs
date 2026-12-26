@@ -70,6 +70,12 @@ pub enum UnifiedParserEvent {
     Reasoning(DecodedText),
     /// A tool-call update extracted from visible assistant text.
     ToolCall(ToolCallDelta),
+    /// The parser saw the end of a complete call.
+    ToolCallEnd {
+        tool_index: usize,
+        /// Replace the accumulated arguments when a parameter occurred twice.
+        arguments: Option<String>,
+    },
 }
 
 #[cfg(test)]
@@ -144,6 +150,15 @@ impl UnifiedParserOutput {
             match event {
                 ToolParserEvent::Text(text) => self.push_text(text),
                 ToolParserEvent::ToolCall(call) => self.push_call(call),
+                ToolParserEvent::ToolCallEnd {
+                    tool_index,
+                    arguments,
+                } => {
+                    self.events.push(UnifiedParserEvent::ToolCallEnd {
+                        tool_index,
+                        arguments,
+                    });
+                }
             }
         }
     }
@@ -155,6 +170,7 @@ impl UnifiedParserOutput {
                 UnifiedParserEvent::Text { text, phase } => self.push_visible(text, phase),
                 UnifiedParserEvent::Reasoning(reasoning) => self.push_reasoning(reasoning),
                 UnifiedParserEvent::ToolCall(call) => self.push_call(call),
+                event @ UnifiedParserEvent::ToolCallEnd { .. } => self.events.push(event),
             }
         }
     }
@@ -307,6 +323,11 @@ pub struct UnifiedParserContext<'a> {
 /// Incremental parser that extracts reasoning and tool-call events from assistant output.
 #[auto_impl(Box)]
 pub trait UnifiedParser: Send {
+    /// Whether each completed call emits a tool-call end event.
+    fn reports_tool_call_end(&self) -> bool {
+        false
+    }
+
     /// Initialize parser state from prompt token IDs before output deltas arrive.
     fn initialize(&mut self, _prompt_token_ids: &[u32]) -> Result<()> {
         Ok(())
