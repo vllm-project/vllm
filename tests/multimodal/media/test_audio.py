@@ -4,6 +4,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -508,3 +509,113 @@ def test_torchcodec_max_decode_bytes_rejected(dummy_audio_bytes):
             sr=None,
             max_decode_bytes=audio.nbytes - 1,
         )
+
+
+@pytest.fixture
+def mono_pcm16_wav():
+    buffer = BytesIO()
+    samples = np.arange(-800, 800, dtype=np.int16)
+    sf.write(buffer, samples, 16000, format="WAV", subtype="PCM_16")
+    return buffer.getvalue(), samples.astype(np.float32) / 32768
+
+
+def test_preferred_pcm_wav_uses_soundfile_first(mono_pcm16_wav, monkeypatch):
+    data, expected = mono_pcm16_wav
+    original, _ = load_audio(BytesIO(data), sr=16000)
+
+    def unexpected_decoder(*args, **kwargs):
+        pytest.fail("Canonical PCM WAV should not reach TorchCodec")
+
+    monkeypatch.setattr(audio_module, "AudioDecoder", unexpected_decoder)
+    actual, sr = load_audio(BytesIO(data), sr=16000, prefer_pcm_wav=True)
+    assert sr == 16000
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(actual, original)
+
+
+@pytest.mark.parametrize(
+    ("prefer_pcm_wav", "torchcodec_available", "expected_attempts"),
+    [
+        (True, True, ["soundfile", "torchcodec"]),
+        (True, False, ["soundfile", "torchcodec", "soundfile"]),
+        (False, True, ["torchcodec"]),
+    ],
+)
+def test_pcm_wav_auto_backend_order(
+    mono_pcm16_wav, monkeypatch, prefer_pcm_wav, torchcodec_available, expected_attempts
+):
+    data, expected = mono_pcm16_wav
+    soundfile_open = sf.SoundFile
+    attempts = []
+
+    def open_soundfile(file):
+        assert file.tell() == 0
+        attempts.append("soundfile")
+        if len(attempts) == 1:
+            file.read(12)
+            raise sf.LibsndfileError(1)
+        return soundfile_open(file)
+
+    def open_torchcodec(file, **kwargs):
+        assert file.tell() == 0
+        attempts.append("torchcodec")
+        if not torchcodec_available:
+            raise RuntimeError("Could not load libtorchcodec")
+        samples = SimpleNamespace(
+            sample_rate=16000, data=audio_module.torch.from_numpy(expected[None])
+        )
+        return SimpleNamespace(
+            metadata=SimpleNamespace(codec="pcm_s16le"), get_all_samples=lambda: samples
+        )
+
+    monkeypatch.setattr(sf, "SoundFile", open_soundfile)
+    monkeypatch.setattr(audio_module, "AudioDecoder", open_torchcodec)
+    actual, sr = load_audio(BytesIO(data), sr=16000, prefer_pcm_wav=prefer_pcm_wav)
+
+    assert attempts == expected_attempts
+    assert sr == 16000
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    ("limit", "error"),
+    [
+        ({"max_duration_s": 0.05}, "exceeds maximum allowed duration"),
+        ({"max_decode_bytes": 4096}, "VLLM_MAX_AUDIO_DECODE_BYTES"),
+    ],
+)
+def test_preferred_pcm_wav_retains_decode_limits(mono_pcm16_wav, limit, error):
+    data, _ = mono_pcm16_wav
+    with pytest.raises(ValueError, match=error):
+        load_audio(BytesIO(data), sr=16000, prefer_pcm_wav=True, **limit)
+
+
+@pytest.mark.parametrize("case", ["float", "stereo", "resample", "explicit"])
+def test_pcm_wav_preference_does_not_change_other_routes(
+    mono_pcm16_wav, case, monkeypatch
+):
+    data, samples = mono_pcm16_wav
+    if case in ("float", "stereo"):
+        buffer = BytesIO()
+        if case == "stereo":
+            samples = np.stack((samples, samples), axis=-1)
+        subtype = "FLOAT" if case == "float" else "PCM_16"
+        sf.write(buffer, samples, 16000, format="WAV", subtype=subtype)
+        data = buffer.getvalue()
+
+    sr = 8000 if case == "resample" else 16000
+    backend = "pyav" if case == "explicit" else None
+    expected, expected_sr = load_audio(BytesIO(data), sr=sr, backend=backend)
+
+    if case == "explicit":
+
+        def unexpected_soundfile(*args, **kwargs):
+            pytest.fail("Explicit PyAV backend should not reach soundfile")
+
+        monkeypatch.setattr(sf, "SoundFile", unexpected_soundfile)
+
+    actual, actual_sr = load_audio(
+        BytesIO(data), sr=sr, backend=backend, prefer_pcm_wav=True
+    )
+    assert actual_sr == expected_sr
+    np.testing.assert_array_equal(actual, expected)
