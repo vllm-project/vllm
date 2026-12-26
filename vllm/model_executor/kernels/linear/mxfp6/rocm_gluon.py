@@ -1,0 +1,249 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Gluon kernels for the gfx950 MXFP6 W6A16 linear in `rocm.py`.
+
+Kept in their own module, imported only when a kernel is launched, so that
+`rocm` (the kernel class and its tile configs) imports on platforms
+whose Triton has no Gluon AMD support (or where Triton is disabled).
+"""
+
+from vllm.triton_utils import gl, gluon
+
+cdna4 = gl.amd.cdna4
+
+
+@gluon.jit
+def _scale(ws):
+    """E8M0 byte s -> fp32 2^(s - 127)."""
+    return (ws.to(gl.int32) << 23).to(gl.float32, bitcast=True)
+
+
+# The pk32 conversion reads a 6-dword source tuple and writes a 16-dword
+# result tuple, which inline asm operands cannot express, so both go through
+# fixed (clobbered) registers. The s_nops cover the cvt_scale forwarding
+# hazard, which the compiler cannot see through inline asm.
+_CONS_BF16 = gl.constexpr(
+    ",".join(["=v"] * 16 + ["v"] * 8 + [f"~{{v{i}}}" for i in range(22)])
+)
+
+
+@gluon.jit
+def _cvt_bf16(w0, w1, w2, scale, FMT: gl.constexpr):
+    """One block (three int64) -> 16 bf16 pairs times `scale`: output t,
+    slot p is element 2t + p. Inputs are broadcast over a trailing dim of 2
+    (pack=2)."""
+    if FMT == "e2m3":
+        op: gl.constexpr = "v_cvt_scalef32_pk32_bf16_fp6"
+    else:
+        op: gl.constexpr = "v_cvt_scalef32_pk32_bf16_bf6"
+    asm: gl.constexpr = (
+        "v_mov_b64 v[0:1], $16\nv_mov_b64 v[2:3], $18\nv_mov_b64 v[4:5], $20\n"
+        "s_nop 1\n" + op + " v[6:21], v[0:5], $22\ns_nop 1\n"
+        "v_mov_b32 $0, v6\nv_mov_b32 $1, v7\nv_mov_b32 $2, v8\nv_mov_b32 $3, v9\n"
+        "v_mov_b32 $4, v10\nv_mov_b32 $5, v11\nv_mov_b32 $6, v12\nv_mov_b32 $7, v13\n"
+        "v_mov_b32 $8, v14\nv_mov_b32 $9, v15\nv_mov_b32 $10, v16\nv_mov_b32 $11, v17\n"
+        "v_mov_b32 $12, v18\nv_mov_b32 $13, v19\nv_mov_b32 $14, v20\nv_mov_b32 $15, v21"
+    )  # fmt: skip
+    return gl.inline_asm_elementwise(
+        asm,
+        _CONS_BF16,
+        [w0, w1, w2, scale],
+        dtype=(gl.bfloat16,) * 16,
+        is_pure=True,
+        pack=2,
+    )
+
+
+@gluon.jit
+def _load_w(w_ptr, s_ptr, w_off, s_off):
+    w0 = cdna4.buffer_load(w_ptr, w_off)
+    w1 = cdna4.buffer_load(w_ptr, w_off + 128)
+    w2 = cdna4.buffer_load(w_ptr, w_off + 256)
+    ws = cdna4.buffer_load(s_ptr, s_off)
+    return w0, w1, w2, ws
+
+
+@gluon.jit
+def _b_tile(
+    w0, w1, w2, ws, KW: gl.constexpr, BN: gl.constexpr, L5: gl.constexpr,
+    LB: gl.constexpr, FMT: gl.constexpr,
+):  # fmt: skip
+    """[KW, 2 b, 4 q, BN] blocks -> [KW, 256, BN] bf16 MFMA operand. Lane q
+    holds blocks 2q, 2q + 1 (k = 64q + 32b + i) as logical k 64r + 16q + e,
+    r = 2b + i // 16, e = i % 16."""
+    z = gl.zeros([KW, 2, 4, BN, 2], gl.float32, layout=L5)
+    sc = gl.broadcast(_scale(ws)[:, :, :, :, None], z)[0]
+    a0 = gl.broadcast(w0[:, :, :, :, None], z)[0]
+    a1 = gl.broadcast(w1[:, :, :, :, None], z)[0]
+    a2 = gl.broadcast(w2[:, :, :, :, None], z)[0]
+    o = _cvt_bf16(a0, a1, a2, sc, FMT)
+    t = gl.join(
+        gl.join(
+            gl.join(gl.join(o[0], o[1]), gl.join(o[2], o[3])),
+            gl.join(gl.join(o[4], o[5]), gl.join(o[6], o[7])),
+        ),
+        gl.join(
+            gl.join(gl.join(o[8], o[9]), gl.join(o[10], o[11])),
+            gl.join(gl.join(o[12], o[13]), gl.join(o[14], o[15])),
+        ),
+    )  # [KW, b, q, BN, p, t0, t1, t2, t3] with i = 2t + p
+    t = gl.permute(t, (0, 1, 8, 2, 7, 6, 5, 4, 3))
+    return gl.convert_layout(gl.reshape(t, [KW, 256, BN]), LB)
+
+
+@gluon.jit
+def _a_op(a, KW: gl.constexpr, BM: gl.constexpr, LA: gl.constexpr):
+    return gl.convert_layout(gl.reshape(a, [KW, BM, 256]), LA)
+
+
+@gluon.jit
+def _load_mfma(w_ptr, s_ptr, x_ptr, w_off, s_off, a_off):
+    w0, w1, w2, ws = _load_w(w_ptr, s_ptr, w_off, s_off)
+    return w0, w1, w2, ws, cdna4.buffer_load(x_ptr, a_off)
+
+
+@gluon.jit
+def _mxfp6_mfma_kernel(
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    out_ptr,
+    M,
+    N,
+    K,
+    stride_xm,
+    stride_w,
+    stride_s,
+    stride_om,
+    FMT: gl.constexpr,
+    BM: gl.constexpr,
+    BN: gl.constexpr,
+    KW: gl.constexpr,
+    WN: gl.constexpr,
+    EVEN_M: gl.constexpr,
+):
+    """KW x WN warps: KW split K (one 256-k step each, batched MFMA over KW,
+    reduced at the end), WN split the BN columns and share the A tile."""
+    MF: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[KW, 1, WN]
+    )
+    LA: gl.constexpr = gl.DotOperandLayout(0, MF, k_width=16)
+    LB: gl.constexpr = gl.DotOperandLayout(1, MF, k_width=16)
+    L5: gl.constexpr = gl.BlockedLayout(
+        [1, 2, 1, 1, 2], [1, 1, 4, 16, 1], [KW, 1, 1, WN, 1], [4, 1, 3, 2, 0]
+    )
+    LW: gl.constexpr = gl.SliceLayout(4, L5)  # [KW, 2 b, 4 q, BN]
+    m0 = gl.program_id(0) * BM  # m fastest: CTAs sharing a weight tile co-run
+    n0 = gl.program_id(1) * BN
+
+    L_kb: gl.constexpr = gl.SliceLayout(2, gl.SliceLayout(3, LW))
+    L_q: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(3, LW)))
+    L_n: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(2, LW)))
+    wkw = gl.arange(0, KW, layout=gl.SliceLayout(1, L_kb))[:, None, None, None]
+    wb = gl.arange(0, 2, layout=gl.SliceLayout(0, L_kb))[None, :, None, None]
+    wq = gl.arange(0, 4, layout=L_q)[None, None, :, None]
+    wn = (n0 + gl.arange(0, BN, layout=L_n))[None, None, None, :]
+    w_off = (wn // 16) * (16 * stride_w) + wkw * 384 + (wn % 16) * 8 + 2 * wq + wb
+    w_off = gl.max_contiguous(gl.multiple_of(w_off, [1, 2, 1, 1]), [1, 2, 1, 1])
+    s_off = wn * stride_s + wkw * 8 + 2 * wq + wb
+
+    # A is loaded coalesced as [KW, BM, a, b, t] at k = 64b + 16a + t, which
+    # is logical k 64a + 16b + t of the MFMA operand (see _b_tile);
+    # convert_layout redistributes it through LDS.
+    LAG: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 1, 1, 8], [1, 2, 4, 4, 2], [KW, WN, 1, 1, 1], [4, 2, 3, 1, 0]
+    )
+    S4: gl.constexpr = gl.SliceLayout(4, LAG)
+    S34: gl.constexpr = gl.SliceLayout(3, S4)
+    S24: gl.constexpr = gl.SliceLayout(2, S4)
+    St: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, gl.SliceLayout(3, LAG)))
+    ab = gl.arange(0, KW, layout=gl.SliceLayout(1, gl.SliceLayout(2, S34)))
+    am = gl.arange(0, BM, layout=gl.SliceLayout(0, gl.SliceLayout(2, S34)))
+    aa = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, S34)))
+    abb = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, S24)))
+    at = gl.arange(0, 16, layout=gl.SliceLayout(0, St))
+    rows = m0 + am if EVEN_M else gl.minimum(m0 + am, M - 1)
+    a_off = (
+        ab[:, None, None, None, None] * 256
+        + rows[None, :, None, None, None] * stride_xm
+        + aa[None, None, :, None, None] * 16
+        + abb[None, None, None, :, None] * 64
+        + at[None, None, None, None, :]
+    )
+    a_off = gl.max_contiguous(gl.multiple_of(a_off, [1, 1, 1, 1, 8]), [1, 1, 1, 1, 8])
+
+    acc = gl.zeros([KW, BM, BN], gl.float32, layout=MF)
+    w0, w1, w2, ws, a = _load_mfma(w_ptr, s_ptr, x_ptr, w_off, s_off, a_off)
+    # Unrolled by two so the prefetched block needs no loop-carried copy
+    # (a copy makes the compiler wait for the prefetch at the back edge).
+    n_it = K // (256 * KW)
+    for _ in range(0, (n_it - 1) // 2):
+        v0, v1, v2, vs, a1 = _load_mfma(
+            w_ptr, s_ptr, x_ptr, w_off + 384 * KW, s_off + 8 * KW, a_off + 256 * KW
+        )
+        b = _b_tile(w0, w1, w2, ws, KW, BN, L5, LB, FMT)
+        acc = cdna4.mfma(_a_op(a, KW, BM, LA), b, acc)
+        w_off += 768 * KW
+        s_off += 16 * KW
+        a_off += 512 * KW
+        w0, w1, w2, ws, a = _load_mfma(w_ptr, s_ptr, x_ptr, w_off, s_off, a_off)
+        b = _b_tile(v0, v1, v2, vs, KW, BN, L5, LB, FMT)
+        acc = cdna4.mfma(_a_op(a1, KW, BM, LA), b, acc)
+    if (n_it - 1) % 2 == 1:
+        v0, v1, v2, vs, a1 = _load_mfma(
+            w_ptr, s_ptr, x_ptr, w_off + 384 * KW, s_off + 8 * KW, a_off + 256 * KW
+        )
+        b = _b_tile(w0, w1, w2, ws, KW, BN, L5, LB, FMT)
+        acc = cdna4.mfma(_a_op(a, KW, BM, LA), b, acc)
+        w0, w1, w2, ws, a = v0, v1, v2, vs, a1
+    b = _b_tile(w0, w1, w2, ws, KW, BN, L5, LB, FMT)
+    acc = cdna4.mfma(_a_op(a, KW, BM, LA), b, acc)
+
+    LO: gl.constexpr = gl.SliceLayout(0, MF)
+    r = gl.sum(acc, axis=0)
+    om = m0 + gl.arange(0, BM, layout=gl.SliceLayout(1, LO))
+    on = n0 + gl.arange(0, BN, layout=gl.SliceLayout(0, LO))
+    gl.store(
+        out_ptr + om[:, None] * stride_om + on[None, :],
+        r.to(out_ptr.dtype.element_ty),
+        mask=(om[:, None] < M) & (on[None, :] < N),
+    )
+
+
+@gluon.jit
+def _mxfp6_dequant_kernel(
+    w_ptr, s_ptr, out_ptr, N, K, stride_w, stride_s, stride_o, FMT: gl.constexpr
+):
+    """One 16 x 256 tile to bf16, one block per thread."""
+    L3: gl.constexpr = gl.BlockedLayout([1, 1, 2], [8, 8, 1], [2, 1, 1], [2, 1, 0])
+    LW: gl.constexpr = gl.SliceLayout(2, L3)  # [16 row, 8 block]
+    n = gl.program_id(0) * 16 + gl.arange(0, 16, layout=gl.SliceLayout(1, LW))[:, None]
+    blk = gl.arange(0, 8, layout=gl.SliceLayout(0, LW))[None, :]
+    w_off = (n // 16) * (16 * stride_w) + gl.program_id(1) * 384 + (n % 16) * 8 + blk
+    s_off = n * stride_s + gl.program_id(1) * 8 + blk
+    w0, w1, w2, ws = _load_w(w_ptr, s_ptr, w_off, s_off)
+    z = gl.zeros([16, 8, 2], gl.float32, layout=L3)
+    o = _cvt_bf16(
+        gl.broadcast(w0[:, :, None], z)[0],
+        gl.broadcast(w1[:, :, None], z)[0],
+        gl.broadcast(w2[:, :, None], z)[0],
+        gl.broadcast(_scale(ws)[:, :, None], z)[0],
+        FMT,
+    )
+    t = gl.join(
+        gl.join(
+            gl.join(gl.join(o[0], o[1]), gl.join(o[2], o[3])),
+            gl.join(gl.join(o[4], o[5]), gl.join(o[6], o[7])),
+        ),
+        gl.join(
+            gl.join(gl.join(o[8], o[9]), gl.join(o[10], o[11])),
+            gl.join(gl.join(o[12], o[13]), gl.join(o[14], o[15])),
+        ),
+    )  # [row, block, p, t0, t1, t2, t3] with i = 2t + p
+    LS: gl.constexpr = gl.BlockedLayout([1, 8], [2, 32], [2, 1], [1, 0])
+    t = gl.reshape(gl.permute(t, (0, 1, 6, 5, 4, 3, 2)), [16, 256])
+    t = gl.convert_layout(t, LS)
+    rn = gl.program_id(0) * 16 + gl.arange(0, 16, layout=gl.SliceLayout(1, LS))
+    rk = gl.program_id(1) * 256 + gl.arange(0, 256, layout=gl.SliceLayout(0, LS))
+    mask = (rn[:, None] < N) & (rk[None, :] < K)
+    gl.store(out_ptr + rn[:, None] * stride_o + rk[None, :], t, mask=mask)
