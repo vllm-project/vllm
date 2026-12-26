@@ -19,6 +19,7 @@ steps:
   source_file_dependencies:
   - vllm/
   - tests/benchmarks/
+  - benchmarks/kv_offload/
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
