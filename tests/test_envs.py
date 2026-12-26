@@ -51,6 +51,17 @@ def test_ray_bundle_indices_is_not_compile_factor(monkeypatch: pytest.MonkeyPatc
     assert "VLLM_RAY_BUNDLE_INDICES" not in envs.compile_factors()
 
 
+def test_nic_selection_envs_are_not_compile_factors(monkeypatch: pytest.MonkeyPatch):
+    # Hosts with different PCIe topologies compile the same graphs, so they must
+    # share a cache key.
+    monkeypatch.setenv("VLLM_GPU_NIC_PCIE_MAPPING", "0000:9a:00.0=0000:ba:00.0")
+    monkeypatch.setenv("VLLM_NIC_SELECTION_VARS", "UCX_NET_DEVICES:1")
+
+    assert {"VLLM_GPU_NIC_PCIE_MAPPING", "VLLM_NIC_SELECTION_VARS"}.isdisjoint(
+        envs.compile_factors()
+    )
+
+
 def test_chat_template_fuel_is_not_compile_factor(monkeypatch: pytest.MonkeyPatch):
     # Only bounds chat template rendering in the Rust frontend.
     monkeypatch.setenv("VLLM_CHAT_TEMPLATE_FUEL", "2000000")
