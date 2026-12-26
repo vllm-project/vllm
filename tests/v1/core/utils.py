@@ -10,6 +10,7 @@ from vllm.config import (
     CacheConfig,
     DiffusionConfig,
     ECTransferConfig,
+    KVEventsConfig,
     KVTransferConfig,
     LoRAConfig,
     ModelConfig,
@@ -78,7 +79,7 @@ def create_scheduler(
     enable_prefill_progress: bool = False,
     disable_chunked_mm_input: bool = False,
     mm_encoder_only: bool = False,
-    use_kv_connector: None | bool | str | MockKVConfig = None,
+    use_kv_connector: None | bool | str | MockKVConfig | KVTransferConfig = None,
     kv_role: str = "kv_both",
     num_blocks: int = 10000,
     block_size: int = 16,
@@ -108,6 +109,7 @@ def create_scheduler(
     encoder_cache_size: int | None = None,
     prefix_cache_retention_interval: int | None = None,
     enable_logging_iteration_details: bool = False,
+    kv_events_config: KVEventsConfig | None = None,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -178,7 +180,9 @@ def create_scheduler(
         enable_prefix_caching=enable_prefix_caching,
     )
     kv_transfer_config = None
-    if isinstance(use_kv_connector, MockKVConfig):
+    if isinstance(use_kv_connector, KVTransferConfig):
+        kv_transfer_config = use_kv_connector
+    elif isinstance(use_kv_connector, MockKVConfig):
         kv_transfer_config = KVTransferConfig(
             kv_connector="MockKVConnector",
             kv_role=kv_role,
@@ -250,6 +254,7 @@ def create_scheduler(
             per_request_spec_decode_metrics=per_request_spec_decode_metrics,
             enable_logging_iteration_details=enable_logging_iteration_details,
         ),
+        kv_events_config=kv_events_config,
     )
     if kv_cache_layer_config is None:
         kv_cache_layer_config = full_layer(
