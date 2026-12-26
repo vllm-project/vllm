@@ -856,21 +856,23 @@ class SnapshotCache:
     ) -> Iterator[KVCacheBlock]:
         """Offer up to `limit` idle blocks in the order eviction would release
         them, for a store to copy first."""
+        released = itertools.chain.from_iterable(self._next_released(pool, limit))
+        offered: dict[int, KVCacheBlock] = {}
         # Active and shared blocks use up the budget without being offered.
-        victims = (
-            block
-            for block in itertools.islice(self._next_released(pool, limit), 4 * limit)
-            if not block.ref_cnt and block.cache_ref_cnt == 1
-        )
-        seen: set[int] = set()
-        for block in itertools.chain(victims, pool.iter_cached_idle_blocks()):
-            if len(seen) == limit:
-                return
-            if block.block_id not in seen:
-                seen.add(block.block_id)
-                yield block
+        for block in itertools.islice(released, 4 * limit):
+            if not block.ref_cnt and block.cache_ref_cnt == 1:
+                offered[block.block_id] = block
+                if len(offered) == limit:
+                    return iter(offered.values())
+        for block in pool.iter_cached_idle_blocks():
+            offered.setdefault(block.block_id, block)
+            if len(offered) == limit:
+                break
+        return iter(offered.values())
 
-    def _next_released(self, pool: BlockPool, limit: int) -> Iterator[KVCacheBlock]:
+    def _next_released(
+        self, pool: BlockPool, limit: int
+    ) -> Iterator[Iterable[KVCacheBlock]]:
         gids = self.pool_gids[pool]
         passed = set()
         num_lost: dict[Snapshot, int] = {}
@@ -878,9 +880,9 @@ class SnapshotCache:
             passed.add(node)
             while True:
                 if node.pins or num_lost.get(node, 0) < len(node.children):
-                    yield from self.spare(node, reversed(gids))
+                    yield self.spare(node, reversed(gids))
                     break
-                yield from self._from_end(node, gids)
+                yield self._from_end(node, gids)
                 parent = node.parent
                 if parent is None or parent.pins:
                     break

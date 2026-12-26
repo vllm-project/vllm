@@ -388,8 +388,21 @@ class KVCacheManager:
         """Yield hash metadata for up to `max_blocks` free blocks in eviction order."""
         if max_blocks <= 0:
             return
-        for block in self.block_pool.iter_idle_blocks(max_blocks):
-            yield self.get_block_hash_info(block.block_id)
+        pool = self.block_pool
+        aliases = pool.cached_block_hashes_by_block
+        for block in pool.iter_idle_blocks(max_blocks):
+            bid = block.block_id
+            if block.block_hash is None and pool.evicted_keys:
+                # It can still have the keys of an evicted block.
+                yield self.get_block_hash_info(bid)
+                continue
+            secondary = aliases.get(bid) if aliases else None
+            yield BlockHashInfo(
+                bid,
+                block.block_hash,
+                tuple(secondary) if secondary else (),
+                block.block_hash_num_tokens,
+            )
 
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.
