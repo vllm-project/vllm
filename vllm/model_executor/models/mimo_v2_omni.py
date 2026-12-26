@@ -795,7 +795,7 @@ class MiMoV2OmniProcessingInfo(BaseProcessingInfo):
         # effective tokens = num_frames * tokens_per_second / temporal_patch_size.
         # For images (num_frames == 1) no resampling is applied.
         if num_frames > 1:
-            effective_frames = num_frames * tokens_per_second
+            effective_frames = math.ceil(num_frames * tokens_per_second)
         else:
             effective_frames = num_frames
         padded_num_frames = effective_frames + (-effective_frames % temporal_patch_size)
