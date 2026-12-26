@@ -404,6 +404,15 @@ class AmdKernelsConfig:
     `amd_kernels` `fp8kv_prefill` (default 4096; raising to 8192 covers
     8K-token chunked-prefill extends over long FP8 global KV prefixes)."""
 
+    ergo_relu2_row_skip: bool = False
+    """Ergo `moe_experts` route: re-lay each routed expert's down projection
+    in place at load (no extra memory) so that a decode step reads only the
+    intermediate rows whose ReLU² activation is nonzero for some token of an
+    expert's row block; `ergo_fused_ep_prefill` reads the same layout. The
+    route must serve every other MoE call: it needs expert parallelism, and
+    EPLB, weight transfer and `--monokernel` (which runs the smallest decode
+    steps faster) are refused. Off: AITER's layout."""
+
     @field_validator("disabled_routes", mode="before")
     @classmethod
     def _split_disabled_routes(cls, value: Any) -> Any:
