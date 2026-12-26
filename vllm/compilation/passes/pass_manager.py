@@ -57,6 +57,7 @@ if current_platform.is_rocm() and rocm_aiter_ops.is_enabled():
 
 if current_platform.is_cuda():
     from .fusion.allreduce_rms_fusion import AllReduceFusionPass
+    from .fusion.muse_glimmer_sandwich_norm_fusion import MuseSandwichNormFusionPass
 
 if current_platform.is_xpu():
     from .fusion.act_quant_fusion import ActivationQuantFusionPass
@@ -212,9 +213,14 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
                     self.passes += [RocmAiterSiluMulFp8GroupQuantFusionPass(config)]
 
             muse_sandwich_norm = (
-                current_platform.is_rocm()
-                and rocm_aiter_ops.is_enabled()
-                and on_gfx950()
+                (
+                    current_platform.is_cuda()
+                    or (
+                        current_platform.is_rocm()
+                        and rocm_aiter_ops.is_enabled()
+                        and on_gfx950()
+                    )
+                )
                 and model_config is not None
                 and model_config.dtype == torch.bfloat16
                 and model_config.architecture
