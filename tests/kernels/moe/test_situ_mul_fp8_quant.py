@@ -223,3 +223,29 @@ def test_situ_and_mul_quant_pipelined_deterministic(dtype: torch.dtype) -> None:
     out2, s2 = run()
     assert torch.equal(out1.view(torch.uint8), out2.view(torch.uint8))
     assert torch.equal(s1, s2)
+
+
+@pytest.mark.parametrize("shape", [(8, 0), (0, 2 * GROUP_SIZE), (0, 0)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.half])
+@torch.inference_mode()
+def test_situ_and_mul_quant_empty_tensors(
+    shape: tuple[int, int], dtype: torch.dtype
+) -> None:
+    """Empty inputs (zero tokens or zero cols) must return without SIGFPE."""
+    num_tokens, width = shape
+    d = width // 2
+    inp = torch.empty((num_tokens, width), dtype=dtype, device=DEVICE)
+    out = torch.empty((num_tokens, d), dtype=fp8_dtype, device=DEVICE)
+    scale = torch.empty(
+        (num_tokens, d // GROUP_SIZE), dtype=torch.float32, device=DEVICE
+    )
+    situ_and_mul_quant(
+        out,
+        scale,
+        inp,
+        beta=SITU_BETA,
+        linear_beta=SITU_LINEAR_BETA,
+        group_size=GROUP_SIZE,
+    )
+    assert out.shape == (num_tokens, d)
+    assert scale.shape == (num_tokens, d // GROUP_SIZE)

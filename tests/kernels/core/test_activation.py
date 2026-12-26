@@ -497,6 +497,37 @@ def test_activation(
     opcheck(fn, (out, x))
 
 
+@pytest.mark.parametrize("shape", [(8, 0), (0, 128), (0, 0)])
+@pytest.mark.parametrize("device", CUDA_DEVICES)
+@torch.inference_mode()
+def test_activation_empty_tensors(
+    shape: tuple[int, int],
+    device: str,
+) -> None:
+    """Empty inputs (zero tokens or zero cols) must return without SIGFPE."""
+    num_tokens, width = shape
+    x = torch.empty((num_tokens, width), dtype=torch.bfloat16, device=device)
+    out_gated = torch.empty(
+        (num_tokens, width // 2), dtype=torch.bfloat16, device=device
+    )
+    out_elem = torch.empty((num_tokens, width), dtype=torch.bfloat16, device=device)
+
+    torch.ops._C.silu_and_mul(out_gated, x)
+    torch.ops._C.mul_and_silu(out_gated, x)
+    torch.ops._C.gelu_and_mul(out_gated, x)
+    torch.ops._C.gelu_tanh_and_mul(out_gated, x)
+    torch.ops._C.silu_and_mul_with_clamp(out_gated, x, 7.0, 1.0, 0.0)
+    torch.ops._C.fatrelu_and_mul(out_gated, x, 0.0)
+    torch.ops._C.swigluoai_and_mul(out_gated, x, 1.702, 7.0)
+    torch.ops._C.situ_and_mul(out_gated, x, 1.0, -1.0)
+    torch.ops._C.gelu_new(out_elem, x)
+    torch.ops._C.gelu_fast(out_elem, x)
+    torch.ops._C.gelu_quick(out_elem, x)
+    torch.ops._C.relu_squared(out_elem, x)
+    assert out_gated.shape == (num_tokens, width // 2)
+    assert out_elem.shape == (num_tokens, width)
+
+
 HUMMING_ACTIVATION_CASES = MOE_ACTIVATION_CASES + [
     pytest.param(MoEActivation.RELU2, ApplyMoEActivationConfig(), id="relu2"),
 ]
